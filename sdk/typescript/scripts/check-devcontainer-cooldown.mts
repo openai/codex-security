@@ -112,9 +112,7 @@ export async function configuredFeatureChanges(
   days: number,
   previousLock: (path: string) => Lockfile,
   changedPaths: readonly string[],
-): Promise<
-  Array<{ manifestPath: string; features: Array<[string, Feature]> }>
-> {
+) {
   const changes: Array<{
     manifestPath: string;
     features: Array<[string, Feature]>;
@@ -133,7 +131,7 @@ export async function configuredFeatureChanges(
   for (const directory of configurationDirectories) {
     const manifestPath = `${directory}/devcontainer.json`;
     const lockPath = `${directory}/devcontainer-lock.json`;
-    const configured = await readConfig(manifestPath, configuredFeatures);
+    const names = await readConfig(manifestPath, configuredFeatures);
     const current = await readConfig(lockPath, (source) =>
       featureConfig<Feature>(JSON.parse(source)),
     );
@@ -144,12 +142,7 @@ export async function configuredFeatureChanges(
       if (!(error instanceof SyntaxError)) throw error;
       previous = { features: {} };
     }
-    const features = featuresToCheck(
-      previous,
-      current,
-      configured,
-      changedPaths,
-    );
+    const features = featuresToCheck(previous, current, names, changedPaths);
     if (features.length > 0) changes.push({ manifestPath, features });
   }
   return changes;

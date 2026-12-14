@@ -138,12 +138,15 @@ def _numbered_excerpt(lines: list[str], start_line: int, end_line: object) -> st
 
 
 def scanned_source_text(repository: Path, object_id: str) -> str | None:
-    """Decode the locally available Git blob as UTF-8 with replacement, or return None on lookup failure."""
+    """Read local UTF-8 or BOM-marked UTF-16 source, or return None on lookup failure."""
     try:
         content = offline_git_bytes(repository, "cat-file", "blob", object_id)
     except (OSError, RuntimeError, SystemExit):
         return None
-    return content.decode("utf-8", errors="replace") if content is not None else None
+    if content is None:
+        return None
+    encoding = "utf-16" if content.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8"
+    return content.decode(encoding, errors="replace")
 
 
 if __name__ == "__main__":

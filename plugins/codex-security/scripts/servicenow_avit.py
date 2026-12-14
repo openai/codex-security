@@ -77,8 +77,11 @@ def finding_fields(finding: dict[str, Any], location: dict[str, Any], steps: str
     Use the first recognized CWE as the category, or the finding ID as the
     vulnerability ID when no CWE qualifies. Both narrative fields fit in 1,000 characters.
     """
+    start = location["startLine"]
+    end = location.get("endLine", start)
+    lines = str(start) if end == start else f"{start}-{end}"
     details = (
-        f"{finding['findingId']} | {location['path']}:{location['startLine']}\n"
+        f"{finding['findingId']} | {location['path']}:{lines}\n"
         f"{finding['title']}\n{finding['summary']}\n{finding['remediation']}"
     )
     cwe = next(
