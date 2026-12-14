@@ -3,12 +3,12 @@ import { errorMessage } from "./errors.js";
 import type { ExternalFindings } from "./external-findings.js";
 import { validateExternalEvidence } from "./external-import-contract.js";
 import type { ExternalFindingEvidence } from "./external-import-models.js";
-import { parsePackageUrl } from "./blackduck-findings.js";
-import { manifestPath } from "./inspector-findings.js";
 import { asRecord, canonicalJson } from "./record.js";
 import { SCAN_SEVERITIES } from "./scan-settings.js";
 import {
   array,
+  manifestPath,
+  parsePackageUrl,
   record,
   repositoryFilePath,
   requiredText,
@@ -22,6 +22,10 @@ import {
 export const grypeReportFormat = "grype-scan/v1";
 
 type NativeRecord = Record<string, unknown>;
+
+function isAdvisoryUrl(url: string) {
+  return /^https?:\/\//iu.test(url) && URL.canParse(url);
+}
 
 function parseMatch(value: unknown, sourceData: NativeRecord) {
   const match = record(value, "Grype match");
@@ -53,8 +57,8 @@ function parseMatch(value: unknown, sourceData: NativeRecord) {
   const manifests = paths.filter(manifestPath);
   const related = array(
     match["relatedVulnerabilities"] ?? [],
-    "Grype relatedVulnerabilities",
-  ).map((value) => record(value, "Grype related vulnerability")["id"]);
+    "Grype advisories",
+  ).map((row) => record(row, "Grype advisory")["id"]);
   const severity = text(vulnerability["severity"])?.toLowerCase();
   const urls = strings(vulnerability["urls"]);
   urls.unshift(text(vulnerability["dataSource"]) ?? "");
@@ -66,7 +70,7 @@ function parseMatch(value: unknown, sourceData: NativeRecord) {
         severity === "negligible" ? "informational" : severity,
       ),
       description: text(vulnerability["description"]),
-      url: urls.find((url) => /^https?:\/\//iu.test(url)) ?? null,
+      url: urls.find(isAdvisoryUrl) ?? null,
       locations: paths.map((path) => ({ path, line: null })),
       advisory_ids: [...new Set([advisory, ...strings(related)])],
       packages: [
@@ -123,10 +127,7 @@ function locations(
     }
   }
   const java = artifact["type"] === "java-archive" || !!virtualPath;
-  for (const value of array(
-    artifact["locations"] ?? [],
-    "Grype artifact locations",
-  )) {
+  for (const value of array(artifact["locations"] ?? [], "Grype locations")) {
     const location = record(value, "Grype location");
     const raw = nativePath(location["path"]);
     let access = nativePath(location["accessPath"]);
@@ -157,11 +158,11 @@ const severityOrder = [...SCAN_SEVERITIES, "unknown"];
 function combine(matches: Evidence[]) {
   if (matches.length === 1) return matches[0]!;
   // Rank by severity then break ties deterministically across reordered exports.
-  const byRank = Map.groupBy(matches, (row) =>
+  const byRank = Map.groupBy(matches, ({ severity, packages, source_data }) =>
     canonicalJson([
-      severityOrder.indexOf(row.severity),
-      row.packages[0]!.installed_version,
-      row.source_data.match,
+      severityOrder.indexOf(severity),
+      packages[0]!.installed_version,
+      source_data.match,
     ]),
   );
   const rows = [...byRank.keys()].sort().flatMap((key) => byRank.get(key)!);

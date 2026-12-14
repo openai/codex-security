@@ -1,8 +1,7 @@
 # Import Grype dependency findings locally
 
-Run these commands from the scanned checkout. Grype records no Git remote, so
-verify the checkout and omit `--source-repository-url`. Use a stable source
-key for the project and branch.
+Run from the scanned checkout. Grype records no Git remote, so omit
+`--source-repository-url` and use a stable key for the project and branch.
 
 ```sh
 report="$(mktemp -d)/grype.json"
@@ -11,19 +10,16 @@ codex-security publish findings "$report" --provider grype --to local \
   --repository . --source-key example/project/main --format json --dry-run
 ```
 
-Review the preview, then replace `--dry-run` with `--yes` to save. To try it
-offline, use the [example report](../../examples/normalized-import/grype-report.json)
-for `$report`. The first save creates two findings. Repeating it returns two
-unchanged. [Verify the saved records](README.md#save-or-publish-and-verify)
+Replace `--dry-run` with `--yes` to [save and verify](README.md#save-or-publish-and-verify).
+The [offline example](../../examples/normalized-import/grype-report.json)
+creates two findings. Repeating it leaves both unchanged.
 
-Each finding groups installations by advisory, ecosystem, package,
-architecture and location, including archive members. An upgrade updates the
-finding in place. The highest-severity match supplies the summary and
-`source_data.match`. The rest are in `source_data.additional_matches`.
-The preview counts groups and exclusions. `report.native_match_count` counts
-input rows. An exclusion names the original entry, e.g. `matches[2]`.
+Each finding groups matches by advisory, ecosystem, package, architecture and
+location, including archive member. Upgrades update the same finding. The
+highest severity supplies the summary. See `source_data.match` and
+`additional_matches` for the records and `report.native_match_count` for the
+input count. Exclusions name the original match index.
 
-Directory scans link to files under the scan root. Nested members link to
-the outer archive. A single recognized lockfile or manifest becomes
-`manifest_path`. Image paths remain in the native evidence and full image
-metadata stays under `report.source`.
+Directory locations point to files under the scan root, including outer
+archives. A single recognized manifest or lockfile supplies `manifest_path`.
+Image paths stay in native evidence and image metadata in `report.source`.

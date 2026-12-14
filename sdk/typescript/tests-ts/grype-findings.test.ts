@@ -15,8 +15,7 @@ const remote = "https://github.com/example/project.git";
 const report = (...matches: unknown[]) => ({ ...example, matches });
 function project(fields: object) {
   const artifact = { ...first.artifact, ...fields };
-  const input = report({ ...first, artifact });
-  return normalizeGrypeFindings(input).findings[0]!;
+  return normalizeGrypeFindings(report({ ...first, artifact })).findings[0]!;
 }
 
 test("imports every installation of one vulnerable package, updates it in place and keeps it local", async () => {
@@ -34,10 +33,7 @@ test("imports every installation of one vulnerable package, updates it in place 
   expect(preview.report?.["native_match_count"]).toBe(3);
   expect(preview.findings[0]?.evidence).toMatchObject({
     severity: "critical",
-    advisory_ids: [
-      first.vulnerability.id,
-      first.relatedVulnerabilities![0]!.id,
-    ],
+    advisory_ids: ["CVE-2099-0001", "GHSA-2345-6789-cfgh"],
     packages: [
       {
         name: "@example/parser",
@@ -59,6 +55,13 @@ test("imports every installation of one vulnerable package, updates it in place 
   await expect(
     fixture.prepare({ sourceRepositoryUrl: remote }),
   ).rejects.toThrow(/source repository/i);
+  const relabeled = {
+    ...preview,
+    report: { format: "tenzai-test-findings/v1" },
+  };
+  await expect(fixture.prepareNormalized(relabeled)).rejects.toThrow(
+    "requires the tenzai provider",
+  );
   const prepare = (sourceRepositoryUrl: string) =>
     fixture.prepareNormalized(preview, { sourceRepositoryUrl });
   expect((await prepare(remote)).matchesRepositoryRemote).toBe(true);
@@ -82,10 +85,8 @@ test("directory locations resolve relative to the scan root and identify the loc
   const files = (...locations: object[]) => project({ locations });
   const bin = { path: "bin/tool" };
   const initial = files(bin, { path });
-  const rooted = files(
-    { path: "/checkout/" + path, accessPath: "/" + path },
-    bin,
-  );
+  const accessPath = "/" + path;
+  const rooted = files({ path: "/checkout" + accessPath, accessPath }, bin);
   expect(rooted.source_finding_id).toBe(initial.source_finding_id);
   expect(rooted.evidence.packages![0]!.manifest_path).toBe(path);
   const multiple = files({ path }, { path: "package-lock.json" });
@@ -101,7 +102,7 @@ test("image packages retain their native paths and store the full image metadata
   const vulnerability = {
     id: "CVE-1",
     severity: "Negligible",
-    dataSource: "nvd:cpe",
+    dataSource: "https://",
     urls: [url],
   };
   const result = normalizeGrypeFindings({
@@ -109,7 +110,7 @@ test("image packages retain their native paths and store the full image metadata
     source,
   });
   expect(result.report?.["source"]).toEqual(source);
-  const evidence = result.findings[0]!.evidence;
+  const { evidence } = result.findings[0]!;
   expect(evidence).toMatchObject({
     locations: [],
     severity: "informational",
@@ -135,16 +136,13 @@ test("nested Java members keep their identity across Syft path formats and point
   const path = "dist/app.war";
   const legacy = path + ":lib/a.jar:b.jar";
   const fullPath = path + "!/lib/a.jar!/b.jar";
+  const pom = { pomGroupID: "org.example", pomArtifactID: "parser" };
   const jar = (location: object, virtualPath?: string, purl?: string) =>
     project({
       type: "java-archive",
       purl,
       locations: [location],
-      metadata: {
-        virtualPath,
-        pomGroupID: "org.example",
-        pomArtifactID: "parser",
-      },
+      metadata: { ...pom, virtualPath },
     });
   const modern = jar({ path, fullPath }, "", "pkg:maven/org.example/parser@1");
   for (const variant of [

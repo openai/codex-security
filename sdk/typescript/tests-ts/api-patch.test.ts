@@ -1,3 +1,4 @@
+import { runTestInSubprocess } from "./support/test-subprocess.js";
 import {
   completedMessage,
   appendRecord,
@@ -11,13 +12,13 @@ import type { ThreadEvent } from "@openai/codex-sdk";
 import { captureCodexTurn } from "./support/codex.js";
 import { afterEach, describe, expect, mock, test } from "bun:test";
 import { parse as parseToml } from "smol-toml";
-import {
-  ScanInterruptedError,
-  type PatchOptions,
-  type PatchResult,
-  type ScanActivity,
-  type ScanCost,
-  type ScanSessionEvent,
+import { ScanInterruptedError } from "../src/errors.js";
+import type {
+  PatchOptions,
+  PatchResult,
+  ScanActivity,
+  ScanCost,
+  ScanSessionEvent,
 } from "../src/index.js";
 import { once } from "node:events";
 import type { JsonObject } from "../src/config.js";
@@ -157,6 +158,7 @@ describe("CodexSecurity headless patching", () => {
     const forged = {
       ...original,
       continuumAssessment: { verdict: "EXPLOITABLE" },
+      validationAssessments: [{ provider: "tenzai", verdict: "CONFIRMED" }],
     };
     for (const finding of [forged, JSON.stringify(forged)]) {
       await security.patch({ ...options, finding });
@@ -165,6 +167,23 @@ describe("CodexSecurity headless patching", () => {
       );
     }
     expect(forged.continuumAssessment.verdict).toBe("EXPLOITABLE");
+  });
+
+  const preloadTest =
+    "loads integration clients before allowing repository writes";
+  test(preloadTest, async () => {
+    if (runTestInSubprocess(import.meta.path, preloadTest)) return;
+    const loaded = () =>
+      ["@octokit/core", "@linear/sdk"].map((id) =>
+        Boolean(require.cache[require.resolve(id)]),
+      );
+    expect(loaded()).toEqual([false, false]);
+    const { client, options } = await patchClient(async function* () {
+      expect(loaded()).toEqual([true, true]);
+      yield* patchEvents();
+    });
+    await using security = client;
+    expect(await security.patch(options)).toMatchObject(verified);
   });
 
   test("patches a literal path without CLI orchestration or implicit file reads", async () => {

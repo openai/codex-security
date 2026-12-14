@@ -5,9 +5,11 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import assert from 'node:assert/strict';
 import { parse } from 'yaml';
+import runtimeLock from '../runtime/package-lock.json' with { type: 'json' };
 import { initGitFixture, outputValues } from '../tests/fixtures.ts';
 
 const source = resolve(import.meta.dirname, '../..');
+const cliVersion = runtimeLock.packages['node_modules/@openai/codex-security'].version;
 const {runs} = parse(await readFile(join(source, 'action.yml'), 'utf8'));
 const root = await mkdtemp(join(await realpath(tmpdir()), 'codex-action-linux-smoke-'));
 try {
@@ -43,6 +45,7 @@ try {
   const output = await readValues(env.GITHUB_OUTPUT);
   assert.equal(output['scan-status'], 'skipped');
   assert.equal(output['skip-reason'], 'dry-run');
+  assert.equal(output['cli-version'], cliVersion);
   assert.equal(output['scanned-sha'], sha);
   assert.equal(output['sarif-upload-ready'], 'false');
 
@@ -60,7 +63,9 @@ try {
   await writeFile(env.GITHUB_OUTPUT, '');
   const failure = run(runs.main, {INPUT_PROVIDER: 'openrouter', INPUT_MODEL: ''}, 1);
   assert.match(failure, /--model is required when using --provider openrouter/);
-  assert.equal((await readValues(env.GITHUB_OUTPUT))['exit-code'], '2');
+  const failureOutput = await readValues(env.GITHUB_OUTPUT);
+  assert.equal(failureOutput['exit-code'], '2');
+  assert.equal(failureOutput['cli-version'], cliVersion);
   console.log('Validated packaged Linux action, sandbox probe, dry-run, provider failure and post cleanup.');
 } finally {
   await rm(root, {recursive: true, force: true});
