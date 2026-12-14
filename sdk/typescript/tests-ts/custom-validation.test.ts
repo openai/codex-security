@@ -4,12 +4,14 @@ import { git } from "./git-fixture.js";
 import { sha256 } from "./support/finding-identity.js";
 import type { ScanOptions } from "../src/api.js";
 import { randomUUID } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { renameSync, symlinkSync, writeFileSync } from "node:fs";
 import {
   chmod,
   cp,
   mkdir,
   readFile,
+  readdir,
+  rename,
   rm,
   stat,
   symlink,
@@ -30,6 +32,7 @@ import {
 import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import {
   runCustomValidation,
+  writeCustomValidationStatus,
   type CustomValidationResult,
 } from "../src/custom-validation.js";
 import {
@@ -44,9 +47,13 @@ import {
   type ScanManifest,
   type ScanUsageMeasurement,
 } from "../src/index.js";
-import { createMarketplace, resolveCodexCommand } from "../src/runtime.js";
+import {
+  createMarketplace,
+  prepareScanArtifactRestorer,
+  resolveCodexCommand,
+  runWorkbench,
+} from "../src/runtime.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { runWorkbench } from "../src/runtime.js";
 import { TestClient } from "./support/api-client.js";
 import {
   completedEvents,
@@ -208,6 +215,15 @@ async function fixture(count = 1, artifacts?: null | []) {
     scanId,
     findings,
     pluginRoot: PLUGIN_ROOT,
+    writer: await prepareScanArtifactRestorer(
+      {
+        python: Bun.which("python3") ?? Bun.which("python")!,
+        pluginRoot: PLUGIN_ROOT,
+        environment: process.env,
+      },
+      scanDir,
+      "publish",
+    ),
     prompt: "Run the selected fixture workflow.",
     signal: new AbortController().signal,
   };
@@ -601,6 +617,55 @@ describe("custom validation", () => {
     await expect(readFile(join(outside, "candidates.json"))).rejects.toThrow();
   });
 
+  test("a directory swap during status serialization cannot redirect publication", async () => {
+    const f = await fixture();
+    const outside = join(f.root, "outside");
+    const canary = join(outside, "results.json");
+    const directory = join(f.scanDir, "artifacts", "custom-validation");
+    await mkdir(outside);
+    await writeFile(canary, "untouched");
+    await writeCustomValidationStatus(f.writer, f.scanDir, {
+      status: "pending",
+    });
+    const status = {
+      toJSON() {
+        renameSync(directory, directory + ".held");
+        symlinkSync(
+          outside,
+          directory,
+          process.platform === "win32" ? "junction" : "dir",
+        );
+        return { status: "incomplete" };
+      },
+    };
+    await expect(
+      writeCustomValidationStatus(f.writer, f.scanDir, status),
+    ).rejects.toThrow("inside the scan directory");
+    expect(await readFile(canary, "utf8")).toBe("untouched");
+    expect(await readdir(outside)).toEqual(["results.json"]);
+    expect(await json(join(directory + ".held", "results.json"))).toEqual({
+      status: "pending",
+    });
+  });
+
+  test("a failed validation cannot restore drafts into a replacement scan root", async () => {
+    const f = await fixture();
+    await expect(
+      runCustomValidation({
+        ...f,
+        run: async () => {
+          await rename(f.scanDir, f.scanDir + ".held");
+          await mkdir(f.scanDir, { mode: 0o700 });
+          throw new Error("Validation failed.");
+        },
+      }),
+    ).rejects.toThrow("inside the scan directory");
+    expect(await readdir(f.scanDir)).toEqual([]);
+    expect(await json(join(f.scanDir + ".held", "findings.json"))).toEqual(
+      f.findings,
+    );
+  });
+
   function assertDiscovery(prompt: string) {
     expect(prompt).toContain("custom_pending");
     expect(prompt).toContain("extensions.customValidationSurfaceIds");
@@ -701,6 +766,7 @@ describe("custom validation", () => {
           return runtime;
         },
         resolvePluginPython: async () => python!,
+        prepareScanArtifactRestorer,
         prepareOutputDir: async () => scanDir,
         createCodex: (options) => ({
           startThread: (thread) => {

@@ -2315,6 +2315,7 @@ export class CodexSecurity {
     let scanProgressTracker: ScanProgressTracker | null = null;
     let savedProviderProfile: ProviderProfile | undefined;
     let artifactRestorationFailure: OutputDirectoryError | null = null;
+    let validationWriter: ScanArtifactRestorer | undefined;
     const customValidation = {
       status: "pending" as "pending" | "running" | "complete",
     };
@@ -3372,6 +3373,15 @@ export class CodexSecurity {
       if (targetKind === "git_revision")
         targetInstructions.push("Omit scan.target.snapshotDigest.");
       activeScan = { id: scanId, options: workbenchOptions };
+      if (options.validationPrompt !== undefined) {
+        // Registration may have archived the previous root. Bind its replacement
+        // once, before discovery, and retain that identity even on failure.
+        validationWriter = await prepareArtifactRestorer(
+          workbenchOptions,
+          scanDir,
+          "publish",
+        );
+      }
       await this.#operationTelemetry?.bindScan(scanId);
       if (options.resumeScanId === undefined)
         notifyScanLifecycle(options, registration);
@@ -3532,8 +3542,9 @@ export class CodexSecurity {
         });
         scanProgressTracker.start();
       }
-      if (options.validationPrompt !== undefined) {
+      if (validationWriter !== undefined) {
         await writeCustomValidationStatus(
+          validationWriter,
           scanDir,
           { scanId, status: "pending" },
           signal,
@@ -3906,6 +3917,7 @@ export class CodexSecurity {
               scanDir,
               scanId,
               pluginRoot: runtime.plugin.installedRoot,
+              writer: validationWriter!,
               prompt: options.validationPrompt,
               severityRubric,
               falsePositives: falsePositiveExamples,
@@ -4437,10 +4449,10 @@ export class CodexSecurity {
           releaseStandardScan !== undefined)
       ) {
         if (
-          options.validationPrompt !== undefined &&
+          validationWriter !== undefined &&
           customValidation.status !== "complete"
         ) {
-          await writeCustomValidationStatus(scanDir, {
+          await writeCustomValidationStatus(validationWriter, scanDir, {
             scanId: activeScan.id,
             status: "incomplete",
             reason: errorMessage(failure),
