@@ -1841,7 +1841,9 @@ and archives, asks where to save results, and saves the selection as `repositori
 Pass `--output-dir DIR` to set the initial answer in the wizard.
 Private checkouts use your GitHub CLI login.
 
-For CI, provide CSV with `id`, `repository`, and a full commit `revision`.
+For CI, provide a UTF-8 CSV with `id`, `repository`, and a full commit `revision`.
+The reader accepts a UTF-8 byte order mark and rejects malformed input before
+creating a campaign.
 Optional `scope`, `mode`, and `prompt` customize each row:
 
 ```csv

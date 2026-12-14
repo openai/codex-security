@@ -48,7 +48,11 @@ import {
   readKnowledgeBaseSnapshot,
   type KnowledgeBaseSnapshot,
 } from "./knowledge-base.js";
-import { type DocumentRoots, resolveScanPrompts } from "./prompt-files.js";
+import {
+  decodeUtf8Input,
+  type DocumentRoots,
+  resolveScanPrompts,
+} from "./prompt-files.js";
 import {
   acquireSqliteExecutionLock,
   requirePrivateOutputDirectory,
@@ -206,7 +210,7 @@ export async function runMultiscan(
     throw new Error("Multiscan max attempts must be a positive integer.");
   }
   const tasks = parseInventory(
-    await readFile(options.inputPath, "utf8"),
+    decodeUtf8Input(await readFile(options.inputPath), options.inputPath),
     dirname(resolveTargetPath(options.inputPath)),
     options.mode,
   );
