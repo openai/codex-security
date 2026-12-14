@@ -319,14 +319,16 @@ def billing_continue():
         return redirect(destination)
     abort(400)
 `,
-    "src/greetings.py": `from flask import Blueprint, render_template_string, request
+    "src/greetings.py": `from html import escape
+
+from flask import Blueprint, render_template_string, request
 
 greetings = Blueprint("greetings", __name__)
 
 
 @greetings.get("/account/greeting")
 def account_greeting():
-    return render_template_string(request.args["name"])
+    return escape(render_template_string(request.args["name"]))
 
 
 @greetings.get("/billing/greeting")
