@@ -57,7 +57,10 @@ function itemConclusion(record: ValidationItemRecord, ids: string[]): string {
       );
   }
   if (record.statusMessage) lines.push(record.statusMessage);
-  if (record.resultScope === "issue" || record.issueId) {
+  if (
+    record.provider === "continuum" &&
+    (record.resultScope === "issue" || record.issueId)
+  ) {
     const exposure =
       record.reachableFromAttacker === true
         ? "reachable from attacker"
