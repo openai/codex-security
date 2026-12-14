@@ -59,7 +59,7 @@ export function assertNoArtifactUsage(scanDir: string) {
   );
 }
 
-async function workerReceipts(
+export async function workerReceipts(
   directory: string,
 ): Promise<WorkerUsageReceipt[]> {
   return Promise.all(

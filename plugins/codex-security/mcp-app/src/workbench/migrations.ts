@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import { basename } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import history from "../../../shared/workbench-migrations.json";
-import repairPlan from "../../../shared/workbench-history-repairs.json";
-import { parseJson, stringifyJson } from "../helpers/json";
-import { transaction } from "./transaction";
+import history from "../../../shared/workbench-migrations.json" with { type: "json" };
+import repairPlan from "../../../shared/workbench-history-repairs.json" with { type: "json" };
+import { parseJson, stringifyJson } from "../helpers/json.ts";
+import { transaction } from "./transaction.ts";
 
 const repairHistory = JSON.stringify(history);
 

@@ -7,6 +7,7 @@ import { copyCompletedScanFixture, PLUGIN_ROOT } from "../plugin-root.js";
 import { readJson } from "./json.js";
 import { useTestPython } from "./python.js";
 import { writePublicationFindings } from "./sealed-scan.js";
+import { createLegacyWorkbench } from "./workbench-fixtures.js";
 
 const pythonPath = useTestPython(false);
 
@@ -25,7 +26,7 @@ export async function publicationHistory(
   scanId: string,
   {
     count = 2,
-    createDatabase = true,
+    databaseVersion = "current" as number | "current" | "missing",
     seedScan = true,
     stateDirectoryName = "state",
   } = {},
@@ -44,9 +45,9 @@ export async function publicationHistory(
   };
   const workbench = (args: readonly string[], input?: string) =>
     runWorkbench({ python, pluginRoot: PLUGIN_ROOT, environment }, args, input);
-  if (createDatabase) {
-    await mkdir(stateDirectory, { mode: 0o700 });
-    await workbench(["database-info"]);
+  if (databaseVersion !== "missing") {
+    if (databaseVersion === "current") await workbench(["database-info"]);
+    else await createLegacyWorkbench(stateDirectory, databaseVersion);
     if (seedScan) await seedPublicationScan(databasePath, scanDirectory);
   }
   return {

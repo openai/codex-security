@@ -4,39 +4,32 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
   hashText,
+  isValidAttempt,
   validateExperiment,
   type RunRecord,
   type Variant,
 } from "./experiment.mts";
 import type { Fixture, SourceCase } from "./fixtures.mts";
 import { gradeResult } from "./grade.mts";
-import { summarizeRuns } from "./summary.mts";
+import { summarizeExperiment } from "./summary.mts";
 
 async function loadRun(directory: string) {
   const json = async (path: string) =>
     JSON.parse(await readFile(join(directory, path), "utf8"));
   const experiment = await json("experiment.json");
+  const { source, evaluator, reasoningEffort } = experiment;
   const config = validateExperiment(experiment);
   const fixture: Fixture = await json("fixture.json");
-  const source = Object.fromEntries(
+  const files = new Map(
     Object.entries(fixture.files).map(([path, text]) => [path, hashText(text)]),
   );
-  assert.deepEqual(
-    source,
-    experiment.source,
-    "Fixture files differ from the recorded source hashes.",
-  );
+  assert.deepEqual(Object.fromEntries(files), source, "Fixture hashes changed");
 
   const runs: RunRecord[] = await json("runs.json");
   for (const run of runs) {
+    assert(isValidAttempt(run, config.pairs), "Invalid attempt in runs.json");
+    if (run.status === "failed" && !run.report) continue;
     const { pair, variant } = run;
-    assert(
-      Number.isSafeInteger(pair) && pair > 0 && pair <= config.pairs,
-      "Invalid pair.",
-    );
-    assert(variant === "baseline" || variant === "time-aware", "Invalid arm.");
-    if (run.status === "failed") continue;
-    assert.equal(run.status, "completed");
     const result = await json(`pair-${pair}-${variant}/result.json`);
     run.report = gradeResult(result, fixture);
   }
@@ -45,8 +38,9 @@ async function loadRun(directory: string) {
     const index = new Map<string, object>();
     for (const { id, path, line, endLine, cwes } of cases) {
       assert(!index.has(id), `Duplicate case: ${id}`);
-      assert(Object.hasOwn(source, path), `Missing source file for ${id}`);
-      index.set(id, [path, source[path], line, endLine ?? line, new Set(cwes)]);
+      const hash = files.get(path);
+      assert(hash, `Missing source file for ${id}`);
+      index.set(id, [path, hash, line, endLine ?? line, new Set(cwes)]);
     }
     return index;
   }
@@ -54,15 +48,15 @@ async function loadRun(directory: string) {
   return {
     settings: {
       ...config,
-      reasoningEffort: experiment.reasoningEffort,
-      fixturesSha256: experiment.evaluator["fixtures.mts"] ?? null,
-      originalGraderSha256: experiment.evaluator["grade.mts"] ?? null,
+      reasoningEffort: reasoningEffort ?? null,
+      fixturesSha256: evaluator["fixtures.mts"] ?? null,
+      originalGraderSha256: evaluator["grade.mts"] ?? null,
     },
     positives: indexCases(fixture.positives),
     controls: indexCases(fixture.controls),
-    files: new Map(Object.entries(source)),
+    files,
     runs,
-    arms: summarizeRuns(runs).arms,
+    summary: summarizeExperiment(runs, config.pairs),
   };
 }
 
@@ -90,7 +84,8 @@ const controls = diffEntries(reference.controls, candidate.controls);
 const sharedControls = new Set(controls.comparable);
 
 function summarize(run: typeof reference, variant: Variant) {
-  const summary = run.arms[variant]!;
+  const summary = run.summary.arms[variant]!;
+  const { completed } = summary;
   const found = new Map(positives.comparable.map((id) => [id, 0]));
   const failures = [];
   const comparableHitsPerRun = [];
@@ -98,31 +93,32 @@ function summarize(run: typeof reference, variant: Variant) {
   let controlFindings = 0;
   for (const attempt of run.runs) {
     if (attempt.variant !== variant) continue;
+    const { pair } = attempt;
     if (attempt.status === "failed") {
-      failures.push({ pair: attempt.pair, error: attempt.error });
+      failures.push({ pair, error: attempt.error });
       continue;
     }
     const hits = attempt.report.matchedIds.filter((id) => found.has(id));
     for (const id of hits) found.set(id, found.get(id)! + 1);
     total += hits.length;
-    comparableHitsPerRun.push({ pair: attempt.pair, hits: hits.length });
+    comparableHitsPerRun.push({ pair, hits: hits.length });
     for (const { controlIds } of attempt.report.safeControlDetails) {
       if (controlIds.some((id) => sharedControls.has(id))) controlFindings++;
     }
   }
-  const expected = found.size * summary.completed;
+  const expected = found.size * completed;
   return {
     ...summary,
-    missing: run.settings.pairs - summary.attempted,
+    missing: run.summary.progress.missingResults[variant],
     failures,
     comparableHitsPerRun,
     comparableRecall: expected ? total / expected : null,
     comparableSafeControlFindings:
-      sharedControls.size && summary.completed ? controlFindings : null,
+      sharedControls.size && completed ? controlFindings : null,
     caseRecall: Object.fromEntries(
       [...found].map(([id, count]) => [
         id,
-        summary.completed ? count / summary.completed : null,
+        completed ? count / completed : null,
       ]),
     ),
   };
@@ -140,10 +136,9 @@ function compareArm(variant: Variant) {
         : after.comparableRecall - before.comparableRecall,
   };
 }
+const grader = await readFile(new URL("./grade.mts", import.meta.url));
 const report = {
-  graderSha256: hashText(
-    await readFile(new URL("./grade.mts", import.meta.url)),
-  ),
+  graderSha256: hashText(grader),
   reference: reference.settings,
   candidate: candidate.settings,
   corpus: {

@@ -1,6 +1,7 @@
 import { describe, expect, test, mock } from "bun:test";
 import { main } from "../src/cli.js";
 import type { JsonObject } from "../src/config.js";
+import { measurementFromUsage } from "../src/scan-measurement.js";
 import { dependencies, fakeResult } from "./cli-fixtures.js";
 import { throwing } from "./support/errors.js";
 
@@ -118,6 +119,29 @@ describe("deep scan completion summary", () => {
     expect(text).toContain(reason);
     if (next !== null) expect(text).toContain(next);
     expect(text).not.toMatch(/saturat|merged|reducer/i);
+  });
+
+  test("reports a cost stop when the measured subtotal alone exceeds the limit", async () => {
+    const text = await summary(
+      {
+        result: fakeResult([], "partial", null),
+        onTurn: (_, options) =>
+          options.onMeasurement?.({
+            ...measurementFromUsage(
+              { input_tokens: 1_000, output_tokens: 100 },
+              "gpt-5.5",
+            ),
+            coverage: "partial",
+            missingThreadCount: 1,
+          }),
+        onWorkbench: () => ({ deepScan: cappedState }),
+      },
+      ["--mode", "deep", "--max-cost", "0.007"],
+    );
+    expect(text).toContain("Reached the $0.007 cost limit");
+    expect(text).toContain("partial, total unknown");
+    expect(text).toContain("higher --max-cost");
+    expect(text).not.toContain("--max-discovery-runs");
   });
 
   test("uses the overall cost limit even if discovery stopped earlier", async () => {

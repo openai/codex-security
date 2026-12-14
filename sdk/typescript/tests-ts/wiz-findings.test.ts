@@ -496,9 +496,10 @@ test("normalized JSONL with leading blanks and CSV column names retains explicit
       source_finding_id: id,
       evidence: { title: "Normalized", severity: "high", source_data, details },
     });
-  const { findings } = await read(
-    "\r\n" + encode("first", null) + "\r\n" + encode("second", details),
-  );
+  const rows = ["", encode("first", null), "", encode("second", details)];
+  const jsonl = rows.join("\r\n");
+  await expect(read(jsonl + "\r\n{\r\n")).rejects.toThrow("JSONL line 5:");
+  const { findings } = await read(jsonl);
   expect(findings).toMatchObject([
     { source_finding_id: "first", evidence: { source_data } },
     { source_finding_id: "second", evidence: { source_data, details } },
@@ -559,6 +560,23 @@ test("CSV uses vendor then CVSS severity only when the higher-priority column is
     "critical",
     "unknown",
   ]);
+});
+
+test("Wiz checks only the selected primary URL for each JSON finding", () => {
+  const bad = "https://bad host/1";
+  const packages = parse([{ ...wizPackage, portalUrl: bad }]);
+  expect(packages.excluded).toMatchObject([{ position: 1 }]);
+  const result = parse(
+    envelope("iacFindings", [
+      { ...iac, portalUrl: bad },
+      { ...iac, id: "invalid", wizUrl: bad, portalUrl: iac.wizUrl },
+      { ...iac, id: "fallback", wizUrl: "", portalUrl: bad },
+    ]),
+  );
+  expect(result).toMatchObject({
+    findings: [{ evidence: { url: iac.wizUrl } }],
+    excluded: [{ position: 2 }, { position: 3 }],
+  });
 });
 
 test("an unrated Wiz vendor score takes precedence over severity in JSON", () => {

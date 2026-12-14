@@ -174,7 +174,10 @@ def test_standard_context_materializes_every_decision_in_latest_first_order(work
     with sqlite3.connect(state / "workbench.sqlite3") as db:
         db.executemany(
             "INSERT INTO finding_triage (occurrence_id,status,close_reason,note,updated_at) VALUES (?,'closed','false_positive','Guarded',?)",
-            [(by_anchor[anchor], f"2026-07-26T12:00:{i:02}Z") for i, anchor in enumerate(anchors)],
+            [
+                (by_anchor[anchor], f"2026-07-26T12:00:00.{i:06}Z")
+                for i, anchor in enumerate(anchors)
+            ],
         )
     assert feedback(state, previous["scanId"]) == []
     current = start_scan_command(state, workspace_id)["results"]
@@ -237,6 +240,12 @@ def test_later_offset_completion_supersedes_false_positive_feedback(tmp_path):
     assert feedback(state, current)[0]["reason"] == "Prior decision"
     later = record("second", "2025-02-01t06:00:00-05:00")
     assert feedback(state, current) == []
+    with sqlite3.connect(state / "workbench.sqlite3") as db:
+        db.execute("UPDATE finding_triage SET updated_at='2025-02-01T11:00:00Z'")
+    assert feedback(state, current) == []
+    with sqlite3.connect(state / "workbench.sqlite3") as db:
+        db.execute("UPDATE finding_triage SET updated_at='2025-02-01T11:00:00.0001Z'")
+    assert feedback(state, current)[0]["sourceScanId"] == earlier["scanId"]
     assert [s["scanId"] for s in run_workbench(state, "list-scans")["scans"]] == [
         current,
         later["scanId"],

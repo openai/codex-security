@@ -145,6 +145,7 @@ export function hostedScanFailureStatus(
     error instanceof ScanExecutionError ? error.result : execution
   )?.status;
   if (status === "acceptance_unknown") return status;
+  if (error instanceof ScanCostLimitExceededError) return "failed";
   if (signal?.aborted)
     return explicitlyCanceled(signal) ? "canceled" : "failed";
   return status === "canceled" ||

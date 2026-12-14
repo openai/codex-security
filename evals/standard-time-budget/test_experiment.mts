@@ -1,7 +1,7 @@
-import { hash } from "node:crypto";
 import { execFileSync } from "node:child_process";
+import { hash } from "node:crypto";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, open, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -14,6 +14,7 @@ import {
 import { gradeResult, type Result } from "./grade.mts";
 import {
   runComparison,
+  saveJson,
   snapshotEvaluator,
   snapshotFiles,
   validateExperiment,
@@ -32,6 +33,28 @@ const result = {
   report: gradeResult(semanticResult, preparedStub.fixture),
   semanticResult,
 };
+
+test("readers keep the last complete attempt list during an update", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "time-budget-report-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const path = join(root, "runs.json");
+  const failed = { status: "failed", usage: { input_tokens: 12 } };
+  await saveJson(path, [failed]);
+  const reader = await open(path, "r");
+  const attempts = [failed, { status: "completed" }];
+  try {
+    await saveJson(path, attempts);
+    assert.deepEqual(JSON.parse(await reader.readFile("utf8")), [failed]);
+  } finally {
+    await reader.close();
+  }
+  assert.deepEqual(JSON.parse(await readFile(path, "utf8")), attempts);
+
+  const blocked = join(root, "summary.json");
+  await mkdir(blocked);
+  await assert.rejects(saveJson(blocked, {}));
+  assert.deepEqual((await readdir(root)).sort(), ["runs.json", "summary.json"]);
+});
 
 test("evaluator provenance tracks implementation and shared helpers, not reports", async (context) => {
   const root = await mkdtemp(join(tmpdir(), "time-budget-provenance-"));
@@ -126,6 +149,8 @@ test("retains exact failures and still runs the paired arm", async () => {
   ]);
   assert.equal(records[0].error, "model stream failed: synthetic diagnostic");
   assert.equal(records[0].promptSha256, null);
+  assert.equal(records[0].status, "failed");
+  assert.equal(records[0].expectedCount, preparedStub.fixture.positives.length);
 });
 
 test("explicit cancellation saves the interrupted attempt and stops the comparison", async () => {
@@ -155,6 +180,7 @@ test("explicit cancellation saves the interrupted attempt and stops the comparis
 test("requires an explicit model and valid experiment sizes without imposing a cap", () => {
   for (const change of [
     { model: "" },
+    { reasoningEffort: " " },
     { pairs: 0 },
     { pairs: 1.5 },
     { budgetMinutes: 0 },
@@ -164,7 +190,7 @@ test("requires an explicit model and valid experiment sizes without imposing a c
   }
   assert.deepEqual(
     validateExperiment({ ...config, pairs: 100, budgetMinutes: 0.25 }),
-    { ...config, pairs: 100, budgetMinutes: 0.25 },
+    { ...config, pairs: 100, budgetMinutes: 0.25, reasoningEffort: "xhigh" },
   );
 });
 
@@ -175,8 +201,11 @@ test("regrading shared cases exposes a release regression hidden by new cases", 
   const runs = await runComparison({
     prepared: preparedStub,
     config: { ...config, pairs: 1 },
-    run: async (_, { variant }) => {
-      if (variant === "time-aware") throw new Error(error);
+    run: async (_, { variant, observation }) => {
+      if (variant === "time-aware") {
+        observation.archived = result;
+        throw new Error(error);
+      }
       return result; // The original score missed all the saved findings.
     },
   });
@@ -198,12 +227,14 @@ test("regrading shared cases exposes a release regression hidden by new cases", 
     const source = Object.fromEntries(
       Object.entries(files).map(([path, text]) => [path, hash("sha256", text)]),
     );
+    const saved = JSON.stringify({ findings });
     return writeFixture(join(root, side), {
       files: {
         "fixture.json": JSON.stringify(fixture),
         "experiment.json": JSON.stringify({ ...config, evaluator: {}, source }),
         "runs.json": JSON.stringify(runs),
-        "pair-1-baseline/result.json": JSON.stringify({ findings }),
+        "pair-1-baseline/result.json": saved,
+        "pair-1-time-aware/result.json": saved,
       },
     });
   };
@@ -234,14 +265,16 @@ test("regrading shared cases exposes a release regression hidden by new cases", 
   ]);
   assert.ok(candidate.meanRecall > reference.meanRecall);
   assert.equal(comparableRecallDelta, -0.25);
-  assert.equal(candidate.caseRecall[lost.id], 0);
-  assert.deepEqual(candidate.comparableHitsPerRun, [{ pair: 1, hits: 1 }]);
   assert.equal(reference.comparableSafeControlFindings, 1);
-  assert.equal(candidate.comparableSafeControlFindings, 0);
-  assert.equal(candidate.usage.total_tokens, null);
-  assert.equal(candidate.usage.missingUsageRuns, 1);
+  assert.partialDeepStrictEqual(candidate, {
+    caseRecall: { [lost.id]: 0 },
+    comparableHitsPerRun: [{ pair: 1, hits: 1 }],
+    comparableSafeControlFindings: 0,
+    usage: { total_tokens: null, missingUsageRuns: 1 },
+  });
   const failed = arms["time-aware"];
   assert.equal(failed.comparableRecallDelta, null);
   assert.equal(failed.reference.missing, 1);
+  assert.equal(failed.reference.delivery.foundCount, 2);
   assert.deepEqual(failed.reference.failures, [{ pair: 1, error }]);
 });

@@ -31,6 +31,7 @@ export async function scan(repository: string, file: string) {
     },
   };
   const result: sdk.ScanResult = await client.run(repository, selected);
+  result.review.deferredCount satisfies number | undefined;
   if (options.failureSeverity)
     result.hasFindingsAtOrAbove(options.failureSeverity) satisfies boolean;
   sdk.estimateScanCost("gpt-5.6-sol", {
