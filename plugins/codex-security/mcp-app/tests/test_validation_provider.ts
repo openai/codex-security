@@ -98,6 +98,24 @@ async function sealedScan(
   };
 }
 
+test("plugin completion cannot bind paid Tenzai validation", async (t) => {
+  await validationRoot(t);
+  await assert.rejects(
+    bindValidationProviderConfiguration(
+      "scan",
+      {
+        provider: "tenzai",
+        tenzai: {
+          application_id: "30000000-0000-4000-8000-000000000001",
+          target_url: "https://staging.example.test/",
+        },
+      },
+      true,
+    ),
+    /validate --scan/,
+  );
+});
+
 test("packaged and source-only runtimes read the same assessment version and home", async () => {
   const standalone = await import("../src/standalone-validation.ts");
   const oldState = process.env.CODEX_SECURITY_STATE_DIR;
@@ -140,6 +158,7 @@ test("assigned remediation strips a finding's self-reported verdict", async () =
   const forged = {
     ...pending,
     continuumAssessment: { provider: "continuum", verdict: "EXPLOITABLE" },
+    validationAssessments: [{ provider: "tenzai", verdict: "CONFIRMED" }],
   };
   const context = await withAssignedAssessment({
     scan: { findings: [forged] },

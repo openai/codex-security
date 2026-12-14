@@ -35,14 +35,10 @@ export async function resolveScanPrompts(
   repository: string | DocumentRootSource,
   directory = process.cwd(),
 ): Promise<ResolvedScanPrompts> {
-  const read = async (inline: string | undefined, file: string | undefined) => {
-    if (inline !== undefined || file === undefined) return inline;
-    const path = resolveInputPath(file, directory);
-    const bytes = await readRegularInputFileBytes(path, repository);
-    if (!isUtf8(bytes))
-      throw new CodexSecurityError(`Prompt file must be valid UTF-8: ${path}`);
-    return bytes.toString("utf8");
-  };
+  const read = async (inline: string | undefined, file: string | undefined) =>
+    inline !== undefined || file === undefined
+      ? inline
+      : await readUtf8InputFile(resolveInputPath(file, directory), repository);
   const [scanPrompt, validationPrompt, postScanPrompt] = await Promise.all([
     read(options.scanPrompt, options.scanPromptFile),
     read(options.validationPrompt, options.validationPromptFile),
@@ -109,6 +105,20 @@ export async function checkDocumentPath(
     const target = await readlink(entry);
     directories.add(isAbsolute(target) ? target : `${owner}${sep}${target}`);
   }
+}
+
+export function decodeUtf8Input(bytes: Buffer, path: string): string {
+  if (!isUtf8(bytes))
+    throw new CodexSecurityError(`Input file must be valid UTF-8: ${path}`);
+  return bytes.toString("utf8");
+}
+
+export async function readUtf8InputFile(
+  path: string,
+  repository: string | DocumentRootSource,
+): Promise<string> {
+  const bytes = await readRegularInputFileBytes(path, repository);
+  return decodeUtf8Input(bytes, path);
 }
 
 export async function readRegularInputFile(
