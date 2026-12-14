@@ -117,7 +117,11 @@ function resolveUpdate(
     (installRoot.endsWith("/lib/") && manifest === undefined) ||
     installRoot.endsWith("/appdata/roaming/npm/") ||
     (nodeModulesDirectory !== undefined &&
-      path.startsWith(`${nodeModulesDirectory}/`));
+      (path.startsWith(`${nodeModulesDirectory}/`) ||
+        // A custom npm prefix on Windows keeps command shims beside node_modules.
+        (modules >= 0 &&
+          manifest === undefined &&
+          existsSync(join(directory, "codex-security.cmd")))));
   if (!global && modules < 0)
     return { command: `npx ${LATEST_PACKAGE}` } as const;
 

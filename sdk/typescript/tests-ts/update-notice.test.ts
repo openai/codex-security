@@ -256,7 +256,7 @@ test("metadata takes precedence over an explicit update", async () => {
   }
 });
 
-test("recognizes Windows globals through a linked Node directory", async () => {
+test("recognizes Windows globals in a linked Node directory or custom npm prefix", async () => {
   await using dir = await scopedTemporaryDirectory("linked-node-");
   const root = dir.path;
   const nodeDirectory = join(root, "Node Versions", "v22.20.0");
@@ -275,6 +275,16 @@ test("recognizes Windows globals through a linked Node directory", async () => {
     expect(updateCommand({}, join(nodeDirectory, "node_modules", "pkg"))).toBe(
       "npm install -g @openai/codex-security@latest",
     );
+
+    const entrypoint = join(root, "node_modules", name, "dist/version.js");
+    expect(updateCommand({}, entrypoint)).toBe("npm install " + latest);
+    writeFileSync(join(root, "codex-security.cmd"), "");
+    expect(updateCommand({}, entrypoint)).toBe("npm install -g " + latest);
+    await expect(installUpdate({}, entrypoint)).rejects.toThrow(
+      `Use the installation at ${JSON.stringify(root)} to run npm install -g ${latest}.`,
+    );
+    writeFileSync(join(root, "package.json"), "{}");
+    expect(updateCommand({}, entrypoint)).toBe("npm install " + latest);
   } finally {
     Object.defineProperties(process, { platform, execPath });
   }
