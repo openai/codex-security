@@ -228,6 +228,7 @@ test("reads fractional epoch seconds and zoned ISO timestamps", () => {
     "2026-01-04T05:06:07",
     "2026-02-29T05:06:07Z",
     "2026-04-31T05:06:07+02:00",
+    "2026-01-04T24:00:00Z",
     "1767503167",
     null,
   ])
