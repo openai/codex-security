@@ -176,7 +176,11 @@ export class DeepScanRemoteCoordinator {
             }
           }
           if (claim?.acquired) {
-            const coordinator = registry.start({ ...options, run: claim.run });
+            const coordinator = registry.start({
+              ...options,
+              ...options.workersForObservedTakeover?.(claim.run),
+              run: claim.run,
+            });
             return deadline === undefined
               ? await coordinator.wait(signal)
               : await coordinator.wait(

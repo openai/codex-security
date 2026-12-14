@@ -29,6 +29,7 @@ import path from "node:path";
 import { testDeepScanLifecycle } from "./deep_scan_lifecycle_cases.ts";
 import {
   DeepScanCoordinatorRegistry,
+  DeepScanNonRetryableError,
   WorkbenchDeepScanStore,
   DeepScanRemoteCoordinator,
   captureDrafts,
@@ -1414,6 +1415,40 @@ async function testRestartRestoresDispatchOrderAfterMixedResults(
 }
 
 const usageLimit = "You’ve hit your usage limit. Try again later.";
+
+for (const notify of [false, true]) {
+  test(`a permanent sibling failure wins after a usage-limit stop (callback: ${notify})`, async () => {
+    const { fixture, store } = await coordinatorFixture({
+      workers: 2,
+      maxDiscoveryRuns: 2,
+    });
+    const siblingReady = Promise.withResolvers<void>();
+    const permanent = new DeepScanNonRetryableError(
+      "Unsupported worker configuration.",
+    );
+    const terminal = await runCoordinator(fixture, store, {
+      async run(request) {
+        const { workerLabel } = await promptContext(request.promptPath);
+        if (workerLabel === "discovery-0001") {
+          await siblingReady.promise;
+          const quota = codexWorkerTurnError(usageLimit);
+          request.onNonRetryableError?.(quota);
+          throw quota;
+        }
+        const stopped = Promise.withResolvers<void>();
+        request.signal.addEventListener("abort", () => stopped.resolve(), {
+          once: true,
+        });
+        siblingReady.resolve();
+        await stopped.promise;
+        if (notify) request.onNonRetryableError?.(permanent);
+        throw permanent;
+      },
+    });
+    assert.equal(terminal?.status, "failed", terminal?.error);
+    assert.equal(terminal.error, permanent.message);
+  });
+}
 
 const submitReview: CodexWorkerExecutor["run"] = async ({
   promptPath,

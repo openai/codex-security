@@ -22,6 +22,18 @@ export function shouldPauseForUsageLimit(
   return !run.sdkOwnsCompletion && error instanceof DeepScanUsageLimitError;
 }
 
+export function supersedesUsageLimit(
+  run: DeepScanRunState,
+  stop: unknown,
+  error: unknown,
+): boolean {
+  return (
+    shouldPauseForUsageLimit(run, stop) &&
+    error instanceof DeepScanNonRetryableError &&
+    !(error instanceof DeepScanUsageLimitError)
+  );
+}
+
 const USAGE_LIMIT_MESSAGES = new Set([
   "Quota exceeded. Check your plan and billing details.",
   "To use Codex with your ChatGPT plan, upgrade to Plus: https://chatgpt.com/explore/plus.",

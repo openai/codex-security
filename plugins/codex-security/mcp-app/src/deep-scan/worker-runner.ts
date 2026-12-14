@@ -11,6 +11,7 @@ import {
   classifyCodexWorkerError as asError,
   DeepScanNonRetryableError,
   shouldPauseForUsageLimit,
+  supersedesUsageLimit,
   confirmedOwnershipChange,
 } from "./errors.js";
 import { renderDiscoveryPrompt, reviewInstructions } from "./templates.js";
@@ -313,7 +314,12 @@ export class DeepScanWorkerRunner {
           subagents: run.config.subagents,
           signal,
           onNonRetryableError: (error) => {
-            if (signal.aborted || terminalFailure) return;
+            if (
+              terminalFailure ||
+              (signal.aborted &&
+                !supersedesUsageLimit(run, signal.reason, error))
+            )
+              return;
             terminalFailure = this.options.store
               .updateWorker({
                 ...baseMutation,
@@ -403,8 +409,14 @@ export class DeepScanWorkerRunner {
         finishedAt = this.options.clock.now();
         if (confirmedOwnershipChange(error, run.scanId)) throw error;
         if (terminalFailure) return terminalFailure;
-        if (signal.aborted) return await cancel(activeThreadId);
         const normalized = asError(error);
+        const supersedesPause = supersedesUsageLimit(
+          run,
+          signal.reason,
+          normalized,
+        );
+        if (signal.aborted && !supersedesPause)
+          return await cancel(activeThreadId);
         const retryable = !(normalized instanceof DeepScanNonRetryableError);
         if (!retryable || attempt === maximumAttempts) {
           const replaceableFailureKind = retryable
@@ -415,6 +427,7 @@ export class DeepScanWorkerRunner {
           await this.options.store.updateWorker({
             ...baseMutation,
             status: replaceableFailureKind ? "canceled" : "failed",
+            ...(supersedesPause ? { terminalFailure: true } : {}),
             error: deepScanErrorMessage(
               replaceableFailureKind
                 ? new Error(

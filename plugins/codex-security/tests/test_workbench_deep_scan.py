@@ -869,6 +869,35 @@ def test_worker_failure_diagnostic_survives_coordinator_adoption(
 
 
 @pytest.mark.cross_platform
+@pytest.mark.parametrize("quota_first", [False, True])
+def test_adoption_keeps_permanent_failure_when_a_sibling_hits_quota(tmp_path, quota_first):
+    deep = start_target_scan(tmp_path)
+    generation = deep.claim()["deepScan"]["coordinatorGeneration"]
+    workers = [
+        deep.dispatch_discovery_worker(name, succeed=False, coordinator_generation=generation)
+        for name in ("first", "second")
+    ]
+    usage_limit = "You’ve hit your usage limit. Try again later."
+    permanent = "Unsupported worker configuration."
+    failures = [usage_limit, permanent] if quota_first else [permanent, usage_limit]
+    for worker, message in zip(workers, failures):
+        deep.upsert_worker(
+            worker,
+            status="failed",
+            error=message,
+            terminal_failure=True,
+            coordinator_generation=generation,
+        )
+
+    deep.expire()
+    adopted = deep.claim()["deepScan"]
+    assert adopted["error"] == permanent
+    final = deep.pause_for_quota(usage_limit, adopted["coordinatorGeneration"])
+    assert (final["status"], final["error"]) == ("failed", permanent)
+    assert not final.get("resumeAvailable")
+
+
+@pytest.mark.cross_platform
 def test_expired_generation_cannot_mutate_recovered_scan(tmp_path: Path) -> None:
     deep = start_target_scan(tmp_path, config="[deep_scan]\nstop_after_no_new = 1\n")
     deep.claim()

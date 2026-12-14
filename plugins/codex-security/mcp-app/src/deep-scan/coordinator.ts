@@ -41,6 +41,7 @@ import {
   deepScanErrorMessage,
   DeepScanNonRetryableError,
   shouldPauseForUsageLimit,
+  supersedesUsageLimit,
   codexWorkerTurnError,
 } from "./errors.js";
 import type {
@@ -78,6 +79,9 @@ export interface CoordinatorOptions {
   store: DeepScanStore;
   executor: CodexWorkerExecutor;
   modelSettings?: Pick<DeepScanRunState, "model" | "reasoningEffort">;
+  workersForObservedTakeover?: (
+    run: DeepScanRunState,
+  ) => Pick<CoordinatorOptions, "executor" | "modelSettings">;
   pluginRoot: string;
   clock?: DeepScanClock;
   random?: () => number;
@@ -423,11 +427,12 @@ export class DeepScanCoordinator {
       if (await this.stopAfterOwnershipChange(this.options.threadId, error)) {
         return;
       }
+      const stop = this.abortController.signal.reason;
       if (
-        this.abortController.signal.reason instanceof DeepScanNonRetryableError
-      ) {
-        error = this.abortController.signal.reason;
-      }
+        stop instanceof DeepScanNonRetryableError &&
+        !supersedesUsageLimit(this.state, stop, error)
+      )
+        error = stop;
       const message = errorMessage(error);
       const persistedMessage = deepScanErrorMessage(error);
       if (!this.setupComplete && !this.state.error) {
@@ -1096,6 +1101,14 @@ export class DeepScanCoordinator {
       if (
         scan.status === "rejected" &&
         confirmedOwnershipChange(scan.reason, this.state.scanId)
+      )
+        throw scan.reason;
+    }
+    const stop = this.abortController.signal.reason;
+    for (const scan of settled) {
+      if (
+        scan.status === "rejected" &&
+        supersedesUsageLimit(this.state, stop, scan.reason)
       )
         throw scan.reason;
     }

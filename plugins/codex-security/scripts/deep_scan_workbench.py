@@ -71,6 +71,14 @@ def deep_scan_error(run: sqlite3.Row) -> str | None:
     return publication + DEEP_SCAN_PUBLICATION_ERROR_SEPARATOR + original
 
 
+def _is_usage_limit_failure(message: str | None) -> bool:
+    if message is None:
+        return False
+    reason = message.removeprefix("Error running remote compact task: ")
+    # Match the resumable subscription messages handled by codexWorkerTurnError.
+    return reason.startswith(("You’ve hit your usage limit.", "You’ve hit your usage limit for "))
+
+
 def _parse_timestamp(value: str) -> datetime:
     if isinstance(value, str) and value.endswith(("Z", "z")):
         value = value[:-1] + "+00:00"
@@ -1528,11 +1536,18 @@ def upsert_deep_scan_worker(
                 worker_id,
             ),
         )
-        if args.terminal_failure:
-            # Persist the first terminal cause with its worker. An adopting coordinator
-            # completes the normal failure path after active workers have settled.
+        if args.terminal_failure and (
+            run["error_message"] is None
+            or (
+                can_pause_for_quota(scan)
+                and _is_usage_limit_failure(run["error_message"])
+                and not _is_usage_limit_failure(error_message)
+            )
+        ):
+            # An adopting coordinator must see a permanent failure that arrived
+            # while a quota-limited worker was stopping its siblings.
             connection.execute(
-                "UPDATE deep_scan_runs SET error_message = ? WHERE scan_id = ? AND error_message IS NULL",
+                "UPDATE deep_scan_runs SET error_message = ? WHERE scan_id = ?",
                 (error_message, scan_id),
             )
     return deep_scan_result(connection, scan_id)
@@ -1847,6 +1862,11 @@ def fail_deep_scan_locked(
             args.deep_status == "usage_limit"
             and can_pause_for_quota(scan)
             and run["status"] in {"running", "interrupted"}
+            and (
+                run["status"] == "interrupted"
+                or run["error_message"] is None
+                or _is_usage_limit_failure(run["error_message"])
+            )
             and not (manifest_path or recorded_manifest or args.staged_manifest_path)
         )
         terminal_status = args.deep_status

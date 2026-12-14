@@ -746,8 +746,9 @@ lifecycle(
     assert.equal((await fixture.scan(scanId)).reportAvailable, false);
     await first.rpc.stop();
 
-    await fixture.workerMode("complete");
+    await fixture.workerMode("wait");
     const next = await fixture.connect(60_000);
+    const observer = await fixture.connect(lifecycleTimeoutMs * 2);
     const byTarget = await next.success(startTool, target, later);
     assert.equal(byTarget.resumeAvailable, true);
     const progress = await next.call(
@@ -757,11 +758,34 @@ lifecycle(
     );
     assert.match(toolError(progress), /Resume the paused Deep Scan/);
     const beforeResume = (await fixture.helpers()).length;
-    const resumed = await next.success(startTool, { scanId }, later);
+    const resume = await next.start({ scanId }, later);
+    next.detach(resume.id);
+    const launches = await fixture.workers(3);
+    checkWorker(fixture, launches[2], scanId, model, "high");
     const resumeCalls = (await fixture.helpers()).slice(beforeResume);
     assert.ok(
       !resumeCalls.some((c) => c.command === "claim-deep-scan-coordinator"),
     );
+    // The resumed coordinator still owns a running scan when its lease expires.
+    process.kill(next.rpc.pid!, "SIGSTOP");
+    let resumed;
+    try {
+      const beforeJoin = (await fixture.helpers()).length;
+      const request = observer.send(startTool, { scanId }, later);
+      await waitFor("observer to read the live coordinator", async () =>
+        (await fixture.helpers())
+          .slice(beforeJoin)
+          .some((call) => call.command === "get-deep-scan"),
+      );
+      await expireCoordinator(fixture, scanId);
+      await fixture.workerMode("complete");
+      const response = await observer.rpc.waitForResponse(request);
+      assertNoError(response);
+      resumed = response.result.structuredContent;
+    } finally {
+      process.kill(next.rpc.pid!, "SIGCONT");
+      await next.rpc.stop();
+    }
     assert.equal(resumed.scanId, scanId);
     assert.equal(resumed.completion.scan.reportAvailable, true);
     assert.equal(resumed.completedAudits, 2);
@@ -775,8 +799,8 @@ lifecycle(
     assert.equal(finished.model, model);
     assert.equal(finished.reasoningEffort, "high");
     const workers = await fixture.starts();
-    assert.equal(workers.length, 3);
-    checkWorker(fixture, workers[2], scanId, model, "high");
+    assert.equal(workers.length, 4);
+    checkWorker(fixture, workers[3], scanId, model, "high");
   },
 );
 
