@@ -81,7 +81,7 @@ export function registerCompactArtifactTools(
   /** Prepare diff inventories and read existing diff or Deep inventories. */
   registerCompactTool(server, {
     name: "prepare_codex_security_review_items",
-    title: "Prepare Codex Security Review Items",
+    title: "Prepare review items",
     description: "Generate the changed-file inventory for a diff scan.",
     inputSchema: prepareReviewItemsInputSchema,
     readOnly: false,
@@ -94,7 +94,7 @@ export function registerCompactArtifactTools(
 
   registerCompactTool(server, {
     name: "list_codex_security_review_items",
-    title: "List Codex Security Review Items",
+    title: "List review items",
     description: "Read one page of the diff or Deep scan discovery inventory.",
     inputSchema: reviewItemsReaderInputSchema,
     readOnly: true,
@@ -109,7 +109,7 @@ export function registerCompactArtifactTools(
   /** Record diff candidates and read existing diff or Deep candidates. */
   registerCompactTool(server, {
     name: "record_codex_security_discovery_candidates",
-    title: "Record Codex Security Discovery Candidates",
+    title: "Record potential findings",
     description: "Normalize and replace the selected diff scan's candidates.",
     inputSchema: workbenchDiscoveryCandidatesInputSchema,
     readOnly: false,
@@ -123,7 +123,7 @@ export function registerCompactArtifactTools(
 
   registerCompactTool(server, {
     name: "list_codex_security_candidates",
-    title: "List Codex Security Candidates",
+    title: "List potential findings",
     description: "Read one page of diff or Deep scan discovery candidates.",
     inputSchema: workbenchListCodexSecurityCandidatesInputSchema,
     readOnly: true,
@@ -138,7 +138,7 @@ export function registerCompactArtifactTools(
   /** Record centralized validation results for a diff or Deep scan. */
   registerCompactTool(server, {
     name: "record_codex_security_candidate_validations",
-    title: "Record Codex Security Candidate Validations",
+    title: "Record validation results",
     description: "Record the diff or Deep scan candidate validation results.",
     inputSchema: candidateValidationsInputSchema,
     readOnly: false,
@@ -153,7 +153,7 @@ export function registerCompactArtifactTools(
   /** Record centralized attack-path results for a diff or Deep scan. */
   registerCompactTool(server, {
     name: "record_candidate_attack_paths",
-    title: "Record Codex Security Candidate Attack Paths",
+    title: "Record attack paths",
     description: "Record the diff or Deep scan candidate attack-path results.",
     inputSchema: candidateAttackPathsInputSchema,
     readOnly: false,
@@ -168,7 +168,7 @@ export function registerCompactArtifactTools(
   /** Register draft construction and read-only completed scan retrieval. */
   registerCompactTool(server, {
     name: "record_codex_security_scan_draft",
-    title: "Record Codex Security Scan Draft",
+    title: "Save scan draft",
     description:
       "Save the canonical threat model, findings and reviewState as an unsealed draft. Use complete:false as soon as a model is available, even with empty findings, then for progress checkpoints; use complete:true for the final result. The host derives threatmodel.md. Keep unvalidated candidates in reviewState.deferred. On terminal Standard or diff drafts, close generic review tasks with reviewState.resolvedDeferred:[{id,reason}]." +
       semanticFindingGuidance +
@@ -188,7 +188,7 @@ export function registerCompactArtifactTools(
 
   registerCompactTool(server, {
     name: "get_codex_security_completed_scan",
-    title: "Get Completed Codex Security Scan",
+    title: "Get completed scan",
     description:
       "Read the selected scan's sealed canonical documents and saved supplemental validation.",
     inputSchema: completedScanInputSchema,
@@ -206,7 +206,7 @@ export function registerCompactArtifactTools(
   });
   registerCompactTool(server, {
     name: "save_codex_security_artifact",
-    title: "Save Codex Security Artifact",
+    title: "Save scan artifact",
     description:
       "Save a supplemental document or evidence file with temporary or persistent storage. Use scanId for a running scan, or targetPath for standalone documents and shared threat models. Omit path/content/sourcePath to prepare and return the selected directory. Otherwise provide a portable relative path under artifacts/, findings/ or hardening/ (or threatmodel.md for a standalone model) and either exact text content or a sourcePath inside the returned temporary directory. Scan threatmodel.md is host-generated from semantic drafts; canonical scan files and recovery checkpoints use the existing typed scan tools. Does not edit completed scans or source/configuration files.",
     inputSchema: saveArtifactInputSchema,
@@ -221,7 +221,7 @@ export function registerCompactArtifactTools(
   });
   registerCompactTool(server, {
     name: "read_codex_security_artifact",
-    title: "Read Codex Security Artifact",
+    title: "Read scan artifact",
     description:
       "Read a saved supplemental artifact from temporary or persistent storage, including after an MCP restart. Use the same scanId or standalone targetPath, storage and relative path used to save it. A scan's host-generated model is threatmodel.md; standalone legacy threat_model.md remains readable.",
     inputSchema: readArtifactInputSchema,
@@ -292,7 +292,7 @@ export function registerCompactWorkerArtifactTools(
   }
   registerCompactTool(server, {
     name: "record_codex_security_scan_draft",
-    title: "Record Codex Security Scan Draft",
+    title: "Save scan draft",
     description:
       "Save this Standard worker's semantic findings and reviewState. Use complete:false for progress checkpoints or when source access or execution blocks the audit; record blockers and unvalidated candidates in reviewState.deferred. Use complete:true only after the source review finishes, including a review with no findings. On terminal drafts, close generic review tasks with reviewState.resolvedDeferred:[{id,reason}]." +
       semanticFindingGuidance +
