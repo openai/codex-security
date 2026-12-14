@@ -180,6 +180,16 @@ test("project updates preserve dependency type, manager and pnpm workspace scope
   expect(existsSync(marker)).toBe(false);
 });
 
+test("project updates accept a leading UTF-8 BOM and still require valid JSON", async () => {
+  await using dir = await scopedTemporaryDirectory("project-update-");
+  const entrypoint = join(dir.path, "node_modules", name, "dist/version.js");
+  const manifest = join(dir.path, "package.json");
+  writeFileSync(manifest, '\uFEFF{"packageManager":"yarn@4.0.0"}');
+  expect(updateCommand({}, entrypoint)).toBe("yarn add " + latest);
+  writeFileSync(manifest, "\uFEFF{");
+  expect(() => updateCommand({}, entrypoint)).toThrow(SyntaxError);
+});
+
 test("global npm updates support nvm checkouts and isolate npm from the invoking project", async () => {
   await using dir = await scopedTemporaryDirectory("global-update-");
   const root = dir.path;
