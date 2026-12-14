@@ -807,6 +807,8 @@ Select external documents directly. Links in a checkout
 must stay inside it. For bulk scans with bare or separate Git storage, use
 canonical paths for shared documents and prompt files.
 
+Save scan, validation, and post-scan prompt files as UTF-8.
+
 For DOCX files, put guidance in the main document body (`word/document.xml`).
 The loader reads UTF-8 and UTF-16 XML in that part and preserves ordinary and
 positional tabs between words.
