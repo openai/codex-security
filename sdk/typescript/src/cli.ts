@@ -305,7 +305,11 @@ import {
   tokenUsage,
   type ScanTokenUsage,
 } from "./cost-model.js";
-import { readRegularInputFile, resolveScanPrompts } from "./prompt-files.js";
+import {
+  readRegularInputFile,
+  readUtf8InputFile,
+  resolveScanPrompts,
+} from "./prompt-files.js";
 import { prepareFindingPrompt } from "./finding-prompt.js";
 import { standaloneValidationPrompt } from "./standalone-validation-prompt.js";
 import {
@@ -11734,7 +11738,7 @@ async function runSkill(
   const contextFile =
     options.contextFile === undefined
       ? undefined
-      : await readRegularInputFile(
+      : await readUtf8InputFile(
           resolveCliPath(directory, options.contextFile),
           directory,
         );
@@ -11749,7 +11753,7 @@ async function runSkill(
     schemaPath === undefined
       ? undefined
       : new Ajv2020({ strict: false }).compile(
-          JSON.parse(await readRegularInputFile(schemaPath, directory)),
+          JSON.parse(await readUtf8InputFile(schemaPath, directory)),
         );
   const verify = skill === "verify-fix";
   const assess = skill === "assess-patch-risk";
