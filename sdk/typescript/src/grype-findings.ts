@@ -21,38 +21,28 @@ import {
 
 export const grypeReportFormat = "grype-scan/v1";
 
-type NativeRecord = Record<string, unknown>;
-
-function isAdvisoryUrl(url: string) {
-  return /^https?:\/\//iu.test(url) && URL.canParse(url);
-}
-
-function parseMatch(value: unknown, sourceData: NativeRecord) {
+function parseMatch(value: unknown, sourceData: Record<string, unknown>) {
   const match = record(value, "Grype match");
   const vulnerability = record(match["vulnerability"], "Grype vulnerability");
   const artifact = record(match["artifact"], "Grype artifact");
   const advisory = requiredText(vulnerability["id"], "Grype vulnerability id");
   const artifactName = requiredText(artifact["name"], "Grype artifact name");
   const purl = text(artifact["purl"]);
-  const metadata = asRecord(artifact["metadata"]);
-  const group = text(metadata?.["pomGroupID"]);
-  const artifactId = text(metadata?.["pomArtifactID"]);
-  const coordinate = group && artifactId ? group + ":" + artifactId : null;
+  const directory = asRecord(sourceData["source"])?.["type"] === "directory";
+  const { paths, members, maven } = artifactPaths(artifact, directory);
   const pkg = parsePackageUrl(purl);
-  const name = pkg?.name ?? coordinate ?? artifactName;
+  const name = pkg?.name ?? maven ?? artifactName;
   const ecosystem =
     pkg?.ecosystem ??
     purl?.match(/^pkg:([a-z][a-z\d.+-]*)\//iu)?.[1]?.toLowerCase() ??
-    (coordinate ? "maven" : null) ??
+    (maven ? "maven" : null) ??
     text(artifact["language"]) ??
     text(artifact["type"]);
-  const directory = asRecord(sourceData["source"])?.["type"] === "directory";
-  const { paths, coordinates } = locations(artifact, directory, coordinate);
   const architecture =
     text(artifact["architecture"]) ??
     URL.parse(purl ?? "")?.searchParams.get("arch") ??
-    text(metadata?.["architecture"]);
-  const identity = [ecosystem, advisory, name, coordinates];
+    text(asRecord(artifact["metadata"])?.["architecture"]);
+  const identity = [ecosystem, advisory, name, members];
   if (architecture) identity.push(architecture);
   const manifests = paths.filter(manifestPath);
   const related = array(
@@ -60,8 +50,10 @@ function parseMatch(value: unknown, sourceData: NativeRecord) {
     "Grype advisories",
   ).map((row) => record(row, "Grype advisory")["id"]);
   const severity = text(vulnerability["severity"])?.toLowerCase();
-  const urls = strings(vulnerability["urls"]);
-  urls.unshift(text(vulnerability["dataSource"]) ?? "");
+  const url = [
+    text(vulnerability["dataSource"]),
+    ...strings(vulnerability["urls"]),
+  ].find((url) => url && /^https?:\/\//iu.test(url) && URL.canParse(url));
   return {
     id: stableId("grype", identity),
     evidence: {
@@ -70,7 +62,7 @@ function parseMatch(value: unknown, sourceData: NativeRecord) {
         severity === "negligible" ? "informational" : severity,
       ),
       description: text(vulnerability["description"]),
-      url: urls.find(isAdvisoryUrl) ?? null,
+      url: url ?? null,
       locations: paths.map((path) => ({ path, line: null })),
       advisory_ids: [...new Set([advisory, ...strings(related)])],
       packages: [
@@ -105,13 +97,9 @@ function archiveSuffix(
   return "";
 }
 
-function locations(
-  artifact: NativeRecord,
-  directory: boolean,
-  coordinate: string | null,
-) {
+function artifactPaths(artifact: Record<string, unknown>, directory: boolean) {
   const paths = new Set<string>();
-  const coordinates = new Set<string>();
+  const members = new Set<string>();
   // Older reports keep Java members in metadata.virtualPath. Syft appended
   // :artifactId for shaded packages before switching to :groupId:artifactId.
   const metadata = asRecord(artifact["metadata"]);
@@ -120,7 +108,10 @@ function locations(
     return directory && path ? path.replaceAll("\\", "/") : path;
   };
   let virtualPath = nativePath(metadata?.["virtualPath"]);
-  for (const suffix of [coordinate, text(metadata?.["pomArtifactID"])]) {
+  const group = text(metadata?.["pomGroupID"]);
+  const artifactId = text(metadata?.["pomArtifactID"]);
+  const maven = group && artifactId ? group + ":" + artifactId : null;
+  for (const suffix of [maven, artifactId]) {
     if (suffix && virtualPath?.endsWith(":" + suffix)) {
       virtualPath = virtualPath.slice(0, -suffix.length - 1);
       break;
@@ -147,9 +138,9 @@ function locations(
       : null;
     if (path) paths.add(path);
     const outer = path ?? raw;
-    if (outer) coordinates.add(member ? outer + "\0" + member : outer);
+    if (outer) members.add(member ? outer + "\0" + member : outer);
   }
-  return { paths: [...paths].sort(), coordinates: [...coordinates].sort() };
+  return { maven, paths: [...paths].sort(), members: [...members].sort() };
 }
 
 type Evidence = ReturnType<typeof parseMatch>["evidence"];
@@ -195,15 +186,14 @@ export function normalizeGrypeFindings(input: unknown): ExternalFindings {
   // Keep those once in the report and copy only source identifiers to each finding.
   const target = asRecord(source?.["target"]);
   const { config, manifest, layers, ...identifiers } = target ?? {};
-  const sourceData: NativeRecord = { ...report };
-  if (source)
-    sourceData["source"] = target ? { ...source, target: identifiers } : source;
+  const sourceData = target ? { ...source, target: identifiers } : source;
+  const context = sourceData ? { ...report, source: sourceData } : report;
   const excluded: ExternalFindings["excluded"] = [];
   const groups = new Map<string, Evidence[]>();
   for (const [index, match] of matches.entries()) {
     let id: string | null = null;
     try {
-      const row = parseMatch(match, sourceData);
+      const row = parseMatch(match, context);
       id = row.id;
       validateExternalEvidence(row.evidence, "local");
       const group = groups.get(id);
