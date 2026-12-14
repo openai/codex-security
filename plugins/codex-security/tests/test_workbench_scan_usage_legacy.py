@@ -184,6 +184,42 @@ def test_legacy_complete_coverage_dates_only_the_latest_rollout(
         assert retry["cachedInputTokens"] == (140 if at > worker_at else 0)
 
 
+@pytest.mark.parametrize("b_reads", [0, 140])
+def test_legacy_retry_keeps_the_native_split_when_worker_totals_match(deep, b_reads):
+    deep.write_parent_rollout([_token_event(deep.started_at, 100, writes=None)])
+    deep.write_rollout(
+        "worker-a", [_token_event(deep.started_at, 150, writes=None)], parent="scan-parent"
+    )
+    deep.receipt("worker-a", _tokens(150, writes=0), delay=1)
+    # The two receipts add up to the right number of reads on the wrong workers.
+    for attempt, (worker, at, reads, delay) in enumerate(
+        [("worker-b", deep.started_at, b_reads, 2), ("worker-c", deep.at(2), 140 - b_reads, 1)],
+        start=2,
+    ):
+        deep.write_rollout(
+            worker,
+            [_token_event(at, 150, cached_input_tokens=reads, writes=None)],
+            parent="scan-parent",
+        )
+        deep.receipt(
+            worker,
+            _tokens(150, cached_input_tokens=140 - reads, writes=None),
+            attempt=attempt,
+            delay=delay,
+        )
+
+    usage = deep.fail()["scan"]["usage"]
+    assert usage["cachedInputTokens"] == 140
+    _save_runtime_usage(deep, usage)
+    for _ in range(2):
+        retry = deep.fail()["scan"]["usage"]
+        assert retry["totalTokens"] == 550
+        assert retry["cachedInputTokens"] == 140
+        counts = deep.stored_cost()["rolloutCounts"]
+        assert counts["thread:worker-b"]["cachedInputTokens"] == b_reads
+        assert counts["thread:worker-c"]["cachedInputTokens"] == 140 - b_reads
+
+
 @pytest.mark.parametrize("save_first", [False, True])
 def test_legacy_partial_writes_keep_the_later_native_read_time(deep, save_first):
     deep.write_parent_rollout([_token_event(deep.started_at, 100, writes=None)])

@@ -567,6 +567,7 @@ def _legacy_receipt_clocks(
     events: RolloutEvents,
     *,
     complete_coverage: bool,
+    same_worker_totals: bool,
     parents: set[str],
 ) -> RolloutEvents | None:
     """Return native read times to keep, or None if the saved time is still needed."""
@@ -640,8 +641,10 @@ def _legacy_receipt_clocks(
                 continue
             if not _preserves_sdk_count(event.counts, counts):
                 if native_time and observed == latest:
-                    # The first retry may already contain a stale correction.
-                    retained[key] = RolloutEvent(updated_at, counts)
+                    # Equal totals can hide a different split between workers.
+                    # Replacing one worker would change an already correct total.
+                    if not same_worker_totals:
+                        retained[key] = RolloutEvent(updated_at, counts)
                     continue
                 return None
             # A higher write minimum fills in the saved read. An exact match
