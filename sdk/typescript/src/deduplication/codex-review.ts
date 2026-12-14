@@ -297,11 +297,15 @@ export class CodexReviewRunner {
           directory,
         ].map((path) => resolve(expandHome(path, environment))),
       );
+      // A scoped "." keeps private paths literal even when they contain glob syntax.
+      const filesystem = Object.fromEntries(
+        [...privatePaths].map((path) => [path, { ".": "deny" }]),
+      );
       args.push(
         "--config",
         'default_permissions="codex_security_review"',
         "--config",
-        `permissions.codex_security_review={extends=":read-only",filesystem=${inlineToml(Object.fromEntries([...privatePaths].map((path) => [path, "deny"])))}}`,
+        `permissions.codex_security_review={extends=":read-only",filesystem=${inlineToml(filesystem)}}`,
         "--config",
         `windows=${inlineToml(executionConfig["windows"] ?? DEFAULT_CODEX_CONFIG["windows"]!)}`,
       );

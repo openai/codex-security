@@ -624,6 +624,23 @@ test("cancellation interrupts a continuation waiting for a decision", async () =
   expect(existsSync(server.sessions[0]!.cwd)).toBe(false);
 });
 
+test("credential paths containing glob characters remain literal in the review sandbox", async () => {
+  const server = await reviewServer();
+  const home = join(server.root, "codex[1]");
+  const gh = join(server.root, process.platform === "win32" ? "gh[2]" : "gh*?");
+  await mkdir(home);
+  server.env["CODEX_HOME"] = home;
+  server.env["GH_CONFIG_DIR"] = gh;
+
+  expect(await server.run()).toEqual(distinct);
+  const session = server.sessions[0]!;
+  const profile = thread(session.messages())!["permissions"];
+  // A scalar deny makes codex[1] a glob matching codex1 in native Codex.
+  expect(configArg(session.args, "permissions." + profile)).toMatchObject({
+    filesystem: { [home]: { ".": "deny" }, [gh]: { ".": "deny" } },
+  });
+});
+
 test("starts an isolated read-only review with ephemeral credentials", async () => {
   const server = await reviewServer();
   server.env["OPENAI_API_KEY"] = " \t";
@@ -648,14 +665,14 @@ test("starts an isolated read-only review with ephemeral credentials", async () 
   ).toMatchObject({
     extends: ":read-only",
     filesystem: {
-      [server.home]: "deny",
-      [server.gh]: "deny",
-      [session.cwd]: "deny",
-      [join(homedir(), ".ssh")]: "deny",
-      [join(server.root, "state", "codex-home")]: "deny",
-      [join(server.root, "state", "workbench.sqlite3")]: "deny",
-      [join(server.root, "state", "workbench.sqlite3-wal")]: "deny",
-      [join(server.root, "state", "workbench.sqlite3-shm")]: "deny",
+      [server.home]: { ".": "deny" },
+      [server.gh]: { ".": "deny" },
+      [session.cwd]: { ".": "deny" },
+      [join(homedir(), ".ssh")]: { ".": "deny" },
+      [join(server.root, "state", "codex-home")]: { ".": "deny" },
+      [join(server.root, "state", "workbench.sqlite3")]: { ".": "deny" },
+      [join(server.root, "state", "workbench.sqlite3-wal")]: { ".": "deny" },
+      [join(server.root, "state", "workbench.sqlite3-shm")]: { ".": "deny" },
     },
   });
   const messages = session.messages();
@@ -800,7 +817,10 @@ test.skipIf(process.platform !== "win32")(
     expect(
       configArg(session.args, "permissions.codex_security_review"),
     ).toMatchObject({
-      filesystem: { [server.home]: "deny", [server.gh]: "deny" },
+      filesystem: {
+        [server.home]: { ".": "deny" },
+        [server.gh]: { ".": "deny" },
+      },
     });
   },
 );
@@ -841,7 +861,7 @@ test.each([
       expect(
         configArg(args, "permissions.codex_security_review"),
       ).toMatchObject({
-        filesystem: { [path]: "deny" },
+        filesystem: { [path]: { ".": "deny" } },
       });
       expect(existsSync(cwd)).toBe(false);
     }
@@ -963,12 +983,12 @@ test(emptyPaths, async () => {
   const permissions = configArg(args, "permissions.codex_security_review");
   expect(permissions).toMatchObject({
     filesystem: {
-      [join(homedir(), ".codex")]: "deny",
-      [join(homedir(), ".config", "gh")]: "deny",
+      [join(homedir(), ".codex")]: { ".": "deny" },
+      [join(homedir(), ".config", "gh")]: { ".": "deny" },
     },
   });
   expect(permissions).not.toMatchObject({
-    filesystem: { [process.cwd()]: "deny" },
+    filesystem: { [process.cwd()]: { ".": "deny" } },
   });
 });
 
