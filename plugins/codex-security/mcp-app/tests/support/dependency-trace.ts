@@ -5,14 +5,7 @@ import type {
   TraceEvidence,
   TraceResult,
 } from "../../src/dependency-trace/types.ts";
-import { localProvider } from "../../src/dependency-trace/provider.ts";
 import { createTemporaryDirectories } from "./temporary-directories.ts";
-
-export function testProvider(t: TestContext, root: string) {
-  const provider = localProvider(root);
-  t.after(provider.close);
-  return provider;
-}
 
 export function traceDirectories(t: TestContext) {
   const directories = createTemporaryDirectories(true);

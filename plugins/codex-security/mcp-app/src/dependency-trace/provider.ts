@@ -2,7 +2,6 @@ import { isUtf8 } from "node:buffer";
 import { spawn } from "node:child_process";
 import { webcrypto } from "node:crypto";
 import { fstatSync, lstatSync, realpathSync, type ReadStream } from "node:fs";
-import { openScanReadRoot } from "../scan-read-root.ts";
 import {
   lstat,
   mkdtemp,
@@ -25,6 +24,7 @@ import {
   sep,
 } from "node:path";
 import { decodeUtf8 } from "../helpers/utf8.ts";
+import { openScanReadRoot } from "../scan-read-root.ts";
 import {
   isWithin,
   resolveTrustedExecutable,
@@ -115,8 +115,11 @@ function decodePaths(bytes: Buffer, include?: (filename: string) => boolean) {
   return { paths, reason };
 }
 
+type SearchMatches =
+  Set<string> | ((path: string, line: number, text: string) => void);
 type ReadRoot = ReturnType<typeof openScanReadRoot>;
 type HeldFile = NonNullable<ReturnType<ReadRoot["openFile"]>>;
+type GrepInput = number | number[] | HeldFile;
 
 async function invoke(
   tool: TrustedExecutable,
@@ -124,7 +127,7 @@ async function invoke(
   cwd: string,
   signal: AbortSignal,
   mode?: "grep" | "list" | "files",
-  input?: number | number[] | HeldFile,
+  input?: GrepInput,
 ): Promise<{ stdout: Buffer; truncated: boolean; stderr?: string }> {
   signal.throwIfAborted();
   const windows = process.platform === "win32";
@@ -428,7 +431,7 @@ export function localProvider(
   const { root, readRoot } =
     typeof checkout === "string" ? openTraceCheckout(checkout) : checkout;
   const tools = new Map<TraceTool, Promise<TrustedExecutable | null>>();
-  let inheritedDescriptors = true;
+  let inheritedDescriptors = process.platform !== "win32";
   function tool(name: TraceTool) {
     const existing = tools.get(name);
     if (existing) return existing;
@@ -499,31 +502,15 @@ export function localProvider(
         "(?<![\\p{L}\\p{N}_.-])" + literal + "(?![\\p{L}\\p{N}_.-])",
         "u",
       );
-      const { stdout, truncated } = await grep(
+      const reason = await discover(
+        root,
         [
-          "--files",
-          "--null",
-          "--hidden",
           "--type-add",
           `projectconfig:${PROJECT_CONFIG_GLOB}`,
           "--type",
           "projectconfig",
-          "--glob",
-          "!.git",
-          "--",
-          root,
         ],
-        budget,
-        "files",
-      );
-      const listing = decodePaths(stdout);
-      let reason = truncated
-        ? "Project reference listing did not finish."
-        : listing.reason;
-      const searchGap = await searchFiles(
-        [...listing.paths],
         ["-e", needle],
-        new Set(),
         budget,
         (path, line, text) => {
           if (component.test(text))
@@ -531,7 +518,6 @@ export function localProvider(
         },
       );
       readRoot.verify();
-      reason ??= searchGap;
       return reason
         ? { references, complete: false, reason }
         : { references, complete: true };
@@ -554,7 +540,7 @@ export function localProvider(
     args: string[],
     signal: AbortSignal,
     mode: "grep" | "files",
-    input?: number | number[] | HeldFile,
+    input?: GrepInput,
   ) {
     const rg = await tool("rg");
     if (!rg) throw new Error("ripgrep is unavailable.");
@@ -568,8 +554,8 @@ export function localProvider(
     );
   }
 
-  async function checkoutGit(checkout: string) {
-    const metadata = await lstat(join(checkout, ".git")).catch((error) => {
+  async function checkoutGit() {
+    const metadata = await lstat(join(root, ".git")).catch((error) => {
       if (error.code !== "ENOENT") throw error;
     });
     if (!metadata) return undefined;
@@ -590,7 +576,6 @@ export function localProvider(
   // have a catalog nearby and need no extra child process.
   async function adjacentCatalogs(
     files: Set<string>,
-    checkout: string,
     git: TrustedExecutable | undefined,
     signal: AbortSignal,
   ) {
@@ -609,12 +594,10 @@ export function localProvider(
       }
     }
     if (!paths.length) return [];
-    const toRelative = (file: string) =>
-      relative(checkout, file).split(sep).join("/");
     // Keep ignored, untracked catalogs out of results just like source files.
     if (git) {
-      const names = paths.map(toRelative);
-      const list = await listGitFiles(git, checkout, "--others", names, signal);
+      const names = paths.map(checkoutPath);
+      const list = await listGitFiles(git, "--others", names, signal);
       const { paths: visible } = decodePaths(list.stdout);
       return names.filter((file) => visible.has(file));
     }
@@ -636,12 +619,11 @@ export function localProvider(
       "files",
     );
     const { paths: visible } = decodePaths(list.stdout);
-    return paths.filter((file) => visible.has(file)).map(toRelative);
+    return paths.filter((file) => visible.has(file)).map(checkoutPath);
   }
 
   function listGitFiles(
     git: TrustedExecutable,
-    checkout: string,
     selection: "--ignored" | "--others",
     paths: string[],
     signal: AbortSignal,
@@ -655,7 +637,7 @@ export function localProvider(
         "-c",
         "core.fsmonitor=false",
         "-C",
-        checkout,
+        root,
         "ls-files",
         "--cached",
         selection,
@@ -673,7 +655,6 @@ export function localProvider(
   async function findTrackedIgnored(
     list: ReturnType<typeof listGitFiles>,
     dir: string,
-    checkout: string,
     include: (filename: string) => boolean,
     searchArgs: string[],
     files: Set<string>,
@@ -682,19 +663,38 @@ export function localProvider(
     const { stdout, truncated } = await list;
     const listing = decodePaths(stdout, include);
     const paths = [...listing.paths]
-      .map((name) => resolve(checkout, name))
+      .map((name) => resolve(root, name))
       .filter((path) => !files.has(path) && isWithin(dir, path));
-    const gap = await searchFiles(
-      paths,
-      searchArgs,
-      files,
-      signal,
-      undefined,
-      true,
-    );
+    const gap = await searchFiles(paths, searchArgs, signal, files, true);
     return truncated
       ? "Tracked ignored file listing did not finish."
       : (listing.reason ?? gap);
+  }
+
+  async function discover(
+    dir: string,
+    filters: string[],
+    searchArgs: string[],
+    signal: AbortSignal,
+    matches: SearchMatches,
+  ) {
+    const { stdout, truncated } = await grep(
+      [
+        "--files",
+        "--null",
+        "--hidden",
+        ...filters,
+        "--glob",
+        "!.git",
+        "--",
+        dir,
+      ],
+      signal,
+      "files",
+    );
+    const { paths, reason } = decodePaths(stdout);
+    const gap = await searchFiles([...paths], searchArgs, signal, matches);
+    return truncated ? "File discovery did not finish." : (reason ?? gap);
   }
 
   // Directory traversal supplies filenames only. Match contents exclusively
@@ -702,17 +702,31 @@ export function localProvider(
   async function searchFiles(
     paths: string[],
     searchArgs: string[],
-    files: Set<string>,
     signal: AbortSignal,
-    onLine?: (path: string, line: number, text: string) => void,
+    matches: SearchMatches,
     tracked = false,
   ) {
     let reason: string | undefined;
     let remaining = MAX_RESPONSE_BYTES;
-    function parseLines(
-      stdout: Buffer,
-      resolveName: (name: string) => string | undefined,
-    ) {
+    const filenames = matches instanceof Set;
+    const args = filenames ? ["--files-with-matches", "--null"] : ["--json"];
+
+    async function search(labels: Map<string, string>, input: GrepInput) {
+      // ripgrep reports <stdin> for a single file passed as "-".
+      const names = Array.isArray(input) ? [...labels.keys()] : ["-"];
+      const { stdout, truncated } = await grep(
+        [...args, ...searchArgs, "--", ...names],
+        signal,
+        filenames ? "files" : "grep",
+        input,
+      );
+      if (truncated) reason ??= "File search did not finish.";
+      if (matches instanceof Set) {
+        const found = decodePaths(stdout).paths;
+        for (const [name, path] of labels)
+          if (found.has(name)) matches.add(path);
+        return;
+      }
       const bytes = stdout.subarray(0, remaining);
       remaining -= bytes.length;
       if (bytes.length !== stdout.length)
@@ -720,10 +734,10 @@ export function localProvider(
       for (const row of bytes.toString().split("\n").slice(0, -1)) {
         const { type, data } = JSON.parse(row);
         if (type !== "match") continue;
-        const path = resolveName(data.path.text);
+        const path = labels.get(data.path.text);
         if (!path || typeof data.lines.text !== "string")
           reason ??= "A matching path or line was not UTF-8.";
-        else onLine!(path, data.line_number, data.lines.text);
+        else matches(path, data.line_number, data.lines.text);
       }
     }
     const batchSize = tracked ? SOURCE_BATCH_SIZE : SEARCH_BATCH_SIZE;
@@ -748,75 +762,39 @@ export function localProvider(
           }
         }
         if (!inputs.length) continue;
-        // Reuse the opened source: a launcher can consume its descriptor first.
-        async function searchStdin(fromStart: boolean) {
-          for (const { path, handle } of inputs) {
-            const match = await grep(
-              [
-                ...(onLine
-                  ? ["--json"]
-                  : ["--count-matches", "--max-count", "1"]),
-                ...searchArgs,
-                "--",
-                "-",
-              ],
-              signal,
-              "grep",
-              fromStart ? handle : handle.fd,
-            );
-            if (match.truncated) reason ??= "File search did not finish.";
-            if (onLine) parseLines(match.stdout, () => path);
-            else if (Number(match.stdout.toString()) > 0) files.add(path);
-          }
-        }
-        if (process.platform === "win32" || !inheritedDescriptors) {
-          await searchStdin(process.platform !== "win32");
-        } else {
-          const names = inputs.map((_, index) => "/dev/fd/" + (index + 3));
+        if (inheritedDescriptors) {
+          const descriptors = new Map(
+            inputs.map(({ path }, index) => ["/dev/fd/" + (index + 3), path]),
+          );
           try {
-            const match = await grep(
-              [
-                ...(onLine ? ["--json"] : ["--files-with-matches", "--null"]),
-                ...searchArgs,
-                "--",
-                ...names,
-              ],
-              signal,
-              onLine ? "grep" : "files",
+            await search(
+              descriptors,
               inputs.map(({ handle }) => handle.fd),
             );
-            if (match.truncated) reason ??= "File search did not finish.";
-            if (onLine)
-              parseLines(
-                match.stdout,
-                (name) => inputs[names.indexOf(name)]?.path,
-              );
-            else {
-              const { paths: found } = decodePaths(match.stdout);
-              for (const [index, { path }] of inputs.entries())
-                if (found.has(names[index])) files.add(path);
-            }
+            continue;
           } catch (error) {
             signal.throwIfAborted();
-            if (
-              !(error instanceof Error) ||
-              !error.message
-                .split("\n")
-                .some(
-                  (line) =>
-                    (line.includes("Bad file descriptor (os error 9)") ||
-                      line.includes(
-                        "No such file or directory (os error 2)",
-                      )) &&
-                    names.some((name) => line.includes(name + ":")),
-                )
-            )
-              throw error;
-            // Some trusted launchers close additional inherited descriptors.
+            // Some launchers close inherited descriptors. Retry only ENOENT
+            // or EBADF for one of the descriptors in this batch.
+            if (!(error instanceof Error)) throw error;
+            const closed = error.message.split("\n").some((line) => {
+              const name = line.match(/\/dev\/fd\/\d+(?=:)/u)?.[0];
+              return (
+                name &&
+                descriptors.has(name) &&
+                /\(os error (2|9)\)/u.test(line)
+              );
+            });
+            if (!closed) throw error;
             inheritedDescriptors = false;
-            await searchStdin(true);
           }
         }
+        // A launcher may have consumed the descriptor. Rewind the same file.
+        for (const { path, handle } of inputs)
+          await search(
+            new Map([["<stdin>", path]]),
+            process.platform === "win32" ? handle.fd : handle,
+          );
       } finally {
         for (const { handle } of inputs) handle.close();
       }
@@ -1211,7 +1189,7 @@ export function localProvider(
           if (!(await stat(path)).isDirectory())
             return empty("Search scope must be a directory.");
           let gitGap: string | undefined;
-          const git = await checkoutGit(root).catch((error: Error) => {
+          const git = await checkoutGit().catch((error: Error) => {
             gitGap = error.message;
             return undefined;
           });
@@ -1288,37 +1266,16 @@ export function localProvider(
                 "--type-not",
                 "parsed",
               );
-            const { stdout, truncated } = ignoredRoot
-              ? { stdout: Buffer.alloc(0), truncated: false }
-              : await grep(
-                  [
-                    "--files",
-                    "--null",
-                    "--hidden",
-                    ...(git ? ["--no-ignore-dot"] : []),
-                    ...types,
-                    "--glob",
-                    "!.git",
-                    ...(terms ? ["--sort", "path"] : []),
-                    "--",
-                    path,
-                  ],
-                  signal,
-                  "files",
-                );
-            const { paths, reason: invalidPath } = decodePaths(stdout);
+            if (git) types.push("--no-ignore-dot");
+            if (terms) types.push("--sort", "path");
             const matched = new Set<string>();
-            const gap = await searchFiles(
-              [...paths],
-              searchArgs,
-              matched,
-              signal,
-            );
-            let reason = truncated ? "File discovery did not finish." : gitGap;
+            const gap = ignoredRoot
+              ? undefined
+              : await discover(path, types, searchArgs, signal, matched);
+            let reason = gitGap;
             if (git && !reason) {
               ignoredFiles ??= listGitFiles(
                 git,
-                root,
                 "--ignored",
                 [relative(root, path) || "."],
                 signal,
@@ -1326,7 +1283,6 @@ export function localProvider(
               reason = await findTrackedIgnored(
                 ignoredFiles,
                 path,
-                root,
                 (name) =>
                   isStructural(name) === structural &&
                   (structural ||
@@ -1344,7 +1300,7 @@ export function localProvider(
               });
             }
             readRoot.verify();
-            return { files: matched, reason: reason ?? invalidPath ?? gap };
+            return { files: matched, reason: reason ?? gap };
           }
           const [scan, leads] = await Promise.all([
             matchingFiles(true),
@@ -1397,15 +1353,12 @@ export function localProvider(
             }),
           );
           if (next.length && !gitGap) {
-            const catalogs = await adjacentCatalogs(
-              files,
-              root,
-              git,
-              signal,
-            ).catch(() => {
-              signal.throwIfAborted();
-              return [];
-            });
+            const catalogs = await adjacentCatalogs(files, git, signal).catch(
+              () => {
+                signal.throwIfAborted();
+                return [];
+              },
+            );
             for (const catalog of catalogs) {
               next.push({
                 kind: "catalog",
