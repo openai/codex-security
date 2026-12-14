@@ -246,7 +246,7 @@ test("metadata takes precedence over an explicit update", async () => {
   }
 });
 
-test("recognizes Windows globals through a linked Node directory", async () => {
+test("recognizes Windows globals in a linked Node directory or custom npm prefix", async () => {
   await using dir = await scopedTemporaryDirectory("linked-node-");
   const root = dir.path;
   const nodeDirectory = join(root, "Node Versions", "v22.20.0");
@@ -265,26 +265,19 @@ test("recognizes Windows globals through a linked Node directory", async () => {
     expect(updateCommand({}, join(nodeDirectory, "node_modules", "pkg"))).toBe(
       "npm install -g @openai/codex-security@latest",
     );
+
+    const entrypoint = join(root, "node_modules", name, "dist/version.js");
+    expect(updateCommand({}, entrypoint)).toBe("npm install " + latest);
+    writeFileSync(join(root, "codex-security.cmd"), "");
+    expect(updateCommand({}, entrypoint)).toBe("npm install -g " + latest);
+    await expect(installUpdate({}, entrypoint)).rejects.toThrow(
+      `Use the installation at ${JSON.stringify(root)} to run npm install -g ${latest}.`,
+    );
+    writeFileSync(join(root, "package.json"), "{}");
+    expect(updateCommand({}, entrypoint)).toBe("npm install " + latest);
   } finally {
     Object.defineProperties(process, { platform, execPath });
   }
-});
-
-test("recognizes Windows npm globals under a custom prefix", async () => {
-  await using dir = await scopedTemporaryDirectory("custom-prefix-");
-  const prefix = join(dir.path, "npm-global");
-  const dist = join(prefix, "node_modules", name, "dist");
-  const entrypoint = join(dist, "version.js");
-  mkdirSync(dist, { recursive: true });
-  const node = "D:\\nodejs\\node.exe";
-  expect(updateCommand({}, entrypoint, node)).toBe("npm install " + latest);
-  // npm writes the package's command shims beside a Windows prefix's node_modules.
-  writeFileSync(join(prefix, "codex-security.cmd"), "");
-  expect(updateCommand({}, entrypoint, node)).toBe("npm install -g " + latest);
-  if (process.platform === "win32")
-    await expect(installUpdate({}, entrypoint)).rejects.toThrow(
-      `Use the installation at ${JSON.stringify(prefix)} to run npm install -g ${latest}.`,
-    );
 });
 
 test.skipIf(process.platform !== "linux")(
