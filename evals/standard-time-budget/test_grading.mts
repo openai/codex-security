@@ -294,7 +294,7 @@ test("absent, fabricated and misplaced evidence cannot ground a primary location
   assert.equal(fabricated.evidenceErrors.length, 1);
 });
 
-test("one finding with partial evidence for two cases needs review", () => {
+test("one finding citing two cases needs review with partial or full evidence", () => {
   const other = { ...primary, path: "other.py" };
   const fixture = {
     ...corpus,
@@ -314,6 +314,52 @@ test("one finding with partial evidence for two cases needs review", () => {
   );
   assert.equal(partial.needsAdjudication, true);
   assert.equal(partial.passed, false);
+  assert.equal(partial.recall, 0.5);
+  assert.deepEqual(partial.multiCaseFindings, []);
+
+  const evidence = { ...raw, path: other.path };
+  const combined = {
+    ...grounded,
+    locations: [primary, other],
+    codeEvidence: [raw, evidence],
+  };
+  const merged = gradeResult({ findings: [combined] }, fixture);
+  assert.equal(merged.recall, 1);
+  assert.equal(merged.duplicateFindings, 0);
+  assert.equal(merged.passed, false);
+  assert.equal(merged.needsAdjudication, true);
+  assert.deepEqual(merged.multiCaseFindings, [
+    { findingIndex: 0, caseIds: ["unguarded", "second"] },
+  ]);
+
+  const repeated = gradeResult(
+    { findings: [combined, combined, combined] },
+    fixture,
+  );
+  assert.equal(repeated.duplicateFindings, 2);
+  assert.equal(repeated.foundCount, 2);
+  assert.equal(repeated.multiCaseFindings.length, 3);
+  for (const findings of [
+    [combined, grounded],
+    [grounded, combined],
+  ]) {
+    const overlap = gradeResult({ findings }, fixture);
+    assert.equal(overlap.duplicateFindings, 0);
+    assert.equal(overlap.needsAdjudication, true);
+  }
+
+  const separate = gradeResult(
+    {
+      findings: [
+        grounded,
+        { ...grounded, locations: [other], codeEvidence: [evidence] },
+      ],
+    },
+    fixture,
+  );
+  assert.equal(separate.passed, true);
+  assert.equal(separate.needsAdjudication, false);
+  assert.deepEqual(separate.multiCaseFindings, []);
 });
 
 test("controls and unknown findings need separate adjudication even with full recall", () => {

@@ -17,7 +17,7 @@ import { FindingWorkflow } from "../src/finding-workflow.js";
 import { ScanResult } from "../src/index.js";
 import * as runtime from "../src/runtime.js";
 import { resolvePluginPython, runWorkbench } from "../src/runtime.js";
-import { PLUGIN_ROOT, copyCompletedScan } from "./plugin-root.js";
+import { PLUGIN_ROOT } from "./plugin-root.js";
 import { dependencies, fakeResult } from "./cli-fixtures.js";
 import { git } from "./git-fixture.js";
 import { TestClient } from "./support/api-client.js";
@@ -26,7 +26,7 @@ import { throwing } from "./support/errors.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 import { createPythonVenv, execNodePython } from "./support/python-probe.js";
-import { writePublicationFindings } from "./support/sealed-scan.js";
+import { copyRegisteredDraft } from "./support/workbench-fixtures.js";
 import { scanRegistrationArguments } from "./support/workbench-command.js";
 
 async function commitSource(repository: string) {
@@ -202,8 +202,12 @@ isolatedTest(
   }) => {
     const source = await commitSource(repository);
     const scanId = await register();
-    await copyCompletedScan(root);
-    await writePublicationFindings(scanDir, scanId, 0);
+    await copyRegisteredDraft(scanDir, scanId, { kind: "git_revision" });
+    await writeFile(
+      join(scanDir, "findings.json"),
+      JSON.stringify({ findings: [] }),
+    );
+    await runWorkbench(workbench, ["complete-scan", "--scan-id", scanId]);
     const workflow = new FindingWorkflow(
       "cached-empty",
       process.env,
@@ -228,21 +232,26 @@ isolatedTest(
       runWorkbench: (args: readonly string[], input?: string) =>
         runWorkbench(workbench, args, input),
     };
-    async function replay(exit: number) {
-      const result = await validate(
-        ["--workflow-id", workflow.id, "--python", python],
-        exit,
-        deps,
-      );
-      expect(result.manifest.scan.id).toBe(scanId);
+    const args = ["--workflow-id", workflow.id, "--python", python];
+    const result = await validate(args, 0, deps);
+    expect(result.manifest.scan.id).toBe(scanId);
+    expect(result.validation).toEqual(complete);
+    expect(prepareRuntime).not.toHaveBeenCalled();
+    async function rejectsReplay(message: string) {
+      // Replay now checks the checkout before returning any cached result.
+      const cli = createCliTest(main);
+      expect(
+        await cli.runCli(
+          ["scan", repository, "--validate", "--json", ...args],
+          deps,
+        ),
+      ).toBe(2);
+      expect(JSON.parse(cli.stdout.text())).toMatchObject({ status: "failed" });
+      expect(cli.stderr.text()).toContain(message);
       expect(prepareRuntime).not.toHaveBeenCalled();
-      return result.validation;
     }
-    expect(await replay(0)).toEqual(complete);
     await writeFile(source, "changed\n");
-    expect(await replay(2)).toMatchObject(
-      failed("Scan target contents changed"),
-    );
+    await rejectsReplay("Scan target contents changed");
     git(repository, "restore", "source.ts");
     git(
       repository,
@@ -251,7 +260,7 @@ isolatedTest(
       "-qm",
       "new HEAD, identical bytes",
     );
-    expect(await replay(2)).toMatchObject(failed("Repository HEAD changed"));
+    await rejectsReplay("Repository HEAD changed");
   },
 );
 

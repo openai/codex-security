@@ -1,0 +1,14 @@
+{
+  "get": "SELECT result_json FROM finding_workflow_reviews WHERE workflow_id = ? AND review_key = ?",
+  "save": [
+    "INSERT INTO finding_workflow_reviews",
+    "(workflow_id, review_key, review_contract_version, codex_version,",
+    " source_repository_path, source_revision, source_refs_digest, source_content_digest,",
+    " scope_repository_id, scope_all_repositories, model, effort, settings_digest,",
+    " prompt_digest, contract_digest, result_json, created_at)",
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    "ON CONFLICT(workflow_id, review_key) DO UPDATE SET",
+    "result_json = excluded.result_json, created_at = excluded.created_at",
+    "WHERE ? AND ? = 'scan-validation'"
+  ]
+}

@@ -191,6 +191,15 @@ export type {
   SecurityPolicyStage,
   SecurityPolicyTarget,
 } from "./security-policy.js";
+
+import * as github from "@octokit/core";
+import * as linear from "@linear/sdk";
+import { loadGitHubSdk, loadLinearSdk } from "./integration-clients.js";
+
+// A host can delegate workspace writes to another process before it publishes.
+loadGitHubSdk(github);
+loadLinearSdk(linear);
+
 export { checkScanPublication, publishScan } from "./publish.js";
 export { publishScanToCustom } from "./custom-publish.js";
 export type {
@@ -384,7 +393,11 @@ export {
 } from "./stored-findings-publication.js";
 export { readTenableFindings } from "./tenable-findings.js";
 export { readCrowdStrikeFindings } from "./crowdstrike-findings.js";
-export { readTenzaiFindings } from "./tenzai-findings.js";
+export {
+  collectTenzaiFindings,
+  readTenzaiFindings,
+  type TenzaiCollectionOptions,
+} from "./tenzai-findings.js";
 export {
   normalizeOpenGrepFindings,
   readOpenGrepFindings,
