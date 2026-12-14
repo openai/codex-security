@@ -65,6 +65,7 @@
 - read BOM-prefixed project manifests during updates ([#3716](https://github.com/openai/codex-security/pull/3716))
 - recognize npm shrinkwrap in project update guidance ([#3775](https://github.com/openai/codex-security/pull/3775))
 - add encryption and PQC audit skill ([#3693](https://github.com/openai/codex-security/pull/3693))
+- reject config counts beyond the SDK's safe integers ([#2807](https://github.com/openai/codex-security/pull/2807))
 
 </details>
 
