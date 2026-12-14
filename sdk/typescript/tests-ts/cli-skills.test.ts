@@ -179,39 +179,24 @@ describe("CLI skill commands", () => {
     },
   );
 
-  test.each(["--context-file", "--output-schema"])(
-    "rejects malformed UTF-8 in %s before starting Codex",
-    async (flag) => {
-      const directory = await skillState.temporaryDirectory();
-      await writeFile(
-        join(directory, "input.json"),
-        Buffer.from('{"description":"café"}', "latin1"),
-      );
-      const onCodex = mock(() => 0);
-      const { stderr, runCli } = createCliTest(main);
-      expect(
-        await runCli(
-          ["validate", "Candidate", flag, "input.json"],
-          dependencies({ currentDirectory: directory, onCodex }),
-        ),
-      ).toBe(2);
-      expect(onCodex).not.toHaveBeenCalled();
-      expect(stderr.text()).toContain("UTF-8");
-    },
-  );
-
   test.each([
     ["--context-file", "missing.md"],
     ["--knowledge-base", "missing-directory"],
     ["--output-schema", "missing.json"],
     ["--output-schema", "invalid.json"],
+    ["--output-schema", "latin1.json"],
+    ["--context-file", "latin1.json"],
   ])(
     "rejects unreadable or malformed validation input (%s %s)",
     async (flag, file) => {
       const directory = await skillState.temporaryDirectory();
       await writeFile(join(directory, "invalid.json"), "{invalid");
+      await writeFile(
+        join(directory, "latin1.json"),
+        Buffer.from('{"const":"café"}', "latin1"),
+      );
       const onCodex = mock(() => 0);
-      const { stdout, runCli } = createCliTest(main);
+      const { stdout, stderr, runCli } = createCliTest(main);
       expect(
         await runCli(
           ["validate", "Candidate", flag!, file!],
@@ -223,6 +208,7 @@ describe("CLI skill commands", () => {
       ).toBe(2);
       expect(onCodex).not.toHaveBeenCalled();
       expect(stdout.text()).toBe("");
+      if (file === "latin1.json") expect(stderr.text()).toContain("UTF-8");
     },
   );
 
@@ -1205,7 +1191,7 @@ describe("CLI skill commands", () => {
     },
   );
 
-  test("preserves the selected Codex home and excludes the embedding key from copied environments", async () => {
+  test("preserves the selected Codex home and excludes host credentials from child environments", async () => {
     const configuredHome = "./synthetic home with spaces";
     const source = `
 process.stdout.write(JSON.stringify({
@@ -1216,6 +1202,7 @@ process.stdout.write(JSON.stringify({
       home: process.env.CODEX_HOME ?? null,
       homeKeys: Object.keys(process.env).filter((name) => name.toUpperCase() === "CODEX_HOME"),
       hasEmbeddingKey: "CODEX_SECURITY_EMBEDDINGS_API_KEY" in process.env,
+      hasTenzaiToken: "TENZAI_SERVICE_ACCOUNT_TOKEN" in process.env,
       other: process.env.SYNTHETIC_OTHER,
     }),
   },
@@ -1225,6 +1212,7 @@ process.stdout.write(JSON.stringify({
       const environment = Object.freeze({
         [name]: configuredHome,
         CODEX_SECURITY_EMBEDDINGS_API_KEY: "synthetic-embedding-key",
+        TENZAI_SERVICE_ACCOUNT_TOKEN: "synthetic-tenzai-token",
         SYNTHETIC_OTHER: "preserved",
       });
       const { status, stdout, stderr } = await runValidationChild(
@@ -1237,6 +1225,7 @@ process.stdout.write(JSON.stringify({
         home: selected ? resolve(configuredHome) : null,
         homeKeys: selected ? ["CODEX_HOME"] : [],
         hasEmbeddingKey: false,
+        hasTenzaiToken: false,
         other: "preserved",
       });
       expect(stderr).toBe("");

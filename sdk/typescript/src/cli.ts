@@ -159,7 +159,10 @@ import {
   OPENAI_KEY_VARIABLES,
   withoutOpenAiApiKeys,
 } from "./auth.js";
-import { definedEnvironment } from "./codex-sdk-environment.js";
+import {
+  definedEnvironment,
+  localToolEnvironment,
+} from "./codex-sdk-environment.js";
 import { loadContract, sha256Text } from "./contract.js";
 import type { DeepScanDiagnostic } from "./deep-scan.js";
 import {
@@ -226,8 +229,11 @@ import { runHostedScanProtocol } from "./hosted-scan-protocol.js";
 import { runHostedRemediationProtocol } from "./hosted-remediation-protocol.js";
 import {
   parseFindingVerifications,
+  patchEvidenceError,
   remediationPrompt,
+  safePatchText,
   standaloneRemediationText,
+  withoutValidationAssessments,
   verificationBatches,
   VerificationModeSchema,
   type FindingPatch,
@@ -299,10 +305,9 @@ import {
   tokenUsage,
   type ScanTokenUsage,
 } from "./cost-model.js";
-import { isUtf8 } from "node:buffer";
 import {
   readRegularInputFile,
-  readRegularInputFileBytes,
+  readUtf8InputFile,
   resolveScanPrompts,
 } from "./prompt-files.js";
 import { prepareFindingPrompt } from "./finding-prompt.js";
@@ -343,6 +348,7 @@ import {
 } from "./snyk-rest-findings.js";
 import type { HostedScannerHttpOptions } from "./hosted-scanner-http.js";
 import { semgrepPlatformFormat } from "./semgrep-platform-findings.js";
+import { collectTenzaiFindings } from "./tenzai-findings.js";
 import {
   collectSemgrepPlatformFindings,
   SEMGREP_PLATFORM_PRODUCTS,
@@ -514,15 +520,19 @@ import {
 } from "./project-config.js";
 import type { ProjectScope } from "./project-config-schema.js";
 import {
-  saveCliContinuumAssessments,
-  savedContinuumAssessments,
-} from "./saved-continuum-assessment.js";
-import { validationSummary } from "./validation-provider-report.js";
-import { validationProviderFromConfiguration } from "./validation-providers.js";
+  saveValidationAssessments,
+  savedValidationAssessments,
+  validationHistory,
+} from "./saved-validation-assessments.js";
+import {
+  formatValidationHistory,
+  validationSummary,
+} from "./validation-provider-report.js";
+import { resolveValidationProvider } from "./validation-providers.js";
 import {
   retryableAssessment,
   supplementalValidationStatus,
-  unavailableAssessment,
+  assessBatch,
   type ValidationItemRecord,
   type ValidationProviderAssessment,
 } from "./validation-provider.js";
@@ -1329,7 +1339,7 @@ interface ScanArguments extends ResolvedScanSettings {
   pluginPath?: string;
   pythonPath?: string;
   patch?: boolean;
-  validate?: boolean;
+  validate?: "codex" | ReturnType<typeof resolveValidationProvider>;
   patchSeverity?: FailureSeverity;
   createPr?: boolean;
   showCost?: boolean;
@@ -1570,6 +1580,7 @@ interface PatchIdentity {
 }
 
 interface SelectedFindings {
+  sealManifestDigest?: string;
   repository: string;
   scanId: string;
   findings: Finding[];
@@ -1691,9 +1702,16 @@ export const runRepositoryCommand: CliDependencies["runRepositoryCommand"] =
         `${command} is not available on a trusted PATH.`,
       );
     }
+    const childEnvironment =
+      command === "git" && args[0] !== "push"
+        ? localToolEnvironment
+        : definedEnvironment;
     const result = execFile(executable.executable, [...args], {
       cwd: repository,
-      env: { ...executable.environment, ...options?.environment },
+      env: childEnvironment({
+        ...executable.environment,
+        ...options?.environment,
+      }),
       windowsHide: true,
       maxBuffer: Infinity,
     });
@@ -3027,10 +3045,9 @@ export async function main(
     id === "latest"
       ? (await latestScans(1, status, { preferWorktree: true }))?.[0]?.scanId
       : id;
-  type MatchingCliOptions = ModelCliOptions & { force?: boolean };
   const runMatching = async (
     operation: (options: ScanComparisonOptions) => Promise<JsonObject>,
-    selection: MatchingCliOptions,
+    selection: ModelCliOptions,
   ): Promise<JsonObject> => {
     const controller = new AbortController();
     const removeListeners = listenForAbort(dependencies, controller, (signal) =>
@@ -3078,20 +3095,21 @@ export async function main(
   const matchScanPair = async (
     beforeId: string,
     afterId: string,
-    selection: MatchingCliOptions,
+    selection: z.infer<typeof MATCHING_OPTIONS> & { skipModel?: boolean },
   ): Promise<JsonObject> =>
     runMatching(async (options) => {
+      const { force, skipModel } = selection;
       const { matchingCached, matchingInputs, ...comparison } =
         await dependencies.runWorkbench(
           workbenchArgs("compare-scans", {
             beforeScanId: beforeId,
             afterScanId: afterId,
-            includeMatchingInputs: selection.force ? true : "if-missing",
+            includeMatchingInputs: skipModel ? false : force || "if-missing",
           }),
           undefined,
           options.signal,
         );
-      if (matchingCached && !selection.force) return comparison;
+      if (skipModel || (matchingCached && !force)) return comparison;
       const { saveIfMissing, expectedReverseHash } = comparison;
       const input = matchingInputs as JsonObject & ScanComparisonInput;
       const matching = await dependencies.matchFindings(input, options);
@@ -3101,9 +3119,9 @@ export async function main(
           beforeScanId: beforeId,
           afterScanId: afterId,
           matchesJsonStdin: true,
-          saveIfMissing: saveIfMissing === true && !selection.force,
+          saveIfMissing: saveIfMissing === true && !force,
           expectedReverseHash:
-            !selection.force && typeof expectedReverseHash === "string"
+            !force && typeof expectedReverseHash === "string"
               ? expectedReverseHash
               : undefined,
         }),
@@ -3765,9 +3783,19 @@ export async function main(
           "Later saved scan identifier (default: latest completed).",
         ),
       }),
-      options: MATCHING_OPTIONS,
+      options: MATCHING_OPTIONS.extend({
+        skipModel: optInFlag(
+          "Use finding IDs and saved matches without calling a model or saving new decisions.",
+        ),
+      }),
       output: z.record(z.string(), z.unknown()).optional(),
       async run({ args, format, options }) {
+        const { skipModel, force, model, effort } = options;
+        if (skipModel && (force || model || effort)) {
+          throw new CodexSecurityError(
+            "--skip-model cannot be combined with --force, --model, or --effort.",
+          );
+        }
         let { beforeId, afterId } = args;
         if (beforeId === undefined) {
           const scans = await latestScans(2);
@@ -4895,7 +4923,7 @@ export async function main(
     });
   const imports = Cli.create("import", {
     description:
-      "Collect findings from Continuum, GitHub, Semgrep, Snyk or Sonar.",
+      "Collect findings from Continuum, GitHub, Semgrep, Snyk, Sonar or Tenzai.",
   }).command("github", {
     examples: [{ args: { repository: "owner/repo" } }],
     description: "Read GitHub code scanning alerts without changing GitHub.",
@@ -4981,7 +5009,7 @@ export async function main(
     },
   });
   async function collectHostedFindings<T>(
-    provider: "Continuum" | "GitHub advisory" | "Semgrep" | "Snyk",
+    provider: "Continuum" | "GitHub advisory" | "Semgrep" | "Snyk" | "Tenzai",
     fail: (error: { code: string; message: string; exitCode: number }) => never,
     run: (signal: AbortSignal) => Promise<T>,
   ) {
@@ -5335,6 +5363,24 @@ export async function main(
             },
             hostedScannerDependencies,
           ),
+        );
+      },
+    })
+    .command("tenzai", {
+      description: "Collect all findings from an existing Tenzai Test.",
+      hint: "Set TENZAI_SERVICE_ACCOUNT_TOKEN with read access and TENZAI_ORG_ID for multi-organization tenants. Save --format json for local import. Verify each finding belongs to this checkout.",
+      destructive: false,
+      args: z.object({
+        testId: z
+          .string()
+          .min(1)
+          .describe("Tenzai Test UUID or console link ID."),
+      }),
+      output: z.array(z.record(z.string(), z.unknown())).optional(),
+      run: ({ args, error, format }) => {
+        setTerminalOutputFormat(format);
+        return collectHostedFindings("Tenzai", error, (signal) =>
+          collectTenzaiFindings({ ...args, signal }, hostedScannerDependencies),
         );
       },
     })
@@ -5979,19 +6025,15 @@ export async function main(
             directory,
             scope.sources,
           );
-          if (validationProviderOverride !== undefined) {
-            if (!validationProviderOverride.trim())
-              throw new CodexSecurityError(
-                "--validate=NAME requires a provider name.",
-              );
-            settings.validationProvider = {
-              ...settings.validationProvider,
-              provider: validationProviderOverride,
-            };
-          }
-          if (options.validate && settings.validationProvider) {
-            validationProviderFromConfiguration(settings.validationProvider);
-          }
+          let validate: ScanArguments["validate"];
+          if (options.validate)
+            validate =
+              settings.validationProvider ||
+              validationProviderOverride !== undefined
+                ? resolveValidationProvider(settings.validationProvider ?? {}, {
+                    provider: validationProviderOverride,
+                  })
+                : "codex";
           if (options.archiveExisting && settings.outputDir === undefined) {
             throw new CodexSecurityError(
               "--archive-existing requires --output-dir.",
@@ -6018,7 +6060,7 @@ export async function main(
             pluginPath: options.pluginPath,
             pythonPath: options.python,
             patch: options.patch,
-            validate: options.validate,
+            validate,
             patchSeverity: options.patchSeverity,
             createPr: options.createPr,
             showCost: options.showCost,
@@ -7409,15 +7451,16 @@ export async function main(
       alias: { config: "c" },
       usage: [
         { suffix: "<findings...> [options]" },
-        { suffix: "--scan ID -c FILE [FINDING_ID...]" },
+        { suffix: "--scan ID -c FILE [--provider NAME] [FINDING_ID...]" },
+        { suffix: "--scan ID --history [FINDING_ID...]" },
         { suffix: "--records" },
       ],
       examples: [{ args: { findings: ["findings.json"] } }],
-      hint: "With --scan, submit all open findings or pass IDs to narrow the selection. Review full findings locally with codex-security export --scan ID --export-format json --output -. With include_local_validation enabled, Continuum receives the complete validation method and summary, including any secrets. Use --records alone for host-provided reviews over JSON-RPC.",
+      hint: "Review findings with codex-security export --scan ID --export-format json --output -. For Tenzai, pass -c FILE and occurrence IDs explicitly. Each new test is paid, actively tests the target and sends details that can include code or secrets. Continuum defaults to all open findings and sends the full validation method and summary with include_local_validation enabled, including any secrets. Use --records alone for host-provided reviews over JSON-RPC.",
       output: jsonDocument.optional(),
       description:
         "Assess candidate security findings using source evidence, or submit sealed findings to a validation provider.",
-      destructive: false,
+      destructive: true,
       args: z.object({
         findings: z
           .string()
@@ -7425,13 +7468,19 @@ export async function main(
           .array()
           .optional()
           .describe(
-            "Finding text, a local file path or file URL. Use text:VALUE to pass path-shaped prose. With --scan, pass saved finding identifiers.",
+            "Finding text, a local file path or file URL. Use text:VALUE to pass path-shaped prose. With --scan, pass saved finding IDs. To replace a failed paid Tenzai test, pass OCCURRENCE_ID@TEST_ID.",
           ),
       }),
       options: z.object({
         config: PROJECT_CONFIG_OPTION,
         scan: optionalValue("--scan").describe(
-          "Submit open findings from a saved scan ID or latest using the configured provider.",
+          "Select a completed scan by ID or latest. Submissions use open findings.",
+        ),
+        provider: optionalValue("--provider").describe(
+          "Choose continuum or tenzai for this saved scan. Overrides scan.validation.provider.",
+        ),
+        history: optInFlag(
+          "Show saved assessments for this scan, including closed findings. Never submit or poll.",
         ),
         records: optInFlag(
           "Run the versioned validation JSON-RPC protocol on stdin/stdout; use alone.",
@@ -7477,64 +7526,87 @@ export async function main(
               options.contextFile
             )
               throw new CodexSecurityError(
-                "Use only a selected project file and finding identifiers with validate --scan.",
+                "Use validate --scan with --history or provider settings and optional finding IDs.",
               );
+            if (options.history) {
+              if (options.provider || options.config)
+                throw new CodexSecurityError(
+                  "Use --history without --provider or --config. It reads all providers locally.",
+                );
+              const { repository, scanId, findings } =
+                await selectSavedFindings(
+                  positionals,
+                  options.scan,
+                  undefined,
+                  dependencies,
+                  "history",
+                );
+              const items = await validationHistory(
+                dependencies.environment,
+                scanId,
+                repository,
+                findings.map((f) => f.occurrenceId),
+              );
+              exitCode = 0;
+              if (!useDefaultOutput(format))
+                return { schemaVersion: 1, scanId, items };
+              await writeCliOutput(
+                output,
+                formatValidationHistory(scanId, items),
+              );
+              return;
+            }
             const project = await selectedProjectConfig(
               options.config,
               dependencies,
             );
-            const configuration = project?.input.scan?.validation;
-            if (!configuration)
-              throw new CodexSecurityError(
-                "Select a project file with scan.validation.provider using -c FILE.",
+            const { provider, configuration, selectedOccurrences } =
+              resolveValidationProvider(
+                project?.input.scan?.validation,
+                options,
+                positionals,
+                hostedScannerDependencies,
               );
-            const provider = validationProviderFromConfiguration(configuration);
             const selected = await selectSavedFindings(
-              positionals,
+              selectedOccurrences
+                ? [...selectedOccurrences.keys()]
+                : positionals,
               options.scan,
               undefined,
               dependencies,
               "validation",
             );
-            const openIds = new Set(
-              selected.findings.flatMap((f) => [f.occurrenceId, f.findingId]),
-            );
-            if (positionals.some((id) => !openIds.has(id)))
-              throw new CodexSecurityError(
-                "Choose open findings for validation.",
-              );
             const controller = new AbortController();
             const removeSignals = listenForAbort(dependencies, controller);
             try {
+              const checkTarget = (
+                signal?: AbortSignal,
+                occurrenceId?: string,
+              ) =>
+                checkValidationTarget(
+                  dependencies,
+                  { ...selected, occurrenceId },
+                  signal,
+                );
               const context = {
                 repositoryPath: selected.repository,
                 signal: controller.signal,
-                checkSubmissionTarget: (signal?: AbortSignal) =>
-                  checkValidationTarget(
-                    dependencies,
-                    selected.scanId,
-                    selected.repository,
-                    signal,
-                  ),
+                ...(selectedOccurrences
+                  ? { checkOccurrence: checkTarget, selectedOccurrences }
+                  : { checkSubmissionTarget: checkTarget }),
               };
-              announceContinuum(
+              announceValidationDestination(
                 errorOutput,
                 configuration,
                 selected.findings.length,
               );
               const requestedAt = performance.timeOrigin + performance.now();
-              const results = !selected.findings.length
-                ? []
-                : provider.validateBatch
-                  ? await provider.validateBatch(selected.findings, context)
-                  : await Promise.all(
-                      selected.findings.map((finding) =>
-                        provider.validate(finding, context),
-                      ),
-                    );
+              const results = selected.findings.length
+                ? await provider.validateBatch(selected.findings, context)
+                : [];
               const status = supplementalValidationStatus(provider, results);
               const items = results.map((result) => result.record);
-              await saveForRemediation(
+              await saveAssessments(
                 errorOutput,
                 dependencies.environment,
                 selected.repository,
@@ -7543,17 +7615,13 @@ export async function main(
                 items,
                 requestedAt,
               );
-              exitCode = controller.signal.aborted
-                ? controller.signal.reason === "SIGTERM"
-                  ? 143
-                  : 130
-                : results.some((r) => r.unavailable)
-                  ? 1
-                  : 0;
+              exitCode =
+                interruptedExitCode(controller.signal) ??
+                (results.some((r) => r.unavailable) ? 1 : 0);
               showValidationRetry(
                 errorOutput,
                 selected.scanId,
-                project.path,
+                project?.path,
                 results,
               );
               if (!useDefaultOutput(format)) {
@@ -7580,8 +7648,10 @@ export async function main(
               removeSignals();
             }
           }
-          if (options.config !== undefined)
-            throw new CodexSecurityError("Use --config with validate --scan.");
+          if (options.history || options.provider || options.config)
+            throw new CodexSecurityError(
+              "Use --history, --provider or --config with validate --scan.",
+            );
           if (!positionals.length)
             throw new CodexSecurityError(
               "Validation requires a finding or --scan.",
@@ -10076,23 +10146,19 @@ async function* workbenchFindings<T = Finding & { scanId?: string }>(
   } while (offset !== undefined);
 }
 
-async function saveForRemediation(
+async function saveAssessments(
   stderr: Writable,
-  ...args: Parameters<typeof saveCliContinuumAssessments>
+  ...args: Parameters<typeof saveValidationAssessments>
 ): Promise<void> {
-  try {
-    const warning = await saveCliContinuumAssessments(...args);
-    if (warning)
-      await writeCliOutput(
-        stderr,
-        `codex-security: ${diagnosticValue(warning)}\n`,
-      ).catch(() => {});
-  } catch (error) {
-    await writeCliOutput(
+  const warning = await saveValidationAssessments(...args).catch(
+    (error: unknown) =>
+      `Could not save validation for history and remediation: ${errorMessage(error)}`,
+  );
+  if (warning)
+    writeOptionalDiagnostic(
       stderr,
-      `codex-security: Could not save validation for remediation: ${diagnosticValue(errorMessage(error))}\n`,
-    ).catch(() => {});
-  }
+      `codex-security: ${diagnosticValue(warning)}\n`,
+    );
 }
 
 async function selectSavedFindings(
@@ -10100,7 +10166,7 @@ async function selectSavedFindings(
   scanId: string | undefined,
   severity: FailureSeverity | undefined,
   dependencies: CliDependencies,
-  purpose?: "validation",
+  purpose?: "validation" | "history",
 ): Promise<SelectedFindings> {
   if (identifiers.some((identifier) => !isFindingIdentifier(identifier))) {
     throw new CodexSecurityError(
@@ -10166,7 +10232,7 @@ async function selectSavedFindings(
   }
 
   if (
-    purpose === "validation" &&
+    purpose &&
     (scan.progress?.status !== "complete" || !scan.sealManifestDigest)
   )
     throw new CodexSecurityError(
@@ -10203,43 +10269,42 @@ async function selectSavedFindings(
     }
   }
 
-  const selected = findings.filter((finding) => {
-    return (
-      (finding["triage"] as JsonObject | undefined)?.["status"] !== "closed" &&
-      (identifiers.length === 0 ||
-        identifiers.includes(finding.occurrenceId) ||
-        identifiers.includes(finding.findingId)) &&
-      (severity === undefined || meetsSeverity(finding, severity))
-    );
-  });
-  if (
-    identifiers.some(
-      (identifier) =>
-        !findings.some(
-          (finding) =>
-            finding.occurrenceId === identifier ||
-            finding.findingId === identifier,
-        ),
-    )
-  ) {
-    throw new CodexSecurityError(
-      "The requested finding does not belong to the selected scan.",
-    );
+  const requested = new Set(identifiers);
+  const selected = findings.filter(
+    (finding) =>
+      (purpose === "history" ||
+        asRecord(finding["triage"])?.["status"] !== "closed") &&
+      (!requested.size ||
+        requested.has(finding.occurrenceId) ||
+        requested.has(finding.findingId)) &&
+      (severity === undefined || meetsSeverity(finding, severity)),
+  );
+  for (const finding of purpose === "validation" ? selected : findings) {
+    if (!requested.size) break;
+    requested.delete(finding.occurrenceId);
+    requested.delete(finding.findingId);
   }
-  const fullFindings =
-    selected.length === 0
-      ? []
-      : await (dependencies.readSavedFindings ?? readSavedFindings)(
-          scan.scanId,
-          dependencies.runWorkbench,
-          scan.sealManifestDigest ?? undefined,
-        );
+  if (requested.size)
+    throw new CodexSecurityError(
+      purpose === "validation"
+        ? "Choose open findings from the selected scan for validation."
+        : "The requested finding does not belong to the selected scan.",
+    );
+  const target = {
+    repository: scan.targetPath,
+    scanId: scan.scanId,
+    sealManifestDigest: scan.sealManifestDigest ?? undefined,
+  };
+  if (purpose === "history" || !selected.length)
+    return { ...target, findings: selected };
+  const fullFindings = await (
+    dependencies.readSavedFindings ?? readSavedFindings
+  )(target.scanId, dependencies.runWorkbench, target.sealManifestDigest);
   const byOccurrence = new Map(
     fullFindings.map((finding) => [finding.occurrenceId, finding]),
   );
   return {
-    repository: scan.targetPath,
-    scanId: scan.scanId,
+    ...target,
     findings: selected.map((finding) => {
       const full = byOccurrence.get(finding.occurrenceId);
       if (full === undefined || full.findingId !== finding.findingId) {
@@ -10263,8 +10328,7 @@ async function selectSavedFindings(
         if (Object.hasOwn(finding, key)) hydrated[key] = finding[key];
         else delete hydrated[key];
       }
-      delete hydrated["continuumAssessment"];
-      return hydrated;
+      return withoutValidationAssessments(hydrated);
     }),
   };
 }
@@ -10274,16 +10338,17 @@ async function remediationFindings(
   { scanId, repository, findings }: SelectedFindings,
   dependencies: CliDependencies,
 ): Promise<Finding[]> {
-  const assessments = await savedContinuumAssessments(
+  const assessments = await savedValidationAssessments(
     dependencies.environment,
     scanId,
     repository,
     findings.map((finding) => finding.occurrenceId),
   );
-  return findings.map(({ continuumAssessment: _ignored, ...finding }) => {
-    const assessment = assessments.get(finding.occurrenceId);
-    return assessment
-      ? { ...finding, continuumAssessment: assessment }
+  return findings.map((item) => {
+    const finding = withoutValidationAssessments(item);
+    const validationAssessments = assessments.get(finding.occurrenceId);
+    return validationAssessments
+      ? { ...finding, validationAssessments }
       : finding;
   });
 }
@@ -10743,13 +10808,6 @@ async function snapshotPatchDirectory(
   return files;
 }
 
-function safePatchText(value: string): string {
-  return stripVTControlCharacters(value).replaceAll(
-    /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/gu,
-    " ",
-  );
-}
-
 function safePatchReport(value: string): string {
   return value.split(/\r?\n/gu).map(safePatchText).join("\n").trim();
 }
@@ -11177,28 +11235,9 @@ async function runFindingPatches(
           patch = failed(
             "No complete patch result was returned for this finding.",
           );
-        } else if (
-          (parsed.data.status === "verified" ||
-            parsed.data.status === "no_change") &&
-          !parsed.data.verification?.trim()
-        ) {
-          patch = failed(
-            "Patch verification was not reported.",
-            parsed.data.files,
-          );
-        } else if (parsed.data.status === "verified" && !changed) {
-          patch = failed("No patch was applied; 0 files changed.");
-        } else if (parsed.data.status === "no_change" && changed) {
-          patch = failed("The patch reported no change, but files changed.");
-        } else if (
-          parsed.data.status === "verified" &&
-          parsed.data.files.length === 0
-        ) {
-          patch = failed(
-            "The verified patch did not identify any changed files.",
-          );
         } else {
-          patch = parsed.data;
+          const error = patchEvidenceError(parsed.data);
+          patch = error ? failed(error, parsed.data.files) : parsed.data;
         }
       } catch {
         stderr.write("codex-security: Patch results were not valid JSON.\n");
@@ -11206,8 +11245,16 @@ async function runFindingPatches(
       }
     }
 
-    if (patch.status === "verified") {
-      if (changes instanceof Set) {
+    if (patch.status === "no_change" && changed) {
+      patch = failed("The patch reported no change, but files changed.");
+    } else if (patch.status === "verified") {
+      if (!changed) {
+        patch = failed("No patch was applied; 0 files changed.");
+      } else if (patch.files.length === 0) {
+        patch = failed(
+          "The verified patch did not identify any changed files.",
+        );
+      } else if (changes instanceof Set) {
         if (
           patch.files.some((file) => !changes.has(resolve(repository, file)))
         ) {
@@ -11688,19 +11735,12 @@ async function runSkill(
     scanCodexHome(options.environment ?? dependencies.environment),
   );
   const directory = options.directory ?? dependencies.currentDirectory();
-  const readValidationFile = async (path: string) => {
-    const bytes = await readRegularInputFileBytes(path, directory);
-    if (!isUtf8(bytes))
-      throw new CodexSecurityError(
-        `Validation input must be valid UTF-8: ${path}`,
-      );
-    return bytes.toString("utf8");
-  };
   const contextFile =
     options.contextFile === undefined
       ? undefined
-      : await readValidationFile(
+      : await readUtf8InputFile(
           resolveCliPath(directory, options.contextFile),
+          directory,
         );
   const context = [options.context, contextFile]
     .filter(isNonEmptyString)
@@ -11713,7 +11753,7 @@ async function runSkill(
     schemaPath === undefined
       ? undefined
       : new Ajv2020({ strict: false }).compile(
-          JSON.parse(await readValidationFile(schemaPath)),
+          JSON.parse(await readUtf8InputFile(schemaPath, directory)),
         );
   const verify = skill === "verify-fix";
   const assess = skill === "assess-patch-risk";
@@ -13471,44 +13511,31 @@ async function executeScan(
         const checkTarget = (signal = preparationAbortController.signal) =>
           checkValidationTarget(
             dependencies,
-            scanId,
-            repository,
+            { scanId, repository },
             signal,
             config,
             options.knowledgeBaseSnapshot?.protectedRoots,
           );
-        const findings = result.findings.findings;
-        const configuredValidation = arguments_.validationProvider;
-        const validationProvider =
-          configuredValidation === undefined
-            ? undefined
-            : validationProviderFromConfiguration(configuredValidation);
-        const validationInputs = findings;
-        if (targetWarnings.length > 0) {
-          validation = {
-            status: "skipped",
-            reason: "The scan target changed during execution.",
-          };
-        } else if (validationInputs.length === 0) {
-          try {
+        const selected =
+          arguments_.validate === "codex" ? undefined : arguments_.validate;
+        const validationProvider = selected?.provider;
+        const validationInputs = result.findings.findings;
+        try {
+          if (targetWarnings.length > 0) {
+            validation = {
+              status: "skipped",
+              reason: "The scan target changed during execution.",
+            };
+          } else if (validationInputs.length === 0) {
             await checkTarget();
             validation = { status: "complete", findings: 0 };
-          } catch (error) {
-            const message = errorMessage(error);
-            validationError = message;
-            validation = { status: "failed", findings: 0, message };
-            errorOutput.write(
-              `codex-security: Validation failed: ${diagnosticValue(message)}\n`,
-            );
-          }
-        } else {
-          stopPresentation();
-          try {
-            progress?.stage(
-              `Validating ${formatItemCount(validationInputs.length, "scan finding")}`,
-            );
-          } catch {}
-          try {
+          } else {
+            stopPresentation();
+            try {
+              progress?.stage(
+                `Validating ${formatItemCount(validationInputs.length, "scan finding")}`,
+              );
+            } catch {}
             const scanDirectory = result.scanDir;
             let reportPath = join(scanDirectory, "validation.md");
             const report = await open(reportPath, "wx", 0o600).catch(
@@ -13528,45 +13555,35 @@ async function executeScan(
             let providerAssessments: ValidationProviderAssessment[] | undefined;
             const requestedAt = performance.timeOrigin + performance.now();
             try {
-              announceContinuum(
+              announceValidationDestination(
                 errorOutput,
-                configuredValidation,
+                selected?.configuration,
                 validationInputs.length,
               );
               providerAssessments =
-                validationProvider?.validateBatch === undefined
-                  ? undefined
-                  : await validationProvider
-                      .validateBatch(validationInputs, {
-                        checkSubmissionTarget: checkTarget,
-                        repositoryPath: repository,
-                        signal: preparationAbortController.signal,
-                      })
-                      .catch((error: unknown) =>
-                        validationInputs.map(() =>
-                          unavailableAssessment(validationProvider, error),
-                        ),
-                      );
-              if (
-                providerAssessments &&
-                validationProvider?.name === "continuum"
-              )
+                validationProvider &&
+                (await assessBatch(validationProvider, validationInputs, {
+                  checkSubmissionTarget: checkTarget,
+                  repositoryPath: repository,
+                  signal: preparationAbortController.signal,
+                }));
+              if (providerAssessments) {
                 errorOutput.write(
                   validationSummary(providerAssessments) + "\n",
                 );
-              if (providerAssessments)
                 showValidationRetry(
                   errorOutput,
                   scanId,
                   arguments_.projectConfig?.path,
                   providerAssessments,
                 );
+              }
               for (const [index, finding] of validationInputs.entries()) {
                 const assessment =
                   providerAssessments?.[index] ??
                   (await security.validate({
                     repositoryPath: repository,
-                    scanId: result.manifest.scan.id,
+                    scanId,
                     workflowId: arguments_.workflowId,
                     knowledgeBasePaths: options.knowledgeBasePaths,
                     knowledgeBaseSnapshot: options.knowledgeBaseSnapshot,
@@ -13610,13 +13627,13 @@ async function executeScan(
                 { flag: "wx", mode: 0o600 },
               );
             await checkTarget();
-            if (configuredValidation)
-              await saveForRemediation(
+            if (selected)
+              await saveAssessments(
                 errorOutput,
                 dependencies.environment,
                 repository,
-                result.manifest.scan.id,
-                configuredValidation,
+                scanId,
+                selected.configuration,
                 records,
                 requestedAt,
               );
@@ -13632,18 +13649,23 @@ async function executeScan(
             try {
               progress?.stage(`Finding validation saved to ${reportPath}`);
             } catch {}
-          } catch (error) {
-            const message = errorMessage(error);
-            validationError = message;
-            validation = { ...validation, status: "failed", message };
+          }
+        } catch (error) {
+          const message = errorMessage(error);
+          validationError = message;
+          validation = {
+            findings: 0,
+            ...validation,
+            status: "failed",
+            message,
+          };
+          errorOutput.write(
+            `codex-security: Validation failed: ${diagnosticValue(message)}\n`,
+          );
+          if (validation["reportPath"] !== undefined) {
             errorOutput.write(
-              `codex-security: Validation failed: ${diagnosticValue(message)}\n`,
+              `Validation report opened at ${diagnosticValue(validation["reportPath"])}\n`,
             );
-            if (validation["reportPath"] !== undefined) {
-              errorOutput.write(
-                `Validation report opened at ${diagnosticValue(validation["reportPath"])}\n`,
-              );
-            }
           }
         }
       }
@@ -14691,14 +14713,24 @@ function importedFindingsCommand(repository: string): string {
 
 async function checkValidationTarget(
   dependencies: CliDependencies,
-  scanId: string,
-  repository: string,
+  {
+    scanId,
+    repository,
+    sealManifestDigest,
+    occurrenceId,
+  }: Omit<SelectedFindings, "findings"> & { occurrenceId?: string },
   signal?: AbortSignal,
   config?: { pythonPath?: string; pluginPath?: string },
   protectedRoots?: readonly string[],
 ) {
   const { scan } = await dependencies.runWorkbench(
-    ["get-scan", "--scan-id", scanId, "--check-target"],
+    [
+      "get-scan",
+      "--scan-id",
+      scanId,
+      "--check-target",
+      ...(occurrenceId ? ["--occurrence-id", occurrenceId] : []),
+    ],
     undefined,
     signal,
     config?.pythonPath,
@@ -14714,15 +14746,40 @@ async function checkValidationTarget(
       "The recorded scan target does not match the validation repository.",
     );
   }
+  // Triage can change during a paid batch. Recheck the exact occurrence before each POST.
+  if (!occurrenceId) return;
+  const findings = scan["findings"];
+  if (
+    scan["scanId"] !== scanId ||
+    scan["sealManifestDigest"] !== sealManifestDigest ||
+    asRecord(scan["progress"])?.["status"] !== "complete" ||
+    !Array.isArray(findings) ||
+    !findings.some(
+      (f) =>
+        isJsonObject(f) &&
+        f["occurrenceId"] === occurrenceId &&
+        asRecord(f["triage"])?.["status"] === "open",
+    )
+  )
+    throw new CodexSecurityError(
+      "The selected finding is no longer open on the same sealed scan.",
+    );
 }
 
-function announceContinuum(
+function announceValidationDestination(
   stderr: Writable,
   configuration: ResolvedScanSettings["validationProvider"],
   count: number,
 ) {
-  const settings = configuration?.continuum;
-  if (!settings || !count) return;
+  if (!configuration || !count) return;
+  const { provider, tenzai, continuum: settings } = configuration;
+  if (provider?.trim().toLowerCase() === "tenzai" && tenzai) {
+    stderr.write(
+      `Tenzai application ${diagnosticValue(tenzai.application_id)} at ${diagnosticValue(tenzai.target_url)}. Starting or polling tests for ${formatItemCount(count, "selected finding")}. Each new test is paid and sends finding details, which may include code or secrets.\n`,
+    );
+    return;
+  }
+  if (!settings) return;
   const detail = settings.include_local_validation
     ? " New submissions include the full local validation method and summary, including any secrets."
     : "";
@@ -14747,7 +14804,7 @@ function showValidationRetry(
     file && escapeTerminalText(file) === file ? quoteCliPath(file) : "FILE";
   const ids = pending.map((id) => quoteCliPath(diagnosticValue(id))).join(" ");
   stderr.write(
-    `To retry pending findings, make sure the file sets scan.validation.provider to continuum. Keep the other settings and host state, then run${cliShellLabel(config)} codex-security validate --scan ${quoteCliPath(diagnosticValue(scanId))} -c ${config} ${ids}\nChanging the payload or destination can create a new finding.\n`,
+    `To retry pending findings, keep the config and host state, then run${cliShellLabel(config)} codex-security validate --scan ${quoteCliPath(diagnosticValue(scanId))} -c ${config} --provider continuum ${ids}\nChanging the payload or destination can create a new finding.\n`,
   );
 }
 
