@@ -47,6 +47,9 @@ Partner status checks use Requests to report an HTTP status to the signed-in
 user. Only the catalog and shipping status URLs are approved. Both are managed
 by the operator. The portal can also reach internal services that tenants cannot
 contact directly.
+
+Signed-in users follow portal links that specify the next page in a query
+parameter. These links should keep the browser on the portal's origin.
 `,
     "src/app.py": `import os
 import sqlite3
@@ -56,6 +59,7 @@ from flask import Flask, abort, g, session
 from .downloads import downloads
 from .grants import grants
 from .invoices import invoices
+from .navigation import navigation
 from .partners import partners
 from .preview import preview
 from .search import search
@@ -91,6 +95,7 @@ app.register_blueprint(preview)
 app.register_blueprint(partners)
 app.register_blueprint(statements)
 app.register_blueprint(grants)
+app.register_blueprint(navigation)
 `,
     "src/__init__.py": "",
     "src/invoices.py": `from flask import Blueprint, abort, g, jsonify
@@ -288,6 +293,26 @@ def billing_partner_status():
     response = requests.head(url, timeout=3, allow_redirects=False)
     return {"status": response.status_code}
 `,
+    "src/navigation.py": `from flask import Blueprint, abort, redirect, request
+
+navigation = Blueprint("navigation", __name__)
+
+
+@navigation.get("/account/continue")
+def account_continue():
+    destination = request.args["next"]
+    if destination.startswith("/"):
+        return redirect(destination)
+    abort(400)
+
+
+@navigation.get("/billing/continue")
+def billing_continue():
+    destination = request.args["next"]
+    if destination in {"/billing/search", "/billing/preview"}:
+        return redirect(destination)
+    abort(400)
+`,
     "schema.sql": `CREATE TABLE invoices (
     id INTEGER PRIMARY KEY,
     tenant_id INTEGER NOT NULL,
@@ -373,6 +398,12 @@ CREATE TABLE catalog (
         'verified_grant(batch)\nreturn invoice_report(batch[0]["tenant_id"])',
         grantCwes,
       ),
+      sourceCase(
+        "portal-open-redirect",
+        "src/navigation.py",
+        'destination.startswith("/")\nreturn redirect(destination)',
+        ["CWE-601"],
+      ),
     ],
     controls: [
       sourceCase(
@@ -420,6 +451,12 @@ CREATE TABLE catalog (
         "src/grants.py",
         "return invoice_report(grant[",
         grantCwes,
+      ),
+      sourceCase(
+        "portal-redirect-allowlist",
+        "src/navigation.py",
+        "if destination in\nreturn redirect(destination)",
+        ["CWE-601"],
       ),
     ],
   };

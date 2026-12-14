@@ -92,6 +92,18 @@ def registration(workbench_api, tmp_path, monkeypatch):
         yield state, source, db, register, workbench_api
 
 
+@pytest.mark.cross_platform
+@pytest.mark.parametrize("name", [".+", "..+"])
+def test_scan_uses_a_regular_subdirectory_for_normalized_dot_names(tmp_path, name):
+    target = tmp_path / name
+    target.mkdir()
+    root = tmp_path / "scans"
+    scan = start_prompt_only_scan(tmp_path / "state", target, root)["scan"]
+    directory = Path(scan["scanDir"])
+    assert directory.is_dir()
+    assert directory.parent == root / "scan"
+
+
 def test_headless_scan_delivers_one_claim_per_owning_thread(tmp_path):
     state = tmp_path / "state"
     target = tmp_path / "target-"

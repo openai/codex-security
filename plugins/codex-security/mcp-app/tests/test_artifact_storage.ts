@@ -221,6 +221,57 @@ test("supplemental writes respect reserved files and a sealed scan awaiting acce
   );
   assert.equal((await tools.call(read, proof)).content, content);
 });
+test(
+  "scan and temporary roots must resolve to UTF-8 paths",
+  { skip: windows },
+  async (t) => {
+    const { root, repo, connect } = await artifactFixture(t, sourceServer);
+    const directory = Buffer.concat([
+      Buffer.from(root + "/scans-"),
+      Buffer.from([0xff]),
+    ]);
+    try {
+      await mkdir(directory);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EILSEQ")
+        return t.skip("Filesystem rejects non-UTF-8 directory names");
+      throw error;
+    }
+    const alias = path.join(root, "alias");
+    await symlink(directory, alias);
+    const tools = await connect({ CODEX_SECURITY_SCAN_ROOT: alias });
+    const error = /scan artifact root.*UTF-8/i;
+    await tools.reject(start, { targetPath: repo }, error);
+    assert.deepEqual(await readdir(directory), []);
+    const sibling = directory.toString();
+    await assert.rejects(stat(sibling), { code: "ENOENT" });
+
+    await mkdir(sibling);
+    const temp = await connect({ TMPDIR: alias });
+    await temp.reject(save, { targetPath: repo, ...temporary }, /utf-8/i);
+    assert.deepEqual(await readdir(sibling), []);
+  },
+);
+
+test("temporary storage cannot change the target through an alias", async (t) => {
+  const { root, repo, connect } = await artifactFixture(t, sourceServer);
+  const alias = path.join(root, "alias");
+  await symlink(repo, alias, linkType);
+  const tools = await connect({ TMPDIR: alias, TMP: alias, TEMP: alias });
+  const before = await readdir(repo);
+  const { scanId, handoffClaimToken } = await tools.call<ScanClaim>(start, {
+    targetPath: repo,
+  });
+  for (const owner of [{ targetPath: repo }, { scanId, handoffClaimToken }]) {
+    await tools.reject(
+      save,
+      { ...owner, ...temporary, path: "proof.txt", content },
+      unsafe,
+    );
+  }
+  assert.deepEqual(await readdir(repo), before);
+});
+
 test("standalone models and legacy files share a canonical collection across state aliases", async (t) => {
   const { repo, connect, root, state } = await artifactFixture(t, sourceServer);
   const tools = await connect();
@@ -339,6 +390,19 @@ test("standalone storage rejects a collection inside the target through its name
     await client.close();
   }
 });
+test("standalone collections stay under the selected scan root", async (t) => {
+  const { root, repo, connect } = await artifactFixture(t, sourceServer);
+  const scans = path.join(root, "scans");
+  const other = path.join(root, "other");
+  await mkdir(scans);
+  await mkdir(other);
+  await symlink(other, path.join(scans, "repository"), linkType);
+  const tools = await connect({ CODEX_SECURITY_SCAN_ROOT: scans });
+  const artifact = { targetPath: repo, ...retained, path: file };
+  await tools.reject(save, { ...artifact, content }, /scan root/);
+  await tools.reject(read, artifact, /scan root/);
+  assert.deepEqual(await readdir(other), []);
+});
 test("temporary evidence survives a blocked persistent root and can be imported after repair", async (t) => {
   const { repo, root, connect } = await artifactFixture(t, sourceServer);
   const blocker = path.join(root, "blocked");
@@ -362,6 +426,23 @@ test("temporary evidence survives a blocked persistent root and can be imported 
   });
   assert.equal(await readFile(imported.path, "utf8"), content);
 });
+test(
+  "standalone storage requires a lossless root for reads and writes",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { repo, root, connect } = await artifactFixture(t, sourceServer);
+    const alias = path.join(root, "alias");
+    const raw = Buffer.concat([Buffer.from(root + "/scans-"), Buffer.of(0xff)]);
+    await mkdir(raw);
+    await symlink(raw, alias);
+    const tools = await connect({ CODEX_SECURITY_SCAN_ROOT: alias });
+    const location = { targetPath: repo, ...retained, path: file };
+    await tools.reject(save, { ...location, content }, /UTF-8/);
+    await tools.reject(read, location, /UTF-8/);
+    assert.deepEqual(await readdir(raw), []);
+    await assert.rejects(stat(raw.toString()), { code: "ENOENT" });
+  },
+);
 test("scan and standalone storage agree on named homes, relative settings and aliased roots", async (t) => {
   const { repo, root, connect } = await artifactFixture(t, sourceServer);
   const relative = path.join(root, "relative-settings");
@@ -435,39 +516,41 @@ test("scan and standalone storage agree on named homes, relative settings and al
     path.join(relative, "padded", "scans", "repository"),
   );
 });
-test(
-  "an unwritable default state reports the failing directory and leaves the checkout intact",
-  { skip: windows || process.getuid?.() === 0 },
-  async (t) => {
-    const { root, repo, connect } = await artifactFixture(t, sourceServer);
-    const home = path.join(root, "readonly-home");
-    const dir = path.join(home, "state", "plugins", "codex-security");
-    const alias = path.join(root, "repository-alias");
-    await symlink(repo, alias, "dir");
-    await mkdir(dir, { recursive: true });
-    await chmod(dir, 0o500);
-    try {
-      const before = await readdir(repo);
-      const tools = await connect({
-        CODEX_HOME: home,
-        CODEX_SECURITY_STATE_DIR: undefined,
-        TMPDIR: alias,
-      });
-      const message = await tools.reject(
-        save,
-        {
-          targetPath: repo,
-          ...retained,
-          path: "artifacts/standalone.md",
-          content,
-        },
-        /EACCES: permission denied, mkdir/,
-      );
-      assert.ok(message.includes(path.join(dir, "scans")));
-      assert.deepEqual(await readdir(dir), []);
-      assert.deepEqual(await readdir(repo), before);
-    } finally {
-      await chmod(dir, 0o700);
-    }
-  },
-);
+for (const server of [sourceServer, undefined])
+  test(
+    `an unwritable default state reports the failing directory and leaves the checkout intact (${server ? "source" : "packaged"})`,
+    { skip: windows || process.getuid?.() === 0 },
+    async (t) => {
+      const { root, repo, connect } = await artifactFixture(t, server);
+      const home = path.join(root, "readonly-home");
+      const dir = path.join(home, "state", "plugins", "codex-security");
+      const alias = path.join(root, "repository-alias");
+      await symlink(repo, alias, "dir");
+      await mkdir(dir, { recursive: true });
+      await chmod(dir, 0o500);
+      try {
+        const before = await readdir(repo);
+        const tools = await connect({
+          CODEX_HOME: home,
+          CODEX_SECURITY_STATE_DIR: undefined,
+          codex_security_state_dir: path.join(root, "ignored"),
+          TMPDIR: alias,
+        });
+        const message = await tools.reject(
+          save,
+          {
+            targetPath: repo,
+            ...retained,
+            path: "artifacts/standalone.md",
+            content,
+          },
+          /EACCES: permission denied, mkdir/,
+        );
+        assert.ok(message.includes(path.join(dir, "scans")));
+        assert.deepEqual(await readdir(dir), []);
+        assert.deepEqual(await readdir(repo), before);
+      } finally {
+        await chmod(dir, 0o700);
+      }
+    },
+  );
