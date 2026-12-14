@@ -36,6 +36,7 @@ on:
       - sdk/typescript/scripts/is-main.mjs
       - sdk/typescript/scripts/package-provenance.mjs
       - sdk/typescript/scripts/release-automation.mjs
+      - sdk/typescript/src/record.ts
 
 permissions:
   contents: read
@@ -59,7 +60,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - &setup-node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24.15.0"
           package-manager-cache: false
@@ -180,11 +181,36 @@ jobs:
               jq -e --arg sha "$BASE_PAYLOAD_SHA" '.payload_sha256 == $sha' "$out/build-inputs.json" >/dev/null
             fi
           fi
-          python3 docker/wolfi/release-sbom.py "$out/sbom/sbom-x86_64.spdx.json" "$out/public-components.json" "$candidate/sbom.spdx.json"
+          # Backfills use the helper from the checked-out release recipe.
+          sbom_helper=(node docker/wolfi/release-sbom.mts)
+          if [[ ! -f docker/wolfi/release-sbom.mts ]]; then
+            sbom_helper=(python3 docker/wolfi/release-sbom.py)
+          fi
+          "${sbom_helper[@]}" "$out/sbom/sbom-x86_64.spdx.json" "$out/public-components.json" "$candidate/sbom.spdx.json"
           pdfjs=$(jq -er '.installed_npm[] | select(.path == "node_modules/pdfjs-dist") | .version' "$out/public-components.json")
           jq -e --arg purl "pkg:npm/pdfjs-dist@$pdfjs" 'any(.packages[].externalRefs[]?; .referenceLocator == $purl)' "$candidate/sbom.spdx.json" >/dev/null
           printf 'digest=%s\nsbom-sha=%s\n' "$digest" "$(sha256sum "$candidate/sbom.spdx.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           printf 'Scanner source: %s\n\nRecipe commit: %s\n\nWolfi digest: %s\n' "$SCANNER_SHA" "$(git rev-parse HEAD)" "$digest" >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Check component paths and checksums
+        if: github.event_name == 'pull_request'
+        run: |
+          out=$RUNNER_TEMP/wolfi
+          sbom=$RUNNER_TEMP/edited.spdx.json
+          generate() {
+            jq "$1" "$out/public-components.json" |
+              node docker/wolfi/release-sbom.mts "$out/sbom/sbom-x86_64.spdx.json" /dev/stdin "$sbom"
+          }
+          generate '.installed_npm[].path |= "./" + .'
+          cmp "$sbom" "$RUNNER_TEMP/candidate/sbom.spdx.json"
+          rm "$sbom"
+          for edit in \
+            'del(.bundled_native[0].sha256)' \
+            '.bundled_native[0].sha256 |= .[:-1]' \
+            '.installed_npm[0].integrity = "sha512-YQ=="'; do
+            if error=$(generate "$edit" 2>&1); then exit 1; fi
+            grep -E 'Missing or invalid (sha256|integrity)' <<< "$error"
+            test ! -e "$sbom"
+          done
       - name: Retain the tested image and SBOM for the protected job
         if: inputs.release-version != '' && steps.release.outputs.existing != 'true'
         id: upload

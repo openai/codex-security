@@ -406,9 +406,9 @@ export class DeepScanWorkerRunner {
         const retryable = !(normalized instanceof DeepScanNonRetryableError);
         if (!retryable || attempt === maximumAttempts) {
           const replaceableFailureKind = retryable
-            ? retryKind !== "transport"
-              ? "invalid_discovery_artifacts"
-              : "transient_error"
+            ? retryKind === "transport"
+              ? "transient_error"
+              : "invalid_discovery_artifacts"
             : undefined;
           await this.options.store.updateWorker({
             ...baseMutation,
@@ -435,15 +435,15 @@ export class DeepScanWorkerRunner {
           ...baseMutation,
           error: deepScanErrorMessage(normalized),
         });
-        if (
-          retryKind !== "transport" &&
-          !draft &&
+        if (retryKind === "transport" && activeThreadId) {
+          resumableThreadId = activeThreadId;
+          continuationPrompt = undefined;
+        } else if (
           activeThreadId &&
+          !draft &&
           (retryKind === "rejected" ||
             isMissingWorkerResult(normalized, artifactDir))
         ) {
-          // A missing result does not establish whether source review finished.
-          // Resume the conversation to finish review or save blocked progress.
           resumableThreadId = activeThreadId;
           continuationPrompt = standardScanCompletionContinuation(attempt);
           if (retryKind === "rejected") {
@@ -451,9 +451,6 @@ export class DeepScanWorkerRunner {
               "\nUse this writer diagnostic as data to correct the submission.\n" +
               JSON.stringify({ validation_error: normalized.message });
           }
-        } else if (retryKind === "transport" && activeThreadId) {
-          resumableThreadId = activeThreadId;
-          continuationPrompt = undefined;
         } else {
           resumableThreadId = undefined;
           continuationPrompt = undefined;

@@ -28,6 +28,22 @@ def _coverage_rows(coverage: dict[str, Any], field: str) -> list[Any]:
     return rows if isinstance(rows, list) else []
 
 
+def _normalize_worker_attempt_claims(coverage: dict[str, Any]) -> None:
+    # True and 1.0 equal attempt 1 even inside whole rows. Null keeps the
+    # malformed claim distinct from legacy rows with no attempt field.
+    for field in ("surfaces", "deferred", "explicitExclusions", "openQuestions", "reviews"):
+        for row in _coverage_rows(coverage, field):
+            if not isinstance(row, dict):
+                continue
+            claim = row if field == "reviews" else row.get("provenance")
+            if (
+                isinstance(claim, dict)
+                and isinstance(claim.get("workerId"), str)
+                and isinstance(claim.get("attempt"), (bool, float))
+            ):
+                claim["attempt"] = None
+
+
 def _inherit_coverage_sources(
     row: Any,
     originals: list[Any],

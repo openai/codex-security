@@ -47,26 +47,51 @@ export function preflightStandardEval(
   deepScanOptions({ mode: "standard", maxTimeMinutes: budgetMinutes });
 }
 
+interface GradedResult {
+  report: RunReport;
+  semanticResult: Result;
+}
+
+export interface ObservedSession {
+  delegated: boolean;
+  cliVersion: string | null;
+  turns: { model: string | null; reasoningEffort: string | null }[];
+}
+
+function observedString(value: unknown) {
+  return typeof value === "string" && value.trim() ? value : null;
+}
+
 export interface StandardRunOptions {
   model: string;
+  reasoningEffort: string;
   pair: number;
   variant: Variant;
   maxTimeMinutes?: number;
   signal?: AbortSignal;
-  observation: { prompt?: string; usage?: unknown };
+  observation: {
+    prompt?: string;
+    usage?: unknown;
+    sessions?: ObservedSession[];
+    archived?: GradedResult;
+  };
 }
 
 export type StandardRunner = (
   prepared: PreparedStandardEval,
   options: StandardRunOptions,
-) => Promise<{ report: RunReport; semanticResult: Result }>;
+) => Promise<GradedResult>;
 
 export function createStandardRunner({
   stateRoot,
   outputRoot,
   environment = process.env,
   createClient = (config, dependencies) =>
-    new CodexSecurity(config, dependencies, { surface: "sdk" }),
+    new CodexSecurity(
+      config,
+      { ...DEFAULT_DEPENDENCIES, ...dependencies },
+      { surface: "sdk" },
+    ),
   createCodex = DEFAULT_DEPENDENCIES.createCodex,
 }: {
   stateRoot: string;
@@ -92,7 +117,7 @@ export function createStandardRunner({
         pluginPath: prepared.runtime,
         codexOverrides: {
           model: options.model,
-          model_reasoning_effort: "xhigh",
+          model_reasoning_effort: options.reasoningEffort,
         },
       },
       {
@@ -119,25 +144,56 @@ export function createStandardRunner({
         },
       },
     );
+    const current = new Map<string, ObservedSession>();
+    const sessions: ObservedSession[] = [];
     let failure: unknown;
+    let graded: GradedResult | undefined;
     try {
       const result = await client.run(prepared.repo, {
+        onSessionEvent({ threadId, worker, event }) {
+          const type = event["type"];
+          if (type !== "session_meta" && type !== "turn_context") return;
+          const payload = event["payload"];
+          if (!payload || typeof payload !== "object") return;
+          const fields = payload as Record<string, unknown>;
+          let session = current.get(threadId);
+          if (!session || type === "session_meta") {
+            session = {
+              delegated: worker !== undefined,
+              cliVersion: null,
+              turns: [],
+            };
+            current.set(threadId, session);
+            sessions.push(session);
+          }
+          if (type === "session_meta") {
+            session.cliVersion = observedString(fields["cli_version"]);
+          } else {
+            session.turns.push({
+              model: observedString(fields["model"]),
+              reasoningEffort: observedString(fields["effort"]),
+            });
+          }
+        },
         mode: "standard",
         maxTimeMinutes: options.maxTimeMinutes,
         signal: options.signal,
-        onUsage: (usage) => {
-          options.observation.usage = usage;
+        onMeasurement: ({ coverage, usage, missingThreadCount }) => {
+          // Measurements are cumulative. Only complete totals belong in summary math.
+          options.observation.usage =
+            coverage === "complete"
+              ? usage
+              : { coverage, knownUsage: usage, missingThreadCount };
         },
         outputDir: scanDirectory,
       });
-      options.observation.usage =
-        result.turnResult.usage ?? options.observation.usage;
+      options.observation.usage ??= result.turnResult.usage;
       const semanticResult = {
         findings: result.findings.findings,
         review: result.review,
         threatModel: result.threatModel,
       };
-      return {
+      graded = {
         semanticResult,
         report: {
           ...gradeResult(semanticResult, prepared.fixture),
@@ -149,10 +205,12 @@ export function createStandardRunner({
           ),
         },
       };
+      return graded;
     } catch (error) {
       failure = error;
       throw error;
     } finally {
+      options.observation.sessions = sessions;
       const failures: unknown[] = failure === undefined ? [] : [failure];
       try {
         await client.close();
@@ -161,6 +219,7 @@ export function createStandardRunner({
       }
       try {
         await cp(scanDirectory, archiveDirectory, { recursive: true });
+        if (graded) options.observation.archived = graded;
       } catch (error) {
         failures.push(error);
       }

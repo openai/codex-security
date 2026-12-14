@@ -75,6 +75,17 @@ const nativeLauncher = path.join(
   "codex.js",
 );
 const previousMarker = process.env.FAKE_CODEX_MARKER;
+const failedArtifactTool = {
+  type: "mcp_tool_call",
+  server: "cs_artifacts",
+  tool: "record_codex_security_scan_draft",
+  status: "failed",
+};
+
+function resultWithText(text: string) {
+  return { content: [{ type: "text", text }] };
+}
+
 const ipcFrameError =
   "code-mode delegate response exceeds the IPC frame limit: code-mode IPC frame length 76008279 exceeds 67108864 bytes";
 
@@ -1168,6 +1179,9 @@ env_key = "CODEX_API_KEY"
         ? [undefined, "fixture-resume"]
         : [undefined]) {
         if (resumeThreadId) {
+          runtimeEnvironment.PATH +=
+            path.delimiter + path.join(fixture.root, "resumed");
+          process.env.PATH = runtimeEnvironment.PATH;
           runtimeEnvironment.RUNNER_TRACKING_ID = "synthetic-resumed-job";
           process.env.RUNNER_TRACKING_ID =
             runtimeEnvironment.RUNNER_TRACKING_ID;
@@ -1325,7 +1339,9 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
   const libs = path.join(dir, "libraries");
   const version = explicit ? "9.9.1" : "9.9.0";
   const model = explicit ? 'scan-"future"\\模型' : undefined;
-  const reasoningEffort = explicit ? 'future-"effort"\\強度\u007f' : undefined;
+  const reasoningEffort = explicit
+    ? 'future-provider-specific-"effort"\\強度\u007f'
+    : undefined;
   const workerUsageDirectory = path.join(
     explicit ? dir : home,
     "worker-usage",
@@ -1711,8 +1727,14 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     assert.ok(path.isAbsolute(worker.deepConfigPath));
     assert.notEqual(worker.deepConfigPath, deep);
     await assert.rejects(readFile(worker.deepConfigPath), { code: "ENOENT" });
-    if (resumed) assertFlagPair(worker.argv, "resume", mode);
-    else assert.ok(!worker.argv.includes("resume"));
+    assert.equal(worker.argv.includes("--profile"), explicit);
+    if (resumed) {
+      assertFlagPair(worker.argv, "resume", mode);
+      assert.ok(!worker.argv.includes("--thread-source"));
+    } else {
+      assert.ok(!worker.argv.includes("resume"));
+      assertFlagPair(worker.argv, "--thread-source", "security_scan");
+    }
     assert.ok(
       worker.stdin.includes(JSON.stringify(path.join(plugin, "skills"))),
     );
@@ -2106,7 +2128,7 @@ async function testExternalProviderCredentialsReachWorker() {
         const executor = new CodexSdkWorkerExecutor({
           parentSandbox: trustedParentSandbox,
         });
-        for (const turn of ["fresh", "compare"]) {
+        for (const turn of ["fresh", "resumed", "compare"]) {
           process.env[key] = "changed-ambient-key";
           process.env[headerKey] = "changed-ambient-header";
           if (turn === "compare") {
@@ -2117,7 +2139,11 @@ async function testExternalProviderCredentialsReachWorker() {
               { type: "object" },
             );
           } else {
-            await executor.run(workerRequest(promptPath, workingDirectory));
+            await executor.run(
+              workerRequest(promptPath, workingDirectory, {
+                resumeThreadId: turn === "resumed" ? "prior" : undefined,
+              }),
+            );
           }
           const invocation = await readJson(fixture.markerPath);
           assert.equal(
@@ -2261,15 +2287,6 @@ function testFailedWorkerItems() {
 }
 
 function testCodeModeFrameDiagnosticBoundaries() {
-  const failedArtifactTool = {
-    type: "mcp_tool_call",
-    server: "cs_artifacts",
-    tool: "record_codex_security_scan_draft",
-    status: "failed",
-  };
-  const resultWithText = (text: string) => ({
-    content: [{ type: "text", text }],
-  });
   for (const item of [
     { type: "error", message: ipcFrameError },
     { ...failedArtifactTool, error: { message: ipcFrameError } },
@@ -2562,22 +2579,13 @@ async function withWorkerFixture<Result>(
 }
 
 async function testDraftSubmissionLimit() {
-  const tool = {
-    type: "mcp_tool_call",
-    server: "cs_artifacts",
-    tool: "record_codex_security_scan_draft",
-  };
-  const saved = { ...tool, status: "completed" };
+  const saved = { ...failedArtifactTool, status: "completed" };
   const rejected = {
-    ...tool,
-    status: "failed",
-    result: {
-      content: [{ type: "text", text: "Invalid input at threatModel" }],
-    },
+    ...failedArtifactTool,
+    result: resultWithText("Invalid input at threatModel"),
   };
   const disconnected = {
-    ...tool,
-    status: "failed",
+    ...failedArtifactTool,
     error: { message: "Disconnected" },
   };
   await withWorkerFixture(async (_fixture, prompt, output) => {
@@ -2623,6 +2631,7 @@ async function testDraftSubmissionLimit() {
 async function testWorkerTerminalEvents() {
   const quota = "Quota exceeded. Check your plan and billing details.";
   const policy = "Request blocked by cyberPolicy.";
+  const refusal = "The input was rejected by the content policy.";
   const namespace =
     "private source\nbwrap: Creating new namespace failed: nesting depth or /proc/sys/user/max_user_namespaces exceeded (ENOSPC)";
   const retry = "Reconnecting... 2/5 (stream disconnected before completion)";
@@ -2641,10 +2650,11 @@ async function testWorkerTerminalEvents() {
       result: null,
       error: { message: server + " disconnected" },
     });
-  await withWorkerFixture(async (_fixture, prompt, output) => {
+  await withWorkerFixture(async (fixture, prompt, output) => {
     const events = [
       { type: "error", message: retry },
       { type: "error", message: quota },
+      { type: "error", message: refusal },
       item("reply", { type: "agent_message", text: policy }),
       item("command", {
         type: "command_execution",
@@ -2671,6 +2681,7 @@ async function testWorkerTerminalEvents() {
     assert.deepEqual(result.diagnostics, [
       { code: "worker_error", message: retry },
       { code: "worker_error", message: quota },
+      { code: "worker_error", message: refusal },
       { code: "sandbox_namespace_exhausted", message: namespace },
       { code: "artifact_tool_failed", message: "cs_artifacts disconnected" },
       { code: "artifact_tool_failed", message: ipcFrameError },
@@ -2679,16 +2690,48 @@ async function testWorkerTerminalEvents() {
         message: ipcFrameError.replace("76008279", "76008280"),
       },
     ]);
-    for (const [message, permanent, resumeThreadId] of [
+    const response = "Synthetic provider response";
+    const outcome = (codexErrorInfo: unknown, message = response) => ({
+      error: { message, codexErrorInfo },
+    });
+    const cyber = outcome("cyberPolicy");
+    for (const [message, permanent, resumeThreadId, turn] of [
       [policy, true, undefined],
+      [policy + " ", true, undefined],
+      ["Error running remote compact task: " + refusal + "\r\n", true, "prior"],
+      ["Command failed: " + refusal + "\n", false, "prior"],
+      ["Error running remote compact task: " + refusal, true, "prior"],
       ["Error running remote compact task: " + quota, true, "prior"],
       ["429 Too Many Requests: " + policy, false, "prior"],
+      [response, true, undefined, cyber],
+      [response, true, "prior", { ...outcome("bioPolicy"), id: "current" }],
+      [response, true, "prior", outcome("misalignmentPolicyViolation")],
+      [response, true, "prior", outcome("inferenceHookDenied")],
+      [response, true, "prior", outcome("unauthorized")],
+      [
+        response,
+        false,
+        "prior",
+        outcome({ httpConnectionFailed: { httpStatusCode: 401 } }),
+      ],
+      [response, false, "prior", { ...cyber, id: "earlier" }],
+      [response, false, "prior", { ...cyber, startedAt: 1 }],
+      [response, false, "prior", outcome("cyberPolicy", "Other")],
+      [response, false, undefined, outcome("other")],
     ] as const) {
-      await writeFile(
-        prompt,
-        "STREAM_EVENTS\n" +
-          JSON.stringify([{ type: "turn.failed", error: { message } }]),
-      );
+      const stream = [];
+      if (turn) {
+        await writeFile(
+          fixture.preflightMarkerPath + ".turn",
+          JSON.stringify({ status: "failed", ...turn }),
+        );
+        stream.push({
+          type: "turn.started",
+          ...("id" in turn && { turn_id: "current" }),
+        });
+      }
+      stream.push({ type: "turn.failed", error: { message } });
+      await writeFile(prompt, "STREAM_EVENTS\n" + JSON.stringify(stream));
       onNonRetryableError.mock.resetCalls();
       await assert.rejects(
         runWorker(prompt, output, { onNonRetryableError, resumeThreadId }),
