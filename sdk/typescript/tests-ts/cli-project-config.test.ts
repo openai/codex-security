@@ -20,11 +20,12 @@ import { readProjectConfig } from "../src/project-config.js";
 import { git } from "./git-fixture.js";
 import { dependencies, fakeResult, fakeSecurity } from "./cli-fixtures.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
-import { copyCompletedScanFixture } from "./plugin-root.js";
+import { completeRun } from "./support/multiscan.js";
 import { rejecting, throwing } from "./support/errors.js";
 import {
   createCliTest,
   captureCli,
+  failingOutput,
   runCapturedCli,
 } from "./support/cli-run.js";
 
@@ -166,6 +167,24 @@ test.each([undefined, "settings/starter.json", "link/../starter.json"])(
   },
 );
 
+test.each(["sync", "async"] as const)(
+  "init preserves the created path and overwrite error when stderr fails (%s)",
+  async (kind) => {
+    const deps = dependencies({ currentDirectory: await temporaryDirectory() });
+    for (const [args, status, expected] of [
+      [["init"], 0, "codex-security.yaml"],
+      [["init", "--json", "--full-output"], 2, "EEXIST"],
+    ] as const) {
+      const { stdout } = createCliTest(main);
+      const stderr = failingOutput(kind);
+      const code = await main(args, stdout.stream, stderr.stream, deps);
+      await stderr.check();
+      expect(code).toBe(status);
+      expect(stdout.text()).toContain(expected);
+    }
+  },
+);
+
 test("init shows how to select a custom config and info reports the same preview", async () => {
   const input = await fixture({});
   const file = "config for review.yaml";
@@ -220,6 +239,43 @@ test.each(["yaml", "json"])(
     expect(reference.href).toBe(pathToFileURL(schema).href);
   },
 );
+
+test("info warns on stderr when scans override a selected approval policy", async () => {
+  const profile = "review\u009b2J";
+  const granular = {
+    sandbox_approval: false,
+    rules: false,
+    mcp_elicitations: false,
+  };
+  const input = await fixture({
+    codex: {
+      approval_policy: "never",
+      profile,
+      profiles: { [profile]: { approval_policy: { granular } } },
+    },
+  });
+  const { runCli, stdout, stderr } = createCliTest(main);
+  expect(
+    await runCli(["info", "-c", input.config, "--json"], input.dependencies()),
+  ).toBe(0);
+  expect(JSON.parse(stdout.text()).model).toBeString();
+  expect(stderr.text()).not.toContain("\u009b");
+  expect(stderr.text()).toMatch(
+    /warning: .*approval_policy=.*granular.*review.*on-request/,
+  );
+});
+
+test("info returns JSON when the approval warning fails to write", async () => {
+  const input = await fixture({ codex: { approval_policy: "nevre" } });
+  const { stdout } = createCliTest(main);
+  const stderr = failingOutput("async");
+  const args = ["info", "-c", input.config, "--json"];
+  expect(
+    await main(args, stdout.stream, stderr.stream, input.dependencies()),
+  ).toBe(0);
+  await stderr.check();
+  expect(JSON.parse(stdout.text()).model).toBeString();
+});
 
 test("info resolves a config and its sources without a target, prompt reads, or runtime", async () => {
   const input = await fixture({
@@ -326,6 +382,7 @@ test.each([
       model,
       modelProvider: "openrouter",
       reasoningEffort: "low",
+      configuredParentSessionThreadLimit: 9,
     });
   },
 );
@@ -622,16 +679,9 @@ test("bulk scans apply config and linked operator prompts, preserve CSV scope ov
   const deps = dependencies({ currentDirectory: input.root });
   deps.createSecurity = (native) => {
     expect(native.codexOverrides?.["model"]).toBe("gpt-5.6-terra");
-    return fakeSecurity(async (_repository, options = {}) => {
+    return fakeSecurity(async (repository, options = {}) => {
       selected.push(options);
-      const result = fakeResult(["high"]);
-      await mkdir(options.outputDir!, { recursive: true, mode: 0o700 });
-      await copyCompletedScanFixture(options.outputDir!);
-      await writeFile(
-        join(options.outputDir!, "report.md"),
-        "Synthetic report.",
-      );
-      return result;
+      return completeRun(repository, options);
     });
   };
   const args = [
@@ -1147,6 +1197,23 @@ test("malformed TOML explains shell quoting with a usable example", () => {
   });
 });
 
+test("Bedrock Runtime model errors name the native provider", async () => {
+  const input = await fixture({});
+  const flags = ["--codex", 'model_provider="amazon-bedrock-runtime"'];
+  await dryRun(
+    input,
+    flags,
+    {},
+    "--model is required when using the amazon-bedrock-runtime provider",
+  );
+  await dryRun(
+    input,
+    [...flags, "--codex", 'model=" "'],
+    {},
+    "--model must be a nonempty string when using the amazon-bedrock-runtime provider",
+  );
+});
+
 test("resolves project and profile models for an explicit provider before requiring a model", async () => {
   const flags = ["--provider", "amazon-bedrock", "--verbose"];
   const input = await fixture({
@@ -1255,6 +1322,7 @@ test("dry-run uses the real SDK without initializing its runtime and reports pro
   const input = await fixture({
     scan: {
       mode: "deep",
+      cyber_access_program: "daybreak_blue",
       scope: { paths: ["src"] },
       deep: { workers: 8, stop_after_consecutive_errors: 2 },
     },
@@ -1296,7 +1364,6 @@ test("dry-run uses the real SDK without initializing its runtime and reports pro
     model: "gpt-5.6-terra",
     reasoningEffort: "medium",
     target: { kind: "paths", paths: ["src"] },
-    configuredParentSessionThreadLimit: 2,
     workers: 8,
     subagents: 0,
     stopAfterNoNew: 5,
@@ -1304,6 +1371,7 @@ test("dry-run uses the real SDK without initializing its runtime and reports pro
     maxDiscoveryRuns: 40,
     maxTimeHours: 96,
     maxTimeMinutes: 5760,
+    timeLimitNote: expect.stringMatching(/stops discovery.*merging/i),
     projectConfig: {
       path: input.config,
       sources: {
@@ -1319,15 +1387,39 @@ test("dry-run uses the real SDK without initializing its runtime and reports pro
       },
     },
     failOnSeverity: "high",
+    cyberAccessProgram: "daybreak_blue",
   });
+});
+
+test("Standard dry runs report the thread limit after profile selection", async () => {
+  const input = await fixture({});
+  const limit = "features.multi_agent_v2.max_concurrent_threads_per_session";
+  const root = ["--codex", `${limit}=1`];
+  const direct = await dryRun(input, root);
+  const selected = await dryRun(input, [
+    ...root,
+    "--codex",
+    'profile="review"',
+    "--codex",
+    `profiles.review.${limit}=3`,
+  ]);
+  expect(direct.configuredParentSessionThreadLimit).toBe(1);
+  expect(selected.configuredParentSessionThreadLimit).toBe(3);
+  expect(await dryRun(input, ["--mode", "deep", ...root])).not.toHaveProperty(
+    "configuredParentSessionThreadLimit",
+  );
 });
 
 test("reports a fractional standard time limit only when provided", async () => {
   const input = await fixture({});
-  expect(await dryRun(input)).not.toHaveProperty("maxTimeMinutes");
+  const plan = await dryRun(input);
+  expect(plan).not.toHaveProperty("maxTimeMinutes");
+  expect(plan).not.toHaveProperty("timeLimitNote");
+  expect(plan).not.toHaveProperty("cyberAccessProgram");
   expect(await dryRun(input, ["--max-time", "2.5"])).toMatchObject({
     mode: "standard",
     maxTimeMinutes: 2.5,
+    timeLimitNote: expect.stringMatching(/advisory.*investigations/i),
   });
 });
 
