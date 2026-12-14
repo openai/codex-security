@@ -3154,6 +3154,12 @@ export async function main(
     });
     return result;
   };
+  const hasIndexedSessions = (scan: ScanLogSource) =>
+    Boolean(
+      scan.rolloutSessions?.length ||
+      scan.threadIds?.length ||
+      scan.executionThreadIds?.length,
+    );
   const showHistoryNavigation = async (
     scan: ScanLogSource,
     format: string,
@@ -3165,12 +3171,7 @@ export async function main(
         printScanReference(
           scan,
           errorOutput,
-          Boolean(
-            scan.continuationThreadId ||
-            scan.rolloutSessions?.length ||
-            scan.threadIds?.length ||
-            scan.executionThreadIds?.length,
-          ),
+          Boolean(scan.continuationThreadId) || hasIndexedSessions(scan),
           selection,
         );
       } catch {
@@ -3501,11 +3502,7 @@ export async function main(
               ],
               {
                 rolloutSessions: scan.rolloutSessions,
-                allowMissingRoot: Boolean(
-                  scan.threadIds?.length ||
-                  scan.executionThreadIds?.length ||
-                  scan.rolloutSessions?.length,
-                ),
+                allowMissingRoot: hasIndexedSessions(scan),
               },
             );
             if (logs.sessions.length === 0)

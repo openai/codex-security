@@ -3183,10 +3183,9 @@ export class CodexSecurity {
         readScanBudgetUsage(
           (args) =>
             workbench(
-              {
-                ...workbenchOptions,
-                signal: signal.aborted ? undefined : signal,
-              },
+              signal.aborted
+                ? { ...workbenchOptions, signal: undefined }
+                : workbenchOptions,
               args,
             ),
           scanId,

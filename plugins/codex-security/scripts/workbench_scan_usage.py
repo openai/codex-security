@@ -401,14 +401,14 @@ def collect_scan_usage(
     validators = []
     if json.loads(scan["recipe_json"] or "{}").get("validationMode") == "custom":
         # Custom validation creates independent threads alongside the coordinator.
-        validators.extend(
-            row[0]
-            for row in connection.execute(
+        validators = [
+            validator
+            for (validator,) in connection.execute(
                 "SELECT thread_id FROM scan_rollout_sessions WHERE scan_id = ? AND recorded = 1",
                 (scan["id"],),
             )
-            if row[0] not in owners
-        )
+            if validator not in owners
+        ]
         if thread_id and validation_thread_id and validation_thread_id not in validators:
             save_scan_sessions(
                 connection, scan["id"], {validation_thread_id: (None, True)}, owner=thread_id
@@ -1159,11 +1159,10 @@ def _read_rollout_usage(
                     warnings.add("thread_identity_mismatch")
                     return result
                 recorded_parent = _session_parent_thread_id(payload)
+                if session.parent_thread_id not in (None, recorded_parent):
+                    warnings.add("thread_identity_mismatch")
+                    return result
                 result.parent_thread_id = recorded_parent
-                if session.parent_thread_id is not None:
-                    if recorded_parent != session.parent_thread_id:
-                        warnings.add("thread_identity_mismatch")
-                        return result
                 boundary_reached = (
                     session.parent_thread_id is None
                     and not recorded_parent
