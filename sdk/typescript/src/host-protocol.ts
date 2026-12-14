@@ -107,9 +107,11 @@ export async function runHostProtocol(
     completed = true;
     resolveCompletion(code);
   };
-  const stopOutput = (code: number) => {
+  const outputBlocked = () =>
+    stream && (stream.writableLength > 0 || stream.writableNeedDrain);
+  const stopOutput = () => {
     if (completed) return;
-    complete(code);
+    complete(2);
     stream?.destroy();
   };
   const lines = createInterface({
@@ -153,7 +155,7 @@ export async function runHostProtocol(
   ) => {
     if (completed) return;
     if (terminalCode !== undefined) {
-      if (!canWrite) stopOutput(2);
+      if (!canWrite) stopOutput();
       return;
     }
     terminalCode = 2;
@@ -162,13 +164,7 @@ export async function runHostProtocol(
     pending = undefined;
     // A peer that stopped reading cannot receive an error. Unblock both the
     // request write and completion instead of waiting for a write callback.
-    if (
-      !canWrite ||
-      (stream && (stream.writableLength > 0 || stream.writableNeedDrain))
-    ) {
-      stopOutput(2);
-      return;
-    }
+    if (!canWrite || outputBlocked()) return stopOutput();
     void send({
       jsonrpc: "2.0",
       id: runId ?? null,
@@ -187,18 +183,16 @@ export async function runHostProtocol(
   const outputError = (error: Error) => fail(-32000, error.message, false);
   const outputClosed = () => outputError(new Error("Host output is closed."));
   const interrupted = () => {
-    if (terminalCode !== undefined) stopOutput(2);
+    if (terminalCode !== undefined) stopOutput();
     else fail(-32800, `${operation.label} canceled.`);
   };
   const canceled = () => {
     if (
       !operation.awaitCancellationReceipt ||
       terminalCode !== undefined ||
-      (stream && (stream.writableLength > 0 || stream.writableNeedDrain))
-    ) {
-      interrupted();
-      return;
-    }
+      outputBlocked()
+    )
+      return interrupted();
     if (controller.signal.aborted) return;
     controller.abort(new Error(`${operation.label} canceled.`));
     if (pending)

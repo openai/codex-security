@@ -154,6 +154,8 @@ test.each(["cancel", "disconnect"])(
 );
 
 test("Node CLI exits with a transport failure when its reader closes before a successful result", async () => {
+  // The protocol-only children can skip loading the CLI and its dependencies.
+  await buildNodeModule(join(import.meta.dirname, "../src/cli.ts"), directory);
   await using host = launch("cli", "dedupe", "--records");
   const params = { version: 1, observations: [], candidateRelationships: [] };
   const closed = once(host.child.stdout, "close");

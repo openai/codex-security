@@ -2,11 +2,11 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { Writable } from "node:stream";
 import { setImmediate as nextTurn } from "node:timers/promises";
-import { main } from "../../src/cli.js";
 import { runHostProtocol } from "../../src/host-protocol.js";
 
 const scenario = process.argv[2];
 if (scenario === "cli") {
+  const { main } = await import(new URL("cli.js", import.meta.url).href);
   await main(process.argv.slice(3));
 } else if (scenario === "output") {
   const state = process.argv[3];
