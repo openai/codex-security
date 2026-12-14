@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { copyFile, readFile, symlink, writeFile } from "node:fs/promises";
+import { cp, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { updateTestTimings } from "../scripts/update-test-timings.mts";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
@@ -33,15 +33,18 @@ test("refreshes one platform from all supplied reports and preserves the snapsho
   const path = (file: string) => join(fixture.path, file);
   const script = "update-test-timings.mts";
   const sdk = join(import.meta.dir, "..");
-  await copyFile(join(sdk, "scripts", script), path(script));
+  for (const name of [script, "is-main.mjs"])
+    await cp(join(sdk, "scripts", name), join(path("scripts"), name));
+  await symlink(path("scripts"), path("current"), "junction");
   await symlink(join(sdk, "node_modules"), path("node_modules"), "junction");
-  const snapshot = path("test-timings.json");
+  const snapshot = join(path("scripts"), "test-timings.json");
   await writeFile(snapshot, JSON.stringify(windows));
   const files = reports.map((_, index) => path(`${index}.xml`));
   for (const [index, text] of reports.entries())
     await writeFile(files[index]!, text);
+  const entry = join(path("current"), script);
   const run = (...args: string[]) =>
-    runCommand("node", ["--experimental-strip-types", path(script), ...args]);
+    runCommand("node", ["--experimental-strip-types", entry, ...args]);
   const { status, stderr } = await run("linux", ...files);
   expect(status, stderr).toBe(0);
   const updated = await readFile(snapshot, "utf8");

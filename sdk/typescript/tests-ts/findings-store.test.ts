@@ -1,12 +1,14 @@
 import { readJson } from "./support/json.js";
 import { Database } from "bun:sqlite";
-import { join } from "node:path";
+import { mkdir } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { afterEach, expect, mock, test } from "bun:test";
 import type { Finding, FindingsDocument } from "../src/models.js";
-import { resolvePluginPython, runCodexCommand } from "../src/runtime.js";
+import { resolvePluginPython } from "../src/runtime.js";
 import { SqliteFindingsStore } from "../src/server/sqlite-store.js";
 import type { EmbeddedFinding } from "../src/server/storage.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
+import { execNodePython } from "./support/python-probe.js";
 
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
@@ -55,37 +57,39 @@ async function fixture() {
   return { environment, store: new SqliteFindingsStore(environment) };
 }
 
-async function database(
-  environment: NodeJS.ProcessEnv,
-  script: string,
-  input?: unknown,
-): Promise<unknown> {
-  const python = await resolvePluginPython({ environment });
-  const result = await runCodexCommand(
-    { command: python },
-    [
-      "-I",
-      "-B",
-      "-X",
-      "utf8",
-      "-c",
-      `import json, sqlite3, sys
-from pathlib import Path
+const openFixture = `import json, sqlite3, sys
 sys.path.insert(0, sys.argv[2])
-path = Path(sys.argv[1])
-path.parent.mkdir(parents=True, exist_ok=True)
-db = sqlite3.connect(path)
+db = sqlite3.connect(sys.argv[1])
 db.row_factory = sqlite3.Row
-${script}
-`,
-      join(environment["CODEX_SECURITY_STATE_DIR"]!, "workbench.sqlite3"),
-      join(PLUGIN_ROOT, "scripts"),
-    ],
-    environment,
-    input === undefined ? undefined : JSON.stringify(input),
-  );
-  expect(result.success, result.stderr).toBe(true);
-  return JSON.parse(result.stdout);
+finding = json.load(sys.stdin)
+`;
+const indexFinding = `from workbench_finding_index import index_findings
+with db:
+    index_findings(db, "scan", {"findings": [finding]}, "2026-01-02T00:00:00Z")
+`;
+const seedLegacyFinding = `from workbench_schema import MIGRATIONS, apply_migrations
+timestamp = "2026-01-01T00:00:00Z"
+apply_migrations(db, tuple(m for m in MIGRATIONS if m[0] <= 32), lambda: timestamp, lambda _: None)
+with db:
+    db.execute("INSERT INTO workspaces (id, created_at, updated_at) VALUES ('workspace', ?, ?)", (timestamp, timestamp))
+    db.execute("INSERT INTO security_targets (id, current_path, display_name, created_at, updated_at) VALUES ('repository-history', '/synthetic/repository', 'Synthetic repository', ?, ?)", (timestamp, timestamp))
+    db.execute("INSERT INTO scans (id, workspace_id, target_id, target_path, target_revision, scope, mode, scan_dir, status, phase, started_at, created_at, updated_at) VALUES ('scan', 'workspace', 'repository-history', '/synthetic/repository', 'revision', '.', 'standard', '/synthetic/output', 'complete', 'reporting', ?, ?, ?)", (timestamp, timestamp, timestamp))
+    db.execute("INSERT INTO findings (id, fingerprint, rule_id, identity_anchor, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)", (finding["findingId"], finding["fingerprints"]["primary"], finding["ruleId"], finding["identity"]["anchor"], timestamp, timestamp))
+    db.execute("INSERT INTO finding_occurrences (id, finding_id, scan_id, title, summary, severity, confidence, remediation, details_json, created_at) VALUES (?, ?, 'scan', ?, ?, ?, ?, ?, ?, ?)", (finding["occurrenceId"], finding["findingId"], finding["title"], finding["summary"], finding["severity"]["level"], finding["confidence"]["level"], finding["remediation"], json.dumps(finding), timestamp))
+`;
+
+async function pythonFixture(environment: NodeJS.ProcessEnv) {
+  const python = await resolvePluginPython({ environment });
+  const databasePath = databaseFile(environment);
+  const scripts = join(PLUGIN_ROOT, "scripts");
+  await mkdir(dirname(databasePath));
+  return (script: string, finding: Finding) =>
+    execNodePython(
+      python,
+      ["-X", "utf8", "-c", openFixture + script, databasePath, scripts],
+      environment,
+      JSON.stringify(finding),
+    );
 }
 
 test("concurrent initialization failures are retryable, and a command failure keeps the resolved database", async () => {
@@ -214,42 +218,30 @@ test("top 50 ties are stable across shared repository memberships", async () => 
 test("migrates existing complete scan findings and invalidates stale embeddings on CLI updates", async () => {
   const { store, environment } = await fixture();
   const original = finding();
-  await database(
-    environment,
-    `from workbench_schema import MIGRATIONS, apply_migrations
-finding = json.load(sys.stdin)
-timestamp = "2026-01-01T00:00:00Z"
-apply_migrations(db, tuple(m for m in MIGRATIONS if m[0] <= 32), lambda: timestamp, lambda _: None)
-with db:
-    db.execute("INSERT INTO workspaces (id, created_at, updated_at) VALUES ('workspace', ?, ?)", (timestamp, timestamp))
-    db.execute("INSERT INTO security_targets (id, current_path, display_name, created_at, updated_at) VALUES ('repository-history', '/synthetic/repository', 'Synthetic repository', ?, ?)", (timestamp, timestamp))
-    db.execute("INSERT INTO scans (id, workspace_id, target_id, target_path, target_revision, scope, mode, scan_dir, status, phase, started_at, created_at, updated_at) VALUES ('scan', 'workspace', 'repository-history', '/synthetic/repository', 'revision', '.', 'standard', '/synthetic/output', 'complete', 'reporting', ?, ?, ?)", (timestamp, timestamp, timestamp))
-    db.execute("INSERT INTO findings (id, fingerprint, rule_id, identity_anchor, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)", (finding["findingId"], finding["fingerprints"]["primary"], finding["ruleId"], finding["identity"]["anchor"], timestamp, timestamp))
-    db.execute("INSERT INTO finding_occurrences (id, finding_id, scan_id, title, summary, severity, confidence, remediation, details_json, created_at) VALUES (?, ?, 'scan', ?, ?, ?, ?, ?, ?, ?)", (finding["occurrenceId"], finding["findingId"], finding["title"], finding["summary"], finding["severity"]["level"], finding["confidence"]["level"], finding["remediation"], json.dumps(finding), timestamp))
-print("null")`,
-    original,
-  );
+  const run = await pythonFixture(environment);
+  run(seedLegacyFinding, original);
   await store.initialize();
   expect((await store.list({ limit: 50, offset: 0 })).findings).toEqual([
     original,
   ]);
-  expect(
-    await database(
-      environment,
-      "print(json.dumps([list(row) for row in db.execute('SELECT repository_id, finding_id FROM finding_repositories')]))",
-    ),
-  ).toEqual([["repository-history", original.findingId]]);
+  // macOS SQLite needs a writable handle to open the migrated WAL database.
+  using db = new Database(databaseFile(environment));
+  const repositories = db.query(
+    "SELECT repository_id, finding_id FROM finding_repositories ORDER BY finding_id",
+  );
+  expect(repositories.values()).toEqual([
+    ["repository-history", original.findingId],
+  ]);
   await store.insert([
     { finding: original, embedding: { model: "synthetic", vector: [1, 0] } },
   ]);
 
-  const update = `from workbench_finding_index import index_findings
-with db:
-    index_findings(db, "scan", {"findings": [json.load(sys.stdin)]}, "2026-01-02T00:00:00Z")
-print(db.execute("SELECT COUNT(*) FROM finding_embeddings").fetchone()[0])`;
-  expect(await database(environment, update, original)).toBe(1);
+  const embeddings = db.query("SELECT finding_id FROM finding_embeddings");
+  run(indexFinding, original);
+  expect(embeddings.values()).toEqual([[original.findingId]]);
   const changed = { ...original, summary: "A newer scan updated this finding" };
-  expect(await database(environment, update, changed)).toBe(0);
+  run(indexFinding, changed);
+  expect(embeddings.values()).toEqual([]);
   await expect(
     store.findPotentialDuplicates(original.findingId, {
       allRepositories: true,
@@ -258,13 +250,8 @@ print(db.execute("SELECT COUNT(*) FROM finding_embeddings").fetchone()[0])`;
   expect((await store.list({ limit: 50, offset: 0 })).findings).toEqual([
     changed,
   ]);
-  await database(environment, update, finding(2));
-  expect(
-    await database(
-      environment,
-      "print(json.dumps([list(row) for row in db.execute('SELECT repository_id, finding_id FROM finding_repositories ORDER BY finding_id')]))",
-    ),
-  ).toEqual([
+  run(indexFinding, finding(2));
+  expect(repositories.values()).toEqual([
     ["repository-history", original.findingId],
     ["repository-history", finding(2).findingId],
   ]);

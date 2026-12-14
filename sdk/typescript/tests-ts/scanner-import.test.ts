@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import {
   hasSarifExternalPropertyReferences,
+  parseJsonOrJsonl,
   readScannerJson,
   readScannerText,
   relativePath,
@@ -48,14 +49,15 @@ test("distinguishes unreadable bytes from decoding and JSON errors", async () =>
     message: expect.stringContaining(`not valid UTF-8. ${decoding}`),
     cause: expect.any(TypeError),
   });
-  await writeFile(path, "{");
+  const report = '{\n  "findings": [\n    {"id": }\n  ]\n}';
+  const message = parserMessage(() => JSON.parse(report));
+  await writeFile(path, report);
   await expect(readScannerJson(path)).rejects.toMatchObject({
     name: "CodexSecurityError",
-    message: expect.stringContaining(
-      `could not be parsed. ${parserMessage(() => JSON.parse("{"))}`,
-    ),
+    message: expect.stringContaining(`could not be parsed. ${message}`),
     cause: expect.any(SyntaxError),
   });
+  expect(() => parseJsonOrJsonl(report)).toThrow(message);
 });
 
 test("only Semgrep scanner execution warnings indicate a scan failure", () => {
@@ -93,26 +95,39 @@ test("SARIF resolves extension descriptors by index, ID and GUID before applying
     guid,
     defaultConfiguration: { level: "error" },
   };
+  const name = "coverage-pack";
+  const driver = { name: "scanner", notifications: [{ id: descriptor.id }] };
   const tool = {
-    extensions: [{ guid: componentGuid, notifications: [descriptor] }],
+    driver,
+    extensions: [{ name, guid: componentGuid, notifications: [descriptor] }],
   };
   const toolComponent = { guid: componentGuid.toUpperCase() };
   const notice = { message: { text: "missing coverage" } };
   const invocation = (ref: object, level?: string) => ({
     executionSuccessful: true,
     toolConfigurationNotifications: [
-      { ...notice, level, descriptor: { ...ref, toolComponent } },
+      { ...notice, level, descriptor: { toolComponent, ...ref } },
     ],
   });
   for (const ref of [
     { index: 0 },
     { id: "coverage" },
     { guid: guid.toUpperCase() },
+    { index: 0, toolComponent: { index: 0, name } },
   ])
     expect(() =>
       validateSarifRun({ tool, invocations: [invocation(ref)] }, "Snyk"),
     ).toThrow("missing coverage");
-  const ref = { index: 0, toolComponent: { index: 0 } };
+  const named = (level?: string) => {
+    const entry = invocation(
+      { id: descriptor.id, toolComponent: { name } },
+      level,
+    );
+    validateSarifRun({ tool, invocations: [entry] }, "Snyk");
+  };
+  expect(() => named()).toThrow("component name");
+  named("warning");
+  const ref = { index: 0, toolComponent: { index: 0, name } };
   const configuration = { level: "warning" };
   const check = (level?: string) => {
     const converted = {
@@ -122,6 +137,12 @@ test("SARIF resolves extension descriptors by index, ID and GUID before applying
     validateSarifRun({ conversion: { tool, invocation: converted } }, "Snyk");
   };
   check();
+  ref.toolComponent.name = driver.name;
+  expect(() => check()).toThrow("component name");
+  check("warning");
+  ref.toolComponent.name = name;
+  driver.name = name;
+  named();
   expect(() => check("error")).toThrow("missing coverage");
   configuration.level = "error";
   descriptor.defaultConfiguration.level = "note";

@@ -9,14 +9,39 @@ export function safeSourcePath(value: unknown): value is string {
     value.split('/').every((part) => part !== '..');
 }
 
-/** Keep source references safe for publication without duplicating the CLI's SARIF contract. */
-export function assertSafeSarif(value: unknown): void {
+// For valid JSON each colon outside a string corresponds to one object member.
+// JSON.parse collapses duplicate keys, so the parsed tree would have fewer.
+function memberCount(source: string): number {
+  let count = 0;
+  let quoted = false;
+  for (let i = 0; i < source.length; i++) {
+    if (quoted && source[i] === '\\') i++;
+    else if (source[i] === '"') quoted = !quoted;
+    else if (!quoted && source[i] === ':') count++;
+  }
+  return count;
+}
+
+function isSarifReport(value: unknown): value is {runs: Record<string, unknown>[]} {
+  return isRecord(value) && value.version === '2.1.0' && Array.isArray(value.runs) && value.runs.length > 0 &&
+    value.runs.every(run => isRecord(run) && isRecord(run.tool) && isRecord(run.tool.driver) &&
+      typeof run.tool.driver.name === 'string' && run.tool.driver.name.length > 0);
+}
+
+/** Check the upload envelope and references without duplicating the CLI's SARIF contract. */
+export function parseSarif(bytes: Buffer) {
+  const source = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true}).decode(bytes);
+  const value: unknown = JSON.parse(source);
+  if (!isSarifReport(value)) throw new Error('Invalid SARIF report.');
+
+  let members = 0;
   const pending: unknown[] = [value];
   while (pending.length) {
     const item = pending.pop();
     if (Array.isArray(item)) { for (const child of item) pending.push(child); }
     else if (isRecord(item)) {
       for (const [key, child] of Object.entries(item)) {
+        members++;
         if (key === 'externalPropertyFileReferences' || key === 'originalUriBaseIds')
           throw new Error('External SARIF references are unsupported.');
         if (key === 'artifactLocation') {
@@ -28,4 +53,6 @@ export function assertSafeSarif(value: unknown): void {
       }
     }
   }
+  if (members !== memberCount(source)) throw new Error('Duplicate SARIF object member.');
+  return value;
 }

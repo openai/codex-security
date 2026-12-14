@@ -9,6 +9,21 @@ const canvas={width:800,height:500};
 const caption=(id,text,anchor,extra={})=>({id,kind:'edge',text,anchor,priority:3,size:13,weight:400,widths:[180,140,100],...extra});
 const plain=v=>JSON.parse(JSON.stringify(v));
 
+test('long node identifiers fit inside the diagram without changing the model',()=>{
+ const title='Workspace.Record.'.repeat(25);
+ const node={x:0,y:0,w:120,h:90,title,subtitle:title};
+ const {rows,overflow}=L.nodeRows(node,null);
+ assert.equal(overflow,false);
+ assert.ok(rows.every(row=>row.text.endsWith('…') && row.w<=100));
+ assert.equal(node.title,title);
+});
+
+test('ellipses preserve complete grapheme clusters',()=>{
+ const node={x:0,y:0,w:75,h:90,title:'👩‍💻'.repeat(5)};
+ const {rows}=L.nodeRows(node,null);
+ assert.equal(rows[0].text,'👩‍💻…');
+});
+
 function assertSeparate(a, b) {
  assert.ok(a.x+a.w <= b.x || b.x+b.w <= a.x || a.y+a.h <= b.y || b.y+b.h <= a.y);
 }

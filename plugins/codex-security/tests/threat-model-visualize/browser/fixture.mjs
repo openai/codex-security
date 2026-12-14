@@ -1,6 +1,6 @@
 // Synthetic assessment shared by the browser smoke test and manual browser QA.
 export function fixture() {
-  const quote = 'The gateway can send requests to either service. Its audit hook has not been validated.';
+  const quote = 'The gateway filters requests to the primary service and can send requests to either service. Its audit hook has not been validated.';
   const model = {
     brand: 'Synthetic browser fixture', title: 'Request map', subtitle: 'Export smoke test',
     snapshotLabel: 'Synthetic', mapTitle: 'Request flow', mapDescription: 'Two documented routes',
@@ -28,6 +28,12 @@ export function fixture() {
         {id: 'alternate-route', label: 'Alternate service flow', edges: ['request', 'alternate-flow'], evidence: ['assessment']},
       ],
       controls: [{
+        id: 'filter', kind: 'existing', title: 'Filter', description: 'The gateway filters requests.',
+        nodes: ['gateway'], routeIds: ['primary-route'], evidence: ['assessment'],
+        effect: {outcome: 'blocks', traffic: 'continues', basis: 'declared', step: 1, edge: 'request',
+          label: 'Filter', reason: 'The gateway removes sensitive values.', conditions: 'Filtering is enabled.',
+          residual: 'Requests continue.', marker: {at: .5, x: 170, y: 25, w: 208}},
+      }, {
         id: 'audit', kind: 'existing', title: 'Audit hook', description: 'The assessment describes a detection hook.',
         nodes: ['gateway'], routeIds: ['alternate-route'], evidence: ['assessment'],
         // No map marker: the export footer must carry the evidence qualification itself.
