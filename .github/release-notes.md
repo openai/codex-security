@@ -71,6 +71,7 @@
 - identify replaced checkout parents on Windows ([#3607](https://github.com/openai/codex-security/pull/3607))
 - explain Deep Scan cost-limit disk output in dry runs ([#3609](https://github.com/openai/codex-security/pull/3609))
 - ignore repository paths inside POSIX shell comments ([#3722](https://github.com/openai/codex-security/pull/3722))
+- recognize mixed-case shell flags around -c ([#3774](https://github.com/openai/codex-security/pull/3774))
 
 </details>
 
