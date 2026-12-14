@@ -318,3 +318,22 @@ test("canceling an upload closes the active server and deletes its attached logs
   await expect(pending).rejects.toBe(reason);
   expect((await receipt()).logs).toHaveLength(1);
 });
+
+test("feedback checks the same mixed-case home as login and rejects invalid preferences", async () => {
+  const { environment, options } = await setup();
+  const { CODEX_HOME, ...rest } = environment;
+  await mkdir(CODEX_HOME);
+  const send = () =>
+    sendFeedback(
+      { ...options, environment: { ...rest, Codex_Home: CODEX_HOME } },
+      throwing("Must not start Codex"),
+    );
+  await writeFile(join(CODEX_HOME, "config.toml"), "feedback.enabled=false");
+  await expect(send()).rejects.toThrow("disabled by configuration");
+  await writeFile(join(CODEX_HOME, "config.toml"), 'feedback.enabled="false"');
+  await expect(send()).rejects.toThrow("must be a boolean");
+  for (const config of ["feedback = false", "feedback = 2026-01-01"]) {
+    await writeFile(join(CODEX_HOME, "config.toml"), config);
+    await expect(send()).rejects.toThrow("feedback.enabled = false");
+  }
+});

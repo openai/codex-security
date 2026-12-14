@@ -1,6 +1,7 @@
 import { promises as fs } from "node:fs";
 import { dirname, join } from "node:path";
 import { requireArtifactRoot } from "../artifact-io.js";
+import { isRecord } from "../record.js";
 import { normalizeTokenUsage, type ScanTokenUsage } from "../token-usage.js";
 import { writeJsonAtomic } from "./artifacts.js";
 import type { DeepScanWorkerKind } from "./types.js";
@@ -55,16 +56,9 @@ export function workerTokenUsage(
   value: unknown,
   cacheWritesMayBeDefaulted = false,
 ): WorkerTokenUsage | null {
-  if (value === null || typeof value !== "object") return null;
-  const normalized = normalizeTokenUsage(value as Record<string, unknown>);
-  if (!normalized) return null;
-  const { cache_write_input_tokens_reported: reported, ...counts } = normalized;
-  if (
-    reported === false ||
-    (cacheWritesMayBeDefaulted && counts.cache_write_input_tokens === 0)
-  )
-    return { ...counts, cache_write_input_tokens_reported: false };
-  return counts;
+  return isRecord(value)
+    ? normalizeTokenUsage(value, cacheWritesMayBeDefaulted)
+    : null;
 }
 
 export async function writeWorkerUsageReceipt(

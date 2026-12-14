@@ -51,6 +51,25 @@ export function scanProgressCount(progress: ScanProgress): {
   };
 }
 
+export function formatScanProgressCount(
+  progress: ScanProgress,
+  style: "phase" | "status" | "component",
+): string {
+  const { label, completed, total } = scanProgressCount(progress);
+  const totalText = total.toLocaleString("en-US");
+  if (label === "files" && completed === 0) {
+    if (style === "component")
+      return total === 0 ? "0 files" : `—/${totalText} files`;
+    return style === "phase"
+      ? `${totalText} ${total === 1 ? "file" : "files"} inventoried`
+      : `File inventory: ${totalText}`;
+  }
+  const ratio = `${completed.toLocaleString("en-US")}/${totalText}`;
+  return style !== "status"
+    ? `${ratio} ${label}`
+    : `${label === "reviews" ? "Reviews" : "Files"}: ${ratio}`;
+}
+
 export function scanPhaseLabel(value: ScanWorkerPhase | ScanPhase): string {
   return {
     preflight: "preflight",

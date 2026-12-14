@@ -22,14 +22,14 @@ DEFAULT_STOP_AFTER_CONSECUTIVE_ERRORS = DEFAULTS["stopAfterConsecutiveErrors"]
 DEFAULT_MAX_DISCOVERY_RUNS = DEFAULTS["maxDiscoveryRuns"]
 DEFAULT_MAX_TIME_HOURS = DEFAULTS["maxTimeHours"]
 MAX_TIME_HOURS = 96
-CONFIG_FIELDS = {
+COUNT_FIELDS = {
     "workers": "workers",
     "subagents": "subagents",
     "stopAfterNoNew": "stop_after_no_new",
     "stopAfterConsecutiveErrors": "stop_after_consecutive_errors",
     "maxDiscoveryRuns": "max_discovery_runs",
-    "maxTimeHours": "max_time_hours",
 }
+CONFIG_FIELDS = {**COUNT_FIELDS, "maxTimeHours": "max_time_hours"}
 CONFIG_KEYS = set(CONFIG_FIELDS.values())
 
 
@@ -65,9 +65,8 @@ def resolve_deep_scan_setup(
         raise SystemExit("Available parallelism must be a positive integer.")
     if snapshot is not None:
         saved = json.loads(snapshot)
-        for name, key in CONFIG_FIELDS.items():
-            if name != "maxTimeHours":
-                require_count(saved["settings"].get(name), key)
+        for name, key in COUNT_FIELDS.items():
+            require_count(saved["settings"].get(name), key)
         return saved
 
     project = json.loads(project_json) if project_json is not None else None
@@ -130,7 +129,7 @@ def require_count(value: object, key: str) -> int:
     if isinstance(value, float) and value.is_integer():
         value = int(value)
     minimum = 0 if key == "subagents" else 1
-    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+    if type(value) is not int or value < minimum:
         qualifier = "non-negative" if minimum == 0 else "positive"
         raise SystemExit(f"deep_scan.{key} must be a {qualifier} integer.")
     maximum = 2**53 - 1
