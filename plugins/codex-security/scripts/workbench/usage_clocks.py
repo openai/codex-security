@@ -578,6 +578,8 @@ class LegacyUsage:
 
     at: datetime | None
     receipts: dict[str, WorkerReceipt] = field(default_factory=dict)
+    # An earlier count contributes to the subtotal but cannot explain the saved time.
+    earlier: dict[str, dict[str, int]] = field(default_factory=dict)
     snapshots: dict[str, dict[str, int]] = field(default_factory=dict)
 
     @cached_property
@@ -602,11 +604,12 @@ class LegacyUsage:
             return
         counts = rollout.tokens.copy()
         _add_token_usage(counts, responses if responses is not None else snapshots)
+        if responses is None:
+            rollout.apply_cumulative_zero(counts)
         if at == self.at:
-            if responses is None:
-                rollout.apply_cumulative_zero(counts)
             self.snapshots[f"thread:{thread}"] = counts
         else:
+            self.earlier[f"thread:{thread}"] = counts
             key = thread, _breakdown(counts)
             if key in self.matches and self.matches[key] is None:
                 self.matches[key] = at
@@ -711,18 +714,22 @@ def _legacy_receipt_clocks(
             for thread, (counts, _) in best.items():
                 key = f"thread:{thread}"
                 event = events.get(key)
-                if event is None:
+                if key == winner:
+                    # The SDK supplied this worker's saved count, even if a
+                    # later native report has since replaced it.
+                    reported = counts
+                elif event is None:
                     break
-                reported = event.counts
-                if event.at and _timestamp_ns(event.at) > _timestamp_ns(updated_at):
-                    if key not in legacy.snapshots:
+                elif event.at and _timestamp_ns(event.at) > _timestamp_ns(updated_at):
+                    prior_count = legacy.snapshots.get(key) or legacy.earlier.get(key)
+                    if prior_count is None:
                         break
-                    reported = legacy.snapshots[key]
-                if (
-                    key != winner
-                    and (key in at_saved_time or key in legacy.snapshots)
-                    and _breakdown(reported) != _breakdown(counts)
-                ):
+                    reported = prior_count
+                else:
+                    reported = event.counts
+                if (key in at_saved_time or key in legacy.snapshots) and _breakdown(
+                    reported
+                ) != _breakdown(counts):
                     different_split = True
                 _add_token_usage(replay, reported)
                 replay["threadCount"] += 1
