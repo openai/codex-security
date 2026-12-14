@@ -54,7 +54,7 @@ async function document(name: string, contents: string | Uint8Array) {
 }
 
 function docxBody(body: string, utf16Order?: "LE" | "BE"): Uint8Array {
-  const xml = `<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${body}</w:body></w:document>`;
+  const xml = `<?xml version="1.0"?>\n<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${body}</w:body></w:document>\n`;
   const bytes = utf16Order
     ? Buffer.from("\uFEFF" + xml, "utf16le")
     : Buffer.from(xml);
