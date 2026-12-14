@@ -565,6 +565,8 @@ def _legacy_receipt_clocks(
     workers: Mapping[str, Any],
     updated_at: str,
     events: RolloutEvents,
+    *,
+    complete_coverage: bool,
 ) -> RolloutEvents | None:
     """Return native read times to keep, or None if the saved time is still needed."""
     # Earlier collectors left omitted writes unknown even on fully cached inputs.
@@ -593,8 +595,13 @@ def _legacy_receipt_clocks(
         if len(best) == 1:
             return {}
 
-        # With several workers a native rollout can have won a tie. Its
-        # unused receipt would still reproduce the same saved subtotal.
+        # Complete coverage required a rollout for every worker. A receipt
+        # with unknown writes could not beat that rollout on a token tie.
+        native_time = complete_coverage and all(
+            counts.get("cacheWriteInputTokensReported") is False
+            for counts, observed in best.values()
+            if observed == latest
+        )
         retained: RolloutEvents = {}
         for thread, (counts, observed) in best.items():
             key = f"thread:{thread}"
@@ -609,11 +616,11 @@ def _legacy_receipt_clocks(
                 continue
             if not _preserves_sdk_count(event.counts, counts):
                 return None
-            # Only a higher minimum fills in writes for the saved read.
-            # An exact match may be this worker's first native report.
-            if (
-                observed == latest
-                and event.counts["cacheWriteInputTokens"] > counts["cacheWriteInputTokens"]
+            # A higher write minimum fills in the saved read. An exact match
+            # can be the first native report if the SDK could have won.
+            if observed == latest and (
+                native_time
+                or event.counts["cacheWriteInputTokens"] > counts["cacheWriteInputTokens"]
             ):
                 retained[key] = event.confirmed(updated_at, None)
         return retained

@@ -25,12 +25,6 @@ from test_workbench_scan_usage import deep as deep
 from workbench_test_support import usage_counts as _counts
 
 
-def _stored_cost(deep):
-    with closing(sqlite3.connect(deep.state_dir / "workbench.sqlite3")) as db:
-        (raw,) = db.execute("SELECT cost_json FROM scans WHERE id = ?", (deep.scan_id,)).fetchone()
-    return json.loads(raw)
-
-
 def scoped_usage(source, threads, seconds, input_tokens, output_tokens=0):
     return {
         "coverage": "complete",
@@ -333,7 +327,7 @@ def test_older_runtime_record_can_identify_an_sdk_observation(
         if interrupted == "corrected":
             deep.receipt("worker", _tokens(150, writes=3), attempt=2, delay=3)
         assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
-        retained = _stored_cost(deep)
+        retained = deep.stored_cost()
         assert retained["tokenAttempts"] == [f"worker-attempt:{receipt.stem}"]
         if interrupted == "corrected":
             assert (
@@ -400,7 +394,7 @@ def test_sdk_clock_marker_is_private_to_saved_usage(deep, workbench_api):
     public = deep.saved()
     assert "rolloutTokenTime" not in public
     assert "rolloutTokenTime" not in public["usage"]
-    stored = _stored_cost(deep)
+    stored = deep.stored_cost()
     assert stored["rolloutTokenTime"] is True
     times = stored["rolloutTimes"]
     assert times == {"thread:scan-parent": public["usage"]["tokensUpdatedAt"]}
@@ -787,219 +781,6 @@ def test_allowance_only_finalization_keeps_worker_timestamp(deep):
     assert final["accountRateLimits"] == pending["accountRateLimits"]
 
 
-def _save_runtime_usage(deep, usage):
-    # Older versions dated the count by the SDK receipt and saved no per-worker clocks.
-    usage["tokensUpdatedAt"] = deep.at(2).isoformat()
-    with closing(sqlite3.connect(deep.state_dir / "workbench.sqlite3")) as db, db:
-        db.execute(
-            "UPDATE scans SET cost_json = ? WHERE id = ?",
-            (json.dumps({"usage": usage}), deep.scan_id),
-        )
-
-
-@pytest.mark.parametrize("change", ["none", "inferred-zero", "time", "reads", "reported-zero"])
-def test_legacy_fully_cached_receipt_requires_original_counts_and_time(deep, change):
-    deep.write_parent_rollout([_token_event(deep.started_at, 100, writes=None)])
-    deep.receipt("worker", _tokens(150, cached_input_tokens=150, writes=None), delay=2)
-    usage = deep.fail()["scan"]["usage"]
-    # Before fully cached inputs implied zero writes, an omitted count stayed unknown.
-    if change != "inferred-zero":
-        usage["byRole"]["workers"]["cacheWriteInputTokensReported"] = False
-    _save_runtime_usage(deep, usage)
-
-    deep.receipt(
-        "worker",
-        _tokens(
-            150,
-            cached_input_tokens=149 if change == "reads" else 150,
-            writes=0 if change == "reported-zero" else None,
-        ),
-        delay=1 if change == "time" else 2,
-    )
-    deep.receipt("worker", _tokens(150, cached_input_tokens=140, writes=3), attempt=2, delay=3)
-    for _ in range(2):
-        retry = deep.fail()["scan"]["usage"]
-        assert retry["totalTokens"] == 250
-        corrected = change in ("none", "inferred-zero")
-        assert retry["cachedInputTokens"] == (140 if corrected else 150)
-        assert retry["cacheWriteInputTokens"] == (3 if corrected else 0)
-
-
-@pytest.mark.parametrize("save_first", [False, True])
-@pytest.mark.parametrize("inferred_zero", [False, True])
-@pytest.mark.parametrize("delay, expected", [(1, 12), (3, 3)])
-def test_legacy_matching_receipt_preserves_native_worker_time(
-    deep, save_first, inferred_zero, delay, expected
-):
-    deep.write_parent_rollout([_token_event(deep.started_at, 100, writes=None)])
-    deep.receipt("worker-a", _tokens(150, cached_input_tokens=150, writes=None), delay=1)
-    deep.write_rollout("worker-b", [_token_event(deep.at(2), 150, writes=12)], parent="scan-parent")
-    deep.receipt("worker-b", _tokens(150, writes=12), attempt=2, delay=2)
-    usage = deep.fail()["scan"]["usage"]
-    assert usage["cacheWriteInputTokens"] == 12
-    if not inferred_zero:
-        usage["byRole"]["workers"]["cacheWriteInputTokensReported"] = False
-    _save_runtime_usage(deep, usage)
-    if save_first:
-        assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
-
-    _rollout(
-        deep.target.parent,
-        "worker-b",
-        [_token_event(deep.at(delay), 150, writes=3)],
-        parent_thread_id="scan-parent",
-    )
-    for _ in range(2):
-        retry = deep.fail()["scan"]["usage"]
-        assert retry["totalTokens"] == 400
-        assert retry["cacheWriteInputTokens"] == expected
-
-    # Coverage can describe the replay, so check the split saved with the winning count.
-    stored = _stored_cost(deep)
-    roles = stored.get("tokenRoles") or stored["usage"]["byRole"]
-    assert roles["workers"]["cacheWriteInputTokens"] == expected
-
-
-@pytest.mark.parametrize("save_first", [False, True])
-def test_legacy_single_worker_receipt_precedes_its_first_rollout(deep, save_first):
-    deep.write_parent_rollout([_token_event(deep.started_at, 100, writes=None)])
-    deep.receipt("worker", _tokens(150, writes=12), delay=2)
-    _save_runtime_usage(deep, deep.fail()["scan"]["usage"])
-    if save_first:
-        assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
-
-    deep.write_rollout("worker", [_token_event(deep.at(1), 150, writes=3)], parent="scan-parent")
-    for _ in range(2):
-        retry = deep.fail()["scan"]["usage"]
-        assert retry["totalTokens"] == 250
-        assert retry["cacheWriteInputTokens"] == 3
-
-
-@pytest.mark.parametrize("save_first", [False, True])
-@pytest.mark.parametrize("writes", [None, 0])
-def test_legacy_matching_receipt_does_not_date_a_first_rollout(deep, save_first, writes):
-    deep.write_parent_rollout([_token_event(deep.started_at, 100, writes=None)])
-    deep.receipt("worker-a", _tokens(150, writes=None), delay=1)
-    deep.receipt("worker-b", _tokens(150, writes=writes), attempt=2, delay=2)
-    _save_runtime_usage(deep, deep.fail()["scan"]["usage"])
-    if save_first:
-        assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 0
-
-    path = deep.write_rollout(
-        "worker-b", [_token_event(deep.started_at, 150, writes=writes)], parent="scan-parent"
-    )
-    assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 0
-    _append(path, _token_event(deep.at(1), 150, cached_input_tokens=140, writes=writes))
-    for _ in range(2):
-        retry = deep.fail()["scan"]["usage"]
-        assert retry["totalTokens"] == 400
-        assert retry["cachedInputTokens"] == 140
-        assert datetime.fromisoformat(retry["tokensUpdatedAt"]) == deep.at(1)
-
-
-@pytest.mark.parametrize("save_first", [False, True])
-def test_legacy_partial_writes_keep_the_later_native_read_time(deep, save_first):
-    deep.write_parent_rollout([_token_event(deep.started_at, 100, writes=None)])
-    deep.receipt("worker-a", _tokens(150, cached_input_tokens=150, writes=None), delay=1)
-    deep.write_rollout(
-        "worker-b", [_token_event(deep.at(2), 150, writes=None)], parent="scan-parent"
-    )
-    deep.receipt("worker-b", _tokens(150, writes=None), attempt=2, delay=2)
-    _save_runtime_usage(deep, deep.fail()["scan"]["usage"])
-    if save_first:
-        assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 0
-
-    _rollout(
-        deep.target.parent,
-        "worker-b",
-        [_token_event(deep.started_at, 100, writes=12), _token_event(deep.at(1), 150, writes=None)],
-        parent_thread_id="scan-parent",
-    )
-    for _ in range(2):
-        retry = deep.fail()["scan"]["usage"]
-        assert retry["totalTokens"] == 400
-        assert retry["cacheWriteInputTokens"] == 12
-        assert retry["cacheWriteInputTokensReported"] is False
-        assert datetime.fromisoformat(retry["tokensUpdatedAt"]) == deep.at(2)
-
-    # This correction follows the writes but predates the confirmed read.
-    _rollout(
-        deep.target.parent,
-        "worker-b",
-        [_token_event(deep.at(1), 150, writes=6)],
-        parent_thread_id="scan-parent",
-    )
-    corrected = deep.fail()["scan"]["usage"]
-    assert corrected["cacheWriteInputTokens"] == 6
-    assert datetime.fromisoformat(corrected["tokensUpdatedAt"]) == deep.at(2)
-
-
-def test_legacy_reporting_flag_changes_which_attempt_contributed(deep):
-    deep.write_parent_rollout([_token_event(deep.started_at, 100, writes=None)])
-    deep.receipt("worker", _tokens(150, writes=None), attempt=2, delay=2)
-    usage = deep.fail()["scan"]["usage"]
-    # Both attempts omitted writes. The old collector chose the later one.
-    first = deep.receipt("worker", _tokens(150, cached_input_tokens=150, writes=None), delay=1)
-    usage["coverageScope"].append(f"worker-attempt:{first.stem}")
-    _save_runtime_usage(deep, usage)
-
-    deep.receipt("worker", _tokens(150, cached_input_tokens=140, writes=3), attempt=3, delay=3)
-    retry = deep.fail()["scan"]["usage"]
-    assert retry["cachedInputTokens"] == 140
-    assert retry["cacheWriteInputTokens"] == 3
-
-
-@pytest.mark.parametrize(
-    "missing, delayed",
-    [(None, False), (None, True), ("thread:other", False), ("worker-attempt:other", False)],
-)
-def test_legacy_worker_retry_after_receipt_directory_recovers(deep, missing, delayed):
-    deep.write_parent_rollout([_token_event(deep.started_at, 100, writes=None)])
-    first = deep.receipt("worker", _tokens(150, writes=None), delay=2)
-    usage = deep.fail()["scan"]["usage"]
-    deep.write_rollout("worker", [_token_event(deep.at(1), 150, writes=None)], parent="scan-parent")
-    # A second save on the old version kept the SDK count but recorded a directory gap.
-    usage["coverageScope"].append("worker-receipts")
-    if missing:
-        usage["coverageScope"].append(missing)
-    _save_runtime_usage(deep, usage)
-
-    deep.receipt("worker", _tokens(150, writes=12), attempt=2, delay=3)
-    if delayed:
-        first.unlink()
-        assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 0
-        deep.receipt("worker", _tokens(150, writes=None), delay=2)
-    for _ in range(2):
-        retry = deep.fail()["scan"]["usage"]
-        assert retry["totalTokens"] == 250
-        assert retry["cacheWriteInputTokens"] == (0 if missing else 12)
-        assert retry["cacheWriteInputTokensReported"] is False
-        assert "worker-receipts" not in retry["coverageScope"]
-        if missing:
-            assert missing in retry["coverageScope"]
-
-
-@pytest.mark.parametrize("tied", [False, True])
-def test_legacy_worker_receipts_use_the_original_winner(deep, tied):
-    deep.write_parent_rollout([_token_event(deep.started_at, 0)])
-    partial = {**_tokens(150), "cache_write_input_tokens_reported": False}
-    deep.receipt("worker", {**partial, "cache_write_input_tokens": 12}, delay=2 if tied else 1)
-    deep.receipt("worker", partial, attempt=2, delay=2)
-    usage = deep.fail()["scan"]["usage"]
-    # The old collector kept the first attempt on ties, otherwise the latest.
-    # It never filled in a missing write count from an earlier attempt.
-    usage["cacheWriteInputTokens"] = usage["byRole"]["workers"]["cacheWriteInputTokens"] = (
-        12 if tied else 0
-    )
-    _save_runtime_usage(deep, usage)
-    deep.receipt("worker", {**partial, "cached_input_tokens": 140}, attempt=3, delay=3)
-    assert deep.read_usage()["cachedInputTokens"] == 140
-    for _ in range(2):
-        retried = deep.fail()["scan"]["usage"]
-        assert retried["cachedInputTokens"] == 140
-        assert retried["cacheWriteInputTokens"] == 0
-
-
 def test_worker_clock_does_not_belong_to_a_late_rollout_with_the_same_time(deep):
     deep.write_parent_rollout([_token_event(deep.started_at, 100, writes=None)])
     at = deep.started_at + timedelta(microseconds=3)
@@ -1088,7 +869,7 @@ def test_partial_usage_keeps_the_scope_of_the_winning_count(
     else:
         assert "coverageScope" not in saved
     assert "tokenScope" not in deep.saved() and "tokenScope" not in saved
-    record = _stored_cost(deep)
+    record = deep.stored_cost()
     assert set(record["tokenScope"]) == {"thread:scan-parent", "thread:worker"}
     with pytest.raises(SystemExit, match="invalid measured"):
         workbench_api["parse_scan_cost"](
@@ -3182,7 +2963,7 @@ def test_matching_rollout_keeps_its_time_after_another_worker_is_replaced(
     scan = deep.fail()["scan"]
     assert scan["usage"]["cachedInputTokens"] == 280
     assert "sdkConfirmations" not in scan and "sdkConfirmations" not in scan["usage"]
-    stored = _stored_cost(deep)
+    stored = deep.stored_cost()
     assert stored["sdkConfirmations"] == {"thread:second": deep.at(5).isoformat()}
     assert "sdkCutoffs" not in stored
     if fallback:

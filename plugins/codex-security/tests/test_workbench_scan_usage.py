@@ -86,6 +86,13 @@ class ScanFixture:
     def saved(self):
         return self.command("get-scan")["scan"]
 
+    def stored_cost(self):
+        with closing(sqlite3.connect(self.state_dir / "workbench.sqlite3")) as db:
+            (raw,) = db.execute(
+                "SELECT cost_json FROM scans WHERE id = ?", (self.scan_id,)
+            ).fetchone()
+        return json.loads(raw)
+
     def complete(self, *arguments):
         options = {"relative_path": "app.py"}
         if self.diff_target:

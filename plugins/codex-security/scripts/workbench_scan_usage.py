@@ -930,7 +930,18 @@ def collect_retry_usage(
     if legacy and attempts and attempts.issubset(receipts):
         updated_at = previous["tokensUpdatedAt"]
         retained = _legacy_receipt_clocks(
-            [receipts[key] for key in sorted(attempts)], roles["workers"], updated_at, events
+            [receipts[key] for key in sorted(attempts)],
+            roles["workers"],
+            updated_at,
+            events,
+            # A later save may have replaced coverage without replacing the count.
+            complete_coverage=(
+                previous.get("coverage") == "complete"
+                and "tokensObservedAt" not in previous
+                and stored.keys().isdisjoint(
+                    {"tokenTimeMissing", "tokenRoles", "tokenThreadCount", "tokenScope"}
+                )
+            ),
         )
         if retained is not None:
             previous = previous.copy()
