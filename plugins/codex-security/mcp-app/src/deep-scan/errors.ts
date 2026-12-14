@@ -47,6 +47,8 @@ function isAccessDenied(reason: string): boolean {
   if (
     body === "Your workspace inference hook blocked this request." ||
     body === "The requested access program is not enabled." ||
+    body ===
+      "The requested Cyber access program is not authorized for this workspace." ||
     body === "The requested access program cannot be used with this model."
   )
     return true;

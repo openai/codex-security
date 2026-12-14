@@ -322,6 +322,12 @@ const scanSchema = { scanId: z.string().uuid() };
 const startDeepScanSchema = {
   confirmedConcurrentScanIds: confirmedConcurrentScanIdsSchema,
   projectConfigPath: projectConfigPathSchema,
+  returnScanIdEarly: z
+    .boolean()
+    .optional()
+    .describe(
+      "With targetPath only, return the scan ID after the coordinator starts or joins. Then wait for the result by scanId in this thread.",
+    ),
   scanId: z
     .string()
     .uuid()
@@ -1044,6 +1050,7 @@ export function createCodexSecurityServer(): McpServer {
         targetPath,
         scope,
         confirmedConcurrentScanIds,
+        returnScanIdEarly,
         userContext,
         handoffClaimToken,
         projectConfigPath,
@@ -1063,10 +1070,11 @@ export function createCodexSecurityServer(): McpServer {
         (scope !== undefined ||
           normalizedUserContext !== undefined ||
           confirmedConcurrentScanIds !== undefined ||
+          returnScanIdEarly !== undefined ||
           projectConfigPath !== undefined)
       ) {
         return toolErrorResult(
-          "When scanId is present, omit targetPath, scope, userContext, confirmedConcurrentScanIds, and projectConfigPath; the persisted scan is authoritative.",
+          "When scanId is present, omit targetPath, scope, userContext, confirmedConcurrentScanIds, returnScanIdEarly, and projectConfigPath. The persisted scan is authoritative.",
         );
       }
       if (hasTarget && !wholeTargetScope(scope, targetPath)) {
@@ -1136,12 +1144,10 @@ export function createCodexSecurityServer(): McpServer {
             scanId: run.scanId,
             reason: failureDiagnostic(error),
           });
-          return {
-            ...toolErrorResult(
-              `${completionFailureMessage(error)}\nScan ID: ${run.scanId}`,
-            ),
-            structuredContent: { scanId: run.scanId },
-          };
+          return deepScanErrorResult(
+            completionFailureMessage(error),
+            run.scanId,
+          );
         }
       };
       let registeredScanId: string | undefined;
@@ -1192,7 +1198,10 @@ export function createCodexSecurityServer(): McpServer {
             completion.result = coordinator
               .settled()
               .then(completeDeepScan, (error) =>
-                toolErrorResult(deepScanInvocationFailureMessage(error)),
+                deepScanErrorResult(
+                  deepScanInvocationFailureMessage(error),
+                  begun.scanId,
+                ),
               );
             deepScanCompletions.set(coordinator, completion.result);
           }
@@ -1236,15 +1245,19 @@ export function createCodexSecurityServer(): McpServer {
               scanId: begun.scanId,
             });
           }
-          if (begun.validationNotice && projectConfigPath !== undefined) {
-            const instructions = `The local Deep Scan continues. Call start_codex_security_deep_scan with only scanId ${begun.scanId} to await the result.`;
+          const notice =
+            projectConfigPath !== undefined
+              ? begun.validationNotice
+              : undefined;
+          if (returnScanIdEarly || notice) {
+            const instructions = `The local Deep Scan continues. Show the user the scan ID in a progress update. Call start_codex_security_deep_scan with only scanId ${begun.scanId} in this thread to await the result.`;
             return scanActionResult(
               {
                 scanId: begun.scanId,
-                validationNotice: begun.validationNotice,
+                ...(notice && { validationNotice: notice }),
                 instructions,
               },
-              begun.validationNotice + "\n" + instructions,
+              notice ? notice + "\n" + instructions : instructions,
               begun.scanId,
             );
           }
@@ -1295,7 +1308,9 @@ export function createCodexSecurityServer(): McpServer {
           : error instanceof Error
             ? error.message
             : String(error);
-        result = toolErrorResult(message);
+        result = registeredScanId
+          ? deepScanErrorResult(message, registeredScanId)
+          : toolErrorResult(message);
       }
       return withScanTarget(result, registeredScanId);
     },
@@ -2232,6 +2247,13 @@ function toolErrorResult(message: string) {
   return {
     content: [{ type: "text" as const, text: message }],
     isError: true,
+  };
+}
+
+function deepScanErrorResult(message: string, scanId: string) {
+  return {
+    ...toolErrorResult(`${message}\nScan ID: ${scanId}`),
+    structuredContent: { scanId },
   };
 }
 

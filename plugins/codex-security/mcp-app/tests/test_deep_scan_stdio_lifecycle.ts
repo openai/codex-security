@@ -436,8 +436,9 @@ lifecycle(
     assert.match(toolError(failed), /injected cancel-scan failure/);
     for (const waiter of waiters) {
       const response = await server.rpc.waitForResponse(waiter);
-      assert.equal(response.result?.structuredContent, undefined);
+      assert.equal(response.result.structuredContent.scanId, scanId);
       assert.match(toolError(response), /injected cancel-scan failure/);
+      assert.ok(toolError(response).includes(scanId));
     }
     assert.equal((await fixture.scan(scanId)).progress.status, "running");
     assert.equal((await fixture.deep(scanId)).cancelRequested, false);
@@ -735,6 +736,56 @@ lifecycle(
     assert.equal(scan.progress.status, "running");
     assert.equal(scan.progress.independentReviews.active, 0);
     assert.equal(scan.reportAvailable, false);
+  },
+);
+
+lifecycle(
+  "an early receipt lets the owning thread rejoin by ID without repeating discovery",
+  async (fixture) => {
+    const { targetPath, projectConfigPath } = fixture;
+    await writeFile(
+      projectConfigPath,
+      "scan: {deep: {max_discovery_runs: 1, stop_after_no_new: 1}}\n",
+    );
+    const server = await fixture.connect();
+    const receipt = await server.call(startTool, {
+      targetPath,
+      projectConfigPath,
+      returnScanIdEarly: true,
+    });
+    assertNoError(receipt);
+    const { scanId, instructions, completion } =
+      receipt.result.structuredContent;
+    assert.ok(scanId);
+    assert.ok(receipt.result.content[0].text.includes(scanId));
+    assert.match(
+      instructions,
+      /start_codex_security_deep_scan with only scanId/,
+    );
+    assert.equal(completion, undefined);
+
+    const wrong = await server.call(
+      startTool,
+      { scanId },
+      { "openai/threadId": "another-thread" },
+    );
+    assert.match(
+      toolError(wrong),
+      /owned by another continuation|owning Codex thread/,
+    );
+    await waitFor(
+      "publication without a waiter",
+      async () => (await fixture.scan(scanId)).reportAvailable,
+    );
+    assert.ok(
+      !(await fixture.helpers()).some(
+        (call) => call.command === "acknowledge-deep-scan-result",
+      ),
+    );
+    const result = await server.success(startTool, { scanId });
+    assert.equal(result.scanId, scanId);
+    assert.equal(result.completion.scan.reportAvailable, true);
+    assert.equal((await fixture.starts()).length, 1);
   },
 );
 
