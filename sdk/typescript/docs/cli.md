@@ -761,9 +761,9 @@ do not check program availability or discover an automatic selection.
 
 Pass boolean scan options as bare flags or use lowercase `=true` or `=false`.
 
-When a cost limit is configured, `scan --dry-run` shows the resolved
-`maxCostUsd` and a `costLimitNote` explaining how the scan measures usage
-against the limit and why in-flight requests can exceed it.
+With a cost limit, `scan --dry-run` reports `maxCostUsd` and a `costLimitNote`
+explaining how usage is measured and why in-flight requests can exceed
+the limit. For Deep Scan it also shows where to check for deferred work.
 
 Whole-codebase and path scans also accept ordinary directories, including SVN
 working copies. Their source inventories exclude `.git` and `.svn` metadata.
@@ -1746,16 +1746,16 @@ The workbench reads compressed `.jsonl.zst` sessions with `compression.zstd`
 Node.js decoder bundled with the plugin.
 Without a limit, usage reporting remains best effort.
 
-If Deep Scan completes discovery and the measured cost already exceeds the
-limit, it can return a sealed report even with missing worker usage. When
-usage is incomplete, the SDK returns `cost: null` and warns that the estimate
-is partial.
+If the limit stops Deep Scan before discovery finishes, the workbench can
+seal partial results from saved checkpoints with `scan.status` set to `failed`.
+If there is no manifest, run
+`codex-security scans show SCAN_ID` with the ID from the failure summary.
 
-A report sealed at the cost limit retains unvalidated candidates as
-follow-up work. The saved report and the manifest's `scan.scope.limitations`
-record that validation was deferred.
-Reaching a configured limit with a valid finalized report returns `0` by default,
-or `1` if findings meet a configured failure threshold.
+After discovery, a measured overrun can produce a completed report with
+unfinished validation. Check `scan.review.deferredCount` and
+`scan.scope.limitations` in `scan-manifest.json`. If worker usage is incomplete,
+the SDK returns `cost: null` and warns that the estimate is partial.
+Completed scans exit with `0` by default or `1` when findings meet the failure threshold.
 
 When a worker turn fails with a known policy refusal or an
 exhausted usage limit, Deep Scan stops retries and replacements, cancels active

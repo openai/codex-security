@@ -13812,12 +13812,13 @@ async function executeScan(
             checkpointNote:
               "Standard scans can save the first incomplete draft with a usable threat model and zero validated findings.",
           }),
-        ...(effectivePreflight.maxCostUsd === undefined
-          ? {}
-          : {
-              costLimitNote:
-                "The limit uses reported token usage at short-context API prices. In-flight requests can push the estimate above the limit. Actual charges and ChatGPT allowance depend on your account.",
-            }),
+        ...(effectivePreflight.maxCostUsd !== undefined && {
+          costLimitNote:
+            "The limit uses reported token usage at short-context API prices. In-flight requests can push the estimate above the limit. Actual charges and ChatGPT allowance depend on your account." +
+            (effectivePreflight.mode === "deep"
+              ? " Even a completed Deep Scan can defer validation. Check scan.review.deferredCount in scan-manifest.json. If there is no manifest, run codex-security scans show SCAN_ID."
+              : ""),
+        }),
         ...(effectivePreflight.maxTimeMinutes !== undefined && {
           timeLimitNote:
             effectivePreflight.mode === "deep"
