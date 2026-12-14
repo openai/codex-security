@@ -27,13 +27,18 @@ interface Transcript {
 /** Exercise the real uploader with a local stdio app server. */
 export function feedbackServer(root: string) {
   const path = join(root, "requests.json");
+  const hostCredentials = {
+    CODEX_SECURITY_EMBEDDINGS_API_KEY: "synthetic-embedding-key",
+    Codex_Security_Embeddings_Api_Key: "mixed-case-key",
+    TENZAI_SERVICE_ACCOUNT_TOKEN: "synthetic-tenzai-token",
+    Tenzai_Service_Account_Token: "mixed-case-token",
+  };
   const environment = {
     CODEX_HOME: join(root, "ambient"),
     CODEX_SECURITY_STATE_DIR: join(root, "state"),
     CODEX_CLI_PATH: process.execPath,
     OPENAI_API_KEY: "synthetic-api-key",
-    CODEX_SECURITY_EMBEDDINGS_API_KEY: "synthetic-embedding-key",
-    Codex_Security_Embeddings_Api_Key: "mixed-case-key",
+    ...hostCredentials,
     FEEDBACK_REQUEST_FILE: path,
     FEEDBACK_STDERR: "",
     FEEDBACK_REPLY: JSON.stringify({
@@ -48,11 +53,10 @@ export function feedbackServer(root: string) {
     expect(args).toEqual(["app-server", "--stdio"]);
     expect(options.env?.["CODEX_HOME"]).toBe(home);
     expect(options.env?.["OPENAI_API_KEY"]).toBe("synthetic-api-key");
-    expect(options.env?.["CODEX_SECURITY_EMBEDDINGS_API_KEY"]).toBeUndefined();
-    expect(options.env?.["Codex_Security_Embeddings_Api_Key"]).toBeUndefined();
-    expect(environment.CODEX_SECURITY_EMBEDDINGS_API_KEY).toBe(
-      "synthetic-embedding-key",
-    );
+    for (const name of Object.keys(hostCredentials)) {
+      expect(options.env?.[name]).toBeUndefined();
+    }
+    expect(environment).toMatchObject(hostCredentials);
     child = spawn(command, [fixture], options);
     return child;
   };
