@@ -487,22 +487,20 @@ model before starting a scan.
 ### Hugging Face compatibility
 
 [Hugging Face documents a direct Responses profile](https://huggingface.co/docs/inference-providers/integrations/codex).
-For scans, save the model, `model_provider` and provider table together in
-`$CODEX_HOME/huggingface.config.toml`. Choose a model with streaming and tool
-support. Set `web_search = "disabled"` before the first table and export
-`HF_TOKEN` with Inference Providers permission.
+Save `model`, `model_provider` and the provider table in `$CODEX_HOME/huggingface.config.toml`.
+Choose a model with streaming and tool support. Set `web_search = "disabled"`
+before the first table. Export `HF_TOKEN` with Inference Providers permission.
 
 ```bash
 codex-security scan . --codex "profile='huggingface'" --auth api-key --dry-run --json
 ```
 
-Before removing `--dry-run`, confirm that `modelProvider` is `huggingface`,
-`model` matches your selection and `authentication.source` is `HF_TOKEN`.
+Before removing `--dry-run`, check the model, `modelProvider` (`huggingface`)
+and `authentication.source` (`HF_TOKEN`).
 
 If the route rejects namespaced tools, [CLIProxyAPI v8.1.18](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.18)
-can translate them to Chat Completions functions. Save this file outside the
-checkout, readable only by the gateway user. Use the same model ID as in the
-profile, a private client key and your Hub token.
+can translate them to Chat Completions functions. Use the profile’s model ID.
+Keep this file outside the checkout, readable only by the gateway user.
 
 ```yaml
 config-version: 8
@@ -519,14 +517,12 @@ oauth:
   auth-dir: "~/.cli-proxy-api-huggingface"
 ```
 
-Start `cli-proxy-api -config /path/to/private/config.yaml -local-model` on the
-scan host. In the provider table, change `base_url` to `"http://127.0.0.1:8317/v1"`
-and `env_key` to `"GATEWAY_API_KEY"`. Set that variable to the client key from
-`access.api-keys` and unset `HF_TOKEN` in the scan shell. Repeat the dry run
-and confirm that `authentication.source` is now `GATEWAY_API_KEY`.
+Run `cli-proxy-api -config /path/to/private/config.yaml -local-model` on the scan host.
+Set `base_url = "http://127.0.0.1:8317/v1"` and `env_key = "GATEWAY_API_KEY"` in
+the provider table. In the scan shell, unset `HF_TOKEN` and export the private client
+key as `GATEWAY_API_KEY`. Check that the dry run names that key in `authentication.source`.
 
-Standard scans completed through the gateway against a synthetic upstream.
-Hosted inference and Deep Scan remain unverified.
+Gateway testing covered Standard scans against a synthetic upstream only.
 
 ### Amazon Bedrock
 
