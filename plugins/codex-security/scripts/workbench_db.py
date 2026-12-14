@@ -839,7 +839,9 @@ def start_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict
                     "target and scope. Rejoin that scan instead of starting another one."
                 )
         if workspace["default_mode"] == "deep":
-            deep_scan.resolve_deep_scan_setup(snapshot=workspace["deep_scan_config_json"])
+            # Legacy setups receive project overrides when orchestration begins.
+            if workspace["deep_scan_config_json"] is not None:
+                deep_scan.resolve_deep_scan_setup(snapshot=workspace["deep_scan_config_json"])
             pending = deep_scan.concurrent_launch_confirmation(connection, confirmed)
             if pending:
                 if manages_transaction:
