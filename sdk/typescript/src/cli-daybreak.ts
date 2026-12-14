@@ -1,4 +1,4 @@
-import type { JsonObject } from "./config.js";
+import { PREFERRED_PATCH_MODEL, type JsonObject } from "./config.js";
 import { asRecord, isRecord } from "./record.js";
 
 type CyberAccessProgram = "standard" | "daybreakBlue" | "daybreakRed";
@@ -49,22 +49,37 @@ export async function daybreakFeatures(
   return features;
 }
 
+async function findModel(
+  request: AppServerRequest,
+  model: string,
+  includeHidden: boolean,
+) {
+  for await (const entry of listEntries(request, "model/list", {
+    includeHidden,
+  })) {
+    if (entry["model"] === model) return entry;
+  }
+  return undefined;
+}
+
 export async function modelCyberAccessPrograms(
   model: string,
   request: AppServerRequest,
 ) {
-  const models = listEntries(request, "model/list", { includeHidden: true });
-  for await (const entry of models) {
-    if (entry["model"] !== model) continue;
-    const programs = asRecord(entry["availableAccessPrograms"])?.["cyber"];
-    return Array.isArray(programs) ? programs : undefined;
-  }
-  return undefined;
+  const entry = await findModel(request, model, true);
+  const programs = asRecord(entry?.["availableAccessPrograms"])?.["cyber"];
+  return Array.isArray(programs) ? programs : undefined;
 }
 
 export async function daybreakAccountType(request: AppServerRequest) {
   const { account } = await request("account/read", { refreshToken: false });
   return asRecord(account)?.["type"];
+}
+
+function daybreakProgram(programs: unknown[]) {
+  return (["daybreakBlue", "daybreakRed"] as const).find((program) =>
+    programs.includes(program),
+  );
 }
 
 // App-server clients resolve Daybreak from the catalog before starting a turn,
@@ -75,9 +90,15 @@ export async function appServerCyberAccessProgram(
   provider: string,
   threadId: string,
   request: AppServerRequest,
+  patchModel?: Record<string, unknown>,
 ): Promise<CyberAccessProgram | undefined> {
   const features = await daybreakFeatures(request, threadId);
-  if (features.get("cli_daybreak") === false) return undefined;
+  if (features.get("cli_daybreak") === false) {
+    if (patchModel && config["daybreak"] === true)
+      throw new Error("Codex disabled Daybreak for the selected patch model.");
+    return undefined;
+  }
+
   if (!features.has("cli_daybreak")) {
     throw new Error("Codex did not report the effective cli_daybreak feature");
   }
@@ -96,14 +117,14 @@ export async function appServerCyberAccessProgram(
     }
   }
 
-  const programs = await modelCyberAccessPrograms(model, request).catch(
-    () => undefined,
-  );
-  if (!programs?.length) return undefined;
+  const programs =
+    patchModel?.["model"] === model
+      ? asRecord(patchModel?.["availableAccessPrograms"])?.["cyber"]
+      : await modelCyberAccessPrograms(model, request).catch(() => undefined);
+  if (!Array.isArray(programs) || !programs.length) return undefined;
   if (enabled) {
-    for (const program of ["daybreakBlue", "daybreakRed"] as const) {
-      if (programs.includes(program)) return program;
-    }
+    const program = daybreakProgram(programs);
+    if (program) return program;
     throw new Error(
       `Daybreak is unavailable for model ${model}; turn it off or choose a compatible model`,
     );
@@ -115,4 +136,56 @@ export async function appServerCyberAccessProgram(
       features.get("api_key_cyber_access_programs") === true)
     ? "standard"
     : undefined;
+}
+
+// A catalog row is a hint. Inference still enforces model and program access.
+export async function preferredPatchModel(
+  config: JsonObject,
+  program: CyberAccessProgram | undefined,
+  request: AppServerRequest,
+): Promise<{ entry?: Record<string, unknown>; reason: string }> {
+  const daybreak = program
+    ? program !== "standard"
+    : config["daybreak"] === true;
+  if (daybreak && !program) {
+    const features = await daybreakFeatures(request).catch(() => undefined);
+    if (features?.get("cli_daybreak") !== true)
+      return { reason: "Codex did not confirm Daybreak is enabled" };
+  }
+  const entry = await findModel(request, PREFERRED_PATCH_MODEL, false).catch(
+    () => undefined,
+  );
+  if (!entry || entry["hidden"] === true)
+    return {
+      reason: `Codex did not list ${PREFERRED_PATCH_MODEL} as available`,
+    };
+  const efforts = entry["supportedReasoningEfforts"];
+  if (
+    !Array.isArray(efforts) ||
+    !efforts.some(
+      (effort) =>
+        isRecord(effort) &&
+        effort["reasoningEffort"] === config["model_reasoning_effort"],
+    )
+  )
+    return {
+      reason: `Codex did not confirm effort support for ${PREFERRED_PATCH_MODEL}`,
+    };
+
+  const access = asRecord(entry["availableAccessPrograms"]);
+  const programs = Array.isArray(access?.["cyber"]) ? access["cyber"] : [];
+  const availability = access?.["daybreakAvailability"];
+  const requested =
+    program ?? (daybreak ? daybreakProgram(programs) : "standard");
+  if (
+    !requested ||
+    !programs.includes(requested) ||
+    (daybreak &&
+      (availability === "enrollmentRequired" ||
+        availability === "unavailableForModel"))
+  )
+    return {
+      reason: `Codex did not confirm the requested access for ${PREFERRED_PATCH_MODEL}`,
+    };
+  return { entry, reason: "preferred for patching" };
 }

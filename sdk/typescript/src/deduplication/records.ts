@@ -148,7 +148,12 @@ export async function runRecords(
     if (observations.has(entry.id))
       throw new Error(`Duplicate observation ID: ${entry.id}`);
     // Original finding IDs can repeat across scans; host IDs identify observations.
-    const findingId = `csf_${hash("sha256", entry.id).slice(0, 24)}`;
+    // UTF-8 replaces lone surrogates with U+FFFD. Keep existing hashes for valid
+    // Unicode and prefix raw UTF-16 code units with a byte impossible in UTF-8.
+    const identity = entry.id.isWellFormed()
+      ? entry.id
+      : Buffer.concat([Buffer.of(0xff), Buffer.from(entry.id, "utf16le")]);
+    const findingId = `csf_${hash("sha256", identity).slice(0, 24)}`;
     if (entry.kind === "imported") importedIds.add(findingId);
     observations.set(entry.id, { ...entry.finding, findingId });
     references.set(findingId, entry.id);

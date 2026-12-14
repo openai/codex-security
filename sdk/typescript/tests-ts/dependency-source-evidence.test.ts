@@ -3,7 +3,10 @@ import { hash } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { JsonObject } from "../src/config.js";
-import { DependencyAttemptStore } from "../src/exploitability/attempt-store.js";
+import {
+  DependencyAttemptStore,
+  dependencyRecordHash,
+} from "../src/exploitability/attempt-store.js";
 import { createDependencySourceTools } from "../src/exploitability/analyzers/repository/source-evidence.js";
 import { git } from "./git-fixture.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
@@ -49,7 +52,11 @@ test("captures a pinned public source or advisory once and binds only actual lin
     commit: "a".repeat(40),
     path: "src/file with spaces.c",
   };
-  const first = await tools.fetch(request);
+  const [first, second] = await Promise.all([
+    tools.fetch(request),
+    tools.fetch(request),
+  ]);
+  expect(first).toEqual(second);
   expect(first).toMatchObject({ sha256: hash("sha256", source) });
   expect(first).not.toHaveProperty("source");
   const reopened = sourceTools(options);
@@ -57,7 +64,7 @@ test("captures a pinned public source or advisory once and binds only actual lin
   expect(calls).toEqual([
     `https://raw.githubusercontent.com/example/decoder/${request.commit}/src/file%20with%20spaces.c`,
   ]);
-  const sourceId = first["sourceId"];
+  const sourceId = String(first["sourceId"]);
   expect(await reopened.read({ sourceId, search: "second" })).toMatchObject({
     matchingLines: [2],
   });
@@ -89,13 +96,34 @@ test("captures a pinned public source or advisory once and binds only actual lin
   ])
     await expect(tools.fetch(invalid)).rejects.toThrow();
   expect(calls).toHaveLength(1);
+  let attempts = 0;
   const partial = sourceTools({
     ...options,
-    fetcher: async () => new Response("incomplete", { status: 206 }),
+    fetcher: async () =>
+      ++attempts === 1
+        ? new Response("incomplete", { status: 206 })
+        : new Response(source),
   });
-  await expect(partial.fetch({ ...request, path: "partial" })).rejects.toThrow(
-    "HTTP 206",
-  );
+  const retry = { ...request, path: "partial" };
+  const fail = () =>
+    partial.fetch(retry).catch((error: Error) => error.message);
+  for (const message of await Promise.all([fail(), fail()]))
+    expect(message).toContain("HTTP 206");
+  expect(await partial.fetch(retry)).toMatchObject({ sha256: first["sha256"] });
+  const { store } = options;
+  const requestId = dependencyRecordHash(retry);
+  store.set("source-request", requestId, "0".repeat(64));
+  await expect(partial.fetch(retry)).rejects.toThrow("Unknown source evidence");
+  store.set("source-request", requestId, sourceId);
+  await expect(partial.fetch(retry)).rejects.toThrow("does not match");
+  store.set("source-artifact", sourceId, {
+    ...store.get<JsonObject>("source-artifact", sourceId),
+    source: "changed",
+  });
+  await expect(
+    reopened.read({ sourceId, startLine: 1, endLine: 1 }),
+  ).rejects.toThrow("Saved source evidence changed");
+  expect(captures).toHaveLength(1);
   const advisory = await reopened.fetch({
     kind: "github_advisory",
     owner: "example",
