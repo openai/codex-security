@@ -1,6 +1,7 @@
 import {
   lstat,
   mkdir,
+  readdir,
   readFile,
   realpath,
   symlink,
@@ -317,6 +318,28 @@ describe("bulk scan repository discovery", () => {
         "code",
         "ENOENT",
       );
+    },
+  );
+
+  test.each([
+    ["missing", [null]],
+    ["empty", [""]],
+    ["cyclic", ["first", "second", "first"]],
+  ] as const)(
+    "stops before writing an inventory when the repository cursor is %s",
+    async (_, cursors) => {
+      const root = await temporaryDirectory();
+      const { dependencies, repositories } = wizard(root);
+      for (const cursor of cursors) {
+        const result = page(["acme/one"], cursor);
+        result.pageInfo.hasNextPage = true;
+        repositories.mockImplementationOnce(() => result);
+      }
+      await expect(runBulkScanWizard(dependencies)).rejects.toThrow(
+        "GitHub returned invalid repository pagination",
+      );
+      expect(repositories).toHaveBeenCalledTimes(cursors.length);
+      expect(await readdir(root)).toEqual([]);
     },
   );
 
