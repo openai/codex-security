@@ -298,9 +298,6 @@ comparisons, and deduplication preserve that selection. Relative helper paths an
 `auth.cwd` resolve from `CODEX_HOME` (default `~/.codex`). Comparisons and reviews
 also honor the selected command provider in that home's `config.toml`.
 
-Check `modelProvider` and `model` against the file profile with `--dry-run --json`.
-A missing file can select defaults. For an `env_key`, add `--auth api-key` to catch an unset key.
-
 For OrcaRouter, save this profile in `$CODEX_HOME/orcarouter.config.toml`
 (default `~/.codex/orcarouter.config.toml`), then run
 `codex-security scan . --codex 'profile="orcarouter"'`. Sign in to the 1Password CLI and
@@ -331,11 +328,6 @@ codex-security scan . --provider openrouter --model anthropic/claude-sonnet-4.5
 export FIREWORKS_API_KEY="<your-fireworks-api-key>"
 codex-security scan . --provider fireworks --model accounts/fireworks/models/qwen3-235b-a22b
 ```
-
-Save [MartLLM's manual Codex settings](https://martllm.com/docs/codex#setup)
-in `$CODEX_HOME/martllm.config.toml` and export `MARTLLM_API_KEY`.
-Run `codex-security scan . --codex 'profile="martllm"' --auth api-key --dry-run --json`.
-The provider ID comes from `model_provider` in the file. Live completion remains unverified.
 
 When CLI or project settings select an external provider, supply its model
 with `--model` or native configuration. A provider selected only by a native
@@ -1318,22 +1310,23 @@ Repeat `--codex KEY=VALUE` for supported native settings. For example,
 Command Prompt, and PowerShell. Repeated or conflicting keys are rejected,
 including a `--model` or `--effort` flag plus its native equivalent.
 
-To select a Codex file profile, put its settings in
-`$CODEX_HOME/review.config.toml` (or `~/.codex/review.config.toml` when
-`CODEX_HOME` is unset), then run:
+Save a Codex file profile in `$CODEX_HOME/review.config.toml` (default
+`~/.codex/review.config.toml`). Preview the settings before starting a scan.
 
 ```bash
-npx @openai/codex-security scan . --codex "profile='review'"
+npx @openai/codex-security scan . --codex "profile='review'" --dry-run --json
 ```
 
+Check `modelProvider`, `model`, and `authentication.source` before removing
+`--dry-run`. If the file is missing, the scan can use the default model and
+credentials. Even `--auth api-key` can pass with a default key.
+
 In the SDK, set `codexOverrides: { profile: "review" }`. In a project config,
-set `codex.profile: review`. The profile file uses top-level Codex TOML keys.
-Its settings override scanner defaults. Explicit scan settings take precedence.
-Relative file paths, including `model_instructions_file`, resolve from the
-profile directory. Saved launches retain the profile name and reload its settings.
-Include custom provider definitions in the file so the scan
-can use them from its isolated Codex home. An absent file contributes no
-settings. Existing inline `profiles` tables still work.
+set `codex.profile: review`. Use top-level Codex TOML keys and include custom
+provider definitions for the scan's isolated Codex home. Profile settings
+override defaults. Explicit scan settings take precedence. Relative paths like
+`model_instructions_file` resolve from the profile directory. Saved launches
+reload the named profile. Inline `profiles` tables still work.
 
 For API Route, set `API_ROUTE_API_KEY` in the scan environment and put the
 following settings in `review.config.toml`. Replace `<model-id>` with a model
