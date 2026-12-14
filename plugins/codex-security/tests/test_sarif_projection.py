@@ -243,6 +243,10 @@ def test_sarif_execution_status_and_warnings(sealed_scan, status, warnings, succ
     path = sealed_scan / "scan-manifest.json"
     manifest = json.loads(path.read_bytes())
     manifest["scan"].update(status=status, warnings=warnings)
+    limitation = "Discovery stopped before src/upload/."
+    limits = [] if status == "canceled" else [limitation]
+    manifest["scan"]["scope"]["limitations"] = warnings + limits
+    expected = warnings if status == "completed" else warnings + limits
     path.write_text(json.dumps(manifest))
     before = {file: file.read_bytes() for file in sealed_scan.iterdir()}
 
@@ -254,31 +258,11 @@ def test_sarif_execution_status_and_warnings(sealed_scan, status, warnings, succ
         (invocation,) = run["invocations"]
         assert invocation["executionSuccessful"] is success
         assert invocation["toolExecutionNotifications"] == [
-            {"level": "warning", "message": {"text": warning}} for warning in warnings
+            {"level": "warning", "message": {"text": warning}} for warning in expected
         ]
     FINALIZER.write_sarif_projection(sealed_scan)
     assert (sealed_scan / "exports/results.sarif").read_bytes() == contents
     assert {file: file.read_bytes() for file in before} == before
-
-
-@pytest.mark.parametrize("status", ["completed", "interrupted"])
-def test_sarif_reports_scope_limitations_for_stopped_scans(sealed_scan, status):
-    path = sealed_scan / "scan-manifest.json"
-    manifest = json.loads(path.read_bytes())
-    manifest["scan"]["status"] = status
-    manifest["scan"].setdefault("scope", {})["limitations"] = [
-        "Discovery stopped before src/upload/."
-    ]
-    path.write_text(json.dumps(manifest))
-
-    run = FINALIZER.build_sarif_projection(sealed_scan)["runs"][0]
-    if status == "completed":
-        assert "invocations" not in run
-    else:
-        (invocation,) = run["invocations"]
-        assert invocation["toolExecutionNotifications"] == [
-            {"level": "warning", "message": {"text": "Discovery stopped before src/upload/."}}
-        ]
 
 
 def test_sarif_appends_unique_warnings_after_all_deferred_reasons(sealed_scan):
