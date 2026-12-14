@@ -50,6 +50,8 @@ import {
 } from "./knowledge-base.js";
 import { type DocumentRoots, resolveScanPrompts } from "./prompt-files.js";
 import {
+  acquireSqliteExecutionLock,
+  requirePrivateOutputDirectory,
   requireSecureOutputAncestry,
   resolvePluginPath,
   resolveScanOutputPath,
@@ -83,6 +85,7 @@ const CHECKOUT_MARKER = ".git/codex-security-campaign-attempt";
 const REQUIRED_ARTIFACTS = ["scan-manifest.json", "findings.json", "report.md"];
 const LOCK_LEASE_MS = 30_000;
 const LOCK_HEARTBEAT_MS = 5_000;
+const LOCK_BUSY_MESSAGE = "A multiscan supervisor is already running.";
 const WINDOWS_DEVICE_PATH_NAME =
   /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu;
 
@@ -1086,22 +1089,36 @@ async function withLedger<T>(
 }
 
 async function acquireLock(output: string): Promise<() => Promise<void>> {
-  const path = join(output, ".lock");
+  const directory = await ensureOutputDirectory(join(output, ".supervisor"));
+  requirePrivateOutputDirectory(await lstat(directory), directory);
+  const path = join(directory, "lock.sqlite3");
+  // Opening a foreign SQLite database can rewrite its journal and shared memory.
+  for (const suffix of ["", "-journal", "-wal", "-shm"]) {
+    const file = await lstat(path + suffix).catch(undefinedIfMissingFile);
+    if (file && (suffix || !file.isFile() || file.nlink !== 1 || file.size))
+      throw new Error(`Invalid multiscan lock file: ${path + suffix}`);
+  }
+  const release = await acquireSqliteExecutionLock(path, LOCK_BUSY_MESSAGE);
+  try {
+    // Older clients look for the directory lease.
+    const unlock = await acquireLease(join(output, ".lock"));
+    return () => unlock().finally(release);
+  } catch (error) {
+    release();
+    throw error;
+  }
+}
+
+async function acquireLease(path: string): Promise<() => Promise<void>> {
   const ownerPath = join(path, "owner.json");
   try {
     await mkdir(path, { mode: 0o700 });
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    const existing = await inspectLock(path);
-    if (!existing.stale) {
-      throw new Error("A multiscan supervisor is already running.");
-    }
-    const stale = await recoverLock(output, path, existing.owner);
-    try {
-      return await acquireLock(output);
-    } finally {
-      await rm(stale, { recursive: true, force: true });
-    }
+    const existing = await inspectLease(path);
+    if (!existing.stale) throw new Error(LOCK_BUSY_MESSAGE);
+    await recoverLease(path, existing.owner);
+    return acquireLease(path);
   }
   // Windows file IDs can exceed JavaScript's safe integer range.
   const createdLock = await lstat(path, { bigint: true });
@@ -1156,7 +1173,7 @@ async function acquireLock(output: string): Promise<() => Promise<void>> {
   };
 }
 
-async function inspectLock(
+async function inspectLease(
   path: string,
 ): Promise<{ owner: string | undefined; stale: boolean }> {
   const ownerPath = join(path, "owner.json");
@@ -1226,43 +1243,36 @@ async function inspectLock(
   };
 }
 
-async function recoverLock(
-  output: string,
+async function recoverLease(
   path: string,
   expectedOwner: string | undefined,
-): Promise<string> {
+): Promise<void> {
   const recoveryPath = join(path, ".recovering");
-  let claim;
   try {
-    claim = await open(recoveryPath, "wx", 0o600);
+    await writeFile(recoveryPath, "", { flag: "wx", mode: 0o600 });
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
-      if (Date.now() - (await lstat(recoveryPath)).mtimeMs > LOCK_LEASE_MS) {
-        await rm(recoveryPath, { force: true });
-        return await recoverLock(output, path, expectedOwner);
-      }
-      throw new Error("A multiscan supervisor is already running.");
-    }
-    throw error;
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    if (Date.now() - (await lstat(recoveryPath)).mtimeMs <= LOCK_LEASE_MS)
+      throw new Error(LOCK_BUSY_MESSAGE);
+    await rm(recoveryPath, { force: true });
+    return recoverLease(path, expectedOwner);
   }
-  await claim.close();
 
-  let moved = false;
+  const stale = `${path}.stale-${randomUUID()}`;
   try {
-    const current = await inspectLock(path);
+    const current = await inspectLease(path);
     if (
       current.owner !== expectedOwner ||
       (expectedOwner !== undefined && !current.stale)
     ) {
-      throw new Error("A multiscan supervisor is already running.");
+      throw new Error(LOCK_BUSY_MESSAGE);
     }
-    const stale = join(output, `.lock.stale-${randomUUID()}`);
     await rename(path, stale);
-    moved = true;
-    return stale;
-  } finally {
-    if (!moved) await rm(recoveryPath, { force: true });
+  } catch (error) {
+    await rm(recoveryPath, { force: true });
+    throw error;
   }
+  await rm(stale, { recursive: true, force: true });
 }
 
 async function ensureManifest(

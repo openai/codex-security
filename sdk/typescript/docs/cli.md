@@ -1930,10 +1930,10 @@ codex-security bulk-scan repositories.csv \
   --output-dir /path/outside/repositories/results --recover
 ```
 
-Run one supervisor per campaign. After a crash, the CLI can still report
-that a supervisor is running for up to 30 seconds after its last heartbeat.
-Confirm the previous supervisor has stopped, then wait 30 seconds before
-retrying the same command.
+Stop a stalled supervisor before retrying. After a crash, its lease can take
+up to 30 seconds to expire. Upgrade all supervisors sharing the campaign so
+they respect the same lock. Keep `.supervisor/lock.sqlite3` on a filesystem
+that supports SQLite locking and keep `.supervisor` private (0700 on Unix).
 
 With `--max-total-cost`, the command shows the pending repository count and the
 budget per attempt, including retries. Each invocation divides its own budget.
