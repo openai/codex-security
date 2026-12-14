@@ -679,6 +679,7 @@ def test_deep_csv_uses_candidate_ids_from_the_validated_document(
     cases = (
         ("candidate", {"candidateId": "DSS-145", "reportId": "DSS-999"}, "DSS-145"),
         ("ledger", {"ledgerRowId": "DSS-148"}, "DSS-148"),
+        ("literal", {"candidateId": "\ufeff"}, "\ufeff"),
     )
     findings_document["findings"] = [
         {
@@ -717,7 +718,7 @@ def test_deep_csv_uses_candidate_ids_from_the_validated_document(
             SimpleNamespace(scan_id=scan_id, format="csv"),
         )["export"]
     assert "DSS-replaced" in findings_path.read_text()
-    with Path(exported["path"]).open(newline="") as source:
+    with Path(exported["path"]).open(encoding="utf-8", newline="") as source:
         reader = csv.DictReader(source)
         assert list(reader) == rows
     assert reader.fieldnames == [
