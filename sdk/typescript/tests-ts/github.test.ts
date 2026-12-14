@@ -139,15 +139,18 @@ test("a selected number missing on the requested ref cannot fall back to the def
 });
 
 test.each([
-  [401, "authentication failed"],
-  [403, "denied code scanning access"],
-  [404, "not found or is not accessible"],
-  [429, "rate limited"],
+  [401, "authentication failed", {}],
+  [403, "denied code scanning access", {}],
+  [403, "denied code scanning access", { "retry-after": "nonsense" }],
+  [403, "rate limited", { "retry-after": "0" }],
+  [403, "rate limited", { "x-ratelimit-remaining": "0" }],
+  [404, "not found or is not accessible", {}],
+  [429, "rate limited", {}],
 ] as const)(
-  "replaces HTTP %i response details with guidance",
-  async (status, message) => {
+  "replaces HTTP %i response details with %s",
+  async (status, message, headers) => {
     const request = collect(() =>
-      Response.json({ message: "SYNTHETIC_GITHUB_TOKEN" }, { status }),
+      Response.json({ message: "SYNTHETIC_GITHUB_TOKEN" }, { status, headers }),
     );
     await expect(request).rejects.toThrow(message);
     await expect(request).rejects.not.toThrow("SYNTHETIC_GITHUB_TOKEN");
