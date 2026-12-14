@@ -4,9 +4,9 @@ import { parseJson } from "./value.js";
 const MAX_ACTIVITY_PATHS = 8;
 const MAX_PROSE_CHARACTERS = 1_000;
 const SHELL_TOKEN = /"(?:\\.|[^"\\])*"|'[^']*'|[^\s|;&<>]+/gu;
-// At a word boundary an unquoted # starts a comment through the next newline.
+// A leading # starts a comment. A # inside a word is literal.
 const POSIX_TOKEN =
-  /\\\n|#[^\n]*|(?:"(?:\\[\s\S]|[^"\\])*"|'[^']*'|\\[\s\S]|[^ \t\n|;&<>()'"\\])+/gu;
+  /\\\n|#[^\n]*|(?:"(?:\\.|[^"\\])*"|'[^']*'|\\.|[^ \t\n|;&<>()'"\\])+/gsu;
 const POSIX_SHELL = /(?:^|\/)(?:sh|bash|zsh)$/u;
 const POWERSHELL = /(?:^|[\\/])(?:pwsh|powershell)(?:\.exe)?$/iu;
 
@@ -148,7 +148,7 @@ function commandDetails(
 function literalPosixWord(argument: string) {
   // A sticky match stops at the first unsupported fragment instead of skipping it.
   const fragment =
-    /'([^']*)'|"((?:\\.|[^"\\$\x60])*)"|\\(.)|[^\s'"\\$\x60|;&<>()*?\[\]{}~]+/suy;
+    /'([^']*)'|"((?:\\.|[^"\\$\x60])*)"|\\(.)|[^ \t\n'"\\$\x60|;&<>()*?\[\]{}~]+/suy;
   let word = "";
   do {
     const match = fragment.exec(argument);
@@ -500,9 +500,9 @@ function commandRepositoryPaths(
   ].map((root) => repositoryPathMatcher(root, posixPaths));
   for (const token of command.match(posixShell ? POSIX_TOKEN : SHELL_TOKEN) ??
     []) {
-    if (posixShell && token.startsWith("#")) continue;
-    let value = token;
     const first = token[0]!;
+    if (posixShell && first === "#") continue;
+    let value = token;
     const quote =
       (first === "'" || first === '"') && token.endsWith(first)
         ? first
