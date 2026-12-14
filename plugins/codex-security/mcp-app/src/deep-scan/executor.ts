@@ -1,4 +1,8 @@
-import { execFile } from "node:child_process";
+import {
+  WORKER_DRAFT_TOOL,
+  writerSettings,
+  unavailableWriterError,
+} from "./worker-writer.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
   type BigIntStats,
@@ -20,7 +24,6 @@ import {
   sep,
   win32,
 } from "node:path";
-import { promisify } from "node:util";
 import {
   Codex,
   type CyberAccessProgram,
@@ -48,13 +51,11 @@ import {
 } from "./errors.js";
 import {
   DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID,
-  WORKER_DRAFT_TOOL,
   deepScanPermissionProfileFallbackError,
   preflightDeepScanWorkerPermissionProfile,
   readDeepScanParentTurn,
   workerTurnWasRefused,
   type DeepScanParentTurn,
-  type DeepScanPermissionProfilePreflightOptions,
 } from "./permission-profile-preflight.js";
 import type { DeepWorkerParentSandbox } from "./parent-sandbox.js";
 import type {
@@ -101,6 +102,7 @@ interface CodexSdkWorkerRuntimeSettings {
   preflightProviderOverrides?: string[];
   nativeProfile?: string;
   profileMcpServerNames?: string[];
+  profileWriterSettings?: ReturnType<typeof writerSettings>;
   completeToolCatalog?: boolean;
   cyberAccessProgram?: CyberAccessProgram;
 }
@@ -477,10 +479,15 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       }
       const artifactServer =
         discovery && this.compactArtifactServer(discovery, includePathsFile);
-      const { useOpenAiApiKey, mcpServerNames, artifactWriterAvailable } =
+      const { useOpenAiApiKey, mcpServerNames, writerUnavailable } =
         await preflightDeepScanWorkerPermissionProfile({
           ...preflightOptions,
-          artifactWriter: artifactServer?.cs_artifacts,
+          artifactWriter: artifactServer && {
+            registration: artifactServer.cs_artifacts,
+            profileSettings: runtimeSettings.profileWriterSettings,
+            verifyExecutable: () =>
+              verifyBoundCodexExecutable(executable, request.signal),
+          },
           expectedProfile: workerProfile,
           allowOpenAiApiKeyFallback: Boolean(
             openAiApiKey && !codexApiKey && !runtimeSettings.hasProviderEnvKey,
@@ -503,19 +510,13 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
             [...inheritedServers].map((name) => [name, { enabled: false }]),
           );
       configOverrides.push(...profileConfigOverrides({ mcp_servers: servers }));
-      if (artifactServer && !artifactWriterAvailable) {
+      if (artifactServer && writerUnavailable) {
         await verifyBoundCodexExecutable(executable, request.signal);
-        const reason = await writerDisabledReason(
+        throw await unavailableWriterError(
+          writerUnavailable,
+          artifactServer.cs_artifacts,
           preflightOptions,
           runtimeSettings.nativeProfile,
-        );
-        request.signal.throwIfAborted();
-        const { command, args } = artifactServer.cs_artifacts;
-        throw new DeepScanNonRetryableError(
-          `Deep Scan cannot save worker results because cs_artifacts.${WORKER_DRAFT_TOOL} is unavailable. ` +
-            (reason ? `Codex disabled cs_artifacts under ${reason}. ` : "") +
-            "Check the MCP allowlist and tool filters for cs_artifacts, which runs separately from codex-security. " +
-            `The worker launches ${JSON.stringify([command, ...args])}.`,
         );
       }
       const prompt =
@@ -732,45 +733,6 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         tool_timeout_sec: 86_400,
       },
     };
-  }
-}
-
-// An empty catalog alone cannot distinguish a disabled server from filtered tools.
-// Ask Codex for the reason only on failure, using the final worker registration.
-async function writerDisabledReason(
-  options: Pick<
-    DeepScanPermissionProfilePreflightOptions,
-    "codexPath" | "configOverrides" | "cwd" | "env" | "signal"
-  >,
-  profile: string | undefined,
-): Promise<string | undefined> {
-  try {
-    const { stdout } = await promisify(execFile)(
-      executablePathForSpawn(options.codexPath),
-      [
-        ...(profile ? ["--profile", profile] : []),
-        ...options.configOverrides.flatMap((value) => ["--config", value]),
-        "mcp",
-        "get",
-        "cs_artifacts",
-        "--json",
-      ],
-      {
-        cwd: options.cwd,
-        env: options.env,
-        signal: options.signal,
-        windowsHide: true,
-      },
-    );
-    const server: unknown = JSON.parse(stdout);
-    if (
-      isRecord(server) &&
-      server.enabled === false &&
-      typeof server.disabled_reason === "string"
-    )
-      return server.disabled_reason;
-  } catch {
-    // A failed diagnostic must not obscure the missing tool.
   }
 }
 
@@ -1174,6 +1136,7 @@ export async function workerRuntimeSettings(
     settings.completeToolCatalog =
       isRecord(nativeProfileConfig.features) &&
       nativeProfileConfig.features.incremental_tools === false;
+    settings.profileWriterSettings = writerSettings(nativeProfileConfig);
     if (isRecord(nativeProfileConfig.mcp_servers)) {
       settings.profileMcpServerNames = Object.keys(
         nativeProfileConfig.mcp_servers,

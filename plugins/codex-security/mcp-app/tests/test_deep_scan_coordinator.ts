@@ -449,11 +449,22 @@ test("missing worker results report draft activity and still resume the original
   for (const [draftCall, expected] of [
     ["unobserved", /No cs_artifacts draft call was observed/],
     ["in_progress", /started without a recorded outcome/],
-    ["failed", /draft call failed/],
+    ["failed", /draft call failed\. Writer rejected the submission/],
     ["completed", /draft call completed but result\.json is missing/],
   ] as const) {
     const { fixture, store } = await coordinatorFixture();
-    const executor = new FakeExecutor({ missingResults: 1 });
+    const executor = new FakeExecutor({
+      missingResults: 1,
+      discoveryDiagnostics:
+        draftCall === "failed"
+          ? [
+              {
+                code: "artifact_tool_failed",
+                message: "Writer rejected the submission",
+              },
+            ]
+          : [],
+    });
     const terminal = await runCoordinator(
       fixture,
       store,

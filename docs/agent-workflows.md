@@ -183,10 +183,17 @@ for command discovery and output formats.
 
 Deep Scan workers save results through a separate MCP server, `cs_artifacts`.
 If Deep Scan reports that `cs_artifacts.record_codex_security_scan_draft` is
-unavailable, check the tool filters for that server. If your organization
+unavailable, check `enabled`, `enabled_tools`, `disabled_tools` and
+`omit_tools_from` for that server in the worker's user, profile and trusted
+project settings. If your organization
 restricts MCP servers, ask your administrator to verify the executable and
 ordered arguments shown in the error against the trusted plugin installation
 and the MCP allowlist. Workers can save results with read-only file access.
+
+A successful check cannot guarantee a save. Partial tool omissions can hide
+the writer from some models, and settings can change during a scan. If
+`result.json` is missing, check the worker's last observed draft call and any
+tool error. A call that wasn't observed may still have run.
 
 ## Recover an interrupted task
 

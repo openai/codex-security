@@ -546,11 +546,11 @@ function withWorkerDiagnostics(
         "No cs_artifacts draft call was observed during this worker attempt.",
       in_progress:
         "The cs_artifacts draft call started without a recorded outcome.",
-      failed: "The last cs_artifacts draft call failed.",
+      failed: "Codex reported that the last cs_artifacts draft call failed.",
       completed:
-        "The last cs_artifacts draft call completed but result.json is missing.",
+        "Codex reported that the last cs_artifacts draft call completed but result.json is missing.",
     }[draftCall];
-    diagnostics = [...diagnostics, { code: "worker_error", message }];
+    diagnostics = [{ code: "worker_error", message }, ...diagnostics];
   }
   if (diagnostics.length === 0) return normalized;
   const namespaceFailure = diagnostics.find(

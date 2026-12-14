@@ -1,3 +1,8 @@
+import {
+  WORKER_DRAFT_TOOL,
+  effectiveWriterSettings,
+  type WriterUnavailable,
+} from "./worker-writer.js";
 import type { JsonObject as JsonRecord } from "../types.js";
 import type { CyberAccessProgram } from "@openai/codex-sdk";
 import { asRecord as record } from "../record.js";
@@ -17,7 +22,6 @@ import {
 /** The stable profile id selected by the worker's raw config overrides. */
 export const DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID =
   "codex_security_deep_scan_worker";
-export const WORKER_DRAFT_TOOL = "record_codex_security_scan_draft";
 
 export interface DeepScanPermissionProfilePreflightOptions {
   /** The exact Codex executable that will run the worker turn. */
@@ -39,7 +43,11 @@ export interface DeepScanPermissionProfilePreflightOptions {
   /** The injected profile before app-server expands omitted options to null. */
   readonly expectedProfile: Readonly<Record<string, unknown>>;
   /** Only discovery workers with a coordinator-bound result directory need this tool. */
-  readonly artifactWriter?: JsonRecord;
+  readonly artifactWriter?: {
+    registration: JsonRecord;
+    profileSettings?: JsonRecord;
+    verifyExecutable: () => Promise<void>;
+  };
   readonly signal: AbortSignal;
   /** Internal SDK helper context changes the wrapper-owned subject label. */
   readonly context?: "helper";
@@ -378,21 +386,27 @@ export async function preflightDeepScanWorkerPermissionProfile(
 ): Promise<{
   useOpenAiApiKey: boolean;
   mcpServerNames: string[];
-  artifactWriterAvailable?: boolean;
+  writerUnavailable?: WriterUnavailable;
 }> {
-  const configOverrides = options.artifactWriter
-    ? [
-        ...options.configOverrides,
-        ...profileConfigOverrides({
-          mcp_servers: { cs_artifacts: options.artifactWriter },
-        }),
-      ]
-    : options.configOverrides;
-  const clientOptions = { ...options, configOverrides };
-  return withPreflightClient(clientOptions, async (client) => {
+  const writer = options.artifactWriter;
+  const probeOptions = (filters?: JsonRecord) =>
+    writer
+      ? {
+          ...options,
+          configOverrides: [
+            ...options.configOverrides,
+            ...profileConfigOverrides({
+              mcp_servers: {
+                cs_artifacts: { ...writer.registration, ...filters },
+              },
+            }),
+          ],
+        }
+      : options;
+  return withPreflightClient(probeOptions(), async (client) => {
     const configResponse = await client.request("config/read", {
       cwd: options.cwd,
-      includeLayers: false,
+      includeLayers: !!writer,
     });
     if (!(await client.workerProfileAllowed(options.cwd))) {
       const requirements =
@@ -403,24 +417,30 @@ export async function preflightDeepScanWorkerPermissionProfile(
     }
     const config = verifiedWorkerConfig(options, configResponse);
     const mcpServerNames = Object.keys(record(config.mcp_servers) ?? {});
-    // config/read still includes servers disabled by managed requirements.
-    // Check the filtered tool catalog without starting a worker turn.
-    let artifactWriterAvailable: boolean | undefined;
-    if (options.artifactWriter) {
-      const writer = await client.mcpServerStatus("cs_artifacts");
-      if (typeof writer?.toolsError === "string") {
-        throw new Error(
-          `Deep Scan could not load cs_artifacts tools: ${writer.toolsError}`,
-        );
+    let writerUnavailable: WriterUnavailable | undefined;
+    if (writer) {
+      const visibility = effectiveWriterSettings(
+        configResponse,
+        writer.profileSettings,
+      );
+      writerUnavailable = visibility.unavailable;
+      if (!writerUnavailable) {
+        // Threadless status uses global config. Only a scoped filter requires
+        // a new probe. Never apply these overrides to the actual worker.
+        if (Object.keys(visibility.filters).length) {
+          await writer.verifyExecutable();
+          writerUnavailable = await withPreflightClient(
+            probeOptions(visibility.filters),
+            checkWriterCatalog,
+          );
+        } else {
+          writerUnavailable = await checkWriterCatalog(client);
+        }
       }
-      const tools = record(writer?.tools);
-      if (writer && !tools) throw malformedPreflightError(options.context);
-      artifactWriterAvailable =
-        !!tools && Object.hasOwn(tools, WORKER_DRAFT_TOOL);
     }
     let useOpenAiApiKey = false;
     if (
-      artifactWriterAvailable !== false &&
+      !writerUnavailable &&
       options.allowOpenAiApiKeyFallback &&
       config.forced_login_method !== "chatgpt"
     ) {
@@ -432,8 +452,24 @@ export async function preflightDeepScanWorkerPermissionProfile(
       useOpenAiApiKey =
         account.requiresOpenaiAuth === true && account.account === null;
     }
-    return { useOpenAiApiKey, mcpServerNames, artifactWriterAvailable };
+    return { useOpenAiApiKey, mcpServerNames, writerUnavailable };
   });
+}
+
+async function checkWriterCatalog(
+  client: AppServerPreflightClient,
+): Promise<WriterUnavailable | undefined> {
+  const writer = await client.mcpServerStatus("cs_artifacts");
+  if (typeof writer?.toolsError === "string")
+    throw new Error(
+      `Deep Scan could not load cs_artifacts tools: ${writer.toolsError}`,
+    );
+  const tools = record(writer?.tools);
+  if (writer && !tools)
+    throw new Error("Codex returned an invalid cs_artifacts tool catalog.");
+  return tools && Object.hasOwn(tools, WORKER_DRAFT_TOOL)
+    ? undefined
+    : "missing";
 }
 
 export async function withPreflightClient<T>(
