@@ -167,6 +167,10 @@ Automatic component planning and finding comparison follow the same provider
 selection. With `auto`, they use the selected provider's `env_key` or its native
 authentication settings, including `env_http_headers` mappings.
 
+Git clean filters run without known model keys such as `OPENAI_API_KEY` and
+`MINIMAX_API_KEY` during diff checks and patch staging. Custom environment
+variables can still reach these filters.
+
 Stored OpenAI credentials live in
 `$CODEX_SECURITY_STATE_DIR/codex-home`, or
 `$CODEX_HOME/state/plugins/codex-security/codex-home`. Keep the state and
@@ -1930,10 +1934,10 @@ codex-security bulk-scan repositories.csv \
   --output-dir /path/outside/repositories/results --recover
 ```
 
-Run one supervisor per campaign. After a crash, the CLI can still report
-that a supervisor is running for up to 30 seconds after its last heartbeat.
-Confirm the previous supervisor has stopped, then wait 30 seconds before
-retrying the same command.
+Stop a stalled supervisor before retrying. After a crash, its lease can take
+up to 30 seconds to expire. Upgrade all supervisors sharing the campaign so
+they respect the same lock. Keep `.supervisor/lock.sqlite3` on a filesystem
+that supports SQLite locking and keep `.supervisor` private (0700 on Unix).
 
 With `--max-total-cost`, the command shows the pending repository count and the
 budget per attempt, including retries. Each invocation divides its own budget.
@@ -1976,8 +1980,10 @@ Both files must be regular files. Keep the results free of other hard links
 so appends and interrupted-line repairs stay local to the campaign.
 
 Each nonempty committed line in `results.jsonl` must be valid JSON with a string
-task ID from the manifest and a positive safe integer attempt number. Recovery
-ignores an older attempt-zero budget denial after a pre-scan failure. The CLI
+task ID from the manifest and a positive safe integer attempt number. Resume
+checks the status, output path, pre-scan failures and checkout cleanup markers
+before repairing an interrupted final line. Recovery ignores an older
+attempt-zero budget denial after a pre-scan failure. The CLI
 checks a saved report's revision, coverage mode and paths against the campaign
 and reapplies the severity threshold to its findings before skipping a completed
 row. New receipts also record the scan ID and resolved path targets. A mismatch
