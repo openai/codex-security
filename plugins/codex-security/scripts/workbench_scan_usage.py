@@ -796,7 +796,9 @@ def collect_retry_usage(
             best = reading if _prefer_usage(reading, counts[key]) else counts[key]
             replace_worker(key, best, confirmed_at)
 
-    # A missing idle worker changes coverage without invalidating other counts.
+    # A replay must not undo a dated SDK correction.
+    sdk_corrected = any(events[key].at is not None for key in newer)
+    # A missing idle worker affects only coverage.
     stale = False
     lost_writes = False
     corrected_writes = {key for key in matched if events[key].counts != counts[key]}
@@ -820,6 +822,10 @@ def collect_retry_usage(
                     corrected_writes.add(key)
                 writes_at = events[key].writes_at or observed
             if key not in corrected_writes and not _preserves_sdk_count(reading, saved):
+                if sdk_corrected and key not in parents and events[key].replays_reads(saved):
+                    replace_worker(key, saved, at)
+                    replayed = True
+                    continue
                 # A complete report cannot overrule a newer lower bound.
                 if writes_at and reading["cacheWriteInputTokens"] < saved["cacheWriteInputTokens"]:
                     lost_writes = True
@@ -939,7 +945,6 @@ def collect_retry_usage(
             updated_at,
             events,
             parents=parents & scope,
-            same_worker_totals=current.get("byRole", {}).get("workers") == roles["workers"],
             # A later save may have replaced coverage without replacing the count.
             complete_coverage=(
                 previous.get("coverage") == "complete"

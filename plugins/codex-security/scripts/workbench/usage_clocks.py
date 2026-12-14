@@ -219,6 +219,14 @@ class RolloutEvent:
             reported = None
         return replace(self, at=at, writes_at=reported, sdk_writes=False)
 
+    def replays_reads(self, saved: Mapping[str, int]) -> bool:
+        """Only the cached reads changed on a dated rollout with incomplete writes."""
+        return (
+            self.at is not None
+            and saved.get("cacheWriteInputTokensReported") is False
+            and {**self.counts, "cachedInputTokens": saved["cachedInputTokens"]} == saved
+        )
+
     def supplies_writes(
         self, saved: Mapping[str, int], writes_at: str | None, sdk_only: bool
     ) -> bool:
@@ -567,7 +575,6 @@ def _legacy_receipt_clocks(
     events: RolloutEvents,
     *,
     complete_coverage: bool,
-    same_worker_totals: bool,
     parents: set[str],
 ) -> RolloutEvents | None:
     """Return native read times to keep, or None if the saved time is still needed."""
@@ -612,6 +619,7 @@ def _legacy_receipt_clocks(
         native_time = complete_coverage and latest not in candidates.values()
         # An unchanged parent or sibling can already explain the saved
         # time. Do not copy it to a worker with an earlier matching report.
+        keep_split = False
         if native_time:
             at_saved_time = {
                 key: event.counts
@@ -627,6 +635,17 @@ def _legacy_receipt_clocks(
                 at_saved_time.get(f"thread:{thread}") == counts
                 for thread, (counts, _) in best.items()
             )
+            # Different splits can explain the saved count only if an original
+            # worker still reports at that time. A new worker or a later
+            # correction must not cancel a stale change on another worker.
+            if native_time and any(f"thread:{thread}" in at_saved_time for thread in best):
+                replay = {**_empty_token_usage(), "threadCount": 0}
+                for thread in best:
+                    event = events.get(f"thread:{thread}")
+                    if event is not None:
+                        _add_token_usage(replay, event.counts)
+                        replay["threadCount"] += 1
+                keep_split = replay == workers
         retained: RolloutEvents = {}
         for thread, (counts, observed) in best.items():
             key = f"thread:{thread}"
@@ -641,9 +660,7 @@ def _legacy_receipt_clocks(
                 continue
             if not _preserves_sdk_count(event.counts, counts):
                 if native_time and observed == latest:
-                    # Equal totals can hide a different split between workers.
-                    # Replacing one worker would change an already correct total.
-                    if not same_worker_totals:
+                    if not keep_split:
                         retained[key] = RolloutEvent(updated_at, counts)
                     continue
                 return None
