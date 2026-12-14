@@ -34,7 +34,7 @@ from workbench.usage_clocks import (
     _confirmed_write_times,
     _corrects_count,
     _empty_token_usage,
-    _matches_saved_receipts,
+    _legacy_receipt_clocks,
     _merge_rollout_clocks,
     _merge_write_counters,
     _newer_worker_minimum,
@@ -927,20 +927,20 @@ def collect_retry_usage(
             [key for key in previous.get("coverageScope", []) if key.startswith("worker-attempt:")],
         )
     )
-    if (
-        legacy
-        and attempts
-        and attempts.issubset(receipts)
-        and _matches_saved_receipts(
-            [receipts[key] for key in sorted(attempts)],
-            roles["workers"],
-            previous["tokensUpdatedAt"],
-            events,
+    if legacy and attempts and attempts.issubset(receipts):
+        updated_at = previous["tokensUpdatedAt"]
+        retained = _legacy_receipt_clocks(
+            [receipts[key] for key in sorted(attempts)], roles["workers"], updated_at, events
         )
-    ):
-        previous = previous.copy()
-        previous.pop("tokensUpdatedAt")
-        stored = {**stored, "usage": previous}
+        if retained is not None:
+            previous = previous.copy()
+            previous.pop("tokensUpdatedAt")
+            stored = {**stored, "usage": previous}
+            if retained:
+                events.update(retained)
+                current["tokensUpdatedAt"] = max(
+                    current["tokensUpdatedAt"], updated_at, key=_timestamp_ns
+                )
     return stored, current, False
 
 

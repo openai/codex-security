@@ -192,8 +192,11 @@ class RolloutEvent:
             and self.counts["cacheWriteInputTokens"] > 0
         ):
             return replace(self, at=at, sdk_writes=True, writes_at=None)
-        if self.at is not None and self.counts.get("cacheWriteInputTokensReported") is not False:
-            # A complete report can add writes to a later partial count.
+        if self.at is not None and (
+            self.counts.get("cacheWriteInputTokensReported") is not False
+            or self.counts["cacheWriteInputTokens"]
+        ):
+            # Both a complete report and a higher minimum date their own writes.
             # Only the reads inherit the later observation time.
             writes_at = self.writes_at or self.at
         return replace(self, at=at, writes_at=writes_at)
@@ -557,12 +560,13 @@ class WorkerReceipt:
     writes_unreported: bool
 
 
-def _matches_saved_receipts(
+def _legacy_receipt_clocks(
     receipts: list[WorkerReceipt],
     workers: Mapping[str, Any],
     updated_at: str,
     events: RolloutEvents,
-) -> bool:
+) -> RolloutEvents | None:
+    """Return native read times to keep, or None if the saved time is still needed."""
     # Earlier collectors left omitted writes unknown even on fully cached inputs.
     # Replay each rule across all attempts because the flag can change the winner.
     for original_flags in (False, True):
@@ -584,21 +588,33 @@ def _matches_saved_receipts(
         latest = max(at for _, at in best.values())
         if subtotal != workers or _timestamp_ns(latest.isoformat()) != _timestamp_ns(updated_at):
             continue
-        # A native rollout wins a tie. Its unused SDK receipt can reproduce
-        # the saved subtotal even when the retry replays an older rollout.
-        for thread, (counts, _) in best.items():
-            event = events.get(f"thread:{thread}")
+        # With only one worker, the SDK supplied the saved runtime count.
+        # A native report on retry can be that worker's first rollout.
+        if len(best) == 1:
+            return {}
+
+        # With several workers a native rollout can have won a tie. Its
+        # unused receipt would still reproduce the same saved subtotal.
+        retained: RolloutEvents = {}
+        for thread, (counts, observed) in best.items():
+            key = f"thread:{thread}"
+            event = events.get(key)
             if (
-                event is not None
-                and event.at is not None
-                and event.sdk_at is None
-                and _timestamp_ns(event.at) < _timestamp_ns(updated_at)
-                and _token_quality(event.counts) == _token_quality(counts)
-                and event.counts != counts
+                event is None
+                or event.at is None
+                or event.sdk_at is not None
+                or _timestamp_ns(event.at) >= _timestamp_ns(updated_at)
+                or _token_quality(event.counts) != _token_quality(counts)
             ):
-                return False
-        return True
-    return False
+                continue
+            if not _preserves_sdk_count(event.counts, counts):
+                return None
+            # A larger partial minimum can fill in writes without moving
+            # the reads back in time. Never borrow a sibling's timestamp.
+            if observed == latest:
+                retained[key] = event.confirmed(updated_at, None)
+        return retained
+    return None
 
 
 def _prefer_usage(candidate: Mapping[str, Any], previous: Mapping[str, Any]) -> bool:

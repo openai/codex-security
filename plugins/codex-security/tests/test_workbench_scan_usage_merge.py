@@ -862,6 +862,58 @@ def test_legacy_matching_receipt_preserves_native_worker_time(
     assert roles["workers"]["cacheWriteInputTokens"] == expected
 
 
+@pytest.mark.parametrize("save_first", [False, True])
+def test_legacy_single_worker_receipt_precedes_its_first_rollout(deep, save_first):
+    deep.write_parent_rollout([_token_event(deep.started_at, 100, writes=None)])
+    deep.receipt("worker", _tokens(150, writes=12), delay=2)
+    _save_runtime_usage(deep, deep.fail()["scan"]["usage"])
+    if save_first:
+        assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
+
+    deep.write_rollout("worker", [_token_event(deep.at(1), 150, writes=3)], parent="scan-parent")
+    for _ in range(2):
+        retry = deep.fail()["scan"]["usage"]
+        assert retry["totalTokens"] == 250
+        assert retry["cacheWriteInputTokens"] == 3
+
+
+@pytest.mark.parametrize("save_first", [False, True])
+def test_legacy_partial_writes_keep_the_later_native_read_time(deep, save_first):
+    deep.write_parent_rollout([_token_event(deep.started_at, 100, writes=None)])
+    deep.receipt("worker-a", _tokens(150, cached_input_tokens=150, writes=None), delay=1)
+    deep.write_rollout(
+        "worker-b", [_token_event(deep.at(2), 150, writes=None)], parent="scan-parent"
+    )
+    deep.receipt("worker-b", _tokens(150, writes=None), attempt=2, delay=2)
+    _save_runtime_usage(deep, deep.fail()["scan"]["usage"])
+    if save_first:
+        assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 0
+
+    _rollout(
+        deep.target.parent,
+        "worker-b",
+        [_token_event(deep.started_at, 100, writes=12), _token_event(deep.at(1), 150, writes=None)],
+        parent_thread_id="scan-parent",
+    )
+    for _ in range(2):
+        retry = deep.fail()["scan"]["usage"]
+        assert retry["totalTokens"] == 400
+        assert retry["cacheWriteInputTokens"] == 12
+        assert retry["cacheWriteInputTokensReported"] is False
+        assert datetime.fromisoformat(retry["tokensUpdatedAt"]) == deep.at(2)
+
+    # This correction follows the writes but predates the confirmed read.
+    _rollout(
+        deep.target.parent,
+        "worker-b",
+        [_token_event(deep.at(1), 150, writes=6)],
+        parent_thread_id="scan-parent",
+    )
+    corrected = deep.fail()["scan"]["usage"]
+    assert corrected["cacheWriteInputTokens"] == 6
+    assert datetime.fromisoformat(corrected["tokensUpdatedAt"]) == deep.at(2)
+
+
 def test_legacy_reporting_flag_changes_which_attempt_contributed(deep):
     deep.write_parent_rollout([_token_event(deep.started_at, 100, writes=None)])
     deep.receipt("worker", _tokens(150, writes=None), attempt=2, delay=2)
