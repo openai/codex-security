@@ -2231,16 +2231,24 @@ async function testLargeScopeTransport() {
   });
 }
 
+function writerFixture(root: string, prompt: string, output: string) {
+  const executor = new CodexSdkWorkerExecutor({
+    parentSandbox: trustedParentSandbox,
+    artifactContext: { pluginRoot: root, repoRoot: root, scanId: randomUUID() },
+  });
+  return (resumeThreadId?: string, continuationPrompt?: string) =>
+    executor.run(
+      workerRequest(prompt, output, {
+        artifactContext: { root: output, layout: "worker" },
+        resumeThreadId,
+        continuationPrompt,
+      }),
+    );
+}
+
 async function testWorkerWriterPreflight() {
   await withWorkerFixture(async (fixture, prompt, output) => {
-    const executor = new CodexSdkWorkerExecutor({
-      parentSandbox: trustedParentSandbox,
-      artifactContext: {
-        pluginRoot: fixture.root,
-        repoRoot: fixture.root,
-        scanId: randomUUID(),
-      },
-    });
+    const run = writerFixture(fixture.root, prompt, output);
     await writeFile(prompt, "synthetic worker");
     const writer = { name: "cs_artifacts", tools: {}, toolsError: null };
     const unrelated = {
@@ -2256,28 +2264,20 @@ async function testWorkerWriterPreflight() {
         FAKE_CODEX_WRITER_CATALOG: JSON.stringify(catalog),
       });
       try {
-        await assert.rejects(
-          executor.run(
-            workerRequest(prompt, output, {
-              artifactContext: { root: output, layout: "worker" },
-              resumeThreadId,
-            }),
-          ),
-          (error: Error) => {
-            assert.equal(
-              error.name,
-              transient ? "Error" : "DeepScanNonRetryableError",
-            );
-            assert.match(
-              error.message,
-              transient
-                ? /cs_artifacts.*connection timed out/
-                : /cs_artifacts\.record_codex_security_scan_draft/,
-            );
-            assert.doesNotMatch(error.message, /Codex disabled/);
-            return true;
-          },
-        );
+        await assert.rejects(run(resumeThreadId), (error: Error) => {
+          assert.equal(
+            error.name,
+            transient ? "Error" : "DeepScanNonRetryableError",
+          );
+          assert.match(
+            error.message,
+            transient
+              ? /cs_artifacts.*connection timed out/
+              : /cs_artifacts\.record_codex_security_scan_draft/,
+          );
+          assert.doesNotMatch(error.message, /Codex disabled/);
+          return true;
+        });
         await assert.rejects(readFile(fixture.markerPath), { code: "ENOENT" });
       } finally {
         restore();
@@ -2288,14 +2288,7 @@ async function testWorkerWriterPreflight() {
 
 async function testDraftCallTracking() {
   await withWorkerFixture(async (fixture, prompt, output) => {
-    const executor = new CodexSdkWorkerExecutor({
-      parentSandbox: trustedParentSandbox,
-      artifactContext: {
-        pluginRoot: fixture.root,
-        repoRoot: fixture.root,
-        scanId: randomUUID(),
-      },
-    });
+    const run = writerFixture(fixture.root, prompt, output);
     const call = (status: string, server = "cs_artifacts") => ({
       type: status === "in_progress" ? "item.started" : "item.completed",
       item: {
@@ -2314,13 +2307,7 @@ async function testDraftCallTracking() {
     ] as const) {
       const input = "STREAM_EVENTS\n" + JSON.stringify(events);
       await writeFile(prompt, input);
-      const result = await executor.run(
-        workerRequest(prompt, output, {
-          artifactContext: { root: output, layout: "worker" },
-          resumeThreadId: "resumed",
-          continuationPrompt: input,
-        }),
-      );
+      const result = await run("resumed", input);
       assert.equal(result.draftCall, expected);
     }
   });

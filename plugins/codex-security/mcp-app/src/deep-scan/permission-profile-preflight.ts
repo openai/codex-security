@@ -389,21 +389,8 @@ export async function preflightDeepScanWorkerPermissionProfile(
   writerUnavailable?: WriterUnavailable;
 }> {
   const writer = options.artifactWriter;
-  const probeOptions = (filters?: JsonRecord) =>
-    writer
-      ? {
-          ...options,
-          configOverrides: [
-            ...options.configOverrides,
-            ...profileConfigOverrides({
-              mcp_servers: {
-                cs_artifacts: { ...writer.registration, ...filters },
-              },
-            }),
-          ],
-        }
-      : options;
-  return withPreflightClient(probeOptions(), async (client) => {
+  const probe = writer ? withWriter(options, writer.registration) : options;
+  return withPreflightClient(probe, async (client) => {
     const configResponse = await client.request("config/read", {
       cwd: options.cwd,
       includeLayers: !!writer,
@@ -417,55 +404,72 @@ export async function preflightDeepScanWorkerPermissionProfile(
     }
     const config = verifiedWorkerConfig(options, configResponse);
     const mcpServerNames = Object.keys(record(config.mcp_servers) ?? {});
-    let writerUnavailable: WriterUnavailable | undefined;
-    if (writer) {
-      options.signal.throwIfAborted();
-      const visibility = effectiveWriterSettings(
-        configResponse,
-        writer.profileSettings,
-      );
-      writerUnavailable = visibility.unavailable;
-      if (!writerUnavailable) {
-        // Threadless status uses global config. Only a scoped filter requires
-        // a new probe. Never apply these overrides to the actual worker.
-        const lookup = (probe: AppServerPreflightClient) =>
-          checkWriterCatalog(probe, options.signal);
-        if (Object.keys(visibility.filters).length) {
-          await writer.verifyExecutable();
-          writerUnavailable = await withPreflightClient(
-            probeOptions(visibility.filters),
-            lookup,
-          );
-        } else {
-          writerUnavailable = await lookup(client);
-        }
-      }
-    }
-    let useOpenAiApiKey = false;
+    const writerUnavailable = await checkWorkerWriter(
+      client,
+      options,
+      configResponse,
+    );
+    if (writerUnavailable)
+      return { useOpenAiApiKey: false, mcpServerNames, writerUnavailable };
     if (
-      !writerUnavailable &&
-      options.allowOpenAiApiKeyFallback &&
-      config.forced_login_method !== "chatgpt"
-    ) {
-      // Reuse Codex's selected credential store, including keyring, instead of
-      // interpreting auth.json here. Custom provider auth is loaded privately by exec.
-      const account = await client.request("account/read", {
-        refreshToken: false,
-      });
-      useOpenAiApiKey =
-        account.requiresOpenaiAuth === true && account.account === null;
-    }
-    return { useOpenAiApiKey, mcpServerNames, writerUnavailable };
+      !options.allowOpenAiApiKeyFallback ||
+      config.forced_login_method === "chatgpt"
+    )
+      return { useOpenAiApiKey: false, mcpServerNames };
+    // Reuse Codex's selected credential store, including keyring, instead of
+    // interpreting auth.json here. Custom provider auth is loaded privately by exec.
+    const account = await client.request("account/read", {
+      refreshToken: false,
+    });
+    return {
+      mcpServerNames,
+      useOpenAiApiKey:
+        account.requiresOpenaiAuth === true && account.account === null,
+    };
   });
+}
+
+function withWriter(
+  options: RuntimeConfigReadOptions,
+  registration: JsonRecord,
+) {
+  const mcp_servers = { cs_artifacts: registration };
+  return {
+    ...options,
+    configOverrides: [
+      ...options.configOverrides,
+      ...profileConfigOverrides({ mcp_servers }),
+    ],
+  };
+}
+
+async function checkWorkerWriter(
+  client: AppServerPreflightClient,
+  options: DeepScanPermissionProfilePreflightOptions,
+  response: JsonRecord,
+) {
+  const writer = options.artifactWriter;
+  if (!writer) return;
+  options.signal.throwIfAborted();
+  const { filters, unavailable } = effectiveWriterSettings(
+    response,
+    writer.profileSettings,
+  );
+  if (unavailable) return unavailable;
+  if (!Object.keys(filters).length) return checkWriterCatalog(client);
+
+  // Threadless status uses global config. Replay scoped filters only for the probe.
+  await writer.verifyExecutable();
+  return withPreflightClient(
+    withWriter(options, { ...writer.registration, ...filters }),
+    checkWriterCatalog,
+  );
 }
 
 async function checkWriterCatalog(
   client: AppServerPreflightClient,
-  signal: AbortSignal,
 ): Promise<WriterUnavailable | undefined> {
   const writer = await client.mcpServerStatus("cs_artifacts");
-  // Check before the probe closes. Cleanup can outlast the deadline.
-  signal.throwIfAborted();
   if (typeof writer?.toolsError === "string")
     throw new Error(
       `Deep Scan could not load cs_artifacts tools: ${writer.toolsError}`,
@@ -597,6 +601,8 @@ class AppServerPreflightClient {
       serverName,
       detail: "toolsAndAuthOnly",
     });
+    // Confirm availability before cleanup, which can outlast the discovery deadline.
+    this.options.signal.throwIfAborted();
     if (!Array.isArray(result.data))
       throw malformedPreflightError(this.options.context);
     return result.data.map(record).find((entry) => entry?.name === serverName);

@@ -8,6 +8,7 @@ import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { json } from "node:stream/consumers";
 import test, { type TestContext } from "node:test";
 import { stringify } from "smol-toml";
 import { workerRequest } from "./deep_scan_executor_fixture.ts";
@@ -56,6 +57,12 @@ test("managed writer visibility wins over project and private profile settings",
     features: { code_mode_only_strict_3p_tools: true },
   });
   assert.deepEqual(effectiveWriterSettings(response, strict), { filters: {} });
+  // An empty tool allowlist is decisive even in strict code mode.
+  assert.equal(
+    effectiveWriterSettings(response, { ...strict, enabled_tools: [] })
+      .unavailable,
+    "missing",
+  );
 });
 
 const sdkRequire = createRequire(import.meta.resolve("@openai/codex-sdk"));
@@ -72,105 +79,71 @@ const [binary] = globSync(`vendor/*/{bin,codex}/${exe}`, { cwd: platformRoot });
 assert.ok(binary);
 const cli = join(platformRoot, binary);
 const tool = "record_codex_security_scan_draft";
-const blocked = { disabled_tools: [tool] };
-const allowed = { disabled_tools: [] };
-const hidden = { omit_tools_from: ["code_mode", "direct", "deferred"] };
-const restored = { omit_tools_from: [] };
-const direct = { omit_tools_from: ["code_mode"] };
-type Filter =
-  | typeof blocked
-  | typeof hidden
-  | { enabled: boolean }
-  | { enabled_tools: string[] };
-type Scenario = [
-  home: Filter,
-  profile: Filter | null,
-  project: Filter | null,
-  visible: boolean,
-  trust?: "trusted" | "untrusted",
-];
-const cases: Record<string, Scenario> = {
-  "profile blocks": [allowed, blocked, null, false],
-  "profile disables server": [allowed, { enabled: false }, null, false],
-  "project enables disabled server": [
-    { enabled: false },
-    null,
-    { enabled: true },
-    true,
-  ],
-  "project allowlist excludes writer": [
-    allowed,
-    null,
-    { enabled_tools: [] },
-    false,
-  ],
-  "profile permits": [blocked, allowed, null, true],
-  "trusted project blocks": [allowed, null, blocked, false],
-  "trusted project permits": [blocked, null, allowed, true],
-  "project overrides profile": [blocked, blocked, allowed, true],
-  "project vetoes profile": [allowed, allowed, blocked, false],
-  "untrusted project cannot unblock": [
-    blocked,
-    null,
-    allowed,
-    false,
-    "untrusted",
-  ],
-  "profile omits all tools": [allowed, hidden, null, false],
-  "project restores omitted tools": [allowed, hidden, restored, true],
-  "all tool surfaces omitted": [hidden, null, null, false],
-  "only code mode omitted": [direct, null, null, true],
+const missing = `cs_artifacts\\.${tool} is unavailable`;
+const block = { disabled_tools: [tool] };
+const allow = { disabled_tools: [] };
+const omit = { omit_tools_from: ["code_mode", "direct", "deferred"] };
+type Filter = Record<string, boolean | string[]>;
+type Layers = {
+  home?: Filter;
+  profile?: Filter;
+  project?: Filter;
+  trusted?: boolean;
 };
+
+const disabled = "disabled_tools";
+const off = { enabled: false };
+// A missing reason means the draft must appear in the actual worker request.
+const cases: [name: string, layers: Layers, reason?: string][] = [
+  ["profile blocks", { profile: block }, disabled],
+  ["profile disables server", { profile: off }, "is disabled"],
+  ["profile unblocks", { home: block, profile: allow }],
+  ["project enables server", { home: off, project: { enabled: true } }],
+  ["empty allowlist", { project: { enabled_tools: [] } }, "enabled_tools"],
+  ["project blocks", { project: block }, disabled],
+  ["project unblocks", { home: block, project: allow }],
+  ["profile overridden", { home: block, profile: block, project: allow }],
+  ["profile vetoed", { profile: allow, project: block }, disabled],
+  ["untrusted", { home: block, project: allow, trusted: false }, disabled],
+  ["profile omits tool", { profile: omit }, "omit_tools_from"],
+  ["project restores", { profile: omit, project: { omit_tools_from: [] } }],
+  ["all surfaces omitted", { home: omit }, "omit_tools_from"],
+  ["only code mode omitted", { home: { omit_tools_from: ["code_mode"] } }],
+];
 
 test("native Deep Scan preflight and exec agree on the worker's draft tool", async (t) => {
   const requestsWithDraft: boolean[] = [];
   const server = createServer(async (req, res) => {
     if (req.url !== "/v1/responses") return res.writeHead(404).end();
-    let body = "";
-    for await (const chunk of req) body += chunk;
-    const catalog = JSON.stringify(JSON.parse(body).tools);
-    requestsWithDraft.push(catalog.includes(`"name":"${tool}"`));
-    res
-      .writeHead(200, { "content-type": "text/event-stream" })
-      .end(
-        'data: {"type":"response.completed","response":{"id":"synthetic","output":[]}}\n\n',
-      );
+    const { tools } = (await json(req)) as {
+      tools: { name?: string; tools?: { name: string }[] }[];
+    };
+    const writer = tools.find(({ name }) => name === "mcp__cs_artifacts");
+    requestsWithDraft.push(
+      writer?.tools?.some(({ name }) => name === tool) ?? false,
+    );
+    res.setHeader("content-type", "text/event-stream");
+    res.end(
+      'data: {"type":"response.completed","response":{"id":"synthetic","output":[]}}\n\n',
+    );
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
-  t.after(() => {
-    server.close();
-  });
+  t.after(() => server.close());
   const address = server.address();
   assert.ok(address && typeof address !== "string");
-  const base_url = `http://127.0.0.1:${address.port}/v1`;
-  for (const [name, scenario] of Object.entries(cases)) {
+  for (const [name, layers, reason] of cases) {
     await t.test(name, async (t) => {
-      const { executor, request, visible } = await configureWorker(
-        t,
-        base_url,
-        scenario,
-      );
+      const { executor, request } = await setupWorker(t, layers, address.port);
       requestsWithDraft.length = 0;
-      const worker = executor.run(request);
-      if (visible) {
-        await worker;
-        assert.deepEqual(requestsWithDraft, [true]);
-      } else {
-        await assert.rejects(worker, (error: Error) => {
-          assert.equal(error.name, "DeepScanNonRetryableError");
-          assert.match(
-            error.message,
-            /cs_artifacts\.record_codex_security_scan_draft is unavailable/,
-          );
-          assert.match(
-            error.message,
-            /cs_artifacts(?: is disabled|\.(?:omit_tools_from|enabled_tools|disabled_tools))/,
-          );
-          return true;
+      const turn = executor.run(request);
+      if (reason) {
+        await assert.rejects(turn, {
+          name: "DeepScanNonRetryableError",
+          message: new RegExp(`${missing}.*${reason}`),
         });
-        assert.deepEqual(requestsWithDraft, []);
-      }
+      } else await turn;
+      assert.deepEqual(requestsWithDraft, reason ? [] : [true]);
     });
   }
 });
@@ -180,14 +153,9 @@ for (const [stop, expected] of [
   ["deadline", "failed"],
   ["cancel", "canceled"],
   ["deadline then cancel", "canceled"],
-] as const) {
+]) {
   test(`native writer preflight handles ${stop}`, async (t) => {
-    const { executor } = await configureWorker(t, "http://127.0.0.1:1/v1", [
-      blocked,
-      null,
-      null,
-      false,
-    ]);
+    const { executor } = await setupWorker(t, { home: block });
     const { fixture, store } = await coordinatorFixture();
     t.after(() => temporaryDirectories.cleanup());
     t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -195,103 +163,87 @@ for (const [stop, expected] of [
       discoveryTimeoutMs: 500,
     });
 
-    // Interrupt the real CLI before it replies. An early deadline precedes
-    // discovery of the missing tool. All other stops arrive during mcp get.
-    let interrupted = false;
-    const observe = (event: unknown) => {
+    // Interrupt before preflight gets a reply, or during mcp get after denial.
+    const interrupt = t.mock.fn(() => {
+      if (stop !== "cancel") t.mock.timers.tick(500);
+      if (stop.includes("cancel")) coordinator.cancel("user canceled");
+    });
+    const onChild = (event: unknown) => {
       const child = (event as { process: ChildProcess }).process;
       child.once("spawn", () => {
         if (basename(child.spawnfile) !== exe) return;
-        const target =
+        const args = child.spawnargs;
+        const matches =
           stop === "early deadline"
-            ? child.spawnargs.includes("app-server")
-            : child.spawnargs.slice(-4).join(" ") ===
-              "mcp get cs_artifacts --json";
-        if (!target || interrupted) return;
-        interrupted = true;
-        if (stop !== "cancel") t.mock.timers.tick(500);
-        if (expected === "canceled") coordinator.cancel("user canceled");
+            ? args.includes("app-server")
+            : args.slice(-4).join(" ") === "mcp get cs_artifacts --json";
+        if (matches) interrupt();
       });
     };
-    subscribe("child_process", observe);
-    t.after(() => {
-      unsubscribe("child_process", observe);
-    });
+    subscribe("child_process", onChild);
+    t.after(() => unsubscribe("child_process", onChild));
+
     coordinator.start();
     const terminal = await coordinator.wait(undefined);
-    assert.ok(interrupted);
+    assert.equal(interrupt.mock.callCount(), 1);
     assert.equal(terminal.status, expected);
+    assert.equal(store.finishCalls.length, expected === "succeeded" ? 1 : 0);
     assert.equal(
-      store.workerUpdates.some((update) => update.terminalFailure),
+      store.workerUpdates.some((u) => u.terminalFailure),
       expected === "failed",
     );
+    if (expected === "failed")
+      assert.match(terminal.error, new RegExp(missing));
+    else assert.deepEqual(store.failureMessages, []);
     if (expected === "succeeded")
       assert.equal(terminal.terminalReason, "capped");
-    else assert.deepEqual(store.finishCalls, []);
-    if (expected === "failed")
-      assert.match(
-        terminal.error,
-        /cs_artifacts\.record_codex_security_scan_draft/,
-      );
-    else assert.deepEqual(store.failureMessages, []);
   });
 }
 
-async function configureWorker(
-  t: TestContext,
-  base_url: string,
-  [home, profile, project, visible, trust_level = "trusted"]: Scenario,
-) {
+async function setupWorker(t: TestContext, layers: Layers, port = 1) {
+  const { home = allow, profile, project, trusted = true } = layers;
   // Native Codex on Windows needs a home outside the system temp directory.
   const base = process.platform === "win32" ? process.cwd() : tmpdir();
   const root = await realpath(await mkdtemp(join(base, ".codex-writer-")));
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 10 }));
   const repoRoot = join(root, "project");
+  const projectConfig = join(repoRoot, ".codex");
   const output = join(root, "output");
   const prompt = join(root, "prompt");
   const snapshot = join(root, "snapshot.toml");
   const config = join(root, "config.toml");
-  await mkdir(join(repoRoot, ".codex"), { recursive: true });
+  await mkdir(projectConfig, { recursive: true });
   await mkdir(join(repoRoot, ".git"));
   await mkdir(output);
   await writeFile(prompt, "Inspect the synthetic repository.");
-  await writeFile(
-    config,
-    stringify({
-      model_provider: "fixture",
-      model_providers: {
-        fixture: {
-          name: "fixture",
-          base_url,
-          wire_api: "responses",
-          requires_openai_auth: false,
-        },
-      },
-      chatgpt_base_url: base_url,
-      cli_auth_credentials_store: "file",
-      features: {
-        plugins: false,
-        incremental_tools: false,
-        api_key_model_discovery: false,
-        code_mode: false,
-        code_mode_only: false,
-      },
-      projects: { [repoRoot]: { trust_level } },
-      mcp_servers: { cs_artifacts: { command: process.execPath, ...home } },
-    }),
-  );
+  const url = `http://127.0.0.1:${port}/v1`;
+  const trust_level = trusted ? "trusted" : "untrusted";
+  const writerConfig = (cs_artifacts: Filter) =>
+    stringify({ mcp_servers: { cs_artifacts } });
+  const user = stringify({
+    model_provider: "fixture",
+    model_providers: {
+      fixture: { name: "fixture", base_url: url, requires_openai_auth: false },
+    },
+    chatgpt_base_url: url,
+    cli_auth_credentials_store: "file",
+    features: {
+      plugins: false,
+      incremental_tools: false,
+      api_key_model_discovery: false,
+      code_mode: false,
+      code_mode_only: false,
+    },
+    projects: { [repoRoot]: { trust_level } },
+    mcp_servers: { cs_artifacts: { command: process.execPath, ...home } },
+  });
+  await writeFile(config, user);
   if (profile) {
-    await writeFile(snapshot, '[worker_runtime]\nnative_profile="scan"\n');
-    await writeFile(
-      join(root, "scan.config.toml"),
-      stringify({ mcp_servers: { cs_artifacts: profile } }),
-    );
+    await writeFile(snapshot, 'worker_runtime.native_profile="scan"\n');
+    await writeFile(join(root, "scan.config.toml"), writerConfig(profile));
   }
   if (project)
-    await writeFile(
-      join(repoRoot, ".codex", "config.toml"),
-      stringify({ mcp_servers: { cs_artifacts: project } }),
-    );
+    await writeFile(join(projectConfig, "config.toml"), writerConfig(project));
   t.after(
     replaceEnvironment({
       CODEX_CLI_PATH: cli,
@@ -311,5 +263,5 @@ async function configureWorker(
     artifactContext: { layout: "worker", root: output },
     signal: AbortSignal.timeout(30_000),
   });
-  return { executor, request, visible };
+  return { executor, request };
 }

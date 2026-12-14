@@ -235,6 +235,27 @@ export class DeepScanWorkerRunner {
         attempt,
         threadId: resumableThreadId,
       };
+      const onNonRetryableError = (error: Error) => {
+        // Preflight can finish cleanup after discovery expires. Preserve a
+        // confirmed denial unless the scan itself was stopped.
+        const stop =
+          error instanceof ConfirmedWriterUnavailableError
+            ? this.options.scanSignal
+            : signal;
+        if (stop.aborted || terminalFailure) return;
+        terminalFailure = this.options.store
+          .updateWorker({
+            ...baseMutation,
+            threadId: activeThreadId,
+            status: "failed",
+            error: deepScanErrorMessage(error),
+            terminalFailure: true,
+          })
+          .then(() => ({ status: "failed", error }));
+        // Await this write after executor cleanup, even if it rejects first.
+        void terminalFailure.catch(() => {});
+        this.options.onNonRetryableError?.(error);
+      };
       await this.options.store.updateWorker(baseMutation);
       const started = this.options.clock.now();
       const attemptId = randomUUID();
@@ -313,27 +334,7 @@ export class DeepScanWorkerRunner {
           workingDirectory: artifactDir,
           subagents: run.config.subagents,
           signal,
-          onNonRetryableError: (error) => {
-            // Preflight can finish cleanup after discovery expires. Preserve a
-            // confirmed denial unless the scan itself was stopped.
-            const stop =
-              error instanceof ConfirmedWriterUnavailableError
-                ? this.options.scanSignal
-                : signal;
-            if (stop.aborted || terminalFailure) return;
-            terminalFailure = this.options.store
-              .updateWorker({
-                ...baseMutation,
-                threadId: activeThreadId,
-                status: "failed",
-                error: deepScanErrorMessage(error),
-                terminalFailure: true,
-              })
-              .then(() => ({ status: "failed", error }));
-            // Await this write after executor cleanup, even if it rejects first.
-            void terminalFailure.catch(() => {});
-            this.options.onNonRetryableError?.(error);
-          },
+          onNonRetryableError,
           resumeThreadId: resumableThreadId,
           continuationPrompt:
             resumePrompt &&
@@ -409,37 +410,27 @@ export class DeepScanWorkerRunner {
       } catch (error) {
         finishedAt = this.options.clock.now();
         if (confirmedOwnershipChange(error, run.scanId)) throw error;
+        if (error instanceof DeepScanNonRetryableError)
+          onNonRetryableError(error);
         if (terminalFailure) return terminalFailure;
         if (signal.aborted) return await cancel(activeThreadId);
         const normalized = asError(error);
-        const retryable = !(normalized instanceof DeepScanNonRetryableError);
-        if (!retryable || attempt === maximumAttempts) {
-          const replaceableFailureKind = retryable
-            ? validationStarted
-              ? "invalid_discovery_artifacts"
-              : "transient_error"
-            : undefined;
+        if (attempt === maximumAttempts) {
+          const replaceableFailureKind = validationStarted
+            ? "invalid_discovery_artifacts"
+            : "transient_error";
           await this.options.store.updateWorker({
             ...baseMutation,
-            status: replaceableFailureKind ? "canceled" : "failed",
+            status: "canceled",
             error: deepScanErrorMessage(
-              replaceableFailureKind
-                ? new Error(
-                    `${replaceableFailureKind}: ${normalized.message}`,
-                    {
-                      cause: normalized,
-                    },
-                  )
-                : normalized,
+              `${replaceableFailureKind}: ${normalized.message}`,
             ),
-            ...(replaceableFailureKind
-              ? { replaceableFailureKind }
-              : { terminalFailure: true }),
+            replaceableFailureKind,
           });
           return {
             status: "failed",
             error: normalized,
-            ...(replaceableFailureKind ? { replaceableFailureKind } : {}),
+            replaceableFailureKind,
           };
         }
         await this.options.store.updateWorker({

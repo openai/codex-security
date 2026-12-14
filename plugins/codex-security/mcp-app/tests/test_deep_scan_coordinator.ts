@@ -415,6 +415,7 @@ test("a thrown worker denial survives adoption if the coordinator cannot mark th
   store.rejectFailurePersistence = false;
   const run = await store.get();
   assert.equal(run.status, "running");
+  assert.equal(run.error, message);
   assert.equal(discoveries(store)[0].error, message);
   const replacement = new FakeExecutor();
   const adopted = await runCoordinator(fixture, store, replacement, { run });
@@ -471,7 +472,7 @@ test("missing worker results report draft activity and still resume the original
   for (const [draftCall, expected] of [
     ["unobserved", /No cs_artifacts draft call was observed/],
     ["in_progress", /started without a recorded outcome/],
-    ["failed", /draft call failed\. Writer rejected the submission/],
+    ["failed", /draft call failed\. EACCES/],
     ["completed", /draft call completed but result\.json is missing/],
   ] as const) {
     const { fixture, store } = await coordinatorFixture();
@@ -479,12 +480,7 @@ test("missing worker results report draft activity and still resume the original
       missingResults: 1,
       discoveryDiagnostics:
         draftCall === "failed"
-          ? [
-              {
-                code: "artifact_tool_failed",
-                message: "Writer rejected the submission",
-              },
-            ]
+          ? [{ code: "artifact_tool_failed", message: "EACCES" }]
           : [],
     });
     const terminal = await runCoordinator(

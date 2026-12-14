@@ -179,15 +179,8 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
   }
 
   async run(request: CodexWorkerRequest): Promise<CodexWorkerResult> {
-    const { threadId, turnId, usage, diagnostics, draftCall } =
-      await this.runTurn(request);
-    return {
-      threadId,
-      turnId,
-      usage,
-      ...(diagnostics && { diagnostics }),
-      ...(draftCall && { draftCall }),
-    };
+    const { finalResponse: _, ...result } = await this.runTurn(request);
+    return result;
   }
 
   async compareFindings(
@@ -667,11 +660,11 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         }
         return {
           finalResponse: turn.finalResponse,
-          draftCall,
+          ...(draftCall && { draftCall }),
           threadId: turn.threadId ?? thread.id ?? undefined,
-          ...(turnId === undefined ? {} : { turnId }),
+          turnId,
           usage: readUsage(turn.usage),
-          ...(diagnostics.length > 0 ? { diagnostics } : {}),
+          ...(diagnostics.length > 0 && { diagnostics }),
         };
       } finally {
         request.signal.removeEventListener("abort", forwardAbort);

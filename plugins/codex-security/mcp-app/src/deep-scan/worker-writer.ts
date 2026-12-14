@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { executablePathForSpawn } from "../executable-path.js";
-import { asRecord as record, isRecord } from "../record.js";
+import { asRecord as record } from "../record.js";
 import type { JsonObject as JsonRecord } from "../types.js";
 import { ConfirmedWriterUnavailableError } from "./errors.js";
 import type { DeepScanPermissionProfilePreflightOptions } from "./permission-profile-preflight.js";
@@ -11,7 +11,8 @@ export type WriterUnavailable = "missing" | "omitted";
 
 // Extract only visibility settings. In particular, transport and provider
 // credentials from a private native profile must stay off argv.
-export function writerSettings(config: JsonRecord): JsonRecord {
+export function writerSettings(value: unknown): JsonRecord {
+  const config = record(value) ?? {};
   const server = record(record(config.mcp_servers)?.cs_artifacts);
   const settings: JsonRecord = {};
   for (const key of [
@@ -33,29 +34,25 @@ export function effectiveWriterSettings(
 ): { filters: JsonRecord; unavailable?: WriterUnavailable } {
   // Codex orders layers highest first. A native profile sits above user
   // settings but below trusted projects, flags and managed overrides.
-  const scoped = { ...profile };
-  const layers = Array.isArray(response.layers) ? response.layers : [];
-  const user = layers.findIndex(
-    (layer) => record(record(layer)?.name)?.type === "user",
-  );
-  for (const entry of layers
-    .slice(0, user < 0 ? layers.length : user)
-    .reverse()) {
+  const overrides: JsonRecord = {};
+  for (const entry of Array.isArray(response.layers) ? response.layers : []) {
     const layer = record(entry);
+    if (record(layer?.name)?.type === "user") break;
     if (layer?.disabledReason != null) continue;
-    Object.assign(scoped, writerSettings(record(layer?.config) ?? {}));
+    for (const [key, value] of Object.entries(writerSettings(layer?.config)))
+      overrides[key] ??= value;
   }
-  const effective = {
-    ...writerSettings(record(response.config) ?? {}),
-    ...scoped,
-  };
-  // The catalog applies tool filters, but lists tools omitted from every
-  // model surface. Strict third-party code mode can ignore these omissions.
-  const { omit_tools_from: omitted, strict } = effective;
-  delete scoped.omit_tools_from;
-  delete scoped.strict;
-  if (effective.enabled === false)
-    return { filters: scoped, unavailable: "missing" };
+  const base = writerSettings(response.config);
+  const {
+    strict = base.strict,
+    omit_tools_from: omitted = base.omit_tools_from,
+    ...filters
+  } = { ...profile, ...overrides };
+  // Avoid starting the writer at all if a filter already rules it out.
+  if (filterExplanation({ ...base, ...filters }))
+    return { filters, unavailable: "missing" };
+
+  // Strict third-party code mode can ignore even complete omissions.
   if (
     strict !== true &&
     Array.isArray(omitted) &&
@@ -63,8 +60,8 @@ export function effectiveWriterSettings(
       omitted.includes(surface),
     )
   )
-    return { filters: scoped, unavailable: "omitted" };
-  return { filters: scoped };
+    return { filters, unavailable: "omitted" };
+  return { filters };
 }
 
 type WorkerLaunch = Pick<
@@ -81,7 +78,7 @@ export async function unavailableWriterError(
   const detail =
     failure === "omitted"
       ? "cs_artifacts.omit_tools_from hides the tool from direct, deferred and code_mode calls."
-      : await writerFilterExplanation(launch, profile);
+      : await readWriterDisableReason(launch, profile);
   return new ConfirmedWriterUnavailableError(
     `Deep Scan cannot save worker results because cs_artifacts.${WORKER_DRAFT_TOOL} is unavailable. ` +
       (detail ? `${detail} ` : "") +
@@ -92,7 +89,7 @@ export async function unavailableWriterError(
 
 // An empty catalog alone cannot distinguish a disabled server from filtered tools.
 // Ask Codex for the reason only on failure, using the final worker registration.
-async function writerFilterExplanation(
+async function readWriterDisableReason(
   options: WorkerLaunch,
   profile: string | undefined,
 ): Promise<string | undefined> {
@@ -119,24 +116,25 @@ async function writerFilterExplanation(
         windowsHide: true,
       },
     );
-    const server: unknown = JSON.parse(stdout);
-    if (!isRecord(server)) return;
-    if (server.enabled === false)
-      return typeof server.disabled_reason === "string" &&
-        server.disabled_reason
-        ? `Codex disabled cs_artifacts under ${server.disabled_reason}.`
-        : "Codex reports cs_artifacts is disabled.";
-    if (
-      Array.isArray(server.disabled_tools) &&
-      server.disabled_tools.includes(WORKER_DRAFT_TOOL)
-    )
-      return "cs_artifacts.disabled_tools excludes the draft tool.";
-    if (
-      Array.isArray(server.enabled_tools) &&
-      !server.enabled_tools.includes(WORKER_DRAFT_TOOL)
-    )
-      return "cs_artifacts.enabled_tools does not include the draft tool.";
+    return filterExplanation(record(JSON.parse(stdout)) ?? {});
   } catch {
     // A failed diagnostic must not obscure the missing tool.
   }
+}
+
+function filterExplanation(server: JsonRecord): string | undefined {
+  if (server.enabled === false)
+    return typeof server.disabled_reason === "string" && server.disabled_reason
+      ? `Codex disabled cs_artifacts under ${server.disabled_reason}.`
+      : "Codex reports cs_artifacts is disabled.";
+  if (
+    Array.isArray(server.disabled_tools) &&
+    server.disabled_tools.includes(WORKER_DRAFT_TOOL)
+  )
+    return "cs_artifacts.disabled_tools excludes the draft tool.";
+  if (
+    Array.isArray(server.enabled_tools) &&
+    !server.enabled_tools.includes(WORKER_DRAFT_TOOL)
+  )
+    return "cs_artifacts.enabled_tools does not include the draft tool.";
 }
