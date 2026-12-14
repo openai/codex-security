@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
-import childProcess from "node:child_process";
-import { mkdir, writeFile } from "node:fs/promises";
-import { syncBuiltinESMExports } from "node:module";
+import { mkdir, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { stringify } from "smol-toml";
+import { mockWorkerSpawn } from "./deep_scan_cancellation_cases.ts";
 import { readJson } from "./support/json.ts";
 import { assertConfigOverrides, assertFlagPair } from "./assertions.ts";
 import { trustedParentSandbox } from "./support/fake-codex-fixture.ts";
@@ -11,7 +10,6 @@ import { replaceEnvironment } from "./support/fake-codex-source.ts";
 import {
   CodexSdkWorkerExecutor,
   assertWorkerSubagentPolicy,
-  captureWorkerLaunches,
   fakeCodexFixture,
   workerRequest,
 } from "./deep_scan_executor_fixture.ts";
@@ -52,6 +50,7 @@ export async function testWorkerSelectedProfileFiles() {
       model_instructions_file: "../instructions.md",
       model_catalog_json: "model catalog.json",
       experimental_compact_prompt_file: "./compact.md",
+      agents: { enabled: true, max_depth: 3 },
       features: {
         view_image: false,
         shell_tool: false,
@@ -62,36 +61,39 @@ export async function testWorkerSelectedProfileFiles() {
     }),
   );
   const restore = replaceEnvironment({
-    CODEX_CLI_PATH: process.execPath,
     CODEX_HOME: root,
     CODEX_SECURITY_SCAN_DIR: scan,
     CODEX_SECURITY_CONFIG_PATH: configPath,
     CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: deepPath,
   });
-  const original = childProcess.spawn;
-  const launches = captureWorkerLaunches(original, fixture);
+  const restoreSpawn = mockWorkerSpawn(fixture.executablePath);
   try {
-    await new CodexSdkWorkerExecutor({
+    const executor = new CodexSdkWorkerExecutor({
       parentSandbox: trustedParentSandbox,
-    }).run(workerRequest(prompt, worker));
-    const launch = launches.find(({ args }) => args[0] === "exec");
-    assert.ok(launch);
-    const child = await readJson(launch.markerPath);
-    assertFlagPair(child.argv, "--cd", worker);
-    assertConfigOverrides(child.argv, {
-      model_instructions_file: path.join(root, "instructions.md"),
-      model_catalog_json: path.join(scan, "model catalog.json"),
-      experimental_compact_prompt_file: path.join(scan, "compact.md"),
-      "features.view_image": false,
-      "features.shell_tool": false,
-      "features.unified_exec": false,
     });
-    assertWorkerSubagentPolicy(child.argv, 0, codeMode);
-    assert.equal(child.codexConfig, homeConfig);
-    assert.equal(child.deepConfigPath, deepPath);
+    for (const resumeThreadId of [undefined, "running"]) {
+      await executor.run(workerRequest(prompt, worker, { resumeThreadId }));
+      const child = await readJson(fixture.markerPath);
+      const preflight = await readJson(fixture.preflightMarkerPath);
+      await unlink(fixture.preflightMarkerPath);
+      assert.equal(child.argv.includes("resume"), Boolean(resumeThreadId));
+      assertFlagPair(child.argv, "--cd", worker);
+      assertConfigOverrides(child.argv, {
+        model_instructions_file: path.join(root, "instructions.md"),
+        model_catalog_json: path.join(scan, "model catalog.json"),
+        experimental_compact_prompt_file: path.join(scan, "compact.md"),
+        "agents.max_depth": 3,
+        "features.view_image": false,
+        "features.shell_tool": false,
+        "features.unified_exec": false,
+      });
+      assertWorkerSubagentPolicy(child.argv, 0, codeMode);
+      assertWorkerSubagentPolicy(preflight.argv, 0, codeMode);
+      assert.equal(child.codexConfig, homeConfig);
+      assert.equal(child.deepConfigPath, deepPath);
+    }
   } finally {
-    childProcess.spawn = original;
-    syncBuiltinESMExports();
+    restoreSpawn();
     restore();
   }
 }

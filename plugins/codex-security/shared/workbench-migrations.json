@@ -601,5 +601,12 @@
       "ALTER TABLE scans ADD COLUMN finalized_review_json TEXT;",
       "ALTER TABLE scans ADD COLUMN completed_scope_file_count INTEGER CHECK (completed_scope_file_count >= 0);"
     ]
+  },
+  {
+    "version": 83,
+    "name": "distinguish handoff-only issue receipts",
+    "statements": [
+      "ALTER TABLE finding_issue_receipts ADD COLUMN handoff_only INTEGER NOT NULL DEFAULT 0;"
+    ]
   }
 ]
