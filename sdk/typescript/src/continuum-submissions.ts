@@ -1,23 +1,17 @@
 import { hash } from "node:crypto";
-import { readFile, realpath, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { readFile, rm } from "node:fs/promises";
 import { z } from "zod";
-import { singleRepositorySource } from "./continuum-collector.js";
+import {
+  continuumClient,
+  singleRepositorySource,
+  type ContinuumRequest,
+} from "./continuum-collector.js";
 import { readHostedGitRemotes } from "./hosted-git-remotes.js";
 import { hostedRepositoryMatches } from "./hosted-git-repository.js";
-import { commandGitProtectionRoots } from "./local-git-metadata.js";
-import { withPublicationLock, writeAtomicJson } from "./publication-state.js";
-import {
-  canonicalConfigPath,
-  codexSecurityStateDirectory,
-  requireOutputOutsideRepositories,
-} from "./runtime.js";
+import type { ValidationProviderContext } from "./validation-provider.js";
+import { submissionState } from "./validation-batch.js";
+import { writeAtomicJson } from "./publication-state.js";
 import { gitMarkerRoot, nullIfMissingFile } from "./targets.js";
-
-export type ContinuumRequest = (
-  operation: string,
-  args: readonly string[],
-) => Promise<Record<string, unknown>>;
 
 const receipt = z.object({
   findingId: z.string().min(1),
@@ -34,30 +28,27 @@ export type ContinuumReceipt = z.infer<typeof receipt> & { submittedAt: Date };
 export async function prepareContinuumSubmissions(
   request: ContinuumRequest,
   environmentId: string,
-  repositoryPath: string,
-  signal?: AbortSignal,
-  checkSubmissionTarget?: (signal?: AbortSignal) => Promise<void>,
+  { repositoryPath, signal, checkSubmissionTarget }: ValidationProviderContext,
 ) {
-  const repository = await realpath(repositoryPath);
+  const { repository, roots, receiptFor } = await submissionState(
+    "continuum",
+    repositoryPath,
+    signal,
+  );
   if ((await gitMarkerRoot(repository, signal, "nearest")) !== repository) {
     throw new Error(
       "Continuum validation requires a scan of the Git repository root.",
     );
   }
-  const roots = [
-    repository,
-    ...(await commandGitProtectionRoots(repository, process.env, signal)),
-  ];
-  const environment = await request("get-environment", [
-    "--environment-id",
-    environmentId,
-  ]);
+  const client = continuumClient(environmentId, request);
+  const environment = await client.getEnvironment();
   const arn = z.string().parse(environment["environmentArn"]);
   if (!arn.endsWith(`:environments/${environmentId}`)) {
     throw new Error("Continuum returned a different environment.");
   }
-  const source = await singleRepositorySource(environment, (id) =>
-    request("get-integration", ["--integration-id", id]),
+  const source = await singleRepositorySource(
+    environment,
+    client.getIntegration,
   );
   if (!source.gitOnly)
     throw new Error(
@@ -74,61 +65,50 @@ export async function prepareContinuumSubmissions(
       `The Continuum repository ${source.url} does not match the scan checkout.`,
     );
   }
-  const state = await canonicalConfigPath(
-    join(codexSecurityStateDirectory(), "continuum-submissions"),
-  );
-  requireOutputOutsideRepositories(roots, state, "state");
   let checked: Promise<void> | undefined;
   return async (
     document: Record<string, unknown>,
     now: Date,
   ): Promise<ContinuumReceipt> => {
-    const key = hash(
-      "sha256",
-      JSON.stringify([arn, source.url, { ...document, time: 0 }]),
-    );
-    const file = join(state, key + ".request.json");
-    const receiptPath = join(state, key + ".receipt.json");
-    return withPublicationLock(state, key, signal, async () => {
-      const saved = await readFile(receiptPath, "utf8").catch(
-        nullIfMissingFile,
-      );
-      const send = async () => {
+    const file = receiptFor(arn, source.url, { ...document, time: 0 });
+    return file.locked(async () => {
+      const saved = await readFile(file.path, "utf8").catch(nullIfMissingFile);
+      let result: z.infer<typeof accepted>;
+      if (saved != null) result = accepted.parse(JSON.parse(saved));
+      else {
         // Share the expensive scan snapshot check across new and replayed
         // requests. Accepted receipts can still be polled after a commit.
         if (checkSubmissionTarget)
           await (checked ??= checkSubmissionTarget(signal));
-        const raw = await readFile(file, "utf8").catch(nullIfMissingFile);
+        const raw = await readFile(file.requestPath, "utf8").catch(
+          nullIfMissingFile,
+        );
         // AWS replays a token only with the identical document, including its time.
         const time =
           raw == null
             ? now.getTime()
             : pending.parse(JSON.parse(raw)).ocsfDocument.time;
         const ocsfDocument = { ...document, time };
-        const clientToken = hash("sha256", JSON.stringify([key, time]));
+        const clientToken = hash("sha256", JSON.stringify([file.key, time]));
         const input = { environmentId, clientToken, ocsfDocument };
         if (raw != null && raw !== JSON.stringify(input))
           throw new Error(
             "The saved Continuum request does not match this finding.",
           );
-        if (raw == null) await writeAtomicJson(file, input);
-        const result = receipt.parse(
-          await request("create-code-finding", [
-            "--cli-input-json",
-            "file://" + file,
-          ]),
-        );
-        return { ...result, time };
-      };
-      const result =
-        saved == null ? await send() : accepted.parse(JSON.parse(saved));
+        if (raw == null) await writeAtomicJson(file.requestPath, input);
+        const response = await request("create-code-finding", [
+          "--cli-input-json",
+          "file://" + file.requestPath,
+        ]);
+        result = { ...receipt.parse(response), time };
+      }
       const { time, findingArn, findingId } = result;
       if (findingArn !== arn + "/code-findings/" + findingId)
         throw new Error(
           "Continuum returned a finding for a different environment.",
         );
-      if (saved == null) await writeAtomicJson(receiptPath, result);
-      await rm(file, { force: true });
+      if (saved == null) await writeAtomicJson(file.path, result);
+      await rm(file.requestPath, { force: true });
       return { findingArn, findingId, submittedAt: new Date(time) };
     });
   };

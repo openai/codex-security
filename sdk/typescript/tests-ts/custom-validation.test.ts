@@ -39,9 +39,11 @@ import {
 import {
   ContractValidationError,
   DiffTarget,
+  readScanSessions,
   type CoverageDocument,
   type FindingsDocument,
   type ScanManifest,
+  type ScanUsageMeasurement,
 } from "../src/index.js";
 import { createMarketplace, resolveCodexCommand } from "../src/runtime.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
@@ -620,11 +622,13 @@ describe("custom validation", () => {
     diff = false,
     count = 1,
     unfinished = false,
+    validationThreadId = "validation-thread",
     feedback = [],
   }: {
     diff?: boolean;
     count?: number;
     unfinished?: boolean;
+    validationThreadId?: string | null;
     feedback?: { reason: string }[];
   } = {}) {
     const root = await temporaryDirectory();
@@ -657,16 +661,13 @@ describe("custom validation", () => {
       validate: async (): Promise<AsyncGenerator<ThreadEvent>> =>
         responseEvents(result("reportable")),
     };
+    const environment = {
+      PATH: process.env["PATH"],
+      CODEX_SECURITY_STATE_DIR: stateDir,
+    };
     const workbench = (args: readonly string[], input?: string) =>
       runWorkbench(
-        {
-          python: python!,
-          pluginRoot: PLUGIN_ROOT,
-          environment: {
-            PATH: process.env["PATH"],
-            CODEX_SECURITY_STATE_DIR: stateDir,
-          },
-        },
+        { python: python!, pluginRoot: PLUGIN_ROOT, environment },
         args,
         input,
       );
@@ -703,7 +704,7 @@ describe("custom validation", () => {
           startThread: (thread) => {
             const discovery = !turns.length;
             return {
-              id: discovery ? "thread-1" : "validation-thread",
+              id: discovery ? "thread-1" : validationThreadId,
               async runStreamed(prompt, optionsForTurn) {
                 turns.push({
                   prompt,
@@ -759,7 +760,7 @@ describe("custom validation", () => {
           ...(diff ? { target: DiffTarget.workingTree({}) } : {}),
           ...options,
         }),
-      saved: () => workbench(["get-scan", "--scan-id", scanId]),
+      sessions: () => readScanSessions(scanId, { environment }),
       report: () => readFile(join(scanDir, "report.md"), "utf8"),
       receipt: () => json<CustomValidationResult>(join(scanDir, resultName)),
       finishCommands: () =>
@@ -993,6 +994,56 @@ describe("custom validation", () => {
     expect(await f.report()).toContain("No findings");
   });
 
+  for (const preassigned of [false, true]) {
+    test.each([
+      { saved: false, completed: false },
+      { saved: true, completed: false },
+      { saved: false, completed: true },
+      { saved: true, completed: true },
+    ])(
+      `accounts for interrupted validation (preassigned ID: ${preassigned}) %p`,
+      async ({ saved, completed }) => {
+        const measured = saved || completed;
+        await using f = await validationScan({
+          validationThreadId: preassigned ? "validation-thread" : null,
+        });
+        const measurements: Readonly<ScanUsageMeasurement>[] = [];
+        async function* interrupted(): AsyncGenerator<ThreadEvent> {
+          if (!preassigned)
+            yield { type: "thread.started", thread_id: "validation-thread" };
+          yield { type: "turn.started" };
+          if (saved)
+            await writeSession(
+              f.codexHome,
+              "validation-thread",
+              basicUsage(25, 8),
+            );
+          if (completed) yield completedTurn(basicUsage(25, 8));
+          throw new Error("Validation interrupted");
+        }
+        f.stages.validate = async () => interrupted();
+        await expect(
+          f.run({ onMeasurement: (value) => measurements.push(value) }),
+        ).rejects.toThrow("Validation interrupted");
+        expect(f.finishCommands()).toEqual(["fail-scan"]);
+        expect(await f.sessions()).toEqual(
+          ["thread-1", "validation-thread"].map((threadId) => ({
+            threadId,
+            parentThreadId: null,
+            attribution: "recorded",
+          })),
+        );
+        expect(measurements.at(-1)).toMatchObject({
+          coverage: measured ? "complete" : "partial",
+          missingThreadCount: measured ? 0 : 1,
+          usage: measured
+            ? { input_tokens: 35, output_tokens: 11 }
+            : { input_tokens: 10, output_tokens: 3 },
+        });
+      },
+    );
+  }
+
   test("preserves findings when validation cannot finish", async () => {
     await using f = await validationScan();
     const reason = "The validation environment did not start.";
@@ -1000,13 +1051,6 @@ describe("custom validation", () => {
       responseEvents({ status: "incomplete", reason, validations: [] });
     await expect(f.run()).rejects.toThrow(reason);
     expect(f.finishCommands()).toEqual(["fail-scan"]);
-    expect((await f.saved())["scan"]).toMatchObject({
-      rolloutSessions: ["thread-1", "validation-thread"].map((threadId) => ({
-        threadId,
-        parentThreadId: null,
-        attribution: "recorded",
-      })),
-    });
     expect(await f.receipt()).toMatchObject({ status: "incomplete" });
     expect(await json(join(f.scanDir, "scan-manifest.json"))).toMatchObject({
       scan: { status: "failed" },

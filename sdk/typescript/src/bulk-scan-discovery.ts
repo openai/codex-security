@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
 import { lstat, mkdir, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { stdin } from "node:process";
 import { Writable } from "node:stream";
-import { Octokit } from "@octokit/core";
+import type { Octokit } from "@octokit/core";
 import Papa from "papaparse";
 import { createAuthenticatedGitHub } from "./github.js";
-import { expandHome } from "./runtime.js";
+import { resolveInputPath, resolveScanOutputPath } from "./runtime.js";
 
 const GITHUB_REPOSITORIES_QUERY = `
   query($owner: String!, $cursor: String) {
@@ -64,7 +64,12 @@ export interface BulkScanPrompt {
   ): Promise<string>;
   select<Value extends string>(
     question: string,
-    options: readonly { label: string; value: Value; short?: string }[],
+    options: readonly {
+      label: string;
+      value: Value;
+      short?: string;
+      searchText?: string;
+    }[],
     presentation?: { header?: string },
     signal?: AbortSignal,
   ): Promise<Value>;
@@ -153,14 +158,14 @@ export async function runBulkScanWizard(
     signal,
   );
 
-  const outputDir = resolve(
-    dependencies.currentDirectory(),
-    expandHome(
+  const outputDir = await resolveScanOutputPath(
+    resolveInputPath(
       await prompt.input(
         "Where should scan results be saved?",
         defaultOutputDir,
         signal,
       ),
+      dependencies.currentDirectory(),
     ),
   );
   const inputPath = join(outputDir, "repositories.csv");
@@ -318,7 +323,7 @@ async function validateWizardOutput(outputDir: string): Promise<void> {
     throw new Error("The scan output must be a real directory.");
   }
 
-  for (const name of ["repositories.csv", "manifest.json"]) {
+  for (const name of ["repositories.csv", "manifest.json", "results.jsonl"]) {
     try {
       await lstat(join(outputDir, name));
     } catch (error) {
@@ -395,16 +400,20 @@ export function createTerminalPrompt(output: PromptOutput): BulkScanPrompt {
                   },
                 },
               }),
-          source: (term) =>
-            options
-              .filter(({ label }) =>
-                label.toLowerCase().includes(term?.toLowerCase() ?? ""),
+          source: (term) => {
+            const query = term?.toLowerCase() ?? "";
+            return options
+              .filter(
+                ({ label, searchText }) =>
+                  label.toLowerCase().includes(query) ||
+                  searchText?.toLowerCase().includes(query),
               )
               .map(({ label, value, short }) => ({
                 name: label,
                 value,
                 ...(short === undefined ? {} : { short }),
-              })),
+              }));
+          },
         },
         context(signal),
       );
