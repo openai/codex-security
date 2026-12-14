@@ -602,6 +602,10 @@ class LegacyUsage:
     ) -> None:
         if self.at is None or at > self.at:
             return
+        # A delayed duplicate carries the running total, which may already
+        # include a correction made after the save.
+        if rollout.tokens_updated_at is not None and rollout.tokens_updated_at > self.at:
+            return
         counts = rollout.tokens.copy()
         _add_token_usage(counts, responses if responses is not None else snapshots)
         if responses is None:
@@ -722,11 +726,17 @@ def _legacy_receipt_clocks(
                     break
                 elif event.at and _timestamp_ns(event.at) > _timestamp_ns(updated_at):
                     prior_count = legacy.snapshots.get(key) or legacy.earlier.get(key)
-                    if prior_count is None:
+                    # An SDK receipt extending a shorter rollout would have
+                    # made coverage partial, so it cannot explain this save.
+                    if prior_count is None or prior_count["totalTokens"] < counts["totalTokens"]:
                         break
-                    # With several SDK receipts, replay the choice for each
-                    # worker. The native count still wins a tie.
-                    reported = counts if _prefer_usage(counts, prior_count) else prior_count
+                    # The old collector kept the native count on ties. Only
+                    # the live retry can supplement it with partial writes.
+                    reported = (
+                        counts
+                        if _token_quality(counts) > _token_quality(prior_count)
+                        else prior_count
+                    )
                 else:
                     reported = event.counts
                 if (key in at_saved_time or key in legacy.snapshots) and _breakdown(

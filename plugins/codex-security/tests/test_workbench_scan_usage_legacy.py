@@ -634,3 +634,90 @@ def test_legacy_worker_receipts_use_the_original_winner(deep, tied):
         retried = deep.fail()["scan"]["usage"]
         assert retried["cachedInputTokens"] == 140
         assert retried["cacheWriteInputTokens"] == 0
+
+
+def test_legacy_retry_does_not_add_a_write_supplement_to_the_saved_count(deep):
+    deep.write_parent_rollout([_token_event(deep.started_at, 100, writes=None)])
+    deep.write_rollout(
+        "worker-a", [_token_event(deep.started_at, 150, writes=None)], parent="scan-parent"
+    )
+    deep.receipt("worker-a", _tokens(150, writes=0), delay=1)
+    deep.write_rollout(
+        "worker-b",
+        [_token_event(deep.started_at, 150, cached_input_tokens=140, writes=None)],
+        parent="scan-parent",
+    )
+    deep.receipt("worker-b", _tokens(150, writes=None), attempt=2, delay=2)
+    deep.write_rollout("worker-c", [_token_event(deep.at(2), 150, writes=5)], parent="scan-parent")
+    deep.receipt("worker-c", _tokens(150, cached_input_tokens=140, writes=None), attempt=3, delay=1)
+    path = deep.write_rollout(
+        "worker-d", [_token_event(deep.at(2), 150, writes=None)], parent="scan-parent"
+    )
+    partial = {**_tokens(150, writes=5), "cache_write_input_tokens_reported": False}
+    deep.receipt("worker-d", partial, attempt=4, delay=1)
+    usage = deep.fail()["scan"]["usage"]
+    assert usage["cachedInputTokens"] == 140
+    assert usage["cacheWriteInputTokens"] == 10
+    # The old collector counted C's writes but did not add D's partial receipt.
+    usage["cacheWriteInputTokens"] = usage["byRole"]["workers"]["cacheWriteInputTokens"] = 5
+    _save_runtime_usage(deep, usage)
+    _append(path, _token_event(deep.at(3), 150, writes=None))
+    for _ in range(2):
+        retry = deep.fail()["scan"]["usage"]
+        assert retry["totalTokens"] == 700
+        assert retry["cachedInputTokens"] == 140
+        assert retry["cacheWriteInputTokens"] == 10
+        assert retry["cacheWriteInputTokensReported"] is False
+
+
+@pytest.mark.parametrize("case", ["missing", "shorter", "correction", "duplicate"])
+def test_legacy_retry_rejects_a_stale_replay_after_another_worker_updates(deep, case):
+    correction = case in ("correction", "duplicate")
+    deep.write_parent_rollout(
+        [_token_event(deep.at(2) if correction else deep.started_at, 100, writes=None)]
+    )
+    deep.write_rollout(
+        "worker-a", [_token_event(deep.started_at, 150, writes=None)], parent="scan-parent"
+    )
+    deep.receipt("worker-a", _tokens(150, writes=0), delay=1)
+    paths = {}
+    # The native and SDK counts agree on B, but split C and D's reads differently.
+    c_reads, d_reads = (0, 20) if correction else (140, 0)
+    for attempt, (worker, reads, sdk_reads) in enumerate(
+        [("worker-b", 140, 140), ("worker-c", c_reads, d_reads), ("worker-d", d_reads, c_reads)],
+        start=2,
+    ):
+        at = deep.at(1 if worker == "worker-c" and correction else 2)
+        paths[worker] = deep.write_rollout(
+            worker,
+            [_token_event(at, 150, cached_input_tokens=reads, writes=None)],
+            parent="scan-parent",
+        )
+        deep.receipt(
+            worker,
+            _tokens(150, cached_input_tokens=sdk_reads, writes=None),
+            attempt=attempt,
+            delay=2,
+        )
+    usage = deep.fail()["scan"]["usage"]
+    assert usage["cachedInputTokens"] == 140 + c_reads + d_reads
+    _save_runtime_usage(deep, usage)
+    _rollout(
+        deep.target.parent,
+        "worker-b",
+        [_token_event(deep.started_at, 150, writes=None)],
+        parent_thread_id="scan-parent",
+    )
+    _append(paths["worker-c"], _token_event(deep.at(3), 150, cached_input_tokens=140, writes=None))
+    if case == "duplicate":
+        _append(paths["worker-c"], _token_event(deep.at(1), 150, writes=None))
+    elif not correction:
+        # A shorter prefix cannot have produced the complete save.
+        events = [_token_event(deep.at(1), 100, writes=None)] if case == "shorter" else []
+        events.append(_token_event(deep.at(3), 150, writes=None))
+        _rollout(deep.target.parent, "worker-d", events, parent_thread_id="scan-parent")
+    for _ in range(2):
+        retry = deep.fail()["scan"]["usage"]
+        assert retry["totalTokens"] == 700
+        assert retry["cachedInputTokens"] == 280 + d_reads
+        assert deep.stored_cost()["rolloutCounts"]["thread:worker-b"]["cachedInputTokens"] == 140
