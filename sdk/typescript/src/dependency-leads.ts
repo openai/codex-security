@@ -60,7 +60,7 @@ async function* fetchAdvisories(
     // An OSV 401 or 403 is a lead input failure, not a model authentication error.
     throw new ConfigurationError(
       `Could not load OSV advisories for ${ecosystem} (${errorMessage(error)}). ` +
-        "To use a SARIF 2.1.0 report, replace --include-dependencies with --leads ./advisories.sarif and omit --on-lead-resolution-failure.",
+        "To use a SARIF 2.1.0 report, pass --include-dependencies=false --leads ./advisories.sarif and omit --on-lead-resolution-failure.",
       { cause: error },
     );
   }

@@ -231,7 +231,7 @@ async function resolveSources(
     }
     if (!sources)
       throw new ConfigurationError(
-        "Dependency source resolution did not finish. Retry or supply a SARIF report with --leads ./advisories.sarif.",
+        "Dependency source resolution did not finish. Retry or pass --include-dependencies=false --leads ./advisories.sarif and omit --on-lead-resolution-failure.",
       );
     return sources;
   } finally {
