@@ -95,22 +95,21 @@ def _patch_stats(lines: Iterator[bytes]) -> dict[str, int]:
     bare_files = bare_additions = bare_deletions = 0
     old_headers = new_headers = 0
     for line in lines:
-        if line.startswith(b"diff --git "):
-            pending_file = git_header = True
-            bare_files += 1
-            remaining = 0
-        elif remaining > 0:
+        if remaining > 0:
             added, removed = line.startswith(b"+"), line.startswith(b"-")
             additions += added
             deletions += removed
             if not line.startswith(b"\\ "):
                 # Context consumes one line on each side of the hunk.
                 remaining -= 1 if added or removed else 2
+        elif line.startswith(b"diff --git "):
+            pending_file = git_header = True
+            bare_files += 1
         elif (pending_file or files) and (hunk := _HUNK_HEADER.match(line)):
             files += pending_file
             pending_file = git_header = False
             with suppress(ValueError):
-                remaining = _hunk_count(hunk[1]) + _hunk_count(hunk[2])
+                remaining = sum(_hunk_counts(hunk))
         elif line.startswith(b"--- "):
             old_headers += 1
             if not git_header:
@@ -286,9 +285,10 @@ _SUBMODULE_ERROR = (
 )
 
 
-def _hunk_count(digits: bytes | None) -> int:
+def _hunk_counts(hunk: re.Match[bytes]) -> tuple[int, int]:
     # An omitted count means one. Git also accepts counts padded with leading zeros.
-    return 1 if digits is None else int(digits.lstrip(b"0") or b"0")
+    old, new = hunk.groups(b"1")
+    return int(old.lstrip(b"0") or b"0"), int(new.lstrip(b"0") or b"0")
 
 
 def _git_path(field: bytes) -> bytes:
@@ -437,8 +437,7 @@ def _patch_file_sections(patch: bytes, incomplete: str) -> tuple[bytes, int]:
                 continue
             git_paths = b""
         if hunk:
-            old_lines = _hunk_count(hunk[1])
-            new_lines = _hunk_count(hunk[2])
+            old_lines, new_lines = _hunk_counts(hunk)
         elif (
             line.startswith((b"Binary files ", b"Files "))
             and line.endswith(b" differ")

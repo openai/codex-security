@@ -1,17 +1,34 @@
 import { DefaultArtifactClient } from '@actions/artifact';
 import { mkdtemp, chmod, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { readReportFile, type ScanResults } from './results.ts';
 import type { Inputs } from './inputs.ts';
 
 export async function collectReports(result: ScanResults): Promise<Map<string, Buffer>> {
   const reports = new Map<string, Buffer>();
+  const expected = result.reportIdentity;
   for (const [name, path] of [
     ['scan-manifest.json', result.paths.manifestPath], ['findings.json', result.paths.jsonPath],
     ['coverage.json', result.paths.coveragePath], ['exports/results.sarif', result.paths.sarifPath],
   ]) {
     if (!path) continue;
     const data = await readReportFile(result.paths.resultsDirectory, name);
+    if (name !== 'exports/results.sarif') {
+      // Check the bytes being collected, independently of the CLI stdout envelope.
+      let document;
+      try {
+        document = JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(data));
+      } catch (error) {
+        throw new Error(`Invalid required report: ${name}. ${error instanceof Error ? error.message : String(error)}`);
+      }
+      const scanId = name === 'scan-manifest.json' ? document?.scan?.id : document?.scanId;
+      const valid = name === 'findings.json' ? Array.isArray(document?.findings) && document.findings.length === result.findings.length
+        : name === 'scan-manifest.json' ? document?.scan?.status === expected?.status && isDeepStrictEqual(document?.scan?.target, expected?.target)
+        : document?.documentType === 'codex-security.coverage';
+      if (!valid || !expected || scanId !== expected.id)
+        throw new Error(`Required report is invalid or belongs to a different scan: ${name}.`);
+    }
     reports.set(name, data);
   }
   return reports;
