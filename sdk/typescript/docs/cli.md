@@ -167,6 +167,10 @@ Automatic component planning and finding comparison follow the same provider
 selection. With `auto`, they use the selected provider's `env_key` or its native
 authentication settings, including `env_http_headers` mappings.
 
+Git clean filters run without known model keys such as `OPENAI_API_KEY` and
+`MINIMAX_API_KEY` during diff checks and patch staging. Custom environment
+variables can still reach these filters.
+
 Stored OpenAI credentials live in
 `$CODEX_SECURITY_STATE_DIR/codex-home`, or
 `$CODEX_HOME/state/plugins/codex-security/codex-home`. Keep the state and
