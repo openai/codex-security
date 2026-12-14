@@ -51,7 +51,11 @@ function identifySite(finding: DraftFinding): DraftFinding {
       ...identity,
       instance: "site-" + hash("sha256", duplicateKey(finding)).slice(0, 24),
     },
-    provenance: { ...provenance, preservedIdentity: identity },
+    provenance: {
+      ...provenance,
+      preservedIdentity: identity,
+      originalSeverity: provenance["originalSeverity"] ?? finding.severity,
+    },
   };
 }
 
@@ -90,10 +94,12 @@ function corroborate(kept: DraftFinding, reviews: DraftFinding[]) {
     if (seen.has(key)) continue;
     seen.add(key);
     evidence.push(value);
-    if (row.severity.level !== kept.severity.level) {
-      provenance["originalSeverity"] ??= kept.severity;
-      if (meetsSeverity(row, kept.severity.level)) kept.severity = row.severity;
-    }
+    provenance["originalSeverity"] ??= kept.severity;
+    if (
+      row.severity.level !== kept.severity.level &&
+      meetsSeverity(row, kept.severity.level)
+    )
+      kept.severity = row.severity;
   }
   if (prior === evidence.length) return false;
   provenance["corroboratingLeads"] = evidence;

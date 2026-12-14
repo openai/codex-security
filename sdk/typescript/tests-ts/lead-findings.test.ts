@@ -173,7 +173,11 @@ test("alert review appends distinct findings to Standard and seals both together
     {
       ...lead,
       identity: { ...finding.identity, instance: expect.any(String) },
-      provenance: { ...lead.provenance, preservedIdentity: finding.identity },
+      provenance: {
+        ...lead.provenance,
+        preservedIdentity: finding.identity,
+        originalSeverity: lead.severity,
+      },
     },
   ]);
   expect(await readFile(join(scanDir, "report.md"), "utf8")).toContain(
