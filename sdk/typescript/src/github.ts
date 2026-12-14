@@ -153,10 +153,12 @@ export function githubImportError(
   const failure = asRecord(error);
   const status = failure?.["status"];
   const headers = asRecord(asRecord(failure?.["response"])?.["headers"]);
+  const retry = headers?.["retry-after"];
   if (
     status === 429 ||
     (status === 403 &&
-      (headers?.["x-ratelimit-remaining"] === "0" || headers?.["retry-after"]))
+      (headers?.["x-ratelimit-remaining"] === "0" ||
+        (typeof retry === "string" && /^\d+$/u.test(retry))))
   )
     return new CodexSecurityError(
       "GitHub request was rate limited. Wait and retry.",
