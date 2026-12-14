@@ -51,16 +51,14 @@ function scopeFor(paths, { event, baseChanged, modifiedOnly }) {
 }
 
 export function selectLockfileAudits(paths, { event, baseChanged }) {
-  // Full runs have no reliable pull-request diff. Exercise changes to the audit itself, too.
-  if (
+  const all =
     event !== "pull_request" ||
     baseChanged ||
-    paths.includes(".github/actions/audit-pnpm-lockfiles/action.yml")
-  )
-    return "mcp evals tokenizer";
+    paths.includes(".github/actions/audit-pnpm-lockfiles/action.yml");
   return [
     ["mcp", "plugins/codex-security/mcp-app/pnpm-lock.yaml"],
     ["evals", "evals/triage-finding/pnpm-lock.yaml"],
+    ["mutation", "sdk/mutation/pnpm-lock.yaml"],
     [
       "tokenizer",
       "sdk/typescript/pnpm-lock.yaml",
@@ -68,7 +66,9 @@ export function selectLockfileAudits(paths, { event, baseChanged }) {
       "sdk/typescript/scripts/build-embedding-tokenizer.mjs",
     ],
   ]
-    .filter(([, ...inputs]) => inputs.some((input) => paths.includes(input)))
+    .filter(
+      ([, ...inputs]) => all || inputs.some((input) => paths.includes(input)),
+    )
     .map(([target]) => target)
     .join(" ");
 }

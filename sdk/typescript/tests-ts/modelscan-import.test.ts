@@ -15,21 +15,39 @@ const source = {
   sourceRepositoryUrl: "https://github.com/example/project",
 } as const;
 const issue = example.issues[0]!;
-const checkout = () =>
-  localReportFixture("modelscan.json", source, {
+
+async function checkout() {
+  const fixture = await localReportFixture("modelscan.json", source, {
     remote: source.sourceRepositoryUrl,
   });
+  const fileAt = (path: string) =>
+    writeFile(join(fixture.repository, path), "");
+  async function locate(
+    source: string,
+    input_path = ".",
+    absolute_path = "/project",
+  ) {
+    await fixture.writeJson({
+      summary: { input_path, absolute_path },
+      issues: [{ ...issue, source }],
+    });
+    return (await fixture.prepare()).preview.findings[0]!;
+  }
+  return { ...fixture, fileAt, locate };
+}
 
 test("checkout, directory and file imports update one finding for repeated layers", async () => {
   await using fixture = await checkout();
   const path = "models/encoder.keras";
   await mkdir(join(fixture.repository, "models"));
-  await writeFile(join(fixture.repository, path), "");
-  const errors = [{ description: "Model could not be scanned" }];
+  await fixture.fileAt(path);
   const rooted = { ...issue, source: "models/" + issue.source };
-  await fixture.writeJson({ ...example, issues: [rooted, rooted], errors });
+  await fixture.writeJson({ ...example, issues: [rooted, rooted] });
+  await expect(
+    fixture.prepare({ sourceRepositoryUrl: undefined }),
+  ).rejects.toThrow("--source-repository-url");
   const preview = await localOnlyPreview(fixture, source);
-  expect(preview.report).toMatchObject({ issue_count: 2, errors });
+  expect(preview.report?.["issue_count"]).toBe(2);
   for (const input of [
     { ...preview, report: undefined },
     { ...preview, read: 0, findings: [] },
@@ -39,120 +57,80 @@ test("checkout, directory and file imports update one finding for repeated layer
     );
   const stored = await createAndReplayFinding(fixture);
   expect(stored.evidence).toMatchObject({
-    title: issue.description,
     severity: "medium",
     description: "Found in archive member config.json.",
     locations: [{ path }],
     source_data: { issue: rooted, occurrences: 2 },
   });
-  for (const input_path of ["models\\", path]) {
-    await fixture.writeJson({
-      ...example,
-      summary: { input_path, absolute_path: "D:\\project\\models" },
-    });
-    const [row] = (await fixture.prepare()).preview.findings;
-    expect(row?.source_finding_id).toBe(stored.sourceFindingId);
+  for (const scope of ["models\\", path]) {
+    const row = await fixture.locate(issue.source, scope, "D:\\models");
+    expect(row.source_finding_id).toBe(stored.sourceFindingId);
   }
   const updated = await updateStoredFinding(fixture, stored);
   expect(updated.evidence.source_data).toMatchObject({ occurrences: 1 });
   fixture.git("remote", "remove", "origin");
   await expect(fixture.prepare()).rejects.toThrow("fetch remote");
-  await fixture.writeJson({
-    ...example,
-    summary: { input_path: "/models", absolute_path: "/models" },
-  });
-  await expect(fixture.prepare()).rejects.toThrow(
-    "checkout-relative input_path",
+});
+
+test("a single-file report only splits at the selected filename", async () => {
+  await using fixture = await checkout();
+  const file = "encoder.pt";
+  await fixture.fileAt(file);
+  const member = "layer:".repeat(10_000) + "weights.pkl";
+  const { evidence } = await fixture.locate(file + ":" + member, file);
+  expect(evidence.locations).toEqual([{ path: file, line: null }]);
+  expect(evidence.description).toContain(member);
+  await expect(fixture.locate(file + ".bak", file)).rejects.toThrow(
+    "ModelScan input file",
   );
 });
 
-test("a single-file report splits at the selected filename and rejects other sources", async () => {
+test("rejects absolute inputs, traversal and links outside the checkout", async () => {
   await using fixture = await checkout();
-  const filename = "encoder.pt";
-  await writeFile(join(fixture.repository, filename), "");
-  const member = "layer:".repeat(10_000) + "weights.pkl";
-  const report = (source: string) =>
-    fixture.writeJson({
-      summary: { ...example.summary, input_path: filename },
-      issues: [{ ...issue, source }],
-    });
-  await report(filename + ":" + member);
-  const [finding] = (await fixture.prepare()).preview.findings;
-  expect(finding?.evidence).toMatchObject({
-    locations: [{ path: filename }],
-    description: "Found in archive member " + member + ".",
-  });
-  await report(filename + ".bak:" + member);
-  await expect(fixture.prepare()).rejects.toThrow("ModelScan input file");
-});
-
-test("a model under a directory link must resolve inside the selected checkout", async () => {
-  await using fixture = await checkout();
-  const directory =
-    process.platform === "win32" ? "models" : "encoder.pt:models";
-  await writeFile(join(fixture.repository, "encoder.pt"), "");
-  await writeFile(join(fixture.root, "encoder.keras"), "synthetic model");
-  await symlink(fixture.root, join(fixture.repository, directory), "junction");
-  await fixture.writeJson({
-    ...example,
-    issues: [{ ...issue, source: `${directory}/${issue.source}` }],
-  });
-  await expect(fixture.prepare()).rejects.toThrow(
+  const { locate, fileAt, repository, root } = fixture;
+  await mkdir(join(repository, "models"));
+  await fileAt("models/C");
+  await expect(locate("C", "/models")).rejects.toThrow(
+    "checkout-relative input_path",
+  );
+  for (const source of ["C:/model.pkl", "/C", "../models/C"])
+    await expect(locate(source, "models")).rejects.toThrow(
+      /relative paths|selected ModelScan checkout/,
+    );
+  const link = process.platform === "win32" ? "link" : "encoder.pt:link";
+  await fileAt("encoder.pt");
+  await writeFile(join(root, "encoder.keras"), "");
+  await symlink(root, join(repository, link), "junction");
+  await expect(locate(link + "/" + issue.source)).rejects.toThrow(
     "selected ModelScan checkout",
   );
 });
 
-test("a directory scope cannot turn absolute paths or traversal into local matches", async () => {
-  await using fixture = await checkout();
-  await mkdir(join(fixture.repository, "models"));
-  await writeFile(join(fixture.repository, "models", "C"), "");
-  for (const source of ["C:/model.pkl", "/C", "../models/C"]) {
-    await fixture.writeJson({
-      summary: { ...example.summary, input_path: "models" },
-      issues: [{ ...issue, source }],
-    });
-    await expect(fixture.prepare()).rejects.toThrow(
-      /relative paths|selected ModelScan checkout/,
-    );
-  }
-});
-
 test.skipIf(process.platform === "win32")(
-  "keeps POSIX file identities across checkout, directory and file scopes",
+  "resolves POSIX names consistently and rejects ambiguous archive members",
   async () => {
     await using fixture = await checkout();
-    await mkdir(join(fixture.repository, "models"));
+    const { locate, fileAt, repository } = fixture;
+    await mkdir(join(repository, "models"));
     for (const name of ["~x.pkl", "x:layer.pkl"]) {
       const path = "models/" + name;
-      await writeFile(join(fixture.repository, path), "");
-      const ids = new Set<string>();
-      for (const input_path of [".", "models", path]) {
-        await fixture.writeJson({
-          summary: { ...example.summary, input_path },
-          issues: [{ ...issue, source: input_path === "." ? path : name }],
-        });
-        const [finding] = (await fixture.prepare()).preview.findings;
-        expect(finding?.evidence.locations?.[0]?.path).toBe(path);
-        ids.add(finding!.source_finding_id);
-      }
-      expect(ids.size).toBe(1);
+      await fileAt(path);
+      const row = await locate(path);
+      expect(row.evidence.locations?.[0]?.path).toBe(path);
+      for (const scope of ["models", path])
+        expect((await locate(name, scope)).source_finding_id).toBe(
+          row.source_finding_id,
+        );
     }
-  },
-);
-
-test.skipIf(process.platform === "win32")(
-  "distinguishes literal POSIX filenames from archive members",
-  async () => {
-    await using fixture = await checkout();
     const model = "layer\\encoder.pt";
-    const source = model + ":x:y.pkl";
-    await fixture.writeJson({ ...example, issues: [{ ...issue, source }] });
-    await writeFile(join(fixture.repository, source), "");
-    const { preview } = await fixture.prepare();
-    const { evidence } = preview.findings[0]!;
-    expect(evidence.locations?.[0]?.path).toBe(source);
-    await writeFile(join(fixture.repository, model), "");
-    await symlink("z".repeat(256), join(fixture.repository, model + ":x"));
-    await expect(fixture.prepare()).rejects.toThrow("Ambiguous");
+    const literal = model + ":x:y.pkl";
+    await fileAt(literal);
+    expect((await locate(literal)).evidence.locations?.[0]?.path).toBe(literal);
+    await fileAt(model);
+    await symlink("z".repeat(256), join(repository, model + ":x"));
+    await expect(locate(literal)).rejects.toThrow("Ambiguous");
+    const tricky = model + ":layer\\..\\weights.pkl";
+    await fileAt(tricky);
+    await expect(locate(tricky)).rejects.toThrow("Ambiguous");
   },
 );

@@ -3,22 +3,32 @@ import type {
   ExternalFindings,
   ExternalSourceRepository,
 } from "./external-findings.js";
+import {
+  declaredScannerRepositoryUrl,
+  localScannerRepository,
+} from "./scanner-repository-url.js";
 import { readScannerJson, sarifRunRepositories } from "./scanner-import.js";
 import type { Provider } from "./external-import-models.js";
 import { CodexSecurityError } from "./errors.js";
 import {
-  readTenableFindings,
-  tenableReportFormat,
-} from "./tenable-findings.js";
-import {
-  crowdstrikeReportFormat,
-  readCrowdStrikeFindings,
-} from "./crowdstrike-findings.js";
-import {
   modelscanReportFormat,
   readModelScanFindings,
 } from "./modelscan-findings.js";
-import { readTenzaiFindings, tenzaiReportFormat } from "./tenzai-findings.js";
+import {
+  readTenableFindings,
+  tenableReportFormat,
+  tenableSourceRepository,
+} from "./tenable-findings.js";
+import {
+  readCrowdStrikeFindings,
+  crowdstrikeReportFormat,
+  crowdstrikeCheckout,
+} from "./crowdstrike-findings.js";
+import {
+  readTenzaiFindings,
+  tenzaiReportFormat,
+  tenzaiSourceRepository,
+} from "./tenzai-findings.js";
 import type { ExternalImportTarget } from "./external-import-contract.js";
 import { dependabotRepository } from "./github-dependabot-findings.js";
 import {
@@ -49,26 +59,49 @@ import { isRecord } from "./record.js";
 import { readWizSelection, wizFindingRepository } from "./wiz-findings.js";
 import { normalizeArmorCodeFindings } from "./armorcode-findings.js";
 
-/** Readers whose findings Cloud does not accept, with their display names. */
 export const LOCAL_ONLY_PROVIDERS = {
-  tenable: "Tenable",
-  crowdstrike: "CrowdStrike",
-  tenzai: "Tenzai",
-  modelscan: "ModelScan",
+  modelscan: {
+    name: "ModelScan",
+    format: modelscanReportFormat,
+    read: readModelScanFindings,
+    checkout: (
+      _input: ExternalFindings,
+      url: string | undefined,
+      references: readonly ExternalSourceRepository[],
+    ) => localScannerRepository(url, references, "ModelScan").source,
+  },
+  tenable: {
+    name: "Tenable",
+    format: tenableReportFormat,
+    read: (
+      path: string,
+      url = "",
+      references?: readonly ExternalSourceRepository[],
+    ) => readTenableFindings(path, url, references),
+    checkout: tenableSourceRepository,
+  },
+  crowdstrike: {
+    name: "CrowdStrike",
+    format: crowdstrikeReportFormat,
+    read: readCrowdStrikeFindings,
+    checkout: crowdstrikeCheckout,
+  },
+  tenzai: {
+    name: "Tenzai",
+    format: tenzaiReportFormat,
+    read: (path: string, url = "") => readTenzaiFindings(path, url),
+    checkout: tenzaiSourceRepository,
+  },
 } as const;
 type LocalOnlyProvider = keyof typeof LOCAL_ONLY_PROVIDERS;
 
-export function isLocalOnlyProvider(name: string): name is LocalOnlyProvider {
-  return Object.hasOwn(LOCAL_ONLY_PROVIDERS, name);
-}
+export const localOnlyReaders = Object.keys(LOCAL_ONLY_PROVIDERS)
+  .filter(isLocalOnly)
+  .map((provider) => ({ provider, ...LOCAL_ONLY_PROVIDERS[provider] }));
 
-export const localReportProviders: ReadonlyMap<unknown, LocalOnlyProvider> =
-  new Map([
-    [tenableReportFormat, "tenable"],
-    [crowdstrikeReportFormat, "crowdstrike"],
-    [tenzaiReportFormat, "tenzai"],
-    [modelscanReportFormat, "modelscan"],
-  ]);
+export function isLocalOnly(provider: string): provider is LocalOnlyProvider {
+  return Object.hasOwn(LOCAL_ONLY_PROVIDERS, provider);
+}
 
 export type LocalFindingProvider = Provider | LocalOnlyProvider;
 
@@ -106,9 +139,9 @@ export function requireCloudReader(
 ): asserts options is ExternalFindingsReaderOptions & {
   provider: CloudFindingsReader;
 } {
-  if (isLocalOnlyProvider(options.provider))
+  if (isLocalOnly(options.provider))
     throw new CodexSecurityError(
-      `${LOCAL_ONLY_PROVIDERS[options.provider]} findings require a local import (--to local).`,
+      `${LOCAL_ONLY_PROVIDERS[options.provider].name} findings require a local import (--to local).`,
     );
 }
 
@@ -128,6 +161,19 @@ export interface ExternalFindingsReaderOptions {
 export interface ReadExternalFindings {
   findings: ExternalFindings;
   sourceRepositories?: ExternalSourceRepository[];
+}
+
+/** These readers leave the caller's whole-selection mapping to the importer. */
+export function fileSourceDeclaration(
+  provider: LocalFindingProvider,
+  url: string | undefined,
+  target: ExternalImportTarget,
+): string | undefined {
+  if (
+    url !== undefined &&
+    (provider === "endor" || provider === "github" || provider === "wiz")
+  )
+    return declaredScannerRepositoryUrl(url, provider, target);
 }
 
 /** Repository references retained by a provider's individual finding. */
@@ -220,23 +266,20 @@ export async function readExternalFindings(
   target: ExternalImportTarget = "cloud",
   references: readonly ExternalSourceRepository[] = [],
 ): Promise<ReadExternalFindings> {
-  if (target === "cloud") requireCloudReader(options);
-  const { provider, repository } = options;
-  const url = options.sourceRepositoryUrl ?? "";
-  if (provider === "modelscan")
-    return readModelScanFindings(path, url, repository ?? "", references);
-  if (provider === "tenable")
-    return { findings: await readTenableFindings(path, url) };
-  if (provider === "tenzai")
-    return { findings: await readTenzaiFindings(path, url) };
-  if (provider === "crowdstrike") {
+  const { provider } = options;
+  if (isLocalOnly(provider)) {
+    if (target === "cloud") requireCloudReader(options);
+    const { read } = LOCAL_ONLY_PROVIDERS[provider];
     return {
-      findings: await readCrowdStrikeFindings(
+      findings: await read(
         path,
         options.sourceRepositoryUrl,
+        references,
+        options.repository,
       ),
     };
   }
+  const url = options.sourceRepositoryUrl ?? "";
   if (provider === "sonar") {
     const findings = await readSonarFindings(path, url, target);
     const binding = findings.report?.["repositoryUrl"];

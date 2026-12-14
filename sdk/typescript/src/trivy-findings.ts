@@ -16,6 +16,7 @@ import {
   relativePath,
   reportableScannerSeverity,
   requiredText,
+  scannerPrimaryUrl,
   stableId,
   strings,
   text,
@@ -497,7 +498,7 @@ export function normalizeTrivyFindings(
           title: text(vulnerability["Title"]) ?? `${advisory} in ${name}`,
           severity: reportableScannerSeverity(vulnerability["Severity"]),
           description: text(vulnerability["Description"]),
-          url: text(vulnerability["PrimaryURL"]),
+          url: scannerPrimaryUrl(vulnerability["PrimaryURL"], "Trivy"),
           advisory_ids: [
             ...new Set([advisory, ...strings(vulnerability["VendorIDs"])]),
           ],

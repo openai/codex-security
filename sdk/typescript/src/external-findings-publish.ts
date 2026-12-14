@@ -24,7 +24,7 @@ import {
 } from "./private-finding-import.js";
 import { readCloudCredentials } from "./cloud-publish.js";
 import type { LocalExternalImportOptions } from "./external-findings-import.js";
-import { armorCodeRepositoryUrl } from "./armorcode-findings.js";
+import { armorCodeRepositoryUrls } from "./armorcode-findings.js";
 import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
 import {
   guardianFindingId,
@@ -39,9 +39,10 @@ import {
 } from "./runtime.js";
 import {
   EXTERNAL_FINDINGS_PROVIDERS,
-  localReportProviders,
+  fileSourceDeclaration,
   readExternalFindings,
   requireCloudReader,
+  localOnlyReaders,
   semgrepSarifRepositories,
   snykFileRepositories,
   type CloudFindingsReader,
@@ -571,8 +572,8 @@ function checkFindingProvider(
   provider: Provider,
 ): void {
   function checkFormat(format: unknown) {
-    const local = localReportProviders.get(format);
-    if (local) requireCloudReader({ provider: local });
+    for (const reader of localOnlyReaders)
+      if (format === reader.format) requireCloudReader(reader);
     if (format === guardianSelectionFormat && provider !== "semgrep")
       throw new CodexSecurityError(
         "Use the semgrep provider for Guardian findings.",
@@ -1001,6 +1002,11 @@ async function preparePublicationInput(
   declaredUrl?: string,
   fileRepositories?: () => readonly ExternalSourceRepository[],
 ): Promise<PreparedExternalPublication> {
+  const fileSource = fileSourceDeclaration(
+    options.provider,
+    declaredUrl,
+    "cloud",
+  );
   const record = workbench !== "preview" && workbench?.record;
   function withReceipts(
     scope: ExternalPublicationPreview,
@@ -1548,6 +1554,7 @@ async function preparePublicationInput(
     }
     if (provider === "armorcode")
       requireDestination("ArmorCode source", declaredUrl);
+    requireDestination("Declared source", fileSource);
     if (report?.["format"] === guardianSelectionFormat)
       requireDestination(
         "Guardian source",
@@ -1646,7 +1653,7 @@ async function preparePublicationInput(
         evidence.details?.repository?.url,
       ];
       if (provider === "armorcode") {
-        urls.push(armorCodeRepositoryUrl(evidence.source_data, "cloud"));
+        urls.push(...armorCodeRepositoryUrls(evidence.source_data, "cloud"));
       } else if (provider === "wiz") {
         const native =
           hasProjection ||

@@ -14,7 +14,7 @@ the local workbench in a later session using their stored IDs and versions.
 | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Saved vendor report            | `codex-security publish findings FILE --provider PROVIDER --source-key KEY --repository . --to local --dry-run` previews the evidence. Remove `--dry-run` to save it.  |
 | Codex Security findings export | `codex-security scan import FILE` saves findings from a .csv or .json file as a completed scan. Use `--input-format` for other filenames and `--json` for JSON output. |
-| Live provider                  | `codex-security import --help` lists the Continuum, GitHub, Semgrep, Snyk and Sonar collectors. The Sonar collector can also replay its saved capture.                 |
+| Live provider                  | `codex-security import --help` lists the Continuum, GitHub, Semgrep, Snyk, Sonar and Tenzai collectors. The Sonar collector can also replay its saved capture.         |
 
 ## Choose your scanner
 
@@ -79,7 +79,8 @@ from the preview for your destination](sonar.md#import-and-verify).
 **Save locally.** Remove `--dry-run` and confirm. In automation, use `--yes`
 after reviewing the preview.
 
-**Send to Cloud.** Tenable One, Tenzai, CrowdStrike and ModelScan reports support local import only. For a Cloud-supported report, keep the file, provider,
+**Send to Cloud.** Check the [scanner table](#choose-your-scanner) for local-only
+readers. For a Cloud-supported report, keep the file, provider,
 source key, and scanner options from your local preview. Change the destination
 to `--to cloud`, and pass the connected repository URL or Cloud ID to
 `--repository`. Preview again with `--dry-run --format json`. [Cloud setup](../../sdk/typescript/docs/cli.md#preview-and-publish)

@@ -340,6 +340,34 @@ test("screening and pair review veto conflicting links in independent groups, br
   });
 });
 
+test("sparse support bounds neighbor checks when most pairs conflict", () => {
+  const ids = Array.from({ length: 32 }, (_, i) => String(i));
+  const same: [string, string][] = [];
+  const distinct: [string, string][] = [];
+  for (const [i, left] of ids.entries()) {
+    for (let j = i + 1; j < ids.length; j++) {
+      (j === i + 1 ? same : distinct).push([left, ids[j]!]);
+    }
+  }
+  const metrics = { candidateEvaluations: 0, conflictNeighborChecks: 0 };
+  const groups = contradictionFreeSubgroups(
+    ids,
+    same,
+    distinct,
+    undefined,
+    metrics,
+  );
+  // Adjacent links form a chain. Each endpoint has at most two supporters.
+  expect(groups).toEqual(
+    Array.from({ length: ids.length / 2 }, (_, i) =>
+      ids.slice(i * 2, i * 2 + 2),
+    ),
+  );
+  expect(metrics.conflictNeighborChecks).toBeLessThanOrEqual(
+    4 * metrics.candidateEvaluations,
+  );
+});
+
 test("scales contradiction grouping with conflict neighbors instead of all clusters", () => {
   const count = 200;
   const ids = Array.from(
@@ -424,6 +452,34 @@ function promptPayload(prompt: string, firstKey: string) {
   if (!line) throw new Error(`Missing ${firstKey} in prompt`);
   return JSON.parse(line);
 }
+
+test.each(["records", "saved scan"])(
+  "%s grouping keeps the more severe original finding",
+  async (format) => {
+    const low = entry(1);
+    const critical = entry(2);
+    low.severity.level = "low";
+    critical.severity.level = "critical";
+    const findings = [low, critical];
+    const runner = {
+      async run<T>(review: CodexReview<T>) {
+        if (review.stage === "screening")
+          return review.validate(screening(findings));
+        return review.validate(format === "records" ? merge(low) : recommend);
+      },
+    };
+    const reviewer =
+      format === "records"
+        ? new CodexDeduplicationReviewer(runner)
+        : new CodexGroupingReviewer(runner);
+    const result = await new FindingDeduplicator(
+      candidates(findings),
+      reviewer,
+    ).run(ids(findings));
+    expect(result.uniqueFindingIds).toEqual(ids([critical]));
+    expect(result.duplicateGroups).toEqual([ids([critical, low])]);
+  },
+);
 
 test("saved-scan grouping uses the configured model and accepts recommendations only", async () => {
   const findings = [entry(1), entry(2)];

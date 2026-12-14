@@ -1,18 +1,11 @@
 // Development bundle: the exact locally built CLI, plugin, Linux dependencies,
 // and Node executable. Nothing is published or installed in the scan checkout.
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import {
-  cp,
-  mkdir,
-  mkdtemp,
-  readFile,
-  readdir,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import { createHash, hash } from "node:crypto";
+import { cp, mkdir, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
+import { shaFile, writeHostArchive } from "./host-archive.mjs";
 import { bundledPluginFiles } from "./plugin-contract.mjs";
 
 const packageRoot = resolve(import.meta.dirname, "..");
@@ -28,8 +21,6 @@ if (
   !process.report.getReport().header.glibcVersionRuntime
 )
   throw new Error("Build the hosted bundle on Linux x64 with glibc.");
-const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
-const shaFile = async (path) => sha(await readFile(path));
 const run = (command, args, cwd = packageRoot) =>
   execFileSync(command, args, { cwd, stdio: "inherit" });
 const staging = await mkdtemp(join(tmpdir(), "codex-security-host-bundle-"));
@@ -75,7 +66,7 @@ try {
   const identity = {
     version: 1,
     hostProtocolVersion: 2,
-    buildId: sha(`${packageSha256}\0${nodeSha256}\0${pluginSha256}`),
+    buildId: hash("sha256", `${packageSha256}\0${nodeSha256}\0${pluginSha256}`),
     sourceRevision: execFileSync("git", ["rev-parse", "HEAD"], {
       cwd: packageRoot,
       encoding: "utf8",
@@ -86,22 +77,7 @@ try {
     platform: "linux-x64",
     pluginSha256,
   };
-  const metadata = `${JSON.stringify(identity, null, 2)}\n`;
-  await writeFile(join(bundle, "runtime.json"), metadata);
-  await mkdir(dirname(output), { recursive: true });
-  run("tar", [
-    "--hard-dereference",
-    "-czf",
-    output,
-    "-C",
-    bundle,
-    "bin",
-    "cli",
-    "runtime.json",
-  ]);
-  const digest = await shaFile(output);
-  await writeFile(`${output}.sha256`, `${digest}  ${basename(output)}\n`);
-  await writeFile(`${output}.json`, metadata);
+  const digest = await writeHostArchive(bundle, output, identity);
   console.log(JSON.stringify({ bundle: output, sha256: digest, ...identity }));
 } finally {
   await rm(staging, { recursive: true, force: true });

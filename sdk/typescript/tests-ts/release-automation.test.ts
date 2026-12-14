@@ -139,8 +139,21 @@ function createHistory() {
   );
   const invalid = commit();
   git(checkout, "tag", "npm-v0.1.1");
+  // Build a real tree entry without writing its blob to the object database.
+  const entry = `100644,${otherCommit},.github/release-notes.md`;
+  git(checkout, "update-index", "--cacheinfo", entry);
+  const tree = git(checkout, "write-tree", "--missing-ok");
+  const unreadable = git(
+    checkout,
+    "commit-tree",
+    tree,
+    "-p",
+    reviewed,
+    "-m",
+    "partial",
+  );
   releaseWorkspace(checkout);
-  return { checkout, legacy, current, reviewed, invalid };
+  return { checkout, legacy, current, reviewed, invalid, unreadable };
 }
 let commits: ReturnType<typeof createHistory>;
 type Publication = {
@@ -148,7 +161,7 @@ type Publication = {
   writes: { action: string; latest: string; path?: string; notes?: string }[];
 };
 async function runPublisher(options: {
-  source?: "legacy" | "current" | "reviewed" | "invalid";
+  source?: Exclude<keyof typeof commits, "checkout">;
   existingStatus?: number | "malformed" | "network";
   latestStatus?: number;
   latestTag?: string;
@@ -1790,6 +1803,15 @@ node() {
     expect(result.writes).toEqual([]);
     expect(result.status).toBe(1);
     expect(result.stderr).toContain(error);
+  });
+
+  test("stops publication when the tagged release notes blob is missing", async () => {
+    const result = await runPublisher({
+      source: "unreadable",
+      existingStatus: 404,
+    });
+    expect(result.status).toBeGreaterThan(0);
+    expect(result.writes).toEqual([]);
   });
 
   test("propagates the note-generation exit status before parsing a broken response", async () => {

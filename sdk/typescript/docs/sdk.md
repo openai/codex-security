@@ -81,8 +81,11 @@ printenv OPENAI_API_KEY | cs login --with-api-key
 
 SDK calls accept `auth: "auto" | "chatgpt" | "api-key"`. The default, `"auto"`,
 prefers `OPENAI_API_KEY`, then `CODEX_API_KEY`, then stored credentials.
-Use `"chatgpt"` to ignore environment API keys. The CLI uses the same `--auth`
-values and prompts in an interactive terminal when both credential types are available.
+With the OpenAI provider, use `"chatgpt"` to ignore environment API keys.
+The `openrouter` and `fireworks` presets use their provider key even with
+`auth: "chatgpt"`, including when you override their endpoint or `env_key`.
+The CLI uses the same `--auth` values and prompts in an interactive terminal
+when both OpenAI credential types are available.
 
 Some cybersecurity requests and protected findings require
 [Trusted Access for Cyber](https://chatgpt.com/cyber) approval. See the
@@ -153,6 +156,10 @@ Read `result.manifest.scan.status` and `result.manifest.scan.scope` alongside
 `result.review.excludedPaths` to see the outcome, the requested scope and any
 additional exclusions. A completed scan can report zero findings within that scope.
 
+For legacy reports with a coverage file, `result.review.deferredCount` counts
+open deferred items. It excludes resolved items. A missing count means the
+number of deferred items is unknown.
+
 If the run retained a draft or checkpoint, its `reviewState.deferred` lists
 unfinished work and `reviewState.openQuestions` lists follow-up questions.
 See [saved scan files](cli.md#understand-scan-scope-and-follow-up-work)
@@ -195,7 +202,7 @@ is no exclusions. Requested exclusions are recorded in `result.manifest.scan.sco
 | `scanPrompt` / `scanPromptFile`             | Additional scan instructions. Inline text takes precedence.                    |
 | `validationPrompt` / `validationPromptFile` | Custom validation instructions for standard scans.                             |
 | `validationProvider`                        | Host-side provider configuration; pass it to `validate()` after `run()`.       |
-| `postScanPrompt` / `postScanPromptFile`     | Follow-up instructions after the scan.                                         |
+| `postScanPrompt` / `postScanPromptFile`     | Follow-up instructions. Skipped on a known primary local Standard refusal.     |
 | `ownerSuggestions`                          | Write optional owner suggestions after a committed scan (default: `false`).    |
 | `outputDir`                                 | Results directory; omit to use the state directory.                            |
 | `archiveExisting`                           | Move previous results aside before reusing `outputDir`.                        |
@@ -220,21 +227,20 @@ and `suggest-owners`, sharing the same evidence validation and report code.
 
 ### Use a validation provider
 
-`run()` accepts `validationProvider` configuration but does not invoke it. SDK
-callers validate sealed findings explicitly with `validate()`, which accepts
-that configuration or a `ValidationProvider` implementation:
+Pass `ValidationProviderSettings` to `run()`. Call `validate()` separately with
+an explicit provider or a `ValidationProvider` implementation. Omit it for
+source-only validation.
 
 ```ts
+const repositoryPath = "/path/to/repository";
 const validationProvider = {
   provider: "continuum",
   continuum: { environment_id: "example" },
 };
-const result = await security.run("/path/to/repository", {
-  validationProvider,
-});
+const result = await security.run(repositoryPath, { validationProvider });
 for (const finding of result.findings.findings) {
   const assessment = await security.validate({
-    repositoryPath: "/path/to/repository",
+    repositoryPath,
     finding,
     validationProvider,
   });
@@ -242,30 +248,22 @@ for (const finding of result.findings.findings) {
 }
 ```
 
-`validate()` returns the assessment; it does not save supplemental report files.
-The CLI and plugin completion workflows save those files automatically. See
-[validation providers](../../../docs/validation-providers.md) for selection,
-outputs, and requirements. Omit the provider to keep source-only validation.
+The SDK returns `ValidationProviderAssessment` in memory. The [CLI and plugin](https://github.com/openai/codex-security/blob/main/docs/validation-providers.md)
+persist their assessments. [Tenzai runtime tests](https://github.com/openai/codex-security/blob/main/docs/tenzai-validation.md)
+require explicit CLI selection. The SDK can [collect existing Test findings](#import-external-findings).
 
-Public types are `ValidationProviderSettings`, `ValidationProvider`,
-`ValidationProviderContext`, `ValidationProviderAssessment`,
-`ValidationProvenance`, `ValidationItemRecord`, `ValidationBasis`,
-`ValidationResultScope`, and `ValidationClaimMatch`. Continuum records distinguish
-finding and issue verdicts with `resultScope`. Both retain Codex severity.
-`issueFindingCount` describes membership and `providerSeverity` is the
-issue's severity. A member verdict alone cannot establish that the exact
-flaw was reproduced. `claimMatch` stays `unknown`. The `FINDING` reason
-basis indicates a statement from the submitted finding.
+Check `disposition` before prioritizing. Failed and inconclusive runs are
+deferred. For Continuum, check `record.resultScope` (finding or issue),
+`verdict`, optional `terminalStatus` and `statusMessage` for discarded findings.
+`issueFindingCount` and `providerSeverity` describe the AWS issue. Codex
+severity is unchanged and `claimMatch` stays `unknown`. The `FINDING` basis
+cites submitted text. Both provenance and record freshness can omit `validatedAt`.
 
-The built-in `ContinuumValidationProvider` constructor accepts
-`ContinuumValidationOptions`. Provider authors implement `validate()` and
-optionally `validateBatch()`. External registry discovery is unsupported.
-
-Continuum returns `record.terminalStatus` alongside `record.verdict` when AWS
-supplies a run status. Check `disposition` before using a result to prioritize
-a finding. Failed and inconclusive runs are deferred. For discarded findings,
-read `record.statusMessage` for the reason. `provenance.validatedAt` and
-`record.freshness.validatedAt` are optional.
+Construct `ContinuumValidationProvider` with `ContinuumValidationOptions`.
+Custom providers implement `validate()` and optionally `validateBatch()`.
+External registry discovery is unsupported. Other public types include
+`ValidationProviderContext`, `ValidationProvenance`, `ValidationItemRecord`,
+`ValidationBasis`, `ValidationResultScope` and `ValidationClaimMatch`.
 
 ### Scan a diff
 
@@ -366,7 +364,7 @@ It does not verify credentials, model access, Python, or the plugin. The CLI
 equivalent is `scan --dry-run`.
 Neither preflight starts a Deep Scan worker or executes a command under its
 generated permissions, so neither qualifies the worker sandbox. See [Deep Scan
-sandbox qualification](../../../docs/project-configuration.md#deep-scan-sandbox-qualification)
+sandbox qualification](https://github.com/openai/codex-security/blob/main/docs/project-configuration.md#deep-scan-sandbox-qualification)
 for the boundary and the limits of what these checks establish.
 
 ### Set investigation time
@@ -485,8 +483,16 @@ completes, fails, or is canceled.
 Costs estimate API-equivalent model usage, not your bill or ChatGPT subscription
 allowance. Use `cost.estimatedUsdRange` for reporting. `maxCostUsd` uses the
 short-context estimate; in-flight requests can exceed it. Post-scan prompts run
-outside that limit. With a cost limit, completing the scan requires verifiable
-usage for the scan and its workers. Matching earlier findings can also make model calls.
+outside that limit. Matching earlier findings can also make model calls.
+
+Verifying the limit requires complete usage for the scan and its workers.
+If a provider omits usage for a response, `maxCostUsd` can underestimate
+spending even when coverage appears complete.
+
+After successful Deep discovery, an observed subtotal above the limit can
+still yield a completed report.
+If usage is partial, `cost` and `turnResult.usage` are null. Use `onMeasurement`
+for the subtotal and `onWarning` for the cost stop.
 See [progress and cost](cli.md#progress-and-cost) for accounting and budget callbacks.
 
 ### Validate an existing finding
@@ -730,7 +736,9 @@ For issue tracking, see [Linear publication](cli.md#publish-completed-scans-to-l
 For an agent-written parser, use the normalized import API. Pass an absolute
 checkout path, a stable source namespace and the repository URL when known.
 Count each input occurrence in `read` and supply its evidence or a numbered
-exclusion. Keep the upstream occurrence ID as a string.
+exclusion. Use each exclusion position once, from 1 through `read`. Keep
+the upstream occurrence ID as a string. If a built-in reader groups multiple
+input records into one finding, retain its original `read` count.
 
 ```ts
 import { prepareNormalizedLocalImport } from "@openai/codex-security";
@@ -827,6 +835,14 @@ reports carry this platform in their repository inventory. If you export only th
 normalized finding rows to JSONL, supply that metadata separately; the original
 finding evidence does not include the surrounding inventory.
 
+For local Tenable, Tenzai and CrowdStrike imports, keep the exact clone path
+when mapping a report to a custom Git server. If the hosting service is unknown,
+`/team/project` and `/team/project.git` can identify different repositories.
+For a known GitHub or GitLab host, include `platform` in `sourceRepositories`
+when preparing a file or normalized report. This lets the reader and checkout
+use the same rules for SSH remotes and the `.git` suffix. The standalone
+`readTenableFindings()` reader accepts this list as its third argument.
+
 #### Collect and normalize scanner evidence
 
 To collect selected Sonar issues, pass their keys to `collectSonarIssues` in `options.issueKeys`.
@@ -864,6 +880,8 @@ Semgrep Web API responses. See the [Semgrep SDK example](https://github.com/open
 Use `selectSemgrepPlatformFindings` to [save a selection for the local CLI](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/semgrep.md#existing-platform-findings).
 Use `collectSemgrepPlatformFindings` to [collect one project at an explicit ref](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/semgrep.md#collect-a-platform-project-and-branch) for a single product (default `sast`).
 
+Call `collectTenzaiFindings({ testId, findingIds, token, signal })` to collect native findings in selection order. Only `testId` is required when the collector environment supplies `TENZAI_SERVICE_ACCOUNT_TOKEN`. Omit `findingIds` for all findings, or pass an array of display IDs or UUIDs. Save the returned JSON array for `readTenzaiFindings`. [Tenzai collection and local import](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/tenzai.md)
+
 Use `collectSnykIssues` to [collect existing Open Source or Code issues](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/snyk.md#existing-issues-from-snyk) for local import or Cloud publication.
 For a private repository with a verified SCM, pass its URL and `platform: "gitlab"` or `"github"` in `sourceRepositories` to match standard SSH clone URLs.
 
@@ -890,8 +908,10 @@ Saved-scan deduplication uses local SQLite directly:
 cs dedupe --scan SCAN_ID --json
 ```
 
-The [findings guide](findings-service.md) covers local storage, embedding
-credentials, deduplication, backups, and independently operated HTTP endpoints.
+`deduplicateScan` and `deduplicateScanDirectory` use the same
+[embedding provider settings](findings-service.md#choose-an-embedding-provider).
+Pass an [embedding binding](findings-service.md#use-sqlite-from-the-sdk) to
+choose an adapter per call without changing process-wide settings.
 For an older service deployment, see [migration guidance](findings-service.md#local-service-removal).
 For records stored in your own system, see
 [SDK records deduplication](dedupe-records.md).
@@ -931,6 +951,9 @@ permissions for an operation. Set `codexOverrides.approval_policy: "never"`
 (or CLI `--codex "approval_policy='never'"`) to deny permission requests.
 If you select a Codex profile, its explicit `approval_policy` takes precedence
 over the root setting.
+Local scans default to `on-request`. If the effective policy is set to anything
+other than `never` or `on-request`, `info` and `scan` (including `--dry-run`)
+warn on stderr about the fallback. The SDK reports it through `onWarning`.
 Host and network restrictions still apply.
 
 Repository contents, model output, and imported artifacts do not authorize
@@ -946,6 +969,10 @@ that produced it. For a local SDK installation, run
 `npx @openai/codex-security info --json` in that project. Include `cliVersion`,
 `sdkVersion`, `bundledPluginVersion`, `codexVersion` and `codexSdkVersion`. If
 you supplied a separate plugin or Codex executable, include its version too.
+
+Different SDK releases can bundle different plugin files under the same
+`bundledPluginVersion`. Keep the CLI or SDK version with the plugin version
+when identifying a build. For a source checkout, also record `git rev-parse HEAD`.
 
 For package provenance, compare the registry's `gitHead` and `dist.integrity`
 with the release tag and tarball. If a package omits `gitHead`, use the commit

@@ -190,7 +190,7 @@ const startScanSchema = {
   confirmedConcurrentScanIds: confirmedConcurrentScanIdsSchema,
   ...sessionSchema,
   model: requiredText.max(200).optional(),
-  reasoningEffort: requiredText.max(32).optional(),
+  reasoningEffort: z.string().min(1).optional(),
 };
 const selectedProjectConfigSchema = pathSchema
   .optional()
@@ -1752,11 +1752,14 @@ export function createCodexSecurityServer(): McpServer {
         claimToken: handoffClaimToken,
       });
       const scan = asRecord(failed.scan);
-      if (asRecord(scan?.progress)?.status === "failed")
+      const status = asRecord(scan?.progress)?.status;
+      if (status === "failed")
         deepScanCoordinators.get(scanId)?.failExternallyPersisted(message);
       return scanActionResult(
         modelScanContext(failed),
-        "Recorded the Codex Security scan failure.",
+        status === "canceled"
+          ? "The Codex Security scan was already canceled."
+          : "Recorded the Codex Security scan failure.",
         scan?.scanId,
       );
     },
@@ -1896,13 +1899,24 @@ export function createCodexSecurityServer(): McpServer {
       annotations: writingAnnotations,
       _meta: appMeta,
     },
-    async ({ scanId, artifact, format }) =>
-      scanActionResult(
-        await workbench("export-findings", { scanId, artifact, format }),
+    async ({ scanId, artifact, format }) => {
+      const result = await workbench("export-findings", {
+        scanId,
+        artifact,
+        format,
+      });
+      const count = asRecord(result.export)?.deferredCount;
+      const summary =
         artifact === "threat-model"
           ? "Exported the saved Codex Security threat model as Markdown."
-          : `Exported Codex Security findings as ${(format ?? "csv").toUpperCase()}.`,
-      ),
+          : `Exported Codex Security findings as ${(format ?? "csv").toUpperCase()}.`;
+      return scanActionResult(
+        result,
+        typeof count === "number" && count > 0
+          ? `${summary} Deferred review items: ${count}`
+          : summary,
+      );
+    },
   );
 
   server.registerTool(
@@ -2074,7 +2088,10 @@ function wholeTargetScope(
   targetPath: string | undefined,
 ): boolean {
   if (scope === undefined || scope === ".") return true;
-  return Boolean(targetPath && resolve(scope) === resolve(targetPath));
+  // A relative scope is inside the target, as in the workbench.
+  return Boolean(
+    targetPath && resolve(targetPath, scope) === resolve(targetPath),
+  );
 }
 
 function openWorkspaceResult(workspace: WorkspaceState) {
@@ -2524,7 +2541,7 @@ function codexModelSettingsFromExtra(extra: unknown): {
   const effort = turnMetadata?.reasoning_effort;
   return {
     ...(isNonEmptyString(model) ? { model: model.trim() } : {}),
-    ...(isNonEmptyString(effort) ? { reasoningEffort: effort.trim() } : {}),
+    ...(isNonEmptyString(effort) ? { reasoningEffort: effort } : {}),
   };
 }
 
