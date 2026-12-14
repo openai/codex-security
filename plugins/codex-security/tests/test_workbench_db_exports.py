@@ -679,6 +679,7 @@ def test_deep_csv_uses_candidate_ids_from_the_validated_document(
     cases = (
         ("candidate", {"candidateId": "DSS-145", "reportId": "DSS-999"}, "DSS-145"),
         ("ledger", {"ledgerRowId": "DSS-148"}, "DSS-148"),
+        ("literal", {"candidateId": "\ufeff"}, "\ufeff"),
     )
     findings_document["findings"] = [
         {
@@ -717,7 +718,7 @@ def test_deep_csv_uses_candidate_ids_from_the_validated_document(
             SimpleNamespace(scan_id=scan_id, format="csv"),
         )["export"]
     assert "DSS-replaced" in findings_path.read_text()
-    with Path(exported["path"]).open(newline="") as source:
+    with Path(exported["path"]).open(encoding="utf-8", newline="") as source:
         reader = csv.DictReader(source)
         assert list(reader) == rows
     assert reader.fieldnames == [
@@ -832,6 +833,12 @@ def test_completed_findings_are_returned_in_bounded_pages(tmp_path: Path) -> Non
     digest = hashlib.sha256(patch_path.read_bytes()).hexdigest()
     assert remediation["patchDigest"] == f"sha256:{digest}"
     assert generated["workspace"]["results"]["findings"] == completed["findings"]
+
+    occurrence_id = last["findings"][-1]["occurrenceId"]
+    dismissed = close_finding(state_dir, occurrence_id, "false_positive", "Already mitigated")
+    triage = {row["occurrenceId"]: row["triage"] for row in dismissed["scan"]["findings"]}
+    assert triage[occurrence_id]["note"] == "Already mitigated"
+    assert dismissed["workspace"]["results"]["findings"] == completed["findings"]
 
 
 def test_embedded_and_paged_findings_bound_large_stored_fields(tmp_path: Path) -> None:
