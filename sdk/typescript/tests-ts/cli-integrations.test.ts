@@ -82,6 +82,20 @@ describe("integration command dispatch", () => {
     expect(await readdir(project)).toEqual([]);
   });
 
+  test("mcp doctor exposes an inspectable empty schema", async () => {
+    await using temp = await scopedTemporaryDirectory("cli-inspection-");
+    const { run } = await isolatedCli(temp.path);
+    const schema = await run("mcp", "doctor", "--schema", "--json");
+    expect(schema.status, schema.stderr).toBe(0);
+    expect(JSON.parse(schema.stdout).options.properties).toEqual({});
+    const manifest = await run("--llms-full", "--json");
+    expect(manifest.status, manifest.stderr).toBe(0);
+    const doctor = JSON.parse(manifest.stdout).commands.find(
+      (entry: { name: string }) => entry.name === "mcp doctor",
+    );
+    expect(doctor.schema.options.properties).toEqual({});
+  });
+
   test.each([
     ["mcp add --agent=cursor --command --no-global", "--command"],
     ["skills add surplus", "Unexpected positional argument"],
