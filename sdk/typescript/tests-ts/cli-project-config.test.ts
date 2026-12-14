@@ -1214,8 +1214,15 @@ test("Bedrock Runtime model errors name the native provider", async () => {
   );
 });
 
-test("resolves project and profile models for an explicit provider before requiring a model", async () => {
-  const flags = ["--provider", "amazon-bedrock", "--verbose"];
+test("resolves the model and thread limit for an explicit provider and profile", async () => {
+  const limit = "features.multi_agent_v2.max_concurrent_threads_per_session";
+  const flags = [
+    "--provider",
+    "amazon-bedrock",
+    "--verbose",
+    "--codex",
+    `${limit}=1`,
+  ];
   const input = await fixture({
     codex: {
       profiles: { review: { model: "selected-model" } },
@@ -1234,6 +1241,7 @@ test("resolves project and profile models for an explicit provider before requir
     model: "selected-model",
     modelProvider: "amazon-bedrock",
     reasoningEffort: "low",
+    configuredParentSessionThreadLimit: 1,
   });
   const root = await fixture({ codex: { model: "root-model" } });
   expect(
@@ -1243,11 +1251,14 @@ test("resolves project and profile models for an explicit provider before requir
       'profile="review"',
       "--codex",
       'profiles.review.model_reasoning_effort="medium"',
+      "--codex",
+      `profiles.review.${limit}=3`,
     ]),
   ).toMatchObject({
     model: "root-model",
     modelProvider: "amazon-bedrock",
     reasoningEffort: "medium",
+    configuredParentSessionThreadLimit: 3,
   });
 });
 
@@ -1344,21 +1355,21 @@ test("dry-run uses the real SDK without initializing its runtime and reports pro
     join(ambient, "codex-security", "config.toml"),
     "[deep_scan]\nworkers = 6\nsubagents = 1\nstop_after_no_new = 5\n",
   );
-  expect(
-    await dryRun(
-      input,
-      [
-        "--verbose",
-        "--subagents",
-        "0",
-        "--model",
-        "gpt-5.6-sol",
-        "--codex",
-        "features.multi_agent_v2.max_concurrent_threads_per_session=2",
-      ],
-      { codex_home: ambient },
-    ),
-  ).toMatchObject({
+  const plan = await dryRun(
+    input,
+    [
+      "--verbose",
+      "--subagents",
+      "0",
+      "--model",
+      "gpt-5.6-sol",
+      "--codex",
+      "features.multi_agent_v2.max_concurrent_threads_per_session=2",
+    ],
+    { codex_home: ambient },
+  );
+  expect(plan).not.toHaveProperty("configuredParentSessionThreadLimit");
+  expect(plan).toMatchObject({
     dryRun: true,
     repository: input.repository,
     mode: "deep",
@@ -1394,25 +1405,6 @@ test("dry-run uses the real SDK without initializing its runtime and reports pro
     failOnSeverity: "high",
     cyberAccessProgram: "daybreak_blue",
   });
-});
-
-test("Standard dry runs report the thread limit after profile selection", async () => {
-  const input = await fixture({});
-  const limit = "features.multi_agent_v2.max_concurrent_threads_per_session";
-  const root = ["--codex", `${limit}=1`];
-  const direct = await dryRun(input, root);
-  const selected = await dryRun(input, [
-    ...root,
-    "--codex",
-    'profile="review"',
-    "--codex",
-    `profiles.review.${limit}=3`,
-  ]);
-  expect(direct.configuredParentSessionThreadLimit).toBe(1);
-  expect(selected.configuredParentSessionThreadLimit).toBe(3);
-  expect(await dryRun(input, ["--mode", "deep", ...root])).not.toHaveProperty(
-    "configuredParentSessionThreadLimit",
-  );
 });
 
 test("reports a fractional standard time limit only when provided", async () => {
