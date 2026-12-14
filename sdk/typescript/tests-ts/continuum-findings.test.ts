@@ -537,7 +537,12 @@ test("an inferred weakness cannot exclude a Cloud finding at its evidence limit"
 
 test("retains status timestamps without inventing an update time from other AWS fields", () => {
   const summary = continuumSummary();
-  for (const statusUpdatedAt of [undefined, "unknown", "2026-01-02T00:01:00"]) {
+  for (const statusUpdatedAt of [
+    undefined,
+    "unknown",
+    "2026-01-02T00:01:00",
+    "2026-02-29T00:01:00Z",
+  ]) {
     const { findings, excluded } = normalize({ ...summary, statusUpdatedAt });
     expect(excluded).toEqual([]);
     expect(findings[0]!.evidence.source_updated_at).toBeNull();
