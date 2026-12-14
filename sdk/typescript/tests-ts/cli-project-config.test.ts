@@ -1371,7 +1371,7 @@ test("dry-run uses the real SDK without initializing its runtime and reports pro
     maxDiscoveryRuns: 40,
     maxCostUsd: 12,
     costLimitNote: expect.stringMatching(
-      /scan-manifest\.json.*scans show SCAN_ID/,
+      /scan\.review\.deferredCount.*scan-manifest\.json.*scans show SCAN_ID/,
     ),
     maxTimeHours: 96,
     maxTimeMinutes: 5760,
