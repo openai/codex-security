@@ -148,6 +148,8 @@ test("project updates preserve dependency type, manager and pnpm workspace scope
 
   writeFileSync(join(project, "pnpm-workspace.yaml"), "packages: ['apps/*']");
   expect(updateCommand(env, entrypoint)).toBe("yarn add " + latest);
+  writeFileSync(join(project, "npm-shrinkwrap.json"), "{}");
+  expect(updateCommand(env, entrypoint)).toBe("npm install " + latest);
   writeFileSync(join(project, "pnpm-lock.yaml"), "");
   for (const [manager, category, command] of [
     [
