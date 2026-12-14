@@ -6,7 +6,7 @@ const MAX_PROSE_CHARACTERS = 1_000;
 const SHELL_TOKEN = /"(?:\\.|[^"\\])*"|'[^']*'|[^\s|;&<>]+/gu;
 // At a word boundary an unquoted # starts a comment through the next newline.
 const POSIX_TOKEN =
-  /#[^\n]*|(?:"(?:\\[\s\S]|[^"\\])*"|'[^']*'|\\[\s\S]|[^\s|;&<>'"\\])+/gu;
+  /\\\n|#[^\n]*|(?:"(?:\\[\s\S]|[^"\\])*"|'[^']*'|\\[\s\S]|[^ \t\n|;&<>()'"\\])+/gu;
 const POSIX_SHELL = /(?:^|\/)(?:sh|bash|zsh)$/u;
 const POWERSHELL = /(?:^|[\\/])(?:pwsh|powershell)(?:\.exe)?$/iu;
 
