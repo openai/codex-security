@@ -14,7 +14,7 @@ import { readJson, writeJson } from "./support/json.js";
 import { osvArchive, toolServer } from "./support/lead-tools.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
-test("keeps eligible OSV ranges and symbols for the affected version only", async () => {
+test("matches active OSV advisories at every severity for affected releases only", async () => {
   const pin: InstalledPackage = {
     ecosystem: "Go",
     name: "example.org/codec",
@@ -46,14 +46,23 @@ test("keeps eligible OSV ranges and symbols for the affected version only", asyn
       osvArchive(
         advisory,
         { ...advisory, id: "withdrawn", withdrawn: "2024-01-01" },
-        { ...advisory, id: "low", database_specific: { severity: "MODERATE" } },
+        ...["MODERATE", "LOW", "UNRATED"].map((severity) => ({
+          id: severity,
+          database_specific: severity === "UNRATED" ? {} : { severity },
+          affected: [{ package: pin, versions: [pin.version] }],
+        })),
       ),
   );
 
   expect(matches).toEqual([pin]);
   const source = "vendor/example.org/codec/codec.go";
   const results = alerts(new Map([[pin, source]]));
-  expect(results).toHaveLength(1);
+  expect(results.map((r) => r.ruleId).sort()).toEqual([
+    "CVE-2099-1234",
+    "LOW",
+    "MODERATE",
+    "UNRATED",
+  ]);
   expect(results[0]!.ruleId).toBe("CVE-2099-1234");
   expect(results[0]!.properties.advisories).toEqual([
     {

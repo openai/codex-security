@@ -97,21 +97,21 @@ export async function matchDependencies(
         const key = packageKey(entry.package);
         const versions = releases.get(key);
         if (!versions) continue;
-        const severity = (
-          entry.database_specific?.severity ??
-          record.database_specific?.severity ??
-          "UNRATED"
-        ).toUpperCase();
-        const symbols = affectedSymbols(entry);
-        const highSeverity = severity === "CRITICAL" || severity === "HIGH";
-        const unratedWithSymbols = severity === "UNRATED" && symbols.length > 0;
-        if (!highSeverity && !unratedWithSymbols) continue;
         const affected = versions.filter((pin) =>
           affectedByOsvEntry(ecosystem, pin.version, entry),
         );
         if (!affected.length) continue;
         for (const pin of affected) matches.add(pin);
-        selected.push({ key, severity, symbols, pins: affected });
+        const severity =
+          entry.database_specific?.severity ??
+          record.database_specific?.severity ??
+          "UNRATED";
+        selected.push({
+          key,
+          severity: severity.toUpperCase(),
+          symbols: affectedSymbols(entry),
+          pins: affected,
+        });
       }
       for (const [key, entries] of Map.groupBy(selected, (entry) => entry.key))
         advisories.push({ key, record, entries });
