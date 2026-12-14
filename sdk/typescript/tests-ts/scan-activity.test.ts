@@ -74,6 +74,10 @@ describe("scan activity", () => {
       ["src/O'Brien.ts"],
     ],
     ["sh -c \"cat '\\$CODEX_SECURITY_REPOSITORY/src/file.ts'\"", undefined, []],
+    ["(# skip /repo/no\ncat /repo/yes)", "sh", ["yes"]],
+    ["cat /repo/a \\\n# skip /repo/no", "sh", ["a"]],
+    ["cat /repo/a\u00a0#b\\ c", "sh", ["a\u00a0#b c"]],
+    ["sh -c 'cat /repo/a\\\n#b;# skip /repo/no'", undefined, ["a#b"]],
     ["ls '/repo/src/'", "sh", ["src"]],
     ['cat "/repo/src/result:42:7"', "sh", ["src/result:42:7"]],
     [
@@ -122,12 +126,13 @@ describe("scan activity", () => {
       expect(command(cmd, "/bin/bash", repository)?.paths).toEqual([...paths]),
   );
 
-  test("live exec tools and saved commands use the recorded shell for escaped paths", () => {
-    const args = { cmd: "cat /repo/my\\ file.txt", shell: "/bin/zsh" };
+  test("live and saved commands ignore POSIX comments", () => {
+    const cmd = "cat /repo/my\\ file /repo/a#b # /repo/no\ncat '/repo/#notes'";
+    const args = { cmd, shell: "/bin/zsh" };
     const expected = {
       status: "running" as const,
-      paths: ["my file.txt"],
-      description: args.cmd,
+      paths: ["my file", "a#b", "#notes"],
+      description: cmd.replace("\n", " "),
     };
     expect(
       live({ type: "mcp_tool_call", tool: "exec", arguments: args }),
@@ -187,11 +192,10 @@ describe("scan activity", () => {
       "/repo",
       ["my file.ts", "one\\two.ts"],
     ],
-    [
-      ["sh", "-e", "-c", "/repo/inside.ts /repo/fake.ts", "/repo/direct.ts"],
-      "/repo",
-      ["direct.ts"],
-    ],
+    [["/bin/zsh", "-oNoRcs", "/repo/my file.zsh"], "/repo", ["my file.zsh"]],
+    [["bash", "-c", "-", "-f", "/repo/file"], "/repo", ["file"]],
+    [["zsh", "-cb", "-f", "/repo/file"], "/repo", ["file"]],
+    [["sh", "-C", "/repo/run.sh"], "/repo", ["run.sh"]],
     [
       ["sh", "/repo/run.sh", "-c", "/repo/options.conf"],
       "/repo",
@@ -246,6 +250,29 @@ describe("scan activity", () => {
     expect(live({ ...item, status: "failed" }, repo, "item.completed")).toEqual(
       { ...expected, status: "failed" },
     );
+  });
+
+  test.each([
+    "/bin/bash -Euc",
+    "bash -E -uc",
+    "bash -c -e",
+    "bash --rcfile bashrc +e -Ec",
+    "sh -coo errexit noclobber",
+    "zsh --emulate zsh -1c +e",
+    "bash -euo pipefail -c",
+    "bash -cO extglob",
+    "zsh -cEoNO_RCS",
+    "zsh -oNoRcs -c",
+    "sh -e -c",
+    "sh -Cec --",
+  ])("distinguishes the script from literal arguments for %s", (launcher) => {
+    const script = "cat /repo/my\\ file.ts";
+    expect(command(`${launcher} '${script}'`)).toMatchObject({
+      description: script,
+      paths: ["my file.ts"],
+    });
+    const cmd = [...launcher.split(" "), "/repo/a /repo/b", "/repo/c"];
+    expect(call("exec_command", { cmd })?.paths).toEqual(["c"]);
   });
 
   test("unwraps shell launchers before attributing paths and normalizing display whitespace", () => {
@@ -308,6 +335,7 @@ describe("scan activity", () => {
   test("keeps commands with shell names outside supported launcher syntax", () => {
     for (const script of [
       "/bin/zsh -lc unquoted-script",
+      "/bin/zsh -oNoRcs '/repo/my file.zsh'",
       "/bin/sh -i 'text'",
       "echo /bin/zsh -lc 'code'",
       "pwsh -File 'example.ps1'",
