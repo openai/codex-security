@@ -166,11 +166,15 @@ describe("CodexSecurity finding validation", () => {
   test("uses a per-call model and reasoning effort for validation", async () => {
     const { client: security, options, captured } = await validationClient();
     await using client = security;
-    await client.validate({
+    const request = {
       ...options,
       model: "synthetic-validation-model",
       reasoningEffort: "low",
-    });
+    };
+    const pending = client.validate(request);
+    request.model = "next-model";
+    request.reasoningEffort = "high";
+    await pending;
     expect(captured.thread).toMatchObject({
       model: "synthetic-validation-model",
       modelReasoningEffort: "low",
@@ -181,6 +185,18 @@ describe("CodexSecurity finding validation", () => {
       modelReasoningEffort: "high",
     });
   });
+
+  test.each([{ model: "" }, { reasoningEffort: " " }])(
+    "rejects a blank validation override %p before launching Codex",
+    async (override) => {
+      const { client: security, options, captured } = await validationClient();
+      await using client = security;
+      await expect(
+        client.validate({ ...options, ...override }),
+      ).rejects.toThrow("must be a nonempty string");
+      expect(captured.thread).toBeUndefined();
+    },
+  );
 
   test("validates a literal path without a scan or implicit file reads", async () => {
     const {

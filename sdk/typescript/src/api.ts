@@ -1116,6 +1116,10 @@ export class CodexSecurity {
       Awaited<ReturnType<typeof prepareFindingPrompt>> | undefined;
     try {
       throwIfAborted(signal);
+      const overrides = {
+        model: options.model,
+        reasoningEffort: options.reasoningEffort,
+      };
       const finding = standaloneFindingForPrompt(options.finding);
       let repository = options.repositoryPath;
       let snapshot: KnowledgeBaseSnapshot | undefined;
@@ -1158,6 +1162,10 @@ export class CodexSecurity {
         temporaryRoot,
       );
       const { runtime } = session;
+      const { model, reasoningEffort } = scanModelConfiguration(
+        session.effectiveConfig,
+        overrides,
+      );
       const validationInstructions = await standaloneValidationPrompt(
         runtime.plugin.pluginRoot,
         "json",
@@ -1307,7 +1315,6 @@ export class CodexSecurity {
           });
         }
         if (source !== null) {
-          const model = scanModelConfiguration(session.effectiveConfig);
           const binding = {
             // Increment when the standalone validation prompt or execution contract changes.
             version: 5,
@@ -1316,8 +1323,8 @@ export class CodexSecurity {
             scope: {},
             scanId: options.scanId ?? null,
             stage: "scan-validation",
-            model: options.model ?? model.model,
-            effort: options.reasoningEffort ?? model.reasoningEffort,
+            model,
+            effort: reasoningEffort,
             settingsDigest: workflowDigest({
               configuration: session.effectiveConfig,
               cyberAccessProgram: options.cyberAccessProgram ?? null,
@@ -1470,10 +1477,9 @@ export class CodexSecurity {
           `permissions.${VALIDATION_PERMISSION_PROFILE}=${inlineToml(validationPermissions)}`,
         ],
       );
-      const configured = scanModelConfiguration(session.effectiveConfig);
       tracker = new ScanCostTracker({
         codexHome: runtime.codexHome,
-        model: options.model ?? configured.model,
+        model,
         pricingContext: session.pricingContext,
         repository: inputs.repository,
         onMeasurement: (measurement) => {
@@ -1486,9 +1492,8 @@ export class CodexSecurity {
         workingDirectory: outputDir,
         skipGitRepoCheck: true,
         approvalPolicy: "never",
-        model: options.model ?? configured.model,
-        modelReasoningEffort: (options.reasoningEffort ??
-          configured.reasoningEffort) as ModelReasoningEffort,
+        model,
+        modelReasoningEffort: reasoningEffort as ModelReasoningEffort,
       });
       if (thread.id !== null) tracker.start(thread.id);
       preparedPrompt = await prepareFindingPrompt(finding, (findingData) =>
