@@ -157,6 +157,8 @@ describe("integration command dispatch", () => {
     ],
     ["bash", "cs --filter-output = login scan --mode = d", undefined, "deep"],
     ["bash", "cs scan --format=m", undefined, ""],
+    ["bash", "cs scan --schema --format m", undefined, "md"],
+    ["bash", "cs scan --format m -- --schema", 3, ""],
     ["bash", "cs scans rerun --format m", undefined, ""],
     ["bash", "cs scans --format m resume", 3, ""],
     ["bash", "cs scan -- --format=j", undefined, ""],
