@@ -447,14 +447,7 @@ def _root_cause_code_evidence(
         return evidence
     if any(item["code"] == legacy_code for item in evidence):
         return evidence
-    root_location = next(
-        (
-            location
-            for location in finding.get("locations", [])
-            if isinstance(location, dict) and location.get("role") == "root_control"
-        ),
-        {},
-    )
+    root_location = primary_finding_location(finding, root_only=True)
     return [
         *evidence,
         {
@@ -528,11 +521,11 @@ def _findings_notice(scan: dict[str, Any], findings: list, note: str = "") -> st
     return note or "No findings were reported."
 
 
-def primary_finding_location(finding: dict[str, Any]) -> dict[str, Any]:
-    return next(
-        (location for location in finding["locations"] if location.get("role") == "root_control"),
-        finding["locations"][0],
-    )
+def primary_finding_location(finding: dict[str, Any], *, root_only: bool = False) -> dict[str, Any]:
+    for loc in finding.get("locations", []):
+        if isinstance(loc, dict) and loc.get("role") == "root_control":
+            return loc
+    return {} if root_only else finding["locations"][0]
 
 
 def primary_first_locations(finding: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1140,7 +1133,7 @@ def build_html_projection(
     manifest: dict[str, Any],
     findings: dict[str, Any],
     coverage: dict[str, Any],
-    deferred_note: str | None,
+    saved_count: int | None,
 ) -> bytes:
     """Render a standalone HTML export from a validated, sealed scan."""
     scan = manifest["scan"]
@@ -1149,9 +1142,10 @@ def build_html_projection(
     revision = fields.pop("Revision range") or fields.pop("Revision")
     title = escape(scan["target"]["displayName"] + (f" · {revision}" if revision else ""))
     fields["Scope"] = scan["scope"].get("summary", "")
-    if deferred_note:
-        warnings.append(deferred_note)
-    if "review" in scan and "reviewState" not in scan and "coverageRef" not in scan:
+    if note := deferred_review_note(scan, coverage, saved_count=saved_count):
+        warnings.append(note)
+    compact = "reviewState" not in scan and "coverageRef" not in scan
+    if compact and deferred_review_count(scan, coverage, saved_count) != 0:
         warnings.append("The compact seal omits details of deferred review.")
     for item in coverage.get("deferred", []):
         target = _path_list(item["paths"], _path_label) if item.get("paths") else item["id"]
@@ -1167,7 +1161,7 @@ def build_html_projection(
     ]
     if warnings:
         parts.append("<h2>Review limitations</h2><ul>")
-        parts.extend(f"<li>{escape(message)}</li>" for message in warnings)
+        parts.extend(f"<li>{escape(message)}</li>" for message in dict.fromkeys(warnings))
         parts.append("</ul>")
     parts.append(f"<h2>Finding records ({len(items)})</h2>")
     if notice := _findings_notice(scan, items):

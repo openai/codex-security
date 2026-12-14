@@ -2988,8 +2988,7 @@ The command writes `results.sarif` in the current directory. The output director
 must already exist.
 
 SARIF is the default format, and `./results.sarif` is the default output path.
-Use `--export-format json`, `--export-format csv`, or `--export-format html` to
-choose another format.
+Use `--export-format` to select `json`, `csv`, `html` or `servicenow-avit`.
 An existing default output file is preserved. Pass `--output FILE` to choose
 a filename or explicitly replace it. Use `--output -` to pipe the complete
 artifact. Response filters, token controls, and `--full-output` require a
@@ -3016,10 +3015,9 @@ leading apostrophes; import removes the escape. Use JSON to recover ambiguous
 apostrophes from older CSV exports.
 
 For offline review, run `codex-security export --scan SCAN_ID --export-format html`
-and open `./findings.html` in a browser. Expand **Scan scope** or an individual
-finding for locations, remediation and identifiers. The report includes
-informational findings, warnings and available deferred review details.
-Use the workbench for current triage.
+and open `./findings.html`. Expand a finding for locations and remediation.
+The export includes informational findings, warnings and available details of
+deferred work. Check the workbench for current triage.
 
 For SARIF, `--source-root` adds source-line fingerprints that help tools match
 findings across scans. Before changing the scanned files or applying patches,

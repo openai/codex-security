@@ -708,6 +708,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         self.assertIn("<title>example/repo · deadbeef", html)
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html)
         self.assertNotIn("<script>", html)
+        self.assertNotIn("compact seal", html)
         self.assertLess(html.index("src/extract.py:41-44"), html.index("src/support.py:4"))
 
         reader = csv.DictReader(io.StringIO(export("csv").decode(), newline=""))
@@ -914,6 +915,11 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         self.assertIn(str(diagnostic), stderr.getvalue())
         self.assertNotIn("Traceback", stderr.getvalue())
 
+    def test_compact_html_respects_saved_zero_deferred_count(self) -> None:
+        scan = EXAMPLE_DIR.with_name("completed-scan")
+        html = FINALIZER.build_findings_export(scan, "html", saved_count=0)
+        self.assertNotIn(b"omits details of deferred review", html)
+
     def test_empty_html_export_conveys_interrupted_review(self) -> None:
         self.findings["findings"] = []
         self.coverage["deferred"] = [
@@ -921,6 +927,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         ]
         self.coverage["deferred"].append({"id": "parser<1>", "reason": "Pending."})
         self.manifest["scan"]["warnings"] = ["Source unavailable."]
+        self.manifest["scan"]["scope"]["limitations"] = ["Source unavailable."]
         self.write_scan()
         FINALIZER.finalize_scan(
             self.scan_dir,
@@ -931,7 +938,7 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         self.assertIn(b"a&amp;b.py: Pending.", html)
         self.assertIn(b"c.py: Pending.", html)
         self.assertIn(b"parser&lt;1&gt;: Pending.", html)
-        self.assertIn(b"Source unavailable.", html)
+        self.assertEqual(html.count(b"Source unavailable."), 1)
         self.assertIn(b"No vulnerability conclusion can be drawn.", html)
 
     def test_malformed_remote_is_a_contract_error(self) -> None:
