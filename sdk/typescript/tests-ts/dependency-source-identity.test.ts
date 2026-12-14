@@ -1,11 +1,12 @@
 import { expect, test } from "bun:test";
 import { hash } from "node:crypto";
-import { basename } from "node:path";
+import { copyFile, unlink } from "node:fs/promises";
+import { basename, join } from "node:path";
 import {
   readDependencySourceCitation,
   readDependencyTarget,
 } from "../src/exploitability/source-identity.js";
-import { git } from "./git-fixture.js";
+import { git, initGitFixture } from "./git-fixture.js";
 import { writeSource } from "./support/shell.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
@@ -55,6 +56,14 @@ test("a citation hashes the whole committed blob and decodes only the requested 
     await expect(
       readDependencySourceCitation(repo, rev, { ...range, path: file }),
     ).rejects.toThrow(reason);
+
+  // Simulate a damaged loose object in the throwaway checkout.
+  const objectPath = (id: string) =>
+    join(repo, ".git", "objects", id.slice(0, 2), id.slice(2));
+  const dirty = git(repo, "hash-object", "-w", path);
+  await unlink(objectPath(blob));
+  await copyFile(objectPath(dirty), objectPath(blob));
+  await expect(cite(1, 1)).rejects.toThrow(/object ID/);
 });
 
 test("target labels use the remote repository path without credentials or local directories", async () => {
@@ -76,4 +85,27 @@ test("target labels use the remote repository path without credentials or local 
     if (origin) git(repo, "config", "remote.origin.url", origin);
     expect(await readDependencyTarget(repo)).toEqual({ repository, sha });
   }
+});
+
+test("citations use the same nested checkout as source tracing", async () => {
+  await using directory = await scopedTemporaryDirectory("source-nested-");
+  const repo = directory.path;
+  initGitFixture(repo, {
+    "app.js": "root caller",
+    "nested/app.js": "nested caller",
+    "outside.js": "unrelated code",
+  });
+  const commit = git(repo, "rev-parse", "HEAD");
+  const cite = (path: string) =>
+    readDependencySourceCitation(repo + "/nested", commit, {
+      path,
+      startLine: 1,
+      endLine: 1,
+    });
+  expect(await cite("app.js")).toMatchObject({
+    path: "app.js",
+    blob: git(repo, "rev-parse", "HEAD:nested/app.js"),
+    excerpt: "nested caller",
+  });
+  await expect(cite("outside.js")).rejects.toThrow(/regular Git file/);
 });

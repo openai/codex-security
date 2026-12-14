@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+import { stringify } from "smol-toml";
 import type { AgentType, McpServerConfig } from "add-mcp";
 import { existsSync } from "node:fs";
 import {
@@ -8,10 +10,13 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { splitCommand } from "./command-words.js";
+import { isConfigTable, parseCodexSettings } from "./config.js";
 import { isRecord } from "./record.js";
+import { nullIfMissingFile } from "./targets.js";
 import { isWithin } from "./trusted-executable.js";
 
 // These CLI aliases are accepted by add-mcp in addition to its exported agent IDs.
@@ -40,10 +45,7 @@ type Launcher = {
   arg?: string[] | undefined;
 };
 
-function mcpServerConfig(
-  options: Launcher,
-  defaultCommand: string,
-): McpServerConfig {
+function mcpServerConfig(options: Launcher): McpServerConfig {
   const { command, exec, package: pkg, arg = [] } = options;
   if ([command, exec, pkg].filter((value) => value !== undefined).length > 1)
     throw new Error("Choose one of --exec, --package or --command.");
@@ -51,14 +53,21 @@ function mcpServerConfig(
   if (pkg !== undefined)
     return { command: "npx", args: ["--yes", "--", pkg, ...arg] };
   if (arg.length) throw new Error("Use --arg with --exec or --package.");
-  const value = (command ?? defaultCommand).trim();
+  if (command === undefined) {
+    // The client can start in a different directory from the installer.
+    const cli = createRequire(import.meta.url).resolve("./cli.js");
+    return { command: process.execPath, args: [cli, "--mcp"] };
+  }
+  const value = command.trim();
   if (!value) throw new Error("--command requires a launcher.");
   if (/^https?:\/\//i.test(value)) return { url: value, type: "http" };
   // Preserve an existing literal path with spaces. Otherwise a path starts
   // a command line and can be followed by positional arguments or flags.
   const isPath = /^(?:\/|~(?:\/|$)|\.{1,2}\/|[A-Za-z]:[\\/]|\\\\)/u.test(value);
+  const windowsRelative =
+    process.platform === "win32" && /^\.{1,2}\\/u.test(value);
   const argsAt = isPath ? value.search(/\s/u) : 0;
-  if (argsAt === -1 || (isPath && existsSync(value)))
+  if (argsAt === -1 || ((isPath || windowsRelative) && existsSync(value)))
     return { command: value, args: [] };
   const words = value.slice(argsAt).trim();
   // Quotes group launcher words. Keep backslashes literal, including in
@@ -117,17 +126,60 @@ async function checkProjectConfig(root: string, file: string) {
   }
 }
 
+// Keep server preferences independent of the selected transport.
+async function registerCodexServer(
+  path: string,
+  name: string,
+  launcher: unknown,
+) {
+  const text = await readFile(path, "utf8").catch(nullIfMissingFile);
+  const settings = parseCodexSettings(text ?? "");
+  const servers = settings["mcp_servers"] ?? {};
+  if (!isConfigTable(servers))
+    throw new Error(`Invalid Codex MCP settings in ${path}.`);
+  const previous = servers[name] ?? {};
+  if (!isConfigTable(previous) || !isRecord(launcher))
+    throw new Error(`Invalid Codex MCP server in ${path}.`);
+  // Codex infers the transport and allows an empty argument list to be omitted.
+  const transport = (server: Record<string, unknown>) => ({
+    type: server["type"] ?? (server["url"] ? "http" : "stdio"),
+    url: server["url"],
+    command: server["command"],
+    args: server["args"] ?? [],
+  });
+  if (isDeepStrictEqual(transport(previous), transport(launcher))) return;
+  const retained: Record<string, unknown> = {};
+  for (const key of [
+    "enabled",
+    "required",
+    "enabled_tools",
+    "disabled_tools",
+    "tools",
+    "default_tools_approval_mode",
+    "startup_timeout_sec",
+    "startup_timeout_ms",
+    "tool_timeout_sec",
+  ]) {
+    if (Object.hasOwn(previous, key)) retained[key] = previous[key];
+  }
+  const updated = {
+    ...settings,
+    mcp_servers: { ...servers, [name]: { ...retained, ...launcher } },
+  };
+  if (text === null) await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, stringify(updated), { mode: 0o600 });
+}
+
 export async function registerMcp(
   cliName: string,
   options: Launcher & {
     agent?: string[] | undefined;
     all?: boolean | undefined;
   },
-  defaultCommand: string,
   local: boolean,
 ) {
   const requested = options.agent ?? [];
-  const config = mcpServerConfig(options, defaultCommand);
+  const config = mcpServerConfig(options);
   if (options.all && requested.length)
     throw new Error("Choose --all or --agent NAME.");
   // Import from the SDK installation. Never resolve or launch a package manager
@@ -210,10 +262,19 @@ export async function registerMcp(
     : undefined;
   const installed = [];
   for (const type of targets) {
-    const result = upsertServer(type, cliName, config, { local, cwd });
-    if (!result.success)
-      throw new Error(`${agents[type].displayName}: ${result.error}`);
-    installed.push(agents[type].displayName);
+    const agent = agents[type];
+    if (type === "codex") {
+      await registerCodexServer(
+        local ? join(cwd, agent.localConfigPath!) : agent.configPath,
+        cliName,
+        agent.transformConfig(cliName, config),
+      );
+    } else {
+      const result = upsertServer(type, cliName, config, { local, cwd });
+      if (!result.success)
+        throw new Error(`${agent.displayName}: ${result.error}`);
+    }
+    installed.push(agent.displayName);
   }
   if (settings !== undefined) {
     await mkdir(ampDir, { recursive: true });
