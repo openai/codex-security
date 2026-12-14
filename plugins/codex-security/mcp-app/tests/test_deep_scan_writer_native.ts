@@ -1,17 +1,22 @@
 import assert from "node:assert/strict";
+import type { ChildProcess } from "node:child_process";
+import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { once } from "node:events";
 import { globSync } from "node:fs";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { stringify } from "smol-toml";
+import { workerRequest } from "./deep_scan_executor_fixture.ts";
 import {
   CodexSdkWorkerExecutor,
-  workerRequest,
-} from "./deep_scan_executor_fixture.ts";
+  coordinatorFixture,
+  createCoordinator,
+  temporaryDirectories,
+} from "./deep_scan_coordinator_fixture.ts";
 import { pluginRoot } from "./artifact-server-fixture.ts";
 import { importSource } from "./import-module.ts";
 import { scanId } from "./scan-draft-fixture.ts";
@@ -169,6 +174,68 @@ test("native Deep Scan preflight and exec agree on the worker's draft tool", asy
     });
   }
 });
+
+for (const [stop, expected] of [
+  ["early deadline", "succeeded"],
+  ["deadline", "failed"],
+  ["cancel", "canceled"],
+  ["deadline then cancel", "canceled"],
+] as const) {
+  test(`native writer preflight handles ${stop}`, async (t) => {
+    const { executor } = await configureWorker(t, "http://127.0.0.1:1/v1", [
+      blocked,
+      null,
+      null,
+      false,
+    ]);
+    const { fixture, store } = await coordinatorFixture();
+    t.after(() => temporaryDirectories.cleanup());
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const coordinator = createCoordinator(fixture, store, executor, {
+      discoveryTimeoutMs: 500,
+    });
+
+    // Interrupt the real CLI before it replies. An early deadline precedes
+    // discovery of the missing tool. All other stops arrive during mcp get.
+    let interrupted = false;
+    const observe = (event: unknown) => {
+      const child = (event as { process: ChildProcess }).process;
+      child.once("spawn", () => {
+        if (basename(child.spawnfile) !== exe) return;
+        const target =
+          stop === "early deadline"
+            ? child.spawnargs.includes("app-server")
+            : child.spawnargs.slice(-4).join(" ") ===
+              "mcp get cs_artifacts --json";
+        if (!target || interrupted) return;
+        interrupted = true;
+        if (stop !== "cancel") t.mock.timers.tick(500);
+        if (expected === "canceled") coordinator.cancel("user canceled");
+      });
+    };
+    subscribe("child_process", observe);
+    t.after(() => {
+      unsubscribe("child_process", observe);
+    });
+    coordinator.start();
+    const terminal = await coordinator.wait(undefined);
+    assert.ok(interrupted);
+    assert.equal(terminal.status, expected);
+    assert.equal(
+      store.workerUpdates.some((update) => update.terminalFailure),
+      expected === "failed",
+    );
+    if (expected === "succeeded")
+      assert.equal(terminal.terminalReason, "capped");
+    else assert.deepEqual(store.finishCalls, []);
+    if (expected === "failed")
+      assert.match(
+        terminal.error,
+        /cs_artifacts\.record_codex_security_scan_draft/,
+      );
+    else assert.deepEqual(store.failureMessages, []);
+  });
+}
 
 async function configureWorker(
   t: TestContext,

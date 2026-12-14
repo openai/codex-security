@@ -9,6 +9,7 @@ import {
   deepScanErrorMessage,
   classifyCodexWorkerError as asError,
   DeepScanNonRetryableError,
+  ConfirmedWriterUnavailableError,
   confirmedOwnershipChange,
 } from "./errors.js";
 import { renderDiscoveryPrompt, reviewInstructions } from "./templates.js";
@@ -58,6 +59,8 @@ export interface DeepScanWorkerRunnerOptions {
   log: DeepScanLogger;
   retryDelaysMs: readonly number[];
   signal: AbortSignal;
+  /** Stops the whole scan, independently of the discovery deadline. */
+  scanSignal: AbortSignal;
   onNonRetryableError?: (error: Error) => void;
 }
 
@@ -311,7 +314,13 @@ export class DeepScanWorkerRunner {
           subagents: run.config.subagents,
           signal,
           onNonRetryableError: (error) => {
-            if (signal.aborted || terminalFailure) return;
+            // Preflight can finish cleanup after discovery expires. Preserve a
+            // confirmed denial unless the scan itself was stopped.
+            const stop =
+              error instanceof ConfirmedWriterUnavailableError
+                ? this.options.scanSignal
+                : signal;
+            if (stop.aborted || terminalFailure) return;
             terminalFailure = this.options.store
               .updateWorker({
                 ...baseMutation,
@@ -423,7 +432,9 @@ export class DeepScanWorkerRunner {
                   )
                 : normalized,
             ),
-            ...(replaceableFailureKind ? { replaceableFailureKind } : {}),
+            ...(replaceableFailureKind
+              ? { replaceableFailureKind }
+              : { terminalFailure: true }),
           });
           return {
             status: "failed",

@@ -143,6 +143,7 @@ export class DeepScanCoordinator {
     };
     this.artifacts = createDeepScanArtifacts(this.state.scanDir);
     const workerOptions = {
+      scanSignal: this.abortController.signal,
       run: this.state,
       store: options.store,
       executor: options.executor,

@@ -13,6 +13,9 @@ export class DeepScanNonRetryableError extends Error {
   }
 }
 
+/** Writer absence confirmed while discovery was active, before optional diagnostics. */
+export class ConfirmedWriterUnavailableError extends DeepScanNonRetryableError {}
+
 const USAGE_LIMIT_MESSAGES = new Set([
   "Quota exceeded. Check your plan and billing details.",
   "To use Codex with your ChatGPT plan, upgrade to Plus: https://chatgpt.com/explore/plus.",

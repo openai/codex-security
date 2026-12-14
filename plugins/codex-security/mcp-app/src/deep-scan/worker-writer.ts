@@ -3,7 +3,7 @@ import { promisify } from "node:util";
 import { executablePathForSpawn } from "../executable-path.js";
 import { asRecord as record, isRecord } from "../record.js";
 import type { JsonObject as JsonRecord } from "../types.js";
-import { DeepScanNonRetryableError } from "./errors.js";
+import { ConfirmedWriterUnavailableError } from "./errors.js";
 import type { DeepScanPermissionProfilePreflightOptions } from "./permission-profile-preflight.js";
 
 export const WORKER_DRAFT_TOOL = "record_codex_security_scan_draft";
@@ -70,20 +70,19 @@ export function effectiveWriterSettings(
 type WorkerLaunch = Pick<
   DeepScanPermissionProfilePreflightOptions,
   "codexPath" | "configOverrides" | "cwd" | "env" | "signal"
->;
+> & { verifyExecutable: () => Promise<void> };
 
 export async function unavailableWriterError(
   failure: WriterUnavailable,
   { command, args }: { command: string; args: string[] },
   launch: WorkerLaunch,
   profile: string | undefined,
-): Promise<DeepScanNonRetryableError> {
+): Promise<ConfirmedWriterUnavailableError> {
   const detail =
     failure === "omitted"
       ? "cs_artifacts.omit_tools_from hides the tool from direct, deferred and code_mode calls."
       : await writerFilterExplanation(launch, profile);
-  launch.signal.throwIfAborted();
-  return new DeepScanNonRetryableError(
+  return new ConfirmedWriterUnavailableError(
     `Deep Scan cannot save worker results because cs_artifacts.${WORKER_DRAFT_TOOL} is unavailable. ` +
       (detail ? `${detail} ` : "") +
       "Check the MCP allowlist and tool filters for cs_artifacts, which runs separately from codex-security. " +
@@ -98,6 +97,8 @@ async function writerFilterExplanation(
   profile: string | undefined,
 ): Promise<string | undefined> {
   try {
+    await options.verifyExecutable();
+    options.signal.throwIfAborted();
     const { stdout } = await promisify(execFile)(
       executablePathForSpawn(options.codexPath),
       [
@@ -112,6 +113,9 @@ async function writerFilterExplanation(
         cwd: options.cwd,
         env: options.env,
         signal: options.signal,
+        // Optional detail must never hold a confirmed failure open.
+        timeout: 5_000,
+        killSignal: "SIGKILL",
         windowsHide: true,
       },
     );

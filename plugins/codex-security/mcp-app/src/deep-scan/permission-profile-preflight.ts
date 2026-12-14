@@ -419,6 +419,7 @@ export async function preflightDeepScanWorkerPermissionProfile(
     const mcpServerNames = Object.keys(record(config.mcp_servers) ?? {});
     let writerUnavailable: WriterUnavailable | undefined;
     if (writer) {
+      options.signal.throwIfAborted();
       const visibility = effectiveWriterSettings(
         configResponse,
         writer.profileSettings,
@@ -427,14 +428,16 @@ export async function preflightDeepScanWorkerPermissionProfile(
       if (!writerUnavailable) {
         // Threadless status uses global config. Only a scoped filter requires
         // a new probe. Never apply these overrides to the actual worker.
+        const lookup = (probe: AppServerPreflightClient) =>
+          checkWriterCatalog(probe, options.signal);
         if (Object.keys(visibility.filters).length) {
           await writer.verifyExecutable();
           writerUnavailable = await withPreflightClient(
             probeOptions(visibility.filters),
-            checkWriterCatalog,
+            lookup,
           );
         } else {
-          writerUnavailable = await checkWriterCatalog(client);
+          writerUnavailable = await lookup(client);
         }
       }
     }
@@ -458,8 +461,11 @@ export async function preflightDeepScanWorkerPermissionProfile(
 
 async function checkWriterCatalog(
   client: AppServerPreflightClient,
+  signal: AbortSignal,
 ): Promise<WriterUnavailable | undefined> {
   const writer = await client.mcpServerStatus("cs_artifacts");
+  // Check before the probe closes. Cleanup can outlast the deadline.
+  signal.throwIfAborted();
   if (typeof writer?.toolsError === "string")
     throw new Error(
       `Deep Scan could not load cs_artifacts tools: ${writer.toolsError}`,

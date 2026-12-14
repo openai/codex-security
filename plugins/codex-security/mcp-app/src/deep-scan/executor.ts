@@ -477,6 +477,8 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         // Explicit per-scan feature settings remain authoritative.
         configOverrides.push("features.api_key_cyber_access_programs=true");
       }
+      const verifyExecutable = () =>
+        verifyBoundCodexExecutable(executable, request.signal);
       const artifactServer =
         discovery && this.compactArtifactServer(discovery, includePathsFile);
       const { useOpenAiApiKey, mcpServerNames, writerUnavailable } =
@@ -485,8 +487,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
           artifactWriter: artifactServer && {
             registration: artifactServer.cs_artifacts,
             profileSettings: runtimeSettings.profileWriterSettings,
-            verifyExecutable: () =>
-              verifyBoundCodexExecutable(executable, request.signal),
+            verifyExecutable,
           },
           expectedProfile: workerProfile,
           allowOpenAiApiKeyFallback: Boolean(
@@ -511,13 +512,15 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
           );
       configOverrides.push(...profileConfigOverrides({ mcp_servers: servers }));
       if (artifactServer && writerUnavailable) {
-        await verifyBoundCodexExecutable(executable, request.signal);
-        throw await unavailableWriterError(
+        const error = await unavailableWriterError(
           writerUnavailable,
           artifactServer.cs_artifacts,
-          preflightOptions,
+          { ...preflightOptions, verifyExecutable },
           runtimeSettings.nativeProfile,
         );
+        discovery?.onNonRetryableError?.(error);
+        request.signal.throwIfAborted();
+        throw error;
       }
       const prompt =
         request.kind === "compare"
