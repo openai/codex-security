@@ -486,9 +486,10 @@ def scan_start_order(*, ascending: bool = False) -> Callable[[str, str], int]:
 def _activity_order(updated: str, progress: str) -> str:
     # SQLite compares fixed-width UTC day, second and fractional digits as text.
     # Build one key per row instead of parsing dates during every comparison.
-    latest = max(
-        filter(None, (_timestamp_parts(updated), _timestamp_parts(progress))), default=None
-    )
+    latest = _timestamp_parts(updated)
+    if updated != progress and (other := _timestamp_parts(progress)) is not None:
+        if latest is None or other > latest:
+            latest = other
     if latest is None:
         return ""
     delta, tail = latest
@@ -631,24 +632,19 @@ def list_scans(
     limit = (args.limit or FINDINGS_PAGE_MAX) if paginated else None
     # SQLite's julianday rounds to milliseconds and rejects some RFC 3339 offsets.
     connection.create_collation("scan_start", scan_start_order(ascending=sort == "started_asc"))
-    connection.create_function("activity_order", 2, _activity_order, deterministic=True)
-    order = """
-        CASE WHEN scans.status = 'running' AND scans.canceled_at IS NULL THEN 0 ELSE 1 END,
-        activity_order(scans.updated_at, progress.updated_at) DESC,
-        scans.started_at COLLATE scan_start
-    """
-    if sort or completion_order:
-        if completion_order:
-            order = f"{completion_order} NULLS LAST"
-        elif sort.startswith("name_"):
-            direction = "ASC" if sort.endswith("_asc") else "DESC"
-            connection.create_function("basename", 1, os.path.basename, deterministic=True)
-            order = (
-                f"casefold(basename(scans.target_path)) {direction}, "
-                "scans.started_at COLLATE scan_start NULLS LAST"
-            )
-        else:
-            order = "scans.started_at COLLATE scan_start NULLS LAST"
+    order = "scans.started_at COLLATE scan_start NULLS LAST"
+    if completion_order:
+        order = f"{completion_order} NULLS LAST"
+    elif not sort:
+        connection.create_function("activity_order", 2, _activity_order, deterministic=True)
+        order = (
+            "CASE WHEN scans.status = 'running' AND scans.canceled_at IS NULL THEN 0 ELSE 1 END, "
+            f"activity_order(scans.updated_at, progress.updated_at) DESC, {order}"
+        )
+    elif sort.startswith("name_"):
+        direction = "ASC" if sort.endswith("_asc") else "DESC"
+        connection.create_function("basename", 1, os.path.basename, deterministic=True)
+        order = f"casefold(basename(scans.target_path)) {direction}, {order}"
     order_by = (
         f"ORDER BY {worktree_order} {order}, scans.id {'DESC' if completion_order else 'ASC'}"
     )
