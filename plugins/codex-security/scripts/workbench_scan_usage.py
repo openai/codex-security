@@ -706,25 +706,29 @@ def collect_retry_usage(
             "sdkConfirmations": confirmations,
         }
 
-    def replace_worker(key: str, best: dict[str, int], at: str | None) -> None:
+    def apply_worker(key: str, event: RolloutEvent) -> None:
         reading = events[key].counts
         for field in TOKEN_FIELDS.values():
-            delta = best[field] - reading[field]
+            delta = event.counts[field] - reading[field]
             current[field] += delta
             current["byRole"]["workers"][field] += delta
+        events[key] = event
+        if event.counts != reading:
+            current["source"] = "codex_runtime"
+
+    def replace_worker(key: str, best: dict[str, int], at: str | None) -> None:
         if best == counts[key]:
-            events[key] = RolloutEvent(
+            event = RolloutEvent(
                 at,
                 best,
                 write_times.get(key),
                 sdk_writes=key in write_times and write_times[key] is None,
             )
         elif events[key].sdk_writes:
-            events[key] = replace(events[key], at=at)
+            event = replace(events[key], at=at)
         else:
-            events[key] = RolloutEvent(at, best)
-        if best != reading:
-            current["source"] = "codex_runtime"
+            event = RolloutEvent(at, best)
+        apply_worker(key, event)
 
     # Keep stale workers' SDK counts when a different worker reports a correction.
     newer: set[str] = set()
@@ -934,7 +938,7 @@ def collect_retry_usage(
             roles["workers"],
             updated_at,
             events,
-            parents=parents,
+            parents=parents & scope,
             # A later save may have replaced coverage without replacing the count.
             complete_coverage=(
                 previous.get("coverage") == "complete"
@@ -949,7 +953,8 @@ def collect_retry_usage(
             previous.pop("tokensUpdatedAt")
             stored = {**stored, "usage": previous}
             if retained:
-                events.update(retained)
+                for key, event in retained.items():
+                    apply_worker(key, event)
                 current["tokensUpdatedAt"] = max(
                     current["tokensUpdatedAt"], updated_at, key=_timestamp_ns
                 )

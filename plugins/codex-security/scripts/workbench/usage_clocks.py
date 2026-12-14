@@ -596,13 +596,19 @@ def _legacy_receipt_clocks(
         if len(best) == 1:
             return {}
 
-        # Complete coverage required a rollout for every worker. A receipt
-        # with unknown writes could not beat that rollout on a token tie.
-        native_time = complete_coverage and all(
-            counts.get("cacheWriteInputTokensReported") is False
-            for counts, observed in best.values()
-            if observed == latest
-        )
+        # Complete coverage means every worker had a rollout. Only an SDK
+        # receipt reporting writes could win a tie, and the runtime source
+        # tells us at least one receipt won.
+        candidates = {
+            f"thread:{thread}": observed
+            for thread, (counts, observed) in best.items()
+            if counts.get("cacheWriteInputTokensReported") is not False
+        }
+        if complete_coverage and set(candidates.values()) == {latest}:
+            # The SDK supplied this time, even if another worker has already
+            # corrected its cached reads before the first retry.
+            return {}
+        native_time = complete_coverage and latest not in candidates.values()
         # An unchanged parent or sibling can already explain the saved
         # time. Do not copy it to a worker with an earlier matching report.
         if native_time:
@@ -611,6 +617,11 @@ def _legacy_receipt_clocks(
                 for key, event in events.items()
                 if event.at is not None and _timestamp_ns(event.at) == _timestamp_ns(updated_at)
             }
+            # The sole possible SDK winner could not have had a matching
+            # native report then. A match now is a replacement.
+            if len(candidates) == 1:
+                (winner,) = candidates
+                at_saved_time.pop(winner, None)
             native_time = parents.isdisjoint(at_saved_time) and not any(
                 at_saved_time.get(f"thread:{thread}") == counts
                 for thread, (counts, _) in best.items()
@@ -628,6 +639,10 @@ def _legacy_receipt_clocks(
             ):
                 continue
             if not _preserves_sdk_count(event.counts, counts):
+                if native_time and observed == latest:
+                    # The first retry may already contain a stale correction.
+                    retained[key] = RolloutEvent(updated_at, counts)
+                    continue
                 return None
             # A higher write minimum fills in the saved read. An exact match
             # can be the first native report if the SDK could have won.

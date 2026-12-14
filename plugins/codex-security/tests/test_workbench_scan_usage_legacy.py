@@ -121,44 +121,67 @@ def test_legacy_matching_receipt_does_not_date_a_first_rollout(deep, save_first,
 
 
 @pytest.mark.parametrize("save_first", [False, True])
-@pytest.mark.parametrize("latest", ["sdk", "worker-b", "parent", "sibling"])
-def test_legacy_complete_coverage_dates_only_the_latest_rollout(deep, save_first, latest):
-    parent_at = deep.at(2) if latest == "parent" else deep.started_at
-    deep.write_parent_rollout([_token_event(parent_at, 100, writes=None)])
+@pytest.mark.parametrize("save_replay", [False, True])
+@pytest.mark.parametrize(
+    "case", ["sdk", "worker-b", "parent", "sibling", "replaced-a", "new-parent"]
+)
+def test_legacy_complete_coverage_dates_only_the_latest_rollout(
+    deep, save_first, save_replay, case
+):
+    parent_at = deep.at(2) if case == "parent" else deep.started_at
+    parent_tokens = 0 if case == "new-parent" else 100
+    deep.write_parent_rollout([_token_event(parent_at, parent_tokens, writes=None)])
     deep.write_rollout(
         "worker-a", [_token_event(deep.started_at, 150, writes=None)], parent="scan-parent"
     )
     # A's explicit zero wins its tie. B's partial receipt cannot win its own.
-    deep.receipt("worker-a", _tokens(150, writes=0), delay=2 if latest == "sdk" else 1)
-    worker_at = deep.at(2) if latest == "worker-b" else deep.started_at
+    deep.receipt("worker-a", _tokens(150, writes=0), delay=2 if case == "sdk" else 1)
+    b_was_latest = case in ("worker-b", "replaced-a", "new-parent")
+    worker_at = deep.at(2) if b_was_latest else deep.started_at
     deep.write_rollout(
         "worker-b", [_token_event(worker_at, 150, writes=None)], parent="scan-parent"
     )
     deep.receipt("worker-b", _tokens(150, writes=None), attempt=2, delay=2)
-    if latest == "sibling":
+    if case == "sibling":
         deep.write_rollout(
             "worker-c", [_token_event(deep.at(2), 150, writes=None)], parent="scan-parent"
         )
         deep.receipt("worker-c", _tokens(150, writes=None), attempt=3, delay=1)
     usage = deep.fail()["scan"]["usage"]
     assert usage["coverage"] == "complete"
+    assert usage["source"] == "codex_runtime"
     _save_runtime_usage(deep, usage)
     if save_first:
         assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 0
 
+    # Neither of these reports existed at the saved time.
+    if case == "replaced-a":
+        _rollout(
+            deep.target.parent,
+            "worker-a",
+            [_token_event(deep.at(2), 150, writes=0)],
+            parent_thread_id="scan-parent",
+        )
+    if case == "new-parent":
+        deep.write_rollout("continuation", [_token_event(deep.at(2), 0, writes=None)])
+        with closing(sqlite3.connect(deep.state_dir / "workbench.sqlite3")) as db, db:
+            db.execute(
+                "UPDATE scans SET continuation_thread_id = ? WHERE id = ?",
+                ("continuation", deep.scan_id),
+            )
     path = _rollout(
         deep.target.parent,
         "worker-b",
         [_token_event(deep.started_at, 150, writes=None)],
         parent_thread_id="scan-parent",
     )
-    assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 0
-    first_reads = 0 if latest == "worker-b" else 140
-    for delay, expected in [(1, first_reads), (3, 140)]:
-        _append(path, _token_event(deep.at(delay), 150, cached_input_tokens=140, writes=None))
+    if save_replay:
+        assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 0
+    for at in (deep.at(1), deep.at(3)):
+        _append(path, _token_event(at, 150, cached_input_tokens=140, writes=None))
         retry = deep.fail()["scan"]["usage"]
-        assert retry["totalTokens"] == (550 if latest == "sibling" else 400)
-        assert retry["cachedInputTokens"] == expected
+        assert retry["totalTokens"] == parent_tokens + (450 if case == "sibling" else 300)
+        assert retry["cachedInputTokens"] == (140 if at > worker_at else 0)
 
 
 @pytest.mark.parametrize("save_first", [False, True])
