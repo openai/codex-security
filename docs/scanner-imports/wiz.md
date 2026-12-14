@@ -35,6 +35,11 @@ Check the assets, builds and exclusions. For selected IDs, verify that
 others, and that `excluded` is empty. Compare the exact IDs. A package uses
 the bare Wiz finding ID. SAST, repository secrets and IaC use the prefixes in
 the [format table](#finding-formats-and-ids).
+
+A malformed finding link excludes that row. Packages use `portalUrl` in JSON
+and `WizURL` in CSV. Repository findings prefer `wizUrl` over `portalUrl`.
+A missing link is allowed.
+
 [Save locally or publish to Cloud and verify the result](README.md#save-or-publish-and-verify)
 
 ## Finding formats and IDs

@@ -5,7 +5,12 @@ import {
   type ExternalImportTarget,
 } from "./external-import-contract.js";
 import { asRecord, canonicalJson } from "./record.js";
-import { parseJsonOrJsonl, readScannerText, text } from "./scanner-import.js";
+import {
+  parseJsonOrJsonl,
+  readScannerText,
+  scannerPrimaryUrl,
+  text,
+} from "./scanner-import.js";
 import { isGitHubCloudHost } from "./git-remote.js";
 import { readWizCsv, wizCsvFinding, wizCsvRepositoryUrl } from "./wiz-csv.js";
 import type {
@@ -92,7 +97,7 @@ function wizFinding(
       [packageName, version, name].filter(Boolean).join(" "),
     description: text(record["description"]),
     severity: severity === "none" ? "unknown" : severity,
-    url: text(record["portalUrl"]),
+    url: scannerPrimaryUrl(record["portalUrl"], "Wiz"),
     advisory_ids: [text(record["vulnerabilityExternalId"]) ?? name],
     packages: [
       {
@@ -283,7 +288,10 @@ function repositoryFinding(
         title: text(record["name"]) ?? text(rule?.["name"]),
         severity: text(record["severity"])?.toLowerCase(),
         description: text(record["description"]) ?? text(rule?.["description"]),
-        url: text(record["wizUrl"]) ?? text(record["portalUrl"]),
+        url: scannerPrimaryUrl(
+          text(record["wizUrl"]) ?? record["portalUrl"],
+          "Wiz",
+        ),
         locations: path ? [{ path, line: line ?? null }] : [],
         branch: text(branch?.["name"]),
         code_revision: null,
