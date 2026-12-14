@@ -1,16 +1,15 @@
 import { isUtf8 } from "node:buffer";
 import { spawn } from "node:child_process";
 import { webcrypto } from "node:crypto";
-import { constants } from "node:fs";
+import { fstatSync, lstatSync, realpathSync, type ReadStream } from "node:fs";
+import { openScanReadRoot } from "../scan-read-root.ts";
 import {
   lstat,
   mkdtemp,
-  open,
   realpath,
   rm,
   stat,
   writeFile,
-  type FileHandle,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import {
@@ -43,7 +42,6 @@ import {
 import type {
   TextMatch,
   TraceEvidence,
-  TraceProvider,
   TraceScope,
   ScopeResult,
   RuleExecution,
@@ -53,6 +51,8 @@ import type {
 const MAX_RESPONSE_BYTES = 2560 * 1024;
 const MAX_SOURCE_BYTES = 1024 * 1024;
 const SOURCE_BATCH_SIZE = 16;
+// Descriptor searches do not keep source snapshots in memory.
+const SEARCH_BATCH_SIZE = 64;
 
 class OpenGrepOutputLimitError extends Error {}
 const PROJECT_CONFIG_GLOB =
@@ -115,13 +115,16 @@ function decodePaths(bytes: Buffer, include?: (filename: string) => boolean) {
   return { paths, reason };
 }
 
+type ReadRoot = ReturnType<typeof openScanReadRoot>;
+type HeldFile = NonNullable<ReturnType<ReadRoot["openFile"]>>;
+
 async function invoke(
   tool: TrustedExecutable,
   args: string[],
   cwd: string,
   signal: AbortSignal,
   mode?: "grep" | "list" | "files",
-  input?: number | number[] | FileHandle,
+  input?: number | number[] | HeldFile,
 ): Promise<{ stdout: Buffer; truncated: boolean; stderr?: string }> {
   signal.throwIfAborted();
   const windows = process.platform === "win32";
@@ -195,11 +198,11 @@ async function invoke(
   child.stdout!.on("data", (chunk: Buffer) => collect(output, chunk));
   child.stderr!.on("data", (chunk: Buffer) => collect(errors, chunk));
   signal.addEventListener("abort", stop, { once: true });
-  let source: ReturnType<FileHandle["createReadStream"]> | undefined;
+  let source: ReadStream | undefined;
   let inputError: Error | undefined;
   try {
     if (fromStart) {
-      source = fromStart.createReadStream({ start: 0, autoClose: false });
+      source = fromStart.stream(0);
       source.once("error", (error) => {
         inputError = error;
         stop();
@@ -245,7 +248,11 @@ async function invoke(
       ...(!mode ? { stderr: Buffer.concat(errors).toString() } : {}),
     };
   } finally {
-    source?.destroy();
+    if (source && !source.closed) {
+      const closed = new Promise<void>((done) => source!.once("close", done));
+      source.destroy();
+      await closed;
+    }
     signal.removeEventListener("abort", stop);
   }
 }
@@ -372,126 +379,29 @@ async function checkoutRealpath(path: string) {
   return decodeUtf8(await realpath(path, { encoding: "buffer" }));
 }
 
-async function checkoutTarget(root: string, requested: string) {
-  const canonicalRoot = await checkoutRealpath(root);
-  if (isAbsolute(requested))
-    throw new Error("A checkout-relative scope is required.");
-  const path = resolve(canonicalRoot, requested);
-  if (!isWithin(canonicalRoot, path) || (await checkoutRealpath(path)) !== path)
-    throw new Error("Scope must be a non-symlink path in the checkout.");
-  return { path, canonicalRoot };
-}
-
-// These are locations to inspect. A CI check and a service declaration can
-// both reference the same project without identifying the same application.
-export async function findProjectReferences(
-  root: string,
-  project: string,
-  signal?: AbortSignal,
-): Promise<{
-  references: { path: string; line: number }[];
-  complete: boolean;
-  reason?: string;
-}> {
-  const timeout = AbortSignal.timeout(3000);
-  const budget = signal ? AbortSignal.any([signal, timeout]) : timeout;
-  const references: { path: string; line: number }[] = [];
-  try {
-    budget.throwIfAborted();
-    const { canonicalRoot, path } = await checkoutTarget(root, project);
-    if (path === canonicalRoot)
-      throw new Error("Expected a project below the checkout root.");
-    const needle = relative(canonicalRoot, path).split(sep).join("/");
-    // ripgrep searches literally. Filter partial path components such as
-    // "apps/mail-preview" for "apps/mail" before publishing candidate lines.
-    const literal = needle.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-    const component = new RegExp(
-      "(?<![\\p{L}\\p{N}_.-])" + literal + "(?![\\p{L}\\p{N}_.-])",
-      "u",
-    );
-    const rg = await resolveTrustedExecutable("rg", process.env, canonicalRoot);
-    if (!rg) throw new Error("ripgrep is unavailable.");
-    const { stdout, truncated } = await invoke(
-      rg,
-      [
-        "--no-config",
-        "--threads",
-        "1",
-        "--fixed-strings",
-        "--json",
-        "--hidden",
-        "--type-add",
-        `projectconfig:${PROJECT_CONFIG_GLOB}`,
-        "--type",
-        "projectconfig",
-        "--glob",
-        "!.git",
-        "-e",
-        needle,
-        "--",
-        canonicalRoot,
-      ],
-      tmpdir(),
-      budget,
-      "grep",
-    );
-    let reason = truncated
-      ? "Project reference output exceeded the byte limit."
-      : undefined;
-    for (const row of stdout.toString().split("\n").slice(0, -1)) {
-      const { type, data } = JSON.parse(row);
-      if (type !== "match") continue;
-      if (
-        typeof data.path.text !== "string" ||
-        typeof data.lines.text !== "string"
-      ) {
-        reason ??= "A matching path or line was not UTF-8.";
-        continue;
-      }
-      if (!component.test(data.lines.text)) continue;
-      references.push({
-        path: relative(canonicalRoot, data.path.text).split(sep).join("/"),
-        line: data.line_number,
-      });
-    }
-    return reason
-      ? { references, complete: false, reason }
-      : { references, complete: true };
-  } catch (error) {
-    signal?.throwIfAborted();
-    return {
-      references,
-      complete: false,
-      reason: timeout.aborted
-        ? "Project reference search timed out."
-        : (error instanceof Error ? error.message : String(error)).slice(
-            0,
-            500,
-          ),
-    };
-  }
-}
-
-async function snapshot(path: string, maxBytes = MAX_SOURCE_BYTES) {
-  const handle = await open(
-    path,
-    constants.O_RDONLY |
-      (constants.O_NOFOLLOW ?? 0) |
-      (constants.O_NONBLOCK ?? 0),
+// Resolve aliases above the checkout once, without allowing a different
+// directory to take the place of the one we inspected at session creation.
+export function openTraceCheckout(checkout: string) {
+  if (!isAbsolute(checkout))
+    throw new Error("Dependency trace checkout must be an absolute directory.");
+  const requested = resolve(checkout);
+  const before = lstatSync(requested, { bigint: true });
+  const root = decodeUtf8(
+    realpathSync.native(requested, { encoding: "buffer" }),
   );
+  if (!before.isDirectory())
+    throw new Error(
+      "Dependency trace checkout is not a safe regular directory.",
+    );
+  const readRoot = openScanReadRoot(root);
   try {
-    const metadata = await handle.stat();
-    if (!metadata.isFile() || metadata.size > maxBytes)
-      throw new Error(
-        "File exceeds the intrafile scope or is not a regular file.",
-      );
-    const contents = Buffer.alloc(metadata.size + 1);
-    const { bytesRead } = await handle.read(contents);
-    if (bytesRead !== metadata.size)
-      throw new Error("File changed while reading.");
-    return contents.subarray(0, bytesRead);
-  } finally {
-    await handle.close();
+    const held = readRoot.verify();
+    if (before.dev !== held.dev || before.ino !== held.ino)
+      throw new Error("Dependency trace checkout changed while opening.");
+    return { root, readRoot };
+  } catch (error) {
+    readRoot.close();
+    throw error;
   }
 }
 
@@ -512,9 +422,11 @@ function taintIntrafile(scope: TraceScope) {
 // Keep repository configuration, filenames and ignore rules out of the native
 // parser. The temporary input is exactly the bytes whose fingerprint we cache.
 export function localProvider(
-  root: string,
+  checkout: string | ReturnType<typeof openTraceCheckout>,
   discoveryScope?: DiscoveryScope,
-): TraceProvider {
+) {
+  const { root, readRoot } =
+    typeof checkout === "string" ? openTraceCheckout(checkout) : checkout;
   const tools = new Map<TraceTool, Promise<TrustedExecutable | null>>();
   let inheritedDescriptors = true;
   function tool(name: TraceTool) {
@@ -525,13 +437,124 @@ export function localProvider(
     return found;
   }
 
-  const target = (scope: TraceScope) => checkoutTarget(root, scope.path ?? ".");
+  const checkoutPath = (path: string) => {
+    if (!isWithin(root, path))
+      throw new Error("Scope must be a non-symlink path in the checkout.");
+    return relative(root, path).split(sep).join("/");
+  };
+
+  async function checkoutTarget(requested: string) {
+    readRoot.verify();
+    if (isAbsolute(requested))
+      throw new Error("A checkout-relative scope is required.");
+    const path = resolve(root, requested);
+    if (!isWithin(root, path) || (await checkoutRealpath(path)) !== path)
+      throw new Error("Scope must be a non-symlink path in the checkout.");
+    return path;
+  }
+
+  const target = (scope: TraceScope) => checkoutTarget(scope.path ?? ".");
+
+  function snapshot(path: string, maxBytes = MAX_SOURCE_BYTES) {
+    const handle = readRoot.openFile(checkoutPath(path));
+    if (!handle) throw new Error("Scan file disappeared while opening.");
+    try {
+      const { size } = fstatSync(handle.fd);
+      if (size > maxBytes)
+        throw new Error(
+          "File exceeds the intrafile scope or is not a regular file.",
+        );
+      const contents = Buffer.alloc(size + 1);
+      if (handle.read(contents).length !== size)
+        throw new Error("File changed while reading.");
+      return contents.subarray(0, size);
+    } finally {
+      handle.close();
+    }
+  }
+
+  // These are locations to inspect. A CI check and a service declaration can
+  // both reference the same project without identifying the same application.
+  async function findProjectReferences(
+    project: string,
+    signal?: AbortSignal,
+  ): Promise<{
+    references: { path: string; line: number }[];
+    complete: boolean;
+    reason?: string;
+  }> {
+    const timeout = AbortSignal.timeout(3000);
+    const budget = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const references: { path: string; line: number }[] = [];
+    try {
+      budget.throwIfAborted();
+      const path = await checkoutTarget(project);
+      if (path === root)
+        throw new Error("Expected a project below the checkout root.");
+      const needle = checkoutPath(path);
+      // ripgrep searches literally. Filter partial path components such as
+      // "apps/mail-preview" for "apps/mail" before publishing candidate lines.
+      const literal = needle.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+      const component = new RegExp(
+        "(?<![\\p{L}\\p{N}_.-])" + literal + "(?![\\p{L}\\p{N}_.-])",
+        "u",
+      );
+      const { stdout, truncated } = await grep(
+        [
+          "--files",
+          "--null",
+          "--hidden",
+          "--type-add",
+          `projectconfig:${PROJECT_CONFIG_GLOB}`,
+          "--type",
+          "projectconfig",
+          "--glob",
+          "!.git",
+          "--",
+          root,
+        ],
+        budget,
+        "files",
+      );
+      const listing = decodePaths(stdout);
+      let reason = truncated
+        ? "Project reference listing did not finish."
+        : listing.reason;
+      const searchGap = await searchFiles(
+        [...listing.paths],
+        ["-e", needle],
+        new Set(),
+        budget,
+        (path, line, text) => {
+          if (component.test(text))
+            references.push({ path: checkoutPath(path), line });
+        },
+      );
+      readRoot.verify();
+      reason ??= searchGap;
+      return reason
+        ? { references, complete: false, reason }
+        : { references, complete: true };
+    } catch (error) {
+      signal?.throwIfAborted();
+      return {
+        references,
+        complete: false,
+        reason: timeout.aborted
+          ? "Project reference search timed out."
+          : (error instanceof Error ? error.message : String(error)).slice(
+              0,
+              500,
+            ),
+      };
+    }
+  }
 
   async function grep(
     args: string[],
     signal: AbortSignal,
     mode: "grep" | "files",
-    input?: number | number[] | FileHandle,
+    input?: number | number[] | HeldFile,
   ) {
     const rg = await tool("rg");
     if (!rg) throw new Error("ripgrep is unavailable.");
@@ -658,36 +681,70 @@ export function localProvider(
   ) {
     const { stdout, truncated } = await list;
     const listing = decodePaths(stdout, include);
-    const paths = [...listing.paths];
-    let reason = truncated
+    const paths = [...listing.paths]
+      .map((name) => resolve(checkout, name))
+      .filter((path) => !files.has(path) && isWithin(dir, path));
+    const gap = await searchFiles(
+      paths,
+      searchArgs,
+      files,
+      signal,
+      undefined,
+      true,
+    );
+    return truncated
       ? "Tracked ignored file listing did not finish."
-      : listing.reason;
-    for (let offset = 0; offset < paths.length; offset += SOURCE_BATCH_SIZE) {
-      const inputs: { path: string; handle: FileHandle }[] = [];
+      : (listing.reason ?? gap);
+  }
+
+  // Directory traversal supplies filenames only. Match contents exclusively
+  // through descriptors opened relative to the session's original checkout.
+  async function searchFiles(
+    paths: string[],
+    searchArgs: string[],
+    files: Set<string>,
+    signal: AbortSignal,
+    onLine?: (path: string, line: number, text: string) => void,
+    tracked = false,
+  ) {
+    let reason: string | undefined;
+    let remaining = MAX_RESPONSE_BYTES;
+    function parseLines(
+      stdout: Buffer,
+      resolveName: (name: string) => string | undefined,
+    ) {
+      const bytes = stdout.subarray(0, remaining);
+      remaining -= bytes.length;
+      if (bytes.length !== stdout.length)
+        reason = "Project reference output exceeded the byte limit.";
+      for (const row of bytes.toString().split("\n").slice(0, -1)) {
+        const { type, data } = JSON.parse(row);
+        if (type !== "match") continue;
+        const path = resolveName(data.path.text);
+        if (!path || typeof data.lines.text !== "string")
+          reason ??= "A matching path or line was not UTF-8.";
+        else onLine!(path, data.line_number, data.lines.text);
+      }
+    }
+    const batchSize = tracked ? SOURCE_BATCH_SIZE : SEARCH_BATCH_SIZE;
+    for (let offset = 0; offset < paths.length; offset += batchSize) {
+      readRoot.verify();
+      if (!remaining)
+        return "Project reference output exceeded the byte limit.";
+      const inputs: { path: string; handle: HeldFile }[] = [];
       try {
-        for (const name of paths.slice(offset, offset + SOURCE_BATCH_SIZE)) {
+        for (const path of paths.slice(offset, offset + batchSize)) {
           signal.throwIfAborted();
-          const path = resolve(checkout, name);
-          if (files.has(path) || !isWithin(dir, path)) continue;
-          let handle: FileHandle | undefined;
           try {
-            if ((await checkoutRealpath(path)) !== path) continue;
-            handle = await open(
-              path,
-              constants.O_RDONLY |
-                (constants.O_NOFOLLOW ?? 0) |
-                (constants.O_NONBLOCK ?? 0),
-            );
-            if (!(await handle.stat()).isFile()) continue;
-            inputs.push({ path, handle });
-            handle = undefined;
+            // A tracked path may have been deleted or replaced by a link.
+            if (tracked && (await checkoutRealpath(path)) !== path) continue;
+            const handle = readRoot.openFile(checkoutPath(path));
+            if (handle) inputs.push({ path, handle });
+            else if (!tracked) reason = "A discovered file disappeared.";
           } catch (error) {
             signal.throwIfAborted();
-            // Tracked files can be deleted locally before the index is updated.
-            if ((error as NodeJS.ErrnoException).code !== "ENOENT")
-              reason = "Could not check every tracked ignored file.";
-          } finally {
-            await handle?.close();
+            if (!tracked || (error as NodeJS.ErrnoException).code !== "ENOENT")
+              reason = "Could not check every discovered file.";
           }
         }
         if (!inputs.length) continue;
@@ -695,14 +752,21 @@ export function localProvider(
         async function searchStdin(fromStart: boolean) {
           for (const { path, handle } of inputs) {
             const match = await grep(
-              ["--count-matches", "--max-count", "1", ...searchArgs, "--", "-"],
+              [
+                ...(onLine
+                  ? ["--json"]
+                  : ["--count-matches", "--max-count", "1"]),
+                ...searchArgs,
+                "--",
+                "-",
+              ],
               signal,
               "grep",
               fromStart ? handle : handle.fd,
             );
-            if (match.truncated)
-              reason ??= "Tracked ignored file search did not finish.";
-            if (Number(match.stdout.toString()) > 0) files.add(path);
+            if (match.truncated) reason ??= "File search did not finish.";
+            if (onLine) parseLines(match.stdout, () => path);
+            else if (Number(match.stdout.toString()) > 0) files.add(path);
           }
         }
         if (process.platform === "win32" || !inheritedDescriptors) {
@@ -711,16 +775,27 @@ export function localProvider(
           const names = inputs.map((_, index) => "/dev/fd/" + (index + 3));
           try {
             const match = await grep(
-              ["--files-with-matches", "--null", ...searchArgs, "--", ...names],
+              [
+                ...(onLine ? ["--json"] : ["--files-with-matches", "--null"]),
+                ...searchArgs,
+                "--",
+                ...names,
+              ],
               signal,
-              "files",
+              onLine ? "grep" : "files",
               inputs.map(({ handle }) => handle.fd),
             );
-            if (match.truncated)
-              reason ??= "Tracked ignored file search did not finish.";
-            const { paths: found } = decodePaths(match.stdout);
-            for (const [index, { path }] of inputs.entries())
-              if (found.has(names[index])) files.add(path);
+            if (match.truncated) reason ??= "File search did not finish.";
+            if (onLine)
+              parseLines(
+                match.stdout,
+                (name) => inputs[names.indexOf(name)]?.path,
+              );
+            else {
+              const { paths: found } = decodePaths(match.stdout);
+              for (const [index, { path }] of inputs.entries())
+                if (found.has(names[index])) files.add(path);
+            }
           } catch (error) {
             signal.throwIfAborted();
             if (
@@ -743,7 +818,7 @@ export function localProvider(
           }
         }
       } finally {
-        await Promise.all(inputs.map(({ handle }) => handle.close()));
+        for (const { handle } of inputs) handle.close();
       }
     }
     return reason;
@@ -803,13 +878,14 @@ export function localProvider(
     const fingerprints = digests.map((digest) =>
       JSON.stringify([...prefix, Buffer.from(digest).toString("hex")]),
     );
+    readRoot.verify();
     return scope.kind === "source_batch"
       ? JSON.stringify(fingerprints)
       : fingerprints[0];
   }
 
   async function sourceSnapshot(file: string) {
-    const { path } = await checkoutTarget(root, file);
+    const path = await checkoutTarget(file);
     return snapshot(path);
   }
 
@@ -1029,21 +1105,21 @@ export function localProvider(
   }
 
   return {
-    async fingerprint(scope, signal) {
+    close: readRoot.close,
+    findProjectReferences,
+    async fingerprint(scope: TraceScope, signal: AbortSignal) {
       if (scope.kind === "source_batch") {
         if (!scope.rules?.length) return undefined;
         const inputs = await Promise.all(scope.files!.map(sourceSnapshot));
         return snapshotFingerprint(scope, signal, "opengrep", inputs);
       }
       if (scope.kind !== "file") return undefined;
-      const { path } = await target(scope);
+      const path = await target(scope);
       const analyzer = fileAnalyzer(scope, path);
       if (!analyzer) return undefined;
-      return snapshotFingerprint(scope, signal, analyzer, [
-        await snapshot(path),
-      ]);
+      return snapshotFingerprint(scope, signal, analyzer, [snapshot(path)]);
     },
-    async run(scope, signal): Promise<ScopeResult> {
+    async run(scope: TraceScope, signal: AbortSignal): Promise<ScopeResult> {
       try {
         signal.throwIfAborted();
         if (
@@ -1118,17 +1194,14 @@ export function localProvider(
             ...(!complete && { reason: [...reasons].join(" ") }),
           };
         }
-        const { path, canonicalRoot } = await target(scope);
+        const path = await target(scope);
         if (scope.kind === "catalog") {
           if (!catalogNames.includes(basename(path)))
             return empty("Expected a catalog descriptor.");
-          const contents = await snapshot(path, maxCatalogBytes);
+          const contents = snapshot(path, maxCatalogBytes);
           signal.throwIfAborted();
           return {
-            evidence: catalogEvidence(
-              contents.toString(),
-              relative(canonicalRoot, path).split(sep).join("/"),
-            ),
+            evidence: catalogEvidence(contents.toString(), checkoutPath(path)),
             next: [],
             complete: true,
           };
@@ -1138,14 +1211,14 @@ export function localProvider(
           if (!(await stat(path)).isDirectory())
             return empty("Search scope must be a directory.");
           let gitGap: string | undefined;
-          const git = await checkoutGit(canonicalRoot).catch((error: Error) => {
+          const git = await checkoutGit(root).catch((error: Error) => {
             gitGap = error.message;
             return undefined;
           });
           // An explicitly passed directory is traversed by rg even if its parent
           // ignores it. In that case only inspect the tracked files below it.
           let ignoredRoot = false;
-          if (git && path !== canonicalRoot) {
+          if (git && path !== root) {
             const ignored = await invoke(
               git,
               [
@@ -1153,11 +1226,11 @@ export function localProvider(
                 "-c",
                 "core.fsmonitor=false",
                 "-C",
-                canonicalRoot,
+                root,
                 "check-ignore",
                 "--no-index",
                 "--",
-                "./" + relative(canonicalRoot, path).split(sep).join("/"),
+                "./" + checkoutPath(path),
               ],
               tmpdir(),
               signal,
@@ -1219,7 +1292,7 @@ export function localProvider(
               ? { stdout: Buffer.alloc(0), truncated: false }
               : await grep(
                   [
-                    "--files-with-matches",
+                    "--files",
                     "--null",
                     "--hidden",
                     ...(git ? ["--no-ignore-dot"] : []),
@@ -1227,27 +1300,33 @@ export function localProvider(
                     "--glob",
                     "!.git",
                     ...(terms ? ["--sort", "path"] : []),
-                    ...searchArgs,
                     "--",
                     path,
                   ],
                   signal,
                   "files",
                 );
-            const { paths: matched, reason: invalidPath } = decodePaths(stdout);
+            const { paths, reason: invalidPath } = decodePaths(stdout);
+            const matched = new Set<string>();
+            const gap = await searchFiles(
+              [...paths],
+              searchArgs,
+              matched,
+              signal,
+            );
             let reason = truncated ? "File discovery did not finish." : gitGap;
             if (git && !reason) {
               ignoredFiles ??= listGitFiles(
                 git,
-                canonicalRoot,
+                root,
                 "--ignored",
-                [relative(canonicalRoot, path) || "."],
+                [relative(root, path) || "."],
                 signal,
               );
               reason = await findTrackedIgnored(
                 ignoredFiles,
                 path,
-                canonicalRoot,
+                root,
                 (name) =>
                   isStructural(name) === structural &&
                   (structural ||
@@ -1264,7 +1343,8 @@ export function localProvider(
                 );
               });
             }
-            return { files: matched, reason: reason ?? invalidPath };
+            readRoot.verify();
+            return { files: matched, reason: reason ?? invalidPath ?? gap };
           }
           const [scan, leads] = await Promise.all([
             matchingFiles(true),
@@ -1280,8 +1360,6 @@ export function localProvider(
           ]
             .filter(Boolean)
             .join(" ");
-          const checkoutPath = (file: string) =>
-            relative(canonicalRoot, file).split(sep).join("/");
           const omissions =
             supported && discoveryScope
               ? discoveryScope.omit(
@@ -1321,7 +1399,7 @@ export function localProvider(
           if (next.length && !gitGap) {
             const catalogs = await adjacentCatalogs(
               files,
-              canonicalRoot,
+              root,
               git,
               signal,
             ).catch(() => {
@@ -1353,8 +1431,8 @@ export function localProvider(
           return empty(
             "Call and flow matching requires a supported source file and sink symbol.",
           );
-        const contents = await snapshot(path);
-        const file = relative(canonicalRoot, path).split(sep).join("/");
+        const contents = snapshot(path);
+        const file = checkoutPath(path);
         const result =
           analyzer === "manifest"
             ? {

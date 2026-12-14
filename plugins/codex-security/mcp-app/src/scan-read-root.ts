@@ -12,7 +12,7 @@ import {
   type BigIntStats,
 } from "node:fs";
 import { join, resolve } from "node:path";
-import { fsPath } from "./helpers/helper-files.js";
+import { fsPath } from "./helpers/helper-files.ts";
 
 const linux = process.platform === "linux";
 const windows = process.platform === "win32";
@@ -36,6 +36,15 @@ const readChunk = promisify(read);
 function heldFile(descriptor: number) {
   let fd: number | undefined = descriptor;
   return {
+    get fd() {
+      if (fd === undefined) throw new Error("Scan file is closed");
+      return fd;
+    },
+    stream(start?: number) {
+      const stream = createReadStream("", { fd: this.fd, start });
+      fd = undefined; // The stream owns the descriptor until EOF or failure.
+      return stream;
+    },
     read(buffer: Buffer) {
       if (fd === undefined) throw new Error("Scan file is closed");
       const size = buffer.length;
@@ -64,9 +73,7 @@ function heldFile(descriptor: number) {
       fd = undefined;
     },
     async readAndClose() {
-      if (fd === undefined) throw new Error("Scan file is closed");
-      const stream = createReadStream("", { fd });
-      fd = undefined; // The stream owns the descriptor until EOF or failure.
+      const stream = this.stream();
       const chunks: Buffer[] = [];
       for await (const chunk of stream) chunks.push(chunk);
       return Buffer.concat(chunks);

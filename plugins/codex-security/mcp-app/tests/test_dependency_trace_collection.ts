@@ -5,10 +5,7 @@ import { readFile, readdir, stat, symlink, writeFile } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
-import {
-  localProvider,
-  sourceFileScopes,
-} from "../src/dependency-trace/provider.ts";
+import { sourceFileScopes } from "../src/dependency-trace/provider.ts";
 import { traceInputSchema } from "../src/dependency-trace/schema.ts";
 import {
   boundTraceResponse,
@@ -19,7 +16,11 @@ import {
   processTrace,
 } from "../src/dependency-trace/trace.ts";
 import type { TraceScope } from "../src/dependency-trace/types.ts";
-import { traceDirectories } from "./support/dependency-trace.ts";
+import {
+  testProvider,
+  traceDirectories,
+  writeSources,
+} from "./support/dependency-trace.ts";
 
 const native = { skip: !(await available("opengrep")) && "opengrep required" };
 const hasRg = await available("rg");
@@ -104,7 +105,7 @@ test(
   async (t) => {
     const root = await traceDirectories(t).create("trace-exact-");
     const files = await matchingFiles(root, 65);
-    const provider = localProvider(root);
+    const provider = testProvider(t, root);
     const runs = t.mock.method(provider, "run");
     const tracer = createDependencyTracer(root, provider, 2);
     t.after(() => tracer.close());
@@ -133,7 +134,7 @@ test(
   async (t) => {
     const root = await traceDirectories(t).create("trace-ignored-");
     const { files } = await trackedIgnoredFiles(root, 641);
-    const provider = localProvider(root);
+    const provider = testProvider(t, root);
     const lookup = async () => {
       const result = await provider.run(
         imageSearch(),
@@ -219,6 +220,11 @@ test("filename discovery is not cut off by the native diagnostic byte budget", a
   const tools = await dirs.create("trace-filename-tool-");
   const linked = await dirs.create("trace-linked-tool-");
   const inheritedPath = join(tools, "inherited-path");
+  const prefix = "component-".repeat(20);
+  await writeSources(root, {
+    [`${prefix}/${prefix}/consumer-0.py`]: "image_lib.decode()",
+    [`${prefix}/${prefix}/consumer-7999.py`]: "image_lib.decode()",
+  });
   await writeFile(join(root, "rg"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
   await symlink(join(root, "rg"), join(linked, "rg"));
   await writeFile(
@@ -227,7 +233,7 @@ test("filename discovery is not cut off by the native diagnostic byte budget", a
       `process.getBuiltinModule("node:fs").writeFileSync(${JSON.stringify(inheritedPath)}, process.env.PATH);\n` +
       "const root = process.argv.at(-1);\n" +
       'const prefix = "component-".repeat(20);\n' +
-      'const files = Array.from({length:8000},(_,i)=>root+"/"+prefix+"/"+prefix+"/consumer-"+i+".py");\n' +
+      'const files = process.argv.includes("--files") ? Array.from({length:8000},(_,i)=>root+"/"+prefix+"/"+prefix+"/consumer-"+(i === 7999 ? i : 0)+".py") : process.argv.filter(arg=>arg.startsWith("/dev/fd/"));\n' +
       'process.stdout.write(files.join("\\0")+"\\0");\n',
     { mode: 0o755 },
   );
@@ -237,7 +243,7 @@ test("filename discovery is not cut off by the native diagnostic byte budget", a
     if (originalPath === undefined) delete process.env.PATH;
     else process.env.PATH = originalPath;
   });
-  const result = await localProvider(root).run(
+  const result = await testProvider(t, root).run(
     imageSearch(),
     new AbortController().signal,
   );
@@ -251,8 +257,8 @@ test("filename discovery is not cut off by the native diagnostic byte budget", a
   assert.ok(!inherited.includes(root));
   assert.ok(!inherited.includes(linked));
   const files = result.next.flatMap(({ files = [] }) => files);
-  assert.equal(files.length, 8000);
-  assert.ok(files.at(-1)?.endsWith("consumer-999.py"));
+  assert.equal(files.length, 2);
+  assert.ok(files.at(-1)?.endsWith("consumer-7999.py"));
 });
 
 async function descriptorLauncherFixture(
@@ -332,7 +338,7 @@ test(
   posix,
   async (t) => {
     const fixture = await descriptorLauncherFixture(t, "closing");
-    const result = await localProvider(fixture.root).run(
+    const result = await testProvider(t, fixture.root).run(
       descriptorSearch,
       new AbortController().signal,
     );
@@ -357,7 +363,7 @@ test(
   posix,
   async (t) => {
     const fixture = await descriptorLauncherFixture(t, "unrelated");
-    const result = await localProvider(fixture.root).run(
+    const result = await testProvider(t, fixture.root).run(
       descriptorSearch,
       new AbortController().signal,
     );
@@ -377,7 +383,7 @@ test(
     const fixture = await descriptorLauncherFixture(t, "abort");
     const controller = new AbortController();
     t.after(() => controller.abort());
-    const pending = localProvider(fixture.root).run(
+    const pending = testProvider(t, fixture.root).run(
       descriptorSearch,
       controller.signal,
     );
@@ -427,7 +433,7 @@ test(
       '{"dependencies":{"image-package":"1.0.0"}}',
     );
     await writeFile(join(root, "README.md"), "image-package");
-    const tracer = createDependencyTracer(root, localProvider(root), 2);
+    const tracer = createDependencyTracer(root, testProvider(t, root), 2);
     t.after(() => tracer.close());
     const result = await tracer.trace(
       fileTrace(
@@ -497,7 +503,7 @@ test(
     const path = join(root, "mutable.py");
     const bytes = "decode(data)\n";
     await writeFile(path, bytes);
-    const provider = localProvider(root);
+    const provider = testProvider(t, root);
     const original = provider.run.bind(provider);
     let reads = 0;
     provider.run = async (scope, signal) => {

@@ -1,4 +1,4 @@
-import { decodeUtf8 } from "./utf8";
+import { decodeUtf8 } from "./utf8.ts";
 import {
   lstatSync,
   mkdirSync,
@@ -17,7 +17,7 @@ import {
   decodePosixBytes,
   encodePosixPath,
   resolvePosixPath,
-} from "./posix-path";
+} from "./posix-path.ts";
 
 const windows = process.platform === "win32";
 const encodePath = (path: string) =>
@@ -335,8 +335,7 @@ function listSecurityMd(repo: string, posixHome: string | undefined): string[] {
   return policies.sort();
 }
 
-function readPolicy(path: Buffer, displayedPath: Buffer): string {
-  const buffer = readFileSync(path);
+function readPolicy(buffer: Buffer, displayedPath: Buffer): string {
   try {
     return decodeUtf8(buffer);
   } catch {
@@ -350,7 +349,13 @@ export function resolveSecurityMd(
   repo: string,
   scope: string,
   posixHome: string | undefined,
-  { requireResolvedLinks = false }: { requireResolvedLinks?: boolean } = {},
+  {
+    requireResolvedLinks = false,
+    readResolvedFile,
+  }: {
+    requireResolvedLinks?: boolean;
+    readResolvedFile?: (relativePath: string) => Buffer;
+  } = {},
 ): string {
   const root = resolveRoot(repo, posixHome);
   const expandedScope = parsedPath(expandHome(scope, posixHome));
@@ -397,8 +402,13 @@ export function resolveSecurityMd(
     }
     if (!metadata?.isFile()) continue;
     const resolvedPolicy = resolvedPath(policy);
-    inside(resolvedPolicy, root, "SECURITY.md");
-    const content = readPolicy(resolvedPolicy, policy);
+    const relativePolicy = inside(resolvedPolicy, root, "SECURITY.md");
+    const content = readPolicy(
+      readResolvedFile
+        ? readResolvedFile(decodePath(relativePolicy).split(sep).join("/"))
+        : readFileSync(resolvedPolicy),
+      policy,
+    );
     // Match Python's whitespace-only guidance without discarding a UTF-8 BOM.
     if (/^[\p{White_Space}\u001c-\u001f]*$/u.test(content)) continue;
     const source = decodePath(inside(policy, root, "SECURITY.md"))

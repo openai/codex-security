@@ -1,19 +1,21 @@
 import { available, nativeRules } from "./support/native-trace-rules.ts";
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
-import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import fs, { mkdir, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 
-import {
-  findProjectReferences,
-  localProvider,
-} from "../src/dependency-trace/provider.ts";
+import { importSource } from "./import-module.ts";
 import { traceResponse } from "../src/dependency-trace/response.ts";
 import { createDependencyTracer } from "../src/dependency-trace/trace.ts";
 import type { TraceScope } from "../src/dependency-trace/types.ts";
-import { traceDirectories, writeSources } from "./support/dependency-trace.ts";
+import {
+  testProvider,
+  traceDirectories,
+  writeSources,
+} from "./support/dependency-trace.ts";
 
 const rg = await available("rg");
 const opengrep = await available("opengrep");
@@ -33,6 +35,7 @@ test("project references cite launch and CI records without assigning ownership"
   if (!rg) return t.skip("rg required");
   const dirs = traceDirectories(t);
   const root = await dirs.create("project-references-");
+  const { findProjectReferences } = testProvider(t, root);
 
   await writeSources(root, {
     "modules/render/Dockerfile": "FROM scratch\n",
@@ -40,14 +43,11 @@ test("project references cite launch and CI records without assigning ownership"
       "services:\n  gallery:\n    build: ../modules/render/Dockerfile\n  successor:\n    build: ../modules/render-next/Dockerfile",
     ".github/workflows/test.yaml": "run: test -d modules/render\n",
   });
-  assert.deepEqual(
-    await findProjectReferences(root, "modules/render/Dockerfile"),
-    {
-      references: [{ path: "runtime/launch.yaml", line: 3 }],
-      complete: true,
-    },
-  );
-  const result = await findProjectReferences(root, "modules/render");
+  assert.deepEqual(await findProjectReferences("modules/render/Dockerfile"), {
+    references: [{ path: "runtime/launch.yaml", line: 3 }],
+    complete: true,
+  });
+  const result = await findProjectReferences("modules/render");
   assert.equal(result.complete, true, result.reason ?? "incomplete search");
   assert.deepEqual(
     result.references.sort((a, b) => a.path.localeCompare(b.path)),
@@ -60,7 +60,7 @@ test("project references cite launch and CI records without assigning ownership"
     join(root, "runtime", "launch.yaml"),
     ("# modules/render " + "x".repeat(512) + "\n").repeat(700),
   );
-  const all = await findProjectReferences(root, "modules/render");
+  const all = await findProjectReferences("modules/render");
   assert.equal(all.complete, true, all.reason ?? "incomplete references");
   assert.equal(all.references.length, 701);
   assert(
@@ -69,7 +69,7 @@ test("project references cite launch and CI records without assigning ownership"
     ),
   );
   await assert.rejects(
-    findProjectReferences(root, "modules/render", AbortSignal.abort()),
+    findProjectReferences("modules/render", AbortSignal.abort()),
   );
 });
 
@@ -78,7 +78,7 @@ test("trace scopes stay inside the checkout and avoid large files", async (t) =>
   const root = await dirs.create("trace-provider-");
   const external = await dirs.create("outside-trace-");
   await writeFile(join(root, "example.py"), Buffer.alloc(1024 * 1024 + 1));
-  const provider = localProvider(root);
+  const provider = testProvider(t, root);
   assert.match((await provider.run(file, signal)).reason ?? "", /exceeds/);
   assert.equal(
     (await provider.run({ ...search, path: external }, signal)).complete,
@@ -110,19 +110,14 @@ test("a checkout alias cannot resolve to another directory through UTF-8 replace
   await writeSources(root, {
     "\uFFFD/package.json": '{"dependencies":{"codec":"1"}}',
   });
-  const result = await localProvider(alias).run(
-    { kind: "file", package: "codec", path: "package.json" },
-    signal,
-  );
-  assert.equal(result.complete, false);
-  assert.match(result.reason ?? "", /UTF-8/iu);
+  assert.throws(() => testProvider(t, alias), /UTF-8/iu);
 });
 
 test("literal discovery recurses in scope and observes dirty and added files", async (t) => {
   if (!rg) return t.skip("rg required");
   const dirs = traceDirectories(t);
   const root = await dirs.create("trace-discovery-");
-  const provider = localProvider(root);
+  const provider = testProvider(t, root);
   await mkdir(join(root, "sub", "deep"), { recursive: true });
   await writeFile(join(root, "excluded"), "image_lib\n");
   await writeFile(join(root, "sub", "deep", "uses.ts"), "use image_lib\n");
@@ -159,7 +154,7 @@ test("literal discovery recurses in scope and observes dirty and added files", a
 test("manifest fingerprints and declarations need no external tool", async (t) => {
   const dirs = traceDirectories(t);
   const root = await dirs.create("trace-manifest-");
-  const provider = localProvider(root);
+  const provider = testProvider(t, root);
   const originalPath = process.env.PATH;
   process.env.PATH = "";
   t.after(() => {
@@ -210,7 +205,7 @@ test(
   native,
   async (t) => {
     const root = await traceDirectories(t).create("trace-alias-");
-    const provider = localProvider(root);
+    const provider = testProvider(t, root);
     for (const [path, lang, source] of [
       [
         "example.py",
@@ -309,7 +304,7 @@ test(
       join(root, "example.py"),
       functions.join("") + "    decode(data)\n".repeat(545),
     );
-    const found = await localProvider(root).run(file, signal);
+    const found = await testProvider(t, root).run(file, signal);
     assert.equal(found.complete, false);
     assert.equal(found.evidence.length, 641);
     assert.equal(found.evidence.at(-1)?.line, 737);
@@ -386,7 +381,7 @@ test(
   async (t) => {
     const dirs = traceDirectories(t);
     const root = await dirs.create("trace-flow-");
-    const provider = localProvider(root);
+    const provider = testProvider(t, root);
     const query: TraceScope = {
       ...file,
       symbol: "log_item",
@@ -435,7 +430,7 @@ test("documentation cannot consume source or manifest scan slots", async (t) => 
       '{"dependencies":{"image_lib":"1"}}\n',
     );
   }
-  const provider = localProvider(root);
+  const provider = testProvider(t, root);
   for (const [scope, filename] of [
     [search, "consumer.js"],
     [{ ...search, symbol: undefined }, "package.json"],
@@ -457,7 +452,7 @@ test("an unsupported symbol returns source leads and incomplete call coverage", 
   const dirs = traceDirectories(t);
   const root = await dirs.create("trace-symbol-");
   await writeFile(join(root, "consumer.js"), "fs$rename();\n");
-  const result = await localProvider(root).run(
+  const result = await testProvider(t, root).run(
     { ...search, symbol: "fs$rename", rules: undefined },
     signal,
   );
@@ -499,7 +494,7 @@ test("Git discovery includes the worktree copy of force-tracked ignored files", 
     join(root, "vendor", "old"),
     process.platform === "win32" ? "junction" : "dir",
   );
-  const provider = localProvider(root);
+  const provider = testProvider(t, root);
   const lookup = async (path: string, kind: "search" | "manifests") => {
     const result = await provider.run(
       { kind, package: "image_lib", path },
@@ -554,7 +549,7 @@ test("discovery preserves valid matches when Git lists a non-UTF-8 path", async 
   if (process.platform !== "darwin")
     for (const dir of [root, join(root, "vendor")])
       await writeFile(rawPath(dir, invalidName), "image_lib");
-  const result = await localProvider(root).run(
+  const result = await testProvider(t, root).run(
     { kind: "search", package: "image_lib", path: "." },
     signal,
   );
@@ -676,3 +671,118 @@ test("scoped traces return a nearby declared Backstage component and system", as
   );
   assert.ok(!observations.some(({ step }) => step.relation === "part_of"));
 });
+
+const descriptor = (name: string) =>
+  `apiVersion: backstage.io/v1alpha1\nkind: Component\nmetadata:\n  name: ${name}\nspec:\n  type: service\n`;
+
+test("a replaced checkout cannot supply graph evidence, cached results, or service references", async (t) => {
+  if (!rg) return t.skip("rg required");
+  const { createDependencyGraphSession } = await importSource(
+    "src/dependency-trace/session.ts",
+  );
+  const base = await traceDirectories(t).create("trace-checkout-");
+  const root = join(base, "checkout");
+  const other = join(base, "other");
+  for (const [dir, name] of [
+    [root, "original"],
+    [other, "outside-marker"],
+  ]) {
+    await writeSources(dir, {
+      "app/package.json": '{"dependencies":{"codec":"1"}}',
+      "app/catalog-info.yaml": descriptor(name),
+      [name + ".yaml"]: "build: app",
+    });
+  }
+  const session = await createDependencyGraphSession(root, false, {
+    fullTraceReply: true,
+    productionDiscovery: true,
+  });
+  t.after(() => session.close());
+  const trace = (exact: boolean) =>
+    session.call("trace-code", {
+      package: "codec",
+      ...(exact ? { files: ["app/package.json"] } : { paths: ["app"] }),
+      time_budget_ms: 5000,
+      max_hops: 2,
+    });
+  const references = () => session.call("resolve-services", { project: "app" });
+  assert.match(JSON.stringify(await trace(false)), /original/);
+  assert.equal((await trace(true)).coverage.complete, true);
+  assert.deepEqual((await references()).references, [
+    { path: "original.yaml", line: 1 },
+  ]);
+  await rename(root, join(base, "moved"));
+  await symlink(other, root, process.platform === "win32" ? "junction" : "dir");
+  for (const replaceWithDirectory of [false, true]) {
+    if (replaceWithDirectory) {
+      await rm(root);
+      await rename(other, root);
+    }
+    for (const exact of [false, true]) {
+      const reply = await trace(exact);
+      assert.equal(reply.coverage.complete, false);
+      assert.deepEqual(reply.trace, []);
+    }
+    const reply = await references();
+    assert.equal(reply.complete, false);
+    assert.deepEqual(reply.references, []);
+    assert.doesNotMatch(
+      JSON.stringify(await session.call("query-graph", {})),
+      /outside-marker/,
+    );
+  }
+});
+
+for (const kind of ["catalog", "search"] as const) {
+  test(`a directory swapped after scope validation cannot supply ${kind} results`, async (t) => {
+    if (kind === "search" && !rg) return t.skip("rg required");
+    const dirs = traceDirectories(t);
+    const root = await dirs.create("trace-swap-");
+    const other = await dirs.create("trace-other-");
+    const scope = {
+      kind,
+      package: "codec",
+      path: kind === "catalog" ? "app/catalog-info.yaml" : "app",
+    };
+    await writeSources(root, {
+      "app/catalog-info.yaml": descriptor("original"),
+      "app/original.js": "codec",
+    });
+    await writeSources(other, {
+      "catalog-info.yaml": descriptor("outside-marker"),
+      "outside-marker.js": "codec",
+    });
+    const provider = testProvider(t, root);
+    assert.match(JSON.stringify(await provider.run(scope, signal)), /original/);
+    const realpath = fs.realpath;
+    let swapped = false;
+    const hook = t.mock.method(
+      fs,
+      "realpath",
+      async (...args: Parameters<typeof realpath>) => {
+        const path = await realpath(...args);
+        if (!swapped && args[0] === join(root, scope.path)) {
+          swapped = true;
+          await rename(join(root, "app"), join(root, "moved"));
+          await symlink(
+            other,
+            join(root, "app"),
+            process.platform === "win32" ? "junction" : "dir",
+          );
+        }
+        return path;
+      },
+    );
+    syncBuiltinESMExports();
+    try {
+      const result = await provider.run(scope, signal);
+      assert.equal(swapped, true);
+      assert.equal(result.complete, false);
+      assert.deepEqual(result.evidence, []);
+      assert.doesNotMatch(JSON.stringify(result), /outside-marker/);
+    } finally {
+      hook.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
+}
