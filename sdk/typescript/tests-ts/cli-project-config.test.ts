@@ -240,6 +240,43 @@ test.each(["yaml", "json"])(
   },
 );
 
+test("info warns on stderr when scans override a selected approval policy", async () => {
+  const profile = "review\u009b2J";
+  const granular = {
+    sandbox_approval: false,
+    rules: false,
+    mcp_elicitations: false,
+  };
+  const input = await fixture({
+    codex: {
+      approval_policy: "never",
+      profile,
+      profiles: { [profile]: { approval_policy: { granular } } },
+    },
+  });
+  const { runCli, stdout, stderr } = createCliTest(main);
+  expect(
+    await runCli(["info", "-c", input.config, "--json"], input.dependencies()),
+  ).toBe(0);
+  expect(JSON.parse(stdout.text()).model).toBeString();
+  expect(stderr.text()).not.toContain("\u009b");
+  expect(stderr.text()).toMatch(
+    /warning: .*approval_policy=.*granular.*review.*on-request/,
+  );
+});
+
+test("info returns JSON when the approval warning fails to write", async () => {
+  const input = await fixture({ codex: { approval_policy: "nevre" } });
+  const { stdout } = createCliTest(main);
+  const stderr = failingOutput("async");
+  const args = ["info", "-c", input.config, "--json"];
+  expect(
+    await main(args, stdout.stream, stderr.stream, input.dependencies()),
+  ).toBe(0);
+  await stderr.check();
+  expect(JSON.parse(stdout.text()).model).toBeString();
+});
+
 test("info resolves a config and its sources without a target, prompt reads, or runtime", async () => {
   const input = await fixture({
     scan: {
@@ -1282,6 +1319,7 @@ test("a malformed selected file fails before constructing a client", async () =>
 
 test("dry-run uses the real SDK without initializing its runtime and reports provenance", async () => {
   const input = await fixture({
+    limits: { max_cost_usd_per_scan: 12 },
     scan: {
       mode: "deep",
       cyber_access_program: "daybreak_blue",
@@ -1331,6 +1369,10 @@ test("dry-run uses the real SDK without initializing its runtime and reports pro
     stopAfterNoNew: 5,
     stopAfterConsecutiveErrors: 2,
     maxDiscoveryRuns: 40,
+    maxCostUsd: 12,
+    costLimitNote: expect.stringMatching(
+      /scan-manifest\.json.*scans show SCAN_ID/,
+    ),
     maxTimeHours: 96,
     maxTimeMinutes: 5760,
     timeLimitNote: expect.stringMatching(/stops discovery.*merging/i),
@@ -1363,24 +1405,6 @@ test("reports a fractional standard time limit only when provided", async () => 
     mode: "standard",
     maxTimeMinutes: 2.5,
     timeLimitNote: expect.stringMatching(/advisory.*investigations/i),
-  });
-});
-
-test("reports Deep Scan cost-limit disk output only when a cost limit is set", async () => {
-  const uncapped = await dryRun(await fixture({ scan: { mode: "deep" } }));
-  expect(uncapped).not.toHaveProperty("maxCostUsd");
-  expect(uncapped).not.toHaveProperty("costLimitNote");
-
-  const capped = await dryRun(
-    await fixture({
-      scan: { mode: "deep" },
-      limits: { max_cost_usd_per_scan: 12 },
-    }),
-  );
-  expect(capped).toMatchObject({
-    mode: "deep",
-    maxCostUsd: 12,
-    costLimitNote: expect.stringContaining("codex-security scans show SCAN_ID"),
   });
 });
 

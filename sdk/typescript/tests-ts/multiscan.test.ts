@@ -58,6 +58,20 @@ afterEach(cleanup);
 const testPosix = test.skipIf(process.platform === "win32");
 
 describe("multiscan", () => {
+  test("an incompatible budget leaves the campaign free to retry", async () => {
+    const { paths } = await repositoryFixture("source", "repo");
+    const run = mock(completeRun);
+    const config = options(paths, client(run), { maxTotalCostUsd: 2 });
+    await expect(
+      runMultiscan({ ...config, postScanPrompt: "Prepare a follow-up" }),
+    ).rejects.toThrow("post-scan prompt");
+    expect(run).not.toHaveBeenCalled();
+    await expect(
+      access(join(paths.output, "manifest.json")),
+    ).rejects.toMatchObject({ code: "ENOENT" });
+    expect((await runMultiscan(config)).completed).toBe(1);
+  });
+
   testPosix(
     "follows the physical parent of an output alias on run and resume",
     async () => {
@@ -957,6 +971,12 @@ second,${source.path},${source.revision}
       ["completed", warnings[0]],
       ["completed", warnings[1]],
     ]);
+    const [receipt] = await results(initial.resultsPath);
+    await writeFile(
+      initial.resultsPath,
+      JSON.stringify({ ...receipt, warnings: { length: 1 } }) + "\n",
+    );
+    expect((await runMultiscan(configured)).warnings).toBeUndefined();
     expect(run).toHaveBeenCalledTimes(1);
   });
 
@@ -1137,6 +1157,15 @@ second,${source.path},${source.revision}
     expect(scan).not.toHaveBeenCalled();
 
     await writeFile(document, "Architecture");
+    const ledger = join(paths.output, "results.jsonl");
+    const original = await readFile(ledger);
+    await filesystem.appendFile(
+      ledger,
+      '{"id":"repo","attempt":1,"status":"pending"}\n',
+    );
+    await expect(run(knowledge)).rejects.toThrow(ledger + ":2:");
+    expect(JSON.parse(await read()).knowledgeBaseDigests.standard).toBeNull();
+    await writeFile(ledger, original);
     await run(document, deployment, priorities, document);
     const bound = await read();
     {
