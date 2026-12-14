@@ -1555,19 +1555,19 @@ def require_remediation_target(value: str) -> Path:
     if not stored.is_absolute():
         raise SystemExit("Remediation target must be an absolute local directory path.")
     try:
-        resolved = stored.resolve(strict=True)
+        if stored.resolve(strict=True) == stored and stored.is_dir():
+            return stored
     except NotADirectoryError:
-        # A component of the recorded checkout path now names a non-directory.
-        resolved = None
+        pass
     except OSError as exc:
-        raise SystemExit(
-            "Remediation is unavailable because the selected checkout is no longer accessible."
-        ) from exc
-    if resolved != stored or not stored.is_dir():
-        raise SystemExit(
-            "Remediation is unavailable because the selected checkout path was replaced. Start a new scan."
-        )
-    return stored
+        # Windows reports ERROR_PATH_NOT_FOUND for both missing and replaced parents.
+        if getattr(exc, "winerror", None) != 3 or not any(map(os.path.isfile, stored.parents)):
+            raise SystemExit(
+                "Remediation is unavailable because the selected checkout is no longer accessible."
+            ) from exc
+    raise SystemExit(
+        "Remediation is unavailable because the selected checkout path was replaced. Start a new scan."
+    )
 
 
 @contextmanager
