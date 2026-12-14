@@ -153,49 +153,34 @@ test("does not retry a fetch rejection", async () => {
   expect(fetch).toHaveBeenCalledTimes(1);
 });
 
-test("bounds a streamed scanner error while retaining its status and diagnostic prefix", async () => {
-  const cancel = mock(() => {});
-  const prefix = "λ".repeat(32 * 1024);
-  const response = new Response(
-    new ReadableStream({
-      start(controller) {
-        controller.enqueue(new TextEncoder().encode(prefix + "trailing"));
-      },
-      cancel,
-    }),
-    { status: 503 },
-  );
-  await expect(get({ fetch: async () => response })).rejects.toThrow(
-    `failed (HTTP 503): ${prefix}\nShowing the first 65536 bytes`,
-  );
-  expect(cancel).toHaveBeenCalledTimes(1);
-});
-
-test("stops reading at the error byte limit without waiting for another chunk", async () => {
-  const cancel = mock(() => {});
-  const pull = mock(() => {
-    throw new Error("unexpected read past the limit");
-  });
-  const response = new Response(
-    new ReadableStream(
-      {
-        start(controller) {
-          controller.enqueue(new Uint8Array(32 * 1024).fill(97));
-          controller.enqueue(new Uint8Array(32 * 1024).fill(98));
+test.each(["", "trailing"])(
+  "bounds HTTP errors at 64 KiB, suffix %j",
+  async (suffix) => {
+    const cancel = mock(() => {});
+    const prefix = "λ".repeat(32 * 1024);
+    const response = new Response(
+      new ReadableStream(
+        {
+          start(controller) {
+            const bytes = new TextEncoder().encode(prefix + suffix);
+            controller.enqueue(bytes.subarray(0, 32 * 1024));
+            controller.enqueue(bytes.subarray(32 * 1024));
+          },
+          pull() {
+            throw new Error("read beyond diagnostic limit");
+          },
+          cancel,
         },
-        pull,
-        cancel,
-      },
-      { highWaterMark: 0 },
-    ),
-    { status: 503 },
-  );
-  await expect(get({ fetch: async () => response })).rejects.toThrow(
-    "Showing the first 65536 bytes",
-  );
-  expect(pull).not.toHaveBeenCalled();
-  expect(cancel).toHaveBeenCalledTimes(1);
-});
+        { highWaterMark: 0 },
+      ),
+      { status: 503 },
+    );
+    await expect(get({ fetch: async () => response })).rejects.toThrow(
+      `failed (HTTP 503): ${prefix}\nShowing the first 65536 bytes`,
+    );
+    expect(cancel).toHaveBeenCalledTimes(1);
+  },
+);
 
 test("an interrupted error body retains the HTTP status, received text and transport cause", async () => {
   const failure = new Error("scanner disconnected");
