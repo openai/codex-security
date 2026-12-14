@@ -124,6 +124,46 @@ test("external imports preserve incomplete evidence without creating assessed fi
     );
 });
 
+test("Tenzai key lookup stays within a source and rejects ambiguous stored UUIDs", (t) => {
+  const database = open(t);
+  const uuid = "a0000000-0000-4000-8000-000000000002";
+  const input = {
+    ...batch(),
+    provider: "tenzai",
+    findings: [{ source_finding_id: uuid, evidence: {} }],
+  };
+  const variants = [
+    ...input.findings,
+    { source_finding_id: uuid.toUpperCase(), evidence: {} },
+  ];
+  // Recreate two historical keys written before UUID normalization.
+  const legacy = { ...input, provider: "legacy", findings: variants };
+  assert.equal(
+    storeExternalFindings(database, legacy, created).counts.created,
+    2,
+  );
+  database.exec("UPDATE external_source_reports SET provider = 'tenzai'");
+  const other = { ...input, sourceKey: "other" };
+  assert.equal(
+    storeExternalFindings(database, other, created).counts.created,
+    1,
+  );
+  assert.throws(
+    () => storeExternalFindings(database, input, updated),
+    /Multiple stored Tenzai/,
+  );
+  assert.throws(
+    () =>
+      storeExternalFindings(
+        database,
+        { ...other, findings: variants },
+        updated,
+      ),
+    /duplicate source_finding_id/,
+  );
+  assert.equal(listExternalImports(database, { repository }).imports.length, 2);
+});
+
 test("mixed imports retain unchanged evidence bytes, update once and replay in caller order", (t) => {
   const database = open(t);
   const input = batch();

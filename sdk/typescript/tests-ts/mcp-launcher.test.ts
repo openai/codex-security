@@ -109,7 +109,7 @@ test.skipIf(process.platform !== "win32")(
       recursive: true,
     });
     const repo = join(root, "repo %QA_TOKEN% !QA_TOKEN! [1]");
-    const scope = "nested %QA_TOKEN% !QA_TOKEN! [2]";
+    const scope = "-nested %QA_TOKEN% !QA_TOKEN! [2]";
     await mkdir(join(repo, scope), { recursive: true });
     await writeFile(join(repo, "SECURITY.md"), "literal repository policy\n");
     await writeFile(join(repo, scope, "SECURITY.md"), "literal scope policy\n");

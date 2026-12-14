@@ -1,3 +1,4 @@
+import type { validationHistory } from "./saved-validation-assessments.js";
 import { formatSecurityPolicyText as escapeTerminalText } from "./security-policy.js";
 import type {
   ValidationItemRecord,
@@ -111,4 +112,24 @@ export function validationSummary(
       ? escapeTerminalText(itemConclusion(assessment.record, ids))
       : escapeTerminalText(assessment.report, true),
   ).join("\n");
+}
+
+export function formatValidationHistory(
+  scanId: string,
+  items: Awaited<ReturnType<typeof validationHistory>>,
+) {
+  const lines = [`Validation history for ${scanId}`];
+  if (!items.length) lines.push("No saved assessments for this selection.");
+  for (const { itemId, history } of items) {
+    lines.push("", itemId);
+    for (const entry of history) {
+      const at = entry.requestedAt ?? entry.submittedAt;
+      const scope =
+        entry.provider === "tenzai" ? entry.target : entry.resultScope;
+      lines.push(
+        `  ${at}  ${entry.provider} (${entry.source})  ${entry.verdict}${scope ? " (" + scope + ")" : ""}${entry.freshness.stale ? " [stale]" : ""}  ${entry.findingId}`,
+      );
+    }
+  }
+  return escapeTerminalText(lines.join("\n"), true) + "\n";
 }

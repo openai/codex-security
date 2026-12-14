@@ -201,3 +201,11 @@ test("reports lookup and upload errors without a receipt", async () => {
   expect(failed).toMatchObject({ code: 2, stdout: "" });
   expect(failed.stderr).toContain("Upload failed");
 });
+
+test("feedback respects an explicit cancellation of log uploads", async () => {
+  for (const cancel of ["--no-include-logs", "--include-logs=false"]) {
+    const result = await run([...reason, "--include-logs", cancel]);
+    expect(result.code, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout).includedLogs).toBe(false);
+  }
+});
