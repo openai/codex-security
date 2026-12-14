@@ -80,6 +80,10 @@ honors `npm_config_update_notifier=false` regardless of the variable name’s
 case. If several spellings are set, any `false` disables notices. You can
 still run an explicit update.
 
+Update notices use `CODEX_SECURITY_NPM_REGISTRY` first, then
+`npm_config_registry`, then `NPM_CONFIG_REGISTRY`, then the last mixed-case
+spelling of the npm setting. The default is the public npm registry.
+
 ## Authentication
 
 Sign in with ChatGPT, or supply an API key for CI:
