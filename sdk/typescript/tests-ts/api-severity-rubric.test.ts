@@ -94,3 +94,24 @@ test.each([
   },
   60_000,
 );
+
+test("preflight rejects malformed UTF-8 before snapshotting a severity rubric", async () => {
+  const root = await temporaryDirectory();
+  const repository = join(root, "repository");
+  await mkdir(repository);
+  const rubricPath = join(root, "severity.md");
+  await using client = TestClient.withDependencies({
+    environment: {
+      CODEX_HOME: join(root, "home"),
+      CODEX_SECURITY_STATE_DIR: join(root, "state"),
+    },
+  });
+  await writeFile(rubricPath, Buffer.from("Café", "latin1"));
+  await expect(client.preflight(repository, { rubricPath })).rejects.toThrow(
+    "Severity rubric must be valid UTF-8",
+  );
+  await writeFile(rubricPath, "Caf\uFFFD");
+  await expect(
+    client.preflight(repository, { rubricPath }),
+  ).resolves.toMatchObject({ mode: "standard" });
+});

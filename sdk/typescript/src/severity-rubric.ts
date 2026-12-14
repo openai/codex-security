@@ -1,6 +1,8 @@
+import { isUtf8 } from "node:buffer";
 import { hash } from "node:crypto";
 import { z } from "zod";
-import { readRegularInputFile } from "./prompt-files.js";
+import { CodexSecurityError } from "./errors.js";
+import { readRegularInputFileBytes } from "./prompt-files.js";
 import { defaultSeverityRubric } from "./default-severity-rubric.js";
 
 const configName = "codex_security_default_severity_rubric";
@@ -48,9 +50,10 @@ export async function readSeverityRubricFile(
   path: string,
   repository: string,
 ): Promise<SeverityRubricSnapshot> {
-  const markdown = rubricFields.shape.markdown.parse(
-    await readRegularInputFile(path, repository),
-  );
+  const bytes = await readRegularInputFileBytes(path, repository);
+  if (!isUtf8(bytes))
+    throw new CodexSecurityError("Severity rubric must be valid UTF-8.");
+  const markdown = rubricFields.shape.markdown.parse(bytes.toString("utf8"));
   return rubricSnapshot({ markdown, revision: 1 });
 }
 
