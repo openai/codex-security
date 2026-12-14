@@ -1707,8 +1707,7 @@ def _read_rollout_usage(
 
     def remember_count(at: datetime) -> None:
         if legacy is not None:
-            turn = response_usage if response_usage is not None else legacy_usage
-            legacy.record(session.thread_id, at, total, turn)
+            legacy.record(session.thread_id, at, result, legacy_usage, response_usage)
 
     with _rollout_lines(session.path, verify_end=True) as source:
         for line_number, raw_line in enumerate(source, start=1):

@@ -125,20 +125,23 @@ class RolloutUsage:
         at = self.response_writes_at if responses is not None else self.snapshot_writes_at
         if at is not None:
             self.writes_updated_at = max(self.writes_updated_at or at, at)
-        # An explicit cumulative zero can fill a previous turn's omission
-        # only when these snapshots accounted for all the missing inputs.
-        flag = "cacheWriteInputTokensReported"
         if responses is not None:
             self.has_responses = True
-            self.partial_response |= responses.get(flag) is False
-        elif (
-            not self.partial_response
-            and self.zero_inputs == self.tokens["inputTokens"]
-            and not self.tokens["cacheWriteInputTokens"]
-        ):
-            self.tokens.pop(flag, None)
+            self.partial_response |= responses.get("cacheWriteInputTokensReported") is False
+        else:
+            self.apply_cumulative_zero(self.tokens)
         self.zero_inputs = None
         self.response_writes_at = self.snapshot_writes_at = None
+
+    def apply_cumulative_zero(self, counts: dict[str, int]) -> None:
+        # Only a cumulative zero covering every input can fill a missing
+        # write count, and only for turns measured by snapshots.
+        if (
+            not self.partial_response
+            and self.zero_inputs == counts["inputTokens"]
+            and not counts["cacheWriteInputTokens"]
+        ):
+            counts.pop("cacheWriteInputTokensReported", None)
 
 
 @dataclass(frozen=True)
@@ -588,13 +591,20 @@ class LegacyUsage:
         }
 
     def record(
-        self, thread: str, at: datetime, total: dict[str, int], turn: dict[str, int]
+        self,
+        thread: str,
+        at: datetime,
+        rollout: RolloutUsage,
+        snapshots: dict[str, int],
+        responses: dict[str, int] | None,
     ) -> None:
         if self.at is None or at > self.at:
             return
-        counts = total.copy()
-        _add_token_usage(counts, turn)
+        counts = rollout.tokens.copy()
+        _add_token_usage(counts, responses if responses is not None else snapshots)
         if at == self.at:
+            if responses is None:
+                rollout.apply_cumulative_zero(counts)
             self.snapshots[f"thread:{thread}"] = counts
         else:
             key = thread, _breakdown(counts)
@@ -694,10 +704,13 @@ def _legacy_receipt_clocks(
                 at_saved_time.get(f"thread:{thread}") == counts
                 for thread, (counts, _) in best.items()
             )
-            # Different splits can explain the saved count only if an original
-            # worker still reports at that time. A new worker or a later
-            # correction must not cancel a stale change on another worker.
-            if date_earlier_match and any(f"thread:{thread}" in at_saved_time for thread in best):
+            # A parent can share the saved time with a different split of
+            # the reads. Require evidence of that split on an original worker.
+            if any(
+                (reported := at_saved_time.get(f"thread:{thread}")) is not None
+                and reported["cachedInputTokens"] != counts["cachedInputTokens"]
+                for thread, (counts, _) in best.items()
+            ):
                 replay = {**_empty_token_usage(), "threadCount": 0}
                 for thread in best:
                     event = events.get(f"thread:{thread}")
@@ -721,13 +734,13 @@ def _legacy_receipt_clocks(
                 # A sibling may explain the saved time, but its later repeat
                 # cannot validate a conflicting older count on this worker.
                 if native_time and observed == latest:
-                    # If the worker already matched before its correction and
-                    # a sibling supplied the time, that correction is newer.
+                    # The worker may refine a matching count later in the
+                    # same microsecond. A lone conflicting replay has no match.
                     match = legacy.matches.get((thread, _breakdown(counts)))
                     if (
                         not date_earlier_match
                         and match is not None
-                        and _timestamp_ns(match.isoformat()) < _timestamp_ns(event.at)
+                        and _timestamp_ns(match.isoformat()) <= _timestamp_ns(event.at)
                     ):
                         continue
                     if not keep_split:
