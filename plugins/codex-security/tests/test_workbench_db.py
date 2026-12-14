@@ -1942,7 +1942,7 @@ def test_large_patch_preview_preserves_digest_checks(
 def test_saved_patch_stats_count_header_like_source_lines(tmp_path, workbench_api):
     patch = (
         b"From " + b"0" * 40 + b" Mon Sep 17 00:00:00 2001\nSubject: [PATCH] Increment\n\n"
-        b"diff --git a/tool b/tool\n- Old behavior\n+ New behavior\n\n---\n 3 files changed\n\n"
+        b"diff --git a/tool b/tool\nrename this file\nFiles which differ\n-old\n+new\n\n---\n 3 files changed\n\n"
         b"diff --git a/tool b/tool\n--- a/tool\n+++ b/tool\nold mode 100644\nnew mode 100755\n\n"
         b"diff --git a/first b/first\nindex 2df..4ad 100644\n@@ -1 +1 @@\n-old\n+new\n"
         b"--- a/counter.c\n+++ b/counter.c\n@@ -1,2 +1,2 @@\n int count;\n"

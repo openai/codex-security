@@ -266,13 +266,20 @@ test("absolute Retry-After uses the service clock on each response", async () =>
   expect(f.delays()).toEqual([12_000, 7_000]);
 });
 
-test("invalid or shorter Retry-After values preserve the jittered backoff", async () => {
-  const busy = (value: string) =>
-    new Response(null, { status: 429, headers: { "Retry-After": value } });
-  const f = service(busy("later"), busy("0.5"), Response.json(neighborhood));
-  expect(await f.lookup()).toEqual(neighborhood);
-  expect(f.delays()).toEqual([1250, 2500]);
-});
+test.each([
+  ["later", "0.5"],
+  ["1e6", "0x100"],
+  ["12.5", "+60"],
+])(
+  "invalid Retry-After values %s and %s preserve the jittered backoff",
+  async (first, second) => {
+    const busy = (value: string) =>
+      new Response(null, { status: 429, headers: { "Retry-After": value } });
+    const f = service(busy(first), busy(second), Response.json(neighborhood));
+    expect(await f.lookup()).toEqual(neighborhood);
+    expect(f.delays()).toEqual([1250, 2500]);
+  },
+);
 
 test.each([
   [401, 1],
