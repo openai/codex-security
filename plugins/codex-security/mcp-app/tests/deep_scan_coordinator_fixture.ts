@@ -1,6 +1,7 @@
 import type { ScanDraftInput } from "../src/artifact-scan-draft.js";
 import { writeJson } from "./support/json.ts";
 import type { CoordinatorOptions } from "../src/deep-scan/coordinator.js";
+import type { CompareReports } from "../src/deep-scan/iteration.js";
 import type {
   DeepScanConfig,
   DeepScanRunState,
@@ -477,4 +478,10 @@ export function captureDrafts() {
       drafts.push(draft);
     },
   };
+}
+
+export function fakeComparison(
+  reply: (prompt: string, schema: { properties: object }) => Promise<string>,
+): CompareReports {
+  return async (prompt, schema, read) => read(await reply(prompt, schema));
 }

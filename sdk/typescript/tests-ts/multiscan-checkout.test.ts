@@ -46,10 +46,11 @@ const testPosix = process.platform === "win32" ? test.skip : test;
 
 afterEach(cleanup);
 
-function failRemoval(path: string, before?: () => Promise<void>) {
+function failRemoval(path: string | RegExp, before?: () => Promise<void>) {
   const remove = filesystem.rm;
   return spyOn(filesystem, "rm").mockImplementation(async (...args) => {
-    if (String(args[0]) === path) {
+    const target = String(args[0]);
+    if (typeof path === "string" ? target === path : path.test(target)) {
       await before?.();
       throw new Error("Checkout in use");
     }
@@ -258,6 +259,37 @@ describe("multiscan", () => {
     expect(run).toHaveBeenCalledTimes(1);
   });
 
+  test("recovers a dispatched checkout interrupted before its first scan output", async () => {
+    const { paths, source } = await repositoryFixture(
+      "interrupted-checkout",
+      "demo",
+    );
+    const checkout = join(paths.output, "checkouts", "demo");
+    const run = mock(completeRun);
+    const configured = options(paths, client(run), { maxAttempts: 1 });
+    // Recreate a supervisor exit before cleanup and the first ledger append.
+    {
+      using _remove = failRemoval(checkout);
+      const gitDir = join(source.path, ".git");
+      const saved = join(source.path, "saved.git");
+      await rename(gitDir, saved);
+      const { resultsPath } = await runMultiscan(configured);
+      expect(run).not.toHaveBeenCalled();
+      await rename(saved, gitDir);
+      await rm(resultsPath);
+    }
+
+    const recovered = await runMultiscan({
+      ...configured,
+      recoverScan: async () => undefined,
+    });
+    expect(recovered).toMatchObject({ completed: 1, skipped: 0, failed: 0 });
+    expect(await results(recovered.resultsPath)).toMatchObject([
+      { id: "demo", attempt: 2, status: "completed" },
+    ]);
+    await access(join(checkout, ".git"));
+  });
+
   test("preserves a crashed supervisor’s checkout on the first campaign attempt", async () => {
     const { paths } = await repositoryFixture("occupied-first", "demo");
     const checkout = join(paths.output, "checkouts", "demo");
@@ -331,6 +363,7 @@ describe("multiscan", () => {
       processStartedAt: performance.timeOrigin,
     };
     const replacement = { ...identity, ownerId: "another supervisor" };
+    let contenderError: string | undefined;
     const run: SecurityClient["run"] = async (checkout, scan) => {
       expect(JSON.parse(await readFile(ownerPath, "utf8"))).toEqual({
         ...identity,
@@ -341,9 +374,15 @@ describe("multiscan", () => {
         expect((await lstat(ownerPath)).mode & 0o777).toBe(0o600);
       }
       await expire(ownerPath);
-      await expect(
-        runMultiscan(options(paths, client(completeRun))),
-      ).rejects.toThrow(alreadyRunning);
+      // Block this supervisor's heartbeat until the other process exits.
+      contenderError = Bun.spawnSync([
+        process.execPath,
+        join(import.meta.dirname, "../src/cli.ts"),
+        "bulk-scan",
+        paths.input,
+        "--output-dir",
+        paths.output,
+      ]).stderr.toString();
       await rename(lock, join(paths.output, ".lock.stale-interrupted"));
       await mkdir(lock);
       await writeFile(ownerPath, JSON.stringify(replacement));
@@ -352,10 +391,26 @@ describe("multiscan", () => {
     const summary = await runMultiscan(
       options(paths, client(run), { maxAttempts: 1 }),
     );
+    expect(contenderError).toContain(alreadyRunning);
     expect(await results(summary.resultsPath)).toMatchObject([
       { status: "completed" },
     ]);
     expect(JSON.parse(await readFile(ownerPath, "utf8"))).toEqual(replacement);
+  });
+
+  test("preserves unrelated lock files and SQLite journals", async () => {
+    const { paths } = await repositoryFixture("occupied");
+    const directory = join(paths.output, ".supervisor");
+    await mkdir(directory, { mode: 0o700, recursive: true });
+    for (const suffix of ["", "-journal", "-wal", "-shm"]) {
+      const file = join(directory, "lock.sqlite3" + suffix);
+      await writeFile(file, "keep");
+      await expect(
+        runMultiscan(options(paths, client(completeRun))),
+      ).rejects.toThrow("Invalid multiscan lock file");
+      expect(await readFile(file, "utf8")).toBe("keep");
+      await rm(file);
+    }
   });
 
   const oldOwner = {
@@ -431,6 +486,19 @@ describe("multiscan", () => {
       "rejected",
     ]);
     expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  test("can retry immediately if cleanup of a stale lease fails", async () => {
+    const { paths } = await repositoryFixture("stale-cleanup");
+    const lock = join(paths.output, ".lock");
+    await mkdir(lock, { recursive: true });
+    await expire(lock);
+    const configured = options(paths, client(completeRun));
+    {
+      using _remove = failRemoval(/\.lock\.stale-/u);
+      await expect(runMultiscan(configured)).rejects.toThrow("Checkout in use");
+    }
+    expect(await runMultiscan(configured)).toMatchObject({ completed: 1 });
   });
 
   test("failed owner publication removes only the directory it created", async () => {
@@ -755,6 +823,9 @@ describe("multiscan", () => {
     await expect(runMultiscan(configured)).rejects.toThrow("symbolic links");
     await rm(resultsPath);
     await rename(join(external, "attempt-1"), join(external, "retained"));
+    await expect(
+      runMultiscan({ ...configured, recoverScan: async () => undefined }),
+    ).rejects.toThrow("symbolic links");
     expect(await runMultiscan(configured)).toMatchObject({ failed: 1 });
     expect(await results(resultsPath)).toMatchObject([
       { error: expect.stringContaining("symbolic links") },
@@ -799,6 +870,12 @@ describe("multiscan", () => {
         completed: 1,
         failed: 0,
       });
+      const directory = join(paths.output, ".supervisor");
+      expect((await lstat(directory)).mode & 0o077).toBe(0);
+      await chmod(directory, 0o755);
+      await expect(runMultiscan(options(paths, security))).rejects.toThrow(
+        "must not be accessible to other users",
+      );
       expect(security.run.mock.calls.length).toBe(1);
     },
   );
