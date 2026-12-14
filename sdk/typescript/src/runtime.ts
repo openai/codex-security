@@ -20,7 +20,11 @@ import {
   PLUGIN_PYTHON_PROBE_TIMEOUT_MS,
   PLUGIN_PYTHON_READY,
 } from "./plugin-python-probe.js";
-import { resolveBundledCodexExecutable } from "./codex-sdk-environment.js";
+import {
+  definedEnvironment,
+  localToolEnvironment,
+  resolveBundledCodexExecutable,
+} from "./codex-sdk-environment.js";
 import {
   abortable,
   gitProtectionRoots,
@@ -166,16 +170,6 @@ const CREDENTIAL_LOCK_POLL_MILLISECONDS = 25;
 const INCOMPLETE_CREDENTIAL_LOCK_MILLISECONDS = 30_000;
 const MAX_PROCESS_ID = 2_147_483_647;
 const SANDBOX_PROBE_TIMEOUT_MILLISECONDS = 10_000;
-const PLUGIN_HELPER_SECRET_ENVIRONMENT_VARIABLES = new Set([
-  "OPENAI_API_KEY",
-  "CODEX_API_KEY",
-  "CODEX_SECURITY_EMBEDDINGS_API_KEY",
-  "OPENROUTER_API_KEY",
-  "FIREWORKS_API_KEY",
-  // Existing installations may still export the retired provider's key.
-  "CHEAPER_INFERENCE_API_KEY",
-  "HF_TOKEN",
-]);
 const ARTIFACT_WRITER = `
 from pathlib import Path
 from runpy import run_path
@@ -452,19 +446,26 @@ export async function acquireScanExecutionLock(
   await mkdir(directory, { recursive: true, mode: 0o700 });
   requirePrivateOutputDirectory(await stat(directory), directory);
   const identity = createHash("sha256").update(scanDirectory).digest("hex");
-  const path = join(directory, `${identity}.sqlite3`);
+  return acquireSqliteExecutionLock(
+    join(directory, `${identity}.sqlite3`),
+    "This scan is already running in another CLI or SDK call.",
+  );
+}
+
+export async function acquireSqliteExecutionLock(
+  path: string,
+  busyMessage: string,
+): Promise<() => void> {
   const database = sqliteDatabaseOpener()(path);
   try {
     if (process.platform !== "win32") await chmod(path, 0o600);
     database.exec("PRAGMA busy_timeout = 0");
+    // The lock stores no data. Avoid leaving a journal after a crash.
+    database.exec("PRAGMA journal_mode = MEMORY");
     database.exec("BEGIN EXCLUSIVE");
   } catch (error) {
     database.close();
-    if (sqliteBusy(error)) {
-      throw new CodexSecurityError(
-        "This scan is already running in another CLI or SDK call.",
-      );
-    }
+    if (sqliteBusy(error)) throw new CodexSecurityError(busyMessage);
     throw error;
   }
   return () => database.close();
@@ -3215,7 +3216,7 @@ export function environmentWithGit(
 export function pythonUtf8Environment(
   environment: ProcessEnvironment,
 ): ProcessEnvironment {
-  const normalized = { ...environment };
+  const normalized = definedEnvironment(environment);
   for (const name of Object.keys(normalized)) {
     if (name.toUpperCase() === "PYTHONUTF8") delete normalized[name];
   }
@@ -3226,14 +3227,7 @@ export function pythonUtf8Environment(
 function pluginHelperEnvironment(
   environment: ProcessEnvironment,
 ): ProcessEnvironment {
-  return pythonUtf8Environment(
-    Object.fromEntries(
-      Object.entries(environment).filter(
-        ([name]) =>
-          !PLUGIN_HELPER_SECRET_ENVIRONMENT_VARIABLES.has(name.toUpperCase()),
-      ),
-    ),
-  );
+  return pythonUtf8Environment(localToolEnvironment(environment));
 }
 
 export async function cleanupSdkDirectory(path: string): Promise<void> {
@@ -3285,7 +3279,7 @@ export async function runCodexCommand(
     [...(command.args ?? []), ...commandArgs],
     {
       cwd,
-      env: selected?.environment ?? environment,
+      env: definedEnvironment(selected?.environment ?? environment),
       stdio: registrationHandshake
         ? ["pipe", "pipe", "pipe", "pipe"]
         : ["pipe", "pipe", "pipe"],
