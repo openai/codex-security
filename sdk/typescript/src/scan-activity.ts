@@ -160,6 +160,13 @@ function literalPosixWord(argument: string) {
   return word;
 }
 
+function hasCommandFlag(shell: string, flags: string) {
+  if (!/^-[a-zA-Z]+$/u.test(flags)) return false;
+  // In zsh, -o consumes the rest of the cluster as an option name (e.g. -oNoRcs).
+  if (shell.endsWith("zsh")) flags = flags.split("o", 1)[0]!;
+  return flags.includes("c");
+}
+
 function unwrapCommand(command: string) {
   const normalized = command.trim();
   const powershell =
@@ -172,11 +179,12 @@ function unwrapCommand(command: string) {
     return { text: powershell[4]! };
   }
   const match =
-    /^((?:\/(?:usr\/)?bin\/)?(?:zsh|bash|sh))\s+-[a-zA-Z]*c[a-zA-Z]*\s+(["'].*)$/su.exec(
+    /^((?:\/(?:usr\/)?bin\/)?(?:zsh|bash|sh))\s+(\S+)\s+(["'].*)$/su.exec(
       normalized,
     );
-  if (match === null) return { text: normalized, script: command };
-  const argument = match[2]!;
+  if (match === null || !hasCommandFlag(match[1]!, match[2]!))
+    return { text: normalized, script: command };
+  const argument = match[3]!;
   const decoded = literalPosixWord(argument);
   return {
     text: argument.slice(1, argument.endsWith(argument[0]!) ? -1 : undefined),
@@ -470,7 +478,7 @@ function literalRepositoryPaths(argv: string[], repository: string): string[] {
         (powershell && /^-file$/iu.test(part))
       )
         break;
-      if (posix && /^-[a-zA-Z]*c[a-zA-Z]*$/u.test(part)) {
+      if (posix && hasCommandFlag(executable, part)) {
         const script = argv[i + 1] === "--" ? i + 2 : i + 1;
         operands = argv.filter((_, index) => index !== script);
         break;

@@ -192,6 +192,7 @@ describe("scan activity", () => {
       "/repo",
       ["direct.ts"],
     ],
+    [["/bin/zsh", "-oNoRcs", "/repo/my file.zsh"], "/repo", ["my file.zsh"]],
     [
       ["sh", "-C", "/repo/run.sh", "/repo/options.conf"],
       "/repo",
@@ -262,6 +263,7 @@ describe("scan activity", () => {
     const script = "cat /repo/my\\ file.ts";
     const expected = { description: script, paths: ["my file.ts"] };
     expect(command(`/bin/bash -Euc '${script}'`)).toMatchObject(expected);
+    expect(command(`zsh -cEoNoRcs '${script}'`)).toMatchObject(expected);
     expect(call("exec_command", { cmd: `sh -Cec '${script}'` })).toMatchObject(
       expected,
     );
@@ -327,6 +329,7 @@ describe("scan activity", () => {
   test("keeps commands with shell names outside supported launcher syntax", () => {
     for (const script of [
       "/bin/zsh -lc unquoted-script",
+      "/bin/zsh -oNoRcs '/repo/my file.zsh'",
       "/bin/sh -i 'text'",
       "echo /bin/zsh -lc 'code'",
       "pwsh -File 'example.ps1'",
