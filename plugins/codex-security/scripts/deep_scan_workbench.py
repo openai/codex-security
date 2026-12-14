@@ -9,14 +9,15 @@ import re
 import sqlite3
 import sys
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import finalize_scan_contract as finalizer
 import workbench_saved_results as saved_results
 from deep_scan_config import MAX_TIME_HOURS, resolve_deep_scan_setup
-from finalize_scan_contract import _read_scan_local_json, open_scan_local_file_descriptor
 from workbench.handoff import require_current_continuation, require_tokenless_scan_owner
 from workbench.storage import (
     archived_deep_path,
@@ -27,12 +28,7 @@ from workbench.storage import (
 from workbench_constants import PHASES
 from workbench_source_scopes import capture_source_scopes
 from workbench_target_state import require_scan_checkout_owner
-from workbench_validation import (
-    optional_text,
-    reject_non_finite_json,
-    require_uuid,
-    user_context_argument,
-)
+from workbench_validation import optional_text, require_uuid, user_context_argument
 
 DEEP_SCAN_COORDINATOR_LEASE_SECONDS = 30
 DEEP_SCAN_LEGACY_COORDINATOR_GRACE_SECONDS = 120
@@ -304,30 +300,29 @@ def canonical_discovery_artifacts(scan: sqlite3.Row) -> dict[str, str]:
 def budget_exhausted_candidates(scan: sqlite3.Row, scan_dir: Path) -> list[dict[str, Any]]:
     artifacts = canonical_discovery_artifacts(scan)
 
-    def open_input(key: str):
-        relative = Path(artifacts[key]).relative_to(scan_dir).as_posix()
-        descriptor = open_scan_local_file_descriptor(scan_dir, relative, relative)
-        return os.fdopen(descriptor, encoding="utf-8", newline="")
+    @contextmanager
+    def open_input(key: str, name: str):
+        try:
+            relative = Path(artifacts[key]).relative_to(scan_dir).as_posix()
+            fd = finalizer.open_scan_local_file_descriptor(scan_dir, relative, relative)
+            with os.fdopen(fd, encoding="utf-8", newline="") as source:
+                yield source
+        except (OSError, ValueError, RecursionError) as exc:
+            reason = exc.__cause__ if isinstance(exc.__cause__, PermissionError) else exc
+            raise SystemExit(f"Canonical Deep Scan {name} is invalid: {reason}") from exc
 
-    name = "in-scope inventory"
-    try:
-        with open_input("inScopeFilesPath") as source:
-            lines = re.split(r"\r?\n", source.read())
-            in_scope = {re.sub(r"^(?:\./)+", "", line) for line in lines if line}
-        name = "candidate ledger"
-        candidates = []
-        with open_input("candidateLedgerPath") as source:
-            for number, line in enumerate(source, 1):
-                if not line.strip():
-                    continue
-                try:
-                    row = json.loads(line.rstrip("\r\n"), parse_constant=reject_non_finite_json)
-                except json.JSONDecodeError as exc:
-                    raise ValueError(f"{exc.msg}: line {number} column {exc.colno}") from exc
-                candidates.append(row)
-    except (OSError, ValueError, RecursionError) as exc:
-        reason = exc.__cause__ if isinstance(exc.__cause__, PermissionError) else exc
-        raise SystemExit(f"Canonical Deep Scan {name} is invalid: {reason}") from exc
+    with open_input("inScopeFilesPath", "in-scope inventory") as source:
+        lines = re.split(r"\r?\n", source.read())
+        in_scope = {re.sub(r"^(?:\./)+", "", line) for line in lines if line}
+
+    candidates = []
+    with open_input("candidateLedgerPath", "candidate ledger") as source:
+        for number, line in enumerate(source, 1):
+            try:
+                if line.strip():
+                    candidates.append(finalizer._loads_json(line.rstrip("\r\n")))
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"{exc.msg}: line {number} column {exc.colno}") from exc
 
     candidate_ids: set[str] = set()
     for candidate in candidates:
@@ -1030,7 +1025,7 @@ def coordinator_lease_is_live(
     heartbeat_time = _parse_timestamp(str(run["updated_at"]))
     heartbeat_path = f"artifacts/deep_discovery/coordinator-heartbeat-{generation}.json"
     try:
-        heartbeat = _read_scan_local_json(
+        heartbeat = finalizer._read_scan_local_json(
             Path(scan["scan_dir"]), heartbeat_path, "Coordinator heartbeat"
         )
         if heartbeat["coordinatorGeneration"] == generation:
