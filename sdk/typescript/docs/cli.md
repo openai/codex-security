@@ -360,13 +360,11 @@ args = ["read", "op://Private/OrcaRouter/credential"]
 
 This profile was tested up to the outgoing Responses request using a local service.
 
-To adapt this profile, choose a Responses endpoint authorized to receive your
-code. It must support streaming and namespaced tools. Change the model, name,
-base URL and credential reference. Match `model_provider` to the ID in both
-table headers. For an environment key, replace the `auth` table with
-`env_key = "GATEWAY_API_KEY"` in the provider table and set that variable.
-Save the [file profile](#runtime-configuration-and-worker-limits) as
-`$CODEX_HOME/review.config.toml` and select it with `--codex "profile='review'"`.
+Choose a Responses endpoint authorized to receive your code that supports
+streaming and namespaced tools. Set its model, name, base URL and credentials.
+Match `model_provider` to the ID in both table headers. To use a key, replace
+the `auth` table with `env_key = "GATEWAY_API_KEY"` in the provider table and
+set that variable. [Save and select the file profile](#runtime-configuration-and-worker-limits).
 
 For the built-in presets, set the provider key and choose a supported model.
 
