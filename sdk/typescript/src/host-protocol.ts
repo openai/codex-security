@@ -78,12 +78,13 @@ export async function runHostProtocol(
   },
   signal?: AbortSignal,
 ): Promise<number> {
-  if (output instanceof Writable && !output.writable) {
+  const stream = output instanceof Writable ? output : undefined;
+  if (stream && !stream.writable) {
     // destroy(error) records the error before Node emits it, even without close.
-    if (output.errored && !isErrored(output)) output.once("error", () => {});
+    if (stream.errored && !isErrored(stream)) stream.once("error", () => {});
     // Observe the caller's final writes without destroying or waiting on them.
-    else if (output.writableEnded && !output.writableFinished)
-      void finished(output, { readable: false, cleanup: true }).catch(() => {});
+    else if (stream.writableEnded && !stream.writableFinished)
+      void finished(stream, { readable: false, cleanup: true }).catch(() => {});
     return 2;
   }
   const controller = new AbortController();
@@ -109,13 +110,7 @@ export async function runHostProtocol(
   const stopOutput = (code: number) => {
     if (completed) return;
     complete(code);
-    if (output instanceof Writable) {
-      // Native stdout can emit close repeatedly when destroy() is called from
-      // its close listener. Detach before destroying, even before cleanup runs.
-      output.off("close", outputClosed);
-      output.off("finish", outputClosed);
-      output.destroy();
-    }
+    stream?.destroy();
   };
   const lines = createInterface({
     input,
@@ -133,11 +128,11 @@ export async function runHostProtocol(
       ? { ...message, cliDiagnostics: diagnostics }
       : message;
     const line = `${JSON.stringify(frame)}\n`;
-    if (output instanceof Writable) {
-      if (output.destroyed) throw new Error("Host output is closed.");
+    if (stream) {
+      if (!stream.writable) throw new Error("Host output is closed.");
       await new Promise<void>((resolve, reject) => {
         // The run's outputClosed listener handles closure even if a write never drains.
-        output.write(line, (error) => {
+        stream.write(line, (error) => {
           // Node can emit error/close before the rejected Promise is observed.
           // Record the failed write now, so the selected result cannot win.
           if (error) outputError(error);
@@ -169,8 +164,7 @@ export async function runHostProtocol(
     // request write and completion instead of waiting for a write callback.
     if (
       !canWrite ||
-      (output instanceof Writable &&
-        (output.writableLength > 0 || output.writableNeedDrain))
+      (stream && (stream.writableLength > 0 || stream.writableNeedDrain))
     ) {
       stopOutput(2);
       return;
@@ -200,8 +194,7 @@ export async function runHostProtocol(
     if (
       !operation.awaitCancellationReceipt ||
       terminalCode !== undefined ||
-      (output instanceof Writable &&
-        (output.writableLength > 0 || output.writableNeedDrain))
+      (stream && (stream.writableLength > 0 || stream.writableNeedDrain))
     ) {
       interrupted();
       return;
@@ -217,10 +210,8 @@ export async function runHostProtocol(
   };
   input.on("error", inputError);
   input.on("close", disconnected);
-  if (output instanceof Writable) {
-    output.on("close", outputClosed);
-    output.on("finish", outputClosed);
-  }
+  // Detach on first delivery because destroying native stdout can emit close again.
+  stream?.once("close", outputClosed).once("finish", outputClosed);
   lines.on("close", disconnected);
   lines.on("error", inputError);
   output.on?.("error", outputError);
@@ -356,10 +347,7 @@ export async function runHostProtocol(
     input.pause();
     input.removeListener("error", inputError);
     input.removeListener("close", disconnected);
-    if (output instanceof Writable) {
-      output.removeListener("close", outputClosed);
-      output.removeListener("finish", outputClosed);
-    }
+    stream?.off("close", outputClosed).off("finish", outputClosed);
     output.off?.("error", outputError);
     signal?.removeEventListener("abort", interrupted);
   }
