@@ -1,5 +1,6 @@
 import { createInterface } from "node:readline";
-import { type Readable, Writable } from "node:stream";
+import { isErrored, type Readable, Writable } from "node:stream";
+import { finished } from "node:stream/promises";
 import { z } from "zod";
 
 const rpcId = z.union([z.string(), z.number().int()]);
@@ -77,6 +78,14 @@ export async function runHostProtocol(
   },
   signal?: AbortSignal,
 ): Promise<number> {
+  if (output instanceof Writable && !output.writable) {
+    // destroy(error) records the error before Node emits it, even without close.
+    if (output.errored && !isErrored(output)) output.once("error", () => {});
+    // Observe the caller's final writes without destroying or waiting on them.
+    else if (output.writableEnded && !output.writableFinished)
+      void finished(output, { readable: false, cleanup: true }).catch(() => {});
+    return 2;
+  }
   const controller = new AbortController();
   let runId: string | number | undefined;
   let terminalCode: number | undefined;
@@ -335,8 +344,6 @@ export async function runHostProtocol(
       execution.resolve(new PendingReviewSubmission(reply.data.result));
     else execution.resolve(reply.data.result);
   });
-  if (output instanceof Writable && (output.destroyed || output.writableEnded))
-    outputClosed();
   if (signal?.aborted) interrupted();
   if (input.readableEnded || input.destroyed) disconnected();
   try {
