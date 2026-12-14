@@ -203,6 +203,7 @@ import {
 import {
   runCustomValidation,
   writeCustomValidationStatus,
+  type ValidationInput,
 } from "./custom-validation.js";
 import {
   customDiscoveryPrompt,
@@ -2315,7 +2316,7 @@ export class CodexSecurity {
     let scanProgressTracker: ScanProgressTracker | null = null;
     let savedProviderProfile: ProviderProfile | undefined;
     let artifactRestorationFailure: OutputDirectoryError | null = null;
-    let validationWriter: ScanArtifactRestorer | undefined;
+    let validationInput: ValidationInput | undefined;
     const customValidation = {
       status: "pending" as "pending" | "running" | "complete",
     };
@@ -3374,13 +3375,16 @@ export class CodexSecurity {
         targetInstructions.push("Omit scan.target.snapshotDigest.");
       activeScan = { id: scanId, options: workbenchOptions };
       if (options.validationPrompt !== undefined) {
-        // Registration may have archived the previous root. Bind its replacement
-        // once, before discovery, and retain that identity even on failure.
-        validationWriter = await prepareArtifactRestorer(
-          workbenchOptions,
+        // Bind after registration, which can archive the previous scan directory.
+        validationInput = {
+          prompt: options.validationPrompt,
           scanDir,
-          "publish",
-        );
+          writer: await prepareArtifactRestorer(
+            workbenchOptions,
+            scanDir,
+            "publish",
+          ),
+        };
       }
       await this.#operationTelemetry?.bindScan(scanId);
       if (options.resumeScanId === undefined)
@@ -3542,10 +3546,9 @@ export class CodexSecurity {
         });
         scanProgressTracker.start();
       }
-      if (validationWriter !== undefined) {
+      if (validationInput) {
         await writeCustomValidationStatus(
-          validationWriter,
-          scanDir,
+          validationInput,
           { scanId, status: "pending" },
           signal,
         );
@@ -3908,17 +3911,15 @@ export class CodexSecurity {
           }
         },
         onFinalize: async (usage) => {
-          if (options.validationPrompt !== undefined) {
+          if (validationInput) {
             await tracker.refresh().catch(reportTrackingError);
             checkOpen();
             await runCustomValidation({
               repository: repo,
               target: normalized,
-              scanDir,
+              ...validationInput,
               scanId,
               pluginRoot: runtime.plugin.installedRoot,
-              writer: validationWriter!,
-              prompt: options.validationPrompt,
               severityRubric,
               falsePositives: falsePositiveExamples,
               signal,
@@ -4448,11 +4449,8 @@ export class CodexSecurity {
         (options.resumeScanId === undefined ||
           releaseStandardScan !== undefined)
       ) {
-        if (
-          validationWriter !== undefined &&
-          customValidation.status !== "complete"
-        ) {
-          await writeCustomValidationStatus(validationWriter, scanDir, {
+        if (validationInput && customValidation.status !== "complete") {
+          await writeCustomValidationStatus(validationInput, {
             scanId: activeScan.id,
             status: "incomplete",
             reason: errorMessage(failure),

@@ -75,9 +75,14 @@ interface DraftManifest {
   };
 }
 
+export interface ValidationInput {
+  prompt: string;
+  scanDir: string;
+  writer: ScanArtifactRestorer;
+}
+
 async function writeJson(
-  writer: ScanArtifactRestorer,
-  scanDir: string,
+  { scanDir, writer }: ValidationInput,
   name: string,
   value: unknown,
   signal?: AbortSignal,
@@ -103,13 +108,12 @@ async function writeJson(
   signal?.throwIfAborted();
 }
 
-export async function writeCustomValidationStatus(
-  writer: ScanArtifactRestorer,
-  scanDir: string,
+export function writeCustomValidationStatus(
+  output: ValidationInput,
   status: unknown,
   signal?: AbortSignal,
 ): Promise<void> {
-  await writeJson(writer, scanDir, RESULTS, status, signal);
+  return writeJson(output, RESULTS, status, signal);
 }
 
 async function readSchema(pluginRoot: string, name: string): Promise<Schema> {
@@ -179,20 +183,21 @@ function customValidationSchema(
   };
 }
 
-export async function runCustomValidation(options: {
+interface CustomValidationOptions extends ValidationInput {
   repository: string;
   target: NormalizedTarget;
-  scanDir: string;
   scanId: string;
   pluginRoot: string;
-  writer: ScanArtifactRestorer;
-  prompt: string;
   severityRubric?: SeverityRubricSnapshot;
   falsePositives?: readonly unknown[];
   signal: AbortSignal;
   run(prompt: string, outputSchema: unknown): Promise<string>;
-}): Promise<void> {
-  const { scanDir, scanId, signal, writer } = options;
+}
+
+export async function runCustomValidation(
+  options: CustomValidationOptions,
+): Promise<void> {
+  const { scanDir, scanId, signal } = options;
   const directory = join(scanDir, DIRECTORY);
   const documents = await Promise.all(
     DOCUMENTS.map(async (name) =>
@@ -338,8 +343,7 @@ export async function runCustomValidation(options: {
     );
   }
   await writeJson(
-    writer,
-    scanDir,
+    options,
     CANDIDATES,
     {
       scanId,
@@ -409,7 +413,7 @@ export async function runCustomValidation(options: {
     }
   } catch (error) {
     for (const [index, name] of documentNames.entries())
-      await writeJson(writer, scanDir, name, documents[index]);
+      await writeJson(options, name, documents[index]);
     throw new IncompleteScanError(
       `Custom validation is incomplete: ${errorMessage(error)}`,
       { cause: error },
@@ -498,11 +502,6 @@ export async function runCustomValidation(options: {
   manifest.scan.scope.validationMode = "custom";
   // Rewrite the captured draft, not any canonical-file edits made during validation.
   for (const [index, name] of documentNames.entries())
-    await writeJson(writer, scanDir, name, documents[index], signal);
-  await writeCustomValidationStatus(
-    writer,
-    scanDir,
-    { scanId, ...result },
-    signal,
-  );
+    await writeJson(options, name, documents[index], signal);
+  await writeCustomValidationStatus(options, { scanId, ...result }, signal);
 }

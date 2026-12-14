@@ -55,6 +55,7 @@ import {
 } from "../src/runtime.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { TestClient } from "./support/api-client.js";
+import { useTestPython } from "./support/python.js";
 import {
   completedEvents,
   completedTurn,
@@ -195,6 +196,14 @@ function result(
   };
 }
 
+const testPython = useTestPython(false);
+function requirePython() {
+  const python = testPython();
+  if (!python)
+    throw new Error("Python is required for custom validation tests.");
+  return python;
+}
+
 async function fixture(count = 1, artifacts?: null | []) {
   const root = await temporaryDirectory();
   const scanDir = join(root, "scan");
@@ -217,7 +226,7 @@ async function fixture(count = 1, artifacts?: null | []) {
     pluginRoot: PLUGIN_ROOT,
     writer: await prepareScanArtifactRestorer(
       {
-        python: Bun.which("python3") ?? Bun.which("python")!,
+        python: requirePython(),
         pluginRoot: PLUGIN_ROOT,
         environment: process.env,
       },
@@ -624,23 +633,17 @@ describe("custom validation", () => {
     const directory = join(f.scanDir, "artifacts", "custom-validation");
     await mkdir(outside);
     await writeFile(canary, "untouched");
-    await writeCustomValidationStatus(f.writer, f.scanDir, {
-      status: "pending",
-    });
+    await writeCustomValidationStatus(f, { status: "pending" });
     const status = {
       toJSON() {
         renameSync(directory, directory + ".held");
-        symlinkSync(
-          outside,
-          directory,
-          process.platform === "win32" ? "junction" : "dir",
-        );
+        symlinkSync(outside, directory, "junction");
         return { status: "incomplete" };
       },
     };
-    await expect(
-      writeCustomValidationStatus(f.writer, f.scanDir, status),
-    ).rejects.toThrow("inside the scan directory");
+    await expect(writeCustomValidationStatus(f, status)).rejects.toThrow(
+      "inside the scan directory",
+    );
     expect(await readFile(canary, "utf8")).toBe("untouched");
     expect(await readdir(outside)).toEqual(["results.json"]);
     expect(await json(join(directory + ".held", "results.json"))).toEqual({
@@ -700,8 +703,7 @@ describe("custom validation", () => {
     const scanDir = join(root, "scan");
     const codexHome = join(root, "codex-home");
     const stateDir = join(root, "state");
-    const python = Bun.which("python3") ?? Bun.which("python");
-    expect(python).not.toBeNull();
+    const python = requirePython();
     await mkdir(join(repository, "src"), { recursive: true });
     await writeFile(join(repository, "src/extract.py"), "# source fixture\n");
     await mkdir(scanDir, { mode: 0o700 });
@@ -728,7 +730,7 @@ describe("custom validation", () => {
     const workbench = (args: readonly string[], input?: string) =>
       runWorkbench(
         {
-          python: python!,
+          python,
           pluginRoot: PLUGIN_ROOT,
           environment: {
             PATH: process.env["PATH"],
@@ -765,7 +767,7 @@ describe("custom validation", () => {
           ).version;
           return runtime;
         },
-        resolvePluginPython: async () => python!,
+        resolvePluginPython: async () => python,
         prepareScanArtifactRestorer,
         prepareOutputDir: async () => scanDir,
         createCodex: (options) => ({
