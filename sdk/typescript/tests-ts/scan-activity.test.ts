@@ -74,6 +74,10 @@ describe("scan activity", () => {
       ["src/O'Brien.ts"],
     ],
     ["sh -c \"cat '\\$CODEX_SECURITY_REPOSITORY/src/file.ts'\"", undefined, []],
+    ["(# skip /repo/no\ncat /repo/yes)", "sh", ["yes"]],
+    ["cat /repo/a \\\n# skip /repo/no", "sh", ["a"]],
+    ["cat /repo/a\u00a0#b\\ c", "sh", ["a\u00a0#b c"]],
+    ["sh -c 'cat /repo/a\\\n#b;# skip /repo/no'", undefined, ["a#b"]],
     ["ls '/repo/src/'", "sh", ["src"]],
     ['cat "/repo/src/result:42:7"', "sh", ["src/result:42:7"]],
     [
@@ -122,12 +126,13 @@ describe("scan activity", () => {
       expect(command(cmd, "/bin/bash", repository)?.paths).toEqual([...paths]),
   );
 
-  test("live exec tools and saved commands use the recorded shell for escaped paths", () => {
-    const args = { cmd: "cat /repo/my\\ file.txt", shell: "/bin/zsh" };
+  test("live and saved commands ignore POSIX comments", () => {
+    const cmd = "cat /repo/my\\ file /repo/a#b # /repo/no\ncat '/repo/#notes'";
+    const args = { cmd, shell: "/bin/zsh" };
     const expected = {
       status: "running" as const,
-      paths: ["my file.txt"],
-      description: args.cmd,
+      paths: ["my file", "a#b", "#notes"],
+      description: cmd.replace("\n", " "),
     };
     expect(
       live({ type: "mcp_tool_call", tool: "exec", arguments: args }),
