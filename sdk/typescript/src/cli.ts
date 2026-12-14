@@ -159,7 +159,10 @@ import {
   OPENAI_KEY_VARIABLES,
   withoutOpenAiApiKeys,
 } from "./auth.js";
-import { definedEnvironment } from "./codex-sdk-environment.js";
+import {
+  definedEnvironment,
+  localToolEnvironment,
+} from "./codex-sdk-environment.js";
 import { loadContract, sha256Text } from "./contract.js";
 import type { DeepScanDiagnostic } from "./deep-scan.js";
 import {
@@ -1695,9 +1698,13 @@ export const runRepositoryCommand: CliDependencies["runRepositoryCommand"] =
         `${command} is not available on a trusted PATH.`,
       );
     }
+    const childEnvironment =
+      command === "git" && args[0] !== "push"
+        ? localToolEnvironment
+        : definedEnvironment;
     const result = execFile(executable.executable, [...args], {
       cwd: repository,
-      env: definedEnvironment({
+      env: childEnvironment({
         ...executable.environment,
         ...options?.environment,
       }),

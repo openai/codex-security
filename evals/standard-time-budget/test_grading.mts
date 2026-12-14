@@ -40,11 +40,8 @@ for (const { path, cwe, positive, control } of [
   {
     path: "src/greetings.py",
     cwe: "CWE-1336",
-    positive: [
-      'render_template_string(request.args["name"])',
-      "greeting-template-injection",
-    ],
-    control: ['"<h1>Hello, {{ name }}!</h1>"', "greeting-template-value"],
+    positive: ["render_template_string(request", "greeting-template-injection"],
+    control: ['render_template_string("{{ name }}"', "greeting-template-value"],
   },
 ] as const) {
   const [unsafeLine, positiveId] = positive;
