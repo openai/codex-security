@@ -10,7 +10,8 @@ import os
 import re
 import sqlite3
 import sys
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, ExitStack, suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -61,30 +62,21 @@ def patch_artifact_preview(
         return None, None
     digest = hashlib.sha256()
     preview = bytearray()
-    additions = 0
-    deletions = 0
-    file_count = 0
-    old_headers = 0
-    new_headers = 0
-    at_line_start = True
+
+    def lines(patch: BinaryIO) -> Iterator[bytes]:
+        # Hash every byte, retaining only the preview and the start of each line.
+        at_start = True
+        while chunk := patch.readline(1024 * 1024):
+            digest.update(chunk)
+            if len(preview) <= PATCH_PREVIEW_BYTES:
+                preview.extend(chunk[: PATCH_PREVIEW_BYTES + 1 - len(preview)])
+            if at_start:
+                yield chunk
+            at_start = chunk.endswith(b"\n")
+
     try:
         with open_scan_file(scan_dir, relative_path) as patch:
-            while chunk := patch.readline(1024 * 1024):
-                digest.update(chunk)
-                if len(preview) <= PATCH_PREVIEW_BYTES:
-                    preview.extend(chunk[: PATCH_PREVIEW_BYTES + 1 - len(preview)])
-                if at_line_start:
-                    if chunk.startswith(b"diff --git "):
-                        file_count += 1
-                    elif chunk.startswith(b"+++ "):
-                        new_headers += 1
-                    elif chunk.startswith(b"--- "):
-                        old_headers += 1
-                    elif chunk.startswith(b"+"):
-                        additions += 1
-                    elif chunk.startswith(b"-"):
-                        deletions += 1
-                at_line_start = chunk.endswith(b"\n")
+            stats = _patch_stats(lines(patch))
     except SystemExit:
         return None, None
     if f"sha256:{digest.hexdigest()}" != expected_digest:
@@ -95,12 +87,57 @@ def patch_artifact_preview(
     preview_text, _ = codecs.utf_8_decode(preview, "replace", not preview_truncated)
     if preview_truncated:
         preview_text = f"{preview_text}\n... patch preview truncated ..."
-    return preview_text, {
-        "additions": additions,
-        "deletions": deletions,
-        "fileCount": file_count or min(old_headers, new_headers),
-        "previewTruncated": preview_truncated,
-    }
+    return preview_text, {**stats, "previewTruncated": preview_truncated}
+
+
+# Git can change a file without a text hunk. Match actual metadata so
+# prose below a quoted header in a commit message does not count as an edit.
+_PREVIEW_METADATA = re.compile(
+    rb"(?P<change>new mode |new file mode |deleted file mode |rename (?:from|old) |copy from |GIT binary patch\r?$)"
+    rb"|(?P<binary>(?:Binary files|Files) .* differ\r?$)"
+    rb"|index |old mode |(?:dis)?similarity index |rename (?:to|new) |copy to "
+)
+
+
+def _patch_stats(lines: Iterator[bytes]) -> dict[str, int]:
+    files = remaining = 0
+    # Count each file at its first hunk or metadata change, ignoring quoted headers.
+    pending_file = git_header = indexed = False
+    edits, bare = Counter(), Counter()
+    for line in lines:
+        if line.startswith(b"diff --git "):
+            indexed = False
+            pending_file = git_header = True
+            bare[b"diff"] += 1
+            remaining = 0
+        elif remaining > 0:
+            if line.startswith((b"+", b"-")):
+                edits[line[:1]] += 1
+                remaining -= 1
+            elif not line.startswith(b"\\ "):
+                remaining -= 2  # Context occupies both sides of the hunk.
+        elif (pending_file or files) and (hunk := _HUNK_HEADER.match(line)):
+            files += pending_file
+            pending_file = git_header = False
+            with suppress(ValueError):
+                remaining = int(hunk[1] or b"1") + int(hunk[2] or b"1")
+        elif line.startswith((b"--- ", b"+++ ")):
+            bare[line[:4]] += 1
+            if not git_header and line.startswith(b"--- "):
+                pending_file = True
+        elif git_header and (metadata := _PREVIEW_METADATA.match(line)):
+            indexed |= line.startswith(b"index ")
+            if metadata["change"] or (indexed and metadata["binary"]):
+                files += pending_file
+                pending_file = False
+        else:
+            git_header = False
+            bare[line[:1]] += 1
+    if not files:
+        # Older saved patches can contain headers and edits without a hunk.
+        files = bare[b"diff"] or min(bare[b"--- "], bare[b"+++ "])
+        edits = bare
+    return {"additions": edits[b"+"], "deletions": edits[b"-"], "fileCount": files}
 
 
 def reverse_reviewed_patch(
