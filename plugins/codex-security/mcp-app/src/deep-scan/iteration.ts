@@ -253,14 +253,17 @@ function namesInstance(finding: Record<string, unknown>, instance: string) {
     typeof finding.rootCause === "string"
       ? finding.rootCause
       : asRecord(finding.rootCause)?.summary;
-  return [finding.title, finding.summary, cause].some(
-    (text) =>
-      typeof text === "string" &&
-      text
-        .toLowerCase()
-        .match(/[\p{L}\p{N}_]+/gu)
-        ?.includes(instance.toLowerCase()),
-  );
+  // Instance slugs may join words with "-", "." or "/"; match them as a word sequence.
+  const words = (text: string) =>
+    text.toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? [];
+  const target = words(instance);
+  return [finding.title, finding.summary, cause].some((text) => {
+    if (typeof text !== "string" || !target.length) return false;
+    const found = words(text);
+    return found.some((_, start) =>
+      target.every((word, offset) => found[start + offset] === word),
+    );
+  });
 }
 
 function differentWorkerSites(

@@ -353,6 +353,23 @@ test("an instance named only in one description distinguishes reports with diffe
   );
 });
 
+test("a hyphenated instance named in one description distinguishes reports", async () => {
+  const entries = {
+    ...base,
+    title: "Iterator entries skipped",
+    identity: { anchor: "walk", instance: "non-enumerated-entries" },
+  };
+  const packet = {
+    ...base,
+    title: "Raw-packet bytes pass through unchanged",
+    identity: { anchor: "dispatch", instance: "raw-packet" },
+  };
+  assert.deepEqual(
+    await merge(empty(), { one: [entries], two: [packet] }),
+    [1, 1],
+  );
+});
+
 const site = (path: string, role = "sink") => ({ path, startLine: 1, role });
 const cwes = (...cwe: string[]) => ({ category: "authorization", cwe });
 const one = { ...lookup, locations: [site("fixture.py")] };
