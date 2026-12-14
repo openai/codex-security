@@ -54,6 +54,16 @@
 - recover sealed results after budget exhaustion ([#2623](https://github.com/openai/codex-security/pull/2623))
 - stop reading scanner errors at the diagnostic byte limit ([#3718](https://github.com/openai/codex-security/pull/3718))
 - parse Retry-After consistently and honor import polling delays ([#3714](https://github.com/openai/codex-security/pull/3714))
+- skip GitHub entries without a push date or branch target ([#3720](https://github.com/openai/codex-security/pull/3720))
+- stop repository discovery on invalid pagination cursors ([#3782](https://github.com/openai/codex-security/pull/3782))
+- scope scan format completions to the selected command ([#2773](https://github.com/openai/codex-security/pull/2773))
+- reject impossible calendar dates in AWS timestamps ([#3781](https://github.com/openai/codex-security/pull/3781))
+- recognize GitHub rate limits returned as HTTP 403 ([#3721](https://github.com/openai/codex-security/pull/3721))
+- ignore DOCX indentation between Word runs ([#3772](https://github.com/openai/codex-security/pull/3772))
+- preserve literal candidate IDs in saved CSV exports ([#3778](https://github.com/openai/codex-security/pull/3778))
+- detect Windows npm globals under a custom prefix ([#3786](https://github.com/openai/codex-security/pull/3786))
+- read BOM-prefixed project manifests during updates ([#3716](https://github.com/openai/codex-security/pull/3716))
+- recognize npm shrinkwrap in project update guidance ([#3775](https://github.com/openai/codex-security/pull/3775))
 
 </details>
 

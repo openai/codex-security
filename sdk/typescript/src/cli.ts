@@ -3533,13 +3533,7 @@ export async function main(
       }),
       output: scanOutputSchema("SCAN_FAILED", "SCAN_RESUME_UNAVAILABLE"),
       async run({ args, error: incurError, format, options }) {
-        if (format === "md") {
-          errorOutput.write(
-            "codex-security: Markdown output is not supported for scan results.\n",
-          );
-          exitCode = 2;
-          return;
-        }
+        if (format === "md") unsupportedScanFormat();
         let scanArguments: ScanArguments;
         try {
           const saved = await dependencies.runWorkbench(
