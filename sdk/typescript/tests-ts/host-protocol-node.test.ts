@@ -10,6 +10,7 @@ import { nodeCommand } from "./support/shell.js";
 
 let directory: string;
 let fixture: string;
+let outputLifecycleFixture: string;
 const node = nodeCommand().command;
 
 beforeAll(async () => {
@@ -19,6 +20,10 @@ beforeAll(async () => {
     join(import.meta.dirname, "fixtures", "host-protocol-node.ts"),
     directory,
   );
+  outputLifecycleFixture = await buildNodeModule(
+    join(import.meta.dirname, "fixtures", "host-output-lifecycle-node.ts"),
+    directory,
+  );
 });
 
 afterAll(async () => {
@@ -26,12 +31,16 @@ afterAll(async () => {
 });
 
 function launch(...args: string[]) {
+  return launchFixture(fixture, ...args);
+}
+
+function launchFixture(entry: string, ...args: string[]) {
   const child = spawn(
     node,
     [
       "--input-type=module",
       "--eval",
-      `await import(${JSON.stringify(pathToFileURL(fixture).href)})`,
+      `await import(${JSON.stringify(pathToFileURL(entry).href)})`,
       "synthetic-launcher",
       ...args,
     ],
@@ -95,6 +104,15 @@ test("Node output close after a successful terminal flush preserves success", as
   host.send(run);
   expect(await host.exited).toEqual([0, null]);
 });
+
+test.each(["already-closed", "finish-output"])(
+  "Node protocol exits when host output is unavailable (%s)",
+  async (scenario) => {
+    await using host = launchFixture(outputLifecycleFixture, scenario);
+    if (scenario === "finish-output") host.send(run);
+    expect(await host.exited).toEqual([2, null]);
+  },
+);
 
 test("queued progress shares the host output close listener", async () => {
   await using host = launch("progress-burst");

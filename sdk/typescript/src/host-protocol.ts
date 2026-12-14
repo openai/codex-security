@@ -104,6 +104,7 @@ export async function runHostProtocol(
       // Native stdout can emit close repeatedly when destroy() is called from
       // its close listener. Detach before destroying, even before cleanup runs.
       output.off("close", outputClosed);
+      output.off("finish", outputClosed);
       output.destroy();
     }
   };
@@ -207,7 +208,10 @@ export async function runHostProtocol(
   };
   input.on("error", inputError);
   input.on("close", disconnected);
-  if (output instanceof Writable) output.on("close", outputClosed);
+  if (output instanceof Writable) {
+    output.on("close", outputClosed);
+    output.on("finish", outputClosed);
+  }
   lines.on("close", disconnected);
   lines.on("error", inputError);
   output.on?.("error", outputError);
@@ -331,6 +335,8 @@ export async function runHostProtocol(
       execution.resolve(new PendingReviewSubmission(reply.data.result));
     else execution.resolve(reply.data.result);
   });
+  if (output instanceof Writable && (output.destroyed || output.writableEnded))
+    outputClosed();
   if (signal?.aborted) interrupted();
   if (input.readableEnded || input.destroyed) disconnected();
   try {
@@ -343,8 +349,10 @@ export async function runHostProtocol(
     input.pause();
     input.removeListener("error", inputError);
     input.removeListener("close", disconnected);
-    if (output instanceof Writable)
+    if (output instanceof Writable) {
       output.removeListener("close", outputClosed);
+      output.removeListener("finish", outputClosed);
+    }
     output.off?.("error", outputError);
     signal?.removeEventListener("abort", interrupted);
   }
