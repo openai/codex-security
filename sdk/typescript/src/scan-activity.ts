@@ -160,11 +160,23 @@ function literalPosixWord(argument: string) {
   return word;
 }
 
-function hasCommandFlag(shell: string, flags: string) {
-  if (!/^-[a-zA-Z]+$/u.test(flags)) return false;
-  // In zsh, -o consumes the rest of the cluster as an option name (e.g. -oNoRcs).
-  if (shell.endsWith("zsh")) flags = flags.split("o", 1)[0]!;
-  return flags.includes("c");
+function posixScriptIndex(argv: string[]) {
+  const zsh = argv[0]!.endsWith("zsh");
+  let command = false;
+  let i = 1;
+  while (/^[-+]/u.test(argv[i] ?? "")) {
+    let flags = argv[i++]!;
+    if (flags === "-" || flags === "--" || (zsh && flags === "+")) break;
+    if (/^--(?:rcfile|init-file|emulate)$/u.test(flags)) i++;
+    // zsh can attach an option name to -o, e.g. -oNoRcs.
+    if (zsh) flags = flags.replace(/o.+/u, "");
+    if (!/^[-+][a-zA-Z0-9]+$/u.test(flags)) continue;
+    command ||= flags.includes("c");
+    // Each -o (or Bash -O) in a group consumes its own option name.
+    i += flags.match(zsh ? /o$/u : /[oO]/gu)?.length ?? 0;
+    if (zsh && flags.includes("b")) break;
+  }
+  return command ? i : -1;
 }
 
 function unwrapCommand(command: string) {
@@ -179,17 +191,18 @@ function unwrapCommand(command: string) {
     return { text: powershell[4]! };
   }
   const match =
-    /^((?:\/(?:usr\/)?bin\/)?(?:zsh|bash|sh))\s+(?:-[a-bd-zA-Z]+\s+)*(\S+)\s+(["'].*)$/su.exec(
+    /^((?:\/(?:usr\/)?bin\/)?(?:zsh|bash|sh)(?:[ \t]+[\w+-]+)+)[ \t]+(["'].*)$/su.exec(
       normalized,
     );
-  if (match === null || !hasCommandFlag(match[1]!, match[2]!))
+  const argv = match?.[1]?.split(/\s+/u);
+  if (!match || !argv || posixScriptIndex(argv) !== argv.length)
     return { text: normalized, script: command };
-  const argument = match[3]!;
+  const argument = match[2]!;
   const decoded = literalPosixWord(argument);
   return {
     text: argument.slice(1, argument.endsWith(argument[0]!) ? -1 : undefined),
     script: decoded,
-    recordedShell: decoded === undefined ? undefined : match[1],
+    recordedShell: decoded === undefined ? undefined : argv[0],
   };
 }
 
@@ -466,24 +479,16 @@ function repositoryPathMatcher(repository: string, literal: boolean) {
 function literalRepositoryPaths(argv: string[], repository: string): string[] {
   // The shell's -c argument is source text. Its positional arguments are literal.
   const executable = argv[0] ?? "";
-  const posix = POSIX_SHELL.test(executable);
-  const powershell = POWERSHELL.test(executable);
   let operands = argv;
-  if (posix || powershell) {
+  if (POSIX_SHELL.test(executable)) {
+    const script = posixScriptIndex(argv);
+    if (script !== -1) operands = argv.filter((_, index) => index !== script);
+  } else if (POWERSHELL.test(executable)) {
     for (let i = 1; i < argv.length; i++) {
       const part = argv[i]!;
-      if (
-        !part.startsWith("-") ||
-        part === "--" ||
-        (powershell && /^-file$/iu.test(part))
-      )
+      if (!part.startsWith("-") || part === "--" || /^-file$/iu.test(part))
         break;
-      if (posix && hasCommandFlag(executable, part)) {
-        const script = argv[i + 1] === "--" ? i + 2 : i + 1;
-        operands = argv.filter((_, index) => index !== script);
-        break;
-      }
-      if (powershell && /^-command$/iu.test(part)) {
+      if (/^-command$/iu.test(part)) {
         operands = argv.slice(0, i);
         break;
       }

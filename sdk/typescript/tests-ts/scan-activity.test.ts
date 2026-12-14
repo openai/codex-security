@@ -187,22 +187,10 @@ describe("scan activity", () => {
       "/repo",
       ["my file.ts", "one\\two.ts"],
     ],
-    [
-      ["bash", "-Euc", "/repo/inside.ts /repo/fake.ts", "/repo/direct.ts"],
-      "/repo",
-      ["direct.ts"],
-    ],
     [["/bin/zsh", "-oNoRcs", "/repo/my file.zsh"], "/repo", ["my file.zsh"]],
-    [
-      ["sh", "-C", "/repo/run.sh", "/repo/options.conf"],
-      "/repo",
-      ["run.sh", "options.conf"],
-    ],
-    [
-      ["sh", "-e", "-c", "/repo/inside.ts /repo/fake.ts", "/repo/direct.ts"],
-      "/repo",
-      ["direct.ts"],
-    ],
+    [["bash", "-c", "-", "-f", "/repo/file"], "/repo", ["file"]],
+    [["zsh", "-cb", "-f", "/repo/file"], "/repo", ["file"]],
+    [["sh", "-C", "/repo/run.sh"], "/repo", ["run.sh"]],
     [
       ["sh", "/repo/run.sh", "-c", "/repo/options.conf"],
       "/repo",
@@ -259,15 +247,27 @@ describe("scan activity", () => {
     );
   });
 
-  test("recognizes uppercase flags alongside a lowercase shell command flag", () => {
+  test.each([
+    "/bin/bash -Euc",
+    "bash -E -uc",
+    "bash -c -e",
+    "bash --rcfile bashrc +e -Ec",
+    "sh -coo errexit noclobber",
+    "zsh --emulate zsh -1c +e",
+    "bash -euo pipefail -c",
+    "bash -cO extglob",
+    "zsh -cEoNO_RCS",
+    "zsh -oNoRcs -c",
+    "sh -e -c",
+    "sh -Cec --",
+  ])("distinguishes the script from literal arguments for %s", (launcher) => {
     const script = "cat /repo/my\\ file.ts";
-    const expected = { description: script, paths: ["my file.ts"] };
-    expect(command(`/bin/bash -Euc '${script}'`)).toMatchObject(expected);
-    expect(command(`bash -E -uc '${script}'`)).toMatchObject(expected);
-    expect(command(`zsh -cEoNoRcs '${script}'`)).toMatchObject(expected);
-    expect(call("exec_command", { cmd: `sh -Cec '${script}'` })).toMatchObject(
-      expected,
-    );
+    expect(command(`${launcher} '${script}'`)).toMatchObject({
+      description: script,
+      paths: ["my file.ts"],
+    });
+    const cmd = [...launcher.split(" "), "/repo/a /repo/b", "/repo/c"];
+    expect(call("exec_command", { cmd })?.paths).toEqual(["c"]);
   });
 
   test("unwraps shell launchers before attributing paths and normalizing display whitespace", () => {
