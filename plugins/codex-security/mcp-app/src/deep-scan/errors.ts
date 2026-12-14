@@ -128,6 +128,30 @@ export function isStaleCoordinatorGenerationError(error: unknown): boolean {
   return false;
 }
 
+// Before thread.started, Codex exec can fail without emitting turn.failed.
+export function codexWorkerStartupError(error: unknown): Error {
+  const original = classifyCodexWorkerError(error);
+  const prefix = "Codex Exec exited with code 1: ";
+  if (!original.message.startsWith(prefix)) return original;
+  const last = original.message
+    .slice(prefix.length)
+    .trimEnd()
+    .split("\n")
+    .at(-1);
+  if (
+    !last?.startsWith("Error: thread/start: thread/start failed: ") ||
+    !last.endsWith(
+      "failed to prepare Windows sandbox: windows unelevated restricted-token sandbox cannot enforce deny-read restrictions directly; refusing to run unsandboxed (code -32603)",
+    )
+  )
+    return original;
+  return new DeepScanNonRetryableError(
+    'Ask your administrator to set up the elevated Codex Windows sandbox for this account (windows.sandbox = "elevated"). Keep the required read restrictions in place.\n' +
+      original.message,
+    { cause: original },
+  );
+}
+
 export function classifyCodexWorkerError(error: unknown): Error {
   // OS error codes alone do not establish a permanent failure, and SDK errors
   // can contain arbitrary command output. Leave both on the normal retry path

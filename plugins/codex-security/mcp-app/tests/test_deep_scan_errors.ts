@@ -4,6 +4,7 @@ import { importSource } from "./import-module.ts";
 
 const {
   classifyCodexWorkerError,
+  codexWorkerStartupError,
   codexWorkerTurnError,
   parentPolicyRefusal,
   DeepScanNonRetryableError,
@@ -19,6 +20,29 @@ test("only an explicit terminal classification survives a worker exception", () 
     Object.assign(new Error("spawn codex ENOENT"), { code: "ENOENT" }),
   ]) {
     assert.equal(classifyCodexWorkerError(original), original);
+  }
+});
+
+test("a Windows worker that cannot enforce deny-read stops at startup", () => {
+  const reason =
+    "failed to prepare Windows sandbox: windows unelevated restricted-token sandbox cannot enforce deny-read restrictions directly; refusing to run unsandboxed";
+  const prefix =
+    "Codex Exec exited with code 1: Reading prompt from stdin...\r\n";
+  const last = `Error: thread/start: thread/start failed: error creating thread: ${reason} (code -32603)`;
+  const failure = new Error(prefix + last + "\r\n");
+  const classified = codexWorkerStartupError(failure);
+  assert.ok(classified instanceof DeepScanNonRetryableError);
+  assert.ok(classified.message.includes('windows.sandbox = "elevated"'));
+  assert.ok(classified.message.endsWith(failure.message));
+  assert.equal(classified.cause, failure);
+  assert.equal(classifyCodexWorkerError(failure), failure);
+  for (const message of [
+    last,
+    prefix + reason,
+    prefix + last + "\nError: timeout",
+  ]) {
+    const unrelated = new Error(message);
+    assert.equal(codexWorkerStartupError(unrelated), unrelated);
   }
 });
 
