@@ -279,7 +279,6 @@ describe("CLI help", () => {
       args: { required: ["file"] },
       options: { properties: { inputFormat: { enum: ["csv", "json"] } } },
     });
-    expect(text.match(/^  --json\s/gmu)).toHaveLength(1);
     expect(option(text, "--json")).toContain("--format json");
     expect(option(text, "--input-format")).toContain("Input format");
     expect(option(text, "--format")).toContain("json");

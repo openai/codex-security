@@ -1,6 +1,36 @@
 import { Formatter } from "incur";
 import { estimateTokenCount, sliceByTokens } from "tokenx";
 import { asRecord } from "./record.js";
+import { formatSecurityPolicyText as escapeTerminalText } from "./security-policy.js";
+
+const controls = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/u;
+
+export function escapeReportOutput(
+  output: string,
+  format: string,
+  value?: unknown,
+): string {
+  if (format === "md") return escapeTerminalText(output, true);
+  if (format === "toon" && controls.test(output)) {
+    // Incur writes a selected string verbatim, including any quotes,
+    // delimiters and trailing newlines. Only quote the complete value.
+    if (typeof value === "string")
+      return '"' + escapeTerminalText(value.replace(/["\\]/gu, "\\$&")) + '"';
+    // TOON only decodes escapes in quoted strings. Skip strings that
+    // are already quoted and keep indentation and list markers outside.
+    output = output.replace(/"(?:[^"\\]|\\.)*"|[^":,\n]+/gu, (token) => {
+      if (token.startsWith('"') || !controls.test(token)) return token;
+      return token.replace(/^( *(?:- )?)(.*)$/su, '$1"$2"');
+    });
+    return output.replace(new RegExp(controls, "gu"), (character) =>
+      escapeTerminalText(character),
+    );
+  }
+  // JSON and YAML already quote and escape C0 controls.
+  return output.replace(/[\u007f-\u009f]/gu, (character) =>
+    escapeTerminalText(character),
+  );
+}
 
 export interface TokenView {
   count?: boolean;
@@ -8,51 +38,58 @@ export interface TokenView {
   offset?: number;
 }
 
-/** Apply a window to the serialized data. Keep failure details and pagination
- * metadata readable even when the caller requests a single token.
+/** Take a window of the formatted data, keeping failure details and pagination
+ * metadata outside the window. Full envelopes arrive as JSON in every format.
  */
-export function formatJsonTokenView(
+export function formatOutputView(
   response: string,
-  format: "json" | "jsonl",
+  format: Formatter.Format,
   fullOutput: boolean,
-  view: TokenView,
+  view?: TokenView,
+  report = false,
 ): string {
-  const envelope = fullOutput ? asRecord(JSON.parse(response)) : undefined;
+  const json = format === "json" || format === "jsonl";
+  const envelope =
+    fullOutput || !json ? asRecord(JSON.parse(response)) : undefined;
   const failed = envelope?.["ok"] === false;
-  if (failed && envelope["data"] == null) return response;
-  const text = envelope
-    ? Formatter.format(envelope["data"], format)
-    : response.replace(/\n$/u, "");
+  const serialize = (data: unknown) => {
+    const formatted = Formatter.format(data, format);
+    const text = report
+      ? escapeReportOutput(formatted, format, data)
+      : formatted;
+    return !text || text.endsWith("\n") ? text : text + "\n";
+  };
+  let data = envelope?.["data"];
+  // Keep the framework's optional notices alongside non-envelope results.
+  const cta = asRecord(envelope?.["meta"])?.["cta"];
+  if (cta && !fullOutput && !view?.count)
+    data = { ...(asRecord(data) ?? { data }), cta };
+  const complete = () =>
+    json ? response : serialize(fullOutput ? envelope : data);
+  if (!view || (failed && data == null && (json || !view.count)))
+    return complete();
+  const text = (envelope ? serialize(data) : response).replace(/\n$/u, "");
   const total = estimateTokenCount(text);
   if (view.count) {
-    if (!failed) return `${total}\n`;
+    if (!failed || !json) return `${total}\n`;
     const { data: _data, ...failure } = envelope;
-    return (
-      Formatter.format(
-        {
-          ...failure,
-          meta: { ...asRecord(failure["meta"]), tokenCount: total },
-        },
-        format,
-      ) + "\n"
-    );
+    return serialize({
+      ...failure,
+      meta: { ...asRecord(failure["meta"]), tokenCount: total },
+    });
   }
   const start = Math.min(view.offset ?? 0, total);
   const end = Math.min(start + (view.limit ?? total), total);
-  if (start === 0 && end === total) return response;
+  if (start === 0 && end === total) return complete();
   const page = `${sliceByTokens(text, start, end)}\n[truncated: showing tokens ${start}–${end} of ${total}]`;
-  if (!envelope) return JSON.stringify(page) + "\n";
-  return (
-    Formatter.format(
-      {
-        ...envelope,
-        data: page,
-        meta: {
-          ...asRecord(envelope["meta"]),
-          ...(start < end && end < total && { nextOffset: end }),
-        },
-      },
-      format,
-    ) + "\n"
-  );
+  if (!fullOutput || !envelope)
+    return (json ? JSON.stringify(page) : page) + "\n";
+  return serialize({
+    ...envelope,
+    data: page,
+    meta: {
+      ...asRecord(envelope["meta"]),
+      ...(start < end && end < total && { nextOffset: end }),
+    },
+  });
 }

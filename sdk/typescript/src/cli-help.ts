@@ -1,3 +1,4 @@
+import { cliOutputFormats } from "./cli-integrations.js";
 import { DEEP_SCAN_SETTINGS, DeepScanSettingsSchema } from "./scan-settings.js";
 
 type Row = { label: string; description: string };
@@ -220,7 +221,7 @@ function optionRow(row: Row, command: string): Row {
 function globalRows(
   rows: Row[],
   command: string,
-  choices: readonly string[],
+  dependencyReport: boolean,
 ): Row[] {
   const scan = command === "scan" || command === "scan import";
   const plainOutput = ["validate", "login", "logout", "export"].includes(
@@ -237,7 +238,8 @@ function globalRows(
     );
   });
   const formats = visible.find((row) => rowName(row) === "format");
-  if (formats) formats.label = `--format <${choices.join("|")}>`;
+  if (formats)
+    formats.label = `--format <${cliOutputFormats(dependencyReport, command).join("|")}>`;
   return visible.map((row) =>
     optionRow(
       row.label === "--help" ? { ...row, label: "-h, --help" } : row,
@@ -249,8 +251,8 @@ function globalRows(
 /** Present Incur's generated help without changing its routing or command output. */
 export function formatCliHelp(
   text: string,
-  choices: readonly string[],
   columns = 80,
+  dependencyReport = false,
 ): string | undefined {
   const header = text.match(
     /^(codex-security(?:@[^\s]+)?((?: [a-z][a-z-]*)*))(?: — ([^\n]*))?\n\nUsage: /u,
@@ -371,7 +373,7 @@ export function formatCliHelp(
       if (deprecated.length)
         sections.push(renderRows("Deprecated options", deprecated, width));
     } else if (title === "Global Options:") {
-      const rows = globalRows(parseRows(lines), command, choices);
+      const rows = globalRows(parseRows(lines), command, dependencyReport);
       if (command === "") {
         sections.push(
           ...groupedRows(rows, OUTPUT_GROUPS, "Agent options", width),
