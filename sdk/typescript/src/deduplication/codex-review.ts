@@ -282,7 +282,8 @@ export class CodexReviewRunner {
         codexSecurityStateDirectory(environment),
         "workbench.sqlite3",
       );
-      const privatePaths = new Set(
+      // A scoped "." keeps private paths literal even when they contain glob syntax.
+      const filesystem = Object.fromEntries(
         [
           environmentEntry(environment, "CODEX_HOME") ||
             join(homedir(), ".codex"),
@@ -295,11 +296,10 @@ export class CodexReviewRunner {
           `${stateDatabase}-wal`,
           `${stateDatabase}-shm`,
           directory,
-        ].map((path) => resolve(expandHome(path, environment))),
-      );
-      // A scoped "." keeps private paths literal even when they contain glob syntax.
-      const filesystem = Object.fromEntries(
-        [...privatePaths].map((path) => [path, { ".": "deny" }]),
+        ].map((path) => [
+          resolve(expandHome(path, environment)),
+          { ".": "deny" },
+        ]),
       );
       args.push(
         "--config",
