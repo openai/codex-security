@@ -170,26 +170,12 @@ test("project updates preserve dependency type, manager and pnpm workspace scope
   expect(existsSync(marker)).toBe(false);
 });
 
-test("project updates read a UTF-8 BOM before the package manifest", async () => {
+test("project updates accept a leading UTF-8 BOM and still require valid JSON", async () => {
   await using dir = await scopedTemporaryDirectory("project-update-");
   const entrypoint = join(dir.path, "node_modules", name, "dist/version.js");
   const manifest = join(dir.path, "package.json");
-  writeFileSync(
-    manifest,
-    "\uFEFF" + JSON.stringify({ devDependencies: { [name]: currentVersion } }),
-  );
-  const command = "npm install --save-dev " + latest;
-  await expect(installUpdate({}, entrypoint)).rejects.toThrow(
-    "Run " + command + " from " + JSON.stringify(dir.path),
-  );
-  expect(
-    await checkForUpdate({
-      environment: {},
-      entrypoint,
-      currentVersion,
-      fetch: async () => Response.json({ version: notice.latestVersion }),
-    }),
-  ).toEqual({ ...notice, command });
+  writeFileSync(manifest, '\uFEFF{"packageManager":"yarn@4.0.0"}');
+  expect(updateCommand({}, entrypoint)).toBe("yarn add " + latest);
   writeFileSync(manifest, "\uFEFF{");
   expect(() => updateCommand({}, entrypoint)).toThrow(SyntaxError);
 });

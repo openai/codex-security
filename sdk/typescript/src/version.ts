@@ -89,12 +89,8 @@ function resolveUpdate(
   let manifest: Record<string, unknown> | undefined;
   if (modules >= 0) {
     try {
-      manifest = JSON.parse(
-        readFileSync(join(directory, "package.json"), "utf8").replace(
-          /^\uFEFF/u,
-          "",
-        ),
-      );
+      const text = readFileSync(join(directory, "package.json"), "utf8");
+      manifest = JSON.parse(text.replace(/^\uFEFF/u, ""));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }

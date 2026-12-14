@@ -562,6 +562,23 @@ test("CSV uses vendor then CVSS severity only when the higher-priority column is
   ]);
 });
 
+test("Wiz checks only the selected primary URL for each JSON finding", () => {
+  const bad = "https://bad host/1";
+  const packages = parse([{ ...wizPackage, portalUrl: bad }]);
+  expect(packages.excluded).toMatchObject([{ position: 1 }]);
+  const result = parse(
+    envelope("iacFindings", [
+      { ...iac, portalUrl: bad },
+      { ...iac, id: "invalid", wizUrl: bad, portalUrl: iac.wizUrl },
+      { ...iac, id: "fallback", wizUrl: "", portalUrl: bad },
+    ]),
+  );
+  expect(result).toMatchObject({
+    findings: [{ evidence: { url: iac.wizUrl } }],
+    excluded: [{ position: 2 }, { position: 3 }],
+  });
+});
+
 test("an unrated Wiz vendor score takes precedence over severity in JSON", () => {
   const rows = [
     { ...wizPackage, vendorSeverity: "NONE" },
