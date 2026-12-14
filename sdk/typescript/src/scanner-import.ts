@@ -4,6 +4,7 @@ import { posix } from "node:path";
 import { promisify } from "node:util";
 import { gunzip } from "node:zlib";
 import validSemver from "semver/functions/valid.js";
+import { z } from "zod";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import type { ExternalFinding, ExternalFindings } from "./external-findings.js";
 import { REPORTABLE_SEVERITIES, SCAN_SEVERITIES } from "./scan-settings.js";
@@ -178,15 +179,13 @@ export function text(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value : null;
 }
 
+const awsTimestamp = z.iso.datetime({ offset: true });
+
 /** AWS APIs use epoch seconds and AWS CLI exports use timezone-qualified ISO dates. */
 export function awsTimestampSeconds(value: unknown): number {
   if (typeof value === "number") return value;
-  if (
-    typeof value === "string" &&
-    /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/u.test(value)
-  )
-    return Date.parse(value) / 1000;
-  return NaN;
+  const parsed = awsTimestamp.safeParse(value);
+  return parsed.success ? Date.parse(parsed.data) / 1000 : NaN;
 }
 
 function packageUrlName(ecosystem: string, parts: string[]) {

@@ -27,14 +27,15 @@ function collect(
 }
 
 test.each([
-  [403, "GitHub denied security advisory access"],
-  [404, "GitHub repository or security advisory was not found"],
+  [403, "GitHub denied security advisory access", {}],
+  [403, "rate limited", { "retry-after": "60" }],
+  [404, "GitHub repository or security advisory was not found", {}],
 ] as const)(
-  "reports advisory guidance for HTTP %i",
-  async (status, message) => {
-    await expect(collect(() => Response.json({}, { status }))).rejects.toThrow(
-      message,
-    );
+  "reports advisory guidance for HTTP %i (%s)",
+  async (status, message, headers) => {
+    await expect(
+      collect(() => Response.json({}, { status, headers })),
+    ).rejects.toThrow(message);
   },
 );
 
