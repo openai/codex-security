@@ -493,8 +493,17 @@ function extractDocx(path: string, bytes: Uint8Array): string {
     // Word stores drawing positions and relative sizes as character data.
     const appendCharacters = (value: string) => {
       const element = elements.at(-1);
-      if (!element?.layout && !element?.ignored && !element?.hidden)
-        append(value);
+      if (!element || element.layout || element.ignored || element.hidden)
+        return;
+      // Pretty-printing between runs must not split words or add blank lines.
+      if (
+        element.wordName &&
+        element.wordName !== "t" &&
+        element.wordName !== "instrText" &&
+        /^[ \t\r\n]+$/.test(value)
+      )
+        return;
+      append(value);
     };
     parser.on("text", (value) => appendCharacters(decodeXml(value)));
     parser.on("cdata", (value) =>
