@@ -307,7 +307,7 @@ export async function checkForUpdate({
       environment["CODEX_SECURITY_NPM_REGISTRY"] ??
       environment["npm_config_registry"] ??
       environment["NPM_CONFIG_REGISTRY"] ??
-      Object.entries(environment).find(
+      Object.entries(environment).findLast(
         ([key, value]) =>
           value !== undefined && key.toLowerCase() === "npm_config_registry",
       )?.[1] ??
