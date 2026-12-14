@@ -297,7 +297,6 @@ import {
   type JsonValue,
 } from "./config.js";
 import { formatUsd, type ScanCost, type ScanUsageMeasurement } from "./cost.js";
-import { batchScanBudget } from "./batch-cost.js";
 import {
   formatScanCost,
   formatScanCostTokens,
@@ -7180,17 +7179,13 @@ export async function main(
                       currentDirectory,
                       dependencies.environment,
                     );
+                    const budget = prompts.startResume(recipe);
                     const security = dependencies.createSecurity({
                       pluginPath: options.pluginPath,
                       pythonPath: options.python,
                       codexOverrides: recipe.codexOverrides,
                     });
                     try {
-                      const budget = batchScanBudget(
-                        prompts.maxTotalCostShareUsd,
-                        recipe,
-                      );
-                      prompts.onResume(budget.maxCostUsd);
                       return await security.run(recipe.repository!, {
                         ...pickScanSettings(recipe),
                         ...budget,

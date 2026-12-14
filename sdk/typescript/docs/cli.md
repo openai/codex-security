@@ -1865,7 +1865,9 @@ estimated limit among the pending repositories and their possible attempts for
 this invocation, including recovery. For example, a $12 limit with three pending
 repositories and `--max-attempts 2` reserves up to $2 per attempt. An earlier
 overrun reduces the remaining budget for queued attempts. In-flight work can
-exceed a limit. The total limit skips model-based matching and owner suggestions,
+exceed a limit. Recovery can register a completed scan even after the budget
+runs out. Resuming an active scan or starting a fresh attempt requires budget.
+The total limit skips model-based matching and owner suggestions,
 including during recovery. The CLI shows this notice when the first attempt
 starts. Reusing completed results leaves saved matches intact.
 
