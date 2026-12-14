@@ -7,7 +7,7 @@ For every reportable finding in `findings.json`, preserve the validated reasonin
 New drafts and imports use `codeEvidence`, `rootCause`, `attackPath.dataflow`, and `evidenceRefs`. Legacy aliases (`code_evidence`, `root_cause`, `dataFlow`, `data_flow`, and `evidence_refs`) are rejected on writes. Optional fields must match the current schema; invalid values are not silently repaired or removed. Historical sealed reports remain readable without changing their saved bytes.
 
 - Lead the title and `summary` with the user action and product impact.
-- Use `attackPath.summary` to briefly explain how to reproduce the issue.
+- Use `attackPath.summary` to describe the security boundary, the missing control, and the impact supported by the evidence. A source-reviewed finding can establish all three without a runtime reproduction.
 - Explain how the code causes that product behavior in `rootCause.summary`. Use plain language and avoid repetition.
 - Wrap RPC names, functions, types, fields, parameters, configuration keys, literal identifiers, and short expressions in single backticks. For example: `item/rename`, `itemId`, `title`, and `ItemStore.rename()`.
 - In finding prose, write numeric ranges with an en dash (`3–5`) or the word “to” (`3 to 5`).
@@ -18,7 +18,7 @@ New drafts and imports use `codeEvidence`, `rootCause`, `attackPath.dataflow`, a
 - Order `rootCause.evidenceRefs` from user input to outcome. Put an `expected_control` comparison after the vulnerable call-stack refs; it is supporting context, not a step in the vulnerable stack. Omit incidental helpers that do not carry the value or enforce the relevant boundary.
 - Do not use location-only filler such as "the root cause is tied to the broken control at path:line." The source table already records locations. Explain the violated invariant and show the code that violates it.
 - Validation must connect attacker-controlled input, the missing or bypassed control, and the security-relevant state change or sink. Do not replace that proof with a list of file names and line numbers.
-- Attack-path analysis must be concise. Record the realistic attacker boundary, the minimum trigger sequence, and the concrete outcome. Use code evidence for the important transitions instead of repeating the full validation narrative.
+- Attack-path analysis must be concise. Record the realistic attacker boundary, the access prerequisites supported by the evidence, and the concrete outcome. Use code evidence for the important transitions instead of repeating the full validation narrative.
 - Populate only evidence-backed fields. Omit unknown values instead of adding placeholders.
 
 ## Concise Workspace Projection
@@ -31,7 +31,7 @@ The finding detail view is a decision-focused projection of the canonical findin
 - severity rationale plus the specific evidence that would raise or lower the rating;
 - the minimal remediation invariant (`remediation`, a single string), plus `remediationTests` and `preventiveControls`, each an array of short strings with one regression test or preventive control per entry.
 
-Keep background exposition, alternate exploit research, full PoC instructions, representative command output, and long source walkthroughs in the detailed write-up. Do not copy them into canonical fields merely to make the workspace report longer. The workspace should stay self-contained enough to support triage while avoiding duplicated or speculative prose.
+Keep extended analysis and any evidence from an actual runtime validation in the detailed write-up. For source-only reviews, describe the limits of the evidence there. Do not copy them into canonical fields merely to make the workspace report longer. The workspace should stay self-contained enough to support triage while avoiding duplicated or speculative prose.
 
 The workspace **Evidence** section is an artifact navigator, not another source-proof section. When `writeup.reportPath` is present, the workbench lists that verified scan-local report plus regular files below its sibling `poc/` directory. The bounded list visits shallower files first so nested fixtures leave space for sibling reproduction scripts. Each row opens the exact file in the editor through a host-mediated Codex navigation request. Do not place artifact paths in root-cause prose or add an unvalidated artifact list to the canonical finding merely for display.
 
@@ -126,7 +126,7 @@ This fictional item service illustrates how several sections reference the same 
     ]
   },
   "attackPath": {
-    "summary": "An authenticated caller submits `item/rename` with another tenant's item identifier and a replacement title.",
+    "summary": "The authenticated rename route lacks a tenant ownership check, so the store can change another tenant's item title.",
     "dataflow": {
       "summary": "request body -> rename_fields() -> rename_item() -> ItemStore.rename() -> item_title()",
       "source": "caller-selected item identifier and title",

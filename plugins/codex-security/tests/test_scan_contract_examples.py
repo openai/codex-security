@@ -10,7 +10,7 @@ from typing import Any
 
 from jsonschema import Draft202012Validator, FormatChecker, SchemaError, ValidationError
 from referencing import Registry, Resource
-from workbench_test_support import saved_coverage
+from workbench_test_support import load_script, saved_coverage
 
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 EXAMPLE_DIR = PLUGIN_DIR / "examples" / "legacy-completed-scan"
@@ -60,6 +60,35 @@ class ScanContractExamplesTest(unittest.TestCase):
         for name in ("scan-manifest", "findings", "coverage"):
             with self.subTest(name=name):
                 schema_validator(name).validate(example(name))
+
+    def test_source_review_example_validates_and_renders_without_attack_steps(self) -> None:
+        guide = (PLUGIN_DIR / "references" / "finding-detail-fields.md").read_text(encoding="utf-8")
+        fields = json.loads(guide.split("```json\n", 1)[1].split("\n```", 1)[0])
+        draft = draft_example(example("findings"))
+        finding = {
+            **fields,
+            "ruleId": "missing-tenant-check",
+            "title": "Item rename lacks a tenant ownership check",
+            "severity": {"level": "medium"},
+            "confidence": {"level": "high", "rationale": "Direct source trace."},
+            "taxonomy": {"category": "authorization", "cwe": ["CWE-862"]},
+            "locations": [{"path": "example_service/items.py", "startLine": 7}],
+            "provenance": {"source": "local_plugin"},
+        }
+        draft["findings"] = [finding]
+        self.assertNotIn("steps", finding["attackPath"])
+        schema_validator("tools/scan-draft", "definitions/artifact-common").validate(draft)
+
+        report = load_script("report_projection").build_report_markdown(
+            example("scan-manifest"),
+            {"findings": [{**finding, "occurrenceId": "example-ownership"}]},
+            example("coverage"),
+        )
+        self.assertIn(finding["validation"]["method"], report)
+        self.assertIn(finding["validation"]["limitations"][0], report)
+        self.assertIn(finding["attackPath"]["reachability"]["outcome"], report)
+        self.assertIn(finding["remediation"], report)
+        self.assertNotIn("Attack steps:", report)
 
     def test_schemas_are_valid_draft_2020_12(self) -> None:
         for schema_path in sorted(SCHEMA_DIR.glob("*.schema.json")):
