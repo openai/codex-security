@@ -567,6 +567,7 @@ def _legacy_receipt_clocks(
     events: RolloutEvents,
     *,
     complete_coverage: bool,
+    parents: set[str],
 ) -> RolloutEvents | None:
     """Return native read times to keep, or None if the saved time is still needed."""
     # Earlier collectors left omitted writes unknown even on fully cached inputs.
@@ -602,6 +603,18 @@ def _legacy_receipt_clocks(
             for counts, observed in best.values()
             if observed == latest
         )
+        # An unchanged parent or sibling can already explain the saved
+        # time. Do not copy it to a worker with an earlier matching report.
+        if native_time:
+            at_saved_time = {
+                key: event.counts
+                for key, event in events.items()
+                if event.at is not None and _timestamp_ns(event.at) == _timestamp_ns(updated_at)
+            }
+            native_time = parents.isdisjoint(at_saved_time) and not any(
+                at_saved_time.get(f"thread:{thread}") == counts
+                for thread, (counts, _) in best.items()
+            )
         retained: RolloutEvents = {}
         for thread, (counts, observed) in best.items():
             key = f"thread:{thread}"

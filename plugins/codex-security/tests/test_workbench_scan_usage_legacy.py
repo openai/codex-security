@@ -121,20 +121,25 @@ def test_legacy_matching_receipt_does_not_date_a_first_rollout(deep, save_first,
 
 
 @pytest.mark.parametrize("save_first", [False, True])
-@pytest.mark.parametrize("sdk_delay, rollout_delay, first_reads", [(1, 2, 0), (2, 0, 140)])
-def test_legacy_complete_coverage_distinguishes_native_and_sdk_times(
-    deep, save_first, sdk_delay, rollout_delay, first_reads
-):
-    deep.write_parent_rollout([_token_event(deep.started_at, 100, writes=None)])
+@pytest.mark.parametrize("latest", ["sdk", "worker-b", "parent", "sibling"])
+def test_legacy_complete_coverage_dates_only_the_latest_rollout(deep, save_first, latest):
+    parent_at = deep.at(2) if latest == "parent" else deep.started_at
+    deep.write_parent_rollout([_token_event(parent_at, 100, writes=None)])
     deep.write_rollout(
         "worker-a", [_token_event(deep.started_at, 150, writes=None)], parent="scan-parent"
     )
     # A's explicit zero wins its tie. B's partial receipt cannot win its own.
-    deep.receipt("worker-a", _tokens(150, writes=0), delay=sdk_delay)
+    deep.receipt("worker-a", _tokens(150, writes=0), delay=2 if latest == "sdk" else 1)
+    worker_at = deep.at(2) if latest == "worker-b" else deep.started_at
     deep.write_rollout(
-        "worker-b", [_token_event(deep.at(rollout_delay), 150, writes=None)], parent="scan-parent"
+        "worker-b", [_token_event(worker_at, 150, writes=None)], parent="scan-parent"
     )
     deep.receipt("worker-b", _tokens(150, writes=None), attempt=2, delay=2)
+    if latest == "sibling":
+        deep.write_rollout(
+            "worker-c", [_token_event(deep.at(2), 150, writes=None)], parent="scan-parent"
+        )
+        deep.receipt("worker-c", _tokens(150, writes=None), attempt=3, delay=1)
     usage = deep.fail()["scan"]["usage"]
     assert usage["coverage"] == "complete"
     _save_runtime_usage(deep, usage)
@@ -148,10 +153,11 @@ def test_legacy_complete_coverage_distinguishes_native_and_sdk_times(
         parent_thread_id="scan-parent",
     )
     assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 0
+    first_reads = 0 if latest == "worker-b" else 140
     for delay, expected in [(1, first_reads), (3, 140)]:
         _append(path, _token_event(deep.at(delay), 150, cached_input_tokens=140, writes=None))
         retry = deep.fail()["scan"]["usage"]
-        assert retry["totalTokens"] == 400
+        assert retry["totalTokens"] == (550 if latest == "sibling" else 400)
         assert retry["cachedInputTokens"] == expected
 
 

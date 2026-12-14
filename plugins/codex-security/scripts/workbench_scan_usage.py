@@ -934,6 +934,7 @@ def collect_retry_usage(
             roles["workers"],
             updated_at,
             events,
+            parents=parents,
             # A later save may have replaced coverage without replacing the count.
             complete_coverage=(
                 previous.get("coverage") == "complete"
