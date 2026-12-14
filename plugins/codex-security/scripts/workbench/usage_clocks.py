@@ -697,27 +697,36 @@ def _legacy_receipt_clocks(
             }
             # The sole possible SDK winner could not have had a matching
             # native report then. A match now is a replacement.
-            if len(candidates) == 1:
-                (winner,) = candidates
+            winner = next(iter(candidates)) if len(candidates) == 1 else None
+            if winner is not None:
                 at_saved_time.pop(winner, None)
             date_earlier_match = parents.isdisjoint(at_saved_time) and not any(
                 at_saved_time.get(f"thread:{thread}") == counts
                 for thread, (counts, _) in best.items()
             )
-            # A parent can share the saved time with a different split of
-            # the reads. Require evidence of that split on an original worker.
-            if any(
-                (reported := at_saved_time.get(f"thread:{thread}")) is not None
-                and reported["cachedInputTokens"] != counts["cachedInputTokens"]
-                for thread, (counts, _) in best.items()
-            ):
-                replay = {**_empty_token_usage(), "threadCount": 0}
-                for thread in best:
-                    event = events.get(f"thread:{thread}")
-                    if event is not None:
-                        _add_token_usage(replay, event.counts)
-                        replay["threadCount"] += 1
-                keep_split = replay == workers
+            # Compare the workers as of the save. A later correction on one
+            # worker must not cancel a stale replay on another.
+            replay = {**_empty_token_usage(), "threadCount": 0}
+            different_split = False
+            for thread, (counts, _) in best.items():
+                key = f"thread:{thread}"
+                event = events.get(key)
+                if event is None:
+                    break
+                reported = event.counts
+                if event.at and _timestamp_ns(event.at) > _timestamp_ns(updated_at):
+                    if key not in legacy.snapshots:
+                        break
+                    reported = legacy.snapshots[key]
+                if (
+                    key != winner
+                    and (key in at_saved_time or key in legacy.snapshots)
+                    and _breakdown(reported) != _breakdown(counts)
+                ):
+                    different_split = True
+                _add_token_usage(replay, reported)
+                replay["threadCount"] += 1
+            keep_split = different_split and replay == workers
         retained: RolloutEvents = {}
         for thread, (counts, observed) in best.items():
             key = f"thread:{thread}"
@@ -747,12 +756,10 @@ def _legacy_receipt_clocks(
                         retained[key] = RolloutEvent(updated_at, counts)
                     continue
                 return None
-            # A higher write minimum fills in the saved read. An exact match
-            # can be the first native report if the SDK could have won.
-            if observed == latest and (
-                date_earlier_match
-                or event.counts["cacheWriteInputTokens"] > counts["cacheWriteInputTokens"]
-            ):
+            # When another rollout explains the saved time, filling in writes
+            # does not move this worker's earlier read to that time.
+            higher_minimum = event.counts["cacheWriteInputTokens"] > counts["cacheWriteInputTokens"]
+            if observed == latest and (date_earlier_match or (not native_time and higher_minimum)):
                 retained[key] = event.confirmed(updated_at, None)
         return retained
     return None

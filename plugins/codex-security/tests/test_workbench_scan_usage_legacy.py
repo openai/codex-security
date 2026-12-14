@@ -138,6 +138,7 @@ def test_legacy_matching_receipt_does_not_date_a_first_rollout(deep, save_first,
         "sibling",
         "sibling-repeat",
         "same-time",
+        "same-time-writes",
         "replaced-a",
         "fresh-a",
         "new-parent",
@@ -165,7 +166,8 @@ def test_legacy_complete_coverage_dates_only_the_latest_rollout(
         "worker-b", [_token_event(worker_at, 150, writes=None)], parent="scan-parent"
     )
     deep.receipt("worker-b", _tokens(150, writes=None), attempt=2, delay=2)
-    repeat = case in ("sibling-repeat", "same-time")
+    same_time = case in ("same-time", "same-time-writes")
+    repeat = case == "sibling-repeat" or same_time
     has_sibling = case == "sibling" or repeat
     if has_sibling:
         sibling = deep.write_rollout(
@@ -202,20 +204,67 @@ def test_legacy_complete_coverage_dates_only_the_latest_rollout(
                 "UPDATE scans SET continuation_thread_id = ? WHERE id = ?",
                 ("continuation", deep.scan_id),
             )
+    replay = [_token_event(deep.started_at, 150, writes=None)]
+    if case == "same-time-writes":
+        replay.insert(0, _token_event(deep.started_at, 100, writes=5))
     path = _rollout(
         deep.target.parent,
         "worker-b",
-        [_token_event(deep.started_at, 150, writes=None)],
+        replay,
         parent_thread_id="scan-parent",
     )
     if save_replay:
         assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == 0
-    first = deep.started_at if case == "same-time" else deep.at(1)
+    first = deep.started_at if same_time else deep.at(1)
     for at in (first, deep.at(4 if case == "fresh-a" else 3)):
         _append(path, _token_event(at, 150, cached_input_tokens=140, writes=None))
         retry = deep.fail()["scan"]["usage"]
         assert retry["totalTokens"] == parent_tokens + (450 if has_sibling else 300)
-        assert retry["cachedInputTokens"] == (140 if case == "same-time" or at > worker_at else 0)
+        assert retry["cachedInputTokens"] == (140 if same_time or at > worker_at else 0)
+        if case == "same-time-writes":
+            assert retry["cacheWriteInputTokens"] == 5
+
+
+@pytest.mark.parametrize("later_reads", [0, 50])
+@pytest.mark.parametrize("b_output", [0, 50])
+def test_legacy_retry_preserves_the_input_and_output_split(deep, b_output, later_reads):
+    deep.write_parent_rollout([_token_event(deep.started_at, 100, writes=None)])
+    deep.write_rollout(
+        "worker-a", [_token_event(deep.started_at, 150, writes=None)], parent="scan-parent"
+    )
+    deep.receipt("worker-a", _tokens(150, writes=0), delay=1)
+    # Both sources count 250 inputs and 50 outputs, but on opposite workers.
+    paths = {}
+    for attempt, (worker, output, at, delay) in enumerate(
+        [("worker-b", b_output, deep.started_at, 2), ("worker-c", 50 - b_output, deep.at(2), 1)],
+        start=2,
+    ):
+        paths[worker] = deep.write_rollout(
+            worker, [_token_event(at, 150 - output, output, writes=None)], parent="scan-parent"
+        )
+        deep.receipt(
+            worker, _tokens(100 + output, 50 - output, writes=None), attempt=attempt, delay=delay
+        )
+    _save_runtime_usage(deep, deep.fail()["scan"]["usage"])
+    if later_reads:
+        # A correction after the save doesn't change the original split.
+        _append(
+            paths["worker-c"],
+            _token_event(
+                deep.at(3),
+                100 + b_output,
+                50 - b_output,
+                cached_input_tokens=later_reads,
+                writes=None,
+            ),
+        )
+    for _ in range(2):
+        retry = deep.fail()["scan"]["usage"]
+        assert (retry["inputTokens"], retry["outputTokens"]) == (500, 50)
+        assert retry["cachedInputTokens"] == later_reads
+        counts = deep.stored_cost()["rolloutCounts"]
+        assert counts["thread:worker-b"]["outputTokens"] == b_output
+        assert counts["thread:worker-c"]["outputTokens"] == 50 - b_output
 
 
 @pytest.mark.parametrize("extra", [None, 0, 20])
@@ -292,11 +341,18 @@ def test_legacy_retry_keeps_the_native_split_when_worker_totals_match(deep, b_re
             assert deep.stored_cost()["rolloutTimes"]["thread:worker-c"] == deep.at(3).isoformat()
 
 
-@pytest.mark.parametrize("report", ["stale", "repeat", "correction", "matching-sibling"])
+@pytest.mark.parametrize(
+    "report", ["stale", "repeat", "correction", "matching-sibling", "offsetting-correction"]
+)
 @pytest.mark.parametrize("save_replay", [False, True])
 @pytest.mark.parametrize("delay", [1, 3])
 def test_legacy_retry_dates_each_worker_after_a_replay(deep, save_replay, delay, report):
-    deep.write_parent_rollout([_token_event(deep.started_at, 100, writes=None)])
+    sibling = report in ("matching-sibling", "offsetting-correction")
+    # A prior split between C and D must not let a later correction on C
+    # cancel a stale decrease on B.
+    d_reads = 20 if report == "offsetting-correction" else 0
+    parent_at = deep.at(2) if d_reads else deep.started_at
+    deep.write_parent_rollout([_token_event(parent_at, 100, writes=None)])
     deep.write_rollout(
         "worker-a", [_token_event(deep.started_at, 150, writes=None)], parent="scan-parent"
     )
@@ -308,12 +364,18 @@ def test_legacy_retry_dates_each_worker_after_a_replay(deep, save_replay, delay,
             [_token_event(deep.at(2), 150, cached_input_tokens=reads, writes=None)],
             parent="scan-parent",
         )
+        sdk_reads = d_reads if worker == "worker-c" else reads
         deep.receipt(
-            worker, _tokens(150, cached_input_tokens=reads, writes=None), attempt=attempt, delay=2
+            worker,
+            _tokens(150, cached_input_tokens=sdk_reads, writes=None),
+            attempt=attempt,
+            delay=2,
         )
-    if report == "matching-sibling":
+    if sibling:
         deep.write_rollout(
-            "worker-d", [_token_event(deep.at(2), 150, writes=None)], parent="scan-parent"
+            "worker-d",
+            [_token_event(deep.at(2), 150, cached_input_tokens=d_reads, writes=None)],
+            parent="scan-parent",
         )
         deep.receipt("worker-d", _tokens(150, writes=None), attempt=4, delay=2)
     _save_runtime_usage(deep, deep.fail()["scan"]["usage"])
@@ -326,7 +388,7 @@ def test_legacy_retry_dates_each_worker_after_a_replay(deep, save_replay, delay,
         [_token_event(deep.started_at, 150, writes=None)],
         parent_thread_id="scan-parent",
     )
-    corrected_reads = 140 if report in ("correction", "matching-sibling") else 0
+    corrected_reads = 140 if report == "correction" or sibling else 0
     if report != "stale":
         _append(
             paths["worker-c"],
@@ -339,7 +401,7 @@ def test_legacy_retry_dates_each_worker_after_a_replay(deep, save_replay, delay,
             [_token_event(deep.started_at, 150, cached_input_tokens=140, writes=None)],
             parent_thread_id="scan-parent",
         )
-    expected = 140 + corrected_reads
+    expected = 140 + d_reads + corrected_reads
     if save_replay:
         assert deep.fail()["scan"]["usage"]["cachedInputTokens"] == expected
     _append(
@@ -347,7 +409,7 @@ def test_legacy_retry_dates_each_worker_after_a_replay(deep, save_replay, delay,
     )
     for _ in range(2):
         retry = deep.fail()["scan"]["usage"]
-        assert retry["totalTokens"] == (700 if report == "matching-sibling" else 550)
+        assert retry["totalTokens"] == (700 if sibling else 550)
         assert retry["cachedInputTokens"] == expected
         counts = deep.stored_cost()["rolloutCounts"]
         assert counts["thread:worker-b"]["cachedInputTokens"] == 140
