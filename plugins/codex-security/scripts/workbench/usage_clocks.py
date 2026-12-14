@@ -568,16 +568,43 @@ class WorkerReceipt:
     writes_unreported: bool
 
 
+@dataclass
+class LegacyUsage:
+    """Evidence for the single timestamp saved by older workbenches."""
+
+    at: datetime | None
+    receipts: dict[str, WorkerReceipt] = field(default_factory=dict)
+    snapshots: dict[str, dict[str, int]] = field(default_factory=dict)
+
+
 def _legacy_receipt_clocks(
-    receipts: list[WorkerReceipt],
+    legacy: LegacyUsage,
+    stored: Mapping[str, Any],
     workers: Mapping[str, Any],
-    updated_at: str,
     events: RolloutEvents,
     *,
-    complete_coverage: bool,
     parents: set[str],
 ) -> RolloutEvents | None:
     """Return native read times to keep, or None if the saved time is still needed."""
+    previous = stored["usage"]
+    updated_at = previous["tokensUpdatedAt"]
+    attempts = set(
+        stored.get(
+            "tokenAttempts",
+            [key for key in previous.get("coverageScope", []) if key.startswith("worker-attempt:")],
+        )
+    )
+    if not attempts or not attempts.issubset(legacy.receipts):
+        return None
+    receipts = [legacy.receipts[key] for key in sorted(attempts)]
+    # A later save may have replaced coverage without replacing the count.
+    complete_coverage = (
+        previous.get("coverage") == "complete"
+        and "tokensObservedAt" not in previous
+        and stored.keys().isdisjoint(
+            {"tokenTimeMissing", "tokenRoles", "tokenThreadCount", "tokenScope"}
+        )
+    )
     # Earlier collectors left omitted writes unknown even on fully cached inputs.
     # Replay each rule across all attempts because the flag can change the winner.
     for original_flags in (False, True):
@@ -624,7 +651,13 @@ def _legacy_receipt_clocks(
             at_saved_time = {
                 key: event.counts
                 for key, event in events.items()
-                if event.at is not None and _timestamp_ns(event.at) == _timestamp_ns(updated_at)
+                # An identical repeat advances the read time. Its earlier
+                # snapshot still explains the saved count, unlike a correction.
+                if event.at is not None
+                and (
+                    _timestamp_ns(event.at) == _timestamp_ns(updated_at)
+                    or legacy.snapshots.get(key) == event.counts
+                )
             }
             # The sole possible SDK winner could not have had a matching
             # native report then. A match now is a replacement.

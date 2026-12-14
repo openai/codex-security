@@ -2405,6 +2405,41 @@ def test_worker_minimum_keeps_reset_rows_for_the_next_retry(deep, first, at, gap
         assert usage["cacheWriteInputTokensReported"] is False
 
 
+def test_worker_minimum_keeps_reset_rows_when_an_sdk_count_is_corrected(deep):
+    update = _save_worker_minimum_after_reset(deep)
+    deep.receipt("third", _tokens(150), delay=1)
+    update("worker", _reset_turns(deep, (1, 0), (7, 1)))
+    update("sibling", _partial_writes(deep, 10, 14))
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 21
+
+    deep.write_rollout(
+        "third",
+        [_token_event(deep.at(12), 150, cached_input_tokens=140, writes=0)],
+        parent="scan-parent",
+    )
+    # An older read on the first worker cannot undo the new worker's correction.
+    update(
+        "worker",
+        [
+            _token_event(deep.at(3), 100, writes=7),
+            _token_event(deep.at(4), 150, cached_input_tokens=1, writes=None),
+        ],
+    )
+    usage = deep.fail()["scan"]["usage"]
+    assert usage["cachedInputTokens"] == 140
+    assert usage["cacheWriteInputTokens"] == 21
+
+    # The seven-write minimum expires, but three writes before the reset survive.
+    update("worker", _reset_turns(deep, (1, 0), (10, 1)))
+    update("sibling", _partial_writes(deep, 12, 15))
+    for _ in range(2):
+        usage = deep.fail()["scan"]["usage"]
+        assert usage["totalTokens"] == 550
+        assert usage["cachedInputTokens"] == 140
+        assert usage["cacheWriteInputTokens"] == 19
+        assert usage["byRole"]["workers"]["cacheWriteInputTokens"] == 19
+
+
 @pytest.mark.parametrize("at, complete", [(7, True), (8, False)])
 @pytest.mark.parametrize("minimum", [7, 8])
 @pytest.mark.parametrize("split", [False, True])

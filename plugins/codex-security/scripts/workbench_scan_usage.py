@@ -23,6 +23,7 @@ from snapshot_sqlite import readonly_sqlite_uri
 from workbench.storage import archive_source_directory, worker_usage_directory
 from workbench.usage_clocks import (
     TOKEN_FIELDS,
+    LegacyUsage,
     RolloutEvent,
     RolloutEvents,
     RolloutUsage,
@@ -640,15 +641,16 @@ def collect_retry_usage(
     if "tokensUpdatedAt" not in previous or roles is None:
         return stored, collect_scan_usage_safely(connection, scan, **options), False
 
-    legacy = previous.get("source") == "codex_runtime" and not stored.get("rolloutTokenTime")
-    receipts: dict[str, WorkerReceipt] = {}
+    legacy = None
+    if previous.get("source") == "codex_runtime" and not stored.get("rolloutTokenTime"):
+        legacy = LegacyUsage(_timestamp(previous["tokensUpdatedAt"]))
     replaced: dict[str, str] = {}
     events = options.setdefault("rollout_events", {})
     parents: set[str] = set()
     current = collect_scan_usage_safely(
         connection,
         scan,
-        receipts_by_attempt=receipts if legacy else None,
+        legacy=legacy,
         replaced_rollouts=replaced,
         parent_threads=parents,
         **options,
@@ -723,6 +725,7 @@ def collect_retry_usage(
                 best,
                 write_times.get(key),
                 sdk_writes=key in write_times and write_times[key] is None,
+                counters=counters.get(key),
             )
         elif events[key].sdk_writes:
             event = replace(events[key], at=at)
@@ -931,28 +934,10 @@ def collect_retry_usage(
             previous.pop("tokensUpdatedAt")
         return stored, current, False
 
-    attempts = set(
-        stored.get(
-            "tokenAttempts",
-            [key for key in previous.get("coverageScope", []) if key.startswith("worker-attempt:")],
-        )
-    )
-    if legacy and attempts and attempts.issubset(receipts):
+    if legacy is not None:
         updated_at = previous["tokensUpdatedAt"]
         retained = _legacy_receipt_clocks(
-            [receipts[key] for key in sorted(attempts)],
-            roles["workers"],
-            updated_at,
-            events,
-            parents=parents & scope,
-            # A later save may have replaced coverage without replacing the count.
-            complete_coverage=(
-                previous.get("coverage") == "complete"
-                and "tokensObservedAt" not in previous
-                and stored.keys().isdisjoint(
-                    {"tokenTimeMissing", "tokenRoles", "tokenThreadCount", "tokenScope"}
-                )
-            ),
+            legacy, stored, roles["workers"], events, parents=parents & scope
         )
         if retained is not None:
             previous = previous.copy()
@@ -975,7 +960,7 @@ def collect_scan_usage(
     validation_thread_id: str | None = None,
     completed_at: str | None = None,
     completed_turn_id: str | None = None,
-    receipts_by_attempt: dict[str, WorkerReceipt] | None = None,
+    legacy: LegacyUsage | None = None,
     replaced_rollouts: dict[str, str] | None = None,
     parent_threads: set[str] | None = None,
     rollout_events: RolloutEvents | None = None,
@@ -1005,7 +990,7 @@ def collect_scan_usage(
         return _unavailable_usage("scan_window_unavailable")
 
     receipts, missing_receipts, receipt_scope = _worker_usage_receipts(
-        scan, started_at, stopped_at, warnings, receipts_by_attempt
+        scan, started_at, stopped_at, warnings, legacy.receipts if legacy else None
     )
     state_database = _codex_state_database()
     sessions: list[RolloutSession] = []
@@ -1057,6 +1042,7 @@ def collect_scan_usage(
         try:
             usage = _read_rollout_usage(
                 session,
+                legacy=legacy,
                 started_at=started_at,
                 completed_at=stopped_at,
                 completed_turn_id=completed_turn_id if session.thread_id == thread_id else None,
@@ -1685,6 +1671,7 @@ def _read_rollout_usage(
     completed_turn_id: str | None = None,
     is_scan_owner: bool = False,
     resume_owner: bool = False,
+    legacy: LegacyUsage | None = None,
 ) -> RolloutUsage:
     result = RolloutUsage(_empty_token_usage(), set(), None, {})
     total = result.tokens
@@ -1994,6 +1981,8 @@ def _read_rollout_usage(
                 continue
             if completed_turn_id is not None and current_turn_id == completed_turn_id:
                 completed_turn_measured = True
+            if legacy is not None and timestamp == legacy.at:
+                legacy.snapshots[f"thread:{session.thread_id}"] = snapshot
             result.record_snapshot(timestamp, snapshot, legacy_usage, delta, reset=reset)
             delta["totalTokens"] = delta["inputTokens"] + delta["outputTokens"]
             if delta["totalTokens"] <= 0 and not refines_classification:
