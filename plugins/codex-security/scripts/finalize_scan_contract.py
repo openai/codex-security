@@ -2821,6 +2821,11 @@ def build_sarif_projection(
     for warning in manifest["scan"].get("warnings", []):
         if warning not in messages:
             messages.append(warning)
+    if not execution_successful:
+        # Stopped scans report their concrete limitations as warnings.
+        for limitation in manifest["scan"].get("scope", {}).get("limitations", []):
+            if limitation not in messages:
+                messages.append(limitation)
     if not execution_successful or messages:
         run = sarif["runs"][0]
         run["invocations"] = [

@@ -261,6 +261,26 @@ def test_sarif_execution_status_and_warnings(sealed_scan, status, warnings, succ
     assert {file: file.read_bytes() for file in before} == before
 
 
+@pytest.mark.parametrize("status", ["completed", "interrupted"])
+def test_sarif_reports_scope_limitations_for_stopped_scans(sealed_scan, status):
+    path = sealed_scan / "scan-manifest.json"
+    manifest = json.loads(path.read_bytes())
+    manifest["scan"]["status"] = status
+    manifest["scan"].setdefault("scope", {})["limitations"] = [
+        "Discovery stopped before src/upload/."
+    ]
+    path.write_text(json.dumps(manifest))
+
+    run = FINALIZER.build_sarif_projection(sealed_scan)["runs"][0]
+    if status == "completed":
+        assert "invocations" not in run
+    else:
+        (invocation,) = run["invocations"]
+        assert invocation["toolExecutionNotifications"] == [
+            {"level": "warning", "message": {"text": "Discovery stopped before src/upload/."}}
+        ]
+
+
 def test_sarif_appends_unique_warnings_after_all_deferred_reasons(sealed_scan):
     coverage_path = sealed_scan / "coverage.json"
     coverage = json.loads(coverage_path.read_bytes())
