@@ -137,11 +137,10 @@ chosen authentication. Environment keys do not replace the saved login.
 The SDK uses `auth` on `run()`, `validate()`, and `preflight()`.
 
 For a scan using a custom native provider, `auto` and `api-key` use the
-environment variable declared by `model_providers.<id>.env_key`, including
-when a Codex file profile selects that provider. Set that variable before
-starting the scan. To use `--auth chatgpt`, select a provider configured for
-account authentication. A custom provider that requires its own key cannot
-honor that combination.
+variable named by `model_providers.<id>.env_key`. With `auto`, a dry run can
+list an unset variable in `authentication.source`. Add `--auth api-key` to
+`scan --dry-run` to require a value. Only a live request verifies the key.
+Use `--auth chatgpt` only with providers that support account authentication.
 
 Stored OpenAI credentials live in
 `$CODEX_SECURITY_STATE_DIR/codex-home`, or
@@ -298,9 +297,6 @@ comparisons, and deduplication preserve that selection. Relative helper paths an
 `auth.cwd` resolve from `CODEX_HOME` (default `~/.codex`). Comparisons and reviews
 also honor the selected command provider in that home's `config.toml`.
 
-Check `modelProvider` and `model` against the file profile with `--dry-run --json`.
-A missing file can select defaults. For an `env_key`, add `--auth api-key` to catch an unset key.
-
 For OrcaRouter, save this profile in `$CODEX_HOME/orcarouter.config.toml`
 (default `~/.codex/orcarouter.config.toml`), then run
 `codex-security scan . --codex 'profile="orcarouter"'`. Sign in to the 1Password CLI and
@@ -337,10 +333,6 @@ with `--model` or native configuration. A provider selected only by a native
 Codex profile file can use the default model. An explicit
 `--provider openai` selects OpenAI. Omit `--provider` to retain the configured
 provider.
-
-Save [Morse's Codex settings](https://trymorse.ai/inference/docs/tools/codex#set-up)
-in `$CODEX_HOME/morse.config.toml` and export `MORSE_API_KEY`.
-Run `codex-security scan . --codex 'profile="morse"' --auth api-key`.
 
 For Opper, save this profile in `$CODEX_HOME/opper.config.toml`
 (default `~/.codex/opper.config.toml`). Opper requires `web_search = "disabled"`.
