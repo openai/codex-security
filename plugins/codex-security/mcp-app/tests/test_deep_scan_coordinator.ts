@@ -16,6 +16,7 @@ import type {
 } from "../src/deep-scan/types.js";
 import { after, mock, test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 import {
   mkdir,
@@ -29,7 +30,6 @@ import path from "node:path";
 import { testDeepScanLifecycle } from "./deep_scan_lifecycle_cases.ts";
 import {
   DeepScanCoordinatorRegistry,
-  DeepScanNonRetryableError,
   WorkbenchDeepScanStore,
   DeepScanRemoteCoordinator,
   captureDrafts,
@@ -1416,17 +1416,20 @@ async function testRestartRestoresDispatchOrderAfterMixedResults(
 
 const usageLimit = "You’ve hit your usage limit. Try again later.";
 
-for (const notify of [false, true]) {
-  test(`a permanent sibling failure wins after a usage-limit stop (callback: ${notify})`, async () => {
+for (const source of ["callback", "exception", "parent"]) {
+  test(`a policy refusal beats a usage-limit stop (${source})`, async () => {
     const { fixture, store } = await coordinatorFixture({
       workers: 2,
       maxDiscoveryRuns: 2,
     });
     const siblingReady = Promise.withResolvers<void>();
-    const permanent = new DeepScanNonRetryableError(
-      "Unsupported worker configuration.",
+    const permanent = codexWorkerTurnError(
+      "The input was rejected by the content policy.",
     );
     const terminal = await runCoordinator(fixture, store, {
+      async readParentRefusal() {
+        return source === "parent" ? permanent.message : undefined;
+      },
       async run(request) {
         const { workerLabel } = await promptContext(request.promptPath);
         if (workerLabel === "discovery-0001") {
@@ -1435,13 +1438,10 @@ for (const notify of [false, true]) {
           request.onNonRetryableError?.(quota);
           throw quota;
         }
-        const stopped = Promise.withResolvers<void>();
-        request.signal.addEventListener("abort", () => stopped.resolve(), {
-          once: true,
-        });
         siblingReady.resolve();
-        await stopped.promise;
-        if (notify) request.onNonRetryableError?.(permanent);
+        await once(request.signal, "abort");
+        if (source === "parent") request.signal.throwIfAborted();
+        if (source === "callback") request.onNonRetryableError?.(permanent);
         throw permanent;
       },
     });
@@ -1471,42 +1471,36 @@ const submitReview: CodexWorkerExecutor["run"] = async ({
   return { threadId: randomUUID() };
 };
 
-for (const terminalFailure of [
-  "Your workspace is out of credits. Add credits to continue.",
-  "The input was rejected by the content policy.",
-]) {
-  test(`concurrent comparison failures keep the terminal error in either order: ${terminalFailure}`, async () => {
-    for (const errors of [
-      [usageLimit, terminalFailure],
-      [terminalFailure, usageLimit],
-    ]) {
-      const { fixture, store } = await coordinatorFixture({
-        workers: 3,
-        maxDiscoveryRuns: 3,
-      });
-      // Keep receipt I/O from reordering the two responses.
-      store.run.workerUsageDirectory = undefined;
-      const ready = Promise.withResolvers<void>();
-      let reviews = 0;
-      const executor: CodexWorkerExecutor = {
+for (const quotaFirst of [true, false]) {
+  test(`comparison policy refusals beat quota stops (quota first: ${quotaFirst})`, async () => {
+    const { fixture, store } = await coordinatorFixture({
+      workers: 3,
+      maxDiscoveryRuns: 3,
+    });
+    const policy = "The input was rejected by the content policy.";
+    const failures = quotaFirst ? [usageLimit, policy] : [policy, usageLimit];
+    const ready = Promise.withResolvers<void>();
+    // Keep receipt I/O from reordering the two concurrent responses.
+    store.run.workerUsageDirectory = undefined;
+    const terminal = await runCoordinator(
+      fixture,
+      store,
+      {
         run: submitReview,
         async compareFindings(_prompt, _cwd, _signal, schema) {
           if (!("reviews" in (schema.properties as object)))
             return JSON.stringify({ uncertain: [0, 1, 2], defects: [] });
-          const reason = errors[reviews++];
-          if (reviews === 2) ready.resolve();
+          const reason = failures.shift()!;
+          if (!failures.length) ready.resolve();
           await ready.promise;
           throw codexWorkerTurnError(reason);
         },
-      };
-      const terminal = await runCoordinator(fixture, store, executor, {
-        run: store.run,
-      });
-      assert.equal(reviews, 2);
-      assert.equal(terminal?.status, "failed");
-      assert.equal(terminal.error, terminalFailure);
-      assert.equal(store.iterations[0].workerIds.length, 3);
-    }
+      },
+      { run: store.run },
+    );
+    assert.equal(terminal?.status, "failed");
+    assert.equal(terminal.error, policy);
+    assert.equal(store.iterations[0].workerIds.length, 3);
   });
 }
 
@@ -1521,6 +1515,7 @@ for (const mode of [
       twoRunConfig({ workers: 2 }),
     );
     const { drafts, onComplete } = captureDrafts();
+    const expired = mode === "expired-quota";
     if (mode === "deadline") t.mock.timers.enable({ apis: ["setTimeout"] });
     let comparisons = 0;
     store.run.sdkOwnsCompletion = mode === "sdk-quota";
@@ -1529,10 +1524,7 @@ for (const mode of [
       run: submitReview,
       async compareFindings(_prompt, _cwd, signal) {
         comparisons++;
-        if (
-          mode === "expired-quota" ||
-          (mode !== "deadline" && comparisons === 1)
-        )
+        if (expired || (mode !== "deadline" && comparisons === 1))
           throw codexWorkerTurnError(usageLimit);
         if (mode === "deadline") t.mock.timers.tick(500);
         signal.throwIfAborted();
@@ -1554,7 +1546,7 @@ for (const mode of [
       onComplete,
       ...(mode === "deadline" && { discoveryTimeoutMs: 500 }),
     });
-    const resume = mode === "quota" || mode === "expired-quota";
+    const resume = mode === "quota" || expired;
     if (resume) {
       assert.equal(terminal?.status, "interrupted");
       assert.equal(store.iterations.length, 0);
@@ -1567,12 +1559,7 @@ for (const mode of [
       terminal = await runCoordinator(fixture, store, executor, {
         run: store.run,
         onComplete,
-        ...(mode === "expired-quota" && {
-          clock: {
-            ...immediateClock,
-            now: () => immediateClock.now() + 96 * 3600_000,
-          },
-        }),
+        ...(expired && { discoveryTimeoutMs: 0 }),
       });
     }
     assert.equal(comparisons, resume ? 2 : 1);
@@ -1587,10 +1574,10 @@ for (const mode of [
     const checkpoint = await readJson(store.iterations[0].resultPath);
     assert.equal(
       checkpoint.findings.length,
-      mode === "sdk-quota" || mode === "expired-quota" ? 2 : 1,
+      mode === "sdk-quota" || expired ? 2 : 1,
     );
     if (mode === "sdk-quota") assert.match(terminal.error ?? "", /usage limit/);
-    if (mode === "expired-quota") {
+    if (expired) {
       assert.equal(terminal.terminalReason, "capped");
       assert.equal(drafts[0].findings.length, 2);
       assert.match(
@@ -1601,49 +1588,27 @@ for (const mode of [
   });
 }
 
-for (const writes of [
-  ["lost reply"],
-  ["unavailable", "committed"],
-  ["unavailable", "lost reply"],
-  ["unavailable", "unavailable"],
-]) {
-  test(`reconciles a usage limit pause (${writes.join(" then ")})`, async (t) => {
+for (const committed of [false, true]) {
+  test(`a pause retry must confirm the durable state (committed: ${committed})`, async () => {
     const { fixture, store } = await coordinatorFixture();
-    // A replacement coordinator replays a worker's committed usage limit.
-    store.run.coordinatorGeneration = 2;
-    store.run.error = usageLimit;
-    const fail = store.fail.bind(store);
+    const persist = store.fail.bind(store);
     let attempts = 0;
     store.fail = async (...args) => {
-      const outcome = writes[attempts++];
-      if (outcome === "unavailable") throw new Error("workbench unavailable");
-      await fail(...args);
-      store.run.resumeAvailable = true;
-      if (outcome === "lost reply") throw new Error("lost response");
-      return store.get();
+      if (++attempts === 2 && committed) await persist(...args);
+      throw new Error("workbench unavailable");
     };
-    const onStopped = t.mock.fn(async () => {});
-    const executor = new FakeExecutor();
-    const result = runCoordinator(fixture, store, executor, {
-      run: store.run,
+    const result = runCoordinator(fixture, store, new FakeExecutor(), {
+      run: { ...store.run, error: usageLimit, coordinatorGeneration: 2 },
       threadId: "owner",
-      onStopped,
+      onStopped: async () => assert.fail("must not seal a pause"),
     });
-    if (writes.at(-1) === "unavailable") {
+    if (committed) assert.equal((await result)?.status, "interrupted");
+    else
       await assert.rejects(
         result,
         new RegExp(`${store.run.scanId}.*workbench unavailable`),
       );
-      assert.equal(store.run.status, "running");
-    } else {
-      const paused = await result;
-      assert.equal(paused?.status, "interrupted");
-      assert.equal(paused.resumeAvailable, true);
-      assert.equal(paused.error, usageLimit);
-    }
-    assert.equal(attempts, writes.length);
-    assert.equal(executor.discoveryCalls, 0);
-    assert.equal(onStopped.mock.callCount(), 0);
+    assert.equal(attempts, 2);
   });
 }
 

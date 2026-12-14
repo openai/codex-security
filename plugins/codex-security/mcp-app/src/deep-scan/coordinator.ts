@@ -191,7 +191,7 @@ export class DeepScanCoordinator {
   }
 
   get generation(): number | undefined {
-    return this.state.coordinatorGeneration;
+    return this.options.run.coordinatorGeneration;
   }
 
   snapshot(): DeepScanRunState {
@@ -433,6 +433,11 @@ export class DeepScanCoordinator {
         !supersedesUsageLimit(this.state, stop, error)
       )
         error = stop;
+      // The native parent may have refused while quota stopped discovery.
+      if (shouldPauseForUsageLimit(this.state, error)) {
+        const refusal = await this.options.executor.readParentRefusal?.();
+        if (refusal) error = new DeepScanNonRetryableError(refusal);
+      }
       const message = errorMessage(error);
       const persistedMessage = deepScanErrorMessage(error);
       if (!this.setupComplete && !this.state.error) {
@@ -442,20 +447,15 @@ export class DeepScanCoordinator {
       if (this.canceled || this.externallyFailed) return;
       const pause = shouldPauseForUsageLimit(this.state, error);
       try {
-        const failed = pause
-          ? await this.persistPause(persistedMessage)
-          : await this.options.store.fail(
-              this.state.scanId,
-              persistedMessage,
-              "failed",
-            );
+        const failed = await this.persistFailure(persistedMessage, pause);
         if (!failed || this.canceled || this.externallyFailed) return;
         this.state = failed;
         this.failurePersisted ||= this.state.status === "failed";
       } catch (persistError) {
         if (this.canceled || this.externallyFailed) return;
         if (
-          confirmedOwnershipChange(persistError, this.state.scanId) &&
+          (pause ||
+            confirmedOwnershipChange(persistError, this.state.scanId)) &&
           (await this.stopAfterOwnershipChange(
             this.options.threadId,
             persistError,
@@ -498,15 +498,6 @@ export class DeepScanCoordinator {
             this.logFailure("coordinator_terminal_state_read_failed", error);
           }
         } while (persistence !== this.cancellationPersistence?.promise);
-        if (
-          unconfirmedPause &&
-          current?.status === "interrupted" &&
-          current.resumeAvailable &&
-          current.coordinatorGeneration ===
-            this.options.run.coordinatorGeneration
-        ) {
-          this.state = current;
-        }
         if (current?.status === "failed" || current?.status === "canceled") {
           this.state = current;
           this.failurePersisted = current.status === "failed";
@@ -567,20 +558,18 @@ export class DeepScanCoordinator {
     }
   }
 
-  private async persistPause(message: string) {
+  private async persistFailure(message: string, pause: boolean) {
     const { store, threadId } = this.options;
     const { scanId } = this.state;
+    if (!pause) return store.fail(scanId, message, "failed");
     try {
       return await store.fail(scanId, message, "usage_limit");
     } catch (error) {
-      // A lost reply can hide a committed pause or a subsequent takeover.
+      // Replay only if a lost reply did not reveal a pause or a takeover.
       if (
-        this.canceled ||
-        (await this.stopAfterOwnershipChange(threadId, error))
+        !(await this.stopAfterOwnershipChange(threadId, error)) &&
+        !this.canceled
       )
-        return;
-      // Replay only the idempotent pause for this generation.
-      if (!this.canceled && !this.externallyFailed)
         return store.fail(scanId, message, "usage_limit");
     }
   }
@@ -1097,21 +1086,16 @@ export class DeepScanCoordinator {
     });
     // Wait for sibling cleanup before publishing a failure or starting another batch.
     const settled = await Promise.allSettled(scans);
-    for (const scan of settled) {
-      if (
-        scan.status === "rejected" &&
-        confirmedOwnershipChange(scan.reason, this.state.scanId)
-      )
-        throw scan.reason;
-    }
     const stop = this.abortController.signal.reason;
+    let permanent: Error | undefined;
     for (const scan of settled) {
-      if (
-        scan.status === "rejected" &&
-        supersedesUsageLimit(this.state, stop, scan.reason)
-      )
+      if (scan.status !== "rejected") continue;
+      if (confirmedOwnershipChange(scan.reason, this.state.scanId))
         throw scan.reason;
+      if (supersedesUsageLimit(this.state, stop, scan.reason))
+        permanent ??= scan.reason;
     }
+    if (permanent) throw permanent;
     return settled.map((scan) => {
       if (scan.status === "rejected") throw scan.reason;
       return scan.value;

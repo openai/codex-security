@@ -729,7 +729,8 @@ lifecycle(
   "a usage limit pauses discovery until the owner resumes by ID",
   async (fixture) => {
     await fixture.workerMode("quota");
-    const first = await fixture.connect(60_000);
+    await fixture.failNext("lose-reply:fail-deep-scan");
+    const first = await fixture.connect();
     const target = { targetPath: fixture.targetPath };
     const model = "gpt-5.6-sol";
     const later = {
@@ -744,11 +745,15 @@ lifecycle(
     assert.equal(pause.resumeAvailable, true);
     assert.equal((await fixture.deep(scanId)).completionSequence, 1);
     assert.equal((await fixture.scan(scanId)).reportAvailable, false);
+    const writes = (await fixture.helpers()).filter(
+      (c) => c.command === "fail-deep-scan",
+    );
+    assert.equal(writes.length, 1);
     await first.rpc.stop();
 
     await fixture.workerMode("wait");
-    const next = await fixture.connect(60_000);
-    const observer = await fixture.connect(lifecycleTimeoutMs * 2);
+    const next = await fixture.connect();
+    const other = await fixture.connect();
     const byTarget = await next.success(startTool, target, later);
     assert.equal(byTarget.resumeAvailable, true);
     const progress = await next.call(
@@ -757,34 +762,32 @@ lifecycle(
       later,
     );
     assert.match(toolError(progress), /Resume the paused Deep Scan/);
-    const beforeResume = (await fixture.helpers()).length;
-    const resume = await next.start({ scanId }, later);
-    next.detach(resume.id);
+    // Race two processes for the pause, then expire the winner's lease.
+    const clients = [next, other].map((server) => ({
+      server,
+      id: server.send(startTool, { scanId }, later),
+    }));
     const launches = await fixture.workers(3);
     checkWorker(fixture, launches[2], scanId, model, "high");
-    const resumeCalls = (await fixture.helpers()).slice(beforeResume);
-    assert.ok(
-      !resumeCalls.some((c) => c.command === "claim-deep-scan-coordinator"),
+    const observer = await waitFor("remote observer", () =>
+      clients.find(({ server }) => server.events("coordinator_joined").length),
     );
-    // The resumed coordinator still owns a running scan when its lease expires.
-    process.kill(next.rpc.pid!, "SIGSTOP");
+    const owner = clients.find((c) => c !== observer)!;
+    assert.equal(owner.server.events("coordinator_started").length, 1);
+    process.kill(owner.server.rpc.pid!, "SIGSTOP");
     let resumed;
     try {
-      const beforeJoin = (await fixture.helpers()).length;
-      const request = observer.send(startTool, { scanId }, later);
-      await waitFor("observer to read the live coordinator", async () =>
-        (await fixture.helpers())
-          .slice(beforeJoin)
-          .some((call) => call.command === "get-deep-scan"),
-      );
       await expireCoordinator(fixture, scanId);
       await fixture.workerMode("complete");
-      const response = await observer.rpc.waitForResponse(request);
+      const response = await observer.server.rpc.waitForResponse(
+        observer.id,
+        lifecycleTimeoutMs * 2,
+      );
       assertNoError(response);
       resumed = response.result.structuredContent;
     } finally {
-      process.kill(next.rpc.pid!, "SIGCONT");
-      await next.rpc.stop();
+      process.kill(owner.server.rpc.pid!, "SIGCONT");
+      await owner.server.rpc.stop();
     }
     assert.equal(resumed.scanId, scanId);
     assert.equal(resumed.completion.scan.reportAvailable, true);
@@ -792,7 +795,7 @@ lifecycle(
     const scan = await fixture.scan(scanId);
     assert.deepEqual(scan.findings, []);
     assert.match(
-      scan.warnings.join(" "),
+      resumed.completion.scan.warnings.join(" "),
       /Unfinished reviews saved checkpoints/,
     );
     const finished = await fixture.deep(scanId);
@@ -801,24 +804,6 @@ lifecycle(
     const workers = await fixture.starts();
     assert.equal(workers.length, 4);
     checkWorker(fixture, workers[3], scanId, model, "high");
-  },
-);
-
-lifecycle(
-  "a lost usage-limit pause reply returns the persisted interruption",
-  async (fixture) => {
-    await fixture.workerMode("quota");
-    await fixture.failNext("lose-reply:fail-deep-scan");
-    const client = await fixture.connect();
-    const pause = await client.success(startTool, {
-      targetPath: fixture.targetPath,
-    });
-    assert.equal(pause.status, "interrupted");
-    assert.equal(pause.resumeAvailable, true);
-    const calls = await fixture.helpers();
-    assert.equal(calls.filter((c) => c.command === "fail-deep-scan").length, 1);
-    assert.equal((await fixture.deep(pause.scanId)).status, "interrupted");
-    assert.equal((await fixture.starts()).length, 2);
   },
 );
 
@@ -1095,7 +1080,7 @@ async function createFixture(t: TestContext) {
   await mkdir(path.dirname(serverPath), { recursive: true });
   await writeFile(serverPath, serverBundle!);
 
-  async function connect(timeoutMs = lifecycleTimeoutMs) {
+  async function connect() {
     const rpc = startRpcServer(
       {
         command: process.execPath,
@@ -1103,7 +1088,7 @@ async function createFixture(t: TestContext) {
         cwd: pluginRoot,
         env,
       },
-      { component: "codex_security_deep_scan", timeoutMs },
+      { component: "codex_security_deep_scan", timeoutMs: lifecycleTimeoutMs },
     );
     servers.push(rpc);
     return initializeServer(rpc, sandbox);

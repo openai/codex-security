@@ -1103,10 +1103,11 @@ export function createCodexSecurityServer(): McpServer {
             turnId: securityScanTurnId(extra),
           });
           // Full findings and workspace history can exceed the host's tool-result limit.
-          const { progress, reportAvailable, usage, cost } =
+          const { progress, reportAvailable, usage, cost, warnings } =
             completion.scan as {
               progress: { status: string };
               reportAvailable: boolean;
+              warnings?: string[];
               usage?: JsonObject;
               cost?: { model: string; estimatedUsd: number };
             };
@@ -1122,6 +1123,7 @@ export function createCodexSecurityServer(): McpServer {
             scan: {
               progress: { status: progress.status },
               reportAvailable,
+              ...(warnings?.length && { warnings }),
               ...(usage && { usage: scanUsage }),
               ...(cost && {
                 cost: { model: cost.model, estimatedUsd: cost.estimatedUsd },

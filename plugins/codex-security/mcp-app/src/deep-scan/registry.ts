@@ -216,14 +216,11 @@ export async function startOrJoinDeepScanCoordinator(
       "Starting or joining a Deep Scan requires its owning Codex thread.",
     );
   }
-  const claim = await input.options.store.claimCoordinator(
-    {
-      scanId: input.run.scanId,
-      threadId,
-      handoffClaimToken: input.options.handoffClaimToken,
-    },
-    input.run,
-  );
+  const claim = await input.options.store.claimCoordinator({
+    scanId: input.run.scanId,
+    threadId,
+    handoffClaimToken: input.options.handoffClaimToken,
+  });
   if (!claim.acquired) {
     return {
       coordinator: new DeepScanRemoteCoordinator({

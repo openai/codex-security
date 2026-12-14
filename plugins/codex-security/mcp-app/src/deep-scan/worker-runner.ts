@@ -410,12 +410,10 @@ export class DeepScanWorkerRunner {
         if (confirmedOwnershipChange(error, run.scanId)) throw error;
         if (terminalFailure) return terminalFailure;
         const normalized = asError(error);
-        const supersedesPause = supersedesUsageLimit(
-          run,
-          signal.reason,
-          normalized,
-        );
-        if (signal.aborted && !supersedesPause)
+        if (
+          signal.aborted &&
+          !supersedesUsageLimit(run, signal.reason, normalized)
+        )
           return await cancel(activeThreadId);
         const retryable = !(normalized instanceof DeepScanNonRetryableError);
         if (!retryable || attempt === maximumAttempts) {
@@ -427,7 +425,7 @@ export class DeepScanWorkerRunner {
           await this.options.store.updateWorker({
             ...baseMutation,
             status: replaceableFailureKind ? "canceled" : "failed",
-            ...(supersedesPause ? { terminalFailure: true } : {}),
+            terminalFailure: !retryable,
             error: deepScanErrorMessage(
               replaceableFailureKind
                 ? new Error(

@@ -72,9 +72,7 @@ def deep_scan_error(run: sqlite3.Row) -> str | None:
 
 
 def _is_usage_limit_failure(message: str | None) -> bool:
-    if message is None:
-        return False
-    reason = message.removeprefix("Error running remote compact task: ")
+    reason = (message or "").removeprefix("Error running remote compact task: ")
     # Match the resumable subscription messages handled by codexWorkerTurnError.
     return reason.startswith(("You’ve hit your usage limit.", "You’ve hit your usage limit for "))
 
@@ -807,14 +805,11 @@ def begin_deep_scan_for_scan(
             "SELECT 1 FROM deep_scan_runs WHERE scan_id = ?", (scan_id,)
         ).fetchone():
             return deep_scan_result(connection, scan_id, start_disposition="joined")
-        model = optional_text(args.model, maximum=200)
-        reasoning_effort = args.reasoning_effort
-        if model is not None or reasoning_effort is not None:
-            connection.execute(
-                "UPDATE scans SET model = COALESCE(?, model), "
-                "reasoning_effort = COALESCE(?, reasoning_effort) WHERE id = ?",
-                (model, reasoning_effort, scan_id),
-            )
+        connection.execute(
+            "UPDATE scans SET model = COALESCE(?, model), "
+            "reasoning_effort = COALESCE(?, reasoning_effort) WHERE id = ?",
+            (optional_text(args.model, maximum=200), args.reasoning_effort, scan_id),
+        )
         connection.execute(
             "UPDATE workspaces SET deep_scan_config_json = ? WHERE id = ? AND deep_scan_config_json IS NULL",
             (json.dumps(configuration), workspace["id"]),
@@ -1100,8 +1095,6 @@ def claim_deep_scan_coordinator_locked(
         run = require_deep_scan_run(connection, scan_id)
         generation = run["coordinator_generation"] + 1
         timestamp = dependencies().now()
-        if resume is None:
-            require_running_deep_scan(run, scan)
         if resume is not None:
             require_scan_checkout_owner(connection, scan)
             if run["coordinator_generation"] != resume or not resumable_interruption(
@@ -1117,19 +1110,21 @@ def claim_deep_scan_coordinator_locked(
                 (scan_id,),
             )
             disposition = "adopted"
-        elif args.coordinator_generation is not None:
-            require_current_coordinator(run, args)
-            generation = args.coordinator_generation
-            disposition = "claimed"
-        elif coordinator_lease_is_live(connection, run, scan, timestamp):
-            connection.commit()
-            return {
-                **deep_scan_result(connection, scan_id),
-                "coordinatorDisposition": "observing",
-            }
         else:
-            adopted = run["coordinator_generation"] > 1 or run["phase"] != "setup"
-            disposition = "adopted" if adopted else "claimed"
+            require_running_deep_scan(run, scan)
+            if args.coordinator_generation is not None:
+                require_current_coordinator(run, args)
+                generation = args.coordinator_generation
+                disposition = "claimed"
+            elif coordinator_lease_is_live(connection, run, scan, timestamp):
+                connection.commit()
+                return {
+                    **deep_scan_result(connection, scan_id),
+                    "coordinatorDisposition": "observing",
+                }
+            else:
+                adopted = run["coordinator_generation"] > 1 or run["phase"] != "setup"
+                disposition = "adopted" if adopted else "claimed"
 
         if disposition == "adopted":
             recover_expired_coordinator(connection, run, timestamp)
@@ -1897,7 +1892,10 @@ def fail_deep_scan_locked(
             raise SystemExit("Only a running Deep Scan can be failed or interrupted.")
         # Cleanup can report a later error after a worker committed the terminal cause.
         if run["status"] == "running" and run["error_message"] is not None:
-            message = run["error_message"]
+            if pause or not (
+                can_pause_for_quota(scan) and _is_usage_limit_failure(run["error_message"])
+            ):
+                message = run["error_message"]
         if run["manifest_path"] not in {None, manifest_path}:
             raise SystemExit("Deep Scan coordinator manifest path is immutable.")
         if args.staged_manifest_path and manifest_path:
@@ -1920,14 +1918,16 @@ def fail_deep_scan_locked(
             (terminal_status, phase, message, manifest_path, ended, timestamp, scan_id),
         )
         if pause:
-            # Retain accepted results and mark unfinished attempts for lease recovery.
+            # Concurrent workers can report different limits. A single matching
+            # message would leave other quota failures charged on resume.
+            connection.create_function("is_usage_limit", 1, _is_usage_limit_failure)
             connection.execute(
                 "UPDATE deep_scan_workers SET status = 'canceled', "
                 "error_message = 'coordinator_shutdown: ' || COALESCE(error_message, ?), "
                 "completed_at = ?, updated_at = ? WHERE scan_id = ? "
                 "AND (status IN ('queued', 'running') "
-                "OR (status = 'failed' AND error_message = ?))",
-                (message, timestamp, timestamp, scan_id, message),
+                "OR (status = 'failed' AND is_usage_limit(error_message)))",
+                (message, timestamp, timestamp, scan_id),
             )
             connection.execute("UPDATE scans SET updated_at = ? WHERE id = ?", (timestamp, scan_id))
             connection.commit()

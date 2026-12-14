@@ -263,7 +263,7 @@ class DeepScan:
     def db(self):
         return sqlite3.connect(self.state_dir / "workbench.sqlite3")
 
-    def pause_for_quota(self, message, generation=None):
+    def pause_for_quota(self, message="You’ve hit your usage limit.", generation=None):
         args = () if generation is None else ("--coordinator-generation", str(generation))
         return self.command(
             "fail-deep-scan", "--deep-status", "usage_limit", "--message", message, *args
@@ -869,8 +869,8 @@ def test_worker_failure_diagnostic_survives_coordinator_adoption(
 
 
 @pytest.mark.cross_platform
-@pytest.mark.parametrize("quota_first", [False, True])
-def test_adoption_keeps_permanent_failure_when_a_sibling_hits_quota(tmp_path, quota_first):
+@pytest.mark.parametrize("mode", ["quota_first", "policy_first", "both_quota"])
+def test_adoption_preserves_policy_failure_and_refunds_quota_workers(tmp_path, mode):
     deep = start_target_scan(tmp_path)
     generation = deep.claim()["deepScan"]["coordinatorGeneration"]
     workers = [
@@ -878,8 +878,12 @@ def test_adoption_keeps_permanent_failure_when_a_sibling_hits_quota(tmp_path, qu
         for name in ("first", "second")
     ]
     usage_limit = "You’ve hit your usage limit. Try again later."
-    permanent = "Unsupported worker configuration."
-    failures = [usage_limit, permanent] if quota_first else [permanent, usage_limit]
+    permanent = "The input was rejected by the content policy."
+    failures = {
+        "quota_first": [usage_limit, permanent],
+        "policy_first": [permanent, usage_limit],
+        "both_quota": [usage_limit, "You’ve hit your usage limit for this model."],
+    }[mode]
     for worker, message in zip(workers, failures):
         deep.upsert_worker(
             worker,
@@ -891,10 +895,14 @@ def test_adoption_keeps_permanent_failure_when_a_sibling_hits_quota(tmp_path, qu
 
     deep.expire()
     adopted = deep.claim()["deepScan"]
-    assert adopted["error"] == permanent
     final = deep.pause_for_quota(usage_limit, adopted["coordinatorGeneration"])
-    assert (final["status"], final["error"]) == ("failed", permanent)
-    assert not final.get("resumeAvailable")
+    if mode == "both_quota":
+        assert final["resumeAvailable"]
+        assert deep.resume()["deepScan"]["dispatchedCount"] == 0
+    else:
+        assert adopted["error"] == permanent
+        assert (final["status"], final["error"]) == ("failed", permanent)
+        assert not final.get("resumeAvailable")
 
 
 @pytest.mark.cross_platform
@@ -1964,8 +1972,8 @@ def test_repeated_usage_limit_refunds_only_unfinished_attempts(tmp_path):
     deep.dispatch_discovery_worker("accepted", coordinator_generation=generation)
     for name in ("first", "second"):
         deep.dispatch_discovery_worker(name, succeed=False, coordinator_generation=generation)
-        paused = deep.pause_for_quota("usage limit", generation)
-        assert deep.pause_for_quota("usage limit", generation) == paused
+        paused = deep.pause_for_quota(generation=generation)
+        assert deep.pause_for_quota(generation=generation) == paused
         assert paused["resumeAvailable"]
         reject("Only a running Deep Scan", deep.claim, "--coordinator-generation", str(generation))
         assert deep.command("complete-scan", "--thread-id", "thread-deep-scan", check=False)[
@@ -1980,7 +1988,7 @@ def test_repeated_usage_limit_refunds_only_unfinished_attempts(tmp_path):
 @pytest.mark.cross_platform
 def test_quota_resume_requires_consent_only_for_running_scans(tmp_path):
     first = start_target_scan(tmp_path)
-    paused = first.pause_for_quota("usage limit")
+    paused = first.pause_for_quota()
     second = target_request(tmp_path)(thread_id="second")["deepScan"]["scanId"]
 
     pending = first.resume()
@@ -1993,21 +2001,10 @@ def test_quota_resume_requires_consent_only_for_running_scans(tmp_path):
 
 
 @pytest.mark.cross_platform
-def test_changed_target_blocks_quota_resume_and_still_allows_cancel(tmp_path):
-    deep = start_target_scan(tmp_path)
-    paused = deep.pause_for_quota("usage limit")
-    (tmp_path / "target" / "changed.py").write_text("print('changed')\n")
-    reject("checkout revision or contents changed", deep.resume)
-    assert deep.read() == paused
-    deep.command("cancel-scan", "--thread-id", "thread-deep-scan")
-    assert deep.read()["status"] == "canceled"
-
-
-@pytest.mark.cross_platform
 def test_paused_deep_scan_rejects_drafts_until_resumed(tmp_path):
     deep = start_target_scan(tmp_path)
     generation = deep.claim()["deepScan"]["coordinatorGeneration"]
-    paused = deep.pause_for_quota("usage limit", generation)
+    paused = deep.pause_for_quota(generation=generation)
     draft = make_draft_contract(
         deep.directory, tmp_path / "target", coverage_mode="deep_repository"
     )
@@ -2029,16 +2026,20 @@ def test_paused_deep_scan_rejects_drafts_until_resumed(tmp_path):
 
 
 @pytest.mark.cross_platform
-@pytest.mark.parametrize("flag", ["assume-unchanged", "skip-worktree"])
-def test_quota_resume_checks_changes_hidden_by_git(tmp_path, flag):
+@pytest.mark.parametrize("flag", [None, "assume-unchanged", "skip-worktree"])
+def test_changed_target_blocks_quota_resume_and_still_allows_cancel(tmp_path, flag):
     target = tmp_path / "target"
-    initialize_git_repository(target)
+    if flag:
+        initialize_git_repository(target)
     deep = start_target_scan(tmp_path)
-    paused = deep.pause_for_quota("usage limit")
-    git_in(target, "update-index", f"--{flag}", "README.md")
+    paused = deep.pause_for_quota()
+    if flag:
+        git_in(target, "update-index", f"--{flag}", "README.md")
     (target / "README.md").write_text("changed while paused\n")
     reject("changed", deep.resume)
     assert deep.read() == paused
+    deep.command("cancel-scan", "--thread-id", "thread-deep-scan")
+    assert deep.read()["status"] == "canceled"
 
 
 @pytest.mark.parametrize("during_wait", ["new_pause", "edit"])
@@ -2076,3 +2077,24 @@ def test_quota_resume_rechecks_after_waiting_for_completion_lock(
     assert result["startDisposition"] == "joined"
     assert result["deepScan"]["status"] == "interrupted"
     assert result["deepScan"]["error"] == "second interruption"
+
+
+@pytest.mark.cross_platform
+def test_quota_pause_is_visible_in_scan_progress_and_history(tmp_path: Path) -> None:
+    deep = start_target_scan(tmp_path)
+
+    def check(paused):
+        scan = deep.command("get-scan")["scan"]
+        (summary,) = run_workbench(deep.state_dir, "list-scans")["scans"]
+        assert scan["scanId"] == summary["scanId"] == deep.id
+        assert deep.command("get-scan", "--progress-only")["scan"]["progress"] == scan["progress"]
+        for progress in (scan["progress"], summary["progress"]):
+            assert progress["status"] == "running"
+            assert progress.get("resumeAvailable", False) is paused
+            assert progress.get("pauseReason") == ("usage_limit" if paused else None)
+
+    check(False)
+    deep.pause_for_quota()
+    check(True)
+    deep.resume()
+    check(False)

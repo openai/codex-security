@@ -162,29 +162,25 @@ test("a failed write releases queued progress and begin calls with the original 
 });
 
 test("only the adopting continuation can use the lease returned by begin, once", async () => {
-  const calls: string[] = [];
+  let claims = 0;
   const store = new WorkbenchDeepScanStore(async ([command]: string[]) => {
-    calls.push(command);
+    if (command === "claim-deep-scan-coordinator") claims++;
     return {
       ...state({ coordinatorGeneration: 3 }),
       startDisposition: "joined",
-      coordinatorDisposition:
-        command === "begin-deep-scan" ? "adopted" : "claimed",
+      coordinatorDisposition: "adopted",
     };
   });
   const run = await store.begin(begin);
   for (const other of [{ threadId: "other" }, { handoffClaimToken: "other" }])
     await assert.rejects(
-      store.claimCoordinator({ ...lease, ...other }, run),
+      store.claimCoordinator({ ...lease, ...other }),
       /another continuation/,
     );
-  assert.deepEqual(await store.claimCoordinator(lease, run), {
-    run,
-    acquired: true,
-  });
-  assert.deepEqual(calls, ["begin-deep-scan"]);
-  await store.claimCoordinator(lease, run);
-  assert.deepEqual(calls, ["begin-deep-scan", "claim-deep-scan-coordinator"]);
+  assert.equal((await store.claimCoordinator(lease)).run, run);
+  assert.equal(claims, 0);
+  await store.claimCoordinator(lease);
+  assert.equal(claims, 1);
 });
 
 test(

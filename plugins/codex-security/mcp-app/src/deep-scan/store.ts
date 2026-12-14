@@ -201,8 +201,7 @@ export class WorkbenchDeepScanStore {
       Array.isArray(result.otherRunningDeepScans)
     )
       throw new ConcurrentDeepScanConfirmation(result.otherRunningDeepScans);
-    const run: DeepScanRunState & { validationNotice?: string } =
-      parseDeepScan(result);
+    const run = parseDeepScan(result);
     const startDisposition = result.startDisposition;
     if (startDisposition !== "created" && startDisposition !== "joined") {
       throw new Error(
@@ -230,7 +229,7 @@ export class WorkbenchDeepScanStore {
               mode: "deep",
             },
       );
-      if (validationNotice) run.validationNotice = validationNotice;
+      if (validationNotice) return { ...run, validationNotice };
     }
     return run;
   }
@@ -256,15 +255,13 @@ export class WorkbenchDeepScanStore {
 
   async claimCoordinator(
     input: DeepScanCoordinatorLeaseInput,
-    begun?: DeepScanRunState,
   ): Promise<DeepScanCoordinatorClaim> {
     const lease = this.coordinatorLeases.get(input.scanId);
-    // Resuming a paused scan already acquired the lease in begin-deep-scan.
-    // Only that invocation can consume it. Observers still claim through SQLite.
-    if (lease?.adoptedAtBegin && lease.run === begun) {
+    // Each invocation has its own store. Only the resuming owner has a lease here.
+    if (lease?.adoptedAtBegin) {
       requireSameContinuation(lease.input, input);
       lease.adoptedAtBegin = false;
-      return { run: begun, acquired: true };
+      return { run: lease.run, acquired: true };
     }
     const result = await this.enqueueWrite(
       workbenchArgs("claim-deep-scan-coordinator", {
@@ -452,9 +449,9 @@ export class WorkbenchDeepScanStore {
         scanId: input.scanId,
         coordinatorGeneration: this.coordinatorGeneration(input.scanId),
         claimToken: input.handoffClaimToken || undefined,
-        phase: input.phase || undefined,
         model: input.model,
         reasoningEffort: input.reasoningEffort,
+        phase: input.phase || undefined,
         deepReviewPass: input.deepReviewPass,
         reviewItemsTotal: input.reviewItemsTotal,
         reviewItemsCompleted: input.reviewItemsCompleted,
