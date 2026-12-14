@@ -19,10 +19,13 @@ import { UNSUPPORTED_GIT_ENVIRONMENT } from "./targets.js";
 export async function installManagedHook(
   hook: string,
   command: string,
+  previousCommand: string,
   threshold: FailureSeverity,
 ): Promise<void> {
   const header = "#!/bin/sh\nset -eu\n";
-  const unset = `unset ${[...UNSUPPORTED_GIT_ENVIRONMENT].join(" ")}\n`;
+  const variables = [...UNSUPPORTED_GIT_ENVIRONMENT];
+  const previousUnset = `unset ${variables.join(" ")}\n`;
+  const unset = `unset ${variables.filter((name) => name !== "GIT_INDEX_FILE").join(" ")}\n`;
   const scan = (launcher: string, level: FailureSeverity) =>
     `exec ${launcher} scan . --working-tree --fail-on-severity ${level}\n`;
   const contents = header + unset + scan(command, threshold);
@@ -37,10 +40,13 @@ export async function installManagedHook(
     new Error(`A pre-commit hook already exists at ${hook}.`);
   const templates = REPORTABLE_SEVERITIES.flatMap((level) => [
     header + unset + scan(command, level),
+    header + previousUnset + scan(command, level),
+    header + previousUnset + scan(previousCommand, level),
+    header + unset + scan(previousCommand, level),
     header +
       "unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE\n" +
-      scan(command, level),
-    header + scan(command, level),
+      scan(previousCommand, level),
+    header + scan(previousCommand, level),
     header + scan("npx --no-install codex-security", level),
   ]);
   const selected = await lstat(hook, { bigint: true });

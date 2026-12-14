@@ -1,11 +1,14 @@
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
-import { test } from "bun:test";
+import { expect, test } from "bun:test";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { useTestPython } from "./support/python.js";
 import { execNodePython } from "./support/python-probe.js";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 const python = useTestPython();
+const scripts = join(PLUGIN_ROOT, "scripts");
 const fixture = fileURLToPath(
   new URL("./fixtures/source_scopes.py", import.meta.url),
 );
@@ -33,7 +36,6 @@ const scenarios = {
     "rejects links and reparse points as filesystem alias evidence",
   worktrees:
     "keeps subdirectory and linked-worktree targets bound to their selected tree",
-  migration: "preserves legacy scans and separately owned migration history",
 };
 const writers = ["workspace", "prompt", "headless", "deep", "cli"].map(
   (writer) =>
@@ -43,16 +45,66 @@ const writers = ["workspace", "prompt", "headless", "deep", "cli"].map(
     ] as const,
 );
 
-for (const [scenario, name] of [...Object.entries(scenarios), ...writers]) {
-  test(
-    name,
-    () => {
-      execNodePython(
-        python()!,
-        [fixture, join(PLUGIN_ROOT, "scripts"), scenario],
-        process.env,
-      );
-    },
-    timeout,
-  );
+function runFixture(...args: string[]) {
+  execNodePython(python()!, [fixture, scripts, ...args], process.env);
 }
+
+for (const [scenario, name] of [...Object.entries(scenarios), ...writers]) {
+  test(name, () => runFixture(scenario), timeout);
+}
+
+test(
+  "source-scope upgrade rolls back conflicting history and preserves version-42 scans",
+  async () => {
+    await using root = await scopedTemporaryDirectory("source-scope-upgrade-");
+    const path = join(root.path, "workbench.sqlite3");
+    const timestamp = "2026-08-01T00:00:00Z";
+    const migrate = (step: "seed" | "expect-conflict" | "upgrade") =>
+      runFixture("migrate", path, timestamp, step);
+    migrate("seed");
+    using db = new DatabaseSync(path, { enableForeignKeyConstraints: false });
+    db.prepare(
+      `INSERT INTO scans (id, workspace_id, target_path, target_revision, scope, mode, scan_dir,
+                       status, phase, started_at, created_at, updated_at)
+     VALUES ('synthetic-scan', 'synthetic-workspace', 'synthetic-target', 'synthetic-revision',
+             '.', 'standard', 'synthetic-output', 'complete', 'reporting', ?1, ?1, ?1)`,
+    ).run(timestamp);
+    const snapshot = () => ({
+      history: db
+        .prepare("SELECT * FROM schema_migrations ORDER BY version")
+        .all(),
+      scans: db.prepare("SELECT * FROM scans").all(),
+      schema: db
+        .prepare("SELECT name, sql FROM sqlite_schema ORDER BY name")
+        .all(),
+    });
+
+    const original = snapshot();
+    expect(original.history.at(-1)?.["version"]).toBe(42);
+    db.prepare(
+      "INSERT INTO schema_migrations VALUES (43, 'unrelated migration', ?)",
+    ).run(timestamp);
+    const conflicting = snapshot();
+    migrate("expect-conflict");
+    expect(snapshot()).toEqual(conflicting);
+    db.exec("DELETE FROM schema_migrations WHERE version = 43");
+    expect(snapshot()).toEqual(original);
+
+    migrate("upgrade");
+    const upgraded = snapshot();
+    expect(upgraded.history.slice(0, original.history.length)).toEqual(
+      original.history,
+    );
+    const names = new Map(
+      upgraded.history.map((row) => [row["version"], row["name"]]),
+    );
+    expect(names.get(43)).toBe("preserve severity assessments per scan");
+    expect(names.get(50)).toBe("persist authorized source excerpt scopes");
+    expect(upgraded.scans).toMatchObject([
+      { ...original.scans[0], source_scopes_json: null },
+    ]);
+    migrate("upgrade");
+    expect(snapshot()).toEqual(upgraded);
+  },
+  timeout,
+);
