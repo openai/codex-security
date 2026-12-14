@@ -66,6 +66,8 @@
 - recognize npm shrinkwrap in project update guidance ([#3775](https://github.com/openai/codex-security/pull/3775))
 - add encryption and PQC audit skill ([#3693](https://github.com/openai/codex-security/pull/3693))
 - reject config counts beyond the SDK's safe integers ([#2807](https://github.com/openai/codex-security/pull/2807))
+- identify inventory read errors during budget recovery ([#2620](https://github.com/openai/codex-security/pull/2620))
+- count remediation patch changes inside file hunks ([#2629](https://github.com/openai/codex-security/pull/2629))
 
 </details>
 
