@@ -267,6 +267,18 @@ test("rubric directories retain the ordered document digest without a revision",
   expect(result.rubricRevision).toBeUndefined();
 });
 
+test("rubric directories with more than ten documents keep their order", async () => {
+  const directory = await temporaryDirectory();
+  const texts = Array.from(
+    { length: 11 },
+    (_, index) => `Policy ${String(index).padStart(2, "0")}`,
+  );
+  for (const text of texts)
+    await writeFile(join(directory, `${text.slice(-2)}.md`), text);
+  const result = await classifySeverity([], { rubricPath: directory });
+  expect(result.rubricSha256).toBe(hash("sha256", JSON.stringify(texts)));
+});
+
 test("cancellation and invalid inputs cannot produce a successful classification", async () => {
   const controller = new AbortController();
   const reason = new Error("Canceled classification");
