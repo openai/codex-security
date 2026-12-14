@@ -738,6 +738,38 @@ def require_scan_target_unchanged(scan: sqlite3.Row) -> None:
         )
 
 
+def _sparse_omitted_entries(target: Path, hidden: list[bytes]) -> set[bytes]:
+    # A skip-worktree bit alone does not establish that sparse rules omitted the path.
+    skipped = [entry for entry in hidden if entry.startswith((b"S ", b"s "))]
+    if not skipped or git_output(target, "config", "--bool", "core.sparseCheckout") != "true":
+        return set()
+    repository, _ = git_worktree_context(target)
+    missing = {}
+    for entry in skipped:
+        _, _, path = entry.partition(b"\t")
+        try:
+            (repository / os.fsdecode(path)).lstat()
+        except FileNotFoundError:
+            missing[path] = entry
+        except OSError:
+            continue
+    if not missing:
+        return set()
+    included = git_command(
+        repository,
+        "sparse-checkout",
+        "check-rules",
+        "-z",
+        text=False,
+        input_data=b"\0".join(missing) + b"\0",
+        inherit_git_environment=False,
+        offline=True,
+    )
+    if included.returncode:
+        return set()
+    return {missing[path] for path in missing.keys() - set(included.stdout.split(b"\0"))}
+
+
 def require_no_hidden_changes(target: Path, *, committed_diff: bool = False) -> None:
     """Check tracked files omitted from Git's diff without changing the user's index."""
     tracked = git_bytes(target, "ls-files", "--full-name", "--stage", "-v", "-z")
@@ -751,6 +783,10 @@ def require_no_hidden_changes(target: Path, *, committed_diff: bool = False) -> 
             "Committed-diff scans require a full repository checkout. "
             "Sparse checkouts are not supported; materialize skipped tracked files and retry."
         )
+    omitted = _sparse_omitted_entries(target, hidden)
+    records = b"".join(entry[2:] + b"\0" for entry in hidden if entry not in omitted)
+    if not records:
+        return
     # Rebuild only the hidden entries, without their flags or cached file metadata.
     # Ordinary edits are already covered by the worktree digest.
     with tempfile.TemporaryDirectory(prefix="codex-security-git-index-") as directory:
@@ -767,7 +803,6 @@ def require_no_hidden_changes(target: Path, *, committed_diff: bool = False) -> 
             inherit_git_environment=False,
             offline=True,
         )
-        records = b"".join(entry[2:] + b"\0" for entry in hidden)
         result = git("update-index", "-z", "--index-info", input_data=records)
         if result.returncode:
             raise SystemExit(os.fsdecode(result.stderr) or "Could not prepare the Git index.")

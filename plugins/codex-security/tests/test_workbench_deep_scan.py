@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import sqlite3
+import subprocess
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
@@ -2023,6 +2024,33 @@ def test_paused_deep_scan_rejects_drafts_until_resumed(tmp_path):
     assert deep.read() == paused
     for name in ("checkpoint-head.json", "scan-manifest.json", "findings.json"):
         assert not (deep.directory / name).exists()
+
+
+@pytest.mark.cross_platform
+@pytest.mark.parametrize(("mode", "pattern"), [("--cone", "included"), ("--no-cone", "/included/")])
+def test_quota_resume_accepts_an_unchanged_sparse_checkout(tmp_path, mode, pattern):
+    target = tmp_path / "target"
+    initialize_git_repository(target)
+    (target / "included").mkdir()
+    (target / "included" / "source.py").write_text("print('included')\n")
+    (target / "omitted").mkdir()
+    omitted = target / "omitted" / "other file.py"
+    omitted.write_text("print('omitted')\n")
+    git_in(target, "add", ".")
+    git_in(target, "commit", "-qm", "Add sparse-checkout sources")
+    git_in(target, "sparse-checkout", "set", mode, pattern)
+    assert not omitted.exists()
+    list_tracked = ["git", "ls-files", "-v", "-z"]
+    tracked = subprocess.check_output(list_tracked, cwd=target)
+
+    deep = start_target_scan(tmp_path)
+    paused = deep.pause_for_quota()
+    assert paused["resumeAvailable"]
+    resumed = deep.resume()
+    assert resumed["coordinatorDisposition"] == "adopted"
+    assert resumed["deepScan"]["status"] == "running"
+    assert not omitted.exists()
+    assert subprocess.check_output(list_tracked, cwd=target) == tracked
 
 
 @pytest.mark.cross_platform
