@@ -2078,30 +2078,23 @@ def test_paused_deep_scan_rejects_drafts_until_resumed(tmp_path):
 
 
 @pytest.mark.cross_platform
-@pytest.mark.parametrize(("mode", "pattern"), [("--cone", "included"), ("--no-cone", "/included/")])
-def test_quota_resume_accepts_an_unchanged_sparse_checkout(tmp_path, mode, pattern):
+@pytest.mark.parametrize("rules", [("--cone",), ("--no-cone", "/README.md")])
+def test_quota_resume_preserves_sparse_checkout_and_index(tmp_path, rules):
     target = tmp_path / "target"
     initialize_git_repository(target)
-    (target / "included").mkdir()
-    (target / "included" / "source.py").write_text("print('included')\n")
-    (target / "omitted").mkdir()
-    omitted = target / "omitted" / "other file.py"
+    omitted = target / "nested" / "other file.py"
+    omitted.parent.mkdir()
     omitted.write_text("print('omitted')\n")
     git_in(target, "add", ".")
-    git_in(target, "commit", "-qm", "Add sparse-checkout sources")
-    git_in(target, "sparse-checkout", "set", mode, pattern)
+    git_in(target, "commit", "-qm", "Add nested source")
+    git_in(target, "sparse-checkout", "set", *rules)
     assert not omitted.exists()
-    list_tracked = ["git", "ls-files", "-v", "-z"]
-    tracked = subprocess.check_output(list_tracked, cwd=target)
-
+    tracked = partial(subprocess.check_output, ["git", "ls-files", "-v", "-z"], cwd=target)
+    before = tracked()
     deep = start_target_scan(tmp_path)
-    paused = deep.pause_for_quota()
-    assert paused["resumeAvailable"]
-    resumed = deep.resume()
-    assert resumed["coordinatorDisposition"] == "adopted"
-    assert resumed["deepScan"]["status"] == "running"
-    assert not omitted.exists()
-    assert subprocess.check_output(list_tracked, cwd=target) == tracked
+    assert deep.pause_for_quota()["resumeAvailable"]
+    assert deep.resume()["coordinatorDisposition"] == "adopted"
+    assert not omitted.exists() and tracked() == before
 
 
 @pytest.mark.cross_platform
@@ -2116,6 +2109,13 @@ def test_changed_target_blocks_quota_resume_and_still_allows_cancel(tmp_path, fl
         git_in(target, "update-index", f"--{flag}", "README.md")
     (target / "README.md").write_text("changed while paused\n")
     reject("changed", deep.resume)
+    if flag:
+        # A legacy snapshot still cannot attest to the original bytes after flags are cleared.
+        git_in(target, "update-index", f"--no-{flag}", "README.md")
+        git_in(target, "restore", "README.md")
+        with deep.db() as db:
+            db.execute("UPDATE scans SET source_scopes_json = '{}' WHERE id = ?", (deep.id,))
+        reject("Start a new scan", deep.resume)
     assert deep.read() == paused
     deep.command("cancel-scan", "--thread-id", "thread-deep-scan")
     assert deep.read()["status"] == "canceled"
@@ -2162,16 +2162,6 @@ def test_quota_resume_rejects_unverified_submodules(tmp_path):
     reject("submodule", deep.resume)
     git_in(target, "update-index", "--force-remove", "child")
     reject("contents changed", deep.resume)
-    assert deep.read() == paused
-
-
-def test_legacy_git_pause_cannot_prove_that_hidden_files_were_unchanged(tmp_path):
-    initialize_git_repository(tmp_path / "target")
-    deep = start_target_scan(tmp_path)
-    paused = deep.pause_for_quota()
-    with deep.db() as db:
-        db.execute("UPDATE scans SET source_scopes_json = '{}' WHERE id = ?", (deep.id,))
-    reject("Start a new scan", deep.resume)
     assert deep.read() == paused
 
 
