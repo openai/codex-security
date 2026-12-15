@@ -66,7 +66,7 @@ const related = `
   WHERE selected IN (SELECT value FROM json_each($ids))
   ORDER BY before_scan_id, after_scan_id, key`;
 
-const sharedReason =
+export const sharedReason =
   "The findings share a stable identity or a previously confirmed link.";
 
 export function findingRelations(
