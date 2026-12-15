@@ -703,7 +703,9 @@ def _check_split_on_retry(deep, *, total, last):
         assert deep.stored_cost()["rolloutTimes"]["thread:worker-d"] == deep.at(last).isoformat()
 
 
-@pytest.mark.parametrize("report", ["prefix", "repeat", "early-response", "late-response"])
+@pytest.mark.parametrize(
+    "report", ["prefix", "repeat", "early-response", "late-response", "resume"]
+)
 def test_legacy_retry_keeps_an_unchanged_snapshot_when_reports_arrive_out_of_order(deep, report):
     events = [_token_event(deep.at(1), 150, writes=None)]
     if report in ("prefix", "repeat"):
@@ -716,9 +718,13 @@ def test_legacy_retry_keeps_an_unchanged_snapshot_when_reports_arrive_out_of_ord
         events.append(_token_event(deep.at(4), 150, writes=None))
         _rollout(deep.target.parent, "worker-d", events, parent_thread_id="scan-parent")
     else:
-        first = deep.at(2 if report == "early-response" else 3)
+        first = deep.at(3 if report == "late-response" else 2)
         _append(path, _response_event(first, "worker-d", "first", 100, 0))
+        if report == "resume":
+            _append(path, _task(deep.at(3), "task_started", "turn-worker-d"))
         _append(path, _response_event(deep.at(4), "worker-d", "second", 50, 0, turn_usage=(150, 0)))
+        if report == "resume":
+            _append(path, _task(deep.at(4), "task_complete", "turn-worker-d"))
     _check_split_on_retry(deep, total=700, last=4)
 
 
@@ -776,7 +782,17 @@ def test_legacy_retry_confirms_a_snapshot_in_the_same_turn_before_more_work(
 
 
 @pytest.mark.parametrize(
-    "case", ["missing", "shorter", "correction", "duplicate", "conflicting-responses", "later-turn"]
+    "case",
+    [
+        "missing",
+        "shorter",
+        "correction",
+        "duplicate",
+        "conflicting-responses",
+        "later-turn",
+        "before-last",
+        "after-last",
+    ],
 )
 def test_legacy_retry_rejects_a_stale_replay_after_another_worker_updates(deep, case):
     correction = case in ("correction", "duplicate")
@@ -816,6 +832,7 @@ def test_legacy_retry_rejects_a_stale_replay_after_another_worker_updates(deep, 
         parent_thread_id="scan-parent",
     )
     _append(paths["worker-c"], _token_event(deep.at(3), 150, cached_input_tokens=140, writes=None))
+    total = 700
     if case == "duplicate":
         _append(paths["worker-c"], _token_event(deep.at(1), 150, writes=None))
     elif case == "later-turn":
@@ -830,6 +847,34 @@ def test_legacy_retry_rejects_a_stale_replay_after_another_worker_updates(deep, 
             ),
         ]
         _rollout(deep.target.parent, "worker-d", events, parent_thread_id="scan-parent")
+        d_reads = 140
+    elif case in ("before-last", "after-last"):
+        # The first turn's receipt arrives late. Its 25 reads already count
+        # toward the snapshot, regardless of where the receipt lands.
+        late = _response_event(deep.started_at, "worker-d", "late", 25, 0, cached_input_tokens=25)
+        last = _response_event(deep.at(5), "worker-d", "last", 50, 0, turn_id="next")
+        events = [
+            _token_event(deep.started_at, 25, cached_input_tokens=25, writes=None),
+            _task(deep.started_at, "task_complete", "turn-worker-d"),
+            _task(deep.at(1), "task_started", "next"),
+            _token_event(deep.at(1), 150, cached_input_tokens=140, writes=None),
+            _response_event(
+                deep.at(2), "worker-d", "first", 75, 0, cached_input_tokens=65, turn_id="next"
+            ),
+            _response_event(
+                deep.at(3), "worker-d", "second", 25, 0, cached_input_tokens=25, turn_id="next"
+            ),
+            *([late, last] if case == "before-last" else [last, late]),
+            _task(deep.at(5), "task_complete", "next"),
+        ]
+        _rollout(
+            deep.target.parent,
+            "worker-d",
+            events,
+            parent_thread_id="scan-parent",
+            include_task_complete=False,
+        )
+        total = 750
         d_reads = 140
     elif case == "conflicting-responses":
         # The responses disprove D's snapshot. It cannot validate B's stale zero.
@@ -846,6 +891,6 @@ def test_legacy_retry_rejects_a_stale_replay_after_another_worker_updates(deep, 
         _rollout(deep.target.parent, "worker-d", events, parent_thread_id="scan-parent")
     for _ in range(2):
         retry = deep.fail()["scan"]["usage"]
-        assert retry["totalTokens"] == 700
+        assert retry["totalTokens"] == total
         assert retry["cachedInputTokens"] == 280 + d_reads
         assert deep.stored_cost()["rolloutCounts"]["thread:worker-b"]["cachedInputTokens"] == 140

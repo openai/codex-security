@@ -1705,9 +1705,9 @@ def _read_rollout_usage(
             and (completed_turn_id is None or turn_id != completed_turn_id)
         )
 
-    def remember_count(at: datetime) -> None:
+    def remember_count(at: datetime, response: dict[str, int] | None = None) -> None:
         if legacy is not None:
-            legacy.record(session.thread_id, at, result, legacy_usage, response_usage)
+            legacy.record(session.thread_id, at, result, legacy_usage, response)
 
     with _rollout_lines(session.path, verify_end=True) as source:
         for line_number, raw_line in enumerate(source, start=1):
@@ -1807,7 +1807,7 @@ def _read_rollout_usage(
                 )
                 result.finish_turn(response_usage)
                 if legacy is not None:
-                    legacy.finish_turn(session.thread_id, total)
+                    legacy.finish_turn(session.thread_id, current_turn_id, payload.get("turn_id"))
                 if response_usage is None:
                     _add_token_usage(completed_legacy_usage, legacy_usage)
                     if ambiguous_legacy_cache:
@@ -1923,7 +1923,8 @@ def _read_rollout_usage(
                     ):
                         open_turns.intersection_update({current_turn_id})
                         closed_turns.difference_update(failed_turns - {current_turn_id})
-                remember_count(timestamp)
+                if receipt_turn_id == current_turn_id:
+                    remember_count(timestamp, usage)
                 continue
             if event.get("type") != "event_msg" or payload.get("type") != "token_count":
                 continue
@@ -2036,7 +2037,7 @@ def _read_rollout_usage(
     _add_token_usage(total, response_usage if response_usage is not None else legacy_usage)
     result.finish_turn(response_usage)
     if legacy is not None:
-        legacy.finish_turn(session.thread_id, total)
+        legacy.finish_turn(session.thread_id)
     if response_usage is None and ambiguous_legacy_cache:
         warnings.add("token_breakdown_unavailable")
     if not boundary_reached:

@@ -582,6 +582,7 @@ class LegacyUsage:
     earlier: dict[str, dict[str, int]] = field(default_factory=dict)
     snapshots: dict[str, dict[str, int]] = field(default_factory=dict)
     changed_after_save: set[str] = field(default_factory=set)
+    turn_counts: dict[str, dict[str, int]] = field(default_factory=dict)
     pending_responses: dict[str, tuple[datetime, dict[str, int]]] = field(default_factory=dict)
 
     @cached_property
@@ -600,15 +601,20 @@ class LegacyUsage:
         at: datetime,
         rollout: RolloutUsage,
         snapshots: dict[str, int],
-        responses: dict[str, int] | None,
+        response: dict[str, int] | None,
     ) -> None:
         worker = f"thread:{thread}"
         changed = worker in self.changed_after_save
         if self.at is None or (changed and worker not in self.pending_responses):
             return
-        counts = rollout.tokens.copy()
-        _add_token_usage(counts, responses if responses is not None else snapshots)
-        if responses is None:
+        # Start with completed turns and add only this turn's receipts. A
+        # late receipt from a previous turn can already be in that subtotal.
+        counts = self.turn_counts.get(worker, rollout.tokens).copy()
+        if response is not None:
+            _add_token_usage(counts, response)
+            self.turn_counts[worker] = counts
+        elif worker not in self.turn_counts:
+            _add_token_usage(counts, snapshots)
             rollout.apply_cumulative_zero(counts)
         prior = self.snapshots.get(worker) or self.earlier.get(worker)
         if at > self.at or changed:
@@ -626,10 +632,13 @@ class LegacyUsage:
                 self.changed_after_save.add(worker)
             return
         if (
-            responses is not None
-            and responses["totalTokens"] < snapshots["totalTokens"]
+            worker in self.turn_counts
             and prior is not None
-            and prior["totalTokens"] == rollout.tokens["totalTokens"] + snapshots["totalTokens"]
+            and counts["totalTokens"] < prior["totalTokens"]
+            and (
+                worker in self.pending_responses
+                or prior["totalTokens"] == rollout.tokens["totalTokens"] + snapshots["totalTokens"]
+            )
         ):
             # A smaller response may be complete. Keep it until this turn's
             # responses confirm either the snapshot or the smaller count.
@@ -638,10 +647,13 @@ class LegacyUsage:
         self.pending_responses.pop(worker, None)
         self._remember(thread, at, counts)
 
-    def finish_turn(self, thread: str, total: dict[str, int]) -> None:
+    def finish_turn(self, thread: str, current_id: object = None, next_id: object = None) -> None:
+        if isinstance(current_id, str) and current_id and current_id == next_id:
+            return
         worker = f"thread:{thread}"
+        total = self.turn_counts.pop(worker, None)
         pending = self.pending_responses.pop(worker, None)
-        if pending is None:
+        if pending is None or total is None:
             return
         # The responses never confirmed the snapshot. Use their saved
         # subtotal only if this turn's final count confirms it.
