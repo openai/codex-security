@@ -22,13 +22,16 @@ from finalize_scan_contract import (
     ScanLocalIOError,
     _populate_unsealed_artifact_envelope,
     _populate_unsealed_manifest_envelope,
+    _prepare_derived_writeups,
     _prepare_scan_finalization,
     _read_saved_threat_model,
     _read_scan_local_json,
     _read_scan_local_json_bytes,
+    _read_sealed_scan,
     _recover_unsealed_coverage,
     _recover_unsealed_findings,
     _remove_scan_local_file_if_exists,
+    _require_hardening_portfolio_file,
     _validate_completion_binding,
     _write_prepared_scan_finalization,
     finalize_scan,
@@ -74,7 +77,7 @@ from workbench_constants import PHASES
 from workbench_coverage_receipts import (
     _generic_surface_updates as _generic_surface_updates,
 )
-from workbench_finding_updates import record_checkpoint_updates
+from workbench_finding_updates import finding_update_write, record_checkpoint_updates
 
 _PUBLICATION_FOLLOW_UP_WARNING = (
     "Saved scan evidence remains on disk; result publication needs follow-up:"
@@ -183,6 +186,26 @@ def _saved_results_changed(db: Any, connection: Any, scan: Any) -> bool:
         _, pending_recovery = _retained_checkpoint_state(scan)
         if pending_recovery:
             return True
+        try:
+            (scan_dir / db.ARTIFACTS["markdownReport"]).lstat()
+        except FileNotFoundError:
+            # A missing report can be rebuilt without new checkpoints. Recovery
+            # still requires every frozen input, even if a newer draft exists.
+            db.require_recorded_manifest_digest(scan, scan_dir)
+            sealed, findings, coverage, _ = _read_sealed_scan(scan_dir, None, "report recovery")
+            db.verify_manifest_binding(scan, sealed)
+            if coverage["mode"] != db.expected_coverage_mode(scan):
+                return False
+            _require_hardening_portfolio_file(scan_dir, sealed["scan"])
+            _prepare_derived_writeups(scan_dir, findings)
+            retained = _retained_source_state(frozen_sources).get("sources")
+            if published_sources and retained not in (None, published_sources):
+                return False
+            return all(
+                _read_saved_result(scan_dir, path, scan["id"], kind=paths.get(path))[1] == digest
+                for path, digest in (published_sources or retained or {}).items()
+            )
+
         published_heads = manifest_scan.get("preservedCheckpointHeads")
         if published_heads is None:
             published_heads = _frozen_checkpoint_heads(
@@ -225,7 +248,7 @@ def _saved_results_changed(db: Any, connection: Any, scan: Any) -> bool:
             except (ContractError, OSError, ValueError):
                 _restore_checkpoint_head(checkpoint_heads, published_heads, published_sources, path)
         return current_sources != published_sources or checkpoint_heads != published_heads
-    except (ContractError, OSError, SystemExit, ValueError):
+    except (OSError, RecursionError, SystemExit, ValueError):
         return False
 
 
@@ -1140,12 +1163,10 @@ def write_scan_draft(db: Any, connection: Any, args: Any) -> dict[str, Any]:
             and not coverage.get("deferred")
         )
         if not model_only_checkpoint and (scan["mode"] != "deep" or deep_parent):
-            try:
-                with connection:
-                    scope = db.requested_finding_scope(scan) if scan["mode"] == "deep" else None
-                    record_checkpoint_updates(connection, scan, manifest, findings, scope)
-            except (sqlite3.Error, ValueError, KeyError, TypeError) as exc:
-                print(f"Could not record live finding updates: {exc}", file=sys.stderr)
+            with connection, finding_update_write(connection):
+                record_checkpoint_updates(
+                    connection, scan, manifest, findings, db.requested_finding_scope(scan)
+                )
         if scan["mode"] == "standard" and not model_only_checkpoint:
             phase = "discovery" if manifest["scan"].get("complete") is False else "reporting"
             earlier = PHASES[: PHASES.index(phase)]

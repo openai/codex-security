@@ -1101,13 +1101,23 @@ def _stable_id(prefix: str, *parts: str) -> str:
     return f"{prefix}_{hashlib.sha256(chr(0).join(parts).encode('utf-8')).hexdigest()[:24]}"
 
 
+def _validate_finding_locations(finding: dict[str, Any], context: str) -> None:
+    locations = _require_list(finding, "locations", context)
+    if not locations:
+        raise ContractError(f"{context}.locations: expected at least one location")
+    for index, location in enumerate(locations):
+        if not isinstance(location, dict):
+            raise ContractError(f"{context}.locations[{index}]: expected an object")
+        _validate_location(location, f"{context}.locations[{index}]")
+
+
 def _validate_location(location: dict[str, Any], context: str) -> None:
     _require_safe_relative_path(location.get("path"), f"{context}.path")
     start = location.get("startLine")
     end = location.get("endLine", start)
-    if not isinstance(start, int) or start < 1:
+    if not isinstance(start, int) or isinstance(start, bool) or start < 1:
         raise ContractError(f"{context}.startLine: expected a positive integer")
-    if not isinstance(end, int) or end < start:
+    if not isinstance(end, int) or isinstance(end, bool) or end < start:
         raise ContractError(f"{context}.endLine: expected an integer >= startLine")
     role = location.get("role")
     if role is not None and (not isinstance(role, str) or not role):
@@ -1855,13 +1865,7 @@ def _validate_finding(finding: dict[str, Any], context: str) -> None:
     if not isinstance(cwe, list) or any(not isinstance(item, str) or not item for item in cwe):
         raise ContractError(f"{context}.taxonomy.cwe: expected an array of strings")
 
-    locations = _require_list(finding, "locations", context)
-    if not locations:
-        raise ContractError(f"{context}.locations: expected at least one location")
-    for index, location in enumerate(locations):
-        if not isinstance(location, dict):
-            raise ContractError(f"{context}.locations[{index}]: expected an object")
-        _validate_location(location, f"{context}.locations[{index}]")
+    _validate_finding_locations(finding, context)
 
     evidence_ids: set[str] = set()
     for evidence_key in ("codeEvidence", "code_evidence"):
@@ -2814,13 +2818,17 @@ def build_sarif_projection(
             raise ContractError("source root: expected an existing directory")
     manifest, findings, coverage, _ = _read_sealed_scan(scan_dir, schema_dir, "SARIF projection")
     sarif = build_sarif(manifest, findings, source_root, coverage_mode=coverage["mode"])
-    execution_successful = manifest["scan"]["status"] == "completed"
+    scan = manifest["scan"]
+    execution_successful = scan["status"] == "completed"
     messages = [item["reason"] for item in coverage.get("deferred", [])]
-    if note := report_projection.deferred_review_note(manifest["scan"], saved_count=saved_count):
+    if note := report_projection.deferred_review_note(scan, saved_count=saved_count):
         messages.append(note)
-    for warning in manifest["scan"].get("warnings", []):
-        if warning not in messages:
+    limitations = [] if execution_successful else scan.get("scope", {}).get("limitations", [])
+    seen = set(messages)
+    for warning in [*scan.get("warnings", []), *limitations]:
+        if warning not in seen:
             messages.append(warning)
+            seen.add(warning)
     if not execution_successful or messages:
         run = sarif["runs"][0]
         run["invocations"] = [
@@ -2870,8 +2878,8 @@ def finding_candidate_id(finding: dict[str, Any]) -> str | None:
     )
 
 
-def _csv_candidate_id(finding: dict[str, Any]) -> str | None:
-    # Preserve literal CSV metadata, such as FEFF, that is not a canonical identity.
+def csv_candidate_id(finding: dict[str, Any]) -> str | None:
+    """Prefer a canonical candidate ID, with a fallback to literal CSV metadata."""
     return finding_candidate_id(finding) or next(
         (
             value
@@ -2913,7 +2921,7 @@ def build_csv_projection(findings: dict[str, Any], coverage: dict[str, Any]) -> 
             (
                 csv_cell(finding["occurrenceId"]),
                 csv_cell(finding["findingId"]),
-                *((csv_cell(_csv_candidate_id(finding)),) if deep_scan else ()),
+                *((csv_cell(csv_candidate_id(finding)),) if deep_scan else ()),
                 csv_cell(finding["title"]),
                 csv_cell(finding["summary"]),
                 csv_cell(finding["severity"]["level"]),

@@ -186,9 +186,8 @@ import {
 import { standaloneValidationPrompt } from "./standalone-validation-prompt.js";
 import { validationProviderFromConfiguration } from "./validation-providers.js";
 import {
-  unavailableAssessment,
+  assessFinding,
   type ValidationProvider,
-  type ValidationProviderAssessment,
   type ValidationItemRecord,
   type ValidationProvenance,
 } from "./validation-provider.js";
@@ -457,15 +456,15 @@ export interface ScanOptions extends ScanSettings {
   resumeScanId?: string;
   /** Save synthetic Standard scan results without calling Codex or a model. */
   mock?: boolean;
-  /** Opt into a durable scan -> custom publication -> dedupe workflow. */
+  /** Opt into a saved workflow for scanning, custom publication, and deduplication. */
   workflowId?: string;
-  /** Stable, privacy-preserving end-user ID for this scan's model requests. */
+  /** Stable end-user ID for this scan's model requests. Do not include personal data. */
   safetyIdentifier?: string;
   archiveExisting?: boolean;
   parentScanId?: string;
   expectedPluginVersion?: string;
   onCost?: (cost: Readonly<ScanCost>, maxCostUsd?: number) => void;
-  /** Observed subtotals and coverage changes, including loss of completeness. */
+  /** Observed token and cost subtotals, with usage-collection completeness. */
   onMeasurement?: (measurement: Readonly<ScanUsageMeasurement>) => void;
   /** Content-free local operation receipts. Hosts own remote export and acknowledgement. */
   onTelemetry?: (event: Readonly<OperationTelemetryEvent>) => void;
@@ -473,15 +472,17 @@ export interface ScanOptions extends ScanSettings {
   telemetryContext?: { operationId: string; parentAttemptId?: string };
   /** Observed tokens, including models without a price estimate. */
   onUsage?: (usage: Readonly<ScanTokenUsage>) => void;
-  /** The last reportable token total's measurement time and latest account limits from this scan's sessions. */
+  /** When the latest token total was measured, plus account limits observed in this scan's sessions. */
   onUsageObservation?: (observation: ScanUsageObservation) => void;
   onBudgetApproaching?: (
     budget: ScanBudget,
   ) => number | undefined | Promise<number | undefined>;
   onOutputArchived?: (archiveDir: string) => void;
   onOutputDirReady?: (scanDir: string) => void;
-  /** Best-effort snapshots at fresh registration and observed terminal state.
-   * Resume preserves the scan ID and only reports a terminal outcome. */
+  /**
+   * Best-effort snapshots when a scan is registered and when its final state is
+   * observed. Resume keeps the scan ID and reports only the final outcome.
+   */
   onLifecycle?: (scan: ScanLifecycle) => void;
   /** @internal Authoritative registration receipt for CLI scan navigation. */
   onScanRegistered?: (scan: {
@@ -596,7 +597,7 @@ export interface PatchOptions extends Pick<
   model?: string;
   /** Overrides constructor effort. Support depends on the runtime, model, and provider. */
   reasoningEffort?: string;
-  /** Assess source only with static; omitted or standard retains ordinary verification. */
+  /** `static` assesses source only; omit or use `standard` for ordinary verification. */
   verificationMode?: z.infer<typeof VerificationModeSchema>;
 }
 
@@ -771,6 +772,8 @@ export interface ScanPreflight extends DeepScanOptions, ScanModelConfiguration {
   archiveDir?: string;
   authentication: ScanAuthentication;
   modelProvider?: string;
+  /** Local Standard session ceiling, including the parent thread. */
+  configuredParentSessionThreadLimit?: number;
   maxCostUsd?: number;
   deepScanSources?: DeepScanSources;
 }
@@ -865,6 +868,7 @@ class PolicyCostLimitExceededError extends CodexSecurityError {
   public override name = CodexSecurityError.name;
 }
 
+/** Client for local Codex Security scans, validation, patches, and policy drafts. */
 export class CodexSecurity {
   public readonly config: Readonly<CodexSecurityConfig>;
   public readonly metadata: CodexSecurityMetadata = {
@@ -907,6 +911,7 @@ export class CodexSecurity {
     this.#onDeepScanDiagnostic = runtimeOptions.onDeepScanDiagnostic;
   }
 
+  /** Scan a repository, selected paths, or Git changes and return its saved results. */
   public async run(
     repository: string,
     options: ScanOptions = {},
@@ -1084,6 +1089,7 @@ export class CodexSecurity {
     }
   }
 
+  /** Assess a supplied finding against the repository, with optional supplemental validation. */
   public async validate(options: ValidationOptions): Promise<ValidationResult> {
     return await this.#trackOperation(() => this.#validate(options), {
       command: "validate",
@@ -1097,26 +1103,16 @@ export class CodexSecurity {
     if (options.validationProvider !== undefined) {
       throwIfAborted(signal);
       const configured = options.validationProvider;
-      const provider: ValidationProvider =
-        typeof (configured as { validate?: unknown }).validate === "function"
-          ? (configured as ValidationProvider)
+      const provider =
+        "validate" in configured && typeof configured.validate === "function"
+          ? configured
           : validationProviderFromConfiguration(
               configured as ValidationProviderSettings,
             );
-      let assessment: ValidationProviderAssessment;
-      try {
-        assessment = await provider.validate(
-          typeof options.finding === "string"
-            ? options.finding
-            : (options.finding as Record<string, unknown>),
-          {
-            repositoryPath: options.repositoryPath,
-            signal,
-          },
-        );
-      } catch (error) {
-        assessment = unavailableAssessment(provider, error);
-      }
+      const assessment = await assessFinding(provider, options.finding, {
+        repositoryPath: options.repositoryPath,
+        signal,
+      });
       throwIfAborted(signal);
       return { ...assessment, outputDir: "", threadId: null };
     }
@@ -1594,6 +1590,7 @@ export class CodexSecurity {
     }
   }
 
+  /** Request a patch and verification in the supplied workspace without committing or publishing it. */
   public async patch(options: PatchOptions): Promise<PatchResult> {
     return await this.#trackOperation(() => this.#patch(options), {
       command: "patch",
@@ -1800,6 +1797,7 @@ export class CodexSecurity {
     }
   }
 
+  /** Check local scan inputs and configuration without starting Codex or using the network. */
   public async preflight(
     repository: string,
     options: ScanOptions = {},
@@ -1817,12 +1815,14 @@ export class CodexSecurity {
         ? basename(inputs.repository)
         : undefined,
     );
-    return await this.#preflightInputs(inputs, options);
+    const localScan = !options.mock && !this.#dependencies.hostedScan;
+    return await this.#preflightInputs(inputs, options, localScan);
   }
 
   async #preflightInputs(
     inputs: LocalScanInputs,
     options: ScanOptions,
+    localScan = false,
   ): Promise<ScanPreflight> {
     requireOutputOutsideRepositories(
       inputs.protectedRoots,
@@ -1854,8 +1854,11 @@ export class CodexSecurity {
       this.config,
       scanCodexHome(this.#dependencies.environment),
     );
+    if (localScan)
+      scanApprovalPolicy(configuration, notifyObserver(options, "onWarning"));
     const model = scanModelConfiguration(configuration);
-    const providerAuth = scanProviderAuth(configuration);
+    const resolved = resolveCodexProfile(configuration);
+    const providerAuth = scanProviderAuth(configuration, resolved);
     const { modelProvider } = providerAuth;
     validateScanCyberAccessProgram(modelProvider, options.cyberAccessProgram);
     validateScanCostLimit(
@@ -1893,6 +1896,9 @@ export class CodexSecurity {
       ),
       ...model,
       ...(typeof modelProvider === "string" ? { modelProvider } : {}),
+      ...(localScan &&
+        inputs.mode === "standard" &&
+        standardThreadPreview(resolved)),
       ...(options.maxCostUsd === undefined
         ? {}
         : { maxCostUsd: options.maxCostUsd }),
@@ -1907,6 +1913,7 @@ export class CodexSecurity {
     };
   }
 
+  /** Check the target and local configuration for policy generation. */
   public async preflightPolicy(
     repository: string,
     options: SecurityPolicyOptions = {},
@@ -1940,6 +1947,7 @@ export class CodexSecurity {
     };
   }
 
+  /** Save a proposed `SECURITY.md` draft outside the repository for review. */
   public async generatePolicy(
     repository: string,
     options: SecurityPolicyOptions = {},
@@ -1950,6 +1958,7 @@ export class CodexSecurity {
     ).catch(rethrowPolicyOutputError);
   }
 
+  /** Return a terminal-safe diff of the supplied in-memory policy draft. */
   public async previewPolicy(
     draft: SecurityPolicyDraft,
     options: { signal?: AbortSignal } = {},
@@ -2461,7 +2470,7 @@ export class CodexSecurity {
         options,
         signal,
         temporaryRoot,
-        mode === "deep",
+        mode,
       );
       const {
         runtime,
@@ -4541,6 +4550,7 @@ export class CodexSecurity {
     }
   }
 
+  /** Save an API key in Codex Security's configured credential store. */
   public async loginApiKey(apiKey: string): Promise<void> {
     await this.#trackOperation(async () => {
       const { command, environment, codexHome, release } =
@@ -4566,10 +4576,12 @@ export class CodexSecurity {
     });
   }
 
+  /** Start interactive ChatGPT sign-in and return its login handle. */
   public async loginChatGPT(): Promise<CodexLoginHandle> {
     return await this.#startLogin(false);
   }
 
+  /** Start device-code sign-in when the workspace permits it. */
   public async loginChatGPTDeviceCode(): Promise<CodexLoginHandle> {
     return await this.#startLogin(true);
   }
@@ -4598,6 +4610,7 @@ export class CodexSecurity {
     return handle;
   }
 
+  /** Check the effective authentication status, including an environment API key. */
   public async account(): Promise<AccountStatus> {
     return await this.#trackOperation(async () => {
       const apiKey = environmentApiKey(this.#dependencies.environment);
@@ -4628,6 +4641,7 @@ export class CodexSecurity {
     });
   }
 
+  /** Sign out of the managed credential store. Environment API keys are unaffected. */
   public async logout(): Promise<void> {
     await this.#trackOperation(async () => {
       const { codexHome, environment } = await this.#authentication();
@@ -4653,6 +4667,7 @@ export class CodexSecurity {
     });
   }
 
+  /** Cancel active operations and logins, then release the client's runtime resources. */
   public async close(): Promise<void> {
     if (this.#closed !== null) return await this.#closed;
     const completion = Promise.withResolvers<void>();
@@ -5204,15 +5219,15 @@ export class CodexSecurity {
     >,
     signal: AbortSignal,
     temporaryRoot?: string,
-    deepScan = false,
+    scanMode?: ScanMode,
   ): Promise<PreparedSession> {
     await preloadIntegrationClients();
     if (this.#activeOperation?.journalStarted)
       await this.#activeOperation.journalStarted;
+    const environment = definedEnvironment(this.#dependencies.environment);
     if (this.#dependencies.hostedScan !== undefined) {
       // Hosted scans use only the explicitly selected bundle and configuration.
       // No local auth, Codex subprocess, provider profile, or ambient config.
-      const environment = this.#dependencies.environment;
       const pluginRoot = await bundledPluginRoot();
       const metadata = await pluginMetadata(pluginRoot);
       const effectiveConfig = {
@@ -5231,7 +5246,7 @@ export class CodexSecurity {
         bootstrapWorkspace: runtimeHome,
         configPath,
         credentialsAvailable: false,
-        environment: definedEnvironment(environment),
+        environment,
         plugin: {
           ...metadata,
           pluginRoot,
@@ -5268,11 +5283,8 @@ export class CodexSecurity {
     };
     try {
       const requestedConfig = resolveCommandAuthConfig(
-        await mergedCodexConfig(
-          this.config,
-          scanCodexHome(this.#dependencies.environment),
-        ),
-        scanCodexHome(this.#dependencies.environment),
+        await mergedCodexConfig(this.config, scanCodexHome(environment)),
+        scanCodexHome(environment),
       );
       const providerAuth = scanProviderAuth(requestedConfig);
       const { modelProvider, commandAuth } = providerAuth;
@@ -5281,22 +5293,18 @@ export class CodexSecurity {
         ? undefined
         : providerAuth.providerEnvKey;
       let authentication = scanAuthentication(
-        this.#dependencies.environment,
+        environment,
         options.auth,
         providerAuth,
       );
       const apiKey =
         authentication.method === "api_key"
-          ? environmentApiKey(
-              this.#dependencies.environment,
-              modelProvider,
-              providerEnvKey,
-            )
+          ? environmentApiKey(environment, modelProvider, providerEnvKey)
           : null;
       const scanEnvironment = selectedScanEnvironment(
         authentication.method === "command" || authentication.method === "host"
-          ? withoutOpenAiApiKeys(this.#dependencies.environment)
-          : this.#dependencies.environment,
+          ? withoutOpenAiApiKeys(environment)
+          : environment,
         options.auth,
         modelProvider,
         providerEnvKey,
@@ -5342,13 +5350,16 @@ export class CodexSecurity {
         );
       }
       const runtime = this.#runtime;
-      if (deepScan) await requireCurrentDeepScanPlugin(runtime);
+      if (scanMode === "deep") await requireCurrentDeepScanPlugin(runtime);
       const effectiveConfig = await scanSkillConfig(
         scanCyberAccessConfig(requestedConfig, options.cyberAccessProgram),
         runtime.plugin,
         runtime.codexHome,
       );
-      const approvalPolicy = scanApprovalPolicy(effectiveConfig);
+      const approvalPolicy = scanApprovalPolicy(
+        effectiveConfig,
+        scanMode && notifyObserver(options, "onWarning"),
+      );
       const resolvedConfig = resolveCodexProfile(effectiveConfig);
       const preflightConfig = scanPreflightCodexConfig(
         effectiveConfig,
@@ -5365,9 +5376,7 @@ export class CodexSecurity {
           {
             environment: runtime.environment,
             headerEnvironment:
-              authentication.method === "host"
-                ? this.#dependencies.environment
-                : undefined,
+              authentication.method === "host" ? environment : undefined,
           },
         );
       } else {
@@ -5390,7 +5399,7 @@ export class CodexSecurity {
         authentication.method === "stored_credentials" &&
         runtime.credentialsAvailable === null
       ) {
-        const ambientHome = scanCodexHome(this.#dependencies.environment);
+        const ambientHome = scanCodexHome(environment);
         runtime.credentialsAvailable = await initialCredentialsAvailable(
           scanEnvironment,
           ambientHome,
@@ -5419,7 +5428,7 @@ export class CodexSecurity {
       }
       if (authentication.method === "stored_credentials")
         authentication = await runtimeScanAuthentication(
-          this.#dependencies.environment,
+          environment,
           runtime.codexHome,
           options.auth,
           modelProvider,
@@ -5472,8 +5481,8 @@ export class CodexSecurity {
             ? {
                 ...declaredProviderEnvironment(providers, {
                   ...(options.auth === "chatgpt"
-                    ? withoutOpenAiApiKeys(this.#dependencies.environment)
-                    : this.#dependencies.environment),
+                    ? withoutOpenAiApiKeys(environment)
+                    : environment),
                   ...withoutOpenAiApiKeys(runtime.environment),
                 }),
                 [providerEnvKey]: apiKey,
@@ -7460,7 +7469,7 @@ export function classifyConnectionFailure(
     return "forbidden";
   }
   if (
-    /\b(?:ENOTFOUND|ECONNRESET|ECONNREFUSED|EHOSTUNREACH|ETIMEDOUT)\b|\b(?:network|connection|TLS|DNS)\b|\berror sending request\b|\bstream closed before response\.completed\b/iu.test(
+    /\b(?:ENOTFOUND|EAI_AGAIN|ECONNRESET|ECONNREFUSED|ECONNABORTED|EHOSTUNREACH|ENETUNREACH|ETIMEDOUT|network|connection|TLS|DNS|error sending request|stream closed before response\.completed)\b/iu.test(
       message,
     )
   ) {
@@ -7617,6 +7626,25 @@ async function writeSharedCredentialConfig(
     scanRuntimeCodexConfig(shared, credentialHome),
   );
   await writeCredentialHomeConfig(credentialHome, updated);
+}
+
+function standardThreadPreview(config: JsonObject) {
+  // Literal keys can shadow a nested setting when Codex reads -c flags.
+  function setting(table: unknown, key: string, path = key) {
+    if (!isRecord(table)) return;
+    for (const name of Object.keys(table)) {
+      if (name === key) continue;
+      const alias = name.split("=", 1)[0]!.replace(/\p{White_Space}/gu, "");
+      if (alias === key || alias === path || alias.startsWith(`${path}.`))
+        return;
+    }
+    return table[key];
+  }
+  const features = setting(config, "features", "features.multi_agent_v2");
+  const agents = setting(features, "multi_agent_v2");
+  const limit = setting(agents, "max_concurrent_threads_per_session");
+  if (setting(agents, "enabled") === true && safeInteger(limit) && limit > 0)
+    return { configuredParentSessionThreadLimit: limit };
 }
 
 export function scanPreflightCodexConfig(

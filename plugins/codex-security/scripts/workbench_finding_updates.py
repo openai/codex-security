@@ -8,7 +8,7 @@ import json
 import sqlite3
 import sys
 from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from itertools import count, islice
 from pathlib import Path
 from typing import Any
@@ -16,6 +16,7 @@ from typing import Any
 from finalize_scan_contract import (
     ContractError,
     _derived_finding_identity_rows,
+    _validate_finding_locations,
     finding_candidate_id,
     finding_within_scope,
 )
@@ -79,23 +80,17 @@ def record_checkpoint_updates(connection, scan, manifest, findings, scope, *, wo
     if json.loads(scan["recipe_json"] or "{}").get("validationMode") == "custom":
         return
     exclusions = requested_exclude_paths(scan)
-    visible = findings["findings"]
-    if worker_batch and any(
-        not isinstance(finding, dict)
-        or not isinstance(finding.get("locations"), list)
-        or any(
-            not isinstance(row, dict) or not isinstance(row.get("path"), str)
-            for row in finding["locations"]
-        )
-        for finding in visible
-    ):
-        raise ContractError("A Deep Scan finding has malformed locations.")
-    if worker_batch or scope is not None or exclusions:
-        visible = [f for f in visible if finding_within_scope(f, scope, exclusions)]
+    visible = []
+    for finding in findings["findings"]:
+        # A malformed batch must not turn a previous observation into a withdrawal.
+        _validate_finding_locations(finding, "finding")
+        if finding_within_scope(finding, scope, exclusions):
+            visible.append(finding)
     if worker_batch:
         # The terminal publisher allocates identities after filtering the union.
         _ensure_finding_identities(visible, deep=True)
-    identities = _derived_finding_identity_rows(manifest, {**findings, "findings": visible})
+    findings = {**findings, "findings": visible}
+    identities = _derived_finding_identity_rows(manifest, findings)
     findings_by_id = ((finding_id, finding) for _, finding, finding_id, _, _ in identities)
     # Deep batches replace the full set; other checkpoints retain ordinary omissions.
     rejected = None
@@ -225,17 +220,26 @@ def _assessment_hashes(finding: dict[str, Any]) -> dict[str, str]:
 
 
 @contextmanager
-def _journal_write(connection, warnings=None):
+def finding_update_write(connection, warnings=None):
     """Keep a failed journal append from rolling back the publication it describes."""
     connection.execute("SAVEPOINT finding_updates")
     try:
         yield
-    except (sqlite3.Error, OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+    except (
+        sqlite3.Error,
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        AttributeError,
+        SystemExit,
+    ) as exc:
         if not connection.in_transaction:
             raise
         connection.execute("ROLLBACK TO finding_updates")
         if warnings is None:
-            print(f"Could not record Deep Scan finding updates: {exc}", file=sys.stderr)
+            with suppress(OSError):
+                print(f"Could not record live finding updates: {exc}", file=sys.stderr)
         else:
             warnings.append(f"{_FINAL_FEED_WARNING} {exc}")
     finally:
@@ -244,7 +248,7 @@ def _journal_write(connection, warnings=None):
 
 
 def record_final_finding_updates(connection, scan, manifest, findings, warnings):
-    with _journal_write(connection, warnings):
+    with finding_update_write(connection, warnings):
         if _supports_publication(scan, manifest):
             # Completion already verified and indexed these identities.
             identified = ((finding["findingId"], finding) for finding in findings["findings"])
@@ -257,7 +261,7 @@ def record_deep_iteration_updates(connection, scan, run, result_path, requested_
     root = Path(scan["scan_dir"])
     if run["manifest_path"] == str(root / "scan-manifest.json"):
         return
-    with _journal_write(connection):
+    with finding_update_write(connection):
         selected = _latest_iteration(
             connection.execute(
                 "SELECT * FROM deep_scan_workers WHERE scan_id = ? AND kind = 'dedup'",

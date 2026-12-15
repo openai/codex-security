@@ -253,14 +253,19 @@ function namesInstance(finding: Record<string, unknown>, instance: string) {
     typeof finding.rootCause === "string"
       ? finding.rootCause
       : asRecord(finding.rootCause)?.summary;
-  return [finding.title, finding.summary, cause].some(
-    (text) =>
-      typeof text === "string" &&
-      text
-        .toLowerCase()
-        .match(/[\p{L}\p{N}_]+/gu)
-        ?.includes(instance.toLowerCase()),
-  );
+  const slug = instance.toLowerCase();
+  return [finding.title, finding.summary, cause].some((value) => {
+    if (typeof value !== "string") return false;
+    const text = value.toLowerCase();
+    for (const { index } of text.matchAll(/[\p{L}\p{N}_]+/gu)) {
+      if (
+        text.startsWith(slug, index) &&
+        !/^[\p{L}\p{N}_]/u.test(text.slice(index + slug.length))
+      )
+        return true;
+    }
+    return false;
+  });
 }
 
 function differentWorkerSites(

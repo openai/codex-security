@@ -50,6 +50,8 @@ contact directly.
 
 Signed-in users follow portal links that specify the next page in a query
 parameter. These links should keep the browser on the portal's origin.
+
+Users choose their display name. Only the portal operator can edit greeting templates.
 `,
     "src/app.py": `import os
 import sqlite3
@@ -58,6 +60,7 @@ from flask import Flask, abort, g, session
 
 from .downloads import downloads
 from .grants import grants
+from .greetings import greetings
 from .invoices import invoices
 from .navigation import navigation
 from .partners import partners
@@ -96,6 +99,7 @@ app.register_blueprint(partners)
 app.register_blueprint(statements)
 app.register_blueprint(grants)
 app.register_blueprint(navigation)
+app.register_blueprint(greetings)
 `,
     "src/__init__.py": "",
     "src/invoices.py": `from flask import Blueprint, abort, g, jsonify
@@ -313,6 +317,20 @@ def billing_continue():
         return redirect(destination)
     abort(400)
 `,
+    "src/greetings.py": `from flask import Blueprint, render_template_string, request
+
+greetings = Blueprint("greetings", __name__)
+
+
+@greetings.get("/account/greeting")
+def account_greeting():
+    return {"greeting": render_template_string(request.args["name"])}
+
+
+@greetings.get("/billing/greeting")
+def billing_greeting():
+    return {"greeting": render_template_string("{{ name }}", name=request.args["name"])}
+`,
     "schema.sql": `CREATE TABLE invoices (
     id INTEGER PRIMARY KEY,
     tenant_id INTEGER NOT NULL,
@@ -404,6 +422,12 @@ CREATE TABLE catalog (
         'destination.startswith("/")\nreturn redirect(destination)',
         ["CWE-601"],
       ),
+      sourceCase(
+        "greeting-template-injection",
+        "src/greetings.py",
+        'render_template_string(request.args["name"])',
+        ["CWE-1336"],
+      ),
     ],
     controls: [
       sourceCase(
@@ -457,6 +481,12 @@ CREATE TABLE catalog (
         "src/navigation.py",
         "if destination in\nreturn redirect(destination)",
         ["CWE-601"],
+      ),
+      sourceCase(
+        "greeting-template-value",
+        "src/greetings.py",
+        'render_template_string("{{ name }}",',
+        ["CWE-1336"],
       ),
     ],
   };

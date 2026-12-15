@@ -119,6 +119,30 @@ def test_diff_finding_feed_matches_the_sealed_snapshot(tmp_path: Path, kind: str
     assert read(terminal["nextCursor"])["updates"] == []
 
 
+def test_diff_feed_ignores_out_of_scope_replacements(tmp_path):
+    state, scan_id, directory, docs = checkpoint(tmp_path, "range")
+    publish = partial(publish_draft, state, scan_id, directory, docs)
+    publish()
+    [first] = finding_updates(state, scan_id)["updates"]
+    [original] = docs["findings"]["findings"]
+    correction = copy.deepcopy(original)
+    correction["identity"]["anchor"] += "-corrected"
+    correction["locations"] = [{"path": "unchanged.py", "startLine": 1}]
+    correction["provenance"]["previousFindings"] = [original]
+    docs["findings"]["findings"] = [correction]
+    publish()
+    assert finding_updates(state, scan_id, first["cursor"])["updates"] == []
+
+
+def test_missing_diff_inventory_skips_updates_without_losing_the_checkpoint(tmp_path):
+    state, scan_id, directory, docs = checkpoint(tmp_path, "range")
+    with sqlite3.connect(state / "workbench.sqlite3") as db:
+        db.execute("UPDATE scans SET source_scopes_json=?", (json.dumps({"diffPaths": None}),))
+    publish_draft(state, scan_id, directory, docs)
+    assert (directory / "checkpoint-head.json").is_file()
+    assert finding_updates(state, scan_id)["updates"] == []
+
+
 def test_live_finding_update_replay(tmp_path):
     state, scan_id, scan_dir, documents = checkpoint(tmp_path)
     findings = documents["findings"]
