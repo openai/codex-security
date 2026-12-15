@@ -1135,6 +1135,8 @@ async function xaiDiscoveryProbe(
     // The child must take the bypass and key from this scan's worker snapshot.
     Object.assign(process.env, environment, {
       CODEX_CLI_PATH: resolveCodexCommand({}).command,
+      // A background marketplace fetch can outlive Codex and lock the fixture.
+      GIT_ALLOW_PROTOCOL: "file",
       NO_PROXY: "coordinator.invalid",
       no_proxy: "coordinator.invalid",
       HTTP_PROXY: "http://127.0.0.1:1",
@@ -1186,19 +1188,15 @@ test.each([
 ] as const)(
   "Deep workers inherit the %s %s endpoint across %s with %s auth",
   async (selection, provider, command, auth) => {
-    // Let the parent clean up after Windows releases the worker's handles.
-    const probeRoot = "CODEX_SECURITY_XAI_PROBE_ROOT";
     if (
       provider === "xai" &&
       runTestInSubprocess(
         import.meta.path,
         `Deep workers inherit the ${selection} ${provider} endpoint across ${command} with ${auth} auth`,
-        { [probeRoot]: await temporaryDirectory() },
       )
     )
       return;
-    const root =
-      provider === "xai" ? process.env[probeRoot]! : await temporaryDirectory();
+    const root = await temporaryDirectory();
     const repository = join(root, "repository");
     const scan = join(root, "scan");
     await mkdir(repository);
