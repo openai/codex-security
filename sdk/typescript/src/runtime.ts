@@ -1121,6 +1121,9 @@ else:
     runpy.run_path(sys.argv[0], run_name="__main__")
 `;
 
+/** @internal The workbench rejected an unrecorded seal before writing any outputs. */
+export class NonCanonicalManifestError extends Error {}
+
 export async function runWorkbench(
   options: Omit<WorkbenchCommandOptions, "python"> & { python?: string },
   args: readonly string[],
@@ -1239,7 +1242,11 @@ export async function runWorkbench(
       },
     );
     if (!result.success) {
-      throw new Error(
+      const WorkbenchError =
+        arguments_[0] === "prepare-scan-completion" && result.exitCode === 75
+          ? NonCanonicalManifestError
+          : Error;
+      throw new WorkbenchError(
         result.stderr.trim() ||
           result.stdout.trim() ||
           `Workbench exited with status ${result.exitCode}.`,

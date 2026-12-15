@@ -1097,7 +1097,8 @@ def published_manifest_digest(
         if before_publish:
             raise RecoverableContractError(
                 "Sealed scan-manifest.json does not match the canonical manifest. "
-                "Restore the original sealed file or save a new scan draft before retrying."
+                "Restore the original sealed file or save a new scan draft before retrying.",
+                reason="noncanonical_manifest",
             )
         raise SystemExit("The sealed scan manifest changed while it was being published.")
     return expected
@@ -1406,6 +1407,10 @@ def complete_scan_locked(
             prepared, projection_warnings=warnings
         )
     except ContractError as exc:
+        if prepare_only and exc.reason == "noncanonical_manifest":
+            # Let the SDK offer resume without parsing the diagnostic or calling fail-scan.
+            print(exc, file=sys.stderr)
+            raise SystemExit(75) from exc
         # Only a coordinator-selected parent is fenced for output-write replay.
         selected_deep_parent = scan["mode"] == "deep" and deep_scan.require_deep_scan_run(
             connection, scan_id

@@ -333,6 +333,7 @@ import {
   requireOutputOutsideRepositories,
   requireOutputOutsideRepository,
   preparePolicyOutputDirectory,
+  NonCanonicalManifestError,
   resolveCodexCommand,
   resolvePluginPath,
   resolvePluginSource,
@@ -3645,7 +3646,7 @@ export class CodexSecurity {
         prompt +=
           mode === "deep"
             ? "\nResume the existing Deep Scan through its coordinator. Preserve completed workers and saved artifacts; do not recreate the scan directory or restart completed analysis. If the coordinator already finished, continue with completion of this same scan."
-            : "\nContinue this Standard scan from the saved scan-manifest.json, findings.json, and review checkpoints in its output directory. Keep existing evidence, validation decisions, finding IDs, and surface IDs. Finish outstanding work and finalize the same scan.";
+            : "\nContinue this Standard scan from the saved scan-manifest.json, findings.json, and review checkpoints in its output directory. Keep existing evidence, validation decisions, finding IDs, and surface IDs. Finish outstanding work and save an unsealed draft for the SDK to finalize.";
       }
       const feedbackFile = "artifacts/01_context/false_positive_feedback.json";
       const hasFeedback =
@@ -4418,14 +4419,18 @@ export class CodexSecurity {
           );
         }
       }
+      const rejectedSeal =
+        failure instanceof CodexSecurityError &&
+        failure.cause instanceof NonCanonicalManifestError;
       if (
         activeScan !== null &&
         releaseStandardScan !== undefined &&
         !signal.aborted &&
         options.validationPrompt === undefined &&
         scanTurnStatus !== null &&
-        terminalTurnStatus !== "completed" &&
-        failure instanceof CodexConnectionError
+        (rejectedSeal ||
+          (terminalTurnStatus !== "completed" &&
+            failure instanceof CodexConnectionError))
       ) {
         const saved = await workbench(
           { ...activeScan.options, signal: undefined },
@@ -4435,8 +4440,11 @@ export class CodexSecurity {
           }),
         ).catch(() => null);
         if (saved?.["scanId"] === activeScan.id) {
+          const instruction = rejectedSeal
+            ? "Resume to save a new draft"
+            : "Resume when connected";
           failure = new ScanInterruptedError(
-            `${errorMessage(failure)}\nResume when connected: codex-security scans resume ${activeScan.id}`,
+            `${errorMessage(failure)}\n${instruction}: codex-security scans resume ${activeScan.id}`,
             scanDir,
             { cause: failure },
           );
@@ -6597,7 +6605,7 @@ function scanPrompt(
       ...knowledge,
       discoveryPrompt ??
         `Follow ${skillPath}. Resolve Markdown links and bare reference filenames from the file that names them. Resolve plugin resources such as schemas/ and examples/ from ${shellEnvironmentReference("CODEX_SECURITY_PLUGIN_ROOT")}.`,
-      `The SDK has already registered this scan. Use ${JSON.stringify(scanId)} and ${scanDir}. Do not call scan-start or completion tools. Return the unsealed result to the SDK.`,
+      `The SDK has already registered this scan. Use ${JSON.stringify(scanId)} and ${scanDir}. Do not call scan-start or completion tools. Return an unsealed draft without scan.artifacts to the SDK.`,
       "This Standard scan authorizes its independent baseline auditor and focused investigators. Review the source yourself if workers are unavailable.",
       `Resolve inherited SECURITY.md in the scan shell when reviewing each starting scope, or the repository root for a repository-wide scan. Read starting paths from the supplied scope file when present. Use the resolve-security-md helper described in ${shellEnvironmentReference("CODEX_SECURITY_PLUGIN_ROOT", "/references/security-guidance.md")}.`,
       `At the first usable threat model, checkpoint with record_codex_security_scan_draft from [$codex-security](mcp://codex-security). Follow ${shellEnvironmentReference("CODEX_SECURITY_PLUGIN_ROOT", "/skills/security-scan/references/scan-results.md")} for checkpoints and the SDK handoff.`,
