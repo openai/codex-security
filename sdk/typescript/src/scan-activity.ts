@@ -9,6 +9,8 @@ const POSIX_TOKEN =
   /\\\n|#[^\n]*|(?:"(?:\\.|[^"\\])*"|'[^']*'|\\.|[^ \t\n|;&<>()'"\\])+/gsu;
 const POSIX_SHELL = /(?:^|\/)(?:sh|bash|zsh)$/u;
 const POWERSHELL = /(?:^|[\\/])(?:pwsh|powershell)(?:\.exe)?$/iu;
+const POWERSHELL_VALUE_OPTION =
+  /^-(?:executionpolicy|ep|ex|inputformat|inp|if|outputformat|o|of|windowstyle|w|workingdirectory|wd|version|v|configurationname|config|configurationfile|settingsfile)$/iu;
 
 export type ScanActivityStatus = "running" | "completed" | "failed";
 
@@ -180,16 +182,29 @@ function posixScriptIndex(argv: string[]) {
   return command ? i : -1;
 }
 
+function powerShellCommandIndex(argv: string[]) {
+  for (let i = 1; i < argv.length; i++) {
+    const flag = argv[i]!;
+    if (!flag.startsWith("-") || /^-(?:-|f|file)?$/iu.test(flag)) break;
+    if (/^-c(?:ommand)?$/iu.test(flag)) return i;
+    if (POWERSHELL_VALUE_OPTION.test(flag)) i++;
+  }
+  return -1;
+}
+
 function unwrapCommand(command: string) {
   const normalized = command.trim();
   const powershell =
     process.platform === "win32"
-      ? /^(?:"([^"]+)"|([^\s"'|;&<>]+))\s+(?:-NoProfile\s+)?-c(?:ommand)?\s+(['"])(.*)\3$/isu.exec(
+      ? /^(?:"([^"]+)"|([^\s"'|;&<>]+))((?:\s+[\w./:\\-]+)+)\s+(['"])(.*)\4$/su.exec(
           normalized,
         )
       : null;
   if (powershell !== null && POWERSHELL.test(powershell[1] ?? powershell[2]!)) {
-    return { text: powershell[4]! };
+    // Leading whitespace leaves argv[0] for the launcher.
+    const args = powershell[3]!.split(/\s+/u);
+    if (powerShellCommandIndex(args) === args.length - 1)
+      return { text: powershell[5]! };
   }
   const match =
     /^((?:\/(?:usr\/)?bin\/)?(?:zsh|bash|sh)(?:[ \t]+[\w+-]+)+)[ \t]+(["'].*)$/su.exec(
@@ -485,15 +500,8 @@ function literalRepositoryPaths(argv: string[], repository: string): string[] {
     const script = posixScriptIndex(argv);
     if (script !== -1) operands = argv.filter((_, index) => index !== script);
   } else if (POWERSHELL.test(executable)) {
-    for (let i = 1; i < argv.length; i++) {
-      const part = argv[i]!;
-      if (!part.startsWith("-") || part === "--" || /^-f(?:ile)?$/iu.test(part))
-        break;
-      if (/^-c(?:ommand)?$/iu.test(part)) {
-        operands = argv.slice(0, i);
-        break;
-      }
-    }
+    const command = powerShellCommandIndex(argv);
+    if (command !== -1) operands = argv.slice(0, command);
   }
   return operandRepositoryPaths(operands, repository, true);
 }

@@ -201,7 +201,7 @@ describe("scan activity", () => {
       "/repo",
       ["run.sh", "options.conf"],
     ],
-    [["pwsh", "-NoProfile", "-c", "/repo/run.ps1 -Verbose"], "/repo", []],
+    [["pwsh", "-ep", "Bypass", "-c", "/repo/run.ps1 -Verbose"], "/repo", []],
     [
       ["pwsh", "-f", "/repo/run.ps1", "-c", "/repo/config.json"],
       "/repo",
@@ -317,7 +317,7 @@ describe("scan activity", () => {
 
   test.each([
     '"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -NoProfile',
-    "PowerShell.EXE -noprofile",
+    "PowerShell.EXE -noprofile -ExecutionPolicy Bypass",
     "pwsh",
   ])("unwraps %s -Command only on Windows", (launcher) => {
     const script =
@@ -347,6 +347,7 @@ describe("scan activity", () => {
       "/bin/sh -i 'text'",
       "echo /bin/zsh -lc 'code'",
       "pwsh -File 'example.ps1'",
+      "pwsh -f example.ps1 -c 'argument'",
       "pwsh -EncodedCommand 'ZQB4AGEAbQBwAGwAZQA='",
       "other.exe -Command 'example'",
       "echo pwsh -Command 'example'",
