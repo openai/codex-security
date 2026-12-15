@@ -57,14 +57,12 @@ describe("standalone validation usage", () => {
     }
     const fixture = await validationClient(events);
     fixture.enableTelemetry();
-    const onCost = mock();
-    const onMeasurement = mock();
+    const hooks = { onCost: mock(), onMeasurement: mock() };
     return {
       client: fixture.client,
       options: {
         ...fixture.options,
-        onCost,
-        onMeasurement,
+        ...hooks,
         signal: controller.signal,
         auth: "api-key" as const,
         onTelemetry: (event: Readonly<OperationTelemetryEvent>) =>
@@ -76,11 +74,11 @@ describe("standalone validation usage", () => {
           "attempt_finished",
         ]);
         const terminal = telemetry.at(-1)!;
-        expect(onMeasurement).toHaveBeenCalledWith(terminal.measurement);
+        expect(hooks.onMeasurement).toHaveBeenCalledWith(terminal.measurement);
         if (terminal.measurement?.coverage === "complete") {
           expect(terminal.measurement.cost?.model).toBe(model);
-          expect(onCost).toHaveBeenCalledWith(terminal.measurement.cost);
-        } else expect(onCost).not.toHaveBeenCalled();
+          expect(hooks.onCost).toHaveBeenCalledWith(terminal.measurement.cost);
+        } else expect(hooks.onCost).not.toHaveBeenCalled();
         return terminal;
       },
     };

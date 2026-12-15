@@ -1095,7 +1095,7 @@ export class CodexSecurity {
     });
   }
 
-  #findingObservers(options: ValidationOptions | PatchOptions) {
+  #usageObservers(options: ValidationOptions | PatchOptions) {
     return {
       onMeasurement: (measurement: Readonly<ScanUsageMeasurement>) => {
         if (this.#operationTelemetry !== null)
@@ -1493,7 +1493,7 @@ export class CodexSecurity {
         model: scanModelConfiguration(session.effectiveConfig).model,
         pricingContext: session.pricingContext,
         repository: inputs.repository,
-        ...this.#findingObservers(options),
+        ...this.#usageObservers(options),
       });
       const thread = codex.startThread({
         threadSource: CODEX_SECURITY_THREAD_SOURCES.validation,
@@ -1687,7 +1687,7 @@ export class CodexSecurity {
         model,
         pricingContext,
         repository,
-        ...this.#findingObservers(options),
+        ...this.#usageObservers(options),
         onActivity:
           options.onActivity === undefined
             ? undefined
