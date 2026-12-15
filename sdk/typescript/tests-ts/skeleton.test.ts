@@ -178,6 +178,7 @@ describe("TypeScript package skeleton", () => {
     for (const suite of [
       "secret-discovery",
       "standard-time-budget",
+      "encryption-pqc-audit",
       "workflow-routing",
     ]) {
       expect(commands).toContain(`--test evals/${suite}/test_*.mts`);
