@@ -37,6 +37,7 @@ function directoryIdentity(path: string) {
 // truncated saved identity. Pass paths as data and batch all three reads.
 const fileIds = `
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
@@ -90,12 +91,11 @@ function identities(paths: string[]) {
     const bytes = Buffer.from(result[i], "base64");
     const volume = bytes.readBigUInt64LE();
     const file = bytes.readBigUInt64LE(8);
-    const [dev, ino] = directoryIdentity(path);
+    // Compare libuv devices only with libuv devices. The serial from
+    // FILE_ID_INFO can differ even in the low bits. Bind the handle by inode.
     if (
-      dev !== before[i][0] ||
-      ino !== before[i][1] ||
-      ino !== file ||
-      (dev !== volume && dev !== BigInt.asUintN(32, volume))
+      file !== before[i][1] ||
+      !isDeepStrictEqual(before[i], directoryIdentity(path))
     )
       throw new Error("Scan directory changed while opening.");
     return [volume, file + (bytes.readBigUInt64LE(16) << 64n)];
