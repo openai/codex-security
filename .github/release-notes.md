@@ -111,6 +111,7 @@
 - show a generic Responses API profile for custom endpoints ([#2483](https://github.com/openai/codex-security/pull/2483))
 - bump ghcr.io/devcontainers/features/python from 1.8.1 to 1.8.2 ([#3372](https://github.com/openai/codex-security/pull/3372))
 - check new hosted patch files against Git ignore rules ([#3604](https://github.com/openai/codex-security/pull/3604))
+- bump ghcr.io/devcontainers/features/docker-in-docker from 4.1.3 to 4.1.4 ([#3371](https://github.com/openai/codex-security/pull/3371))
 
 </details>
 
