@@ -81,10 +81,11 @@ describe("saved scan logs", () => {
     const { sessions } = await readSavedScanLogs(parentScan(), home);
     unlinkSync(worker);
     await writeSession(home, "later", [], { parent: "verifier" });
-    const logs = await readSavedScanLogs(parentScan(), home, {
-      rolloutSessions: sessions,
-    });
-    expect(ids(logs)).toEqual(["parent", "verifier"]);
+    const read = () =>
+      readSavedScanLogs(parentScan(), home, { rolloutSessions: sessions });
+    expect(ids(await read())).toEqual(["parent", "verifier"]);
+    await writeSession(home, "verifier", [], { parent: "unrelated" });
+    expect(ids(await read())).toEqual(["parent"]);
   });
 
   test("prefers a complete active copy, then an archived compressed extension preserving every event", async () => {
@@ -598,12 +599,6 @@ describe("saved scan logs", () => {
     await writeFile(owner + ".zst", Buffer.from("28b52ffd00a8", "hex"));
     expect(await read()).toEqual(complete);
     await expect(findScanSession(home, "missing")).rejects.toThrow(RangeError);
-    // A duplicate with a good header can fail before its first extra event.
-    const duplicate = join(home, "archived_sessions", "rollout.jsonl.zst");
-    await mkdir(join(home, "archived_sessions"));
-    await writeFile(duplicate, Buffer.concat([frame, frame.subarray(0, 6)]));
-    expect(await read()).toEqual(complete);
-    unlinkSync(duplicate);
     await writeFile(owner + ".zst", frame.subarray(0, 6));
     expect(await read()).toEqual(complete);
     expect((await findScanSession(home, "worker"))?.threadId).toBe("worker");

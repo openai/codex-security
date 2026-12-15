@@ -1836,11 +1836,12 @@ def test_failed_scan_preserves_own_lineage_after_rollout_cleanup(tmp_path):
     scan.write_rollout("early", [], parent=root, task_started_at=at - timedelta(seconds=1))
     scan.write_rollout("late", [], parent=root, task_started_at=at + timedelta(days=1))
     scan.write_rollout("wrong", [], parent=root, recorded_thread_id="another", task_started_at=at)
-    scan.command("read-scan-usage", "--thread-id", "other", "--validation-thread-id", "unrelated")
+    scan.command("record-validator", "--thread-id", "other", "--validation-thread-id", "unrelated")
+    scan.command("read-scan-usage", "--thread-id", root, "--validation-thread-id", "unrelated")
     owner = {"threadId": root, "parentThreadId": None, "attribution": "recorded"}
     assert scan.saved()["rolloutSessions"] == [owner]
     # The validator started but failed before creating a rollout.
-    scan.command("read-scan-usage", "--thread-id", root, "--validation-thread-id", "validator")
+    scan.command("record-validator", "--thread-id", root, "--validation-thread-id", "validator")
     scan.fail()
     before = scan.saved()["rolloutSessions"]
     for path in (tmp_path / "rollouts").iterdir():

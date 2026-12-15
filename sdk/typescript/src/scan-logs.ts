@@ -38,7 +38,7 @@ export type ScanLogSource = JsonObject & {
   continuationThreadId?: string;
   threadIds?: string[];
   executionThreadIds?: string[];
-  rolloutSessions?: { threadId: string }[];
+  rolloutSessions?: { threadId: string; parentThreadId: string | null }[];
   mode?: string;
   scanDir?: string;
   logCompletedAt?: string | null;
@@ -239,9 +239,13 @@ export async function readScanLogs(options: ScanLogOptions) {
   }
   // A worker can outlive its parent's file. Include saved IDs without
   // widening traversal to other tasks in those threads.
-  for (const { threadId } of options.rolloutSessions ?? []) {
+  for (const { threadId, parentThreadId } of options.rolloutSessions ?? []) {
     const session = logs.get(threadId)?.[0];
-    if (session && !startsAfterCompletion(session.timestamp))
+    if (
+      session &&
+      (!parentThreadId || session.parentThreadId === parentThreadId) &&
+      !startsAfterCompletion(session.timestamp)
+    )
       included.add(threadId);
   }
   // A damaged header might belong to a missing owner or registered worker.
@@ -378,7 +382,7 @@ async function extendsSessionLog(
   previousPath: string,
   path: string,
 ): Promise<boolean> {
-  const events = sessionEvents(path, {});
+  const events = sessionEvents(path);
   try {
     for await (const previous of sessionEvents(previousPath)) {
       const next = await events.next();

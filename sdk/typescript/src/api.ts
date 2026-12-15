@@ -3193,20 +3193,6 @@ export class CodexSecurity {
         );
       }
       const scanId = registeredScanId;
-      const readBudgetUsage = (threadId: string) =>
-        readScanBudgetUsage(
-          (args) =>
-            workbench(
-              signal.aborted
-                ? { ...workbenchOptions, signal: undefined }
-                : workbenchOptions,
-              args,
-            ),
-          scanId,
-          threadId,
-          validationThreadId,
-          directDeepScan,
-        );
       const tracker = new ScanCostTracker({
         codexHome: runtime.codexHome,
         model,
@@ -3227,7 +3213,23 @@ export class CodexSecurity {
           : {}),
         onObservationError: warnTrackingError,
         readBudgetUsage:
-          options.maxCostUsd === undefined ? undefined : readBudgetUsage,
+          options.maxCostUsd === undefined
+            ? undefined
+            : (threadId) =>
+                readScanBudgetUsage(
+                  (args) =>
+                    workbench(
+                      {
+                        ...workbenchOptions,
+                        signal: signal.aborted ? undefined : signal,
+                      },
+                      args,
+                    ),
+                  scanId,
+                  threadId,
+                  validationThreadId,
+                  directDeepScan,
+                ),
         maxCostUsd: options.maxCostUsd,
         onMeasurement: (measurement) => {
           latestMeasurement = measurement;
@@ -3945,9 +3947,14 @@ export class CodexSecurity {
                   validationThreadId = id;
                   tracker.recordUsage(null, id);
                   if (scanThreadId)
-                    await readBudgetUsage(scanThreadId).catch(
-                      warnTrackingError,
-                    );
+                    await workbench(
+                      workbenchOptions,
+                      workbenchArgs("record-validator", {
+                        scanId,
+                        threadId: scanThreadId,
+                        validationThreadId: id,
+                      }),
+                    ).catch(warnTrackingError);
                 };
                 await rememberValidator(validationThread.id);
                 const turn = await readCodexTurn({

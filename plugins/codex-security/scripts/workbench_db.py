@@ -1150,6 +1150,13 @@ def complete_scan(
         )
 
 
+def record_validator(connection: sqlite3.Connection, args: argparse.Namespace) -> dict[str, Any]:
+    scan_usage.save_scan_sessions(
+        connection, args.scan_id, {args.validation_thread_id: (None, True)}, owner=args.thread_id
+    )
+    return {}
+
+
 def read_scan_usage(connection: sqlite3.Connection, args: argparse.Namespace) -> dict[str, Any]:
     # Validation can finish after the scan's recorded completion timestamp.
     usage = scan_usage.collect_scan_usage(
@@ -3333,6 +3340,7 @@ def main(*, before_archive: Callable[[], None] | None = None) -> None:
             ),
             "set-scan-thread": set_scan_thread,
             "set-scan-cost-limit": set_scan_cost_limit,
+            "record-validator": record_validator,
             "read-scan-usage": read_scan_usage,
             "finalize-scan-usage": finalize_scan_usage,
             "list-global-findings": native_indexes.list_global_findings,

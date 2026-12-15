@@ -367,7 +367,8 @@ def save_scan_sessions(
                 INSERT INTO scan_rollout_sessions (scan_id, thread_id, parent_thread_id, recorded, validator)
                 SELECT scans.id, key, json_extract(value, '$[0]'), json_extract(value, '$[1]'), :owner IS NOT NULL
                 FROM scans, json_each(:sessions) WHERE scans.id = :scan
-                    AND (:owner IS NULL OR (status = 'running' AND continuation_thread_id = :owner))
+                    AND (:owner IS NULL OR (status = 'running' AND continuation_thread_id = :owner
+                        AND json_extract(recipe_json, '$.validationMode') = 'custom'))
                 ON CONFLICT(scan_id, thread_id) DO UPDATE SET
                     parent_thread_id = coalesce(parent_thread_id, excluded.parent_thread_id),
                     recorded = max(recorded, excluded.recorded),
@@ -402,21 +403,15 @@ def collect_scan_usage(
     """
 
     owners, workers = _scan_threads(connection, scan)
-    validators = []
-    if json.loads(scan["recipe_json"] or "{}").get("validationMode") == "custom":
-        # Custom validation creates independent threads alongside the coordinator.
-        validators = [
-            validator
-            for (validator,) in connection.execute(
-                "SELECT thread_id FROM scan_rollout_sessions WHERE scan_id = ? AND validator = 1",
-                (scan["id"],),
-            )
-        ]
-        if thread_id and validation_thread_id and validation_thread_id not in validators:
-            save_scan_sessions(
-                connection, scan["id"], {validation_thread_id: (None, True)}, owner=thread_id
-            )
-    validators = _thread_ids(validation_thread_id, *validators)
+    validators = [
+        row[0]
+        for row in connection.execute(
+            "SELECT thread_id FROM scan_rollout_sessions WHERE scan_id = ? AND validator = 1",
+            (scan["id"],),
+        )
+    ]
+    if validation_thread_id:
+        validators.append(validation_thread_id)
     parents = [thread_id, *owners, *validators]
     parent_ids = set(parents)
     warnings: set[str] = set()
