@@ -189,7 +189,7 @@ def _start_scan(tmp_path: Path, *, mode="standard", registered=False, custom=Fal
     if registered:
         scan_dir = tmp_path / "scan"
         scan_dir.mkdir(mode=0o700)
-        recipe = repository_recipe(target)
+        recipe = repository_recipe(target, mode)
         if custom:
             recipe["validationMode"] = "custom"
         scan_id = register_scan(state, target, scan_dir, recipe=recipe, environment=env)["scanId"]
@@ -1842,6 +1842,14 @@ def test_failed_scan_preserves_own_lineage_after_rollout_cleanup(tmp_path):
         {"threadId": "worker", "parentThreadId": root, "attribution": "inferred"},
         {"threadId": "verifier", "parentThreadId": "worker", "attribution": "inferred"},
     ]
+
+
+def test_custom_validation_keeps_worker_tokens_after_reconciliation(tmp_path):
+    scan = _start_scan(tmp_path, mode="deep", registered=True, custom=True)
+    scan.set_worker(str(uuid.uuid4()), scan.scan_dir / "artifacts" / "worker", 1, "worker")
+    scan.write_rollout("worker", [_token_event(scan.started_at, 20)])
+    for _ in range(2):
+        assert scan.fail()["scan"]["usage"]["byRole"]["workers"]["totalTokens"] == 20
 
 
 def test_failed_scan_reconciles_runtime_subtotals_without_double_counting(scan) -> None:

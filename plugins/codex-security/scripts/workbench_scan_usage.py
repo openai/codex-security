@@ -338,17 +338,16 @@ def collect_scan_usage_safely(
     **options: Any,
 ) -> dict[str, Any]:
     """Retain observed lineage, staging it when scan completion still needs to commit."""
-    session_index: SessionIndex = {}
+    sessions = {} if pending_sessions is None else pending_sessions
     try:
-        usage = collect_scan_usage(connection, scan, session_index=session_index, **options)
+        usage = collect_scan_usage(connection, scan, session_index=sessions, **options)
     except (Exception, SystemExit) as exc:
         with suppress(OSError):
             print(f"Could not collect scan token usage: {exc}", file=sys.stderr)
+        sessions.clear()
         return _unavailable_usage("usage_collection_failed")
-    if pending_sessions is not None:
-        pending_sessions.update(session_index)
-    else:
-        save_scan_sessions(connection, scan["id"], session_index)
+    if pending_sessions is None:
+        save_scan_sessions(connection, scan["id"], sessions)
     return usage
 
 
@@ -365,15 +364,20 @@ def save_scan_sessions(
         with nullcontext() if connection.in_transaction else connection:
             connection.execute(
                 """
-                INSERT INTO scan_rollout_sessions (scan_id, thread_id, parent_thread_id, recorded)
-                SELECT scans.id, key, json_extract(value, '$[0]'), json_extract(value, '$[1]')
-                FROM scans, json_each(?) WHERE scans.id = ?
-                    AND (? IS NULL OR (status = 'running' AND continuation_thread_id = ?))
+                INSERT INTO scan_rollout_sessions (scan_id, thread_id, parent_thread_id, recorded, validator)
+                SELECT scans.id, key, json_extract(value, '$[0]'), json_extract(value, '$[1]'), :owner IS NOT NULL
+                FROM scans, json_each(:sessions) WHERE scans.id = :scan
+                    AND (:owner IS NULL OR (status = 'running' AND continuation_thread_id = :owner))
                 ON CONFLICT(scan_id, thread_id) DO UPDATE SET
                     parent_thread_id = coalesce(parent_thread_id, excluded.parent_thread_id),
-                    recorded = max(recorded, excluded.recorded)
+                    recorded = max(recorded, excluded.recorded),
+                    validator = max(validator, excluded.validator)
                 """,
-                (json.dumps(sessions, ensure_ascii=False), scan_id, owner, owner),
+                {
+                    "sessions": json.dumps(sessions, ensure_ascii=False),
+                    "scan": scan_id,
+                    "owner": owner,
+                },
             )
     except (sqlite3.Error, UnicodeError) as exc:
         with suppress(OSError):
@@ -404,17 +408,16 @@ def collect_scan_usage(
         validators = [
             validator
             for (validator,) in connection.execute(
-                "SELECT thread_id FROM scan_rollout_sessions WHERE scan_id = ? AND recorded = 1",
+                "SELECT thread_id FROM scan_rollout_sessions WHERE scan_id = ? AND validator = 1",
                 (scan["id"],),
             )
-            if validator not in owners
         ]
         if thread_id and validation_thread_id and validation_thread_id not in validators:
             save_scan_sessions(
                 connection, scan["id"], {validation_thread_id: (None, True)}, owner=thread_id
             )
     validators = _thread_ids(validation_thread_id, *validators)
-    parents = _thread_ids(thread_id, *owners, *validators)
+    parents = [thread_id, *owners, *validators]
     parent_ids = set(parents)
     warnings: set[str] = set()
     worker_directories = _scan_worker_directories(connection, scan, warnings)
