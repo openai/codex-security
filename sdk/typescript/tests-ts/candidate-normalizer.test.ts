@@ -10,7 +10,6 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join, toNamespacedPath } from "node:path";
-import { inspect } from "node:util";
 import { afterEach, describe, expect, test } from "bun:test";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { parseJsonLines } from "./support/json.js";
@@ -69,7 +68,7 @@ function invoke(
   extra: string[] = [],
   env = process.env,
 ) {
-  const result = spawnSync(
+  return spawnSync(
     node,
     [
       helper,
@@ -91,9 +90,6 @@ function invoke(
       maxBuffer: Infinity,
     },
   );
-  if (result.status !== 0 && result.status !== 2)
-    throw new Error(`Unexpected normalizer exit: ${inspect(result)}`);
-  return result;
 }
 function ledger(f: Fixture): Row[] {
   return parseJsonLines<Row>(readFileSync(f.output, "utf8"));

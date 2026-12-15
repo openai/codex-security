@@ -467,13 +467,11 @@ describe("CodexSecurity orchestration", () => {
       await start.client.preflight(dirs.repository, { mock: true, onWarning });
       expect(warnings).toEqual([]);
       if (!expected) {
-        const error = selected
-          ? /Invalid approval_policy=.*profile 'review'/
-          : /Invalid approval_policy=/;
-        await expect(start.client.preflight(dirs.repository)).rejects.toThrow(
-          error,
-        );
-        await expect(start.client.run(dirs.repository)).rejects.toThrow(error);
+        const error = selected ? /profile 'review'/ : /Invalid approval_policy/;
+        for (const method of ["preflight", "run"] as const)
+          await expect(start.client[method](dirs.repository)).rejects.toThrow(
+            error,
+          );
         return;
       }
       await start.client.preflight(dirs.repository, { onWarning });

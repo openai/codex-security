@@ -377,8 +377,7 @@ export function scanApprovalPolicy(
   config: Readonly<JsonObject>,
   onWarning?: (warning: string) => void,
 ): "never" | "on-request" {
-  const configured = selectedSetting(config, "approval_policy");
-  if (configured == null) return "on-request";
+  const configured = selectedSetting(config, "approval_policy") ?? "on-request";
   if (configured === "never" || configured === "on-request") return configured;
   const profile = config["profile"];
   const context = profile == null ? "" : ` with profile ${inspect(profile)}`;
