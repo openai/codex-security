@@ -56,7 +56,7 @@ from finalize_scan_contract import (
     open_scan_local_file_descriptor,
 )
 from finding_preview import bounded_finding_details
-from report_projection import WRITEUP_REPORT_PATH_RE
+from report_projection import REPORTABLE_SEVERITIES, WRITEUP_REPORT_PATH_RE
 from windows_scan_local_files import pin_replay_metadata
 from workbench import handoff
 from workbench.storage import (
@@ -1512,7 +1512,7 @@ def complete_scan_locked(
                 )
         connection.execute("DELETE FROM finding_occurrences WHERE scan_id = ?", (scan["id"],))
         index_findings(connection, scan["id"], findings, timestamp)
-        finding_count = len(findings.get("findings", []))
+        finding_count = reportable_finding_count(findings)
         connection.execute(
             """
             UPDATE scan_progress
@@ -3448,6 +3448,14 @@ def main(*, before_archive: Callable[[], None] | None = None) -> None:
                 snapshot = json.loads(stored["deep_scan_config_json"])
                 result["validationProviderConfiguration"] = snapshot["validation"]
     print(json.dumps(result, allow_nan=False, sort_keys=True))
+
+
+def reportable_finding_count(findings: dict[str, Any]) -> int:
+    """Count findings at a reportable level; informational findings are not reportable."""
+    return sum(
+        finding["severity"]["level"] in REPORTABLE_SEVERITIES
+        for finding in findings.get("findings", [])
+    )
 
 
 if __name__ == "__main__":

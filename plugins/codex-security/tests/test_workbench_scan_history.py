@@ -2767,3 +2767,26 @@ def test_scan_list_honors_advertised_page_size(tmp_path, workbench_api, monkeypa
     page = run_workbench(state, "list-scans", "--limit", "50")
     assert {s["scanId"] for s in page["scans"]} == set(scans)
     assert page["nextOffset"] is None
+
+
+def test_informational_only_scan_has_no_reportable_findings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_dir, repository = empty_history_paths(tmp_path)
+    original_finalize = finalize_scan
+
+    def informational_finalize(scan_dir: Path, *args: Any, **kwargs: Any) -> Any:
+        path = Path(scan_dir) / "findings.json"
+        document = json.loads(path.read_text())
+        for finding in document["findings"]:
+            finding["severity"]["level"] = "informational"
+        path.write_text(json.dumps(document))
+        return original_finalize(scan_dir, *args, **kwargs)
+
+    monkeypatch.setattr(sys.modules[__name__], "finalize_scan", informational_finalize)
+    scan = create_cli_scan(state_dir, tmp_path / "results", repository)
+    report = (Path(scan["scanDir"]) / "report.md").read_text()
+    assert "### No reportable findings" in report
+    detail = get_scan(state_dir, scan["scanId"])["scan"]
+    assert detail["severityCounts"] == {"informational": 1}
+    assert detail["lifecycle"]["hasReportableFindings"] is False

@@ -41,6 +41,7 @@ from finalize_scan_contract import (
     write_threat_model_projection_if_possible,
 )
 from finalize_scan_contract import finding_candidate_id as finding_candidate_id
+from report_projection import REPORTABLE_SEVERITIES
 from review_state import checkpoint_review_state, review_state, review_summary, uses_legacy_review
 from workbench.retained_coverage import merge_saved_results as merge_saved_results
 from workbench.saved_coverage import (
@@ -666,7 +667,14 @@ def preserve_scan_results_locked(
             connection.execute(
                 "UPDATE scan_progress SET reportable_findings_count = ?, updated_at = ? "
                 "WHERE scan_id = ?",
-                (len(findings["findings"]), timestamp, scan_id),
+                (
+                    sum(
+                        finding["severity"]["level"] in REPORTABLE_SEVERITIES
+                        for finding in findings["findings"]
+                    ),
+                    timestamp,
+                    scan_id,
+                ),
             )
 
     existing_path = db.artifact_path(scan_dir, db.ARTIFACTS["manifest"], required=False)
