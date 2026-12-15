@@ -367,11 +367,11 @@ function requireGitPointer(path: string, entry: Stats) {
 
 /** @internal Git pointers may name relocated storage, but must be regular files. */
 export async function readGitPointer(
-  path: string,
+  path: string | Buffer,
   signal?: AbortSignal,
   encoding: "utf8" | "latin1" = "utf8",
 ) {
-  requireGitPointer(path, await lstat(path));
+  requireGitPointer(path.toString(), await lstat(path));
   return readFile(path, {
     encoding,
     flag: constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
@@ -978,9 +978,9 @@ export async function readTrustedGit(
   git: TrustedExecutable,
   repository: string,
   args: readonly string[],
-  signal?: AbortSignal,
+  { signal, input }: { signal?: AbortSignal; input?: Buffer } = {},
 ): Promise<string> {
-  const { stdout } = await execFile(
+  const command = execFile(
     git.executable,
     ["-c", "core.fsmonitor=false", "-C", repository, ...args],
     {
@@ -990,6 +990,11 @@ export async function readTrustedGit(
       maxBuffer: Infinity,
     },
   );
+  if (input) {
+    command.child.stdin?.on("error", () => {}); // Git can exit before reading the entire config.
+    command.child.stdin?.end(input);
+  }
+  const { stdout } = await command;
   // Lossy decoding can make distinct checkouts appear identical.
   if (!isUtf8(stdout))
     throw new InvalidTargetError("Git returned a non-UTF-8 path or URL.");
@@ -1009,7 +1014,7 @@ export async function gitHistoryIdentity(
   relativePath: string | null;
 }> {
   const read = (args: readonly string[]) =>
-    readTrustedGit(git, repository, args, signal).catch(() => {
+    readTrustedGit(git, repository, args, { signal }).catch(() => {
       throwIfAborted(signal);
       return null;
     });

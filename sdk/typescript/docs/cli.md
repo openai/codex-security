@@ -3216,9 +3216,11 @@ this repository and no hook exists, run this from outside the checkout.
 codex-security install-hook /path/to/repository
 ```
 
-For linked checkouts backed by a bare repository, you can pass the bare
-repository path to install the shared hook. If you use a relative
-`core.hooksPath`, run the installer for each checkout that needs the hook.
+For a shared hook, you can pass the Git administrative directory or the bare
+repository that backs the linked checkouts. With a relative `core.hooksPath`,
+run the installer in each checkout that needs the hook. Git resolves that
+path from the working tree when committing. If `core.worktree` redirects
+the checkout away from its `.git` marker, use an absolute hooks path.
 
 To migrate an existing generated hook, verify it is a regular file used only by
 this repository and contains only the generated commands. Rerun `install-hook`

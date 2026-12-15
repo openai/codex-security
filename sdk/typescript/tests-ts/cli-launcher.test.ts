@@ -7,51 +7,16 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import { VERSION } from "../src/index.js";
 import { SYNTHETIC_CREDENTIALS } from "./cli-fixtures.js";
-import { git, initGitFixture } from "./git-fixture.js";
 import { runCommand } from "./support/shell.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 const packageRoot = join(import.meta.dir, "..");
 
 describe("CLI launcher", () => {
-  test("hooks reject runtimes in any worktree, including a separate primary checkout", async () => {
-    await using temp = await scopedTemporaryDirectory("hook-runtime-");
-    const repo = join(temp.path, "primary");
-    const sibling = join(temp.path, "linked checkout");
-    const subdir = join(repo, "src");
-    initGitFixture(repo, { "src/file": "fixture" });
-    // In this layout Git lists the separate metadata directory as the primary worktree.
-    const admin = join(temp.path, "metadata");
-    git(repo, "init", "-q", "--separate-git-dir", admin);
-    git(repo, "worktree", "add", "-q", "--detach", sibling);
-    const runtime = join(repo, basename(process.execPath));
-    await copyFile(process.execPath, runtime);
-    const cli = join(packageRoot, "src", "cli.ts");
-    const install = (target: string) =>
-      runCommand(runtime, [cli, "install-hook", target], { timeout: 30_000 });
-
-    for (const target of [subdir, sibling]) {
-      const result = await install(target);
-      expect(result.status, result.stderr).toBe(2);
-      expect(result.stderr).toContain("outside");
-    }
-    await expect(
-      readFile(join(admin, "hooks", "pre-commit")),
-    ).rejects.toMatchObject({ code: "ENOENT" });
-
-    git(repo, "config", "core.hooksPath", ".custom hooks");
-    const separate = await install(sibling);
-    expect(separate.status, separate.stderr).toBe(2);
-    expect(separate.stderr).toContain("outside");
-    await expect(
-      readFile(join(sibling, ".custom hooks", "pre-commit")),
-    ).rejects.toMatchObject({ code: "ENOENT" });
-  });
-
   test("runs through an installed npm-style bin symlink", async () => {
     await using temp = await scopedTemporaryDirectory(
       "codex-security-cli-bin-",

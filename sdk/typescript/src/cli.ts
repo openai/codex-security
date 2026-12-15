@@ -6179,7 +6179,7 @@ export async function main(
           const hook = await installPreCommitHook(
             args.repository ?? ".",
             options.failOnSeverity,
-            realpathSync(fileURLToPath(import.meta.url)),
+            fileURLToPath(import.meta.url),
             dependencies.currentDirectory(),
             dependencies.environment,
           );
