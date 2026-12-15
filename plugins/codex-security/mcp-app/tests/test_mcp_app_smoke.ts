@@ -302,7 +302,7 @@ test("the stdio catalog grants only the intended model and app capabilities", as
   const { stateDir, connect } = await fixture(t);
   const { initialized, listTools } = await connect();
   assert.equal(initialized.serverInfo.name, "codex-security");
-  assert.equal(initialized.serverInfo.title, "Codex Security");
+  assert.equal(initialized.serverInfo.title, "Daybreak");
   assert.equal(
     initialized.serverInfo.version,
     (await readJson(mcpAppRoot, "package.json")).version,
@@ -383,6 +383,8 @@ test("the stdio catalog grants only the intended model and app capabilities", as
   ];
   for (const tool of toolList) {
     assert.ok(!retiredTools.includes(tool.name), tool.name);
+    assert.doesNotMatch(tool.title, /Codex Security/i, tool.name);
+    assert.doesNotMatch(tool.description, /Codex Security/i, tool.name);
     if (tool._meta?.ui?.visibility?.includes("model") !== false) {
       const name = `mcp__codex_security__${tool.name}`;
       assert.ok(name.length <= 64, name);
@@ -1252,7 +1254,7 @@ test("invalid deep launches stop the caller before discovery", async (t) => {
 });
 test("diff setup resolves the commit and rejects a nested checkout as the repository root", async (t) => {
   const { connect, repository } = await fixture(t);
-  const { read, reject } = await connect();
+  const { call, read, reject } = await connect();
   const gitTarget = await repository();
   const git = (...args: string[]) => gitText(args, { cwd: gitTarget }).trim();
   git("init", "-q");
@@ -1293,11 +1295,13 @@ test("diff setup resolves the commit and rejects a nested checkout as the reposi
   assert.equal(nested.workspace.setupValidation.valid, false);
   assert.match(nested.workspace.setupValidation.error, /repository root/);
   assert.equal(nested.workspace.targetMetadata.reviewChangesSupported, false);
-  const { setup } = await read("inspect_codex_security_setup", {
+  const inspected = await call("inspect_codex_security_setup", {
     ...input,
     mode: "diff",
     diffTarget: { ...diffTarget, headRevision: "HEAD" },
   });
+  assert.match(inspected.content[0].text, /^Validated the local scan setup\./);
+  const { setup } = inspected.structuredContent;
   assert.equal(setup.diffTarget.baseRevision, gitBase);
   assert.equal(setup.diffTarget.headRevision, gitHead);
   assert.equal(setup.target.targetMetadata.commitSubject, "update fixture");
@@ -2111,11 +2115,7 @@ test("an unattached handoff requires the claim and canceling an older scan prese
     owner,
   );
   await reject(cancelScan, { scanId }, /owning Codex thread/, other);
-  await reject(
-    cancelScan,
-    { scanId },
-    /continuation thread.*Codex Security workbench/,
-  );
+  await reject(cancelScan, { scanId }, /continuation thread.*scan workbench/);
   const nativeCancel = "cancel_codex_security_scan_from_app";
   const native = await call(nativeCancel, { scanId });
   assertScanTarget(native._meta, scanId);
