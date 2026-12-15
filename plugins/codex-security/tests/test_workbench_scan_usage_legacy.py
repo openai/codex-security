@@ -728,6 +728,35 @@ def test_legacy_retry_keeps_an_unchanged_snapshot_when_reports_arrive_out_of_ord
     _check_split_on_retry(deep, total=700, last=4)
 
 
+@pytest.mark.parametrize("repeat_at", [2, 3])
+def test_legacy_retry_uses_the_resumed_response_after_a_repeated_snapshot(deep, repeat_at):
+    path = _save_split_with_worker_d(deep, [_token_event(deep.at(1), 150, writes=None)])
+    _append(
+        path,
+        _response_event(deep.at(2), "worker-d", "first", 100, 0),
+        _task(deep.at(2), "task_started", "turn-worker-d"),
+        _token_event(deep.at(repeat_at), 150, writes=None),
+        _response_event(deep.at(4), "worker-d", "second", 50, 0, turn_usage=(150, 0)),
+        _task(deep.at(4), "task_complete", "turn-worker-d"),
+    )
+    _check_split_on_retry(deep, total=700, last=4)
+
+
+@pytest.mark.parametrize("at, delta", [(2, 0), (2, 25), (3, 0), (3, 25)])
+def test_legacy_retry_carries_a_resumed_snapshot_into_the_next_segment(deep, at, delta):
+    path = _save_split_with_worker_d(deep, [_token_event(deep.at(1), 150, writes=None)])
+    _append(
+        path,
+        _response_event(deep.at(2), "worker-d", "first", 100, 0),
+        _task(deep.at(at), "task_started", "turn-worker-d"),
+        _token_event(deep.at(at), 150 + delta, writes=None),
+        _task(deep.at(4), "task_started", "turn-worker-d"),
+        _response_event(deep.at(4), "worker-d", "second", 50 - delta, 0),
+        _task(deep.at(4), "task_complete", "turn-worker-d"),
+    )
+    _check_split_on_retry(deep, total=700, last=4)
+
+
 @pytest.mark.parametrize("snapshot", [100, 200])
 def test_legacy_retry_uses_the_resumed_snapshot_delta_after_a_response(deep, snapshot):
     # The first segment used its 100-input receipt. After a restart, only
@@ -805,6 +834,8 @@ def test_legacy_retry_confirms_a_snapshot_in_the_same_turn_before_more_work(
         "duplicate",
         "conflicting-responses",
         "later-turn",
+        "resume-only",
+        "resume-snapshot",
         "on-time",
         "before-last",
         "ambiguous",
@@ -852,19 +883,30 @@ def test_legacy_retry_rejects_a_stale_replay_after_another_worker_updates(deep, 
     check_receipt_order = case in ("on-time", "before-last", "ambiguous", "after-last")
     if case == "duplicate":
         _append(paths["worker-c"], _token_event(deep.at(1), 150, writes=None))
-    elif case == "later-turn":
-        # Only the next turn brings D up to 150. It cannot confirm the saved snapshot.
+    elif case in ("later-turn", "resume-only", "resume-snapshot"):
         events = [
             _token_event(deep.at(1), 150, cached_input_tokens=140, writes=None),
             _response_event(deep.at(2), "worker-d", "first", 100, 0, cached_input_tokens=90),
             _task(deep.at(3), "task_complete", "turn-worker-d"),
-            _task(deep.at(4), "task_started", "next"),
-            _response_event(
-                deep.at(4), "worker-d", "second", 50, 0, cached_input_tokens=50, turn_id="next"
-            ),
         ]
+        if case == "later-turn":
+            # Only the next turn brings D up to 150. It cannot confirm the saved snapshot.
+            events.append(_task(deep.at(4), "task_started", "next"))
+            events.append(
+                _response_event(
+                    deep.at(4), "worker-d", "second", 50, 0, cached_input_tokens=50, turn_id="next"
+                )
+            )
+            d_reads = 140
+        else:
+            # A snapshot delta of 50 reads would confirm D's original 140,
+            # but the resumed response reports no additional reads.
+            events.append(_task(deep.at(4), "task_started", "turn-worker-d"))
+            if case == "resume-snapshot":
+                events.append(_token_event(deep.at(4), 200, cached_input_tokens=190, writes=None))
+            events.append(_response_event(deep.at(5), "worker-d", "second", 50, 0))
+            d_reads = 90
         _rollout(deep.target.parent, "worker-d", events, parent_thread_id="scan-parent")
-        d_reads = 140
     elif check_receipt_order:
         original = _response_event(
             deep.started_at, "worker-d", "original", 25, 0, cached_input_tokens=25

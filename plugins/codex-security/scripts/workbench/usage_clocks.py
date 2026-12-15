@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import cached_property
@@ -573,28 +574,74 @@ class WorkerReceipt:
 
 
 @dataclass
+class _WorkerEvidence:
+    # An earlier count contributes to the subtotal but cannot explain the saved time.
+    earlier: dict[str, int] | None = None
+    snapshot: dict[str, int] | None = None
+    changed_after_save: bool = False
+    pending: tuple[datetime, dict[str, int]] | None = None
+    matches: dict[tuple[int, ...], datetime | None] = field(default_factory=dict)
+
+    def observe(
+        self,
+        saved_at: datetime,
+        at: datetime,
+        counts: dict[str, int],
+        snapshot_total: int | None,
+    ) -> None:
+        prior = self.snapshot or self.earlier
+        if at > saved_at or self.changed_after_save:
+            # A late response can confirm this turn's snapshot. Later work
+            # on the same thread must not undo that confirmation.
+            if (
+                self.pending is not None
+                and prior is not None
+                and _preserves_sdk_count(counts, prior)
+            ):
+                self.pending = None
+            if counts != prior:
+                self.changed_after_save = True
+            return
+        if (
+            prior is not None
+            and counts["totalTokens"] < prior["totalTokens"]
+            and (self.pending is not None or prior["totalTokens"] == snapshot_total)
+        ):
+            # A smaller response may be complete. Keep it until this turn's
+            # responses confirm either the snapshot or the smaller count.
+            self.pending = at, counts
+            return
+        self.pending = None
+        self.remember(saved_at, at, counts)
+
+    def remember(self, saved_at: datetime, at: datetime, counts: dict[str, int]) -> None:
+        if at == saved_at:
+            self.snapshot = counts
+        else:
+            self.earlier = counts
+            key = _breakdown(counts)
+            if key in self.matches and self.matches[key] is None:
+                self.matches[key] = at
+
+
+@dataclass
 class LegacyUsage:
     """Evidence for the single timestamp saved by older workbenches."""
 
     at: datetime | None
     receipts: dict[str, WorkerReceipt] = field(default_factory=dict)
-    # An earlier count contributes to the subtotal but cannot explain the saved time.
-    earlier: dict[str, dict[str, int]] = field(default_factory=dict)
-    snapshots: dict[str, dict[str, int]] = field(default_factory=dict)
-    changed_after_save: set[str] = field(default_factory=set)
     resumed_counts: dict[str, dict[str, int]] = field(default_factory=dict)
     segment_counts: dict[str, dict[str, int]] = field(default_factory=dict)
-    pending_responses: dict[str, tuple[datetime, dict[str, int]]] = field(default_factory=dict)
+    provisional: dict[str, tuple[_WorkerEvidence, dict[str, int]]] = field(default_factory=dict)
 
     @cached_property
-    def matches(self) -> dict[tuple[str, tuple[int, ...]], datetime | None]:
-        # Receipts are loaded before rollouts. Only track counts that could
-        # explain the saved time, regardless of the length of the rollout.
-        return {
-            (receipt.thread, _breakdown(receipt.tokens)): None
-            for receipt in self.receipts.values()
-            if receipt.observed == self.at
-        }
+    def workers(self) -> defaultdict[str, _WorkerEvidence]:
+        # Only retain matches for receipts that could explain the saved time.
+        workers: defaultdict[str, _WorkerEvidence] = defaultdict(_WorkerEvidence)
+        for receipt in self.receipts.values():
+            if receipt.observed == self.at:
+                workers[f"thread:{receipt.thread}"].matches[_breakdown(receipt.tokens)] = None
+        return workers
 
     @staticmethod
     def matches_turn(
@@ -615,79 +662,57 @@ class LegacyUsage:
         snapshots: dict[str, int],
         response: dict[str, int] | None = None,
     ) -> None:
-        worker = f"thread:{thread}"
-        changed = worker in self.changed_after_save
-        if self.at is None or (changed and worker not in self.pending_responses):
+        if self.at is None:
             return
-        # Start with completed turns and add only this turn's receipts. A
-        # late receipt from a previous turn can already be in that subtotal.
+        worker = f"thread:{thread}"
+        evidence = self.workers[worker]
+        if evidence.changed_after_save and evidence.pending is None:
+            return
+        # A late receipt from a previous turn can already be in the subtotal.
         completed = self.resumed_counts.get(worker, rollout.tokens)
         counts = self.segment_counts.get(worker, completed).copy()
         if response is not None:
+            self.provisional.pop(worker, None)
             _add_token_usage(counts, response)
             self.segment_counts[worker] = counts
         elif worker not in self.segment_counts:
             _add_token_usage(counts, snapshots)
             rollout.apply_cumulative_zero(counts)
-        prior = self.snapshots.get(worker) or self.earlier.get(worker)
-        if at > self.at or changed:
-            # Even a late response can confirm this turn's snapshot. Later
-            # work on the same thread must not undo that confirmation.
-            if (
-                worker in self.pending_responses
-                and prior is not None
-                and _preserves_sdk_count(counts, prior)
-            ):
-                del self.pending_responses[worker]
-            # A repeat advances the clock without changing the count. Only
-            # a change makes later lines with older timestamps unreliable.
-            if counts != prior:
-                self.changed_after_save.add(worker)
-            return
-        if (
-            worker in self.segment_counts
-            and prior is not None
-            and counts["totalTokens"] < prior["totalTokens"]
-            and (
-                worker in self.pending_responses
-                or prior["totalTokens"] == completed["totalTokens"] + snapshots["totalTokens"]
-            )
-        ):
-            # A smaller response may be complete. Keep it until this turn's
-            # responses confirm either the snapshot or the smaller count.
-            self.pending_responses[worker] = at, counts
-            return
-        self.pending_responses.pop(worker, None)
-        self._remember(thread, at, counts)
+            if worker in self.resumed_counts:
+                # A resumed segment uses either its snapshot deltas or its
+                # responses. Keep the snapshot evidence separate until we
+                # know which source the collector used.
+                if worker in self.provisional:
+                    evidence, _ = self.provisional[worker]
+                else:
+                    evidence = replace(evidence, matches=evidence.matches.copy())
+                self.provisional[worker] = evidence, counts
+        snapshot_total = None
+        if worker in self.segment_counts:
+            snapshot_total = completed["totalTokens"] + snapshots["totalTokens"]
+        evidence.observe(self.at, at, counts, snapshot_total)
 
     def finish_turn(self, thread: str, current_id: object = None, next_id: object = None) -> None:
+        if self.at is None:
+            return
         worker = f"thread:{thread}"
         completed = self.resumed_counts.pop(worker, None)
         total = self.segment_counts.pop(worker, completed)
-        if total is None or worker not in self.pending_responses:
+        if worker in self.provisional:
+            self.workers[worker], total = self.provisional.pop(worker)
+        evidence = self.workers[worker]
+        if total is None or evidence.pending is None:
             return
         if isinstance(current_id, str) and current_id and current_id == next_id:
-            # A later response can still confirm the pending count. Start a
-            # fresh segment so snapshots count until a response arrives.
             self.resumed_counts[worker] = total
             return
-        at, counts = self.pending_responses.pop(worker)
+        at, counts = evidence.pending
+        evidence.pending = None
         # The responses never confirmed the snapshot. Use their saved
         # subtotal only if this turn's final count confirms it.
-        self.snapshots.pop(worker, None)
-        self.earlier.pop(worker, None)
+        evidence.snapshot = evidence.earlier = None
         if _preserves_sdk_count(total, counts):
-            self._remember(thread, at, counts)
-
-    def _remember(self, thread: str, at: datetime, counts: dict[str, int]) -> None:
-        worker = f"thread:{thread}"
-        if at == self.at:
-            self.snapshots[worker] = counts
-        else:
-            self.earlier[worker] = counts
-            key = thread, _breakdown(counts)
-            if key in self.matches and self.matches[key] is None:
-                self.matches[key] = at
+            evidence.remember(self.at, at, counts)
 
 
 def _legacy_receipt_clocks(
@@ -770,7 +795,7 @@ def _legacy_receipt_clocks(
                 if event.at is not None
                 and (
                     _timestamp_ns(event.at) == _timestamp_ns(updated_at)
-                    or legacy.snapshots.get(key) == event.counts
+                    or legacy.workers[key].snapshot == event.counts
                 )
             }
             # The sole possible SDK winner could not have had a matching
@@ -798,7 +823,7 @@ def _legacy_receipt_clocks(
                 elif event.sdk_writes or (
                     event.at and _timestamp_ns(event.at) > _timestamp_ns(updated_at)
                 ):
-                    prior_count = legacy.snapshots.get(key) or legacy.earlier.get(key)
+                    prior_count = legacy.workers[key].snapshot or legacy.workers[key].earlier
                     # An SDK receipt extending a shorter rollout would have
                     # made coverage partial, so it cannot explain this save.
                     if prior_count is None or prior_count["totalTokens"] < counts["totalTokens"]:
@@ -812,9 +837,9 @@ def _legacy_receipt_clocks(
                     )
                 else:
                     reported = event.counts
-                if (key in at_saved_time or key in legacy.snapshots) and _breakdown(
-                    reported
-                ) != _breakdown(counts):
+                if (
+                    key in at_saved_time or legacy.workers[key].snapshot is not None
+                ) and _breakdown(reported) != _breakdown(counts):
                     different_split = True
                 _add_token_usage(replay, reported)
                 replay["threadCount"] += 1
@@ -837,7 +862,7 @@ def _legacy_receipt_clocks(
                 if native_time and observed == latest:
                     # The worker may refine a matching count later in the
                     # same microsecond. A lone conflicting replay has no match.
-                    match = legacy.matches.get((thread, _breakdown(counts)))
+                    match = legacy.workers[key].matches.get(_breakdown(counts))
                     if (
                         not date_earlier_match
                         and match is not None
