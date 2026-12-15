@@ -31,12 +31,23 @@ const { prepareTargetCheck } = await importSource(
   "src/workbench/checked-target.ts",
 );
 
+const { directoryContentDigest, worktreeContentDigest, checkoutGit } =
+  await importSource("src/workbench/checkout-digest.ts");
+
 const linuxTest = process.platform === "linux" ? test : test.skip;
 
 async function scannedRepo(t: TestContext) {
   const fixture = await createRepositoryHistory(t);
   const scanId = await fixture.start(fixture.targetPath);
   return { ...fixture, scanId, db: fixture.openDatabase() };
+}
+
+// Preserve the temporary directory's UTF-8 spelling and the fixture's raw bytes.
+function rawPath(root: string | Buffer, name: string) {
+  return Buffer.concat([
+    typeof root === "string" ? Buffer.from(root) : root,
+    Buffer.from("/" + name, "latin1"),
+  ]);
 }
 
 // Snapshot v1 hashes for these exact bytes and permissions, independent of umask.
@@ -106,9 +117,8 @@ for (const [folder, pattern] of [
   ["cache/", "*"],
   ["nested/", "*.tmp"],
 ] as const)
-  test(
+  linuxTest(
     `unborn replay retains files hidden by ${folder}.gitignore without selecting private files`,
-    { skip: process.platform !== "linux" },
     async (t) => {
       const { targetPath, start, git, openDatabase } =
         await createRepositoryHistory(t);
@@ -140,15 +150,9 @@ for (const [folder, pattern] of [
         new Set(nested ? [rule, folder, name] : [rule, name]),
       );
       await writeFile(rules, pattern + "\n");
-      assert.equal(
-        await appliedDigest(db, scanId, attempt),
-        (await snapshot(db, scanId))?.digest,
-      );
+      await attempt.check();
       await writeFile(file, "unrelated");
-      await assert.rejects(
-        appliedDigest(db, scanId, attempt),
-        /outside the reviewed patch/,
-      );
+      await attempt.rejectDrift();
     },
   );
 
@@ -179,21 +183,11 @@ for (const [nested, current, saved] of [
       await writeFile(file, "before\n", { mode: 0o600 });
       await writeFile(sibling, "sibling\n", { mode: 0o600 });
       await writeFile(join(repo, ".git/info/exclude"), "ignored-*\n");
-      await writeFile(
-        Buffer.concat([
-          Buffer.from(join(repo, "ignored-")),
-          Buffer.from([255]),
-        ]),
-        "",
-      );
+      await writeFile(rawPath(repo, "ignored-\xff"), "");
       const scanId = await start(nested ? targetPath : repo);
       const db = openDatabase();
       const path = nested ? "nested/a/x" : "a/x";
-      const attempt = await review(
-        db,
-        scanId,
-        `--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-before\n+after\n`,
-      );
+      const attempt = await review(db, scanId, editedFile(path));
       const prefix = "codex-security-snapshot/v1:sha256:";
       assert.equal(attempt.base_content_digest, prefix + current);
       attempt.base_content_digest = prefix + saved;
@@ -250,26 +244,16 @@ linuxTest(
     await writeFile(path, patch);
     await assert.doesNotReject(verify(db, scanId, "./saved.diff", digest));
     await symlink(path, join(scanDir, "linked.diff"));
+    const reject = (name: string | null, error: RegExp) =>
+      assert.rejects(verify(db, scanId, name, digest), error);
     for (const name of ["linked.diff", "a/../saved.diff", "missing"])
-      await assert.rejects(
-        verify(db, scanId, name, digest),
-        /scan-local regular file/,
-      );
-    await assert.rejects(
-      verify(db, scanId, null, digest),
-      /patch path and digest/,
-    );
+      await reject(name, /scan-local regular file/);
+    await reject(null, /patch path and digest/);
     await writeFile(path, "altered");
-    await assert.rejects(
-      verify(db, scanId, "saved.diff", digest),
-      /Patch digest does not match/,
-    );
+    await reject("saved.diff", /Patch digest does not match/);
     await chmod(scanRoot, 0o777);
     try {
-      await assert.rejects(
-        verify(db, scanId, "saved.diff", digest),
-        /sticky bit/,
-      );
+      await reject("saved.diff", /sticky bit/);
     } finally {
       await chmod(scanRoot, 0o700);
     }
@@ -279,16 +263,11 @@ linuxTest(
 linuxTest(
   "directory snapshots retain POSIX names before and after git init",
   async (t) => {
-    const { directoryContentDigest } = await importSource(
-      "src/workbench/checkout-digest.ts",
-    );
     const { git, targetPath, scanId, db } = await scannedRepo(t);
     const repo = join(targetPath, "nested");
     await mkdir(repo);
-    const name = Buffer.concat([Buffer.from("/a"), Buffer.of(0xff)]);
-    await writeFile(Buffer.concat([Buffer.from(repo), name]), "x", {
-      mode: 0o600,
-    });
+    const name = "a\xff";
+    await writeFile(rawPath(repo, name), "x", { mode: 0o600 });
     const expected =
       "codex-security-snapshot/v1:sha256:59dda1f7f0b319d2c890a1794a1c9a6fa8f45180f31813bd0f765789a2ebdc59";
     assert.equal(await directoryContentDigest(repo), expected);
@@ -299,21 +278,14 @@ linuxTest(
     );
     // Git also needs the original spelling when the nested repository
     // itself has a non-UTF-8 directory name.
-    const nested = Buffer.concat([
-      Buffer.from(targetPath + "/n"),
-      Buffer.of(0xfe),
-    ]);
+    const nested = rawPath(targetPath, "n\xfe");
     await rename(repo, nested);
-    const sibling = Buffer.concat([Buffer.from(targetPath), name]);
+    const sibling = rawPath(targetPath, name);
     await writeFile(sibling, "before");
-    const attempt = await review(
-      db,
-      scanId,
-      "--- /dev/null\n+++ b/added\n@@ -0,0 +1 @@\n+new\n",
-    );
+    const attempt = await review(db, scanId, addedFile("added"));
     await writeFile(join(targetPath, "added"), "new\n");
     await attempt.check();
-    for (const file of [sibling, Buffer.concat([nested, name])]) {
+    for (const file of [sibling, rawPath(nested, name)]) {
       await writeFile(file, "y");
       await attempt.rejectDrift();
       await writeFile(sibling, "before");
@@ -324,33 +296,23 @@ linuxTest(
 linuxTest(
   "a non-UTF-8 gitlink still requires a clean initialized submodule",
   async (t) => {
-    const { worktreeContentDigest } = await importSource(
-      "src/workbench/checkout-digest.ts",
-    );
     const { targetPath, git } = await createRepositoryHistory(t);
     const revision = git("rev-parse", "HEAD").trim();
     git("clone", "--quiet", "--local", "--no-hardlinks", ".", "sub");
-    const name = Buffer.from("sub\xff", "latin1");
-    const child = Buffer.concat([Buffer.from(targetPath + "/"), name]);
+    const name = "sub\xff";
+    const child = rawPath(targetPath, name);
     await rename(join(targetPath, "sub"), child);
     execFileSync(
       "/usr/bin/git",
       ["update-index", "--add", "-z", "--index-info"],
       {
         cwd: targetPath,
-        input: Buffer.concat([
-          Buffer.from("160000 " + revision + "\t"),
-          name,
-          Buffer.of(0),
-        ]),
+        input: Buffer.from(`160000 ${revision}\t${name}\0`, "latin1"),
       },
     );
     const digest = () => worktreeContentDigest("/usr/bin/git", targetPath, ".");
     assert.ok(await digest());
-    await writeFile(
-      Buffer.concat([child, Buffer.from("/fixture.py")]),
-      "dirty\n",
-    );
+    await writeFile(rawPath(child, "fixture.py"), "dirty\n");
     await assert.rejects(digest(), /Dirty Git submodules/);
   },
 );
@@ -358,9 +320,6 @@ linuxTest(
 linuxTest(
   "an undecodable filter name cannot bypass command isolation in a UTF-8 locale",
   async (t) => {
-    const { checkoutGit } = await importSource(
-      "src/workbench/checkout-digest.ts",
-    );
     const { targetPath } = await createRepositoryHistory(t);
     await appendFile(
       join(targetPath, ".git/config"),
@@ -418,6 +377,14 @@ linuxTest(
   },
 );
 
+function addedFile(name: string, line = "new") {
+  return `--- /dev/null\n+++ b/${name}\n@@ -0,0 +1 @@\n+${line}\n`;
+}
+
+function editedFile(name: string) {
+  return `--- a/${name}\n+++ b/${name}\n@@ -1 +1 @@\n-before\n+after\n`;
+}
+
 async function review(db: DatabaseSync, scanId: string, patch: string) {
   const scan = String(
     db.prepare("SELECT scan_dir FROM scans WHERE id=?").get(scanId)!.scan_dir,
@@ -462,8 +429,7 @@ linuxTest(
     const attempt = await review(
       db,
       scanId,
-      "--- /dev/null\n+++ b/added.txt\n@@ -0,0 +1 @@\n+new\n" +
-        "--- a/private.txt\n+++ b/private.txt\n@@ -1 +1 @@\n-before\n+after\n",
+      addedFile("added.txt") + editedFile("private.txt"),
     );
     await assert.rejects(
       appliedDigest(db, scanId, attempt),
@@ -514,8 +480,8 @@ for (const nested of [false, true])
         const attempt = await review(
           db,
           scanId,
-          `--- a/${prefix}/tracked.md\n+++ b/${prefix}/tracked.md\n@@ -1 +1 @@\n-before\n+after\n` +
-            `--- /dev/null\n+++ b/${prefix}/added.ts\n@@ -0,0 +1 @@\n+new\n` +
+          editedFile(`${prefix}/tracked.md`) +
+            addedFile(`${prefix}/added.ts`) +
             `--- a/${prefix}/removed.ts\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n`,
         );
         await writeFile(tracked, "after\n");
@@ -562,11 +528,7 @@ for (const unborn of [true, false]) {
       await writeFile(join(repo, ".gitignore"), "ignored\nlib/\n");
       const ignored = join(repo, "ignored");
       await writeFile(ignored, "cache\n");
-      const attempt = await review(
-        db,
-        scanId,
-        "--- a/src/file\n+++ b/src/file\n@@ -1 +1 @@\n-before\n+after\n",
-      );
+      const attempt = await review(db, scanId, editedFile("src/file"));
       await writeFile(file, "after\n");
       await writeFile(ignored, "changed cache\n");
       await attempt.check();
@@ -580,11 +542,7 @@ test("reversal preserves only pre-existing parents of added files", async (t) =>
   const { db, scanId, targetPath } = await createDeepScan(t);
   const lib = join(targetPath, "lib");
   await mkdir(lib, { mode: 0o700 });
-  const attempt = await review(
-    db,
-    scanId,
-    "--- /dev/null\n+++ b/lib/new/added\n@@ -0,0 +1 @@\n+new\n",
-  );
+  const attempt = await review(db, scanId, addedFile("lib/new/added"));
   await mkdir(join(lib, "new"));
   await writeFile(join(lib, "new/added"), "new\n");
   await attempt.check();
@@ -604,11 +562,7 @@ linuxTest(
     await writeFile(file, "original");
     const scanId = await start(src);
     const db = openDatabase();
-    const attempt = await review(
-      db,
-      scanId,
-      "--- /dev/null\n+++ b/.gitignore\n@@ -0,0 +1 @@\n+*.tmp\n",
-    );
+    const attempt = await review(db, scanId, addedFile(".gitignore", "*.tmp"));
     await writeFile(join(targetPath, "sibling"), "", { mode: 0 });
     await writeFile(join(src, ".gitignore"), "*.tmp\n");
     await attempt.check();
