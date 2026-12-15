@@ -3226,9 +3226,9 @@ To migrate an existing generated hook, verify it is a regular file used only by
 this repository and contains only the generated commands. Rerun `install-hook`
 with the desired `--fail-on-severity` level to enable the staged-path check
 or change the threshold. The installer recognizes the legacy `npx` hook and
-earlier generated templates with matching absolute Node and CLI paths. If
-the launcher is a symlink, reinstalling updates a matching generated hook
-to use the resolved file. The installer refuses to replace hand-edited hooks.
+earlier generated templates with matching absolute Node and CLI paths.
+A symlinked launcher must load the same CLI that installs the hook.
+Reinstalling pins the resolved launcher and preserves hand-edited hooks.
 If an old hook points to a different installation, review it and move it
 aside before installing a new hook.
 

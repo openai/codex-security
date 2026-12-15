@@ -5,6 +5,7 @@ import {
   mkdir,
   readFile,
   realpath,
+  rename,
   symlink,
   unlink,
   writeFile,
@@ -14,11 +15,14 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, expect, test } from "bun:test";
 import {
   inspectTrustedExecutable,
+  isWithin,
   resolveTrustedExecutable,
   withProtectedExecutableRoots,
 } from "../src/trusted-executable.js";
 import { bundledCodexSdkEnvironment } from "../src/codex-sdk-environment.js";
+import { localGitProtectionRoots } from "../src/local-git-metadata.js";
 import { resolveCodexCommand } from "../src/runtime.js";
+import { git as runGit } from "./git-fixture.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { PYTHON } from "./support/security-policy.js";
 import { nodeCommand } from "./support/shell.js";
@@ -152,6 +156,32 @@ test.skipIf(process.platform === "win32")(
     );
     expect(environments[0]).not.toBe(environments[1]);
     for (const path of environments) expect(existsSync(path)).toBe(false);
+  },
+);
+
+test.skipIf(process.platform !== "linux")(
+  "Git lookup excludes a UTF-8 alias of a non-UTF-8 metadata directory",
+  async () => {
+    const { root, repository, trusted } = await fixture();
+    const raw = Buffer.concat([
+      Buffer.from(join(root, "admin-")),
+      Buffer.from([255]),
+    ]);
+    const alias = raw.toString();
+    runGit(repository, "init", "-q", "--separate-git-dir", alias);
+    await rename(alias, raw);
+    await symlink(raw, alias);
+    await binary(join(alias, git));
+    await binary(join(trusted, git));
+    const env = { PATH: [alias, trusted].join(delimiter) };
+    const roots = await localGitProtectionRoots(repository, env);
+    // Ignore enclosing checkouts of the temporary directory itself.
+    const selected = await resolveTrustedExecutable(
+      git,
+      env,
+      roots.filter((path) => isWithin(root, path)),
+    );
+    expect(selected?.executable).toBe(join(trusted, git));
   },
 );
 
