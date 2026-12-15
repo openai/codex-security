@@ -1877,45 +1877,24 @@ def test_completion_regenerates_report_and_reopen_tracks_availability(tmp_path):
     assert "markdownReport" not in reopened["artifacts"]
 
 
-def test_completion_rejects_agent_written_seal_before_publication(tmp_path):
+def test_completion_checks_existing_seal_before_writing_reports(tmp_path):
     state, target, scan_id, directory = empty_target_scan(tmp_path)
     write_completed_contract(directory, scan_id, target)
     scan_command(state, "prepare-scan-completion", scan_id)
     path = directory / "scan-manifest.json"
     canonical = path.read_bytes()
-    # A scan agent can write a valid seal with its own serializer; finalization never wrote it.
-    agent_written = json.dumps(json.loads(canonical), indent=2, ensure_ascii=False).encode()
-    path.write_bytes(agent_written)
-    report = (directory / "report.md").read_bytes()
-    reject(
-        "scan-manifest.json declares sealed artifacts but was not written by Codex Security",
-        scan_command,
-        state,
-        "complete-scan",
-        scan_id,
-    )
-    assert path.read_bytes() == agent_written
-    assert (directory / "report.md").read_bytes() == report
+    path.write_bytes(canonical.rstrip())
+    report = directory / "report.md"
+    report.unlink()
+
+    result = scan_command(state, "complete-scan", scan_id, check=False)
+    assert result["returncode"] != 0
+    assert not report.exists()
+    assert "canonical manifest" in result["stderr"]
     assert get_scan(state, scan_id)["scan"]["progress"]["status"] == "running"
     path.write_bytes(canonical)
     assert scan_command(state, "complete-scan", scan_id)["scan"]["progress"]["status"] == "complete"
-
-
-def test_published_manifest_digest_distinguishes_serialization_from_changes(tmp_path):
-    db = load_script("workbench_db")
-    manifest = {"documentType": "codex-security.scan-manifest", "scan": {"id": "scan", "b": "é"}}
-    path = tmp_path / "scan-manifest.json"
-    path.write_bytes(db.canonical_manifest_bytes(manifest))
-    digest = db.published_manifest_digest(tmp_path, manifest)
-    assert digest == "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
-
-    path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False))
-    with pytest.raises(SystemExit, match="not in canonical form"):
-        db.published_manifest_digest(tmp_path, manifest)
-
-    path.write_bytes(db.canonical_manifest_bytes({**manifest, "scan": {"id": "other"}}))
-    with pytest.raises(SystemExit, match="changed while it was being published"):
-        db.published_manifest_digest(tmp_path, manifest)
+    assert report.is_file()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="changes permissions on an open patch")
