@@ -79,7 +79,10 @@ export async function finalizeScanUsage(
         accountRateLimits: measured.accountRateLimits,
       };
     } else {
-      usage = { ...measured, completion: { ...completion, finalized: true } };
+      const finalized = !measured.warnings?.includes(
+        "completion_turn_unavailable",
+      );
+      usage = { ...measured, completion: { ...completion, finalized } };
       if (turnStatus !== "completed") {
         usage.coverage = "partial";
         usage.warnings = [
