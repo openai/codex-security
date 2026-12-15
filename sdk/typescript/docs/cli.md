@@ -3136,6 +3136,7 @@ console.log(exported.path, exported.provenance);
 ```
 
 Use `artifact: "findings"` with `format: "csv" | "html" | "json" | "sarif"` for findings.
+Only SARIF exports accept `sourceRoot` to compute source-line fingerprints.
 For ServiceNow, use `format: "servicenow-avit"` and set `avitTemplate` to the
 path of the application's populated CSV template.
 `output: "-"` streams stdout and returns null path/provenance. `pythonPath`

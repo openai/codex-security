@@ -47,6 +47,24 @@ const caseInsensitiveVolume = await stat(join(caseProbe, "REPORTS")).then(
 await rm(caseProbe, { recursive: true, force: true });
 
 describe("offline artifact export", () => {
+  test("exports HTML without a source root and rejects one if supplied", async () => {
+    const root = await fixtures.temporaryDirectory();
+    const options = {
+      source: { directory: join(PLUGIN_ROOT, "examples", "completed-scan") },
+      format: "html",
+      output: join(root, "findings.html"),
+    } as const;
+    await expect(
+      // @ts-expect-error Only SARIF exports use a source root.
+      exportArtifact({ ...options, sourceRoot: root }),
+    ).rejects.toThrow("source-root is only supported for SARIF exports");
+
+    await exportArtifact(options);
+    expect(await readFile(options.output, "utf8")).toStartWith(
+      "<!DOCTYPE html>",
+    );
+  });
+
   test("exports persisted run warnings without changing sealed documents", async () => {
     const root = await fixtures.temporaryDirectory();
     const scanDir = join(root, "scan");
