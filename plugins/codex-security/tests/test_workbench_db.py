@@ -543,13 +543,14 @@ def test_budget_exhaustion_recovers_only_the_prepared_seal_after_process_exit(
     # Exit the actual workbench process at its final canonical output write.
     hook = dedent(
         """
+        import json
         import os
         import finalize_scan_contract as writer
         import workbench_db
 
         publish = writer.write_scan_local_bytes
         def interrupt(scan_dir, path, data, **options):
-            if path == "scan-manifest.json":
+            if path == "scan-manifest.json" and writer.manifest_is_sealed(json.loads(data)["scan"]):
                 (scan_dir.parent / "prepared-seal.json").write_bytes(data)
                 os._exit(91)
             return publish(scan_dir, path, data, **options)
@@ -620,9 +621,9 @@ def test_budget_exhaustion_recovers_only_the_prepared_seal_after_process_exit(
     assert manifest.read_bytes() == expected.read_bytes()
 
 
-@pytest.mark.parametrize("fresh", [True, False], ids=["fresh-fallback", "resumed-retry"])
+@pytest.mark.parametrize("retry", ["fail-scan", "complete-scan", "complete-budget-exhausted-scan"])
 def test_budget_exhaustion_recovers_after_terminal_database_error(
-    interrupted_budget_stop, fresh: bool
+    interrupted_budget_stop, retry: str
 ) -> None:
     state_dir, scan_dir, scan_id = interrupted_budget_stop
     manifest = scan_dir / "scan-manifest.json"
@@ -632,8 +633,10 @@ def test_budget_exhaustion_recovers_after_terminal_database_error(
         for path in (manifest, scan_dir / "findings.json", scan_dir / "report.md", sarif)
     }
 
-    if fresh:
+    if retry == "fail-scan":
         fail_scan(state_dir, scan_id, BUDGET_WARNING, "--cost-json", json.dumps(BUDGET_COST))
+    elif retry == "complete-scan":
+        scan_command(state_dir, retry, scan_id, "--thread-id", "sdk-thread", "--turn-id", "retry")
     else:
         assert scan_command(state_dir, "get-cli-scan-resume", scan_id)["scanId"] == scan_id
         # A retry can see less usage. The prepared stop owns the measurement and warning.
@@ -644,6 +647,8 @@ def test_budget_exhaustion_recovers_after_terminal_database_error(
     saved = get_scan(state_dir, scan_id)["scan"]
     assert BUDGET_WARNING in saved["warnings"]
     assert "Retry" not in saved["warnings"]
+    assert "completion" not in saved["usage"]
+    assert "turn_in_progress" not in saved["usage"].get("warnings", [])
     assert saved["progress"]["status"] == "failed"
     assert saved["findingCount"] == 1
     finding = json.loads((scan_dir / "findings.json").read_bytes())["findings"][0]

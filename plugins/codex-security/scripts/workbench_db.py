@@ -1236,7 +1236,9 @@ def complete_scan_locked(
         return saved_results.refresh_completed_scan(
             _WORKBENCH_DB_CONTEXT, connection, scan, cost_json
         )
-    deep_scan.require_deep_scan_ready_for_parent_completion(connection, scan)
+    discovery_manifest = deep_scan.require_deep_scan_ready_for_parent_completion(
+        connection, scan, cost_stop=cost_stop is not None
+    )
     warnings = json.loads(scan["completion_warnings_json"])
 
     def add_warning() -> None:
@@ -1251,6 +1253,12 @@ def complete_scan_locked(
         if prepare_only:
             raise SystemExit("This scan already stopped at its cost limit.")
         cost_json, cost_stop = intent["cost"], intent["warning"]
+        # A retrying completion turn cannot own usage for a failed scan.
+        thread_id = turn_id = None
+    elif cost_stop is not None:
+        saved_results.budget_exhausted_draft(
+            _WORKBENCH_DB_CONTEXT, scan, scan_dir, discovery_manifest, cost_stop
+        )
     if cost_stop is not None and cost_stop not in warnings:
         warnings.append(cost_stop)
     add_warning()
@@ -1363,9 +1371,7 @@ def complete_scan_locked(
         )
     except ContractError as exc:
         # Only a coordinator-selected parent is fenced for output-write replay.
-        selected_deep_parent = scan["mode"] == "deep" and deep_scan.require_deep_scan_run(
-            connection, scan_id
-        )["manifest_path"] == str(scan_dir / ARTIFACTS["manifest"])
+        selected_deep_parent = discovery_manifest == str(scan_dir / ARTIFACTS["manifest"])
         if intent is None and (
             (wrote and not selected_deep_parent)
             or (
@@ -1466,7 +1472,9 @@ def complete_scan_locked(
         if scan["status"] == "complete":
             connection.commit()
             return scan_context(connection, scan["id"])
-        deep_scan.require_deep_scan_ready_for_parent_completion(connection, scan)
+        deep_scan.require_deep_scan_ready_for_parent_completion(
+            connection, scan, cost_stop=cost_stop is not None
+        )
         if scan["scan_dir"] != str(scan_dir):
             reported_count = None
         if intent is not None and published_manifest_digest(scan_dir, manifest) != manifest_digest:

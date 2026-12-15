@@ -35,6 +35,7 @@ from finalize_scan_contract import (
     _validate_completion_binding,
     _validate_existing_seal,
     _write_prepared_scan_finalization,
+    _write_scan_local_json,
     finalize_scan,
     manifest_is_sealed,
     open_scan_local_file_descriptor,
@@ -1528,63 +1529,37 @@ def complete_budget_exhausted_scan(
             return db.completion_context(connection, scan_id)
         if scan["status"] != "running" or scan["mode"] != "deep" or scan["recipe_json"] is None:
             raise SystemExit("Only a running CLI Deep Scan can complete after its cost limit.")
-        recipe = json.loads(scan["recipe_json"], parse_constant=db.reject_non_finite_json)
-        if not isinstance(recipe, dict) or recipe.get("mode") != "deep":
-            raise SystemExit("Budget-exhausted scan completion requires a Deep Scan launch recipe.")
         # A pending stop already bound its measurement. Replay it like complete-scan.
         if budget_stop_receipt(db, scan_id).exists():
             return db.complete_scan_locked(connection, scan_id, None, cost_json)
-        cost = json.loads(cost_json)
-        measured = cost.get("cost", cost)
+        recipe = json.loads(scan["recipe_json"], parse_constant=db.reject_non_finite_json)
+        if not isinstance(recipe, dict) or recipe.get("mode") != "deep":
+            raise SystemExit("Budget-exhausted scan completion requires a Deep Scan launch recipe.")
+        measured = db.scan_usage.stored_scan_cost_fields(cost_json).get("cost", {})
         limit = recipe.get("maxCostUsd")
-        if (
-            not isinstance(limit, (int, float))
-            or isinstance(limit, bool)
-            or not isinstance(measured, dict)
-            or measured.get("estimatedUsd", 0) <= limit
-        ):
+        if type(limit) not in (int, float) or measured.get("estimatedUsd", 0) <= limit:
             raise SystemExit("Deep Scan has not exceeded its configured cost limit.")
-        run = connection.execute(
-            "SELECT status, terminal_reason, manifest_path FROM deep_scan_runs WHERE scan_id = ?",
-            (scan_id,),
-        ).fetchone()
-        if (
-            run is None
-            or run["status"] != "succeeded"
-            or run["terminal_reason"] not in {"saturated", "capped"}
-            or not run["manifest_path"]
-        ):
-            raise SystemExit(
-                "Budget-exhausted scan completion requires successfully completed Deep Scan "
-                "discovery."
-            )
-        db.handoff.require_current_continuation(
-            scan, None, error_message="Scan completion is owned by another continuation."
-        )
-        db.deep_scan.require_deep_scan_ready_for_parent_completion(connection, scan)
-        scan_dir = db.require_canonical_scan_directory(Path(scan["scan_dir"]))
-        candidates = (
-            []
-            if run["manifest_path"] == str(scan_dir / "scan-manifest.json")
-            else db.deep_scan.budget_exhausted_candidates(scan, scan_dir)
-        )
         warning = db.optional_text(args.message)
         if warning is None:
             warning = (
                 f"Deep Scan reached its cost limit after an estimated "
                 f"${measured['estimatedUsd']:.6g}; completed discovery was preserved."
             )
-        _budget_exhausted_draft(db, scan, scan_dir, candidates, warning)
         return db.complete_scan_locked(connection, scan_id, None, cost_json, cost_stop=warning)
 
 
-def _budget_exhausted_draft(
+def budget_exhausted_draft(
     db: Any,
     scan: sqlite3.Row,
     scan_dir: Path,
-    candidates: list[dict[str, Any]],
+    discovery_manifest: str,
     warning: str,
 ) -> None:
+    candidates = (
+        []
+        if discovery_manifest == str(scan_dir / db.ARTIFACTS["manifest"])
+        else db.deep_scan.budget_exhausted_candidates(scan, scan_dir)
+    )
     documents: dict[str, dict[str, Any]] = {}
     for name in ("scan-manifest.json", "findings.json"):
         path = db.artifact_path(scan_dir, name, required=False)
@@ -1611,27 +1586,17 @@ def _budget_exhausted_draft(
         if manifest_is_sealed(manifest["scan"]):
             raise SystemExit("Budget-exhausted scan cannot replace an already sealed scan draft.")
     else:
-        contract = db.scan_contract(scan)
-        target_contract = contract["target"]
-        target: dict[str, Any] = {
-            "kind": target_contract["allowedKinds"][0],
-            "targetId": target_contract["targetId"],
-            "displayName": target_contract["displayName"],
-        }
-        if scan["target_revision"] != "unversioned":
-            target["revision"] = scan["target_revision"]
-        if "requiredSnapshotDigest" in target_contract:
-            target["snapshotDigest"] = target_contract["requiredSnapshotDigest"]
+        binding = db.workbench_completion_binding(scan, db.now())
         manifest = {
             "scan": {
-                "target": target,
+                "target": {"kind": binding["allowedTargetKinds"][0], **binding["target"]},
                 "scope": {"limitations": [warning]},
             }
         }
         findings = {"findings": []}
         coverage = {
             "inventoryStrategy": (
-                "scoped_path" if db.expected_coverage_mode(scan) == "scoped_path" else "repository"
+                "scoped_path" if binding["coverageMode"] == "scoped_path" else "repository"
             ),
             "surfaces": [],
             "explicitExclusions": [],
@@ -1724,15 +1689,8 @@ def _budget_exhausted_draft(
     manifest["scan"].pop("coverageRef", None)
     manifest["scan"]["mode"] = db.expected_coverage_mode(scan)
     manifest["scan"]["reviewState"] = checkpoint_review_state(coverage)
-    for name, payload in (
-        ("findings.json", findings),
-        ("scan-manifest.json", manifest),
-    ):
-        try:
-            write_scan_local_bytes(
-                scan_dir,
-                name,
-                (json.dumps(payload, allow_nan=False, indent=2, sort_keys=True) + "\n").encode(),
-            )
-        except (ContractError, OSError, TypeError, ValueError) as exc:
-            raise SystemExit(f"Budget-exhausted scan draft could not be saved: {exc}") from exc
+    try:
+        _write_scan_local_json(scan_dir, "findings.json", findings)
+        _write_scan_local_json(scan_dir, "scan-manifest.json", manifest)
+    except (ContractError, OSError, TypeError, ValueError) as exc:
+        raise SystemExit(f"Budget-exhausted scan draft could not be saved: {exc}") from exc

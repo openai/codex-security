@@ -83,26 +83,36 @@ def deep_scan_deadline_reached(run: sqlite3.Row) -> bool:
 
 
 def require_deep_scan_ready_for_parent_completion(
-    connection: sqlite3.Connection, scan: sqlite3.Row
-) -> None:
-    """Require a succeeded discovery run with a saved manifest before a Deep Scan completes.
+    connection: sqlite3.Connection, scan: sqlite3.Row, *, cost_stop: bool = False
+) -> str | None:
+    """Return the successful discovery manifest path before a Deep Scan completes.
 
     For a capped run, also verify its workers have finished. Raise SystemExit
     when a completion requirement fails. Other scan modes can complete directly.
     """
     if scan["mode"] != "deep":
-        return
+        return None
     run = connection.execute(
         "SELECT status, manifest_path, terminal_reason FROM deep_scan_runs WHERE scan_id = ?",
         (scan["id"],),
     ).fetchone()
-    if run is None or run["status"] != "succeeded" or run["manifest_path"] is None:
+    ready = run is not None and run["status"] == "succeeded" and run["manifest_path"] is not None
+    if cost_stop and (
+        not ready
+        or not run["manifest_path"]
+        or run["terminal_reason"] not in {"saturated", "capped"}
+    ):
+        raise SystemExit(
+            "Budget-exhausted scan completion requires successfully completed Deep Scan discovery."
+        )
+    if not ready:
         raise SystemExit(
             "Deep Scan discovery orchestration must finish and persist its manifest before "
             "the parent scan can be completed."
         )
     if run["terminal_reason"] == "capped":
         require_deep_scan_workers_finished(connection, scan["id"], "capped")
+    return run["manifest_path"]
 
 
 def require_deep_scan_workers_finished(
