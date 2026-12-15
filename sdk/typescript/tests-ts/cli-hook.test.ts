@@ -109,12 +109,13 @@ test("hooks reject a CLI in a linked checkout redirected by core.worktree", asyn
 test.skipIf(process.platform !== "linux").each([
   [
     ".git",
-    // Moving a checkout leaves its original name under .git/worktrees.
+    // Leave core.worktree unset so only the original, non-UTF-8 Git
+    // directory can tie the moved checkout to the selected repository.
     String.raw`old=$(printf '../linked-\377')
       git config extensions.worktreeConfig true
       git worktree add -q --detach "$old"
       git worktree move "$old" ../linked
-      git -C ../linked config --worktree core.worktree ../../../../linked`,
+      git -C ../linked config --worktree core.bare false`,
   ],
   [
     "commondir",
