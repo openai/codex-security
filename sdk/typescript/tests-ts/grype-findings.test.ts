@@ -129,7 +129,9 @@ test("a Debian package keeps its architecture-specific identity across metadata 
   const amd64 = id({ architecture: "amd64" });
   expect(id({ architecture: "i386" })).not.toBe(amd64);
   expect(id({ metadata: { architecture: "amd64" } })).toBe(amd64);
-  expect(id({ purl: "pkg:deb/debian/parser@2?arch=amd64" })).toBe(amd64);
+  expect(id({ type: "", purl: "pkg:deb/debian/parser@2?arch=amd64" })).toBe(
+    amd64,
+  );
 });
 
 test("nested Java members keep their identity across Syft path formats and point to the outer archive", () => {

@@ -213,16 +213,13 @@ export function parsePackageUrl(value: unknown) {
   if (!purl) return;
   try {
     const ecosystem = purl[1]!.toLowerCase();
-    const name = packageUrlName(
+    const parts = purl[2]!.split("/").map(decodeURIComponent);
+    // An unsupported namespace can still identify the ecosystem (e.g. Debian).
+    return {
       ecosystem,
-      purl[2]!.split("/").map(decodeURIComponent),
-    );
-    if (name)
-      return {
-        ecosystem,
-        name,
-        version: purl[3] && decodeURIComponent(purl[3]),
-      };
+      name: packageUrlName(ecosystem, parts),
+      version: purl[3] && decodeURIComponent(purl[3]),
+    };
   } catch {
     // A malformed escape leaves the native coordinate available to the reader.
   }

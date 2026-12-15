@@ -34,7 +34,6 @@ function parseMatch(value: unknown, sourceData: Record<string, unknown>) {
   const name = pkg?.name ?? maven ?? artifactName;
   const ecosystem =
     pkg?.ecosystem ??
-    purl?.match(/^pkg:([a-z][a-z\d.+-]*)\//iu)?.[1]?.toLowerCase() ??
     (maven ? "maven" : null) ??
     text(artifact["language"]) ??
     text(artifact["type"]);

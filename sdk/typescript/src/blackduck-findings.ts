@@ -321,7 +321,7 @@ function blackDuckPackages(row: Record<string, unknown>) {
   const origin = originPackage(row);
   const fallback = origin ? [origin] : [];
   const purl = parsePackageUrl(row["packageUrl"]);
-  if (!purl) return { packages: fallback };
+  if (!purl?.name) return { packages: fallback };
   const { ecosystem, name, version } = purl;
   if (!version && origin?.ecosystem === ecosystem && origin.name === name)
     return { packages: fallback };
