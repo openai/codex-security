@@ -437,11 +437,10 @@ mock scans, and the plugin version used at launch. Treat missing fields as unkno
 If `run()` rejects before you receive a registration, record the error separately
 from saved scan outcomes. The caller may have missed the registration receipt.
 
-Keep the `scanId` from `onLifecycle` to look up worker relationships after
-`run()` settles, including after a failure. Import `readScanSessions` from
-`@openai/codex-security` and call `await readScanSessions(scanId)` using the
-same local state directory. This index includes only explicit associations.
-IDs may remain in local history indefinitely after native logs expire.
+After `run()` settles, even on failure, pass the `scanId` from `onLifecycle` to
+`await readScanSessions(scanId)` from `@openai/codex-security` using the same
+local state directory. Explicit thread links persist with the scan record
+and can outlive both native logs and scan artifacts.
 
 Use `onProgress` for scan progress and `onMeasurement` for observed token/cost
 subtotals, coverage, and collection time. `onCost` and `onUsage` report complete

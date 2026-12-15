@@ -1808,23 +1808,34 @@ def test_stale_price_respects_observed_worker_writes(scan, priced_writes):
     assert stale is (priced_writes == 0)
 
 
-def test_session_index_rollback_cannot_undo_completion(scan):
-    with closing(sqlite3.connect(scan.state_dir / "workbench.sqlite3")) as db:
+def test_session_index_rollback_cannot_undo_completion(deep):
+    with closing(sqlite3.connect(deep.state_dir / "workbench.sqlite3")) as db:
         db.execute(
             "CREATE TRIGGER fail_index BEFORE INSERT ON scan_session_links "
             "BEGIN SELECT RAISE(ROLLBACK, 'index unavailable'); END"
         )
-    scan.write_parent_rollout([_token_event(scan.started_at, 29)])
-    completed = scan.complete()["scan"]
+    deep.receipt("worker", _tokens(29))
+    completed = deep.complete()["scan"]
     assert completed["progress"]["status"] == "complete"
     assert completed["usage"]["totalTokens"] == 29
-
-
-def test_rejected_completion_keeps_its_thread_out_of_saved_lineage(scan):
-    with pytest.raises(SystemExit, match="invalid measured token usage"):
-        scan.complete("--thread-id", "rejected", "--turn-id", "")
-    completed = scan.command("complete-scan")["scan"]
     assert [row["threadId"] for row in completed["rolloutSessions"]] == ["scan-parent"]
+
+
+def test_index_write_leaves_replacement_output_untouched(deep, scan_usage, monkeypatch):
+    deep.receipt("worker", None)
+    save = scan_usage.save_scan_sessions
+
+    def replace_output(db, scan_id, sessions):
+        deep.scan_dir.rename(deep.scan_dir.with_name("old-output"))
+        deep.scan_dir.mkdir()
+        save(db, scan_id, sessions)
+
+    monkeypatch.setattr(scan_usage, "save_scan_sessions", replace_output)
+    with pytest.raises(SystemExit, match="invalid measured token usage"):
+        deep.complete("--thread-id", "rejected", "--turn-id", "")
+    deep.command("complete-scan")
+    assert [row["threadId"] for row in deep.saved()["rolloutSessions"]] == ["scan-parent", "worker"]
+    assert list(deep.scan_dir.iterdir()) == []
 
 
 def test_failed_scan_preserves_own_lineage_after_rollout_cleanup(tmp_path):
@@ -1847,10 +1858,7 @@ def test_failed_scan_preserves_own_lineage_after_rollout_cleanup(tmp_path):
     scan.state_db.unlink()
     scan.fail()
     assert scan.saved()["rolloutSessions"] == before
-    assert before == [
-        owner,
-        {"threadId": "validator", "parentThreadId": root},
-    ]
+    assert before == [owner, {"threadId": "validator", "parentThreadId": root}]
 
 
 def test_failed_scan_reconciles_runtime_subtotals_without_double_counting(scan) -> None:

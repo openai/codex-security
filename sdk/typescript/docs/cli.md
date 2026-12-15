@@ -2801,15 +2801,14 @@ codex-security scans logs SCAN_ID
 ```
 
 `scans show SCAN_ID --json` lists `rolloutSessions` by `threadId` and
-`parentThreadId` (or `null`). The workbench
-indexes owners, registered workers, validators and workers identified by scan
-receipts. It records parent links only between indexed threads. Other
-descendants may appear in live logs but are omitted from the saved index.
+`parentThreadId` (or `null`). The index covers owners, registered validators
+and workers linked by registration or scan receipts. Live logs can include
+other descendants. Only links between indexed threads are retained.
 
-Local history can keep these IDs indefinitely after native log cleanup.
-There is no automatic expiry or per-scan deletion command.
-To retain events, export `scans logs SCAN_ID --json` before cleanup. Keep
-exports private because they can include prompts and source code.
+IDs stay with the scan in local history, even if native logs expire or you
+replace the output directory. There is no automatic expiry or per-scan deletion
+command. To keep events, export `scans logs SCAN_ID --json` before cleanup.
+Keep exports private because they can include prompts and source code.
 
 For a completed local scan, `scans show` labels the source file inventory as
 `SOURCE FILES` and the closed worklist items as `SOURCE REVIEW TASKS` when those

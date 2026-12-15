@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -356,26 +356,24 @@ def save_scan_sessions(
     *,
     owner: str | None = None,
 ) -> None:
-    if not sessions:
+    # An optional index write must never commit or roll back scan state.
+    if not sessions or connection.in_transaction:
         return
     try:
-        with nullcontext() if connection.in_transaction else connection:
+        links = json.dumps(sessions, ensure_ascii=False)
+        with connection:
             connection.execute(
                 """
                 INSERT INTO scan_session_links (scan_id, thread_id, parent_thread_id, validator)
                 SELECT scans.id, key, value, :owner IS NOT NULL
-                FROM scans, json_each(:sessions) WHERE scans.id = :scan
+                FROM scans, json_each(:links) WHERE scans.id = :scan
                     AND (:owner IS NULL OR (status = 'running' AND continuation_thread_id = :owner
                         AND json_extract(recipe_json, '$.validationMode') = 'custom'))
                 ON CONFLICT(scan_id, thread_id) DO UPDATE SET
                     parent_thread_id = coalesce(parent_thread_id, excluded.parent_thread_id),
                     validator = max(validator, excluded.validator)
                 """,
-                {
-                    "sessions": json.dumps(sessions, ensure_ascii=False),
-                    "scan": scan_id,
-                    "owner": owner,
-                },
+                {"links": links, "scan": scan_id, "owner": owner},
             )
     except (sqlite3.Error, UnicodeError) as exc:
         with suppress(OSError):
@@ -400,14 +398,12 @@ def collect_scan_usage(
     """
 
     owners, workers = _scan_threads(connection, scan)
-    validators = [
-        row[0]
-        for row in connection.execute(
-            "SELECT thread_id FROM scan_session_links WHERE scan_id = ? AND validator = 1",
-            (scan["id"],),
-        )
-    ]
-    parents = _thread_ids(thread_id, *owners, *validators, validation_thread_id)
+    validators = connection.execute(
+        "SELECT thread_id FROM scan_session_links WHERE scan_id = ? AND validator = 1",
+        (scan["id"],),
+    )
+    registered = _thread_ids(*owners, *(row[0] for row in validators))
+    parents = _thread_ids(thread_id, *registered, validation_thread_id)
     roots = _thread_ids(*parents, *workers)
     parent_ids = set(parents)
     warnings: set[str] = set()
@@ -419,16 +415,10 @@ def collect_scan_usage(
         return _unavailable_usage("scan_window_unavailable")
 
     receipts, missing_receipts, receipt_scope = _worker_usage_receipts(
-        scan, started_at, stopped_at, warnings
+        scan, started_at, stopped_at, warnings, session_index
     )
-    if session_index is not None:
-        # A spawn edge and a matching time window alone cannot establish scan ownership.
-        receipt_ids = (
-            key.removeprefix("thread:") for key in receipt_scope if key.startswith("thread:")
-        )
-        session_index.update(
-            dict.fromkeys(_thread_ids(*owners, *workers, *validators, *receipt_ids))
-        )
+    # Save receipt IDs and verified links. The workbench already has registered IDs.
+    associated = set(_thread_ids(*registered, *workers, *(session_index or {})))
     state_database = _codex_state_database()
     sessions: list[RolloutSession] = []
     missing_thread_ids: set[str] = set()
@@ -506,9 +496,9 @@ def collect_scan_usage(
             continue
         accepted_thread_ids.add(session.thread_id)
         if (
-            session_index
-            and session.thread_id in session_index
-            and usage.parent_thread_id in session_index
+            session_index is not None
+            and session.thread_id in associated
+            and usage.parent_thread_id in associated
         ):
             session_index[session.thread_id] = usage.parent_thread_id
         for key, snapshot in usage.rate_limits.items():
@@ -604,6 +594,7 @@ def _worker_usage_receipts(
     started_at: datetime,
     completed_at: datetime,
     warnings: set[str],
+    session_index: SessionIndex | None,
 ) -> tuple[dict[str, RolloutUsage], set[str], set[str]]:
     """Return usage by thread, missing identities, and all receipt identities in scope."""
     if scan["mode"] != "deep":
@@ -648,6 +639,8 @@ def _worker_usage_receipts(
             if not isinstance(thread_id, str) or not thread_id:
                 missing.add(attempt)
                 continue
+            if session_index is not None and thread_id.strip():
+                session_index[thread_id] = None
             tokens = _usage_counts(receipt.get("usage"))
             if tokens is None:
                 missing.add(f"thread:{thread_id}")
