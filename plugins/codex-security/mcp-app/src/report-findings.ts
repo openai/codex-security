@@ -1,5 +1,11 @@
 import { explicitCandidateId } from "./contract-values";
-import { mergeCauses, nonblank } from "./finding-evidence";
+import {
+  codeCatalogs,
+  evidenceRefs,
+  mergeCauses,
+  nonblank,
+  stringValues,
+} from "./finding-evidence";
 import type { Finding } from "./models";
 import { asRecord, isRecord } from "./record";
 import {
@@ -147,15 +153,8 @@ export function deepFindingRows(findings: Finding[]) {
   return Array.from(groups.values(), groupRow);
 }
 
-function stringValues(value: unknown): string[] {
-  return (Array.isArray(value) ? value : [value]).filter(
-    (v): v is string => typeof v === "string",
-  );
-}
-
 function* evidence(section: Fields) {
-  for (const rows of [section.codeEvidence, section.code_evidence]) {
-    if (!Array.isArray(rows)) continue;
+  for (const rows of codeCatalogs(section)) {
     for (const row of rows)
       if (isRecord(row) && nonblank(row.code)) yield row as Evidence;
   }
@@ -174,8 +173,7 @@ function evidenceCatalog(f: Finding) {
       if (!rows.has(key)) rows.set(key, item);
     }
     for (const section of sections) {
-      for (const value of [section.evidenceRefs, section.evidence_refs])
-        for (const ref of stringValues(value)) add(catalog.get(ref));
+      for (const ref of evidenceRefs(section)) add(catalog.get(ref));
       for (const item of evidence(section)) add(item);
     }
     return [...rows.values()];

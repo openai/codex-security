@@ -80,8 +80,8 @@ function baseline(previous: Tokens, counts: Tokens, missing: Cache[]) {
 export class LegacyCounters {
   private previous = emptyTokens();
   private writesReported = true;
-  private prefixUnclassified = 0;
-  private prefixMissing: Cache[] = [];
+  // Unreported cache fields in a prefix with unclassified input tokens.
+  private prefixMissing?: Cache[];
   private ambiguous = false;
   private current = emptyTokens();
   private completed = emptyTokens();
@@ -91,23 +91,6 @@ export class LegacyCounters {
 
   beginReplay() {
     this.firstReplayCounter = true;
-  }
-
-  inherit(payload: Record<string, unknown>) {
-    const read = snapshot(payload);
-    if (!read) return;
-    if (this.firstReplayCounter) {
-      this.previous = emptyTokens();
-      this.firstReplayCounter = false;
-    } else if (read.counts.totalTokens < this.previous.totalTokens) return;
-    const retained = baseline(this.previous, read.counts, read.missing);
-    if (!retained) {
-      this.result.warnings.add("token_breakdown_unavailable");
-      return;
-    }
-    this.previous = retained;
-    this.prefixUnclassified = uncachedInput(retained);
-    this.prefixMissing = read.missing;
   }
 
   finishTurn(receipts?: Tokens) {
@@ -124,41 +107,46 @@ export class LegacyCounters {
   // Whether this event measured a turn, even for a zero or pre-scan delta.
   observe(
     payload: Record<string, unknown>,
-    window: "before" | "during" | "after",
-    hasReceipts: boolean,
+    window: "replay" | "before" | "during" | "after",
+    hasReceipts = false,
   ) {
     const read = snapshot(payload);
     if (!read) {
-      this.result.warnings.add("token_record_invalid");
+      if (window !== "replay") this.result.warnings.add("token_record_invalid");
       return false;
     }
     const { counts, missing } = read;
+    if (window === "replay" && this.firstReplayCounter) {
+      this.previous = emptyTokens();
+      this.firstReplayCounter = false;
+    }
     const previous = this.previous;
     const reset = counts.totalTokens < previous.totalTokens;
-    if (reset) this.prefixUnclassified = 0;
+    if (reset && window === "replay") return false;
+    if (reset) this.prefixMissing = undefined;
     const retained = baseline(previous, counts, missing);
     if (!retained) {
       if (window !== "after")
         this.result.warnings.add("token_breakdown_unavailable");
       return false;
     }
-    const reported =
+    this.previous = retained;
+    if (window === "replay" || window === "before")
+      this.prefixMissing = uncachedInput(retained) > 0 ? missing : undefined;
+    if (window === "replay") return false;
+
+    const wasReported = this.writesReported;
+    this.writesReported =
       !missing.includes("cacheWriteInputTokens") &&
-      (retained !== previous || this.writesReported);
+      (retained !== previous || wasReported);
+    if (window !== "during") return window === "before";
+
     const refines =
       retained.inputTokens >= previous.inputTokens &&
       retained.outputTokens >= previous.outputTokens &&
       caches.every((key) => retained[key] >= previous[key]) &&
-      ((!this.writesReported && reported) ||
+      ((!wasReported && this.writesReported) ||
         caches.some((key) => retained[key] > previous[key]));
-    this.writesReported = reported;
-    this.previous = retained;
-    if (window === "after") return false;
-    if (window === "before") {
-      this.prefixUnclassified = uncachedInput(retained);
-      this.prefixMissing = missing;
-      return true;
-    }
     const delta = emptyTokens();
     for (const key of tokenFields)
       delta[key] =
@@ -179,7 +167,7 @@ export class LegacyCounters {
       refines && !hasReceipts ? uncachedInput(this.completed) : 0;
     if (
       refines &&
-      this.prefixUnclassified > 0 &&
+      this.prefixMissing &&
       (this.prefixMissing.some((key) => delta[key] > 0) ||
         delta.cachedInputTokens + delta.cacheWriteInputTokens >
           currentCapacity + completedCapacity)
