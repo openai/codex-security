@@ -2,7 +2,7 @@ import { hash } from "node:crypto";
 import { loadedPluginVersion } from "./running-scan";
 import { join, resolve } from "node:path";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
-import { isRecord } from "../record";
+import { asRecord, isRecord } from "../record";
 import { parseJson } from "../helpers/json";
 import { canonicalManifestBytes } from "../contract-json";
 import type { ScanManifest } from "../models";
@@ -75,22 +75,15 @@ export function requestedFindingScope(
   return paths.map((path) => [path, exact.has(normalize(path))] as const);
 }
 
-export function workbenchCompletionBinding(
+export function completionTarget(
   scan: CompletionScan,
-  completedAt: string,
-  manifest?: unknown,
-  pluginRoot?: string,
+  {
+    targetId,
+    displayName,
+    requiredSnapshotDigest,
+  }: ReturnType<typeof scanContract>["target"],
+  sealed?: Record<string, unknown>,
 ) {
-  const contract = scanContract(scan);
-  const { targetId, displayName, allowedKinds, requiredSnapshotDigest } =
-    contract.target;
-  const { requiredIncludePaths, requiredExcludePaths } = contract.scope;
-  const saved =
-    isRecord(manifest) && isRecord(manifest.scan) ? manifest.scan : undefined;
-  const sealed =
-    Array.isArray(saved?.artifacts) && saved.artifacts.length > 0
-      ? saved
-      : undefined;
   const target: Record<string, unknown> = { targetId, displayName };
   if (scan.mode === "diff") {
     const kind = scan.diff_target_kind,
@@ -102,9 +95,7 @@ export function workbenchCompletionBinding(
       kind === "working_tree"
         ? scan.diff_content_digest
         : sealed
-          ? isRecord(sealed.target)
-            ? sealed.target.snapshotDigest
-            : undefined
+          ? asRecord(sealed.target)?.snapshotDigest
           : "codex-security-snapshot/v1:sha256:" +
             hash(
               "sha256",
@@ -116,6 +107,23 @@ export function workbenchCompletionBinding(
       target.revision = scan.target_revision;
     if (requiredSnapshotDigest) target.snapshotDigest = requiredSnapshotDigest;
   }
+  return target;
+}
+
+export function workbenchCompletionBinding(
+  scan: CompletionScan,
+  completedAt: string,
+  manifest?: unknown,
+  pluginRoot?: string,
+) {
+  const contract = scanContract(scan);
+  const { requiredIncludePaths, requiredExcludePaths } = contract.scope;
+  const saved = asRecord(asRecord(manifest)?.scan);
+  const sealed =
+    Array.isArray(saved?.artifacts) && saved.artifacts.length > 0
+      ? saved
+      : undefined;
+  const target = completionTarget(scan, contract.target, sealed);
   const version = loadedPluginVersion(pluginRoot);
   if (!version)
     throw new Error(
@@ -130,7 +138,7 @@ export function workbenchCompletionBinding(
       version: isRecord(sealed?.producer) ? sealed.producer.version : version,
     },
     target,
-    allowedTargetKinds: allowedKinds,
+    allowedTargetKinds: contract.target.allowedKinds,
     scope: {
       includePaths: requiredIncludePaths ?? [scan.scope],
       excludePaths: requiredExcludePaths,

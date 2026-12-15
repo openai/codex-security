@@ -3,13 +3,15 @@ import { hash } from "node:crypto";
 import { parseJson, requireFiniteNumbers } from "../helpers/json";
 import { join } from "node:path";
 import { findingCandidateId } from "../artifact-scan-draft";
-import { isRecord } from "../record";
+import { nonblank } from "../finding-evidence";
+import { asRecord, isRecord } from "../record";
 import { checkpointReviewState } from "../scan-finalization";
 import { stripScanText } from "./scan-text";
 import type { CoverageDocument, ScanManifest } from "../models";
 import { trackingReviewState } from "../sealed-contract";
 import {
   expectedCoverageMode,
+  completionTarget,
   readCompletionFile,
   type CompletionScan,
 } from "./completion-binding";
@@ -30,6 +32,23 @@ export function estimatedDollars(price: number) {
   return rounded && (rounded < 1e-4 || rounded >= 1e6)
     ? rounded.toExponential().replace(/e([-+])(\d)$/u, "e$10$2")
     : String(rounded);
+}
+
+function locationPath(loc: unknown) {
+  if (!isRecord(loc))
+    throw new Error(
+      "Canonical Deep Scan candidate location must be an object.",
+    );
+  const path = loc.path;
+  if (
+    typeof path !== "string" ||
+    /[\\\0]|^[A-Za-z]:/u.test(path) ||
+    path.split("/").some((part) => !part || part === "." || part === "..")
+  )
+    throw new Error(
+      "Canonical Deep Scan candidate location must be repository-relative.",
+    );
+  return path;
 }
 
 function candidates(dir: string, inputDigests: Map<string, string>) {
@@ -70,16 +89,13 @@ function candidates(dir: string, inputDigests: Map<string, string>) {
         );
       const { candidate_id: id, locations, evidence, summary } = row;
       if (
-        typeof id !== "string" ||
-        !stripScanText(id) ||
+        !nonblank(id) ||
         id === "." ||
         id === ".." ||
         /[\\/]/u.test(id) ||
         ids.has(id) ||
-        typeof evidence !== "string" ||
-        !stripScanText(evidence) ||
-        typeof summary !== "string" ||
-        !stripScanText(summary) ||
+        !nonblank(evidence) ||
+        !nonblank(summary) ||
         !Array.isArray(locations) ||
         !locations.length
       )
@@ -87,38 +103,13 @@ function candidates(dir: string, inputDigests: Map<string, string>) {
           "Canonical Deep Scan candidate ledger contains an invalid candidate.",
         );
       ids.add(id);
-      const paths = [
-        ...new Set(
-          locations.map((loc) => {
-            if (!isRecord(loc))
-              throw new Error(
-                "Canonical Deep Scan candidate location must be an object.",
-              );
-            const path = loc.path;
-            if (
-              typeof path !== "string" ||
-              /[\\\0]|^[A-Za-z]:/u.test(path) ||
-              path
-                .split("/")
-                .some((part) => !part || part === "." || part === "..")
-            )
-              throw new Error(
-                "Canonical Deep Scan candidate location must be repository-relative.",
-              );
-            return path;
-          }),
-        ),
-      ];
+      const paths = [...new Set(locations.map(locationPath))];
       if (!paths.some((path) => inventory.has(path)))
         throw new Error(
           "Canonical Deep Scan candidate must include a location in its in-scope inventory.",
         );
-      const validation = isRecord(row.validation)
-        ? row.validation.disposition
-        : undefined;
-      const attack = isRecord(row.attack_path)
-        ? row.attack_path.decision
-        : undefined;
+      const validation = asRecord(row.validation)?.disposition;
+      const attack = asRecord(row.attack_path)?.decision;
       const disposition =
         validation === "deferred" || attack === "deferred"
           ? "needs_follow_up"
@@ -195,24 +186,12 @@ export function budgetDraft(
       "Budget-exhausted scan contains an invalid canonical scan draft.",
     );
   const { target } = scanContract(scan);
-  const body: Row = isRecord(manifest?.scan)
-    ? manifest.scan
-    : {
-        target: {
-          kind: target.allowedKinds[0],
-          targetId: target.targetId,
-          displayName: target.displayName,
-          ...(scan.target_revision !== "unversioned"
-            ? { revision: scan.target_revision }
-            : {}),
-          ...(target.requiredSnapshotDigest
-            ? { snapshotDigest: target.requiredSnapshotDigest }
-            : {}),
-        },
-        scope: { limitations: [warning] },
-        mode,
-        reviewState: {},
-      };
+  const body: Row = asRecord(manifest?.scan) ?? {
+    target: { kind: target.allowedKinds[0], ...completionTarget(scan, target) },
+    scope: { limitations: [warning] },
+    mode,
+    reviewState: {},
+  };
   if (
     body.artifacts != null &&
     !(Array.isArray(body.artifacts) && !body.artifacts.length)
@@ -230,7 +209,7 @@ export function budgetDraft(
   if (bytes) inputDigests.set("findings.json", hash("sha256", bytes));
   if (coverageBytes)
     inputDigests.set("coverage.json", hash("sha256", coverageBytes));
-  const scope = isRecord(body.scope) ? body.scope : {};
+  const scope = asRecord(body.scope) ?? {};
   const coverage: Row | undefined = coverageBytes
     ? completionDocument(coverageBytes)
     : trackingReviewState({

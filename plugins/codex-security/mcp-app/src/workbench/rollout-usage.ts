@@ -256,7 +256,7 @@ export async function readRolloutUsage(
         boundary = true;
       } else {
         if (type === "session_meta") legacy.beginReplay();
-        else if (message === "token_count") legacy.inherit(payload);
+        else if (message === "token_count") legacy.observe(payload, "replay");
         continue;
       }
     }
