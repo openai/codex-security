@@ -20,7 +20,11 @@ Resolve the authorized target and scope. For a scoped directory, use that direct
 
 For a new target, call `inspect_codex_security_setup({ targetPath, scope: ".", mode: "deep", projectConfigPath? })`. Show the effective settings and their sources. Pass a project file only when the user selected it.
 
-Call `start_codex_security_deep_scan({ scanId, handoffClaimToken? })` for an existing scan or `start_codex_security_deep_scan({ targetPath, scope: ".", userContext?, projectConfigPath? })` for a new target. Reuse the project file selected at setup. The coordinator owns worker setup, progress and completion. Use the returned `completion` and link the generated `report.md` and canonical artifacts. Use `completion.scan.usage` and any separate cost estimate to report usage per `<plugin_dir>/references/final-report.md`.
+Call `start_codex_security_deep_scan({ scanId, handoffClaimToken? })` for an existing scan or `start_codex_security_deep_scan({ targetPath, scope: ".", userContext?, projectConfigPath?, returnScanIdEarly: true })` for a new target. Reuse the project file selected at setup.
+
+If the target call returns instructions to wait, show the user the scan ID and any validation notice in a progress update. Tell them they can return to this conversation with that ID if the connection drops. In Desktop, also point them to Security → Scans on the same machine. Then call `start_codex_security_deep_scan({ scanId })` in the same thread to await the result. Reconnect by ID once available. If the connection closes before the ID arrives, rejoin with the same target arguments.
+
+The coordinator owns worker setup, progress and completion. Use the returned `completion` and link the generated `report.md` and canonical artifacts. Use `completion.scan.usage` and any separate cost estimate to report usage per `<plugin_dir>/references/final-report.md`.
 
 ## checkpoints
 

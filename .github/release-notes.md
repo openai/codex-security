@@ -112,6 +112,7 @@
 - bump ghcr.io/devcontainers/features/python from 1.8.1 to 1.8.2 ([#3372](https://github.com/openai/codex-security/pull/3372))
 - check new hosted patch files against Git ignore rules ([#3604](https://github.com/openai/codex-security/pull/3604))
 - bump ghcr.io/devcontainers/features/docker-in-docker from 4.1.3 to 4.1.4 ([#3371](https://github.com/openai/codex-security/pull/3371))
+- show the scan ID before waiting for results ([#3797](https://github.com/openai/codex-security/pull/3797))
 
 </details>
 
