@@ -146,8 +146,12 @@ def write_selection(output, asset, repository_url, findings):
 def selection_parser(description):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--asset-id", required=True, help="Tenable Code Repository asset UUID")
-    parser.add_argument("--repository-url", required=True, help="Canonical HTTPS repository URL")
-    parser.add_argument("--output", required=True, type=Path, help="New local selection JSON file")
+    parser.add_argument(
+        "--repository-url", required=True, help="HTTPS clone URL verified for this asset"
+    )
+    parser.add_argument(
+        "--output", required=True, type=Path, help="Selection JSON file to create; must not exist"
+    )
     return parser
 
 
@@ -160,11 +164,13 @@ def main():
         type=Path,
         nargs="+",
         action="extend",
-        help="Findings CSV chunks",
+        help="One or more findings CSV chunks for the asset",
     )
-    parser.add_argument("--path-column", help="Verified export column for the repository file path")
+    parser.add_argument("--path-column", help="CSV column containing the repository-relative file path")
     parser.add_argument(
-        "--line-column", help="Verified export column for the one-based line number"
+        "--line-column",
+        help="CSV column with a one-based line number. Positive values require a mapped path. "
+        "Use 0 for an unspecified line.",
     )
     args = parser.parse_args()
     try:
