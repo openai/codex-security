@@ -2591,10 +2591,8 @@ def _sarif_result(
     explicit = report_projection.explicit_candidate_id_values(finding)
     if candidate_id := next(filter(_has_identity_text, explicit), None):
         properties["candidateId"] = candidate_id
-    if leads := list(report_projection.lead_citations(finding)):
-        # Keep alert references machine-readable without copying code excerpts into SARIF.
-        fields = ("report", "run", "result", "ruleId", "package", "versions", "sha256")
-        properties["leads"] = [{k: lead[k] for k in fields if k in lead} for lead in leads]
+    if leads := report_projection.sarif_leads(finding):
+        properties["leads"] = leads
     partial_fingerprints = {
         "codexSecurity/v1": finding["fingerprints"]["primary"],
     }

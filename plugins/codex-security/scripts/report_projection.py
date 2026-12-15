@@ -570,6 +570,12 @@ def lead_citations(finding: dict[str, Any]) -> Iterator[dict[str, Any]]:
             yield lead
 
 
+def sarif_leads(finding: dict[str, Any]) -> list[dict[str, Any]]:
+    """Export alert references without copying source excerpts into SARIF."""
+    fields = ("report", "run", "result", "ruleId", "package", "versions", "sha256")
+    return [{key: lead[key] for key in fields if key in lead} for lead in lead_citations(finding)]
+
+
 def finding_summary(finding: dict[str, Any]) -> str:
     """Index and export exact alert IDs independently of the authored summary."""
     labels = dict.fromkeys(
