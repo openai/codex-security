@@ -1,8 +1,8 @@
 # Validation providers
 
-Run one scan to assess exploitability with AWS Continuum, test a running
-application with Tenzai, or compare both. Results leave the sealed report,
-Codex severity and `--fail-on-severity` unchanged.
+After a scan, assess exploitability with AWS Continuum, test a running
+application with Tenzai, or compare both. The sealed report, Codex severities,
+and `--fail-on-severity` result reflect the original scan.
 
 ## Choose the destination
 
@@ -22,16 +22,18 @@ scan:
 
 - **Continuum** requires AWS CLI v2.38.5 or later outside the checkout and
   [AWS permissions](#aws-permissions). Verify the account, Region and environment.
-  Run at the Git root. The environment must have one Git source matching a
-  checkout remote and no S3 sources.
+  Run at the Git root. Codex checks that the environment has exactly one Git
+  source matching a checkout remote and no S3 sources. It cannot verify that
+  the deployment matches the scanned revision.
 - **[Tenzai](tenzai-validation.md)** requires a registered target and a service
   account token. **Each new Test costs money and exercises the deployment.**
   Explicitly select the file and open occurrence IDs.
 
 ## Review a saved scan before sending
 
-Run `codex-security scan .` or use a completed scan. Review the full finding
-before sharing it. The summary can truncate sensitive text. Keep exports private.
+Run `codex-security scan .` or use a completed scan. From the original checkout,
+check the occurrence IDs and review the full export before sharing findings.
+The summary can truncate sensitive text. Keep exports private.
 
 ```sh
 codex-security scans list --json
@@ -87,23 +89,28 @@ limits exclude provider work and cannot accompany `--validate`. See also
 [SDK validation](../sdk/typescript/docs/sdk.md#use-a-validation-provider).
 
 For automatic plugin validation, set `scan.validation.provider: continuum`
-and select the file in setup. Use the packaged plugin or build it with SDK
-dependencies. Standalone source builds lack the AWS provider.
+and select the file in setup or name it in your request. Use the packaged
+plugin or build it with SDK dependencies. Standalone source builds lack the
+AWS provider.
 
 > Scan this repository for security issues using codex-security.yaml.
 
-Rejoin by ID to keep the saved selection. If sharing local validation text,
-a reselected file must confirm the grant, provider, environment, Region and
-profile. An unreadable or conflicting file disables automatic submission for
-that scan, even for the original caller. An upload underway may finish.
-Running Deep Scans return a notice immediately. Rejoin by ID to wait for
-local results, then submit selected findings with `validate --scan`.
+Rejoin by scan ID alone to keep the saved settings. If the scan can share
+local validation text and you select a file again, the file must still set
+`include_local_validation: true` for the saved provider, environment, Region,
+and profile. An unreadable or conflicting file disables automatic submission
+for that scan, even for the original caller. An upload underway may finish.
+
+If this happens during a Deep Scan, the plugin returns a notice immediately.
+Rejoin by ID to wait for local results, then submit selected findings with
+`validate --scan`.
 
 ## Read the results
 
-`validate --scan` writes to stdout. Check `status` even on exit 0, which can
-mean `incomplete`. Exit 1 can affect just one item. Check its `findingId`
-before retrying. See [Tenzai verdicts](tenzai-validation.md#results-and-retries).
+`validate --scan` writes to stdout. The JSON result includes `schemaVersion`,
+`scanId`, `status`, and `items`. Check `status` even on exit 0, which can mean
+`incomplete`. Exit 1 may mean only one finding failed. Check that item's
+`findingId` before retrying. See [Tenzai verdicts](tenzai-validation.md#results-and-retries).
 
 Automatic Continuum validation saves sensitive `validation.md` and
 `validation.json` beside the report. Inspect each JSON item.
@@ -135,9 +142,12 @@ is true, ask it to retry pending items. It keeps finished assessments.
 
 > Resume supplemental validation for scan SCAN_ID. Show pending and finished findings.
 
+If `status` is `incomplete` and `retryable` is false, check each item's status
+before deciding how to proceed.
+
 | Continuum status    | Next step                                                                                                                                                                                  |
 | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `invalidInput`      | No upload. Fix missing locations or oversized documents and rescan. Disable `include_local_validation` if that text exceeded the limit.                                                    |
+| `invalidInput`      | No upload. If local text exceeded the limit, disable `include_local_validation` and resubmit the occurrence. Otherwise fix missing locations or oversized documents and rescan.            |
 | `SUBMITTED`         | Check whether AWS is waiting for a build.                                                                                                                                                  |
 | `FAILED`            | Inspect `issueUrl` or request private AWS worker logs. Polling cannot restart a worker.                                                                                                    |
 | `scoringPending`    | Retry for a unique score matching the issue, validation artifact and verdict. Ties set `freshness.scoredAt`. Remediation withholds issue severity and reachability until scoring resolves. |
