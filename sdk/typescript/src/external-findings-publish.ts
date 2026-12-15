@@ -1568,11 +1568,6 @@ async function preparePublicationInput(
     if (provider === "armorcode")
       requireDestination("ArmorCode source", declaredUrl);
     requireDestination("Declared source", fileSource);
-    if (report?.["format"] === guardianSelectionFormat)
-      requireDestination(
-        "Guardian source",
-        declaredScannerRepositoryUrl(report["repositoryUrl"], "Guardian"),
-      );
     // An immutable retry may refer to an earlier repository name. Additional
     // file declarations outside its saved findings authorize no new writes.
     if (!historical)
@@ -1641,11 +1636,6 @@ async function preparePublicationInput(
       // Resume only the exact bytes already approved under an older reader.
       if (provider === "continuum" && !historical)
         checkRetainedContinuumPatches(evidence.source_data);
-      const guardian = guardianFindingRepository(finding, "cloud");
-      if (guardian) {
-        requireDestination(id, guardian);
-        requireDestination(id, evidence.details?.repository?.url);
-      }
       checkRetainedTrivyProvider(provider, finding);
       if (trivyReportUrls) {
         const remote = trivyRepositoryUrl(

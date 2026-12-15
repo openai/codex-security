@@ -76,15 +76,26 @@ export function validateNewPatch(
     );
   const paths = validatePatchBytes(git, path, patch);
   if (gitDirectory(git, path)) {
-    // The index retains tracked files. A .gitignore edit can also hide
-    // previously selected untracked files before reverse apply.
-    if (!paths.some((name) => basename(name) === ".gitignore")) return null;
-    const names = untrackedNames(git, path, ["."]);
-    if (!names)
-      throw new Error(
-        "Could not inspect files in the selected Git working tree.",
-      );
-    return JSON.stringify(names);
+    // New rules can hide both reviewed edits and existing untracked files.
+    // Git lists nested repositories as a single entry ending in a slash.
+    const rules = paths.filter((name) => basename(name) === ".gitignore");
+    if (!rules.length) return null;
+    const retained = new Set(paths);
+    const roots = [""];
+    for (const prefix of roots) {
+      const names = untrackedNames(git, join(path, prefix), ["."]);
+      if (!names)
+        throw new Error(
+          "Could not inspect files in the selected Git working tree.",
+        );
+      for (const name of names) {
+        const entry = prefix + name;
+        retained.add(entry);
+        if (name.endsWith("/") && rules.some((rule) => rule.startsWith(entry)))
+          roots.push(entry);
+      }
+    }
+    return JSON.stringify([...retained]);
   }
   // git apply prunes newly empty ancestors. Only those present at
   // review time belong in an unversioned directory's base digest.
@@ -184,6 +195,17 @@ export async function appliedDigest(
     JSON.parse(current.replay_paths_json ?? "[]"),
   );
 
+  const replaySelection = (root: string) => {
+    const prefix = relative(scan.path, root).split(sep).join("/") + "/";
+    const names =
+      root === scan.path
+        ? retained
+        : Array.from(retained)
+            .filter((name) => name.startsWith(prefix))
+            .map((name) => name.slice(prefix.length));
+    return gitSelection(git, root, undefined, names);
+  };
+
   const temporary = await mkdtemp(
     join(tmpdir(), "codex-security-remediation-"),
   );
@@ -201,9 +223,7 @@ export async function appliedDigest(
         directory?: string,
       ): Promise<void> => {
         const top = root === scan.path;
-        const selection = directory
-          ? gitSelection(git, root, undefined, top ? retained : undefined)
-          : undefined;
+        const selection = directory ? replaySelection(root) : undefined;
         await mkdir(to, { recursive: true, mode: 0o700 });
         if (directory)
           state.repositories.set(top && checkout ? tree : to, {
