@@ -246,12 +246,12 @@ if (import.meta.main ?? import.meta.filename === process.argv[1])
       const { "asset-id": id, "repository-url": url, output, assets } = values;
       if (!id || !url || !output || !assets || !values.findings)
         throw new Error(usage);
-      let paths: string[] = [];
+      const paths: string[] = [];
       let collecting = false;
       for (const token of tokens) {
         if (token.kind === "option") {
           collecting = token.name === "findings";
-          if (collecting) paths = [token.value!];
+          if (collecting) paths.push(token.value!);
         } else if (token.kind === "positional" && collecting)
           paths.push(token.value);
         else throw new Error(usage);

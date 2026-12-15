@@ -155,7 +155,12 @@ def main():
     parser = selection_parser(__doc__)
     parser.add_argument("--assets", required=True, type=Path, help="Asset inventory CSV")
     parser.add_argument(
-        "--findings", required=True, type=Path, nargs="+", help="Findings CSV chunks"
+        "--findings",
+        required=True,
+        type=Path,
+        nargs="+",
+        action="extend",
+        help="Findings CSV chunks",
     )
     parser.add_argument("--path-column", help="Verified export column for the repository file path")
     parser.add_argument(

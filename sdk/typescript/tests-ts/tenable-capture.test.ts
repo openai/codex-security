@@ -132,6 +132,14 @@ test("accepts a UTF-8 BOM and mixed line endings", () => {
   capture(["\uFEFF" + chunk.replace("\r\n", "\r\n\n")], [finding]);
 });
 
+test("repeating --findings retains earlier chunks in order", () => {
+  const directory = temporary.create(prefix);
+  const path = join(directory, "last.csv");
+  const last = { ...finding, finding_id: "Demo:0002" };
+  writeFileSync(path, csv(last));
+  capture([chunk], [finding, last], { directory, flags: ["--findings", path] });
+});
+
 test.each([
   ["row width", chunk + "truncated\n"],
   ["unexpected end of data", chunk + '"unterminated'],
