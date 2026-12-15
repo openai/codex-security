@@ -73,9 +73,11 @@ function currentRevision(database: DatabaseSync, scan: Row) {
   return head.replace(/\n$/u, "");
 }
 
+export const remediationStatusError =
+  "Remediation is available only for successfully completed scans.";
+
 export function remediationReason(database: DatabaseSync, scan: Row) {
-  if (scan.status !== "complete")
-    return "Remediation is available only for successfully completed scans.";
+  if (scan.status !== "complete") return remediationStatusError;
   const path = String(scan.target_path);
   const failure = checkoutFailure(path, scan.target_inode);
   if (failure !== null) return failure;

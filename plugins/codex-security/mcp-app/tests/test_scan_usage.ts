@@ -198,3 +198,23 @@ test(
     });
   },
 );
+
+test("worker attempts resolve saved receipt directory gaps", async () => {
+  const { mergeScanUsageFields } = await importSource(
+    "src/workbench/usage-merge.ts",
+  );
+  const saved = {
+    usage: {
+      coverage: "partial",
+      coverageScope: ["worker-receipts", "thread:worker-receipts"],
+    },
+  };
+  const merge = (coverageScope: string[]) =>
+    mergeScanUsageFields(saved, {
+      usage: { coverage: "complete", coverageScope },
+    }).usage;
+  assert.equal(merge([]).coverage, "partial");
+  const recovered = merge(["worker-attempt:retry"]);
+  assert.equal(recovered.coverage, "complete");
+  assert.deepEqual(recovered.coverageScope, ["worker-attempt:retry"]);
+});

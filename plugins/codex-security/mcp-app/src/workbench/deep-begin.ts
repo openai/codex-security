@@ -26,7 +26,7 @@ export const begin = z.strictObject({
   confirmedConcurrentScanId: z.array(z.string()).max(0).optional(),
 });
 const positive = z.int().positive();
-const settings = z.strictObject({
+export const deepSettings = z.strictObject({
   workers: positive,
   subagents: z.int().nonnegative(),
   stopAfterNoNew: positive,
@@ -79,7 +79,7 @@ export function beginRegistered(
   };
   const { path, generation, claim, thread, owner, workspace } = registration;
   if (!isRecord(config) || !generation) throw new DeepRequiresPython();
-  const parsed = settings.safeParse(config.settings);
+  const parsed = deepSettings.safeParse(config.settings);
   if (!parsed.success) throw new DeepRequiresPython();
   const live = repositoryScope(db, path, decode);
   if (live?.path !== path || live.generation !== generation)

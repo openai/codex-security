@@ -42,6 +42,7 @@ function matchedFindings(database: DatabaseSync, generation?: string) {
 type Occurrence = {
   id: string;
   finding: string;
+  severity: string;
   generation: string;
   scanId: string;
   created: string;
@@ -79,7 +80,7 @@ export function findingGroups(database: DatabaseSync, generation?: string) {
   const root = matchedFindings(database, generation);
   const groups = new Map<string, Group>();
   const rows = database.prepare(`
-    SELECT json_object('id',o.id,'finding',o.finding_id,'generation',s.repository_generation,
+    SELECT json_object('id',o.id,'finding',o.finding_id,'severity',o.severity,'generation',s.repository_generation,
       'scanId',s.id,'created',o.created_at,'started',s.started_at,'updated',s.updated_at,
       'completed',s.completed_at,'decided',t.updated_at,'reason',t.close_reason,'status',t.status
     ) AS history
