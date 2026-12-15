@@ -498,22 +498,20 @@ codex-security scan . --codex "profile='huggingface'" --auth api-key --dry-run -
 Check `model`, `modelProvider` (`huggingface`) and `authentication.source` (`HF_TOKEN`)
 before removing `--dry-run`. If the route rejects namespaced tools,
 [CLIProxyAPI v8.1.18](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.18)
-can translate them. Use the same model ID. Store this YAML outside the checkout
-and restrict read access to the gateway user.
+can translate them. The gateway still forwards your code to Hugging Face.
+Use the same model ID and save this YAML outside the checkout, readable only by the gateway user.
 
 ```yaml
 config-version: 8
 server: { host: "127.0.0.1", port: 8317 }
-access:
-  api-keys: ["<gateway-client-key>"]
+access: { api-keys: ["<gateway-client-key>"] }
 api-keys:
   openai-compatibility:
     - name: huggingface
       base-url: "https://router.huggingface.co/v1"
       models: [{ name: "<model-id>" }]
       keys: [{ api-key: "<hub-token>" }]
-oauth:
-  auth-dir: "~/.cli-proxy-api-huggingface"
+oauth: { auth-dir: "~/.cli-proxy-api-huggingface" }
 ```
 
 Run `cli-proxy-api -config /path/to/private/config.yaml -local-model` on the scan host.
