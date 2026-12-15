@@ -413,7 +413,7 @@ lifecycle(
     server.detach(id);
     const waiters = [
       server.send(startTool, request),
-      server.send(startTool, { scanId }),
+      server.send(startTool, { scanId: scanId.toUpperCase() }),
     ];
     await waitFor(
       "both callers to rejoin after removing their config",

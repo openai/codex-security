@@ -174,8 +174,10 @@ const openSchema = {
     .describe("Optional security focus supplied by the user."),
 };
 const sessionSchema = { sessionId: z.string().uuid() };
+const uuid = z.string().uuid();
+const scanSchema = { scanId: uuid.toLowerCase() };
 const confirmedConcurrentScanIdsSchema = z
-  .array(z.string().uuid())
+  .array(scanSchema.scanId)
   .optional()
   .describe(
     "Pass the scan IDs in a confirmationRequired result only after the user explicitly chooses Continue.",
@@ -318,14 +320,10 @@ const setupInspectionSchema = {
   scope: pathSchema,
   targetPath: pathSchema,
 };
-const uuid = z.string().uuid();
-const scanSchema = { scanId: uuid.toLowerCase() };
 const startDeepScanSchema = {
   confirmedConcurrentScanIds: confirmedConcurrentScanIdsSchema,
   projectConfigPath: projectConfigPathSchema,
-  scanId: z
-    .string()
-    .uuid()
+  scanId: scanSchema.scanId
     .optional()
     .describe("Existing app-created or previously returned Deep Scan ID."),
   targetPath: pathSchema
