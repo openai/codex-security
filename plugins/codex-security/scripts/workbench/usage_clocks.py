@@ -578,7 +578,7 @@ class _WorkerReport:
     at: datetime
     counts: dict[str, int]
     snapshot: dict[str, int] | None = None
-    corrected: bool = False
+    before_cutoff: dict[str, int] | None = None
 
 
 @dataclass
@@ -649,9 +649,8 @@ class _WorkerEvidence:
                 and saved.counts["totalTokens"] == report.counts["totalTokens"]
                 and _breakdown(saved.counts) != _breakdown(report.counts)
             ):
-                # A correction at the cutoff might already be newer than the save.
-                # It cannot validate a stale read count on a different worker.
-                report = replace(report, corrected=True)
+                # The old subtotal can distinguish a correction from a prefix.
+                report = replace(report, before_cutoff=saved.counts)
             self.saved = report
         elif has_response and _preserves_sdk_count(report.counts, saved.counts):
             # A response dated before the save can arrive after it. Keep the
@@ -659,7 +658,7 @@ class _WorkerEvidence:
             self.saved = replace(
                 saved, counts=report.counts, snapshot=saved.snapshot or saved.counts
             )
-        elif report.at == saved_at:
+        elif report.at == saved_at and report.counts != saved.counts:
             self.saved = report
         if report.at != saved_at:
             key = _breakdown(report.counts)
@@ -781,21 +780,54 @@ class LegacyUsage:
 
 def _matches_snapshot_writes(deltas: list[int], missing: int) -> bool:
     """Could whole responses arriving after the save explain the extra writes?"""
-    if missing <= 0 or missing > sum(deltas):
+    total = sum(deltas)
+    if missing <= 0 or missing > total:
         return False
-    if missing in deltas or missing == sum(deltas):
+    if missing == total:
         return True
-    # The SDK can assign the same subtotal to different workers. Check
-    # combinations of native reports without allocating by token count.
-    possible = {0}
+    # Check single responses and pairs before the search can reach its limit.
+    seen = set()
     for delta in deltas:
+        if delta == missing or missing - delta in seen:
+            return True
+        seen.add(delta)
+    # Use a fixed order so attempt IDs cannot affect the search limit.
+    possible = {0}
+    remaining = total
+    for delta in sorted(deltas, reverse=True):
+        remaining -= delta
+        if delta > missing:
+            continue
         if missing - delta in possible:
             return True
-        possible.update({n + delta for n in possible if n + delta < missing})
+        # Drop sums that cannot reach the target even with every remaining write.
+        possible = {
+            candidate
+            for n in possible
+            for candidate in (n, n + delta)
+            if missing - remaining <= candidate < missing
+        }
         # When the history is too ambiguous, fall back to the SDK receipts.
         if len(possible) > 4096:
             return False
     return False
+
+
+def _matches_worker_subtotal(
+    subtotal: dict[str, int], write_deltas: list[int], workers: Mapping[str, Any]
+) -> bool:
+    if subtotal == workers:
+        return True
+    if not write_deltas:
+        return False
+    # Only adjust the historical subtotal. Live reports keep all confirmed writes.
+    adjusted = {
+        **subtotal,
+        "cacheWriteInputTokens": workers["cacheWriteInputTokens"],
+        "cacheWriteInputTokensReported": False,
+    }
+    missing = subtotal["cacheWriteInputTokens"] - workers["cacheWriteInputTokens"]
+    return adjusted == workers and _matches_snapshot_writes(write_deltas, missing)
 
 
 def _legacy_receipt_clocks(
@@ -889,8 +921,17 @@ def _legacy_receipt_clocks(
             # worker must not cancel a stale replay on another.
             replay = {**_empty_token_usage(), "threadCount": 0}
             write_deltas = []
+            # An earlier snapshot can explain a different split of the same
+            # total. Only reconstruct it when there was a correction.
+            earlier = (
+                replay.copy()
+                if any(w.saved and w.saved.before_cutoff for w in legacy.workers.values())
+                else None
+            )
+            earlier_deltas = []
+            used_correction = False
             different_split = False
-            for thread, (counts, _) in best.items():
+            for thread, (counts, observed) in best.items():
                 key = f"thread:{thread}"
                 event = events.get(key)
                 if key == winner:
@@ -923,11 +964,11 @@ def _legacy_receipt_clocks(
                 _add_token_usage(replay, reported)
                 replay["threadCount"] += 1
                 saved = legacy.workers[key].saved
+                delta = 0
                 if (
                     key != winner
                     and saved is not None
                     and saved.snapshot is not None
-                    and (not saved.corrected or _breakdown(reported) == _breakdown(counts))
                     and reported == saved.counts
                     and _token_quality(saved.snapshot) >= _token_quality(counts)
                 ):
@@ -936,18 +977,35 @@ def _legacy_receipt_clocks(
                     )
                     if delta > 0:
                         write_deltas.append(delta)
-            if (
-                different_split
-                and write_deltas
-                and _matches_snapshot_writes(
-                    write_deltas, replay["cacheWriteInputTokens"] - workers["cacheWriteInputTokens"]
-                )
-            ):
-                # Only adjust the historical subtotal. The live reports still
-                # include all writes confirmed by the responses.
-                replay["cacheWriteInputTokens"] = workers["cacheWriteInputTokens"]
-                replay["cacheWriteInputTokensReported"] = False
-            keep_split = different_split and replay == workers
+                if earlier is not None:
+                    # Before the correction, an older conflicting rollout
+                    # could have been superseded by its receipt at the save.
+                    previous = reported
+                    if (
+                        delta > 0
+                        and saved is not None
+                        and saved.before_cutoff is not None
+                        and _breakdown(reported) != _breakdown(counts)
+                    ):
+                        previous = saved.before_cutoff
+                        used_correction = True
+                    elif (
+                        event is not None
+                        and event.at is not None
+                        and _timestamp_ns(event.at) < _timestamp_ns(updated_at)
+                        and event.sdk_at is None
+                        and observed == latest
+                        and _token_quality(reported) == _token_quality(counts)
+                        and not _preserves_sdk_count(reported, counts)
+                    ):
+                        previous = counts
+                    elif delta > 0:
+                        earlier_deltas.append(delta)
+                    _add_token_usage(earlier, previous)
+                    earlier["threadCount"] += 1
+            keep_split = different_split and _matches_worker_subtotal(replay, write_deltas, workers)
+            if keep_split and replay != workers and used_correction and earlier is not None:
+                keep_split = not _matches_worker_subtotal(earlier, earlier_deltas, workers)
         retained: RolloutEvents = {}
         for thread, (counts, observed) in best.items():
             key = f"thread:{thread}"

@@ -733,24 +733,39 @@ def _write_split_with_worker_d(deep, events, receipt):
     return path
 
 
+def test_snapshot_write_combinations_are_independent_of_attempt_order(workbench_api):
+    from workbench.usage_clocks import _matches_snapshot_writes
+
+    deltas = [1 << i for i in range(14)]
+    for ordered in (deltas, deltas[::-1], [*deltas[7:], *deltas[:7]]):
+        assert _matches_snapshot_writes(ordered, 8193)
+        assert _matches_snapshot_writes(ordered, 8195)
+    assert not _matches_snapshot_writes([3, 5, 7], 6)
+    assert _matches_snapshot_writes([3, 3, 7], 6)
+
+
 @pytest.mark.parametrize("sdk_worker", ["worker-c", "worker-d"])
-def test_legacy_retry_distinguishes_saved_writes_from_a_late_response(deep, sdk_worker):
+@pytest.mark.parametrize("prefix, c_reads", [(None, 0), (0, 40), (20, 40)])
+def test_legacy_retry_distinguishes_saved_writes_from_a_late_response(
+    deep, sdk_worker, prefix, c_reads
+):
     deep.write_parent_rollout([_token_event(deep.started_at, 100, writes=None)])
     paths = {}
     for attempt, (worker, reads, sdk_reads, at) in enumerate(
         [
             ("worker-a", 0, 0, 0),
-            ("worker-b", 140, 0, 0),
-            ("worker-c", 0, 140, 2),
+            ("worker-b", 140 - c_reads, 0, 0),
+            ("worker-c", c_reads, 140, 2),
             ("worker-d", 0, 0, 2),
         ],
         start=1,
     ):
-        paths[worker] = deep.write_rollout(
-            worker,
-            [_token_event(deep.at(at), 150, cached_input_tokens=reads, writes=None)],
-            parent="scan-parent",
-        )
+        events = []
+        if worker == "worker-c" and prefix is not None:
+            # This earlier report cannot explain the saved total with B's SDK count.
+            events.append(_token_event(deep.at(1), 150, cached_input_tokens=prefix, writes=None))
+        events.append(_token_event(deep.at(at), 150, cached_input_tokens=reads, writes=None))
+        paths[worker] = deep.write_rollout(worker, events, parent="scan-parent")
         receipt = _tokens(150, cached_input_tokens=sdk_reads, writes=0 if attempt == 1 else None)
         if worker == sdk_worker:
             receipt.update(cache_write_input_tokens=5, cache_write_input_tokens_reported=False)
@@ -764,11 +779,11 @@ def test_legacy_retry_distinguishes_saved_writes_from_a_late_response(deep, sdk_
     # The old collector didn't add partial SDK writes to native counts.
     usage["cacheWriteInputTokens"] = usage["byRole"]["workers"]["cacheWriteInputTokens"] = 5
     _save_runtime_usage(deep, usage)
-    late = _response_event(deep.at(2), "worker-c", "late", 150, 0)
+    late = _response_event(deep.at(2), "worker-c", "late", 150, 0, cached_input_tokens=c_reads)
     late["payload"]["usage"]["cache_write_input_tokens"] = 7
     _append(paths["worker-c"], late)
     _append(paths["worker-d"], _token_event(deep.at(4), 150, writes=None))
-    _check_split_on_retry(deep, total=700, last=4)
+    _check_split_on_retry(deep, total=700, last=4, c_reads=c_reads)
     assert deep.stored_cost()["usage"]["cacheWriteInputTokens"] == 12
 
 
@@ -780,14 +795,14 @@ def _save_split_with_worker_d(deep, events):
     return path
 
 
-def _check_split_on_retry(deep, *, total, last):
+def _check_split_on_retry(deep, *, total, last, c_reads=0):
     for _ in range(2):
         retry = deep.fail()["scan"]["usage"]
         assert retry["totalTokens"] == total
         assert retry["cachedInputTokens"] == 140
         counts = deep.stored_cost()["rolloutCounts"]
-        assert counts["thread:worker-b"]["cachedInputTokens"] == 140
-        assert counts["thread:worker-c"]["cachedInputTokens"] == 0
+        assert counts["thread:worker-b"]["cachedInputTokens"] == 140 - c_reads
+        assert counts["thread:worker-c"]["cachedInputTokens"] == c_reads
         assert deep.stored_cost()["rolloutTimes"]["thread:worker-d"] == deep.at(last).isoformat()
 
 
@@ -1027,6 +1042,7 @@ def test_legacy_retry_confirms_a_snapshot_in_the_same_turn_before_more_work(
         "shorter",
         "correction",
         "correction-with-writes",
+        "repeated-correction-with-writes",
         "duplicate",
         "conflicting-responses",
         "later-turn",
@@ -1039,7 +1055,8 @@ def test_legacy_retry_confirms_a_snapshot_in_the_same_turn_before_more_work(
     ],
 )
 def test_legacy_retry_rejects_a_stale_replay_after_another_worker_updates(deep, case):
-    correction = case in ("correction", "correction-with-writes", "duplicate")
+    with_writes = case in ("correction-with-writes", "repeated-correction-with-writes")
+    correction = with_writes or case in ("correction", "duplicate")
     deep.write_parent_rollout(
         [_token_event(deep.at(2) if correction else deep.started_at, 100, writes=None)]
     )
@@ -1075,16 +1092,15 @@ def test_legacy_retry_rejects_a_stale_replay_after_another_worker_updates(deep, 
         [_token_event(deep.started_at, 150, writes=None)],
         parent_thread_id="scan-parent",
     )
-    if case == "correction-with-writes":
+    if with_writes:
         correction_event = _response_event(
             deep.at(2), "worker-c", "correction", 150, 0, cached_input_tokens=140
         )
         correction_event["payload"]["usage"]["cache_write_input_tokens"] = 5
-        _append(
-            paths["worker-c"],
-            _token_event(deep.at(2), 150, cached_input_tokens=140, writes=None),
-            correction_event,
-        )
+        snapshot = _token_event(deep.at(2), 150, cached_input_tokens=140, writes=None)
+        if case == "repeated-correction-with-writes":
+            _append(paths["worker-c"], snapshot)
+        _append(paths["worker-c"], snapshot, correction_event)
     _append(paths["worker-c"], _token_event(deep.at(3), 150, cached_input_tokens=140, writes=None))
     check_receipt_order = case in ("on-time", "before-last", "ambiguous", "after-last")
     if case == "duplicate":
@@ -1169,5 +1185,5 @@ def test_legacy_retry_rejects_a_stale_replay_after_another_worker_updates(deep, 
         else:
             assert retry["totalTokens"] == 700
             assert retry["cachedInputTokens"] == 280 + d_reads
-            if case == "correction-with-writes":
+            if with_writes:
                 assert retry["cacheWriteInputTokens"] == 5
