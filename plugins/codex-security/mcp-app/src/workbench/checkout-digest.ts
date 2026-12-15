@@ -82,6 +82,7 @@ export function gitSelection(
   git: string,
   target: string,
   env?: NodeJS.ProcessEnv,
+  retained: Iterable<string> = [],
 ) {
   const listing = checkoutGit(
     git,
@@ -101,7 +102,7 @@ export function gitSelection(
     checkoutGit(git, target, ["config", "--bool", "core.ignorecase"], env)
       .stdout,
   );
-  for (const raw of listing.stdout.toString().split("\0")) {
+  for (const raw of [...listing.stdout.toString().split("\0"), ...retained]) {
     if (!raw) continue;
     const parts = resolvePath(raw);
     const name = parts.join("/");

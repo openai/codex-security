@@ -287,14 +287,19 @@ test("stack edits verify the previous preview but identify runs by the stack des
   const stack = { number: 7, position: 2, base: { ref: "main", sha: "main" } };
   const branch = { ...pr.base, ref: "topic/first", sha: "first-head" };
   const pull = { ...pr, stack, base: branch };
-  const live = { ...pull, merge_commit_sha: sha };
+  const live = { ...pr, base: branch, merge_commit_sha: sha };
   const previous = {
     number: 31,
     state: "open",
     head: branch,
     base: stack.base,
   };
-  const entries = { open: true, pull_requests: [previous, pull] };
+  const entries = {
+    number: 7,
+    base: { ref: "main" },
+    open: true,
+    pull_requests: [previous, pull],
+  };
   const preview = { sha: pr.base.sha, parents: [{ sha: "main" }, branch] };
   const ref = "commits/refs%2Fpull%2F31%2Fmerge?per_page=1";
   const tip = "git/ref/heads/topic%2Ffirst";
@@ -306,6 +311,7 @@ test("stack edits verify the previous preview but identify runs by the stack des
       targets: [live],
       pages: {
         "stacks/7": [entries],
+        "git/ref/heads/main": [{ object: stack.base }],
         [ref]: [preview],
         [tip]: [{ object: branch }],
         ...pages,
@@ -313,13 +319,25 @@ test("stack edits verify the previous preview but identify runs by the stack des
       ...options,
     });
   }
+  const inline = check([original], { "pulls/42": [{ ...live, stack }] });
+  assert.equal(await inline.check(), 2);
+  const root = fixture([[source()]], {
+    pull: { ...pr, stack: { number: 7, base: pr.base } },
+    baseRef: "main",
+    pages: {
+      "stacks/7": [{ ...entries, pull_requests: [pr] }],
+      "git/ref/heads/main": [{ object: pr.base }],
+    },
+  });
+  assert.equal(await root.check(), 2);
+  await root.finish(2);
   const bottom = { ...branch, ref: "bottom", sha: "bottom-head" };
   const first = { ...previous, number: 30, head: bottom };
   const merge = { sha: "bottom-preview", parents: [stack.base, bottom] };
   const chain = check([original], {
     "stacks/7": [
       {
-        open: true,
+        ...entries,
         pull_requests: [first, { ...previous, base: bottom }, pull],
       },
     ],
@@ -386,7 +404,11 @@ test("stack edits verify the previous preview but identify runs by the stack des
         },
       ],
     },
+    { "git/ref/heads/main": [{ object: { sha: "new-main" } }] },
     { "stacks/7": [{ ...entries, open: false }] },
+    { "stacks/7": [{ ...entries, number: 8 }] },
+    { "stacks/7": [{ ...entries, base: { ref: "other" } }] },
+    { "stacks/7": [{ ...entries, pull_requests: [previous] }] },
     { "stacks/7": [{ ...entries, pull_requests: [pull] }] },
     {
       "stacks/7": [
