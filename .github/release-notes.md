@@ -1,74 +1,37 @@
-<!-- release-version: 0.1.25 -->
+<!-- release-version: 0.13.0 -->
+
+<!-- release-section: highlights:start -->
 
 ## Highlights
 
-- Preserve confirmed finding identities across scans and comparisons, and show
-  related findings with their reasons while keeping distinct findings separate.
-  Large comparisons now use bounded batches without truncating finding text;
-  inputs that cannot fit leave matching explicitly incomplete.
-- Improve deduplication with separate screening and pair reviews, validated
-  pair assignments, and groups that respect explicit `DISTINCT` decisions.
-  Invalid submissions receive one corrective turn; blocked reviews fail without
-  recording a verdict. `DeduplicationReviewError` exposes structured, sanitized
-  failure details. The SDK also adds `deduplicateScanDirectory` for complete,
-  sealed scans outside local history.
-- Generate synthetic Standard scan results with `scan --mock` or the SDK's
-  `mock: true`, without authentication or model calls. Mock results support
-  normal reports, exports, history, and reruns. See
-  [mock scans](https://github.com/openai/codex-security/blob/npm-v0.1.25/sdk/typescript/README.md#generate-mock-scan-results).
-- Increase a running scan's total budget from the interactive dashboard when
-  usage reaches 80% of its limit, or use the SDK's `onBudgetApproaching`
-  callback. The existing limit remains enforced until an increase is saved.
-  See [scan cost limits](https://github.com/openai/codex-security/blob/npm-v0.1.25/sdk/typescript/README.md#progress-and-cost).
-- Recognize existing Codex authentication in CLI and SDK login status. SDK
-  scans, comparisons, and deduplication reviews now honor native command-auth
-  providers, including renewable tokens.
-- Configure the findings service's full embeddings endpoint with
-  `CODEX_SECURITY_EMBEDDINGS_URL`. The new `@openai/codex-security/server`
-  exports support embedding credentials supplied by a callback before each
-  HTTP batch. See
-  [embeddings and storage](https://github.com/openai/codex-security/blob/npm-v0.1.25/sdk/typescript/README.md#embeddings-and-storage).
-- Include PowerShell module (`.psm1`) and data (`.psd1`) files in scan
-  inventories, and recognize BOM-marked UTF-16 source files as text.
-- Preserve scoped scan and component-plan inventories after directory renames
-  that change only letter casing on case-insensitive filesystems.
-- Support long Codex executable paths on Windows, including nested Deep Scan
-  workers, and retry credential snapshots for another `Get-Acl` path-not-found
-  race when a descendant disappears during inspection.
-- Honor case-insensitive Windows environment variable names during finding
-  deduplication, so configured API credentials and private configuration paths
-  are used consistently.
-- Stream tracked binary diffs when hashing repository snapshots, reducing
-  memory use while preserving the existing digest format.
-- Include complete OCI metadata in container image labels and multiarchitecture
-  annotations, with documentation pinned to the source commit and image
-  verification commands in the release workflow summary. See
-  [container metadata and verification](https://github.com/openai/codex-security/blob/npm-v0.1.25/docker/README.md#image-metadata-and-verification).
+**Daybreak Blue is now the default when available.** With bundled Codex and the built-in OpenAI provider, Codex Security 0.13.0 automatically selects Daybreak Blue when your model and credentials support it. Standard is the fallback when available. You can still [choose a program explicitly](https://github.com/openai/codex-security/blob/npm-v0.13.0/sdk/typescript/docs/cli.md#select-a-cyber-access-program).
+
+- **Dependency investigations (experimental).** Can your application reach vulnerable code in a dependency? [Investigate a CVE or package](https://github.com/openai/codex-security/blob/npm-v0.13.0/sdk/typescript/docs/dependency-exploitability.md#quickstart) with `cs exploitability check` after setting `CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1`. Trace calls from your code to the affected function and add runtime stack captures to see which workloads made those calls. The report brings together the verdict, supporting evidence and open questions for each vulnerability.
+- **Container migration (experimental).** Test a replacement image before switching. [Compare two images](https://github.com/openai/codex-security/blob/npm-v0.13.0/sdk/typescript/docs/cli.md#experimental-container-migration) in a disposable Linux Docker environment to check startup, verify that data survives replacement and confirm the service runs with the expected non-root user and group. Run `codex-security optimize-container --experimental --skill` to get started.
+
+This release also fixes issues with scan recovery, cost estimates, patch verification and GitHub Actions. Scan summaries now show deferred reviews when available. Findings must cite a location in scope, and diff scans must cite a changed file.
+
+<!-- release-section: highlights:end -->
+
+<!-- release-section: upgrades:start -->
 
 ## Upgrade notes
 
-- Mock mode is opt-in and saves clearly marked synthetic findings in local
-  history; use a separate `CODEX_SECURITY_STATE_DIR` for disposable test data.
-  It supports Standard scans only and does not audit the repository.
-- Interactive budget increases are unavailable in CI, JSON/JSONL, headless,
-  and verbose modes. Existing cost limits continue to apply in those modes.
-- The embeddings URL defaults to the existing OpenAI endpoint. A configured
-  endpoint receives finding inputs and the bearer credential and must support
-  the OpenAI embeddings format. Embeddings credentials remain separate from
-  Codex ChatGPT sign-in.
-- Local history applies an automatic database index migration. Completed scan
-  artifacts remain unchanged.
-- Source builds now use repository-pinned pnpm 11.19.0, including MCP app
-  dependencies, whose configuration requires a seven-day minimum release age.
-  From the repository root, run
-  `pnpm --dir plugins/codex-security/mcp-app install --frozen-lockfile`.
-  See
-  [running without Docker](https://github.com/openai/codex-security/blob/npm-v0.1.25/sdk/typescript/README.md#running-without-docker).
-- Container publication remains separate from npm publication. Existing stable
-  container tags are not updated in place.
+- **Cyber access programs.** To keep using Standard, pass `--cyber-access-program standard` to `scan` or `scan-components`. For `bulk-scan`, set `scan.cyber_access_program` to `standard`. In the SDK, set `cyberAccessProgram` to `"standard"`. If catalog metadata is missing, automatic selection warns and requests Standard. If only Red is available, the scan stops before inference.
+- **Patch model.** With the built-in OpenAI provider, the CLI now prefers `gpt-6.2-astra` for compatible patch tasks. Discovery and validation keep their usual models. Use `--model` to [pin a model](https://github.com/openai/codex-security/blob/npm-v0.13.0/sdk/typescript/docs/cli.md#choose-a-patch-model).
+- **Working-tree scans.** `--working-tree` now includes untracked nested Git repositories. Use `--exclude-path` to omit directories. Keep scan state and output outside enclosing Git worktrees.
+- **GitHub Actions and SARIF.** Install [runner tools](https://github.com/openai/codex-security/blob/npm-v0.13.0/github-action/README.md#runtime) outside the checkout. Read scan IDs from `runs[].properties.codexSecurityScanId` so workflows can set their own upload category. Fall back to `runs[].automationDetails.id` for older, unmodified exports.
+- **Experimental dependency investigations.** Finish or export existing investigations with the CLI that created them. Start new investigations with a fresh `--state` path. Update [version 4 report readers](https://github.com/openai/codex-security/blob/npm-v0.13.0/sdk/typescript/docs/dependency-exploitability.md#find-results-in-json) and [hosted integrations](https://github.com/openai/codex-security/blob/npm-v0.13.0/sdk/typescript/docs/dependency-exploitability.md#integrate-with-a-hosted-agent-platform) as described below.
 
-Build and CI updates also improve package verification, portable Python checks,
-Windows fixtures, and test scheduling. Documentation clarifies portable
-environment-variable guidance and safe examples.
+<details>
+<summary>Dependency report and hosted integration changes</summary>
 
-The categorized list below contains the individual changes.
+- Replace `analyses[].coverage.observations[].assessmentId` lookups with `analyses[].coverage.observations.ids[]`. Match each ID to `observationId` on a finding or coverage disposition.
+- When `audit.usage.cache_write_input_tokens_reported` is `false`, treat `cache_write_input_tokens` as a lower bound.
+- Pass a CVE ID to `run init <subject>` or supply a package such as `npm:sample-codec` with `--vuln-description`. Remove `cve` and `hypothesis` from JSON input.
+- Read `report` from `run draft` and `run finalize` JSON responses. These no longer include `attributions`. Use the `receiptId` from `run record-evidence` with `run read-evidence` to retrieve evidence.
+- For `--progress-events`, consume `stage`, `reviewed`, `report_ready` and `finished`. The CLI no longer emits `activity_started` or `activity_finished`.
+
+</details>
+
+<!-- release-section: upgrades:end -->

@@ -1,0 +1,474 @@
+import { mkdir, readdir, rename, symlink } from "node:fs/promises";
+import { writeJson } from "./support/json.js";
+import { git } from "./git-fixture.js";
+import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { join, sep } from "node:path";
+import { afterEach, expect, mock, test } from "bun:test";
+import { main } from "../src/cli.js";
+import { prepareLocalExternalImport } from "../src/external-findings-import.js";
+import { readLocalExternalFindings } from "../src/external-findings-local.js";
+import { rejecting } from "./support/errors.js";
+import {
+  dependencies,
+  FakeSignals,
+  mustNotInitializeCodex,
+} from "./cli-fixtures.js";
+import { createCliTest } from "./support/cli-run.js";
+import { opengrepJson } from "./support/opengrep-import-fixtures.js";
+import {
+  inspectorReport,
+  inspectorRepositoryUrl,
+} from "./support/inspector-import-fixtures.js";
+
+const { temporaryDirectory, cleanup } =
+  createApiTestFixtures("local-import-cli-");
+afterEach(cleanup);
+
+const url = "https://github.com/example/project";
+const readback = ["findings", "imported", "example project"];
+async function fixture(provider = "wiz", destination = "local") {
+  const root = await temporaryDirectory();
+  const repository = join(root, "example project");
+  await mkdir(repository);
+  git(repository, "init", "--quiet");
+  git(repository, "remote", "add", "origin", url + ".git");
+  const file = join(root, "selected.json");
+  const record = {
+    id: "vendor-finding-1",
+    name: "CVE-2026-0001",
+    detailedName: "example-package",
+    vendorSeverity: "HIGH",
+    version: "1.2.3",
+    fixedVersion: "1.2.4",
+    locationPath: "/package-lock.json",
+    vulnerableAsset: {
+      id: "repository-branch-1",
+      nativeType: "github#repositoryBranch",
+      name: "example/project/main",
+      cloudProviderURL: "https://github.com/example/project/tree/main",
+    },
+  };
+  const write = (input: unknown) => writeJson(file, input);
+  const signals = new FakeSignals();
+  const state = join(root, "state");
+  const deps = {
+    ...dependencies({
+      currentDirectory: root,
+      signals,
+      environment: {
+        ...process.env,
+        HOME: join(root, "home"),
+        USERPROFILE: join(root, "home"),
+        CODEX_HOME: join(root, "codex"),
+        CODEX_SECURITY_STATE_DIR: state,
+        CODEX_SECURITY_CLOUD_BASE_URL: "invalid-cloud-url",
+      },
+      onConfig: mustNotInitializeCodex,
+      onCodex: mustNotInitializeCodex,
+    }),
+    cloudFetch: rejecting("Unexpected Cloud request"),
+  };
+  const command = [
+    "publish",
+    "findings",
+    "selected.json",
+    "--to",
+    destination,
+    "--repository",
+    destination === "local" ? "example project" : "example/project",
+    "--provider",
+    provider,
+    "--source-key",
+    "tenant-example/findings",
+    ...(provider === "opengrep" ? ["--source-repository-url", url] : []),
+  ];
+  async function run(args: string[], exit = 0, tty = false) {
+    const { stdout, stderr, runCli } = createCliTest(main, { stdout: tty });
+    expect(await runCli(args, deps), stderr.text()).toBe(exit);
+    return { stdout: stdout.text(), stderr: stderr.text() };
+  }
+  return {
+    root,
+    repository,
+    file,
+    record,
+    deps,
+    command,
+    write,
+    run,
+    signals,
+    json: async (args: string[], exit = 0) =>
+      JSON.parse((await run([...args, "--format=json"], exit)).stdout),
+    requireNoState: async () =>
+      expect(readdir(state)).rejects.toThrow("ENOENT"),
+  };
+}
+
+test.each(["local", "cloud"])(
+  "zero-record OpenGrep imports to %s preserve scanner diagnostics",
+  async (destination) => {
+    const f = await fixture("opengrep", destination);
+    const input = { ...opengrepJson(), results: [] };
+    await f.write(input);
+    expect(await f.json([...f.command, "--dry-run"], 2)).toMatchObject({
+      error: expect.stringContaining(input.errors[0]!.message),
+      report: { errors: input.errors, paths: input.paths },
+    });
+    const paths = { scanned: ["src/example\u001b[2J\u009b.ts"] };
+    await f.write({ ...input, errors: [], paths });
+    const clean = await f.run([...f.command, "--json"]);
+    expect(clean.stderr).toBe(
+      "codex-security: warning: Use --source-repository-url only after verifying that every finding belongs to the repository you specify.\n",
+    );
+    expect(JSON.parse(clean.stdout)).toMatchObject({
+      read: 0,
+      ready: 0,
+      findings: [],
+      excluded: [],
+      report: { errors: [], paths },
+      ...(destination === "local" && {
+        counts: { created: 0, updated: 0, unchanged: 0 },
+      }),
+    });
+    const md = await f.run([...f.command, "--format=md"]);
+    expect(md.stdout).toContain("src/example");
+    expect(md.stdout).not.toMatch(/[\u001b\u009b]/u);
+    await f.requireNoState();
+  },
+);
+
+test("a local preview, declined confirmation or excluded batch does not open the workbench", async () => {
+  const f = await fixture();
+  await f.write([f.record]);
+  const preview = await f.run([...f.command, "--dry-run", "--json"]);
+  expect(preview.stderr).toBe("");
+  expect(JSON.parse(preview.stdout)).toMatchObject({
+    dryRun: true,
+    repository: f.repository,
+    source: { provider: "wiz", source_key: "tenant-example/findings" },
+    read: 1,
+    findings: [
+      { source_finding_id: f.record.id, evidence: { source_data: f.record } },
+    ],
+  });
+  expect((await f.run(f.command, 2)).stderr).toContain("needs confirmation");
+  const cli = createCliTest(main);
+  const confirm = mock(async (question: string, defaultValue: boolean) => {
+    expect(question).toBe("Store this finding locally?");
+    expect(defaultValue).toBe(false);
+    expect(cli.stderr.text()).toContain(f.repository);
+    expect(cli.stderr.text()).toContain(f.record.id);
+    expect(cli.stderr.text()).toContain("not assessed by Codex");
+    return false;
+  });
+  f.deps.externalPublicationPrompt = { isInteractive: () => true, confirm };
+  expect(await cli.runCli([...f.command, "--json"], f.deps)).toBe(0);
+  expect(JSON.parse(cli.stdout.text()).imported).toBe(false);
+  await f.write([{ ...f.record, vendorSeverity: "unsupported" }]);
+  for (const flag of ["--dry-run", "--yes"])
+    expect(await f.json([...f.command, flag], 2)).toMatchObject({
+      read: 1,
+      ready: 0,
+      excluded: [{ position: 1, reason: expect.any(String) }],
+    });
+  expect(confirm).toHaveBeenCalledTimes(1);
+  await f.requireNoState();
+});
+
+test("a partial local import stores only accepted findings and updates their existing identities", async () => {
+  const f = await fixture();
+  const first = createCliTest(main);
+  await f.write([
+    f.record,
+    { ...f.record, id: "excluded", vendorSeverity: "not-a-severity" },
+  ]);
+  const confirm = mock(async (question: string) => {
+    expect(question).toBe(
+      "Store this finding locally and skip 1 excluded record?",
+    );
+    expect(first.stderr.text()).toContain("Excluded: 1");
+    return true;
+  });
+  f.deps.externalPublicationPrompt = { isInteractive: () => true, confirm };
+  expect(await first.runCli([...f.command, "--json"], f.deps)).toBe(1);
+  const imported = JSON.parse(first.stdout.text());
+  expect(imported).toMatchObject({
+    read: 2,
+    ready: 1,
+    counts: { created: 1, updated: 0, unchanged: 0 },
+    findings: [
+      {
+        repository: f.repository,
+        provider: "wiz",
+        sourceFindingId: f.record.id,
+        version: 1,
+        assessment: { state: "not_assessed" },
+        evidence: { severity: "high", source_data: f.record },
+      },
+    ],
+  });
+
+  await f.write([f.record]);
+  const command = [...f.command, "--yes"];
+  const repeated = await f.run(command, 0, true);
+  expect(repeated.stdout).toContain("Created: 0  Updated: 0  Unchanged: 1");
+  expect(repeated.stdout).toContain(
+    `Stored evidence${process.platform === "win32" ? " (PowerShell)" : ""}: codex-security findings imported '${f.repository}'`,
+  );
+  await f.write([{ ...f.record, vendorSeverity: "CRITICAL" }]);
+  expect((await f.json(command)).counts).toEqual({
+    created: 0,
+    updated: 1,
+    unchanged: 0,
+  });
+  expect(confirm).toHaveBeenCalledTimes(1);
+  f.deps.currentDirectory = () => f.repository;
+  f.deps.environment["CODEX_SECURITY_ENABLE_EXTERNAL_IMPORTS"] = "0";
+  const result = await f.json(["findings", "imported"]);
+  expect(result).toMatchObject({
+    repository: f.repository,
+    findings: [
+      {
+        id: imported.findings[0].id,
+        version: 2,
+        assessment: { state: "not_assessed" },
+        evidence: { severity: "critical", code_revision: null },
+      },
+    ],
+  });
+  expect(result.findings[0].evidence.confidence).toBeUndefined();
+});
+
+test("Inspector CLI binds an opaque project to the operator's ARN and repository URL", async () => {
+  const f = await fixture("inspector");
+  const report = inspectorReport();
+  const finding = report.findings[0]!;
+  const resource = finding.resources[0]!;
+  const source = ["--source-repository-url", inspectorRepositoryUrl];
+  const arn = ["--inspector-project-arn", resource.id];
+  const args = [...f.command, "--dry-run", "--json"];
+  const rejected = async (...flags: string[]) =>
+    (await f.run([...args, ...flags], 2)).stderr;
+  await f.write(report);
+  await f.run([...args, ...source]);
+  expect(
+    await rejected(
+      "--source-repository-url",
+      "https://other.invalid/example/project",
+      ...arn,
+    ),
+  ).toMatch(/does not match|disagree/iu);
+
+  resource.details.codeRepository.projectName = "example/project";
+  await f.write(report);
+  const preview = await f.run([...args, ...source, ...arn]);
+  expect(JSON.parse(preview.stdout).findings[0].source_finding_id).toBe(
+    finding.findingArn,
+  );
+  await rejected(...source);
+  expect(
+    await rejected(
+      ...source,
+      "--inspector-project-arn",
+      resource.id.replace("project-2", "project-3"),
+    ),
+  ).toMatch(/project (?:map|ARN)|mapping/iu);
+  expect(
+    (
+      await f.run(
+        [...args.map((v) => (v === "inspector" ? "wiz" : v)), ...arn],
+        2,
+      )
+    ).stderr,
+  ).toContain("requires --provider inspector");
+  await f.write({ findings: [] });
+  expect(await rejected(...arn)).toContain("--source-repository-url");
+  expect(
+    await rejected(...source, "--inspector-project-arn", "not-an-arn"),
+  ).toContain("full Inspector repository project ARN");
+});
+
+test("CLI stores OpenGrep evidence as unassessed Semgrep and names the scanner on readback", async () => {
+  const f = await fixture("opengrep");
+  const report = opengrepJson();
+  report.results[0]!.extra.message =
+    "Synthetic finding\nAdditional scanner detail";
+  await f.write(report);
+  const result = await f.json([...f.command, "--yes"]);
+  expect(result.report.errors).toEqual(report.errors);
+  expect(result.counts.created).toBe(1);
+  const { findings } = await f.json(readback);
+  expect(findings).toMatchObject([
+    {
+      provider: "semgrep",
+      assessment: { state: "not_assessed" },
+      evidence: {
+        severity: "unknown",
+        details: { scanner_origin: "OpenGrep", repository: { url } },
+        source_data: {
+          report: { version: report.version },
+          scan_error_count: report.errors.length,
+          results: report.results,
+        },
+      },
+    },
+  ]);
+  const { stdout } = await f.run(readback, 0, true);
+  expect(stdout).toContain(`[unknown] ${report.results[0]!.check_id}`);
+  expect(stdout).toContain("Message: Synthetic finding");
+  expect(stdout).not.toContain("Additional scanner detail");
+  expect(stdout).toContain("Scanner: OpenGrep");
+  expect(stdout).toContain(
+    `Source: semgrep (tenant-example/findings)  Finding ID: ${findings[0].sourceFindingId}`,
+  );
+});
+
+test("the terminal summarizes only known package fields while machine output preserves details", async () => {
+  const f = await fixture();
+  const reference = "https://github.com/example/project/alerts/42";
+  const fileUrl =
+    "https://github.com/example/project/blob/test-fixture/src/app.ts";
+  const pkg = { name: "example-package", vulnerable_version_range: "<2.0.0" };
+  const complete = {
+    ...pkg,
+    installed_version: "1.5.0",
+    fixed_versions: ["2.0.0", "2.1.0"],
+  };
+  const evidence = {
+    title: "Dependency\nissue",
+    severity: "high",
+    url: reference,
+    details: { kind: "sast", repository: { url }, file_url: reference },
+    packages: [pkg],
+    source_data: { vendorField: "raw details" },
+  };
+  await f.write([
+    { source_finding_id: "42", evidence },
+    {
+      source_finding_id: "43",
+      evidence: {
+        ...evidence,
+        packages: [complete],
+        details: { kind: "sast", repository: { url }, file_url: fileUrl },
+        locations: [{ path: "src/app.ts", line: 12 }],
+      },
+    },
+  ]);
+  expect(
+    (await f.json([...f.command, "--source-repository-url", url, "--yes"]))
+      .counts.created,
+  ).toBe(2);
+  const { stdout } = await f.run(readback, 0, true);
+  expect(stdout).toContain("[high] Dependency issue");
+  expect(stdout).toContain(
+    "Source: wiz (tenant-example/findings)  Finding ID: 42\n  Package: example-package  Affected: <2.0.0\n  Reference: " +
+      reference,
+  );
+  expect(stdout).not.toContain("File: " + reference);
+  expect(stdout).toContain(
+    "Package: example-package  Installed: 1.5.0  Affected: <2.0.0  Fixed: 2.0.0, 2.1.0",
+  );
+  expect(stdout).toContain("Location: src/app.ts:12");
+  expect(stdout).toContain(`File: ${fileUrl}`);
+  expect(stdout).not.toContain("vendorField");
+  const json = await f.run([...readback, "--format=json"], 0, true);
+  expect(JSON.parse(json.stdout).findings).toContainEqual(
+    expect.objectContaining({
+      sourceFindingId: "43",
+      evidence: expect.objectContaining({
+        packages: [expect.objectContaining(complete)],
+        source_data: evidence.source_data,
+      }),
+    }),
+  );
+  expect((await f.run(readback)).stdout).toContain("vendorField");
+});
+
+test.skipIf(process.platform === "win32")(
+  "imported readback labels the repository used for an empty query after an alias changes",
+  async () => {
+    const f = await fixture();
+    const other = join(f.root, "other");
+    for (const repo of [f.repository, other])
+      await mkdir(join(repo, "child"), { recursive: true });
+    const entry = join(f.root, "entry");
+    await mkdir(entry);
+    const link = join(entry, "link");
+    const replacement = join(entry, "replacement");
+    await symlink(join(f.repository, "child"), link);
+    await symlink(join(other, "child"), replacement);
+    const cli = createCliTest(main);
+    expect(
+      await cli.runCli(["findings", "imported", `${link}${sep}..`, "--json"], {
+        ...f.deps,
+        readLocalExternalFindings: async (selection, settings) => {
+          await rename(replacement, link);
+          return readLocalExternalFindings(selection, settings);
+        },
+      }),
+    ).toBe(0);
+    expect(JSON.parse(cli.stdout.text())).toEqual({
+      repository: other,
+      findings: [],
+    });
+  },
+);
+
+test.each([
+  ["SIGINT", "json", 130],
+  ["SIGTERM", "jsonl", 143],
+] as const)(
+  "local imports and reads forward %s without persisting a record",
+  async (signal, format, exit) => {
+    const f = await fixture();
+    await f.write([f.record]);
+    const aborted: AbortSignal[] = [];
+    function interrupt(settings?: { signal?: AbortSignal }) {
+      aborted.push(settings!.signal!);
+      f.signals.emit(signal);
+    }
+    f.deps.prepareLocalExternalImport = async (file, options, settings) => {
+      expect(file).toBe(f.file);
+      expect(options.repository).toBe(f.repository);
+      expect(settings?.environment).toBe(f.deps.environment);
+      interrupt(settings);
+      return await prepareLocalExternalImport(file, options, settings);
+    };
+    await f.run([...f.command, "--yes", "--json"], exit);
+    f.deps.readLocalExternalFindings = async (selection, settings) => {
+      interrupt(settings);
+      return await readLocalExternalFindings(selection, settings);
+    };
+    const read = await f.run(
+      [...readback, "--format", format, "--full-output"],
+      exit,
+    );
+    expect(JSON.parse(read.stdout)).toMatchObject({
+      ok: false,
+      error: { code: "FINDINGS_READ_FAILED", message: signal },
+    });
+    expect(read.stderr).toBe("");
+    expect(aborted.map((s) => s.aborted)).toEqual([true, true]);
+    expect(f.signals.listeners.get("SIGINT")?.size).toBe(0);
+    expect(f.signals.listeners.get("SIGTERM")?.size).toBe(0);
+    await f.requireNoState();
+  },
+);
+
+test("an immediate interruption stops readback before resolving a missing component", async () => {
+  const f = await fixture();
+  const read = mock(readLocalExternalFindings);
+  f.deps.readLocalExternalFindings = read;
+  f.deps.addSignalListener = (signal, listener) => {
+    f.signals.add(signal, listener);
+    if (signal === "SIGINT") listener();
+  };
+  const result = await f.json(
+    ["findings", "imported", "missing/../repo", "--full-output"],
+    130,
+  );
+  expect(result.error.message).toBe("SIGINT");
+  expect(read).not.toHaveBeenCalled();
+  expect(f.signals.listeners.get("SIGINT")?.size).toBe(0);
+  expect(f.signals.listeners.get("SIGTERM")?.size).toBe(0);
+});
