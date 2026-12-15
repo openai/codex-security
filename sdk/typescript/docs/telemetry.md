@@ -24,9 +24,13 @@ The wrapper does not copy inherited exporter headers into arguments or
 temporarily rewrite shared settings.
 
 Request metadata includes command, surface, package/plugin versions, configured
-provider family, and scan mode when available. Wrapper operations and workers add
-opaque operation, attempt, and parent-attempt IDs. IDs are join keys, not metric
-labels. Hosted scan execution receives the same attribution in
+provider family, and scan mode when available. Patch requests include
+`codex_security_patch_mode` (`standard` or `multi-pass`). With `scan --patch`,
+requests retain the scan mode and use `standard` for the patch.
+
+Wrapper operations and workers add opaque operation, attempt, and parent-attempt
+IDs. Use them to join records and keep them out of metric labels.
+Hosted scan execution receives the same attribution in
 `request.runtime.requestMetadata`. Provider selection and forwarding belong
 to the executor. Hosted receipts omit the provider family when it is unknown.
 Native analytics opt-out does not remove request attribution or configure an OTel
@@ -54,6 +58,10 @@ the invocation time. Inference preparation waits for initialization. CLI scans
 use this SDK path. Standalone CLI patch, validation, verification, and patch-risk
 assessment also record native invocation starts and outcomes. Mock scans and
 preflight-only calls are excluded.
+
+Patch receipts include `mode`. SDK patches use `standard`. In `multi-pass` mode,
+each solver, reviewer and judge records its own start and outcome. A completed
+turn does not mean the CLI applied a patch.
 
 Policy generation notifies observers immediately but waits to persist its start
 until path validation establishes all protected Git stores. A policy attempt

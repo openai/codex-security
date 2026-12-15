@@ -1725,8 +1725,8 @@ Model requests include Codex Security attribution in `responses_api_metadata`:
 `codex_security_package_version`, and `codex_security_plugin_version` when the
 selected plugin declares a version. The shared context adds
 `codex_security_provider` for the configured provider family when the wrapper
-selects a provider, and
-`codex_security_scan_mode` for scans. Custom provider names use `custom`.
+selects a provider, `codex_security_scan_mode` for scans, and
+`codex_security_patch_mode` for patches. Custom provider names use `custom`.
 Provider attribution reflects the wrapper's selected profile or default;
 native managed configuration may select a different provider before inference.
 The GitHub Action supplies `codex_security_integration=github_action`;
@@ -3609,10 +3609,39 @@ completed scan across linked worktrees. `scans show latest` prefers the current
 worktree. To patch the scan you inspected, pass its ID with `--scan SCAN_ID`.
 
 Patching supports JSON for saved findings, literal text, and files. Each finding
-gets a saved Codex desktop task. See [Choose a patch model](#choose-a-patch-model)
+gets a saved Codex desktop task in standard mode. See [Choose a patch model](#choose-a-patch-model)
 for defaults and overrides.
 Saved-scan patching and fix verification use the complete sealed finding evidence
 and exclude findings that are currently closed in triage.
+
+#### Choose a patch mode
+
+`patch` defaults to `--mode standard`. `scan --patch` always uses standard
+patching, including for Deep scans.
+
+Use [multi-pass patching](../../../docs/multi-pass.md) to compare patches
+before applying one. Run from the Git checkout root or select a saved
+finding whose target is a Git checkout root.
+
+```bash
+codex-security patch finding.md --mode multi-pass
+codex-security patch --scan SCAN_ID --mode multi-pass --candidates 1 --max-rounds 2 --json
+```
+
+- `--candidates N` sets the number of parallel first-round patches (default
+  `2`). With `1`, the judge reassesses earlier rounds before selecting a patch.
+- `--max-rounds N` limits rounds per finding (default `3`). Each later round
+  proposes one patch.
+
+Both options require positive integers and `--mode multi-pass`. More candidates
+and rounds increase model usage. Validation and sandbox flags below require
+standard mode.
+
+With `--json`, each entry in `patches` reports `accepted` or `failed`. The CLI
+continues after a rejection and exits nonzero if any patch failed.
+Use `verify-fix` for a separate assessment of an accepted patch.
+
+#### Standard patch
 
 `--validation-prompt-file PATH` supplies setup, authorized targets, expected
 results, and cleanup for dynamic validation. It works with saved findings,
@@ -3702,10 +3731,12 @@ model. Discovery and validation keep their usual settings.
 
 Codex must list Astra for your login or API project with support for the
 selected reasoning effort and Cyber access program. If the CLI can't confirm
-compatibility, it keeps the usual model (`gpt-5.6-sol` by default). The CLI
-prints the model, effort and reason for its automatic choice on stderr.
-It uses that choice for all findings in the batch and for `--assess-patch-risk`.
-Cost and latency may differ from the scan.
+compatibility, it keeps the usual model (`gpt-5.6-sol` by default). In standard
+mode, the CLI prints its automatic choice, reasoning effort and selection
+reason on stderr. It uses that model for all findings in the batch and for
+`--assess-patch-risk`. In multi-pass mode, each solver selects independently.
+Reviewers and the judge use the configured default. An explicit model applies
+to all roles. Cost and latency may differ from the scan.
 
 `scan --patch` keeps the scan's [Cyber access program](#select-a-cyber-access-program).
 For example, if bundled Codex automatically selects Daybreak Blue for the
@@ -3765,8 +3796,9 @@ including code, HTML, and math, retain their original text.
 GITLAB_HOST=gitlab.example.com codex-security patch --scan SCAN_ID --create-pr
 ```
 
-Both providers return `pullRequest: { branch, url }`. Saved-finding publication
-includes files changed and verified in the same patch turn. If a selected file
+Both providers return `pullRequest: { branch, url }`. Standard saved-finding
+publication includes files changed and verified in the same patch turn.
+Multi-pass publication includes only accepted changes. If a selected file
 already had local edits, the CLI keeps the patch in the working tree for review.
 For both supplied issues and saved findings, the risk assessment and commit
 use the same Git tree. If a selected file changes during assessment, the CLI
@@ -3774,7 +3806,7 @@ stops publication and keeps the edits for review. If staging changed
 during the run and Git cannot update the index, the CLI reports it and keeps
 the existing staging.
 Existing reviews are reused only for the same commit in the same project.
-For supplied issues, `--create-pr` requires a clean working tree and index.
+For supplied issues in standard mode, `--create-pr` requires a clean working tree and index.
 If publication fails, run the printed
 `patch --resume-pr BRANCH` command in the same repository. It reuses the saved
 commit and refuses changed branches. Retain the GitLab host setting on resume.

@@ -496,6 +496,32 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
     await assert.rejects(stat(join(subdir, "executed")), { code: "ENOENT" });
   }
 
+  const patch = JSON.parse(
+    runLauncher(["patch", "--schema", "--json"], {
+      ...process.env,
+      PYTHON: join(consumer, "unavailable-python"),
+    }),
+  ).options.properties;
+  assert.deepEqual(patch.mode.enum, ["standard", "multi-pass"]);
+  assert.equal(patch.candidates.default, 2);
+  const { flow } = await import(
+    pathToFileURL(join(installedRoot, "dist/multi-pass/prompts.js")).href
+  );
+  assert.equal(patch.maxRounds.default, flow.maxRounds);
+  for (const [role, file] of Object.entries({
+    solver: "solver/latest",
+    completeness: "reviewer/completeness_latest",
+    behavior: "reviewer/behavior_latest",
+    maintainability: "reviewer/maintainability_latest",
+    judge: "review_agg/agentic_parallel",
+  })) {
+    const text = await readFile(
+      join(installedRoot, "multi-pass/prompt", file + ".txt"),
+      "utf8",
+    );
+    assert.ok(flow.prompts[role].startsWith(text.trim()), role);
+  }
+
   const policyHelp = runLauncher(["policy", "--help"]);
   assert.match(policyHelp, /SECURITY\.md/u);
   const policyTarget = join(consumer, "policy-target");

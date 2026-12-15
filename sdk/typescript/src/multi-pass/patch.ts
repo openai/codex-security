@@ -1,0 +1,183 @@
+import { lstat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { VERSION } from "../version.js";
+import { notify } from "../value.js";
+import { sha256Text } from "../contract-values.js";
+import { CodexSecurityError } from "../errors.js";
+import { workflowDigest } from "../finding-workflow.js";
+import { commandGitProtectionRoots } from "../local-git-metadata.js";
+import { runController, type MultiPassProgress } from "./controller.js";
+import type { MultiPassPatchResult } from "./contracts.js";
+import { createBackend } from "./workers.js";
+import { roleWorkspaces } from "./workspace.js";
+import { flow } from "./prompts.js";
+import type { RunPatchTurn } from "./turn.js";
+import {
+  acquireSqliteExecutionLock,
+  canonicalConfigPath,
+  cleanupSdkDirectory,
+  codexSecurityStateDirectory,
+  prepareOutputDir,
+  prepareScanRegistrationOutput,
+  requireOutputOutsideRepositories,
+  requirePrivateOutputDirectory,
+} from "../runtime.js";
+import { trustedGitCommand } from "../targets.js";
+
+export interface MultiPassPatchInput {
+  repository: string;
+  snapshotObjects?: string;
+  commit: string;
+  finding: string;
+  onProgress?: (event: MultiPassProgress) => void;
+  onCheckpoint?: (path: string) => void;
+  candidates?: number;
+  maxRounds?: number;
+  signal: AbortSignal;
+}
+
+/** Apply a terminal winner using the caller's temporary Git index. */
+export async function applyMultiPassWinner(
+  git: (args: string[], input?: string) => Promise<string>,
+  snapshot: () => Promise<string>,
+  run: (commit: string) => Promise<MultiPassPatchResult>,
+  signal: AbortSignal,
+) {
+  signal.throwIfAborted();
+  // --revs-only also permits an unborn HEAD.
+  const head = () => git(["rev-parse", "--revs-only", "HEAD"]);
+  const parent = await head();
+  const before = await snapshot();
+  const unchanged = async (tree: string) =>
+    (await snapshot()) === tree && (await head()) === parent;
+  let commit = parent;
+  if (!parent || (await git(["rev-parse", parent + "^{tree}"])) !== before) {
+    // Pin local edits without moving a ref. Stable metadata lets a retry use the same checkpoint.
+    const identity = "Codex Security <patch@example.invalid> 0 +0000";
+    commit = await git(
+      ["hash-object", "-w", "-t", "commit", "--stdin"],
+      [
+        "tree " + before,
+        ...(parent ? ["parent " + parent] : []),
+        "author " + identity,
+        "committer " + identity,
+        "",
+        "Multi-pass patch baseline\n",
+      ].join("\n"),
+    );
+  }
+  const result = await run(commit);
+  signal.throwIfAborted();
+  if (result.status !== "accepted") return result;
+
+  const { candidate_id, output } = result.candidate;
+  if (sha256Text(output.patch) !== candidate_id)
+    throw new CodexSecurityError(
+      "Accepted output differs from the reviewed candidate.",
+    );
+  if (!(await unchanged(before)))
+    throw new CodexSecurityError(
+      "The checkout changed during multi-pass review. No patch was applied.",
+    );
+
+  await git(["read-tree", before]);
+  await git(["update-index", "--ignore-submodules", "--refresh"]);
+  signal.throwIfAborted();
+  await git(
+    ["apply", "--binary", "--index", "--whitespace=nowarn", "-"],
+    output.patch,
+  );
+  const after = await git(["write-tree"]);
+  if (!(await unchanged(after)))
+    throw new CodexSecurityError(
+      "The checkout differs from the applied candidate. Local edits were kept for review.",
+    );
+  return { ...result, before, after };
+}
+
+/** Run one pinned finding. Only terminal acceptance authorizes application. */
+export async function runMultiPassWorker(
+  input: MultiPassPatchInput,
+  runtimeDigest: string,
+  environment: NodeJS.ProcessEnv,
+  run: RunPatchTurn,
+): Promise<MultiPassPatchResult> {
+  const { signal, repository } = input;
+  signal.throwIfAborted();
+  const roots = [
+    repository,
+    ...(await commandGitProtectionRoots(repository, environment, signal)),
+  ];
+  const outside = (path: string) =>
+    requireOutputOutsideRepositories(roots, path);
+  const state = codexSecurityStateDirectory(environment);
+  outside(await canonicalConfigPath(state));
+  const git = await trustedGitCommand(
+    repository,
+    false,
+    environment,
+    roots,
+    signal,
+  );
+  const {
+    commit,
+    finding,
+    candidates = 2,
+    maxRounds = flow.maxRounds,
+    snapshotObjects,
+  } = input;
+  const fingerprint = workflowDigest({
+    version: VERSION,
+    repository,
+    commit,
+    finding,
+    runtimeDigest,
+    candidates,
+    maxRounds,
+    flow,
+  });
+  const checkpoint = await prepareScanRegistrationOutput(
+    join(state, "multi-pass-patch", fingerprint),
+    "patch",
+    tmpdir(),
+    outside,
+    true,
+  );
+  requirePrivateOutputDirectory(await lstat(checkpoint), checkpoint);
+  notify(() => input.onCheckpoint?.(checkpoint));
+  const release = await acquireSqliteExecutionLock(
+    join(checkpoint, "lock.sqlite3"),
+    "This repair is already running.",
+  );
+  let root: string | undefined;
+  try {
+    root = await prepareOutputDir(undefined, "patch", tmpdir(), (path) =>
+      requireOutputOutsideRepositories(roots, path, "temporary"),
+    );
+    const workspaceFor = roleWorkspaces({
+      repository,
+      commit,
+      root,
+      snapshotObjects,
+      git: git.executable,
+      environment: git.environment,
+      signal,
+    });
+    return await runController(
+      {
+        checkpoint,
+        fingerprint,
+        candidates,
+        maxRounds,
+        signal,
+        onProgress: input.onProgress,
+      },
+      (_task, workspace) =>
+        createBackend(workspaceFor(workspace), finding, run),
+    );
+  } finally {
+    release();
+    if (root) await cleanupSdkDirectory(root);
+  }
+}

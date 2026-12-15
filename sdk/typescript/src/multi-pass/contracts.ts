@@ -1,0 +1,159 @@
+import { z } from "zod";
+import { sha256Text } from "../contract-values.js";
+import { CodexSecurityError } from "../errors.js";
+import { flow, reviewerRole } from "./prompts.js";
+
+export type ReviewerRole = z.infer<typeof reviewerRole>;
+
+const text = z.string().regex(/\S/);
+const patchId = z.string().regex(/^[0-9a-f]{4}$/);
+const count = z.int().positive();
+
+export const solverReportSchema = z
+  .strictObject({
+    summary: z.string(),
+    checks: z.array(
+      z.strictObject({ command: z.string(), result: z.string() }),
+    ),
+    limitations: z.array(z.string()),
+  })
+  .meta({ title: "SolverReport" });
+export const reviewSchema = z
+  .strictObject({ assessment_md: text })
+  .meta({ title: "ReviewResult" });
+export const ratingSchema = z.strictObject({
+  score: z.number().min(0).max(10),
+  feedback: text,
+});
+export const judgmentSchema = z.strictObject({
+  ratings: z.record(patchId, ratingSchema),
+  selected_patch_id: patchId.nullable(),
+  justification: text,
+});
+// The host supplies the evidence count, never the judge.
+const decisionSchema = judgmentSchema.extend({ verifiedCalls: count });
+export type Decision = z.infer<typeof decisionSchema>;
+
+const output = z.strictObject({ patch: text, pr_desc_md: text });
+export const candidateSchema = z
+  .strictObject({
+    candidate_id: z.string(),
+    patch_id: patchId.optional(),
+    output,
+    report: solverReportSchema,
+  })
+  .refine(
+    (c) => c.candidate_id === sha256Text(c.output.patch),
+    "Candidate ID does not match its patch",
+  );
+export type Candidate = z.infer<typeof candidateSchema>;
+
+export const reviewedAttempt = z.object({
+  candidate: candidateSchema.required({ patch_id: true }),
+  reviews: z.record(reviewerRole, reviewSchema),
+});
+export type Attempt = z.infer<typeof reviewedAttempt>;
+
+// Single proposals live directly on the round. A parallel first round also
+// retains every solver slot, including proposals that did not qualify.
+const proposal = {
+  candidate: candidateSchema.nullable(),
+  reviews: z.partialRecord(reviewerRole, reviewSchema),
+};
+const roundSchema = z.strictObject({
+  round: count,
+  ...proposal,
+  aggregate: ratingSchema.nullable(),
+  aggregator_justification: text.optional(),
+  aggregator_container_calls: count.optional(),
+  attempts: z
+    .array(
+      z.strictObject({
+        slot: count,
+        ...proposal,
+        rating: ratingSchema.nullable(),
+      }),
+    )
+    .optional(),
+  selected_patch_id: patchId.nullish(),
+  selected_slot: count.optional(),
+  reassessment: ratingSchema.optional(),
+  reassessment_justification: text.optional(),
+  reassessment_container_calls: count.optional(),
+});
+export type RoundRecord = z.infer<typeof roundSchema>;
+
+export const stateSchema = z.strictObject({
+  version: z.literal(3),
+  fingerprint: z.string(),
+  status: z.enum(["running", "accepted", "failed"]),
+  rounds: z.array(roundSchema),
+  accepted_round: count.nullable(),
+  output: output.nullable(),
+  error: z.string().nullable(),
+});
+export type RunState = z.infer<typeof stateSchema>;
+
+export interface Backend {
+  solve(
+    history: RoundRecord[],
+    previous: Candidate | undefined,
+    signal: AbortSignal,
+    round: number,
+    onRetry?: () => void,
+  ): Promise<Candidate>;
+  review(
+    role: ReviewerRole,
+    candidate: Candidate,
+    signal: AbortSignal,
+    round: number,
+  ): Promise<z.infer<typeof reviewSchema>>;
+  rank(
+    attempts: Attempt[],
+    history: RoundRecord[],
+    reassess: boolean,
+    signal: AbortSignal,
+    round: number,
+  ): Promise<Decision>;
+}
+
+export type MultiPassPatchResult =
+  | { status: "failed"; rounds: number }
+  | {
+      status: "accepted";
+      rounds: number;
+      accepted_round: number;
+      candidate: Attempt["candidate"];
+      rating: z.infer<typeof ratingSchema>;
+      justification: string;
+    };
+
+export function validateDecision(
+  value: unknown,
+  attempts: Attempt[],
+): Decision {
+  const decision = decisionSchema.parse(value);
+  const { ratings, selected_patch_id } = decision;
+  const ids = attempts.map((a) => a.candidate.patch_id);
+  if (
+    !ids.length ||
+    Object.keys(ratings).length !== ids.length ||
+    ids.some((id) => !ratings[id])
+  ) {
+    throw new CodexSecurityError(
+      "Judge must rate exactly the submitted patch IDs.",
+    );
+  }
+  const best = ids
+    .sort()
+    .reduce((a, b) => (ratings[a]!.score >= ratings[b]!.score ? a : b));
+  if (
+    selected_patch_id !==
+    (ratings[best]!.score >= flow.acceptThreshold ? best : null)
+  ) {
+    throw new CodexSecurityError(
+      "Select the highest qualifying score, breaking ties by lowest patch ID, or null if none qualifies.",
+    );
+  }
+  return decision;
+}
