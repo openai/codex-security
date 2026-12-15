@@ -9,6 +9,7 @@ import { createCliTest } from "./support/cli-run.js";
 import {
   importedAdvisory,
   githubClient,
+  secondaryRateLimit,
 } from "./support/github-import-fixtures.js";
 
 const repository = "example/project";
@@ -40,14 +41,9 @@ test.each([
 );
 
 test("distinguishes a secondary rate limit from an advisory permission error", async () => {
-  await expect(
-    collect(() =>
-      Response.json(
-        { message: "You have exceeded a secondary rate limit." },
-        { status: 403 },
-      ),
-    ),
-  ).rejects.toThrow("rate limited");
+  await expect(collect(() => secondaryRateLimit())).rejects.toThrow(
+    "rate limited",
+  );
 });
 
 test("carries only the next cursor onto the authenticated repository route", async () => {

@@ -17,6 +17,7 @@ import {
 import {
   githubClient,
   importedAlert,
+  secondaryRateLimit,
 } from "./support/github-import-fixtures.js";
 import { nodeCommand } from "./support/shell.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
@@ -159,15 +160,7 @@ test.each([
 
 test("recognizes secondary rate limits with primary requests remaining", async () => {
   await expect(
-    collect(() =>
-      Response.json(
-        {
-          message:
-            "You have exceeded a secondary rate limit. Please wait a few minutes before you try again.",
-        },
-        { status: 403, headers: { "x-ratelimit-remaining": "42" } },
-      ),
-    ),
+    collect(() => secondaryRateLimit({ "x-ratelimit-remaining": "42" })),
   ).rejects.toThrow("rate limited");
 });
 
