@@ -91,6 +91,43 @@ test(
   },
 );
 
+test(
+  "unborn replay retains newly ignored files without selecting already ignored files",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { targetPath, start, git, openDatabase } =
+      await createRepositoryHistory(t);
+    git("checkout", "--quiet", "--orphan", "fresh");
+    const rules = join(targetPath, ".gitignore");
+    const file = join(targetPath, "source.ts");
+    await writeFile(rules, "");
+    await writeFile(file, "original");
+    await writeFile(join(targetPath, ".git/info/exclude"), "private\n");
+    await writeFile(join(targetPath, "private"), "", { mode: 0 });
+    const scanId = await start(targetPath);
+    const db = openDatabase();
+    const attempt = await review(
+      db,
+      scanId,
+      "--- a/.gitignore\n+++ b/.gitignore\n@@ -0,0 +1 @@\n+source.ts\n",
+    );
+    assert.deepEqual(JSON.parse(attempt.replay_paths_json!), [
+      ".gitignore",
+      "source.ts",
+    ]);
+    await writeFile(rules, "source.ts\n");
+    assert.equal(
+      await appliedDigest(db, scanId, attempt),
+      (await snapshot(db, scanId))?.digest,
+    );
+    await writeFile(file, "unrelated");
+    await assert.rejects(
+      appliedDigest(db, scanId, attempt),
+      /outside the reviewed patch/,
+    );
+  },
+);
+
 // The current v1 order visits a/x first. Earlier Git inventories sorted a.txt first.
 for (const [nested, current, saved] of [
   [
