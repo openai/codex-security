@@ -139,12 +139,11 @@ with `--auth chatgpt`. This also applies when you override the preset's
 endpoint or `env_key`. Requests use the account associated with that key.
 To use your ChatGPT sign-in, select the OpenAI provider instead.
 
-For a scan using a custom native provider, `auto` and `api-key` use the
-environment variable declared by `model_providers.<id>.env_key`, including
-when a Codex file profile selects that provider. Set that variable before
-starting the scan. To use `--auth chatgpt`, select a provider configured for
-account authentication. A custom provider that requires its own key cannot
-honor that combination.
+For custom native providers, `auto` and `api-key` use the variable named by
+`model_providers.<id>.env_key`, including in file profiles. With `auto`,
+`scan --dry-run --json` can list an unset variable in `authentication.source`.
+Add `--auth api-key` to require a nonblank value. Only the provider can verify the key.
+Use `--auth chatgpt` only with providers that support account authentication.
 
 If a custom provider sets `requires_openai_auth = false` and declares neither
 an `env_key` nor an authentication command, `auto` uses the native provider
