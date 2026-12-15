@@ -1368,7 +1368,8 @@ one interrupted by coordinator shutdown.
 For TypeScript, see the [SDK Deep Scan example](sdk.md#configure-deep-scans).
 
 Use project-file `scan.deep` settings or legacy
-`$CODEX_HOME/codex-security/config.toml` defaults. Counts must be positive except
+`$CODEX_HOME/codex-security/config.toml` defaults. The legacy file must be valid UTF-8.
+Counts must be positive except
 that `subagents` can be zero. Discovery time accepts positive fractional minutes;
 its default and maximum are 5760 minutes (96 hours). Unlike Standard's
 advisory allowance, the Deep discovery limit is enforced. Resuming a
