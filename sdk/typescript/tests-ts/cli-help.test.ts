@@ -213,6 +213,8 @@ describe("CLI help", () => {
     expect(format).not.toMatch(/\bmd\b/u);
     if (command[0] === "scan") {
       expect(option(text, "--filter-output")).toBe("");
+    } else {
+      expect(option(text, "--filter-output")).toContain("<keys>");
     }
   });
 
