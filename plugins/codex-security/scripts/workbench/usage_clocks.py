@@ -573,15 +573,28 @@ class WorkerReceipt:
     writes_unreported: bool
 
 
+@dataclass(frozen=True)
+class _WorkerReport:
+    at: datetime
+    counts: dict[str, int]
+
+
 @dataclass
 class _WorkerEvidence:
     receipt_total: int | None = None
-    # An earlier count contributes to the subtotal but cannot explain the saved time.
-    earlier: dict[str, int] | None = None
-    snapshot: dict[str, int] | None = None
+    saved: _WorkerReport | None = None
+    resumed: _WorkerReport | None = None
     changed_after_save: bool = False
-    pending: tuple[datetime, dict[str, int]] | None = None
+    pending: _WorkerReport | None = None
     matches: dict[tuple[int, ...], datetime | None] = field(default_factory=dict)
+
+    @property
+    def counts(self) -> dict[str, int] | None:
+        return self.saved.counts if self.saved is not None else None
+
+    def at_cutoff(self, saved_at: datetime | None) -> dict[str, int] | None:
+        # An earlier count contributes to the subtotal but cannot explain the saved time.
+        return self.saved.counts if self.saved is not None and self.saved.at == saved_at else None
 
     def observe(
         self,
@@ -590,17 +603,17 @@ class _WorkerEvidence:
         counts: dict[str, int],
         snapshot_total: int | None,
     ) -> None:
-        prior = self.snapshot or self.earlier
+        prior = self.counts
         if at > saved_at or self.changed_after_save:
-            # A late response can confirm this turn's snapshot. Later work
-            # on the same thread must not undo that confirmation.
-            if (
-                self.pending is not None
-                and prior is not None
-                and _preserves_sdk_count(counts, prior)
-            ):
-                self.pending = None
-            if counts != prior:
+            # The two snapshots can agree on total tokens but disagree on
+            # cached reads. Wait for the responses to confirm a breakdown.
+            if self.pending is not None:
+                for report in (self.resumed, self.saved):
+                    if report is not None and _preserves_sdk_count(counts, report.counts):
+                        self.saved = self.pending = self.resumed = None
+                        self.remember(saved_at, report)
+                        break
+            if counts != self.counts:
                 self.changed_after_save = True
             return
         if (
@@ -612,20 +625,19 @@ class _WorkerEvidence:
             # larger count on any worker. Once this subtotal matches its
             # receipt, later work cannot reinstate the discarded snapshot.
             if counts["totalTokens"] != self.receipt_total:
-                self.pending = at, counts
+                self.pending = _WorkerReport(at, counts)
                 return
-            self.snapshot = self.earlier = None
-        self.pending = None
-        self.remember(saved_at, at, counts)
+            self.saved = None
+        self.pending = self.resumed = None
+        self.remember(saved_at, _WorkerReport(at, counts))
 
-    def remember(self, saved_at: datetime, at: datetime, counts: dict[str, int]) -> None:
-        if at == saved_at:
-            self.snapshot = counts
-        else:
-            self.earlier = counts
-            key = _breakdown(counts)
+    def remember(self, saved_at: datetime, report: _WorkerReport) -> None:
+        if report.at == saved_at or self.at_cutoff(saved_at) is None:
+            self.saved = report
+        if report.at != saved_at:
+            key = _breakdown(report.counts)
             if key in self.matches and self.matches[key] is None:
-                self.matches[key] = at
+                self.matches[key] = report.at
 
 
 @dataclass
@@ -691,14 +703,13 @@ class LegacyUsage:
         if response is not None:
             provisional = self.provisional.pop(worker, None)
             if provisional is not None:
-                # A response replaces the segment's deltas, but can also
-                # confirm what was saved. Keep the smaller count pending
-                # until the responses confirm the snapshot's breakdown.
                 candidate, _ = provisional
-                saved = candidate.snapshot or candidate.earlier
-                if saved is not None and saved["totalTokens"] == evidence.receipt_total:
-                    evidence.snapshot = candidate.snapshot
-                    evidence.earlier = candidate.earlier
+                if (
+                    candidate.saved is not None
+                    and candidate.saved != evidence.saved
+                    and candidate.saved.counts["totalTokens"] == evidence.receipt_total
+                ):
+                    evidence.resumed = candidate.saved
             _add_token_usage(counts, response)
             self.segment_counts[worker] = counts
         elif worker not in self.segment_counts:
@@ -732,13 +743,13 @@ class LegacyUsage:
         if isinstance(current_id, str) and current_id and current_id == next_id:
             self.resumed_counts[worker] = total
             return
-        at, counts = evidence.pending
-        evidence.pending = None
+        pending = evidence.pending
+        evidence.pending = evidence.resumed = None
         # The responses never confirmed the snapshot. Use their saved
         # subtotal only if this turn's final count confirms it.
-        evidence.snapshot = evidence.earlier = None
-        if _preserves_sdk_count(total, counts):
-            evidence.remember(self.at, at, counts)
+        evidence.saved = None
+        if _preserves_sdk_count(total, pending.counts):
+            evidence.remember(self.at, pending)
 
 
 def _legacy_receipt_clocks(
@@ -816,7 +827,7 @@ def _legacy_receipt_clocks(
                 if event.at is not None
                 and (
                     _timestamp_ns(event.at) == _timestamp_ns(updated_at)
-                    or legacy.workers[key].snapshot == event.counts
+                    or legacy.workers[key].at_cutoff(legacy.at) == event.counts
                 )
             }
             # The sole possible SDK winner could not have had a matching
@@ -844,7 +855,7 @@ def _legacy_receipt_clocks(
                 elif event.sdk_writes or (
                     event.at and _timestamp_ns(event.at) > _timestamp_ns(updated_at)
                 ):
-                    prior_count = legacy.workers[key].snapshot or legacy.workers[key].earlier
+                    prior_count = legacy.workers[key].counts
                     # An SDK receipt extending a shorter rollout would have
                     # made coverage partial, so it cannot explain this save.
                     if prior_count is None or prior_count["totalTokens"] < counts["totalTokens"]:
@@ -859,7 +870,7 @@ def _legacy_receipt_clocks(
                 else:
                     reported = event.counts
                 if (
-                    key in at_saved_time or legacy.workers[key].snapshot is not None
+                    key in at_saved_time or legacy.workers[key].at_cutoff(legacy.at) is not None
                 ) and _breakdown(reported) != _breakdown(counts):
                     different_split = True
                 _add_token_usage(replay, reported)

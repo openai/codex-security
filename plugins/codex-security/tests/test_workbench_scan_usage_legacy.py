@@ -729,17 +729,30 @@ def test_legacy_retry_keeps_an_unchanged_snapshot_when_reports_arrive_out_of_ord
 
 
 @pytest.mark.parametrize("repeat_at", [2, 3])
-def test_legacy_retry_uses_the_resumed_response_after_a_repeated_snapshot(deep, repeat_at):
+@pytest.mark.parametrize("inputs, reads", [(150, 0), (200, 25)])
+@pytest.mark.parametrize("parts", [(50,), (20, 30)])
+def test_legacy_retry_uses_the_resumed_response_after_a_snapshot(
+    deep, repeat_at, inputs, reads, parts
+):
     path = _save_split_with_worker_d(deep, [_token_event(deep.at(1), 150, writes=None)])
+    # A delta of 50 inputs also brings D to 150, but the responses
+    # confirm the original snapshot with no cached reads.
     _append(
         path,
         _response_event(deep.at(2), "worker-d", "first", 100, 0),
         _task(deep.at(2), "task_started", "turn-worker-d"),
-        _token_event(deep.at(repeat_at), 150, writes=None),
-        _response_event(deep.at(4), "worker-d", "second", 50, 0, turn_usage=(150, 0)),
-        _task(deep.at(4), "task_complete", "turn-worker-d"),
+        _token_event(deep.at(repeat_at), inputs, cached_input_tokens=reads, writes=None),
     )
-    _check_split_on_retry(deep, total=700, last=4)
+    total = 100
+    completed_at = 4
+    for at, count in enumerate(parts, start=completed_at - len(parts) + 1):
+        total += count
+        _append(
+            path,
+            _response_event(deep.at(at), "worker-d", f"part-{at}", count, 0, turn_usage=(total, 0)),
+        )
+    _append(path, _task(deep.at(completed_at), "task_complete", "turn-worker-d"))
+    _check_split_on_retry(deep, total=700, last=completed_at)
 
 
 @pytest.mark.parametrize("at, delta", [(2, 0), (2, 25), (3, 0), (3, 25)])
@@ -757,16 +770,16 @@ def test_legacy_retry_carries_a_resumed_snapshot_into_the_next_segment(deep, at,
     _check_split_on_retry(deep, total=700, last=4)
 
 
-def _save_resumed_snapshot(deep, snapshot):
+def _save_resumed_snapshot(deep, snapshot, *, reads=0):
     # The first segment used its 100-input receipt. After a restart, only
     # the 50 new inputs from the cumulative snapshot count.
     return _save_split_with_worker_d(
         deep,
         [
-            _token_event(deep.at(1), snapshot, writes=None),
+            _token_event(deep.at(1), snapshot, cached_input_tokens=reads, writes=None),
             _response_event(deep.at(1), "worker-d", "first", 100, 0),
             _task(deep.at(2), "task_started", "turn-worker-d"),
-            _token_event(deep.at(2), snapshot + 50, writes=None),
+            _token_event(deep.at(2), snapshot + 50, cached_input_tokens=reads, writes=None),
         ],
     )
 
@@ -781,8 +794,10 @@ def test_legacy_retry_uses_the_resumed_snapshot_delta_after_a_response(deep, sna
 
 
 @pytest.mark.parametrize("parts", [(50,), (20, 30), (50, 25)])
-def test_legacy_retry_confirms_a_resumed_snapshot_with_late_responses(deep, parts):
-    path = _save_resumed_snapshot(deep, 200)
+@pytest.mark.parametrize("snapshot, reads", [(200, 0), (150, 25)])
+def test_legacy_retry_confirms_a_resumed_snapshot_with_late_responses(deep, parts, snapshot, reads):
+    # If both totals are 150, only the resumed snapshot has zero cached reads.
+    path = _save_resumed_snapshot(deep, snapshot, reads=reads)
     for at, count in enumerate(parts, start=3):
         _append(path, _response_event(deep.at(at), "worker-d", f"part-{at}", count, 0))
     _check_split_on_retry(deep, total=650 + sum(parts), last=2 + len(parts))
