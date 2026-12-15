@@ -173,7 +173,7 @@ export function beginRegistered(
 export function insertDeepRun(
   db: DatabaseSync,
   scanId: string,
-  c: z.infer<typeof settings>,
+  c: z.infer<typeof deepSettings>,
   request: Pick<z.infer<typeof begin>, "workflowVersion" | "serviceTier">,
   now: string,
   projectPath: string | null,
