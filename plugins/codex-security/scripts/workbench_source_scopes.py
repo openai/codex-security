@@ -14,7 +14,7 @@ import sys
 from collections.abc import Iterable, Iterator
 from functools import cache
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, BinaryIO
 from unicodedata import normalize
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -422,42 +422,46 @@ def _permits_crlf_normalization(target: Path, path: str) -> bool:
     return False
 
 
+def _matching_digest(
+    stream: BinaryIO, blob: str, *, normalized_size: int | None = None
+) -> str | None:
+    """Check the Git identity and hash the original bytes in the same pass."""
+    size = os.fstat(stream.fileno()).st_size if normalized_size is None else normalized_size
+    identity = hashlib.new(
+        "sha1" if len(blob) == 40 else "sha256",
+        f"blob {size}\0".encode(),
+        usedforsecurity=False,
+    )
+    content = hashlib.sha256()
+    pending = b""
+    while block := stream.read(1024 * 1024):
+        content.update(block)
+        if normalized_size is not None:
+            # A CR at the end of a block may be part of the next newline.
+            block = pending + block
+            pending = b"\r" if block.endswith(b"\r") else b""
+            block = block.removesuffix(pending).replace(b"\r\n", b"\n")
+        identity.update(block)
+    identity.update(pending)
+    return content.hexdigest() if identity.hexdigest() == blob else None
+
+
 def _git_file_digest(target: Path, path: str, blob: str) -> str:
     with open_review_source(target, path) as stream:
-        for normalize in (False, True):
-            if normalize:
-                if not _permits_crlf_normalization(target, path):
-                    break
-                blob_size = offline_git_bytes(target, "cat-file", "-s", blob)
-                if blob_size is None:
-                    break
-                size = int(blob_size)
+        digest = _matching_digest(stream, blob)
+        if digest is None and _permits_crlf_normalization(target, path):
+            blob_size = offline_git_bytes(target, "cat-file", "-s", blob)
+            if blob_size is not None:
                 stream.seek(0)
-            else:
-                size = os.fstat(stream.fileno()).st_size
-            identity = hashlib.new(
-                "sha1" if len(blob) == 40 else "sha256",
-                f"blob {size}\0".encode(),
-                usedforsecurity=False,
-            )
-            content = hashlib.sha256()
-            pending = b""
-            while block := stream.read(1024 * 1024):
-                content.update(block)
-                if normalize:
-                    block = pending + block
-                    pending = b"\r" if block.endswith(b"\r") else b""
-                    block = block.removesuffix(pending).replace(b"\r\n", b"\n")
-                identity.update(block)
-            identity.update(pending)
-            if identity.hexdigest() == blob:
-                return content.hexdigest()
-    raise SystemExit(f"Reviewed file no longer matches its registered Git blob: {path}")
+                digest = _matching_digest(stream, blob, normalized_size=int(blob_size))
+        if digest is None:
+            raise SystemExit(f"Reviewed file no longer matches its registered Git blob: {path}")
+        return digest
 
 
-def _require_scope(scan: sqlite3.Row, paths: Iterable[str], includes: list[str]) -> None:
+def _require_scope(paths: Iterable[str], includes: Iterable[str], excludes: Iterable[str]) -> None:
     included = {PurePosixPath(scope).parts for scope in includes}
-    excluded = {PurePosixPath(scope).parts for scope in requested_exclude_paths(scan)}
+    excluded = {PurePosixPath(scope).parts for scope in excludes}
     # A declared path can be deep. Only build prefixes at registered scope depths.
     depths = {len(scope) for scope in included | excluded}
     for path in paths:
@@ -503,9 +507,10 @@ def review_file_digests(scan: sqlite3.Row, reviewed_files: list[str]) -> dict[st
                 raise SystemExit(f"Expected a canonical repository-relative reviewed file: {path}")
             paths[path] = None
         requested = requested_scan_paths(scan)
+        exclusions = requested_exclude_paths(scan)
         with checked_scan_target(scan) as target:
             if scan["target_revision"] == "unversioned":
-                _require_scope(scan, paths, requested)
+                _require_scope(paths, requested, exclusions)
                 return _directory_receipts(scan, target, paths)
             context = (
                 load_source_scopes(scan, target, requested) if scan["source_scopes_json"] else None
@@ -515,7 +520,13 @@ def review_file_digests(scan: sqlite3.Row, reviewed_files: list[str]) -> dict[st
                     "Cannot bind reviewed files to a saved Git tree. Use a clean checkout for file receipts."
                 )
             repository, tree, scopes = context
-            _require_scope(scan, paths, [scope["canonicalPath"] for scope in scopes])
+            # Resolve aliases using the same filesystem evidence as the saved includes.
+            excluded = source_scope_records(repository, tree, exclusions, target)
+            _require_scope(
+                paths,
+                (scope["canonicalPath"] for scope in scopes),
+                {*exclusions, *(scope["canonicalPath"] for scope in excluded)},
+            )
             files = {}
             for path in paths:
                 entry = resolve_tree_path(repository, tree, path, target)

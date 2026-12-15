@@ -17,18 +17,22 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import workbench_source_scopes as source_scopes
 from finalize_scan_contract import (
     ContractError,
     ScanLocalIOError,
     _populate_unsealed_artifact_envelope,
     _populate_unsealed_manifest_envelope,
+    _prepare_derived_writeups,
     _prepare_scan_finalization,
     _read_saved_threat_model,
     _read_scan_local_json,
     _read_scan_local_json_bytes,
+    _read_sealed_scan,
     _recover_unsealed_coverage,
     _recover_unsealed_findings,
     _remove_scan_local_file_if_exists,
+    _require_hardening_portfolio_file,
     _validate_completion_binding,
     _write_prepared_scan_finalization,
     finalize_scan,
@@ -74,7 +78,6 @@ from workbench_constants import PHASES
 from workbench_coverage_receipts import (
     _generic_surface_updates as _generic_surface_updates,
 )
-from workbench_source_scopes import review_file_digests
 
 _PUBLICATION_FOLLOW_UP_WARNING = (
     "Saved scan evidence remains on disk; result publication needs follow-up:"
@@ -183,6 +186,26 @@ def _saved_results_changed(db: Any, connection: Any, scan: Any) -> bool:
         _, pending_recovery = _retained_checkpoint_state(scan)
         if pending_recovery:
             return True
+        try:
+            (scan_dir / db.ARTIFACTS["markdownReport"]).lstat()
+        except FileNotFoundError:
+            # A missing report can be rebuilt without new checkpoints. Recovery
+            # still requires every frozen input, even if a newer draft exists.
+            db.require_recorded_manifest_digest(scan, scan_dir)
+            sealed, findings, coverage, _ = _read_sealed_scan(scan_dir, None, "report recovery")
+            db.verify_manifest_binding(scan, sealed)
+            if coverage["mode"] != db.expected_coverage_mode(scan):
+                return False
+            _require_hardening_portfolio_file(scan_dir, sealed["scan"])
+            _prepare_derived_writeups(scan_dir, findings)
+            retained = _retained_source_state(frozen_sources).get("sources")
+            if published_sources and retained not in (None, published_sources):
+                return False
+            return all(
+                _read_saved_result(scan_dir, path, scan["id"], kind=paths.get(path))[1] == digest
+                for path, digest in (published_sources or retained or {}).items()
+            )
+
         published_heads = manifest_scan.get("preservedCheckpointHeads")
         if published_heads is None:
             published_heads = _frozen_checkpoint_heads(
@@ -225,7 +248,7 @@ def _saved_results_changed(db: Any, connection: Any, scan: Any) -> bool:
             except (ContractError, OSError, ValueError):
                 _restore_checkpoint_head(checkpoint_heads, published_heads, published_sources, path)
         return current_sources != published_sources or checkpoint_heads != published_heads
-    except (ContractError, OSError, SystemExit, ValueError):
+    except (OSError, RecursionError, SystemExit, ValueError):
         return False
 
 
@@ -972,14 +995,12 @@ def _standard_file_review_digests(
         return {}
     if scan["recipe_json"] and json.loads(scan["recipe_json"]).get("mock") is True:
         return {}
-    return review_file_digests(scan, state["reviewedFiles"])
+    return source_scopes.review_file_digests(scan, state["reviewedFiles"])
 
 
 def _record_standard_file_reviews(
     connection: sqlite3.Connection, scan_id: str, digests: dict[str, str], timestamp: str
 ) -> str | None:
-    if not digests:
-        return None
     try:
         with connection:
             inserted = connection.executemany(
@@ -1152,11 +1173,6 @@ def write_scan_draft(db: Any, connection: Any, args: Any) -> dict[str, Any]:
         for filename, contents in documents.items():
             write_scan_local_bytes(scan_dir, filename, contents)
         _remove_scan_local_file_if_exists(scan_dir, "coverage.json")
-        # Credit file reviews only after their draft has been published successfully.
-        receipt_warning = (
-            _record_standard_file_reviews(connection, scan_id, review_digests, timestamp)
-            or receipt_warning
-        )
         if scan["mode"] == "deep" and manifest["scan"].get("complete") is not False:
             # Select the accepted final publication before releasing the write lock.
             with connection:
@@ -1165,6 +1181,10 @@ def write_scan_draft(db: Any, connection: Any, args: Any) -> dict[str, Any]:
                     "WHERE scan_id = ? AND status = 'running'",
                     (str(scan_dir / "scan-manifest.json"), scan_id),
                 )
+        if review_digests:
+            receipt_warning = _record_standard_file_reviews(
+                connection, scan_id, review_digests, timestamp
+            )
         model_warning = write_threat_model_projection_if_possible(scan_dir, manifest)
         warnings = [warning for warning in (receipt_warning, model_warning) if warning]
         if acknowledge:

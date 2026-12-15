@@ -88,7 +88,29 @@ def test_reviewed_file_must_match_the_registered_blob_and_scope(tmp_path: Path, 
 
 
 @pytest.mark.cross_platform
-@pytest.mark.parametrize("conversion", ["autocrlf", "attributes"])
+def test_exclusions_follow_filesystem_aliases_only(tmp_path: Path, review) -> None:
+    repo = tmp_path / "repo"
+    initialize_git_repository(repo)
+    selected = repo / "src" / "Private" / "main.py"
+    selected.parent.mkdir(parents=True)
+    selected.write_bytes(b"pass")
+    excluded = repo / "src" / "private"
+    alias = excluded.exists()
+    if not alias:
+        excluded.mkdir()
+        (excluded / "main.py").write_bytes(b"other")
+    commit_files(repo)
+    scan = registered_scan(tmp_path, repo, "src/private")
+    path = "src/Private/main.py"
+    if alias:
+        with pytest.raises(SystemExit, match="outside the registered scope"):
+            review(scan, [path])
+    else:
+        assert review(scan, [path]) == {path: hashlib.sha256(b"pass").hexdigest()}
+
+
+@pytest.mark.cross_platform
+@pytest.mark.parametrize("conversion", ["autocrlf", "attributes", "auto"])
 def test_receipt_hashes_crlf_checkout_of_lf_blob(tmp_path: Path, conversion: str, review) -> None:
     repo = tmp_path / "repo"
     initialize_git_repository(repo)
@@ -104,8 +126,9 @@ def test_receipt_hashes_crlf_checkout_of_lf_blob(tmp_path: Path, conversion: str
         return subprocess.check_output(["git", *args], cwd=target)
 
     git("config", "core.autocrlf", "true" if conversion == "autocrlf" else "false")
-    if conversion == "attributes":
-        (target / ".gitattributes").write_text(f"{path} text eol=crlf\n")
+    if conversion != "autocrlf":
+        attr = "text=auto" if conversion == "auto" else "text"
+        (target / ".gitattributes").write_text(f"{path} {attr} eol=crlf\n")
     commit_files(target)
     source.unlink()
     git("checkout", "--", path)

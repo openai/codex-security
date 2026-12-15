@@ -87,8 +87,9 @@ const distModules = [
   "continuum-collector",
   "continuum-aws",
   "continuum-submissions",
-  "continuum-assessment-store",
+  "validation-assessment-store",
   "saved-continuum-assessment",
+  "saved-validation-assessments",
   "continuum-validation-evidence",
   "continuum-validation-provider",
   "checkmarx-evidence",
@@ -125,7 +126,10 @@ const distModules = [
   "wiz-csv",
   "veracode-findings",
   "tenable-findings",
+  "tenzai-api",
   "tenzai-findings",
+  "tenzai-submissions",
+  "tenzai-validation-provider",
   "crowdstrike-findings",
   "wiz-findings",
   "codex-prompt",
@@ -213,6 +217,7 @@ const distModules = [
   "session-lines",
   "skill-authentication",
   "standalone-validation-prompt",
+  "validation-batch",
   "validation-provider",
   "validation-provider-report",
   "validation-providers",
@@ -262,6 +267,7 @@ const distModules = [
   "version",
   "windows-path",
   "worker-progress",
+  "xml-encoding",
 ];
 
 export const packageDistFiles = [

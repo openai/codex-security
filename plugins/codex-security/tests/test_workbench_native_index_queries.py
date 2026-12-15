@@ -284,6 +284,14 @@ ORDER_CASES = [
         ["2026-10-08T01:00:00.000Z", "2026-10-08T01:00:00Z", "2026-10-08t03:00:00.000000+02:00"],
         [0, 1, 2],
     ),
+    (
+        [f"2026-10-08T01:00:00.000{n}00Z" for n in (1, 3, 2)],
+        [1, 2, 0],
+    ),
+    (
+        ["2026-10-08T01:00:00Z", "2026-10-08T17:00:00+15:00", "2026-10-08T03:00:00Z"],
+        [2, 1, 0],
+    ),
 ]
 
 
@@ -727,6 +735,7 @@ def test_scan_page_preserves_the_callers_transaction(workbench_api, indexed_coll
     )
 
 
+@pytest.mark.cross_platform
 @pytest.mark.parametrize(("timestamps", "order"), ORDER_CASES)
 def test_scan_pages_compare_updates_and_preserve_ties(
     workbench_api, indexed_collections, timestamps, order
@@ -755,12 +764,26 @@ def test_scan_pages_compare_updates_and_preserve_ties(
     assert connection.total_changes == before
 
 
+@pytest.mark.cross_platform
+def test_scan_activity_skips_invalid_dates_before_paging(workbench_api, indexed_collections):
+    db, _ = indexed_collections
+    # The invalid date has the normal workbench shape and would sort first as text.
+    db.execute("UPDATE scans SET updated_at = '2026-02-29T00:00:00.123456Z'")
+    db.execute("UPDATE scan_progress SET updated_at = '2026-02-28T23:59:59.123Z'")
+    newest = "2026-02-28T23:59:59.1230000001Z"
+    db.execute("UPDATE scan_progress SET updated_at = ? WHERE scan_id = ?", (newest, SCAN_IDS[2]))
+    page = workbench_api["scan_history"].list_scans(db, query_args(limit=1))
+    (scan,) = page["scans"]
+    assert (scan["scanId"], scan["updatedAt"]) == (SCAN_IDS[2], newest)
+
+
 @pytest.mark.parametrize(
     ("older", "newer", "equal"),
     [
         ("2026-10-08T03:00:00+02:00", "2026-10-08T01:00:00.100000Z", False),
         ("2026-10-08T03:00:00.1+02:00", "2026-10-08t01:00:00.100000z", True),
         ("2026-10-08T01:00:00.1Z", "2026-10-08T01:00:00.12Z", False),
+        ("2026-10-08T01:00:00.0001Z", "2026-10-08T01:00:00.0002Z", False),
         (
             "2026-10-08T01:00:00." + "123456789" * 8 + "Z",
             "2026-10-08T01:00:00." + "234567891" * 8 + "Z",

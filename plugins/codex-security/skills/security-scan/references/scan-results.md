@@ -8,7 +8,7 @@ At the first usable threat model, call `record_codex_security_scan_draft` with t
 
 In a Standard parent draft, use `reviewState.reviewedFiles` to list the repository-relative paths of in-scope files you or a returning reviewer finished reviewing in this batch. Put partially reviewed paths and remaining questions in `reviewState.deferred`. For an unversioned directory, submit paths together because each batch rechecks the entire directory.
 
-Omit `reviewedFiles` if the Git checkout was dirty at scan start. Git receipts cover the reviewed checkout bytes, including CRLF, when Git maps them to the registered blob. If a declaration fails validation, the workbench saves the draft with a warning and skips the entire receipt batch. Include eligible paths in a later draft to record those reviews.
+Omit `reviewedFiles` if the Git checkout was dirty at scan start. Git receipts hash the checkout bytes and verify them against the registered blob, allowing Git’s CRLF conversion. Verification does not run custom filters or reverse other checkout transformations. If a declaration fails validation, the workbench saves the draft with a warning and skips the entire receipt batch. Include eligible paths in a later draft to record those reviews.
 
 Checkpoint returned candidates before merging or validating them. Keep their original evidence under `reviewState.deferred` until resolved. Reuse saved surface IDs. Preserve validation decisions, counterevidence, and unfinished questions as directed by the core audit. Use [artifact storage](../../../references/artifact-storage.md) for supplemental evidence. A caller-supplied custom validation handoff determines which candidates are provisional.
 

@@ -20,9 +20,11 @@ import { Writable } from "node:stream";
 import { stripVTControlCharacters } from "node:util";
 import type { Finding, JsonObject, SeverityLevel } from "../src/index.js";
 import { main, runRepositoryCommand } from "../src/cli.js";
-import { ContinuumValidationProvider } from "../src/continuum-validation-provider.js";
 import { ScanResult } from "../src/index.js";
-import { declinedValidation } from "./support/continuum-validation-fixtures.js";
+import {
+  declinedValidation,
+  mockContinuum,
+} from "./support/validation-provider.js";
 import type { LinearClientFactory } from "../src/linear.js";
 import {
   capture,
@@ -180,23 +182,15 @@ describe("scan and patch workflow", () => {
       const base = resultWithFindings(["high"]);
       const finding = base.findings.findings[0]!;
       finding["continuumAssessment"] = { verdict: "EXPLOITABLE" };
-      const result = new ScanResult({
-        manifest: base.manifest,
-        findings: base.findings,
-        review: base.review,
-        mode: base.mode,
-        scanDir,
-        threadId: base.threadId,
-        turnResult: base.turnResult,
-      });
+      finding["validationAssessments"] = [
+        { provider: "tenzai", verdict: "CONFIRMED" },
+      ];
+      const result = new ScanResult({ ...base, scanDir });
       const validation = {
         provider: "continuum",
         continuum: { environment_id: "synthetic" },
       };
-      using batch = spyOn(
-        ContinuumValidationProvider.prototype,
-        "validateBatch",
-      ).mockResolvedValue([declinedValidation(finding.occurrenceId)]);
+      using batch = mockContinuum(declinedValidation(finding.occurrenceId));
       const received: Finding[] = [];
 
       await mkdir(repository);
@@ -223,24 +217,24 @@ describe("scan and patch workflow", () => {
       expect(outcome.exitCode, outcome.stderr).toBe(0);
       expect(batch).toHaveBeenCalledTimes(validate ? 1 : 0);
       expect(received).toHaveLength(1);
+      expect(received[0]).not.toHaveProperty("continuumAssessment");
       if (validate) {
-        expect(received[0]!["continuumAssessment"]).toMatchObject({
-          verdict: "DISCARDED",
-        });
-        expect(received[0]!["continuumAssessment"]).not.toHaveProperty(
-          "findingArn",
-        );
-      } else expect(received[0]).not.toHaveProperty("continuumAssessment");
+        const assessments = received[0]!["validationAssessments"] as unknown[];
+        expect(assessments).toMatchObject([
+          { provider: "continuum", verdict: "DISCARDED" },
+        ]);
+        expect(assessments[0]).not.toHaveProperty("findingArn");
+      } else expect(received[0]).not.toHaveProperty("validationAssessments");
       expect(finding["continuumAssessment"]).toEqual({
         verdict: "EXPLOITABLE",
       });
     },
   );
 
-  test("direct patch input cannot claim host Continuum evidence", async () => {
+  test("direct patch input cannot claim host evidence", async () => {
     const input = {
       title: "Example",
-      continuumAssessment: { verdict: "EXPLOITABLE" },
+      validationAssessments: [{ provider: "tenzai", verdict: "CONFIRMED" }],
     };
     let received: unknown;
     await runWorkflow(["patch", "text:" + JSON.stringify(input)], {
@@ -1782,7 +1776,17 @@ describe("scan and patch workflow", () => {
       { status: "no_change", verification: " \n\t " },
       "Patch verification was not reported.",
     ],
+    [{ status: "blocked" }, "The patch failure or blocker was not explained."],
+    [
+      { status: "blocked", reason: "\x1b[31m\x1b[0m" },
+      "The patch failure or blocker was not explained.",
+    ],
+    [
+      { status: "failed", reason: " \n " },
+      "The patch failure or blocker was not explained.",
+    ],
   ] as const)("keeps %j unresolved", async (report, reason) => {
+    const files = typeof report === "string" ? [] : ["src/finding-1.ts"];
     const outcome = await runWorkflow(
       ["scan", "--patch", "--fail-on-severity", "high", "--json"],
       {
@@ -1791,7 +1795,7 @@ describe("scan and patch workflow", () => {
             typeof report === "string"
               ? report
               : JSON.stringify({
-                  patches: [{ occurrenceId: "occ_1", files: [], ...report }],
+                  patches: [{ occurrenceId: "occ_1", files, ...report }],
                 }),
           );
           return 0;
@@ -1800,7 +1804,7 @@ describe("scan and patch workflow", () => {
     );
     expect(outcome.exitCode).toBe(2);
     expect(JSON.parse(outcome.stdout).patches).toMatchObject([
-      { status: "failed", reason },
+      { status: "failed", reason, files },
     ]);
   });
   test("does not patch failed scans or allow patching during a dry run", async () => {
