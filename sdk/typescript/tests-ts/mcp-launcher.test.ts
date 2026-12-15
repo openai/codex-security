@@ -57,9 +57,9 @@ test.skipIf(process.platform !== "win32")(
         CODEX_BROWSER_USE_NODE_PATH: decoy,
       },
     );
-    expect(result.status).toBe(1);
     expect(result.stdout).toBe("");
     expect(result.stderr).toContain("Checkmarx PowerShell");
+    expect(result.status).toBe(1);
   },
 );
 
