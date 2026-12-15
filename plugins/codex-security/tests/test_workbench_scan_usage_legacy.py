@@ -747,8 +747,23 @@ def _check_split_on_retry(deep, *, total, last):
 
 
 @pytest.mark.parametrize("resumed", [False, True])
-@pytest.mark.parametrize("times", [(1,), (2,), (3,), (1, 1), (2, 2), (1, 3), (3, 1)])
-def test_legacy_retry_keeps_writes_confirmed_by_responses(deep, times, resumed):
+@pytest.mark.parametrize(
+    "times, saved",
+    [
+        ((1,), True),
+        ((2,), True),
+        ((1, 1), True),
+        ((2, 2), True),
+        ((1,), False),
+        ((2,), False),
+        ((3,), False),
+        ((1, 1), False),
+        ((2, 2), False),
+        ((1, 3), False),
+        ((3, 1), False),
+    ],
+)
+def test_legacy_retry_keeps_writes_confirmed_by_responses(deep, times, resumed, saved):
     events = []
     snapshot, reads = 150, 0
     if resumed:
@@ -766,17 +781,14 @@ def test_legacy_retry_keeps_writes_confirmed_by_responses(deep, times, resumed):
         for i, (at, count) in enumerate(zip(times, parts, strict=True))
     ]
     responses[0]["payload"]["usage"]["cache_write_input_tokens"] = 5
-    # A split response can arrive out of order. Both parts must fit the save.
-    saved = max(times) <= 2
+    # A response can arrive after the save even if its timestamp is earlier.
     if saved:
         events.extend(responses)
     partial = {**_tokens(150, writes=5), "cache_write_input_tokens_reported": False}
-    path = _write_split_with_worker_d(deep, events, partial)
+    receipt = partial if saved else _tokens(150, writes=None)
+    path = _write_split_with_worker_d(deep, events, receipt)
     usage = deep.fail()["scan"]["usage"]
-    assert usage["cacheWriteInputTokens"] == 5
-    if not saved:
-        # The old collector did not supplement the snapshot with partial SDK writes.
-        usage["cacheWriteInputTokens"] = usage["byRole"]["workers"]["cacheWriteInputTokens"] = 0
+    assert usage["cacheWriteInputTokens"] == (5 if saved else 0)
     _save_runtime_usage(deep, usage)
     if not saved:
         _append(path, *responses)
