@@ -10,6 +10,7 @@ import {
   errorMessage,
   classifyCodexWorkerError as asError,
   DeepScanNonRetryableError,
+  ConfirmedWriterUnavailableError,
   shouldPauseForUsageLimit,
   supersedesUsageLimit,
   confirmedOwnershipChange,
@@ -25,7 +26,7 @@ import {
 } from "./worker-recovery.js";
 import type {
   CodexWorkerExecutor,
-  CodexWorkerDiagnostic,
+  CodexWorkerResult,
   DeepScanClock,
   DeepScanLogger,
   DeepScanReplaceableFailureKind,
@@ -61,6 +62,8 @@ export interface DeepScanWorkerRunnerOptions {
   log: DeepScanLogger;
   retryDelaysMs: readonly number[];
   signal: AbortSignal;
+  /** Stops the whole scan, independently of the discovery deadline. */
+  scanSignal: AbortSignal;
   onNonRetryableError?: (error: Error) => void;
 }
 
@@ -212,8 +215,6 @@ export class DeepScanWorkerRunner {
     const { artifacts, run, signal } = this.options;
     const { id: workerId, scanId, kind, artifactDir, promptPath } = worker;
     const identity = { scanId, workerId, kind };
-    const abortTakesPrecedence = (error: Error) =>
-      signal.aborted && !supersedesUsageLimit(run, signal.reason, error);
     const maximumAttempts = this.options.retryDelaysMs.length + 1;
     let resumableThreadId: string | undefined;
     let continuationPrompt: string | undefined;
@@ -236,6 +237,31 @@ export class DeepScanWorkerRunner {
         status: "running",
         attempt,
         threadId: resumableThreadId,
+      };
+      const onNonRetryableError = (error: Error) => {
+        // Preflight can finish cleanup after discovery expires. Preserve a
+        // confirmed denial unless the scan itself was stopped.
+        const stop =
+          error instanceof ConfirmedWriterUnavailableError
+            ? this.options.scanSignal
+            : signal;
+        if (
+          terminalFailure ||
+          (stop.aborted && !supersedesUsageLimit(run, stop.reason, error))
+        )
+          return;
+        terminalFailure = this.options.store
+          .updateWorker({
+            ...baseMutation,
+            threadId: activeThreadId,
+            status: "failed",
+            error: deepScanErrorMessage(error),
+            terminalFailure: true,
+          })
+          .then(() => ({ status: "failed", error }));
+        // Await this write after executor cleanup, even if it rejects first.
+        void terminalFailure.catch(() => {});
+        this.options.onNonRetryableError?.(error);
       };
       await this.options.store.updateWorker(baseMutation);
       const started = this.options.clock.now();
@@ -315,21 +341,7 @@ export class DeepScanWorkerRunner {
           workingDirectory: artifactDir,
           subagents: run.config.subagents,
           signal,
-          onNonRetryableError: (error) => {
-            if (terminalFailure || abortTakesPrecedence(error)) return;
-            terminalFailure = this.options.store
-              .updateWorker({
-                ...baseMutation,
-                threadId: activeThreadId,
-                status: "failed",
-                error: deepScanErrorMessage(error),
-                terminalFailure: true,
-              })
-              .then(() => ({ status: "failed", error }));
-            // Await this write after executor cleanup, even if it rejects first.
-            void terminalFailure.catch(() => {});
-            this.options.onNonRetryableError?.(error);
-          },
+          onNonRetryableError,
           resumeThreadId: resumableThreadId,
           continuationPrompt:
             resumePrompt &&
@@ -391,7 +403,7 @@ export class DeepScanWorkerRunner {
           scanId,
           run,
         ).catch((validationError) => {
-          throw withWorkerDiagnostics(validationError, result.diagnostics);
+          throw withWorkerDiagnostics(validationError, result, artifactDir);
         });
         if (signal.aborted) return await cancel(activeThreadId);
         outcome = "validated";
@@ -405,37 +417,27 @@ export class DeepScanWorkerRunner {
       } catch (error) {
         finishedAt = this.options.clock.now();
         if (confirmedOwnershipChange(error, run.scanId)) throw error;
+        if (error instanceof DeepScanNonRetryableError)
+          onNonRetryableError(error);
         if (terminalFailure) return terminalFailure;
+        if (signal.aborted) return await cancel(activeThreadId);
         const normalized = asError(error);
-        if (abortTakesPrecedence(normalized))
-          return await cancel(activeThreadId);
-        const retryable = !(normalized instanceof DeepScanNonRetryableError);
-        if (!retryable || attempt === maximumAttempts) {
-          const replaceableFailureKind = retryable
-            ? validationStarted
-              ? "invalid_discovery_artifacts"
-              : "transient_error"
-            : undefined;
+        if (attempt === maximumAttempts) {
+          const replaceableFailureKind = validationStarted
+            ? "invalid_discovery_artifacts"
+            : "transient_error";
           await this.options.store.updateWorker({
             ...baseMutation,
-            status: replaceableFailureKind ? "canceled" : "failed",
-            terminalFailure: !retryable,
+            status: "canceled",
             error: deepScanErrorMessage(
-              replaceableFailureKind
-                ? new Error(
-                    `${replaceableFailureKind}: ${normalized.message}`,
-                    {
-                      cause: normalized,
-                    },
-                  )
-                : normalized,
+              `${replaceableFailureKind}: ${normalized.message}`,
             ),
-            ...(replaceableFailureKind ? { replaceableFailureKind } : {}),
+            replaceableFailureKind,
           });
           return {
             status: "failed",
             error: normalized,
-            ...(replaceableFailureKind ? { replaceableFailureKind } : {}),
+            replaceableFailureKind,
           };
         }
         await this.options.store.updateWorker({
@@ -546,11 +548,24 @@ export class DeepScanWorkerRunner {
  */
 function withWorkerDiagnostics(
   validationError: unknown,
-  diagnostics: CodexWorkerDiagnostic[] | undefined,
+  { diagnostics = [], draftCall }: CodexWorkerResult,
+  artifactDir: string,
 ): Error {
   const normalized = asError(validationError);
   if (normalized instanceof DeepScanNonRetryableError) return normalized;
-  if (!diagnostics || diagnostics.length === 0) return normalized;
+  if (draftCall && isMissingWorkerResult(normalized, artifactDir)) {
+    const message = {
+      unobserved:
+        "No cs_artifacts draft call was observed during this worker attempt.",
+      in_progress:
+        "The cs_artifacts draft call started without a recorded outcome.",
+      failed: "Codex reported that the last cs_artifacts draft call failed.",
+      completed:
+        "Codex reported that the last cs_artifacts draft call completed but result.json is missing.",
+    }[draftCall];
+    diagnostics = [{ code: "worker_error", message }, ...diagnostics];
+  }
+  if (diagnostics.length === 0) return normalized;
   const namespaceFailure = diagnostics.find(
     (diagnostic) => diagnostic.code === "sandbox_namespace_exhausted",
   );
