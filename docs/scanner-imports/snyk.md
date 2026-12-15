@@ -4,10 +4,10 @@ Prefer native `snyk test` JSON for dependency vulnerabilities. It keeps
 individual dependency paths and remediation details. You can also import a
 `snyk-findings-export/v1` plugin bundle or self-contained Open Source SARIF.
 
-- **I have a file or want to scan my checkout.** [Preview a saved report](#quick-start).
+- **Saved report or new scan.** [Preview a report](#quick-start).
   Choose a separate source key for each file format. [Native CLI JSON](#native-cli-json)
   · [Plugin export](#snyk-plugin-export) · [SARIF](#sarif-compatibility).
-- **I need issues from a monitored project.** [Collect from Snyk](#existing-issues-from-snyk)
+- **Monitored project.** [Collect issues from Snyk](#existing-issues-from-snyk)
   with a read-authorized token. Both Open Source and Code projects are supported.
 
 Both routes support local and Cloud imports.
@@ -15,8 +15,8 @@ Both routes support local and Cloud imports.
 ## Quick start
 
 From the checkout root, set the destination and choose a source key for the
-repository, branch, original scan target and format. Replace `root` with your target if you scanned a
-subdirectory such as `services/api`.
+repository, branch, original scan target and format. Replace `root` with your
+target if you scanned a subdirectory such as `services/api`.
 
 ```sh
 snyk_repository=$(pwd -P)
@@ -217,5 +217,5 @@ Known source Git URLs must match a comparable local remote when available,
 or the selected Cloud repository. Plugin and SARIF reports can identify a
 connected GitHub repository by its HTTPS or standard Git SSH clone URL.
 For Snyk Code, use the
-[monitored project collector](#existing-issues-from-snyk). Container, IaC and
-SBOM results fall outside these import routes.
+[monitored project collector](#existing-issues-from-snyk). These import routes
+do not support Container, IaC, or SBOM results.
