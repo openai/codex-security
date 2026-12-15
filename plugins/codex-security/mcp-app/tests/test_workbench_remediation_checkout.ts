@@ -459,3 +459,35 @@ test("reversal preserves only pre-existing parents of added files", async (t) =>
     /outside the reviewed patch/,
   );
 });
+
+test(
+  "scoped replay binds files hidden by new ignore rules and skips siblings",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { targetPath, start, openDatabase } =
+      await createRepositoryHistory(t);
+    const src = join(targetPath, "src");
+    await mkdir(src);
+    await writeFile(join(targetPath, ".gitignore"), "ignored\n");
+    const file = join(src, "local.tmp");
+    await writeFile(file, "original");
+    const scanId = await start(src);
+    const db = openDatabase();
+    const attempt = await review(
+      db,
+      scanId,
+      "--- /dev/null\n+++ b/.gitignore\n@@ -0,0 +1 @@\n+*.tmp\n",
+    );
+    await writeFile(join(targetPath, "sibling"), "", { mode: 0 });
+    await writeFile(join(src, ".gitignore"), "*.tmp\n");
+    assert.equal(
+      await appliedDigest(db, scanId, attempt),
+      (await snapshot(db, scanId))?.digest,
+    );
+    await writeFile(file, "unrelated");
+    await assert.rejects(
+      appliedDigest(db, scanId, attempt),
+      /outside the reviewed patch/,
+    );
+  },
+);
