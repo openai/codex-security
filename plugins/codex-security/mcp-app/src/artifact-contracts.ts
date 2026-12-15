@@ -31,6 +31,7 @@ const nonEmptyText = z
 const scanId = z
   .string()
   .check(z.uuid())
+  .toLowerCase()
   .register(artifactJsonMetadata, { pattern: undefined });
 
 const repositoryPath = pattern(
@@ -410,11 +411,11 @@ export const artifactSchemaDocuments = {
   "tools/discovery-candidates": {
     $defs: {
       workbenchRecordDiscoveryCandidatesInput: z.strictObject({
-        scanId: nonEmptyTextWithoutMinimum,
+        scanId: nonEmptyTextWithoutMinimum.toLowerCase(),
         ...recordDiscoveryCandidatesInput.shape,
       }),
       workbenchListCandidatesInput: z.strictObject({
-        scanId: nonEmptyTextWithoutMinimum,
+        scanId: nonEmptyTextWithoutMinimum.toLowerCase(),
         ...page.shape,
       }),
     },

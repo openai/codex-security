@@ -318,7 +318,8 @@ const setupInspectionSchema = {
   scope: pathSchema,
   targetPath: pathSchema,
 };
-const scanSchema = { scanId: z.string().uuid() };
+const uuid = z.string().uuid();
+const scanSchema = { scanId: uuid.toLowerCase() };
 const startDeepScanSchema = {
   confirmedConcurrentScanIds: confirmedConcurrentScanIdsSchema,
   projectConfigPath: projectConfigPathSchema,
@@ -426,7 +427,7 @@ const progressSchema = {
     .describe(
       "Expected reviews or coverage surfaces in the current discovery pass. Increase it before assigning newly discovered work.",
     ),
-  scanId: z.string().uuid(),
+  ...scanSchema,
   ...continuationMutationClaimSchema,
 };
 const failSchema = {
@@ -676,7 +677,7 @@ export function createCodexSecurityServer(): McpServer {
       if (
         !scan ||
         typeof handoffClaimToken !== "string" ||
-        !scanSchema.scanId.safeParse(handoffClaimToken).success ||
+        !uuid.safeParse(handoffClaimToken).success ||
         scan.mode !== "standard" ||
         scan.continuationThreadId !== threadId ||
         progress?.status !== "running" ||
@@ -1301,11 +1302,7 @@ export function createCodexSecurityServer(): McpServer {
     },
   );
 
-  const cancelSecurityScan = async (
-    requestedScanId: string,
-    threadId?: string,
-  ) => {
-    const scanId = requestedScanId.toLowerCase();
+  const cancelSecurityScan = async (scanId: string, threadId?: string) => {
     const cancelParent = () => workbench("cancel-scan", { scanId, threadId });
     let workspace: Awaited<ReturnType<typeof runWorkbench>> | undefined;
     if (threadId && deepScanCoordinators.get(scanId)) {
@@ -1427,7 +1424,7 @@ export function createCodexSecurityServer(): McpServer {
       return scanActionResult(
         context,
         "Loaded Codex Security scan state.",
-        loadedId === scanId.toLowerCase() ? loadedId : undefined,
+        loadedId === scanId ? loadedId : undefined,
       );
     },
   );
@@ -1657,9 +1654,7 @@ export function createCodexSecurityServer(): McpServer {
         ...progress,
         modelUpdate: true,
         modelThreadId: threadIdFromExtra(extra) ?? "",
-        coordinatorGeneration: deepScanStore.coordinatorGeneration(
-          scanId.toLowerCase(),
-        ),
+        coordinatorGeneration: deepScanStore.coordinatorGeneration(scanId),
         ...modelSettings,
         claimToken: handoffClaimToken,
       });
@@ -2151,7 +2146,7 @@ const startedScanSchema = z
   .object({
     startDisposition: z.enum(["created", "joined"]),
     scan: z.looseObject({
-      scanId: scanSchema.scanId,
+      scanId: uuid,
       scanDir: z.string().refine((value) => value.trim().length > 0),
       handoffStatus: z.literal("delivered"),
     }),

@@ -16,7 +16,7 @@ import { usesLoadedWorkbench } from "./workbench/loaded-plugin.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 
 const locationShape = {
-  scanId: z.string().uuid().optional(),
+  scanId: z.string().uuid().toLowerCase().optional(),
   targetPath: z.string().min(1).optional(),
   handoffClaimToken: handoffClaimTokenSchema.optional(),
   storage: z.enum(["temporary", "persistent"]),

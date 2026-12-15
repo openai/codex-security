@@ -253,23 +253,6 @@ test("the parent binds artifact tools to a scan and hides worker-only operations
     /persisted scan is authoritative/,
   );
 });
-test("artifact tools accept an uppercase scan ID", async (t) => {
-  const fixture = await artifactFixture(t);
-  const client = await fixture.connect();
-  const { scanId } = await client.call<{ scanId: string }>(
-    "start_codex_security_standard_scan",
-    { targetPath: fixture.repo },
-  );
-  const note = {
-    storage: "persistent",
-    path: "artifacts/notes.md",
-    content: "Uppercase scan ID.\n",
-  };
-  await client.call("save_codex_security_artifact", {
-    scanId: scanId.toUpperCase(),
-    ...note,
-  });
-});
 test("a desktop retry rejoins its large prompt-only checkpoint", async (t) => {
   const { repo, connect } = await artifactFixture(t);
   const tools = await connect();
@@ -559,8 +542,8 @@ test("a diff retains the selected changes and reads sealed artifacts after the c
     mode: "diff",
     diffTarget: { kind: "range", baseRevision, headRevision },
   });
-  const { scanId } = claim;
-  await tools.call(getContext, claim);
+  const scanId = claim.scanId.toUpperCase();
+  await tools.call(getContext, { ...claim, scanId });
   for (const [name, page] of [
     [listItems, { cursor: "-1" }],
     [listCandidates, { cursor: "01" }],
@@ -568,7 +551,7 @@ test("a diff retains the selected changes and reads sealed artifacts after the c
     [listCandidates, { limit: 1001 }],
   ] as const)
     await tools.reject(name, { scanId, ...page }, invalid);
-  const inventory = await tools.call(prepareItems, claim);
+  const inventory = await tools.call(prepareItems, { scanId: claim.scanId });
   assert.equal(inventory.reviewItemsTotal, 2);
   const gone = await tools.call(listItems, { scanId, limit: 1 });
   assert.deepEqual(gone.items, [{ path: "src/guard.py" }]);
@@ -645,12 +628,14 @@ test("a diff retains the selected changes and reads sealed artifacts after the c
     },
   });
   const note = {
-    ...claim,
+    scanId,
     storage: "persistent",
     path: "artifacts/review-note.md",
   };
   const content = "Saved with the scan.\n";
-  await tools.call("save_codex_security_artifact", { ...note, content });
+  const save = "save_codex_security_artifact";
+  await tools.reject(save, { ...note, content }, missingClaim, "other");
+  await tools.call(save, { ...note, content });
   await tools.call(complete, claim);
   const manifest = path.join(scanDir, "scan-manifest.json");
   const sealed = await readFile(manifest);
