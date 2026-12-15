@@ -73,7 +73,8 @@ export function exactJsonValue(value: unknown): unknown {
 export function stringifyJson(value: unknown, space = 2): string {
   return JSON.stringify(
     value,
-    (_key, item: unknown) => exactJsonValue(item),
+    (_key, item: unknown) =>
+      typeof item === "bigint" ? rawJsonNumber(String(item)) : item,
     space,
   );
 }

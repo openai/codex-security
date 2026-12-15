@@ -283,8 +283,12 @@ export function findingsSarif(
   const messages = [...deferredReasons];
   const count = deferredCount ?? savedDeferredCount;
   if (count) messages.push(`Deferred review items: ${count}`);
-  for (const warning of scan.warnings ?? [])
-    if (!messages.includes(warning)) messages.push(warning);
+  const warnings = new Set(scan.warnings);
+  if (!executionSuccessful)
+    for (const limitation of scan.scope.limitations ?? [])
+      warnings.add(limitation);
+  for (const message of messages) warnings.delete(message);
+  for (const warning of warnings) messages.push(warning);
 
   const run = {
     tool: {

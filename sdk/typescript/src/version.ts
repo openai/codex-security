@@ -52,6 +52,17 @@ export function invokedWithNpx(
   );
 }
 
+function npmConfig(environment: NodeJS.ProcessEnv, setting: string) {
+  const key = `npm_config_${setting}`;
+  return (
+    environment[key] ??
+    environment[key.toUpperCase()] ??
+    Object.entries(environment).findLast(
+      ([name, value]) => value !== undefined && name.toLowerCase() === key,
+    )?.[1]
+  );
+}
+
 function resolveUpdate(
   environment: NodeJS.ProcessEnv = process.env,
   entrypoint: string = fileURLToPath(import.meta.url),
@@ -89,9 +100,8 @@ function resolveUpdate(
   let manifest: Record<string, unknown> | undefined;
   if (modules >= 0) {
     try {
-      manifest = JSON.parse(
-        readFileSync(join(directory, "package.json"), "utf8"),
-      );
+      const text = readFileSync(join(directory, "package.json"), "utf8");
+      manifest = JSON.parse(text.replace(/^\uFEFF/u, ""));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
@@ -117,7 +127,11 @@ function resolveUpdate(
     (installRoot.endsWith("/lib/") && manifest === undefined) ||
     installRoot.endsWith("/appdata/roaming/npm/") ||
     (nodeModulesDirectory !== undefined &&
-      path.startsWith(`${nodeModulesDirectory}/`));
+      (path.startsWith(`${nodeModulesDirectory}/`) ||
+        // A custom npm prefix on Windows keeps command shims beside node_modules.
+        (modules >= 0 &&
+          manifest === undefined &&
+          existsSync(join(directory, "codex-security.cmd")))));
   if (!global && modules < 0)
     return { command: `npx ${LATEST_PACKAGE}` } as const;
 
@@ -133,6 +147,7 @@ function resolveUpdate(
       ["yarn.lock", "yarn"],
       ["bun.lock", "bun"],
       ["bun.lockb", "bun"],
+      ["npm-shrinkwrap.json", "npm"],
       ["package-lock.json", "npm"],
     ] as const;
     const selected =
@@ -140,7 +155,7 @@ function resolveUpdate(
         ? packageManager.split("@")[0]
         : undefined) ??
       locks.find(([file]) => existsSync(join(directory, file)))?.[1] ??
-      environment["npm_config_user_agent"]?.toLowerCase().split("/")[0];
+      npmConfig(environment, "user_agent")?.toLowerCase().split("/")[0];
     manager = managers.find((name) => name === selected);
   }
   manager ??= "npm";
@@ -305,8 +320,7 @@ export async function checkForUpdate({
   try {
     const registry =
       environment["CODEX_SECURITY_NPM_REGISTRY"] ??
-      environment["npm_config_registry"] ??
-      environment["NPM_CONFIG_REGISTRY"] ??
+      npmConfig(environment, "registry") ??
       PUBLIC_REGISTRY;
     const timeout = AbortSignal.timeout(3_000);
     const response = await fetchLatest(

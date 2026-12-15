@@ -1,4 +1,4 @@
-import { isUtf8 } from "node:buffer";
+import { decodeUtf8 } from "./utf8";
 import { hash } from "node:crypto";
 import { hasRequiredFindingText } from "../contract-values";
 import { isRecord } from "../record";
@@ -537,62 +537,30 @@ function* connectorWarnings(graph: Graph): Generator<string> {
   }
 }
 
-function strictText(bytes: Buffer) {
-  if (isUtf8(bytes)) return bytes.toString("utf8");
-  // Track the start of each code point until the decoder encounters the first error.
-  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-  let start = 0;
-  let end = 0;
-  let reason = "unexpected end of data";
-  try {
-    for (; end < bytes.length; end++) {
-      const ascii = start === end && bytes[end]! < 0x80;
+// Drop overwritten keys before sharing a model, but retain original number tokens.
+function embeddedModel(source: string) {
+  const { rawJSON } = JSON as typeof JSON & { rawJSON(token: string): unknown };
+  return JSON.stringify(
+    JSON.parse(source, (key, value: unknown, context?: { source: string }) => {
       if (
-        ascii ||
-        decoder.decode(bytes.subarray(end, end + 1), { stream: true })
+        !key.isWellFormed() ||
+        (typeof value === "string" && !value.isWellFormed())
       )
-        start = end + 1;
-    }
-  } catch {
-    reason = end === start ? "invalid start byte" : "invalid continuation byte";
-  }
-  const location =
-    end <= start + 1
-      ? `byte 0x${bytes[start].toString(16)} in position ${start}`
-      : `bytes in position ${start}-${end - 1}`;
-  throw new Error(`'utf-8' codec can't decode ${location}: ${reason}`);
-}
-
-// The embedded model has a byte-stable JSON representation.
-// Integer tokens are bigints, so 1, 1.0 and large integers stay distinct.
-function modelJson(value: unknown): string {
-  if (Array.isArray(value)) return "[" + value.map(modelJson).join(", ") + "]";
-  if (isRecord(value)) {
-    const fields = Object.entries(value).map(
-      ([key, item]) => modelJson(key) + ": " + modelJson(item),
-    );
-    return "{" + fields.join(", ") + "}";
-  }
-  if (typeof value === "string" && !value.isWellFormed())
-    fail("UTF-8 cannot encode an unpaired surrogate");
-  if (typeof value === "bigint") return String(value);
-  if (typeof value !== "number") return JSON.stringify(value);
-  if (!Number.isFinite(value))
-    fail("Out of range float values are not JSON compliant");
-  if (Object.is(value, -0)) return "-0.0";
-  const magnitude = Math.abs(value);
-  if (magnitude >= 1e16 || (magnitude > 0 && magnitude < 1e-4))
-    return value.toExponential().replace(/e-(\d)$/, "e-0$1");
-  return Number.isInteger(value) ? value.toFixed(1) : String(value);
+        fail("UTF-8 cannot encode an unpaired surrogate");
+      if (typeof value !== "number") return value;
+      if (!Number.isFinite(value)) fail("Non-finite number in explorer model");
+      return rawJSON(context!.source);
+    }),
+  );
 }
 
 export function prepareExplorer(modelBytes: Buffer, bytes: Buffer) {
-  const source = strictText(modelBytes).replace(/^\ufeff/, "");
+  const source = decodeUtf8(modelBytes).replace(/^\ufeff/, "");
   // Distinguish integer step and line numbers from decimal or exponent tokens (even 1.0).
   const model = parseJsonNumbers(source, (value, token) => {
     return /^-?\d+$/.test(token) ? BigInt(token) : value;
   });
-  const assessment = strictText(bytes);
+  const assessment = decodeUtf8(bytes);
   if (!isRecord(model)) fail("model must be an object");
   const graph = readGraph(model);
   readRoles(graph, "participants", model.participants);
@@ -609,7 +577,7 @@ export function prepareExplorer(modelBytes: Buffer, bytes: Buffer) {
   )
     fail("Assessment SHA256 mismatch");
   return {
-    modelJson: modelJson(model),
+    modelJson: embeddedModel(source),
     assessment,
     nodeCount: graph.nodes.size,
     scenarioCount: graph.scenarios.length,

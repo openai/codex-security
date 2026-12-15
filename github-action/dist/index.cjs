@@ -98584,8 +98584,13 @@ async function runAction(actionRoot, overrides = {}) {
       }
     }
   } catch (error2) {
-    const message = plain(error2 instanceof Error ? error2.message : "Unexpected action failure.");
+    const diagnostic = plain(error2 instanceof Error ? error2.message : "Unexpected action failure.");
+    const message = plain(diagnostic, 4e3);
     finalSummary = `<pre>${message.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/@/g, "&#64;")}</pre>`;
+    if (message !== diagnostic) {
+      safeLogLines(diagnostic).forEach(info);
+      finalSummary += "\n\nSee the action logs for the full diagnostic.";
+    }
     setOutput("sarif-upload-ready", "false");
     error(message);
   } finally {

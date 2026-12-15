@@ -1,4 +1,4 @@
-import { definedEnvironment } from "./codex-sdk-environment.js";
+import { localToolEnvironment } from "./codex-sdk-environment.js";
 import { worktreeConfig } from "./git-worktree.js";
 import { normalizedScanRelativePath } from "./contract-values.js";
 import { isNonEmptyString } from "./value.js";
@@ -1155,7 +1155,7 @@ export async function gitOutput(
   throwIfAborted(signal);
   const remoteUrl = args[0] === "remote" && args[1] === "get-url";
   const base = ["-c", "core.fsmonitor=false", "-C", workingDirectory];
-  const env = definedEnvironment({ ...command.environment, ...environment });
+  const env = localToolEnvironment({ ...command.environment, ...environment });
   const config = worktreeConfig(args);
   if (config) {
     const cfg = await execFile(command.executable, [...base, ...config.query], {
