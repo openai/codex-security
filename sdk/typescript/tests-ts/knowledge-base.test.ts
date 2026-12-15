@@ -54,7 +54,7 @@ async function document(name: string, contents: string | Uint8Array) {
 }
 
 function docxBody(body: string, utf16Order?: "LE" | "BE"): Uint8Array {
-  const xml = `<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${body}</w:body></w:document>`;
+  const xml = `<?xml version="1.0"?>\n<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${body}</w:body></w:document>\n`;
   const bytes = utf16Order
     ? Buffer.from("\uFEFF" + xml, "utf16le")
     : Buffer.from(xml);
@@ -309,6 +309,20 @@ test.each(["LE", "BE"] as const)(
 
 test.each([
   [
+    "indented Word XML with a split word and a preserved space",
+    `
+      <w:p>
+        <w:r><w:t>auth</w:t></w:r>
+        <w:r>
+          <w:rPr><w:b/></w:rPr>
+          <w:t>orization</w:t>
+        </w:r>
+        <w:r><w:t xml:space="preserve"> </w:t><w:t>policy</w:t></w:r>
+      </w:p>
+    `,
+    "authorization policy\n",
+  ],
+  [
     "ordinary and positional tabs, breaks, hyphens and paragraph tab stops",
     '<w:p><w:pPr><w:tabs>\n  <w:tab w:val="left" w:pos="1701"/>\n</w:tabs></w:pPr>' +
       '<w:r><w:t>A</w:t><w:br note="x > y"/><w:t>B</w:t><w:br></w:br><w:t>C</w:t><w:cr/>' +
@@ -316,6 +330,13 @@ test.each([
       '<w:ptab w:relativeTo="margin" w:alignment="right" w:leader="none"/>' +
       "<w:t>X</w:t><w:noBreakHyphen/><w:t>Frame</w:t></w:r></w:p>",
     "A\nB\nC\nD\tE\tF\tX-Frame\n",
+  ],
+  [
+    "a tracked deletion of a paragraph mark",
+    "<w:p><w:pPr><w:rPr><w:del/></w:rPr></w:pPr><w:r><w:t>auth</w:t></w:r></w:p>" +
+      "<w:p><w:r><w:t>orization</w:t></w:r></w:p>" +
+      "<w:p><w:del><w:r><w:delText>old</w:delText></w:r></w:del><w:r><w:t>policy</w:t></w:r></w:p>",
+    "authorization\npolicy\n",
   ],
   [
     "deleted runs and tracked moves",

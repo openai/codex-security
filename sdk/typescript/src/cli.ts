@@ -159,7 +159,10 @@ import {
   OPENAI_KEY_VARIABLES,
   withoutOpenAiApiKeys,
 } from "./auth.js";
-import { definedEnvironment } from "./codex-sdk-environment.js";
+import {
+  definedEnvironment,
+  localToolEnvironment,
+} from "./codex-sdk-environment.js";
 import { loadContract, sha256Text } from "./contract.js";
 import type { DeepScanDiagnostic } from "./deep-scan.js";
 import {
@@ -294,7 +297,6 @@ import {
   type JsonValue,
 } from "./config.js";
 import { formatUsd, type ScanCost, type ScanUsageMeasurement } from "./cost.js";
-import { batchScanBudget } from "./batch-cost.js";
 import {
   formatScanCost,
   formatScanCostTokens,
@@ -302,7 +304,11 @@ import {
   tokenUsage,
   type ScanTokenUsage,
 } from "./cost-model.js";
-import { readRegularInputFile, resolveScanPrompts } from "./prompt-files.js";
+import {
+  readRegularInputFile,
+  readUtf8InputFile,
+  resolveScanPrompts,
+} from "./prompt-files.js";
 import { prepareFindingPrompt } from "./finding-prompt.js";
 import { standaloneValidationPrompt } from "./standalone-validation-prompt.js";
 import {
@@ -1696,9 +1702,13 @@ export const runRepositoryCommand: CliDependencies["runRepositoryCommand"] =
         `${command} is not available on a trusted PATH.`,
       );
     }
+    const childEnvironment =
+      command === "git" && args[0] !== "push"
+        ? localToolEnvironment
+        : definedEnvironment;
     const result = execFile(executable.executable, [...args], {
       cwd: repository,
-      env: definedEnvironment({
+      env: childEnvironment({
         ...executable.environment,
         ...options?.environment,
       }),
@@ -3543,13 +3553,7 @@ export async function main(
       }),
       output: scanOutputSchema("SCAN_FAILED", "SCAN_RESUME_UNAVAILABLE"),
       async run({ args, error: incurError, format, options }) {
-        if (format === "md") {
-          errorOutput.write(
-            "codex-security: Markdown output is not supported for scan results.\n",
-          );
-          exitCode = 2;
-          return;
-        }
+        if (format === "md") unsupportedScanFormat();
         let scanArguments: ScanArguments;
         try {
           const saved = await dependencies.runWorkbench(
@@ -7189,17 +7193,13 @@ export async function main(
                       currentDirectory,
                       dependencies.environment,
                     );
+                    const budget = prompts.startResume(recipe);
                     const security = dependencies.createSecurity({
                       pluginPath: options.pluginPath,
                       pythonPath: options.python,
                       codexOverrides: recipe.codexOverrides,
                     });
                     try {
-                      const budget = batchScanBudget(
-                        prompts.maxTotalCostShareUsd,
-                        recipe,
-                      );
-                      prompts.onResume(budget.maxCostUsd);
                       return await security.run(recipe.repository!, {
                         ...pickScanSettings(recipe),
                         ...budget,
@@ -9041,6 +9041,7 @@ export async function main(
         "scans compare",
         "findings list",
         "findings imported",
+        "findings false-positive",
       ].includes(commandPath),
   });
   const frameworkArgv = frameworkFlags.args;
@@ -11747,7 +11748,7 @@ async function runSkill(
   const contextFile =
     options.contextFile === undefined
       ? undefined
-      : await readRegularInputFile(
+      : await readUtf8InputFile(
           resolveCliPath(directory, options.contextFile),
           directory,
         );
@@ -11762,7 +11763,7 @@ async function runSkill(
     schemaPath === undefined
       ? undefined
       : new Ajv2020({ strict: false }).compile(
-          JSON.parse(await readRegularInputFile(schemaPath, directory)),
+          JSON.parse(await readUtf8InputFile(schemaPath, directory)),
         );
   const verify = skill === "verify-fix";
   const assess = skill === "assess-patch-risk";
@@ -13831,12 +13832,13 @@ async function executeScan(
             checkpointNote:
               "Standard scans can save the first incomplete draft with a usable threat model and zero validated findings.",
           }),
-        ...(effectivePreflight.maxCostUsd === undefined
-          ? {}
-          : {
-              costLimitNote:
-                "The limit uses reported token usage at short-context API prices. In-flight requests can push the estimate above the limit. Actual charges and ChatGPT allowance depend on your account.",
-            }),
+        ...(effectivePreflight.maxCostUsd !== undefined && {
+          costLimitNote:
+            "The limit uses reported token usage at short-context API prices. In-flight requests can push the estimate above the limit. Actual charges and ChatGPT allowance depend on your account." +
+            (effectivePreflight.mode === "deep"
+              ? " Even a completed Deep Scan can defer validation. Check scan.review.deferredCount in scan-manifest.json. If there is no manifest, run codex-security scans show SCAN_ID."
+              : ""),
+        }),
         ...(effectivePreflight.maxTimeMinutes !== undefined && {
           timeLimitNote:
             effectivePreflight.mode === "deep"
