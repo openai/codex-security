@@ -1197,9 +1197,20 @@ def test_workbench_reconciles_monorepo_migration_lineage():
         assert db.execute("SELECT 1 FROM finding_issue_receipts").fetchall() == []
 
 
-@pytest.mark.parametrize("before_version", [49, 84])
-def test_issue_ownership_upgrade_indexes_existing_receipts(before_version):
-    with historical_database(before_version) as db:
+def test_session_index_upgrade_preserves_existing_scans():
+    with historical_database(84) as db:
+        db.execute("PRAGMA foreign_keys = ON")
+        insert_historical_row(db, "workspaces", "then", id="legacy-workspace")
+        insert_legacy_scan(db, "then", continuation_thread_id="owner")
+        apply_migrations(db)
+        assert db.execute("SELECT continuation_thread_id FROM scans").fetchone()[0] == "owner"
+        db.execute("INSERT INTO scan_rollout_sessions VALUES ('legacy-scan', 'owner', NULL, 1, 0)")
+        db.execute("DELETE FROM scans")
+        assert db.execute("SELECT * FROM scan_rollout_sessions").fetchall() == []
+
+
+def test_issue_ownership_upgrade_indexes_existing_receipts():
+    with historical_database(49) as db:
         insert_historical_row(
             db,
             "finding_issue_receipts",
@@ -1213,13 +1224,9 @@ def test_issue_ownership_upgrade_indexes_existing_receipts(before_version):
             operation="create",
             readback_json='{"status":"verified"}',
         )
-        if before_version == 84:
-            db.execute("UPDATE finding_issue_receipts SET handoff_only = 1")
         receipt = tuple(db.execute("SELECT * FROM finding_issue_receipts").fetchone())
         apply_migrations(db)
-        expected = receipt if before_version == 84 else (*receipt, 0)
-        assert tuple(db.execute("SELECT * FROM finding_issue_receipts").fetchone()) == expected
-        assert db.execute("SELECT * FROM scan_rollout_sessions").fetchall() == []
+        assert tuple(db.execute("SELECT * FROM finding_issue_receipts").fetchone()) == (*receipt, 0)
         plan = db.execute(
             "EXPLAIN QUERY PLAN SELECT 1 FROM finding_issue_receipts WHERE destination_key = ? AND external_id = ? AND finding_id != ? LIMIT 1",
             ("destination", "ISSUE-129", "other"),

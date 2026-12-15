@@ -2776,19 +2776,14 @@ codex-security scans show SCAN_ID
 codex-security scans logs SCAN_ID
 ```
 
-`scans show SCAN_ID --json` lists `rolloutSessions` with a `threadId`, a
-`parentThreadId` (`null` when unknown) and an `attribution`. A `recorded`
-thread has a workbench association or worker receipt. An `inferred` worker
-descends from a dedicated scan thread and started its first task during the
-scan. Relationships saved at completion, failure or cancellation survive
-expiry of the native logs.
+`scans show SCAN_ID --json` lists `rolloutSessions` by `threadId`,
+`parentThreadId` (or `null`) and `attribution`. A `recorded` thread has a
+workbench association or worker receipt. An `inferred` worker descends from
+a dedicated scan thread and started its first task during the scan.
 
-To keep the events, export them before the logs expire. This command saves the
-thread history, which can include prompts and source code, in a private file.
-
-```sh
-log_file=$(mktemp) && codex-security scans logs SCAN_ID --json > "$log_file"
-```
+The local database retains these links after native logs expire. To save
+the events too, export `scans logs SCAN_ID --json` before expiry. Keep the
+export private because it can include prompts and source code.
 
 For a completed local scan, `scans show` labels the source file inventory as
 `SOURCE FILES` and the closed worklist items as `SOURCE REVIEW TASKS` when those

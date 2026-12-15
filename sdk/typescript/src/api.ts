@@ -3949,7 +3949,13 @@ export class CodexSecurity {
                       usage,
                       validationThreadId ?? validationThread.id,
                     ),
-                  onThreadStarted: rememberValidator,
+                  onEvent: (event) => {
+                    if (
+                      event.type === "thread.started" &&
+                      typeof event["thread_id"] === "string"
+                    )
+                      return rememberValidator(event["thread_id"]);
+                  },
                   onReconnect: (message, attempts) =>
                     notifyObserver(options, "onReconnect")(
                       ...attempts,
@@ -6188,8 +6194,7 @@ export async function runScanEvents(
       events: options.events,
       onTurnUsage: options.onTurnUsage,
       onTurnStatus: options.onTurnStatus,
-      onThreadStarted: options.onThreadStarted,
-      onEvent: (event) => {
+      onEvent: async (event) => {
         if (
           !tacStatusReported &&
           !isBedrockProvider(options.modelProvider) &&
@@ -6227,9 +6232,15 @@ export async function runScanEvents(
         if (workerStatus !== null) {
           notifyObserver(options, "onWorkerStatus")(workerStatus);
         }
-        if (event.type === "thread.started" && !scanStarted) {
-          scanStarted = true;
-          notifyObserver(options, "onScanStarted")();
+        if (event.type === "thread.started") {
+          const startedThreadId = event["thread_id"];
+          if (typeof startedThreadId === "string") {
+            await options.onThreadStarted?.(startedThreadId);
+          }
+          if (!scanStarted) {
+            scanStarted = true;
+            notifyObserver(options, "onScanStarted")();
+          }
         }
       },
       onReconnect: (message, reconnect) => {
@@ -6366,7 +6377,6 @@ async function readCodexTurn(options: {
   events: AsyncGenerator<ScanEvent>;
   onTurnUsage?: (usage: unknown) => void;
   onTurnStatus?: ScanEventRunOptions["onTurnStatus"];
-  onThreadStarted?: ScanEventRunOptions["onThreadStarted"];
   onEvent?: (event: ScanEvent) => Promise<void> | void;
   onReconnect?: (message: string, attempts: [number, number]) => void;
 }): Promise<{
@@ -6395,11 +6405,6 @@ async function readCodexTurn(options: {
     events: transportEvents(),
     onEvent: async (event: ScanEvent) => {
       let message: string | undefined;
-      if (
-        event.type === "thread.started" &&
-        typeof event["thread_id"] === "string"
-      )
-        await options.onThreadStarted?.(event["thread_id"]);
       if (event.type === "turn.completed") {
         const usage = event["usage"];
         if (
