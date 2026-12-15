@@ -1444,11 +1444,11 @@ To select a Codex file profile, put its settings in
 `CODEX_HOME` is unset), then run:
 
 ```bash
-npx @openai/codex-security scan . --codex "profile='review'" --dry-run --json
+codex-security scan . --codex "profile='review'" --dry-run --json
 ```
 
 Check `modelProvider`, `model` and `authentication.source` before removing `--dry-run`.
-A missing profile can silently select the default provider even with `--auth api-key`.
+If the file is missing, even `--auth api-key` can succeed with the default provider.
 
 In the SDK, set `codexOverrides: { profile: "review" }`. In a project config,
 set `codex.profile: review`. The profile file uses top-level Codex TOML keys.
