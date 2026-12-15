@@ -57,7 +57,11 @@ function itemConclusion(record: ValidationItemRecord, ids: string[]): string {
       );
   }
   if (record.statusMessage) lines.push(record.statusMessage);
-  if (record.resultScope === "issue" || record.issueId) {
+  // Tenzai uses issueId for a finding's display ID.
+  if (
+    record.resultScope === "issue" ||
+    (record.issueId && record.provider !== "tenzai")
+  ) {
     const exposure =
       record.reachableFromAttacker === true
         ? "reachable from attacker"
