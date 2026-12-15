@@ -631,6 +631,7 @@ async function runCampaign(
         let attempt = resumeDir ? recoveryAttempt : maxAttempt;
         let scanDir = resumeDir ?? attemptPath(attempt);
         let checkout: string | undefined;
+        let reserved = false;
         let failure: string | undefined;
         let failureOutcome: "failed" | "canceled" | undefined;
         let cleanupFailure: string | undefined;
@@ -728,11 +729,14 @@ async function runCampaign(
               const taskRoot = await ensureOutputDirectory(
                 join(checkoutRoot, task.id),
               );
-              checkout = join(taskRoot, `attempt-${attempt}`);
+              const destination = join(taskRoot, `attempt-${attempt}`);
               // Reserve both paths before starting work. An interrupted attempt is never replaced.
               options.signal?.throwIfAborted();
               await mkdir(scanDir, { mode: 0o700 });
-              await mkdir(checkout, { mode: 0o700 });
+              reserved = true;
+              options.signal?.throwIfAborted();
+              await mkdir(destination, { mode: 0o700 });
+              checkout = destination;
             } else {
               const destination = join(output, "checkouts", task.id);
               try {
@@ -772,6 +776,8 @@ async function runCampaign(
               .filter(Boolean)
               .join("\n\n");
             operationId ??= randomUUID();
+            options.signal?.throwIfAborted();
+            reserved = false;
             result = await security.run(checkout, {
               ...scanSettings,
               knowledgeBaseSnapshot: knowledge?.snapshot,
@@ -832,9 +838,20 @@ async function runCampaign(
             if (retry === 0) deferred += 1;
             break;
           }
-          // Recovery retains its resumable attempt and checkout; SDK telemetry records cancellation.
-          if (options.signal?.aborted && options.recoverScan !== undefined)
+          if (options.signal?.aborted && options.recoverScan !== undefined) {
+            // Keep started attempts. An empty reservation would hide the older checkpoint.
+            if (reserved) {
+              try {
+                await rmdir(scanDir);
+                const warning =
+                  checkout && (await removeCheckout(checkout, scanDir));
+                if (warning) onWarning(warning);
+              } catch (cleanup) {
+                onWarning(errorMessage(cleanup));
+              }
+            }
             options.signal.throwIfAborted();
+          }
           failureOutcome ??= explicitlyCanceled(options.signal)
             ? "canceled"
             : "failed";

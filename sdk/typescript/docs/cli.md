@@ -700,9 +700,9 @@ change that object. `securityPolicyDiff()` returns a raw diff for files and othe
 non-terminal uses. Both preview methods compute the diff in Node.
 
 Use `securityPolicyDiff(draft)` or `securityPolicyDiff(draft, undefined, signal)`
-for a cancellable preview. The deprecated second argument is ignored. Resolver
-callbacks no longer run. The SDK checks the source before and after computing
-the diff.
+for a cancellable preview. The SDK checks the source before and after computing
+the diff. Changed drafts await a legacy resolver if supplied and propagate its
+errors. Node ignores interpreter paths.
 
 `generatePolicy()` accepts `auth`, `path`, `knowledgeBasePaths`, `outputDir`,
 `maxCostUsd`, `signal`, and progress/cost callbacks. `answerQuestions` receives

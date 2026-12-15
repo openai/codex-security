@@ -422,7 +422,7 @@ describe("multiscan", () => {
     },
   );
 
-  test.each(["lookup", "checkout setup"])(
+  test.each(["lookup", "checkout setup", "artifacts", "recovery-checkouts"])(
     "canceling recovery during %s keeps the interrupted attempt visible",
     async (phase) => {
       const { paths } = await repositoryFixture("cancel-lookup", "repo");
@@ -433,18 +433,18 @@ describe("multiscan", () => {
       const controller = new AbortController();
       const reason = new Error(`Canceled during ${phase}`);
       const onProgress = mock(() => {});
-      const resolve = filesystem.realpath;
-      using _resolve = spyOn(filesystem, "realpath").mockImplementation((async (
-        ...args: Parameters<typeof resolve>
+      const stopAt =
+        phase === "checkout setup"
+          ? join("recovery-checkouts", "repo")
+          : join(phase, "repo", "attempt-2");
+      const create = filesystem.mkdir;
+      using _mkdir = spyOn(filesystem, "mkdir").mockImplementation((async (
+        ...args: Parameters<typeof create>
       ) => {
-        const path = await resolve(...args);
-        if (
-          phase === "checkout setup" &&
-          String(path).endsWith(join("recovery-checkouts", "repo"))
-        )
-          controller.abort(reason);
+        const path = await create(...args);
+        if (String(args[0]).endsWith(stopAt)) controller.abort(reason);
         return path;
-      }) as typeof resolve);
+      }) as typeof create);
       await expect(
         runMultiscan({
           ...configured,
@@ -460,6 +460,8 @@ describe("multiscan", () => {
         "attempt-1",
       ]);
       if (phase === "lookup") expect(onProgress).not.toHaveBeenCalled();
+      if (phase === "recovery-checkouts")
+        expect(await readdir(join(paths.output, phase, "repo"))).toEqual([]);
     },
   );
 

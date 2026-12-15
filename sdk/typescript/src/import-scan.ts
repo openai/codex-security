@@ -44,6 +44,7 @@ import {
   type ProcessEnvironment,
   type WorkbenchCommandOptions,
 } from "./runtime.js";
+import { notify } from "./value.js";
 import { VERSION } from "./version.js";
 
 export interface ImportScanOptions {
@@ -112,6 +113,11 @@ export async function importScan(
     join(await realpath(tmpdir()), "codex-security-import-"),
   );
   const workbench = dependencies.runWorkbench ?? runWorkbench;
+  const cleanup = (dir: string) =>
+    cleanupSdkDirectory(dir).catch((error: unknown) => {
+      const message = `Could not clean up after the Codex Security import: ${errorMessage(error)}`;
+      notify(() => dependencies.onWarning?.(message));
+    });
   let activeScan: RegisteredScan | undefined;
   let scanDir = "";
   try {
@@ -192,7 +198,7 @@ export async function importScan(
         throw new CodexSecurityError("The retained import source has changed.");
       }
     } finally {
-      await cleanupSdkDirectory(staging);
+      await cleanup(staging);
     }
     const outputRoot =
       options.outputDir === undefined
@@ -335,14 +341,6 @@ export async function importScan(
     }
     throw error;
   } finally {
-    await cleanupSdkDirectory(workspace).catch((error: unknown) => {
-      void Promise.resolve()
-        .then(() =>
-          dependencies.onWarning?.(
-            `Could not clean up after the Codex Security import: ${errorMessage(error)}`,
-          ),
-        )
-        .catch(() => {});
-    });
+    await cleanup(workspace);
   }
 }
