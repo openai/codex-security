@@ -333,7 +333,7 @@ import {
   requireOutputOutsideRepositories,
   requireOutputOutsideRepository,
   preparePolicyOutputDirectory,
-  NonCanonicalManifestError,
+  isNonCanonicalManifestError,
   resolveCodexCommand,
   resolvePluginPath,
   resolvePluginSource,
@@ -4022,6 +4022,8 @@ export class CodexSecurity {
               workbenchArgs("prepare-scan-completion", { scanId }),
             );
           } catch (error) {
+            // A rejected seal leaves the scan running with no saved failure message.
+            if (isNonCanonicalManifestError(error)) throw error;
             const saved = await workbench(
               workbenchOptions,
               workbenchArgs("get-scan", { scanId }),
@@ -4419,9 +4421,7 @@ export class CodexSecurity {
           );
         }
       }
-      const rejectedSeal =
-        failure instanceof CodexSecurityError &&
-        failure.cause instanceof NonCanonicalManifestError;
+      const rejectedSeal = isNonCanonicalManifestError(failure);
       if (
         activeScan !== null &&
         releaseStandardScan !== undefined &&

@@ -681,6 +681,26 @@ def test_rejected_prepared_completion_can_be_marked_failed(draft):
     assert draft.run("get-scan")["progress"]["status"] == "failed"
 
 
+def test_manifest_replaced_after_validation_is_not_a_formatting_error(
+    publication_scan, monkeypatch
+):
+    scan = publication_scan(mode="standard")
+    scan.complete(prepare_only=True)
+    report = scan.scan_dir / "report.md"
+    report.unlink()
+    prepare = scan.api["_prepare_scan_finalization"]
+
+    def replace_after_validation(*args, **kwargs):
+        prepared = prepare(*args, **kwargs)
+        (scan.scan_dir / "scan-manifest.json").write_text("{}")
+        return prepared
+
+    monkeypatch.setitem(scan.api, "_prepare_scan_finalization", replace_after_validation)
+    with pytest.raises(SystemExit, match="sealed scan manifest changed"):
+        scan.complete(prepare_only=True)
+    assert not report.exists()
+
+
 @pytest.mark.parametrize("missing", [False, True], ids=["stale", "omitted"])
 def test_completion_populates_workbench_owned_unsealed_envelope(draft, tmp_path, missing):
     manifest = draft.read("scan-manifest")

@@ -1090,11 +1090,13 @@ def scan_local_file_digest(scan_dir: Path, relative_path: str) -> str:
 
 
 def published_manifest_digest(
-    scan_dir: Path, manifest: dict[str, Any], *, before_publish: bool = False
+    scan_dir: Path, manifest: dict[str, Any], *, input_seal_digest: str | None = None
 ) -> str:
     expected = f"sha256:{hashlib.sha256(_json_bytes(manifest)).hexdigest()}"
-    if scan_local_file_digest(scan_dir, ARTIFACTS["manifest"]) != expected:
-        if before_publish:
+    actual = scan_local_file_digest(scan_dir, ARTIFACTS["manifest"])
+    if actual != expected:
+        # Only a byte-for-byte match with the validated input is a formatting error.
+        if actual == input_seal_digest:
             raise RecoverableContractError(
                 "Sealed scan-manifest.json does not match the canonical manifest. "
                 "Restore the original sealed file or save a new scan draft before retrying.",
@@ -1381,7 +1383,9 @@ def complete_scan_locked(
             )
         if prepared.was_sealed and scan["seal_manifest_digest"] is None:
             # Finalization reuses a seal. Check it before writing any projections.
-            published_manifest_digest(scan_dir, prepared.manifest, before_publish=True)
+            published_manifest_digest(
+                scan_dir, prepared.manifest, input_seal_digest=prepared.input_seal_digest
+            )
         warnings.extend(warning for warning in prepared.warnings if warning not in warnings)
         add_warning()
         with connection:

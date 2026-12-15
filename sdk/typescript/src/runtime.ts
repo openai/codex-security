@@ -1121,8 +1121,15 @@ else:
     runpy.run_path(sys.argv[0], run_name="__main__")
 `;
 
+class NonCanonicalManifestError extends Error {}
+
 /** @internal The workbench rejected an unrecorded seal before writing any outputs. */
-export class NonCanonicalManifestError extends Error {}
+export function isNonCanonicalManifestError(error: unknown): boolean {
+  return (
+    error instanceof CodexSecurityError &&
+    error.cause instanceof NonCanonicalManifestError
+  );
+}
 
 export async function runWorkbench(
   options: Omit<WorkbenchCommandOptions, "python"> & { python?: string },

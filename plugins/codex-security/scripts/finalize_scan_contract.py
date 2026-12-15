@@ -3105,6 +3105,7 @@ class PreparedScanFinalization(NamedTuple):
     findings: dict[str, Any]
     coverage: dict[str, Any]
     was_sealed: bool
+    input_seal_digest: str | None
     report_markdown_bytes: bytes
     warnings: list[str]
 
@@ -3130,15 +3131,19 @@ def _prepare_scan_finalization(
     warnings: list[str] = []
     scan_dir = _require_scan_directory(scan_dir)
     schema_dir = schema_dir or Path(__file__).resolve().parent.parent / "schemas"
-    manifest = (
-        copy.deepcopy(draft_documents[0])
+    manifest, raw = (
+        (copy.deepcopy(draft_documents[0]), None)
         if draft_documents is not None
-        else _read_scan_local_json(scan_dir, "scan-manifest.json", "scan-manifest.json")
+        else _read_scan_local_json_bytes(scan_dir, "scan-manifest.json", "scan-manifest.json")
     )
     scan = _require_dict(manifest, "scan", "manifest")
     if scan.get("artifacts") == []:
         del scan["artifacts"]
     was_sealed = manifest_is_sealed(scan)
+    input_seal_digest = (
+        f"sha256:{hashlib.sha256(raw).hexdigest()}" if was_sealed and raw is not None else None
+    )
+    del raw
     if (
         not was_sealed
         and "review" not in scan
@@ -3303,6 +3308,7 @@ def _prepare_scan_finalization(
         findings=findings,
         coverage=coverage,
         was_sealed=was_sealed,
+        input_seal_digest=input_seal_digest,
         report_markdown_bytes=report_markdown_bytes,
         warnings=warnings,
     )
