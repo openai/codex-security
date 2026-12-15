@@ -8,7 +8,7 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { basename, join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { homedir } from "node:os";
 import { startMcpClient } from "../../../plugins/codex-security/mcp-app/tests/support/mcp-client.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
@@ -472,40 +472,27 @@ args = ["--yes", "@openai/codex-security", "--mcp"]
     expect(await readFile(external, "utf8")).toBe("{}");
   });
 
-  test.each(["amp", "codex"])(
-    "preserves invalid UTF-8 settings during %s registration",
-    async (agent) => {
-      await using temp = await scopedTemporaryDirectory("mcp-encoding-");
-      const { env, home, run } = await isolatedCli(temp.path);
-      const amp = agent === "amp";
-      const directory = amp ? join(home, ".config", "amp") : env.CODEX_HOME;
-      await mkdir(directory, { recursive: true });
-      const file = join(directory, amp ? "settings.json" : "config.toml");
-      const original = Buffer.from(
-        amp ? '{"label":"café"}' : 'label = "café"',
-        "latin1",
-      );
-      await writeFile(file, original);
-      const result = await run("mcp", "add", "--agent=" + agent);
-      expect(result.status, result.stderr).toBe(2);
-      expect(result.stderr).toContain("UTF-8");
-      expect(await readFile(file)).toEqual(original);
-    },
-  );
-
-  test.each(["mcp_servers", "mcp_servers.codex-security"])(
-    "Codex registration does not overwrite a non-table %s",
-    async (key) => {
+  test.each([
+    ["amp", '{"label":"café"}', "UTF-8"],
+    ["codex", 'label = "café"', "UTF-8"],
+    ["codex", "mcp_servers = 2026-01-01", "Invalid Codex MCP"],
+    ["codex", "mcp_servers.codex-security = 2026-01-01", "Invalid Codex MCP"],
+  ])(
+    "%s refuses to overwrite invalid settings (%s)",
+    async (agent, text, message) => {
       await using temp = await scopedTemporaryDirectory("mcp-invalid-");
       const { env, run } = await isolatedCli(temp.path);
-      await mkdir(env.CODEX_HOME);
-      const config = join(env.CODEX_HOME, "config.toml");
-      const original = `${key} = 2026-01-01\n`;
+      const config =
+        agent === "amp"
+          ? join(env.HOME, ".config", "amp", "settings.json")
+          : join(env.CODEX_HOME, "config.toml");
+      await mkdir(dirname(config), { recursive: true });
+      const original = Buffer.from(text, "latin1");
       await writeFile(config, original);
-      const result = await run("mcp", "add", "--agent=codex");
+      const result = await run("mcp", "add", "--agent=" + agent);
       expect(result.status, result.stderr).toBe(2);
-      expect(result.stderr).toContain("Invalid Codex MCP");
-      expect(await readFile(config, "utf8")).toBe(original);
+      expect(result.stderr).toContain(message);
+      expect(await readFile(config)).toEqual(original);
     },
   );
 
