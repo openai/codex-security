@@ -98,6 +98,7 @@
 - update fflate to 0.8.4 and tokenx to 2.3.0 ([#3824](https://github.com/openai/codex-security/pull/3824))
 - update taiki-e/install-action to v2.90.16 ([#3649](https://github.com/openai/codex-security/pull/3649))
 - resume Guardian uploads after a repository rename ([#2413](https://github.com/openai/codex-security/pull/2413))
+- clarify scan output, token limits and configuration across tools ([#3027](https://github.com/openai/codex-security/pull/3027))
 
 </details>
 
