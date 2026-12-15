@@ -17,6 +17,7 @@ import {
 import {
   githubClient,
   importedAlert,
+  secondaryRateLimit,
 } from "./support/github-import-fixtures.js";
 import { nodeCommand } from "./support/shell.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
@@ -156,6 +157,12 @@ test.each([
     await expect(request).rejects.not.toThrow("SYNTHETIC_GITHUB_TOKEN");
   },
 );
+
+test("recognizes secondary rate limits with primary requests remaining", async () => {
+  await expect(
+    collect(() => secondaryRateLimit({ "x-ratelimit-remaining": "42" })),
+  ).rejects.toThrow("rate limited");
+});
 
 test("preserves unclassified HTTP and transport error messages", async () => {
   const message = "Connection failed: token=SYNTHETIC_DIAGNOSTIC_VALUE";

@@ -72,6 +72,16 @@
 - explain Deep Scan cost-limit disk output in dry runs ([#3609](https://github.com/openai/codex-security/pull/3609))
 - ignore repository paths inside POSIX shell comments ([#3722](https://github.com/openai/codex-security/pull/3722))
 - recognize mixed-case shell flags around -c ([#3774](https://github.com/openai/codex-security/pull/3774))
+- preserve malformed configuration files during settings updates ([#3809](https://github.com/openai/codex-security/pull/3809))
+- escape terminal controls in false-positive results ([#3796](https://github.com/openai/codex-security/pull/3796))
+- include scope limitations in SARIF for stopped scans ([#3791](https://github.com/openai/codex-security/pull/3791))
+- refund discovery runs interrupted by a CLI shutdown on resume ([#3803](https://github.com/openai/codex-security/pull/3803))
+- avoid duplicate task IDs across GitHub repository pages ([#3810](https://github.com/openai/codex-security/pull/3810))
+- keep rubric and knowledge document order in severity classification ([#3805](https://github.com/openai/codex-security/pull/3805))
+- recognize hyphenated instance slugs named in a finding ([#3808](https://github.com/openai/codex-security/pull/3808))
+- preserve precision when ordering scan activity ([#3393](https://github.com/openai/codex-security/pull/3393))
+- recognize GitHub secondary rate limits without retry headers ([#3813](https://github.com/openai/codex-security/pull/3813))
+- join DOCX text across deleted paragraph marks ([#3812](https://github.com/openai/codex-security/pull/3812))
 
 </details>
 
