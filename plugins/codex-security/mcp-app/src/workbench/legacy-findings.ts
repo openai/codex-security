@@ -1,6 +1,7 @@
 import { usesScanAdmissions } from "./database";
 import { hash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
 import { contractJson } from "../contract-json";
 import {
   prepareScanFinalization,
@@ -14,6 +15,7 @@ import {
   verifyManifestBinding,
 } from "./completion-binding";
 import { resolveScanId } from "./scan-thread";
+import { occurrenceFields } from "./findings";
 
 type Access = {
   authorize?: (id: string) => void;
@@ -89,26 +91,10 @@ export async function backfillLegacyDetails(
     prepared.findings.findings.map((f) => [f.occurrenceId, f]),
   );
   const updates = [];
-  for (const [
-    occurrence,
-    findingId,
-    title,
-    summary,
-    severity,
-    confidence,
-    remediation,
-  ] of legacy) {
+  for (const fields of legacy) {
+    const occurrence = fields[0];
     const f = findings.get(occurrence);
-    if (
-      !f ||
-      f.findingId !== findingId ||
-      f.title !== title ||
-      f.summary !== summary ||
-      f.severity.level !== severity ||
-      f.confidence.level !== confidence ||
-      f.remediation !== remediation
-    )
-      continue;
+    if (!f || !isDeepStrictEqual(occurrenceFields(f), fields)) continue;
     updates.push({ occurrence, details: contractJson(f) });
   }
 

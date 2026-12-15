@@ -2,13 +2,13 @@ import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
 import { parseJson } from "../helpers/json";
 import { isRecord } from "../record";
-import { requireContinuation } from "./deep-coordinator";
+import { deepClaimError, requireOrchestrator } from "./deep-coordinator";
 import { timestamp, upsert } from "./deep-workers";
 import { repositoryScope } from "./repository-scope";
 import { saved } from "./running-scan";
 import { targetBinding } from "./workspace-setup";
 import { inspectTarget, deepSetup, optionalText } from "./setup-inspection";
-import { requireModelOwner, scanOwner } from "./scan-owner";
+import { requireClaim, requireModelOwner, scanOwner } from "./scan-owner";
 
 const text = z.string().optional();
 export const begin = z.strictObject({
@@ -97,23 +97,18 @@ export function beginRegistered(
   }
   requireModelOwner(scan, modelThreadId);
   const now = timestamp();
-  if (
+  const adopting =
     row.mode === "deep" &&
     row.status === "running" &&
     (row.cli || thread === caller) &&
     owner === null &&
     workspace === null &&
-    row.handoff_status === "delivered"
-  ) {
-    requireContinuation(row.handoff_status, claim, request.claimToken);
-    if (
-      thread !== caller &&
-      claim === null &&
-      !(modelThreadId === undefined && thread === null)
-    )
-      throw new Error(
-        "A scan can only be orchestrated from its owning Codex thread.",
-      );
+    row.handoff_status === "delivered";
+  if (!adopting) requireOrchestrator(caller, owner || workspace);
+  requireClaim(scan, request.claimToken, deepClaimError);
+  if (adopting) {
+    if (claim === null && (modelThreadId !== undefined || thread !== null))
+      requireOrchestrator(caller, thread);
     // Only a registered scan may claim a workspace shared by historical scans.
     if (row.cli)
       db.prepare(
@@ -122,12 +117,6 @@ export function beginRegistered(
     db.prepare(
       "UPDATE scans SET deep_scan_owner_thread_id=?,updated_at=? WHERE id=?",
     ).run(caller, now, scanId);
-  } else {
-    if ((owner || workspace) !== caller)
-      throw new Error(
-        "A scan can only be orchestrated from its owning Codex thread.",
-      );
-    requireContinuation(row.handoff_status, claim, request.claimToken);
   }
   if (row.mode !== "deep")
     throw new Error("Deep Scan orchestration requires a scan in deep mode.");

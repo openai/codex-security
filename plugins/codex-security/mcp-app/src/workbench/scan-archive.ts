@@ -299,31 +299,22 @@ export function archiveTransaction<T>(
     if (previous) relocate(db, String(previous.id), dir, sibling, now);
     return sibling;
   }
-  db.exec("BEGIN IMMEDIATE");
-  try {
+  function restore() {
+    undoResume?.();
+    if (moved) {
+      if (lstatSync(dir, { throwIfNoEntry: false })) rmdirSync(dir);
+      renameSync(moved, dir);
+    }
+  }
+  function submit() {
     const result = register(archive);
     if (resume) {
       confirmChange();
       undoResume = registerResumeIdentity(db, dir, resume);
     }
-    db.exec("COMMIT");
     return result;
-  } catch (error) {
-    try {
-      undoResume?.();
-      if (moved) {
-        if (lstatSync(dir, { throwIfNoEntry: false })) rmdirSync(dir);
-        renameSync(moved, dir);
-      }
-    } finally {
-      try {
-        db.exec("ROLLBACK");
-      } catch {
-        /* SQLite can roll back after a storage failure. */
-      }
-    }
-    throw error;
   }
+  return transaction(db, "BEGIN IMMEDIATE", submit, restore);
 }
 
 export function restoreArchive(db: DatabaseSync, args: RestoreArchive) {
