@@ -1195,15 +1195,19 @@ test.each([
 ] as const)(
   "Deep workers inherit the %s %s endpoint across %s with %s auth",
   async (selection, provider, command, auth) => {
+    // Let the parent clean up after Windows releases the worker's handles.
+    const probeRoot = "CODEX_SECURITY_XAI_PROBE_ROOT";
     if (
       provider === "xai" &&
       runTestInSubprocess(
         import.meta.path,
         `Deep workers inherit the ${selection} ${provider} endpoint across ${command} with ${auth} auth`,
+        { [probeRoot]: await temporaryDirectory() },
       )
     )
       return;
-    const root = await temporaryDirectory();
+    const root =
+      provider === "xai" ? process.env[probeRoot]! : await temporaryDirectory();
     const repository = join(root, "repository");
     const scan = join(root, "scan");
     await mkdir(repository);
