@@ -331,6 +331,7 @@ function integrationGroups(
     .command("doctor", {
       description:
         "Check whether this CLI starts its MCP server and lists tools. To test the registered launcher, connect from your client.",
+      options: z.object({}),
       run: async () => JSON.parse(await builtin(["mcp", "doctor", "--json"])),
     })
     .command("add", {
@@ -464,11 +465,15 @@ export function completeCli(
       args,
       commandIndex,
     );
-    formats = cliOutputFormats(
-      dependencyReport,
-      commandPath,
-      supportsJsonOutput(commandPath, args),
-    );
+    // Schema and manifest output can use Markdown even for scan commands.
+    if (
+      !args.some((arg) => ["--schema", "--llms", "--llms-full"].includes(arg))
+    )
+      formats = cliOutputFormats(
+        dependencyReport,
+        commandPath,
+        supportsJsonOutput(commandPath, args),
+      );
   }
   const candidates = Completions.complete(
     commands,

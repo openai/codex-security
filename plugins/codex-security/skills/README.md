@@ -27,6 +27,14 @@ With the plugin enabled, ask Codex to "check my uncommitted changes for security
 - [validation](validation/SKILL.md) checks whether a suspected vulnerability is supported by code evidence or an authorized reproduction.
 - [attack-path-analysis](attack-path-analysis/SKILL.md) traces how an attacker could trigger the bug and what they'd gain.
 
+## Reviewing encryption and PQC readiness
+
+Use [Encryption and PQC Audit](encryption-pqc-audit/SKILL.md) for a focused Standard scan. The workbench accepts a repository or one directory. An SDK scan can supply a list of files. Verified vulnerabilities affecting encryption, keys or credentials appear in Findings and `findings.json`. The separate PQC report covers migration work, key management, policy decisions and missing evidence. Ask for a general security review with PQC readiness to include other vulnerability classes.
+
+> Use $codex-security:encryption-pqc-audit on services/records. Save verified vulnerabilities in Findings and give leadership a separate post-quantum migration plan.
+
+You can also review a saved configuration or handshake without starting a scan. The skill explains what the supplied evidence establishes and leaves deployment gaps open. Neither workflow changes the target or collects live traffic.
+
 ## Optimizing a container image
 
 Select [Optimize Container Image](optimize-container/SKILL.md) explicitly.

@@ -5,6 +5,7 @@ can use it in Codex, run scans from a terminal, or build security workflows with
 the `@openai/codex-security` TypeScript SDK.
 
 - **In Codex:** [choose a security workflow](docs/agent-workflows.md).
+- [Review encryption and post-quantum migration needs](plugins/codex-security/skills/README.md#reviewing-encryption-and-pqc-readiness).
 - [Try the experimental container optimization skill](plugins/codex-security/skills/README.md#optimizing-a-container-image).
 - **In a terminal:** [install the CLI and scan your repository](#quick-start).
 - **In CI or your own tools:** use the [TypeScript SDK](#typescript-sdk) or
@@ -235,6 +236,7 @@ For OpenRouter and Fireworks AI, set the provider's API key and
 - [Imported finding identity and evidence](docs/scanner-imports/schema-guide.md)
 - [Project configuration](docs/project-configuration.md)
 - [Validation providers](docs/validation-providers.md)
+- [Tenzai validation](docs/tenzai-validation.md)
 - [Examples](examples/README.md)
 
 To report a vulnerability privately, follow the [security policy](SECURITY.md).

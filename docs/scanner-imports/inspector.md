@@ -105,7 +105,8 @@ Code findings expose detector information, CWEs, and the reported source line
 range. When those fields exceed Cloud limits, you can read them in
 `evidence.source_data.finding`. Package findings use the primary vulnerability ID as their advisory
 and keep dependency versions. Their evidence URL opens the advisory supplied by
-Inspector when available. The finding ARN identifies the occurrence in AWS.
+Inspector when available. A malformed `sourceUrl` excludes that package finding.
+The finding ARN identifies the occurrence in AWS.
 Related vulnerability IDs remain available in
 `evidence.source_data.finding.packageVulnerabilityDetails.relatedVulnerabilities`.
 [AWS code findings](https://docs.aws.amazon.com/inspector/v2/APIReference/API_CodeVulnerabilityDetails.html) · [AWS package findings](https://docs.aws.amazon.com/inspector/v2/APIReference/API_PackageVulnerabilityDetails.html)

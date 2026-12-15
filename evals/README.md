@@ -7,6 +7,7 @@ Start with the [deterministic triage checks](triage-finding/README.md#check-the-
 - [Triage finding](triage-finding/README.md) tests supported inputs, OSS calibration cases, and SastBench. It has its own package and lockfile.
 - [Secret discovery](secret-discovery/README.md) checks whether the core audit finds synthetic credentials in source and includes them in its final findings.
 - [Standard time budget](standard-time-budget/README.md) compares Standard scans with and without an advisory time allowance using synthetic vulnerabilities and safe controls.
+- [Encryption and PQC audit](encryption-pqc-audit/README.md) compares paired synthetic cases for cryptographic settings, saved protocol evidence, key lifecycle and migration risk. It explains how to measure the value of the additional audit.
 - [Workflow routing](workflow-routing/README.md) tests whether natural-language requests load the appropriate repository-installed skill. It stops before the skill runs.
 - [Skill review fixtures](check-skills/README.md) test pre-install decisions for individual skill files and bundles, including cross-file behavior.
 

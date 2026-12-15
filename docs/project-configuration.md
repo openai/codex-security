@@ -1,8 +1,9 @@
 # Project configuration
 
-Save reusable scan settings in a YAML or JSON file. Select it with `-c FILE`
+Save reusable scan settings in a UTF-8 YAML or JSON file. The CLI and SDK
+reject invalid UTF-8 before applying settings. Select the file with `-c FILE`
 (or `--config FILE`) on `scan`, `bulk-scan`, `scan-components`, or `info`.
-Scan commands take their own target arguments; `info` needs no target.
+Scan commands take their own target arguments. `info` needs no target.
 
 **Choose a file you trust.** Native Codex settings in the file can start MCP
 servers and select where model requests go. In CI, keep the configuration in an
@@ -115,16 +116,14 @@ either flag to investigate several functions.
 ## Standard scans and change reviews in the plugin
 
 Select the project file explicitly in setup or when asking Codex to start a scan.
-The corresponding tool input is `projectConfigPath`. Standard scans and change
-reviews accept `scan.validation` and, optionally, `scan.mode: standard`. Any
-other setting, including path exclusions, causes an error before the scan starts.
+The tool input is `projectConfigPath`. These modes accept only `scan.validation`
+and optional `scan.mode: standard`. Unsupported settings such as path exclusions
+fail before analysis.
 
-Setup inspection returns the provider name in `setup.validationProvider`. Saving
-setup or starting a conversational scan stores the selection before analysis
-begins. Rejoining uses those saved settings. If you enabled sharing local
-validation text and select a file again when rejoining, it must confirm the
-same permission and destination. See [validation providers](validation-providers.md)
-for recovery after a conflict.
+Setup shows the provider in `setup.validationProvider`. Saving setup or starting
+a scan records the selection. If you share local validation text and select a
+file again when [rejoining a scan](validation-providers.md#start-a-scan), it
+must confirm the same permission and destination.
 
 ## Desktop and conversational Deep Scans
 
@@ -158,8 +157,8 @@ built-in defaults. The per-user file remains
 not change that per-user file or unrelated scans. The plugin does not discover or
 activate repository configuration automatically.
 
-Plugin scans run the configured validation provider on the host after sealing
-when the project file is explicitly selected.
+Plugin scans support AWS Continuum after sealing. Explicitly select a project
+file with `scan.validation.provider: continuum` to enable it.
 
 This integration supports `scan.mode: deep`, `scan.max_time_minutes`,
 `scan.validation`, and all `scan.deep` fields listed below. Other configured fields, including `codex`,
@@ -204,7 +203,7 @@ when `$CODEX_HOME` is unset.
 | `scan.knowledge_base`          | Context files or directories                                                         | Empty list                         |
 | `scan.instructions_file`       | Additional scan instructions                                                         | Unset                              |
 | `scan.validation_file`         | Custom validation instructions; incompatible with active deep mode                   | Built-in validation                |
-| `scan.validation.provider`     | Host-side follow-up provider; `--validate=NAME` can override its name                | Static Codex validation            |
+| `scan.validation.provider`     | Default for `validate --scan` and `scan --validate`                                  | None                               |
 | `scan.owner_suggestions`       | Generate an owner-suggestions report after a committed Git scan                      | `false`                            |
 | `scan.deep`                    | Deep discovery settings shown below                                                  | Existing deep defaults             |
 | `codex`                        | Native Codex settings and profiles                                                   | Existing isolated configuration    |
@@ -220,22 +219,15 @@ plugin or Python selection remain explicit CLI/SDK inputs.
 
 ### Validation provider settings
 
-Select a host-side provider in the trusted project file, then use
-`codex-security scan . --validate -c codex-security.yaml`:
+Configure [one or both providers](validation-providers.md#choose-the-destination).
+On `validate --scan`, `--provider` overrides the optional default.
+On `scan`, `--provider` selects inference and `--validate=continuum` selects
+validation. Bare `--validate` uses Codex if `scan.validation` is absent.
 
-```yaml
-scan:
-  validation:
-    provider: continuum
-    continuum:
-      environment_id: example
-      aws_region: us-east-1
-      aws_profile: my-profile
-      wait_minutes: 45
-```
-
-All keys below belong to `scan.validation.continuum`. Schema validation does not
-insert defaults; the adapter and AWS CLI apply them at runtime.
+- [Tenzai settings](tenzai-validation.md#choose-a-target) live under
+  `scan.validation.tenzai`. Paid Tests always require `-c FILE` and open IDs.
+- `scan.validation.continuum` uses these runtime defaults. Omitting IDs
+  submits all open findings to Continuum.
 
 | Key                        | Meaning                                                | Default                                           |
 | -------------------------- | ------------------------------------------------------ | ------------------------------------------------- |
@@ -246,32 +238,19 @@ insert defaults; the adapter and AWS CLI apply them at runtime.
 | `wait_minutes`             | Shared polling deadline; positive, at most 240 minutes | 45                                                |
 | `console_base_url`         | Continuum console root used to construct issue links   | `https://REGION.console.aws.amazon.com/continuum` |
 
-Issue links use the Region from the AWS issue ARN.
+Issue links use the Region from the AWS issue ARN. By default, local validation
+text stays on the host. Set `include_local_validation: true` (SDK
+`includeLocalValidation` on `ContinuumValidationProvider`) to append
+`validation.method` and `validation.summary` to each finding's description.
+AWS stores the text verbatim, including any secrets.
+[Review the full export](validation-providers.md#review-a-saved-scan-before-sending)
+before sending it.
 
-By default, local validation text stays on the host. Set
-`include_local_validation: true` in the selected project file to append each
-finding's `validation.method` and `validation.summary` to the descriptions sent
-to AWS. SDK callers can use `includeLocalValidation` on
-`ContinuumValidationProvider`. AWS stores the text verbatim, including any
-secrets.
-
-To review the text before sending it, run the CLI scan without `--validate` and
-inspect each occurrence's full fields with
-`codex-security export --scan SCAN_ID --export-format json --output -`;
-`scans show` can shorten them. Pass selected occurrence IDs to `validate --scan`.
-Omitting IDs selects all open findings. Plugin scans submit automatically when a
-provider is configured in the explicitly selected project file.
-
-Changing this setting can create a new AWS finding. Unacknowledged requests
-retain the submitted text in private host state until a receipt is saved.
-The adapter rejects descriptions over 65,536 characters or documents over 256 KiB
-before saving the request. See the [AWS document limits](https://docs.aws.amazon.com/continuum/latest/APIReference/API_CreateCodeFinding.html)
-and [field limits](https://docs.aws.amazon.com/continuum/latest/APIReference/API_FindingVulnerability.html).
-
-`--validate=NAME` overrides the provider name, not its settings. Without a
-configured provider, bare `--validate` keeps the existing Codex validation.
-The inference provider selected by `--provider` is separate. See
-[validation providers](validation-providers.md) for requirements and outputs.
+Changing this setting can create a new AWS finding. Private host state
+retains submitted text until acknowledgment. Codex rejects descriptions over
+[65,536 characters](https://docs.aws.amazon.com/continuum/latest/APIReference/API_FindingVulnerability.html)
+or documents over [256 KiB](https://docs.aws.amazon.com/continuum/latest/APIReference/API_CreateCodeFinding.html)
+before saving a request.
 
 ## SDK and CLI contract
 
@@ -292,7 +271,7 @@ The resolver maps file keys to the existing SDK options:
 | `scan.knowledge_base`                     | `knowledgeBasePaths`                  | `--knowledge-base`                                   |
 | `scan.instructions_file`                  | `scanPromptFile`                      | `--scan-prompt-file`                                 |
 | `scan.validation_file`                    | `validationPromptFile`                | `--validation-prompt-file`                           |
-| `scan.validation`                         | `validationProvider`                  | `--validate=NAME` overrides the provider name        |
+| `scan.validation`                         | `validationProvider`                  | `scan --validate=NAME` or `validate --provider NAME` |
 | `scan.owner_suggestions`                  | `ownerSuggestions`                    | `--owner-suggestions`                                |
 | `scan.deep.workers`                       | `workers`                             | `--workers`                                          |
 | `scan.deep.subagents_per_worker`          | `subagents`                           | `--subagents`                                        |

@@ -84,7 +84,7 @@ export const ProjectConfigInputSchema = z.strictObject({
         "File containing custom validation instructions, relative to the project file. Not supported in Deep mode.",
       ),
       validation: ValidationProviderSettingsSchema.optional().describe(
-        "Optional host-side follow-up validation provider. Omit to use Codex static validation.",
+        "Host-side validation settings. Configure one or both providers. Omit provider to require an explicit choice for external validation.",
       ),
       deep: z
         .strictObject({
