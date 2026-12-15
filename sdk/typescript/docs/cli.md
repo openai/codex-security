@@ -473,40 +473,22 @@ model before starting a scan.
 
 ### Hugging Face compatibility
 
-Combine [Hugging Face’s profile and provider settings](https://huggingface.co/docs/inference-providers/integrations/codex)
-in `$CODEX_HOME/huggingface.config.toml`. Put `model`, `model_provider` and
-`web_search = "disabled"` above `[model_providers.huggingface]`. Choose a model
-that streams tool calls and export `HF_TOKEN` with Inference Providers permission.
+Hugging Face’s [Responses schema](https://github.com/huggingface/responses.js/blob/0e3e84c469a9f59ad16e2eb3a0d6f1c4de637a7b/src/schemas.ts#L219-L232)
+accepts `function` and remote `mcp` tools. If the route rejects Codex’s namespaced
+scan-completion tool, [CLIProxyAPI v8.1.18](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.18)
+can translate it. **The gateway forwards source code to Hugging Face.** Testing
+covered Standard scans with a synthetic upstream only.
 
-```bash
-codex-security scan . --codex "profile='huggingface'" --auth api-key --dry-run --json
-```
+Use the private [gateway configuration and startup command](#cliproxyapi-gateway)
+above. Rename `xai` under `api-keys` to `openai-compatibility`,
+use `https://router.huggingface.co/v1` as its `base-url`, and supply a streaming
+tool-capable model ID and a Hub token with Inference Providers permission.
+Use a separate `oauth.auth-dir`.
 
-Check `model`, `modelProvider` (`huggingface`) and `authentication.source` (`HF_TOKEN`)
-before removing `--dry-run`. If the route rejects namespaced tools,
-[CLIProxyAPI v8.1.18](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.18)
-can translate them. The gateway still forwards your code to Hugging Face.
-Use the same model ID and save this YAML outside the checkout, readable only by the gateway user.
-
-```yaml
-config-version: 8
-server: { host: "127.0.0.1", port: 8317 }
-access: { api-keys: ["<gateway-client-key>"] }
-api-keys:
-  openai-compatibility:
-    - name: huggingface
-      base-url: "https://router.huggingface.co/v1"
-      models: [{ name: "<model-id>" }]
-      keys: [{ api-key: "<hub-token>" }]
-oauth: { auth-dir: "~/.cli-proxy-api-huggingface" }
-```
-
-Run `cli-proxy-api -config /path/to/private/config.yaml -local-model` on the scan host.
-Set `base_url = "http://127.0.0.1:8317/v1"` and `env_key = "GATEWAY_API_KEY"` in
-the provider table. Unset `HF_TOKEN` in the scan shell, export the gateway client key
-as `GATEWAY_API_KEY` and confirm the new `authentication.source` in a dry run.
-
-Gateway testing covered Standard scans against a synthetic upstream only.
+In the [Responses profile](#runtime-configuration-and-worker-limits), use that
+model ID, set `base_url = "http://127.0.0.1:8317/v1"` and disable `web_search`.
+In the scan shell, unset `HF_TOKEN` and export only the gateway client key as
+`GATEWAY_API_KEY`. Check the model, provider and key source with the profile dry run.
 
 ### Amazon Bedrock
 
