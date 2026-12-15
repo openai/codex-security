@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { hash } from "node:crypto";
 import {
   chmodSync,
   lstatSync,
@@ -53,10 +53,14 @@ const invalid =
   "The archived scan must be a previous sibling of the scan directory.";
 
 function shortPrefix(path: string) {
+  return `.previous-${hash("sha256", basename(path))}-`;
+}
+
+function previousSibling(dir: string, sibling: string) {
   return (
-    ".previous-" +
-    createHash("sha256").update(basename(path)).digest("hex").slice(0, 16) +
-    "-"
+    dirname(sibling) === dirname(dir) &&
+    (sibling.startsWith(dir + ".previous-") ||
+      basename(sibling).startsWith(shortPrefix(dir)))
   );
 }
 
@@ -190,14 +194,7 @@ export function archiveTransaction<T>(
     let sibling = args.archivedScanDir;
     if (sibling !== undefined) {
       requireScanDirectory(sibling);
-      if (
-        !archiveExisting ||
-        dirname(sibling) !== dirname(dir) ||
-        !(
-          sibling.startsWith(dir + ".previous-") ||
-          basename(sibling).startsWith(shortPrefix(dir))
-        )
-      )
+      if (!archiveExisting || !previousSibling(dir, sibling))
         throw new Error(invalid);
     }
     const previous = owner(db, dir);
@@ -287,11 +284,7 @@ export function restoreArchive(db: DatabaseSync, args: RestoreArchive) {
     if (owner(db, scanDir)?.id !== args.previousScanId)
       return { ...result, disposition: "ownership-changed" };
     requireScanDirectory(args.archivedScanDir);
-    if (
-      scanDir !== args.scanDir ||
-      dirname(archivedScanDir) !== dirname(scanDir) ||
-      !archivedScanDir.startsWith(scanDir + ".previous-")
-    )
+    if (scanDir !== args.scanDir || !previousSibling(scanDir, archivedScanDir))
       throw new Error(invalid);
     protectArchivePaths(db, scanDir, archivedScanDir, args.configuredState);
     if (lstatSync(scanDir, { throwIfNoEntry: false }))

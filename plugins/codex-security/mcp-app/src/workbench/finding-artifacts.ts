@@ -53,19 +53,58 @@ function readPatch(file: File, expectedDigest: string) {
   const buffer = Buffer.allocUnsafe(64 * 1024);
   const preview = Buffer.allocUnsafe(previewBytes);
   let size = 0;
-  let additions = 0,
-    deletions = 0,
-    files = 0,
-    oldHeaders = 0,
-    newHeaders = 0;
-  let prefix = "";
+  const edits = { additions: 0, deletions: 0, fileCount: 0 };
+  const bare = { ...edits };
+  let oldHeaders = 0,
+    newHeaders = 0,
+    remaining = 0;
+  let pending = false,
+    gitHeader = false,
+    indexed = false;
+  let prefix = "",
+    tail = "";
   function finishLine() {
-    if (prefix.startsWith("diff --git ")) files++;
-    else if (prefix.startsWith("+++ ")) newHeaders++;
-    else if (prefix.startsWith("--- ")) oldHeaders++;
-    else if (prefix.startsWith("+")) additions++;
-    else if (prefix.startsWith("-")) deletions++;
-    prefix = "";
+    const side =
+      prefix[0] === "+" ? "additions" : prefix[0] === "-" ? "deletions" : null;
+    const hunk = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(prefix);
+    if (prefix.startsWith("diff --git ")) {
+      bare.fileCount++;
+      pending = gitHeader = true;
+      indexed = false;
+      remaining = 0;
+    } else if (remaining > 0) {
+      if (side) edits[side]++;
+      if (!prefix.startsWith("\\ ")) remaining -= side ? 1 : 2;
+    } else if ((pending || edits.fileCount) && hunk) {
+      if (pending) edits.fileCount++;
+      pending = gitHeader = false;
+      remaining = Number(hunk[1] ?? 1) + Number(hunk[2] ?? 1);
+    } else if (prefix.startsWith("--- ")) {
+      oldHeaders++;
+      if (!gitHeader) pending = true;
+    } else if (prefix.startsWith("+++ ")) newHeaders++;
+    else if (gitHeader && prefix.startsWith("index ")) indexed = true;
+    else if (
+      gitHeader &&
+      (/^(?:new (?:file )?mode |deleted file mode |rename (?:from|old) |copy from |GIT binary patch\r?$)/.test(
+        prefix,
+      ) ||
+        (indexed &&
+          /^(?:Binary files|Files) /.test(prefix) &&
+          / differ\r?$/.test(tail)))
+    ) {
+      if (pending) edits.fileCount++;
+      pending = false;
+    } else if (
+      !gitHeader ||
+      !/^(?:old mode |(?:dis)?similarity index |rename (?:to|new) |copy to )/.test(
+        prefix,
+      )
+    ) {
+      gitHeader = false;
+      if (side) bare[side]++;
+    }
+    prefix = tail = "";
   }
   for (;;) {
     const bytes = file.read(buffer);
@@ -74,7 +113,7 @@ function readPatch(file: File, expectedDigest: string) {
     size += bytes.length;
     if (size > before.size) return;
     digest.update(bytes);
-    // Only the first 11 bytes classify a line. A prefix can span reads.
+    // Keep only the header (including four line numbers) and binary marker.
     let offset = 0;
     while (offset < bytes.length) {
       const end = bytes.indexOf(10, offset);
@@ -82,8 +121,12 @@ function readPatch(file: File, expectedDigest: string) {
       prefix += bytes.toString(
         "latin1",
         offset,
-        Math.min(stop, offset + 11 - prefix.length),
+        Math.min(stop, offset + 96 - prefix.length),
       );
+      if (indexed && gitHeader)
+        tail = (
+          tail + bytes.toString("latin1", Math.max(offset, stop - 8), stop)
+        ).slice(-8);
       if (end < 0) break;
       finishLine();
       offset = end + 1;
@@ -105,9 +148,12 @@ function readPatch(file: File, expectedDigest: string) {
   return {
     patch: previewTruncated ? text + "\n... patch preview truncated ..." : text,
     patchStats: {
-      additions,
-      deletions,
-      fileCount: files || Math.min(oldHeaders, newHeaders),
+      ...(edits.fileCount
+        ? edits
+        : {
+            ...bare,
+            fileCount: bare.fileCount || Math.min(oldHeaders, newHeaders),
+          }),
       previewTruncated,
     },
   };

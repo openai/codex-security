@@ -103,7 +103,12 @@ export async function resumeCliScan(
     );
   }
   if (!digest || alive() !== null || version() !== before) return defer;
-  if (digest !== scan.target_snapshot_digest) return unavailable(changed);
+  if (
+    digest !== scan.target_snapshot_digest ||
+    (inspected.git("rev-parse", "--verify", "HEAD") ?? "unversioned") !==
+      revision
+  )
+    return unavailable(changed);
   let recipe: unknown;
   try {
     recipe = parseJson(String(scan.recipe_json));

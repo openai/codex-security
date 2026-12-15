@@ -2,7 +2,9 @@ import { parse as parseToml } from "smol-toml";
 import { DEEP_SCAN_SETTINGS } from "../deep-scan-settings";
 import { isRecord } from "../record";
 import { worktreeContentDigest } from "./checkout-digest";
-import { spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { createInterface } from "node:readline";
+import { spawn, spawnSync } from "node:child_process";
 import { readFileSync, statSync } from "node:fs";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -55,10 +57,10 @@ function gitReader(path: string, git: string) {
     );
     if (output.error) throw output.error;
     if (output.status !== 0) return null;
-    // Subjects and commit bodies may contain arbitrary bytes. Paths and refs
+    // Subjects may contain arbitrary bytes. Paths and refs
     // must survive a round trip through argv.
     const value = new TextDecoder("utf-8", {
-      fatal: args[0] !== "log" && args[0] !== "cat-file",
+      fatal: args[0] !== "log",
       ignoreBOM: true,
     }).decode(output.stdout);
     return value.replace(/\n$/u, "") || null;
@@ -146,7 +148,34 @@ export function commitResolver(git: ReturnType<typeof gitReader>) {
   };
 }
 
-function diffTarget(args: Setup, git: ReturnType<typeof gitReader>) {
+// Read the raw parent even in shallow clones. Drain the message without
+// retaining it, and check Git's exit status before trusting the header.
+async function firstParent(path: string, git: string, head: string) {
+  const child = spawn(git, ["-C", path, "cat-file", "-p", head], {
+    env: offlineGitEnvironment(),
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  const closed = once(child, "close");
+  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  let parent: string | undefined;
+  function readHeader(line: string) {
+    if (line && !line.startsWith("parent ")) return;
+    if (line) parent = line.slice(7);
+    lines.off("line", readHeader);
+    lines.close();
+    child.stdout.resume();
+  }
+  lines.on("line", readHeader);
+  const [status] = await closed;
+  if (status !== 0)
+    throw new Error(`Commit is not available in the local checkout: ${head}`);
+  return parent;
+}
+
+async function diffTarget(
+  args: Setup,
+  { git, target, tools }: NonNullable<ReturnType<typeof inspectTarget>>,
+) {
   const resolve = commitResolver(git);
   const kind = args.diffTargetKind;
   if (kind === "range") {
@@ -163,17 +192,7 @@ function diffTarget(args: Setup, git: ReturnType<typeof gitReader>) {
       "Choose which Git changes to review before starting a diff scan.",
     );
   const headRevision = resolve(args.diffHeadRevision, "Commit");
-  const commit = git("cat-file", "-p", headRevision);
-  if (!commit)
-    throw new Error(
-      `Commit is not available in the local checkout: ${headRevision}`,
-    );
-  // Read the first parent from the object itself, including in shallow clones.
-  const parent = commit
-    .split("\n\n", 1)[0]
-    .split("\n")
-    .find((line) => line.startsWith("parent "))
-    ?.slice(7);
+  const parent = await firstParent(target.targetPath, tools.git, headRevision);
   const baseRevision = parent
     ? resolve(parent, "Commit parent")
     : git("hash-object", "-t", "tree", "--stdin");
@@ -213,7 +232,7 @@ export function inspectTarget(targetPath: string, database?: DatabaseSync) {
 export async function inspectSetup(args: Setup, database?: DatabaseSync) {
   const inspected = inspectTarget(args.targetPath, database);
   if (!inspected) return;
-  const { target, git, tools } = inspected;
+  const { git, target, tools } = inspected;
   const { targetMetadata } = target;
   if (targetMetadata.isGit && !targetMetadata.isWorktree)
     throw new Error(
@@ -290,7 +309,7 @@ export async function inspectSetup(args: Setup, database?: DatabaseSync) {
   return {
     tools,
     git,
-    setup: { target, scope, diffTarget: diffTarget(args, git) },
+    setup: { target, scope, diffTarget: await diffTarget(args, inspected) },
   };
 }
 

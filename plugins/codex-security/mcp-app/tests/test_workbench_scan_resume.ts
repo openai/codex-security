@@ -29,6 +29,7 @@ test(
   async (t) => {
     const {
       command,
+      git,
       state,
       openDatabase,
       scanRoot,
@@ -67,6 +68,22 @@ test(
       "UPDATE scans SET continuation_thread_id='owner' WHERE id=?",
     ).run(scanId);
     assert.equal((await compare()).recipe._codexSecurityHostedScanId, scanId);
+    // A clean digest is the same across commits. Resume must check HEAD
+    // again after the asynchronous digest calculation.
+    const pending = resumeCliScan(db, scanId, true);
+    git(
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=fixture@example.invalid",
+      "commit",
+      "--allow-empty",
+      "--no-gpg-sign",
+      "-qm",
+      "new head",
+    );
+    assert.match((await pending).unavailable, /revision or contents changed/);
+    git("checkout", "--quiet", "--detach", "HEAD~1");
     await writeFile(join(repository, "fixture.py"), "edited");
     assert.match((await compare()).unavailable, /contents changed/);
     await rename(repository, repository + "-moved");
@@ -207,6 +224,63 @@ test(
     // A sibling sharing only the name prefix does not prevent reuse.
     await writeFile(join(scanDir, "other"), "unrelated");
     assert.ok((await register(scanDir)).archivedScanDir);
+  },
+);
+
+test(
+  "native and Python restore agree at the archive name byte boundary",
+  linux,
+  async (t) => {
+    const {
+      state,
+      openDatabase,
+      scanRoot,
+      targetPath: repository,
+      runWorkbench,
+    } = await createWorkbenchFixture(t);
+    for (const name of ["a".repeat(237), "a".repeat(238), "é".repeat(119)]) {
+      const scanDir = join(scanRoot, name);
+      await mkdir(scanDir, { recursive: true, mode: 0o700 });
+      await writeFile(join(scanDir, "marker"), "saved");
+      const registration = JSON.stringify({
+        recipe: {
+          repository,
+          mode: "standard",
+          config: {},
+          target: { kind: "repository", paths: [] },
+        },
+      });
+      const { scanId, archivedScanDir } = await registerCliScan(
+        join(state, "workbench.sqlite3"),
+        { repository, scanDir, registration, archiveExisting: true },
+        pluginRoot,
+      );
+      const expected = await runWorkbench([
+        "restore-cli-scan-archive",
+        "--scan-dir",
+        scanDir,
+        "--archived-scan-dir",
+        archivedScanDir,
+        "--previous-scan-id",
+        scanId,
+      ]);
+      assert.equal(expected.disposition, "restored");
+      await rename(scanDir, archivedScanDir);
+      const db = openDatabase();
+      assert.throws(
+        () => restoreArchive(db, { scanDir: scanDir + "x", archivedScanDir }),
+        /previous sibling/,
+      );
+      assert.deepEqual(
+        restoreArchive(db, {
+          scanDir,
+          archivedScanDir,
+          previousScanId: scanId,
+        }),
+        expected,
+      );
+      assert.equal(await readFile(join(scanDir, "marker"), "utf8"), "saved");
+    }
   },
 );
 

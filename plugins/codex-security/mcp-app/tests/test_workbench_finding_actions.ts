@@ -95,6 +95,19 @@ test(
       note: "  reviewed  ",
     };
     const request = { requestId: randomUUID(), actionToken: randomUUID() };
+    const setStatus = native.prepare("UPDATE scans SET status=? WHERE id=?");
+    for (const status of ["running", "failed"]) {
+      setStatus.run(status, scanId);
+      await assert.rejects(
+        findingAction(path, generate, { occurrenceId, ...request }),
+        /successfully completed scans/,
+      );
+      assert.equal(
+        native.prepare("SELECT 1 FROM finding_remediation_attempts").get(),
+        undefined,
+      );
+    }
+    setStatus.run("complete", scanId);
     const retry = { ...request, actionToken: randomUUID() };
 
     // Read the same assigned request from the original database using the
