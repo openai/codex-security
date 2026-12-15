@@ -1152,7 +1152,7 @@ def build_html_projection(
         '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">',
         '<meta name="viewport" content="width=device-width, initial-scale=1">',
         f"<title>{title} — Codex Security findings</title><style>{_HTML_STYLE}</style>",
-        f"</head><body><main><header>Codex Security findings<h1>{title}</h1>",
+        f"</head><body><main><header>Codex Security scan snapshot<h1>{title}</h1>",
         f"<p>{escape(scan['id'])} · {escape(scan['status'])} · {escape(scan['completedAt'])}</p>",
         _html_details("Scan scope", fields) + "</header>",
     ]
@@ -1160,7 +1160,9 @@ def build_html_projection(
         parts.append("<h2>Review limitations</h2><ul>")
         parts.extend(f"<li>{escape(message)}</li>" for message in dict.fromkeys(warnings))
         parts.append("</ul>")
-    parts.append(f"<h2>Finding records ({len(items)})</h2>")
+    parts.append(
+        f"<h2>Saved findings ({len(items)})</h2><p>See current triage in the workbench.</p>"
+    )
     if notice := _findings_notice(scan, items):
         parts.append(f"<p>{notice}</p>")
     for finding in items:
