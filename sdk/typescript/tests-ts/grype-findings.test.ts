@@ -103,7 +103,7 @@ test("image packages retain their native paths and store the full image metadata
     id: "CVE-1",
     severity: "Negligible",
     dataSource: "https://",
-    urls: [url],
+    urls: ["https:///missing-host", url],
   };
   const result = normalizeGrypeFindings({
     ...report({ ...first, vulnerability }),

@@ -52,7 +52,7 @@ function parseMatch(value: unknown, sourceData: Record<string, unknown>) {
   const url = [
     text(vulnerability["dataSource"]),
     ...strings(vulnerability["urls"]),
-  ].find((url) => url && /^https?:\/\//iu.test(url) && URL.canParse(url));
+  ].find((url) => url && /^https?:\/\/[^/\\]/iu.test(url) && URL.canParse(url));
   return {
     id: stableId("grype", identity),
     evidence: {
