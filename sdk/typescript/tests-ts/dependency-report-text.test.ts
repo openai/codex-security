@@ -54,14 +54,14 @@ test("Markdown renders saved identifiers literally and keeps links and code span
   const url = "https://example.org/_next_/guide";
   const quoted = "https://example.org/`name`/_next_/guide";
   const addresses =
-    "www.module.merge(__proto__) www._role@example.org team.__role@éxample.org";
-  const reason = `${names}=\`read __len__ here\` [www.module.__proto__](${url}) ${addresses} ${quoted} __proto__=${url}`;
+    "www.module.merge(__proto__) www._role@example.org team.__role@éxample.org www.example.org/`with __len__ here`";
+  const reason = `${names}=\`team@example.org __len__ here\` [www.module.__proto__](${url}) ${addresses} ${quoted} __proto__=${url}`;
   const model = prepareDependencyReport(
     repositoryReport(report([], [unresolved(1, { reason })])),
   );
   const markdown = renderPreparedDependencyReportMarkdown(model);
   const html = Bun.markdown.html(markdown, { autolinks: true });
-  expect(html).toContain(`${names}=<code>read __len__ here</code>`);
+  expect(html).toContain(`${names}=<code>team@example.org __len__ here</code>`);
   expect(html).toContain(`<a href="${url}"`);
   expect(markdown).toContain(`${addresses} ${quoted}`);
   expect(markdown).toContain(`\\_\\_proto\\_\\_=${url}`);
