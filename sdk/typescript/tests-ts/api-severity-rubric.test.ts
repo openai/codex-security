@@ -85,5 +85,5 @@ test.each([
       }
     }
   },
-  60_000,
+  process.platform === "win32" ? 120_000 : 60_000,
 );
