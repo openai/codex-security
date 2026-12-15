@@ -3928,6 +3928,7 @@ command="synthetic-auth"`,
       );
     else expect(stdout.text()).not.toContain("checkpointNote");
     expect(stdout.text()).toContain("dryRun: true");
+    expect(stdout.text()).not.toContain("costLimitNote");
     expect(stdout.text()).toContain("repository: repo");
     expect(stdout.text()).toContain(`mode: ${mode}`);
     expect(stderr.text()).toContain("Validating scan inputs");
@@ -3950,6 +3951,7 @@ command="synthetic-auth"`,
     expect(plan.costLimitNote).toContain("short-context API prices");
     expect(plan.costLimitNote).toContain("In-flight requests");
     expect(plan.costLimitNote).toContain("ChatGPT allowance");
+    expect(plan.costLimitNote).not.toContain("deferredCount");
   });
 
   test("previews an existing output archive during a dry run", async () => {

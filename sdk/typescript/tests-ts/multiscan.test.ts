@@ -623,7 +623,7 @@ second,${source.path},${source.revision}
     const source = await repository(paths.root, "comma, quoted");
     await writeFile(
       paths.input,
-      `\uFEFF" id "," repository "," revision ","scope","mode","prompt","notes"\r\n"payments","${source.path}","${source.revision}","src","deep","Focus on authentication, authorization.","contains ""quotes"""\r\n\r\n`,
+      `\uFEFF" id "," repository "," revision ","scope","mode","prompt","notes"\r\n"payments","${source.path}","${source.revision}","src","deep","Review café, keep \uFFFD.","contains ""quotes"""\r\n\r\n`,
     );
 
     const summary = await runMultiscan(
@@ -633,7 +633,7 @@ second,${source.path},${source.revision}
           expect(scanOptions.target).toEqual([join(repository, "src")]);
           expect(scanOptions.mode).toBe("deep");
           expect(scanOptions.scanPrompt).toBe(
-            "Review boundaries.\n\nFocus on authentication, authorization.",
+            "Review boundaries.\n\nReview café, keep \uFFFD.",
           );
           expect(scanOptions.postScanPrompt).toBe("Draft confirmed fixes.");
           expect(scanOptions.maxCostUsd).toBe(12.5);
@@ -660,9 +660,7 @@ second,${source.path},${source.revision}
       scanPrompt: "Review boundaries.",
       postScanPrompt: "Draft confirmed fixes.",
       maxCostUsd: 12.5,
-      tasks: [
-        { id: "payments", prompt: "Focus on authentication, authorization." },
-      ],
+      tasks: [{ id: "payments", prompt: "Review café, keep \uFFFD." }],
     });
   });
 
@@ -971,6 +969,12 @@ second,${source.path},${source.revision}
       ["completed", warnings[0]],
       ["completed", warnings[1]],
     ]);
+    const [receipt] = await results(initial.resultsPath);
+    await writeFile(
+      initial.resultsPath,
+      JSON.stringify({ ...receipt, warnings: { length: 1 } }) + "\n",
+    );
+    expect((await runMultiscan(configured)).warnings).toBeUndefined();
     expect(run).toHaveBeenCalledTimes(1);
   });
 
@@ -1151,6 +1155,15 @@ second,${source.path},${source.revision}
     expect(scan).not.toHaveBeenCalled();
 
     await writeFile(document, "Architecture");
+    const ledger = join(paths.output, "results.jsonl");
+    const original = await readFile(ledger);
+    await filesystem.appendFile(
+      ledger,
+      '{"id":"repo","attempt":1,"status":"pending"}\n',
+    );
+    await expect(run(knowledge)).rejects.toThrow(ledger + ":2:");
+    expect(JSON.parse(await read()).knowledgeBaseDigests.standard).toBeNull();
+    await writeFile(ledger, original);
     await run(document, deployment, priorities, document);
     const bound = await read();
     {
@@ -1530,10 +1543,11 @@ second,${source.path},${source.revision}
     const header = "id,repository,revision,scope\n";
     const sha = "a".repeat(40);
     const row = (name: string) => name + ",repo," + sha + ",";
-    const reject = async (text: string, match: string) => {
+    const reject = async (text: string | Buffer, match: string) => {
       await writeFile(paths.input, text);
       await expect(runMultiscan(configured)).rejects.toThrow(match);
     };
+    await reject(Buffer.from(header + row("id") + "café", "latin1"), "UTF-8");
     await reject(header + 'id,"unterminated', "could not be parsed");
     await reject(
       "id,repository,revision,id\n" + row("repo"),

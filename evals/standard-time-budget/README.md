@@ -109,8 +109,9 @@ confirmed issue stay unknown until every charge is complete.
 ## Fixture and isolation
 
 The synthetic application covers tenant authorization, SQL injection, file
-traversal, reflected HTML, open redirects, and server-side request forgery
-(SSRF). Each case has a safe control.
+traversal, reflected HTML, open redirects, server-side request forgery
+(SSRF), and server-side template injection (SSTI). Each case has a safe
+control.
 
 The SSRF pair checks whether a tenant can choose the
 destination of a server-side status request. The billing route accepts only
@@ -123,8 +124,12 @@ and the other uses the verified element.
 The account continuation route checks for a leading slash, so
 `/account/continue?next=//outside.example.test`
 redirects a signed-in browser to another host. The billing continuation route
-accepts only `/billing/search` and `/billing/preview`. The model receives source
-and deployment context. The evaluator holds the gold labels and locations.
+accepts only `/billing/search` and `/billing/preview`.
+
+The account greeting evaluates the name as a template. Billing passes the name
+to a fixed template. Both return JSON to isolate template injection from reflected
+HTML. The model sees source and deployment context. The evaluator keeps the
+gold labels and locations.
 
 Each arm runs in an opaque temporary directory outside the artifact tree; pair
 and variant labels appear only in evaluator reports and archives. After the
@@ -422,8 +427,20 @@ behavior or establish that the workload and cache conditions matched.
 
 ## Interpretation and checks
 
-Use the `fixtures.mts` hash in `experiment.json` to identify the corpus revision.
-If two runs have different revisions, compare their results on the shared case IDs.
+Regrade the saved reports with the current grader, retaining each run’s
+`experiment.json`, `fixture.json`, `runs.json` and per-attempt `result.json` files.
+
+```sh
+node --experimental-strip-types evals/standard-time-budget/compare.mts reference-dir candidate-dir
+```
+
+`comparableRecallDelta` measures candidate minus reference recall on completed
+attempts with unchanged case IDs, labeled files, line ranges and CWEs. It is
+`null` without comparable data. Check the experiment settings and
+`corpus.sourceFiles` for changes to the surrounding application or instructions.
+Check failed and missing attempts and divide
+`comparableSafeControlFindings` by `completed` before comparing different run
+sizes. Review failure messages for local paths and secrets before sharing.
 
 [Review findings](blind-review.md)
 without variant labels and compare grounded recall, adjudicated false

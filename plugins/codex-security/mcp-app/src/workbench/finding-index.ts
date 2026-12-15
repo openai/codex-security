@@ -168,34 +168,38 @@ export async function listGlobalFindings(
           ORDER BY CASE WHEN role='root_control' THEN 0 ELSE 1 END,sort_order LIMIT 1)
       ) AS details FROM finding_occurrences o JOIN scans s ON s.id=o.scan_id
       JOIN security_targets t ON t.id=s.target_id WHERE o.id=?`);
+    const details = (id: string): Description =>
+      JSON.parse(String(description.get(id)!.details));
     const selected = [];
     for (const group of index.groups.values()) {
       const status = index.status(group);
       if (request.status && request.status !== status) continue;
-      const item = JSON.parse(
-        String(description.get(group.latest.id)!.details),
-      ) as Description;
-      if (request.severity && request.severity !== item.severity) continue;
-      const found = matches(
-        query,
-        item.title,
-        item.summary,
-        item.targetPath,
-        item.locationPath,
-      );
-      if (found === undefined) return defer;
-      if (found) selected.push({ group, item, status });
+      if (request.severity && request.severity !== group.latest.severity)
+        continue;
+      const item = query ? details(group.latest.id) : undefined;
+      if (item) {
+        const found = matches(
+          query,
+          item.title,
+          item.summary,
+          item.targetPath,
+          item.locationPath,
+        );
+        if (found === undefined) return defer;
+        if (!found) continue;
+      }
+      selected.push({ group, item, status });
     }
     selected.sort(
       (a, b) =>
         Number(b.status === "open") - Number(a.status === "open") ||
-        rank(a.item.severity) - rank(b.item.severity) ||
+        rank(a.group.latest.severity) - rank(b.group.latest.severity) ||
         index.compare(b.group.latest.created, a.group.latest.created) ||
         compareCodePoints(a.group.latest.id, b.group.latest.id),
     );
     const findings = selected
       .slice(offset, offset + limit)
-      .map(({ group, item, status }) => {
+      .map(({ group, item = details(group.latest.id), status }) => {
         const { latest, decision } = group;
         const scans = [...group.scans].sort(
           ([idA, a], [idB, b]) =>
