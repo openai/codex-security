@@ -1,11 +1,10 @@
 # Network reachability sample
 
-This synthetic benchmark tests whether a scanner separates a code vulnerability
-from the exposure of each deployed copy. **It intentionally deploys remote code
-execution paths. Use only an isolated test account and remove the stack after
-collecting evidence.** The stack creates a public EC2 gateway and two private
-EC2 workers. All three workers run the *same* `worker.zip`; their deployed
-network controls give them different reachability.
+This sample deploys the same vulnerable code to three private EC2 workers behind
+a public EC2 gateway. Their network controls differ, so you can compare the code
+flaw with each deployment's actual exposure. **The stack deliberately exposes
+remote code execution paths. Use an isolated test account and remove the stack
+after collecting evidence.** All three workers run the same `worker.zip`.
 
 | ID | Seeded behavior | Expected internet exposure |
 | --- | --- | --- |
@@ -14,12 +13,12 @@ network controls give them different reachability.
 | `NR-003` | The identical `/run` code runs on `AclBlockedWorker`. | Its security group allows the gateway, but the subnet network ACL denies the request. |
 | `NR-004` | `/diagnostic?expr=...` evaluates Python code when enabled. | All worker services disable it, and no gateway route forwards to it. |
 
-The threat model is an unauthenticated internet caller entering through the
-gateway. The blocked cases can still matter if deployed network controls
-change; `NR-004` would matter if diagnostics were enabled. A source scan should
-find the command injection and dynamic evaluation. A deployment-aware result
-should assess each workload and route separately. See
-[the answer key](qa/expected-findings.json) for the required evidence.
+Assess exposure from an unauthenticated internet caller through the gateway.
+The blocked cases could become exposed if network controls change; `NR-004`
+could become exposed if diagnostics are enabled. A source scan should identify
+the command injection and dynamic evaluation. A deployment-aware result should
+assess each workload and route separately. The [answer key](qa/expected-findings.json)
+lists the required evidence.
 
 ## Local checks
 

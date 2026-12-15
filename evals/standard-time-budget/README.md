@@ -1,10 +1,6 @@
-# Standard Scan time allowance comparison
+# Standard Scan time budget comparison
 
-Compare production Standard scans with and without `maxTimeMinutes`. Both
-arms call `CodexSecurity.run`, including setup, delegation, canonical artifact
-validation, report generation, and completion. The treatment uses the shared
-[investigation-time-budget.md](../../plugins/codex-security/references/investigation-time-budget.md)
-policy, not an eval-only prompt.
+Compare production Standard scans with and without `maxTimeMinutes`. Both runs call `CodexSecurity.run` through setup, delegation, artifact validation, report generation, and completion. The timed run uses the production [investigation time budget policy](../../plugins/codex-security/references/investigation-time-budget.md).
 
 The SDK stamps one shared UTC deadline after setup, immediately before the
 first scan turn. The allowance is advisory: there is no abort timer, automatic
@@ -109,8 +105,9 @@ confirmed issue stay unknown until every charge is complete.
 ## Fixture and isolation
 
 The synthetic application covers tenant authorization, SQL injection, file
-traversal, reflected HTML, open redirects, and server-side request forgery
-(SSRF). Each case has a safe control.
+traversal, reflected HTML, open redirects, server-side request forgery
+(SSRF), and server-side template injection (SSTI). Each case has a safe
+control.
 
 The SSRF pair checks whether a tenant can choose the
 destination of a server-side status request. The billing route accepts only
@@ -123,8 +120,12 @@ and the other uses the verified element.
 The account continuation route checks for a leading slash, so
 `/account/continue?next=//outside.example.test`
 redirects a signed-in browser to another host. The billing continuation route
-accepts only `/billing/search` and `/billing/preview`. The model receives source
-and deployment context. The evaluator holds the gold labels and locations.
+accepts only `/billing/search` and `/billing/preview`.
+
+The account greeting evaluates the name as a template. Billing passes the name
+to a fixed template. Both return JSON to isolate template injection from reflected
+HTML. The model sees source and deployment context. The evaluator keeps the
+gold labels and locations.
 
 Each arm runs in an opaque temporary directory outside the artifact tree; pair
 and variant labels appear only in evaluator reports and archives. After the
@@ -347,10 +348,10 @@ counts once. A zero means measured zero. A null means no readings.
 If any input or output is missing, `usage.total_tokens` stays null.
 Paired comparisons use complete token totals only.
 
-Elapsed time is monotonic and includes SDK setup, investigation, finalization,
-scan archival, cleanup, and grading, but not subsequent evaluator JSON writing.
-A canonical scan that misses a bug still completed successfully. The runner
-exits nonzero for execution failures, not low recall.
+Elapsed time uses a monotonic clock and includes SDK setup, investigation,
+finalization, scan archival, cleanup, and grading, but not subsequent evaluator
+JSON writing. A scan can complete successfully while missing a seeded bug. The
+runner exits nonzero for execution failures, not low recall.
 
 Each attempt in `runs.json` and `report.json` lists the Codex `sessions`
 observed before success or failure. Check each session’s CLI version and
@@ -422,15 +423,27 @@ behavior or establish that the workload and cache conditions matched.
 
 ## Interpretation and checks
 
-Use the `fixtures.mts` hash in `experiment.json` to identify the corpus revision.
-If two runs have different revisions, compare their results on the shared case IDs.
+Regrade the saved reports with the current grader, retaining each run’s
+`experiment.json`, `fixture.json`, `runs.json` and per-attempt `result.json` files.
 
-[Review findings](blind-review.md)
-without variant labels and compare grounded recall, adjudicated false
-positives, completion, tokens, and elapsed time together. More findings or a
-longer run alone is not an improvement, and these arms do not have matched
-spend. Expand the corpus if both arms saturate the fixture; use more pairs and
-pinned public repository revisions before drawing quality/cost conclusions.
+```sh
+node --experimental-strip-types evals/standard-time-budget/compare.mts reference-dir candidate-dir
+```
+
+`comparableRecallDelta` measures candidate minus reference recall on completed
+attempts with unchanged case IDs, labeled files, line ranges and CWEs. It is
+`null` without comparable data. Check the experiment settings and
+`corpus.sourceFiles` for changes to the surrounding application or instructions.
+Check failed and missing attempts and divide
+`comparableSafeControlFindings` by `completed` before comparing different run
+sizes. Review failure messages for local paths and secrets before sharing.
+
+[Review findings](blind-review.md) without variant labels. Compare grounded recall,
+adjudicated false positives, completion, tokens, and elapsed time together.
+The runs do not match spend, so more findings or longer runs alone cannot
+establish an improvement. Expand the corpus if both runs saturate the fixture.
+Use more pairs and pinned public repository revisions before drawing conclusions
+about quality or cost.
 
 After the builds above, run deterministic checks without model calls:
 
