@@ -3,12 +3,9 @@ setlocal DisableDelayedExpansion
 
 set "CODEX_SECURITY_MCP_SCRIPT=%~dp0..\mcp\server.mjs"
 if "%~1"=="--helper" (
-  if "%~2"=="collect-checkmarx" (
-    echo Use the Checkmarx PowerShell instructions to run mcp/helpers.mjs with a trusted absolute Node.js path. 1>&2
-    exit /b 1
-  )
   rem An inherited ERRORLEVEL would shadow the helper exit code.
   set "ERRORLEVEL="
+  if "%~2"=="collect-checkmarx" goto collection
   set "CODEX_SECURITY_MCP_SCRIPT=%~dp0..\mcp\helpers.mjs"
   goto launch
 )
@@ -65,3 +62,7 @@ rem Direct invocation also chains batch shims without CALL reparsing paths.
 "%CODEX_SECURITY_MCP_NODE%" "%CODEX_SECURITY_MCP_SCRIPT%" %*
 if "%~1"=="--helper" exit /b %errorlevel%
 exit
+
+:collection
+echo Use the Checkmarx PowerShell instructions to run mcp/helpers.mjs with a trusted absolute Node.js path. 1>&2
+exit /b 1
