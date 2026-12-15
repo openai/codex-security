@@ -154,16 +154,16 @@ function compare(document: unknown, comparison_id?: string, assessment?: unknown
     const trials = new Set(results.filter((r) => r.arm === arm).map((r) => r.trial_id));
     for (const trial_id of [...trials].sort(order))
       for (const { id: pair_id, case_ids } of pairs) {
-        const passed = case_ids.every((id) => {
-          const r = lookup.get(key(arm, id, trial_id));
-          return (
+        const members = case_ids.map((id) => lookup.get(key(arm, id, trial_id)));
+        if (members.every((r) => !r)) continue;
+        const passed = members.every(
+          (r) =>
             r?.status === "completed" &&
             !missed(r) &&
             !unresolved(r) &&
             !r.false_positive_count &&
-            !r.unsupported_claim_count
-          );
-        });
+            !r.unsupported_claim_count,
+        );
         paired_results.push({
           arm,
           trial_id,
