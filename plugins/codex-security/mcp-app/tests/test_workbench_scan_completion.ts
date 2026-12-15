@@ -110,6 +110,12 @@ test(
       /Working-tree contents changed/,
     );
     const sealed = await readFile(manifest);
+    const report = join(scanDir, "report.md");
+    await unlink(report);
+    await writeFile(manifest, sealed.toString().trimEnd());
+    await assert.rejects(native("complete-scan"), /canonical manifest/);
+    await assert.rejects(stat(report), { code: "ENOENT" });
+    await writeFile(manifest, sealed);
     const { preservedSources } = JSON.parse(sealed.toString()).scan;
     assert.equal(Object.keys(preservedSources).length, 3);
     for (const [name, digest] of Object.entries(preservedSources))
