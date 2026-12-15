@@ -360,9 +360,9 @@ args = ["read", "op://Private/OrcaRouter/credential"]
 
 This profile was tested up to the outgoing Responses request using a local service.
 
-For another Responses endpoint, adapt the [API Route profile](#runtime-configuration-and-worker-limits).
-Match `model_provider` to the table ID, set `model` and `base_url`, and export the key named by `env_key`.
 Use a service authorized to receive your code that supports streaming and namespaced tools.
+Adapt the [API Route profile](#runtime-configuration-and-worker-limits). Set `model` and `base_url`.
+Match `model_provider` to the table ID so the scan uses the key you export for `env_key`.
 
 For the built-in presets, set the provider key and choose a supported model.
 
