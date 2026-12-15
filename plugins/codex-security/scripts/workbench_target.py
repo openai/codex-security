@@ -799,6 +799,8 @@ def require_no_hidden_changes(target: Path, *, committed_diff: bool = False) -> 
             f"core.hooksPath={directory}",
             "-c",
             "core.splitIndex=false",
+            "-c",
+            "core.ignoreStat=false",
             text=False,
             environment_overrides={"GIT_INDEX_FILE": str(Path(directory) / "index")},
             # A repository's clean filter can run while Git compares working-tree bytes.

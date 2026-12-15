@@ -59,6 +59,7 @@ def test_scan_warning_checks_hidden_edits_without_changing_index(tmp_path: Path,
         "target_snapshot_digest": workbench_target.worktree_content_digest(target),
         "diff_target_kind": None,
     }
+    git_in(repository, "config", "core.ignoreStat", "true")
     git_in(target, "update-index", f"--{flag}", source.name)
     # A hidden edit outside the selected directory does not affect this scan.
     git_in(repository, "update-index", f"--{flag}", "README.md")
