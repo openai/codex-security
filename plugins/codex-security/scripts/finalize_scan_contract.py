@@ -2814,13 +2814,17 @@ def build_sarif_projection(
             raise ContractError("source root: expected an existing directory")
     manifest, findings, coverage, _ = _read_sealed_scan(scan_dir, schema_dir, "SARIF projection")
     sarif = build_sarif(manifest, findings, source_root, coverage_mode=coverage["mode"])
-    execution_successful = manifest["scan"]["status"] == "completed"
+    scan = manifest["scan"]
+    execution_successful = scan["status"] == "completed"
     messages = [item["reason"] for item in coverage.get("deferred", [])]
-    if note := report_projection.deferred_review_note(manifest["scan"], saved_count=saved_count):
+    if note := report_projection.deferred_review_note(scan, saved_count=saved_count):
         messages.append(note)
-    for warning in manifest["scan"].get("warnings", []):
-        if warning not in messages:
+    limitations = [] if execution_successful else scan.get("scope", {}).get("limitations", [])
+    seen = set(messages)
+    for warning in [*scan.get("warnings", []), *limitations]:
+        if warning not in seen:
             messages.append(warning)
+            seen.add(warning)
     if not execution_successful or messages:
         run = sarif["runs"][0]
         run["invocations"] = [
