@@ -1,23 +1,23 @@
 # MCP tests
 
-[Install the SDK and MCP app dependencies](https://github.com/openai/codex-security/blob/main/sdk/typescript/TESTING.md#install-dependencies). Run the following from the **repository root**.
+[Install the SDK and MCP app dependencies](https://github.com/openai/codex-security/blob/main/sdk/typescript/TESTING.md#install-dependencies). Run these commands from the repository root.
 
-To rebuild the bundled plugin and run the MCP tests:
+Rebuild the bundled plugin and run the MCP tests:
 
 ```sh
 pnpm --dir sdk/typescript run test:mcp
 ```
 
-To rerun the MCP tests against that build or type-check the MCP sources and tooling:
+Rerun the MCP tests against that build, or type-check the MCP sources and tooling:
 
 ```sh
 pnpm --dir plugins/codex-security/mcp-app run test:mcp
 pnpm --dir plugins/codex-security/mcp-app run typecheck
 ```
 
-The runner streams TAP to the terminal. Read the failing test and assertion there. It also writes `plugins/codex-security/mcp-app/reports/junit.xml` when the output path is available. A report-writing warning leaves the test exit status intact.
+The runner streams TAP to the terminal, including failing tests and assertions. It also writes `plugins/codex-security/mcp-app/reports/junit.xml` when the output path is available. A report-writing warning does not change the test exit status.
 
-Node runs up to two files at a time in separate processes. Tests inside each file run sequentially. Add tests as `tests/test_*.ts` and keep shared helpers outside that pattern. To compare a failure with serial execution, run this command **from `plugins/codex-security/mcp-app`**:
+Node runs up to two test files at a time in separate processes, with tests inside each file running sequentially. Add tests as `tests/test_*.ts` and keep shared helpers outside that pattern. To investigate a failure with serial execution, run this from `plugins/codex-security/mcp-app`:
 
 ```sh
 node --experimental-strip-types --test --test-concurrency=1 "tests/test_*.ts"
