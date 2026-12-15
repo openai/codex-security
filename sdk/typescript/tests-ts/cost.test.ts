@@ -3743,6 +3743,25 @@ describe("live scan cost tracking", () => {
     });
   });
 
+  test("restores independent sessions once across repeated completions and resume", async () => {
+    const home = await codexHome();
+    const { workerReceipts } = await receiptStore(home);
+    const first = costTracker(home, { workerReceipts });
+    first.start(scanThreadId);
+    first.recordUsage(basicUsage(100, 0));
+    first.recordUsage(basicUsage(50, 0), "validation", "validation");
+    first.recordUsage(null, "validation", "validation");
+    first.recordUsage(basicUsage(25, 0), "validation", "validation");
+    expect((await first.stop()).cost?.inputTokens).toBe(150);
+
+    const resumed = costTracker(home, { workerReceipts });
+    resumed.start(scanThreadId);
+    expect((await resumed.refresh()).cost?.inputTokens).toBe(150);
+    expect((await resumed.stop(basicUsage(130, 0))).cost?.inputTokens).toBe(
+      180,
+    );
+  });
+
   test("tracks validation usage through a receipt, matching log and unmeasured child", async () => {
     const home = await codexHome();
     const tracker = costTracker(home);
