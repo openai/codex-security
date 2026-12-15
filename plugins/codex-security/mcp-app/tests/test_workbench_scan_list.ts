@@ -71,6 +71,15 @@ test("The helper and CLI list the same unscoped scan history and pages", async (
       WHERE scan_id='done'`);
 
   await compare({}, ["active", "done", "stopped"]);
+  // Activity, then start time, must beat the ID tie-breaker before pagination.
+  const dates = db.prepare(
+    "UPDATE scans SET updated_at=?, started_at=? WHERE id='stopped'",
+  );
+  dates.run("2026-01-02T00:00:00.000001Z", earlier);
+  await compare({ offset: 1, limit: 1 }, ["stopped"]);
+  dates.run("2026-01-02T00:00:00Z", "2025-12-31T23:00:00.1234567893Z");
+  await compare({ offset: 1, limit: 1 }, ["stopped"]);
+  dates.run(earlier, earlier);
   await compare({ sort: "started_desc", limit: 2 }, ["done", "active"]);
   await compare({ sort: "started_asc", offset: 1 }, ["stopped", "done"]);
   await compare({ status: "failed" }, []);
