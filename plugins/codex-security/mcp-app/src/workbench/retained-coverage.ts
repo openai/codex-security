@@ -328,7 +328,7 @@ export function frozenSelection(
 export function observeDrafts(
   dir: string,
   scanId: string,
-  locations: string[],
+  inputs: { path: string; malformed?: Set<string> }[],
   previous?: {
     frozenSourceDigests: Record<string, string>;
     checkpointHeads: Record<string, string | null>;
@@ -347,14 +347,17 @@ export function observeDrafts(
   try {
     if (!trustedRoot(dir, root))
       throw new Error("Scan directory and parents must have trusted owners.");
-    const directories = new Set(locations);
-    for (const owner of locations) {
+    const directories = new Map(
+      inputs.map(({ path, malformed }) => [path, malformed]),
+    );
+    for (const { path: owner } of inputs) {
       if (!owner) continue;
       const saved = workerArchives(owner, root.readDirectory);
       if (!saved) throw new Error("Invalid archived worker directory.");
-      for (const archive of saved.archives) directories.add(archive.path);
+      for (const archive of saved.archives)
+        directories.set(archive.path, undefined);
     }
-    for (const location of directories) {
+    for (const [location, malformed] of directories) {
       const prefix = location ? location + "/" : "";
       let names: string[] = [];
       try {
@@ -366,6 +369,7 @@ export function observeDrafts(
               /^[a-f0-9]{64}\.json$/u.test(item.name.toString()),
           )
           .map((item) => item.name.toString())
+          .filter((name) => !malformed?.has(name))
           .sort();
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -710,7 +714,6 @@ export async function captureSavedResults(
   const inScope = (rows: Fields[]) =>
     findingsWithinScope(rows, includePaths, filePaths, excludePaths);
   const inputs = savedInputs(dir, workers, options.frozenSourceDigests);
-  const locations = inputs.map(({ path }) => path);
   const {
     frozenSourceDigests,
     checkpointHeads = {},
@@ -725,7 +728,7 @@ export async function captureSavedResults(
         pendingSnapshots,
       )
     : undefined;
-  const before = observeDrafts(dir, scanId, replay ? [] : locations);
+  const before = observeDrafts(dir, scanId, replay ? [] : inputs);
   if (replay) {
     Object.assign(before.heads, checkpointHeads);
     for (const [path, bytes] of pendingSnapshots ?? []) {
@@ -1014,7 +1017,7 @@ export async function captureSavedResults(
         );
         if (!before.writes.size) return;
       } else {
-        const after = observeDrafts(dir, scanId, locations);
+        const after = observeDrafts(dir, scanId, inputs);
         if (
           !isDeepStrictEqual(original, after.sources) ||
           !isDeepStrictEqual(before.heads, after.heads) ||
