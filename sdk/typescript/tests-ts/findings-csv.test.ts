@@ -94,9 +94,9 @@ test("empty exports retain headers and scoped ledger IDs alone are not deep", ()
     const row = finding();
     row.extensions = {};
     row[source]!.candidateId = "scoped-id";
-    expect(renderFindingsCsv([row], "scoped_path").toString()).toContain(
-      ",scoped-id,",
-    );
+    const csv = renderFindingsCsv([row], "scoped_path");
+    expect(csv).toEqual(reference([row], "scoped_path").contents);
+    expect(csv.toString()).toContain(",scoped-id,");
   }
   const row = finding();
   row.extensions = { ledgerRowId: "ledger" };
