@@ -149,6 +149,16 @@ test(
     assert.equal(initial.summary.not_observed, 1);
     assert.equal(initial.summary.unknown, 1);
     assert.deepEqual(initial.matchingInputs.crossModeOccurrenceIds, ["a", "d"]);
+    const setLocation = db.prepare(
+      "UPDATE finding_locations SET relative_path=? WHERE occurrence_id='a'",
+    );
+    for (const spelling of ["vendor/x.py", "./vendor/x.py", "vendor//x.py"]) {
+      setLocation.run(spelling);
+      const { summary } = await compareScans(path, pair, pluginRoot);
+      assert.equal(summary.resolved, 0);
+      assert.equal(summary.unknown, 2);
+    }
+    setLocation.run("fixture.py");
     const matches = {
       matches: [
         {
@@ -191,7 +201,13 @@ test(
       4,
     );
     assert.deepEqual(result, await command("save-scan-comparison", fields));
-    assert.equal(bytes(), saved);
+    const historical = String(bytes());
+    assert.notEqual(historical, saved);
+    assert.equal(
+      (await compare({ ...reverse, includeMatchingInputs: "always" }))
+        .expectedReverseHash,
+      hash("sha256", historical),
+    );
     for (const [changed, error] of [
       [
         { ...matches, uncertain: matches.related },
@@ -213,16 +229,13 @@ test(
       await assert.rejects(save(invalid), error);
       await assert.rejects(command("save-scan-comparison", invalid), error);
     }
-    assert.deepEqual(
-      await save({
-        ...fields,
-        matchesJson: fields.matchesJson.replace(
-          '"extra":',
-          '"score":1.0,"extra":',
-        ),
-      }),
-      { requiresPython: true },
+    const extended = fields.matchesJson.replace(
+      '"extra":',
+      '"score":1.0,"huge":9007199254740993,"weights":[-0.0,0.00001,1e16],"extra":',
     );
+    await save({ ...fields, matchesJson: extended });
+    assert.equal(bytes(), extended);
+    await save(fields);
     assert.equal(bytes(), saved);
     await compare({
       ...pair,

@@ -156,7 +156,7 @@ export function checkoutGit(
   );
 }
 
-function trackedDigest(diff: Buffer, stable: boolean) {
+function trackedHash(diff: Buffer, stable: boolean) {
   // Drop Git's optional function label, never a source line or hunk coordinate.
   // Use a byte-preserving encoding for non-UTF-8 changes.
   if (stable && diff.includes("\n@@ ")) {
@@ -168,11 +168,69 @@ function trackedDigest(diff: Buffer, stable: boolean) {
   const hash = createHash("sha256");
   field(hash, "format", format);
   field(hash, "tracked-diff", diff);
-  return format + ":sha256:" + hash.digest("hex");
+  return hash;
+}
+
+// Linux Git lists names in raw bytes. The snapshot uses byte order even for
+// non-ASCII names, without interpreting quoted filenames or line separators.
+export function untrackedNames(
+  git: string,
+  root: string,
+  paths: string[] = [],
+) {
+  const result = checkoutGit(git, root, [
+    "--no-literal-pathspecs",
+    "ls-files",
+    "--others",
+    "--exclude-standard",
+    "-z",
+    "--",
+    ...paths,
+  ]);
+  if (result.status !== 0 || !isUtf8(result.stdout)) return;
+  const names = result.stdout.toString().split("\0").filter(Boolean);
+  // Nested repositories require their own inventory and ignore rules.
+  if (
+    names.some((name) =>
+      name.split("/").some((part) => !part || part === ".." || part === "."),
+    )
+  )
+    return;
+  return names.sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+}
+
+async function appendUntracked(hash: Hash, root: string, names: string[]) {
+  if (!names.length) return true;
+  const reader = openScanReadRoot(root, true);
+  try {
+    for (const name of names) {
+      const path = join(root, name);
+      const info = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+      if (!info?.isFile()) return false;
+      const { size, digest } = await fileHash(reader, name);
+      const current = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+      if (
+        !current ||
+        current.dev !== info.dev ||
+        current.ino !== info.ino ||
+        current.ctimeNs !== info.ctimeNs
+      )
+        return false;
+      field(hash, "untracked-path", name);
+      field(hash, "untracked-mode", String(info.mode & 0o7777n));
+      field(hash, "untracked-kind", "file");
+      field(hash, "untracked-size", String(size));
+      field(hash, "untracked-content-sha256", digest);
+    }
+    reader.verify();
+    return true;
+  } finally {
+    reader.close();
+  }
 }
 
 /** Git must already have been selected outside every protected checkout. */
-export function worktreeContentDigest(
+export async function worktreeContentDigest(
   git: string,
   root: string,
   pathspec: string,
@@ -197,18 +255,7 @@ export function worktreeContentDigest(
     ":(top,glob,exclude)**/.svn",
     ":(top,glob,exclude)**/.svn/**",
   ];
-  const untracked = run([
-    "--no-literal-pathspecs",
-    "ls-files",
-    "--others",
-    "--exclude-standard",
-    "-z",
-    "--",
-    ...paths,
-  ]);
-  if (untracked.status !== 0 || untracked.stdout.length) return;
-
-  function calculate(stable: boolean) {
+  async function calculate(stable: boolean) {
     const config = stable
       ? [
           "-c",
@@ -252,12 +299,16 @@ export function worktreeContentDigest(
       ],
       stable ? { GIT_DIFF_OPTS: "" } : undefined,
     );
-    return diff.status === 0 ? trackedDigest(diff.stdout, stable) : undefined;
+    if (diff.status !== 0) return;
+    const hash = trackedHash(diff.stdout, stable);
+    const names = untrackedNames(git, root, paths);
+    if (!names || !(await appendUntracked(hash, root, names))) return;
+    return format + ":sha256:" + hash.digest("hex");
   }
-  const current = calculate(true);
+  const current = await calculate(true);
   if (current && expected != null && current !== expected) {
     // Older snapshots included display settings and hunk labels.
-    const legacy = calculate(false);
+    const legacy = await calculate(false);
     if (!legacy || legacy === expected) return legacy;
   }
   return current;

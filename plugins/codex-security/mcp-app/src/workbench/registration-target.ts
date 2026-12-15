@@ -6,6 +6,7 @@ import {
   checkoutGit,
   directoryContentDigest,
   worktreeContentDigest,
+  untrackedNames,
 } from "./checkout-digest";
 import { cleanWorktreeDigest, gitTreeReader } from "./scan-source";
 import { inspectTarget, commitResolver } from "./setup-inspection";
@@ -97,6 +98,9 @@ function diffPaths(git: string, root: string, diff: Diff) {
     ...staged.filter(([, status]) => status !== "D"),
     ...current,
   ]);
+  const untracked = untrackedNames(git, root);
+  if (!untracked) return;
+  for (const name of untracked) files.set(name, "A");
   const selected: string[] = [];
   for (const [name, status] of files) {
     if (name.split("/").some((part) => part === ".git" || part === ".svn"))
@@ -193,7 +197,7 @@ export async function captureTarget(
     const prefix = relative(root, path) || ".";
     if (prefix === ".." || prefix.startsWith("../")) return;
     if (!diff || diff.kind === "working_tree") {
-      const digest = worktreeContentDigest(git, root, prefix);
+      const digest = await worktreeContentDigest(git, root, prefix);
       if (!digest) return;
       if (diff) diff.digest = digest;
       else snapshot = digest;
@@ -216,7 +220,8 @@ export async function captureTarget(
     if (
       diff?.kind === "working_tree" &&
       (inspected.git("rev-parse", "HEAD") !== revision ||
-        worktreeContentDigest(git, root, prefix, diff.digest) !== diff.digest)
+        (await worktreeContentDigest(git, root, prefix, diff.digest)) !==
+          diff.digest)
     )
       throw new Error(
         "The selected scan target changed while the scan was starting. Try again.",

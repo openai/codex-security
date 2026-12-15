@@ -77,7 +77,7 @@ export async function remediationCheckoutSnapshot(
     if (head.status !== 0) return;
     if (head.stdout.toString().replace(/\n$/u, "") !== revision)
       throw new Error(changed);
-    digest = worktreeContentDigest(
+    digest = await worktreeContentDigest(
       git,
       root,
       relative(root, scan.path) || ".",
