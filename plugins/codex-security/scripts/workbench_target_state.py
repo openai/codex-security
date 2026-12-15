@@ -414,6 +414,15 @@ class RepositoryTargetState:
         )
 
     @property
+    def history_generations(self) -> tuple[str, ...]:
+        """Read all authenticated pre-upgrade bindings until registration rewrites them."""
+        if self.repository is None or not self.ownership_matches:
+            return ()
+        if self.previous_generation:
+            return tuple(value for value, _ in self.repository.previous_mounts)
+        return (self.repository.value,)
+
+    @property
     def verified_identity(self) -> str | None:
         if not self.ownership_matches or self.repository is None:
             return None
@@ -646,9 +655,9 @@ def scan_repository_generation(scan: sqlite3.Row | dict) -> str | None:
 
 @dataclass(frozen=True)
 class RepositoryScanScope:
-    """A verified generation and, separately, its exact target's legacy scans."""
+    """Verified Git generations plus unbound scans from this exact target."""
 
-    generation: str | None = None
+    generations: tuple[str, ...] = ()
     target_id: str | None = None
     exact_target: bool = False
     available: bool = True
@@ -661,9 +670,10 @@ class RepositoryScanScope:
         if self.exact_target:
             return (f"{alias}.target_id = ?", (self.target_id,)) if self.target_id else ("0", ())
         clauses, values = [], []
-        if self.generation is not None and supports_generation:
-            clauses.append(f"{alias}.repository_generation = ?")
-            values.append(self.generation)
+        if self.generations and supports_generation:
+            placeholders = ", ".join("?" for _ in self.generations)
+            clauses.append(f"{alias}.repository_generation IN ({placeholders})")
+            values.extend(self.generations)
         if self.target_id:
             legacy = f"{alias}.repository_generation IS NULL AND " if supports_generation else ""
             clauses.append(f"({legacy}{alias}.target_id = ?)")
@@ -677,7 +687,7 @@ class RepositoryScanScope:
             return bool(self.target_id) and scan["target_id"] == self.target_id
         generation = scan_repository_generation(scan)
         if generation is not None:
-            return generation == self.generation
+            return generation in self.generations
         return bool(self.target_id) and scan["target_id"] == self.target_id
 
 
@@ -775,14 +785,12 @@ class RepositoryIdentityCache:
             or requested.repository.relative_path == "."
         ):
             return target_path
-        if (
-            self.supports_generation
-            and self.connection.execute(
-                "SELECT 1 FROM scans WHERE repository_generation = ? LIMIT 1",
-                (requested.live_identity,),
-            ).fetchone()
-        ):
-            return target_path
+        if self.supports_generation:
+            where, args = self._scope_for_state(requested).sql()
+            if self.connection.execute(
+                f"SELECT 1 FROM scans WHERE {where} LIMIT 1", args
+            ).fetchone():
+                return target_path
         worktree = _repository_worktree(Path(target_path))
         return str(worktree[0]) if worktree is not None else target_path
 
@@ -792,17 +800,19 @@ class RepositoryIdentityCache:
     def scope_for_scan(self, scan: sqlite3.Row | dict) -> RepositoryScanScope:
         requested = self.for_row(scan)
         generation = scan_repository_generation(scan)
-        if not requested.ownership_matches or (
-            generation is not None and generation != requested.live_identity
-        ):
+        if generation is None:
+            return RepositoryScanScope(
+                target_id=requested.target_id, available=requested.ownership_matches
+            )
+        if generation not in requested.history_generations:
             return RepositoryScanScope(available=False)
-        return RepositoryScanScope(generation, requested.target_id)
+        return self._scope_for_state(requested)
 
     def _scope_for_state(self, requested: RepositoryTargetState) -> RepositoryScanScope:
         if not requested.ownership_matches:
             return RepositoryScanScope(available=False)
         return RepositoryScanScope(
-            requested.live_identity if not requested.missing else None,
+            requested.history_generations,
             requested.target_id or None,
             exact_target=requested.missing,
         )

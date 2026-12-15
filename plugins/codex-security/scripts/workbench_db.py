@@ -1684,8 +1684,9 @@ def register_cli_scan(
                 target_id = registration.target_id
                 if parent_scan_id is not None:
                     parent = require_scan(connection, parent_scan_id)
+                    generation = registration.repository_generation
                     parent_scope = RepositoryScanScope(
-                        registration.repository_generation, target_id
+                        (generation,) if generation else (), target_id
                     )
                     if not parent_scope.contains(parent):
                         raise SystemExit(

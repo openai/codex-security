@@ -847,6 +847,20 @@ def test_macos_upgrades_history_across_device_numbers(
 
     # The next boot assigned the original device number again.
     set_volume(lambda _: ("ab" * 16, 1))
+    if binding == "per-scan":
+        # An offline checkout can miss migration 91. History must work before a write.
+        import workbench_scan_history as history
+
+        workbench_db.execute("PRAGMA query_only = ON")
+        try:
+            assert listed(workbench_db, target) == sorted(expected)
+            before, after = row(workbench_db, first), row(workbench_db, second)
+            assert history._same_repository(workbench_db, before, after)
+            identities = state.RepositoryIdentityCache(workbench_db)
+            assert identities.scope_for_scan(after).contains(before)
+            state.require_scan_checkout_owner(workbench_db, after)
+        finally:
+            workbench_db.execute("PRAGMA query_only = OFF")
     if binding == "peer":
         offline = linked.rename(linked.with_name("offline"))
     with workbench_db:

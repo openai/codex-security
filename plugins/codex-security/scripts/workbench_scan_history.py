@@ -386,8 +386,12 @@ def _same_repository(
     after_stored = scan_repository_generation(after)
     if before_stored is not None and before_stored == after_stored:
         return True
-    if before["target_id"] and before["target_id"] == after["target_id"]:
-        return before_stored is None or after_stored is None
+    if (
+        (before_stored is None or after_stored is None)
+        and before["target_id"]
+        and before["target_id"] == after["target_id"]
+    ):
+        return True
     identities = identities or RepositoryIdentityCache(connection)
     before_state = identities.for_row(before)
     after_state = identities.for_row(after)
@@ -395,16 +399,16 @@ def _same_repository(
         not before_state.ownership_matches
         or not after_state.ownership_matches
         or before_stored is not None
-        and before_stored != before_state.live_identity
+        and before_stored not in before_state.history_generations
         or after_stored is not None
-        and after_stored != after_state.live_identity
+        and after_stored not in after_state.history_generations
     ):
         return False
     if (
         before_state.resolved_path is not None
         and before_state.resolved_path == after_state.resolved_path
     ):
-        return before_stored is None or after_stored is None
+        return True
     if before_state.missing or after_state.missing:
         return False
     if before_state.repository is None or after_state.repository is None:
@@ -419,12 +423,8 @@ def _same_repository(
             and after_origin is not None
             and identities.origin(before_state) == after_origin
         )
-    before_identity = before_state.live_identity
-    after_identity = after_state.live_identity
-    if before_identity is not None and before_identity == after_identity:
+    if before_state.repository.value == after_state.repository.value:
         return True
-    if before_identity is None or after_identity is None:
-        return False
     after_origin = identities.origin(after_state)
     return (
         after_origin is not None
