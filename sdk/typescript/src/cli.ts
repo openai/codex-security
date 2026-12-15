@@ -1536,15 +1536,6 @@ interface SkillCommandOutput {
   };
 }
 
-class PatchInterruptedError extends CodexSecurityError {
-  constructor(
-    readonly exitCode: number,
-    readonly patches: FindingPatch[],
-  ) {
-    super("Patch operation was interrupted.");
-  }
-}
-
 class PatchCommandError extends CodexSecurityError {
   constructor(
     readonly code: string,
@@ -8091,7 +8082,7 @@ export async function main(
               (options.assessPatchRisk
                 ? await snapshotPatchTree(selected.repository, dependencies)
                 : await snapshotPatchState(selected.repository, dependencies));
-            const patches = await runFindingPatches(
+            const { patches, interrupted } = await runFindingPatches(
               selected,
               patchConfiguration,
               errorOutput,
@@ -8104,7 +8095,7 @@ export async function main(
                 publication,
               },
             );
-            exitCode = patchExitCode(patches);
+            exitCode = interrupted ?? patchExitCode(patches);
             const { files, git } = await capturePatchChanges(
               selected.repository,
               patchBase,
@@ -8119,6 +8110,7 @@ export async function main(
               filesChanged: files.length,
               files,
             };
+            if (interrupted) throw new CodexSecurityError(PATCH_INTERRUPTED);
             if (exitCode !== 0 || files.length === 0) {
               throw new PatchCommandError(
                 exitCode === 0 ? "NO_PATCH_APPLIED" : "PATCH_FAILED",
@@ -8300,9 +8292,7 @@ export async function main(
               ...(pullRequest === undefined ? {} : { pullRequest }),
             };
         } catch (error) {
-          if (exitCode === 0)
-            exitCode =
-              error instanceof PatchInterruptedError ? error.exitCode : 2;
+          if (exitCode === 0) exitCode = 2;
           const message = errorMessage(error);
           errorOutput.write(`codex-security: ${diagnosticValue(message)}\n`);
           if (!jsonOutput && !fullOutput) throw error;
@@ -11125,6 +11115,8 @@ async function resolvePatchValidationPrompt(
   return validationPrompt;
 }
 
+const PATCH_INTERRUPTED = "Patch operation was interrupted.";
+
 async function runFindingPatches(
   selected: SelectedFindings,
   configuration: SkillConfiguration,
@@ -11137,10 +11129,10 @@ async function runFindingPatches(
     publication?: PatchPublication;
   } = {},
   interactive = true,
-): Promise<FindingPatch[]> {
+): Promise<{ patches: FindingPatch[]; interrupted?: 130 | 143 }> {
   if (selected.findings.length === 0) {
     stderr.write("No matching open findings to patch.\n");
-    return [];
+    return { patches: [] };
   }
 
   stderr.write(
@@ -11188,7 +11180,7 @@ async function runFindingPatches(
         },
       );
       if (status === 130 || status === 143) {
-        throw new PatchInterruptedError(status, patches);
+        return { patches, interrupted: status };
       }
       if (publication && typeof base === "string") {
         changes = {
@@ -11282,7 +11274,7 @@ async function runFindingPatches(
     );
     patches.push(patch);
   }
-  return patches;
+  return { patches };
 }
 
 function captureOutput() {
@@ -14049,7 +14041,7 @@ async function executeScan(
             ) + "\n",
           ),
         );
-      patches = await runFindingPatches(
+      const batch = await runFindingPatches(
         selected,
         {
           codex: [
@@ -14083,7 +14075,12 @@ async function executeScan(
         },
         progress?.interactive === true,
       );
+      patches = batch.patches;
       scanData = { ...scanData, patchSeverity: patchThreshold, patches };
+      if (batch.interrupted) {
+        errorOutput.write(`codex-security: ${PATCH_INTERRUPTED}\n`);
+        return finishResult(batch.interrupted, PATCH_INTERRUPTED);
+      }
       if (publication && patchExitCode(patches) === 0) {
         const pullRequest = await createPatchPullRequest(
           selected.repository,
@@ -14098,15 +14095,8 @@ async function executeScan(
       }
     } catch (error) {
       errorOutput.write(`codex-security: ${diagnosticValue(error)}\n`);
-      const interrupted = error instanceof PatchInterruptedError;
-      scanData = {
-        ...scanData,
-        patches: interrupted ? error.patches : patches,
-      };
-      return finishResult(
-        interrupted ? error.exitCode : 2,
-        errorMessage(error),
-      );
+      scanData = { ...scanData, patches };
+      return finishResult(2, errorMessage(error));
     } finally {
       await snapshots.close();
     }

@@ -497,19 +497,22 @@ describe("scan and patch workflow", () => {
     }
   });
 
-  test.each([
-    [["patch", "--scan", "scan-1", "--json"], 130],
-    [["patch", "--scan", "scan-1", "--json"], 143],
-    [["scan", "--patch", "--headless"], 130],
-    [["scan", "--patch", "--headless"], 143],
-  ] as const)("%j keeps interrupt status %i", async (args, status) => {
-    const result = resultWithFindings(["high", "high"]);
-    const outcome = await runWorkflow([...args], {
-      result,
-      onWorkbench: () => savedScan(result),
-      onCodex: () => status,
-    });
-    expect(outcome.exitCode).toBe(status);
+  test.each([130, 143])("status %i stops publication", async (status) => {
+    for (const args of [savedPatch, ["scan", "--patch", "--json"]]) {
+      const f = await publicationFixtures({}, ["high", "high", "high"]);
+      let calls = 0;
+      const outcome = await runWorkflow([...args, "--create-pr"], {
+        ...f,
+        onRepositoryCommand: runGitRepositoryCommand,
+        onCodex: (...args) => (++calls === 1 ? f.onCodex(...args) : status),
+      });
+      expect(outcome.exitCode, outcome.stderr).toBe(status);
+      expect(calls).toBe(2);
+      const data = JSON.parse(outcome.stdout);
+      expect(data.patches).toMatchObject([{ status: "verified" }]);
+      if (args === savedPatch) expect(data.files).toEqual(["src/finding-1.ts"]);
+      expect(f.git("ls-remote", "origin")).toBe("");
+    }
   });
 
   test.each([
