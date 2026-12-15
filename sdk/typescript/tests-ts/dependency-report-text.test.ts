@@ -54,8 +54,8 @@ test("Markdown renders saved identifiers literally and keeps links and code span
   const url = "https://example.org/_next_/guide";
   const quoted = "https://example.org/`name`/_next_/guide";
   const addresses =
-    "www.module.merge(__proto__) www._role@example.org team.__role@éxample.org www.example.org/`with __len__ here`";
-  const reason = `${names}=\`team@example.org __len__ here\` [www.module.__proto__](${url}) ${addresses} ${quoted} __proto__=${url}`;
+    "www.module.merge(__proto__) www._role@example.org `contact`_role@example.org team.__role@éxample.org www.example.org/`with __len__ here`";
+  const reason = `${names}=\`team@example.org __len__ here\` [www.module.__proto__](${url}) ${addresses} ${quoted} __proto__=${url} https://example.org/\`_next_`;
   const model = prepareDependencyReport(
     repositoryReport(report([], [unresolved(1, { reason })])),
   );
@@ -65,4 +65,5 @@ test("Markdown renders saved identifiers literally and keeps links and code span
   expect(html).toContain(`<a href="${url}"`);
   expect(markdown).toContain(`${addresses} ${quoted}`);
   expect(markdown).toContain(`\\_\\_proto\\_\\_=${url}`);
+  expect(markdown).toContain("https://example.org/\\`_next_");
 });
