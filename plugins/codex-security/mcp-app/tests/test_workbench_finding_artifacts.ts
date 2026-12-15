@@ -34,6 +34,9 @@ test(
           "x".repeat(2 ** 21) +
           "\n-end",
       ),
+      Buffer.from(
+        "--- a\n+++ b\n@@ -1 +1 @@\n--- count;\n+++ count;\ndiff --git c d\nrename from c\nrename to d",
+      ),
       Buffer.from("x".repeat(15997) + "🧪"),
       Buffer.concat([
         Buffer.alloc(15998, 120),
