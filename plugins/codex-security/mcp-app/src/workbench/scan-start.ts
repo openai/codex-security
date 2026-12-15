@@ -19,7 +19,8 @@ import {
   createScanDirectory,
   insertRunningScan,
   insertWorkspace,
-  diffValues,
+  type ScanRequest,
+  scanValues,
 } from "./running-scan";
 import { requireModelOwner, requireUuid, scanOwner } from "./scan-owner";
 import { scanContext } from "./scan-context";
@@ -137,46 +138,28 @@ function sameTarget(first: Selection, second: Selection) {
 
 function joinedScan(
   db: DatabaseSync,
-  selected: Selection,
-  repository: string,
+  submission: ScanRequest,
   thread: string,
-  mode: string,
-  context: string | null,
-  summary: string | null,
   headless: boolean,
 ) {
-  const { identity, scope, binding } = selected;
+  const { binding } = submission;
   const row = db
     .prepare(
-      `
-    SELECT s.id,s.target_id,s.repository_generation
-    FROM scans s JOIN workspaces w ON w.active_scan_id=s.id
-    WHERE coalesce(s.continuation_thread_id,w.thread_id)=? AND s.recipe_json IS NULL
-      AND w.target_path=? AND w.default_scope=? AND w.default_mode=?
-      AND w.user_context IS ? AND w.target_summary IS ? AND w.submitted=1
-      AND w.diff_target_kind IS ? AND w.diff_base_revision IS ?
-      AND w.diff_head_revision IS ? AND w.diff_content_digest IS ?
-      AND s.target_revision=? AND s.target_snapshot_digest IS ?
-      AND s.target_device=? AND s.target_inode=? AND s.status='running'
-      AND s.handoff_status='delivered'
-      AND (s.handoff_claim_token IS NOT NULL)=?
-      AND (s.handoff_claim_token IS NULL OR s.continuation_thread_id=w.thread_id)
-    ORDER BY s.updated_at DESC,s.started_at DESC,s.id LIMIT 1`,
+      `SELECT s.id,s.target_id,s.repository_generation
+       FROM scans s JOIN workspaces w ON w.active_scan_id=s.id
+       WHERE coalesce(s.continuation_thread_id,w.thread_id)=$thread AND s.recipe_json IS NULL
+         AND w.target_path=$path AND w.default_scope=$scope AND w.default_mode=$mode
+         AND w.user_context IS $context AND w.target_summary IS $summary AND w.submitted=1
+         AND w.diff_target_kind IS $diff AND w.diff_base_revision IS $base
+         AND w.diff_head_revision IS $head AND w.diff_content_digest IS $digest
+         AND s.target_revision=$revision AND s.target_snapshot_digest IS $snapshot
+         AND s.target_device=$device AND s.target_inode=$inode AND s.status='running'
+         AND s.handoff_status='delivered'
+         AND (s.handoff_claim_token IS NOT NULL)=$headless
+         AND (s.handoff_claim_token IS NULL OR s.continuation_thread_id=w.thread_id)
+       ORDER BY s.updated_at DESC,s.started_at DESC,s.id LIMIT 1`,
     )
-    .get(
-      thread,
-      repository,
-      scope,
-      mode,
-      context,
-      summary,
-      ...diffValues(identity),
-      identity.revision,
-      identity.snapshot,
-      binding.device,
-      binding.inode,
-      Number(headless),
-    );
+    .get({ ...scanValues(submission), thread, headless: Number(headless) });
   if (!row) return;
   if (
     row.target_id !== binding.id ||
@@ -361,17 +344,19 @@ async function start(
             "Codex Security setup changed while the scan was starting. Try again.",
           );
       }
+      const request = {
+        workspaceId,
+        repository,
+        mode,
+        scope,
+        binding,
+        identity,
+        threadId: thread,
+        targetSummary,
+        userContext,
+      };
       if (!workspace) {
-        const existing = joinedScan(
-          db,
-          selected,
-          repository,
-          thread!,
-          mode,
-          userContext,
-          targetSummary,
-          headless,
-        );
+        const existing = joinedScan(db, request, thread!, headless);
         if (existing) {
           binding.verify();
           return context(db, existing, false, "joined");
@@ -389,18 +374,7 @@ async function start(
       const timestamp = new Date().toISOString(),
         scanId = randomUUID();
       binding.register(timestamp);
-      const submission = {
-        workspaceId,
-        repository,
-        mode,
-        scope,
-        binding,
-        identity,
-        timestamp,
-        threadId: thread,
-        targetSummary,
-        userContext,
-      };
+      const submission = { ...request, timestamp };
       if (!workspace)
         insertWorkspace(db, submission, args.validationProjectJson);
       scanDir = createScanDirectory(args.scanRoot, submission);

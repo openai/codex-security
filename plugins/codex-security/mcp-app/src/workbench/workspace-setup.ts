@@ -1,15 +1,20 @@
 import { isDeepStrictEqual } from "node:util";
 import { optionalText } from "./scan-text";
-import { lstatSync, realpathSync, statSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import { expandHome } from "../helpers/resolve-security-md";
 import { resolvedPathText } from "../helpers/helper-files";
 import { isRecord } from "../record";
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { ancestors } from "../helpers/inventory-paths";
 import { parseJson, requireFiniteNumbers } from "../helpers/json";
 import { withWorkbenchDatabase } from "./database";
-import { filesystemId, gitGeneration } from "./git-generation";
+import {
+  checkoutBoundaries,
+  enclosingCheckouts,
+  filesystemId,
+  gitGeneration,
+} from "./git-generation";
 import { stableTargetId } from "./repository-migrations";
 import { repositoryOwner, setupTools } from "./repository-scope";
 import { requireUuid } from "./scan-owner";
@@ -74,10 +79,7 @@ export function targetBinding(
   const { targetPath: path, targetMetadata } = target;
   const original = statSync(path, { bigint: true });
   const id = inspected.target?.id ?? stableTargetId(path);
-  let root = path;
-  for (const parent of ancestors(path))
-    if (lstatSync(join(parent, ".git"), { throwIfNoEntry: false }))
-      root = parent;
+  const root = [...enclosingCheckouts(path)].at(-1) ?? path;
   const live = targetMetadata.isGit
     ? gitGeneration(path, inspected.git, inspected.stat)
     : undefined;
@@ -143,54 +145,44 @@ export function targetBinding(
     current,
     verify,
     register(timestamp: string) {
-      const { tools, owner } = verify();
-      if (tools.target) {
-        // Do not infer a missing historical boundary from today's checkout.
-        const previous = tools.target.root;
-        const wider =
-          previous && [...ancestors(previous)].includes(root) ? root : previous;
-        // An old scan with no binding can still belong to this checkout,
-        // but only a target without history may be rebound to a generation.
-        const identity = owner.historical ? tools.target.identity : generation;
-        if (wider !== previous || identity !== tools.target.identity) {
-          const result = database
-            .prepare(
-              `UPDATE security_targets SET git_checkout_root=?,repository_identity=?,updated_at=?
-            WHERE id=? AND current_path=? AND repository_identity IS ?
-            AND (repository_identity IS ? OR NOT EXISTS (
-              SELECT 1 FROM scans WHERE target_id=? OR target_path=?))`,
-            )
-            .run(
-              wider,
-              identity,
-              timestamp,
-              id,
-              path,
-              tools.target.identity,
-              identity,
-              id,
-              path,
-            );
-          if (!result.changes) throw new Error(changed);
-        }
+      const {
+        tools: { target: saved },
+        owner,
+      } = verify();
+      if (!saved) {
+        database
+          .prepare(
+            `INSERT INTO security_targets(id,current_path,display_name,repository_identity,git_checkout_root,created_at,updated_at)
+           VALUES ($id,$path,$name,$generation,$root,$timestamp,$timestamp)`,
+          )
+          .run({
+            id,
+            path,
+            name: target.displayName,
+            generation,
+            root,
+            timestamp,
+          });
         return;
       }
-      database
+      // Do not infer a missing historical boundary from today's checkout.
+      const wider =
+        saved.root && [...ancestors(saved.root)].includes(root)
+          ? root
+          : saved.root;
+      // Only targets without history may be rebound to a generation.
+      const previous = saved.identity;
+      const identity = owner.historical ? previous : generation;
+      if (wider === saved.root && identity === previous) return;
+      const result = database
         .prepare(
-          `
-        INSERT INTO security_targets(id, current_path, display_name, repository_identity, git_checkout_root, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-      `,
+          `UPDATE security_targets SET git_checkout_root=$wider,repository_identity=$identity,updated_at=$timestamp
+         WHERE id=$id AND current_path=$path AND repository_identity IS $previous
+           AND (repository_identity IS $identity OR NOT EXISTS (
+             SELECT 1 FROM scans WHERE target_id=$id OR target_path=$path))`,
         )
-        .run(
-          id,
-          path,
-          target.displayName,
-          generation,
-          root,
-          timestamp,
-          timestamp,
-        );
+        .run({ id, path, wider, previous, identity, timestamp });
+      if (!result.changes) throw new Error(changed);
     },
   };
 }
@@ -202,15 +194,9 @@ function rejectedCheckoutRoots(value: string) {
   try {
     const lexical = resolve(expandHome(value, process.env.HOME));
     const canonical = resolvedPathText(lexical, false);
-    const roots = new Set([lexical, canonical]);
-    for (const path of [lexical, canonical]) {
-      for (const parent of ancestors(path)) {
-        if (!lstatSync(join(parent, ".git"), { throwIfNoEntry: false }))
-          continue;
-        roots.add(parent);
-        roots.add(resolvedPathText(parent, false));
-      }
-    }
+    const roots = new Set<string>();
+    for (const path of new Set([lexical, canonical]))
+      for (const root of checkoutBoundaries(path, false)) roots.add(root);
     return JSON.stringify([...roots].sort());
   } catch {
     return null;
