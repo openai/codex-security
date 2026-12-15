@@ -61,10 +61,12 @@ def check_selected_targets(
         return target, regular
 
     # Every selection must be valid, even when another file or directory is usable.
+    selected = []
     for selection in selections:
-        check_path(selection)
-    selections = [s for s in selections if not excluded(root / s)]
-    if not files.isdisjoint(selections):
+        target, _ = check_path(selection)
+        if not excluded(target):
+            selected.append(selection)
+    if not files.isdisjoint(selected):
         return
 
     failure = None
@@ -124,7 +126,7 @@ def check_selected_targets(
                 record_error(exc)
         return False
 
-    for selection in selections:
+    for selection in selected:
         try:
             if has_content(selection):
                 return

@@ -3,7 +3,14 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { createServer, type AddressInfo } from "node:net";
-import { chmod, mkdir, rm, symlink, watch, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { after, test } from "node:test";
 import type { DeepScanRunState } from "../src/deep-scan/types.js";
@@ -226,11 +233,9 @@ for (const stop of ["cancellation", "deadline"]) {
       listener.listen(0, "127.0.0.1");
       await once(listener, "listening");
       const { port } = listener.address() as AddressInfo;
-      const markerDir = join(dirname(run.targetPath), "ready");
-      await mkdir(markerDir);
+      const pidFile = join(dirname(run.targetPath), "helper.pid");
       const scriptName = "check_deep_scan_target.py";
-      // Stop the real helper inside enumeration. The marker arms the interruption
-      // only once the child owns the request, even on slow hosts.
+      // The child connects only after the helper has written its PID.
       await writeFile(
         join(scripts, scriptName),
         `
@@ -239,7 +244,7 @@ from pathlib import Path
 real_scan = os.scandir
 def blocked(path):
     if os.fsdecode(path) == ${JSON.stringify(blockedPath)}:
-        Path(${JSON.stringify(markerDir)}, str(os.getpid())).touch()
+        Path(${JSON.stringify(pidFile)}).write_text(str(os.getpid()))
         child = "import socket; s = socket.create_connection(('127.0.0.1', ${port})); s.recv(1)"
         subprocess.run([sys.executable, "-I", "-c", child], check=True)
     return real_scan(path)
@@ -259,15 +264,11 @@ runpy.run_path(${JSON.stringify(join(pluginRoot, "scripts", scriptName))}, run_n
             checkFreshTarget(state, signal, python, fixture.pluginRoot),
         },
       );
-      const watcher = watch(markerDir, { signal: t.signal });
-      const ready = Promise.all([
-        watcher.next(),
-        once(listener, "connection", { signal: t.signal }),
-      ]);
+      const ready = once(listener, "connection", { signal: t.signal });
       if (stop === "deadline") t.mock.timers.enable({ apis: ["setTimeout"] });
       coordinator.start();
       try {
-        const [marker, [witness]] = await Promise.race([
+        const [witness] = await Promise.race([
           ready,
           coordinator
             .settled()
@@ -284,8 +285,7 @@ runpy.run_path(${JSON.stringify(join(pluginRoot, "scripts", scriptName))}, run_n
         t.after(() => {
           witness.destroy();
         });
-        assert.ok(!marker.done && marker.value.filename);
-        const pid = Number(marker.value.filename);
+        const pid = Number(await readFile(pidFile, "utf8"));
         assert.ok(Number.isSafeInteger(pid) && pid > 0);
         if (stop === "deadline") {
           t.mock.timers.tick(60_000);
@@ -314,7 +314,6 @@ runpy.run_path(${JSON.stringify(join(pluginRoot, "scripts", scriptName))}, run_n
       } finally {
         t.mock.timers.reset();
         coordinator.cancel("fixture cleanup");
-        await watcher.return?.();
       }
     },
   );

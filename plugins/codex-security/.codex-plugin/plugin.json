@@ -1,7 +1,7 @@
 {
   "name": "codex-security",
   "version": "0.1.95",
-  "description": "Codex Security workflows for security scans, analysis, and investigation.",
+  "description": "Scan code and investigate potential vulnerabilities with Codex Security.",
   "author": {
     "name": "OpenAI"
   },
@@ -27,8 +27,8 @@
   },
   "interface": {
     "displayName": "Codex Security",
-    "shortDescription": "Security scanning for your codebase",
-    "longDescription": "Codex Security packages reusable workflows for security scans, analysis, validation, and investigation across code, diffs, and related artifacts.",
+    "shortDescription": "Find and investigate vulnerabilities in code",
+    "longDescription": "Scan repositories and code changes, investigate findings, validate risks, and verify fixes with Codex.",
     "developerName": "OpenAI",
     "category": "Security",
     "capabilities": ["Interactive", "Read", "Write"],

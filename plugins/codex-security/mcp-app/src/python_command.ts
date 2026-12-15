@@ -144,7 +144,7 @@ function killPythonProcessTree(child: ChildProcess): void {
     return;
   if (process.platform === "win32") {
     const command = path.win32.join(
-      process.env.SystemRoot ?? "C:\\Windows",
+      process.env.SystemRoot || "C:\\Windows",
       "System32",
       "taskkill.exe",
     );
