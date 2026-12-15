@@ -679,8 +679,10 @@ def test_legacy_worker_receipts_use_the_original_winner(deep, tied):
 
 
 @pytest.mark.parametrize("repeat", [False, True])
-@pytest.mark.parametrize("delay", [1, 2])
-def test_legacy_retry_does_not_add_a_write_supplement_to_the_saved_count(deep, delay, repeat):
+@pytest.mark.parametrize("delay, confirmed", [(1, False), (2, False), (2, True)])
+def test_legacy_retry_does_not_add_a_write_supplement_to_the_saved_count(
+    deep, delay, repeat, confirmed
+):
     deep.write_parent_rollout([_token_event(deep.started_at, 100, writes=None)])
     deep.write_rollout(
         "worker-a", [_token_event(deep.started_at, 150, writes=None)], parent="scan-parent"
@@ -705,6 +707,10 @@ def test_legacy_retry_does_not_add_a_write_supplement_to_the_saved_count(deep, d
     # The old collector counted C's writes but did not add D's partial receipt.
     usage["cacheWriteInputTokens"] = usage["byRole"]["workers"]["cacheWriteInputTokens"] = 5
     _save_runtime_usage(deep, usage)
+    if confirmed:
+        response = _response_event(deep.at(2), "worker-d", "late", 150, 0)
+        response["payload"]["usage"]["cache_write_input_tokens"] = 5
+        _append(path, response)
     if repeat:
         _append(path, _token_event(deep.at(3), 150, writes=None))
     for _ in range(2):
@@ -725,6 +731,45 @@ def _write_split_with_worker_d(deep, events, receipt):
     path = deep.write_rollout("worker-d", events, parent="scan-parent")
     deep.receipt("worker-d", receipt, attempt=4, delay=1)
     return path
+
+
+@pytest.mark.parametrize("sdk_worker", ["worker-c", "worker-d"])
+def test_legacy_retry_distinguishes_saved_writes_from_a_late_response(deep, sdk_worker):
+    deep.write_parent_rollout([_token_event(deep.started_at, 100, writes=None)])
+    paths = {}
+    for attempt, (worker, reads, sdk_reads, at) in enumerate(
+        [
+            ("worker-a", 0, 0, 0),
+            ("worker-b", 140, 0, 0),
+            ("worker-c", 0, 140, 2),
+            ("worker-d", 0, 0, 2),
+        ],
+        start=1,
+    ):
+        paths[worker] = deep.write_rollout(
+            worker,
+            [_token_event(deep.at(at), 150, cached_input_tokens=reads, writes=None)],
+            parent="scan-parent",
+        )
+        receipt = _tokens(150, cached_input_tokens=sdk_reads, writes=0 if attempt == 1 else None)
+        if worker == sdk_worker:
+            receipt.update(cache_write_input_tokens=5, cache_write_input_tokens_reported=False)
+        deep.receipt(worker, receipt, attempt=attempt, delay=2 if worker == "worker-b" else 1)
+    # The SDK subtotal agrees with the save but can assign the writes to another worker.
+    first = _response_event(deep.at(2), "worker-d", "first", 150, 0)
+    first["payload"]["usage"]["cache_write_input_tokens"] = 5
+    _append(paths["worker-d"], first)
+    usage = deep.fail()["scan"]["usage"]
+    assert usage["cachedInputTokens"] == 140
+    # The old collector didn't add partial SDK writes to native counts.
+    usage["cacheWriteInputTokens"] = usage["byRole"]["workers"]["cacheWriteInputTokens"] = 5
+    _save_runtime_usage(deep, usage)
+    late = _response_event(deep.at(2), "worker-c", "late", 150, 0)
+    late["payload"]["usage"]["cache_write_input_tokens"] = 7
+    _append(paths["worker-c"], late)
+    _append(paths["worker-d"], _token_event(deep.at(4), 150, writes=None))
+    _check_split_on_retry(deep, total=700, last=4)
+    assert deep.stored_cost()["usage"]["cacheWriteInputTokens"] == 12
 
 
 def _save_split_with_worker_d(deep, events):
@@ -981,6 +1026,7 @@ def test_legacy_retry_confirms_a_snapshot_in_the_same_turn_before_more_work(
         "missing",
         "shorter",
         "correction",
+        "correction-with-writes",
         "duplicate",
         "conflicting-responses",
         "later-turn",
@@ -993,7 +1039,7 @@ def test_legacy_retry_confirms_a_snapshot_in_the_same_turn_before_more_work(
     ],
 )
 def test_legacy_retry_rejects_a_stale_replay_after_another_worker_updates(deep, case):
-    correction = case in ("correction", "duplicate")
+    correction = case in ("correction", "correction-with-writes", "duplicate")
     deep.write_parent_rollout(
         [_token_event(deep.at(2) if correction else deep.started_at, 100, writes=None)]
     )
@@ -1029,6 +1075,16 @@ def test_legacy_retry_rejects_a_stale_replay_after_another_worker_updates(deep, 
         [_token_event(deep.started_at, 150, writes=None)],
         parent_thread_id="scan-parent",
     )
+    if case == "correction-with-writes":
+        correction_event = _response_event(
+            deep.at(2), "worker-c", "correction", 150, 0, cached_input_tokens=140
+        )
+        correction_event["payload"]["usage"]["cache_write_input_tokens"] = 5
+        _append(
+            paths["worker-c"],
+            _token_event(deep.at(2), 150, cached_input_tokens=140, writes=None),
+            correction_event,
+        )
     _append(paths["worker-c"], _token_event(deep.at(3), 150, cached_input_tokens=140, writes=None))
     check_receipt_order = case in ("on-time", "before-last", "ambiguous", "after-last")
     if case == "duplicate":
@@ -1113,3 +1169,5 @@ def test_legacy_retry_rejects_a_stale_replay_after_another_worker_updates(deep, 
         else:
             assert retry["totalTokens"] == 700
             assert retry["cachedInputTokens"] == 280 + d_reads
+            if case == "correction-with-writes":
+                assert retry["cacheWriteInputTokens"] == 5

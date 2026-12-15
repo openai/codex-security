@@ -578,6 +578,7 @@ class _WorkerReport:
     at: datetime
     counts: dict[str, int]
     snapshot: dict[str, int] | None = None
+    corrected: bool = False
 
 
 @dataclass
@@ -642,6 +643,15 @@ class _WorkerEvidence:
     ) -> None:
         saved = self.saved
         if saved is None or saved.at != saved_at:
+            if (
+                saved is not None
+                and report.at == saved_at
+                and saved.counts["totalTokens"] == report.counts["totalTokens"]
+                and _breakdown(saved.counts) != _breakdown(report.counts)
+            ):
+                # A correction at the cutoff might already be newer than the save.
+                # It cannot validate a stale read count on a different worker.
+                report = replace(report, corrected=True)
             self.saved = report
         elif has_response and _preserves_sdk_count(report.counts, saved.counts):
             # A response dated before the save can arrive after it. Keep the
@@ -769,6 +779,25 @@ class LegacyUsage:
             evidence.remember(self.at, pending)
 
 
+def _matches_snapshot_writes(deltas: list[int], missing: int) -> bool:
+    """Could whole responses arriving after the save explain the extra writes?"""
+    if missing <= 0 or missing > sum(deltas):
+        return False
+    if missing in deltas or missing == sum(deltas):
+        return True
+    # The SDK can assign the same subtotal to different workers. Check
+    # combinations of native reports without allocating by token count.
+    possible = {0}
+    for delta in deltas:
+        if missing - delta in possible:
+            return True
+        possible.update({n + delta for n in possible if n + delta < missing})
+        # When the history is too ambiguous, fall back to the SDK receipts.
+        if len(possible) > 4096:
+            return False
+    return False
+
+
 def _legacy_receipt_clocks(
     legacy: LegacyUsage,
     workers: Mapping[str, Any],
@@ -859,7 +888,7 @@ def _legacy_receipt_clocks(
             # Compare the workers as of the save. A later correction on one
             # worker must not cancel a stale replay on another.
             replay = {**_empty_token_usage(), "threadCount": 0}
-            late_writes = 0
+            write_deltas = []
             different_split = False
             for thread, (counts, _) in best.items():
                 key = f"thread:{thread}"
@@ -893,23 +922,30 @@ def _legacy_receipt_clocks(
                     different_split = True
                 _add_token_usage(replay, reported)
                 replay["threadCount"] += 1
-                # The receipt may corroborate the snapshot rather than the
-                # response. Both have the same reads and output tokens.
                 saved = legacy.workers[key].saved
                 if (
-                    saved is not None
+                    key != winner
+                    and saved is not None
                     and saved.snapshot is not None
+                    and (not saved.corrected or _breakdown(reported) == _breakdown(counts))
                     and reported == saved.counts
-                    and counts["cacheWriteInputTokens"] < reported["cacheWriteInputTokens"]
                     and _token_quality(saved.snapshot) >= _token_quality(counts)
                 ):
-                    late_writes += (
+                    delta = (
                         reported["cacheWriteInputTokens"] - saved.snapshot["cacheWriteInputTokens"]
                     )
-            if replay != workers and late_writes:
-                # Try the original, incomplete snapshots only for the historical
-                # subtotal. Live usage always keeps the confirmed writes.
-                replay["cacheWriteInputTokens"] -= late_writes
+                    if delta > 0:
+                        write_deltas.append(delta)
+            if (
+                different_split
+                and write_deltas
+                and _matches_snapshot_writes(
+                    write_deltas, replay["cacheWriteInputTokens"] - workers["cacheWriteInputTokens"]
+                )
+            ):
+                # Only adjust the historical subtotal. The live reports still
+                # include all writes confirmed by the responses.
+                replay["cacheWriteInputTokens"] = workers["cacheWriteInputTokens"]
                 replay["cacheWriteInputTokensReported"] = False
             keep_split = different_split and replay == workers
         retained: RolloutEvents = {}
