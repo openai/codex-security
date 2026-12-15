@@ -9022,6 +9022,7 @@ export async function main(
         "scans compare",
         "findings list",
         "findings imported",
+        "findings false-positive",
       ].includes(commandPath),
   });
   const frameworkArgv = frameworkFlags.args;
