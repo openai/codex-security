@@ -232,6 +232,7 @@ test('long setup diagnostics survive escaping and disabled summaries', async (t)
     assert.equal(result.exitCode, 1);
     assert.match(result.logs, /\[codex-security\] ::warning::end/);
     assert.ok(Buffer.byteLength(result.summary) < 58_000);
+    assert.doesNotMatch(result.logs, /^::error::.{4001}/m);
     if (enabled === 'true') assert.match(result.summary, /<pre>Setup failed: &amp;.*<\/pre>.*full diagnostic/s);
     else assert.equal(result.summary, '');
   }

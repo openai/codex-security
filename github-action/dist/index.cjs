@@ -98261,17 +98261,8 @@ function plain(value, limit) {
   return codePoint !== void 0 && codePoint > 65535 ? prefix2.slice(0, -1) : prefix2;
 }
 var entities = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" };
-function html(value, pattern = /[&<>"'@\r\n\\`*_\[\]~]/g) {
-  return value.replace(pattern, (character) => entities[character] ?? `&#${character.charCodeAt(0)};`);
-}
-var SUMMARY_BYTES = 58e3;
-function failureSummary(message) {
-  const pre = (text) => `<pre>${html(text, /[&<>@]/g)}</pre>`;
-  const block = message.length <= SUMMARY_BYTES && pre(message);
-  if (block && Buffer.byteLength(block) <= SUMMARY_BYTES) return block;
-  return `${pre(plain(message, 4e3))}
-
-See the action logs for the full diagnostic.`;
+function html(value) {
+  return value.replace(/[&<>"'@\r\n\\`*_\[\]~]/g, (character) => entities[character] ?? `&#${character.charCodeAt(0)};`);
 }
 function resultTitle(result, inputs) {
   if (result.scanStatus !== "completed") return "Scan could not complete.";
@@ -98316,7 +98307,7 @@ function resultSummary(result, inputs, target, artifactUrl) {
   const notes = result.scopeLimitations ?? [];
   const omitted = { metadata: parts.length, diagnostics: result.errors.length, findings: result.findings.length, "scope limitations": notes.length };
   const blocks2 = [];
-  let remaining = SUMMARY_BYTES - Buffer.byteLength([...notices, footer].join("\n\n"));
+  let remaining = 58e3 - Buffer.byteLength([...notices, footer].join("\n\n"));
   function append(kind, text) {
     const bytes = Buffer.byteLength(text) + 2;
     if (bytes > remaining) return false;
@@ -98581,9 +98572,13 @@ async function runAction(actionRoot, overrides = {}) {
       }
     }
   } catch (error2) {
-    const message = plain(error2 instanceof Error ? error2.message : "Unexpected action failure.");
-    if (message.length > 4096) safeLogLines(message).forEach(info);
-    finalSummary = failureSummary(message);
+    const diagnostic = plain(error2 instanceof Error ? error2.message : "Unexpected action failure.");
+    const message = plain(diagnostic, 4e3);
+    finalSummary = `<pre>${message.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/@/g, "&#64;")}</pre>`;
+    if (message !== diagnostic) {
+      safeLogLines(diagnostic).forEach(info);
+      finalSummary += "\n\nSee the action logs for the full diagnostic.";
+    }
     setOutput("sarif-upload-ready", "false");
     error(message);
   } finally {

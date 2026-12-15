@@ -11,20 +11,10 @@ export function plain(value: string, limit?: number): string {
   return codePoint !== undefined && codePoint > 0xffff ? prefix.slice(0, -1) : prefix;
 }
 const entities: Record<string, string> = {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'};
-function html(value: string, pattern = /[&<>"'@\r\n\\`*_\[\]~]/g): string {
+function html(value: string): string {
   // Inline HTML still parses Markdown; entities keep report fields literal.
-  return value.replace(pattern, character => entities[character] ?? `&#${character.charCodeAt(0)};`);
+  return value.replace(/[&<>"'@\r\n\\`*_\[\]~]/g, character => entities[character] ?? `&#${character.charCodeAt(0)};`);
 }
-
-const SUMMARY_BYTES = 58_000;
-
-export function failureSummary(message: string): string {
-  const pre = (text: string) => `<pre>${html(text, /[&<>@]/g)}</pre>`;
-  const block = message.length <= SUMMARY_BYTES && pre(message);
-  if (block && Buffer.byteLength(block) <= SUMMARY_BYTES) return block;
-  return `${pre(plain(message, 4000))}\n\nSee the action logs for the full diagnostic.`;
-}
-
 export function resultTitle(result: ScanResults, inputs: Inputs): string {
   if (result.scanStatus !== 'completed') return 'Scan could not complete.';
   if (result.reportStatus === 'failed') return 'Scan completed, but required reporting failed.';
@@ -70,7 +60,7 @@ export function resultSummary(result: ScanResults, inputs: Inputs, target: Targe
   const omitted = {metadata: parts.length, diagnostics: result.errors.length, findings: result.findings.length, 'scope limitations': notes.length};
   const blocks: {kind: keyof typeof omitted, text: string}[] = [];
   // Preserve failure and SARIF warnings even when the scope notes fill the summary.
-  let remaining = SUMMARY_BYTES - Buffer.byteLength([...notices, footer].join('\n\n'));
+  let remaining = 58_000 - Buffer.byteLength([...notices, footer].join('\n\n'));
   function append(kind: keyof typeof omitted, text: string) {
     const bytes = Buffer.byteLength(text) + 2; // Include the blank line before the next block.
     if (bytes > remaining) return false;

@@ -6,7 +6,7 @@ import { SUPPORTED_CLI_VERSION, setupRuntime, cleanupRuntime, runtimeEnvironment
 import { runProcess, safeLogLines } from './process.ts';
 import { analyzeResults, type ScanResults, type Severity } from './results.ts';
 import { collectReports, uploadReports } from './artifacts.ts';
-import { formatEstimatedCost, failureSummary, resultSummary, emitAnnotations, plain, resultTitle } from './reporting.ts';
+import { formatEstimatedCost, resultSummary, emitAnnotations, plain, resultTitle } from './reporting.ts';
 
 const SEVERITY_RANK: Record<Severity, number> = { critical: 0, high: 1, medium: 2, low: 3, informational: 4 };
 
@@ -180,10 +180,13 @@ export async function runAction(actionRoot: string, overrides: Partial<Dependenc
       }
     }
   } catch (error) {
-    const message = plain(error instanceof Error ? error.message : 'Unexpected action failure.');
-    // Runner error annotations truncate long diagnostics even with summaries disabled.
-    if (message.length > 4096) safeLogLines(message).forEach(core.info);
-    finalSummary = failureSummary(message);
+    const diagnostic = plain(error instanceof Error ? error.message : 'Unexpected action failure.');
+    const message = plain(diagnostic, 4000);
+    finalSummary = `<pre>${message.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/@/g, '&#64;')}</pre>`;
+    if (message !== diagnostic) {
+      safeLogLines(diagnostic).forEach(core.info);
+      finalSummary += '\n\nSee the action logs for the full diagnostic.';
+    }
     core.setOutput('sarif-upload-ready', 'false');
     core.error(message);
   } finally {
