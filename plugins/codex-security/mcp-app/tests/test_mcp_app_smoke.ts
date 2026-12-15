@@ -212,6 +212,7 @@ async function recordDraft(
   const primary = {
     ...finding("reflected", "src/a.py"),
     continuumAssessment: { provider: "continuum", verdict: "EXPLOITABLE" },
+    validationAssessments: [{ provider: "tenzai", verdict: "CONFIRMED" }],
     remediationTests: remediationCriteria,
   };
   const secondary = {
@@ -1892,6 +1893,7 @@ test("remediation grants one finding, exposes trusted assessment only for genera
     generationRequest.actionToken,
   );
   assert.equal(original.continuumAssessment, undefined);
+  assert.equal(original.validationAssessments, undefined);
   assert.deepEqual(original.remediationTests, remediationCriteria);
   const modelAssessment = {
     itemId: occurrenceId,
@@ -1926,7 +1928,7 @@ test("remediation grants one finding, exposes trusted assessment only for genera
   ]);
   assert.deepEqual(scoped.scan.findings, [
     includesSdkValidation
-      ? { ...original, continuumAssessment: modelAssessment }
+      ? { ...original, validationAssessments: [modelAssessment] }
       : original,
   ]);
   await reject(
@@ -1982,7 +1984,7 @@ test("remediation grants one finding, exposes trusted assessment only for genera
   const apply = await next("apply", 2);
   const assigned = (await context(apply)).scan.findings[0];
   assert.equal(assigned.triage.status, "open");
-  assert.equal(assigned.continuumAssessment, undefined);
+  assert.equal(assigned.validationAssessments, undefined);
   assert.equal(assigned.remediationState.patch, remediationPatch);
   const marked = await change(
     "mark_codex_security_finding_remediation_delivered",
@@ -2026,9 +2028,9 @@ test("remediation grants one finding, exposes trusted assessment only for genera
 
   const refreshed = (await context(verify)).scan.findings[0];
   assert.deepEqual(
-    refreshed.continuumAssessment,
+    refreshed.validationAssessments,
     includesSdkValidation
-      ? { ...modelAssessment, freshness: { stale: true } }
+      ? [{ ...modelAssessment, freshness: { stale: true } }]
       : undefined,
   );
   assert.deepEqual(refreshed.remediationTests, remediationCriteria);
