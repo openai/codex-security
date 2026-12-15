@@ -875,6 +875,26 @@ const userContext =
   "  Review café authentication.\r\nPreserve exact context.\t";
 
 lifecycle(
+  "a managed writer denial stops discovery before the first worker turn",
+  async (fixture) => {
+    const { scanId, launch } = await registerCli(fixture);
+    const engine = launch(true, { FAKE_WRITER_DISABLED: "1" });
+    const { code, stderr } = await engine.result;
+    assert.notEqual(code, 0);
+    assert.match(stderr, /cs_artifacts\.record_codex_security_scan_draft/);
+    assert.match(stderr, /requirements \(fixture\)/);
+    assert.match(stderr, /--artifact-writer/);
+    assert.doesNotMatch(stderr, /CODEX_SECURITY_ARTIFACT_ROOT/);
+    assert.deepEqual(await fixture.starts(), []);
+    assert.ok(!engine.events.includes("worker_retry_scheduled"));
+    const saved = await fixture.deep(scanId);
+    assert.equal(saved.status, "failed");
+    assert.equal(saved.workers.length, 1);
+    assert.equal(saved.workers[0].attempt, 1);
+  },
+);
+
+lifecycle(
   "CLI discovery sends diagnostics and leaves its scoped draft for the SDK to seal",
   async (fixture) => {
     const paths = ["api", "background jobs"];
@@ -1370,7 +1390,11 @@ async function writeFakeCodex(executablePath: string) {
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
-if (process.argv.includes('app-server')) {
+if (process.argv.includes('mcp') && process.argv.includes('get')) {
+  const writer = process.argv.find(arg => arg.startsWith('mcp_servers='));
+  if (!writer?.includes('cs_artifacts') || !writer.includes('--artifact-writer')) process.exit(2);
+  console.log(JSON.stringify({ enabled: false, disabled_reason: 'requirements (fixture)' }));
+} else if (process.argv.includes('app-server')) {
 const profileOverride = process.argv.find(arg => arg.startsWith('permissions.codex_security_deep_scan_worker='));
 const workerProfile = (await import(${JSON.stringify(import.meta.resolve("smol-toml"))})).parse(profileOverride ?? '').permissions?.codex_security_deep_scan_worker;
 ${jsonLineInputSource(`      if (message.method === 'initialized') return;
@@ -1383,6 +1407,9 @@ ${jsonLineInputSource(`      if (message.method === 'initialized') return;
         result = { config: { default_permissions: 'codex_security_deep_scan_worker', permissions: { codex_security_deep_scan_worker: workerProfile } }, origins: {}, layers: null };
       } else if (message.method === 'permissionProfile/list') {
         result = { data: [{ id: 'codex_security_deep_scan_worker', description: null, allowed: true }], nextCursor: null };
+      } else if (message.method === 'mcpServerStatus/list') {
+        const tools = process.env.FAKE_WRITER_DISABLED ? {} : { record_codex_security_scan_draft: {} };
+        result = { data: [{ name: 'cs_artifacts', tools, toolsError: null }] };
       } else if (message.method === 'account/read') {
         result = { account: null, requiresOpenaiAuth: true };
       } else {

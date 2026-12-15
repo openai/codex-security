@@ -113,6 +113,7 @@
 - check new hosted patch files against Git ignore rules ([#3604](https://github.com/openai/codex-security/pull/3604))
 - bump ghcr.io/devcontainers/features/docker-in-docker from 4.1.3 to 4.1.4 ([#3371](https://github.com/openai/codex-security/pull/3371))
 - show the scan ID before waiting for results ([#3797](https://github.com/openai/codex-security/pull/3797))
+- verify the draft tool with the worker’s effective MCP filters ([#3792](https://github.com/openai/codex-security/pull/3792))
 
 </details>
 
