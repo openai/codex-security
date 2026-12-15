@@ -23,15 +23,22 @@ export function writerSettings(value: unknown): JsonRecord {
   ]) {
     if (server?.[key] != null) settings[key] = server[key];
   }
-  const strict = record(config.features)?.code_mode_only_strict_3p_tools;
-  if (strict != null) settings.strict = strict;
+  const features = record(config.features);
+  for (const key of [
+    "code_mode",
+    "code_mode_only",
+    "code_mode_only_strict_3p_tools",
+  ]) {
+    if (features?.[key] != null) settings[key] = features[key];
+  }
   return settings;
 }
 
-export function effectiveWriterSettings(
+export async function effectiveWriterSettings(
   response: JsonRecord,
-  profile?: JsonRecord,
-): { filters: JsonRecord; unavailable?: WriterUnavailable } {
+  profile: JsonRecord | undefined,
+  readModel: () => Promise<JsonRecord | undefined>,
+): Promise<{ filters: JsonRecord; unavailable?: WriterUnavailable }> {
   // Codex orders layers highest first. A native profile sits above user
   // settings but below trusted projects, flags and managed overrides.
   const overrides: JsonRecord = {};
@@ -44,7 +51,10 @@ export function effectiveWriterSettings(
   }
   const base = writerSettings(response.config);
   const {
-    strict = base.strict,
+    code_mode = base.code_mode,
+    code_mode_only = base.code_mode_only,
+    code_mode_only_strict_3p_tools:
+      strict = base.code_mode_only_strict_3p_tools,
     omit_tools_from: omitted = base.omit_tools_from,
     ...filters
   } = { ...profile, ...overrides };
@@ -55,22 +65,31 @@ export function effectiveWriterSettings(
   const detail = filterExplanation(server);
   if (detail) return { filters, unavailable: { detail } };
 
-  // Strict third-party code mode can ignore even complete omissions.
-  if (
-    strict !== true &&
-    Array.isArray(omitted) &&
-    ["direct", "deferred", "code_mode"].every((surface) =>
-      omitted.includes(surface),
-    )
-  )
-    return {
-      filters,
-      unavailable: {
-        detail:
-          "cs_artifacts.omit_tools_from hides the tool from direct, deferred and code_mode calls.",
-      },
-    };
-  return { filters };
+  if (!Array.isArray(omitted) || !omitted.includes("direct"))
+    return { filters };
+
+  // The server catalog still lists tools hidden from the model. A model can
+  // override the configured tool mode or support deferred tools via search.
+  const deferred = !omitted.includes("deferred");
+  const code = !omitted.includes("code_mode");
+  if (deferred || code || strict === true) {
+    const model = await readModel();
+    if (!model) return { filters };
+    const mode =
+      model.tool_mode ??
+      (code_mode_only ? "code_mode_only" : code_mode ? "code_mode" : "direct");
+    if (mode === "code_mode_only" && strict === true) return { filters };
+    if (code && mode !== "direct") return { filters };
+    if (deferred && model.supports_search_tool && mode !== "code_mode_only")
+      return { filters };
+  }
+  return {
+    filters,
+    unavailable: {
+      detail:
+        "cs_artifacts.omit_tools_from leaves this worker no way to call the draft tool.",
+    },
+  };
 }
 
 type WorkerLaunch = Pick<
@@ -96,12 +115,11 @@ export async function unavailableWriterError(
   );
 }
 
-// An empty catalog alone cannot distinguish a disabled server from filtered tools.
-// Ask Codex for the reason only on failure, using the final worker registration.
-async function readWriterDisableReason(
+async function readCodexJson(
   options: WorkerLaunch,
-  profile: string | undefined,
-): Promise<string | undefined> {
+  args: string[],
+  profile?: string,
+) {
   try {
     await options.verifyExecutable();
     options.signal.throwIfAborted();
@@ -110,32 +128,76 @@ async function readWriterDisableReason(
       [
         ...(profile ? ["--profile", profile] : []),
         ...options.configOverrides.flatMap((value) => ["--config", value]),
-        "mcp",
-        "get",
-        "cs_artifacts",
-        "--json",
+        ...args,
       ],
       {
         cwd: options.cwd,
         env: options.env,
         signal: options.signal,
-        // Optional detail must never hold a confirmed failure open.
+        // The model catalog includes instructions and can exceed 1 MiB.
+        maxBuffer: Infinity,
         timeout: 5_000,
         killSignal: "SIGKILL",
         windowsHide: true,
       },
     );
-    const server = record(JSON.parse(stdout));
-    if (!server) return;
-    if (server.enabled === false)
-      return typeof server.disabled_reason === "string" &&
-        server.disabled_reason
-        ? `Codex disabled cs_artifacts under ${server.disabled_reason}.`
-        : "Codex reports cs_artifacts is disabled.";
-    return filterExplanation(server);
+    return record(JSON.parse(stdout));
   } catch {
-    // A failed diagnostic must not obscure the missing tool.
+    // An unavailable catalog or diagnostic cannot establish a policy denial.
   }
+}
+
+export async function readWriterModel(
+  options: DeepScanPermissionProfilePreflightOptions,
+  model: unknown,
+) {
+  const writer = options.artifactWriter;
+  if (!writer || typeof model !== "string") return;
+  const catalog = await readCodexJson(
+    {
+      ...options,
+      verifyExecutable: writer.verifyExecutable,
+      configOverrides: [
+        ...options.configOverrides,
+        ...(options.providerConfigOverrides ?? []),
+      ],
+    },
+    ["debug", "models"],
+  );
+  options.signal.throwIfAborted();
+  if (!Array.isArray(catalog?.models) || !catalog.models.length) return;
+  const models = catalog.models.map(record);
+  const exact = models.find((entry) => entry?.slug === model);
+  if (exact) return exact;
+  // Leave ambiguous aliases to Codex. Unlisted models use configured tool
+  // mode without tool search.
+  if (
+    model.includes("/") ||
+    models.some(
+      (entry) =>
+        typeof entry?.slug === "string" && model.startsWith(entry.slug),
+    )
+  )
+    return;
+  return {};
+}
+
+// An empty catalog alone cannot distinguish a disabled server from filtered tools.
+async function readWriterDisableReason(
+  options: WorkerLaunch,
+  profile: string | undefined,
+) {
+  const server = await readCodexJson(
+    options,
+    ["mcp", "get", "cs_artifacts", "--json"],
+    profile,
+  );
+  if (!server) return;
+  if (server.enabled === false)
+    return typeof server.disabled_reason === "string" && server.disabled_reason
+      ? `Codex disabled cs_artifacts under ${server.disabled_reason}.`
+      : "Codex reports cs_artifacts is disabled.";
+  return filterExplanation(server);
 }
 
 function filterExplanation(server: JsonRecord): string | undefined {

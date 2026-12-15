@@ -480,6 +480,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
           artifactWriter: artifactServer && {
             registration: artifactServer.cs_artifacts,
             profileSettings: runtimeSettings.profileWriterSettings,
+            model: this.modelSettings.model,
             verifyExecutable,
           },
           expectedProfile: workerProfile,

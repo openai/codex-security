@@ -190,10 +190,11 @@ restricts MCP servers, ask your administrator to verify the executable and
 ordered arguments shown in the error against the trusted plugin installation
 and the MCP allowlist. Workers can save results with read-only file access.
 
-A successful check cannot guarantee a save. Partial tool omissions can hide
-the writer from some models, and settings can change during a scan. If
-`result.json` is missing, check the worker's last observed draft call and any
-tool error. A call that wasn't observed may still have run.
+When direct calls are hidden, Deep Scan checks whether the worker can still
+use tool search or code mode to save results. If it can't determine the
+model's capabilities, it lets the worker start. If `result.json` is missing,
+check the worker's last observed draft call and any tool error. A call that
+wasn't observed may still have run.
 
 ## Recover an interrupted task
 

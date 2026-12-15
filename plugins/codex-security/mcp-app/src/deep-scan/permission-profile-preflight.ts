@@ -1,6 +1,7 @@
 import {
   WORKER_DRAFT_TOOL,
   effectiveWriterSettings,
+  readWriterModel,
   type WriterUnavailable,
 } from "./worker-writer.js";
 import type { JsonObject as JsonRecord } from "../types.js";
@@ -46,6 +47,7 @@ export interface DeepScanPermissionProfilePreflightOptions {
   readonly artifactWriter?: {
     registration: JsonRecord;
     profileSettings?: JsonRecord;
+    model?: string;
     verifyExecutable: () => Promise<void>;
   };
   readonly signal: AbortSignal;
@@ -451,9 +453,11 @@ async function checkWorkerWriter(
   const writer = options.artifactWriter;
   if (!writer) return;
   options.signal.throwIfAborted();
-  const { filters, unavailable } = effectiveWriterSettings(
+  const { filters, unavailable } = await effectiveWriterSettings(
     response,
     writer.profileSettings,
+    () =>
+      readWriterModel(options, writer.model ?? record(response.config)?.model),
   );
   if (unavailable) return unavailable;
   if (!Object.keys(filters).length) return checkWriterCatalog(client);

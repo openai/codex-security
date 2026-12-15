@@ -28,7 +28,7 @@ const { effectiveWriterSettings, writerSettings } = await importSource(
   "src/deep-scan/worker-writer.ts",
 );
 
-test("managed writer visibility wins over project and private profile settings", () => {
+test("managed writer visibility wins over project and private profile settings", async () => {
   const hidden = ["direct", "deferred", "code_mode"];
   const config = (omit_tools_from: string[]) => ({
     mcp_servers: {
@@ -48,21 +48,55 @@ test("managed writer visibility wins over project and private profile settings",
       { name: { type: "user" }, config: config([]) },
     ],
   };
+  const noLookup = async () =>
+    assert.fail("an explicit filter needs no catalog");
   assert.match(
-    effectiveWriterSettings(response, profile).unavailable.detail,
+    (await effectiveWriterSettings(response, profile, noLookup)).unavailable
+      .detail,
     /omit_tools_from/,
   );
   // Codex can ignore omissions when a model uses strict third-party code mode.
   const strict = writerSettings({
     features: { code_mode_only_strict_3p_tools: true },
   });
-  assert.deepEqual(effectiveWriterSettings(response, strict), { filters: {} });
+  const codeOnly = async () => ({ tool_mode: "code_mode_only" });
+  assert.deepEqual(await effectiveWriterSettings(response, strict, codeOnly), {
+    filters: {},
+  });
   // An empty tool allowlist is decisive even in strict code mode.
   assert.match(
-    effectiveWriterSettings(response, { ...strict, enabled_tools: [] })
-      .unavailable.detail,
+    (
+      await effectiveWriterSettings(
+        response,
+        { ...strict, enabled_tools: [] },
+        noLookup,
+      )
+    ).unavailable.detail,
     /enabled_tools/,
   );
+});
+
+test("partial omissions respect model overrides and keep uncertain workers eligible", async () => {
+  const check = (omitted: string[], model?: object) =>
+    effectiveWriterSettings(
+      {
+        config: {
+          features: { code_mode: false },
+          mcp_servers: { cs_artifacts: { omit_tools_from: omitted } },
+        },
+      },
+      undefined,
+      async () => model,
+    );
+  const onlyCode = ["direct", "deferred"];
+  assert.deepEqual(await check(onlyCode, { tool_mode: "code_mode_only" }), {
+    filters: {},
+  });
+  assert.deepEqual(
+    await check(["direct", "code_mode"], { supports_search_tool: true }),
+    { filters: {} },
+  );
+  assert.deepEqual(await check(onlyCode), { filters: {} });
 });
 
 const sdkRequire = createRequire(import.meta.resolve("@openai/codex-sdk"));
@@ -108,6 +142,16 @@ const cases: [name: string, layers: Layers, reason?: string][] = [
   ["profile omits tool", { profile: omit }, "omit_tools_from"],
   ["project restores", { profile: omit, project: { omit_tools_from: [] } }],
   ["all surfaces omitted", { home: omit }, "omit_tools_from"],
+  [
+    "direct hidden without search or code mode",
+    { home: { omit_tools_from: ["direct"] } },
+    "omit_tools_from",
+  ],
+  [
+    "direct and deferred hidden with code mode disabled",
+    { home: { omit_tools_from: ["direct", "deferred"] } },
+    "omit_tools_from",
+  ],
   ["only code mode omitted", { home: { omit_tools_from: ["code_mode"] } }],
 ];
 
