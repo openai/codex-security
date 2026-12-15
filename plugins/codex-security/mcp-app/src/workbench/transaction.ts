@@ -8,6 +8,7 @@ export function transaction<T>(
   database: DatabaseSync,
   begin: "BEGIN" | "BEGIN IMMEDIATE",
   action: () => T,
+  beforeRollback?: () => void,
 ): T {
   database.exec(begin);
   try {
@@ -16,9 +17,13 @@ export function transaction<T>(
     return result;
   } catch (error) {
     try {
-      database.exec("ROLLBACK");
-    } catch {
-      // SQLite can roll back automatically after a storage failure.
+      beforeRollback?.();
+    } finally {
+      try {
+        database.exec("ROLLBACK");
+      } catch {
+        // SQLite can roll back automatically after a storage failure.
+      }
     }
     throw error;
   }

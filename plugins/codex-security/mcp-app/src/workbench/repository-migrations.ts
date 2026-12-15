@@ -1,9 +1,9 @@
 import { hash } from "node:crypto";
-import { parse, sep, join, resolve } from "node:path";
-import { lstatSync, statSync } from "node:fs";
-import { ancestors } from "../helpers/inventory-paths.ts";
+import { parse, sep, resolve } from "node:path";
+import { statSync } from "node:fs";
 import { resolvedPathText } from "../helpers/helper-files.ts";
 import {
+  checkoutBoundaries,
   gitGeneration,
   filesystemId,
   repositoryTools,
@@ -60,17 +60,12 @@ function migrationTools(database: DatabaseSync) {
     paths.add(String(row.target_path));
   }
   try {
-    for (const path of new Set([...paths, ...roots])) {
-      for (const spelling of [resolve(path), resolvedPathText(path, false)]) {
-        roots.add(spelling);
-        for (const parent of ancestors(spelling)) {
-          if (lstatSync(join(parent, ".git"), { throwIfNoEntry: false })) {
-            roots.add(parent);
-            roots.add(resolvedPathText(parent));
-          }
-        }
-      }
-    }
+    for (const path of new Set([...paths, ...roots]))
+      for (const spelling of new Set([
+        resolve(path),
+        resolvedPathText(path, false),
+      ]))
+        for (const root of checkoutBoundaries(spelling)) roots.add(root);
     return repositoryTools(roots, false);
   } catch {
     // No generation can be authenticated without a trusted tool chain.

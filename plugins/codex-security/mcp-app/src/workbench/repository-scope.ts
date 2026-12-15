@@ -1,11 +1,17 @@
-import { lstatSync, statSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { statSync } from "node:fs";
+import { resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { resolvedPathText } from "../helpers/helper-files";
 import { ancestors, sameFile } from "../helpers/inventory-paths";
 import { iterateRows } from "./sqlite-rows";
 import { databaseDecoder } from "./database";
-import { filesystemId, gitGeneration, repositoryTools } from "./git-generation";
+import {
+  checkoutBoundaries,
+  enclosingCheckouts,
+  filesystemId,
+  gitGeneration,
+  repositoryTools,
+} from "./git-generation";
 import { historyPredates } from "./repository-migrations";
 
 type Target = {
@@ -107,20 +113,14 @@ function historyTools(
     if (resolve(path) !== path) return;
     for (const spelling of new Set([path, resolvedPathText(path, false)])) {
       if (!spelling.isWellFormed()) return;
-      const parents = [...ancestors(spelling)];
       if (
         !statSync(spelling, { throwIfNoEntry: false })?.isDirectory() &&
-        !parents.some((parent) => savedRoots.has(parent))
+        ![...ancestors(spelling)].some((parent) => savedRoots.has(parent))
       )
         return;
-      roots.add(spelling);
-      for (const parent of parents) {
-        if (lstatSync(join(parent, ".git"), { throwIfNoEntry: false })) {
-          roots.add(parent);
-          const canonical = resolvedPathText(parent);
-          if (!canonical.isWellFormed()) return;
-          roots.add(canonical);
-        }
+      for (const root of checkoutBoundaries(spelling)) {
+        if (!root.isWellFormed()) return;
+        roots.add(root);
       }
     }
   }
@@ -362,10 +362,7 @@ export function repositoryScopeReader(
       // and only trust a live directory that still has its recorded owner.
       const canonical = resolvedPathText(target?.path ?? path, false);
       const hasGit =
-        target?.identity != null ||
-        [...ancestors(canonical)].some((parent) =>
-          lstatSync(join(parent, ".git"), { throwIfNoEntry: false }),
-        );
+        target?.identity != null || !enclosingCheckouts(canonical).next().done;
       const tools = !hasGit
         ? undefined
         : byPath.has(canonical) && process.env.CODEX_SECURITY_GIT === undefined

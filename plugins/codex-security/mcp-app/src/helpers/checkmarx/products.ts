@@ -26,14 +26,21 @@ import {
   type Boundary,
 } from "./paths";
 
-interface CxSast {
-  scanId: string;
-  java: string;
-  jar: string;
-  config: string;
-  project: string;
-  team: string;
-  credentials?: boolean;
+const str = { type: "string" } as const;
+const sastFields = {
+  java: str,
+  jar: str,
+  config: str,
+  team: str,
+  project: str,
+};
+type SastFields = Record<keyof typeof sastFields, string>;
+type CxSast = SastFields & { scanId: string; credentials?: boolean };
+
+function hasSastFields(values: Record<string, unknown>): values is SastFields {
+  return Object.keys(sastFields).every(
+    (key) => typeof values[key] === "string",
+  );
 }
 
 function vendorEnvironment(work: string, names: string[]) {
@@ -281,7 +288,6 @@ Usage: collect-checkmarx [--source-root <directory>] one <scan-uuid> --cx <execu
        collect-checkmarx [--source-root <directory>] cxsast <scan-id> --java <executable> --jar <cxflow.jar> --config <profile> --team <team> --project <project> [--use-env-credentials]`;
 
 export function request(args: string[]) {
-  const str = { type: "string" } as const;
   const { values, positionals } = parseArgs({
     args,
     allowPositionals: true,
@@ -289,11 +295,7 @@ export function request(args: string[]) {
       help: { type: "boolean", short: "h" },
       "source-root": str,
       cx: str,
-      java: str,
-      jar: str,
-      config: str,
-      team: str,
-      project: str,
+      ...sastFields,
       "use-env-credentials": { type: "boolean" },
     },
   });
@@ -310,33 +312,24 @@ export function request(args: string[]) {
         one(cx, scanId, blocked, work),
     };
   }
-  if (product !== "cxsast" || cx !== undefined) throw new Error(usage);
-  const { team, project, java, config, jar } = sast;
-  if (
-    team === undefined ||
-    project === undefined ||
-    java === undefined ||
-    jar === undefined ||
-    config === undefined
-  )
+  if (product !== "cxsast" || cx !== undefined || !hasSastFields(sast))
     throw new Error(usage);
   const digits = scanId.trim().replace(/(?<=\d)_(?=\d)/gu, "");
   if (!/^\+?\d+$/u.test(digits) || BigInt(digits) === 0n)
     throw new Error("Select an existing positive CxSAST scan ID.");
   if (
-    !hasRequiredFindingText(team.replace(/[\\/]/gu, "")) ||
-    !hasRequiredFindingText(project)
+    !hasRequiredFindingText(sast.team.replace(/[\\/]/gu, "")) ||
+    !hasRequiredFindingText(sast.project)
   )
     throw new Error("Select a nonblank CxSAST team path and project.");
-  const id = BigInt(digits).toString();
-  const credentials = values["use-env-credentials"];
+  const options = {
+    ...sast,
+    scanId: BigInt(digits).toString(),
+    credentials: values["use-env-credentials"],
+  };
   return {
     source,
     prepare: (blocked: Boundary, work: string) =>
-      cxSast(
-        { java, jar, config, project, team, credentials, scanId: id },
-        blocked,
-        work,
-      ),
+      cxSast(options, blocked, work),
   };
 }

@@ -320,25 +320,12 @@ export class CodexReviewRunner {
           signal: this.signal,
         },
       );
-      const { lines, send, close } = openCodexStdio(child, this.signal);
-      let processError: Error | undefined;
-      let inputError: Error | undefined;
-      child.once("error", (error) => {
-        processError = error;
-        lines.close();
-      });
-      child.stdin.on("error", (error) => {
-        inputError = error;
-        lines.close();
-      });
-      let diagnostic = "";
-      child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
-        diagnostic += chunk;
-        emitDiagnostic(onDiagnostic, {
-          event: "review.stderr",
-          message: chunk,
-        });
-      });
+      const { lines, send, close, errors } = openCodexStdio(
+        child,
+        this.signal,
+        (message) =>
+          emitDiagnostic(onDiagnostic, { event: "review.stderr", message }),
+      );
       const startThread = () =>
         send({
           id: 3,
@@ -662,10 +649,10 @@ export class CodexReviewRunner {
       } finally {
         await close();
       }
-      if (processError) throw processError;
+      if (errors.process) throw errors.process;
       throw new ReviewAttemptError(
         "transport",
-        [inputError?.message, diagnostic].filter(Boolean).join("\n") ||
+        [errors.input?.message, errors.stderr].filter(Boolean).join("\n") ||
           "Codex exited before completing the review",
         "Codex review transport failed.",
         true,

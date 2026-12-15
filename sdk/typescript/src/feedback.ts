@@ -97,39 +97,26 @@ export async function sendFeedback(
         signal: options.signal,
       },
     );
-    const uploaded = Promise.withResolvers<string>();
-    let stderr = "";
-    let stdinError: Error | undefined;
-    const { lines, send, close } = openCodexStdio(
+    const { lines, send, close, errors } = openCodexStdio(
       child,
       options.signal,
-      uploaded.reject,
     );
-    child.once("close", () => {
-      uploaded.reject(
-        new CodexSecurityError(
-          stderr || "Codex exited before feedback was uploaded.",
-        ),
-      );
-    });
-    child.once("error", uploaded.reject);
-    child.stdin.on("error", (error: Error) => {
-      stdinError ??= error;
-      uploaded.reject(error);
-    });
-    child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
-      stderr += chunk;
-    });
     let pendingId = 1;
-    lines.on("line", (line) => {
-      try {
+    try {
+      send({
+        id: 1,
+        method: "initialize",
+        params: { clientInfo: { name: "codex-security", version: VERSION } },
+      });
+      for await (const line of lines) {
+        options.signal?.throwIfAborted();
         const message = JSON.parse(line) as {
           id?: number;
           method?: string;
           error?: { message: string };
           result?: { threadId?: unknown };
         };
-        if (message.method !== undefined || message.id !== pendingId) return;
+        if (message.method !== undefined || message.id !== pendingId) continue;
         if (message.error) throw new CodexSecurityError(message.error.message);
         if (message.id === 1) {
           pendingId = 2;
@@ -158,33 +145,23 @@ export async function sendFeedback(
           const feedbackId = message.result?.threadId;
           if (typeof feedbackId !== "string" || !feedbackId.trim())
             throw new CodexSecurityError("Codex did not return a feedback ID.");
-          uploaded.resolve(feedbackId);
+          return {
+            feedbackId,
+            scanId: scan?.scanId ?? null,
+            includedLogs: includeLogs,
+          };
         }
-      } catch (error) {
-        uploaded.reject(error);
       }
-    });
-    try {
-      try {
-        send({
-          id: 1,
-          method: "initialize",
-          params: { clientInfo: { name: "codex-security", version: VERSION } },
-        });
-        return {
-          feedbackId: await uploaded.promise,
-          scanId: scan?.scanId ?? null,
-          includedLogs: includeLogs,
-        };
-      } finally {
-        await close();
-      }
-    } catch (error) {
-      options.signal?.throwIfAborted();
-      if (error === stdinError && stderr)
-        throw new CodexSecurityError(stderr, { cause: error });
-      throw error;
+    } finally {
+      await close();
     }
+    options.signal?.throwIfAborted();
+    if (errors.process) throw errors.process;
+    if (errors.input && !errors.stderr) throw errors.input;
+    throw new CodexSecurityError(
+      errors.stderr || "Codex exited before feedback was uploaded.",
+      errors.input ? { cause: errors.input } : undefined,
+    );
   } finally {
     if (directory !== undefined)
       await rm(directory, { recursive: true, force: true });

@@ -103,7 +103,7 @@ function matchingHistory(
   exclude?: Set<string>,
 ) {
   const order = new Map(selected.map((scan, index) => [scan.id, index]));
-  const timeline = new Map<number, [string, string][]>();
+  const timeline: [string, string][][] = [];
   const rows = iterateRows(
     database.prepare(
       `
@@ -118,21 +118,19 @@ function matchingHistory(
     if (!order.has(a) || !order.has(b) || (exclude?.has(a) && exclude.has(b)))
       continue;
     const index = Math.max(order.get(a)!, order.get(b)!);
-    if (!timeline.has(index)) timeline.set(index, []);
-    timeline.get(index)!.push([first, last]);
+    (timeline[index] ??= []).push([first, last]);
   }
   const aliases = new FindingAliases();
   let next = 0;
-  let groups: string[][] = [];
+  let groups: string[][] | undefined;
   return (through = selected.length - 1) => {
-    let changed = false;
     for (; next <= through; next++) {
-      for (const pair of timeline.get(next) ?? []) {
-        aliases.link(...pair);
-        changed = true;
-      }
+      const links = timeline[next];
+      if (!links) continue;
+      for (const pair of links) aliases.link(...pair);
+      groups = undefined;
     }
-    if (changed) groups = aliases.groups();
+    groups ??= aliases.groups();
     return groups.length ? { knownFindingGroups: groups } : {};
   };
 }
