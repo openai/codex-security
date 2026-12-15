@@ -1,164 +1,110 @@
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
-import { describe, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { PLUGIN_ROOT } from "./plugin-root.js";
+import { useTestPython } from "./support/python.js";
+import { execNodePython } from "./support/python-probe.js";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
-function checkSourceScope(scenario: string, expected: unknown = null): void {
-  const python = Bun.which("python3") ?? Bun.which("python") ?? Bun.which("py");
-  expect(python).not.toBeNull();
-  const result = Bun.spawnSync(
+const python = useTestPython();
+const scripts = join(PLUGIN_ROOT, "scripts");
+const fixture = fileURLToPath(
+  new URL("./fixtures/source_scopes.py", import.meta.url),
+);
+// Source-scope scenarios exercise many native Git commands on Windows.
+const timeout = process.platform === "win32" ? 180_000 : 30_000;
+const scenarios = {
+  boundaries: "reads only the immutable source objects selected for the scan",
+  aliases:
+    "keeps captured filesystem aliases usable after their source paths disappear",
+  descendant_aliases:
+    "requires distinct filesystem witnesses for colliding descendants",
+  replacements: "reads saved objects after replacement refs change",
+  replacement_filters:
+    "avoids working-tree filters when registering a committed-ref scan",
+  replacement_snapshot:
+    "omits source authority when replacement refs changed the scanned tree",
+  working_tree_excerpt:
+    "omits stale committed excerpts for working-tree diff scans",
+  indexed_scopes: "indexes Git names once for large explicit scope lists",
+  display_locations:
+    "selects source excerpts from the displayed finding locations",
+  selected_redirects: "rejects source scope through a selected directory link",
+  unsafe_locations: "rejects unsafe finding locations before invoking Git",
+  alias_evidence:
+    "rejects links and reparse points as filesystem alias evidence",
+  worktrees:
+    "keeps subdirectory and linked-worktree targets bound to their selected tree",
+};
+const writers = ["workspace", "prompt", "headless", "deep", "cli"].map(
+  (writer) =>
     [
-      python!,
-      "-I",
-      "-B",
-      fileURLToPath(new URL("./fixtures/source_scopes.py", import.meta.url)),
-      join(PLUGIN_ROOT, "scripts"),
-      scenario,
-    ],
-    { stdout: "pipe", stderr: "pipe" },
-  );
-  expect(result.exitCode, new TextDecoder().decode(result.stderr)).toBe(0);
-  expect(JSON.parse(new TextDecoder().decode(result.stdout))).toEqual(expected);
+      `writer_${writer}`,
+      `records source authority through the ${writer} scan-start path`,
+    ] as const,
+);
+
+function runFixture(...args: string[]) {
+  execNodePython(python()!, [fixture, scripts, ...args], process.env);
 }
 
-describe("bundled finding previews", () => {
-  test("reads only the immutable source objects selected for the scan", () => {
-    checkSourceScope("boundaries", {
-      selected: "1  public source",
-      outside: null,
-      additional: "1  selected file",
-      repository: "1  private source",
-      fileDescendant: null,
-      traversal: null,
-      absolute: null,
-      redirected: null,
-      escaped: null,
-      legacyScoped: "1  public source",
-      legacyUnmarkedFile: "1  selected file",
-      legacyUnmarkedFileDescendant: null,
-      legacyRoot: "1  private source",
-      legacyKnownDirectory: "1  public source",
-      legacyKnownFile: "1  selected file",
-      legacyFileDescendant: null,
-      emptyAuthority: null,
-      dirty: null,
-      fallback: "1  public source",
-      rootControl: "1  public source",
-      replacedFile: "1  selected file",
-      replacedFileDescendant: null,
-      removedDirectory: "1  nested source",
-      offline: "1  public source",
-      missingObject: null,
+for (const [scenario, name] of [...Object.entries(scenarios), ...writers]) {
+  test(name, () => runFixture(scenario), timeout);
+}
+
+test(
+  "source-scope upgrade rolls back conflicting history and preserves version-42 scans",
+  async () => {
+    await using root = await scopedTemporaryDirectory("source-scope-upgrade-");
+    const path = join(root.path, "workbench.sqlite3");
+    const timestamp = "2026-08-01T00:00:00Z";
+    const migrate = (step: "seed" | "expect-conflict" | "upgrade") =>
+      runFixture("migrate", path, timestamp, step);
+    migrate("seed");
+    using db = new DatabaseSync(path, { enableForeignKeyConstraints: false });
+    db.prepare(
+      `INSERT INTO scans (id, workspace_id, target_path, target_revision, scope, mode, scan_dir,
+                       status, phase, started_at, created_at, updated_at)
+     VALUES ('synthetic-scan', 'synthetic-workspace', 'synthetic-target', 'synthetic-revision',
+             '.', 'standard', 'synthetic-output', 'complete', 'reporting', ?1, ?1, ?1)`,
+    ).run(timestamp);
+    const snapshot = () => ({
+      history: db
+        .prepare("SELECT * FROM schema_migrations ORDER BY version")
+        .all(),
+      scans: db.prepare("SELECT * FROM scans").all(),
+      schema: db
+        .prepare("SELECT name, sql FROM sqlite_schema ORDER BY name")
+        .all(),
     });
-  }, 30_000);
 
-  test("keeps captured filesystem aliases usable after their source paths disappear", () => {
-    checkSourceScope("aliases", {
-      case: expect.any(Boolean),
-      unicode: expect.any(Boolean),
-      nonAscii: expect.any(Boolean),
-      collisionChecked: true,
-    });
-  }, 30_000);
+    const original = snapshot();
+    expect(original.history.at(-1)?.["version"]).toBe(42);
+    db.prepare(
+      "INSERT INTO schema_migrations VALUES (43, 'unrelated migration', ?)",
+    ).run(timestamp);
+    const conflicting = snapshot();
+    migrate("expect-conflict");
+    expect(snapshot()).toEqual(conflicting);
+    db.exec("DELETE FROM schema_migrations WHERE version = 43");
+    expect(snapshot()).toEqual(original);
 
-  test("requires distinct filesystem witnesses for colliding descendants", () => {
-    checkSourceScope("descendant_aliases");
-  }, 30_000);
-
-  test("keeps saved immutable objects readable after replacement refs change", () => {
-    checkSourceScope("replacements");
-  }, 30_000);
-
-  test("does not run working-tree filters when registering a committed-ref scan", () => {
-    checkSourceScope("replacement_filters");
-  }, 30_000);
-
-  test("omits source authority when replacement refs changed the scanned tree", () => {
-    checkSourceScope("replacement_snapshot");
-  }, 30_000);
-
-  test("omits stale committed excerpts for working-tree diff scans", () => {
-    checkSourceScope("working_tree_excerpt", {
-      authorityOmitted: true,
-      currentExcerptOmitted: true,
-      legacyExcerptOmitted: true,
-      rangeExcerptPreserved: true,
-    });
-  }, 30_000);
-
-  test("indexes Git names once for large explicit scope lists", () => {
-    checkSourceScope("indexed_scopes", 256);
-  }, 30_000);
-
-  test("selects source excerpts from the displayed finding locations", () => {
-    checkSourceScope("display_locations", 8);
-  }, 30_000);
-
-  test("does not grant source scope through a selected directory link", () => {
-    checkSourceScope("selected_redirects");
-  }, 30_000);
-
-  test("rejects unsafe finding locations before invoking Git", () => {
-    checkSourceScope("unsafe_locations");
-  }, 30_000);
-
-  test("does not treat links or reparse points as filesystem alias evidence", () => {
-    checkSourceScope("alias_evidence", {
-      ordinary: true,
-      hardlink: false,
-      symlink: false,
-      reparse: false,
-    });
-  }, 30_000);
-
-  test("keeps subdirectory and linked-worktree targets bound to their selected tree", () => {
-    checkSourceScope("worktrees");
-  }, 30_000);
-
-  test.each(["workspace", "prompt", "headless", "deep", "cli"])(
-    "records source authority through the %s scan-start path",
-    (writer) => {
-      checkSourceScope(`writer_${writer}`, writer);
-    },
-    30_000,
-  );
-
-  test("preserves legacy scans and separately owned migration history", () => {
-    checkSourceScope("migration");
-  }, 30_000);
-});
-
-test("bundled finding previews normalize details without changing stored findings", () => {
-  const python = Bun.which("python3") ?? Bun.which("python") ?? Bun.which("py");
-  expect(python).not.toBeNull();
-  const original = {
-    attackPath: { likelihood: "medium" },
-    code_evidence: [{ id: "source", code: "synthetic_source()" }],
-    rootCause: { summary: "Synthetic root cause." },
-  };
-  const program = [
-    "import json, sys",
-    "sys.path.insert(0, sys.argv[1])",
-    "from finding_preview import bounded_finding_details",
-    "original = json.loads(sys.stdin.read())",
-    "projected = bounded_finding_details(original)",
-    "print(json.dumps({'projected': projected, 'original': original}))",
-  ].join("\n");
-  const result = Bun.spawnSync(
-    [python!, "-I", "-B", "-c", program, join(PLUGIN_ROOT, "scripts")],
-    {
-      stdin: new TextEncoder().encode(JSON.stringify(original)),
-      stdout: "pipe",
-      stderr: "pipe",
-    },
-  );
-
-  expect(result.exitCode, new TextDecoder().decode(result.stderr)).toBe(0);
-  expect(JSON.parse(new TextDecoder().decode(result.stdout))).toEqual({
-    projected: {
-      ...original,
-      attackPath: { likelihood: { level: "medium" } },
-    },
-    original,
-  });
-});
+    migrate("upgrade");
+    const upgraded = snapshot();
+    expect(upgraded.history.slice(0, original.history.length)).toEqual(
+      original.history,
+    );
+    const names = new Map(
+      upgraded.history.map((row) => [row["version"], row["name"]]),
+    );
+    expect(names.get(43)).toBe("preserve severity assessments per scan");
+    expect(names.get(50)).toBe("persist authorized source excerpt scopes");
+    expect(upgraded.scans).toMatchObject([
+      { ...original.scans[0], source_scopes_json: null },
+    ]);
+    migrate("upgrade");
+    expect(snapshot()).toEqual(upgraded);
+  },
+  timeout,
+);

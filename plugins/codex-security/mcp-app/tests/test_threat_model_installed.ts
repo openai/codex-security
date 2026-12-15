@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { cp, mkdir, readFile, rm } from "node:fs/promises";
+import { cp, mkdir, readFile, readdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
-import { assertNoError } from "./assertions.ts";
+import { writeJson } from "./support/json.ts";
 import { startRpcServer } from "./support/rpc-server.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 
@@ -24,6 +24,11 @@ test("installed worker MCP saves threat models without Python", async (t) => {
     ),
   );
   const scanId = "7b95abf2-dc04-47a9-9950-53b5c2057f49";
+  const scopeFile = join(root, "scope.json");
+  await writeJson(scopeFile, {
+    paths: ["src", "libs"],
+    excludePaths: ["libs/generated"],
+  });
   const server = startRpcServer({
     command: process.execPath,
     args: [join(pluginRoot, "mcp", "server.mjs"), "--artifact-writer"],
@@ -39,10 +44,12 @@ test("installed worker MCP saves threat models without Python", async (t) => {
       CODEX_SECURITY_REPO_ROOT: repoRoot,
       CODEX_SECURITY_ARTIFACT_LAYOUT: "worker",
       CODEX_SECURITY_SCAN_ID: scanId,
+      CODEX_SECURITY_SCOPE: ".",
+      CODEX_SECURITY_INCLUDE_PATHS_FILE: scopeFile,
     },
   });
   try {
-    assertNoError(await server.initialize("threatmodel-installed"));
+    await server.initialize("threatmodel-installed");
     const content = "# Saved model\r\n\r\n    Preserve  spacing.\r\n";
     const threatModel = {
       summary: "Legacy structured model.",
@@ -57,24 +64,24 @@ test("installed worker MCP saves threat models without Python", async (t) => {
       findings: [],
       reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
     };
-    const result = await server.callTool(2, {
+    const result = await server.callSuccessfulTool(2, {
       name: "record_codex_security_scan_draft",
       arguments: { ...draft, threatModel },
     });
-    assertNoError(result);
-    assert.equal(result.result.structuredContent.warnings, undefined);
+    assert.equal(result.structuredContent.warnings, undefined);
+    assert.equal((await readdir(join(artifactRoot, "checkpoints"))).length, 1);
     const documentPath = join(artifactRoot, "threatmodel.md");
     const document = await readFile(documentPath, "utf8");
     assert.ok(document.startsWith(content));
     assert.match(document, /Model origin: not recorded\n/);
     assert.match(document, /Model scope: src\/\\\[api\\\]\n/);
+    assert.match(document, /Scan scope: src, libs\n/);
+    assert.match(document, /Scan scope exclusions: libs\/generated\n/);
     assert.match(document, /provisional/);
-    assertNoError(
-      await server.callTool(3, {
-        name: "record_codex_security_scan_draft",
-        arguments: draft,
-      }),
-    );
+    await server.callSuccessfulTool(3, {
+      name: "record_codex_security_scan_draft",
+      arguments: draft,
+    });
     assert.equal(await readFile(documentPath, "utf8"), document);
     assert.deepEqual(
       JSON.parse(await readFile(join(artifactRoot, "result.json"), "utf8"))

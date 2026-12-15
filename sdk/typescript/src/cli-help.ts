@@ -1,34 +1,38 @@
+import {
+  cliOutputFormats,
+  integrationDescriptions,
+} from "./cli-integrations.js";
 import { DEEP_SCAN_SETTINGS, DeepScanSettingsSchema } from "./scan-settings.js";
 
 type Row = { label: string; description: string };
 type Group = readonly [title: string, names: readonly string[]];
 
 const COMMAND_GROUPS: readonly Group[] = [
-  ["Scan and fix", ["scan", "policy", "validate", "patch", "verify-fix"]],
   [
-    "Review and share",
-    [
-      "scans",
-      "findings",
-      "classify-severity",
-      "dedupe",
-      "suggest-owners",
-      "export",
-      "import",
-      "hackerone",
-      "publish",
-    ],
+    "Scan and fix",
+    ["scan", "policy", "validate", "patch", "verify-fix", "exploitability"],
   ],
+  [
+    "Review results",
+    ["scans", "findings", "classify-severity", "dedupe", "suggest-owners"],
+  ],
+  ["Import and share", ["import", "publish", "export", "hackerone"]],
   ["Automate", ["bulk-scan", "scan-components", "install-hook"]],
-  ["Setup and support", ["login", "logout", "init", "info", "feedback"]],
+  [
+    "Configure and troubleshoot",
+    ["login", "logout", "init", "info", "feedback", "update"],
+  ],
 ];
 
 const SCAN_GROUPS: readonly Group[] = [
-  ["Scope", ["path", "diff", "head", "working-tree", "base"]],
+  [
+    "Scope (at most one: --path, --diff, --working-tree)",
+    ["path", "diff", "head", "working-tree", "base"],
+  ],
   ["Configuration", ["config", "mode", "knowledge-base", "dry-run"]],
   ["Model and authentication", ["auth", "model", "effort", "provider"]],
   [
-    "Deep Scan",
+    "Deep Scan (deep mode only)",
     DEEP_SCAN_SETTINGS.flatMap(([, , , flag]) =>
       flag === null ? [] : [flag.slice(2)],
     ),
@@ -51,7 +55,7 @@ const SCAN_GROUPS: readonly Group[] = [
 ];
 
 const PUBLISH_GROUPS: readonly Group[] = [
-  ["Input", ["scan", "scan-dir", "csv", "finding-id", "workflow-id"]],
+  ["Input", ["scan", "scan-dir", "finding-id", "workflow-id"]],
   ["Destination", ["to", "findings-url"]],
   [
     "Linear",
@@ -70,6 +74,7 @@ const VALUE_LABELS: Record<string, string> = {
   context: "text",
   "context-file": "file",
   "output-schema": "file",
+  "report-file": "file",
   config: "file",
   path: "path",
   "knowledge-base": "path",
@@ -88,6 +93,7 @@ const VALUE_LABELS: Record<string, string> = {
   python: "path",
   codex: "key=value",
   "max-cost": "usd",
+  "max-total-cost": "usd",
   "max-time": "minutes",
   "max-time-hours": "hours",
   "fail-on-severity": "level",
@@ -107,9 +113,11 @@ const VALUE_LABELS: Record<string, string> = {
   to: "destination",
 };
 
+const OUTPUT_FLAGS = ["format", "json", "filter-output", "full-output"];
+
 const OUTPUT_GROUPS: readonly Group[] = [
-  ["Help and updates", ["help", "version", "update"]],
-  ["Output", ["format", "json", "filter-output", "full-output"]],
+  ["Help and version", ["help", "version"]],
+  ["Output", OUTPUT_FLAGS],
 ];
 
 function rowName(row: Row): string {
@@ -195,6 +203,11 @@ function optionRow(row: Row, command: string): Row {
     }
     return `<${VALUE_LABELS[name] ?? (type === "number" ? "count" : name)}>`;
   });
+  if (name === "token-limit")
+    description =
+      "Maximum tokens to show in the text view (nonnegative integer).";
+  if (name === "token-offset")
+    description = "Start the text view at this token (nonnegative integer).";
   label = label.replace(/^--([\w-]+), (-\w)/u, "$2, --$1");
   if (command === "scan" && !/default:/iu.test(description)) {
     const setting = DEEP_SCAN_SETTINGS.find(
@@ -209,28 +222,28 @@ function optionRow(row: Row, command: string): Row {
   return { label, description };
 }
 
-function globalRows(rows: Row[], command: string): Row[] {
+function globalRows(
+  rows: Row[],
+  command: string,
+  dependencyReport: boolean,
+): Row[] {
   const scan = command === "scan" || command === "scan import";
   const plainOutput = ["validate", "login", "logout", "export"].includes(
     command,
   );
   const visible = rows.filter(({ label }) => {
+    if (label === "--update") return false;
     if (scan && label.startsWith("--filter-output")) return false;
     return !(
       plainOutput &&
-      /^(--format |--filter-output |--full-output$|--token-)/u.test(label)
+      /^(--format |--filter-output |--full-output$|--json$|--token-)/u.test(
+        label,
+      )
     );
   });
   const formats = visible.find((row) => rowName(row) === "format");
-  if (formats && (scan || command === "scans rerun")) {
-    formats.label = formats.label.replace("|md", "");
-  }
-  if (formats && command !== "scan import") {
-    visible.push({
-      label: "--json",
-      description: "Shorthand for --format json.",
-    });
-  }
+  if (formats)
+    formats.label = `--format <${cliOutputFormats(dependencyReport, command).join("|")}>`;
   return visible.map((row) =>
     optionRow(
       row.label === "--help" ? { ...row, label: "-h, --help" } : row,
@@ -240,11 +253,15 @@ function globalRows(rows: Row[], command: string): Row[] {
 }
 
 /** Present Incur's generated help without changing its routing or command output. */
-export function formatCliHelp(text: string, columns = 80): string {
+export function formatCliHelp(
+  text: string,
+  columns = 80,
+  dependencyReport = false,
+): string | undefined {
   const header = text.match(
     /^(codex-security(?:@[^\s]+)?((?: [a-z][a-z-]*)*))(?: — ([^\n]*))?\n\nUsage: /u,
   );
-  if (!header) return text;
+  if (!header) return undefined;
   const command = header[2]!.trim();
   const sections: string[] = [];
   // Presentation width only; long paths and copyable commands remain intact.
@@ -271,38 +288,58 @@ export function formatCliHelp(text: string, columns = 80): string {
       sections.push(
         usage
           .split("\n")
-          .map((line) => wrap(line, width, "", "       "))
+          .map((line) =>
+            wrap(
+              line.trimStart(),
+              width,
+              line.startsWith("       ") ? "       " : "",
+              "       ",
+            ),
+          )
           .join("\n"),
       );
       if (command === "") {
         sections.push(
           [
             "Get started:",
+            "  codex-security scan . --dry-run",
             "  codex-security login",
-            "",
-            wrap(
-              "In your repository, draft SECURITY.md (optional):",
-              width,
-              "  ",
-              "  ",
-            ),
-            "  codex-security policy .",
-            wrap(
-              "Review the diff and notes. Edit the draft, then copy only SECURITY.md to the Policy target shown.",
-              width,
-              "  ",
-              "  ",
-            ),
-            wrap(
-              "Skip this step to keep your existing policy or scan without one.",
-              width,
-              "  ",
-              "  ",
-            ),
-            "",
             "  codex-security scan .",
-            "  codex-security findings",
+            "  codex-security scans show",
           ].join("\n"),
+        );
+      } else if (command === "import") {
+        sections.push(
+          renderRows(
+            "Choose your input",
+            [
+              {
+                label: "Live provider",
+                description: "Run one of the collectors listed below.",
+              },
+              {
+                label: "CLI, API, or MCP source",
+                description:
+                  "Ask Codex to import findings with the publish-findings skill.",
+              },
+              {
+                label: "Workbench findings",
+                description:
+                  "Ask Codex to publish a stored import or selected versions of its findings.",
+              },
+              {
+                label: "Saved vendor report",
+                description:
+                  "Run codex-security publish findings --help for local import and publication options.",
+              },
+              {
+                label: "Codex Security CSV or JSON",
+                description:
+                  "Run codex-security scan import --help to add the export to local scan history.",
+              },
+            ],
+            width,
+          ),
         );
       } else if (examples) {
         sections.push(examples);
@@ -317,7 +354,16 @@ export function formatCliHelp(text: string, columns = 80): string {
           : [renderRows("Commands", rows, width)]),
       );
     } else if (title === "Options:") {
-      const rows = parseRows(lines).map((row) => optionRow(row, command));
+      const options = parseRows(lines)
+        .filter(
+          (row) =>
+            !(command === "publish scan" && rowName(row) === "csv") &&
+            !(command === "publish check" && rowName(row) === "to"),
+        )
+        .map((row) => optionRow(row, command));
+      const rows = options.filter(
+        (row) => !row.description.startsWith("[deprecated]"),
+      );
       sections.push(
         ...(command === "scan"
           ? groupedRows(rows, SCAN_GROUPS, "Advanced", width)
@@ -325,20 +371,50 @@ export function formatCliHelp(text: string, columns = 80): string {
             ? groupedRows(rows, PUBLISH_GROUPS, "Options", width)
             : [renderRows("Options", rows, width)]),
       );
-    } else if (title === "Global Options:") {
-      sections.push(
-        ...groupedRows(
-          globalRows(parseRows(lines), command),
-          OUTPUT_GROUPS,
-          "Agent options",
-          width,
-        ),
+      const deprecated = options.filter((row) =>
+        row.description.startsWith("[deprecated]"),
       );
+      if (deprecated.length)
+        sections.push(renderRows("Deprecated options", deprecated, width));
+    } else if (title === "Global Options:") {
+      const rows = globalRows(parseRows(lines), command, dependencyReport);
+      if (command === "") {
+        sections.push(
+          ...groupedRows(rows, OUTPUT_GROUPS, "Agent options", width),
+        );
+      } else {
+        const outputRows = rows.filter(
+          (row) =>
+            OUTPUT_FLAGS.includes(rowName(row)) ||
+            ((command === "scan" || command === "scan import") &&
+              rowName(row).startsWith("token-")),
+        );
+        if (outputRows.length)
+          sections.push(renderRows("Output", outputRows, width));
+        if (command === "scan" || command === "scan import") {
+          sections.push(
+            wrap(
+              "--no-json, --no-full-output and --no-token-count cancel the matching output switch. The last switch wins. --no-json leaves --format unchanged.",
+              width,
+            ),
+          );
+        }
+        sections.push(
+          wrap(
+            "See codex-security --help for shared help and agent options.",
+            width,
+          ),
+        );
+      }
     } else if (
       ["Arguments:", "Integrations:", "Environment Variables:"].includes(title)
     ) {
       const rows = parseRows(lines).map((row) => ({
         ...row,
+        description:
+          title === "Integrations:"
+            ? (integrationDescriptions[row.label] ?? row.description)
+            : row.description,
         label:
           title === "Arguments:"
             ? row.label.replace(/([a-z])([A-Z])/gu, "$1-$2").toLowerCase()
@@ -353,6 +429,14 @@ export function formatCliHelp(text: string, columns = 80): string {
           .join("\n"),
       );
     }
+  }
+  if (command === "completions") {
+    sections.push(
+      wrap(
+        "Shell setup: https://github.com/openai/codex-security/blob/main/sdk/typescript/docs/cli.md#shell-completions",
+        width,
+      ),
+    );
   }
   if (command === "") {
     sections.push(

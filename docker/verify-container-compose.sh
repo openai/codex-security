@@ -2,24 +2,33 @@
 
 set -euo pipefail
 
-# Resolve the environment on the host; these checks need no running container.
-for compose_file in compose.yaml compose.runner.yaml; do
-  endpoint="https://embeddings.example.com/custom/v1/embeddings?api-version=synthetic"
-  CODEX_SECURITY_EMBEDDINGS_URL="$endpoint" CODEX_SECURITY_ENABLE_EXTERNAL_IMPORTS=1 \
-    docker compose --env-file /dev/null -f "$compose_file" config --format json |
-    jq --exit-status --arg endpoint "$endpoint" \
-      '.services["codex-security"].environment | .CODEX_SECURITY_EMBEDDINGS_URL == $endpoint and .CODEX_SECURITY_ENABLE_EXTERNAL_IMPORTS == "1"' > /dev/null
+# Keep the legacy i386 socket interface available on amd64.
+jq -e '
+  any(.archMap[]; .architecture == "SCMP_ARCH_X86_64" and (.subArchitectures | index("SCMP_ARCH_X86"))) and
+  any(.syscalls[]; (.names | index("socketcall")) and .action == "SCMP_ACT_ALLOW" and
+    all(.args, .includes, .excludes; length == 0))
+' docker/codex-security-seccomp.json > /dev/null
 
-  env -u CODEX_SECURITY_EMBEDDINGS_URL -u CODEX_SECURITY_ENABLE_EXTERNAL_IMPORTS \
+# Preserve unset and explicitly empty settings, especially for credential fallback.
+check_embeddings() {
+  local compose_file
+  for compose_file in compose.yaml compose.runner.yaml; do
     docker compose --env-file /dev/null -f "$compose_file" config --format json |
-    jq --exit-status \
-      '.services["codex-security"].environment | .CODEX_SECURITY_EMBEDDINGS_URL == null and .CODEX_SECURITY_ENABLE_EXTERNAL_IMPORTS == null' > /dev/null
-
-  CODEX_SECURITY_EMBEDDINGS_URL="" CODEX_SECURITY_ENABLE_EXTERNAL_IMPORTS="" \
-    docker compose --env-file /dev/null -f "$compose_file" config --format json |
-    jq --exit-status \
-      '.services["codex-security"].environment | .CODEX_SECURITY_EMBEDDINGS_URL == "" and .CODEX_SECURITY_ENABLE_EXTERNAL_IMPORTS == ""' > /dev/null
-done
+      jq -e '
+        .services["codex-security"].environment as $settings |
+        all($ARGS.positional[]; $settings[.] == env[.])
+      ' --args CODEX_SECURITY_EMBEDDINGS_{API_KEY,DIMENSIONS,MODEL,URL} > /dev/null
+  done
+}
+(unset CODEX_SECURITY_EMBEDDINGS_{API_KEY,DIMENSIONS,MODEL,URL}; check_embeddings)
+CODEX_SECURITY_EMBEDDINGS_API_KEY='' \
+  CODEX_SECURITY_EMBEDDINGS_DIMENSIONS='' \
+  CODEX_SECURITY_EMBEDDINGS_MODEL='' \
+  CODEX_SECURITY_EMBEDDINGS_URL='' check_embeddings
+CODEX_SECURITY_EMBEDDINGS_API_KEY='synthetic-embedding-key' \
+  CODEX_SECURITY_EMBEDDINGS_DIMENSIONS='768' \
+  CODEX_SECURITY_EMBEDDINGS_MODEL='synthetic-model:latest' \
+  CODEX_SECURITY_EMBEDDINGS_URL='https://embeddings.example.com/custom/v1/embeddings?api-version=synthetic' check_embeddings
 
 mkdir -p results state
 chmod 700 results state

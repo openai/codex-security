@@ -15,7 +15,7 @@ const inputSchema = z.strictObject({
   knowledgeBasePath: z.string().min(1).optional(),
   outputSchema: z.record(z.string(), z.unknown()),
   model: z.string().min(1).optional(),
-  effort: z.string().min(1).optional(),
+  effort: z.string().optional(),
 });
 
 export interface ValidateRecordsInput extends z.infer<typeof inputSchema> {}
@@ -61,9 +61,10 @@ export async function validateRecords(
     effort: data.effort ?? defaults.reasoningEffort,
     trustedInstructions: await standaloneValidationPrompt(
       await bundledPluginRoot(),
+      "json",
     ),
     prompt: [
-      "Assess every supplied finding against source evidence. Preserve the host-provided IDs. Return only JSON matching the supplied output schema.",
+      "Assess every supplied finding against source evidence. Preserve the host-provided IDs.",
       ...(data.context === undefined
         ? []
         : [

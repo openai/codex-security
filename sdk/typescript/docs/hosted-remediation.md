@@ -1,18 +1,30 @@
 # Hosted patching and fix verification
 
-`runHostedRemediation(input, { executor, signal, onEvent })` runs one patch or
-verification using the same skills, prompts, and result schemas as the local
-CLI. It requires a host executor and never starts local inference. This API is
-separate from the Standard scan API and does not create scan/workbench state.
+`runHostedRemediation(input, { executor, signal, onEvent })` generates one
+patch or verifies one fix with your host's executor. It uses the same skills,
+prompts, and result schemas as the local CLI, without starting local inference.
+It is separate from the Standard scan API and creates no scan or workbench state.
 
-The host prepares an isolated checkout, freezes its HEAD, supplies the original
-finding evidence and repository instructions, and enforces the requested
-sandbox. For verification, the host must first apply the exact candidate patch
-to its recorded base. The API does not apply a patch or infer a branch from the
-finding. It checks HEAD before and after execution; the host owns checking the
-candidate's bytes/digest and verifying that verification did not change them.
+The host prepares an isolated checkout at a frozen HEAD, supplies the original
+finding evidence and repository instructions, and enforces the requested sandbox.
+
+- For patching, the agent must edit the checkout and leave changes uncommitted so
+  the host can capture the diff.
+- For verification, the host must first apply the exact candidate patch to its
+  recorded base. The API does not apply the patch or infer a branch from the
+  finding. The host checks the candidate's bytes and digest, and confirms that
+  verification did not change them.
+
+The API checks HEAD before dispatch and before accepting completed execution.
+
+In this TypeScript host integration, `executor` is your application's
+`RemediationExecutor`. It runs the request in the prepared checkout and returns
+an execution receipt. Substitute the frozen revision, finding evidence, model
+and attempt identity from your host.
 
 ```ts
+import { runHostedRemediation } from "@openai/codex-security";
+
 const result = await runHostedRemediation(
   {
     version: 1,
@@ -39,6 +51,9 @@ const result = await runHostedRemediation(
 );
 ```
 
+Read `result.verification?.status` and its evidence before marking a finding
+fixed. A completed request can return `still_vulnerable` or `inconclusive`.
+
 Both instruction fields are optional and are distinct from finding data.
 Reasoning effort is passed through unchanged so the selected model and provider
 determine which values they support.
@@ -50,15 +65,15 @@ verification are separate operations.
 Set `verificationMode: "static"` to review attack paths, bypasses, and legitimate
 behavior from source and diffs, without installing dependencies or executing
 builds, tests, reproducers, or the application. Select it for both `patch` and
-`verify` requests when both stages should be static. Omitted or `"standard"`
-retains the existing behavior.
+`verify` requests when both stages should be static. Use `"standard"` (the
+default) when runtime checks are appropriate.
 
-Static mode treats validation instructions as source-review questions. Missing
-runtime tooling alone is not a blocker; material proof gaps still produce
-`blocked` or `inconclusive`. Results must cite source evidence and state that
-runtime checks were not performed. Hosts should retain and display the selected
-mode with each attempt. This is an assessment policy; sandbox permissions remain
-unchanged and do not enforce the static scope.
+In static mode, treat validation instructions as questions to answer from source.
+Missing runtime tooling alone is not a blocker, but a material proof gap still
+requires `blocked` or `inconclusive`. Cite source evidence in the result and say
+that runtime checks were not performed. Retain and display the selected mode
+with each attempt. Static mode sets an assessment policy; it does not change
+sandbox permissions or enforce the scope itself.
 
 The executor receives one request with a unique `requestId`, operation,
 repository/revision, identity, finding ID, prompt, model, reasoning effort,
@@ -95,9 +110,10 @@ returns `verification.checks`. The executor's original report, when supplied,
 remains in `execution.finalResponse`. Invalid or contradictory verdicts return
 `INVALID_RESULT` with the execution receipt.
 
-The host owns durable attempts, cancellation/reconciliation, usage, artifact
-storage and publication. No operation publishes a pull request or marks a
-finding closed. Retrying persistence must not resubmit execution.
+The host saves attempts and artifacts, handles cancellation and reconciliation,
+tracks usage, and controls publication. Neither operation publishes a pull
+request or closes a finding. If saving a result fails, retry that write without
+resubmitting execution.
 
 ## JSON-RPC launcher
 
@@ -110,19 +126,24 @@ codex-security verify-fix --host
 
 Use `--host` alone with either command. The `run` request supplies all settings,
 and its `operation` must match the command: `patch` or `verify`, respectively.
-Neither command falls back to local inference. Ordinary patching and verification
-remain unchanged when `--host` is omitted.
+The host executes the model request for either command.
 
 The SDK also exports `runHostedRemediationProtocol` for in-process hosts.
 
-Use the existing newline-delimited host transport: send one `run` request whose
-`params` are the input above; respond to `execution.run` with the executor
-receipt. `execution.progress` notifications use `{ requestId, event }` and are
+Use one JSON object per line. Send one `run` request whose `params` are the
+input above. Respond to `execution.run` with the executor receipt. `execution.progress` notifications use `{ requestId, event }` and are
 forwarded as `remediation.progress` with `{ id: originalRunId, event }`. Send
 `cancel` with `{ id: originalRunId }` to receive `execution.cancel`; then return
 the final execution receipt so usage and session identity survive cancellation.
 The transport emits one terminal result. Preparation failures are JSON-RPC
 errors; a mismatched HEAD includes `error.data.reason: "revision_mismatch"`.
+
+If a completed execution ends at a different commit, the terminal `result` has
+`status: "failed"`, `error.code: "INVALID_RESULT"`, and
+`error.reason: "revision_changed"`. It retains the execution receipt and omits
+the patch or verification outcome. To retry, start a new attempt in a fresh
+checkout at `result.revision`. If Git cannot resolve HEAD after execution, the
+result also fails with `INVALID_RESULT` and omits `error.reason`.
 
 To run the deterministic installed-package smoke check, use a source checkout
 of this repository and run the following from `sdk/typescript`. The script is

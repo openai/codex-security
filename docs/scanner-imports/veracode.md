@@ -5,8 +5,7 @@ application. Use the application context and `scan_type=STATIC`.
 
 ## Quick start
 
-[Enable external imports](README.md#preview-a-report). Verify that the
-application maps to a single Git repository and open its checkout.
+Verify that the application maps to a single Git repository and open its checkout.
 
 **Saved report.** Set `report` to the complete Findings API page or array of
 pages for your selection. Preserve each page's HAL links and pagination fields.
@@ -15,9 +14,10 @@ pages for your selection. Preserve each page's HAL links and pagination fields.
 report=/private/path/policy-findings.json
 ```
 
-**Export from Veracode.** With read access to the application and Results API,
-save and configure the [export script](#export-findings-api-pages). Capture
-the path it prints when the export succeeds.
+**Export from Veracode.** You need Bash, `jq`, HTTPie with the Veracode HMAC
+plugin, and Veracode credentials with read access to the application and
+Results API. Configure the [export script](#export-findings-api-pages), then
+capture the path it prints when the export succeeds.
 
 ```sh
 report=$(bash "/private/path/export-veracode.sh")
@@ -41,18 +41,25 @@ from the same application and context.
 
 ## Identity and evidence
 
-The API origin, application, context and native `issue_id` identify a policy
-flaw. Build number, source line, CWE and Pipeline flaw ID are separate fields.
-The original row keeps the numeric severity, CWE, description, status,
-mitigation and resolution. Veracode reports the static analysis path, line
-and module. Check the path against the checkout yourself. The import supplies
-no column or Git commit.
+A policy flaw is identified by its API origin, application, context, and native
+`issue_id`; build number, source line, CWE, and Pipeline flaw ID remain separate
+fields. Titles use the category name, falling back to the CWE name or ID when
+needed. Description and status come from the flaw, while the original row retains
+Veracode severity (0–5), CWE, mitigation, and resolution. The reader accepts
+numeric CWEs, category names, and expanded CWE or category objects from HAL
+exports. See the [Findings API schema](https://api.swaggerhub.com/apis/Veracode/veracode-findings_api_specification/2.1).
+
+If you export with a numeric category filter, the rows must include category
+IDs so the reader can verify the selection. To locate a flaw, use its
+`issue_id` in the application identified by `applicationUrl`. The module,
+file path and line in `row.finding_details` refer to the analyzed artifact.
+Check that path against the checkout before citing a source location.
 
 A Veracode resolution records upstream status. Assess the fix separately.
 The workbench keeps flaws omitted from later exports.
 `veracode static scan <package>` runs a new Pipeline Scan with different
-flaw IDs. Sandbox, SCA, DAST, policy summaries, converted SARIF and
-multi-repository backlogs fall outside this import.
+flaw IDs. The reader does not import Sandbox, SCA, DAST, policy summaries,
+converted SARIF, or multi-repository backlogs.
 [Veracode static scan](https://docs.veracode.com/r/veracode_static_scan)
 
 For SDK replay, use the `veracode` provider and keep each finding's original

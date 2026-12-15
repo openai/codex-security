@@ -1,14 +1,11 @@
 # Import Black Duck SCA findings
 
-Use a BOM-6 export of vulnerable components from one Black Duck SCA project
-version. In the scan configuration, verify which Git repository that version
-represents. A project name or component download URL alone can't establish
-that link.
+Use a BOM-6 JSON report of vulnerable components from one Black Duck SCA project
+version. Verify the version's Git repository in the scan configuration; a project
+name or component download URL isn't enough. You can use a saved report or
+[export the collection](#export-the-bom-6-collection).
 
 ## Quick start
-
-[Enable external imports](README.md#preview-a-report), then open the matching
-checkout. Choose a saved report or export one.
 
 **Saved report.** Set `report` to the complete BOM-6 collection. For a selection,
 use an array of native rows that each identify the same project version.
@@ -21,10 +18,10 @@ report=/private/path/blackduck.json
 [BOM-6 export below](#export-the-bom-6-collection). Run it in the same shell
 to set `report`.
 
-**Preview the report.** Use the verified Git URL for `--source-repository-url`.
-It must match a comparable local remote when available, or the selected Cloud
-repository. Replace the source key with one for your deployment, project and
-version.
+**Preview the report.** From the matching checkout, use the verified Git URL for
+`--source-repository-url`. It must match a comparable local remote when
+available, or the selected Cloud repository. Replace the source key with one for
+your deployment, project and version.
 
 ```sh
 codex-security publish findings "$report" --to local --repository . \
@@ -42,14 +39,18 @@ later exports of the same project version.
 
 The project version, component version, origin, advisory source and advisory
 name identify each occurrence. Package URLs and origin coordinates identify
-the package. `advisory_ids` keeps `vulnerabilityName` and any distinct
-`relatedVulnerability` verbatim, including Black Duck resource URLs.
+the package. For a GitHub dependency, a `pkg:github/owner/repo@tag` package URL
+supplies the dependency's owner, repository name and installed tag or commit.
+`--source-repository-url` identifies the repository Black Duck scanned.
+The first entry in `evidence.advisory_ids` is `vulnerabilityName`. A second
+entry identifies the related vulnerability, exactly as Black Duck reported it.
+If that entry is a URL, it points to a Black Duck resource.
 
 Look in the original row for CWE, matched-files links and remediation
 status. The reader leaves fix verification, Git revision and source location
 unknown.
-Aggregate product BOMs, image-only scans, license violations and global
-advisory catalogs fall outside this import.
+The reader does not import aggregate product BOMs, image-only scans, license
+violations, or global advisory catalogs.
 
 For SDK replay, use the `blackduck` provider and keep the repository reference
 from the reader. It must match the repository on local findings. An opaque ID
@@ -140,11 +141,12 @@ print(json.dumps({"_meta": {"href": url}, "totalCount": total, "items": items}))
 ```
 
 Run the script in isolated mode so Python loads packages from the trusted
-environment. Point `TMPDIR` to a private directory outside the checkout.
+environment. The example creates a private report directory under `TMPDIR`
+or, if unset, under `/tmp`.
 
 ```sh
 report=
-out=$(mktemp -d) &&
+out=$(mktemp -d "${TMPDIR:-/tmp}/blackduck.XXXXXX") &&
   /path/to/venv/bin/python -I /private/path/export.py > "$out/blackduck.tmp" &&
   mv "$out/blackduck.tmp" "$out/blackduck.json" &&
   report="$out/blackduck.json"
@@ -152,4 +154,4 @@ out=$(mktemp -d) &&
 
 Keep the original rows and collection total. If the BOM changes during
 pagination, export it again after the scan finishes.
-[Black Duck Python client](https://github.com/blackducksoftware/hub-rest-api-python) · [Vulnerable BOM component example](https://github.com/blackducksoftware/hub-client-go/blob/5f78f7257c00fe9cebabf1bf89a6fc36a4d1f095/hubapi/testdata/vulnerableBomComponents.json)
+[Black Duck Python client](https://github.com/blackducksoftware/hub-rest-api-python) · [Example BOM rows from a partial collection](https://github.com/blackducksoftware/hub-client-go/blob/5f78f7257c00fe9cebabf1bf89a6fc36a4d1f095/hubapi/testdata/vulnerableBomComponents.json)

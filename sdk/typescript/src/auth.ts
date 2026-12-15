@@ -4,17 +4,19 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { parse } from "smol-toml";
-import { forwardExternalImportSetting } from "./external-imports-feature.js";
-import type { JsonObject } from "./config.js";
+import { definedEnvironment } from "./codex-sdk-environment.js";
+import { CODEX_AUTH_CONFIG_KEYS, type JsonObject } from "./config.js";
 import {
   CodexSecurityError,
   PluginBootstrapError,
   errorMessage,
 } from "./errors.js";
 import {
+  beginCredentialLogin,
   executablePathForSpawn,
   expandHome,
   runCodexCommand,
+  writeCredentialHomeConfig,
   type CodexCommand,
   type ProcessEnvironment,
 } from "./runtime.js";
@@ -34,28 +36,49 @@ export function environmentEntry(
   )?.[1];
 }
 
+/** Standard API key variables in lookup order. */
+export const OPENAI_KEY_VARIABLES: readonly string[] = [
+  "OPENAI_API_KEY",
+  "CODEX_API_KEY",
+];
+
 /** @internal */
 export function withoutOpenAiApiKeys<Value>(
   environment: Record<string, Value>,
 ): Record<string, Value> {
-  const child = Object.fromEntries(
+  return Object.fromEntries(
     Object.entries(environment).filter(
-      ([name]) =>
-        !["OPENAI_API_KEY", "CODEX_API_KEY"].includes(name.toUpperCase()),
+      ([name]) => !OPENAI_KEY_VARIABLES.includes(name.toUpperCase()),
     ),
   );
-  forwardExternalImportSetting(environment, child);
-  return child;
+}
+
+/** Match scan settings and preserve the actual variable name for diagnostics. */
+export function configuredEnvironmentEntry(
+  environment: ProcessEnvironment,
+  requested: string,
+): { source: string; value: string } | undefined {
+  // Windows process.env lookups can succeed even when the spelling differs.
+  const names = Object.keys(environment);
+  const exact = names.includes(requested) ? environment[requested] : undefined;
+  if (exact?.trim()) return { source: requested, value: exact };
+  const upper = requested.toUpperCase();
+  for (const source of names) {
+    if (source.toUpperCase() !== upper) continue;
+    const value = environment[source];
+    if (value?.trim()) return { source, value };
+  }
+  return undefined;
 }
 
 /** @internal */
 export function configuredCodexHome(environment: ProcessEnvironment): string {
-  const configured = environmentEntry(environment, "CODEX_HOME");
+  const configured = configuredEnvironmentEntry(
+    environment,
+    "CODEX_HOME",
+  )?.value;
   return resolve(
-    expandHome(
-      configured?.trim() ? configured : join(homedir(), ".codex"),
-      environment,
-    ),
+    expandHome(configured ?? join(homedir(), ".codex"), environment),
   );
 }
 
@@ -64,18 +87,20 @@ export async function readCodexHomeConfig(
   environment: ProcessEnvironment,
   signal?: AbortSignal,
 ): Promise<JsonObject> {
+  const path = join(configuredCodexHome(environment), "config.toml");
   try {
     return parse(
-      await readFile(join(configuredCodexHome(environment), "config.toml"), {
+      await readFile(path, {
         encoding: "utf8",
         signal,
       }),
+      { integersAsBigInt: "asNeeded" },
     ) as JsonObject;
   } catch (error) {
     signal?.throwIfAborted();
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
     throw new CodexSecurityError(
-      `Could not read the configured Codex provider: ${errorMessage(error)}`,
+      `Could not read the configured Codex provider from ${path}: ${errorMessage(error)}`,
       { cause: error },
     );
   }
@@ -113,6 +138,7 @@ export class CodexLoginHandle {
     args: readonly string[],
     environment: ProcessEnvironment,
     onSuccess: () => void | Promise<void>,
+    onFinish?: () => Promise<void>,
   ) {
     void this.#urlReady.promise.catch(() => undefined);
     void this.#deviceReady.promise.catch(() => undefined);
@@ -120,7 +146,7 @@ export class CodexLoginHandle {
       executablePathForSpawn(command.command),
       [...(command.args ?? []), ...args],
       {
-        env: environment,
+        env: definedEnvironment(environment),
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
       },
@@ -134,7 +160,7 @@ export class CodexLoginHandle {
     this.#child.stderr.on("data", (chunk: string) => {
       this.#recordOutput("stderr", chunk);
     });
-    this.#completion = new Promise((resolve, reject) => {
+    this.#completion = new Promise<LoginResult>((resolve, reject) => {
       this.#child.once("close", (exitCode) => {
         clearTimeout(this.#forcedTermination);
         if (!this.#canceled) {
@@ -164,7 +190,7 @@ export class CodexLoginHandle {
         });
         reject(error);
       });
-    });
+    }).finally(onFinish);
   }
 
   public get loginId(): null {
@@ -259,20 +285,28 @@ export class CodexLoginHandle {
   }
 }
 
+/** Normalize and validate the text accepted by API key sign-in. */
+export function parseApiKey(input: string): string {
+  const key = input.trim();
+  if (!key) throw new PluginBootstrapError("The API key must be non-empty.");
+  if (!/^[\x21-\x7e]+$/.test(key))
+    throw new PluginBootstrapError(
+      "The API key must contain only visible ASCII characters. Check the pasted value.",
+    );
+  return key;
+}
+
 export async function loginApiKey(
   command: CodexCommand,
   environment: ProcessEnvironment,
   apiKey: string,
   signal?: AbortSignal,
 ): Promise<LoginResult> {
-  if (apiKey.trim().length === 0) {
-    throw new PluginBootstrapError("The API key must be non-empty.");
-  }
   return await runCodexCommand(
     command,
     ["login", "--with-api-key"],
     environment,
-    `${apiKey}\n`,
+    `${parseApiKey(apiKey)}\n`,
     signal,
   );
 }
@@ -292,21 +326,30 @@ export async function accountStatus(
   const details = [result.stdout.trim(), result.stderr.trim()]
     .filter(Boolean)
     .join("\n");
-  return {
-    authenticated:
-      result.exitCode === 0 && !/not logged in|unauthenticated/i.test(details),
-    details,
-  };
+  return { authenticated: result.success, details };
+}
+
+export function isChatGPTLogin(status: AccountStatus): boolean {
+  return (
+    status.authenticated && /^Logged in using ChatGPT$/im.test(status.details)
+  );
+}
+
+export function nativeLogoutArgs(store?: string): string[] {
+  return store === undefined
+    ? ["logout"]
+    : ["-c", `cli_auth_credentials_store=${JSON.stringify(store)}`, "logout"];
 }
 
 export async function logout(
   command: CodexCommand,
   environment: ProcessEnvironment,
   signal?: AbortSignal,
+  store?: string,
 ): Promise<void> {
   const result = await runCodexCommand(
     command,
-    ["logout"],
+    nativeLogoutArgs(store),
     environment,
     undefined,
     signal,
@@ -318,12 +361,25 @@ export async function logout(
   }
 }
 
-/** @internal Authentication settings shared by login and model commands. */
-export const CODEX_AUTH_CONFIG_KEYS = [
-  "cli_auth_credentials_store",
-  "forced_login_method",
-  "forced_chatgpt_workspace_id",
-] as const;
+/** Prepare native login under the credential-home lock, preserving unrelated settings. */
+export async function prepareLoginConfig(
+  credentialHome: string,
+  requested: JsonObject,
+): Promise<void> {
+  const config = await readCodexHomeConfig({ CODEX_HOME: credentialHome });
+  let changed = false;
+  for (const key of CODEX_AUTH_CONFIG_KEYS) {
+    const value = requested[key];
+    // Keep existing users in their native store until they select another.
+    if (key === "cli_auth_credentials_store" && value === undefined) continue;
+    if (config[key] === value) continue;
+    if (value === undefined) delete config[key];
+    else config[key] = value;
+    changed = true;
+  }
+  if (changed) await writeCredentialHomeConfig(credentialHome, config);
+  await beginCredentialLogin(credentialHome);
+}
 
 /** @internal Shared login recovery guidance for model commands. */
 export const NO_CREDENTIALS_MESSAGE =

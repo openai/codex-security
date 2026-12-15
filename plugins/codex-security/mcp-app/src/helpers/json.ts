@@ -32,16 +32,26 @@ export function formatDiagnostic(value: unknown): string {
 }
 
 export function parseJson(source: string): unknown {
+  return parseJsonNumbers(source, (value) =>
+    typeof value === "string" ? BigInt(value) : value,
+  );
+}
+
+// Deliver unsafe plain integers as their exact decimal string.
+export function parseJsonNumbers(
+  source: string,
+  readNumber: (value: number | string, token: string) => unknown,
+): unknown {
   try {
     // Keep large artifact integers exact when a document is read and rewritten.
     return JSON.parse(
       source,
-      (_key, value: unknown, context?: { source?: string }) =>
-        typeof value === "number" &&
-        !Number.isSafeInteger(value) &&
-        /^-?[0-9]+$/u.test(context?.source ?? "")
-          ? BigInt(context!.source!)
-          : value,
+      (_key, value: unknown, context?: { source?: string }) => {
+        if (typeof value !== "number") return value;
+        const token = context?.source ?? "";
+        const exact = !Number.isSafeInteger(value) && /^-?[0-9]+$/u.test(token);
+        return readNumber(exact ? token : value, token);
+      },
     );
   } catch (error) {
     if (error instanceof SyntaxError)

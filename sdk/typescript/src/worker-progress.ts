@@ -51,6 +51,25 @@ export function scanProgressCount(progress: ScanProgress): {
   };
 }
 
+export function formatScanProgressCount(
+  progress: ScanProgress,
+  style: "phase" | "status" | "component",
+): string {
+  const { label, completed, total } = scanProgressCount(progress);
+  const totalText = total.toLocaleString("en-US");
+  if (label === "files" && completed === 0) {
+    if (style === "component")
+      return total === 0 ? "0 files" : `—/${totalText} files`;
+    return style === "phase"
+      ? `${totalText} ${total === 1 ? "file" : "files"} inventoried`
+      : `File inventory: ${totalText}`;
+  }
+  const ratio = `${completed.toLocaleString("en-US")}/${totalText}`;
+  return style !== "status"
+    ? `${ratio} ${label}`
+    : `${label === "reviews" ? "Reviews" : "Files"}: ${ratio}`;
+}
+
 export function scanPhaseLabel(value: ScanWorkerPhase | ScanPhase): string {
   return {
     preflight: "preflight",
@@ -115,6 +134,8 @@ function linesOutsideFences(text: string): string[] {
     if (delimiter !== null) {
       const run = delimiter[1]!;
       if (fence === null) {
+        // A backtick fence cannot contain backticks in its info string.
+        if (run[0] === "`" && delimiter[2]!.includes("`")) continue;
         fence = { marker: run[0]!, length: run.length };
       } else if (
         run[0] === fence.marker &&

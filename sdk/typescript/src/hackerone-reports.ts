@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   chmod,
@@ -10,12 +11,46 @@ import {
   unlink,
 } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import { promisify } from "node:util";
 import { z } from "zod";
 import {
-  createWindowsOutputDirectory,
   requireSecureCredentialHome,
   requireSecureOutputAncestry,
 } from "./runtime.js";
+
+// Windows ignores mkdir's mode. Create the staging directory with a protected
+// ACL so the hard-linked report never inherits a shared parent's read access.
+async function createPrivateWindowsDirectory(path: string) {
+  const root = process.env["SystemRoot"] ?? "C:\\Windows";
+  const shell = join(root, "System32", "WindowsPowerShell", "v1.0");
+  const script = `
+    $ErrorActionPreference = 'Stop'
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;$sid)")
+    $dir = [IO.Directory]::CreateDirectory($env:EXPORT_DIRECTORY, $acl)
+    if (!$dir.GetAccessControl().AreAccessRulesProtected) {
+      throw 'The export directory does not support private permissions.'
+    }
+  `;
+  await promisify(execFile)(
+    join(shell, "powershell.exe"),
+    [
+      "-NoLogo",
+      "-NoProfile",
+      "-NonInteractive",
+      "-EncodedCommand",
+      Buffer.from(script, "utf16le").toString("base64"),
+    ],
+    {
+      env: {
+        SystemRoot: root,
+        PSModulePath: join(shell, "Modules"),
+        EXPORT_DIRECTORY: path,
+      },
+    },
+  );
+}
 
 const id = z
   .string()
@@ -176,7 +211,7 @@ export async function exportHackerOneReports(options: {
   const contents = capture ? { capture, projection } : projection;
   const staging = join(parent, `.hackerone-${randomUUID()}`);
   if (process.platform === "win32")
-    await createWindowsOutputDirectory(staging, false);
+    await createPrivateWindowsDirectory(staging);
   else await mkdir(staging, { mode: 0o700 });
   const temp = join(staging, "reports.json");
   let createdFile = false;

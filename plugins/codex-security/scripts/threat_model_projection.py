@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -14,13 +16,8 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import report_projection as report
 
-_STRUCTURED_SECTIONS = (
-    ("Assets", "assets"),
-    ("Trust Boundaries", "trustBoundaries"),
-    ("Attacker Capabilities", "attackerCapabilities"),
-    ("Security Objectives", "securityObjectives"),
-    ("Assumptions", "assumptions"),
-)
+# Earlier footers left only intraword underscores literal, or escaped them all.
+EARLIER_URL_LITERALS = (re.compile(r"(?<=[^\W_])_+(?=[^\W_])|&"), re.compile("&"))
 
 
 def _is_structured_model(model: dict[str, Any]) -> bool:
@@ -31,21 +28,18 @@ def _is_structured_model(model: dict[str, Any]) -> bool:
         and all(
             isinstance(values := model.get(key, []), list)
             and all(isinstance(value, str) and value for value in values)
-            for _, key in _STRUCTURED_SECTIONS
+            for _, key in report.THREAT_MODEL_SECTIONS
         )
     )
 
 
-def _markdown_content(model: dict[str, Any]) -> str | None:
-    content = model.get("content")
-    if model.get("format") == "markdown" and isinstance(content, str) and content.strip():
-        return content
-    return None
+def threat_model_body(model: dict[str, Any], *, legacy_markers: bool = False) -> str:
+    """Return the authored Markdown body verbatim or render a legacy summary and its sections.
 
-
-def threat_model_body(model: dict[str, Any]) -> str:
-    """Keep authored Markdown intact, including summaries from older scans."""
-    content = _markdown_content(model)
+    Raises:
+        ValueError: Required content is absent or the saved model has invalid metadata or sections.
+    """
+    content = report.markdown_threat_model_content(model)
     if content is not None:
         # The structured schema permits legacy metadata as extension fields.
         if _is_structured_model(model):
@@ -79,10 +73,16 @@ def threat_model_body(model: dict[str, Any]) -> str:
         if model.get("format") == "markdown":
             raise ValueError("threatModel.content: expected non-empty Markdown")
         raise ValueError("threatModel.summary: expected a non-empty string")
+
+    def escape_marker(value: str) -> str:
+        return value if legacy_markers else report._escape_block_marker(value)
+
     sections = [
-        summary if summary.strip() else "No explicit canonical threat-model summary was recorded."
+        escape_marker(summary)
+        if summary.strip()
+        else "No explicit canonical threat-model summary was recorded."
     ]
-    for heading, key in _STRUCTURED_SECTIONS:
+    for heading, key in report.THREAT_MODEL_SECTIONS:
         values = model.get(key, [])
         if not isinstance(values, list):
             raise ValueError(f"threatModel.{key}: expected an array")
@@ -92,7 +92,9 @@ def threat_model_body(model: dict[str, Any]) -> str:
             if not isinstance(value, str) or not value:
                 raise ValueError(f"threatModel.{key}[{index}]: expected a non-empty string")
         sections.append(f"## {heading}")
-        sections.append("\n".join("- " + value.replace("\n", "\n  ") for value in values))
+        sections.append(
+            "\n".join("- " + escape_marker(value).replace("\n", "\n  ") for value in values)
+        )
     return "\n\n".join(sections)
 
 
@@ -113,18 +115,32 @@ def _scope_lines(scope: Any, label: str, text: Callable[[Any, str], str]) -> lis
     return lines
 
 
-def render_threat_model(model: dict[str, Any], provenance: dict[str, Any] | None = None) -> bytes:
-    """Render a portable document with authored content and recorded provenance."""
-    body = threat_model_body(model)
-    if _markdown_content(model) is None:
+def render_threat_model(
+    model: dict[str, Any],
+    provenance: dict[str, Any] | None = None,
+    *,
+    url_pattern: re.Pattern[str] = report.URL_LITERAL_RE,
+    legacy_markers: bool = False,
+) -> bytes:
+    """Return the saved threat model as UTF-8 Markdown, including its provenance footer.
+
+    Args:
+        model (dict): Authored Markdown or a legacy structured model from a scan.
+        provenance (dict | None): Optional saved scan identifiers, scope, and provisional status.
+        url_pattern: Select the literal URL characters for a saved footer.
+        legacy_markers: Reproduce unescaped markers in older structured models.
+    """
+    body = threat_model_body(model, legacy_markers=legacy_markers)
+    if report.markdown_threat_model_content(model) is None:
         body = "# Threat Model\n\n" + body
-    text = report._text
+    text = partial(report._text, url_pattern=url_pattern)
     provenance = provenance or {}
     footer = ["---", "", "## Saved Model Context", ""]
     for key, label in (
         ("source", "Source"),
         ("scanId", "Scan"),
         ("target", "Target"),
+        ("baseRevision", "Diff base"),
         ("revision", "Revision"),
         ("snapshotDigest", "Snapshot"),
         ("status", "Result status"),
@@ -144,11 +160,14 @@ def render_threat_model(model: dict[str, Any], provenance: dict[str, Any] | None
 
 
 def main() -> int:
+    """Render a JSON payload from stdin to UTF-8 Markdown on stdout and return zero on success."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input-json-stdin", action="store_true", required=True)
     parser.parse_args()
     try:
         payload = json.load(sys.stdin)
+        if not isinstance(payload["threatModel"], dict):
+            raise ValueError("threatModel must be an object")
         sys.stdout.buffer.write(
             render_threat_model(payload["threatModel"], payload.get("provenance"))
         )

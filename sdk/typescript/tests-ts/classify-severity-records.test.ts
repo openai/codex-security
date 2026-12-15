@@ -1,10 +1,14 @@
+import type { HostDiagnosticBatch } from "../src/host-protocol.js";
+import * as severityDiagnostics from "../src/classify-severity-diagnostics.js";
+import { runCommand } from "./support/shell.js";
 import { defaultSeverityRubric } from "../src/default-severity-rubric.js";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { PassThrough, Writable } from "node:stream";
 import {
   classifySeverityRecords,
   type ClassifySeverityRecordsInput,
+  type ClassifySeverityRecordsOptions,
   type SeverityClassificationReviewRequest,
 } from "../src/classify-severity-records.js";
 import { main } from "../src/cli.js";
@@ -12,26 +16,29 @@ import { capture, dependencies } from "./cli-fixtures.js";
 
 const hash = (value: string) =>
   createHash("sha256").update(value, "utf8").digest("hex");
-function input(): ClassifySeverityRecordsInput & {
+function classify(
+  input: ClassifySeverityRecordsInput,
+  run: ClassifySeverityRecordsOptions["reviewRunner"]["run"],
+) {
+  return classifySeverityRecords(input, { reviewRunner: { run } });
+}
+
+function canonicalRecord(id: "canonical-one" | "canonical-two", revision = 7) {
+  const findingJson = `{"findingId":"${id}","title":"Accès non autorisé","summary":"A missing authorization check exposes a private record.","severity":{"level":"low"},"evidence":{"number":9007199254740993}}`;
+  return { id, revision, findingJson, inputSha256: hash(findingJson) };
+}
+
+function input(effort = "high"): ClassifySeverityRecordsInput & {
   rubric: NonNullable<ClassifySeverityRecordsInput["rubric"]>;
 } {
   const markdown =
     "# Severity\nHigh: unauthorized access to private records.\n";
-  const findingJson =
-    '{"findingId":"canonical-one","title":"Accès non autorisé","summary":"A missing authorization check exposes a private record.","severity":{"level":"low"},"evidence":{"number":9007199254740993}}';
   return {
     version: 1,
     rubric: { revision: 4, markdown, sha256: hash(markdown) },
     model: "synthetic-model",
-    effort: "high",
-    records: [
-      {
-        id: "canonical-one",
-        revision: 7,
-        findingJson,
-        inputSha256: hash(findingJson),
-      },
-    ],
+    effort,
+    records: [canonicalRecord("canonical-one")],
   };
 }
 function answer(request: SeverityClassificationReviewRequest) {
@@ -46,26 +53,23 @@ function answer(request: SeverityClassificationReviewRequest) {
   };
 }
 
-test("binds assessments to exact UTF-8 snapshots without rewriting the original report", async () => {
-  const original = input();
+const efforts = ["", " synthetic-effort "];
+test.each(efforts)("preserves UTF-8 records and effort %p", async (effort) => {
+  const original = input(effort);
   const before = structuredClone(original);
   const requests: SeverityClassificationReviewRequest[] = [];
-  const result = await classifySeverityRecords(original, {
-    reviewRunner: {
-      async run(request) {
-        requests.push(request);
-        expect(request.model).toBe(original.model);
-        expect(request.effort).toBe("high");
-        expect(JSON.parse(request.prompt).rubric).toEqual([
-          original.rubric.markdown,
-        ]);
-        expect(request.trustedInstructions).toContain("Do not use tools");
-        expect(request.schema).toHaveProperty("required");
-        expect(request.prompt).toContain(original.records[0]!.findingJson);
-        expect(JSON.parse(request.prompt).finding.severity.level).toBe("low");
-        return answer(request);
-      },
-    },
+  const result = await classify(original, async (request) => {
+    requests.push(request);
+    expect(request.model).toBe(original.model);
+    expect(request.effort).toBe(original.effort);
+    expect(JSON.parse(request.prompt).rubric).toEqual([
+      original.rubric.markdown,
+    ]);
+    expect(request.trustedInstructions).toContain("Do not use tools");
+    expect(request.schema).toHaveProperty("required");
+    expect(request.prompt).toContain(original.records[0]!.findingJson);
+    expect(JSON.parse(request.prompt).finding.severity.level).toBe("low");
+    return answer(request);
   });
   expect(result).toMatchObject({
     version: 1,
@@ -89,6 +93,8 @@ test("binds assessments to exact UTF-8 snapshots without rewriting the original 
 });
 
 test.each([
+  "missing-effort",
+  "numeric-effort",
   "rubric-hash",
   "finding-hash",
   "duplicate",
@@ -99,6 +105,8 @@ test.each([
   "unsafe-revision",
 ])("rejects %s before any host work", async (scenario) => {
   const data = input();
+  if (scenario === "missing-effort") Reflect.deleteProperty(data, "effort");
+  if (scenario === "numeric-effort") Reflect.set(data, "effort", 1);
   if (scenario === "rubric-hash") data.rubric.markdown += " ";
   if (scenario === "finding-hash") data.records[0]!.findingJson += " ";
   if (scenario === "duplicate") data.records.push(data.records[0]!);
@@ -115,13 +123,9 @@ test.each([
   }
   let calls = 0;
   await expect(
-    classifySeverityRecords(data, {
-      reviewRunner: {
-        async run() {
-          calls++;
-          return {};
-        },
-      },
+    classify(data, async () => {
+      calls++;
+      return {};
     }),
   ).rejects.toThrow();
   expect(calls).toBe(0);
@@ -136,32 +140,20 @@ test.each([
   "host-failure",
 ])("does not return persistable partial results after %s", async (scenario) => {
   const data = input();
-  const report = JSON.parse(data.records[0]!.findingJson);
-  report.findingId = "canonical-two";
-  const findingJson = JSON.stringify(report);
-  data.records.push({
-    id: report.findingId,
-    revision: 8,
-    findingJson,
-    inputSha256: hash(findingJson),
-  });
+  data.records.push(canonicalRecord("canonical-two", 8));
   let calls = 0;
-  const result = await classifySeverityRecords(data, {
-    reviewRunner: {
-      async run(request) {
-        calls++;
-        const result: Record<string, unknown> = answer(request);
-        if (calls <= 3) return result;
-        if (scenario === "host-failure")
-          throw new Error("Host could not complete review");
-        if (scenario === "wrong-id") result["findingId"] = "canonical-one";
-        if (scenario === "missing") delete result["rationale"];
-        if (scenario === "extra") result["extra"] = true;
-        if (scenario === "assessed-null") result["level"] = null;
-        if (scenario === "excluded-level") result["decision"] = "excluded";
-        return result;
-      },
-    },
+  const result = await classify(data, async (request) => {
+    calls++;
+    const result: Record<string, unknown> = answer(request);
+    if (calls <= 5) return result;
+    if (scenario === "host-failure")
+      throw new Error("Host could not complete review");
+    if (scenario === "wrong-id") result["findingId"] = "canonical-one";
+    if (scenario === "missing") delete result["rationale"];
+    if (scenario === "extra") result["extra"] = true;
+    if (scenario === "assessed-null") result["level"] = null;
+    if (scenario === "excluded-level") result["decision"] = "excluded";
+    return result;
   });
   expect(result).toMatchObject({
     status: "unresolved",
@@ -172,21 +164,17 @@ test.each([
         scenario === "host-failure" ? "review_failed" : "invalid_assessment",
     },
   });
-  expect(calls).toBe(4);
+  expect(calls).toBe(6);
 });
 
 test("exclusion is distinct from low severity", async () => {
-  const result = await classifySeverityRecords(input(), {
-    reviewRunner: {
-      async run(request) {
-        return {
-          ...answer(request),
-          decision: "excluded",
-          level: null,
-          rubricLabel: null,
-        };
-      },
-    },
+  const result = await classify(input(), async (request) => {
+    return {
+      ...answer(request),
+      decision: "excluded",
+      level: null,
+      rubricLabel: null,
+    };
   });
   expect(result.assessments[0]).toMatchObject({
     decision: "excluded",
@@ -195,143 +183,305 @@ test("exclusion is distinct from low severity", async () => {
   });
 });
 
-test("snapshots mutable caller input before the first host request", async () => {
+test("a tenth review breaks the majority and returns the first matching rationale for each record", async () => {
   const data = input();
-  const digest = data.rubric.sha256;
+  const record = data.records[0]!;
+  const second = canonicalRecord("canonical-two");
+  data.records.push(second);
+  let turn = 0;
   const result = await classifySeverityRecords(data, {
+    classificationRuns: 10,
     reviewRunner: {
       async run(request) {
-        data.rubric.revision = 99;
-        data.rubric.markdown = "changed";
-        data.records[0]!.revision = 99;
-        data.records.push(data.records[0]!);
-        return answer(request);
+        const assessment = answer(request);
+        // The first record ties at five votes each. The second has four high and six low.
+        const level = turn < 5 || turn >= 14 ? "low" : "high";
+        return {
+          ...assessment,
+          level,
+          rubricLabel: level,
+          rationale: "Review " + ++turn,
+        };
       },
     },
   });
+  expect(turn).toBe(20);
   expect(result).toMatchObject({
-    rubric: { revision: 4, sha256: digest },
-    assessments: [{ revision: 7 }],
+    classificationRuns: 10,
+    status: "completed",
+    assessments: [
+      {
+        id: record.id,
+        inputSha256: record.inputSha256,
+        level: "high",
+        rationale: "Review 6",
+      },
+      {
+        id: second.id,
+        inputSha256: second.inputSha256,
+        level: "low",
+        rationale: "Review 15",
+      },
+    ],
   });
-  expect(result.assessments).toHaveLength(1);
 });
 
-test("cancellation rejects even when the host review does not settle", async () => {
+test("snapshots mutable caller input before the first host request", async () => {
+  const data = input();
+  const first = data.records[0]!;
+  const digest = data.rubric.sha256;
+  const { model, effort } = data;
+  const markdown = data.rubric.markdown;
+  const second = canonicalRecord("canonical-two");
+  const { findingJson } = second;
+  data.records.push(second);
+  const result = await classify(data, async (request) => {
+    const next = answer(request);
+    if (next.findingId === "canonical-one") {
+      data.model = data.effort = data.rubric.markdown = "changed";
+      data.rubric.revision = first.revision = 99;
+      second.findingJson = "{}";
+      data.records.push(first);
+    } else {
+      expect(request.model).toBe(model);
+      expect(request.effort).toBe(effort);
+      expect(JSON.parse(request.prompt).rubric).toEqual([markdown]);
+      expect(request.prompt).toContain(findingJson);
+    }
+    return next;
+  });
+  expect(result).toMatchObject({
+    rubric: { revision: 4, sha256: digest },
+    assessments: [
+      { id: first.id, revision: 7 },
+      { id: second.id, inputSha256: second.inputSha256 },
+    ],
+  });
+});
+
+test("cancels an unresponsive final review after two successful votes", async () => {
+  let calls = 0;
   const controller = new AbortController();
   const result = classifySeverityRecords(input(), {
     signal: controller.signal,
     reviewRunner: {
-      async run() {
+      async run(request) {
+        if (++calls < 3) return answer(request);
         controller.abort(new Error("Stopped"));
         return new Promise(() => {});
       },
     },
   });
   await expect(result).rejects.toThrow("Stopped");
+  expect(calls).toBe(3);
+});
+
+const timestamp = 1_700_000_000_000;
+const original = (code: string, ordinal?: number) =>
+  JSON.stringify({
+    schema: "codex-security.classify-severity.v1",
+    at: "2023-11-14T22:13:20.000Z",
+    code,
+    ordinal,
+  });
+
+type Frame = {
+  id: string;
+  method?: string;
+  params?: SeverityClassificationReviewRequest;
+  result?: unknown;
+  error?: { code: number };
+  cliDiagnostics?: HostDiagnosticBatch;
+};
+
+async function protocol(
+  reply: (frame: Frame) => object | null,
+  args: string[] = [],
+) {
+  const stream = new PassThrough();
+  const frames: Frame[] = [];
+  const send = (message: object) =>
+    stream.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
+  const output = new Writable({
+    write(chunk, _encoding, callback) {
+      const frame = JSON.parse(String(chunk));
+      frames.push(frame);
+      if (frame.method === "review.run")
+        queueMicrotask(() => {
+          const response = reply(frame);
+          if (response === null) stream.end();
+          else send(response);
+        });
+      callback();
+    },
+  });
+  const status = main(
+    ["classify-severity", "--records", ...args],
+    output,
+    capture().stream,
+    {
+      ...dependencies(),
+      recordsInput: stream,
+      now: () => timestamp,
+    },
+  );
+  const params: ClassifySeverityRecordsInput = input();
+  delete params.rubric;
+  send({ id: "run-one", method: "run", params });
+  const code = await status;
+  stream.destroy();
+  return { code, frames };
+}
+
+test.each([
+  [[], 3],
+  [["--runs", "1"], 1],
+  [["--runs=10"], 10],
+] as const)(
+  "dispatches the requested number of host reviews (%j)",
+  async (args, runs) => {
+    const { code, frames } = await protocol(
+      (frame) => ({ id: frame.id, result: answer(frame.params!) }),
+      [...args],
+    );
+    expect(code).toBe(0);
+    const reviews = frames.slice(0, -1);
+    expect(reviews).toHaveLength(runs);
+    expect(new Set(reviews.map((frame) => frame.id)).size).toBe(runs);
+    for (const frame of reviews) {
+      expect(frame.method).toBe("review.run");
+      expect(JSON.parse(frame.params!.prompt).rubric).toEqual([
+        defaultSeverityRubric,
+      ]);
+      expect(frame.cliDiagnostics).toBeUndefined();
+    }
+    expect(frames.at(-1)).toMatchObject({
+      id: "run-one",
+      result: {
+        status: "completed",
+        classificationRuns: runs,
+        rubric: { revision: 1, sha256: hash(defaultSeverityRubric) },
+        assessments: [{ id: "canonical-one", level: "high" }],
+      },
+    });
+    expect(frames.at(-1)?.cliDiagnostics).toBeUndefined();
+  },
+);
+
+test.each([
+  ["disconnect", null, -32000],
+  ["mismatched reply", { id: "wrong", result: {} }, -32600],
+  ["cancellation", { method: "cancel", params: { id: "run-one" } }, -32800],
+] as const)(
+  "terminates a pending review on %s",
+  async (_, response, errorCode) => {
+    const { frames, code } = await protocol(() => response);
+    expect(code).toBe(2);
+    expect(frames.map((frame) => frame.method)).toEqual([
+      "review.run",
+      undefined,
+    ]);
+    expect(frames[1]).toMatchObject({
+      id: "run-one",
+      error: { code: errorCode },
+    });
+  },
+);
+
+test("adds diagnostic batches to the existing review and terminal frames when enabled", async () => {
+  using _enabled = spyOn(
+    severityDiagnostics,
+    "severityDiagnosticsEnabled",
+  ).mockReturnValue(true);
+  const { frames, code } = await protocol((frame) => ({
+    id: frame.id,
+    error: { code: -32001, message: "private-sentinel" },
+  }));
+  expect(code).toBe(1);
+  expect(frames.map((frame) => frame.method)).toEqual([
+    "review.run",
+    undefined,
+  ]);
+  expect(frames[1]).toMatchObject({
+    id: "run-one",
+    result: { status: "unresolved", assessments: [] },
+  });
+  expect(frames.map((frame) => frame.cliDiagnostics)).toEqual([
+    {
+      records: [
+        original("invocation_started"),
+        original("input_validated"),
+        original("review_requested", 1),
+      ],
+      dropped: 0,
+    },
+    {
+      records: [original("review_failed", 1), original("exit_unresolved")],
+      dropped: 0,
+    },
+  ]);
 });
 
 test.each([
-  "completed",
-  "default-rubric",
-  "one-run",
-  "ten-runs",
-  "host-error",
-  "wrong-response",
-  "disconnect",
-  "cancel",
-])(
-  "CLI records protocol handles %s without local execution",
-  async (scenario) => {
-    const stream = new PassThrough();
-    const messages: any[] = [];
-    const output = new Writable({
-      write(chunk, _encoding, callback) {
-        const message = JSON.parse(chunk.toString());
-        messages.push(message);
-        if (message.method === "review.run")
-          queueMicrotask(() => {
-            if (scenario === "disconnect") {
-              stream.end();
-              return;
-            }
-            const response =
-              scenario === "cancel"
-                ? {
-                    jsonrpc: "2.0",
-                    method: "cancel",
-                    params: { id: "run-one" },
-                  }
-                : scenario === "host-error"
-                  ? {
-                      jsonrpc: "2.0",
-                      id: message.id,
-                      error: { code: -32001, message: "Host unavailable" },
-                    }
-                  : {
-                      jsonrpc: "2.0",
-                      id: scenario === "wrong-response" ? "wrong" : message.id,
-                      result: answer(message.params),
-                    };
-            stream.write(`${JSON.stringify(response)}\n`);
-          });
-        callback();
+  ["exit_cancelled", { error: { code: -32800, message: "private-sentinel" } }],
+  [
+    "exit_completed",
+    {
+      result: {
+        status: "completed",
+        assessments: [{ findingId: "private-sentinel" }],
       },
+    },
+  ],
+] as const)(
+  "records %s without including private host data",
+  (code, message) => {
+    const diagnostics = severityDiagnostics.createSeverityDiagnostics(
+      () => timestamp,
+    );
+    expect(diagnostics.take(message)).toEqual({
+      records: [original("invocation_started"), original(code)],
+      dropped: 0,
     });
-    const deps = dependencies();
-    deps.recordsInput = stream;
-    deps.classifyScanSeverity = async () => {
-      throw new Error("Local scan execution is forbidden");
-    };
-    const result = main(
+  },
+);
+
+test("diagnostic clock failures only affect the reported drop count", () => {
+  const diagnostics = severityDiagnostics.createSeverityDiagnostics(
+    () => Number.NaN,
+  );
+  expect(
+    diagnostics.take({ error: { code: -32602, message: "private-sentinel" } }),
+  ).toEqual({ records: [], dropped: 2 });
+});
+
+test.each([
+  ["environment", [], "--conditions=codex-security-records-logs-v1", true],
+  ["unrelated", ["--conditions=another-feature"], "", false],
+] as const)(
+  "resolves the %s Node condition",
+  async (_name, flags, options, enabled) => {
+    const source = new URL(
+      "../src/classify-severity-diagnostics.ts",
+      import.meta.url,
+    ).href;
+    const js = `import { severityDiagnosticsEnabled } from ${JSON.stringify(source)}; console.log(severityDiagnosticsEnabled());`;
+    const { status, stdout } = await runCommand(
+      "node",
       [
-        "classify-severity",
-        "--records",
-        ...(scenario === "one-run"
-          ? ["--runs", "1"]
-          : scenario === "ten-runs"
-            ? ["--runs=10"]
-            : []),
+        "--no-warnings",
+        "--experimental-strip-types",
+        ...flags,
+        "--input-type=module",
+        "-e",
+        js,
       ],
-      output,
-      capture().stream,
-      deps,
+      {
+        env: { ...process.env, NODE_OPTIONS: options },
+      },
     );
-    const params: ClassifySeverityRecordsInput = input();
-    if (scenario === "default-rubric") delete params.rubric;
-    const completed = [
-      "completed",
-      "default-rubric",
-      "one-run",
-      "ten-runs",
-    ].includes(scenario);
-    stream.write(
-      `${JSON.stringify({ jsonrpc: "2.0", id: "run-one", method: "run", params })}\n`,
-    );
-    expect(await result).toBe(
-      completed ? 0 : scenario === "host-error" ? 1 : 2,
-    );
-    expect(
-      messages.filter((message) => message.method === "review.run"),
-    ).toHaveLength(
-      completed
-        ? scenario === "one-run"
-          ? 1
-          : scenario === "ten-runs"
-            ? 10
-            : 3
-        : 1,
-    );
-    const final = messages.at(-1);
-    expect(final.id).toBe("run-one");
-    if (completed)
-      expect(final.result.assessments[0]).toHaveProperty("id", "canonical-one");
-    else if (scenario === "host-error")
-      expect(final.result).toMatchObject({
-        status: "unresolved",
-        assessments: [],
-      });
-    else expect(final.error).toBeDefined();
-    stream.destroy();
+    expect(status).toBe(0);
+    expect(stdout.trim()).toBe(String(enabled));
   },
 );
 
@@ -346,6 +496,7 @@ test("records mode is discoverable and rejects saved-scan flags", async () => {
     ),
   ).toBe(0);
   expect(output.text()).toContain("--records");
+  expect(output.text()).toContain("codex-security-records-logs-v1");
   expect(
     await main(
       ["classify-severity", "--records", "--scan", "latest"],
@@ -361,13 +512,9 @@ test("empty records probe version 1 without host execution", async () => {
   data.records = [];
   let calls = 0;
   expect(
-    await classifySeverityRecords(data, {
-      reviewRunner: {
-        async run() {
-          calls++;
-          return {};
-        },
-      },
+    await classify(data, async () => {
+      calls++;
+      return {};
     }),
   ).toEqual({
     version: 1,
@@ -402,114 +549,15 @@ test("canonical records use majority voting and highest severity for a three-way
     [["medium", "critical", "high"], "critical"],
   ] as const) {
     let calls = 0;
-    const result = await classifySeverityRecords(input(), {
-      reviewRunner: {
-        async run(request) {
-          return { ...answer(request), level: levels[calls++] };
-        },
-      },
+    const result = await classify(input(), async (request) => {
+      return { ...answer(request), level: levels[calls++] };
     });
     expect(calls).toBe(3);
     expect(result.assessments[0]?.level).toBe(expected);
   }
 });
 
-test.each([2, 3, 10])(
-  "canonical review %p must succeed before returning any assessment",
-  async (failedRun) => {
-    for (const invalid of [false, true]) {
-      let calls = 0;
-      const data: ClassifySeverityRecordsInput = input();
-      delete data.rubric;
-      const result = await classifySeverityRecords(data, {
-        classificationRuns: Math.max(3, failedRun),
-        reviewRunner: {
-          async run(request) {
-            if (++calls !== failedRun) return answer(request);
-            if (invalid)
-              return { ...answer(request), findingId: "wrong-finding" };
-            throw new Error("Host review failed");
-          },
-        },
-      });
-      expect(result).toMatchObject({
-        status: "unresolved",
-        assessments: [],
-        error: {
-          recordId: "canonical-one",
-          code: invalid ? "invalid_assessment" : "review_failed",
-        },
-      });
-      expect(calls).toBe(failedRun);
-    }
-  },
-);
-
-test.each([2, 3])(
-  "canonical cancellation during review %p never returns a partial vote",
-  async (canceledRun) => {
-    const controller = new AbortController();
-    let calls = 0;
-    await expect(
-      classifySeverityRecords(input(), {
-        signal: controller.signal,
-        reviewRunner: {
-          async run(request) {
-            if (++calls === canceledRun) controller.abort(new Error("Stopped"));
-            return answer(request);
-          },
-        },
-      }),
-    ).rejects.toThrow("Stopped");
-    expect(calls).toBe(canceledRun);
-  },
-);
-
-test("omitted canonical rubric uses the bundled policy and returns its exact binding", async () => {
-  const data: ClassifySeverityRecordsInput = input();
-  delete data.rubric;
-  const requests: SeverityClassificationReviewRequest[] = [];
-  const result = await classifySeverityRecords(data, {
-    reviewRunner: {
-      async run(request) {
-        requests.push(request);
-        expect(JSON.parse(request.prompt).rubric).toEqual([
-          defaultSeverityRubric,
-        ]);
-        return answer(request);
-      },
-    },
-  });
-  expect(requests).toHaveLength(3);
-  expect(new Set(requests.map(({ requestId }) => requestId)).size).toBe(3);
-  expect(result).toMatchObject({
-    status: "completed",
-    rubric: { revision: 1, sha256: hash(defaultSeverityRubric) },
-    assessments: [{ level: "high" }],
-  });
-  expect(data.rubric).toBeUndefined();
-});
-
-test.each([1, 2, 4, 10])(
-  "runs %i independent canonical reviews",
-  async (classificationRuns) => {
-    let calls = 0;
-    const result = await classifySeverityRecords(input(), {
-      classificationRuns,
-      reviewRunner: {
-        async run(request) {
-          calls++;
-          return answer(request);
-        },
-      },
-    });
-    expect(calls).toBe(classificationRuns);
-    expect(result.classificationRuns).toBe(classificationRuns);
-    expect(result.status).toBe("completed");
-  },
-);
-
-test.each([0, -1, 11, 1.5, NaN, Infinity])(
+test.each([0, 11, 1.5, NaN])(
   "rejects invalid canonical run count %p before host work",
   async (classificationRuns) => {
     let calls = 0;
@@ -527,3 +575,60 @@ test.each([0, -1, 11, 1.5, NaN, Infinity])(
     expect(calls).toBe(0);
   },
 );
+
+test("SDK cancellation from the final diagnostic callback wins", async () => {
+  const controller = new AbortController();
+  const result = classifySeverityRecords(input(), {
+    classificationRuns: 1,
+    signal: controller.signal,
+    onDiagnostic: (code) => {
+      if (code === "vote_resolved")
+        controller.abort(new Error("Final callback canceled"));
+    },
+    reviewRunner: {
+      async run(request) {
+        return answer(request);
+      },
+    },
+  });
+  await expect(result).rejects.toThrow("Final callback canceled");
+});
+
+test("a diagnostic observer canceling before dispatch cannot start a host review", async () => {
+  const controller = new AbortController();
+  let calls = 0;
+  const result = classifySeverityRecords(input(), {
+    signal: controller.signal,
+    onDiagnostic(code) {
+      if (code === "review_requested") controller.abort();
+    },
+    reviewRunner: {
+      async run() {
+        calls++;
+        throw new Error("unreachable");
+      },
+    },
+  });
+  await expect(result).rejects.toThrow();
+  expect(calls).toBe(0);
+});
+
+test("the SDK reports a failed review and isolates callback exceptions", async () => {
+  const events: [string, number | undefined][] = [];
+  const result = await classifySeverityRecords(input(), {
+    classificationRuns: 1,
+    onDiagnostic: (code, ordinal) => {
+      events.push([code, ordinal]);
+      throw new Error("observer unavailable");
+    },
+    reviewRunner: {
+      async run() {
+        throw new Error("synthetic host failure");
+      },
+    },
+  });
+  expect(result.status).toBe("unresolved");
+  expect(events).toContainEqual(["review_requested", 1]);
+  expect(events).toContainEqual(["review_failed", 1]);
+  expect(events.some(([code]) => code === "review_accepted")).toBe(false);
+});

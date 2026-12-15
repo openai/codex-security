@@ -15,31 +15,28 @@ from workbench.runtime_toml import tomllib
 DEFAULTS = json.loads(
     Path(__file__).with_name("deep_scan_defaults.json").read_text(encoding="utf-8")
 )
-DEFAULT_WORKERS = DEFAULTS["workers"]
-DEFAULT_SUBAGENTS = DEFAULTS["subagents"]
-DEFAULT_STOP_AFTER_NO_NEW = DEFAULTS["stopAfterNoNew"]
-DEFAULT_STOP_AFTER_CONSECUTIVE_ERRORS = DEFAULTS["stopAfterConsecutiveErrors"]
-DEFAULT_MAX_DISCOVERY_RUNS = DEFAULTS["maxDiscoveryRuns"]
-DEFAULT_MAX_TIME_HOURS = DEFAULTS["maxTimeHours"]
+MAX_SAFE_INTEGER = 2**53 - 1
 MAX_TIME_HOURS = 96
-CONFIG_FIELDS = {
+COUNT_FIELDS = {
     "workers": "workers",
     "subagents": "subagents",
     "stopAfterNoNew": "stop_after_no_new",
     "stopAfterConsecutiveErrors": "stop_after_consecutive_errors",
     "maxDiscoveryRuns": "max_discovery_runs",
-    "maxTimeHours": "max_time_hours",
 }
+CONFIG_FIELDS = {**COUNT_FIELDS, "maxTimeHours": "max_time_hours"}
 CONFIG_KEYS = set(CONFIG_FIELDS.values())
 
 
 def codex_home() -> Path:
+    """Expand CODEX_HOME, falling back to ~/.codex when the setting is empty or whitespace."""
     return Path(
         os.environ["CODEX_HOME"] if os.environ.get("CODEX_HOME", "").strip() else "~/.codex"
     ).expanduser()
 
 
 def config_path() -> Path:
+    """Return the configured TOML path or the per-user config.toml under the Codex home."""
     configured = os.environ.get("CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH", "").strip()
     if configured:
         return Path(configured).expanduser()
@@ -47,23 +44,34 @@ def config_path() -> Path:
 
 
 def resolve_deep_scan_config(available_parallelism: int) -> dict[str, int | float]:
+    """Return the numeric deep scan settings for a launch with no project overrides."""
     return resolve_deep_scan_setup(available_parallelism)["settings"]
 
 
 def resolve_deep_scan_setup(
-    available_parallelism: int, project_json: str | None = None
+    available_parallelism: int = 1, project_json: str | None = None, *, snapshot: str | None = None
 ) -> dict[str, Any]:
-    project = json.loads(project_json) if project_json is not None else None
-    overrides = project["settings"] if project is not None else {}
-    unknown = sorted(set(overrides) - set(CONFIG_FIELDS))
-    if unknown:
-        raise SystemExit(f"Unknown Deep Scan project settings: {', '.join(unknown)}.")
+    """Check both frozen and newly resolved counts before registration."""
     if isinstance(available_parallelism, bool) or available_parallelism < 1:
         raise SystemExit("Available parallelism must be a positive integer.")
+    setup = json.loads(snapshot) if snapshot is not None else _load_setup(project_json)
+    settings = setup["settings"]
+    for name, key in COUNT_FIELDS.items():
+        settings[name] = require_count(settings.get(name), key)
+    return setup
+
+
+def _load_setup(project_json: str | None) -> dict[str, Any]:
+    """Resolve project overrides, user TOML and bundled defaults in that order."""
+    project = json.loads(project_json) if project_json is not None else None
+    overrides = project["settings"] if project is not None else {}
+    unknown = sorted(overrides.keys() - CONFIG_FIELDS.keys())
+    if unknown:
+        raise SystemExit(f"Unknown Deep Scan project settings: {', '.join(unknown)}.")
     path = config_path()
     configured: dict[str, Any] = {}
     exists = path.exists()
-    if exists and not all(name in overrides for name in CONFIG_FIELDS):
+    if exists and overrides.keys() != CONFIG_FIELDS.keys():
         try:
             with path.open("rb") as source:
                 document: object = tomllib.load(source)
@@ -83,48 +91,40 @@ def resolve_deep_scan_setup(
             )
         configured = deep_scan
 
-    settings: dict[str, int | float] = {}
+    settings: dict[str, Any] = {}
     sources: dict[str, str] = {}
     for name, key in CONFIG_FIELDS.items():
-        value = overrides.get(name, configured.get(key, DEFAULTS[name]))
+        settings[name] = overrides.get(name, configured.get(key, DEFAULTS[name]))
         sources[name] = (
             "project" if name in overrides else "legacy" if key in configured else "default"
         )
-        if name == "workers" and value == "auto":
-            value = DEFAULT_WORKERS
-        settings[name] = (
-            require_positive_number(value, "deep_scan.max_time_hours")
-            if name == "maxTimeHours"
-            else require_integer(value, f"deep_scan.{key}", minimum=0 if name == "subagents" else 1)
+    if settings["workers"] == "auto":
+        settings["workers"] = DEFAULTS["workers"]
+    hours = settings["maxTimeHours"]
+    if type(hours) not in (int, float) or not 0 < hours <= MAX_TIME_HOURS:
+        raise SystemExit(
+            f"deep_scan.max_time_hours must be a positive finite number no greater than {MAX_TIME_HOURS}."
         )
-    return {
-        "settings": settings,
-        "sources": sources,
-        **({"legacyConfigPath": str(path)} if exists else {}),
-        **({"projectConfigPath": project["path"]} if project is not None else {}),
-    }
+    setup: dict[str, Any] = {"settings": settings, "sources": sources}
+    if exists:
+        setup["legacyConfigPath"] = str(path)
+    if project is not None:
+        setup["projectConfigPath"] = project["path"]
+        if "validation" in project:
+            setup["validation"] = project["validation"]
+    return setup
 
 
-def require_integer(value: object, label: str, *, minimum: int) -> int:
+def require_count(value: object, key: str) -> int:
+    """Accept integral TOML floats and counts the SDK can represent exactly."""
     if isinstance(value, float) and value.is_integer():
         value = int(value)
-    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
-        qualifier = (
-            "a non-negative integer"
-            if minimum == 0
-            else "a positive integer"
-            if minimum == 1
-            else f"an integer of at least {minimum}"
-        )
-        raise SystemExit(f"{label} must be {qualifier}.")
-    return value
-
-
-def require_positive_number(value: object, label: str) -> int | float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise SystemExit(f"{label} must be a positive finite number no greater than 96.")
-    if not 0 < value <= MAX_TIME_HOURS:
-        raise SystemExit(f"{label} must be a positive finite number no greater than 96.")
+    minimum = 0 if key == "subagents" else 1
+    if type(value) is not int or value < minimum:
+        qualifier = "non-negative" if minimum == 0 else "positive"
+        raise SystemExit(f"deep_scan.{key} must be a {qualifier} integer.")
+    if value > MAX_SAFE_INTEGER:
+        raise SystemExit(f"deep_scan.{key} must be no greater than {MAX_SAFE_INTEGER}.")
     return value
 
 

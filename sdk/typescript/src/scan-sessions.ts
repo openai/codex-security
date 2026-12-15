@@ -10,6 +10,7 @@ export function sessionStartedAt(timestamp: unknown): number | null {
 export function sessionOwnsTurn(
   session: { threadId: string | null; startedAt: number | null },
   payload: Readonly<Record<string, unknown>>,
+  timestamp?: unknown,
 ): boolean {
   // Fresh Codex worker thread/turn IDs share a same-process monotonic UUIDv7 generator.
   const threadOrder = uuid7Order(session.threadId);
@@ -17,7 +18,9 @@ export function sessionOwnsTurn(
   return threadOrder === null
     ? typeof payload["started_at"] === "number" &&
         session.startedAt !== null &&
-        payload["started_at"] >= Math.floor(session.startedAt / 1_000)
+        payload["started_at"] >= Math.floor(session.startedAt / 1_000) &&
+        // Copied events can have new timestamps, but an older one rules out ownership.
+        (sessionStartedAt(timestamp) ?? session.startedAt) >= session.startedAt
     : turnOrder !== null && turnOrder >= threadOrder;
 }
 
@@ -56,7 +59,10 @@ export function isScanArtifactDirectory(
   const artifacts = join(scanDirectory, "artifacts");
   if (relative(artifacts, workingDirectory) === "") return true;
 
-  const workers = join(artifacts, "deep_discovery", "workers");
+  const deepDirectory = join(artifacts, "deep_discovery");
+  if (relative(deepDirectory, workingDirectory) === "") return true;
+
+  const workers = join(deepDirectory, "workers");
   const directory = relative(workers, workingDirectory);
   const components = directory.split(sep);
   return (

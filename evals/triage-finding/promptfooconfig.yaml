@@ -12,6 +12,7 @@ evaluateOptions:
 
 defaultTest:
   vars:
+    target_repo: evals/triage-finding/fixtures/repo
     invocation_preamble: "Use $codex-security:triage-finding to triage the supplied existing security findings."
     eval_instructions: |-
       This is an automated eval. Do not ask follow-up questions. Inspect only the supplied

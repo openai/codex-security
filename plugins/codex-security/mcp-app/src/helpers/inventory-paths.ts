@@ -5,31 +5,16 @@ import {
   readdirSync,
   statSync,
 } from "node:fs";
-import {
-  dirname,
-  isAbsolute,
-  parse,
-  relative,
-  sep,
-  toNamespacedPath,
-} from "node:path";
-import { decodePosixBytes, encodePosixPath } from "./posix-path";
-import { windowsFiles } from "./resolve-security-md";
-import { isMissingPathError } from "./helper-files";
+import { dirname, isAbsolute, parse, relative, sep } from "node:path";
+import { decodePosixBytes } from "./posix-path";
+import { fsPath, isMissingPathError } from "./helper-files";
 
 export const windows = process.platform === "win32";
-export const fsPath = (path: string) =>
-  windows ? toNamespacedPath(path) : encodePosixPath(path);
+export { fsPath };
 export const append = (parent: string, child: string) =>
   `${parent || "."}${parent.endsWith(sep) ? "" : sep}${child}`;
-export const stat = (path: string) =>
-  windows
-    ? windowsFiles().stat(Buffer.from(path, "utf16le"))
-    : statSync(fsPath(path));
-export const lstat = (path: string) =>
-  windows
-    ? windowsFiles().stat(Buffer.from(path, "utf16le"), false)
-    : lstatSync(fsPath(path));
+export const stat = (path: string) => statSync(fsPath(path));
+export const lstat = (path: string) => lstatSync(fsPath(path));
 export function exists(path: string): boolean {
   try {
     lstat(path);
@@ -79,11 +64,6 @@ export function* ancestors(path: string): Iterable<string> {
 }
 export function sameFile(left: string, right: string): boolean {
   try {
-    if (windows) {
-      const a = windowsFiles().identity(Buffer.from(left, "utf16le")),
-        b = windowsFiles().identity(Buffer.from(right, "utf16le"));
-      return a.volume === b.volume && a.fileId.equals(b.fileId);
-    }
     const a = statSync(fsPath(left), { bigint: true }),
       b = statSync(fsPath(right), { bigint: true });
     return a.dev === b.dev && a.ino === b.ino;
@@ -97,11 +77,7 @@ export function linkedParent(scope: string, path: string): boolean {
   for (const part of parts.slice(0, -1)) {
     parent = append(parent, part);
     const info = lstat(parent);
-    if (
-      info.isSymbolicLink() ||
-      ("isNameSurrogate" in info && info.isNameSurrogate())
-    )
-      return true;
+    if (info.isSymbolicLink()) return true;
   }
   return false;
 }
@@ -113,28 +89,19 @@ export function* walk(
 ): Iterable<string> {
   let names: Buffer[];
   try {
-    names = windows
-      ? windowsFiles()
-          .entriesWithTypes(Buffer.from(path, "utf16le"))
-          .map((entry) => entry.name)
-      : readdirSync(fsPath(path), { encoding: "buffer" });
+    names = readdirSync(fsPath(path), { encoding: "buffer" });
   } catch (error) {
     if (!ignoreDirectoryReadErrors) throw error;
     return;
   }
   const children = names
-    .map((name) =>
-      windows ? name.toString("utf16le") : decodePosixBytes(name),
-    )
+    .map((name) => (windows ? name.toString() : decodePosixBytes(name)))
     .filter((name) => !skipMetadata || !sourceMetadata.has(name))
     .map((name) => append(path, name));
   yield* children;
   for (const child of children) {
     const info = lstat(child);
-    if (
-      info.isDirectory() &&
-      !("isNameSurrogate" in info && info.isNameSurrogate())
-    )
+    if (info.isDirectory())
       yield* walk(child, skipMetadata, ignoreDirectoryReadErrors);
   }
 }

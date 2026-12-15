@@ -28,13 +28,7 @@ The Codex provider runs from the common runner's throwaway skill directory. Its 
 
 ## Verdict mapping
 
-| Triage verdict   | SastBench interpretation |
-| ---------------- | ------------------------ |
-| `confirmed`      | predicts true positive   |
-| `not_actionable` | predicts false positive  |
-| `needs_review`   | abstains                 |
-
-Strict metrics count an abstention as incorrect for that row. Decided-only metrics exclude abstentions and report coverage. Workflow metrics separately measure true-positive retention, unsafe closure, false-alert auto-closure, false-alert escalation, confirmed precision, abstention, and remaining analyst workload. Model errors and invalid output remain unresolved work.
+The [verdict mapping](README.md#verdict-mapping) defines how strict and decided-only metrics count each triage verdict, abstention, and execution error. The [aggregate metric definitions](README.md#aggregate-metric-definitions) give the formulas and explain how unresolved work affects the analyst workload.
 
 ## Reproducibility
 
@@ -50,6 +44,6 @@ The sample intentionally changes the class ratio to measure positive safety with
 
 ## Limitations
 
-SastBench's false-positive class is produced by its benchmark methodology and is not a fully human-adjudicated corpus. Results therefore measure agreement with SastBench labels, not absolute vulnerability truth.
+SastBench's false-positive class comes from its benchmark methodology rather than full human adjudication. Results measure agreement with SastBench labels, not absolute vulnerability truth.
 
 The evaluation measures classification of supplied findings. It does not measure whether an LLM or deterministic scanner discovers vulnerabilities that were never provided as input.

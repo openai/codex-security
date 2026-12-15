@@ -1,17 +1,12 @@
-# Current-source secret discovery eval
+# Secret discovery eval
 
-This eval checks whether the production `references/core-scan.md` workflow
-finds credentials in source and keeps them in its final findings, including
-credentials in unused code. It scans a generated repository without giving the
-model finding hints, locations, or expected labels. Every fixture credential and
-key is generated locally, grants no access to a service, and is never used to contact
-or authenticate to one.
+The production `references/core-scan.md` workflow scans a generated repository for credentials in source, including unused code. The model receives no hints, locations, or expected labels. All fixture credentials and keys are generated locally, grant no service access, and are never used to contact or authenticate to a service.
 
 The six positive cases cover active source, an unused source constant,
 integration-test source, a hidden environment file containing a database URL,
 JSON credentials, and an embedded private signing key. Negative controls cover
 environment references, placeholders, a public key, public identifiers, and a
-digest. The model must discover the positive cases from the source itself.
+digest.
 
 To pass, the final `findings` must include every positive case with an
 appropriate CWE, a credential-related category, and the source location that
@@ -36,24 +31,29 @@ use site. Additional snippets may show benign context. Snippet text must match
 the cited source lines, allowing CRLF or LF line endings and a trailing newline.
 Credential values remain part of the source evidence.
 
-## Run
+Before running either check, [build the evaluation tools](../README.md#build-the-evaluation-tools). Run the commands from the repository root.
 
-Install dependencies and build the TypeScript SDK using the repository's normal
-setup, including the MCP app dependencies. `build:evals` type-checks the eval
-sources; Node runs them directly with `--experimental-strip-types`. The eval
-reuses the pinned Codex SDK, CLI, esbuild, and SDK helper for
-creating private homes. It bundles the MCP app's permission-profile preflight
-locally with esbuild and adds no dependencies.
+## Deterministic checks
+
+To exercise the harness without a model, run:
 
 ```sh
-pnpm --dir sdk/typescript run build:evals
+node --experimental-strip-types --test evals/secret-discovery/test_*.mts
+```
+
+CI uses these tests for fixture staging, production-prompt loading, grading, source-evidence preservation, and SDK isolation.
+
+## Run a model evaluation
+
+The model run consumes usage through your saved Codex login or authentication environment. Pass a model name as a positional argument to select one. Otherwise, Codex chooses its default, which the SDK result does not identify.
+
+```sh
 node --experimental-strip-types evals/secret-discovery/run.mts
 ```
 
-An optional positional argument selects a model. When omitted, Codex selects
-its default. The report cannot name that model because the SDK's turn result
-does not expose it. Runs consume model usage and use the caller's existing
-file-based Codex login or authentication environment.
+Read the grading results and token usage in the terminal, or open `report.json` and `result.json` in the run directory under `evals/secret-discovery/reports/`. A failing grade produces a nonzero exit status. Reports can contain synthetic fixture values.
+
+### Runtime and isolation
 
 The eval creates a temporary private Codex home without importing the caller's
 configuration. For a saved file login, it creates the home beside the canonical
@@ -88,26 +88,4 @@ sets it up for the temporary home through its installed service or the standard
 Windows administrator approval prompt. Setup must succeed before shell commands
 run.
 
-The production prompt is staged unchanged, and its SHA-256 is recorded in the
-report. The eval uses zero subagents and a compact semantic-output schema to
-exercise the core workflow's sequential fallback. It does not test SDK artifact
-publication or Deep Scan scheduling, inspect Git history, or check whether
-credentials work against a service.
-
-The script prints grading results and token usage, saves `report.json` and
-`result.json` beneath ignored `reports/`, and exits nonzero when grading fails.
-The source fixture and temporary model state are removed on exit. Reports may
-contain generated fixture values; no real service credentials are supplied to
-the model.
-
-## Deterministic checks
-
-```sh
-pnpm --dir sdk/typescript run build:evals
-node --experimental-strip-types --test evals/secret-discovery/test_*.mts
-```
-
-CI runs these Node-only checks for fixture staging, production-prompt loading,
-final-response grading, missed findings, false positives, paths, lines, CWEs,
-source-evidence preservation, and SDK isolation. The optional model run is not
-part of CI.
+The report records the SHA-256 of the production core prompt and each staged audit reference, including the baseline and validation instructions. The evaluation uses no subagents and a compact semantic-output schema to exercise the core workflow's sequential fallback. It does not test SDK artifact publication or Deep Scan scheduling, inspect Git history, or check whether credentials work against a service.

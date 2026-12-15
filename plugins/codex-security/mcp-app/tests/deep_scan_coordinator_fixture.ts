@@ -1,6 +1,7 @@
 import type { ScanDraftInput } from "../src/artifact-scan-draft.js";
-import { readJson, writeJson } from "./support/json.ts";
+import { writeJson } from "./support/json.ts";
 import type { CoordinatorOptions } from "../src/deep-scan/coordinator.js";
+import type { CompareReports } from "../src/deep-scan/iteration.js";
 import type {
   DeepScanConfig,
   DeepScanRunState,
@@ -16,7 +17,7 @@ import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 import { once } from "node:events";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { importModule } from "./import-module.ts";
 
@@ -26,8 +27,7 @@ export const {
   WorkbenchDeepScanStore,
   DeepScanNonRetryableError,
   DeepScanRemoteCoordinator,
-  AsyncLock,
-  classifyCodexWorkerError,
+  codexWorkerTurnError,
   startOrJoinDeepScanCoordinator,
   recordCodexSecurityWorkerScanDraft,
 } = await importModule({
@@ -35,12 +35,11 @@ export const {
     contents: `
       export * from "./registry.ts";
       export { WorkbenchDeepScanStore } from "./store.ts";
-      export { classifyCodexWorkerError } from "./errors.ts";
+      export { codexWorkerTurnError } from "./errors.ts";
       export { recordCodexSecurityWorkerScanDraft } from "../artifact-scan-draft.ts";
     `,
     resolveDir: path.join(import.meta.dirname, "../src/deep-scan/"),
   },
-  loader: { ".md": "text" },
 });
 export const iterationInputs = (claim: StoreInput<"recordIteration">) =>
   claim.workerIds.map((discoveryWorkerId, inputOrder) => ({
@@ -49,13 +48,6 @@ export const iterationInputs = (claim: StoreInput<"recordIteration">) =>
     inputOrder,
   }));
 
-export const recordSleeps =
-  (sleeps: number[]): DeepScanClock["sleep"] =>
-  async (delayMs, signal) => {
-    assert.equal(signal.aborted, false);
-    sleeps.push(delayMs);
-  };
-
 export const temporaryDirectories = createTemporaryDirectories(true);
 export async function fixtureRun(
   config: Partial<DeepScanConfig> = {},
@@ -63,14 +55,23 @@ export async function fixtureRun(
   const root = await temporaryDirectories.create(
     "codex-security-deep-coordinator-",
   );
+  const scanId = randomUUID();
+  const stateDirectory = path.join(root, "state");
+  await mkdir(stateDirectory, { mode: 0o700 });
   return {
     pluginRoot: path.join(root, "plugin"),
     run: {
-      scanId: randomUUID(),
+      scanId,
       status: "running" as const,
       targetPath: path.join(root, "target"),
       scope: ".",
       scanDir: path.join(root, "scan"),
+      workerUsageDirectory: path.join(
+        stateDirectory,
+        "codex-home",
+        "worker-usage",
+        scanId,
+      ),
       config: {
         workers: 1,
         subagents: 0,
@@ -89,13 +90,26 @@ export async function fixtureRun(
 
 export type TestWorker = PersistedDeepScanWorker &
   Pick<DeepScanWorkerMutation, "replaceableFailureKind">;
-export type StoreInput<Method extends keyof DeepScanStore> = Parameters<
+type StoreInput<Method extends keyof DeepScanStore> = Parameters<
   DeepScanStore[Method]
 >[0];
 
+export function pausePoint() {
+  const entered = Promise.withResolvers<void>();
+  const released = Promise.withResolvers<void>();
+  return {
+    entered: entered.promise,
+    release: released.resolve,
+    pause() {
+      entered.resolve();
+      return released.promise;
+    },
+  };
+}
+
 export class FakeStore {
   run: DeepScanRunState;
-  declare failProgressAt: number | undefined;
+  failNextProgress = false;
   constructor(run: DeepScanRunState) {
     this.run = structuredClone(run);
   }
@@ -103,17 +117,12 @@ export class FakeStore {
   workerUpdates: DeepScanWorkerMutation[] = [];
   workers = new Map<string, TestWorker>();
   completionSequence = 0;
-  progress: StoreInput<"updateProgress">[] = [];
   iterations: StoreInput<"recordIteration">[] = [];
   failureMessages: string[] = [];
   finishCalls: StoreInput<"finish">[] = [];
-  failFinish = false;
   rejectFailurePersistence = false;
-  replacementManifestBeforeFinishRejection: string | undefined = undefined;
   iterationResponseGate?: PromiseWithResolvers<void>;
-  blockDiscoveryUpdate?: "failed" | "succeeded";
-  discoveryBlocked = Promise.withResolvers<void>();
-  discoveryGate = Promise.withResolvers<void>();
+  discoverySuccess?: ReturnType<typeof pausePoint>;
   iterationCommitted = Promise.withResolvers<void>();
   failNextTerminalGet = false;
   publicationFailureMessages: string[] = [];
@@ -143,11 +152,11 @@ export class FakeStore {
   async updateWorker(update: DeepScanWorkerMutation) {
     if (
       update.kind === "discovery" &&
-      update.status === this.blockDiscoveryUpdate
+      update.status === "succeeded" &&
+      this.discoverySuccess
     ) {
-      this.discoveryBlocked.resolve();
-      await this.discoveryGate.promise;
-      if (update.status === "succeeded" && this.run.status !== "running") {
+      await this.discoverySuccess.pause();
+      if (this.run.status !== "running") {
         throw new Error(
           "Only a running Deep Scan can update orchestration state.",
         );
@@ -186,6 +195,11 @@ export class FakeStore {
     }
     persisted.consecutiveErrors = this.run.consecutiveErrors;
     this.workers.set(update.id, persisted);
+    if (update.terminalFailure) {
+      assert.equal(update.status, "failed");
+      assert.ok(update.error);
+      this.run.error ??= update.error;
+    }
     return structuredClone(persisted);
   }
 
@@ -216,38 +230,6 @@ export class FakeStore {
   async finish(input: StoreInput<"finish">) {
     this.finishCalls.push(structuredClone(input));
     if (this.run.status === "succeeded") return structuredClone(this.run);
-    if (this.failFinish) {
-      if (this.replacementManifestBeforeFinishRejection) {
-        await writeFile(
-          input.manifestPath,
-          this.replacementManifestBeforeFinishRejection,
-        );
-      }
-      throw new DeepScanNonRetryableError("fixture finish persistence failure");
-    }
-    if (input.stagedManifestPath)
-      await rename(input.stagedManifestPath, input.manifestPath);
-    const latest = this.iterations.at(-1);
-    const draft = latest?.resultPath
-      ? await readJson(latest.resultPath)
-      : {
-          scanId: this.run.scanId,
-          findings: [],
-          reviewState: {
-            surfaces: [],
-            explicitExclusions: [],
-            deferred: [],
-          },
-        };
-    await writeJson(input.manifestPath, {
-      scan: {
-        scanId: draft.scanId,
-        mode: "deep",
-        ...(draft.threatModel ? { threatModel: draft.threatModel } : {}),
-      },
-      findings: draft.findings,
-      reviewState: draft.reviewState,
-    });
     this.run.status = "succeeded";
     this.run.terminalReason = input.reason;
     this.run.manifestPath = input.manifestPath;
@@ -284,28 +266,21 @@ export class FakeStore {
     return structuredClone(this.run);
   }
 
-  async updateProgress(input: StoreInput<"updateProgress">) {
-    if (this.failProgressAt && --this.failProgressAt === 0) {
+  async updateProgress(_input: StoreInput<"updateProgress">) {
+    if (this.failNextProgress) {
+      this.failNextProgress = false;
       throw new Error("fixture progress persistence failure");
     }
-    this.progress.push(structuredClone(input));
   }
 }
 
 interface ExecutorOptions {
-  blockDiscoveryAfterWrite?: boolean;
   failFirstDiscoveryAttempt?: boolean;
-  writePartialBeforeFailure?: boolean;
   blockDiscoveryAfterCalls?: number;
-  invalidDiscoveryAttempts?: number;
-  malformedDiscoveryAttempts?: number;
+  missingResults?: number;
   discoveryCandidateId?: string;
-  discoveryFailureMessage?: string;
   nonRetryableDiscoveryMessage?: string;
-  failDiscoveryWorkersAfterGate?: string[];
-  nonRetryableDiscoveryWorkers?: string[];
   discoveryDiagnostics?: CodexWorkerDiagnostic[];
-  discoveryCandidates?: Record<string, string>;
   discoveryFailureMessages?: Record<string, string>;
   discoveryGates?: Record<string, Promise<void>>;
 }
@@ -313,57 +288,34 @@ interface ExecutorOptions {
 export class FakeExecutor {
   options: ExecutorOptions;
   discoveryStarted = Promise.withResolvers<void>();
-  discoveryArtifactsWritten = Promise.withResolvers<void>();
   constructor(options: ExecutorOptions = {}) {
     this.options = options;
   }
 
-  discoveryCalls = 0;
-  discoveryAttempts = new Map<string, number>();
-  discoveryPromptPaths = new Map<string, Set<string>>();
-  discoveryWorkingDirectories = new Set<string>();
-  discoveryResumeThreadIds: (string | undefined)[] = [];
-  discoveryContinuationPrompts: (string | undefined)[] = [];
-  discoveryThreadIds: string[] = [];
+  attempts: (CodexWorkerRequest & { threadId: string; label: string })[] = [];
+  get discoveryCalls() {
+    return this.attempts.length;
+  }
   runningDiscovery = 0;
-  maximumDiscoveryConcurrency = 0;
 
   async run(request: CodexWorkerRequest): Promise<CodexWorkerResult> {
     const threadId = request.resumeThreadId ?? randomUUID();
     await request.onThreadStarted?.(threadId);
     assert.equal(request.kind, "discovery");
-    const workerId = await workerIdFromPrompt(request.promptPath);
-    this.discoveryWorkingDirectories.add(request.workingDirectory);
-    this.discoveryResumeThreadIds.push(request.resumeThreadId);
-    this.discoveryContinuationPrompts.push(request.continuationPrompt);
-    this.discoveryThreadIds.push(threadId);
-    this.discoveryCalls += 1;
-    this.discoveryAttempts.set(
-      workerId,
-      (this.discoveryAttempts.get(workerId) ?? 0) + 1,
-    );
-    const promptPaths = this.discoveryPromptPaths.get(workerId) ?? new Set();
-    promptPaths.add(request.promptPath);
-    this.discoveryPromptPaths.set(workerId, promptPaths);
+    const context = await promptContext(request.promptPath);
+    const workerId: string = context.workerLabel;
+    this.attempts.push({ ...request, threadId, label: workerId });
     this.runningDiscovery += 1;
-    this.maximumDiscoveryConcurrency = Math.max(
-      this.maximumDiscoveryConcurrency,
-      this.runningDiscovery,
-    );
     this.discoveryStarted.resolve();
     try {
-      const message =
-        this.options.discoveryFailureMessages?.[workerId] ??
-        this.options.discoveryFailureMessage;
+      const message = this.options.discoveryFailureMessages?.[workerId];
       if (message) throw new Error(message);
       if (this.options.failFirstDiscoveryAttempt) {
         this.options.failFirstDiscoveryAttempt = false;
-        if (this.options.writePartialBeforeFailure) {
-          await writeFile(
-            path.join(request.workingDirectory, "partial-progress.txt"),
-            "preserve me\n",
-          );
-        }
+        await writeFile(
+          path.join(request.workingDirectory, "partial-progress.txt"),
+          "preserve me\n",
+        );
         throw new Error("transient worker failure");
       }
       if (this.options.nonRetryableDiscoveryMessage) {
@@ -371,29 +323,17 @@ export class FakeExecutor {
           this.options.nonRetryableDiscoveryMessage,
         );
       }
-      if (this.options.nonRetryableDiscoveryWorkers?.includes(workerId)) {
-        throw new DeepScanNonRetryableError("fixture configuration failure");
-      }
       await this.options.discoveryGates?.[workerId];
-      if (this.options.failDiscoveryWorkersAfterGate?.includes(workerId)) {
-        throw new DeepScanNonRetryableError("fixture late discovery failure");
-      }
       if (
         this.options.blockDiscoveryAfterCalls !== undefined &&
         this.discoveryCalls > this.options.blockDiscoveryAfterCalls
       ) {
         await waitForAbort(request.signal);
       }
-      const omitArtifact = (this.options.invalidDiscoveryAttempts ?? 0) > 0;
-      const malformedResult =
-        (this.options.malformedDiscoveryAttempts ?? 0) > 0;
-      if (omitArtifact) this.options.invalidDiscoveryAttempts! -= 1;
-      if (malformedResult) this.options.malformedDiscoveryAttempts! -= 1;
-      const candidateId =
-        this.options.discoveryCandidates?.[workerId] ??
-        this.options.discoveryCandidateId;
-      const { promptPath, workingDirectory, artifactContext } = request;
-      const context = await promptContext(promptPath);
+      const omitArtifact = (this.options.missingResults ?? 0) > 0;
+      if (omitArtifact) this.options.missingResults! -= 1;
+      const candidateId = this.options.discoveryCandidateId;
+      const { workingDirectory, artifactContext } = request;
       assert.equal(artifactContext?.layout, "worker");
       assert.equal(artifactContext.root, workingDirectory);
       if (!omitArtifact) {
@@ -404,15 +344,6 @@ export class FakeExecutor {
         );
         await writeJson(path.join(artifactContext.root, "result.json"), draft);
       }
-      if (malformedResult) {
-        await writeFile(
-          path.join(request.artifactContext!.root, "result.json"),
-          "{malformed",
-        );
-      }
-      this.discoveryArtifactsWritten.resolve();
-      if (this.options.blockDiscoveryAfterWrite)
-        await waitForAbort(request.signal);
       return {
         threadId,
         diagnostics: this.options.discoveryDiagnostics,
@@ -492,13 +423,6 @@ export async function eventually(predicate: () => boolean) {
   assert.fail("condition did not become true");
 }
 
-export async function assertNoPublishedCandidates(scanDir: string) {
-  await assert.rejects(
-    readFile(path.join(scanDir, "scan-manifest.json"), "utf8"),
-    (error: NodeJS.ErrnoException) => error.code === "ENOENT",
-  );
-}
-
 export const immediateClock: DeepScanClock = {
   now: () => 1_700_000_000_000,
   sleep: async (_delayMs, signal) => {
@@ -522,17 +446,16 @@ export function createCoordinator(
   });
 }
 
-type CoordinatorFinding = ReturnType<
-  typeof standardScanDraft
->["findings"][number] & {
-  identity?: { anchor: string };
-  provenance: { sourceFindingIds?: string[] };
-};
-
-export function runCoordinator(...args: Parameters<typeof createCoordinator>) {
+export function startCoordinator(
+  ...args: Parameters<typeof createCoordinator>
+) {
   const coordinator = createCoordinator(...args);
   coordinator.start();
-  return coordinator.wait(undefined, 5_000);
+  return coordinator;
+}
+
+export function runCoordinator(...args: Parameters<typeof createCoordinator>) {
+  return startCoordinator(...args).wait(undefined, 5_000);
 }
 
 export function recordingClock(sleeps: number[]): DeepScanClock {
@@ -545,4 +468,20 @@ export function recordingClock(sleeps: number[]): DeepScanClock {
 export async function coordinatorFixture(config: Partial<DeepScanConfig> = {}) {
   const fixture = await fixtureRun(config);
   return { fixture, store: new FakeStore(fixture.run) };
+}
+
+export function captureDrafts() {
+  const drafts: ScanDraftInput[] = [];
+  return {
+    drafts,
+    async onComplete(draft: ScanDraftInput) {
+      drafts.push(draft);
+    },
+  };
+}
+
+export function fakeComparison(
+  reply: (prompt: string, schema: { properties: object }) => Promise<string>,
+): CompareReports {
+  return async (prompt, schema, read) => read(await reply(prompt, schema));
 }

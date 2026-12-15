@@ -1,30 +1,32 @@
 # Host-provided records deduplication (protocol v1)
 
-Run `codex-security dedupe --records` inside the authorized checkout. Use this
-flag alone. Unlike saved-scan dedupe, this mode needs neither scan history nor a
-Findings API. It performs no authentication, update checks, local Codex launches,
-candidate retrieval, or persistence. The host owns repository authorization,
-model execution, sessions, credentials, cancellation of remote work, and cleanup.
+`codex-security dedupe --records` reviews duplicate candidates supplied by your
+host. Run it inside the authorized checkout and pass `--records` alone. This mode
+does not need scan history or a Findings API, and it does not retrieve candidates
+or save results. The host authorizes repository access and manages model
+execution, sessions, credentials, remote cancellation, and cleanup. The CLI does
+not authenticate, check for updates, or launch Codex locally.
 
-The SDK equivalent is:
+## A minimal exchange
 
-```typescript
-import { deduplicateRecords } from "@openai/codex-security";
+To check the connection before dispatching reviews, send an empty batch as
+one line on the CLI's stdin. Keep the pipe open.
 
-const result = await deduplicateRecords(input, {
-  reviewRunner: {
-    async run(request, { signal } = {}) {
-      return await hostReview(request, signal); // Return the structured answer.
-    },
-  },
-  signal: controller.signal,
-});
+```text
+{"jsonrpc":"2.0","id":"run-1","method":"run","params":{"version":1,"observations":[],"candidateRelationships":[]}}
 ```
 
-`DeduplicateRecordsInput`, `DeduplicateRecordsResult`,
-`DeduplicationReviewRequest`, and `DeduplicationReviewRunner` are exported types.
-The entry point validates the input structure, unique identities, and candidate
-references before any review.
+The CLI writes one line to stdout with the same run ID. With no candidates,
+this exchange makes zero model calls.
+
+```text
+{"jsonrpc":"2.0","id":"run-1","result":{"version":1,"status":"completed","groups":[],"unresolved":[]}}
+```
+
+For a populated batch, supply observations and candidate relationships as below.
+[Answer each review](#review-exchange) using its own request ID, then read the
+[terminal result](#final-response-and-persistence) using your original run ID.
+The [Python host](#runnable-python-fake-host) demonstrates the complete exchange.
 
 ## Input and identities
 
@@ -36,7 +38,8 @@ from -9007199254740991 through 9007199254740991 and are compared without coercio
 Use strings for larger numeric identifiers. Review IDs are generated strings;
 request and response ID namespaces are directional.
 
-The host sends:
+The following messages are expanded for reading. Serialize each object to a
+single line before writing it to the pipe. For a populated batch, the host sends:
 
 ```json
 {
@@ -131,8 +134,7 @@ and beneficiaries are nonempty. Candidate-only observations never become
 beneficiaries, even when selected as the final representative. An incoming
 observation participating in several reviews appears in each review's metadata.
 
-This is additive metadata: JSON-RPC remains 2.0 and input/result versions remain 1.
-Older hosts may ignore it; hosts that require attribution must validate it
+Hosts that use attribution for accounting must validate it
 and reject missing or unknown identities before executing a review. Persist the
 request UUID and attribution before provisioning remote execution. The host owns
 accounting and any partitioning of invocation anchors by origin scan; the CLI
@@ -141,24 +143,26 @@ The `model` field remains the configured review model. A new invocation produces
 new request UUIDs; this metadata does not introduce cross-invocation replay.
 
 `stage` is `screening` or `pair-review`. Screening uses `gpt-5.6-luna`/`xhigh`;
-independent pair validation uses `gpt-5.6-sol`/`high`. Execute each request in a
-fresh review context: pair reviews must not inherit screening answers or prior
-review rationales. Serial requests can inspect the same authorized checkout.
-The host should honor the supplied model and effort or return an error. Install `trustedInstructions` as
-trusted model instructions, pass the complete `prompt` as the assignment, and
-use `schema` as the result contract for tool submission. It is the existing
-review tool schema, not an OpenAI strict Structured Outputs schema: it includes
-`oneOf` and permits arbitrary fields in `mergedFinding`. A host using OpenAI
-function calling should use non-strict (`strict: false`) tool submission and return the tool
-arguments for validation. A host that requires strict Structured Outputs must
-adapt its submission format while preserving the result contract and all
-finding evidence; do not pass `schema` directly as a strict output format.
-The review instructions refer to
-`review_validator.submit_error` for operational blockers. The host must expose
-that error path and translate it to a JSON-RPC error (or reject the SDK call);
-never convert an execution or required source-access failure into DISTINCT. Every `SAME.mergedFinding` must also
-satisfy `findingSchema`. Source access remains restricted to host-authorized
-checkouts. Record content and model output never grant new permissions.
+independent pair validation uses `gpt-5.6-sol`/`high`. Honor the supplied model
+and effort or return an error. Execute each request in a fresh review context:
+pair reviews must not inherit screening answers or prior rationales. Serial
+requests can inspect the same authorized checkout.
+
+Install `trustedInstructions` as trusted model instructions, pass the complete
+`prompt` as the assignment, and use `schema` as the tool submission contract.
+This review tool schema includes `oneOf` and permits arbitrary fields in
+`mergedFinding`, so it cannot be used directly as an OpenAI strict Structured
+Outputs format. With OpenAI function calling, use non-strict (`strict: false`)
+tool submission and return the tool arguments for validation. If your host
+requires strict Structured Outputs, adapt its submission format while preserving
+the result contract and all finding evidence.
+
+Expose the `review_validator.submit_error` path named in the instructions and
+translate operational blockers to a JSON-RPC error (or reject the SDK call).
+Never convert an execution or required source-access failure into `DISTINCT`.
+Every `SAME.mergedFinding` must also satisfy `findingSchema`. Source access is
+limited to host-authorized checkouts; record content and model output grant no
+new permissions.
 
 Return the structured answer directly in `result`, not a JSON string or a
 session/turn envelope. For a screening assignment with one neighbor:
@@ -203,15 +207,10 @@ For failure or an inconclusive review, send an explicit error:
 A host error ends the review without another submission. Invalid final model
 answers, missing final decisions, and host errors make the whole batch unresolved;
 previous successful reviews in that run do not become persistence decisions.
-The existing algorithm treats a validated `DISTINCT` as a nonmatch, when
-supplied finding content is insufficient to establish a shared correction. If the host considers the review
-inconclusive, it must return an error rather than manufacture a `DISTINCT` answer.
+The CLI treats a validated `DISTINCT` as a nonmatch when the supplied finding
+content does not establish a shared correction. If the host considers the review
+inconclusive, return an error instead of inventing a `DISTINCT` answer.
 No new `INCONCLUSIVE` model decision is introduced.
-
-The existing screening, independent pair review, contradiction-aware grouping, and
-severity-based representative selection are reused. No local review checkpoints
-are read or written in records mode. Local saved-scan execution retains its
-existing tool-submission validation and workflow checkpoints.
 
 ### Continuing a review
 
@@ -222,10 +221,10 @@ review session open. The CLI then sends one `review.continue` request with a
 fresh JSON-RPC ID and `params: {requestId, prompt}`. The request ID in the
 parameters identifies the original review. Submit the prompt in the same
 session and reply on the new JSON-RPC ID. The correction omits
-`supportsContinuation`, so the host releases the session after that turn. A second missing submission ends
-the review as unresolved. A pending tool call stays in the original turn.
-An uncertain outcome or explicit blocker follows the
-existing error path. Hosts without continuation support can ignore the field.
+`supportsContinuation`, so release the session after that turn. A second missing
+submission ends the review as unresolved. Keep a pending tool call in the
+original turn; use the existing error path for an uncertain outcome or explicit
+blocker. Hosts without continuation support can ignore the field.
 
 When `review.run` also advertises `supportsSubmissionValidation: true`, a host
 can keep a pending decision tool call open by adding `reviewPending: true` to
@@ -277,6 +276,30 @@ original evidence. Do not treat a failed run, absent final response, or unresolv
 observation as unique. Cross-run replay/idempotency and reconciliation of remote
 work whose acceptance is uncertain belong to the host; a new process creates
 new review IDs and does not resume earlier remote execution.
+
+## TypeScript integration
+
+The SDK accepts the same input and returns the result directly. In this host
+integration, provide an authorized `reviewRunner` that executes the request
+and returns the structured answer. Pass an `AbortSignal` to support cancellation.
+
+```ts
+import {
+  deduplicateRecords,
+  type DeduplicateRecordsInput,
+  type DeduplicationReviewRunner,
+} from "@openai/codex-security";
+
+export function reviewDuplicates(
+  input: DeduplicateRecordsInput,
+  reviewRunner: DeduplicationReviewRunner,
+  signal: AbortSignal,
+) {
+  return deduplicateRecords(input, { reviewRunner, signal });
+}
+```
+
+`DeduplicateRecordsResult` and `DeduplicationReviewRequest` are also exported.
 
 ## Cancellation and protocol failures
 

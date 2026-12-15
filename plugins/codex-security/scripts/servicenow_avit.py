@@ -32,9 +32,19 @@ AVIT_FINDING_FIELDS = (
 
 
 def read_template(path: Path) -> tuple[list[str], dict[str, str]]:
+    """Read the application defaults for a ServiceNow AVIT export from a UTF-8 CSV.
+
+    Returns:
+        tuple: The original column headings and a mapping of stripped, case-folded
+            headings to values from the single application row.
+
+    Raises:
+        ValueError: The file is unreadable, required columns are missing or
+            duplicated, or application values are empty or too long.
+    """
     try:
         with path.open(encoding="utf-8-sig", newline="") as source:
-            rows = (row for row in csv.reader(source, strict=True) if row)
+            rows = (row for row in csv.reader(source, strict=True) if any(map(str.strip, row)))
             headers = next(rows, [])
             values = next(rows, [])
             if len(headers) != len(values) or next(rows, None) is not None:
@@ -62,8 +72,16 @@ def _narrative(text: str) -> str:
 
 
 def finding_fields(finding: dict[str, Any], location: dict[str, Any], steps: str) -> dict[str, str]:
+    """Return AVIT columns for a finding at the selected location with the recorded steps.
+
+    Use the first recognized CWE as the category, or the finding ID as the
+    vulnerability ID when no CWE qualifies. Both narrative fields fit in 1,000 characters.
+    """
+    start = location["startLine"]
+    end = location.get("endLine", start)
+    lines = str(start) if end == start else f"{start}-{end}"
     details = (
-        f"{finding['findingId']} | {location['path']}:{location['startLine']}\n"
+        f"{finding['findingId']} | {location['path']}:{lines}\n"
         f"{finding['title']}\n{finding['summary']}\n{finding['remediation']}"
     )
     cwe = next(
@@ -85,6 +103,11 @@ def finding_fields(finding: dict[str, Any], location: dict[str, Any], steps: str
 
 
 def render(template: Path, rows: Iterable[dict[str, str]]) -> bytes:
+    """Return UTF-8 CSV bytes with the template's header and one row per finding.
+
+    The template supplies application fields and column order. For nonempty input,
+    write the count of findings missing reproduction steps to stderr.
+    """
     headers, row = read_template(template)
     output = io.StringIO(newline="")
     writer = csv.writer(output)
