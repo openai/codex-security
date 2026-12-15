@@ -191,6 +191,22 @@ describe("bulk scan repository discovery", () => {
     expect(messages.join("")).toContain("Found 2 repositories");
   });
 
+  test("writes a single pinned revision when repository pages overlap", async () => {
+    const root = await temporaryDirectory();
+    const { dependencies, repositories } = wizard(root);
+    const next = page(["acme/one", "acme/ONE", "acme/two"]);
+    next.nodes[0]!.defaultBranchRef.target.oid = "b".repeat(40);
+    repositories
+      .mockReturnValueOnce(page(["acme/one"], "next"))
+      .mockReturnValueOnce(next);
+    const result = await runBulkScanWizard(dependencies);
+    const csv = await readFile(result!.inputPath, "utf8");
+    expect(csv.trim().split(/\r?\n/u).slice(1)).toEqual([
+      `acme--one,https://github.com/acme/one.git,${REVISION}`,
+      `acme--two,https://github.com/acme/two.git,${REVISION}`,
+    ]);
+  });
+
   test("rejects an absent repository list before writing a partial inventory", async () => {
     const root = await temporaryDirectory();
     const { dependencies, repositories } = wizard(root);
