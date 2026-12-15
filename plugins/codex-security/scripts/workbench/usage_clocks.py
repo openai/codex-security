@@ -634,11 +634,17 @@ class _WorkerEvidence:
                 return
             self.saved = None
         self.pending = self.resumed = None
-        self.remember(saved_at, _WorkerReport(at, counts))
+        self.remember(saved_at, _WorkerReport(at, counts), has_response=snapshot_total is not None)
 
-    def remember(self, saved_at: datetime, report: _WorkerReport) -> None:
-        if report.at == saved_at or self.at_cutoff(saved_at) is None:
+    def remember(
+        self, saved_at: datetime, report: _WorkerReport, *, has_response: bool = False
+    ) -> None:
+        if report.at == saved_at or self.saved is None or self.saved.at != saved_at:
             self.saved = report
+        elif has_response and _preserves_sdk_count(report.counts, self.saved.counts):
+            # An earlier response can supply writes missing from the snapshot.
+            # Keep the snapshot's read time when the breakdown agrees.
+            self.saved = replace(self.saved, counts=report.counts)
         if report.at != saved_at:
             key = _breakdown(report.counts)
             if key in self.matches and self.matches[key] is None:

@@ -365,10 +365,10 @@ def _write_split_workers(deep, *, c_writes=None):
         )
 
 
-@pytest.mark.parametrize("snapshot", [120, 150, 200])
+@pytest.mark.parametrize("snapshot, reads", [(120, 0), (150, 25), (200, 25)])
 @pytest.mark.parametrize("parts", [(50,), (20, 30)])
 @pytest.mark.parametrize("response_at", [1, 2, 3])
-def test_legacy_retry_keeps_the_resumed_snapshot_time(deep, snapshot, parts, response_at):
+def test_legacy_retry_keeps_the_resumed_snapshot_time(deep, snapshot, reads, parts, response_at):
     deep.write_parent_rollout([_token_event(deep.started_at, 100, writes=None)])
     deep.write_rollout(
         "worker-a", [_token_event(deep.started_at, 150, writes=None)], parent="scan-parent"
@@ -381,10 +381,10 @@ def test_legacy_retry_keeps_the_resumed_snapshot_time(deep, snapshot, parts, res
         deep.target.parent,
         "worker-c",
         [
-            _token_event(deep.at(1), snapshot, cached_input_tokens=25, writes=None),
+            _token_event(deep.at(1), snapshot, cached_input_tokens=reads, writes=None),
             _response_event(deep.at(1), "worker-c", "first", 100, 0),
             _task(deep.at(1), "task_started", "turn-worker-c"),
-            _token_event(deep.at(2), snapshot + 50, cached_input_tokens=25, writes=None),
+            _token_event(deep.at(2), snapshot + 50, cached_input_tokens=reads, writes=None),
         ],
         parent_thread_id="scan-parent",
     )
@@ -393,7 +393,7 @@ def test_legacy_retry_keeps_the_resumed_snapshot_time(deep, snapshot, parts, res
     _save_runtime_usage(deep, usage)
     for i, count in enumerate(parts):
         _append(path, _response_event(deep.at(response_at), "worker-c", f"part-{i}", count, 0))
-    _append(path, _token_event(deep.at(4), snapshot + 50, cached_input_tokens=25, writes=None))
+    _append(path, _token_event(deep.at(4), snapshot + 50, cached_input_tokens=reads, writes=None))
     for _ in range(2):
         retry = deep.fail()["scan"]["usage"]
         assert retry["totalTokens"] == 550
@@ -715,7 +715,7 @@ def test_legacy_retry_does_not_add_a_write_supplement_to_the_saved_count(deep, d
         assert retry["cacheWriteInputTokensReported"] is False
 
 
-def _save_split_with_worker_d(deep, events):
+def _write_split_with_worker_d(deep, events, receipt):
     deep.write_parent_rollout([_token_event(deep.started_at, 100, writes=None)])
     deep.write_rollout(
         "worker-a", [_token_event(deep.started_at, 150, writes=None)], parent="scan-parent"
@@ -723,7 +723,12 @@ def _save_split_with_worker_d(deep, events):
     deep.receipt("worker-a", _tokens(150, writes=0), delay=1)
     _write_split_workers(deep)
     path = deep.write_rollout("worker-d", events, parent="scan-parent")
-    deep.receipt("worker-d", _tokens(150, writes=None), attempt=4, delay=1)
+    deep.receipt("worker-d", receipt, attempt=4, delay=1)
+    return path
+
+
+def _save_split_with_worker_d(deep, events):
+    path = _write_split_with_worker_d(deep, events, _tokens(150, writes=None))
     usage = deep.fail()["scan"]["usage"]
     assert usage["cachedInputTokens"] == 140
     _save_runtime_usage(deep, usage)
@@ -739,6 +744,45 @@ def _check_split_on_retry(deep, *, total, last):
         assert counts["thread:worker-b"]["cachedInputTokens"] == 140
         assert counts["thread:worker-c"]["cachedInputTokens"] == 0
         assert deep.stored_cost()["rolloutTimes"]["thread:worker-d"] == deep.at(last).isoformat()
+
+
+@pytest.mark.parametrize("resumed", [False, True])
+@pytest.mark.parametrize("times", [(1,), (2,), (3,), (1, 1), (2, 2), (1, 3), (3, 1)])
+def test_legacy_retry_keeps_writes_confirmed_by_responses(deep, times, resumed):
+    events = []
+    snapshot, reads = 150, 0
+    if resumed:
+        events = [
+            _token_event(deep.at(1), 150, cached_input_tokens=25, writes=None),
+            _response_event(deep.at(1), "worker-d", "first", 100, 0),
+            _task(deep.at(1), "task_started", "turn-worker-d"),
+        ]
+        snapshot, reads = 200, 25
+    events.append(_token_event(deep.at(2), snapshot, cached_input_tokens=reads, writes=None))
+    added = 50 if resumed else 150
+    parts = (added,) if len(times) == 1 else (20, added - 20)
+    responses = [
+        _response_event(deep.at(at), "worker-d", f"part-{i}", count, 0)
+        for i, (at, count) in enumerate(zip(times, parts, strict=True))
+    ]
+    responses[0]["payload"]["usage"]["cache_write_input_tokens"] = 5
+    # A split response can arrive out of order. Both parts must fit the save.
+    saved = max(times) <= 2
+    if saved:
+        events.extend(responses)
+    partial = {**_tokens(150, writes=5), "cache_write_input_tokens_reported": False}
+    path = _write_split_with_worker_d(deep, events, partial)
+    usage = deep.fail()["scan"]["usage"]
+    assert usage["cacheWriteInputTokens"] == 5
+    if not saved:
+        # The old collector did not supplement the snapshot with partial SDK writes.
+        usage["cacheWriteInputTokens"] = usage["byRole"]["workers"]["cacheWriteInputTokens"] = 0
+    _save_runtime_usage(deep, usage)
+    if not saved:
+        _append(path, *responses)
+    _append(path, _token_event(deep.at(4), snapshot, cached_input_tokens=reads, writes=None))
+    _check_split_on_retry(deep, total=700, last=4)
+    assert deep.stored_cost()["usage"]["cacheWriteInputTokens"] == 5
 
 
 @pytest.mark.parametrize(
