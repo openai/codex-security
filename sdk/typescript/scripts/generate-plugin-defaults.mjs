@@ -32,10 +32,6 @@ const rubric = await readFile(new URL(rubricPath, plugin), "utf8");
 
 for (const [filename, source] of [
   [
-    "repository-origin.ts",
-    `// Generated from the workbench repository origin parser. Run pnpm build.\n${await readFile(new URL("mcp-app/src/workbench/repository-origin.ts", plugin), "utf8")}`,
-  ],
-  [
     "deep-scan-defaults.ts",
     `// Generated from the plugin Deep Scan defaults and settings. Run pnpm build.\n${deepSettings}`,
   ],

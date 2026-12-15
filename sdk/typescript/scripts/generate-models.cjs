@@ -94,6 +94,7 @@ generate().then((models) => {
     "executable-path",
     "contract-values",
     "git-worktree",
+    "repository-origin",
     "finding-csv-rows",
     "artifact-format",
     "scan-time-budget",

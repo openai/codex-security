@@ -458,9 +458,7 @@ test("review exclusions match character classes, path separators, and literal br
 });
 
 test("remote matching folds only host names and ignores credentials and default ports", async () => {
-  const { repositoryOrigin } = await importSource(
-    "src/workbench/repository-origin.ts",
-  );
+  const { repositoryOrigin } = await importSource("src/repository-origin.ts");
   const project = repositoryOrigin("git@example.invalid:Org/project");
   assert.ok(project);
   for (const remote of [

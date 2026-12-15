@@ -1,4 +1,4 @@
-// Generated from the workbench repository origin parser. Run pnpm build.
+/* Generated from plugin repository-origin.ts. Run `pnpm generate:models`. */
 // Compare repository paths without retaining user names or credentials. Keep
 // project names case-sensitive, including the portion after the host.
 export function repositoryOrigin(remote: string | null) {

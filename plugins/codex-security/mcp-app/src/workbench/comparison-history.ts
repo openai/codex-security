@@ -1,4 +1,4 @@
-import { repositoryOrigin } from "./repository-origin";
+import { repositoryOrigin } from "../repository-origin";
 import { relative } from "node:path";
 import { isUtf8 } from "node:buffer";
 import type { DatabaseSync } from "node:sqlite";
