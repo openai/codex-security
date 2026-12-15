@@ -275,6 +275,7 @@ async function discoverGitHubRepositories(
   signal?: AbortSignal,
 ): Promise<GitHubRepository[]> {
   const repositories: GitHubRepository[] = [];
+  const seen = new Set<string>();
   const cursors = new Set<string>();
   let cursor: string | null = null;
 
@@ -293,6 +294,9 @@ async function discoverGitHubRepositories(
       if (!repository?.pushedAt) continue;
       if (Date.parse(repository.pushedAt) < cutoff) return repositories;
       if (!repository.defaultBranchRef?.target) continue;
+      const key = repository.nameWithOwner.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
       repositories.push({
         fullName: repository.nameWithOwner,
         url: `https://${host}/${repository.nameWithOwner}.git`,
