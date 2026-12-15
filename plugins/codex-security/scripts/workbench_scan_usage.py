@@ -1806,6 +1806,8 @@ def _read_rollout_usage(
                     total, response_usage if response_usage is not None else legacy_usage
                 )
                 result.finish_turn(response_usage)
+                if legacy is not None:
+                    legacy.finish_turn(session.thread_id, total)
                 if response_usage is None:
                     _add_token_usage(completed_legacy_usage, legacy_usage)
                     if ambiguous_legacy_cache:
@@ -2033,6 +2035,8 @@ def _read_rollout_usage(
 
     _add_token_usage(total, response_usage if response_usage is not None else legacy_usage)
     result.finish_turn(response_usage)
+    if legacy is not None:
+        legacy.finish_turn(session.thread_id, total)
     if response_usage is None and ambiguous_legacy_cache:
         warnings.add("token_breakdown_unavailable")
     if not boundary_reached:

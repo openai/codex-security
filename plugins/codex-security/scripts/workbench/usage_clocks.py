@@ -582,7 +582,7 @@ class LegacyUsage:
     earlier: dict[str, dict[str, int]] = field(default_factory=dict)
     snapshots: dict[str, dict[str, int]] = field(default_factory=dict)
     changed_after_save: set[str] = field(default_factory=set)
-    partial_responses: set[str] = field(default_factory=set)
+    pending_responses: dict[str, tuple[datetime, dict[str, int]]] = field(default_factory=dict)
 
     @cached_property
     def matches(self) -> dict[tuple[str, tuple[int, ...]], datetime | None]:
@@ -603,14 +603,23 @@ class LegacyUsage:
         responses: dict[str, int] | None,
     ) -> None:
         worker = f"thread:{thread}"
-        if self.at is None or worker in self.changed_after_save:
+        changed = worker in self.changed_after_save
+        if self.at is None or (changed and worker not in self.pending_responses):
             return
         counts = rollout.tokens.copy()
         _add_token_usage(counts, responses if responses is not None else snapshots)
         if responses is None:
             rollout.apply_cumulative_zero(counts)
         prior = self.snapshots.get(worker) or self.earlier.get(worker)
-        if at > self.at:
+        if at > self.at or changed:
+            # Even a late response can confirm this turn's snapshot. Later
+            # work on the same thread must not undo that confirmation.
+            if (
+                worker in self.pending_responses
+                and prior is not None
+                and _preserves_sdk_count(counts, prior)
+            ):
+                del self.pending_responses[worker]
             # A repeat advances the clock without changing the count. Only
             # a change makes later lines with older timestamps unreliable.
             if counts != prior:
@@ -622,11 +631,28 @@ class LegacyUsage:
             and prior is not None
             and prior["totalTokens"] == rollout.tokens["totalTokens"] + snapshots["totalTokens"]
         ):
-            # The response stream is still catching up to this turn's snapshot.
-            # Keep its original time and check the final count on replay.
-            self.partial_responses.add(worker)
+            # A smaller response may be complete. Keep it until this turn's
+            # responses confirm either the snapshot or the smaller count.
+            self.pending_responses[worker] = at, counts
             return
-        self.partial_responses.discard(worker)
+        self.pending_responses.pop(worker, None)
+        self._remember(thread, at, counts)
+
+    def finish_turn(self, thread: str, total: dict[str, int]) -> None:
+        worker = f"thread:{thread}"
+        pending = self.pending_responses.pop(worker, None)
+        if pending is None:
+            return
+        # The responses never confirmed the snapshot. Use their saved
+        # subtotal only if this turn's final count confirms it.
+        self.snapshots.pop(worker, None)
+        self.earlier.pop(worker, None)
+        at, counts = pending
+        if _preserves_sdk_count(total, counts):
+            self._remember(thread, at, counts)
+
+    def _remember(self, thread: str, at: datetime, counts: dict[str, int]) -> None:
+        worker = f"thread:{thread}"
         if at == self.at:
             self.snapshots[worker] = counts
         else:
@@ -748,10 +774,6 @@ def _legacy_receipt_clocks(
                     # An SDK receipt extending a shorter rollout would have
                     # made coverage partial, so it cannot explain this save.
                     if prior_count is None or prior_count["totalTokens"] < counts["totalTokens"]:
-                        break
-                    if key in legacy.partial_responses and not _preserves_sdk_count(
-                        event.counts, prior_count
-                    ):
                         break
                     # The old collector kept the native count on ties. Only
                     # the live retry can supplement it with partial writes.

@@ -677,22 +677,38 @@ def test_legacy_retry_does_not_add_a_write_supplement_to_the_saved_count(deep, d
         assert retry["cacheWriteInputTokensReported"] is False
 
 
-@pytest.mark.parametrize("report", ["prefix", "repeat", "early-response", "late-response"])
-def test_legacy_retry_keeps_an_unchanged_snapshot_when_reports_arrive_out_of_order(deep, report):
+def _save_split_with_worker_d(deep, events):
     deep.write_parent_rollout([_token_event(deep.started_at, 100, writes=None)])
     deep.write_rollout(
         "worker-a", [_token_event(deep.started_at, 150, writes=None)], parent="scan-parent"
     )
     deep.receipt("worker-a", _tokens(150, writes=0), delay=1)
     _write_split_workers(deep)
-    events = [_token_event(deep.at(1), 150, writes=None)]
-    if report in ("prefix", "repeat"):
-        events.insert(0, _token_event(deep.started_at, 100, writes=None))
     path = deep.write_rollout("worker-d", events, parent="scan-parent")
     deep.receipt("worker-d", _tokens(150, writes=None), attempt=4, delay=1)
     usage = deep.fail()["scan"]["usage"]
     assert usage["cachedInputTokens"] == 140
     _save_runtime_usage(deep, usage)
+    return path
+
+
+def _check_split_on_retry(deep, *, total, last):
+    for _ in range(2):
+        retry = deep.fail()["scan"]["usage"]
+        assert retry["totalTokens"] == total
+        assert retry["cachedInputTokens"] == 140
+        counts = deep.stored_cost()["rolloutCounts"]
+        assert counts["thread:worker-b"]["cachedInputTokens"] == 140
+        assert counts["thread:worker-c"]["cachedInputTokens"] == 0
+        assert deep.stored_cost()["rolloutTimes"]["thread:worker-d"] == deep.at(last).isoformat()
+
+
+@pytest.mark.parametrize("report", ["prefix", "repeat", "early-response", "late-response"])
+def test_legacy_retry_keeps_an_unchanged_snapshot_when_reports_arrive_out_of_order(deep, report):
+    events = [_token_event(deep.at(1), 150, writes=None)]
+    if report in ("prefix", "repeat"):
+        events.insert(0, _token_event(deep.started_at, 100, writes=None))
+    path = _save_split_with_worker_d(deep, events)
 
     if report in ("prefix", "repeat"):
         if report == "repeat":
@@ -703,18 +719,64 @@ def test_legacy_retry_keeps_an_unchanged_snapshot_when_reports_arrive_out_of_ord
         first = deep.at(2 if report == "early-response" else 3)
         _append(path, _response_event(first, "worker-d", "first", 100, 0))
         _append(path, _response_event(deep.at(4), "worker-d", "second", 50, 0, turn_usage=(150, 0)))
-    for _ in range(2):
-        retry = deep.fail()["scan"]["usage"]
-        assert retry["totalTokens"] == 700
-        assert retry["cachedInputTokens"] == 140
-        counts = deep.stored_cost()["rolloutCounts"]
-        assert counts["thread:worker-b"]["cachedInputTokens"] == 140
-        assert counts["thread:worker-c"]["cachedInputTokens"] == 0
-        assert deep.stored_cost()["rolloutTimes"]["thread:worker-d"] == deep.at(4).isoformat()
+    _check_split_on_retry(deep, total=700, last=4)
+
+
+def test_legacy_retry_accepts_a_smaller_response_that_covers_the_worker_receipt(deep):
+    # The collector used D's 150-input response despite the larger snapshot.
+    path = _save_split_with_worker_d(
+        deep,
+        [
+            _token_event(deep.at(1), 200, writes=None),
+            _response_event(deep.at(2), "worker-d", "only", 150, 0),
+        ],
+    )
+    _append(path, _token_event(deep.at(4), 200, writes=None))
+    _check_split_on_retry(deep, total=700, last=4)
 
 
 @pytest.mark.parametrize(
-    "case", ["missing", "shorter", "correction", "duplicate", "conflicting-responses"]
+    "responses,new_turn",
+    [
+        ([(1, 100), (4, 50)], True),
+        ([(3, 100), (4, 50)], True),
+        ([(1, 100), (4, 50)], False),
+        ([(1, 100), (3, 25), (4, 25)], False),
+    ],
+)
+def test_legacy_retry_confirms_a_snapshot_in_the_same_turn_before_more_work(
+    deep, responses, new_turn
+):
+    path = _save_split_with_worker_d(
+        deep,
+        [
+            _token_event(deep.started_at, 100, writes=None),
+            _token_event(deep.at(2), 150, writes=None),
+        ],
+    )
+    inputs = 0
+    for index, (at, count) in enumerate(responses):
+        inputs += count
+        _append(
+            path,
+            _response_event(
+                deep.at(at), "worker-d", f"part-{index}", count, 0, turn_usage=(inputs, 0)
+            ),
+        )
+    if new_turn:
+        _append(
+            path,
+            _task(deep.at(4), "task_complete", "turn-worker-d"),
+            _task(deep.at(5), "task_started", "next"),
+            _response_event(deep.at(5), "worker-d", "more", 50, 0, turn_id="next"),
+        )
+    else:
+        _append(path, _response_event(deep.at(5), "worker-d", "more", 50, 0, turn_usage=(200, 0)))
+    _check_split_on_retry(deep, total=750, last=5)
+
+
+@pytest.mark.parametrize(
+    "case", ["missing", "shorter", "correction", "duplicate", "conflicting-responses", "later-turn"]
 )
 def test_legacy_retry_rejects_a_stale_replay_after_another_worker_updates(deep, case):
     correction = case in ("correction", "duplicate")
@@ -756,6 +818,19 @@ def test_legacy_retry_rejects_a_stale_replay_after_another_worker_updates(deep, 
     _append(paths["worker-c"], _token_event(deep.at(3), 150, cached_input_tokens=140, writes=None))
     if case == "duplicate":
         _append(paths["worker-c"], _token_event(deep.at(1), 150, writes=None))
+    elif case == "later-turn":
+        # Only the next turn brings D up to 150. It cannot confirm the saved snapshot.
+        events = [
+            _token_event(deep.at(1), 150, cached_input_tokens=140, writes=None),
+            _response_event(deep.at(2), "worker-d", "first", 100, 0, cached_input_tokens=90),
+            _task(deep.at(3), "task_complete", "turn-worker-d"),
+            _task(deep.at(4), "task_started", "next"),
+            _response_event(
+                deep.at(4), "worker-d", "second", 50, 0, cached_input_tokens=50, turn_id="next"
+            ),
+        ]
+        _rollout(deep.target.parent, "worker-d", events, parent_thread_id="scan-parent")
+        d_reads = 140
     elif case == "conflicting-responses":
         # The responses disprove D's snapshot. It cannot validate B's stale zero.
         events = [
