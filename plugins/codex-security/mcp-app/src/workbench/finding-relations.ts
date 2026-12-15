@@ -66,7 +66,7 @@ const related = `
   WHERE selected IN (SELECT value FROM json_each($ids))
   ORDER BY before_scan_id, after_scan_id, key`;
 
-const sharedReason =
+export const sharedReason =
   "The findings share a stable identity or a previously confirmed link.";
 
 export function findingRelations(
@@ -124,17 +124,17 @@ export function findingRelations(
         compareCodePoints(a.scanId, b.scanId) ||
         compareCodePoints(a.occurrenceId, b.occurrenceId),
     );
-    const owners = [
-      ...new Set([scanId, ...matches.map((link) => link.scanId)]),
-    ];
-    owners.sort(
-      (a, b) =>
-        compareCodePoints(starts.get(a)!.key, starts.get(b)!.key) ||
-        compareCodePoints(a, b),
-    );
-    entry.knownSince = starts.get(owners[0])!.timestamp;
-    entry.knownScanIds =
-      owners.length === 1 ? owners : [owners[0], owners.at(-1)!];
+    const order = (a: string, b: string) =>
+      compareCodePoints(starts.get(a)!.key, starts.get(b)!.key) ||
+      compareCodePoints(a, b);
+    let first = scanId,
+      last = scanId;
+    for (const { scanId: owner } of matches) {
+      if (order(owner, first) < 0) first = owner;
+      else if (order(owner, last) > 0) last = owner;
+    }
+    entry.knownSince = starts.get(first)!.timestamp;
+    entry.knownScanIds = first === last ? [first] : [first, last];
   }
 
   for (const row of iterateRows(database.prepare(related), {
