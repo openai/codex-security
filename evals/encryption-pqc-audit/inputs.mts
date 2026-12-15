@@ -30,8 +30,7 @@ export function manifest(root: string) {
 // Existing assessments bind Python's sorted, ASCII JSON, including 1.0 vs 1.
 const floats = new WeakMap<object, Set<string>>();
 export function read(path: string) {
-  const stat = lstatSync(path);
-  assert(stat.isFile() && stat.size <= 8_000_000, "Expected bounded regular JSON file");
+  assert(lstatSync(path).isFile(), "Expected regular JSON file");
   const source = new TextDecoder("utf-8", { fatal: true }).decode(readFileSync(path));
   let members = 0;
   const result = JSON.parse(source, function (key, value, context?: { source: string }) {

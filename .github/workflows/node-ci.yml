@@ -445,6 +445,8 @@ jobs:
           node evals/dependency-reachability/run.mjs contracts --cli sdk/typescript/bin/codex-security.mjs
       - name: Test Standard time-budget eval contracts
         run: node --experimental-strip-types --test evals/standard-time-budget/test_*.mts
+      - name: Test encryption and PQC eval contracts
+        run: node --experimental-strip-types --test evals/encryption-pqc-audit/test_*.mts
       - name: Test workflow routing eval contracts
         run: node --experimental-strip-types --test evals/workflow-routing/test_*.mts
 
