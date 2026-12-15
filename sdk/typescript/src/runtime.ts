@@ -3051,9 +3051,10 @@ export function openCodexStdio(
     child.once("close", () => resolve()),
   );
   const running = () => child.exitCode === null && child.signalCode === null;
-  const cancel = () => {
-    if (!signal?.aborted) return;
-    reject?.(signal.reason);
+  let closing = false;
+  const shutdown = () => {
+    if (!closing && !signal?.aborted) return;
+    if (signal?.aborted) reject?.(signal.reason);
     lines.close();
     // A descendant may still hold the pipes after the direct child exits.
     if (running()) return;
@@ -3061,15 +3062,16 @@ export function openCodexStdio(
     child.stdout.destroy();
     child.stderr.destroy();
   };
-  signal?.addEventListener("abort", cancel, { once: true });
-  child.once("exit", cancel);
+  signal?.addEventListener("abort", shutdown, { once: true });
+  child.once("exit", shutdown);
   return {
     lines,
     send: (message: object) =>
       child.stdin.write(`${JSON.stringify(message)}\n`),
     async close() {
-      lines.close();
+      closing = true;
       child.stdin.end();
+      shutdown();
       if (running()) child.kill();
       const timer = setTimeout(() => {
         if (running()) child.kill("SIGKILL");
@@ -3078,8 +3080,8 @@ export function openCodexStdio(
         await closed;
       } finally {
         clearTimeout(timer);
-        signal?.removeEventListener("abort", cancel);
-        child.removeListener("exit", cancel);
+        signal?.removeEventListener("abort", shutdown);
+        child.removeListener("exit", shutdown);
       }
     },
   };

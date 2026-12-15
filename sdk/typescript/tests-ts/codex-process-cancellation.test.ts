@@ -237,6 +237,7 @@ for (const surface of ["review", "feedback"] as const) {
   for (const mode of [
     "abandoned",
     "success",
+    "normal",
     "error",
     "unterminated",
     "late",
@@ -283,7 +284,8 @@ for (const surface of ["review", "feedback"] as const) {
           } else {
             pipes.observe(child);
             child.once("exit", () => {
-              if (!["late", "active"].includes(mode)) controller.abort(reason);
+              if (!["late", "active", "normal"].includes(mode))
+                controller.abort(reason);
             });
           }
           return child;
@@ -343,7 +345,7 @@ for (const surface of ["review", "feedback"] as const) {
           await pipes.drain();
         }
         const outcome = await result();
-        if (mode === "success") {
+        if (mode === "success" || mode === "normal") {
           expect(outcome).toMatchObject({
             value:
               surface === "feedback"
