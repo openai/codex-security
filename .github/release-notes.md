@@ -82,6 +82,16 @@
 - preserve precision when ordering scan activity ([#3393](https://github.com/openai/codex-security/pull/3393))
 - recognize GitHub secondary rate limits without retry headers ([#3813](https://github.com/openai/codex-security/pull/3813))
 - join DOCX text across deleted paragraph marks ([#3812](https://github.com/openai/codex-security/pull/3812))
+- keep progress markers after triple-backtick code spans ([#3811](https://github.com/openai/codex-security/pull/3811))
+- omit Continuum issue reachability from Tenzai validation summaries ([#3789](https://github.com/openai/codex-security/pull/3789))
+- keep CRLF security policies intact in Windows file output ([#3817](https://github.com/openai/codex-security/pull/3817))
+- expose an inspectable empty schema for mcp doctor ([#3818](https://github.com/openai/codex-security/pull/3818))
+- honor npm user agent key casing in project update guidance ([#3814](https://github.com/openai/codex-security/pull/3814))
+- split patched version lists in GitHub advisories ([#3806](https://github.com/openai/codex-security/pull/3806))
+- keep underscores literal in Markdown report text ([#2855](https://github.com/openai/codex-security/pull/2855))
+- bound setup errors and retain the full diagnostic in logs ([#2782](https://github.com/openai/codex-security/pull/2782))
+- check existing seals before writing reports ([#3816](https://github.com/openai/codex-security/pull/3816))
+- end host runs when output finishes ([#3784](https://github.com/openai/codex-security/pull/3784))
 
 </details>
 
