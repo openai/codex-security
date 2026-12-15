@@ -1548,6 +1548,28 @@ def test_budget_reconciles_cumulative_session_receipts_with_indexed_turns(tmp_pa
     )
 
 
+@pytest.mark.parametrize("new_thread", [False, True])
+def test_receipts_without_an_index_only_reopen_coverage_for_new_usage(scan, new_thread):
+    scan.receipt("scan-parent", _tokens(10), kind="scan")
+    runtime = {
+        "coverage": "complete",
+        "coverageScope": ["thread:scan-parent"],
+        "source": "codex_runtime",
+        "threadCount": 1,
+        "observedAt": scan.started_at.isoformat(),
+        **_counts(20, 0, 0),
+    }
+    saved = scan.fail("--cost-json", json.dumps({"usage": runtime}))["scan"]["usage"]
+    assert saved["coverage"] == "complete"
+    if new_thread:
+        scan.receipt("validation", None, kind="validation", attempt=2)
+    else:
+        scan.receipt("scan-parent", _tokens(30), kind="scan")
+    updated = scan.fail()["scan"]["usage"]
+    assert updated["coverage"] == "partial"
+    assert updated["totalTokens"] == (20 if new_thread else 30)
+
+
 @pytest.mark.parametrize("missing_child", [False, True])
 def test_budget_usage_includes_final_receipts_and_validation_after_completion(
     scan, tmp_path: Path, missing_child: bool

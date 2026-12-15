@@ -267,6 +267,17 @@ def _merge_usage_coverage(previous: dict[str, Any], observed: dict[str, Any]) ->
     previous_scope = previous.get("coverageScope")
     observed_scope = observed.get("coverageScope")
     both_scoped = previous_scope is not None and observed_scope is not None
+    # Without an index, the workbench can only replay SDK receipts. A replay
+    # adds no coverage evidence to a full SDK read of the same session logs.
+    if (
+        previous["coverage"] == "complete"
+        and both_scoped
+        and previous_scope == observed_scope
+        and observed["totalTokens"] <= previous["totalTokens"]
+        and set(observed.get("warnings", ()))
+        == {"codex_state_unavailable", "session_rollout_usage_incomplete"}
+    ):
+        return previous
     scope_gap = set(previous_scope).difference(observed_scope) if both_scoped else set()
     # A discovered worker attempt replaces the gap left by a failed directory listing.
     if "worker-receipts" in scope_gap and any(
