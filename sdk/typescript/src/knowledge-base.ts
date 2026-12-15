@@ -373,6 +373,7 @@ function extractDocx(path: string, bytes: Uint8Array): string {
     const elements: {
       wordName?: string;
       hidden?: boolean;
+      deletedBreak?: boolean;
       ignored?: boolean;
       layout: boolean;
     }[] = [];
@@ -421,6 +422,15 @@ function extractDocx(path: string, bytes: Uint8Array): string {
       const uri = namespace(name);
       const wordName = wordNamespaces.has(uri) ? localName : undefined;
       const parent = elements.at(-1);
+      const paragraph = elements.at(-3);
+      // A deletion in paragraph mark properties joins this paragraph to the next.
+      if (
+        wordName === "del" &&
+        parent?.wordName === "rPr" &&
+        elements.at(-2)?.wordName === "pPr" &&
+        paragraph?.wordName === "p"
+      )
+        paragraph.deletedBreak = true;
       const ignored =
         parent?.ignored ||
         // Paragraph tab stops use w:tab elements inside w:tabs.
@@ -488,7 +498,8 @@ function extractDocx(path: string, bytes: Uint8Array): string {
         append(content);
       }
       if (localName === "instrText") instructionText = false;
-      if (!isSelfClosing && localName === "p") append("\n");
+      if (!isSelfClosing && localName === "p" && !element?.deletedBreak)
+        append("\n");
     });
     // Word stores drawing positions and relative sizes as character data.
     const appendCharacters = (value: string) => {
