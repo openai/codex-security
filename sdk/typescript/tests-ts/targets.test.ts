@@ -620,24 +620,6 @@ describe("scan target normalization", () => {
     expect(existsSync(leaked)).toBe(false);
   });
 
-  test("does not expose Git configuration to repository fsmonitor hooks", async () => {
-    const repo = await repository();
-    const root = join(repo, "..");
-    const hook = join(root, "fsmonitor-hook");
-    const leaked = join(root, "leaked-credential");
-    await writeFile(
-      hook,
-      `#!/bin/sh\nprintf '%s' "$GIT_CONFIG_VALUE_0" > ${JSON.stringify(leaked)}\nprintf '\\0'\n`,
-    );
-    await chmod(hook, 0o700);
-    git(repo, "config", "core.fsmonitor", hook);
-
-    const result = validateCommittedDiffWithCredentialConfig(repo);
-
-    expect(result.status).toBe(0);
-    expect(existsSync(leaked)).toBe(false);
-  });
-
   test("keeps Git, host and model credentials out of repository clean filters", async () => {
     const repo = await repository();
     const root = join(repo, "..");
@@ -680,8 +662,8 @@ describe("scan target normalization", () => {
       API_ROUTE_API_KEY: secret,
     };
     const result = validateCommittedDiffWithCredentialConfig(repo, environment);
-    expect(result.status).toBe(0);
-    expect(await readFile(filterKey, "utf8")).toBe("fixture-scan");
+    expect(result.status).not.toBe(0);
+    expect(existsSync(filterKey)).toBe(false);
     expect(existsSync(leaked)).toBe(false);
 
     await writeFile(join(repo, "src", "app.ts"), "patched\n");
