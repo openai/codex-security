@@ -1,11 +1,10 @@
 # Imported finding identity and evidence
 
-See the [scanner import guides](README.md) for accepted inputs, repository
-requirements and export examples.
-This reference explains which records a repeat import updates, what the fields
-mean and how to interpret the result.
+A finding's identity determines which record a repeat import updates. Its
+evidence fields describe what the scanner observed. For accepted inputs,
+repository requirements, and export examples, see the [scanner import guides](README.md).
 
-## Choose the record and source key
+## Record identity and source keys
 
 Keep the same provider and source key for later exports of the same vendor
 project and finding family. For example, use
@@ -47,7 +46,7 @@ For example, importing Endor SARIF after native JSON for the same UUID can
 remove details from the stored snapshot. If one export contains colliding IDs,
 inspect the reader’s exclusions or input error before retrying.
 
-## Read the right field
+## Evidence fields
 
 Imported records start with `assessment.state` set to `not_assessed`. The
 [evidence schema](../../sdk/typescript/schemas/external-findings.schema.json)
@@ -76,7 +75,7 @@ representation. For example, `new Number(7)` exports as `7`. If its `toJSON()`
 returns `9`, the new import uses `9`. The GitHub code-scanning and advisory
 readers also apply the Cloud size limit to the evidence they return.
 
-## Operate the two destinations
+## Verify local and Cloud imports
 
 **Local.** Run `codex-security findings imported PATH` with the repository path
 from the preview. In a terminal, the list shows the source key and finding ID,
