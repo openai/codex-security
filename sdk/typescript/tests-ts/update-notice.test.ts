@@ -127,21 +127,6 @@ test("update instructions follow the installation layout ahead of the invoking p
   ).toContain("download and extract");
 });
 
-test("uses npm user agent keys case-insensitively for projects without lockfiles", async () => {
-  await using dir = await scopedTemporaryDirectory("update-agent-");
-  const entrypoint = join(dir.path, "node_modules", name, "dist/version.js");
-  const env = { NPM_CONFIG_USER_AGENT: "pnpm/11" };
-  expect(updateCommand({ Npm_Config_User_Agent: "bun/1.3" }, entrypoint)).toBe(
-    "bun add " + latest,
-  );
-  expect(updateCommand(env, entrypoint)).toBe("pnpm add " + latest);
-  expect(
-    updateCommand({ ...env, npm_config_user_agent: "yarn/1.22" }, entrypoint),
-  ).toBe("yarn add " + latest);
-  writeFileSync(join(dir.path, "package-lock.json"), "{}");
-  expect(updateCommand(env, entrypoint)).toBe("npm install " + latest);
-});
-
 test("project updates preserve dependency type, manager and pnpm workspace scope", async () => {
   await using dir = await scopedTemporaryDirectory("project-update-");
   const project = dir.path;
@@ -149,7 +134,7 @@ test("project updates preserve dependency type, manager and pnpm workspace scope
   const manifest = join(project, "package.json");
   const marker = join(project, "manager-ran");
   const env = {
-    npm_config_user_agent: "yarn/1.22",
+    NPM_CONFIG_USER_AGENT: "yarn/1.22",
     PATH: project,
     UPDATE_MARKER: marker,
   };
@@ -161,6 +146,12 @@ test("project updates preserve dependency type, manager and pnpm workspace scope
     { mode: 0o755 },
   );
 
+  expect(updateCommand({ Npm_Config_User_Agent: "bun/1.3" }, entrypoint)).toBe(
+    "bun add " + latest,
+  );
+  expect(
+    updateCommand({ ...env, npm_config_user_agent: "pnpm/11" }, entrypoint),
+  ).toBe("pnpm add " + latest);
   writeFileSync(join(project, "pnpm-workspace.yaml"), "packages: ['apps/*']");
   expect(updateCommand(env, entrypoint)).toBe("yarn add " + latest);
   writeFileSync(join(project, "npm-shrinkwrap.json"), "{}");
