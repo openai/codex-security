@@ -388,7 +388,7 @@ export function scanApprovalPolicy(
     !granularPolicy.safeParse(configured).success
   )
     throw new ConfigurationError(
-      `Invalid ${setting}. Set approval_policy to 'never' or 'on-request' for local scans.`,
+      `Invalid ${setting}. Use 'never' to deny permission requests or 'on-request' for automatic review.`,
     );
   onWarning?.(`Ignoring ${setting}. Local scans will use on-request.`);
   return "on-request";

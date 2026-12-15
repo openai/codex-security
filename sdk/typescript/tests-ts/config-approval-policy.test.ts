@@ -38,10 +38,9 @@ describe("scan approval policy", () => {
       { granular: { ...granular, skill_approvl: false } },
       { granular, never: true },
     ];
-    for (const approval_policy of invalid) {
+    for (const approval_policy of invalid)
       expect(() => scanApprovalPolicy({ approval_policy })).toThrow(
-        /approval_policy/,
+        /'never' to deny permission requests/,
       );
-    }
   });
 });
