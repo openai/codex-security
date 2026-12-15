@@ -1434,12 +1434,11 @@ export class CodexSecurity {
         (path) => requireOutputOutsideRepositories(inputs.protectedRoots, path),
       );
       throwIfAborted(signal, outputDir);
-      session.sessionConfig = configuration;
-      session.sessionConfig["features"] = {
-        ...(session.sessionConfig["features"] as JsonObject),
+      configuration["features"] = {
+        ...(configuration["features"] as JsonObject),
         plugins: false,
       };
-      const permissions = session.sessionConfig["permissions"] as JsonObject;
+      const permissions = configuration["permissions"] as JsonObject;
       const scanPermissions = permissions[
         SCAN_PERMISSION_PROFILE
       ] as JsonObject;
@@ -1458,10 +1457,9 @@ export class CodexSecurity {
         },
         network: { enabled: false },
       };
-      session.sessionConfig["default_permissions"] =
-        VALIDATION_PERMISSION_PROFILE;
-      session.sessionConfig["web_search"] = "disabled";
-      session.sessionConfig["approval_policy"] = "never";
+      configuration["default_permissions"] = VALIDATION_PERMISSION_PROFILE;
+      configuration["web_search"] = "disabled";
+      configuration["approval_policy"] = "never";
       const { codex } = await this.#createSessionCodex(
         session,
         { command: "validate" },
@@ -1475,7 +1473,7 @@ export class CodexSecurity {
         },
         options.auth,
         git,
-        undefined,
+        configuration,
         [
           `permissions.${VALIDATION_PERMISSION_PROFILE}=${inlineToml(validationPermissions)}`,
         ],
