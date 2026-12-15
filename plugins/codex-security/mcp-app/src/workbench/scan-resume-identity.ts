@@ -39,6 +39,7 @@ function directoryIdentity(path: string) {
 const fileIds = `
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+Import-Module "$PSHOME/Modules/Microsoft.PowerShell.Utility/Microsoft.PowerShell.Utility.psd1"
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
@@ -81,6 +82,7 @@ function identities(paths: string[]) {
       encoding: "utf8",
       env: {
         SystemRoot: process.env.SystemRoot,
+        PATH: join(process.env.SystemRoot!, "System32"),
         WINDIR: process.env.SystemRoot,
         USERPROFILE: profile,
         LOCALAPPDATA: join(profile, "AppData", "Local"),
