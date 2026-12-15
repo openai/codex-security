@@ -119,6 +119,7 @@ export class FindingsClient {
     findings: readonly Finding[],
     repositoryId: string,
   ): Promise<string[]> {
+    this.signal?.throwIfAborted();
     const receipt = await this.post("v1/bulk/findings", {
       findings,
       repositoryId,
