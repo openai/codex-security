@@ -35,6 +35,7 @@ describe("scan approval policy", () => {
       { bad: true },
       { granular: {} },
       { granular: { ...granular, skill_approval: "false" } },
+      { granular: { ...granular, skill_approvl: false } },
       { granular, never: true },
     ];
     for (const approval_policy of invalid) {

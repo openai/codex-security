@@ -384,7 +384,6 @@ export function scanApprovalPolicy(
   const setting = `approval_policy=${inspect(configured)}${context}`;
   // Codex keeps on-failure as a legacy spelling of on-request.
   if (
-    configured !== "untrusted" &&
     configured !== "on-failure" &&
     !granularPolicy.safeParse(configured).success
   )
@@ -396,7 +395,7 @@ export function scanApprovalPolicy(
 }
 
 const granularPolicy = z.strictObject({
-  granular: z.object({
+  granular: z.strictObject({
     sandbox_approval: z.boolean(),
     rules: z.boolean(),
     mcp_elicitations: z.boolean(),

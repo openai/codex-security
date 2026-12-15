@@ -445,7 +445,7 @@ describe("CodexSecurity orchestration", () => {
     ["on-request", "never", "never"],
     ["never", "on-request", "on-request"],
     ["nevre", "never", "never"],
-    ["untrusted", undefined, "on-request"],
+    ["untrusted", undefined, undefined],
     ["on-failure", undefined, "on-request"],
     ["nevre", undefined, undefined],
     ["never", "nevre", undefined],
