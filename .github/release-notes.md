@@ -109,6 +109,7 @@
 - explain how to adapt a Responses API profile ([#3590](https://github.com/openai/codex-security/pull/3590))
 - preview the configured thread limit for local Standard scans ([#2405](https://github.com/openai/codex-security/pull/2405))
 - show a generic Responses API profile for custom endpoints ([#2483](https://github.com/openai/codex-security/pull/2483))
+- bump ghcr.io/devcontainers/features/python from 1.8.1 to 1.8.2 ([#3372](https://github.com/openai/codex-security/pull/3372))
 
 </details>
 
