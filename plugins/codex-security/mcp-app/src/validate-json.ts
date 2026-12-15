@@ -1,17 +1,13 @@
 import { SealedContractError } from "./contract-values.js";
 import { isRecord } from "./record.js";
 
-// A publication error can reach the caller before its field names are trusted.
 export function validateParsedJson(
   value: unknown,
   context: string,
-  mode: "document" | "numbers" | "publication" = "document",
+  mode: "document" | "numbers" = "document",
 ): void {
-  const publication = mode === "publication";
   function fail(reason: string): never {
-    const message = `${context}: ${reason}`;
-    if (publication) throw new Error(message);
-    throw new SealedContractError(message + ".");
+    throw new SealedContractError(`${context}: ${reason}.`);
   }
   if (typeof value === "number") {
     if (!Number.isFinite(value))
@@ -27,11 +23,8 @@ export function validateParsedJson(
   } else if (isRecord(value)) {
     for (const [key, item] of Object.entries(value)) {
       if (mode !== "numbers" && !key.isWellFormed())
-        fail(
-          `expected well-formed Unicode JSON ${publication ? "strings" : "keys"}`,
-        );
-      const property = publication ? ".<property>" : `[${JSON.stringify(key)}]`;
-      validateParsedJson(item, context + property, mode);
+        fail("expected well-formed Unicode JSON keys");
+      validateParsedJson(item, `${context}[${JSON.stringify(key)}]`, mode);
     }
   }
 }
