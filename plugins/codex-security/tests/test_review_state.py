@@ -163,3 +163,15 @@ def test_saved_worker_attempt_preserves_its_json_type(tmp_path: Path) -> None:
     (tmp_path / "coverage.json").write_text(json.dumps({"reviews": [review]}))
     coverage = finalizer._read_scan_local_json(tmp_path, "coverage.json", "coverage")
     assert type(coverage["reviews"][0]["attempt"]) is float
+
+
+def test_comparison_normalizes_review_globs_but_keeps_requested_paths_literal() -> None:
+    row = {"status": "complete", "target_id": "target"}
+    coverage = {
+        "includePaths": ["."],
+        "excludePaths": ["./src//?.py"],
+        "explicitExclusions": [{"pattern": "./vendor//?.py"}],
+    }
+    for path in ("vendor/x.py", "./vendor/x.py", "vendor//x.py", "src/?.py"):
+        assert not history.scan_covers_path(row, target_id="target", path=path, coverage=coverage)
+    assert history.scan_covers_path(row, target_id="target", path="src/x.py", coverage=coverage)
