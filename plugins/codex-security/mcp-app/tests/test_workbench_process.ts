@@ -154,15 +154,9 @@ await test("artifact framing preserves binary stdin and concise contract errors"
   const root = await fixture(t);
   const args = ["--artifact-root", root + path.sep, "--artifact-path"];
   const binary = Buffer.from([0xff, 0x00, 0x0a, 0x0d, 0xfe]);
-  await assert.rejects(
-    run(
-      ["save-artifact", "--artifact-root", root, "--artifact-p=raw.bin"],
-      binary,
-    ),
-    /unrecognized arguments: --artifact-p/,
-  );
+  // An abbreviated flag must take the same binary-safe path as its full spelling.
   await run(
-    ["save-artifact", "--artifact-root", root, "--artifact-path=raw.bin"],
+    ["save-artifact", "--artifact-r", root + path.sep, "--artifact-p=raw.bin"],
     binary,
   );
   const saved = await run(["read-artifact", ...args, "raw.bin"]);

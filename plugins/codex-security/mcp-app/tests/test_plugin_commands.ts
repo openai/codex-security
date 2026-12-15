@@ -45,14 +45,14 @@ test("the finalizer and validator complete the legacy example", async (t) => {
 });
 
 const workspaceId = "00000000-0000-4000-8000-000000000001";
-const workspace = { workspaceId, userContextStdin: true };
+const workspace = { workspaceId, userContextS: true };
 const invalid = Buffer.from([0xff]);
 
 for (const [extra, code, stderr] of [
   [[], 1, /utf-?8/i],
   [["--user-context="], 2, /not allowed with argument/],
   [["--unknown"], 2, /unrecognized arguments/],
-  [["--user-context-s"], 2, /unrecognized arguments: --user-context-s/],
+  [["--user-con"], 2, /unrecognized arguments: --user-con/],
   [["--help"], 0],
 ] as const) {
   test(`create-workspace handles invalid stdin before opening state (${extra[0] ?? "stdin alone"})`, async (t) => {
