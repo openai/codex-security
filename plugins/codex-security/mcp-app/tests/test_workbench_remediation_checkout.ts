@@ -101,42 +101,56 @@ linuxTest(
   },
 );
 
-test(
-  "unborn replay retains newly ignored files without selecting already ignored files",
-  { skip: process.platform !== "linux" },
-  async (t) => {
-    const { targetPath, start, git, openDatabase } =
-      await createRepositoryHistory(t);
-    git("checkout", "--quiet", "--orphan", "fresh");
-    const rules = join(targetPath, ".gitignore");
-    const file = join(targetPath, "source.ts");
-    await writeFile(rules, "");
-    await writeFile(file, "original");
-    await writeFile(join(targetPath, ".git/info/exclude"), "private\n");
-    await writeFile(join(targetPath, "private"), "", { mode: 0 });
-    const scanId = await start(targetPath);
-    const db = openDatabase();
-    const attempt = await review(
-      db,
-      scanId,
-      "--- a/.gitignore\n+++ b/.gitignore\n@@ -0,0 +1 @@\n+source.ts\n",
-    );
-    assert.deepEqual(JSON.parse(attempt.replay_paths_json!), [
-      ".gitignore",
-      "source.ts",
-    ]);
-    await writeFile(rules, "source.ts\n");
-    assert.equal(
-      await appliedDigest(db, scanId, attempt),
-      (await snapshot(db, scanId))?.digest,
-    );
-    await writeFile(file, "unrelated");
-    await assert.rejects(
-      appliedDigest(db, scanId, attempt),
-      /outside the reviewed patch/,
-    );
-  },
-);
+for (const [folder, pattern] of [
+  ["", "source.ts"],
+  ["cache/", "*"],
+  ["nested/", "*.tmp"],
+] as const)
+  test(
+    `unborn replay retains files hidden by ${folder}.gitignore without selecting private files`,
+    { skip: process.platform !== "linux" },
+    async (t) => {
+      const { targetPath, start, git, openDatabase } =
+        await createRepositoryHistory(t);
+      git("checkout", "--quiet", "--orphan", "fresh");
+      const dir = join(targetPath, folder);
+      if (folder) await mkdir(dir);
+      const nested = folder === "nested/";
+      if (nested) git("init", "-q", dir);
+      const rule = folder + ".gitignore";
+      const rules = join(targetPath, rule);
+      if (!folder) await writeFile(rules, "");
+      const name = folder ? folder + "free.tmp" : "source.ts";
+      const file = join(targetPath, name);
+      await writeFile(file, "original");
+      await writeFile(
+        join(nested ? dir : targetPath, ".git/info/exclude"),
+        "private\n",
+      );
+      await writeFile(join(dir, "private"), "", { mode: 0 });
+      const scanId = await start(targetPath);
+      const db = openDatabase();
+      const attempt = await review(
+        db,
+        scanId,
+        `--- ${folder ? "/dev/null" : "a/" + rule}\n+++ b/${rule}\n@@ -0,0 +1 @@\n+${pattern}\n`,
+      );
+      assert.deepEqual(
+        new Set(JSON.parse(attempt.replay_paths_json!)),
+        new Set(nested ? [rule, folder, name] : [rule, name]),
+      );
+      await writeFile(rules, pattern + "\n");
+      assert.equal(
+        await appliedDigest(db, scanId, attempt),
+        (await snapshot(db, scanId))?.digest,
+      );
+      await writeFile(file, "unrelated");
+      await assert.rejects(
+        appliedDigest(db, scanId, attempt),
+        /outside the reviewed patch/,
+      );
+    },
+  );
 
 // The current v1 order visits a/x first. Earlier Git inventories sorted a.txt first.
 for (const [nested, current, saved] of [
