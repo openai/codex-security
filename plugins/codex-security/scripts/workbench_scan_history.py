@@ -28,7 +28,7 @@ from report_projection import SEVERITY_ORDER
 from review_state import review_state
 from workbench_constants import ARTIFACTS, FINDINGS_PAGE_MAX, PRIMARY_FINDING_LOCATION_SQL
 from workbench_scan_usage import stored_scan_cost_fields
-from workbench_source_scopes import public_scan_recipe
+from workbench_source_scopes import public_scan_recipe, saved_deep_inventory
 from workbench_target import (
     directory_content_digest,
     require_remediation_target,
@@ -151,12 +151,12 @@ def require_resume_target(scan: sqlite3.Row, *, quota: bool = False) -> Path:
     try:
         with binding:
             if quota and expected[0] != "unversioned":
-                source = json.loads(scan["source_scopes_json"] or "{}")
-                if not isinstance(source, dict) or "deepScanGitInventory" not in source:
+                inventory = saved_deep_inventory(scan)
+                if inventory is None:
                     raise SystemExit(
                         "Cannot verify the Git snapshot. Cancel the paused scan before starting a new one."
                     )
-                if directory_content_digest(repository) != source["deepScanGitInventory"]:
+                if directory_content_digest(repository) != inventory:
                     raise SystemExit("Checkout contents changed. Restore them or cancel the scan.")
             current = scan_target_identity(repository, None, expected_digest=expected[1])
             if current[:2] != expected or (

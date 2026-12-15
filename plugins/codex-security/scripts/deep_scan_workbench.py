@@ -32,7 +32,7 @@ from workbench_scan_history import (
     require_resume_target,
     resumable_interruption,
 )
-from workbench_source_scopes import capture_source_scopes
+from workbench_source_scopes import capture_source_scopes, saved_deep_inventory
 from workbench_target_state import require_scan_checkout_owner
 from workbench_validation import optional_text, require_uuid, user_context_argument
 
@@ -890,8 +890,9 @@ def begin_deep_scan_for_target(
             target_device,
             target_inode,
         )
-        if terminal is not None and source_scopes == json.loads(
-            terminal["source_scopes_json"] or "{}"
+        if terminal is not None and saved_deep_inventory(terminal) in (
+            None,
+            source_scopes.get("deepScanGitInventory"),
         ):
             require_scan_checkout_owner(connection, terminal)
             connection.commit()

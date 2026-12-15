@@ -303,6 +303,11 @@ def capture_source_scopes(
     return result
 
 
+def saved_deep_inventory(scan: sqlite3.Row) -> str | None:
+    source = json.loads(scan["source_scopes_json"] or "{}")
+    return source.get("deepScanGitInventory") if isinstance(source, dict) else None
+
+
 def load_source_scopes(
     scan: sqlite3.Row, target: Path, requested: list[str]
 ) -> tuple[Path, str, list[dict[str, str]]] | None:
