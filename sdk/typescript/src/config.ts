@@ -157,13 +157,11 @@ function requireModelSetting(value: unknown, label: string) {
 
 export function scanModelConfiguration(
   config: Readonly<JsonObject>,
-  overrides?: Partial<ScanModelConfiguration>,
 ): ScanModelConfiguration {
   return {
-    model: requireModelSetting(overrides?.model ?? scanModel(config), "model"),
+    model: requireModelSetting(scanModel(config), "model"),
     reasoningEffort: requireModelSetting(
-      overrides?.reasoningEffort ??
-        selectedSetting(config, "model_reasoning_effort"),
+      selectedSetting(config, "model_reasoning_effort"),
       "reasoning effort",
     ),
   };

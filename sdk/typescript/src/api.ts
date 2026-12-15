@@ -1116,10 +1116,7 @@ export class CodexSecurity {
       Awaited<ReturnType<typeof prepareFindingPrompt>> | undefined;
     try {
       throwIfAborted(signal);
-      const overrides = {
-        model: options.model,
-        reasoningEffort: options.reasoningEffort,
-      };
+      const { model, reasoningEffort } = options;
       const finding = standaloneFindingForPrompt(options.finding);
       let repository = options.repositoryPath;
       let snapshot: KnowledgeBaseSnapshot | undefined;
@@ -1162,10 +1159,11 @@ export class CodexSecurity {
         temporaryRoot,
       );
       const { runtime } = session;
-      const { model, reasoningEffort } = scanModelConfiguration(
-        session.effectiveConfig,
-        overrides,
-      );
+      const config = resolveCodexProfile(session.sessionConfig);
+      if (model !== undefined) config["model"] = model;
+      if (reasoningEffort !== undefined)
+        config["model_reasoning_effort"] = reasoningEffort;
+      const selected = scanModelConfiguration(config);
       const validationInstructions = await standaloneValidationPrompt(
         runtime.plugin.pluginRoot,
         "json",
@@ -1298,7 +1296,7 @@ export class CodexSecurity {
               ...withoutCodexHome(git.environment),
               CODEX_HOME: runtime.codexHome,
             },
-            resolveCodexProfile(session.sessionConfig),
+            config,
           ),
         );
         let source: JsonObject | null = null;
@@ -1323,8 +1321,8 @@ export class CodexSecurity {
             scope: {},
             scanId: options.scanId ?? null,
             stage: "scan-validation",
-            model,
-            effort: reasoningEffort,
+            model: selected.model,
+            effort: selected.reasoningEffort,
             settingsDigest: workflowDigest({
               configuration: session.effectiveConfig,
               cyberAccessProgram: options.cyberAccessProgram ?? null,
@@ -1431,7 +1429,7 @@ export class CodexSecurity {
         (path) => requireOutputOutsideRepositories(inputs.protectedRoots, path),
       );
       throwIfAborted(signal, outputDir);
-      session.sessionConfig = resolveCodexProfile(session.sessionConfig);
+      session.sessionConfig = config;
       session.sessionConfig["features"] = {
         ...(session.sessionConfig["features"] as JsonObject),
         plugins: false,
@@ -1479,7 +1477,7 @@ export class CodexSecurity {
       );
       tracker = new ScanCostTracker({
         codexHome: runtime.codexHome,
-        model,
+        model: selected.model,
         pricingContext: session.pricingContext,
         repository: inputs.repository,
         onMeasurement: (measurement) => {
@@ -1492,8 +1490,6 @@ export class CodexSecurity {
         workingDirectory: outputDir,
         skipGitRepoCheck: true,
         approvalPolicy: "never",
-        model,
-        modelReasoningEffort: reasoningEffort as ModelReasoningEffort,
       });
       if (thread.id !== null) tracker.start(thread.id);
       preparedPrompt = await prepareFindingPrompt(finding, (findingData) =>

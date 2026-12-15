@@ -527,7 +527,8 @@ The disposition is `reportable`, `suppressed`, `not_applicable`, or `deferred`.
 evidence. Failed or malformed responses reject the promise. You can also pass
 `auth` and `signal`. For Codex validation, `model` and `reasoningEffort` override
 their respective defaults for this call only. Omit either to keep its configured
-value. An explicit `validationProvider` runs independently of these settings.
+value. Workflow retries reuse saved assessments only when both settings match.
+An explicit `validationProvider` runs independently of these settings.
 
 To validate GitHub code scanning alerts, first import them with
 `importGitHubCodeScanningAlerts()`. See the
