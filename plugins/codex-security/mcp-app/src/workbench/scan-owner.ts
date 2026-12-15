@@ -20,21 +20,18 @@ export function scanOwner(database: DatabaseSync, id: string) {
     SELECT s.status,s.phase,s.launch_kind,s.workspace_id,s.mode,s.handoff_status,
       s.canceled_at IS NOT NULL AS canceled,s.recipe_json IS NOT NULL AS cli,
       s.investigation_policy IS NOT NULL AS timed,
-      json_array(s.handoff_claim_token,s.continuation_thread_id,
-        s.deep_scan_owner_thread_id,w.thread_id,w.active_scan_id) AS owners
+      json_object('token',s.handoff_claim_token,'continuation',s.continuation_thread_id,
+        'deep',s.deep_scan_owner_thread_id,'workspace',w.thread_id,'active',w.active_scan_id) AS owners
     FROM scans s JOIN workspaces w ON w.id=s.workspace_id WHERE s.id=?`,
     )
     .get(id);
   if (!row) throw new Error("Codex Security scan not found.");
-  const [token, continuation, deep, workspace, active] = JSON.parse(
+  const { token, continuation, deep, workspace, active } = JSON.parse(
     String(row.owners),
-  ) as [
-    string | null,
-    string | null,
-    string | null,
-    string | null,
-    string | null,
-  ];
+  ) as Record<
+    "token" | "continuation" | "deep" | "workspace" | "active",
+    string | null
+  >;
   return {
     row,
     token,
@@ -61,7 +58,7 @@ export function requireModelOwner(scan: Owner, modelThreadId?: string) {
 }
 
 export function requireClaim(
-  scan: Owner,
+  scan: Pick<Owner, "token" | "row">,
   token: string | undefined,
   message: string,
 ) {
