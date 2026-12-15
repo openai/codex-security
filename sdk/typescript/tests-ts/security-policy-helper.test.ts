@@ -214,6 +214,18 @@ test("scoped guidance includes ancestor policies in order and preserves UTF-8 th
   );
 });
 
+test("file output keeps one carriage return per line for CRLF policies", () => {
+  const { root, output } = fixture();
+  write(root, "SECURITY.md", "first\r\nsecond\r\n");
+  write(root, "services/SECURITY.md", "mixed\nendings\r\n");
+  const args = ["--repo", root, "--scope", "services"];
+  const stdout = success(run(args));
+  success(run([...args, "--out", output]));
+  const written = readFileSync(output, "utf8");
+  expect(written).not.toContain("\r\r");
+  expect(written).toBe(windows ? stdout.replaceAll(/\r?\n/gu, "\r\n") : stdout);
+});
+
 test("resolves linked guidance over 1 MiB in full and rejects malformed UTF-8", () => {
   const { root } = fixture();
   const content = "文".repeat(400_000);
