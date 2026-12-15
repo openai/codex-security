@@ -33,6 +33,12 @@ test(
     const { captureTarget } = await importSource(
       "src/workbench/registration-target.ts",
     );
+    const raw = Buffer.concat([
+      Buffer.from(repository + "/"),
+      Buffer.from("source-\xff.ts", "latin1"),
+    ]);
+    await writeFile(raw, "initial");
+    git("add", ".");
     const inspected = inspectTarget(repository);
     git("mv", "fixture.py", "renamed.py");
     git(
@@ -67,6 +73,7 @@ test(
     ];
     for (const [index, entry] of cases.entries()) {
       if (entry.target?.kind === "working_tree") {
+        await writeFile(raw, "edited");
         await writeFile(join(repository, "renamed.py"), "local changes");
         await writeFile(join(repository, "new-λ.py"), "untracked");
       }
@@ -124,7 +131,16 @@ test(
         row.recipe_json = String(row.recipe_json).replace(id, "scan-id");
         return row;
       };
-      assert.deepEqual(snapshot(scanId), snapshot(expected.scanId));
+      const row = snapshot(scanId);
+      assert.deepEqual(row, snapshot(expected.scanId));
+      if (
+        entry.target?.kind === "refs" ||
+        entry.target?.kind === "working_tree"
+      ) {
+        const { diffPaths } = JSON.parse(String(row.source_scopes_json));
+        assert.ok(diffPaths.includes("source-\udcff.ts"));
+        await command("get-scan", { scanId, checkTarget: true });
+      }
       assert.deepEqual(actual.contract, expected.contract);
       assert.equal(actual.phase, expected.phase);
       assert.equal(
