@@ -1,7 +1,8 @@
 import { lstatSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { compareCodePoints } from "../helpers/json";
-import { resolvedPathText } from "../helpers/helper-files";
+import { fsPath, resolvedPathText } from "../helpers/helper-files";
+import { decodeGitPath } from "../helpers/inventory-git";
 import {
   checkoutGit,
   gitSelection,
@@ -53,16 +54,23 @@ function changes(git: string, root: string, args: string[]) {
     "--",
   ]);
   if (result.status !== 0) return;
-  const fields = utf8.decode(result.stdout).split("\0");
+  const fields = (
+    process.platform === "win32"
+      ? utf8.decode(result.stdout)
+      : decodeGitPath(result.stdout)
+  ).split("\0");
+  if (fields.at(-1) === "") fields.pop();
+  for (const name of fields)
+    if (!name || name.startsWith("/") || name.split("/").includes("..")) return;
   const entries: [string, string][] = [];
-  for (let index = 0; index < fields.length - 1;) {
+  for (let index = 0; index < fields.length;) {
     const [before, after, , , operation] = fields[index++].split(" ");
     const status = operation[0];
     const regular = before.startsWith(":100");
     if (status === "R" && regular) entries.push([fields[index], "D"]);
     if (status === "R" || status === "C") index++;
     const name = fields[index++];
-    if (!name || name.startsWith("/") || name.split("/").includes("..")) return;
+    if (!name) return;
     if (after.startsWith("100")) entries.push([name, status]);
     else if (regular && (status === "D" || status === "T"))
       entries.push([name, "D"]);
@@ -94,7 +102,7 @@ export function diffPaths(git: string, root: string, diff: Diff) {
       const file = join(root, name);
       const parent = dirname(file);
       if (resolvedPathText(parent, false) !== parent) return;
-      const entry = lstatSync(file, { throwIfNoEntry: false });
+      const entry = lstatSync(fsPath(file), { throwIfNoEntry: false });
       if (!entry || entry.isSymbolicLink()) continue;
       // Git reports an untracked repository as a single directory. Expand it
       // using its own index and exclusions, including any nested repositories.
