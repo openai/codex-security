@@ -102,6 +102,7 @@ export async function sendFeedback(
       options.signal,
     );
     let pendingId = 1;
+    let uploaded = false;
     try {
       send({
         id: 1,
@@ -145,6 +146,7 @@ export async function sendFeedback(
           const feedbackId = message.result?.threadId;
           if (typeof feedbackId !== "string" || !feedbackId.trim())
             throw new CodexSecurityError("Codex did not return a feedback ID.");
+          uploaded = true;
           return {
             feedbackId,
             scanId: scan?.scanId ?? null,
@@ -154,8 +156,9 @@ export async function sendFeedback(
       }
     } finally {
       await close();
+      // Cancellation during shutdown wins over errors, but cannot undo an upload.
+      if (!uploaded) options.signal?.throwIfAborted();
     }
-    options.signal?.throwIfAborted();
     if (errors.process) throw errors.process;
     if (errors.input && !errors.stderr) throw errors.input;
     throw new CodexSecurityError(
