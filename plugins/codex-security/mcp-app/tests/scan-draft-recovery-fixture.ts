@@ -177,6 +177,10 @@ export function draftFixture(root: string, layout: Layout) {
     context,
     draft,
     findingsDraft,
+    headPath: path.join(root, "checkpoint-head.json"),
+    checkpoints: path.join(root, "checkpoints"),
+    finishReview: (review?: Parameters<typeof draft>[0]) =>
+      write(draft(review, true)),
     findingsPath: path.join(
       root,
       layout === "worker" ? "result.json" : "findings.json",
