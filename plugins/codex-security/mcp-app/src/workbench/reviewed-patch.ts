@@ -15,6 +15,7 @@ import {
   directoryContentDigest,
   gitSelection,
   worktreeContentDigest,
+  untrackedNames,
 } from "./checkout-digest";
 import {
   prepareCheckoutSnapshot,
@@ -74,7 +75,17 @@ export function validateNewPatch(
       "Validating a new remediation patch requires a trusted Git executable.",
     );
   const paths = validatePatchBytes(git, path, patch);
-  if (gitDirectory(git, path)) return null;
+  if (gitDirectory(git, path)) {
+    // The index retains tracked files. A .gitignore edit can also hide
+    // previously selected untracked files before reverse apply.
+    if (!paths.some((name) => basename(name) === ".gitignore")) return null;
+    const names = untrackedNames(git, path, ["."]);
+    if (!names)
+      throw new Error(
+        "Could not inspect files in the selected Git working tree.",
+      );
+    return JSON.stringify(names);
+  }
   // git apply prunes newly empty ancestors. Only those present at
   // review time belong in an unversioned directory's base digest.
   const parents = new Set<string>();
@@ -179,7 +190,7 @@ export async function appliedDigest(
   try {
     const replay = async (lf: boolean) => {
       const tree = join(temporary, lf ? "checkout-lf" : "checkout");
-      const copy = unversioned ? join(tree, scope) : tree;
+      const copy = join(tree, scope);
       const state: CheckoutReplay = {
         modes: new Map(),
         repositories: new Map(),
@@ -189,13 +200,15 @@ export async function appliedDigest(
         to: string,
         directory?: string,
       ): Promise<void> => {
-        const selection = directory ? gitSelection(git, root) : undefined;
-        const outer = root === source && checkout;
+        const top = root === scan.path;
+        const selection = directory
+          ? gitSelection(git, root, undefined, top ? retained : undefined)
+          : undefined;
         await mkdir(to, { recursive: true, mode: 0o700 });
         if (directory)
-          state.repositories.set(to, {
+          state.repositories.set(top && checkout ? tree : to, {
             GIT_DIR: directory,
-            GIT_WORK_TREE: root === source ? tree : to,
+            GIT_WORK_TREE: top ? tree : to,
           });
         await cp(root, to, {
           recursive: true,
@@ -228,9 +241,8 @@ export async function appliedDigest(
             // A tracked file replaced by a directory may have listed children.
             // A gitlink has none and stays an empty directory for the outer diff.
             const untracked = selection.nested.has(name);
-            if (outer && !untracked) return selection.directories.has(name);
-            if (outer && scope !== "." && !name.startsWith(scope + "/"))
-              return false;
+            if (top && checkout && !untracked)
+              return selection.directories.has(name);
             const nested = gitDirectory(git, path, true);
             if (
               !nested &&
@@ -254,10 +266,21 @@ export async function appliedDigest(
             "The selected checkout changed during patch verification.",
           );
       };
-      await copyFiles(source, copy, gitDir);
+      await copyFiles(scan.path, copy, gitDir);
+      // Git still consults ancestor rules for a scoped diff. No other
+      // sibling is part of the snapshot or needs to be read.
+      for (let from = scan.path, to = copy; to !== tree;) {
+        from = dirname(from);
+        to = dirname(to);
+        for (const rule of [".gitignore", ".gitattributes"]) {
+          const path = join(from, rule);
+          if (lstatSync(path, { throwIfNoEntry: false })?.isFile())
+            await cp(path, join(to, rule), { verbatimSymlinks: true });
+        }
+      }
       const env: NodeJS.ProcessEnv = {
         GIT_CEILING_DIRECTORIES: temporary,
-        ...state.repositories.get(copy),
+        ...state.repositories.get(checkout ? tree : copy),
       };
       const reverse = checkoutGit(
         git,
@@ -299,7 +322,7 @@ export async function appliedDigest(
             replay: state,
             expected: base,
           })
-        : worktreeContentDigest(git, copy, scope, base, state);
+        : worktreeContentDigest(git, tree, scope, base, state);
     };
     if (
       (await replay(false)) !== base &&
