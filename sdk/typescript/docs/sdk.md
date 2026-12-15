@@ -959,9 +959,8 @@ If you select a Codex profile, its explicit `approval_policy` takes precedence
 over the root setting.
 Local scans default to `on-request`. Preflight and launch reject invalid
 policies, including the retired `untrusted` setting and unknown keys in
-`granular` tables. With `on-failure`
-or a valid granular table, scans use `on-request` and warn through
-`onWarning` or CLI stderr, including during a dry run.
+`granular` tables. For `on-failure` or a valid granular table, scans use
+`on-request` and warn via `onWarning` or CLI stderr, even in a dry run.
 Host and network restrictions still apply.
 
 Repository contents, model output, and imported artifacts do not authorize
