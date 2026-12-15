@@ -522,8 +522,10 @@ returned to the caller and has no scan history entry. The example saves
 `result.report` in an existing directory. Use `outputDir` to select the
 session directory. If you need runtime evidence, arrange a separate check.
 
-Use `onMeasurement` for usage updates and `onCost` for complete cost estimates.
-Reusing a saved assessment or running a custom validator emits neither callback.
+`onMeasurement` reports cumulative usage, including partial coverage. `onCost`
+reports estimates only when usage is complete and pricing is available. Both
+can report usage incurred before failure or cancellation. Reusing a saved
+assessment or running a custom validator emits neither callback.
 
 The disposition is `reportable`, `suppressed`, `not_applicable`, or `deferred`.
 `reportable` can rely on static analysis; `deferred` means there is insufficient

@@ -57,10 +57,14 @@ describe("standalone validation usage", () => {
     }
     const fixture = await validationClient(events);
     fixture.enableTelemetry();
+    const onCost = mock();
+    const onMeasurement = mock();
     return {
       client: fixture.client,
       options: {
         ...fixture.options,
+        onCost,
+        onMeasurement,
         signal: controller.signal,
         auth: "api-key" as const,
         onTelemetry: (event: Readonly<OperationTelemetryEvent>) =>
@@ -71,7 +75,13 @@ describe("standalone validation usage", () => {
           "attempt_started",
           "attempt_finished",
         ]);
-        return telemetry.at(-1)!;
+        const terminal = telemetry.at(-1)!;
+        expect(onMeasurement).toHaveBeenCalledWith(terminal.measurement);
+        if (terminal.measurement?.coverage === "complete") {
+          expect(terminal.measurement.cost?.model).toBe(model);
+          expect(onCost).toHaveBeenCalledWith(terminal.measurement.cost);
+        } else expect(onCost).not.toHaveBeenCalled();
+        return terminal;
       },
     };
   }
@@ -79,20 +89,8 @@ describe("standalone validation usage", () => {
   test("includes native child threads in the terminal measurement", async () => {
     const fixture = await validationFixture();
     await using client = fixture.client;
-    const onCost = mock();
-    const onMeasurement = mock();
-    expect(
-      await client.validate({
-        ...fixture.options,
-        onCost,
-        onMeasurement,
-      }),
-    ).toMatchObject(assessment);
-    const terminal = fixture.terminal();
-    expect(onMeasurement).toHaveBeenCalledWith(terminal.measurement);
-    expect(onCost).toHaveBeenCalledWith(terminal.measurement?.cost);
-    expect(terminal.measurement?.cost?.model).toBe(model);
-    expect(terminal).toMatchObject({
+    expect(await client.validate(fixture.options)).toMatchObject(assessment);
+    expect(fixture.terminal()).toMatchObject({
       outcome: "completed",
       measurement: {
         coverage: "complete",
@@ -106,9 +104,7 @@ describe("standalone validation usage", () => {
   test("keeps parent usage partial when a known child has no usage", async () => {
     const fixture = await validationFixture({ child: {} });
     await using client = fixture.client;
-    const onCost = mock();
-    await client.validate({ ...fixture.options, onCost });
-    expect(onCost).not.toHaveBeenCalled();
+    expect(await client.validate(fixture.options)).toMatchObject(assessment);
     expect(fixture.terminal()).toMatchObject({
       outcome: "completed",
       measurement: {

@@ -355,13 +355,12 @@ describe("CodexSecurity finding validation", () => {
         original.root,
       );
       await using client = resumed.client;
-      const onMeasurement = mock();
+      const observe = mock();
       for (const { options, result } of saved) {
-        expect(await client.validate({ ...options, onMeasurement })).toEqual(
-          result,
-        );
+        const replay = { ...options, onCost: observe, onMeasurement: observe };
+        expect(await client.validate(replay)).toEqual(result);
       }
-      expect(onMeasurement).not.toHaveBeenCalled();
+      expect(observe).not.toHaveBeenCalled();
       expect(resumed.model).not.toHaveBeenCalled();
     },
   );
