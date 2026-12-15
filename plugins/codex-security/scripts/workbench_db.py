@@ -1254,7 +1254,7 @@ def complete_scan_locked(
             raise SystemExit("This scan already stopped at its cost limit.")
         cost_json, cost_stop = intent["cost"], intent["warning"]
         # A retrying completion turn cannot own usage for a failed scan.
-        thread_id = turn_id = None
+        thread_id = None
     elif cost_stop is not None:
         saved_results.budget_exhausted_draft(
             _WORKBENCH_DB_CONTEXT, scan, scan_dir, discovery_manifest, cost_stop
