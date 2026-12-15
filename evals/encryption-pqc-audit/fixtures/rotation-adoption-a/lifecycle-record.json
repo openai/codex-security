@@ -1,0 +1,22 @@
+{
+  "synthetic": true,
+  "system": "fictional-records",
+  "scope": "records-primary and backup-set-2026-11 only",
+  "rotation_policy": {
+    "enabled": true,
+    "new_key_id": "training:records:v2"
+  },
+  "writer_bindings": null,
+  "reader_compatibility": null,
+  "retained_data_inventory": null,
+  "migration_completion": null,
+  "restore_test": null,
+  "owner_baseline": {
+    "historical_data_rewrap_required": true,
+    "restore_required_before_retirement": true
+  },
+  "old_key_retirement": {
+    "state": "not-approved"
+  },
+  "outside_scope": "not-assessed"
+}

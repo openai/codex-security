@@ -312,10 +312,12 @@ test.each(["scoped_path", "repository"] as const)(
     const json = async (name: string) =>
       JSON.parse(await readFile(join(f.scanDir, name), "utf8"));
     expect((await json("findings.json")).findings).toEqual([]);
-    expect((await json("scan-manifest.json")).scan.scope.includePaths).toEqual(
-      scoped ? ["src"] : ["."],
-    );
     const { surfaces, deferred } = await readReviewState(f.scanDir);
+    expect((await json("scan-manifest.json")).scan).toMatchObject({
+      status: "completed",
+      scope: { includePaths: scoped ? ["src"] : ["."] },
+      review: { deferredCount: deferred.length },
+    });
     const dispositions = Object.fromEntries(
       surfaces.map(({ id, disposition }) => [id, disposition]),
     );

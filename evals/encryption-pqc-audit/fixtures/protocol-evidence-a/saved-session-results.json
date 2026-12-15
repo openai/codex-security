@@ -1,0 +1,36 @@
+{
+  "synthetic": true,
+  "provenance": "Hand-authored controlled fixture; no connection or collection occurred",
+  "observed_at": "2026-12-11T15:00:00Z",
+  "endpoint": {
+    "host": "files.example.invalid",
+    "port": 21,
+    "service": "explicit-ftps",
+    "connection_leg": "client-to-file-service"
+  },
+  "attempts": [
+    {
+      "requested": "TLSv1.0",
+      "status": "unable-to-test-locally",
+      "reason": "Client policy did not permit this version"
+    },
+    {
+      "requested": "TLSv1.1",
+      "status": "inconclusive",
+      "reason": "No conclusive protocol response in the supplied record"
+    },
+    {
+      "requested": "TLSv1.2",
+      "status": "accepted",
+      "negotiated": "TLSv1.2",
+      "handshake_complete": true
+    },
+    {
+      "requested": "TLSv1.3",
+      "status": "rejected",
+      "reason": "Peer protocol-version alert"
+    }
+  ],
+  "trust_result": "not-supplied",
+  "other_services": "not-assessed"
+}
