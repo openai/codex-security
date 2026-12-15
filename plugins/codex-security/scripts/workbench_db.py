@@ -1548,7 +1548,7 @@ def complete_scan_locked(
         )
         if updated.rowcount != 1:
             raise SystemExit("Only a running scan can be completed.")
-        scan_usage.save_scan_sessions(connection, scan_id, pending_sessions)
+    scan_usage.save_scan_sessions(connection, scan_id, pending_sessions)
     return completion_context(connection, scan["id"])
 
 

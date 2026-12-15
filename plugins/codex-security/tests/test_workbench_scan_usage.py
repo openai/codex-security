@@ -1806,6 +1806,18 @@ def test_stale_price_respects_observed_worker_writes(scan, priced_writes):
     assert stale is (priced_writes == 0)
 
 
+def test_session_index_rollback_cannot_undo_completion(scan):
+    with closing(sqlite3.connect(scan.state_dir / "workbench.sqlite3")) as db:
+        db.execute(
+            "CREATE TRIGGER fail_index BEFORE INSERT ON scan_rollout_sessions "
+            "BEGIN SELECT RAISE(ROLLBACK, 'index unavailable'); END"
+        )
+    scan.write_parent_rollout([_token_event(scan.started_at, 29)])
+    completed = scan.complete()["scan"]
+    assert completed["progress"]["status"] == "complete"
+    assert completed["usage"]["totalTokens"] == 29
+
+
 def test_rejected_completion_keeps_its_thread_out_of_saved_lineage(scan):
     with pytest.raises(SystemExit, match="invalid measured token usage"):
         scan.complete("--thread-id", "rejected", "--turn-id", "")
