@@ -171,8 +171,8 @@ for (const reportable of [0, 1]) {
     assert.partialDeepStrictEqual(completed.scan.progress, {
       candidates: { reportable },
     });
-    const report = await readFile(join(scanDir, "report.md"), "utf8");
-    assert.ok(report.includes(`| Reportable findings | ${reportable} |`));
+    const rendered = await readFile(report, "utf8");
+    assert.ok(rendered.includes(`| Reportable findings | ${reportable} |`));
     assert.equal(
       db
         .prepare("SELECT completed_scope_file_count FROM scans WHERE id=?")
