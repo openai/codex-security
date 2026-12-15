@@ -915,11 +915,6 @@ class FinalizeScanContractTest(FinalizerSarifCases, ScanFixtureTestCase):
         self.assertIn(str(diagnostic), stderr.getvalue())
         self.assertNotIn("Traceback", stderr.getvalue())
 
-    def test_compact_html_respects_saved_zero_deferred_count(self) -> None:
-        scan = EXAMPLE_DIR.with_name("completed-scan")
-        html = FINALIZER.build_findings_export(scan, "html", saved_count=0)
-        self.assertNotIn(b"omits details of deferred review", html)
-
     def test_empty_html_export_conveys_interrupted_review(self) -> None:
         self.findings["findings"] = []
         self.coverage["deferred"] = [

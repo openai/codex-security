@@ -487,9 +487,8 @@ describe("CLI", () => {
     const args = ["export", "--scan", "scan_example_001", "--output", "-"];
     const deps = dependencies();
     deps.exportFindings = runArtifactExport;
-    deps.runWorkbench = async () => ({
-      scan: { scanDir, savedDeferredCount: 2 },
-    });
+    const scan = { scanDir, savedDeferredCount: 2 };
+    deps.runWorkbench = async () => ({ scan });
     const note = "Deferred review items: 2";
     for (const format of ["json", "csv", "html", "sarif"]) {
       const { runCli, stdout, stderr } = createCliTest(main);
@@ -508,6 +507,12 @@ describe("CLI", () => {
         expect(stdout.text().includes(note)).toBe(format === "html");
       }
     }
+    scan.savedDeferredCount = 0;
+    const cli = createCliTest(main);
+    expect(await cli.runCli([...args, "--export-format", "html"], deps)).toBe(
+      0,
+    );
+    expect(cli.stdout.text()).not.toContain("omits details of deferred review");
   });
 
   test("warns about deferred review without changing raw findings exports", async () => {
