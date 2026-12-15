@@ -365,6 +365,10 @@ console.log(plan);
 `preflight()` checks local inputs without starting Codex or using the network. The returned `stateDirectory` identifies the checked storage root, including when the final scan directory will be allocated automatically.
 It does not verify credentials, model access, Python, or the plugin. The CLI
 equivalent is `scan --dry-run`.
+
+For local Standard scans, `configuredParentSessionThreadLimit` includes the parent.
+Use nested keys in `codexOverrides`. The preview omits invalid or ambiguous limits.
+
 Neither preflight starts a Deep Scan worker or executes a command under its
 generated permissions, so neither qualifies the worker sandbox. See [Deep Scan
 sandbox qualification](https://github.com/openai/codex-security/blob/main/docs/project-configuration.md#deep-scan-sandbox-qualification)

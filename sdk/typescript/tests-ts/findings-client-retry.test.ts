@@ -124,6 +124,14 @@ test("publishing permits 20 redirects and refuses the 21st", async () => {
   expect(loop.request).toHaveBeenCalledTimes(21);
 });
 
+test("an abort before publication prevents dispatch to a custom transport", async () => {
+  const f = service(acknowledgement());
+  const reason = new Error("canceled");
+  f.controller.abort(reason);
+  await expect(f.publish()).rejects.toBe(reason);
+  expect(f.request).not.toHaveBeenCalled();
+});
+
 test("an abort during redirect cleanup prevents forwarding the request", async () => {
   const f = service();
   f.request.mockResolvedValueOnce(
