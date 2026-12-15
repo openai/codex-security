@@ -35,8 +35,10 @@ from workbench_target import (
     verified_windows_checkout,
 )
 from workbench_target_state import (
+    _UNIX_EPOCH,
     RepositoryIdentityCache,
     _timestamp_ns,
+    _timestamp_parts,
     repository_relative_path,
     same_repository_worktree,
     scan_repository_generation,
@@ -440,10 +442,10 @@ SCAN_SUMMARY_COLUMNS = """
         WHERE occurrences.scan_id = scans.id
     ) AS finding_count
 """
+SCAN_PROGRESS = "FROM scans JOIN scan_progress AS progress ON progress.scan_id = scans.id"
 SCAN_SUMMARY_QUERY = f"""
 SELECT {SCAN_SUMMARY_COLUMNS}
-FROM scans
-JOIN scan_progress AS progress ON progress.scan_id = scans.id
+{SCAN_PROGRESS}
 JOIN scan_lifecycles AS lifecycle ON lifecycle.scan_id = scans.id
 """
 
@@ -479,6 +481,20 @@ def scan_start_order(*, ascending: bool = False) -> Callable[[str, str], int]:
         return (a > b) - (a < b)
 
     return compare
+
+
+def _activity_order(updated: str, progress: str) -> str:
+    # SQLite compares fixed-width UTC day, second and fractional digits as text.
+    # Build one key per row instead of parsing dates during every comparison.
+    latest = _timestamp_parts(updated)
+    if updated != progress and (other := _timestamp_parts(progress)) is not None:
+        if latest is None or other > latest:
+            latest = other
+    if latest is None:
+        return ""
+    delta, tail = latest
+    day = delta.days + _UNIX_EPOCH.toordinal()
+    return f"{day:07d}{delta.seconds:05d}{delta.microseconds:06d}{tail}"
 
 
 def activity_timestamp_key(value: str) -> tuple[bool, int | Fraction | None, str]:
@@ -614,49 +630,32 @@ def list_scans(
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     paginated = args is not None and (args.limit is not None or args.offset != 0)
     limit = (args.limit or FINDINGS_PAGE_MAX) if paginated else None
-    pagination = "LIMIT ? OFFSET ?" if paginated else ""
-    order = """
-        CASE WHEN scans.status = 'running' AND scans.canceled_at IS NULL THEN 0 ELSE 1 END,
-        MAX(julianday(upper(scans.updated_at)), julianday(upper(progress.updated_at))) DESC,
-        julianday(upper(scans.started_at)) DESC
-    """
-    if sort or completion_order:
-        # SQLite's julianday rounds to milliseconds and rejects some RFC 3339 offsets.
-        compare_starts = scan_start_order(ascending=sort == "started_asc")
-        connection.create_collation("scan_start", compare_starts)
-        if completion_order:
-            order = f"{completion_order} NULLS LAST"
-        elif sort.startswith("name_"):
-            direction = "ASC" if sort.endswith("_asc") else "DESC"
-            connection.create_function("basename", 1, os.path.basename, deterministic=True)
-            order = (
-                f"casefold(basename(scans.target_path)) {direction}, "
-                "scans.started_at COLLATE scan_start NULLS LAST"
-            )
-        else:
-            order = "scans.started_at COLLATE scan_start NULLS LAST"
-    # Keep the count and page on one SQLite snapshot even if a scan is renamed.
-    start_snapshot = limit is not None and not connection.in_transaction
-    if start_snapshot:
-        connection.execute("BEGIN")
-    try:
+    # SQLite's julianday rounds to milliseconds and rejects some RFC 3339 offsets.
+    connection.create_collation("scan_start", scan_start_order(ascending=sort == "started_asc"))
+    order = "scans.started_at COLLATE scan_start NULLS LAST"
+    if completion_order:
+        order = f"{completion_order} NULLS LAST"
+    elif not sort:
+        connection.create_function("activity_order", 2, _activity_order, deterministic=True)
+        order = (
+            "CASE WHEN scans.status = 'running' AND scans.canceled_at IS NULL THEN 0 ELSE 1 END, "
+            f"activity_order(scans.updated_at, progress.updated_at) DESC, {order}"
+        )
+    elif sort.startswith("name_"):
+        direction = "ASC" if sort.endswith("_asc") else "DESC"
+        connection.create_function("basename", 1, os.path.basename, deterministic=True)
+        order = f"casefold(basename(scans.target_path)) {direction}, {order}"
+    order_by = (
+        f"ORDER BY {worktree_order} {order}, scans.id {'DESC' if completion_order else 'ASC'}"
+    )
+    # Page the IDs before assembling lifecycle JSON and counting findings.
+    with read_snapshot(connection):
         if limit is not None:
-            total = connection.execute(
-                f"SELECT COUNT(*) FROM ({SCAN_SUMMARY_QUERY} {where})", values
-            ).fetchone()[0]
+            source = f"{SCAN_PROGRESS} {where}"
+            total = connection.execute(f"SELECT COUNT(*) {source}", values).fetchone()[0]
+            where = f"WHERE scans.id IN (SELECT scans.id {source} {order_by} LIMIT ? OFFSET ?)"
             values.extend((limit + 1, args.offset))
-        rows = connection.execute(
-            f"""
-            {SCAN_SUMMARY_QUERY}
-            {where}
-            ORDER BY {worktree_order} {order}, scans.id {"DESC" if completion_order else "ASC"}
-            {pagination}
-            """,
-            values,
-        ).fetchall()
-    finally:
-        if start_snapshot:
-            connection.rollback()
+        rows = connection.execute(f"{SCAN_SUMMARY_QUERY} {where} {order_by}", values).fetchall()
     scans = [scan_summary(row) for row in rows[:limit]]
     if worktree_order:
         for scan in scans:
