@@ -362,8 +362,8 @@ This profile was tested up to the outgoing Responses request using a local servi
 
 For another Responses endpoint, adapt the [API Route profile](#runtime-configuration-and-worker-limits).
 Match `model_provider` to the table ID. Set `model`, `name`, `base_url` and
-`env_key`, then export that variable. Use an endpoint authorized to receive
-your code that supports streaming and namespaced tools.
+`env_key`. Export the named variable. The endpoint must support streaming and
+namespaced tools and be authorized to receive your code.
 
 For the built-in presets, set the provider key and choose a supported model.
 
