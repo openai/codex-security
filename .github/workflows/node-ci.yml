@@ -381,6 +381,21 @@ jobs:
             --test-reporter=./.github/scripts/require_native_report.mjs --test-reporter-destination=stdout \
             --test-reporter=junit --test-reporter-destination=reports/native.xml \
             "plugins/codex-security/mcp-app/tests/test_*_native.ts"
+      - name: Save registration runtime for Windows upgrade
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"PREVIOUS_NODE=$((Get-Command node).Source)" >> $env:GITHUB_ENV'
+      - name: Set up Windows resume runtime
+        if: runner.os == 'Windows'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22.20.0"
+      - name: Test Windows resume across Node versions
+        if: runner.os == 'Windows'
+        env:
+          TEMP: ${{ steps.windows-temp.outputs.path }}
+          TMP: ${{ steps.windows-temp.outputs.path }}
+        run: node --experimental-strip-types --test --test-name-pattern "Windows resume across" plugins/codex-security/mcp-app/tests/test_windows_scan_output.ts
       - name: Upload native test reports
         if: always()
         continue-on-error: true

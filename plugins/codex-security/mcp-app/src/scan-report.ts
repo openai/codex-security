@@ -132,6 +132,10 @@ function modelLines(scan: ScanManifest["scan"], coverage: CoverageDocument) {
   return lines;
 }
 
+export function isReportable(finding: FindingsDocument["findings"][number]) {
+  return finding.severity.level !== "informational";
+}
+
 export function scanReport(
   manifest: ScanManifest,
   document: FindingsDocument,
@@ -142,7 +146,7 @@ export function scanReport(
   if (scan.review && !scan.coverageRef)
     coverage = trackingReviewState(scan) as CoverageDocument;
   const findings = document.findings
-    .filter((f) => f.severity.level !== "informational")
+    .filter(isReportable)
     .sort(
       (a, b) =>
         severity.indexOf(a.severity.level) -

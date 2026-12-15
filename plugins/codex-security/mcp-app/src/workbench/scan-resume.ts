@@ -150,7 +150,13 @@ export async function resumeCliScan(
   const path = String(scan.target_path);
   // Recheck both parts of the original directory identity after each asynchronous read.
   const alive = () =>
-    checkoutFailure(path, scan.target_inode, scan.target_device, true) === null;
+    checkoutFailure(
+      path,
+      scan.target_inode,
+      scan.target_device,
+      process.platform !== "win32" ||
+        scan.windows_resume_target_identity == null,
+    ) === null;
   if (!alive()) return unavailable(replaced);
   const checkout = checkoutSnapshot(inspectTarget(path, db));
   if (!checkout || checkout.revision !== scan.target_revision)
@@ -187,6 +193,7 @@ export async function resumeCliScan(
     }
     if (version() !== before) return unavailable(retry);
     if (!alive()) return unavailable(replaced);
+    if (process.platform === "win32") verifyResumeIdentity(scan, path, scanDir);
     if (!publication)
       return unavailable(
         "Cannot resume sealed scan: the original publication or retained checkpoint could not be verified.",

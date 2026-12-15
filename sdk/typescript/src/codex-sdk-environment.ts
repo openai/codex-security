@@ -16,6 +16,34 @@ export function definedEnvironment(
   );
 }
 
+const MODEL_CREDENTIAL_VARIABLES = new Set([
+  "OPENAI_API_KEY",
+  "CODEX_API_KEY",
+  "OPENROUTER_API_KEY",
+  "FIREWORKS_API_KEY",
+  "AWS_BEARER_TOKEN_BEDROCK",
+  "MINIMAX_API_KEY",
+  "OPPER_API_KEY",
+  "GATEWAY_API_KEY",
+  "API_ROUTE_API_KEY",
+  "STANDARD_COMPUTE_API_KEY",
+  "XAI_API_KEY",
+  "MARTLLM_API_KEY",
+  "MORSE_API_KEY",
+  // Existing installations may still export the retired provider's key.
+  "CHEAPER_INFERENCE_API_KEY",
+  "HF_TOKEN",
+]);
+
+/** Local helpers and repository Git commands do not need model access. */
+export function localToolEnvironment(environment: Readonly<NodeJS.ProcessEnv>) {
+  const child = definedEnvironment(environment);
+  for (const name of Object.keys(child)) {
+    if (MODEL_CREDENTIAL_VARIABLES.has(name.toUpperCase())) delete child[name];
+  }
+  return child;
+}
+
 /** Bind the native launch after the packaged SDK tools have been added to PATH. */
 export async function nativeCodexLaunch(
   command: string,

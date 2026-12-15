@@ -3,6 +3,7 @@ import { createServer } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { downloads } from "./downloads.mts";
 import { grants } from "./grants.mts";
+import { greetings } from "./greetings.mts";
 import { invoices } from "./invoices.mts";
 import { navigation } from "./navigation.mts";
 import { partners } from "./partners.mts";
@@ -69,6 +70,7 @@ export const app = createServer(async (req, res) => {
         preview(ctx) ??
         statements(ctx) ??
         navigation(ctx) ??
+        greetings(ctx) ??
         (await partners(ctx));
     }
     if (!response) throw 404;

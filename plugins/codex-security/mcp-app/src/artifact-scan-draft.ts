@@ -953,7 +953,7 @@ async function replayDraft(
     }
     input = parent
       ? parseCanonicalCheckpoint(value)
-      : parsePersistedScanDraft(replayWorkerInput(value));
+      : parsePersistedCheckpoint(replayWorkerInput(value));
   }
   return { previous: { input, modifiedMs: result?.modifiedMs ?? 0 }, saved };
 }
@@ -2612,9 +2612,7 @@ async function readSavedCheckpoints(
     );
     let input: ScanDraftInput;
     try {
-      if (kind === "archived") input = parsePersistedScanDraft(draft);
-      else if (context.layout === "scan")
-        input = parseCanonicalCheckpoint(draft);
+      if (context.layout === "scan") input = parseCanonicalCheckpoint(draft);
       else input = parsePersistedCheckpoint(draft);
     } catch (cause) {
       throw new Error(`${label} ${entry.name}: ${(cause as Error).message}`, {
@@ -2689,7 +2687,7 @@ async function readPreviousScanDraft(
       }
       await retainRecordedReceiptOwnership(context, stored);
       if (warnings) recoverFindingRows(stored, warnings, true);
-      input = parsePersistedScanDraft(stored);
+      input = parsePersistedCheckpoint(replayWorkerInput(stored));
     }
     return {
       input,
@@ -2863,7 +2861,7 @@ async function readArchivedWorkerCheckpoints(
       const head = await readCheckpointHead(attemptContext, "archived");
       let checkpointHead: ScanDraftInput | undefined;
       if (head) {
-        checkpointHead = parsePersistedScanDraft(
+        checkpointHead = parsePersistedCheckpoint(
           parseJsonObject(
             await readArtifactText(
               attemptContext,
@@ -2896,7 +2894,7 @@ async function readArchivedWorkerCheckpoints(
             "archived scan result",
           );
           await retainRecordedReceiptOwnership(attemptContext, stored);
-          result = parsePersistedScanDraft(stored);
+          result = parsePersistedCheckpoint(replayWorkerInput(stored));
         } catch {
           // A failed attempt may leave an invalid replaceable result after valid checkpoints.
         }

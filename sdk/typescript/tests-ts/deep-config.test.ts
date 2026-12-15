@@ -109,6 +109,16 @@ test("writes merged settings to the runtime snapshot even after the legacy file 
   expect(await readFile(input.source, "utf8")).toBe("not valid TOML [");
 });
 
+test("does not rewrite malformed UTF-8 in unrelated ambient settings", async () => {
+  const { source } = await fixture();
+  const original = Buffer.from('[other]\nlabel = "café"\n', "latin1");
+  const resolved = await resolveDeepScanConfig({ workers: 2 }, source);
+  await writeFile(source, original);
+  const write = writeDeepScanConfig(source, resolved);
+  await expect(write).rejects.toThrow(`UTF-8: ${source}`);
+  expect(await readFile(source)).toEqual(original);
+});
+
 test("reports the TOML key and source file for an invalid ambient value", async () => {
   const input = await fixture("[deep_scan]\nstop_after_no_new = 0\n");
   await expect(resolveDeepScanConfig({}, input.source)).rejects.toThrow(

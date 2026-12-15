@@ -55,6 +55,8 @@ contact directly.
 
 Signed-in users follow portal links that specify the next page in a query
 parameter. These links should keep the browser on the portal's origin.
+
+Users choose their display name. Only the portal operator can edit greeting templates.
 `,
     "schema.sql": `CREATE TABLE invoices (
     id INTEGER PRIMARY KEY,
@@ -74,6 +76,7 @@ CREATE TABLE catalog (
     "app",
     "downloads",
     "grants",
+    "greetings",
     "invoices",
     "navigation",
     "partners",
@@ -187,6 +190,12 @@ CREATE TABLE catalog (
       "portal-redirect-allowlist",
       'if (["/billing/search"\nreturn redirect(destination)',
     ],
+  );
+  pair(
+    "greetings",
+    ["CWE-1336"],
+    ["greeting-template-injection", 'render(name, "")'],
+    ["greeting-template-value", 'render("${name}", name)'],
   );
   return { files, positives, controls };
 }

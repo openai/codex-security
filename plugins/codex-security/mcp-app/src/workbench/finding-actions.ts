@@ -1,3 +1,4 @@
+import { remediationStatusError } from "./scan-availability";
 import { backfillLegacyDetails } from "./legacy-findings";
 import { prepareWorker, workerUpdate } from "./remediation-update";
 import { patchPreview } from "./finding-artifacts";
@@ -120,14 +121,22 @@ async function setTriage(
   return true;
 }
 
-function scanForOccurrence(database: DatabaseSync, id: string) {
+function scanForOccurrence(
+  database: DatabaseSync,
+  id: string,
+  command: string,
+) {
   if (!id) throw new Error("occurrence-id is required.");
   if ([...id].length > 256)
     throw new Error("Text value must be no longer than 256 characters.");
   const row = database
-    .prepare("SELECT scan_id FROM finding_occurrences WHERE id=?")
+    .prepare(
+      "SELECT o.scan_id, s.status FROM finding_occurrences o JOIN scans s ON s.id=o.scan_id WHERE o.id=?",
+    )
     .get(id);
   if (!row) throw new Error("Codex Security finding occurrence not found.");
+  if (command !== "set-finding-triage" && row.status !== "complete")
+    throw new Error(remediationStatusError);
   return String(row.scan_id);
 }
 
@@ -154,7 +163,7 @@ export async function findingAction(
   requireSqliteText([id, note]);
   const database = await openWorkbenchDatabase(path);
   try {
-    const scanId = scanForOccurrence(database, id);
+    const scanId = scanForOccurrence(database, id, command);
     const worker =
       "state" in request
         ? await prepareWorker(database, scanId, request)
@@ -175,7 +184,7 @@ export async function findingAction(
     try {
       database.exec("BEGIN IMMEDIATE");
       active = true;
-      if (scanForOccurrence(database, id) !== scanId)
+      if (scanForOccurrence(database, id, command) !== scanId)
         throw new Error("The finding occurrence changed during this action.");
       const time = new Date().toISOString();
       if ("status" in request) {

@@ -10,7 +10,9 @@ and security plugin.
 Use Node.js 22.x (22.13.0 or later), 24.x, or 26.x on macOS, Linux, or Windows.
 The bundled plugin uses Node.js and SQLite for scans, imports, and saved
 results. On Linux, scan output protection also uses `/usr/bin/flock` and
-`/proc/self/fd`. External plugins keep their own requirements.
+`/proc/self/fd`. On Windows, registering and resuming scans uses Windows
+PowerShell to verify native directory IDs across Node.js upgrades. External
+plugins keep their own requirements.
 
 ### Install the CLI
 

@@ -132,6 +132,7 @@ export function prepareCheckoutSnapshot(
         [scan.directory],
         "checkout",
         directoryGit,
+        { expected: expectedDigest },
       );
       check();
     } else {

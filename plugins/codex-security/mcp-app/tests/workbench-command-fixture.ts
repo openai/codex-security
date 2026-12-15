@@ -89,6 +89,16 @@ export async function createWorkbenchFixture(t: TestContext) {
   };
 }
 
+export async function createDeepScan(t: TestContext) {
+  const fixture = await createWorkbenchFixture(t);
+  const { deepScan } = await fixture.command(
+    "begin-deep-scan",
+    fixture.request,
+  );
+  const { scanId, scanDir }: { scanId: string; scanDir: string } = deepScan;
+  return { ...fixture, scanId, scanDir, db: fixture.openDatabase() };
+}
+
 export async function createWorkerFixture(
   run: import("../src/deep-scan/types.js").DeepScanRunState,
   label: string,

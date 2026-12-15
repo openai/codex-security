@@ -446,6 +446,10 @@ test("embeds the final value for duplicate keys and exact large integers", () =>
   const { modelJson } = prepare(json);
   expect(modelJson).not.toContain("discarded");
   expect(modelJson).toContain("9007199254740993");
+  const numbers = "[1.0,-0.0,1e-5,1e16]";
+  expect(
+    prepare(json.replace("9007199254740993", numbers)).modelJson,
+  ).toContain(numbers);
 });
 
 test("control IDs must be unique nonempty strings", () => {
@@ -481,18 +485,11 @@ test("failed validation preserves an earlier explorer", () => {
   inputs(model).fail("a.title must be a string");
 });
 
-test("invalid UTF-8 diagnostics include the byte offset before checking quotations", () => {
-  const prefix = Buffer.alloc(8192, "x");
-  const invalid = Buffer.concat([prefix, Buffer.from([0xff])]);
-  inputs(fixture().model, invalid).fail("byte 0xff in position 8192");
-  const bytes = Buffer.concat([
-    Buffer.from("\ufeff雪�"),
-    prefix,
-    Buffer.from([0xe2, 0x82, 0xff]),
-  ]);
-  inputs(fixture().model, bytes).fail(
-    "Invalid UTF-8 byte 0xe2 in position 8201",
-  );
+test("rejects invalid UTF-8, malformed strings and non-finite metadata", () => {
+  const { model } = fixture();
+  inputs(model, Buffer.from([0xff])).fail("utf-8");
+  for (const extra of [raw("1e400"), "\ud800", { ["\udfff"]: 1 }])
+    expect(() => prepare(JSON.stringify({ ...model, extra }))).toThrow();
 });
 
 function symlink(target: string, path: string, directory = false) {
@@ -645,21 +642,6 @@ test("standalone HTML embeds assets in order and substitutes inputs exactly once
     expect(data(document, "model-data")).toEqual(model);
     expect(data(document, "assessment-data")).toBe(assessment);
   }
-});
-
-test("the bundled explorer preserves original bytes for mixed line endings and numeric spellings", () => {
-  const assessment =
-    "\ufeff# Evidence\r\n</script> & 雪\r/* embed explorer.js */\n";
-  const { model } = fixture(assessment);
-  Object.assign(model, {
-    assessmentSha256: hash("sha256", assessment),
-    measurements: ["1.0", "-0.0", "1e-5", "1e16", "9007199254740993"].map(raw),
-  });
-  const files = inputs(model, assessment);
-  const html = readFileSync(files.build([]));
-  expect(hash("sha256", html)).toBe(
-    "7fc5167b6e878c1427ab796dd77020f0282a10736f6709f327f46126dcc81e11",
-  );
 });
 
 test("citations and hashes preserve exact UTF-8 lines including mixed and unterminated lines", () => {

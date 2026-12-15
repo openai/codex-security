@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { bundledMcpUrl } from "./import-module.ts";
+import { bundledMcpUrl, importSource } from "./import-module.ts";
 import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
 
 const helper = fileURLToPath(bundledMcpUrl("helpers"));
@@ -108,7 +108,7 @@ test(
     };
     const changed = native("update-scan-context", update);
     assert.equal(changed.scan.userContext, "--note\0λ");
-    assert.ok(changed.investigationPolicy.includes("5.0"));
+    assert.match(changed.investigationPolicy, /allows 5 minutes/);
     assert.deepEqual(
       changed,
       await command("get-scan", { scanId, ...context }),
@@ -189,7 +189,7 @@ test("racing claims begin one Standard review and preserve submillisecond allowa
     ...owner,
     maxTimeMinutes: 1e-6,
   });
-  assert.match(investigationPolicy, /allows 1e-06 minutes/);
+  assert.match(investigationPolicy, /allows 0\.000001 minutes/);
   assert.match(investigationPolicy, /by \S+\.\d{3}060Z/);
 });
 
@@ -286,4 +286,19 @@ test("concurrent target requests reuse the same launch and preserve its original
     threadId: "other",
   });
   assert.equal(pending.confirmationRequired, true);
+});
+
+test("fractional investigation time survives the second boundary until expiry", async () => {
+  const { scanTimeBudget } = await importSource("src/scan-time-budget.ts");
+  const { timestamp } = await importSource("src/workbench/usage-values.ts");
+  const { startedAt, deadlineAt } = scanTimeBudget(
+    0.000021,
+    Date.UTC(2026, 0, 1, 0, 0, 0, 999),
+  );
+  assert.equal(timestamp(deadlineAt) - timestamp(startedAt), 1260n);
+  assert.equal(
+    timestamp(deadlineAt) - timestamp("2026-01-01T00:00:01.000259Z"),
+    1n,
+  );
+  assert.equal(timestamp(deadlineAt), timestamp("2026-01-01T00:00:01.000260Z"));
 });
