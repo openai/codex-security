@@ -81,6 +81,7 @@ export interface DiffTargetOptions {
   head?: string;
 }
 
+/** Git changes selected for a scan. */
 export class DiffTarget {
   readonly #brand = "DiffTarget";
   public readonly kind: DiffTargetKind;
@@ -96,6 +97,7 @@ export class DiffTarget {
     Object.freeze(this);
   }
 
+  /** Select committed changes between `base` and `head` (default: `HEAD`). */
   public static refs({
     base,
     head = "HEAD",
@@ -106,6 +108,7 @@ export class DiffTarget {
     return new DiffTarget({ kind: "refs", base, head });
   }
 
+  /** Select staged, unstaged, and untracked changes relative to `base` (default: `HEAD`). */
   public static workingTree({
     base = "HEAD",
   }: { base?: string } = {}): DiffTarget {
