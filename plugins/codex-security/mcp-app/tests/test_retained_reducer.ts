@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { hash } from "node:crypto";
-import { readFile, utimes, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { readFile, unlink, utimes, writeFile } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
 import { mergeSavedResults } from "./support/saved-results.ts";
 import { apiSurface } from "./scan-draft-fixture.ts";
@@ -158,6 +158,9 @@ for (const archived of [false, true]) {
     const { recovered } = await recoveryPair(t, "deep");
     const { root, context } = recovered;
     const workers: Record<string, unknown>[] = [];
+    const checkpoint = (dir: string, data: string | Buffer) =>
+      join(dir, "checkpoints", hash("sha256", data) + ".json");
+    const broken = "{interrupted";
     const add = async (name: string, title: string, canceled = false) => {
       const dir = join(root, "artifacts/deep_discovery", name);
       const output = canceled ? join(dir, "attempts/attempt-01") : dir;
@@ -182,9 +185,6 @@ for (const archived of [false, true]) {
       const destination = join(output, "result.json");
       await writePrivateFile(destination, bytes);
       if (canceled) {
-        const checkpoint = (dir: string, data: string | Buffer) =>
-          join(dir, "checkpoints", hash("sha256", data) + ".json");
-        const broken = "{interrupted";
         await writePrivateFile(join(dir, "result.json"), broken);
         for (const attempt of [dir, output])
           await writePrivateFile(checkpoint(attempt, broken), broken);
@@ -201,6 +201,28 @@ for (const archived of [false, true]) {
       archived,
     );
     const merge = mergeFor(root, context.scanId, workers);
+    if (!archived) {
+      const output = dirname(selected);
+      const prior = join(dirname(output), "attempts/attempt-01");
+      workers.at(-1)!.attempt = 2;
+      for (const path of [output, prior])
+        await writePrivateFile(checkpoint(path, broken), broken);
+      const head = join(prior, "checkpoint-head.json");
+      const bad = basename(checkpoint(prior, broken));
+      const good = checkpoint(prior, "{}");
+      await writePrivateFile(join(prior, "result.json"), broken);
+      await writePrivateFile(checkpoint(output, "{}"), broken);
+      await writePrivateFile(good, "{}");
+      for (const record of [
+        { checkpoint: bad },
+        { checkpoint: basename(good), inputCheckpoint: bad },
+        { checkpoint: basename(good), inputCheckpoint: [basename(good)] },
+      ]) {
+        await writePrivateFile(head, JSON.stringify(record));
+        await assert.rejects(merge(), /checkpoint head is invalid/);
+      }
+      await unlink(head);
+    }
     const documents = await merge();
     const { preservedSources, preservedCheckpointHeads, threatModel } =
       documents[0].scan;

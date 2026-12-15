@@ -34,7 +34,7 @@ import { workerAttemptsPath, workerArchives } from "./worker-archives";
 import type { SavedWorker } from "./worker-observation";
 import { archivedPath } from "./deep-manifest";
 import { retainedFinding, reviewRows } from "./worker-retention";
-import { selectReducer } from "./reducer-selection";
+import { malformedEvidence, selectReducer } from "./reducer-selection";
 import { trustedRoot } from "./finding-artifacts";
 import { stripScanText } from "./scan-text";
 
@@ -174,6 +174,14 @@ function observedMillis(ns: bigint) {
   return Number(ns / 1_000_000_000n) * 1000 + Number(ns % 1_000_000_000n) / 1e6;
 }
 
+function validHead(head: Fields, has: (name: string) => boolean) {
+  const present = (name: unknown) => typeof name === "string" && has(name);
+  return (
+    present(head.checkpoint) &&
+    (head.inputCheckpoint === undefined || present(head.inputCheckpoint))
+  );
+}
+
 // Reconstruct a stopped publication from its selected inputs, even after
 // a worker selects another head or the parent publishes a sealed manifest.
 export function frozenSelection(
@@ -247,8 +255,7 @@ export function frozenSelection(
     if (
       !head ||
       !name.startsWith(prefix + "checkpoint-heads/") ||
-      typeof head.value.checkpoint !== "string" ||
-      !files.has(prefix + "checkpoints/" + head.value.checkpoint)
+      !validHead(head.value, (key) => files.has(prefix + "checkpoints/" + key))
     )
       throw new Error("Saved checkpoint head is invalid.");
   }
@@ -316,7 +323,7 @@ export function frozenSelection(
 export function observeDrafts(
   dir: string,
   scanId: string,
-  inputs: { path: string; malformed?: Set<string> }[],
+  inputs: { path: string; reducer: boolean; proof?: string }[],
   previous?: {
     frozenSourceDigests: Record<string, string>;
     checkpointHeads: Record<string, string | null>;
@@ -329,27 +336,86 @@ export function observeDrafts(
   try {
     if (!trustedRoot(dir, root))
       throw new Error("Scan directory and parents must have trusted owners.");
-    const directories = new Map(
-      inputs.map(({ path, malformed }) => [path, malformed]),
-    );
-    for (const { path: owner } of inputs) {
+    const directories = new Map(inputs.map((input) => [input.path, input]));
+    for (const input of inputs) {
+      const owner = input.path;
       if (!owner) continue;
       const saved = workerArchives(owner, root);
       if (!saved) throw new Error("Invalid archived worker directory.");
       for (const archive of saved.archives)
-        directories.set(archive.path, undefined);
+        directories.set(archive.path, input);
     }
-    for (const [location, malformed] of directories) {
+    for (const [location, { path: owner, reducer, proof }] of directories) {
       const prefix = location ? location + "/" : "";
-      const names = root
+      const checkpoints = root
         .readOptionalDirectory(prefix + "checkpoints")
         .filter(
           (item) =>
             item.isFile() && /^[a-f0-9]{64}\.json$/u.test(item.name.toString()),
         )
         .map((item) => item.name.toString())
-        .filter((name) => !malformed?.has(name))
         .sort();
+      const names: string[] = [];
+      let published, committed;
+      for (const name of [
+        ...checkpoints.map((n) => "checkpoints/" + n),
+        ...(location
+          ? ["result.json"]
+          : ["scan-manifest.json", "findings.json", "coverage.json"]),
+      ]) {
+        const path = prefix + name;
+        const checkpoint = name.startsWith("checkpoints/");
+        const file = readCompletionArtifact(dir, path);
+        if (!file) continue;
+        let value;
+        try {
+          value = parseContractJson(file.data);
+        } catch (error) {
+          // Reducer heads and proofs below must resolve to a decoded checkpoint.
+          if (
+            reducer &&
+            (checkpoint || location !== owner) &&
+            !previous?.frozenSourceDigests[path] &&
+            malformedEvidence(error)
+          )
+            continue;
+          if (
+            !reducer &&
+            name === "result.json" &&
+            names.length &&
+            error instanceof SyntaxError
+          )
+            continue;
+          throw error;
+        }
+        if (
+          !isRecord(value) ||
+          (value.scanId !== undefined && value.scanId !== scanId)
+        )
+          throw new Error("Saved result belongs to a different scan.");
+        if (!location && !checkpoint) {
+          canonicalFiles.set(name, {
+            data: file.data,
+            modified: file.modified,
+          });
+          continue;
+        }
+        if (checkpoint) names.push(name.slice("checkpoints/".length));
+        if (proof && location === owner) {
+          if (name === "checkpoints/" + proof) committed = value;
+          if (name === "result.json") published = value;
+        }
+        const digest = hash("sha256", contractJson(value));
+        // Earlier writers hashed compact JSON, pretty-printed bytes or the
+        // original input. Bind parsed content and observation order separately.
+        files.sources[path] = { digest, observedAtNs: String(file.modified) };
+      }
+      if (
+        location === owner &&
+        proof &&
+        (!committed || !isDeepStrictEqual(committed, published))
+      )
+        throw new Error("Selected reducer checkpoint changed during recovery.");
       const head = readCompletionArtifact(dir, prefix + "checkpoint-head.json");
       if (
         previous &&
@@ -367,10 +433,7 @@ export function observeDrafts(
         if (
           !isRecord(value) ||
           (previous && Object.keys(value).length !== 1) ||
-          typeof value.checkpoint !== "string" ||
-          !names.includes(value.checkpoint) ||
-          (value.inputCheckpoint !== undefined &&
-            !names.includes(String(value.inputCheckpoint)))
+          !validHead(value, (name) => names.includes(name))
         )
           throw new Error("Saved checkpoint head is invalid.");
         heads[location || "."] = files.recordHead(prefix, value, head.modified);
@@ -390,46 +453,6 @@ export function observeDrafts(
         throw new Error(
           "Saved worker checkpoint changed without a selected head.",
         );
-      for (const name of [
-        ...names.map((n) => "checkpoints/" + n),
-        ...(location
-          ? ["result.json"]
-          : ["scan-manifest.json", "findings.json", "coverage.json"]),
-      ]) {
-        const path = prefix + name;
-        const file = readCompletionArtifact(dir, path);
-        if (!file) continue;
-        let value;
-        try {
-          value = parseContractJson(file.data);
-        } catch (error) {
-          // Only a live worker result can be mid-write. Never pin partial
-          // JSON or skip a checkpoint that would be needed during replay.
-          if (
-            name === "result.json" &&
-            names.length &&
-            error instanceof SyntaxError
-          )
-            continue;
-          throw error;
-        }
-        if (
-          !isRecord(value) ||
-          (value.scanId !== undefined && value.scanId !== scanId)
-        )
-          throw new Error("Saved result belongs to a different scan.");
-        if (!location && !name.startsWith("checkpoints/")) {
-          canonicalFiles.set(name, {
-            data: file.data,
-            modified: file.modified,
-          });
-          continue;
-        }
-        const digest = hash("sha256", contractJson(value));
-        // Earlier writers hashed compact JSON, pretty-printed bytes or the
-        // original input. Bind parsed content and observation order separately.
-        files.sources[path] = { digest, observedAtNs: String(file.modified) };
-      }
     }
     return { ...files, heads, canonicalFiles, identity: root.verify() };
   } finally {
