@@ -3,6 +3,7 @@ import { lstat, readFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { parse as parseToml, type TomlTable } from "smol-toml";
 import { writeCodexConfig, type JsonObject } from "./config.js";
+import { decodeUtf8Input } from "./prompt-files.js";
 import { canonicalConfigPath } from "./runtime.js";
 import {
   DEEP_SCAN_SETTINGS,
@@ -197,14 +198,14 @@ async function readDeepScanDocument(
   signal?: AbortSignal,
 ): Promise<TomlTable> {
   try {
-    return parseToml(await readFile(source, { encoding: "utf8", signal }));
+    const bytes = await readFile(source, { signal });
+    return parseToml(decodeUtf8Input(bytes, source));
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-      throw new CodexSecurityError(
-        `Cannot read Codex Security configuration at ${source}.`,
-        { cause: error },
-      );
-    }
-    return {};
+    if (error instanceof CodexSecurityError) throw error;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw new CodexSecurityError(
+      `Cannot read Codex Security configuration at ${source}.`,
+      { cause: error },
+    );
   }
 }
