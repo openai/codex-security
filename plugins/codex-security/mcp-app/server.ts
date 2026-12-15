@@ -322,6 +322,11 @@ const scanSchema = { scanId: z.string().uuid() };
 const startDeepScanSchema = {
   confirmedConcurrentScanIds: confirmedConcurrentScanIdsSchema,
   projectConfigPath: projectConfigPathSchema,
+  resumeGeneration: positiveInteger
+    .optional()
+    .describe(
+      "To resume after a usage limit resets, pass the resumeGeneration returned for this scanId.",
+    ),
   returnScanIdEarly: z
     .boolean()
     .optional()
@@ -1052,6 +1057,7 @@ export function createCodexSecurityServer(): McpServer {
         scope,
         confirmedConcurrentScanIds,
         returnScanIdEarly,
+        resumeGeneration,
         userContext,
         handoffClaimToken,
         projectConfigPath,
@@ -1082,6 +1088,8 @@ export function createCodexSecurityServer(): McpServer {
           "Deep Scan currently requires the whole target; use scope '.'.",
         );
       }
+      if (hasTarget && resumeGeneration !== undefined)
+        return toolErrorResult("resumeGeneration requires the paused scanId.");
       if (hasTarget && handoffClaimToken !== undefined) {
         return toolErrorResult(
           "handoffClaimToken is only valid with an existing Deep Scan ID.",
@@ -1175,6 +1183,7 @@ export function createCodexSecurityServer(): McpServer {
           targetPath,
           scope: hasTarget ? (scope ?? ".") : undefined,
           confirmedConcurrentScanIds,
+          resumeGeneration,
           userContext: normalizedUserContext,
           handoffClaimToken,
           threadId,
@@ -2433,14 +2442,17 @@ function deepScanTerminalResult(
     if (run.status === "canceled" && run.error?.trim())
       return toolErrorResult(deepScanFailureMessage(run));
     const instructions = run.resumeAvailable
-      ? `${run.error} Deep Scan ${run.scanId} paused. Tell the user the scan ID and that the discovery deadline keeps running, then end this turn. After the allowance resets, call start_codex_security_deep_scan with this scanId and its original handoffClaimToken if supplied. Resume reuses accepted reviews. After the deadline it reports the available evidence without launching more discovery workers.`
+      ? `${run.error} Deep Scan ${run.scanId} paused. Tell the user the scan ID and that the discovery deadline keeps running, then end this turn. After the allowance resets, call start_codex_security_deep_scan with this scanId, resumeGeneration ${run.coordinatorGeneration} and any original handoffClaimToken. Resume reuses accepted reviews. After the deadline it reports the available evidence without launching more discovery workers.`
       : `Deep Scan ${run.scanId} was canceled. Saved findings and pending candidates remain available in the scan's retained results. Do not start additional scan work or claim complete coverage.`;
     return scanActionResult(
       {
         status: run.status,
         scanId: run.scanId,
         scanDir: run.scanDir,
-        ...(run.resumeAvailable && { resumeAvailable: true }),
+        ...(run.resumeAvailable && {
+          resumeAvailable: true,
+          resumeGeneration: run.coordinatorGeneration,
+        }),
         instructions,
       },
       instructions,

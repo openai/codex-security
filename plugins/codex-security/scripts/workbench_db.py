@@ -917,7 +917,6 @@ def _start_prompt_driven_scan(
         target_identity,
         [scope],
         diff_target=diff_target,
-        plugin_deep=args.mode == "deep",
     )
     target_root = scan_target_root(args.scan_root, target)
 

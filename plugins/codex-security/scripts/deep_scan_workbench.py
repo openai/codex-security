@@ -763,16 +763,22 @@ def begin_deep_scan_for_scan(
     existing = connection.execute(
         "SELECT status, coordinator_generation FROM deep_scan_runs WHERE scan_id = ?", (scan_id,)
     ).fetchone()
+    if args.coordinator_generation is not None and existing is None:
+        raise SystemExit("This scan has no paused Deep Scan to resume.")
     if args.join_only and existing is None and workspace["deep_scan_config_json"] is None:
         return {"newScanTarget": scan["target_path"]}
     if existing is not None:
-        if args.scan_id and resumable_interruption(existing["status"], scan):
+        if (
+            args.scan_id
+            and args.coordinator_generation == existing["coordinator_generation"]
+            and resumable_interruption(existing["status"], scan)
+        ):
+            pending = concurrent_launch_confirmation(connection, args.confirmed_concurrent_scan_id)
+            if pending:
+                return pending
             with dependencies().scan_completion_lock(scan_id):
-                # Check after waiting for this scan, before taking SQLite's writer lock.
                 require_resume_target(scan, quota=True)
-                return claim_deep_scan_coordinator_locked(
-                    connection, args, scan_id, resume=existing["coordinator_generation"]
-                )
+                return claim_deep_scan_coordinator_locked(connection, args, scan_id, resume=True)
         return deep_scan_result(connection, scan_id, start_disposition="joined")
     workspace = dependencies().require_workspace(connection, scan["workspace_id"])
     configuration = resolve_deep_scan_setup(
@@ -1071,7 +1077,7 @@ def claim_deep_scan_coordinator_locked(
     args: argparse.Namespace,
     scan_id: str,
     *,
-    resume: int | None = None,
+    resume: bool = False,
 ) -> dict[str, Any]:
     connection.execute("BEGIN IMMEDIATE")
     with connection:
@@ -1084,10 +1090,11 @@ def claim_deep_scan_coordinator_locked(
         run = require_deep_scan_run(connection, scan_id)
         generation = run["coordinator_generation"] + 1
         timestamp = dependencies().now()
-        if resume is not None:
+        if resume:
             require_scan_checkout_owner(connection, scan)
-            if run["coordinator_generation"] != resume or not resumable_interruption(
-                run["status"], scan
+            if (
+                not resumable_interruption(run["status"], scan)
+                or run["coordinator_generation"] != args.coordinator_generation
             ):
                 return deep_scan_result(connection, scan_id, start_disposition="joined")
             pending = concurrent_launch_confirmation(connection, args.confirmed_concurrent_scan_id)

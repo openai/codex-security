@@ -142,6 +142,7 @@ export class WorkbenchDeepScanStore {
     targetPath?: string;
     scope?: string;
     confirmedConcurrentScanIds?: string[];
+    resumeGeneration?: number;
     userContext?: string;
     projectConfigPath?: string;
     handoffClaimToken?: string;
@@ -161,6 +162,7 @@ export class WorkbenchDeepScanStore {
       projectConfigPath: input.projectConfigPath,
       scope: input.scope || undefined,
       confirmedConcurrentScanId: input.confirmedConcurrentScanIds,
+      coordinatorGeneration: input.resumeGeneration,
       userContextStdin: Boolean(userContext),
       claimToken: input.handoffClaimToken || undefined,
       model: input.model || undefined,

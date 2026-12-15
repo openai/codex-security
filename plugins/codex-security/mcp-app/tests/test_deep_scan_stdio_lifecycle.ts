@@ -739,10 +739,13 @@ lifecycle(
     const later = {
       [turnMetadata]: { model: "gpt-6.1-sol", reasoning_effort: "max" },
     };
-    const pause = await first.success(startTool, target, {
-      [turnMetadata]: { model, reasoning_effort: "high" },
-    });
-    const { scanId } = pause;
+    const { scanId } = await first.success(
+      startTool,
+      { ...target, returnScanIdEarly: true },
+      { [turnMetadata]: { model, reasoning_effort: "high" } },
+    );
+    const pause = await first.success(startTool, target);
+    const resume = { scanId, resumeGeneration: pause.resumeGeneration };
     assert.match(pause.instructions, /usage limit.*deadline keeps running/s);
     assert.equal(pause.status, "interrupted");
     assert.equal(pause.resumeAvailable, true);
@@ -757,8 +760,8 @@ lifecycle(
     await fixture.workerMode("wait");
     const next = await fixture.connect();
     const other = await fixture.connect();
-    const byTarget = await next.success(startTool, target, later);
-    assert.equal(byTarget.resumeAvailable, true);
+    assert.deepEqual(await next.success(startTool, { scanId }, later), pause);
+    assert.equal((await fixture.starts()).length, 2);
     const progress = await next.call(
       "update_codex_security_scan_progress",
       { scanId, phase: "validation" },
@@ -767,7 +770,7 @@ lifecycle(
     assert.match(toolError(progress), /Resume the paused Deep Scan/);
     // Stop the resumed owner before another process joins the expired lease.
     const resuming = await fixture.connect();
-    await resuming.start({ scanId }, later);
+    await resuming.start(resume, later);
     checkWorker(fixture, (await fixture.workers(3))[2], scanId, model, "high");
     await resuming.rpc.stop();
     await expireCoordinator(fixture, scanId);

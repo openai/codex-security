@@ -35,6 +35,7 @@ import {
   captureDrafts,
   startCoordinator,
   codexWorkerTurnError,
+  ConfirmedWriterUnavailableError,
   startOrJoinDeepScanCoordinator,
   iterationInputs,
   temporaryDirectories,
@@ -1476,16 +1477,17 @@ async function testRestartRestoresDispatchOrderAfterMixedResults(
 
 const usageLimit = "You’ve hit your usage limit. Try again later.";
 
-for (const source of ["callback", "exception", "parent"]) {
-  test(`a policy refusal beats a usage-limit stop (${source})`, async () => {
+for (const source of ["callback", "exception", "parent", "writer"]) {
+  test(`a permanent denial beats a usage-limit stop (${source})`, async () => {
     const { fixture, store } = await coordinatorFixture({
       workers: 2,
       maxDiscoveryRuns: 2,
     });
     const siblingReady = Promise.withResolvers<void>();
-    const permanent = codexWorkerTurnError(
-      "The input was rejected by the content policy.",
-    );
+    const permanent =
+      source === "writer"
+        ? new ConfirmedWriterUnavailableError("Draft writer denied.")
+        : codexWorkerTurnError("The input was rejected by the content policy.");
     const terminal = await runCoordinator(fixture, store, {
       async readParentRefusal() {
         return source === "parent" ? permanent.message : undefined;

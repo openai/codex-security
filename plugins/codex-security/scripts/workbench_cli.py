@@ -127,6 +127,7 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
     begin_target = begin_deep_scan.add_mutually_exclusive_group(required=True)
     begin_target.add_argument("--scan-id")
     begin_target.add_argument("--target-path")
+    begin_deep_scan.add_argument("--coordinator-generation", type=positive_int)
     begin_deep_scan.add_argument("--scope", default=".")
     add_user_context(begin_deep_scan)
     begin_deep_scan.add_argument("--scan-root")

@@ -29,6 +29,7 @@ export const {
   DeepScanNonRetryableError,
   DeepScanRemoteCoordinator,
   codexWorkerTurnError,
+  ConfirmedWriterUnavailableError,
   startOrJoinDeepScanCoordinator,
   recordCodexSecurityWorkerScanDraft,
 } = await importModule({
@@ -37,7 +38,7 @@ export const {
       export * from "./registry.ts";
       export { CodexSdkWorkerExecutor } from "./executor.ts";
       export { WorkbenchDeepScanStore } from "./store.ts";
-      export { codexWorkerTurnError } from "./errors.ts";
+      export { codexWorkerTurnError, ConfirmedWriterUnavailableError } from "./errors.ts";
       export { recordCodexSecurityWorkerScanDraft } from "../artifact-scan-draft.ts";
     `,
     resolveDir: path.join(import.meta.dirname, "../src/deep-scan/"),

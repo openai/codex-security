@@ -150,6 +150,14 @@ def require_resume_target(scan: sqlite3.Row, *, quota: bool = False) -> Path:
     expected = (scan["target_revision"], scan["target_snapshot_digest"])
     try:
         with binding:
+            current = scan_target_identity(repository, None, expected_digest=expected[1])
+            if current[:2] != expected or (
+                not windows and current[2:] != (scan["target_device"], scan["target_inode"])
+            ):
+                raise SystemExit(
+                    "Cannot resume: the original checkout revision or contents changed."
+                )
+            # Compare raw bytes last. Git clean filters can modify other files.
             if quota and expected[0] != "unversioned":
                 inventory = saved_source_metadata(scan).get("deepScanGitInventory")
                 if inventory is None:
@@ -158,13 +166,6 @@ def require_resume_target(scan: sqlite3.Row, *, quota: bool = False) -> Path:
                     )
                 if directory_content_digest(repository) != inventory:
                     raise SystemExit("Checkout contents changed. Restore them or cancel the scan.")
-            current = scan_target_identity(repository, None, expected_digest=expected[1])
-            if current[:2] != expected or (
-                not windows and current[2:] != (scan["target_device"], scan["target_inode"])
-            ):
-                raise SystemExit(
-                    "Cannot resume: the original checkout revision or contents changed."
-                )
     except OSError as exc:
         if windows:
             raise SystemExit(f"Cannot verify the original Windows checkout: {exc}") from exc

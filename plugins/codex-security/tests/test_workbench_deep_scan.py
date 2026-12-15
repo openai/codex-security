@@ -270,10 +270,10 @@ class DeepScan:
             "fail-deep-scan", "--deep-status", "usage_limit", "--message", message, *args
         )["deepScan"]
 
-    def resume(self, *extra: str, check=True):
-        return self.command(
-            "begin-deep-scan", "--thread-id", "thread-deep-scan", *extra, check=check
-        )
+    def resume(self, *extra: str, check=True, generation=None):
+        generation = generation or self.read()["coordinatorGeneration"]
+        args = ("--thread-id", "thread-deep-scan", "--coordinator-generation", str(generation))
+        return self.command("begin-deep-scan", *args, *extra, check=check)
 
     def claim(self, *args, thread="thread-deep-scan", check=True):
         return self.command(
@@ -2024,6 +2024,7 @@ def test_repeated_usage_limit_refunds_only_unfinished_attempts(tmp_path):
         deep.dispatch_discovery_worker(name, succeed=False, coordinator_generation=generation)
         paused = deep.pause_for_quota(generation=generation)
         assert deep.pause_for_quota(generation=generation) == paused
+        assert deep.resume(generation=generation - 1)["deepScan"] == paused
         assert paused["resumeAvailable"]
         reject("Only a running Deep Scan", deep.claim, "--coordinator-generation", str(generation))
         assert deep.command("complete-scan", "--thread-id", "thread-deep-scan", check=False)[
@@ -2104,6 +2105,10 @@ def test_changed_target_blocks_quota_resume_and_still_allows_cancel(tmp_path, ve
     target = tmp_path / "target"
     if versioned:
         initialize_git_repository(target)
+        (target / "flag.txt").write_text("old")
+        git_in(target, "add", "flag.txt")
+        git_in(target, "commit", "-qm", "Add fixture")
+        git_in(target, "update-index", "--assume-unchanged", "flag.txt")
         (target / ".git/info/attributes").write_text("README.md filter=fixture\n")
         git_in(target, "config", "filter.fixture.clean", "git show HEAD:README.md")
     deep = start_target_scan(tmp_path)
@@ -2113,6 +2118,12 @@ def test_changed_target_blocks_quota_resume_and_still_allows_cancel(tmp_path, ve
     if versioned:
         git_in(target, "diff", "--exit-code")  # The clean filter hides the edit.
         git_in(target, "restore", "README.md")
+        git_in(
+            target, "config", "filter.fixture.clean", "echo new >flag.txt; git show HEAD:README.md"
+        )
+        os.utime(target / "README.md", (90, 91))
+        reject("contents changed", deep.resume)
+        assert (target / "flag.txt").read_text().strip() == "new"
         with deep.db() as db:
             db.execute("UPDATE scans SET source_scopes_json = '{}' WHERE id = ?", (deep.id,))
         reject("Cancel the paused scan", deep.resume)
@@ -2194,7 +2205,12 @@ def test_quota_resume_rechecks_after_waiting_for_completion_lock(
         db.row_factory = sqlite3.Row
         thread = "thread-deep-scan"
         args = argparse.Namespace(
-            scan_id=deep.id, thread_id=thread, claim_token=None, join_only=False
+            scan_id=deep.id,
+            thread_id=thread,
+            claim_token=None,
+            join_only=False,
+            confirmed_concurrent_scan_id=[],
+            coordinator_generation=paused["coordinatorGeneration"],
         )
         if during_wait == "edit":
             with pytest.raises(SystemExit, match="checkout revision or contents changed"):
