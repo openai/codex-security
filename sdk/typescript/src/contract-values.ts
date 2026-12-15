@@ -138,7 +138,7 @@ export function usesDeepPresentation(
     (mode === "scoped_path" &&
       findings.some(
         (f) =>
-          hasRequiredFindingText(f.extensions?.candidateId) ||
+          explicitCandidateIds(f).some(hasRequiredFindingText) ||
           hasRequiredFindingText(f.extensions?.reportId),
       ))
   );

@@ -4,6 +4,7 @@ import { posix } from "node:path";
 import { promisify } from "node:util";
 import { gunzip } from "node:zlib";
 import validSemver from "semver/functions/valid.js";
+import { z } from "zod";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import type { ExternalFinding, ExternalFindings } from "./external-findings.js";
 import { REPORTABLE_SEVERITIES, SCAN_SEVERITIES } from "./scan-settings.js";
@@ -23,7 +24,7 @@ export function optionalArray(value: unknown, label: string): unknown[] {
   return value === undefined ? [] : array(value, label);
 }
 
-// SARIF uses the same index/GUID/ID references for components and descriptors.
+// Both components and descriptors use indexes and GUIDs. Only descriptors have IDs.
 function sarifReferences<T>(
   entries: unknown[],
   select: (entry: Record<string, unknown>) => T,
@@ -42,7 +43,8 @@ function sarifReferences<T>(
     const { index, guid, id } = asRecord(ref) ?? {};
     if (typeof index === "number" && index >= 0) return refs.get(index);
     if (typeof guid === "string") return refs.get("guid:" + guid.toLowerCase());
-    return typeof id === "string" ? refs.get("id:" + id) : refs.get(-1);
+    if (first === -1) return refs.get(-1);
+    return typeof id === "string" ? refs.get("id:" + id) : undefined;
   };
 }
 
@@ -54,14 +56,26 @@ function notificationDescriptors(value: unknown) {
       tool?.["driver"],
       ...optionalArray(tool?.["extensions"], "SARIF tool extensions"),
     ],
-    (owner) =>
-      sarifReferences(
+    (owner) => ({
+      name: owner["name"],
+      descriptor: sarifReferences(
         optionalArray(owner["notifications"], "SARIF notification descriptors"),
         (entry) => entry,
       ),
+    }),
     -1,
   );
-  return (ref: unknown) => component(asRecord(ref)?.["toolComponent"])?.(ref);
+  return (ref: SarifObject) => {
+    const target = asRecord(ref["toolComponent"]);
+    const owner = component(target);
+    // SARIF 2.1.0 §3.54. A name must agree with the selected component.
+    // Without an index or GUID, even a named reference selects the driver.
+    if (target?.["name"] !== undefined && target["name"] !== owner?.name)
+      throw new Error(
+        `Inconsistent SARIF notification component name: ${JSON.stringify(target)}`,
+      );
+    return owner?.descriptor(ref);
+  };
 }
 
 export function validateSarifRun(
@@ -107,16 +121,24 @@ export function validateSarifRun(
         throw new Error(
           `${producer} SARIF contains scan error notifications: ${JSON.stringify(execution)}`,
         );
-      const levels = new Map<Record<string, unknown>, unknown>();
-      for (const value of list("notificationConfigurationOverrides")) {
-        const override = asRecord(value);
-        const descriptor = resolve(override?.["descriptor"]);
-        const level = asRecord(override?.["configuration"])?.["level"];
-        if (descriptor && level !== undefined) levels.set(descriptor, level);
+      const overrides = list("notificationConfigurationOverrides");
+      const levels = new Map<SarifObject, unknown>();
+      if (
+        overrides.length &&
+        notices.some((n) => asRecord(n)?.["level"] == null)
+      ) {
+        for (const value of overrides) {
+          const override = asRecord(value);
+          const level = asRecord(override?.["configuration"])?.["level"];
+          if (level === undefined) continue;
+          const descriptor = resolve(override?.["descriptor"]);
+          if (descriptor) levels.set(descriptor, level);
+        }
       }
       for (const value of notices) {
         const notice = record(value, `${producer} notification`);
-        const descriptor = resolve(notice["descriptor"]);
+        const descriptor =
+          notice["level"] == null ? resolve(notice["descriptor"]) : undefined;
         const level =
           notice["level"] ??
           (descriptor && levels.get(descriptor)) ??
@@ -157,15 +179,13 @@ export function text(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value : null;
 }
 
+const awsTimestamp = z.iso.datetime({ offset: true });
+
 /** AWS APIs use epoch seconds and AWS CLI exports use timezone-qualified ISO dates. */
 export function awsTimestampSeconds(value: unknown): number {
   if (typeof value === "number") return value;
-  if (
-    typeof value === "string" &&
-    /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/u.test(value)
-  )
-    return Date.parse(value) / 1000;
-  return NaN;
+  const parsed = awsTimestamp.safeParse(value);
+  return parsed.success ? Date.parse(parsed.data) / 1000 : NaN;
 }
 
 export function concreteVersion(

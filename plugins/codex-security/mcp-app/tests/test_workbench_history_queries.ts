@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, statSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { basename, join, resolve, win32 } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { historicalTime } from "../src/workbench/completion-time.ts";
 import { scanStartKey } from "../src/workbench/scan-summary.ts";
@@ -23,6 +24,24 @@ const ids = [
   "a0000000-0000-4000-8000-00000000abcb",
   "a0000000-0000-4000-8000-00000000abcc",
 ];
+
+function saveComparison(db: DatabaseSync, before: string, after: string) {
+  db.prepare("INSERT INTO scan_comparisons VALUES (?,?,'{}',?,?)").run(
+    before,
+    after,
+    now,
+    now,
+  );
+  const insert = db.prepare(
+    "INSERT INTO scan_comparison_matches VALUES (?,?,?,?,'verified')",
+  );
+  return (from: string, to: string) => insert.run(before, after, from, to);
+}
+
+function match(db: DatabaseSync, before: number, after: number, scans = ids) {
+  const link = saveComparison(db, scans[before], scans[after]);
+  link("occurrence-" + before, "occurrence-" + after);
+}
 
 async function history(t: TestContext, shared: boolean | "all" = false) {
   const root = await temporaryDirectory("history-queries-", true);
@@ -274,15 +293,7 @@ for (const matched of [false, true])
         "UPDATE finding_occurrences SET created_at='2026-08-01T00:30:00Z' WHERE id='occurrence-0'",
       );
       if (matched) {
-        db.prepare("INSERT INTO scan_comparisons VALUES (?,?,'{}',?,?)").run(
-          ids[0],
-          ids[1],
-          now,
-          now,
-        );
-        db.prepare(
-          "INSERT INTO scan_comparison_matches VALUES (?,?,'occurrence-0','occurrence-1','verified')",
-        ).run(ids[0], ids[1]);
+        match(db, 0, 1);
       } else
         db.exec(
           "UPDATE finding_occurrences SET finding_id='finding-0' WHERE id='occurrence-1'",
@@ -302,21 +313,13 @@ for (const matched of [false, true])
 
 test("a comparison cannot link occurrences owned by different scans", async (t) => {
   const { db, findings } = await history(t, "all");
-  const { confirmedAliases } = await importSource(
-    "src/workbench/comparison-history.ts",
-  );
-  db.prepare("INSERT INTO scan_comparisons VALUES (?,?,'{}',?,?)").run(
-    ids[0],
-    ids[1],
-    now,
-    now,
-  );
-  db.prepare(
-    "INSERT INTO scan_comparison_matches VALUES (?,?,'occurrence-0','occurrence-2','wrong scan')",
-  ).run(ids[0], ids[1]);
+  saveComparison(db, ids[0], ids[1])("occurrence-0", "occurrence-2");
   assert.equal((await findings()).findings.length, 3);
   for (const occurrence of ["occurrence-0", "occurrence-2"])
-    assert.deepEqual(confirmedAliases(db, [occurrence]).groups(), []);
+    assert.deepEqual(
+      comparison.confirmedAliases(db, [occurrence]).groups(),
+      [],
+    );
 });
 
 test("equivalent and subsecond instants order global pages without rewriting timestamps", async (t) => {
@@ -476,15 +479,7 @@ test("a legacy comparison cannot bridge two generations of the same target", asy
       generation,
       ids[i],
     );
-    db.prepare("INSERT INTO scan_comparisons VALUES (?,?,'{}',?,?)").run(
-      ids[i],
-      ids[1],
-      now,
-      now,
-    );
-    db.prepare(
-      "INSERT INTO scan_comparison_matches VALUES (?,?,?,'occurrence-1','verified')",
-    ).run(ids[i], ids[1], "occurrence-" + i);
+    match(db, i, 1);
   }
   db.prepare(
     "INSERT INTO finding_triage(occurrence_id,status,close_reason,note,updated_at) VALUES('occurrence-0','closed','false_positive','Reviewed',?)",
@@ -523,15 +518,7 @@ for (const reverse of [false, true])
       occurrence(ids[0], "unmatched", "finding-2");
       const all = [...ids, replaced];
       for (const [a, b] of [reverse ? [2, 0] : [0, 2], [0, 3], [2, 1]]) {
-        db.prepare("INSERT INTO scan_comparisons VALUES (?,?,'{}',?,?)").run(
-          all[a],
-          all[b],
-          now,
-          now,
-        );
-        db.prepare(
-          "INSERT INTO scan_comparison_matches VALUES (?,?,?,?,'verified')",
-        ).run(all[a], all[b], "occurrence-" + a, "occurrence-" + b);
+        match(db, a, b, all);
       }
       for (const index of [0, 3])
         db.prepare(
@@ -615,15 +602,7 @@ test("a linked same-target legacy finding stays unconfirmed when absent from the
     "UPDATE scans SET repository_generation='current' WHERE id<>?",
   ).run(ids[0]);
   db.prepare("DELETE FROM finding_occurrences WHERE scan_id=?").run(ids[2]);
-  db.prepare("INSERT INTO scan_comparisons VALUES (?,?,'{}',?,?)").run(
-    ids[0],
-    ids[1],
-    now,
-    now,
-  );
-  db.prepare(
-    "INSERT INTO scan_comparison_matches VALUES (?,?,'occurrence-0','occurrence-1','verified')",
-  ).run(ids[0], ids[1]);
+  match(db, 0, 1);
   for (const id of ids.slice(0, 2)) {
     db.prepare(
       "UPDATE finding_occurrences SET created_at=CASE WHEN scan_id=? THEN '2026-01-04T00:00:00Z' ELSE '2026-01-01T00:00:00Z' END",
@@ -656,23 +635,12 @@ test("comparison groups retain uncertainty, coverage, and triage as confirmed li
   db.exec(
     "UPDATE finding_locations SET relative_path='src/excluded.ts' WHERE occurrence_id='a1'",
   );
-  for (const id of [before, after])
-    db.prepare("INSERT INTO scan_comparisons VALUES (?,?,'{}',?,?)").run(
-      id,
-      third,
-      now,
-      now,
-    );
-  const link = (scan: string, from: string, to: string) =>
-    db
-      .prepare(
-        "INSERT INTO scan_comparison_matches VALUES (?,?,?,?,'verified')",
-      )
-      .run(scan, third, from, to);
-  link(before, "a1", "c1");
-  link(before, "a2", "c1");
-  link(after, "b1", "c2");
-  link(after, "b2", "c2");
+  const linkBefore = saveComparison(db, before, third);
+  const linkAfter = saveComparison(db, after, third);
+  linkBefore("a1", "c1");
+  linkBefore("a2", "c1");
+  linkAfter("b1", "c2");
+  linkAfter("b2", "c2");
   const cached = {
     matches: [],
     uncertain: [
@@ -731,7 +699,7 @@ test("comparison groups retain uncertainty, coverage, and triage as confirmed li
   db.prepare(
     "INSERT INTO finding_triage(occurrence_id,status,close_reason,updated_at) VALUES('a1','closed','already_fixed',?)",
   ).run(now);
-  link(after, "b1", "c1");
+  linkAfter("b1", "c1");
   const linked = compare();
   assert.equal(linked.summary.reopened, 1);
   assert.deepEqual(linked.findings[0].beforeOccurrenceIds, ["a1", "a2"]);
@@ -759,25 +727,8 @@ test("matching plans retain unavailable links without loading future or cached e
       new Set(available),
     );
   db.exec('UPDATE finding_occurrences SET details_json=\'{"ruleId":"rule"}\'');
-  for (const [before, after] of [
-    [0, 2],
-    [1, 2],
-  ]) {
-    db.prepare("INSERT INTO scan_comparisons VALUES (?,?,'{}',?,?)").run(
-      ids[before],
-      ids[after],
-      now,
-      now,
-    );
-    db.prepare(
-      "INSERT INTO scan_comparison_matches VALUES (?,?,?,?,'verified')",
-    ).run(
-      ids[before],
-      ids[after],
-      "occurrence-" + before,
-      "occurrence-" + after,
-    );
-  }
+  match(db, 0, 2);
+  match(db, 1, 2);
   const all = plan(ids);
   assert.equal(all.skippedPairs, 2);
   assert.equal(all.batches.length, 1);
@@ -813,4 +764,18 @@ test("opening history repairs indexes for both target ownership keys", async (t)
     .join(" ");
   for (const key of ["target_id", "target_path"])
     assert.ok(plan.includes(key + "=?"), plan);
+});
+
+test("scan activity ignores invalid dates and preserves fractional seconds before pagination", async (t) => {
+  const { scans, db } = await history(t);
+  db.exec(`UPDATE scans SET updated_at='2026-02-29T00:00:00.123456Z';
+    UPDATE scan_progress SET updated_at='2026-02-28T23:59:59.123Z'`);
+  const newest = "2026-02-28T23:59:59.1230000001Z";
+  db.prepare("UPDATE scan_progress SET updated_at=? WHERE scan_id=?").run(
+    newest,
+    ids[2],
+  );
+  const [scan] = (await scans({ limit: 1 })).scans;
+  assert.equal(scan.scanId, ids[2]);
+  assert.equal(scan.updatedAt, newest);
 });

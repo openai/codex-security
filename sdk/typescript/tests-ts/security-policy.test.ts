@@ -888,16 +888,19 @@ test("preview through Node without Python accepts plain Markdown with no heading
   expect(await readdir(f.repository)).toEqual([]);
 });
 
-test("preview distinguishes an empty existing file, ignores legacy resolvers and propagates cancellation", async () => {
+test("preview distinguishes an empty existing file, awaits legacy resolvers and propagates cancellation", async () => {
   const f = await fixture();
   await policy(f.repository, "");
   const draft = await f.generate();
-  expect(
-    await securityPolicyDiff(draft, async () => {
-      throw new Error("unexpected interpreter lookup");
-    }),
-  ).toStartWith("--- a/SECURITY.md\n+++ b/SECURITY.md\n");
+  expect(await securityPolicyDiff(draft, async () => "unused")).toStartWith(
+    "--- a/SECURITY.md\n+++ b/SECURITY.md\n",
+  );
   const reason = new Error("stop");
+  await expect(
+    securityPolicyDiff(draft, async () => {
+      throw reason;
+    }),
+  ).rejects.toBe(reason);
   await expect(
     securityPolicyDiff(draft, undefined, AbortSignal.abort(reason)),
   ).rejects.toBe(reason);

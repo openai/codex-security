@@ -109,6 +109,12 @@ test("budget recovery prioritizes deferred candidate decisions and preserves sup
       }),
     )
     .join("\n");
+  await writePrivateFile(ledger, rows.split("\n")[0] + '\n\n{"id":');
+  assert.throws(draft, /candidate_ledger.jsonl line 3/);
+  const inventory = join(ledger, "../in_scope_files.txt");
+  await writeFile(inventory, Buffer.from([255]));
+  assert.throws(draft, /in_scope_files.txt.*UTF-8/);
+  await writeFile(inventory, "./fixture.py");
   await writePrivateFile(ledger, rows);
   const {
     documents: [, findings, coverage],

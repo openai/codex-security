@@ -208,6 +208,8 @@ is no exclusions. Requested exclusions are recorded in `result.manifest.scan.sco
 | `maxCostUsd`                                | Stop at an estimated model cost; see [cost limits](#progress-and-cost).        |
 | `signal`                                    | An `AbortSignal` to cancel the scan.                                           |
 
+Save scan, validation, and post-scan prompt files as UTF-8.
+
 The exported `ScanOptions` type describes all options and callbacks. For full
 CLI behavior, see [scan options and output](cli.md#scan-options-and-output).
 
@@ -659,9 +661,8 @@ policy locations and reporting instructions, headless use, and saved artifacts.
 
 For a raw unified diff, call `securityPolicyDiff(draft)` or
 `securityPolicyDiff(draft, undefined, signal)` to support cancellation.
-The second argument remains accepted for compatibility. Node ignores any
-interpreter path or resolver function, including resolver side effects and
-errors. Hunk boundaries can change for repeated or reordered lines.
+For changed drafts, the SDK awaits a resolver passed as the deprecated second
+argument and propagates its errors. Node ignores interpreter paths. Hunk boundaries can change for repeated or reordered lines.
 
 ### Exports and CI
 

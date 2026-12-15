@@ -80,6 +80,10 @@ honors `npm_config_update_notifier=false` regardless of the variable name’s
 case. If several spellings are set, any `false` disables notices. You can
 still run an explicit update.
 
+Update notices use `CODEX_SECURITY_NPM_REGISTRY` first, then
+`npm_config_registry`, then `NPM_CONFIG_REGISTRY`, then the last mixed-case
+spelling of the npm setting. The default is the public npm registry.
+
 ## Authentication
 
 Sign in with ChatGPT, or supply an API key for CI:
@@ -166,6 +170,10 @@ The SDK reports this as `authentication.method = "host"`.
 Automatic component planning and finding comparison follow the same provider
 selection. With `auto`, they use the selected provider's `env_key` or its native
 authentication settings, including `env_http_headers` mappings.
+
+Git clean filters run without known model keys such as `OPENAI_API_KEY` and
+`MINIMAX_API_KEY` during diff checks and patch staging. Custom environment
+variables can still reach these filters.
 
 Stored OpenAI credentials live in
 `$CODEX_SECURITY_STATE_DIR/codex-home`, or
@@ -692,9 +700,9 @@ change that object. `securityPolicyDiff()` returns a raw diff for files and othe
 non-terminal uses. Both preview methods compute the diff in Node.
 
 Use `securityPolicyDiff(draft)` or `securityPolicyDiff(draft, undefined, signal)`
-for a cancellable preview. The deprecated second argument is ignored. Resolver
-callbacks no longer run. The SDK checks the source before and after computing
-the diff.
+for a cancellable preview. The SDK checks the source before and after computing
+the diff. Changed drafts await a legacy resolver if supplied and propagate its
+errors. Node ignores interpreter paths.
 
 `generatePolicy()` accepts `auth`, `path`, `knowledgeBasePaths`, `outputDir`,
 `maxCostUsd`, `signal`, and progress/cost callbacks. `answerQuestions` receives
@@ -749,9 +757,9 @@ do not check program availability or discover an automatic selection.
 
 Pass boolean scan options as bare flags or use lowercase `=true` or `=false`.
 
-When a cost limit is configured, `scan --dry-run` shows the resolved
-`maxCostUsd` and a `costLimitNote` explaining how the scan measures usage
-against the limit and why in-flight requests can exceed it.
+With a cost limit, `scan --dry-run` reports `maxCostUsd` and a `costLimitNote`
+explaining how usage is measured and why in-flight requests can exceed
+the limit. For Deep Scan it also shows where to check for deferred work.
 
 Whole-codebase and path scans also accept ordinary directories, including SVN
 working copies. Their source inventories exclude `.git` and `.svn` metadata.
@@ -798,6 +806,8 @@ from the invocation directory. Bulk scans share this context with every reposito
 Select external documents directly. Links in a checkout
 must stay inside it. For bulk scans with bare or separate Git storage, use
 canonical paths for shared documents and prompt files.
+
+Save scan, validation, and post-scan prompt files as UTF-8.
 
 For DOCX files, put guidance in the main document body (`word/document.xml`).
 The loader reads UTF-8 and UTF-16 XML in that part and preserves ordinary and
@@ -1296,7 +1306,7 @@ CODEX_SECURITY_ENABLE_REMOTE_SEVERITY_RUBRIC=1 codex-security scan .
 codex-security scan . --mode deep --rubric ./severity.md
 ```
 
-An explicit Markdown file takes precedence and skips the lookup, even when
+An explicit UTF-8 Markdown file takes precedence and skips the lookup, even when
 opted in. The SDK accepts `rubricPath` or a `severityRubric` snapshot with
 `markdown`, a positive integer `revision`, and the SHA-256 of the exact UTF-8
 Markdown. A supplied snapshot takes precedence over a file.
@@ -1357,7 +1367,8 @@ one interrupted by coordinator shutdown.
 For TypeScript, see the [SDK Deep Scan example](sdk.md#configure-deep-scans).
 
 Use project-file `scan.deep` settings or legacy
-`$CODEX_HOME/codex-security/config.toml` defaults. Counts must be positive except
+`$CODEX_HOME/codex-security/config.toml` defaults. The legacy file must be valid UTF-8.
+Counts must be positive except
 that `subagents` can be zero. Discovery time accepts positive fractional minutes;
 its default and maximum are 5760 minutes (96 hours). Unlike Standard's
 advisory allowance, the Deep discovery limit is enforced. Resuming a
@@ -1734,16 +1745,16 @@ usage fails verification, with one exception for Deep Scan.
 The workbench uses its bundled Node.js decoder for compressed `.jsonl.zst` sessions.
 Without a limit, usage reporting remains best effort.
 
-If Deep Scan completes discovery and the measured cost already exceeds the
-limit, it can return a sealed report even with missing worker usage. When
-usage is incomplete, the SDK returns `cost: null` and warns that the estimate
-is partial.
+If the limit stops Deep Scan before discovery finishes, the workbench can
+seal partial results from saved checkpoints with `scan.status` set to `failed`.
+If there is no manifest, run
+`codex-security scans show SCAN_ID` with the ID from the failure summary.
 
-A report sealed at the cost limit retains unvalidated candidates as
-follow-up work. The saved report and the manifest's `scan.scope.limitations`
-record that validation was deferred.
-Reaching a configured limit with a valid finalized report returns `0` by default,
-or `1` if findings meet a configured failure threshold.
+After discovery, a measured overrun can produce a completed report with
+unfinished validation. Check `scan.review.deferredCount` and
+`scan.scope.limitations` in `scan-manifest.json`. If worker usage is incomplete,
+the SDK returns `cost: null` and warns that the estimate is partial.
+Completed scans exit with `0` by default or `1` when findings meet the failure threshold.
 
 When a worker turn fails with a known policy refusal or an
 exhausted usage limit, Deep Scan stops retries and replacements, cancels active
@@ -1833,7 +1844,9 @@ and archives, asks where to save results, and saves the selection as `repositori
 Pass `--output-dir DIR` to set the initial answer in the wizard.
 Private checkouts use your GitHub CLI login.
 
-For CI, provide CSV with `id`, `repository`, and a full commit `revision`.
+For CI, provide a UTF-8 CSV with `id`, `repository`, and a full commit `revision`.
+The reader accepts a UTF-8 byte order mark and rejects malformed input before
+creating a campaign.
 Optional `scope`, `mode`, and `prompt` customize each row:
 
 ```csv
@@ -1851,7 +1864,9 @@ estimated limit among the pending repositories and their possible attempts for
 this invocation, including recovery. For example, a $12 limit with three pending
 repositories and `--max-attempts 2` reserves up to $2 per attempt. An earlier
 overrun reduces the remaining budget for queued attempts. In-flight work can
-exceed a limit. The total limit skips model-based matching and owner suggestions,
+exceed a limit. Recovery can register a completed scan even after the budget
+runs out. Resuming an active scan or starting a fresh attempt requires budget.
+The total limit skips model-based matching and owner suggestions,
 including during recovery. The CLI shows this notice when the first attempt
 starts. Reusing completed results leaves saved matches intact.
 
@@ -1928,10 +1943,10 @@ codex-security bulk-scan repositories.csv \
   --output-dir /path/outside/repositories/results --recover
 ```
 
-Run one supervisor per campaign. After a crash, the CLI can still report
-that a supervisor is running for up to 30 seconds after its last heartbeat.
-Confirm the previous supervisor has stopped, then wait 30 seconds before
-retrying the same command.
+Stop a stalled supervisor before retrying. After a crash, its lease can take
+up to 30 seconds to expire. Upgrade all supervisors sharing the campaign so
+they respect the same lock. Keep `.supervisor/lock.sqlite3` on a filesystem
+that supports SQLite locking and keep `.supervisor` private (0700 on Unix).
 
 With `--max-total-cost`, the command shows the pending repository count and the
 budget per attempt, including retries. Each invocation divides its own budget.
@@ -1977,8 +1992,10 @@ Both files must be regular files. Keep the results free of other hard links
 so appends and interrupted-line repairs stay local to the campaign.
 
 Each nonempty committed line in `results.jsonl` must be valid JSON with a string
-task ID from the manifest and a positive safe integer attempt number. Recovery
-ignores an older attempt-zero budget denial after a pre-scan failure. The CLI
+task ID from the manifest and a positive safe integer attempt number. Resume
+checks the status, output path, pre-scan failures and checkout cleanup markers
+before repairing an interrupted final line. Recovery ignores an older
+attempt-zero budget denial after a pre-scan failure. The CLI
 checks a saved report's revision, coverage mode and paths against the campaign
 and reapplies the severity threshold to its findings before skipping a completed
 row. New receipts also record the scan ID and resolved path targets. A mismatch
@@ -3270,7 +3287,8 @@ stdout; it does not convert a prose assessment into JSON afterward. Invalid JSON
 or a schema mismatch fails with exit code 2 and no assessment on stdout.
 
 Save the output schema as UTF-8 without a byte-order mark so both the CLI and
-Codex can read it.
+Codex can read it. Invalid UTF-8 in the context file or output schema stops
+validation with exit code 2 before Codex starts.
 
 Use a self-contained schema in the subset supported by the selected Codex model
 and provider. The local checker uses JSON Schema 2020-12, but accepting a schema

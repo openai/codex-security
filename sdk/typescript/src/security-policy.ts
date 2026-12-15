@@ -1030,17 +1030,18 @@ export async function runSecurityPolicyStages(options: {
 
 /**
  * Raw unified diff computed in Node. Use CodexSecurity.previewPolicy() for terminal output.
- * @param _python Deprecated and ignored. Resolver callbacks are never invoked.
+ * @param python Deprecated. Changed drafts await callbacks but ignore the returned path.
  */
 export async function securityPolicyDiff(
   draft: SecurityPolicyDraft,
-  _python?: string | (() => Promise<string>),
+  python?: string | (() => Promise<string>),
   signal?: AbortSignal,
 ): Promise<string> {
   draft = { ...draft };
   const target = await resolveDraftTarget(draft, signal);
   await requireUnchangedSecurityPolicy(target, draft, signal);
   if (draft.previousContent === draft.content) return "";
+  if (typeof python === "function") await python();
   const label = relative(draft.repository, draft.targetPath)
     .split(sep)
     .join("/");

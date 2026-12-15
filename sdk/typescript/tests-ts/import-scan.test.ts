@@ -305,12 +305,23 @@ test("an interrupted source write leaves the same import retryable", async () =>
         throw reason;
       },
     );
+    const remove = filesystem.rm;
+    using _cleanup = spyOn(filesystem, "rm").mockImplementation(
+      async (...args) => {
+        await remove(...args);
+        if (basename(String(args[0])).startsWith(".import-"))
+          throw new Error("Staging cleanup failed");
+      },
+    );
+    const onWarning = mock((_message: string) => {});
     await expect(
-      context.run({ signal: controller.signal }),
+      context.run({ signal: controller.signal }, { onWarning }),
     ).rejects.toMatchObject({
       name: "ScanInterruptedError",
       cause: reason,
     });
+    expect(onWarning).toHaveBeenCalledTimes(1);
+    expect(onWarning.mock.calls[0]![0]).toContain("Staging cleanup failed");
   }
   await context.save();
   const retained = join(storedScans(context)[0]!.target_path, "source.csv");

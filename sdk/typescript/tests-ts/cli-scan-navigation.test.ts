@@ -220,24 +220,27 @@ describe("scan navigation", () => {
     "escapes terminal controls in saved %s output",
     async (format) => {
       const title = "before\u009d0;test\u009cafter";
-      const summary = '"quoted", \u001b]0;test\u0007 and \u009d0;test\u009c';
+      const summary =
+        '"quoted", \u001b]0;test\u0007 and \u007f\u009d0;test\u009c';
       const scan = { ...completed, findings: [{ title, summary }] };
       const deps = dependencies({ onWorkbench: () => ({ scan }) });
-      const cli = createCliTest(main, { stdout: true });
-      expect(
-        await cli.runCli(
-          ["scans", "show", completedId, "--format", format],
-          deps,
-        ),
-      ).toBe(0);
-      const text = cli.stdout.text();
-      expect(text).not.toMatch(/[\u001b\u0007\u007f-\u009f]/u);
-      if (format === "yaml") expect(parseYaml(text)).toEqual(scan);
-      else if (format === "json" || format === "jsonl")
-        expect(JSON.parse(text)).toEqual(scan);
-      else if (format === "toon")
-        expect(text).toContain('"before\\u009d0;test\\u009cafter"');
-      else expect(text).toContain("\\u009d");
+      for (const command of [
+        ["scans", "show", completedId],
+        ["findings", "false-positive", "occ-1", "--reason", "Unreachable"],
+      ]) {
+        const result = command[0] === "scans" ? scan : { scan };
+        const cli = createCliTest(main, { stdout: true });
+        const args = [...command, "--format", format];
+        expect(await cli.runCli(args, deps)).toBe(0);
+        const text = cli.stdout.text();
+        expect(text).not.toMatch(/[\u001b\u0007\u007f-\u009f]/u);
+        if (format === "yaml") expect(parseYaml(text)).toEqual(result);
+        else if (format === "json" || format === "jsonl")
+          expect(JSON.parse(text)).toEqual(result);
+        else if (format === "toon")
+          expect(text).toContain('"before\\u009d0;test\\u009cafter"');
+        else expect(text).toContain("\\u009d");
+      }
     },
   );
 

@@ -350,6 +350,27 @@ test("repository and global disclosures for the same GHSA keep separate provenan
   });
 });
 
+test.each([
+  ["7.5.11, 8.1.6", ["7.5.11", "8.1.6"]],
+  ["v1.30.2,1.29.5-rc.1 ", ["v1.30.2", "1.29.5-rc.1"]],
+  [" 1.2.3", [" 1.2.3"]],
+  ["7.5.*, 8.1.6", ["7.5.*, 8.1.6"]],
+  ["7.5.11, 8.1.x", ["7.5.11, 8.1.x"]],
+  [">=5.3.6, <5.4.0", [">=5.3.6, <5.4.0"]],
+  ["14.2.30, >= 15.2.2", ["14.2.30, >= 15.2.2"]],
+  ["2.10.3, 2.9.8, and 2.8.12", ["2.10.3, 2.9.8, and 2.8.12"]],
+])("reads the advisory patched versions %j", (patched, expected) => {
+  const advisory = importedAdvisory();
+  Object.assign(advisory.advisory.vulnerabilities![0]!, {
+    patched_versions: patched,
+  });
+  const { evidence } = advisories([advisory]).findings[0]!;
+  expect(evidence).toMatchObject({
+    packages: [{ fixed_versions: expected }],
+    source_data: advisory,
+  });
+});
+
 test("external evidence requires the repository context appropriate to the disclosure", () => {
   const repository = { url: "https://github.com/example/project" };
   for (const [details, error] of [

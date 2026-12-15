@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { setupTools } from "./repository-scope";
 import { optionalText } from "./scan-text";
+import { deepSettings } from "./deep-begin";
 import { randomUUID } from "node:crypto";
 import { rmdirSync } from "node:fs";
 import { expandHome } from "../helpers/resolve-security-md";
@@ -300,6 +301,16 @@ async function start(
         throw new Error(targetChanged);
       return context(db, String(existing.id), true, "joined");
     }
+    if (mode === "deep" && workspace.config !== undefined) {
+      const parsed = deepSettings.safeParse(
+        JSON.parse(workspace.config)?.settings,
+      );
+      if (!parsed.success)
+        throw new Error(
+          "Invalid saved Deep Scan settings. Save the setup again. " +
+            parsed.error.message,
+        );
+    }
     if (mode === "deep") {
       const pending = consent();
       if (pending) {
@@ -334,14 +345,12 @@ async function start(
       ? null
       : optionalText(setup.targetSummary, 2400)) ?? selected.summary;
   const userContext = optionalText(setup.userContext);
-  if (!workspace) {
-    // Recheck the checkout after waiting for writers. Never hold the write
-    // lock while hashing or wait on it after the final snapshot.
-    transaction(db, "BEGIN IMMEDIATE", () => {});
-    const current = await inspect(db, setup, before);
-    if (!sameTarget(selected, current)) throw new Error(targetChanged);
-    db.exec("PRAGMA busy_timeout=0");
-  }
+  // Recheck the checkout after waiting for writers. Never hold the write
+  // lock while hashing or wait on it after the final snapshot.
+  transaction(db, "BEGIN IMMEDIATE", () => {});
+  const current = await inspect(db, setup, before);
+  if (!sameTarget(selected, current)) throw new Error(targetChanged);
+  db.exec("PRAGMA busy_timeout=0");
   let scanDir: string | undefined;
   try {
     return transaction(db, "BEGIN IMMEDIATE", () => {

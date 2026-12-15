@@ -1,5 +1,6 @@
 import type { RateLimit } from "./usage-schema";
-import { readdirSync, realpathSync } from "node:fs";
+import { ancestors } from "../helpers/inventory-paths";
+import { lstatSync, readdirSync, realpathSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
@@ -57,10 +58,15 @@ async function workerReceipts(
       throw new Error("Noncanonical worker receipt directory.");
     entries = readdirSync(directory).sort(compareCodePoints);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return result;
+    if (
+      (error as NodeJS.ErrnoException).code === "ENOENT" &&
+      ![...ancestors(directory)].some((path) =>
+        lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink(),
+      )
+    )
+      return result;
     scan.warnings.add("worker_usage_receipt_unavailable");
     missing.add("worker-receipts");
-    scope.add("worker-receipts");
     return result;
   }
   for (const file of entries) {
@@ -97,7 +103,7 @@ async function workerReceipts(
       scope.add(`thread:${id}`);
       const tokens = usageCounts(receipt.usage);
       if (!tokens) {
-        missing.add(id);
+        missing.add(`thread:${id}`);
         continue;
       }
       const previous = receipts.get(id);
@@ -112,7 +118,6 @@ async function workerReceipts(
       // Keep diagnostics independent of private rollout text.
       scan.warnings.add("worker_usage_receipt_unavailable");
       missing.add("worker-attempt:" + attempt);
-      scope.add("worker-attempt:" + attempt);
     }
   }
   return result;
@@ -257,11 +262,8 @@ export async function collectScanUsage(
       warnings.add("worker_rollout_usage_incomplete");
     }
   }
-  for (const id of runtime.missing)
-    if (!complete.has(id)) {
-      missing.add(id);
-      warnings.add("worker_usage_unavailable");
-    }
+  for (const id of complete) runtime.missing.delete(`thread:${id}`);
+  if (runtime.missing.size) warnings.add("worker_usage_unavailable");
   const accountRateLimits = [...rates.keys()]
     .sort(compareCodePoints)
     .map((key) => rates.get(key)!);
@@ -297,8 +299,9 @@ export async function collectScanUsage(
     if (!(error instanceof UsageError)) throw error;
     return unavailable(noBreakdown, warnings, accountRateLimits);
   }
-  for (const id of missing)
-    scope.add(id.startsWith("worker-attempt:") ? id : `thread:${id}`);
+  for (const id of missing) runtime.missing.add(`thread:${id}`);
+  for (const entry of runtime.missing) scope.add(entry);
+  const missingThreadCount = runtime.missing.size;
   if (
     (usedReceipt || completedTurnId !== undefined) &&
     updated !== undefined &&
@@ -306,7 +309,7 @@ export async function collectScanUsage(
   )
     ended = updated;
   return {
-    coverage: warnings.size || missing.size ? "partial" : "complete",
+    coverage: warnings.size || missingThreadCount ? "partial" : "complete",
     source: usedReceipt ? "codex_runtime" : "codex_rollout",
     ...tokens,
     threadCount: measured.size,
@@ -316,7 +319,7 @@ export async function collectScanUsage(
     observedAt: isoformat(observed),
     accountRateLimits,
     ...(updated === undefined ? {} : { tokensUpdatedAt: isoformat(updated) }),
-    ...(missing.size ? { missingThreadCount: missing.size } : {}),
+    ...(missingThreadCount ? { missingThreadCount } : {}),
     ...(warnings.size ? { warnings: [...warnings].sort() } : {}),
   };
 }

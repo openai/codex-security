@@ -1,0 +1,9 @@
+{
+  "synthetic": true,
+  "authority": "fictional owner baseline",
+  "status": "owner-supplied",
+  "applies_to": "fictional-records",
+  "require_historical_data_rewrapped": true,
+  "require_restore_test_before_old_key_retirement": true,
+  "scope_limit": "No assertion of an actual agency or customer policy."
+}

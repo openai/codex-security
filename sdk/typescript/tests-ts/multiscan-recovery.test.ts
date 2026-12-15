@@ -422,7 +422,7 @@ describe("multiscan", () => {
     },
   );
 
-  test.each(["lookup", "checkout setup"])(
+  test.each(["lookup", "checkout setup", "artifacts", "recovery-checkouts"])(
     "canceling recovery during %s keeps the interrupted attempt visible",
     async (phase) => {
       const { paths } = await repositoryFixture("cancel-lookup", "repo");
@@ -433,18 +433,18 @@ describe("multiscan", () => {
       const controller = new AbortController();
       const reason = new Error(`Canceled during ${phase}`);
       const onProgress = mock(() => {});
-      const resolve = filesystem.realpath;
-      using _resolve = spyOn(filesystem, "realpath").mockImplementation((async (
-        ...args: Parameters<typeof resolve>
+      const stopAt =
+        phase === "checkout setup"
+          ? join("recovery-checkouts", "repo")
+          : join(phase, "repo", "attempt-2");
+      const create = filesystem.mkdir;
+      using _mkdir = spyOn(filesystem, "mkdir").mockImplementation((async (
+        ...args: Parameters<typeof create>
       ) => {
-        const path = await resolve(...args);
-        if (
-          phase === "checkout setup" &&
-          String(path).endsWith(join("recovery-checkouts", "repo"))
-        )
-          controller.abort(reason);
+        const path = await create(...args);
+        if (String(args[0]).endsWith(stopAt)) controller.abort(reason);
         return path;
-      }) as typeof resolve);
+      }) as typeof create);
       await expect(
         runMultiscan({
           ...configured,
@@ -460,6 +460,8 @@ describe("multiscan", () => {
         "attempt-1",
       ]);
       if (phase === "lookup") expect(onProgress).not.toHaveBeenCalled();
+      if (phase === "recovery-checkouts")
+        expect(await readdir(join(paths.output, phase, "repo"))).toEqual([]);
     },
   );
 
@@ -662,20 +664,26 @@ describe("multiscan", () => {
     const { summary } = await bulk();
     const ledger = summary.resultsPath;
     const valid = await readFile(ledger, "utf8");
+    const receipt = JSON.parse(valid);
+    const pending = JSON.stringify({ ...receipt, status: "pending" });
     const damaged = [
       "{",
       "null",
       '{"id":42,"attempt":1}',
       '{"id":"unknown","attempt":1}',
-      JSON.stringify({
-        ...JSON.parse(valid),
-        attempt: "1/../../../../other-scan",
-        outputDir: join(paths.root, "other-scan"),
-        cleanupPending: "recovery-checkout",
-      }),
-      ...[undefined, "1", 0, 1.5, 2 ** 53].map((attempt) =>
-        JSON.stringify({ id: "repo", attempt }),
-      ),
+      pending,
+      ...[
+        {
+          attempt: "1/../../../../other-scan",
+          cleanupPending: "recovery-checkout",
+        },
+        { outputDir: undefined },
+        { outputDir: join(paths.output, "artifacts", "repo", "attempt-2") },
+        { cleanupPending: "typo" },
+        { checkoutOccupied: "false" },
+        { knowledgeBaseFailure: true },
+        ...[undefined, "1", 0, 1.5, 2 ** 53].map((attempt) => ({ attempt })),
+      ].map((fields) => JSON.stringify({ ...receipt, ...fields })),
     ];
     const verify = async (line: string, recover: boolean) => {
       const prefix = Buffer.from(valid + "\n" + line + "\n");
@@ -691,6 +699,7 @@ describe("multiscan", () => {
       expect(await backupFiles(ledger)).toEqual([]);
     };
     await verify("{", false);
+    await verify(pending, false);
     for (const line of damaged) await verify(line, true);
     expect(run).toHaveBeenCalledTimes(1);
   });

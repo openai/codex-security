@@ -90,10 +90,9 @@ for (const [replacement, name] of [
   });
 }
 
-test(
-  "prepare preserves a scoped parent, then completion indexes once and refuses a changed seal",
-  linux,
-  async (t) => {
+for (const reportable of [0, 1]) {
+  const name = `scoped completion indexes all findings once and reports ${reportable}`;
+  test(name, linux, async (t) => {
     const {
       targetPath: repository,
       state,
@@ -108,6 +107,11 @@ test(
       command: "complete-scan" | "prepare-scan-completion",
       extra = {},
     ) => completionCommand(db, state, command, { scanId, ...extra });
+    const info = structuredClone(findings[0]);
+    info.identity.anchor = "informational";
+    info.severity.level = "informational";
+    findings.splice(reportable, 1, info);
+    await writeJson(join(scanDir, "findings.json"), { findings });
     await writeFile(
       join(scanDir, "scoped-source-input.receipt.json"),
       JSON.stringify({ scanId, repository, count: 3 }),
@@ -158,6 +162,12 @@ test(
       /Working-tree contents changed/,
     );
     const sealed = await readFile(manifest);
+    const report = join(scanDir, "report.md");
+    await unlink(report);
+    await writeFile(manifest, sealed.toString().trimEnd());
+    await assert.rejects(native("complete-scan"), /canonical manifest/);
+    await assert.rejects(stat(report), { code: "ENOENT" });
+    await writeFile(manifest, sealed);
     const { preservedSources } = JSON.parse(sealed.toString()).scan;
     assert.equal(Object.keys(preservedSources).length, 3);
     for (const [name, digest] of Object.entries(preservedSources))
@@ -168,8 +178,12 @@ test(
     });
     assert.ok("scan" in completed);
     assert.equal(completed.scan.progress.status, "complete");
-
-    assert.equal(completed.scan.findings.length, 1);
+    assert.equal(completed.scan.findings.length, 1 + reportable);
+    assert.partialDeepStrictEqual(completed.scan.progress, {
+      candidates: { reportable },
+    });
+    const rendered = await readFile(report, "utf8");
+    assert.ok(rendered.includes(`| Reportable findings | ${reportable} |`));
     assert.equal(
       db
         .prepare("SELECT completed_scope_file_count FROM scans WHERE id=?")
@@ -217,8 +231,8 @@ test(
     assert.deepEqual(repriced, reference);
     await writeFile(manifest, Buffer.concat([sealed, Buffer.from(" ")]));
     await assert.rejects(native("complete-scan"), /changed after completion/);
-  },
-);
+  });
+}
 
 test(
   "budget exhaustion binds terminal discovery and refuses out-of-scope ledger locations",

@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>{{TITLE_TEXT}} | Encryption review</title>
+<style>{{INLINE_CSS}}</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to report</a>
+<header><strong>Encryption review</strong><span>{{REVIEW_DATE_TEXT}}</span></header>
+<main id="main">
+<h1>{{TITLE_TEXT}}</h1>
+<p class="lead">{{CONCLUSION_TEXT}}</p>
+<div>{{SCOPE_TAGS_HTML}}</div>
+<aside><h2>{{DECISION_TEXT}}</h2><p>{{DECISION_CONTEXT_TEXT}}</p><a href="#decisions">Review decisions</a></aside>
+<div>{{EVIDENCE_COUNTS_HTML}}</div><p class="note">{{COUNT_LIMITS_TEXT}}</p>
+<nav aria-label="Report sections">
+  <a href="#decisions">Decisions</a><a href="#architecture">Architecture</a><a href="#observations">Evidence</a>
+  <a href="#key-management">Key management</a><a href="#coverage">Coverage</a><a href="#record">Review record</a>
+</nav>
+<section id="decisions"><h2>Decisions and next actions</h2><p>{{ACTION_CONTEXT_TEXT}}</p>{{DECISIONS_HTML}}</section>
+<section id="architecture"><h2>Architecture and migration</h2><p>{{ARCHITECTURE_LIMITS_TEXT}}</p>{{ARCHITECTURE_HTML}}{{MIGRATION_PLAN_HTML}}</section>
+<section id="observations"><h2>Evidence register</h2><p>{{OBSERVATION_LIMITS_TEXT}}</p>{{OBSERVATIONS_HTML}}</section>
+<section id="key-management"><h2>Key management and operations</h2>{{KEY_MANAGEMENT_HTML}}</section>
+<section id="coverage"><h2>Coverage and open decisions</h2><p>{{COVERAGE_CONTEXT_TEXT}}</p>{{COVERAGE_HTML}}{{STANDARDS_HTML}}</section>
+<section id="record"><h2>Review record</h2><p>{{WORKFLOW_TEXT}}</p>{{PROVENANCE_HTML}}</section>
+</main>
+<footer>No changes applied. {{NEXT_OWNER_ACTION_TEXT}}</footer>
+</body>
+</html>

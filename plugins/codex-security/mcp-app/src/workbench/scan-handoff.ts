@@ -1,3 +1,7 @@
+import {
+  renderScanTimeBudgetPolicy,
+  scanTimeBudget,
+} from "../scan-time-budget";
 import type { HandoffCommand } from "./cli-options";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -6,10 +10,6 @@ import * as z from "zod/v4";
 import { withWorkbenchDatabase } from "./database";
 import { defaultPluginRoot } from "../helpers/helper-files";
 import { requireFiniteNumbers } from "../helpers/json";
-import {
-  renderScanTimeBudgetPolicy,
-  scanTimeBudget,
-} from "../scan-time-budget";
 import { scanContext, scanResult, workspaceState } from "./scan-context";
 import {
   authorizeContext,

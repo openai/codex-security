@@ -31,6 +31,33 @@ const fork = event("session_meta", {
 });
 const task = (turn_id: string, type = "task_started", time = start) =>
   event("event_msg", { type, turn_id }, time);
+
+test("replayed receipts leave later counter-only turns unchanged", async () => {
+  async function* events(replay: boolean) {
+    yield Buffer.from(meta);
+    yield Buffer.from(task("A"));
+    yield Buffer.from(counter(usage(10, 3, 0)));
+    yield Buffer.from(receipt("A"));
+    yield Buffer.from(task("A", "task_complete"));
+    yield Buffer.from(task("B"));
+    if (replay) yield Buffer.from(receipt("A"));
+    yield Buffer.from(
+      counter({ ...usage(40, 3, 0), output_tokens: 4, total_tokens: 44 }),
+    );
+    yield Buffer.from(task("B", "task_complete"));
+  }
+  const options = {
+    threadId: owner,
+    startedAt: timestamp(start),
+    isScanOwner: true,
+    resumeOwner: false,
+  };
+  const baseline = await readRolloutUsage(events(false), options);
+  assert.equal(baseline.tokens.totalTokens, 44);
+  assert.equal(baseline.warnings.size, 0);
+  assert.deepEqual(await readRolloutUsage(events(true), options), baseline);
+});
+
 function usage(
   input_tokens: number,
   cached_input_tokens?: number,
@@ -68,230 +95,50 @@ const receipt = (
   );
 
 test("rollout ownership, response receipts and late legacy classifications match saved usage records", async () => {
-  const cases: {
-    lines: string[];
-    parentThreadId?: string;
-    completedTurnId?: string;
-  }[] = [
-    { lines: ["[]\n", task(later), counter(usage(10))] },
-    { lines: [meta, task("outside", "task_started", after)] },
-    { lines: [meta, task("missing"), task("missing", "task_complete")] },
-    { lines: [fork], parentThreadId: "foreign" },
-    {
-      lines: [fork, task(later, "task_started", before)],
-      parentThreadId: "parent",
-    },
-    {
-      lines: [
-        fork,
-        task(earlier),
-        counter(usage(100)),
-        counter(usage(20)),
-        task(later),
-        counter(usage(130)),
-        task(later, "task_complete"),
-      ],
-      parentThreadId: "parent",
-    },
-    {
-      lines: [
-        meta,
-        task("turn"),
-        receipt("turn"),
-        receipt("turn"),
-        event("compacted", {}),
-        counter(usage(50)),
-        task("turn", "turn_aborted"),
-        "{\n",
-        "{",
-      ],
-    },
-    {
-      lines: [
-        meta,
-        task("turn"),
-        receipt("turn", { turn_token_usage: usage(30) }, after),
-        task("turn", "task_complete", after),
-        counter(usage(100)),
-      ],
-      completedTurnId: "turn",
-    },
-    {
-      lines: [
-        meta,
-        task("unfinished"),
-        task("resumed"),
-        receipt("resumed", { thread_token_usage: usage(10, 3, 0) }),
-        task("resumed", "task_complete"),
-      ],
-    },
-    {
-      lines: [
-        meta,
-        counter(usage(100), before),
-        counter(usage(100, 50)),
-        counter(usage(15, 5, 2)),
-      ],
-    },
-    {
-      lines: [
-        meta,
-        counter(usage(100, 80)),
-        counter(usage(100, undefined, 50)),
-        counter(usage(140, 80, 60)),
-      ],
-    },
-    {
-      lines: [
-        meta,
-        counter({ ...usage(100, 0, 0), cache_write_tokens: 20 }),
-        counter(usage(140, 5)),
-        event("compacted", {}),
-      ],
-    },
-    {
-      lines: [
-        meta,
-        event("event_msg", {
-          type: "token_count",
-          info: null,
-          rate_limits: { primary: { used_percent: 1.5, window_minutes: 90 } },
-        }),
-        counter({ ...usage(100), cache_write_input_tokens: null }),
-      ],
-    },
-  ];
-  for (const first of [false, true])
-    for (const second of [false, true])
-      cases.push({
-        lines: [
-          meta,
-          task("one"),
-          counter(usage(10)),
-          ...(first ? [receipt("one")] : []),
-          task("two"),
-          counter(usage(10, 2, 4)),
-          ...(second ? [receipt("two")] : []),
-          counter(usage(20, 2, 4)),
-          task("one", "task_complete"),
-          task("two", "task_complete"),
-        ],
-      });
-
   const time = "2026-06-01T00:00:00.000001+00:00";
-  const empty = {
-    inputTokens: 0,
-    cachedInputTokens: 0,
-    cacheWriteInputTokens: 0,
-    outputTokens: 0,
-    reasoningOutputTokens: 0,
-    totalTokens: 0,
-  };
-  const ten = {
-    ...empty,
-    inputTokens: 10,
-    cachedInputTokens: 3,
-    outputTokens: 2,
-    totalTokens: 12,
-  };
-  const unreported = { ...empty, cacheWriteInputTokensReported: false };
-  const twenty = {
-    ...unreported,
-    inputTokens: 20,
-    outputTokens: 2,
-    totalTokens: 22,
-  };
-  const compacted = {
-    ...unreported,
-    inputTokens: 140,
-    outputTokens: 2,
-    totalTokens: 142,
-  };
+  function tokens(
+    inputTokens: number,
+    outputTokens: number,
+    totalTokens: number,
+    cachedInputTokens = 0,
+    cacheWriteInputTokens = 0,
+  ) {
+    return {
+      inputTokens,
+      outputTokens,
+      totalTokens,
+      cachedInputTokens,
+      cacheWriteInputTokens,
+      reasoningOutputTokens: 0,
+    };
+  }
+  const empty = tokens(0, 0, 0);
+  const ten = tokens(10, 2, 12, 3);
+  const unreported = (value: typeof empty) => ({
+    ...value,
+    cacheWriteInputTokensReported: false,
+  });
   const limit = {
     limitId: "codex",
     observedAt: time,
     primary: { usedPercent: 1.5, windowMinutes: 90, resetsAt: null },
     secondary: null,
   };
-  const expected = [
-    [empty, ["thread_identity_mismatch"], {}, null],
-    [empty, [], {}, null],
-    [empty, ["token_record_missing", "token_usage_unavailable"], {}, null],
-    [empty, ["thread_identity_mismatch"], {}, null],
-    [empty, ["thread_outside_scan_window"], {}, null],
-    [{ ...unreported, inputTokens: 30, totalTokens: 30 }, [], {}, time],
-    [
-      ten,
-      [
-        "rollout_record_incomplete",
-        "rollout_record_invalid",
-        "turn_interrupted",
-      ],
-      {},
-      time,
-    ],
-    [ten, ["token_record_incomplete"], {}, "2026-06-01T00:00:00.000002+00:00"],
-    [ten, [], {}, time],
-    [
-      {
-        ...unreported,
-        inputTokens: 15,
-        cachedInputTokens: 5,
-        cacheWriteInputTokens: 2,
-        outputTokens: 2,
-        totalTokens: 17,
-      },
-      ["token_breakdown_unavailable"],
-      {},
-      time,
-    ],
-    [
-      { ...compacted, cachedInputTokens: 80, cacheWriteInputTokens: 60 },
-      ["token_breakdown_unavailable"],
-      {},
-      time,
-    ],
-    [
-      { ...compacted, cachedInputTokens: 5, cacheWriteInputTokens: 20 },
-      ["compaction_usage_unavailable"],
-      {},
-      time,
-    ],
-    [empty, ["token_record_invalid"], { codex: limit }, null],
-    [
-      { ...twenty, cachedInputTokens: 2, cacheWriteInputTokens: 4 },
-      [],
-      {},
-      time,
-    ],
-    [
-      {
-        ...twenty,
-        cachedInputTokens: 5,
-        cacheWriteInputTokens: 4,
-        outputTokens: 4,
-        totalTokens: 24,
-      },
-      [],
-      {},
-      time,
-    ],
-    [{ ...twenty, cachedInputTokens: 3 }, [], {}, time],
-    [
-      {
-        ...empty,
-        inputTokens: 20,
-        cachedInputTokens: 6,
-        outputTokens: 4,
-        totalTokens: 24,
-      },
-      [],
-      {},
-      time,
-    ],
-  ];
-  assert.equal(cases.length, expected.length);
-  for (const [index, { lines, ...options }] of cases.entries()) {
+  async function check(
+    lines: string[],
+    expected: typeof empty,
+    warnings: string[] = [],
+    {
+      updated = expected === empty ? null : time,
+      rates = {},
+      ...options
+    }: {
+      updated?: string | null;
+      rates?: object;
+      parentThreadId?: string;
+      completedTurnId?: string;
+    } = {},
+  ) {
     async function* source() {
       for (const line of lines) yield Buffer.from(line);
     }
@@ -303,17 +150,149 @@ test("rollout ownership, response receipts and late legacy classifications match
       resumeOwner: true,
       ...options,
     });
-    assert.deepEqual(
+    assert.deepEqual(result.tokens, expected);
+    assert.deepEqual([...result.warnings].sort(), warnings);
+    assert.deepEqual(Object.fromEntries(result.rateLimits), rates);
+    assert.equal(
+      result.tokensUpdatedAt === undefined
+        ? null
+        : isoformat(result.tokensUpdatedAt),
+      updated,
+    );
+  }
+  await check(["[]\n", task(later), counter(usage(10))], empty, [
+    "thread_identity_mismatch",
+  ]);
+  await check([meta, task("outside", "task_started", after)], empty);
+  await check(
+    [meta, task("missing"), task("missing", "task_complete")],
+    empty,
+    ["token_record_missing", "token_usage_unavailable"],
+  );
+  await check([fork], empty, ["thread_identity_mismatch"], {
+    parentThreadId: "foreign",
+  });
+  await check(
+    [fork, task(later, "task_started", before)],
+    empty,
+    ["thread_outside_scan_window"],
+    { parentThreadId: "parent" },
+  );
+  await check(
+    [
+      fork,
+      task(earlier),
+      counter(usage(100)),
+      counter(usage(20)),
+      task(later),
+      counter(usage(130)),
+      task(later, "task_complete"),
+    ],
+    unreported(tokens(30, 0, 30)),
+    [],
+    { parentThreadId: "parent" },
+  );
+  await check(
+    [
+      meta,
+      task("turn"),
+      receipt("turn"),
+      receipt("turn"),
+      event("compacted", {}),
+      counter(usage(50)),
+      task("turn", "turn_aborted"),
+      "{\n",
+      "{",
+    ],
+    ten,
+    ["rollout_record_incomplete", "rollout_record_invalid", "turn_interrupted"],
+  );
+  await check(
+    [
+      meta,
+      task("turn"),
+      receipt("turn", { turn_token_usage: usage(30) }, after),
+      task("turn", "task_complete", after),
+      counter(usage(100)),
+    ],
+    ten,
+    ["token_record_incomplete"],
+    { completedTurnId: "turn", updated: "2026-06-01T00:00:00.000002+00:00" },
+  );
+  await check(
+    [
+      meta,
+      task("unfinished"),
+      task("resumed"),
+      receipt("resumed", { thread_token_usage: usage(10, 3, 0) }),
+      task("resumed", "task_complete"),
+    ],
+    ten,
+  );
+  await check(
+    [
+      meta,
+      counter(usage(100), before),
+      counter(usage(100, 50)),
+      counter(usage(15, 5, 2)),
+    ],
+    unreported(tokens(15, 2, 17, 5, 2)),
+    ["token_breakdown_unavailable"],
+  );
+  await check(
+    [
+      meta,
+      counter(usage(100, 80)),
+      counter(usage(100, undefined, 50)),
+      counter(usage(140, 80, 60)),
+    ],
+    unreported(tokens(140, 2, 142, 80, 60)),
+    ["token_breakdown_unavailable"],
+  );
+  await check(
+    [
+      meta,
+      counter({ ...usage(100, 0, 0), cache_write_tokens: 20 }),
+      counter(usage(140, 5)),
+      event("compacted", {}),
+    ],
+    unreported(tokens(140, 2, 142, 5, 20)),
+    ["compaction_usage_unavailable"],
+  );
+  await check(
+    [
+      meta,
+      event("event_msg", {
+        type: "token_count",
+        info: null,
+        rate_limits: { primary: { used_percent: 1.5, window_minutes: 90 } },
+      }),
+      counter({ ...usage(100), cache_write_input_tokens: null }),
+    ],
+    empty,
+    ["token_record_invalid"],
+    { rates: { codex: limit } },
+  );
+  for (const [first, second, expected] of [
+    [false, false, unreported(tokens(20, 2, 22, 2, 4))],
+    [false, true, unreported(tokens(20, 4, 24, 5, 4))],
+    [true, false, unreported(tokens(20, 2, 22, 3))],
+    [true, true, tokens(20, 4, 24, 6)],
+  ] as const) {
+    await check(
       [
-        result.tokens,
-        [...result.warnings].sort(),
-        Object.fromEntries(result.rateLimits),
-        result.tokensUpdatedAt === undefined
-          ? null
-          : isoformat(result.tokensUpdatedAt),
+        meta,
+        task("one"),
+        counter(usage(10)),
+        ...(first ? [receipt("one")] : []),
+        task("two"),
+        counter(usage(10, 2, 4)),
+        ...(second ? [receipt("two")] : []),
+        counter(usage(20, 2, 4)),
+        task("one", "task_complete"),
+        task("two", "task_complete"),
       ],
-      expected[index],
-      `case ${index}`,
+      expected,
     );
   }
 });
@@ -409,31 +388,16 @@ test("finalization ranks token corrections, coverage, allowances and stored cost
       },
     ],
   ];
-  const observed = "2026-06-01T00:00:00.000000002Z";
-  const earlier = "2026-06-01T01:00:00.000000001+01:00";
-  const price = {
-    inputTokens: 10,
-    cachedInputTokens: 3,
-    cacheWriteInputTokens: 2,
-    outputTokens: 2,
-  };
-  const measured = {
-    ...price,
-    totalTokens: 12,
-    coverage: "complete",
-    observedAt: observed,
-    tokensUpdatedAt: observed,
-    accountRateLimits: [
-      { limitId: "codex", primary: { usedPercent: 3 }, observedAt: observed },
-    ],
-  };
+  const earlier = old.observedAt;
+  const price = structuredClone(cost);
+  const { byRole, coverageScope, ...measured } = structuredClone(current);
   const scoped = { ...measured, coverageScope: ["child", "owner"] };
-  const latest = { ...scoped, byRole: { parent: { cachedInputTokens: 3 } } };
+  const latest = { ...scoped, byRole };
   const complete = { usage: latest, cost: price, costObservedAt: before };
   const corrected = {
     ...scoped,
     observedAt: after,
-    tokensObservedAt: observed,
+    tokensObservedAt: current.observedAt,
   };
   const unavailable = {
     ...measured,
@@ -446,19 +410,7 @@ test("finalization ranks token corrections, coverage, allowances and stored cost
     complete,
     {
       usage: {
-        ...unavailable,
-        cachedInputTokens: 0,
-        observedAt: earlier,
-        tokensUpdatedAt: earlier,
-        byRole: { parent: { cachedInputTokens: 0 } },
-        coverageScope: ["owner", "child"],
-        accountRateLimits: [
-          {
-            limitId: "codex",
-            primary: { usedPercent: 0 },
-            observedAt: earlier,
-          },
-        ],
+        ...structuredClone(partial),
         warnings: ["cost_estimate_covers_earlier_usage", "rollout_unavailable"],
       },
       cost: { ...price, outputTokens: 10 },
@@ -492,7 +444,7 @@ test("finalization ranks token corrections, coverage, allowances and stored cost
         ...latest,
         cacheWriteInputTokens: 0,
         cacheWriteInputTokensReported: false,
-        coverageScope: ["owner", "child"],
+        coverageScope,
       },
       cost: price,
     },
