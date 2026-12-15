@@ -85,7 +85,7 @@ function covers(scope: Scope, path: string | null) {
     scope.includePaths.some(within) &&
     !scope.excludePaths.some(within) &&
     !scope.patterns.some(
-      (pattern) => within(pattern) || glob(name, posixPath(pattern)),
+      (pattern) => within(pattern) || glob(name, normalizePosixPath(pattern)),
     )
   );
 }
