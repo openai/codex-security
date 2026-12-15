@@ -342,15 +342,24 @@ test("an instance named only in one description distinguishes reports with diffe
     title: "Iterator entries skipped",
     identity: { anchor: "walk", instance: "non-enumerated-entries" },
   };
-  const packet = {
-    ...base,
-    title: "Packet bytes pass through unchanged",
-    identity: { anchor: "dispatch", instance: "packet" },
-  };
-  assert.deepEqual(
-    await merge(empty(), { one: [entries], two: [packet] }),
-    [1, 1],
-  );
+  for (const [instance, title, added] of [
+    ["packet", "Packet bytes pass through unchanged", 1],
+    ["raw-packet", "Raw-packet bytes pass through unchanged", 1],
+    ["raw.packet/id", "Leaks raw.packet/id.", 1],
+    ["raw-packet", "Input is raw. Packet leaks", 0],
+    ["raw-packet", "Draw-packet or raw-packets", 0],
+  ] as const) {
+    const packet = {
+      ...base,
+      title,
+      identity: { anchor: "dispatch", instance },
+    };
+    assert.deepEqual(
+      await merge(empty(), { one: [entries], two: [packet] }),
+      [1, added],
+      title,
+    );
+  }
 });
 
 const site = (path: string, role = "sink") => ({ path, startLine: 1, role });
