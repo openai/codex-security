@@ -1,16 +1,15 @@
 # SW-003 in an AWS test account
 
-Use a separate test account containing only synthetic data. This directory
-deploys the three workloads as Lambda functions in `us-east-1`. The order
-function has a public API Gateway HTTP API. Billing is callable only through
-IAM, and analytics has an EventBridge schedule without an HTTP route. The
-EKS-based `deployment/inventory.json` remains a mock fixture, not an AWS
-export.
+Deploy the three workloads as Lambda functions in `us-east-1` using a separate
+test account with only synthetic data. The order function has a public API
+Gateway HTTP API. Billing is callable only through IAM, and analytics runs on
+an EventBridge schedule with no HTTP route. The EKS-based
+`deployment/inventory.json` is a separate mock inventory.
 
 ## Prepare the account
 
-Choose an AWS CLI profile explicitly. Keep the account ID and evidence in a
-private run folder outside this public repository:
+Choose the test account's AWS CLI profile. Keep the account ID and evidence in
+a private run folder outside this public repository:
 
 ```sh
 export AWS_PROFILE=<test-account-profile>
