@@ -360,11 +360,10 @@ args = ["read", "op://Private/OrcaRouter/credential"]
 
 This profile was tested up to the outgoing Responses request using a local service.
 
-Choose a Responses endpoint authorized to receive your code that supports
-streaming and namespaced tools. Set its model, name, base URL and credentials.
-Match `model_provider` to the ID in both table headers. To use a key, replace
-the `auth` table with `env_key = "GATEWAY_API_KEY"` in the provider table and
-set that variable. [Save and select the file profile](#runtime-configuration-and-worker-limits).
+For another Responses endpoint, adapt the [API Route profile](#runtime-configuration-and-worker-limits).
+Match `model_provider` to the table ID. Set `model`, `name`, `base_url` and
+`env_key`, then export that variable. Use an endpoint authorized to receive
+your code that supports streaming and namespaced tools.
 
 For the built-in presets, set the provider key and choose a supported model.
 
