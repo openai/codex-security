@@ -240,6 +240,43 @@ test.each(["yaml", "json"])(
   },
 );
 
+test("info warns on stderr when scans override a selected approval policy", async () => {
+  const profile = "review\u009b2J";
+  const granular = {
+    sandbox_approval: false,
+    rules: false,
+    mcp_elicitations: false,
+  };
+  const input = await fixture({
+    codex: {
+      approval_policy: "never",
+      profile,
+      profiles: { [profile]: { approval_policy: { granular } } },
+    },
+  });
+  const { runCli, stdout, stderr } = createCliTest(main);
+  expect(
+    await runCli(["info", "-c", input.config, "--json"], input.dependencies()),
+  ).toBe(0);
+  expect(JSON.parse(stdout.text()).model).toBeString();
+  expect(stderr.text()).not.toContain("\u009b");
+  expect(stderr.text()).toMatch(
+    /warning: .*approval_policy=.*granular.*review.*on-request/,
+  );
+});
+
+test("info returns JSON when the approval warning fails to write", async () => {
+  const input = await fixture({ codex: { approval_policy: "nevre" } });
+  const { stdout } = createCliTest(main);
+  const stderr = failingOutput("async");
+  const args = ["info", "-c", input.config, "--json"];
+  expect(
+    await main(args, stdout.stream, stderr.stream, input.dependencies()),
+  ).toBe(0);
+  await stderr.check();
+  expect(JSON.parse(stdout.text()).model).toBeString();
+});
+
 test("info resolves a config and its sources without a target, prompt reads, or runtime", async () => {
   const input = await fixture({
     scan: {
@@ -345,6 +382,7 @@ test.each([
       model,
       modelProvider: "openrouter",
       reasoningEffort: "low",
+      configuredParentSessionThreadLimit: 9,
     });
   },
 );
@@ -1176,10 +1214,11 @@ test("Bedrock Runtime model errors name the native provider", async () => {
   );
 });
 
-test("resolves project and profile models for an explicit provider before requiring a model", async () => {
+test("resolves the model and thread limit for an explicit provider and profile", async () => {
   const flags = ["--provider", "amazon-bedrock", "--verbose"];
   const input = await fixture({
     codex: {
+      features: { multi_agent_v2: { max_concurrent_threads_per_session: 1 } },
       profiles: { review: { model: "selected-model" } },
       model_reasoning_effort: "low",
     },
@@ -1196,6 +1235,7 @@ test("resolves project and profile models for an explicit provider before requir
     model: "selected-model",
     modelProvider: "amazon-bedrock",
     reasoningEffort: "low",
+    configuredParentSessionThreadLimit: 1,
   });
   const root = await fixture({ codex: { model: "root-model" } });
   expect(
@@ -1205,11 +1245,14 @@ test("resolves project and profile models for an explicit provider before requir
       'profile="review"',
       "--codex",
       'profiles.review.model_reasoning_effort="medium"',
+      "--codex",
+      "profiles.review.features.multi_agent_v2.max_concurrent_threads_per_session=3",
     ]),
   ).toMatchObject({
     model: "root-model",
     modelProvider: "amazon-bedrock",
     reasoningEffort: "medium",
+    configuredParentSessionThreadLimit: 3,
   });
 });
 
@@ -1282,6 +1325,7 @@ test("a malformed selected file fails before constructing a client", async () =>
 
 test("dry-run uses the real SDK without initializing its runtime and reports provenance", async () => {
   const input = await fixture({
+    limits: { max_cost_usd_per_scan: 12 },
     scan: {
       mode: "deep",
       cyber_access_program: "daybreak_blue",
@@ -1331,6 +1375,10 @@ test("dry-run uses the real SDK without initializing its runtime and reports pro
     stopAfterNoNew: 5,
     stopAfterConsecutiveErrors: 2,
     maxDiscoveryRuns: 40,
+    maxCostUsd: 12,
+    costLimitNote: expect.stringMatching(
+      /scan\.review\.deferredCount.*scan-manifest\.json.*scans show SCAN_ID/,
+    ),
     maxTimeHours: 96,
     maxTimeMinutes: 5760,
     timeLimitNote: expect.stringMatching(/stops discovery.*merging/i),

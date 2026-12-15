@@ -2814,13 +2814,17 @@ def build_sarif_projection(
             raise ContractError("source root: expected an existing directory")
     manifest, findings, coverage, _ = _read_sealed_scan(scan_dir, schema_dir, "SARIF projection")
     sarif = build_sarif(manifest, findings, source_root, coverage_mode=coverage["mode"])
-    execution_successful = manifest["scan"]["status"] == "completed"
+    scan = manifest["scan"]
+    execution_successful = scan["status"] == "completed"
     messages = [item["reason"] for item in coverage.get("deferred", [])]
-    if note := report_projection.deferred_review_note(manifest["scan"], saved_count=saved_count):
+    if note := report_projection.deferred_review_note(scan, saved_count=saved_count):
         messages.append(note)
-    for warning in manifest["scan"].get("warnings", []):
-        if warning not in messages:
+    limitations = [] if execution_successful else scan.get("scope", {}).get("limitations", [])
+    seen = set(messages)
+    for warning in [*scan.get("warnings", []), *limitations]:
+        if warning not in seen:
             messages.append(warning)
+            seen.add(warning)
     if not execution_successful or messages:
         run = sarif["runs"][0]
         run["invocations"] = [
@@ -2870,8 +2874,8 @@ def finding_candidate_id(finding: dict[str, Any]) -> str | None:
     )
 
 
-def _csv_candidate_id(finding: dict[str, Any]) -> str | None:
-    # Preserve literal CSV metadata, such as FEFF, that is not a canonical identity.
+def csv_candidate_id(finding: dict[str, Any]) -> str | None:
+    """Prefer a canonical candidate ID, with a fallback to literal CSV metadata."""
     return finding_candidate_id(finding) or next(
         (
             value
@@ -2913,7 +2917,7 @@ def build_csv_projection(findings: dict[str, Any], coverage: dict[str, Any]) -> 
             (
                 csv_cell(finding["occurrenceId"]),
                 csv_cell(finding["findingId"]),
-                *((csv_cell(_csv_candidate_id(finding)),) if deep_scan else ()),
+                *((csv_cell(csv_candidate_id(finding)),) if deep_scan else ()),
                 csv_cell(finding["title"]),
                 csv_cell(finding["summary"]),
                 csv_cell(finding["severity"]["level"]),

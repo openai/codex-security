@@ -1863,6 +1863,7 @@ def test_budget_exhaustion_preserves_validated_standard_results_without_candidat
             "toolExecutionNotifications": [
                 {"level": "warning", "message": {"text": "Deferred review items: 1"}},
                 {"level": "warning", "message": {"text": warning}},
+                {"level": "warning", "message": {"text": coverage["deferred"][0]["reason"]}},
             ],
         }
     ]

@@ -1,19 +1,20 @@
 # Import Semgrep findings
 
-Choose the route that matches your report or account. Each route uses a different
-source of finding IDs.
+Semgrep findings can come from a scan report, Guardian, or the AppSec Platform.
+Each method supports local and Cloud imports, but finding IDs can differ between
+methods. Keep the same method and source key for repeat imports.
 
-| Starting point                                                                   | What to collect                                                                                                                                                                                | Destination    |
-| -------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------- |
-| [CLI or CI report](#quick-start)                                                 | A Code-only JSON or self-contained SARIF 2.1.0 file, optionally gzipped. Native JSON keeps Semgrep severity and available snippets.                                                            | Local or Cloud |
-| [Hosted AppSec Platform MCP](#import-selected-code-findings-from-the-hosted-mcp) | Selected rule-based Code (SAST) findings from a verified project and Git ref.                                                                                                                  | Local or Cloud |
-| [Guardian in Codex](#import-selected-guardian-findings)                          | Selected Code or Supply Chain findings through the connected Guardian account.                                                                                                                 | Local or Cloud |
-| [Selected Web API IDs](#existing-platform-findings)                              | Original project response and SAST findings pages for one full Git ref. Use the SDK to save a selection or [import it directly](#import-selected-semgrep-platform-sast-findings-with-the-sdk). | Local or Cloud |
-| [Whole Platform project](#collect-a-platform-project-and-branch)                 | All findings for one project, full ref and product using a Web API token.                                                                                                                      | Local or Cloud |
+| Starting point                                                                   | What to collect                                                                                                                                                                                |
+| -------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [CLI or CI report](#quick-start)                                                 | A Code-only JSON or self-contained SARIF 2.1.0 file, optionally gzipped. Native JSON keeps Semgrep severity and available snippets.                                                            |
+| [Hosted AppSec Platform MCP](#import-selected-code-findings-from-the-hosted-mcp) | Selected rule-based Code (SAST) findings from a verified project and Git ref.                                                                                                                  |
+| [Guardian in Codex](#import-selected-guardian-findings)                          | Selected Code or Supply Chain findings through the connected Guardian account.                                                                                                                 |
+| [Selected Web API IDs](#existing-platform-findings)                              | Original project response and SAST findings pages for one full Git ref. Use the SDK to save a selection or [import it directly](#import-selected-semgrep-platform-sast-findings-with-the-sdk). |
+| [Whole Platform project](#collect-a-platform-project-and-branch)                 | All findings for one project, full ref, and product using a Web API token.                                                                                                                     |
 
 ## Quick start
 
-From the scanned checkout root, choose a saved report or run Semgrep in the same shell.
+Run the commands below from the scanned checkout root in the same shell.
 
 **Saved report.** Set the path to your Code report. For a `semgrep ci`
 artifact, check that the job scanned only Code. The policy and baseline

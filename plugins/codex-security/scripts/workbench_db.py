@@ -47,6 +47,7 @@ from finalize_scan_contract import (
     ContractError,
     FindingScope,
     RecoverableContractError,
+    _json_bytes,
     _prepare_scan_finalization,
     _require_scan_directory,
     _write_prepared_scan_finalization,
@@ -839,6 +840,7 @@ def start_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict
                     "target and scope. Rejoin that scan instead of starting another one."
                 )
         if workspace["default_mode"] == "deep":
+            deep_scan.resolve_deep_scan_setup(snapshot=workspace["deep_scan_config_json"])
             pending = deep_scan.concurrent_launch_confirmation(connection, confirmed)
             if pending:
                 if manages_transaction:
@@ -1087,12 +1089,16 @@ def scan_local_file_digest(scan_dir: Path, relative_path: str) -> str:
     return f"sha256:{digest.hexdigest()}"
 
 
-def published_manifest_digest(scan_dir: Path, manifest: dict[str, Any]) -> str:
-    """Return the canonical manifest digest or raise SystemExit if the published bytes differ."""
-    canonical = (json.dumps(manifest, allow_nan=False, indent=2, sort_keys=True) + "\n").encode()
-    expected = f"sha256:{hashlib.sha256(canonical).hexdigest()}"
-    actual = scan_local_file_digest(scan_dir, ARTIFACTS["manifest"])
-    if actual != expected:
+def published_manifest_digest(
+    scan_dir: Path, manifest: dict[str, Any], *, before_publish: bool = False
+) -> str:
+    expected = f"sha256:{hashlib.sha256(_json_bytes(manifest)).hexdigest()}"
+    if scan_local_file_digest(scan_dir, ARTIFACTS["manifest"]) != expected:
+        if before_publish:
+            raise RecoverableContractError(
+                "Sealed scan-manifest.json does not match the canonical manifest. "
+                "Restore the original sealed file or save a new scan draft before retrying."
+            )
         raise SystemExit("The sealed scan manifest changed while it was being published.")
     return expected
 
@@ -1237,7 +1243,6 @@ def complete_scan_locked(
         if (warning := scan_target_warning(scan)) is not None and warning not in warnings:
             warnings.append(warning)
 
-    add_warning()
     scan_dir = require_canonical_scan_directory(Path(scan["scan_dir"]))
     intent = saved_results.pending_budget_stop(
         _WORKBENCH_DB_CONTEXT, scan, scan_dir, restore=not prepare_only
@@ -1246,6 +1251,9 @@ def complete_scan_locked(
         if prepare_only:
             raise SystemExit("This scan already stopped at its cost limit.")
         cost_json, cost_stop = intent["cost"], intent["warning"]
+    if cost_stop is not None and cost_stop not in warnings:
+        warnings.append(cost_stop)
+    add_warning()
     completion_timestamp = now()
     current_manifest_path = artifact_path(scan_dir, ARTIFACTS["manifest"], required=False)
     current_manifest = None
@@ -1316,6 +1324,9 @@ def complete_scan_locked(
             )
         if intent is not None and prepared.manifest != json.loads(intent["seal"]):
             raise SystemExit("The pending cost-stop manifest changed after preparation.")
+        if prepared.was_sealed and scan["seal_manifest_digest"] is None:
+            # Finalization reuses a seal. Check it before writing any projections.
+            published_manifest_digest(scan_dir, prepared.manifest, before_publish=True)
         warnings.extend(warning for warning in prepared.warnings if warning not in warnings)
         add_warning()
         with connection:

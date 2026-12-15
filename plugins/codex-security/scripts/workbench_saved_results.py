@@ -22,13 +22,16 @@ from finalize_scan_contract import (
     ScanLocalIOError,
     _populate_unsealed_artifact_envelope,
     _populate_unsealed_manifest_envelope,
+    _prepare_derived_writeups,
     _prepare_scan_finalization,
     _read_saved_threat_model,
     _read_scan_local_json,
     _read_scan_local_json_bytes,
+    _read_sealed_scan,
     _recover_unsealed_coverage,
     _recover_unsealed_findings,
     _remove_scan_local_file_if_exists,
+    _require_hardening_portfolio_file,
     _validate_completion_binding,
     _validate_existing_seal,
     _write_prepared_scan_finalization,
@@ -179,12 +182,30 @@ def _saved_results_changed(db: Any, connection: Any, scan: Any) -> bool:
         retained_heads, pending_recovery = _retained_checkpoint_state(scan)
         if pending_recovery:
             return True
+        retained = _retained_source_state(frozen_sources).get("sources")
         published_sources = _source_digests(
-            manifest_scan.get(
-                "preservedSources", _retained_source_state(frozen_sources).get("sources", {})
-            ),
+            manifest_scan.get("preservedSources", retained or {}),
             "Published scan source digests are malformed.",
         )
+        try:
+            (scan_dir / db.ARTIFACTS["markdownReport"]).lstat()
+        except FileNotFoundError:
+            # A missing report can be rebuilt without new checkpoints. Recovery
+            # still requires every frozen input, even if a newer draft exists.
+            db.require_recorded_manifest_digest(scan, scan_dir)
+            sealed, findings, coverage, _ = _read_sealed_scan(scan_dir, None, "report recovery")
+            db.verify_manifest_binding(scan, sealed)
+            if coverage["mode"] != db.expected_coverage_mode(scan):
+                return False
+            _require_hardening_portfolio_file(scan_dir, sealed["scan"])
+            _prepare_derived_writeups(scan_dir, findings)
+            if published_sources and retained not in (None, published_sources):
+                return False
+            return all(
+                _read_saved_result(scan_dir, path, scan["id"], kind=paths.get(path))[1] == digest
+                for path, digest in (published_sources or retained or {}).items()
+            )
+
         published_heads = manifest_scan.get("preservedCheckpointHeads", retained_heads)
         if published_heads is None:
             published_heads = _frozen_checkpoint_heads(
@@ -227,7 +248,7 @@ def _saved_results_changed(db: Any, connection: Any, scan: Any) -> bool:
             except (ContractError, OSError, ValueError):
                 _restore_checkpoint_head(checkpoint_heads, published_heads, published_sources, path)
         return current_sources != published_sources or checkpoint_heads != published_heads
-    except (ContractError, OSError, SystemExit, ValueError):
+    except (OSError, RecursionError, SystemExit, ValueError):
         return False
 
 
@@ -1510,6 +1531,9 @@ def complete_budget_exhausted_scan(
         recipe = json.loads(scan["recipe_json"], parse_constant=db.reject_non_finite_json)
         if not isinstance(recipe, dict) or recipe.get("mode") != "deep":
             raise SystemExit("Budget-exhausted scan completion requires a Deep Scan launch recipe.")
+        # A pending stop already bound its measurement. Replay it like complete-scan.
+        if budget_stop_receipt(db, scan_id).exists():
+            return db.complete_scan_locked(connection, scan_id, None, cost_json)
         cost = json.loads(cost_json)
         measured = cost.get("cost", cost)
         limit = recipe.get("maxCostUsd")
@@ -1539,8 +1563,6 @@ def complete_budget_exhausted_scan(
         )
         db.deep_scan.require_deep_scan_ready_for_parent_completion(connection, scan)
         scan_dir = db.require_canonical_scan_directory(Path(scan["scan_dir"]))
-        if budget_stop_receipt(db, scan_id).exists():
-            return db.complete_scan_locked(connection, scan_id, None, cost_json)
         candidates = (
             []
             if run["manifest_path"] == str(scan_dir / "scan-manifest.json")
@@ -1553,13 +1575,6 @@ def complete_budget_exhausted_scan(
                 f"${measured['estimatedUsd']:.6g}; completed discovery was preserved."
             )
         _budget_exhausted_draft(db, scan, scan_dir, candidates, warning)
-        warnings = json.loads(scan["completion_warnings_json"])
-        if warning not in warnings:
-            connection.execute(
-                "UPDATE scans SET completion_warnings_json = ? WHERE id = ? AND status = 'running'",
-                (json.dumps([*warnings, warning]), scan_id),
-            )
-            connection.commit()
         return db.complete_scan_locked(connection, scan_id, None, cost_json, cost_stop=warning)
 
 
@@ -1581,15 +1596,15 @@ def _budget_exhausted_draft(
     if documents:
         manifest = documents["scan-manifest.json"]
         findings = documents["findings.json"]
+        if not isinstance(manifest.get("scan"), dict) or not isinstance(
+            findings.get("findings"), list
+        ):
+            raise SystemExit("Budget-exhausted scan contains an invalid canonical scan draft.")
         coverage = (
             db.read_json_object(db.artifact_path(scan_dir, "coverage.json", required=True))
             if uses_legacy_review(manifest["scan"])
             else review_state(manifest["scan"])
         )
-        if not isinstance(manifest.get("scan"), dict) or not isinstance(
-            findings.get("findings"), list
-        ):
-            raise SystemExit("Budget-exhausted scan contains an invalid canonical scan draft.")
         for key in ("surfaces", "explicitExclusions", "deferred"):
             if not isinstance(coverage.get(key), list):
                 raise SystemExit("Budget-exhausted scan contains invalid canonical coverage.")
