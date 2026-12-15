@@ -139,12 +139,11 @@ with `--auth chatgpt`. This also applies when you override the preset's
 endpoint or `env_key`. Requests use the account associated with that key.
 To use your ChatGPT sign-in, select the OpenAI provider instead.
 
-For a scan using a custom native provider, `auto` and `api-key` use the
-environment variable declared by `model_providers.<id>.env_key`, including
-when a Codex file profile selects that provider. Set that variable before
-starting the scan. To use `--auth chatgpt`, select a provider configured for
-account authentication. A custom provider that requires its own key cannot
-honor that combination.
+For custom native providers, `auto` and `api-key` use the variable named by
+`model_providers.<id>.env_key`, including in file profiles. With `auto`,
+`scan --dry-run --json` can list an unset variable in `authentication.source`.
+Add `--auth api-key` to require a nonblank value. Only the provider can verify the key.
+Use `--auth chatgpt` only with providers that support account authentication.
 
 If a custom provider sets `requires_openai_auth = false` and declares neither
 an `env_key` nor an authentication command, `auto` uses the native provider
@@ -345,7 +344,11 @@ args = ["read", "op://Private/OrcaRouter/credential"]
 
 This profile was tested up to the outgoing Responses request using a local service.
 
-For other providers, set their key and select a model the provider supports:
+Use a service authorized to receive your code that supports streaming and namespaced tools.
+Adapt the [API Route profile](#runtime-configuration-and-worker-limits). Set `model` and `base_url`.
+Match `model_provider` to the table ID so the scan uses the key you export for `env_key`.
+
+For the built-in presets, set the provider key and choose a supported model.
 
 ```bash
 export OPENROUTER_API_KEY="<your-openrouter-api-key>"
@@ -1409,9 +1412,10 @@ resume and rerun do not depend on later changes to legacy defaults.
 
 Scans use an isolated Codex configuration. The default model and effort are
 `gpt-5.6-sol` and `xhigh`. The [patch step](#choose-a-patch-model) can use a
-different model. Multi-agent v2 allows nine concurrent threads: the
-parent and up to eight delegated workers. That limit is separate from Deep Scan
-and bulk worker counts.
+different model. Local Standard scans default to nine concurrent threads,
+including the parent. Check `configuredParentSessionThreadLimit` in
+`scan --dry-run --json` to see the ceiling after profile and CLI overrides.
+A limit of one prevents delegation. Deep Scan and bulk worker counts are separate.
 
 ```bash
 codex-security scan . --model gpt-6.1-sol --effort high \
@@ -1458,17 +1462,18 @@ To select a Codex file profile, put its settings in
 `CODEX_HOME` is unset), then run:
 
 ```bash
-npx @openai/codex-security scan . --codex "profile='review'"
+codex-security scan . --codex "profile='review'" --dry-run --json
 ```
+
+Check `modelProvider`, `model` and `authentication.source` before removing `--dry-run`.
+If the file is missing, even `--auth api-key` can succeed with the default provider.
 
 In the SDK, set `codexOverrides: { profile: "review" }`. In a project config,
 set `codex.profile: review`. The profile file uses top-level Codex TOML keys.
 Its settings override scanner defaults. Explicit scan settings take precedence.
 Relative file paths, including `model_instructions_file`, resolve from the
 profile directory. Saved launches retain the profile name and reload its settings.
-Include custom provider definitions in the file so the scan
-can use them from its isolated Codex home. An absent file contributes no
-settings. Existing inline `profiles` tables still work.
+Include custom provider definitions for the isolated Codex home. Inline `profiles` tables still work.
 
 For API Route, set `API_ROUTE_API_KEY` in the scan environment and put the
 following settings in `review.config.toml`. Replace `<model-id>` with a model
@@ -3666,7 +3671,8 @@ A temporary installation such as an `npx` cache may be removed.
 
 To update an earlier registration, run `mcp add` again with the same scope and
 client selection. Repeat this if the runtime or CLI moves. Review any custom
-settings on that server entry before replacing it. For Codex, an unchanged
+settings on that server entry before replacing it. Codex and Amp settings
+files must be valid UTF-8. For Codex, an unchanged
 launcher leaves the file untouched. A new launcher keeps enablement, tool
 preferences, and timeouts. Reapply any environment or HTTP settings the new
 launcher needs. Writing the updated TOML can remove comments and reformat
