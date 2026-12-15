@@ -209,7 +209,7 @@ export async function cli(
   const name = basename(process.argv[1]!);
   try {
     await run(
-      `Usage: node ${name} --asset-id UUID --repository-url HTTPS_URL --output FILE ${options}`,
+      `Usage: node ${name} --asset-id UUID --repository-url HTTPS_URL --output FILE ${options}\nUse the HTTPS clone URL verified for this asset. The selection JSON file must not already exist.`,
     );
   } catch (error) {
     // Node fetch reports connection failures in the cause.
@@ -238,7 +238,11 @@ if (import.meta.main ?? import.meta.filename === process.argv[1])
         allowPositionals: true,
         tokens: true,
       });
-      if (values.help) return console.log(usage);
+      if (values.help)
+        return console.log(
+          usage +
+            "\nRead an asset inventory and one or more findings CSV chunks.\nMap repository-relative paths with --path-column and one-based lines with --line-column. Positive lines require a path. Use 0 for an unspecified line.",
+        );
       const { "asset-id": id, "repository-url": url, output, assets } = values;
       if (!id || !url || !output || !assets || !values.findings)
         throw new Error(usage);
