@@ -236,9 +236,13 @@ test(
   "directory snapshots retain POSIX names before and after git init",
   { skip: process.platform !== "linux" },
   async (t) => {
-    const { directoryContentDigest, worktreeContentDigest } =
-      await importSource("src/workbench/checkout-digest.ts");
-    const { targetPath, git } = await createRepositoryHistory(t);
+    const { directoryContentDigest } = await importSource(
+      "src/workbench/checkout-digest.ts",
+    );
+    const { targetPath, git, start, openDatabase } =
+      await createRepositoryHistory(t);
+    const scanId = await start(targetPath);
+    const db = openDatabase();
     const repo = join(targetPath, "nested");
     await mkdir(repo);
     const name = Buffer.concat([Buffer.from("/a"), Buffer.of(0xff)]);
@@ -260,13 +264,26 @@ test(
       Buffer.of(0xfe),
     ]);
     await rename(repo, nested);
-    const digest = () => worktreeContentDigest("/usr/bin/git", targetPath, ".");
-    const before = await digest();
-    assert.ok(before);
-    await writeFile(Buffer.concat([nested, name]), "y");
-    const after = await digest();
-    assert.ok(after);
-    assert.notEqual(after, before);
+    const sibling = Buffer.concat([Buffer.from(targetPath), name]);
+    await writeFile(sibling, "before");
+    const attempt = await review(
+      db,
+      scanId,
+      "--- /dev/null\n+++ b/added\n@@ -0,0 +1 @@\n+new\n",
+    );
+    await writeFile(join(targetPath, "added"), "new\n");
+    assert.equal(
+      await appliedDigest(db, scanId, attempt),
+      (await snapshot(db, scanId))?.digest,
+    );
+    for (const file of [sibling, Buffer.concat([nested, name])]) {
+      await writeFile(file, "y");
+      await assert.rejects(
+        appliedDigest(db, scanId, attempt),
+        /outside the reviewed patch/,
+      );
+      await writeFile(sibling, "before");
+    }
   },
 );
 
