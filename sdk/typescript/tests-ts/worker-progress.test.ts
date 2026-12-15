@@ -151,6 +151,19 @@ test("ignores command output inside indented and nested Markdown fences", () => 
   ]);
 });
 
+test("keeps live markers after inline code delimited by triple backticks", () => {
+  const event = message(
+    ["```example with `ticks```", progress(2), dispatch(2)].join("\n"),
+  );
+  expect(scanProgressUpdatesFromEvent(event)).toEqual([
+    { phase: "discovery", filesCompleted: 2, filesTotal: 2 },
+  ]);
+  expect(workerStatusFromEvent(event)).toMatchObject({
+    kind: "dispatch",
+    started: 2,
+  });
+});
+
 test("reports only the live progress and dispatch after a tilde-fenced example", () => {
   const event = message(
     [
