@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readdirSync, rmdirSync } from "node:fs";
+import { userInfo } from "node:os";
 import { isDeepStrictEqual } from "node:util";
 import { join, sep, toNamespacedPath } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -64,6 +65,8 @@ function identities(paths: string[]) {
   const before = paths.map(directoryIdentity);
   if (sep !== "\\" || !paths.length) return before;
   const cwd = join(process.env.SystemRoot!, "System32/WindowsPowerShell/v1.0");
+  // PowerShell 5.1 resolves Documents and LocalAppData at startup.
+  const profile = userInfo().homedir;
   const result = execFileSync(
     join(cwd, "powershell.exe"),
     [
@@ -78,6 +81,10 @@ function identities(paths: string[]) {
       encoding: "utf8",
       env: {
         SystemRoot: process.env.SystemRoot,
+        WINDIR: process.env.SystemRoot,
+        USERPROFILE: profile,
+        LOCALAPPDATA: join(profile, "AppData", "Local"),
+        PSModuleAnalysisCachePath: "NUL",
         TEMP: process.env.TEMP,
         TMP: process.env.TMP,
         PSModulePath: join(cwd, "Modules"),
