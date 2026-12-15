@@ -197,7 +197,10 @@ async function readDeepScanDocument(
   signal?: AbortSignal,
 ): Promise<TomlTable> {
   try {
-    return parseToml(await readFile(source, { encoding: "utf8", signal }));
+    const bytes = await readFile(source, { signal });
+    return parseToml(
+      new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes),
+    );
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
       throw new CodexSecurityError(
