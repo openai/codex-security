@@ -167,8 +167,10 @@ for (const restart of [false, true])
       await appendFile(rollout, terminal.slice(32));
       const answer = await server.rpc.waitForResponse(id);
       assert.ok(toolError(answer).includes(refusal));
+      assert.ok(toolError(answer).includes(scanId));
       const joined = await server.call(startTool, { scanId });
       assert.ok(toolError(joined).includes(refusal));
+      assert.ok(toolError(joined).includes(scanId));
       const state = await fixture.deep(scanId);
       assert.equal(state.status, "failed");
       assert.equal(state.error, refusal);
@@ -764,6 +766,11 @@ lifecycle(
     );
     assert.equal(completion, undefined);
 
+    const invalid = await server.call(startTool, {
+      scanId,
+      returnScanIdEarly: true,
+    });
+    assert.match(toolError(invalid), /omit .*returnScanIdEarly/);
     const wrong = await server.call(
       startTool,
       { scanId },
@@ -773,6 +780,7 @@ lifecycle(
       toolError(wrong),
       /owned by another continuation|owning Codex thread/,
     );
+    assert.equal(wrong.result.structuredContent, undefined);
     await waitFor(
       "publication without a waiter",
       async () => (await fixture.scan(scanId)).reportAvailable,

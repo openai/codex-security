@@ -583,10 +583,12 @@ export function createCodexSecurityServer(): McpServer {
   );
   const deepScanCoordinators = new DeepScanCoordinatorRegistry();
   const deepScanHost = new AbortController();
+  type DeepScanCompletion = Promise<ReturnType<typeof deepScanTerminalResult>>;
   const deepScanCompletions = new WeakMap<
     DeepScanCoordinator,
-    Promise<ReturnType<typeof deepScanTerminalResult>>
+    DeepScanCompletion
   >();
+  const deepScanPublications = new Map<string, DeepScanCompletion>();
   // Serialize start-or-join so a scan creates only one coordinator.
   const deepScanStartLock = new AsyncLock();
   const deepScanStore = new WorkbenchDeepScanStore(runWorkbench);
@@ -1039,7 +1041,7 @@ export function createCodexSecurityServer(): McpServer {
     {
       title: "Start or Join Codex Security Deep Scan",
       description:
-        "Run or rejoin repeated Standard security scans and return their findings grouped by matching issue. Pass scanId and its handoffClaimToken to resume, or targetPath to start headlessly. The coordinator finalizes the parent even if this caller detaches. For an SDK-registered scan it returns the aggregate to the SDK for finalization. Follow the returned instructions for the authoritative scanId, scanDir, and manifestPath.",
+        "Run or rejoin repeated Standard security scans and return their findings grouped by matching issue. Start with targetPath, or rejoin with scanId and any issued handoffClaimToken. The coordinator finalizes the parent even if this caller detaches. For an SDK-registered scan it returns the aggregate to the SDK for finalization. Follow the returned instructions for the authoritative scanId, scanDir, and manifestPath.",
       inputSchema: startDeepScanSchema,
       annotations: writingAnnotations,
       _meta: modelActionMeta,
@@ -1102,9 +1104,7 @@ export function createCodexSecurityServer(): McpServer {
       } catch (error: unknown) {
         return toolErrorResult(deepScanInvocationFailureMessage(error));
       }
-      const completeDeepScan = async (run: DeepScanRunState) => {
-        if (run.status !== "succeeded" || run.sdkOwnsCompletion)
-          return deepScanTerminalResult(run);
+      const publishDeepScan = async (run: DeepScanRunState) => {
         try {
           const completion = await workbench("complete-scan", {
             scanId: run.scanId,
@@ -1150,6 +1150,22 @@ export function createCodexSecurityServer(): McpServer {
           );
         }
       };
+      const completeDeepScan = async (run: DeepScanRunState) => {
+        if (run.status !== "succeeded" || run.sdkOwnsCompletion)
+          return deepScanTerminalResult(run);
+        // Discovery leaves the registry before publication finishes. A rejoin
+        // by ID during that window must not seal or validate the same run twice.
+        const key = `${run.scanId}:${run.coordinatorGeneration}`;
+        const pending = deepScanPublications.get(key);
+        if (pending) return pending;
+        const result = publishDeepScan(run);
+        deepScanPublications.set(key, result);
+        try {
+          return await result;
+        } finally {
+          deepScanPublications.delete(key);
+        }
+      };
       let registeredScanId: string | undefined;
       const preparing = deepScanStartLock.run(async () => {
         const begun = await deepScanStore.begin({
@@ -1187,9 +1203,7 @@ export function createCodexSecurityServer(): McpServer {
             },
           };
         }
-        const completion: {
-          result?: Promise<ReturnType<typeof deepScanTerminalResult>>;
-        } = {};
+        const completion: { result?: DeepScanCompletion } = {};
         const onStart = (coordinator: DeepScanCoordinator) => {
           completion.result = deepScanCompletions.get(coordinator);
           if (!completion.result) {
@@ -1197,7 +1211,8 @@ export function createCodexSecurityServer(): McpServer {
             // Completion belongs to the coordinator, not an abortable RPC waiter.
             completion.result = coordinator
               .settled()
-              .then(completeDeepScan, (error) =>
+              .then(completeDeepScan)
+              .catch((error) =>
                 deepScanErrorResult(
                   deepScanInvocationFailureMessage(error),
                   begun.scanId,
@@ -1275,7 +1290,7 @@ export function createCodexSecurityServer(): McpServer {
             ),
           );
         }
-        // A canceled waiter or a transport size error never delivers the scan ID.
+        // Only delivery of a completed report acknowledges the target request.
         const transport = server.server.transport;
         if (
           !handoffClaimToken &&
@@ -2601,9 +2616,9 @@ function deepScanInvocationFailureMessage(error: unknown): string {
 
 function deepScanFailureMessage(run: DeepScanRunState): string {
   return [
-    `${run.error ?? `Deep Scan ${run.scanId} ${run.status}.`}${
-      run.manifestPath ? ` Failure manifest: ${run.manifestPath}.` : ""
-    }`,
+    `Deep Scan ${run.scanId} ${run.status}.`,
+    ...(run.error ? [run.error] : []),
+    ...(run.manifestPath ? [`Failure manifest: ${run.manifestPath}.`] : []),
     "This is a terminal failure of this logical Deep Scan; no successful discovery manifest was returned.",
     "Stop further scanning and surface this exact stable MCP failure. Read the existing scan context to report saved findings and pending candidates separately, with the reason execution stopped.",
     "Do not call start_codex_security_deep_scan again in this response.",
