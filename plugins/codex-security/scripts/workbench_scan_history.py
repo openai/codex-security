@@ -1782,21 +1782,21 @@ def scan_covers_path(
     if any(
         isinstance(exclusion, dict)
         and isinstance(exclusion.get("pattern"), str)
-        and _path_matches(path, exclusion["pattern"])
+        and _path_within(path, exclusion["pattern"], glob=True)
         for exclusion in exclusions
     ):
         return False
     return True
 
 
-def _path_within(path: str, scope: str) -> bool:
+def _path_within(path: str, scope: str, *, glob: bool = False) -> bool:
     candidate = PurePosixPath(path)
     parent = PurePosixPath(scope)
-    return parent == PurePosixPath(".") or candidate == parent or parent in candidate.parents
-
-
-def _path_matches(path: str, pattern: str) -> bool:
-    return _path_within(path, pattern) or fnmatch.fnmatchcase(path, pattern)
+    return (
+        parent == PurePosixPath(".")
+        or candidate.is_relative_to(parent)
+        or (glob and fnmatch.fnmatchcase(str(candidate), str(parent)))
+    )
 
 
 if __name__ == "__main__":
