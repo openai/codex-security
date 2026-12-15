@@ -804,6 +804,7 @@ def start_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict
             target_identity,
             [scope],
             diff_target=diff_target,
+            plugin_deep=workspace["default_mode"] == "deep",
         )
         target_root = scan_target_root(args.scan_root, target)
         require_working_tree_unchanged(target, diff_target)
@@ -916,6 +917,7 @@ def _start_prompt_driven_scan(
         target_identity,
         [scope],
         diff_target=diff_target,
+        plugin_deep=args.mode == "deep",
     )
     target_root = scan_target_root(args.scan_root, target)
 

@@ -707,32 +707,40 @@ def remediation_checkout_snapshot(
 
 def require_scan_target_unchanged(scan: sqlite3.Row) -> None:
     head_changed_message = "Repository HEAD changed. Run a new scan before validating its findings."
-    committed = scan["diff_target_kind"] in {"commit", "range"}
-    if committed or (
-        scan["diff_target_kind"] != "working_tree"
+    if (
+        scan["diff_target_kind"] not in {"working_tree", "commit", "range"}
         and scan["target_snapshot_digest"] is None
         and scan["mode"] != "diff"
         and scan["target_revision"] != "unversioned"
     ):
+        # Legacy Git records bind only the revision, not working-tree contents.
         with checked_scan_target(scan) as target:
             if git_revision(target) != scan["target_revision"]:
                 raise SystemExit(head_changed_message)
             require_clean_submodule_worktrees(target)
-            if not committed:
-                # Legacy Git records bind only the revision.
-                return
-            # A committed diff needs a full, clean checkout rather than a byte snapshot.
-            current_digest = _git_content_digest(*git_worktree_context(target), committed=True)
-            expected_digest = clean_worktree_content_digest()
+        return
+    if scan["diff_target_kind"] == "working_tree":
+        expected_digest = scan["diff_content_digest"]
+    elif scan["diff_target_kind"] in {"commit", "range"}:
+        expected_digest = clean_worktree_content_digest()
     else:
-        expected_digest = (
-            scan["diff_content_digest"]
-            if scan["diff_target_kind"] == "working_tree"
-            else scan["target_snapshot_digest"]
-        )
-        _, current_digest = remediation_checkout_snapshot(
-            scan, expected_digest=expected_digest, head_changed_message=head_changed_message
-        )
+        expected_digest = scan["target_snapshot_digest"]
+    _, current_digest = remediation_checkout_snapshot(
+        scan, expected_digest=expected_digest, head_changed_message=head_changed_message
+    )
+    if scan["diff_target_kind"] in {"commit", "range"}:
+        target = Path(scan["target_path"])
+        tracked = git_bytes(target, "ls-files", "-v", "-z")
+        if tracked is None:
+            raise SystemExit("Could not inspect tracked files in the scan target.")
+        entries = tracked.split(b"\0")
+        if any(entry.startswith((b"S ", b"s ")) for entry in entries):
+            raise SystemExit(
+                "Committed-diff scans require a full repository checkout. "
+                "Sparse checkouts are not supported; materialize skipped tracked files and retry."
+            )
+        if any(entry.startswith(b"h ") for entry in entries):
+            verify_assumed_unchanged_files(target)
     if current_digest != expected_digest:
         raise SystemExit(
             "Scan target contents changed since the scan. "
@@ -798,11 +806,9 @@ def worktree_content_digest_for_context(
 def _git_content_digest(
     repository: Path,
     pathspec: str,
-    git_dir: Path | None = None,
-    work_tree: Path | None = None,
-    stable_display: bool = True,
-    *,
-    committed: bool = False,
+    git_dir: Path | None,
+    work_tree: Path | None,
+    stable_display: bool,
 ) -> str:
     digest = hashlib.sha256()
     update_digest_field(digest, b"format", b"codex-security-snapshot/v1")
@@ -863,12 +869,10 @@ def _git_content_digest(
         environment_overrides={"GIT_DIFF_OPTS": ""} if stable_display else None,
         stable_display=stable_display,
     )
-    entries = git_bytes(
+    untracked = git_bytes(
         repository,
         "--no-literal-pathspecs",
         "ls-files",
-        "-v",
-        "--cached",
         "--others",
         "--exclude-standard",
         "-z",
@@ -877,55 +881,42 @@ def _git_content_digest(
         git_dir=git_dir,
         work_tree=work_tree,
     )
-    if entries is None:
+    if untracked is None:
         raise SystemExit("Could not snapshot the selected working-tree changes.")
-    # Git diff can omit assume-unchanged and skip-worktree files. Bind their
-    # actual bytes (or absence in a sparse checkout), even if dirty at launch.
-    paths = sorted(e for e in entries.split(b"\0") if e[:2] in (b"? ", b"h ", b"S ", b"s "))
-    if committed:
-        if any(e[:1] in (b"S", b"s") for e in paths):
-            raise SystemExit(
-                "Committed-diff scans require a full repository checkout. "
-                "Sparse checkouts are not supported; materialize skipped tracked files and retry."
-            )
-        if any(e.startswith(b"h ") for e in paths):
-            verify_assumed_unchanged_files(repository / pathspec)
-        paths = [e for e in paths if e.startswith(b"? ")]
-    root = work_tree or repository
-    linked_prefixes: dict[str, bool] = {}
-    absent: str | None = None
-    for entry in paths:
-        raw_path = entry[2:]
+    for raw_path in sorted(path for path in untracked.split(b"\0") if path):
         relative_path = os.fsdecode(raw_path)
-        kind = "untracked" if entry.startswith(b"? ") else "hidden"
-        prefix = kind.encode() + b"-"
-        update_digest_field(digest, prefix + b"path", raw_path)
-        # Missing paths have no mode or content. Sparse trees can omit entire directories.
-        if kind == "hidden" and absent and relative_path.startswith(absent):
-            continue
+        path = (work_tree or repository) / relative_path
         try:
-            path = _directory_link_boundary(root, root / relative_path, linked_prefixes)
             metadata = path.lstat()
         except OSError as exc:
-            if kind == "hidden" and isinstance(exc, (FileNotFoundError, NotADirectoryError)):
-                absent = Path(exc.filename).relative_to(root).as_posix() + "/"
-                continue
-            raise SystemExit(f"Could not read {kind} file: {relative_path}") from exc
-        update_digest_field(digest, prefix + b"mode", str(stat.S_IMODE(metadata.st_mode)).encode())
-        if _is_directory_link(metadata):
-            update_digest_field(digest, prefix + b"kind", b"symlink")
-            update_digest_field(digest, prefix + b"content", os.fsencode(os.readlink(path)))
+            raise SystemExit(f"Could not read untracked file: {relative_path}") from exc
+        update_digest_field(digest, b"untracked-path", raw_path)
+        update_digest_field(
+            digest,
+            b"untracked-mode",
+            str(stat.S_IMODE(metadata.st_mode)).encode(),
+        )
+        if stat.S_ISLNK(metadata.st_mode):
+            update_digest_field(digest, b"untracked-kind", b"symlink")
+            update_digest_field(
+                digest,
+                b"untracked-content",
+                os.fsencode(os.readlink(path)),
+            )
         elif stat.S_ISDIR(metadata.st_mode):
-            update_digest_field(digest, prefix + b"kind", b"directory")
-            contents = directory_content_digest(path.resolve())
-            update_digest_field(digest, prefix + b"content", contents.encode())
+            update_digest_field(digest, b"untracked-kind", b"directory")
+            update_digest_field(
+                digest,
+                b"untracked-content",
+                directory_content_digest(path.resolve()).encode(),
+            )
         elif stat.S_ISREG(metadata.st_mode):
             try:
-                _update_regular_file_digest(digest, path, prefix=prefix)
+                _update_regular_file_digest(digest, path, prefix=b"untracked-")
             except OSError as exc:
-                raise SystemExit(f"Could not read {kind} file: {relative_path}") from exc
+                raise SystemExit(f"Could not read untracked file: {relative_path}") from exc
         else:
-            raise SystemExit(f"Unsupported {kind} file type: {relative_path}")
+            raise SystemExit(f"Unsupported untracked file type: {relative_path}")
     return f"codex-security-snapshot/v1:sha256:{digest.hexdigest()}"
 
 

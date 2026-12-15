@@ -2098,24 +2098,23 @@ def test_quota_resume_preserves_sparse_checkout_and_index(tmp_path, rules):
 
 
 @pytest.mark.cross_platform
-@pytest.mark.parametrize("flag", [None, "assume-unchanged", "skip-worktree"])
-def test_changed_target_blocks_quota_resume_and_still_allows_cancel(tmp_path, flag):
+@pytest.mark.parametrize("versioned", [False, True])
+def test_changed_target_blocks_quota_resume_and_still_allows_cancel(tmp_path, versioned):
     target = tmp_path / "target"
-    if flag:
+    if versioned:
         initialize_git_repository(target)
+        (target / ".git/info/attributes").write_text("README.md filter=fixture\n")
+        git_in(target, "config", "filter.fixture.clean", "git show HEAD:README.md")
     deep = start_target_scan(tmp_path)
     paused = deep.pause_for_quota()
-    if flag:
-        git_in(target, "update-index", f"--{flag}", "README.md")
     (target / "README.md").write_text("changed while paused\n")
     reject("changed", deep.resume)
-    if flag:
-        # A legacy snapshot still cannot attest to the original bytes after flags are cleared.
-        git_in(target, "update-index", f"--no-{flag}", "README.md")
+    if versioned:
+        git_in(target, "diff", "--exit-code")  # The clean filter hides the edit.
         git_in(target, "restore", "README.md")
         with deep.db() as db:
             db.execute("UPDATE scans SET source_scopes_json = '{}' WHERE id = ?", (deep.id,))
-        reject("Start a new scan", deep.resume)
+        reject("Cancel the paused scan", deep.resume)
     assert deep.read() == paused
     deep.command("cancel-scan", "--thread-id", "thread-deep-scan")
     assert deep.read()["status"] == "canceled"
@@ -2145,7 +2144,7 @@ def test_quota_resume_compares_hidden_files_with_the_scanned_contents(tmp_path, 
 
 
 @pytest.mark.cross_platform
-def test_quota_resume_rejects_unverified_submodules(tmp_path):
+def test_quota_resume_compares_submodule_contents(tmp_path):
     target = tmp_path / "target"
     initialize_git_repository(target)
     child = target / "child"
@@ -2156,13 +2155,18 @@ def test_quota_resume_rejects_unverified_submodules(tmp_path):
     deep = start_target_scan(tmp_path)
     paused = deep.pause_for_quota()
     (child / "README.md").write_text("changed")
-    reject("submodule", deep.resume)
+    reject("contents changed", deep.resume)
     child.rename(tmp_path / "saved")
     child.mkdir()
-    reject("submodule", deep.resume)
+    reject("contents changed", deep.resume)
     git_in(target, "update-index", "--force-remove", "child")
     reject("contents changed", deep.resume)
     assert deep.read() == paused
+    git_in(target, "reset", "HEAD", "child")
+    child.rmdir()
+    (tmp_path / "saved").rename(child)
+    git_in(child, "restore", "README.md")
+    assert deep.resume()["coordinatorDisposition"] == "adopted"
 
 
 @pytest.mark.parametrize("during_wait", ["new_pause", "edit"])

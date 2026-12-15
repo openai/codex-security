@@ -19,6 +19,7 @@ from unicodedata import normalize
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from workbench_target import (
     clean_worktree_content_digest,
+    directory_content_digest,
     git_changed_paths,
     git_command,
     git_worktree_context,
@@ -251,6 +252,7 @@ def capture_source_scopes(
     paths: list[str],
     *,
     diff_target: dict[str, str] | None = None,
+    plugin_deep: bool = False,
 ) -> dict[str, Any]:
     """Bind requested paths to the local Git objects that may supply excerpts later.
 
@@ -277,8 +279,12 @@ def capture_source_scopes(
         if local:
             # HEAD cannot represent the uncommitted bytes reviewed by a working-tree scan.
             return result
-    if snapshot is not None and revision != "unversioned":
-        result["snapshotIncludesHiddenPaths"] = True
+    if plugin_deep and revision != "unversioned":
+        # Git patches can omit filtered bytes, hidden files and submodule contents.
+        try:
+            result["deepScanGitInventory"] = directory_content_digest(target)
+        except (OSError, SystemExit):
+            pass  # Unreadable files disable quota recovery, never the initial scan.
     if revision == "unversioned" or (
         snapshot is not None and snapshot != clean_worktree_content_digest()
     ):

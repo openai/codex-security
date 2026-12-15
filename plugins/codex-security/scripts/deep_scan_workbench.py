@@ -861,6 +861,7 @@ def begin_deep_scan_for_target(
     target_metadata = target.stat()
     target_identity = dependencies().scan_target_identity(target, None, metadata=target_metadata)
     revision, target_snapshot_digest, target_device, target_inode = target_identity
+    source_scopes = capture_source_scopes(target, target_identity, [scope], plugin_deep=True)
     connection.execute("BEGIN IMMEDIATE")
     with connection:
         existing = existing_deep_scan_for_target(connection, thread_id, target_path, scope)
@@ -889,7 +890,9 @@ def begin_deep_scan_for_target(
             target_device,
             target_inode,
         )
-        if terminal is not None:
+        if terminal is not None and source_scopes == json.loads(
+            terminal["source_scopes_json"] or "{}"
+        ):
             require_scan_checkout_owner(connection, terminal)
             connection.commit()
             return deep_scan_result(
@@ -903,11 +906,6 @@ def begin_deep_scan_for_target(
         pending = concurrent_launch_confirmation(connection, args.confirmed_concurrent_scan_id)
         if pending:
             return pending
-        source_scopes = capture_source_scopes(
-            target,
-            (revision, target_snapshot_digest, target_device, target_inode),
-            [scope],
-        )
         configuration = resolve_deep_scan_setup(project_json=args.deep_scan_project_json)
         config = configuration["settings"]
         workflow_version = optional_text(args.workflow_version, maximum=256)
@@ -1111,7 +1109,6 @@ def claim_deep_scan_coordinator_locked(
                 generation = args.coordinator_generation
                 disposition = "claimed"
             elif coordinator_lease_is_live(connection, run, scan, timestamp):
-                connection.commit()
                 return {
                     **deep_scan_result(connection, scan_id),
                     "coordinatorDisposition": "observing",
@@ -1123,11 +1120,7 @@ def claim_deep_scan_coordinator_locked(
         if disposition == "adopted":
             recover_expired_coordinator(connection, run, timestamp)
         connection.execute(
-            """
-            UPDATE deep_scan_runs
-            SET coordinator_generation = ?, updated_at = ?
-            WHERE scan_id = ? AND status = 'running'
-            """,
+            "UPDATE deep_scan_runs SET coordinator_generation = ?, updated_at = ? WHERE scan_id = ?",
             (generation, timestamp, scan_id),
         )
         return {
