@@ -1105,23 +1105,20 @@ def _validate_finding_locations(finding: dict[str, Any], context: str) -> None:
     locations = _require_list(finding, "locations", context)
     if not locations:
         raise ContractError(f"{context}.locations: expected at least one location")
-    for index, location in enumerate(locations):
-        if not isinstance(location, dict):
-            raise ContractError(f"{context}.locations[{index}]: expected an object")
-        _validate_location(location, f"{context}.locations[{index}]")
-
-
-def _validate_location(location: dict[str, Any], context: str) -> None:
-    _require_safe_relative_path(location.get("path"), f"{context}.path")
-    start = location.get("startLine")
-    end = location.get("endLine", start)
-    if not isinstance(start, int) or isinstance(start, bool) or start < 1:
-        raise ContractError(f"{context}.startLine: expected a positive integer")
-    if not isinstance(end, int) or isinstance(end, bool) or end < start:
-        raise ContractError(f"{context}.endLine: expected an integer >= startLine")
-    role = location.get("role")
-    if role is not None and (not isinstance(role, str) or not role):
-        raise ContractError(f"{context}.role: expected a non-empty string")
+    for index, loc in enumerate(locations):
+        key = f"{context}.locations[{index}]"
+        if not isinstance(loc, dict):
+            raise ContractError(f"{key}: expected an object")
+        _require_safe_relative_path(loc.get("path"), f"{key}.path")
+        start = loc.get("startLine")
+        end = loc.get("endLine", start)
+        if type(start) is not int or start < 1:
+            raise ContractError(f"{key}.startLine: expected a positive integer")
+        if type(end) is not int or end < start:
+            raise ContractError(f"{key}.endLine: expected an integer >= startLine")
+        role = loc.get("role")
+        if role is not None and (not isinstance(role, str) or not role):
+            raise ContractError(f"{key}.role: expected a non-empty string")
 
 
 def _derived_finding_identity_rows(
