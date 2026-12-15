@@ -287,14 +287,16 @@ test(
     const db = openDatabase();
     const { exec } = DatabaseSync.prototype;
     db.exec("BEGIN IMMEDIATE");
+    let locked = true;
     // Hand off the writer lock exactly when launch first asks for it.
     t.mock.method(
       DatabaseSync.prototype,
       "exec",
       function (this: DatabaseSync, sql: string) {
-        if (sql === "BEGIN IMMEDIATE" && db.isTransaction) {
+        if (sql === "BEGIN IMMEDIATE" && locked) {
           writeFileSync(file, "changed");
           exec.call(db, "COMMIT");
+          locked = false;
         }
         return exec.call(this, sql);
       },
