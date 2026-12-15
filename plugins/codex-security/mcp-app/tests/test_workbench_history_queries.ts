@@ -791,3 +791,17 @@ test("opening history repairs indexes for both target ownership keys", async (t)
   for (const key of ["target_id", "target_path"])
     assert.ok(plan.includes(key + "=?"), plan);
 });
+
+test("scan activity ignores invalid dates and preserves fractional seconds before pagination", async (t) => {
+  const { scans, db } = await history(t);
+  db.exec(`UPDATE scans SET updated_at='2026-02-29T00:00:00.123456Z';
+    UPDATE scan_progress SET updated_at='2026-02-28T23:59:59.123Z'`);
+  const newest = "2026-02-28T23:59:59.1230000001Z";
+  db.prepare("UPDATE scan_progress SET updated_at=? WHERE scan_id=?").run(
+    newest,
+    ids[2],
+  );
+  const [scan] = (await scans({ limit: 1 })).scans;
+  assert.equal(scan.scanId, ids[2]);
+  assert.equal(scan.updatedAt, newest);
+});

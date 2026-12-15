@@ -1,9 +1,8 @@
-import { invalidUtf8Offsets } from "./utf8.js";
-import { isUtf8 } from "node:buffer";
+import { decodeUtf8 } from "./utf8";
 import { hash } from "node:crypto";
 import { hasRequiredFindingText as nonempty } from "../contract-values";
 import { isRecord } from "../record";
-import { jsonFloat, parseJsonNumbers } from "./json";
+import { parseJsonNumbers } from "./json";
 
 type Item = Record<string, unknown>;
 type Named = Item & { id: string };
@@ -534,42 +533,30 @@ function* connectorWarnings(graph: Graph): Generator<string> {
   }
 }
 
-function strictText(bytes: Buffer) {
-  if (!isUtf8(bytes)) {
-    for (const index of invalidUtf8Offsets(bytes))
-      fail(
-        `Invalid UTF-8 byte 0x${bytes[index]!.toString(16)} in position ${index}`,
-      );
-  }
-  return bytes.toString("utf8");
-}
-
-// The explorer preserves insertion order and printable Unicode.
-// Integer tokens are bigints, so 1, 1.0 and large integers stay distinct.
-function modelJson(value: unknown): string {
-  if (Array.isArray(value)) return "[" + value.map(modelJson).join(", ") + "]";
-  if (isRecord(value)) {
-    const fields = Object.entries(value).map(
-      ([key, item]) => modelJson(key) + ": " + modelJson(item),
-    );
-    return "{" + fields.join(", ") + "}";
-  }
-  if (typeof value === "string" && !value.isWellFormed())
-    fail("UTF-8 cannot encode an unpaired surrogate");
-  if (typeof value === "bigint") return String(value);
-  if (typeof value !== "number") return JSON.stringify(value);
-  if (!Number.isFinite(value))
-    fail("Out of range float values are not JSON compliant");
-  return jsonFloat(value);
+// Drop overwritten keys before sharing a model, but retain original number tokens.
+function embeddedModel(source: string) {
+  const { rawJSON } = JSON as typeof JSON & { rawJSON(token: string): unknown };
+  return JSON.stringify(
+    JSON.parse(source, (key, value: unknown, context?: { source: string }) => {
+      if (
+        !key.isWellFormed() ||
+        (typeof value === "string" && !value.isWellFormed())
+      )
+        fail("UTF-8 cannot encode an unpaired surrogate");
+      if (typeof value !== "number") return value;
+      if (!Number.isFinite(value)) fail("Non-finite number in explorer model");
+      return rawJSON(context!.source);
+    }),
+  );
 }
 
 export function prepareExplorer(modelBytes: Buffer, bytes: Buffer) {
-  const source = strictText(modelBytes).replace(/^\ufeff/, "");
+  const source = decodeUtf8(modelBytes).replace(/^\ufeff/, "");
   // Distinguish integer step and line numbers from decimal or exponent tokens (even 1.0).
   const model = parseJsonNumbers(source, (value, token) => {
     return /^-?\d+$/.test(token) ? BigInt(token) : value;
   });
-  const assessment = strictText(bytes);
+  const assessment = decodeUtf8(bytes);
   if (!isRecord(model)) fail("model must be an object");
   const graph = readGraph(model);
   readRoles(graph, "participants", model.participants);
@@ -586,7 +573,7 @@ export function prepareExplorer(modelBytes: Buffer, bytes: Buffer) {
   )
     fail("Assessment SHA256 mismatch");
   return {
-    modelJson: modelJson(model),
+    modelJson: embeddedModel(source),
     assessment,
     nodeCount: graph.nodes.size,
     scenarioCount: graph.scenarios.length,

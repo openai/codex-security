@@ -415,7 +415,7 @@ export function resolveSecurityMdCommand(
       mkdirSync(parentDirectory(output), { recursive: true });
       writeFileSync(
         output,
-        windows ? guidance.replace(/\n/g, "\r\n") : guidance,
+        windows ? guidance.replace(/\r?\n/g, "\r\n") : guidance,
       );
     }
   } catch (error) {

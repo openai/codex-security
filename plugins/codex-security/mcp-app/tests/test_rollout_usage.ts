@@ -31,6 +31,33 @@ const fork = event("session_meta", {
 });
 const task = (turn_id: string, type = "task_started", time = start) =>
   event("event_msg", { type, turn_id }, time);
+
+test("replayed receipts leave later counter-only turns unchanged", async () => {
+  async function* events(replay: boolean) {
+    yield Buffer.from(meta);
+    yield Buffer.from(task("A"));
+    yield Buffer.from(counter(usage(10, 3, 0)));
+    yield Buffer.from(receipt("A"));
+    yield Buffer.from(task("A", "task_complete"));
+    yield Buffer.from(task("B"));
+    if (replay) yield Buffer.from(receipt("A"));
+    yield Buffer.from(
+      counter({ ...usage(40, 3, 0), output_tokens: 4, total_tokens: 44 }),
+    );
+    yield Buffer.from(task("B", "task_complete"));
+  }
+  const options = {
+    threadId: owner,
+    startedAt: timestamp(start),
+    isScanOwner: true,
+    resumeOwner: false,
+  };
+  const baseline = await readRolloutUsage(events(false), options);
+  assert.equal(baseline.tokens.totalTokens, 44);
+  assert.equal(baseline.warnings.size, 0);
+  assert.deepEqual(await readRolloutUsage(events(true), options), baseline);
+});
+
 function usage(
   input_tokens: number,
   cached_input_tokens?: number,

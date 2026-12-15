@@ -12,7 +12,7 @@ function hasIdentity(value: unknown): value is string {
   return typeof value === "string" && value.trim() !== "";
 }
 
-function csvCandidateId(finding: Finding): string {
+export function csvCandidateId(finding: Finding): string {
   const values = [
     ...explicitCandidateIds(finding),
     finding.extensions?.reportId,

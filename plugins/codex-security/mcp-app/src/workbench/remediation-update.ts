@@ -14,7 +14,7 @@ import {
   requireRequest,
   type Attempt,
 } from "./remediation-requests";
-import { appliedDigest, validateNewPatch } from "./reviewed-patch";
+import { appliedDigest, readPatch, validateNewPatch } from "./reviewed-patch";
 import { prepareReviewedPatch } from "./save-reviewed-patch";
 import { stripScanText } from "./scan-text";
 
@@ -202,7 +202,19 @@ export async function prepareWorker(
     )
       return;
   }
-  if (bytes) validateNewPatch(database, scanId, bytes);
+  const replay =
+    action === "generate"
+      ? validateNewPatch(
+          database,
+          scanId,
+          bytes ??
+            (await readPatch(
+              readScan(database, scanId).directory,
+              patch.path!,
+              patch.digest!,
+            )),
+        )
+      : current.replay_paths_json;
   if (state === "verified" && !verification)
     throw new Error("Verified remediation requires a verification summary.");
   const applied =
@@ -219,7 +231,7 @@ export async function prepareWorker(
           `
         UPDATE finding_remediation_attempts
         SET state=:state, version=version+1, patch_path=:path, patch_digest=:digest,
-          applied_content_digest=:applied,
+          applied_content_digest=:applied, replay_paths_json=:replay,
           pending_action=CASE WHEN :state IN ('verifying','failed') THEN pending_action END,
           pending_action_claimed_at=CASE WHEN :state='verifying' THEN pending_action_claimed_at END,
           pending_action_claim_token=CASE WHEN :state='verifying' THEN pending_action_claim_token END,
@@ -234,6 +246,7 @@ export async function prepareWorker(
           state,
           ...patch,
           applied,
+          replay,
           summary,
           verification,
           time,

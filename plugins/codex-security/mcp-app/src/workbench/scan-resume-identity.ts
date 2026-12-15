@@ -1,5 +1,7 @@
+import { execFileSync } from "node:child_process";
 import { mkdirSync, readdirSync, rmdirSync } from "node:fs";
-import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { join, sep, toNamespacedPath } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { parseJson, stringifyJson } from "../helpers/json";
 import { openScanReadRoot } from "../scan-read-root";
@@ -30,14 +32,74 @@ function directoryIdentity(path: string) {
   }
 }
 
-function outputIdentity(dir: string) {
-  const root = openScanReadRoot(dir);
-  try {
-    const child = directoryIdentity(join(dir, retained));
-    return [...identity(root.verify()), ...child];
-  } finally {
-    root.close();
+// libuv changed the Windows stat volume from 64 to 32 bits. Like the
+// released workbench, read FILE_ID_INFO from a handle, never accept a
+// truncated saved identity. Pass paths as data and batch all three reads.
+const fileIds = `
+$ErrorActionPreference = 'Stop'
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class DirectoryIds {
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+  static extern SafeFileHandle CreateFile(string path, int access, int share, IntPtr security, int creation, int flags, IntPtr template);
+  [DllImport("kernel32.dll", SetLastError=true)]
+  static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int kind, [Out] byte[] info, int length);
+  public static string Read(string path) {
+    using (var file = CreateFile(path, 0, 3, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero)) {
+      var info = new byte[24];
+      if (file.IsInvalid || !GetFileInformationByHandleEx(file, 18, info, info.Length))
+        throw new System.ComponentModel.Win32Exception();
+      return Convert.ToBase64String(info);
+    }
   }
+}
+'@
+foreach ($path in (ConvertFrom-Json $env:SCAN_DIRECTORIES)) { [DirectoryIds]::Read($path) }
+`;
+
+function identities(paths: string[]) {
+  const before = paths.map(directoryIdentity);
+  if (sep !== "\\" || !paths.length) return before;
+  const cwd = join(process.env.SystemRoot!, "System32/WindowsPowerShell/v1.0");
+  const result = execFileSync(
+    join(cwd, "powershell.exe"),
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-EncodedCommand",
+      Buffer.from(fileIds, "utf16le").toString("base64"),
+    ],
+    {
+      cwd,
+      windowsHide: true,
+      encoding: "utf8",
+      env: {
+        SystemRoot: process.env.SystemRoot,
+        TEMP: process.env.TEMP,
+        TMP: process.env.TMP,
+        PSModulePath: join(cwd, "Modules"),
+        SCAN_DIRECTORIES: JSON.stringify(paths.map(toNamespacedPath)),
+      },
+    },
+  )
+    .trim()
+    .split(/\s+/u);
+  return paths.map((path, i) => {
+    const bytes = Buffer.from(result[i], "base64");
+    const volume = bytes.readBigUInt64LE();
+    const file = bytes.readBigUInt64LE(8);
+    const [dev, ino] = directoryIdentity(path);
+    if (
+      dev !== before[i][0] ||
+      ino !== before[i][1] ||
+      ino !== file ||
+      (dev !== volume && dev !== BigInt.asUintN(32, volume))
+    )
+      throw new Error("Scan directory changed while opening.");
+    return [volume, file + (bytes.readBigUInt64LE(16) << 64n)];
+  });
 }
 
 // Legacy registrations store native IDs as JSON integers. Keep the complete
@@ -60,20 +122,18 @@ export function verifyResumeIdentity(
   repository: string,
   dir: string,
 ) {
-  if (
-    scan.windows_resume_target_identity != null &&
-    !matches(scan.windows_resume_target_identity, directoryIdentity(repository))
-  )
+  const target = scan.windows_resume_target_identity;
+  const output = scan.windows_resume_output_identity;
+  const ids = identities([
+    ...(target == null ? [] : [repository]),
+    ...(output == null ? [] : [dir, join(dir, retained)]),
+  ]);
+  if (target != null && !matches(target, ids.shift()!))
     throw new Error(
       "Cannot resume: the original checkout is missing or was replaced.",
     );
-  if (scan.windows_resume_output_identity != null) {
-    try {
-      if (!matches(scan.windows_resume_output_identity, outputIdentity(dir)))
-        throw new Error(replaced);
-    } catch (error) {
-      throw new Error(replaced, { cause: error });
-    }
+  if (output != null) {
+    if (!matches(output, ids.flat())) throw new Error(replaced);
   } else if (!readdirSync(dir).some((name) => name !== retained)) {
     throw new Error(
       "Cannot resume this empty Windows output because its original directory identity was not saved. Start a new scan with 'codex-security scans rerun " +
@@ -90,33 +150,34 @@ export function registerResumeIdentity(
   dir: string,
   { scanId, repository, original }: ResumeRegistration,
 ) {
-  const target = stringifyJson(identity(original), 0);
   const root = openScanReadRoot(dir);
   const child = join(dir, retained);
-  let output: string | undefined;
+  const parent = identity(root.verify());
+  let guard: bigint[] | undefined;
   const rollback = () => {
-    if (output && matches(output, outputIdentity(dir))) rmdirSync(child);
+    if (
+      guard &&
+      isDeepStrictEqual(parent, directoryIdentity(dir)) &&
+      isDeepStrictEqual(guard, directoryIdentity(child))
+    ) {
+      rmdirSync(child);
+    }
   };
   try {
-    if (!matches(target, directoryIdentity(repository)))
+    root.verify();
+    mkdirSync(child, { mode: 0o700 });
+    guard = directoryIdentity(child);
+    const [target, ...output] = identities([repository, dir, child]);
+    if (!isDeepStrictEqual(identity(original), directoryIdentity(repository)))
       throw new Error(
         "The selected scan target changed while the scan was starting. Try again.",
       );
     root.verify();
-    mkdirSync(child, { mode: 0o700 });
-    output = stringifyJson(outputIdentity(dir), 0);
-    root.verify();
+    if (!isDeepStrictEqual(guard, directoryIdentity(child)))
+      throw new Error(replaced);
     db.prepare(
       "UPDATE scans SET windows_resume_output_identity=?,windows_resume_target_identity=? WHERE id=?",
-    ).run(output, target, scanId);
-    verifyResumeIdentity(
-      {
-        windows_resume_output_identity: output,
-        windows_resume_target_identity: target,
-      },
-      repository,
-      dir,
-    );
+    ).run(stringifyJson(output.flat(), 0), stringifyJson(target, 0), scanId);
     return rollback;
   } catch (error) {
     rollback();

@@ -2,6 +2,7 @@ import { hash } from "node:crypto";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
+import { canonicalManifestBytes } from "../contract-json";
 import { SealedContractError } from "../contract-values";
 import { isRecord } from "../record";
 import {
@@ -10,6 +11,7 @@ import {
   writePreparedScanFinalization,
 } from "../scan-finalization";
 import { manifestIsSealed } from "../sealed-contract";
+import { isReportable } from "../scan-report";
 import {
   completionScan,
   expectedCoverageMode,
@@ -288,6 +290,14 @@ async function completeLocked(
     for (const [name, digest] of budget.inputDigests)
       prepared.inputDigests.set(name, digest);
   verifyManifestBinding(scan, prepared.manifest);
+  if (
+    prepared.wasSealed &&
+    scan.seal_manifest_digest == null &&
+    !bytes?.equals(canonicalManifestBytes(prepared.manifest))
+  )
+    throw new RecoverableContractError(
+      "Sealed scan-manifest.json does not match the canonical manifest. Restore the original sealed file or save a new scan draft before retrying.",
+    );
   for (const message of prepared.warnings) warn(message);
   if (!completed) warn(await targetWarning(db, scan));
   if (
@@ -389,7 +399,14 @@ async function completeLocked(
       db.prepare(
         `UPDATE scan_progress SET reportable_findings_count=?,phase_items_total=?,phase_items_completed=?,
         phase_progress_unit='report_artifacts',scope_file_count=COALESCE(?,scope_file_count),updated_at=? WHERE scan_id=?`,
-      ).run(prepared.findings.findings.length, total, total, count, when, id);
+      ).run(
+        prepared.findings.findings.filter(isReportable).length,
+        total,
+        total,
+        count,
+        when,
+        id,
+      );
       db.prepare(
         `UPDATE scans SET status='complete',phase='reporting',completed_at=?,updated_at=?,log_completed_at=?,
         seal_manifest_digest=?,cost_json=?,completion_warnings_json=?,finalized_review_json=COALESCE(?,finalized_review_json),

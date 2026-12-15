@@ -243,6 +243,7 @@ test("Wolfi backfills run the workflow revision's converters without replacing t
     {
       GITHUB_EVENT_NAME: "workflow_dispatch",
       GITHUB_SHA: workflowSha,
+      NODE_OPTIONS: "--experimental-strip-types",
       SCANNER_VERSION: version,
       SCANNER_INTEGRITY: "sha512-tested",
       SCANNER_SHA: source,

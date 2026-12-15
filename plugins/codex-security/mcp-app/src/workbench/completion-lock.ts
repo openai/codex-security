@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { chmodSync, constants, existsSync, lstatSync } from "node:fs";
+import { chmodSync, constants, lstatSync } from "node:fs";
 import { mkdir, open } from "node:fs/promises";
 import { sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -47,12 +47,9 @@ export async function withScanCompletionLock<T>(
   if (!lstatSync(directory).isDirectory())
     throw new Error("Expected a non-symlink scan lock directory.");
   const path = `${directory}${sep}${id}.lock`;
-  // Coordinate across hosts and containers even when only one has flock.
-  // Also honor the previous lock on Linux for callers still using it.
+  // Linux must take both locks: legacy writers only coordinate through flock.
   return withSqliteLock(`${path}.sqlite`, () =>
-    process.platform === "linux" && existsSync("/usr/bin/flock")
-      ? withFlock(path, action)
-      : action(),
+    process.platform === "linux" ? withFlock(path, action) : action(),
   );
 }
 

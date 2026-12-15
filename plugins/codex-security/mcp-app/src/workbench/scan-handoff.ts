@@ -1,3 +1,7 @@
+import {
+  renderScanTimeBudgetPolicy,
+  scanTimeBudget,
+} from "../scan-time-budget";
 import type { HandoffCommand } from "./cli-options";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -5,7 +9,7 @@ import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
 import { withWorkbenchDatabase } from "./database";
 import { defaultPluginRoot } from "../helpers/helper-files";
-import { jsonFloat, requireFiniteNumbers } from "../helpers/json";
+import { requireFiniteNumbers } from "../helpers/json";
 import { scanContext, scanResult, workspaceState } from "./scan-context";
 import {
   authorizeContext,
@@ -40,25 +44,6 @@ const commands = {
   }),
   "prepare-scan-draft": base.extend({ modelThreadId: z.string().optional() }),
 } satisfies Record<HandoffCommand, z.ZodType>;
-
-// The stored policy uses UTC timestamps with microsecond precision. Keep
-// whole minutes separate so a long allowance does not lose the remainder.
-function investigationDeadline(start: Date, minutes: number) {
-  const fraction = (minutes % 1) * 60_000_000;
-  const lower = Math.floor(fraction);
-  const micros =
-    fraction - lower === 0.5 && lower % 2 === 0 ? lower : Math.round(fraction);
-  const deadline = new Date(
-    start.getTime() + Math.trunc(minutes) * 60000 + Math.floor(micros / 1000),
-  );
-  if (!(deadline.getUTCFullYear() <= 9999))
-    throw new Error(
-      "The requested investigation deadline is outside the supported date range.",
-    );
-  return deadline
-    .toISOString()
-    .replace("Z", String(micros % 1000).padStart(3, "0") + "Z");
-}
 
 function updateContext(
   database: DatabaseSync,
@@ -103,16 +88,19 @@ function updateContext(
       throw new Error(
         "max-time-minutes must be a finite positive number of minutes.",
       );
-    const deadline = investigationDeadline(now, maxTimeMinutes);
+    if (now.getTime() + maxTimeMinutes * 60_000 >= Date.UTC(10000, 0, 1))
+      throw new Error(
+        "The requested investigation deadline is outside the supported date range.",
+      );
     if (!row.timed) {
       const template = readFileSync(
         join(defaultPluginRoot(), "references/investigation-time-budget.md"),
         "utf8",
       );
-      const policy = template
-        .replaceAll("{{budgetMinutes}}", jsonFloat(maxTimeMinutes))
-        .replaceAll("{{startedAt}}", now.toISOString().replace("Z", "000Z"))
-        .replaceAll("{{deadlineAt}}", deadline);
+      const policy = renderScanTimeBudgetPolicy(
+        template,
+        scanTimeBudget(maxTimeMinutes, now.getTime()),
+      );
       database
         .prepare("UPDATE scans SET investigation_policy=? WHERE id=?")
         .run(policy, id);

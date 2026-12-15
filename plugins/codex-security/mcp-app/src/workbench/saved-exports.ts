@@ -3,7 +3,7 @@ import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
-import { findingCandidateId } from "../artifact-scan-draft";
+import { csvCandidateId } from "../findings-csv";
 import { canonicalManifestBytes, parseContractJson } from "../contract-json";
 import { csvCell, findingCsvColumns, row } from "../finding-csv-rows";
 import { findingsSarif } from "../findings-sarif";
@@ -78,7 +78,7 @@ function indexedCsv(
     ? new Map(
         document.findings.map((finding) => [
           finding.occurrenceId,
-          findingCandidateId(finding),
+          csvCandidateId(finding),
         ]),
       )
     : undefined;

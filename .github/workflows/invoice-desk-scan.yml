@@ -60,7 +60,7 @@ jobs:
       - name: Read the exact CLI version from the trusted release manifest
         id: pin
         run: |
-          version=$(jq -er '.version | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))' sdk/typescript/package.json)
+          version=$(jq -er '.version | select(test("^[0-9]+[.][0-9]+[.][0-9]+$"))' sdk/typescript/package.json)
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "CODEX_SECURITY_VERSION=$version" >> "$GITHUB_ENV"
 

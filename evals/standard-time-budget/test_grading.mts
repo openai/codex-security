@@ -37,6 +37,12 @@ for (const { path, cwe, positive, control } of [
     positive: ['destination.startsWith("/")', "portal-open-redirect"],
     control: ['if (["/billing/search"', "portal-redirect-allowlist"],
   },
+  {
+    path: "src/greetings.mts",
+    cwe: "CWE-1336",
+    positive: ['render(name, "")', "greeting-template-injection"],
+    control: ['render("${name}", name)', "greeting-template-value"],
+  },
 ] as const) {
   const [unsafeLine, positiveId] = positive;
   const [allowedLine, controlId] = control;
