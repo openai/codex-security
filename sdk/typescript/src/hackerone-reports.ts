@@ -1,33 +1,31 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import {
-  chmod,
-  link,
-  lstat,
-  mkdir,
-  open,
-  realpath,
-  rmdir,
-  unlink,
-} from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { link, lstat, open, rmdir, unlink } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
+import { resolveExportFile } from "./artifact-export.js";
+import { resolveConfigPath } from "./config-path.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   type HostedScannerHttpOptions,
   scannerEnvironmentValue,
 } from "./hosted-scanner-http.js";
+import { readUtf8InputFile } from "./prompt-files.js";
 import {
+  createIsolatedHome,
   requireModelSafeOutputDir,
   requireSecureCredentialHome,
   requireSecureOutputAncestry,
 } from "./runtime.js";
 import { nullIfMissingFile } from "./targets.js";
+import { parseJson } from "./value.js";
 
 // Windows ignores mkdir's mode. Create the staging directory with a protected
 // ACL so the hard-linked report never inherits a shared parent's read access.
-async function createPrivateWindowsDirectory(path: string) {
+async function createStagingDirectory(parent: string) {
+  if (process.platform !== "win32") return createIsolatedHome(parent);
+  const path = join(parent, `.hackerone-${randomUUID()}`);
   const root = process.env["SystemRoot"] ?? "C:\\Windows";
   const shell = join(root, "System32", "WindowsPowerShell", "v1.0");
   const script = `
@@ -57,18 +55,17 @@ async function createPrivateWindowsDirectory(path: string) {
       },
     },
   );
+  await requireSecureCredentialHome(path);
+  return path;
 }
 
-const id = z
-  .string()
-  .max(100)
-  .regex(/^[1-9][0-9]*$/u);
+const id = z.string().regex(/^[1-9][0-9]{0,99}$/u);
 const display = (limit: number) =>
   z
     .string()
     .refine(
       (value) =>
-        value.trim().length > 0 &&
+        /\S/u.test(value) &&
         !value.includes("\0") &&
         [...value].length <= limit,
     );
@@ -78,12 +75,18 @@ const timestamp = z.iso
   .refine((value) => Date.parse(value) >= 0)
   .nullish();
 const severity = z.object({
+  type: z.literal("severity"),
   attributes: z.object({ rating: display(64) }).optional(),
 });
 const scope = z.object({
+  type: z.literal("structured-scope"),
   id,
   attributes: z.object({ asset_type: display(128) }).optional(),
 });
+const cve = z
+  .string()
+  .max(512)
+  .regex(/^CVE-[0-9]{4}-[0-9]{4,}$/u);
 const detail = z.object({
   id,
   type: z.literal("report"),
@@ -93,15 +96,7 @@ const detail = z.object({
     created_at: timestamp,
     submitted_at: timestamp,
     last_activity_at: timestamp,
-    cve_ids: z
-      .array(
-        z
-          .string()
-          .max(512)
-          .regex(/^CVE-[0-9]{4}-[0-9]{4,}$/u),
-      )
-      .max(100)
-      .nullish(),
+    cve_ids: z.array(cve).max(100).nullish(),
   }),
   relationships: z.object({
     program: z.object({ data: z.object({ id, type: z.literal("program") }) }),
@@ -163,24 +158,24 @@ async function readReport(
     );
   }
   const bytes = await response.arrayBuffer();
-  try {
-    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-  } catch {
-    throw new CodexSecurityError(
-      `Report ${report} did not contain a JSON response.`,
-    );
-  }
+  return parseJson(() =>
+    new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+  );
 }
 
 export async function exportHackerOneReports(options: {
   programId: string;
   reportIds: string;
   output: string;
-  captureTicket?: string;
+  capture?: string;
+  currentDirectory?: string;
   environment: NodeJS.ProcessEnv;
   fetch?: HostedScannerHttpOptions["fetch"];
 }) {
-  const { environment, programId, output } = options;
+  const { environment, programId } = options;
+  const dir = options.currentDirectory ?? process.cwd();
+  if (options.output === "-")
+    throw new CodexSecurityError("Choose a file for --output.");
   const ids = options.reportIds.split(",").map((item) => item.trim());
   if (
     !id.safeParse(programId).success ||
@@ -200,23 +195,26 @@ export async function exportHackerOneReports(options: {
       "Set HACKERONE_API_USERNAME and HACKERONE_API_TOKEN to the authorized token identifier and value.",
     );
 
-  const capture = options.captureTicket?.trim();
-  if (capture !== undefined && (!capture || /\s/u.test(capture)))
-    throw new CodexSecurityError(
-      "The capture file must contain one signed capture ticket.",
-    );
+  let capture;
+  if (options.capture !== undefined) {
+    const path = resolveConfigPath(dir, options.capture);
+    capture = (await readUtf8InputFile(path, dir)).trim();
+    if (!/^\S+$/u.test(capture))
+      throw new CodexSecurityError(
+        "The capture file must contain one signed capture ticket.",
+      );
+  }
+  const output = resolveConfigPath(dir, options.output);
   requireModelSafeOutputDir(output);
-  const parent = await realpath(dirname(output));
-  const destination = join(parent, basename(output));
+  const destination = await resolveExportFile(output, dir);
   await requireSecureOutputAncestry(destination);
   // Avoid fetching private data for an occupied path. The final link is exclusive even in a race.
-  if (await lstat(destination).catch(nullIfMissingFile))
-    throw Object.assign(
-      new CodexSecurityError(
-        `Export destination already exists: ${destination}`,
-      ),
-      { code: "EEXIST" },
+  if (await lstat(destination).catch(nullIfMissingFile)) {
+    const error = new CodexSecurityError(
+      `Export destination already exists: ${destination}`,
     );
+    throw Object.assign(error, { code: "EEXIST" });
+  }
   const authorization =
     "Basic " + Buffer.from(`${username}:${token}`).toString("base64");
   const reports = [];
@@ -239,18 +237,11 @@ export async function exportHackerOneReports(options: {
 }
 
 async function writePrivateExport(destination: string, contents: unknown) {
-  const staging = join(dirname(destination), `.hackerone-${randomUUID()}`);
-  if (process.platform === "win32")
-    await createPrivateWindowsDirectory(staging);
-  else await mkdir(staging, { mode: 0o700 });
+  const staging = await createStagingDirectory(dirname(destination));
   const temp = join(staging, "reports.json");
   let createdFile = false;
   let warning: string | undefined;
   try {
-    if (process.platform !== "win32" && (process.umask() & 0o700) !== 0)
-      await chmod(staging, 0o700);
-    // Check the staging directory and its ancestors before it receives any report bytes.
-    await requireSecureCredentialHome(staging);
     const file = await open(temp, "wx", 0o600);
     createdFile = true;
     try {

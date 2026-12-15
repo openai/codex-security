@@ -8746,24 +8746,12 @@ export async function main(
       }),
       async run({ options, format }) {
         setTerminalOutputFormat(format);
-        if (options.output === "-")
-          throw new CodexSecurityError("Choose a file for --output.");
-        const dir = dependencies.currentDirectory();
-        const captureTicket =
-          options.capture === undefined
-            ? undefined
-            : await readUtf8InputFile(
-                resolveCliPath(dir, options.capture),
-                dir,
-              );
         const { exportHackerOneReports } =
           await import("./hackerone-reports.js");
         return exportHackerOneReports({
           ...hostedScannerDependencies,
-          programId: options.programId,
-          reportIds: options.reportIds,
-          output: resolveCliPath(dir, options.output),
-          captureTicket,
+          ...options,
+          currentDirectory: dependencies.currentDirectory(),
         });
       },
     }),

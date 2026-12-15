@@ -34,7 +34,10 @@ function report(id = "7101", program = "11", title = "Example title") {
     relationships: {
       program: { data: { type: "program", id: program } },
       severity: {
-        data: { attributes: { rating: id === "7101" ? "medium" : "none" } },
+        data: {
+          type: "severity",
+          attributes: { rating: id === "7101" ? "medium" : "none" },
+        },
       },
       reporter: { data: { attributes: { username: "omitted-user" } } },
     },
@@ -51,24 +54,24 @@ function selection(dir: string) {
   };
 }
 
-const args = [
-  "hackerone",
-  "export",
-  "--program-id",
-  "11",
-  "--output",
-  "reports.json",
-  "--report-ids",
-];
+const command = ["hackerone", "export", "--program-id", "11", "--report-ids"];
+const outputArgs = ["--output", "reports.json"];
 
 test("the CLI exports only the selected fields and prints only the count and path", async () => {
   const dir = await temporaryDirectory();
   await writeFile(join(dir, "capture.txt"), "test.capture.ticket\n");
-  const ids = ["7101", "9007199254740993"];
+  const ids = projection.reports.map(({ id }) => id);
   const requested: string[] = [];
   const { stdout, stderr } = await expectCliExit(
     0,
-    [...args, ids.join(","), "--capture", "capture.txt", "--json"],
+    [
+      ...command,
+      ids.join(","),
+      ...outputArgs,
+      "--capture",
+      "capture.txt",
+      "--json",
+    ],
     {
       ...dependencies({ currentDirectory: dir, environment }),
       async hostedScannerFetch(url, init) {
@@ -99,30 +102,41 @@ test("the CLI exports only the selected fields and prints only the count and pat
     expect((await stat(output)).mode & 0o777).toBe(0o600);
 });
 
-test("rejects invalid capture files before fetching reports", async () => {
+test("rejects unsafe output and capture files before fetching reports", async () => {
   const dir = await temporaryDirectory();
-  const path = join(dir, "capture.txt");
+  const outside = await temporaryDirectory();
   const { fetch } = selection(dir);
-  const check = async (file: string, error: string) => {
+  const cli = {
+    ...dependencies({ currentDirectory: dir, environment }),
+    hostedScannerFetch: fetch,
+  };
+  const check = async (error: string, ...args: string[]) => {
     const { stderr } = await expectCliExit(
       2,
-      [...args, "7101", "--capture", file],
-      {
-        ...dependencies({ currentDirectory: dir, environment }),
-        hostedScannerFetch: fetch,
-      },
+      [...command, "7101", ...args],
+      cli,
     );
     expect(stderr).toContain(error);
   };
+  await symlink(outside, join(dir, "link"), "junction");
+  await check(
+    "cannot traverse a repository symlink",
+    "--output",
+    "link/reports.json",
+  );
+  expect(await readdir(outside)).toEqual([]);
+  const capture = (error: string, path: string) =>
+    check(error, ...outputArgs, "--capture", path);
+  const path = join(dir, "capture.txt");
   await writeFile(path, Buffer.from([0xff]));
-  await check(path, "UTF-8");
+  await capture("UTF-8", path);
   await writeFile(path, "first second");
-  await check(path, "one signed capture ticket");
-  await check(dir, "regular files");
+  await capture("one signed capture ticket", path);
+  await capture("regular files", dir);
   if (process.platform !== "win32") {
     await writeFile(path, "ticket");
-    await symlink(path, join(dir, "link"));
-    await check("link", "regular files");
+    await symlink(path, join(dir, "ticket-link"));
+    await capture("regular files", "ticket-link");
   }
   expect(fetch).not.toHaveBeenCalled();
 });
@@ -159,7 +173,10 @@ test("an invalid or inaccessible second report leaves no partial export", async 
   const dir = await temporaryDirectory();
   const invalid = Buffer.from(JSON.stringify({ data: report("7102") }));
   invalid[invalid.indexOf("Example")] = 0xff;
+  const wrongType = report("7102");
+  wrongType.relationships.severity.data.type = "program";
   for (const second of [
+    Response.json({ data: wrongType }),
     Response.json({ data: report("7102", "22") }),
     Response.json({ data: report() }),
     Response.json({ data: report("7102", "11", "a".repeat(513)) }),
@@ -197,32 +214,25 @@ test.skipIf(process.platform === "win32")(
 test("projects scope and CVEs without exporting a large activity history", async () => {
   const options = selection(await temporaryDirectory());
   const source = report();
+  const scope = {
+    type: "structured-scope",
+    id: "42",
+    attributes: { asset_type: "URL", asset_identifier: "omitted" },
+  };
+  const comment = { attributes: { message: "x".repeat(8 * 1024) } };
+  const cve_ids = ["CVE-2025-1234", "CVE-2024-1234", "CVE-2025-1234"];
   const data = {
     ...source,
-    attributes: {
-      ...source.attributes,
-      cve_ids: ["CVE-2025-1234", "CVE-2024-1234", "CVE-2025-1234"],
-    },
+    attributes: { ...source.attributes, cve_ids },
     relationships: {
       ...source.relationships,
       severity: {},
-      structured_scope: {
-        data: {
-          id: "42",
-          attributes: { asset_type: "URL", asset_identifier: "omitted" },
-        },
-      },
-      activities: {
-        data: Array.from({ length: 260 }, () => ({
-          attributes: { message: "x".repeat(8 * 1024) },
-        })),
-      },
+      structured_scope: { data: scope },
+      activities: { data: Array(260).fill(comment) },
     },
   };
-  await exportHackerOneReports({
-    ...options,
-    fetch: async () => Response.json({ data }),
-  });
+  options.fetch.mockResolvedValue(Response.json({ data }));
+  await exportHackerOneReports(options);
   const { severity_rating, ...fields } = projection.reports[0]!;
   expect(JSON.parse(await readFile(options.output, "utf8"))).toEqual({
     ...projection,

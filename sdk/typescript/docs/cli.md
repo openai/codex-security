@@ -3015,8 +3015,9 @@ authorized to read the selected reports. Keep credentials out of command argumen
 codex-security hackerone export --program-id 11 --report-ids 7101,7102 --output reports.json
 ```
 
-Choose a new file in an existing directory you control. The command checks the
-report and program IDs before publishing the file. It leaves existing files
+Choose a new file in an existing directory you control. Avoid directory links
+inside the checkout. The command checks the report and program IDs before
+publishing the file. It leaves existing files
 untouched and writes no partial export if a report is unavailable or invalid.
 On Windows, it uses Windows PowerShell to create a private staging directory.
 The export stops if private permissions are unavailable.
