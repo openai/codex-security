@@ -30,6 +30,7 @@ from workbench_constants import ARTIFACTS, FINDINGS_PAGE_MAX, PRIMARY_FINDING_LO
 from workbench_scan_usage import stored_scan_cost_fields
 from workbench_source_scopes import public_scan_recipe
 from workbench_target import (
+    git_submodule_entries,
     require_remediation_target,
     require_scan_target_identity,
     verified_windows_checkout,
@@ -130,7 +131,7 @@ def preserve_sealed_completion(
     return binding
 
 
-def require_resume_target(scan: sqlite3.Row) -> Path:
+def require_resume_target(scan: sqlite3.Row, *, quota: bool = False) -> Path:
     """Check the saved checkout and its contents before resuming a review."""
     from workbench_scan_start import scan_target_identity
 
@@ -149,6 +150,18 @@ def require_resume_target(scan: sqlite3.Row) -> Path:
     expected = (scan["target_revision"], scan["target_snapshot_digest"])
     try:
         with binding:
+            if quota and expected[0] != "unversioned":
+                # Cleared index flags can conceal edits made before an older snapshot.
+                source = json.loads(scan["source_scopes_json"] or "{}")
+                if not isinstance(source, dict) or not source.get("snapshotIncludesHiddenPaths"):
+                    raise SystemExit(
+                        "Cannot resume: the snapshot did not cover hidden files. Start a new scan."
+                    )
+                # Gitlinks bind a revision, not which submodule files were present.
+                if git_submodule_entries(repository):
+                    raise SystemExit(
+                        "Cannot resume: submodule contents were not captured. Start a new scan."
+                    )
             current = scan_target_identity(repository, None, expected_digest=expected[1])
             if current[:2] != expected or (
                 not windows and current[2:] != (scan["target_device"], scan["target_inode"])

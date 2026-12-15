@@ -2144,6 +2144,27 @@ def test_quota_resume_compares_hidden_files_with_the_scanned_contents(tmp_path, 
     assert deep.resume()["deepScan"]["completionSequence"] == 1
 
 
+@pytest.mark.cross_platform
+def test_quota_resume_rejects_unverified_submodules(tmp_path):
+    target = tmp_path / "target"
+    initialize_git_repository(target)
+    child = target / "child"
+    revision = initialize_git_repository(child)
+    git_in(target, "update-index", "--add", "--cacheinfo", f"160000,{revision},child")
+    git_in(target, "commit", "-qm", "Pin child")
+    git_in(child, "update-index", "--assume-unchanged", "README.md")
+    deep = start_target_scan(tmp_path)
+    paused = deep.pause_for_quota()
+    (child / "README.md").write_text("changed")
+    reject("submodule", deep.resume)
+    child.rename(tmp_path / "saved")
+    child.mkdir()
+    reject("submodule", deep.resume)
+    git_in(target, "update-index", "--force-remove", "child")
+    reject("contents changed", deep.resume)
+    assert deep.read() == paused
+
+
 def test_legacy_git_pause_cannot_prove_that_hidden_files_were_unchanged(tmp_path):
     initialize_git_repository(tmp_path / "target")
     deep = start_target_scan(tmp_path)
