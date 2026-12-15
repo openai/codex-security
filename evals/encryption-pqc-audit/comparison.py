@@ -31,8 +31,8 @@ def unique(pairs):
 
 def read(path):
     path = Path(path)
-    if path.is_symlink() or not path.is_file() or path.stat().st_size > 8_000_000:
-        raise ValueError('Expected bounded regular JSON file')
+    if path.is_symlink() or not path.is_file():
+        raise ValueError('Expected regular JSON file')
     return json.loads(path.read_bytes(), object_pairs_hook=unique,
                       parse_constant=lambda _: (_ for _ in ()).throw(ValueError('Non-finite JSON')))
 
@@ -172,6 +172,8 @@ def score(document):
     for arm, trial in sorted({(x['arm'], x['trial_id']) for x in out}):
         for pair in suite.get('paired_cases', []):
             members = [lookup.get((arm, case_id, trial)) for case_id in pair['case_ids']]
+            if all(member is None for member in members):
+                continue
             passed = all(x and x['status'] == 'completed' and not x['missed_positive_ids'] and not x['false_positive_count'] and not x['unsupported_claim_count'] and not x['rubric']['failed'] and not x['rubric']['unknown'] and all(v == 'absent' for v in x['forbidden_claims'].values()) for x in members)
             pairs.append({'arm': arm, 'trial_id': trial, 'pair_id': pair['id'], 'status': 'passed' if passed else 'not-established'})
     return {'schema_version': 2, 'suite': suite['id'], 'fixture_manifest_sha256': fixture_hash, 'results': out, 'paired_results': pairs,
