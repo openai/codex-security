@@ -620,11 +620,12 @@ describe("scan target normalization", () => {
     expect(existsSync(leaked)).toBe(false);
   });
 
-  test("keeps Git configuration and the Tenzai token out of repository clean filters", async () => {
+  test("keeps Git, host and model credentials out of repository clean filters", async () => {
     const repo = await repository();
     const root = join(repo, "..");
     const filter = join(root, "clean-filter.js");
-    const executed = join(root, "filter-executed");
+    const secret = credentials.GIT_CONFIG_VALUE_0;
+    const filterKey = join(root, "filter-key");
     const leaked = join(root, "leaked-credential");
     await writeFile(
       join(repo, ".gitattributes"),
@@ -636,8 +637,8 @@ describe("scan target normalization", () => {
       filter,
       [
         'import { readFileSync, writeFileSync } from "node:fs";',
-        `writeFileSync(${JSON.stringify(executed)}, "executed");`,
-        `if (process.env.GIT_CONFIG_VALUE_0 || Object.values(process.env).includes("synthetic-tenzai-token")) writeFileSync(${JSON.stringify(leaked)}, "credential present");`,
+        `writeFileSync(${JSON.stringify(filterKey)}, process.env.FILTER_API_KEY ?? "");`,
+        `if (Object.values(process.env).includes(${JSON.stringify(secret)})) writeFileSync(${JSON.stringify(leaked)}, "credential present");`,
         "process.stdout.write(readFileSync(0));",
       ].join("\n"),
     );
@@ -649,13 +650,28 @@ describe("scan target normalization", () => {
     );
     await utimes(join(repo, "src", "app.ts"), new Date(0), new Date(0));
 
-    const result = validateCommittedDiffWithCredentialConfig(repo, {
-      TENZAI_SERVICE_ACCOUNT_TOKEN: "synthetic-tenzai-token",
-      Tenzai_Service_Account_Token: "synthetic-tenzai-token",
-    });
-
+    const environment = {
+      FILTER_API_KEY: "fixture-scan",
+      TENZAI_SERVICE_ACCOUNT_TOKEN: secret,
+      Tenzai_Service_Account_Token: secret,
+      CODEX_SECURITY_EMBEDDINGS_API_KEY: secret,
+      MiniMax_API_Key: secret,
+      OPENAI_API_KEY: secret,
+      AWS_BEARER_TOKEN_BEDROCK: secret,
+      GATEWAY_API_KEY: secret,
+      API_ROUTE_API_KEY: secret,
+    };
+    const result = validateCommittedDiffWithCredentialConfig(repo, environment);
     expect(result.status).toBe(0);
-    expect(existsSync(executed)).toBe(true);
+    expect(await readFile(filterKey, "utf8")).toBe("fixture-scan");
+    expect(existsSync(leaked)).toBe(false);
+
+    await writeFile(join(repo, "src", "app.ts"), "patched\n");
+    const { runRepositoryCommand } = await import("../src/cli.js");
+    await runRepositoryCommand("git", ["add", "--all"], repo, {
+      environment: { ...environment, FILTER_API_KEY: "fixture-patch" },
+    });
+    expect(await readFile(filterKey, "utf8")).toBe("fixture-patch");
     expect(existsSync(leaked)).toBe(false);
   });
 

@@ -1,3 +1,4 @@
+import { remediationStatusError } from "./scan-availability";
 import { isFindingAction } from "../workbench-operations";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
@@ -115,14 +116,22 @@ async function setTriage(
   return true;
 }
 
-function scanForOccurrence(database: DatabaseSync, id: string) {
+function scanForOccurrence(
+  database: DatabaseSync,
+  id: string,
+  command: string,
+) {
   if (!id) throw new Error("occurrence-id is required.");
   if ([...id].length > 256)
     throw new Error("Text value must be no longer than 256 characters.");
   const row = database
-    .prepare("SELECT scan_id FROM finding_occurrences WHERE id=?")
+    .prepare(
+      "SELECT o.scan_id, s.status FROM finding_occurrences o JOIN scans s ON s.id=o.scan_id WHERE o.id=?",
+    )
     .get(id);
   if (!row) throw new Error("Codex Security finding occurrence not found.");
+  if (command !== "set-finding-triage" && row.status !== "complete")
+    throw new Error(remediationStatusError);
   return String(row.scan_id);
 }
 
@@ -155,7 +164,7 @@ export async function findingAction(
   );
   if (!database) return fallback;
   try {
-    const scanId = scanForOccurrence(database, id);
+    const scanId = scanForOccurrence(database, id, command);
     let prepared;
     if (
       "requestId" in request &&
@@ -168,7 +177,7 @@ export async function findingAction(
     database.exec("BEGIN IMMEDIATE");
     try {
       if (
-        scanForOccurrence(database, id) !== scanId ||
+        scanForOccurrence(database, id, command) !== scanId ||
         database
           .prepare("SELECT 1 FROM scans WHERE target_id IS NULL LIMIT 1")
           .get()

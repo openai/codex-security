@@ -48,32 +48,40 @@ export function checkoutBase(pr, sha, cwd) {
 async function confirmStackParent(pr, stack, base, api) {
   const { open, pull_requests: entries } = await api(`stacks/${stack.number}`);
   const index = entries.findIndex((entry) => entry.number === pr.number);
-  const previous = entries[index - 1];
-  if (
-    !open ||
-    !samePull(entries[index], pr) ||
-    entries[index].state !== "open" ||
-    previous?.state !== "open" ||
-    previous.head.repo.id !== pr.base.repo.id ||
-    previous.head.ref !== pr.base.ref ||
-    previous.head.sha !== pr.base.sha
-  )
+  if (!open || !samePull(entries[index], pr) || entries[index].state !== "open")
     throw new Error("The preceding pull request in the stack changed.");
 
-  // The gate has a depth-one checkout. Resolve the live preview by ref,
-  // since the old preview can remain in place while GitHub rebuilds it.
-  const ref = encodeURIComponent(`refs/pull/${previous.number}/merge`);
-  const preview = await api(`commits/${ref}?per_page=1`);
-  const branch = await api(`git/ref/heads/${encodeURIComponent(pr.base.ref)}`);
-  if (
-    preview.sha !== base ||
-    preview.parents.length !== 2 ||
-    (previous.base.ref === stack.base.ref &&
-      preview.parents[0].sha !== stack.base.sha) ||
-    preview.parents[1].sha !== pr.base.sha ||
-    branch.object.sha !== pr.base.sha
-  )
-    throw new Error("Stale test merge. The preceding stack preview changed.");
+  // Live previews can be rebuilt independently. Follow both parents all the
+  // way to the destination, even if the immediate preview has not moved.
+  for (let i = index - 1; i >= 0; i--) {
+    const previous = entries[i];
+    if (
+      previous.state !== "open" ||
+      previous.head.repo.id !== pr.base.repo.id ||
+      previous.head.ref !== pr.base.ref ||
+      previous.head.sha !== pr.base.sha
+    )
+      throw new Error("The preceding pull request in the stack changed.");
+    const ref = encodeURIComponent(`refs/pull/${previous.number}/merge`);
+    const preview = await api(`commits/${ref}?per_page=1`);
+    const branch = await api(
+      `git/ref/heads/${encodeURIComponent(pr.base.ref)}`,
+    );
+    if (
+      preview.sha !== base ||
+      preview.parents.length !== 2 ||
+      preview.parents[1].sha !== pr.base.sha ||
+      branch.object.sha !== pr.base.sha
+    )
+      throw new Error("Stale test merge. The preceding stack preview changed.");
+    base = preview.parents[0].sha;
+    pr = previous;
+    if (pr.base.ref === stack.base.ref) {
+      if (base === stack.base.sha) return;
+      throw new Error("Stale test merge. The preceding stack preview changed.");
+    }
+  }
+  throw new Error("The preceding pull request in the stack changed.");
 }
 
 async function confirmTarget({ pr, sha, base, api, baseRef, retarget }) {

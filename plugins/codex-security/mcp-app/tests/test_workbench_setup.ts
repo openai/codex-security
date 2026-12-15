@@ -41,7 +41,7 @@ test(
       diffHeadRevision: "HEAD",
     };
     assert.deepEqual(
-      inspectSetup(first).setup,
+      (await inspectSetup(first)).setup,
       await command("inspect-setup", first),
     );
     git(
@@ -61,7 +61,7 @@ test(
       { targetPath, scope: subdir, mode: "standard" },
     ])
       assert.deepEqual(
-        inspectSetup(setup).setup,
+        (await inspectSetup(setup)).setup,
         await command("inspect-setup", setup),
       );
     for (const [selection, error] of [
@@ -78,7 +78,7 @@ test(
       ],
     ] as const) {
       const setup = { targetPath, mode: "standard", scope: ".", ...selection };
-      assert.throws(() => inspectSetup(setup), error);
+      await assert.rejects(inspectSetup(setup), error);
       await assert.rejects(command("inspect-setup", setup), error);
     }
     // Even an explicitly selected executable inside an enclosing checkout cannot run.
@@ -86,6 +86,44 @@ test(
     await writeFile(trap, "#!/bin/sh\nexit 99\n", { mode: 0o700 });
     process.env.CODEX_SECURITY_GIT = trap;
     assert.equal(inspectTarget(subdir), undefined);
+  },
+);
+
+test(
+  "commit review reads the raw first parent even for a large shallow commit",
+  linux,
+  async (t) => {
+    const { inspectSetup, inspectTarget } = await importSource(
+      "src/workbench/setup-inspection.ts",
+    );
+    const { targetPath, git, command } = await createRepositoryHistory(t);
+    const revision = () =>
+      inspectTarget(targetPath).target.targetMetadata.revision;
+    const parent = revision();
+    const message = join(targetPath, "message");
+    await writeFile(message, "next\n\n" + "x".repeat(16 * 1024 * 1024));
+    git(
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=fixture@example.invalid",
+      "commit",
+      "--no-gpg-sign",
+      "--allow-empty",
+      "-qF",
+      message,
+    );
+    await writeFile(join(targetPath, ".git", "shallow"), revision() + "\n");
+    const args = {
+      targetPath,
+      scope: ".",
+      mode: "diff",
+      diffTargetKind: "commit",
+      diffHeadRevision: "HEAD",
+    };
+    const { setup } = await inspectSetup(args);
+    assert.equal(setup.diffTarget.baseRevision, parent);
+    assert.deepEqual(setup, await command("inspect-setup", args));
   },
 );
 
@@ -182,12 +220,12 @@ test(
       }),
     };
     assert.deepEqual(
-      inspectionCommand("inspect-setup", deep),
+      await inspectionCommand("inspect-setup", deep),
       await command("inspect-setup", deep),
     );
     const saved = await compare("save-workspace", deep);
     await writeFile(config, "[deep_scan]\nworkers = 1\n");
-    assert.deepEqual(inspectionCommand("inspect-setup", deep), {
+    assert.deepEqual(await inspectionCommand("inspect-setup", deep), {
       requiresPython: true,
     });
     assert.deepEqual(
