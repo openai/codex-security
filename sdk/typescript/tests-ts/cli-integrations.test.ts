@@ -473,6 +473,27 @@ args = ["--yes", "@openai/codex-security", "--mcp"]
     expect(await readFile(external, "utf8")).toBe("{}");
   });
 
+  test.each(["amp", "codex"])(
+    "preserves invalid UTF-8 settings during %s registration",
+    async (agent) => {
+      await using temp = await scopedTemporaryDirectory("mcp-encoding-");
+      const { env, home, run } = await isolatedCli(temp.path);
+      const amp = agent === "amp";
+      const directory = amp ? join(home, ".config", "amp") : env.CODEX_HOME;
+      await mkdir(directory, { recursive: true });
+      const file = join(directory, amp ? "settings.json" : "config.toml");
+      const original = Buffer.from(
+        amp ? '{"label":"café"}' : 'label = "café"',
+        "latin1",
+      );
+      await writeFile(file, original);
+      const result = await run("mcp", "add", "--agent=" + agent);
+      expect(result.status, result.stderr).toBe(2);
+      expect(result.stderr).toContain("UTF-8");
+      expect(await readFile(file)).toEqual(original);
+    },
+  );
+
   test.each(["mcp_servers", "mcp_servers.codex-security"])(
     "Codex registration does not overwrite a non-table %s",
     async (key) => {
