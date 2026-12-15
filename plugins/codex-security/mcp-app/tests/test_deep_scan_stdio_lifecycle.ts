@@ -401,7 +401,7 @@ lifecycle(
       { code: "ENOENT" },
     );
     await server.success("update_codex_security_scan_progress", {
-      scanId,
+      scanId: scanId.toUpperCase(),
       phase: "discovery",
       reviewItemsTotal: 6,
       reviewItemsCompleted: 0,

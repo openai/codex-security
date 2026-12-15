@@ -335,6 +335,10 @@ function registerCompactTool<Input>(
       _meta: modelOnlyMeta,
     },
     async (input, requestContext) => {
+      const { scanId } = input as { scanId?: unknown };
+      // Saved scans use lowercase UUIDs; accept any case, like the scan tools.
+      if (typeof scanId === "string")
+        input = { ...input, scanId: scanId.toLowerCase() } as typeof input;
       const value = await registration.handler(input, requestContext);
       let structured = true;
       const text = JSON.stringify(value, (key, item: unknown) => {

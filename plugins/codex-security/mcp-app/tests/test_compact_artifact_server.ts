@@ -253,6 +253,23 @@ test("the parent binds artifact tools to a scan and hides worker-only operations
     /persisted scan is authoritative/,
   );
 });
+test("artifact tools accept an uppercase scan ID", async (t) => {
+  const fixture = await artifactFixture(t);
+  const client = await fixture.connect();
+  const { scanId } = await client.call<{ scanId: string }>(
+    "start_codex_security_standard_scan",
+    { targetPath: fixture.repo },
+  );
+  const note = {
+    storage: "persistent",
+    path: "artifacts/notes.md",
+    content: "Uppercase scan ID.\n",
+  };
+  await client.call("save_codex_security_artifact", {
+    scanId: scanId.toUpperCase(),
+    ...note,
+  });
+});
 test("a desktop retry rejoins its large prompt-only checkpoint", async (t) => {
   const { repo, connect } = await artifactFixture(t);
   const tools = await connect();

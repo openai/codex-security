@@ -1657,7 +1657,9 @@ export function createCodexSecurityServer(): McpServer {
         ...progress,
         modelUpdate: true,
         modelThreadId: threadIdFromExtra(extra) ?? "",
-        coordinatorGeneration: deepScanStore.coordinatorGeneration(scanId),
+        coordinatorGeneration: deepScanStore.coordinatorGeneration(
+          scanId.toLowerCase(),
+        ),
         ...modelSettings,
         claimToken: handoffClaimToken,
       });
