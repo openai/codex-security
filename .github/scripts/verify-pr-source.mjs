@@ -46,17 +46,24 @@ export function checkoutBase(pr, sha, cwd) {
 // Above the bottom PR, GitHub merges onto the preceding PR's test merge.
 // Its second parent must still be the branch tip named by this PR.
 async function confirmStackParent(pr, stack, base, api) {
-  const { open, pull_requests: entries } = await api(`stacks/${stack.number}`);
+  const current = await api(`stacks/${stack.number}`);
+  const entries = current.pull_requests;
   const index = entries.findIndex((entry) => entry.number === pr.number);
-  if (!open || !samePull(entries[index], pr) || entries[index].state !== "open")
+  if (
+    !current.open ||
+    current.number !== stack.number ||
+    current.base.ref !== stack.base.ref ||
+    !samePull(entries[index], pr) ||
+    entries[index].state !== "open"
+  )
     throw new Error("The preceding pull request in the stack changed.");
 
   // Live previews can be rebuilt independently. Follow both parents all the
   // way to the destination, even if the immediate preview has not moved.
-  for (let i = index - 1; i >= 0; i--) {
+  for (let i = index - 1; pr.base.ref !== stack.base.ref; i--) {
     const previous = entries[i];
     if (
-      previous.state !== "open" ||
+      previous?.state !== "open" ||
       previous.head.repo.id !== pr.base.repo.id ||
       previous.head.ref !== pr.base.ref ||
       previous.head.sha !== pr.base.sha
@@ -76,17 +83,24 @@ async function confirmStackParent(pr, stack, base, api) {
       throw new Error("Stale test merge. The preceding stack preview changed.");
     base = preview.parents[0].sha;
     pr = previous;
-    if (pr.base.ref === stack.base.ref) {
-      if (base === stack.base.sha) return;
-      throw new Error("Stale test merge. The preceding stack preview changed.");
-    }
   }
-  throw new Error("The preceding pull request in the stack changed.");
+  // The stack names the destination. Its bottom open PR carries the SHA.
+  const destination = await api(
+    `git/ref/heads/${encodeURIComponent(stack.base.ref)}`,
+  );
+  if (
+    base !== pr.base.sha ||
+    base !== destination.object.sha ||
+    (stack.base.sha !== undefined && base !== stack.base.sha)
+  )
+    throw new Error("Stale test merge. The stack destination changed.");
 }
 
 async function confirmTarget({ pr, sha, base, api, baseRef, retarget }) {
   const live = await api(`pulls/${pr.number}`);
-  const stack = live.stack;
+  // GET /pulls may omit the webhook's stack. Use its number only if
+  // GET /stacks confirms live membership and the checked-out ancestry.
+  const stack = live.stack ?? pr.stack;
   const stacked = stack && stack.base.ref !== pr.base.ref;
   if (
     live.state !== "open" ||
@@ -102,7 +116,8 @@ async function confirmTarget({ pr, sha, base, api, baseRef, retarget }) {
     throw new Error(
       "The pull request target changed while its checks were running.",
     );
-  if (stacked) return confirmStackParent(pr, stack, base, api);
+  if (stacked || (stack && !live.stack))
+    return confirmStackParent(pr, stack, base, api);
   if (base !== pr.base.sha) {
     if (retarget)
       throw new Error(
