@@ -182,29 +182,26 @@ function posixScriptIndex(argv: string[]) {
   return command ? i : -1;
 }
 
-function powerShellCommandIndex(argv: string[]) {
-  for (let i = 1; i < argv.length; i++) {
-    const flag = argv[i]!;
-    if (!flag.startsWith("-") || /^-(?:-|f|file)?$/iu.test(flag)) break;
-    if (/^-c(?:ommand)?$/iu.test(flag)) return i;
-    if (POWERSHELL_VALUE_OPTION.test(flag)) i++;
+// Consume launcher options up to -Command, but never scan script arguments.
+function findPowerShellCommand(next: () => string | undefined) {
+  for (let flag = next(); flag?.startsWith("-"); flag = next()) {
+    if (/^-(?:-|f|file)?$/iu.test(flag)) break;
+    if (/^-(?:c|command)$/iu.test(flag)) return true;
+    if (POWERSHELL_VALUE_OPTION.test(flag) && next() === undefined) break;
   }
-  return -1;
+  return false;
 }
 
 function unwrapCommand(command: string) {
   const normalized = command.trim();
-  const powershell =
-    process.platform === "win32"
-      ? /^(?:"([^"]+)"|([^\s"'|;&<>]+))((?:\s+[\w./:\\-]+)+)\s+(['"])(.*)\4$/su.exec(
-          normalized,
-        )
-      : null;
-  if (powershell !== null && POWERSHELL.test(powershell[1] ?? powershell[2]!)) {
-    // Leading whitespace leaves argv[0] for the launcher.
-    const args = powershell[3]!.split(/\s+/u);
-    if (powerShellCommandIndex(args) === args.length - 1)
-      return { text: powershell[5]! };
+  if (process.platform === "win32") {
+    const word = /("[^"]*"|'[^']*'|[^\s"'|;&<>]+)\s+/uy;
+    const next = () => word.exec(normalized)?.[1];
+    const launcher = next()?.replace(/^"|"$/gu, "") ?? "";
+    if (POWERSHELL.test(launcher) && findPowerShellCommand(next)) {
+      const script = /^(['"])(.*)\1$/su.exec(normalized.slice(word.lastIndex));
+      if (script) return { text: script[2]! };
+    }
   }
   const match =
     /^((?:\/(?:usr\/)?bin\/)?(?:zsh|bash|sh)(?:[ \t]+[\w+-]+)+)[ \t]+(["'].*)$/su.exec(
@@ -500,8 +497,8 @@ function literalRepositoryPaths(argv: string[], repository: string): string[] {
     const script = posixScriptIndex(argv);
     if (script !== -1) operands = argv.filter((_, index) => index !== script);
   } else if (POWERSHELL.test(executable)) {
-    const command = powerShellCommandIndex(argv);
-    if (command !== -1) operands = argv.slice(0, command);
+    let i = 0;
+    if (findPowerShellCommand(() => argv[++i])) operands = argv.slice(0, i);
   }
   return operandRepositoryPaths(operands, repository, true);
 }

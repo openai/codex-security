@@ -317,7 +317,7 @@ describe("scan activity", () => {
 
   test.each([
     '"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -NoProfile',
-    "PowerShell.EXE -noprofile -ExecutionPolicy Bypass",
+    'PowerShell.EXE -noprofile -ExecutionPolicy Bypass -wd "C:\\scan root"',
     "pwsh",
   ])("unwraps %s -Command only on Windows", (launcher) => {
     const script =
