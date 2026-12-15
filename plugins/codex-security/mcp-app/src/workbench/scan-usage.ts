@@ -1,4 +1,5 @@
-import { readdirSync, realpathSync } from "node:fs";
+import { ancestors } from "../helpers/inventory-paths";
+import { lstatSync, readdirSync, realpathSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
@@ -66,7 +67,13 @@ async function workerReceipts(
     )
       throw new UsageRequiresPython();
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return result;
+    if (
+      (error as NodeJS.ErrnoException).code === "ENOENT" &&
+      ![...ancestors(directory)].some((path) =>
+        lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink(),
+      )
+    )
+      return result;
     throw new UsageRequiresPython();
   }
   try {

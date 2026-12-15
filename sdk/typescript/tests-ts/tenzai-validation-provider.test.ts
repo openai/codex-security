@@ -2,6 +2,7 @@ import { afterEach, expect, mock, test } from "bun:test";
 import { hash } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { join } from "node:path";
+import { validationSummary } from "../src/validation-provider-report.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import {
   ValidationProviderSettingsSchema,
@@ -200,6 +201,9 @@ test("a confirmed test is reportable and keeps the Codex severity", async () => 
     claimMatch: "unknown",
   });
   expect(assessment.record?.reachableFromAttacker).toBeUndefined();
+  const summary = validationSummary([assessment]);
+  expect(summary).toContain("Verdict: CONFIRMED");
+  expect(summary).not.toContain("Issue reachability");
   expect(assessment.record?.issueUrl).toMatch(
     /^https:\/\/app\.tenzai\.io\/apps\/[0-9A-Za-z]{22}\/findings\/[0-9A-Za-z]{22}$/u,
   );

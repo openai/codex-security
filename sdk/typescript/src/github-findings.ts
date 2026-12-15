@@ -1,6 +1,7 @@
 import type { ExternalImportTarget } from "./external-import-contract.js";
 import { hash } from "node:crypto";
 import { isProxy } from "node:util/types";
+import validSemver from "semver/functions/valid.js";
 import { GHSA_ID, githubRepositoryParts } from "./github-identifiers.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import {
@@ -204,6 +205,13 @@ function advisorySource(record: Record<string, unknown>) {
   return { advisory, id, selection, url, host, repository } as const;
 }
 
+/** GitHub allows free text. Split only unambiguous lists of exact SemVer fixes. */
+function fixedVersions(value: string): string[] {
+  if (!value.includes(",")) return [value];
+  const versions = value.split(",").map((version) => version.trim());
+  return versions.every((version) => validSemver(version)) ? versions : [value];
+}
+
 function advisoryFinding(record: Record<string, unknown>): {
   source_finding_id: string;
   evidence: unknown;
@@ -239,7 +247,7 @@ function advisoryFinding(record: Record<string, unknown>): {
         vulnerable_version_range: text(
           vulnerability?.["vulnerable_version_range"],
         ),
-        fixed_versions: fixedVersion ? [fixedVersion] : [],
+        fixed_versions: fixedVersion ? fixedVersions(fixedVersion) : [],
       },
     ];
   });

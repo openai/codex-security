@@ -180,8 +180,13 @@ export async function runAction(actionRoot: string, overrides: Partial<Dependenc
       }
     }
   } catch (error) {
-    const message = plain(error instanceof Error ? error.message : 'Unexpected action failure.');
+    const diagnostic = plain(error instanceof Error ? error.message : 'Unexpected action failure.');
+    const message = plain(diagnostic, 4000);
     finalSummary = `<pre>${message.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/@/g, '&#64;')}</pre>`;
+    if (message !== diagnostic) {
+      safeLogLines(diagnostic).forEach(core.info);
+      finalSummary += '\n\nSee the action logs for the full diagnostic.';
+    }
     core.setOutput('sarif-upload-ready', 'false');
     core.error(message);
   } finally {

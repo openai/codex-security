@@ -27,15 +27,15 @@ import {
 import { transaction } from "./transaction";
 
 const defer = { requiresPython: true };
-type Inspected = NonNullable<ReturnType<typeof inspectSetup>>;
+type Inspected = NonNullable<Awaited<ReturnType<typeof inspectSetup>>>;
 
-export function inspectionCommand(
+export async function inspectionCommand(
   command: "inspect-target" | "inspect-setup",
   args: Setup,
 ) {
   if (command === "inspect-target")
     return inspectTarget(args.targetPath)?.target ?? defer;
-  const result = inspectSetup(args);
+  const result = await inspectSetup(args);
   if (!result) return defer;
   if (args.mode === "deep") {
     const deepScanConfig = deepSetup(args.deepScanProjectJson);
@@ -150,7 +150,7 @@ function setupState(database: DatabaseSync, id: string, inspected?: Inspected) {
   };
 }
 
-function prepare(
+async function prepare(
   database: DatabaseSync,
   command: WorkspaceCommand,
   args: WorkspaceSetup,
@@ -203,7 +203,10 @@ function prepare(
   let inspected: Inspected | undefined;
   if (path) {
     try {
-      inspected = inspectSetup({ ...selected, targetPath: path }, database);
+      inspected = await inspectSetup(
+        { ...selected, targetPath: path },
+        database,
+      );
     } catch (error) {
       // Invalid drafts retain the original spelling and rejected checkout
       // boundaries. Let Python record or restore those before any write.
@@ -308,9 +311,13 @@ export async function workspaceCommand(
     const version = () =>
       database.prepare("PRAGMA data_version").get()!.data_version;
     const before = version();
-    const prepared = transaction(database, "BEGIN", () =>
-      prepare(database, command, args),
-    );
+    database.exec("BEGIN");
+    let prepared;
+    try {
+      prepared = await prepare(database, command, args);
+    } finally {
+      database.exec("ROLLBACK");
+    }
     if (typeof prepared !== "function") {
       if (!("saved" in prepared)) return prepared;
       const files = await prepared.saved.loadFiles();

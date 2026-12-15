@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { compareCodePoints } from "../helpers/json";
 import { isRecord } from "../record";
 import { isSafeNonNegativeInteger } from "../token-usage";
-import { scanStartKey } from "./scan-summary";
+import { receiptScope, scanStartKey } from "./scan-summary";
 import { costWarning } from "./usage-schema";
 export { encodeScanCost } from "./usage-schema";
 import { tokenFields, UsageRequiresPython } from "./usage-values";
@@ -38,18 +38,15 @@ function mergeCoverage(previous: Fields, observed: Fields): Fields {
     later = time(observed.observedAt);
   if (earlier && later && earlier > later)
     [previous, observed] = [observed, previous];
-  const before =
-    previous.coverageScope == null
-      ? undefined
-      : strings(previous.coverageScope);
-  const after =
-    observed.coverageScope == null
-      ? undefined
-      : strings(observed.coverageScope);
+  const scope = ({ coverageScope }: Fields) =>
+    coverageScope == null ? undefined : receiptScope(strings(coverageScope));
+  const before = scope(previous),
+    after = scope(observed);
   const selected = new Set(after);
-  const covered = before && after && before.every((id) => selected.has(id));
-  const gap = before && after && !covered;
-  const unresolved = gap || (previous.coverage === "partial" && !covered);
+  if (after?.some((id) => id.startsWith("worker-attempt:")))
+    selected.add("worker-receipts");
+  const gap = before && after && before.filter((id) => !selected.has(id));
+  const unresolved = gap ? gap.length > 0 : previous.coverage === "partial";
   const merged = { ...observed };
   if (unresolved) {
     merged.coverage = "partial";
@@ -68,7 +65,7 @@ function mergeCoverage(previous: Fields, observed: Fields): Fields {
     )
       merged.completion = previous.completion;
   }
-  if (before && after) merged.coverageScope = union(before, after);
+  if (gap && after) merged.coverageScope = union(gap, after);
   else if (before && observed.coverage === "complete")
     merged.coverageScope = before;
   else if (unresolved) delete merged.coverageScope;

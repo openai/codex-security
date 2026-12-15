@@ -139,23 +139,22 @@ def junction_factory(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyP
     return create
 
 
-@pytest.mark.skipif(os.name != "posix", reason="requires POSIX directory component errors")
-def test_recorded_checkout_distinguishes_a_replaced_parent_from_a_missing_path(
-    tmp_path: Path,
-) -> None:
-
+@pytest.mark.cross_platform
+def test_missing_checkout_and_replaced_parent(tmp_path: Path) -> None:
     parent = tmp_path / "projects"
     checkout = parent / "repository"
     checkout.mkdir(parents=True)
     assert workbench_target.require_remediation_target(str(checkout)) == checkout
 
-    checkout.rmdir()
-    with pytest.raises(SystemExit, match="no longer accessible"):
-        workbench_target.require_remediation_target(str(checkout))
-    parent.rmdir()
+    for directory in (checkout, parent):
+        directory.rmdir()
+        with pytest.raises(SystemExit, match="no longer accessible"):
+            workbench_target.require_remediation_target(str(checkout))
     parent.write_text("ordinary file")
-    with pytest.raises(SystemExit, match="checkout path was replaced"):
-        workbench_target.require_remediation_target(str(checkout))
+    # A missing intermediate directory must not hide a replaced ancestor.
+    for target in (checkout, checkout / "nested"):
+        with pytest.raises(SystemExit, match="checkout path was replaced"):
+            workbench_target.require_remediation_target(str(target))
 
 
 def write_reviewed_patch(
