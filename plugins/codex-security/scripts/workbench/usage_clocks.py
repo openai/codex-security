@@ -582,7 +582,8 @@ class LegacyUsage:
     earlier: dict[str, dict[str, int]] = field(default_factory=dict)
     snapshots: dict[str, dict[str, int]] = field(default_factory=dict)
     changed_after_save: set[str] = field(default_factory=set)
-    turn_counts: dict[str, dict[str, int]] = field(default_factory=dict)
+    resumed_counts: dict[str, dict[str, int]] = field(default_factory=dict)
+    segment_counts: dict[str, dict[str, int]] = field(default_factory=dict)
     pending_responses: dict[str, tuple[datetime, dict[str, int]]] = field(default_factory=dict)
 
     @cached_property
@@ -595,13 +596,24 @@ class LegacyUsage:
             if receipt.observed == self.at
         }
 
+    @staticmethod
+    def matches_turn(
+        receipt_id: object, current_id: object, started: set[str], measured: set[str]
+    ) -> bool:
+        if receipt_id is not None:
+            return receipt_id == current_id
+        # A receipt without an ID could belong to any earlier turn, even a
+        # completed one. Use it only when no other turn has been seen.
+        current = {current_id} if isinstance(current_id, str) else set()
+        return started <= current and measured <= current
+
     def record(
         self,
         thread: str,
         at: datetime,
         rollout: RolloutUsage,
         snapshots: dict[str, int],
-        response: dict[str, int] | None,
+        response: dict[str, int] | None = None,
     ) -> None:
         worker = f"thread:{thread}"
         changed = worker in self.changed_after_save
@@ -609,11 +621,12 @@ class LegacyUsage:
             return
         # Start with completed turns and add only this turn's receipts. A
         # late receipt from a previous turn can already be in that subtotal.
-        counts = self.turn_counts.get(worker, rollout.tokens).copy()
+        completed = self.resumed_counts.get(worker, rollout.tokens)
+        counts = self.segment_counts.get(worker, completed).copy()
         if response is not None:
             _add_token_usage(counts, response)
-            self.turn_counts[worker] = counts
-        elif worker not in self.turn_counts:
+            self.segment_counts[worker] = counts
+        elif worker not in self.segment_counts:
             _add_token_usage(counts, snapshots)
             rollout.apply_cumulative_zero(counts)
         prior = self.snapshots.get(worker) or self.earlier.get(worker)
@@ -632,12 +645,12 @@ class LegacyUsage:
                 self.changed_after_save.add(worker)
             return
         if (
-            worker in self.turn_counts
+            worker in self.segment_counts
             and prior is not None
             and counts["totalTokens"] < prior["totalTokens"]
             and (
                 worker in self.pending_responses
-                or prior["totalTokens"] == rollout.tokens["totalTokens"] + snapshots["totalTokens"]
+                or prior["totalTokens"] == completed["totalTokens"] + snapshots["totalTokens"]
             )
         ):
             # A smaller response may be complete. Keep it until this turn's
@@ -648,18 +661,21 @@ class LegacyUsage:
         self._remember(thread, at, counts)
 
     def finish_turn(self, thread: str, current_id: object = None, next_id: object = None) -> None:
-        if isinstance(current_id, str) and current_id and current_id == next_id:
-            return
         worker = f"thread:{thread}"
-        total = self.turn_counts.pop(worker, None)
-        pending = self.pending_responses.pop(worker, None)
-        if pending is None or total is None:
+        completed = self.resumed_counts.pop(worker, None)
+        total = self.segment_counts.pop(worker, completed)
+        if total is None or worker not in self.pending_responses:
             return
+        if isinstance(current_id, str) and current_id and current_id == next_id:
+            # A later response can still confirm the pending count. Start a
+            # fresh segment so snapshots count until a response arrives.
+            self.resumed_counts[worker] = total
+            return
+        at, counts = self.pending_responses.pop(worker)
         # The responses never confirmed the snapshot. Use their saved
         # subtotal only if this turn's final count confirms it.
         self.snapshots.pop(worker, None)
         self.earlier.pop(worker, None)
-        at, counts = pending
         if _preserves_sdk_count(total, counts):
             self._remember(thread, at, counts)
 

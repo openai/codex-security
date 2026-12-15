@@ -1705,9 +1705,9 @@ def _read_rollout_usage(
             and (completed_turn_id is None or turn_id != completed_turn_id)
         )
 
-    def remember_count(at: datetime, response: dict[str, int] | None = None) -> None:
+    def remember_count(at: datetime) -> None:
         if legacy is not None:
-            legacy.record(session.thread_id, at, result, legacy_usage, response)
+            legacy.record(session.thread_id, at, result, legacy_usage)
 
     with _rollout_lines(session.path, verify_end=True) as source:
         for line_number, raw_line in enumerate(source, start=1):
@@ -1923,8 +1923,10 @@ def _read_rollout_usage(
                     ):
                         open_turns.intersection_update({current_turn_id})
                         closed_turns.difference_update(failed_turns - {current_turn_id})
-                if receipt_turn_id == current_turn_id:
-                    remember_count(timestamp, usage)
+                if legacy and legacy.matches_turn(
+                    receipt_turn_id, current_turn_id, started_turns, measured_turns
+                ):
+                    legacy.record(session.thread_id, timestamp, result, legacy_usage, usage)
                 continue
             if event.get("type") != "event_msg" or payload.get("type") != "token_count":
                 continue
