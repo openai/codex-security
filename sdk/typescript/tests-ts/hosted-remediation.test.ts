@@ -112,16 +112,30 @@ test.each([
       );
     }
     if (operation === "verify") {
+      expect(request.prompt).not.toMatch(
+        /git check-ignore|git --literal-pathspecs ls-tree|force-add/,
+      );
       expect(request.prompt).toContain(
         await readFile(join(refs, "json-result.md"), "utf8"),
       );
       expect(request.prompt).not.toContain('"checks"');
       expect(result.verification).toEqual(verificationResult);
-    } else
+    } else {
+      const [plan, finish] = request.prompt.split("git rev-parse HEAD");
+      expect(plan).toContain(
+        'git --literal-pathspecs ls-tree -z HEAD -- "$file"',
+      );
+      expect(plan).toContain('git check-ignore --no-index -- "./$file"');
+      expect(plan).toContain("force-add");
+      expect(plan).toContain("blocked");
+      expect(plan).toContain('"files": []');
+      expect(finish).toContain("git status --short --untracked-files=all");
+      expect(finish).toContain("git check-ignore --no-index");
       expect(result.patch).toMatchObject({
         status: "verified",
         verification: verificationResult.evidence,
       });
+    }
     expect(result).toMatchObject({
       status: "completed",
       provenance: { buildId: input.identity.buildId },
