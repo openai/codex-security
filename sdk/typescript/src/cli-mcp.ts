@@ -15,6 +15,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { splitCommand } from "./command-words.js";
 import { isConfigTable, parseCodexSettings } from "./config.js";
+import { decodeUtf8Input } from "./prompt-files.js";
 import { isRecord } from "./record.js";
 import { nullIfMissingFile } from "./targets.js";
 import { isWithin } from "./trusted-executable.js";
@@ -82,18 +83,17 @@ function mcpServerConfig(options: Launcher): McpServerConfig {
     : { command: tokens[0]!, args: tokens.slice(1) };
 }
 
+async function readSettings(path: string) {
+  const bytes = await readFile(path).catch(nullIfMissingFile);
+  return bytes === null ? null : decodeUtf8Input(bytes, path);
+}
+
 async function ampSettings(
   path: string,
   cliName: string,
   config: McpServerConfig,
 ) {
-  const text = await readFile(path, "utf8").catch(
-    (error: NodeJS.ErrnoException) => {
-      if (error.code !== "ENOENT") throw error;
-      return "{}";
-    },
-  );
-  const settings: unknown = JSON.parse(text);
+  const settings: unknown = JSON.parse((await readSettings(path)) ?? "{}");
   if (!isRecord(settings) || !isRecord(settings["amp.mcpServers"] ?? {}))
     throw new Error(`Invalid Amp settings in ${path}.`);
   const servers = (settings["amp.mcpServers"] ?? {}) as Record<string, unknown>;
@@ -132,7 +132,7 @@ async function registerCodexServer(
   name: string,
   launcher: unknown,
 ) {
-  const text = await readFile(path, "utf8").catch(nullIfMissingFile);
+  const text = await readSettings(path);
   const settings = parseCodexSettings(text ?? "");
   const servers = settings["mcp_servers"] ?? {};
   if (!isConfigTable(servers))

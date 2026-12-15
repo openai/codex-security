@@ -1,3 +1,4 @@
+/** Public TypeScript SDK exports for Codex Security. @packageDocumentation */
 export { exportArtifact } from "./artifact-export.js";
 export type {
   ExportArtifactOptions,
