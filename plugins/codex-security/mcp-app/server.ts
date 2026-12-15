@@ -2396,7 +2396,7 @@ function deepScanTerminalResult(
     if (run.status === "canceled" && run.error?.trim())
       return toolErrorResult(deepScanFailureMessage(run));
     const instructions = run.resumeAvailable
-      ? `${run.error} Deep Scan ${run.scanId} paused. Report the scan ID and end this turn. After the allowance resets, call start_codex_security_deep_scan with this scanId and its original handoffClaimToken if supplied. Resume reuses accepted reviews within the original discovery deadline.`
+      ? `${run.error} Deep Scan ${run.scanId} paused. Tell the user the scan ID and that the discovery deadline keeps running, then end this turn. After the allowance resets, call start_codex_security_deep_scan with this scanId and its original handoffClaimToken if supplied. Resume reuses accepted reviews. After the deadline it reports the available evidence without launching more discovery workers.`
       : `Deep Scan ${run.scanId} was canceled. Saved findings and pending candidates remain available in the scan's retained results. Do not start additional scan work or claim complete coverage.`;
     return scanActionResult(
       {

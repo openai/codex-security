@@ -303,9 +303,9 @@ def capture_source_scopes(
     return result
 
 
-def saved_deep_inventory(scan: sqlite3.Row) -> str | None:
+def saved_source_metadata(scan: sqlite3.Row) -> dict[str, Any]:
     source = json.loads(scan["source_scopes_json"] or "{}")
-    return source.get("deepScanGitInventory") if isinstance(source, dict) else None
+    return source if isinstance(source, dict) else {}
 
 
 def load_source_scopes(

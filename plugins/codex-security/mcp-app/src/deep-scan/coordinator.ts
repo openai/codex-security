@@ -438,44 +438,13 @@ export class DeepScanCoordinator {
         const refusal = await this.options.executor.readParentRefusal?.();
         if (refusal) error = new DeepScanNonRetryableError(refusal);
       }
-      const message = errorMessage(error);
-      const persistedMessage = deepScanErrorMessage(error);
       if (!this.setupComplete && !this.state.error) {
         this.logFailure("setup_failed", error);
       }
-      this.abortController.abort(message);
+      this.abortController.abort(errorMessage(error));
       if (this.canceled || this.externallyFailed) return;
-      const pause = shouldPauseForUsageLimit(this.state, error);
-      try {
-        const failed = await this.persistFailure(persistedMessage, pause);
-        if (!failed || this.canceled || this.externallyFailed) return;
-        this.state = failed;
-        this.failurePersisted ||= this.state.status === "failed";
-      } catch (persistError) {
-        if (this.canceled || this.externallyFailed) return;
-        if (
-          (pause ||
-            confirmedOwnershipChange(persistError, this.state.scanId)) &&
-          (await this.stopAfterOwnershipChange(
-            this.options.threadId,
-            persistError,
-          ))
-        )
-          return;
-        this.logFailure("coordinator_failure_persistence_error", persistError);
-        if (pause) {
-          unconfirmedPause = new Error(
-            `Could not confirm a usage limit pause for Deep Scan ${this.state.scanId}: ${deepScanErrorMessage(persistError)}\n${persistedMessage}`,
-            { cause: persistError },
-          );
-        } else {
-          this.state = {
-            ...this.state,
-            status: "failed",
-            error: persistedMessage,
-          };
-        }
-      }
+      unconfirmedPause = await this.persistFailure(error);
+      if (this.canceled || this.externallyFailed) return;
       this.logFailure("coordinator_failed", error);
     } finally {
       // A worker can finish an atomic draft write while cancellation is being
@@ -506,8 +475,7 @@ export class DeepScanCoordinator {
         if (
           current &&
           (current.status === "failed" || current.status === "canceled") &&
-          current.coordinatorGeneration ===
-            this.options.run.coordinatorGeneration
+          current.coordinatorGeneration === this.generation
         ) {
           try {
             await this.options.onStopped(current);
@@ -559,19 +527,39 @@ export class DeepScanCoordinator {
     }
   }
 
-  private async persistFailure(message: string, pause: boolean) {
+  private async persistFailure(failure: unknown) {
+    const message = deepScanErrorMessage(failure);
+    const pause = shouldPauseForUsageLimit(this.state, failure);
+    const reason = pause ? "usage_limit" : "failed";
     const { store, threadId } = this.options;
     const { scanId } = this.state;
-    if (!pause) return store.fail(scanId, message, "failed");
-    try {
-      return await store.fail(scanId, message, "usage_limit");
-    } catch (error) {
-      // Replay only if a lost reply did not reveal a pause or a takeover.
-      if (
-        !(await this.stopAfterOwnershipChange(threadId, error)) &&
-        !this.canceled
-      )
-        return store.fail(scanId, message, "usage_limit");
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const state = await store.fail(scanId, message, reason);
+        if (this.canceled || this.externallyFailed) return;
+        this.state = state;
+        this.failurePersisted ||= state.status === "failed";
+        return;
+      } catch (error) {
+        if (this.canceled || this.externallyFailed) return;
+        if (
+          (pause || confirmedOwnershipChange(error, scanId)) &&
+          (await this.stopAfterOwnershipChange(threadId, error))
+        )
+          return;
+        if (this.canceled) return;
+        // A pause may have succeeded even if its reply was lost. Retry once
+        // only after checking for a saved pause or coordinator takeover.
+        if (pause && attempt === 1) continue;
+        this.logFailure("coordinator_failure_persistence_error", error);
+        if (pause)
+          return new Error(
+            `Could not confirm a usage limit pause for Deep Scan ${scanId}: ${deepScanErrorMessage(error)}\n${message}`,
+            { cause: error },
+          );
+        this.state = { ...this.state, status: "failed", error: message };
+        return;
+      }
     }
   }
 

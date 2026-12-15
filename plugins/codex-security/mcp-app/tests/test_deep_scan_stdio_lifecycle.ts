@@ -740,7 +740,7 @@ lifecycle(
       [turnMetadata]: { model, reasoning_effort: "high" },
     });
     const { scanId } = pause;
-    assert.match(pause.instructions, /usage limit/);
+    assert.match(pause.instructions, /usage limit.*deadline keeps running/s);
     assert.equal(pause.status, "interrupted");
     assert.equal(pause.resumeAvailable, true);
     assert.equal((await fixture.deep(scanId)).completionSequence, 1);
