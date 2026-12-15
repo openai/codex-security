@@ -8723,6 +8723,7 @@ export async function main(
       description: "Read explicitly selected HackerOne reports.",
     }).command("export", {
       description: "Write a private JSON file with selected report fields.",
+      hint: "Set HACKERONE_API_USERNAME and HACKERONE_API_TOKEN for the selected program. Choose a new file in an existing directory.",
       mcp: false,
       destructive: true,
       options: z.object({
@@ -8734,23 +8735,34 @@ export async function main(
         ),
         output: optionValue("--output").describe("New private JSON file."),
         capture: optionalValue("--capture").describe(
-          "Advance capture ticket file for a refresh.",
+          "UTF-8 file containing one capture ticket for a refresh.",
         ),
       }),
-      async run({ options }) {
+      output: z.object({
+        reports: z.number().int(),
+        output: z.string(),
+        warnings: z.array(z.string()).optional(),
+      }),
+      async run({ options, format }) {
+        setTerminalOutputFormat(format);
         if (options.output === "-")
-          throw new Error("Choose a file for --output.");
+          throw new CodexSecurityError("Choose a file for --output.");
         const dir = dependencies.currentDirectory();
+        const captureTicket =
+          options.capture === undefined
+            ? undefined
+            : await readUtf8InputFile(
+                resolveCliPath(dir, options.capture),
+                dir,
+              );
         const { exportHackerOneReports } =
           await import("./hackerone-reports.js");
         return exportHackerOneReports({
+          ...hostedScannerDependencies,
           programId: options.programId,
           reportIds: options.reportIds,
           output: resolveCliPath(dir, options.output),
-          ...(options.capture === undefined
-            ? {}
-            : { capture: resolveCliPath(dir, options.capture) }),
-          environment: dependencies.environment,
+          captureTicket,
         });
       },
     }),

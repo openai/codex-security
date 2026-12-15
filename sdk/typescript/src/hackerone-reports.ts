@@ -3,9 +3,9 @@ import { randomUUID } from "node:crypto";
 import {
   chmod,
   link,
+  lstat,
   mkdir,
   open,
-  readFile,
   realpath,
   rmdir,
   unlink,
@@ -13,10 +13,17 @@ import {
 import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
+import { CodexSecurityError } from "./errors.js";
 import {
+  type HostedScannerHttpOptions,
+  scannerEnvironmentValue,
+} from "./hosted-scanner-http.js";
+import {
+  requireModelSafeOutputDir,
   requireSecureCredentialHome,
   requireSecureOutputAncestry,
 } from "./runtime.js";
+import { nullIfMissingFile } from "./targets.js";
 
 // Windows ignores mkdir's mode. Create the staging directory with a protected
 // ACL so the hard-linked report never inherits a shared parent's read access.
@@ -98,20 +105,21 @@ const detail = z.object({
   }),
   relationships: z.object({
     program: z.object({ data: z.object({ id, type: z.literal("program") }) }),
-    severity: z.object({ data: severity.nullable() }).optional(),
-    structured_scope: z.object({ data: scope.nullable() }).optional(),
+    severity: z.object({ data: severity.nullish() }).optional(),
+    structured_scope: z.object({ data: scope.nullish() }).optional(),
   }),
 });
+const reportResponse = z.object({ data: detail });
 
 function project(raw: unknown, program: string, report: string) {
-  const parsed = z.object({ data: detail }).safeParse(raw);
+  const parsed = reportResponse.safeParse(raw);
   if (!parsed.success)
-    throw new Error(
+    throw new CodexSecurityError(
       `Report ${report} is missing required fields or contains an invalid field.`,
     );
   const { id, attributes, relationships } = parsed.data.data;
   if (id !== report || relationships.program.data.id !== program)
-    throw new Error(
+    throw new CodexSecurityError(
       `Report ${report} did not match the selected report and program.`,
     );
   const target = relationships.structured_scope?.data;
@@ -133,21 +141,34 @@ function project(raw: unknown, program: string, report: string) {
   };
 }
 
-async function readDetail(
-  response: Response,
+async function readReport(
   report: string,
+  authorization: string,
+  request: HostedScannerHttpOptions["fetch"] = fetch,
 ): Promise<unknown> {
+  const response = await request(
+    new URL(`https://api.hackerone.com/v1/reports/${report}`),
+    {
+      method: "GET",
+      redirect: "error",
+      cache: "no-store",
+      signal: AbortSignal.timeout(30_000),
+      headers: { Accept: "application/json", Authorization: authorization },
+    },
+  );
   if (!response.ok || !response.body) {
     await response.body?.cancel();
-    throw new Error(
+    throw new CodexSecurityError(
       `HackerOne could not read report ${report} (HTTP ${response.status}).`,
     );
   }
-  const contents = await response.text();
+  const bytes = await response.arrayBuffer();
   try {
-    return JSON.parse(contents);
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
   } catch {
-    throw new Error(`Report ${report} did not contain a JSON response.`);
+    throw new CodexSecurityError(
+      `Report ${report} did not contain a JSON response.`,
+    );
   }
 }
 
@@ -155,61 +176,70 @@ export async function exportHackerOneReports(options: {
   programId: string;
   reportIds: string;
   output: string;
-  capture?: string;
+  captureTicket?: string;
   environment: NodeJS.ProcessEnv;
-  fetch?: (url: string, options: RequestInit) => Promise<Response>;
+  fetch?: HostedScannerHttpOptions["fetch"];
 }) {
+  const { environment, programId, output } = options;
   const ids = options.reportIds.split(",").map((item) => item.trim());
   if (
-    !id.safeParse(options.programId).success ||
+    !id.safeParse(programId).success ||
     !z.array(id).min(1).max(100).safeParse(ids).success ||
     new Set(ids).size !== ids.length
   )
-    throw new Error(
+    throw new CodexSecurityError(
       "Select one program ID and 1–100 distinct decimal report IDs.",
     );
-  const username = options.environment["HACKERONE_API_USERNAME"];
-  const token = options.environment["HACKERONE_API_TOKEN"];
-  if (!username || username.includes(":") || !token)
-    throw new Error(
+  const username = scannerEnvironmentValue(
+    environment,
+    "HACKERONE_API_USERNAME",
+  );
+  const token = scannerEnvironmentValue(environment, "HACKERONE_API_TOKEN");
+  if (!username?.trim() || username.includes(":") || !token?.trim())
+    throw new CodexSecurityError(
       "Set HACKERONE_API_USERNAME and HACKERONE_API_TOKEN to the authorized token identifier and value.",
     );
 
-  // Read the optional advance capture before fetching any reports.
-  const capture =
-    options.capture === undefined
-      ? undefined
-      : (await readFile(options.capture, "utf8")).trim();
+  const capture = options.captureTicket?.trim();
   if (capture !== undefined && (!capture || /\s/u.test(capture)))
-    throw new Error("The capture file must contain one signed capture ticket.");
-  const parent = await realpath(dirname(options.output));
-  const destination = join(parent, basename(options.output));
+    throw new CodexSecurityError(
+      "The capture file must contain one signed capture ticket.",
+    );
+  requireModelSafeOutputDir(output);
+  const parent = await realpath(dirname(output));
+  const destination = join(parent, basename(output));
   await requireSecureOutputAncestry(destination);
+  // Avoid fetching private data for an occupied path. The final link is exclusive even in a race.
+  if (await lstat(destination).catch(nullIfMissingFile))
+    throw Object.assign(
+      new CodexSecurityError(
+        `Export destination already exists: ${destination}`,
+      ),
+      { code: "EEXIST" },
+    );
   const authorization =
-    "Basic " + Buffer.from(`${username}:${token}`, "utf8").toString("base64");
+    "Basic " + Buffer.from(`${username}:${token}`).toString("base64");
   const reports = [];
   for (const report of ids.sort()) {
-    const response = await (options.fetch ?? fetch)(
-      `https://api.hackerone.com/v1/reports/${report}`,
-      {
-        method: "GET",
-        redirect: "error",
-        cache: "no-store",
-        signal: AbortSignal.timeout(30_000),
-        headers: { Accept: "application/json", Authorization: authorization },
-      },
-    );
-    reports.push(
-      project(await readDetail(response, report), options.programId, report),
-    );
+    const response = await readReport(report, authorization, options.fetch);
+    reports.push(project(response, programId, report));
   }
   const projection = {
     format: "hackerone.reports_json.v1",
-    program_id: options.programId,
+    program_id: programId,
     reports,
   };
   const contents = capture ? { capture, projection } : projection;
-  const staging = join(parent, `.hackerone-${randomUUID()}`);
+  const warning = await writePrivateExport(destination, contents);
+  return {
+    reports: reports.length,
+    output,
+    ...(warning ? { warnings: [warning] } : {}),
+  };
+}
+
+async function writePrivateExport(destination: string, contents: unknown) {
+  const staging = join(dirname(destination), `.hackerone-${randomUUID()}`);
   if (process.platform === "win32")
     await createPrivateWindowsDirectory(staging);
   else await mkdir(staging, { mode: 0o700 });
@@ -224,8 +254,7 @@ export async function exportHackerOneReports(options: {
     const file = await open(temp, "wx", 0o600);
     createdFile = true;
     try {
-      if (process.platform !== "win32" && (process.umask() & 0o600) !== 0)
-        await file.chmod(0o600);
+      if (process.platform !== "win32") await file.chmod(0o600);
       await file.writeFile(JSON.stringify(contents) + "\n");
     } finally {
       await file.close();
@@ -240,9 +269,5 @@ export async function exportHackerOneReports(options: {
       warning = `Could not remove temporary export at ${staging}.`;
     }
   }
-  return {
-    reports: reports.length,
-    output: options.output,
-    ...(warning ? { warnings: [warning] } : {}),
-  };
+  return warning;
 }

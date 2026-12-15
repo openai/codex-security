@@ -1203,6 +1203,7 @@ process.stdout.write(JSON.stringify({
       homeKeys: Object.keys(process.env).filter((name) => name.toUpperCase() === "CODEX_HOME"),
       hasEmbeddingKey: "CODEX_SECURITY_EMBEDDINGS_API_KEY" in process.env,
       hasTenzaiToken: "TENZAI_SERVICE_ACCOUNT_TOKEN" in process.env,
+      hasHackerOneToken: "HACKERONE_API_TOKEN" in process.env,
       other: process.env.SYNTHETIC_OTHER,
     }),
   },
@@ -1213,6 +1214,7 @@ process.stdout.write(JSON.stringify({
         [name]: configuredHome,
         CODEX_SECURITY_EMBEDDINGS_API_KEY: "synthetic-embedding-key",
         TENZAI_SERVICE_ACCOUNT_TOKEN: "synthetic-tenzai-token",
+        HACKERONE_API_TOKEN: "synthetic-hackerone-token",
         SYNTHETIC_OTHER: "preserved",
       });
       const { status, stdout, stderr } = await runValidationChild(
@@ -1226,6 +1228,7 @@ process.stdout.write(JSON.stringify({
         homeKeys: selected ? ["CODEX_HOME"] : [],
         hasEmbeddingKey: false,
         hasTenzaiToken: false,
+        hasHackerOneToken: false,
         other: "preserved",
       });
       expect(stderr).toBe("");

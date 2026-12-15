@@ -1280,6 +1280,8 @@ test.each([
       Codex_Security_Embeddings_Api_Key: "mixed-case-key",
       TENZAI_SERVICE_ACCOUNT_TOKEN: "synthetic-tenzai-token",
       Tenzai_Service_Account_Token: "mixed-case-token",
+      HACKERONE_API_TOKEN: "synthetic-hackerone-token",
+      HackerOne_Api_Username: "synthetic-identifier",
       OPENROUTER_API_KEY: "synthetic-openrouter-key",
       XAI_API_KEY: "synthetic-xai-key",
       NO_PROXY: "example.invalid",
@@ -1325,6 +1327,8 @@ test.each([
               "CODEX_SECURITY_EMBEDDINGS_API_KEY",
             );
             expect(inherited).not.toContain("TENZAI_SERVICE_ACCOUNT_TOKEN");
+            expect(inherited).not.toContain("HACKERONE_API_TOKEN");
+            expect(inherited).not.toContain("HACKERONE_API_USERNAME");
             const profile = worker.nativeProfile
               ? await readProviderProfile(
                   options.env!["CODEX_HOME"]!,

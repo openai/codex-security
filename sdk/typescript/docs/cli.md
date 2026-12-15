@@ -3001,15 +3001,30 @@ Export saved findings and threat models without rerunning a scan or signing in.
 
 ### Export selected HackerOne reports
 
-Use `hackerone export` to save selected report fields to a new private local file. Set `HACKERONE_API_USERNAME` to the Customer API token identifier and `HACKERONE_API_TOKEN` to its value in the command environment. Use a token authorized for the selected program. Keep credentials out of command arguments.
-
-On Windows, the exporter uses Windows PowerShell to create a private staging directory before writing report data. It stops if private permissions are unavailable.
+Use `hackerone export` to save selected fields from 1–100 distinct reports in
+one program. Set `HACKERONE_API_USERNAME` to the Customer API token identifier
+and `HACKERONE_API_TOKEN` to its value in the command environment. Use a token
+authorized to read the selected reports. Keep credentials out of command arguments.
 
 ```sh
 codex-security hackerone export --program-id 11 --report-ids 7101,7102 --output reports.json
 ```
 
-Supply 1–100 distinct report IDs from one program. The file includes the source IDs, title, state and available severity, timestamps, CVEs and scope metadata. It does not export report bodies, reporter identities, attachments or API credentials as fields. Titles are copied verbatim and may contain personal or sensitive information; review the file before sharing it. If any report is unavailable or belongs to another program, the command writes no file. It preserves existing files. If your import UI provided a capture ticket before collection, pass its text file with `--capture PATH` to bind the export to that capture. This command only creates the local file.
+Choose a new file in an existing directory you control. The command checks the
+report and program IDs before publishing the file. It leaves existing files
+untouched and writes no partial export if a report is unavailable or invalid.
+On Windows, it uses Windows PowerShell to create a private staging directory.
+The export stops if private permissions are unavailable.
+
+The file contains the IDs, title, state and available severity, timestamps,
+CVEs and scope metadata. It omits report bodies, reporter identity fields,
+attachments and API credentials. **Titles are copied verbatim** and may contain
+personal or sensitive information. Review the file before sharing it.
+
+If your import UI supplied a capture ticket before collection, use
+`--capture PATH` with a regular UTF-8 file containing just that ticket. The CLI
+includes the ticket in the local export for the importer to verify. It does
+not upload the file.
 
 ### Export findings
 
