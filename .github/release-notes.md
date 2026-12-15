@@ -108,6 +108,7 @@
 - verify file profile selection before starting a scan ([#2630](https://github.com/openai/codex-security/pull/2630))
 - explain how to adapt a Responses API profile ([#3590](https://github.com/openai/codex-security/pull/3590))
 - preview the configured thread limit for local Standard scans ([#2405](https://github.com/openai/codex-security/pull/2405))
+- show a generic Responses API profile for custom endpoints ([#2483](https://github.com/openai/codex-security/pull/2483))
 
 </details>
 
