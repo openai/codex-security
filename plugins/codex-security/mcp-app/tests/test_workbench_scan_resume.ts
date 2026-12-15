@@ -435,37 +435,43 @@ test(
 );
 
 test(
-  "direct and CLI restore agree on the full digest of a long output name",
+  "direct and CLI restore agree at the archive name byte boundary",
   linux,
   async (t) => {
-    const { scanDir, openDatabase, register, runWorkbench } =
-      await archiveFixture(t, "standard", "é".repeat(125));
-    await mkdir(scanDir, { recursive: true, mode: 0o700 });
-    await writeFile(join(scanDir, "marker"), "saved");
-    const { scanId, archivedScanDir } = await register({
-      archiveExisting: true,
-    });
-    const expected = await runWorkbench([
-      "restore-cli-scan-archive",
-      "--scan-dir",
-      scanDir,
-      "--archived-scan-dir",
-      archivedScanDir,
-      "--previous-scan-id",
-      scanId,
-    ]);
-    assert.equal(expected.disposition, "restored");
-    await rename(scanDir, archivedScanDir);
-    const db = openDatabase();
-    assert.throws(
-      () => restoreArchive(db, { scanDir: scanDir + "x", archivedScanDir }),
-      /previous sibling/,
-    );
-    assert.deepEqual(
-      restoreArchive(db, { scanDir, archivedScanDir, previousScanId: scanId }),
-      expected,
-    );
-    assert.equal(await readFile(join(scanDir, "marker"), "utf8"), "saved");
+    for (const name of ["a".repeat(237), "a".repeat(238), "é".repeat(119)]) {
+      const { scanDir, openDatabase, register, runWorkbench } =
+        await archiveFixture(t, "standard", name);
+      await mkdir(scanDir, { recursive: true, mode: 0o700 });
+      await writeFile(join(scanDir, "marker"), "saved");
+      const { scanId, archivedScanDir } = await register({
+        archiveExisting: true,
+      });
+      const expected = await runWorkbench([
+        "restore-cli-scan-archive",
+        "--scan-dir",
+        scanDir,
+        "--archived-scan-dir",
+        archivedScanDir,
+        "--previous-scan-id",
+        scanId,
+      ]);
+      assert.equal(expected.disposition, "restored");
+      await rename(scanDir, archivedScanDir);
+      const db = openDatabase();
+      assert.throws(
+        () => restoreArchive(db, { scanDir: scanDir + "x", archivedScanDir }),
+        /previous sibling/,
+      );
+      assert.deepEqual(
+        restoreArchive(db, {
+          scanDir,
+          archivedScanDir,
+          previousScanId: scanId,
+        }),
+        expected,
+      );
+      assert.equal(await readFile(join(scanDir, "marker"), "utf8"), "saved");
+    }
   },
 );
 

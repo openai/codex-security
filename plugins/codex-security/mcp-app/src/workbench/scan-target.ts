@@ -1,5 +1,5 @@
 import { statSync } from "node:fs";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import type { SQLOutputValue } from "node:sqlite";
 import { resolvedPathText } from "../helpers/helper-files";
 import { filesystemId } from "./git-generation";
@@ -37,7 +37,19 @@ export function checkoutFailure(
   } catch (error) {
     const { code, errno } = error as NodeJS.ErrnoException;
     if (code === "ENOTDIR") return replaced;
-    if (typeof errno === "number")
+    if (code === "ENOENT") {
+      // Windows can report ENOENT for a path beneath a regular file.
+      while (path !== dirname(path)) {
+        path = dirname(path);
+        const parent = statSync(path, { throwIfNoEntry: false });
+        if (parent) {
+          if (!parent.isDirectory()) return replaced;
+          break;
+        }
+      }
+    }
+    if (code === "ENOENT" || typeof errno === "number") {
       return "Remediation is unavailable because the selected checkout is no longer accessible.";
+    }
   }
 }

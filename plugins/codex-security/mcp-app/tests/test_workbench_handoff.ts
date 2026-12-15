@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test, type TestContext } from "node:test";
 import { DatabaseSync } from "node:sqlite";
-import { importPluginSource } from "./import-module.ts";
+import { importPluginSource, importSource } from "./import-module.ts";
 import { pipedWorkbench } from "./support/commands.ts";
 import {
   createWorkbenchFixture,
@@ -305,4 +305,19 @@ test("an identical launch committed during admission is joined without a confirm
   assert.ok(winner);
   assert.equal(result.startDisposition, "joined");
   assert.equal(result.deepScan.scanId, winner);
+});
+
+test("fractional investigation time survives the second boundary until expiry", async () => {
+  const { scanTimeBudget } = await importSource("src/scan-time-budget.ts");
+  const { timestamp } = await importSource("src/workbench/usage-values.ts");
+  const { startedAt, deadlineAt } = scanTimeBudget(
+    0.000021,
+    Date.UTC(2026, 0, 1, 0, 0, 0, 999),
+  );
+  assert.equal(timestamp(deadlineAt) - timestamp(startedAt), 1260n);
+  assert.equal(
+    timestamp(deadlineAt) - timestamp("2026-01-01T00:00:01.000259Z"),
+    1n,
+  );
+  assert.equal(timestamp(deadlineAt), timestamp("2026-01-01T00:00:01.000260Z"));
 });

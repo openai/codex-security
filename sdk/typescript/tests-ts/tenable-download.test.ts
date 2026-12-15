@@ -30,6 +30,10 @@ const csv = header + `${finding},${id},Sample,HIGH,ACTIVE,src/main.py,7\n`;
 const skipWait = async () => {};
 const second = "abc07774-2830-44f8-98ff-530a128ca621";
 
+function downloadOne(output: string, request: Parameters<typeof download>[4]) {
+  return download(id, [finding], repositoryUrl, output, request, skipWait);
+}
+
 function job(export_id: string, ...chunks: string[]) {
   return [
     JSON.stringify({ export_id }),
@@ -66,42 +70,12 @@ test("requests only selected IDs, polls each job and reads all chunks in order",
       polls++;
     },
   );
+  const findingFields =
+    "asset_id,finding_id,finding_name,finding_severity,state,finding_description,finding_solution,file_path,code_line_number";
   for (const [kind, selected, jobId, chunks, fields] of [
-    ["assets", id, finding, [3], ["asset_id", "asset_class", "asset_name"]],
-    [
-      "findings",
-      finding,
-      second,
-      [3, 4],
-      [
-        "asset_id",
-        "finding_id",
-        "finding_name",
-        "finding_severity",
-        "state",
-        "finding_description",
-        "finding_solution",
-        "file_path",
-        "code_line_number",
-      ],
-    ],
-    [
-      "findings",
-      second,
-      id,
-      [3],
-      [
-        "asset_id",
-        "finding_id",
-        "finding_name",
-        "finding_severity",
-        "state",
-        "finding_description",
-        "finding_solution",
-        "file_path",
-        "code_line_number",
-      ],
-    ],
+    ["assets", id, finding, [3], "asset_id,asset_class,asset_name"],
+    ["findings", finding, second, [3, 4], findingFields],
+    ["findings", second, id, [3], findingFields],
   ] as const) {
     const [method, path, body] = calls.shift()!;
     const url = new URL(path, "https://cloud.tenable.com");
@@ -109,7 +83,7 @@ test("requests only selected IDs, polls each job and reads all chunks in order",
     expect(url.pathname).toBe(base + kind);
     expect(url.searchParams.get("file_format")).toBe("CSV");
     expect(url.searchParams.get("use_readable_name")).toBe("false");
-    expect(url.searchParams.get("properties")).toBe(fields.join(","));
+    expect(url.searchParams.get("properties")).toBe(fields);
     expect(body).toEqual({
       filters: [
         {
@@ -175,17 +149,10 @@ test("rejects unexpected rows and malformed job responses before publishing", as
   ]) {
     let extra = false;
     await expect(
-      download(
-        id,
-        [finding],
-        repositoryUrl,
-        output,
-        async () => {
-          if (!responses.length) extra = true;
-          return Buffer.from(responses.shift()!);
-        },
-        skipWait,
-      ),
+      downloadOne(output, async () => {
+        if (!responses.length) extra = true;
+        return Buffer.from(responses.shift()!);
+      }),
     ).rejects.toThrow();
     expect(extra).toBe(false);
     expect(existsSync(output)).toBe(false);
@@ -225,9 +192,7 @@ test("checks output and selection before making any requests", async () => {
     return Buffer.alloc(0);
   };
   for (const path of ["prior", "broken", "alias/selection"])
-    await expect(
-      download(id, [finding], repositoryUrl, join(dir, path), request),
-    ).rejects.toThrow();
+    await expect(downloadOne(join(dir, path), request)).rejects.toThrow();
   for (const url of [
     "https://user:pass@example.org/x",
     "https://example.org/",
@@ -263,17 +228,10 @@ test("rejects parent substitution, permission changes and racing writers", async
   ]) {
     const responses = [...job(finding, assets), ...job(id, csv)];
     await expect(
-      download(
-        id,
-        [finding],
-        repositoryUrl,
-        output,
-        async () => {
-          if (responses.length === 1) change();
-          return Buffer.from(responses.shift()!);
-        },
-        skipWait,
-      ),
+      downloadOne(output, async () => {
+        if (responses.length === 1) change();
+        return Buffer.from(responses.shift()!);
+      }),
     ).rejects.toThrow();
     expect(responses).toBeEmpty();
     expect(readdirSync(moved)).toEqual([]);
@@ -289,17 +247,10 @@ test("names the timed-out export and stops after 60 polls", async () => {
   const pending = Buffer.from(
     JSON.stringify({ export_id: id, status: "QUEUED" }),
   );
-  const result = download(
-    id,
-    [finding],
-    repositoryUrl,
-    output,
-    async (method) => {
-      if (method === "GET") polls++;
-      return pending;
-    },
-    skipWait,
-  );
+  const result = downloadOne(output, async (method) => {
+    if (method === "GET") polls++;
+    return pending;
+  });
   await expect(result).rejects.toThrow(
     `Tenable export ${id} did not finish within 60 polls`,
   );

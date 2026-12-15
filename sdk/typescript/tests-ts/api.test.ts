@@ -650,7 +650,11 @@ describe("CodexSecurity orchestration", () => {
     await expect(client.preflight(repository, { rubricPath })).rejects.toThrow(
       "Rubric must not be blank",
     );
-    await writeFile(rubricPath, "Require a reachable impact.");
+    await writeFile(rubricPath, Buffer.from("Café", "latin1"));
+    await expect(client.preflight(repository, { rubricPath })).rejects.toThrow(
+      "UTF-8",
+    );
+    await writeFile(rubricPath, "Caf\uFFFD");
     await expect(
       client.preflight(repository, {
         rubricPath,
@@ -3654,7 +3658,13 @@ await import(pathToFileURL(process.argv[1]));
     poll: true,
   });
 
-  const anchor = [save("anchor", "done"), live("anchor", "done")] as const;
+  const saveThenLive = (command: string, value: ProgressScenarioValue) =>
+    [save(command, value), live(command, value)] as const;
+  const liveThenSave = (command: string, value: ProgressScenarioValue) =>
+    [live(command, value), save(command, value)] as const;
+  const pollAfter = (...steps: ProgressScenarioStep[]) =>
+    [...steps, "poll"] as const;
+  const anchor = saveThenLive("anchor", "done");
 
   const review = (done: number, total: number) =>
     progress("validation", done, total);
@@ -3662,6 +3672,16 @@ await import(pathToFileURL(process.argv[1]));
     progress("reporting", done, total);
   const worker = (done: number, total: number) =>
     progress("attack_path", done, total);
+
+  const polledAnchor = pollAfter(...anchor);
+  const saveAndPoll = (...args: Parameters<typeof save>) =>
+    pollAfter(save(...args));
+  const liveAndPoll = (...args: Parameters<typeof live>) =>
+    pollAfter(live(...args));
+  const receiptAndPoll = (value: ProgressScenarioValue) =>
+    pollAfter(receipt(value));
+  const pollWorker = (done: number, total: number) =>
+    pollAfter(fromWorker(worker(done, total)));
 
   function replays(
     name: string,
@@ -3684,17 +3704,12 @@ await import(pathToFileURL(process.argv[1]));
       "retains an earlier exact match before pending repeated inventory",
       progress("discovery", 5, 9),
       [
-        live("first", inventory(9)),
-        save("first", inventory(9)),
+        ...liveThenSave("first", inventory(9)),
         live("current-display", inventory(9)),
-        save("middle", inventory(8)),
-        "poll",
-        save("current", inventory(9)),
-        "poll",
-        ...anchor,
-        "poll",
-        fromWorker(worker(5, 9)),
-        "poll",
+        ...saveAndPoll("middle", inventory(8)),
+        ...saveAndPoll("current", inventory(9)),
+        ...polledAnchor,
+        ...pollWorker(5, 9),
       ],
     );
     replays(
@@ -3705,10 +3720,8 @@ await import(pathToFileURL(process.argv[1]));
         live("last changed", inventory(8)),
         live("anchor", "finished"),
         save("first", inventory(8)),
-        save("middle", inventory(5)),
-        "poll",
-        save("last", inventory(8)),
-        "poll",
+        ...saveAndPoll("middle", inventory(5)),
+        ...saveAndPoll("last", inventory(8)),
         save("anchor", "finished"),
       ],
     );
@@ -3720,11 +3733,9 @@ await import(pathToFileURL(process.argv[1]));
         save("phase", review(0, 5)),
         save("later-phase", report(0, 5)),
         live("phase-display", review(0, 5)),
-        ...anchor,
+        ...polledAnchor,
         "poll",
-        "poll",
-        fromWorker(worker(6, 8)),
-        "poll",
+        ...pollWorker(6, 8),
       ],
     );
     replays(
@@ -3732,14 +3743,11 @@ await import(pathToFileURL(process.argv[1]));
       phase,
       [
         fromWorker(worker(3, 8)),
-        live("later-phase", phase),
-        "poll",
+        ...liveAndPoll("later-phase", phase),
         live("anchor", "finished"),
         save("inventory", inventory(5)),
-        save("earlier-phase", phase),
-        "poll",
-        save("later-phase", phase),
-        "poll",
+        ...saveAndPoll("earlier-phase", phase),
+        ...saveAndPoll("later-phase", phase),
         save("anchor", "finished"),
       ],
     );
@@ -3749,16 +3757,12 @@ await import(pathToFileURL(process.argv[1]));
       [
         save("initial", inventory(9)),
         live("initial changed", inventory(9)),
-        fromWorker(worker(3, 9)),
-        "poll",
-        save("final", inventory(5)),
-        "poll",
-        save("phase", phase),
-        "poll",
+        ...pollWorker(3, 9),
+        ...saveAndPoll("final", inventory(5)),
+        ...saveAndPoll("phase", phase),
         live("final changed", inventory(5)),
         live("phase changed", phase),
-        save("anchor", "finished"),
-        "poll",
+        ...saveAndPoll("anchor", "finished"),
         live("anchor", "finished"),
       ],
     );
@@ -3766,13 +3770,10 @@ await import(pathToFileURL(process.argv[1]));
       "retains deferred live inventory ahead of an older saved row",
       progress("preflight", 2, 5),
       [
-        fromWorker(worker(2, 5)),
-        "poll",
+        ...pollWorker(2, 5),
         live("current-changed", inventory(5)),
-        save("older", inventory(10)),
-        "poll",
-        save("current", inventory(5)),
-        "poll",
+        ...saveAndPoll("older", inventory(10)),
+        ...saveAndPoll("current", inventory(5)),
         ...anchor,
       ],
     );
@@ -3780,29 +3781,23 @@ await import(pathToFileURL(process.argv[1]));
       "retains inventory between an early zero phase and a later positive review",
       review(5, 5),
       [
-        save("initial-phase", progress("threat_model", 0, 8)),
-        live("initial-phase", progress("threat_model", 0, 8)),
-        "poll",
-        fromWorker(worker(3, 8)),
-        "poll",
+        ...pollAfter(
+          ...saveThenLive("initial-phase", progress("threat_model", 0, 8)),
+        ),
+        ...pollWorker(3, 8),
         save("inventory", inventory(5)),
-        save("review", review(5, 5)),
-        live("review", review(5, 5)),
-        "poll",
+        ...pollAfter(...saveThenLive("review", review(5, 5))),
       ],
     );
     replays(
       "retains a repeated saved inventory beyond the resolved live boundary",
       progress("preflight", 2, 9),
       [
-        fromWorker(worker(2, 5)),
-        "poll",
+        ...pollWorker(2, 5),
         save("first", inventory(9)),
-        live("first-changed", inventory(9)),
-        "poll",
+        ...liveAndPoll("first-changed", inventory(9)),
         save("second", inventory(8)),
-        live("second-changed", inventory(8)),
-        "poll",
+        ...liveAndPoll("second-changed", inventory(8)),
         save("third", inventory(9)),
         ...anchor,
       ],
@@ -3814,44 +3809,32 @@ await import(pathToFileURL(process.argv[1]));
       "retains duplicate inventory projections as evidence only",
       review(1, 9),
       [
-        saveResponse(inventory(8)),
-        "poll",
+        ...pollAfter(saveResponse(inventory(8))),
         live("inventory changed", inventory(6)),
         save("inventory", inventory(6)),
         save("later inventory", inventory(9)),
         parent(nativeMessage(progressText(inventory(8)))),
-        save("review", review(1, 6)),
-        live("review", review(1, 6)),
-        "poll",
+        ...pollAfter(...saveThenLive("review", review(1, 6))),
       ],
     );
     replays("retains a repeated unbound phase copy", report(2, 8), [
-      live("first", report(2, 8)),
-      save("first", report(2, 8)),
-      "poll",
-      live("last changed", report(2, 8)),
-      "poll",
-      save("middle", review(2, 8)),
-      "poll",
-      save("last", report(2, 8)),
-      "poll",
+      ...pollAfter(...liveThenSave("first", report(2, 8))),
+      ...liveAndPoll("last changed", report(2, 8)),
+      ...saveAndPoll("middle", review(2, 8)),
+      ...saveAndPoll("last", report(2, 8)),
       ...anchor,
     ]);
     replays(
       "retains an accepted inventory after its own saved copy",
       inventory(6),
       [
-        save("first", inventory(9)),
-        "poll",
+        ...saveAndPoll("first", inventory(9)),
         live("phase", review(0, 9)),
         live("last changed", inventory(6)),
-        save("middle", progress("threat_model", 0, 9)),
-        "poll",
+        ...saveAndPoll("middle", progress("threat_model", 0, 9)),
         save("phase", review(0, 9)),
         save("last", inventory(6)),
-        live("anchor", "done"),
-        save("anchor", "done"),
-        "poll",
+        ...pollAfter(...liveThenSave("anchor", "done")),
         fromWorker(worker(5, 9)),
       ],
     );
@@ -3859,18 +3842,14 @@ await import(pathToFileURL(process.argv[1]));
       "retains inventory before a pending reviewed boundary",
       report(2, 5),
       [
-        live("initial", inventory(5)),
-        save("initial", inventory(5)),
-        save("phase", progress("threat_model", 0, 5)),
-        "poll",
+        ...liveThenSave("initial", inventory(5)),
+        ...saveAndPoll("phase", progress("threat_model", 0, 5)),
         save("growth", inventory(9)),
         live("report", report(2, 5)),
         live("anchor", "done"),
-        save("final", inventory(5)),
-        "poll",
+        ...saveAndPoll("final", inventory(5)),
         save("report", report(2, 5)),
-        save("anchor", "done"),
-        "poll",
+        ...saveAndPoll("anchor", "done"),
         fromWorker(worker(3, 6)),
       ],
     );
@@ -3879,15 +3858,12 @@ await import(pathToFileURL(process.argv[1]));
       progress("discovery", 1, 9),
       [
         fromWorker(worker(1, 7)),
-        save("smaller", inventory(5)),
-        "poll",
+        ...saveAndPoll("smaller", inventory(5)),
         live("phase", progress("threat_model", 0, 5)),
         live("final", inventory(9)),
         save("oldphase", review(0, 5)),
-        live("anchor", "done"),
-        "poll",
-        save("phase", progress("threat_model", 0, 5)),
-        "poll",
+        ...liveAndPoll("anchor", "done"),
+        ...saveAndPoll("phase", progress("threat_model", 0, 5)),
         save("final", inventory(9)),
         save("anchor", "done"),
       ],
@@ -3897,17 +3873,11 @@ await import(pathToFileURL(process.argv[1]));
       review(1, 8),
       [
         live("first changed", inventory(9)),
-        save("first", inventory(9)),
-        "poll",
-        save("second", inventory(8)),
-        "poll",
-        save("review", review(1, 8)),
-        "poll",
-        live("anchor", "done"),
-        save("anchor", "done"),
-        "poll",
-        fromWorker(worker(5, 9)),
-        "poll",
+        ...saveAndPoll("first", inventory(9)),
+        ...saveAndPoll("second", inventory(8)),
+        ...saveAndPoll("review", review(1, 8)),
+        ...pollAfter(...liveThenSave("anchor", "done")),
+        ...pollWorker(5, 9),
       ],
     );
     replays(
@@ -3917,21 +3887,16 @@ await import(pathToFileURL(process.argv[1]));
         live("review", review(1, 5)),
         save("initial", inventory(9)),
         save("zero", progress("threat_model", 0, 9)),
-        save("corrected", inventory(5)),
+        ...saveAndPoll("corrected", inventory(5)),
         "poll",
-        "poll",
-        save("review", review(1, 5)),
-        "poll",
+        ...saveAndPoll("review", review(1, 5)),
       ],
     );
     replays("retains an unbound phase copy", report(2, 8), [
       live("current changed", report(2, 8)),
-      save("earlier", review(2, 8)),
-      "poll",
-      save("current", report(2, 8)),
-      "poll",
-      ...anchor,
-      "poll",
+      ...saveAndPoll("earlier", review(2, 8)),
+      ...saveAndPoll("current", report(2, 8)),
+      ...polledAnchor,
     ]);
     replays(
       "retains a zero phase as scope evidence below worker coverage",
@@ -3939,29 +3904,23 @@ await import(pathToFileURL(process.argv[1]));
       [
         live("phase changed", progress("threat_model", 0, 5)),
         live("anchor", "done"),
-        fromWorker(worker(3, 5)),
-        "poll",
+        ...pollWorker(3, 5),
         save("inventory", inventory(5)),
-        save("phase", progress("threat_model", 0, 5)),
-        "poll",
-        save("anchor", "done"),
-        "poll",
+        ...saveAndPoll("phase", progress("threat_model", 0, 5)),
+        ...saveAndPoll("anchor", "done"),
       ],
     );
     replays(
       "retains known inventory source bounds",
       progress("discovery", 5, 9),
       [
-        save("initial", inventory(8)),
-        "poll",
+        ...saveAndPoll("initial", inventory(8)),
         save("old-phase", progress("threat_model", 0, 8)),
         save("inventory", inventory(9)),
         save("anchor", "Done"),
         live("changed-inventory", inventory(9)),
-        live("anchor", "Done"),
-        "poll",
-        fromWorker(worker(5, 9)),
-        "poll",
+        ...liveAndPoll("anchor", "Done"),
+        ...pollWorker(5, 9),
       ],
     );
     replays(
@@ -3970,13 +3929,10 @@ await import(pathToFileURL(process.argv[1]));
       [
         live("changed-inventory", inventory(9)),
         live("review", review(3, 5)),
-        save("old-phase", progress("threat_model", 0, 8)),
-        "poll",
+        ...saveAndPoll("old-phase", progress("threat_model", 0, 8)),
         save("initial-inventory", inventory(9)),
-        save("new-inventory", inventory(5)),
-        "poll",
-        save("review", review(3, 5)),
-        "poll",
+        ...saveAndPoll("new-inventory", inventory(5)),
+        ...saveAndPoll("review", review(3, 5)),
       ],
     );
     replays(
@@ -3986,11 +3942,8 @@ await import(pathToFileURL(process.argv[1]));
         live("changed-inventory", inventory(8)),
         save("inventory", inventory(8)),
         save("small", inventory(5)),
-        save("review", review(3, 5)),
-        "poll",
-        live("anchor", "Done"),
-        save("anchor", "Done"),
-        "poll",
+        ...saveAndPoll("review", review(3, 5)),
+        ...pollAfter(...liveThenSave("anchor", "Done")),
         fromWorker(worker(5, 8)),
       ],
     );
@@ -4004,11 +3957,7 @@ await import(pathToFileURL(process.argv[1]));
       ...anchor,
     ];
     const oversized = fromWorker(worker(6, 8));
-    const exact = [
-      live("inventory", markers),
-      save("inventory", markers),
-      ...corrected,
-    ];
+    const exact = [...liveThenSave("inventory", markers), ...corrected];
     replays(
       "admits the smaller scope after a multi-marker command and rejects oversized worker coverage",
       review(1, 5),
@@ -4026,8 +3975,7 @@ await import(pathToFileURL(process.argv[1]));
         live("inventory", inventory(5)),
         live("report", report(3, 5)),
         save("inventory", inventory(5)),
-        save("validation", review(3, 5)),
-        "poll",
+        ...saveAndPoll("validation", review(3, 5)),
         save("report", report(3, 5)),
         ...anchor,
       ],
@@ -4276,11 +4224,9 @@ await import(pathToFileURL(process.argv[1]));
           [
             liveMessage(inventory(8)),
             message(inventory(8)),
-            message(inventory(9)),
-            "poll",
+            ...pollAfter(message(inventory(9))),
             liveMessage(review(1, 8)),
-            message(inventory(8)),
-            "poll",
+            ...pollAfter(message(inventory(8))),
             message(review(1, 8)),
             check(review(1, 8)),
             fromWorker(worker(9, 9)),
@@ -4330,8 +4276,7 @@ await import(pathToFileURL(process.argv[1]));
           live("inventory", inventory(8)),
           legacy(inventory(7)),
           legacy(progress("discovery", 7, 7)),
-          liveMessage(progress("discovery", 7, 7)),
-          "poll",
+          ...pollAfter(liveMessage(progress("discovery", 7, 7))),
           legacy(progress("discovery", 9, 9)),
           liveMessage(progress("discovery", 9, 9)),
         ],
@@ -4345,8 +4290,7 @@ await import(pathToFileURL(process.argv[1]));
           paginated(inventory(7)),
           check(inventory(7)),
           live("inventory", inventory(8)),
-          paginated(progress("discovery", 7, 7)),
-          "poll",
+          ...pollAfter(paginated(progress("discovery", 7, 7))),
           liveMessage(inventory(7)),
           paginated(review(7, 7)),
           liveMessage(review(7, 7)),
@@ -4359,10 +4303,8 @@ await import(pathToFileURL(process.argv[1]));
           live("inventory 8", omitted(inventory(8))),
           live("inventory 9", omitted(inventory(9))),
           display(inventory(9)),
-          receipt(inventory(8)),
-          "poll",
-          fromWorker(progress("discovery", 1, 1)),
-          "poll",
+          ...receiptAndPoll(inventory(8)),
+          ...pollAfter(fromWorker(progress("discovery", 1, 1))),
           receipt(progress("discovery", 2, 9)),
         ],
       );
@@ -4373,10 +4315,8 @@ await import(pathToFileURL(process.argv[1]));
           live("inventory 8", omitted(inventory(8))),
           live("inventory 9", omitted(inventory(9))),
           receipt(inventory(8)),
-          save(["inventory", "9"], persistedCommandOutput),
-          "poll",
-          fromWorker(progress("discovery", 1, 1)),
-          "poll",
+          ...saveAndPoll(["inventory", "9"], persistedCommandOutput),
+          ...pollAfter(fromWorker(progress("discovery", 1, 1))),
           receipt(progress("discovery", 2, 9)),
         ],
       );
@@ -4396,8 +4336,7 @@ await import(pathToFileURL(process.argv[1]));
         inventory(9),
         [
           legacy(progress("threat_model", 0, 8)),
-          liveMessage(progress("threat_model", 0, 8)),
-          "poll",
+          ...pollAfter(liveMessage(progress("threat_model", 0, 8))),
           legacy(inventory(9)),
           check(inventory(9)),
           liveMessage(inventory(9)),
@@ -4407,8 +4346,7 @@ await import(pathToFileURL(process.argv[1]));
         "adopts the smaller scope after a pending legacy write closes",
         review(7, 7),
         [
-          fromWorker(progress("discovery", 1, 9)),
-          "poll",
+          ...pollAfter(fromWorker(progress("discovery", 1, 9))),
           receipt(inventory(9)),
           live("initial", inventory(9)),
           check(progress("discovery", 1, 9)),
@@ -4424,14 +4362,12 @@ await import(pathToFileURL(process.argv[1]));
         "a positive review freezes the inventory before another legacy tool receipt",
         review(7, 9),
         [
-          fromWorker(progress("discovery", 1, 9)),
-          "poll",
+          ...pollAfter(fromWorker(progress("discovery", 1, 9))),
           receipt(inventory(9)),
           live("initial", inventory(9)),
           check(progress("discovery", 1, 9)),
           receipt(review(3, 9)),
-          live("review", review(3, 9)),
-          "poll",
+          ...liveAndPoll("review", review(3, 9)),
           receipt(inventory(7)),
           "pause-close",
           receipt(review(7, 9)),
@@ -4447,26 +4383,21 @@ await import(pathToFileURL(process.argv[1]));
       const reveal = (total: number) =>
         live("inventory", omitted(inventory(total)));
       const shards = [
-        fromWorker(worker(3, 3)),
-        "poll",
-        secondWorker(worker(1, 8)),
-        "poll",
+        ...pollWorker(3, 3),
+        ...pollAfter(secondWorker(worker(1, 8))),
       ] as const;
 
       replays(
         "retains the eligible parent phase when later oversized receipts arrive after a write retry",
         review(4, 5),
         [
-          fromWorker(worker(4, 4)),
-          "poll",
+          ...pollWorker(4, 4),
           live("eligible", review(4, 5)),
           live("ineligible", worker(4, 7)),
           live("last", review(8, 8)),
           save("inventory", inventory(5)),
-          save("eligible", review(4, 5)),
-          "poll",
-          save("ineligible", worker(4, 7)),
-          "poll",
+          ...saveAndPoll("eligible", review(4, 5)),
+          ...saveAndPoll("ineligible", worker(4, 7)),
           save("last", review(8, 8)),
         ],
       );
@@ -4493,8 +4424,7 @@ await import(pathToFileURL(process.argv[1]));
           receipt(inventory(6)),
           receipt(review(3, 6)),
           "pause-close",
-          save("last-parent", worker(4, 8)),
-          live("last-parent", worker(4, 8)),
+          ...saveThenLive("last-parent", worker(4, 8)),
           "release-close",
         ],
       );
@@ -4539,10 +4469,8 @@ await import(pathToFileURL(process.argv[1]));
           state,
           [
             inventoryProof,
-            fromWorker(worker(count, count)),
-            "poll",
-            receipt(review(4, 7)),
-            "poll",
+            ...pollWorker(count, count),
+            ...receiptAndPoll(review(4, 7)),
             reveal(7),
           ],
         );
@@ -4556,12 +4484,10 @@ await import(pathToFileURL(process.argv[1]));
           `compares a truncated ${count}-file review with subsequent parent coverage`,
           state,
           [
-            fromWorker(worker(8, 8)),
-            "poll",
+            ...pollWorker(8, 8),
             inventoryProof,
             save("review", persistedCommandOutput),
-            save("last", progress("discovery", 8, 8)),
-            "poll",
+            ...saveAndPoll("last", progress("discovery", 8, 8)),
             reveal(9),
             live("review", omitted(review(count, 9))),
             live("last", progress("discovery", 8, 8)),
@@ -4571,17 +4497,12 @@ await import(pathToFileURL(process.argv[1]));
         const updates = await runProgressScenario({
           expected: review(8, 8),
           steps: [
-            fromWorker(worker(7, 7)),
-            "poll",
-            save("old", inventory(7)),
-            live("old", inventory(7)),
+            ...pollWorker(7, 7),
+            ...saveThenLive("old", inventory(7)),
             inventoryProof,
-            reveal(8),
-            "poll",
-            save("first", progress("discovery", 5, 8)),
-            live("first", progress("discovery", 5, 8)),
-            save("review", review(8, 8)),
-            live("review", review(8, 8)),
+            ...pollAfter(reveal(8)),
+            ...saveThenLive("first", progress("discovery", 5, 8)),
+            ...saveThenLive("review", review(8, 8)),
           ],
         });
         expect(updates.every((update) => update.filesTotal === 8)).toBe(true);
@@ -4592,10 +4513,8 @@ await import(pathToFileURL(process.argv[1]));
         progress("discovery", 9, 9),
         [
           reveal(9),
-          receipt(inventory(8)),
-          "poll",
-          fromWorker(review(9, 9)),
-          "poll",
+          ...receiptAndPoll(inventory(8)),
+          ...pollAfter(fromWorker(review(9, 9))),
           inventoryProof,
           receipt(progress("discovery", 2, 9)),
         ],
@@ -4605,10 +4524,8 @@ await import(pathToFileURL(process.argv[1]));
         progress("discovery", 2, 8),
         [
           reveal(8),
-          receipt(inventory(9)),
-          "poll",
-          fromWorker(worker(9, 9)),
-          "poll",
+          ...receiptAndPoll(inventory(9)),
+          ...pollWorker(9, 9),
           inventoryProof,
           check(inventory(8)),
           receipt(progress("discovery", 2, 8)),
@@ -4622,16 +4539,14 @@ await import(pathToFileURL(process.argv[1]));
           receipt(inventory(9)),
           receipt(review(7, 9)),
           check(review(7, 9)),
-          receipt("still scanning"),
-          "poll",
+          ...receiptAndPoll("still scanning"),
         ],
       );
       replays(
         "recovers a rejected live review when saved inventory grows before its truncated copy",
         review(9, 9),
         [
-          receipt(inventory(8)),
-          "poll",
+          ...receiptAndPoll(inventory(8)),
           live("inspect", omitted(review(9, 9))),
           receipt(inventory(9)),
           save("inspect", persistedCommandOutput),
@@ -4653,8 +4568,7 @@ await import(pathToFileURL(process.argv[1]));
         review(9, 9),
         [
           reveal(9),
-          receipt(inventory(8)),
-          "poll",
+          ...receiptAndPoll(inventory(8)),
           live("review", omitted(review(9, 9))),
           inventoryProof,
           save("review", persistedCommandOutput),
@@ -4667,11 +4581,9 @@ await import(pathToFileURL(process.argv[1]));
         [
           inventoryProof,
           save("first", worker(4, 9)),
-          save("last", progress("discovery", 4, 9)),
-          "poll",
+          ...saveAndPoll("last", progress("discovery", 4, 9)),
           reveal(9),
-          live("first", worker(4, 9)),
-          "poll",
+          ...liveAndPoll("first", worker(4, 9)),
           live("last", progress("discovery", 4, 9)),
         ],
       );
@@ -4686,8 +4598,7 @@ await import(pathToFileURL(process.argv[1]));
           [
             inventoryProof,
             fromWorker(worker(left, 9)),
-            secondWorker(worker(right, 9)),
-            "poll",
+            ...pollAfter(secondWorker(worker(right, 9))),
             receipt(review(7, 8)),
             check(review(7, 8)),
             reveal(9),
@@ -4701,8 +4612,9 @@ await import(pathToFileURL(process.argv[1]));
           save("expand", persistedCommandOutput),
           save("shrink", persistedCommandOutput),
           receipt(worker(3, 9)),
-          parent(nativeMessage(parts.join("")), responseMessage(parts)),
-          "poll",
+          ...pollAfter(
+            parent(nativeMessage(parts.join("")), responseMessage(parts)),
+          ),
           live("expand", omitted(inventory(9))),
           scope(review(3, 9)),
           live("shrink", omitted(inventory(8))),
@@ -4734,12 +4646,9 @@ await import(pathToFileURL(process.argv[1]));
         review(3, 7),
         [
           inventoryProof,
-          saveMessage(review(3, 8)),
-          "poll",
-          fromWorker(worker(3, 3)),
-          "poll",
-          fromWorker(report(3, 4)),
-          "poll",
+          ...pollAfter(saveMessage(review(3, 8))),
+          ...pollWorker(3, 3),
+          ...pollAfter(fromWorker(report(3, 4))),
           reveal(7),
           scope(review(3, 7)),
           liveMessage(review(3, 8)),
@@ -4752,14 +4661,10 @@ await import(pathToFileURL(process.argv[1]));
         [
           inventoryProof,
           ...shards,
-          receipt(review(3, 6)),
-          "poll",
-          receipt(worker(3, 6)),
-          "poll",
-          receipt(review(4, 8)),
-          "poll",
-          receipt("idle"),
-          "poll",
+          ...receiptAndPoll(review(3, 6)),
+          ...receiptAndPoll(worker(3, 6)),
+          ...receiptAndPoll(review(4, 8)),
+          ...receiptAndPoll("idle"),
           reveal(6),
         ],
       );
@@ -4771,14 +4676,11 @@ await import(pathToFileURL(process.argv[1]));
           save("inventory", persistedCommandOutput),
           save("inventory", persistedCommandOutput),
           ...shards,
-          receipt(review(3, 6)),
-          "poll",
-          receipt(review(4, 8)),
-          "poll",
+          ...receiptAndPoll(review(3, 6)),
+          ...receiptAndPoll(review(4, 8)),
           reveal(6),
           check(review(3, 6)),
-          receipt("idle"),
-          "poll",
+          ...receiptAndPoll("idle"),
           reveal(8),
           check(review(4, 8)),
           reveal(6),
@@ -4792,10 +4694,8 @@ await import(pathToFileURL(process.argv[1]));
             inventoryProof,
             ...(early ? [reveal(6), check(inventory(6))] : []),
             ...shards,
-            receipt(review(2, 6)),
-            "poll",
-            receipt(review(4, 8)),
-            "poll",
+            ...receiptAndPoll(review(2, 6)),
+            ...receiptAndPoll(review(4, 8)),
             ...(early ? [] : [reveal(6)]),
           ],
         );
@@ -4804,12 +4704,9 @@ await import(pathToFileURL(process.argv[1]));
         review(9, 10),
         [
           inventoryProof,
-          receipt(review(6, 6)),
-          "poll",
-          fromWorker(worker(4, 4)),
-          "poll",
-          secondWorker(progress("discovery", 5, 5)),
-          "poll",
+          ...receiptAndPoll(review(6, 6)),
+          ...pollWorker(4, 4),
+          ...pollAfter(secondWorker(progress("discovery", 5, 5))),
           reveal(10),
         ],
         6,
@@ -4820,8 +4717,7 @@ await import(pathToFileURL(process.argv[1]));
           expected: review(8, 8),
           steps: [
             fromWorker(worker(8, 8)),
-            saveMessage(review(8, 8)),
-            "poll",
+            ...pollAfter(saveMessage(review(8, 8))),
             liveMessage(review(8, 8)),
           ],
         });
@@ -4840,10 +4736,8 @@ await import(pathToFileURL(process.argv[1]));
           expected,
           [
             inventoryProof,
-            receipt(review(count, 9)),
-            "poll",
-            fromWorker(worker(8, 8)),
-            "poll",
+            ...receiptAndPoll(review(count, 9)),
+            ...pollWorker(8, 8),
             reveal(9),
           ],
         );
@@ -4857,10 +4751,10 @@ await import(pathToFileURL(process.argv[1]));
           expected,
           [
             inventoryProof,
-            receipt(review(count, 9)),
-            "poll",
-            parent(nativeMessage(newer.join("")), responseMessage(newer)),
-            "poll",
+            ...receiptAndPoll(review(count, 9)),
+            ...pollAfter(
+              parent(nativeMessage(newer.join("")), responseMessage(newer)),
+            ),
             reveal(9),
             liveMessage(newer.join("")),
           ],
@@ -4887,8 +4781,7 @@ await import(pathToFileURL(process.argv[1]));
         const updates = await runProgressScenario({
           expected: final,
           steps: [
-            save("batch", persistedCommandOutput),
-            "poll",
+            ...saveAndPoll("batch", persistedCommandOutput),
             live("batch", omitted(progress)),
           ],
         });
@@ -4903,8 +4796,7 @@ await import(pathToFileURL(process.argv[1]));
             expected: count,
             steps: [
               save("batch", truncated ? persistedCommandOutput : text),
-              receipt(count),
-              "poll",
+              ...receiptAndPoll(count),
               live("batch", text),
             ],
           });
@@ -4919,10 +4811,8 @@ await import(pathToFileURL(process.argv[1]));
           steps: [
             save(["phase", "first"], count),
             check(count),
-            fromWorker(phase),
-            "poll",
-            save(["phase", "latest"], phase),
-            "poll",
+            ...pollAfter(fromWorker(phase)),
+            ...saveAndPoll(["phase", "latest"], phase),
             live("phase first", count),
           ],
         });
@@ -4935,8 +4825,7 @@ await import(pathToFileURL(process.argv[1]));
         const updates = await runProgressScenario({
           expected: final,
           steps: [
-            workerRows(legacyMessage(text)),
-            "poll",
+            ...pollAfter(workerRows(legacyMessage(text))),
             liveMessage(final),
             workerRows(responseMessage(text)),
           ],
@@ -4996,11 +4885,9 @@ await import(pathToFileURL(process.argv[1]));
           projected(inventory(9)),
           projected(inventory(6)),
           projected(progress("threat_model", 0, 6)),
-          live(redacted, inventory(10)),
-          "poll",
+          ...liveAndPoll(redacted, inventory(10)),
           live(original, inventory(9)),
-          projected(report(6, 6)),
-          "poll",
+          ...pollAfter(projected(report(6, 6))),
           live(redacted, inventory(6)),
           live(original, progress("threat_model", 0, 6)),
           live(original, report(6, 6)),
@@ -5025,8 +4912,7 @@ await import(pathToFileURL(process.argv[1]));
             steps: [
               saved,
               ...intervening,
-              save("review", review(1, countTotal)),
-              "poll",
+              ...saveAndPoll("review", review(1, countTotal)),
               stream,
               live("review", review(1, countTotal)),
             ],
@@ -5045,8 +4931,7 @@ await import(pathToFileURL(process.argv[1]));
         "retains a newer inventory across review when its snapshot is still pending",
         review(1, 8),
         [
-          fromWorker(worker(1, 8)),
-          "poll",
+          ...pollWorker(1, 8),
           saved,
           save("newer", inventory(8)),
           save("review", review(1, 6)),
@@ -5061,8 +4946,7 @@ await import(pathToFileURL(process.argv[1]));
         review(3, 8),
         [
           save(command, progress("discovery", 3, 8)),
-          projected(review(3, 8)),
-          "poll",
+          ...pollAfter(projected(review(3, 8))),
           live(redacted, progress("discovery", 3, 8)),
           live(original, review(3, 8)),
         ],
@@ -5097,8 +4981,7 @@ await import(pathToFileURL(process.argv[1]));
           live("first displayed", first),
           live("inventory", inventory(5)),
           live("latest", first),
-          fromWorker(worker(1, 5)),
-          "poll",
+          ...pollWorker(1, 5),
           ...saved,
           check(review(1, 5)),
           ...anchor,
@@ -5124,8 +5007,7 @@ await import(pathToFileURL(process.argv[1]));
         [
           save("initial", inventory(8)),
           save("corrected", inventory(5)),
-          save("review", review(3, 5)),
-          live("review", review(3, 5)),
+          ...saveThenLive("review", review(3, 5)),
         ],
         null,
       );
@@ -5135,8 +5017,7 @@ await import(pathToFileURL(process.argv[1]));
         "accepts a receipt in the scope revealed by a truncated inventory",
         report(10, 10),
         [
-          save("inventory", persistedCommandOutput),
-          "poll",
+          ...saveAndPoll("inventory", persistedCommandOutput),
           live("inventory displayed", full),
           receipt(report(10, 10)),
         ],
@@ -5149,8 +5030,7 @@ await import(pathToFileURL(process.argv[1]));
           save("inventory", persistedCommandOutput),
           live("inventory displayed", full),
           save("early", progress("discovery", 1, 8)),
-          save("review", review(6, 10)),
-          live("review", review(6, 10)),
+          ...saveThenLive("review", review(6, 10)),
           check(review(6, 10)),
           ...anchor,
         ],
@@ -5163,8 +5043,7 @@ await import(pathToFileURL(process.argv[1]));
         [
           live("inventory displayed", inventory(6)),
           save("inventory", inventory(6)),
-          save("phase", earlier),
-          live("phase", earlier),
+          ...saveThenLive("phase", earlier),
           live("latest displayed", omitted(latest)),
           check(latest),
           save("latest", persistedCommandOutput),
@@ -5187,8 +5066,7 @@ await import(pathToFileURL(process.argv[1]));
       ] as const;
       const receive = [
         save("review", report(1, 8)),
-        live("old displayed", old),
-        "poll",
+        ...liveAndPoll("old displayed", old),
         live("current displayed", full),
         live("review", report(1, 8)),
       ] as const;
@@ -5234,8 +5112,7 @@ await import(pathToFileURL(process.argv[1]));
           save("batch", markers),
           scope(inventory(9)),
           live("batch displayed", markers),
-          save("report", report(9, 9)),
-          live("report", report(9, 9)),
+          ...saveThenLive("report", report(9, 9)),
           check(report(9, 9)),
           save("batch", markers),
           save("late expansion", inventory(10)),
@@ -5267,8 +5144,7 @@ await import(pathToFileURL(process.argv[1]));
           live("latest displayed", last),
           ...saved,
           check(report(3, 8)),
-          save("latest", last),
-          live("latest", last),
+          ...saveThenLive("latest", last),
         ],
       );
       replays(
@@ -5299,8 +5175,7 @@ await import(pathToFileURL(process.argv[1]));
             save("correction", inventory(total)),
             save("review", receipt),
             save("repeated", inventory(10)),
-            ...anchor,
-            "poll",
+            ...polledAnchor,
             save("final-inventory", inventory(5)),
             scope(state),
             fromWorker(worker(6, 12)),
@@ -5319,8 +5194,7 @@ await import(pathToFileURL(process.argv[1]));
           save("correction", inventory(5)),
           save("review", review(3, 8)),
           save("rejected", rejected),
-          ...anchor,
-          "poll",
+          ...polledAnchor,
           live("rejected displayed", rejected),
           scope(inventory(5)),
           fromWorker(worker(6, 8)),
@@ -5332,14 +5206,12 @@ await import(pathToFileURL(process.argv[1]));
         "keeps a zero-count reporting phase after excluding an oversized review",
         report(2, 3),
         [
-          live("initial", inventory(8)),
-          save("initial", inventory(8)),
+          ...liveThenSave("initial", inventory(8)),
           live("review", review(6, 8)),
           live("report", report(0, 3)),
           save("correction", inventory(3)),
           save("review", review(6, 8)),
-          save("report", report(0, 3)),
-          "poll",
+          ...saveAndPoll("report", report(0, 3)),
           ...anchor,
           scope(inventory(3)),
           fromWorker(worker(6, 8)),
@@ -5357,13 +5229,9 @@ await import(pathToFileURL(process.argv[1]));
           [
             live("review displayed", first),
             save("initial", inventory(total)),
-            save("review", first),
-            "poll",
-            live("growth", inventory(10)),
-            save("growth", inventory(10)),
-            "poll",
-            live("valid", later),
-            save("valid", later),
+            ...saveAndPoll("review", first),
+            ...pollAfter(...liveThenSave("growth", inventory(10))),
+            ...liveThenSave("valid", later),
           ],
         );
       }
@@ -5385,8 +5253,7 @@ await import(pathToFileURL(process.argv[1]));
         "replaces worker fallback with saved review despite a later oversized live receipt",
         review(3, 5),
         [
-          fromWorker(worker(5, 8)),
-          "poll",
+          ...pollWorker(5, 8),
           live("late-inventory", inventory(5)),
           save("initial", inventory(5)),
           live("late-parent", report(6, 8)),
@@ -5404,8 +5271,7 @@ await import(pathToFileURL(process.argv[1]));
         report(2, 8),
         [
           live("first", review(1, 8)),
-          save("early", "one"),
-          live("early", "one"),
+          ...saveThenLive("early", "one"),
           save("inventory", inventory(9)),
           save("oversized", review(3, 9)),
           live("last", report(2, 8)),
@@ -5422,10 +5288,8 @@ await import(pathToFileURL(process.argv[1]));
             "inventory displayed",
             omitted([inventory(9), review(3, 9), inventory(5)]),
           ),
-          save("inventory", persistedCommandOutput),
-          "poll",
-          ...anchor,
-          "poll",
+          ...saveAndPoll("inventory", persistedCommandOutput),
+          ...polledAnchor,
           save("report", report(4, 9)),
         ],
       );
@@ -5437,8 +5301,7 @@ await import(pathToFileURL(process.argv[1]));
           live("review", omitted(review(1, 10))),
           save("inventory", persistedCommandOutput),
           save("review", persistedCommandOutput),
-          ...anchor,
-          "poll",
+          ...polledAnchor,
           save("report", report(3, 10)),
         ],
       );
@@ -5463,16 +5326,12 @@ await import(pathToFileURL(process.argv[1]));
           `accounts for a bounded inventory after a saved review (${suffix ? "changed" : "exact"})`,
           progress(suffix === "" ? "preflight" : "validation", 7, 8),
           [
-            fromWorker(worker(7, 8)),
-            "poll",
+            ...pollWorker(7, 8),
             save("review", review(2, 5)),
             save("late", inventory(5)),
-            save("final", inventory(8)),
-            "poll",
-            live("review" + suffix, review(2, 5)),
-            "poll",
-            live("late" + suffix, inventory(5)),
-            "poll",
+            ...saveAndPoll("final", inventory(8)),
+            ...liveAndPoll("review" + suffix, review(2, 5)),
+            ...liveAndPoll("late" + suffix, inventory(5)),
             live("final" + suffix, inventory(8)),
             ...anchor,
           ],
@@ -5486,11 +5345,9 @@ await import(pathToFileURL(process.argv[1]));
           [
             save("old", inventory(8)),
             save("anchor", inventory(8)),
-            save("current", markers),
-            "poll",
+            ...saveAndPoll("current", markers),
             live("old displayed", inventory(8)),
-            live("anchor", inventory(8)),
-            "poll",
+            ...liveAndPoll("anchor", inventory(8)),
             live("current", markers),
           ],
         );
@@ -5500,8 +5357,7 @@ await import(pathToFileURL(process.argv[1]));
         review(9, 10),
         [
           liveMessage(inventory(10)),
-          ...anchor,
-          "poll",
+          ...polledAnchor,
           save("review", review(9, 10)),
         ],
       );
@@ -5520,11 +5376,8 @@ await import(pathToFileURL(process.argv[1]));
           state,
           [
             live("inventory displayed", omitted(markers)),
-            save("inventory", persistedCommandOutput),
-            "poll",
-            save("review", review(3, total)),
-            live("review", review(3, total)),
-            "poll",
+            ...saveAndPoll("inventory", persistedCommandOutput),
+            ...pollAfter(...saveThenLive("review", review(3, total))),
             save("report", report(4, 9)),
           ],
         );
@@ -5535,9 +5388,7 @@ await import(pathToFileURL(process.argv[1]));
         [
           liveMessage(omitted(early)),
           liveMessage(omitted(inventory(9))),
-          save("anchor", review(3, 8)),
-          live("anchor", review(3, 8)),
-          "poll",
+          ...pollAfter(...saveThenLive("anchor", review(3, 8))),
           save("report", report(4, 9)),
         ],
       );
@@ -5548,18 +5399,14 @@ await import(pathToFileURL(process.argv[1]));
           `judges a ${total}-file review against a restored inventory even if its callback was lost`,
           total === 8 ? first : report(8, 10),
           [
-            save("initial", inventory(8)),
-            live("initial", inventory(8)),
-            save("expanded", inventory(10)),
-            live("expanded", inventory(10)),
+            ...saveThenLive("initial", inventory(8)),
+            ...saveThenLive("expanded", inventory(10)),
             save("restored", inventory(8)),
-            save("review", first),
-            "poll",
+            ...saveAndPoll("review", first),
             live("review", first),
             live("final-inventory", inventory(10)),
             live("final-report", report(8, 10)),
-            save("final-inventory", inventory(10)),
-            "poll",
+            ...saveAndPoll("final-inventory", inventory(10)),
             save("final-report", report(8, 10)),
           ],
         );
@@ -5573,8 +5420,7 @@ await import(pathToFileURL(process.argv[1]));
           live("old displayed", inventory(5)),
           live("final-inventory", inventory(4)),
           live("final-report", report(4, 4)),
-          save("review", progress("discovery", 3, 7)),
-          "poll",
+          ...saveAndPoll("review", progress("discovery", 3, 7)),
           save("final-inventory", inventory(4)),
           save("final-report", report(4, 4)),
           ...anchor,
@@ -5588,8 +5434,7 @@ await import(pathToFileURL(process.argv[1]));
             save("old", persistedCommandOutput),
             save("note", "done"),
             live("old displayed", omitted(inventory(5))),
-            save("review", progress("discovery", 3, total)),
-            "poll",
+            ...saveAndPoll("review", progress("discovery", 3, total)),
             live("note", "done"),
             live("final-inventory", inventory(4)),
             live("final-report", report(4, 4)),
@@ -5603,12 +5448,9 @@ await import(pathToFileURL(process.argv[1]));
         "restores the initial scope when earlier review invalidates a provisional expansion",
         review(3, 8),
         [
-          fromWorker(worker(2, 5)),
-          "poll",
-          live("inventory", inventory(9)),
-          "poll",
-          save("review", review(3, 8)),
-          "poll",
+          ...pollWorker(2, 5),
+          ...liveAndPoll("inventory", inventory(9)),
+          ...saveAndPoll("review", review(3, 8)),
           save("inventory", inventory(9)),
         ],
       );
@@ -5622,10 +5464,8 @@ await import(pathToFileURL(process.argv[1]));
           [
             receipt(inventory(5)),
             liveMessage(inventory(6)),
-            live("review", progress("discovery", 1, 6)),
-            "poll",
-            copy(inventory(6)),
-            "poll",
+            ...liveAndPoll("review", progress("discovery", 1, 6)),
+            ...pollAfter(copy(inventory(6))),
             receipt(report(2, 6)),
           ],
         );
@@ -5635,12 +5475,9 @@ await import(pathToFileURL(process.argv[1]));
         "keeps native history in its original scope when a later live inventory expands it",
         progress("threat_model", 5, 8),
         [
-          save("oversized", review(9, 10)),
-          live("oversized", review(9, 10)),
-          "poll",
+          ...pollAfter(...saveThenLive("oversized", review(9, 10))),
           fromWorker(worker(5, 5)),
-          live("batch", batch),
-          "poll",
+          ...liveAndPoll("batch", batch),
           live("current", inventory(8)),
           save("batch", batch),
           live("phase", progress("discovery", 3, 8)),
@@ -5652,13 +5489,10 @@ await import(pathToFileURL(process.argv[1]));
         "closes admission at an omitted review before a later multi-marker command",
         review(3, 5),
         [
-          save("initial", inventory(5)),
-          live("initial", inventory(5)),
-          "poll",
+          ...pollAfter(...saveThenLive("initial", inventory(5))),
           live("review displayed", omitted(review(3, 5))),
           live("later", [inventory(8), report(3, 8)]),
-          save("review", persistedCommandOutput),
-          "poll",
+          ...saveAndPoll("review", persistedCommandOutput),
           save("later", [inventory(8), report(3, 8)]),
         ],
       );
@@ -5666,12 +5500,9 @@ await import(pathToFileURL(process.argv[1]));
         "excludes an inventory bounded on both sides after a known review",
         worker(6, 8),
         [
-          save("initial", inventory(8)),
-          live("initial", inventory(8)),
-          "poll",
+          ...pollAfter(...saveThenLive("initial", inventory(8))),
           save("first", worker(6, 8)),
-          save("before", "before"),
-          live("before", "before"),
+          ...saveThenLive("before", "before"),
           save("late", inventory(10)),
           live("late displayed", inventory(10)),
           save("last", worker(6, 8)),
@@ -5683,14 +5514,10 @@ await import(pathToFileURL(process.argv[1]));
         "restores a larger scope for a saved eligible review ahead of a provisional shrink",
         review(3, 8),
         [
-          save("initial", inventory(8)),
-          "poll",
-          fromWorker(worker(2, 5)),
-          "poll",
-          live("inventory", inventory(6)),
-          "poll",
-          save("review", review(3, 8)),
-          "poll",
+          ...saveAndPoll("initial", inventory(8)),
+          ...pollWorker(2, 5),
+          ...liveAndPoll("inventory", inventory(6)),
+          ...saveAndPoll("review", review(3, 8)),
           save("inventory", inventory(6)),
         ],
       );
@@ -5705,9 +5532,7 @@ await import(pathToFileURL(process.argv[1]));
           live("newer displayed", inventory(9)),
           save("older", persistedCommandOutput),
           save("newer", inventory(9)),
-          save("anchor", review(2, 9)),
-          live("anchor", review(2, 9)),
-          "poll",
+          ...pollAfter(...saveThenLive("anchor", review(2, 9))),
           save("report", report(3, 9)),
         ],
       );
@@ -5717,11 +5542,9 @@ await import(pathToFileURL(process.argv[1]));
         [
           save("initial", inventory(8)),
           live("initial displayed", inventory(8)),
-          fromWorker(worker(4, 7)),
-          "poll",
+          ...pollWorker(4, 7),
           save("scope", inventory(5)),
-          save("review", review(1, 5)),
-          "poll",
+          ...saveAndPoll("review", review(1, 5)),
           save("anchor", inventory(9)),
           live("review", review(1, 5)),
           live("anchor", inventory(9)),
@@ -5734,8 +5557,7 @@ await import(pathToFileURL(process.argv[1]));
           save("initial", persistedCommandOutput),
           save("current", inventory(5)),
           save("anchor", review(1, 5)),
-          live("initial displayed", omitted(inventory(8))),
-          "poll",
+          ...liveAndPoll("initial displayed", omitted(inventory(8))),
           live("current", inventory(5)),
           live("anchor", review(1, 5)),
         ],
@@ -5745,10 +5567,8 @@ await import(pathToFileURL(process.argv[1]));
         review(2, 5),
         [
           live("initial displayed", omitted(inventory(9))),
-          save("initial", persistedCommandOutput),
-          "poll",
-          save("current", [inventory(5), review(2, 5)]),
-          "poll",
+          ...saveAndPoll("initial", persistedCommandOutput),
+          ...saveAndPoll("current", [inventory(5), review(2, 5)]),
           live("current displayed", [inventory(5), review(2, 5)]),
           ...anchor,
         ],
@@ -5759,13 +5579,10 @@ await import(pathToFileURL(process.argv[1]));
         [
           fromWorker(worker(2, 5)),
           live("initial displayed", omitted(inventory(5))),
-          save("initial", persistedCommandOutput),
-          "poll",
+          ...saveAndPoll("initial", persistedCommandOutput),
           live("expansion displayed", [inventory(8), review(2, 8)]),
           save("expansion", [inventory(8), review(2, 8)]),
-          save("anchor", report(5, 8)),
-          live("anchor", report(5, 8)),
-          "poll",
+          ...pollAfter(...saveThenLive("anchor", report(5, 8))),
           save("report", report(6, 8)),
         ],
       );
@@ -5773,17 +5590,14 @@ await import(pathToFileURL(process.argv[1]));
         "recovers a separate truncated report after scope correction",
         report(2, 3),
         [
-          save("initial", inventory(5)),
-          "poll",
+          ...saveAndPoll("initial", inventory(5)),
           fromWorker(worker(4, 5)),
           save("scope", inventory(3)),
           save("review", review(1, 3)),
-          live("initial displayed", inventory(5)),
-          "poll",
+          ...liveAndPoll("initial displayed", inventory(5)),
           save("report", persistedCommandOutput),
           save("anchor", "done"),
-          live("scope displayed", inventory(3)),
-          "poll",
+          ...liveAndPoll("scope displayed", inventory(3)),
           live("review displayed", review(1, 3)),
           live("report displayed", omitted(report(2, 3))),
           live("anchor", "done"),
@@ -5793,11 +5607,8 @@ await import(pathToFileURL(process.argv[1]));
         "keeps inventory admission closed after review even with late proof",
         review(1, 5),
         [
-          save("initial", inventory(5)),
-          live("initial", inventory(5)),
-          save("review", review(1, 5)),
-          live("review", review(1, 5)),
-          "poll",
+          ...saveThenLive("initial", inventory(5)),
+          ...pollAfter(...saveThenLive("review", review(1, 5))),
           live("late displayed", inventory(9)),
           save("late", inventory(9)),
           ...anchor,
@@ -5807,16 +5618,13 @@ await import(pathToFileURL(process.argv[1]));
         "keeps later exact progress over an omitted rejected phase",
         review(2, 3),
         [
-          save("initial", inventory(5)),
-          "poll",
-          fromWorker(worker(4, 5)),
-          "poll",
+          ...saveAndPoll("initial", inventory(5)),
+          ...pollWorker(4, 5),
           save("scope", inventory(3)),
           live("scope displayed", inventory(3)),
           live("old-report displayed", omitted(report(2, 3))),
           save("old-report", persistedCommandOutput),
-          save("anchor", review(2, 3)),
-          live("anchor", review(2, 3)),
+          ...saveThenLive("anchor", review(2, 3)),
         ],
       );
       recovers(
@@ -5825,8 +5633,7 @@ await import(pathToFileURL(process.argv[1]));
         [
           live("inventory displayed", omitted(inventory(10))),
           save("inventory", persistedCommandOutput),
-          ...anchor,
-          "poll",
+          ...polledAnchor,
           save("review", review(9, 10)),
         ],
       );
@@ -5838,8 +5645,7 @@ await import(pathToFileURL(process.argv[1]));
           save("older", inventory(3)),
           live("newer displayed", inventory(9)),
           save("newer", inventory(9)),
-          save("review", review(1, 3)),
-          live("review", review(1, 3)),
+          ...saveThenLive("review", review(1, 3)),
           check(review(1, 9)),
           save("followup", review(2, 9)),
           check(review(2, 9)),
@@ -5853,10 +5659,8 @@ await import(pathToFileURL(process.argv[1]));
         "accepts a lower phase with a higher count after exact scope growth",
         review(7, 10),
         [
-          live("first", first),
-          save("first", first),
-          live("next", next),
-          "poll",
+          ...liveThenSave("first", first),
+          ...liveAndPoll("next", next),
           save("next", next),
           check(report(5, 10)),
           ...anchor,
@@ -5871,8 +5675,7 @@ await import(pathToFileURL(process.argv[1]));
         [
           liveMessage(inventory(8)),
           saveResponse(inventory(8)),
-          saveMessage(inventory(8)),
-          "poll",
+          ...pollAfter(saveMessage(inventory(8))),
           saveResponse(inventory(10)),
           saveResponse(report(3, 10)),
           check(report(3, 10)),
@@ -5925,20 +5728,15 @@ await import(pathToFileURL(process.argv[1]));
         "consumes each source prefix once when a multi-marker message matches",
         report(2, 8),
         [
-          save("initial", inventory(5)),
-          live("initial", inventory(5)),
-          "poll",
+          ...pollAfter(...saveThenLive("initial", inventory(5))),
           liveMessage(message),
-          saveMessage(message),
-          "poll",
+          ...pollAfter(saveMessage(message)),
           ...anchor,
         ],
       );
       const raw = [progress("threat_model", 0, 5), review(3, 8)];
       replays("uses the preceding scope for a bounded review", review(2, 6), [
-        save("initial", inventory(8)),
-        live("initial", inventory(8)),
-        "poll",
+        ...pollAfter(...saveThenLive("initial", inventory(8))),
         live("original displayed", raw),
         save("preceding", inventory(5)),
         save("original", raw),
@@ -5951,10 +5749,8 @@ await import(pathToFileURL(process.argv[1]));
         report(4, 8),
         [
           live("displayed", review(3, 8)),
-          receipt(report(4, 8)),
-          "poll",
-          ...anchor,
-          "poll",
+          ...receiptAndPoll(report(4, 8)),
+          ...polledAnchor,
           save("late inventory", inventory(5)),
           save("late review", review(1, 5)),
         ],
@@ -5964,8 +5760,7 @@ await import(pathToFileURL(process.argv[1]));
         review(3, 10),
         [
           live("older displayed", inventory(8)),
-          save("older", inventory(8)),
-          "poll",
+          ...saveAndPoll("older", inventory(8)),
           live("current", inventory(10)),
           live("review displayed", review(3, 10)),
           save("current", inventory(10)),
@@ -5981,8 +5776,7 @@ await import(pathToFileURL(process.argv[1]));
           live("review displayed", report(3, 8)),
           save("smaller", inventory(5)),
           save("zero", progress("threat_model", 0, 5)),
-          save("current", inventory(8)),
-          "poll",
+          ...saveAndPoll("current", inventory(8)),
           save("review", report(3, 8)),
           ...anchor,
         ],
@@ -6017,8 +5811,7 @@ await import(pathToFileURL(process.argv[1]));
           expected,
           [
             save("old-first", first),
-            save("old-last", second),
-            "poll",
+            ...saveAndPoll("old-last", second),
             live("current", first),
             fromWorker(worker(5, 9)),
           ],
@@ -6037,10 +5830,8 @@ await import(pathToFileURL(process.argv[1]));
             save("current", inventory(5)),
             repeated,
             "poll",
-            live("first displayed", inventory(8)),
-            "poll",
-            live("middle displayed", inventory(9)),
-            "poll",
+            ...liveAndPoll("first displayed", inventory(8)),
+            ...liveAndPoll("middle displayed", inventory(9)),
             live("current", inventory(5)),
             fromWorker(worker(6, 9)),
           ],
@@ -6051,13 +5842,11 @@ await import(pathToFileURL(process.argv[1]));
         review(1, 8),
         [
           save("first", inventory(9)),
-          live("first displayed", inventory(9)),
-          "poll",
+          ...liveAndPoll("first displayed", inventory(9)),
           fromWorker(worker(5, 9)),
           check(progress("discovery", 5, 9)),
           save("current", inventory(8)),
-          save("review", review(1, 8)),
-          "poll",
+          ...saveAndPoll("review", review(1, 8)),
           live("current displayed", inventory(8)),
           live("review displayed", review(1, 8)),
           fromWorker(worker(6, 9)),
@@ -6068,14 +5857,10 @@ await import(pathToFileURL(process.argv[1]));
         inventory(8),
         [
           live("first displayed", inventory(8)),
-          save("first", inventory(8)),
-          "poll",
-          live("last displayed", inventory(8)),
-          "poll",
-          save("middle", inventory(9)),
-          "poll",
-          save("last", inventory(8)),
-          "poll",
+          ...saveAndPoll("first", inventory(8)),
+          ...liveAndPoll("last displayed", inventory(8)),
+          ...saveAndPoll("middle", inventory(9)),
+          ...saveAndPoll("last", inventory(8)),
           fromWorker(worker(5, 9)),
         ],
       );
@@ -6090,8 +5875,7 @@ await import(pathToFileURL(process.argv[1]));
           final,
           [
             save("initial", persistedCommandOutput),
-            save("anchor", "done"),
-            "poll",
+            ...saveAndPoll("anchor", "done"),
             live("initial displayed", commandOutput(progressText(initial))),
             live("anchor", "done"),
             save("final", final),
@@ -6103,8 +5887,7 @@ await import(pathToFileURL(process.argv[1]));
         inventory(8),
         [
           save("initial", inventory(8)),
-          live("initial displayed", inventory(8)),
-          "poll",
+          ...liveAndPoll("initial displayed", inventory(8)),
           save("larger", inventory(9)),
           save("final", inventory(8)),
           fromWorker(worker(5, 9)),
@@ -6136,8 +5919,7 @@ await import(pathToFileURL(process.argv[1]));
         progress("discovery", 1, 9),
         [
           save("inventory", persistedCommandOutput),
-          receipt(progress("threat_model", 0, 8)),
-          "poll",
+          ...receiptAndPoll(progress("threat_model", 0, 8)),
           live("inventory", commandOutput("no progress marker")),
           live("inventory", commandOutput(progressText(inventory(9)))),
           save("inventory", persistedCommandOutput),
@@ -6199,8 +5981,7 @@ await import(pathToFileURL(process.argv[1]));
             display(inventory(9)),
             "release-close",
             "poll",
-            save("review", review(5, 9)),
-            live("review", review(5, 9)),
+            ...saveThenLive("review", review(5, 9)),
             fromWorker(worker(6, 9)),
           ],
         });
@@ -6220,8 +6001,7 @@ await import(pathToFileURL(process.argv[1]));
           displayed,
           display(inventory(9)),
           "release-close",
-          save("review", review(5, 8)),
-          live("review", review(5, 8)),
+          ...saveThenLive("review", review(5, 8)),
           fromWorker(worker(6, 9)),
         ],
       );
@@ -6232,8 +6012,7 @@ await import(pathToFileURL(process.argv[1]));
           fromWorker(worker(8, 8)),
           save("old", progress("discovery", 8, 8)),
           "pause-close",
-          save("new", review(8, 8)),
-          live("new", review(8, 8)),
+          ...saveThenLive("new", review(8, 8)),
           "release-close",
         ],
       );
@@ -6241,9 +6020,7 @@ await import(pathToFileURL(process.argv[1]));
 
     describe("the last eligible marker", () => {
       const initial = [
-        save("initial", inventory(8)),
-        live("initial", inventory(8)),
-        "poll",
+        ...pollAfter(...saveThenLive("initial", inventory(8))),
       ] as const;
       const phase = progress("threat_model", 0, 5);
       const markers = [phase, review(3, 8), inventory(4)];
@@ -6264,11 +6041,9 @@ await import(pathToFileURL(process.argv[1]));
         report(3, 5),
         [
           live("review", report(3, 5)),
-          save("oversized", review(3, 9)),
-          "poll",
+          ...saveAndPoll("oversized", review(3, 9)),
           save("inventory", inventory(5)),
-          save("review", report(3, 5)),
-          "poll",
+          ...saveAndPoll("review", report(3, 5)),
           fromWorker(worker(6, 8)),
         ],
       );
@@ -6279,10 +6054,8 @@ await import(pathToFileURL(process.argv[1]));
           ...initial,
           save("oversized", progress("discovery", 1, 10)),
           save("smaller", inventory(5)),
-          live("review", review(1, 5)),
-          "poll",
-          save("review", review(1, 5)),
-          "poll",
+          ...liveAndPoll("review", review(1, 5)),
+          ...saveAndPoll("review", review(1, 5)),
           fromWorker(worker(6, 8)),
         ],
       );
@@ -6290,12 +6063,9 @@ await import(pathToFileURL(process.argv[1]));
         "ignores an oversized live review even after it matches on disk",
         review(3, 5),
         [
-          live("oversized", review(9, 10)),
-          save("oversized", review(9, 10)),
+          ...liveThenSave("oversized", review(9, 10)),
           save("inventory", inventory(5)),
-          live("review", review(3, 5)),
-          save("review", review(3, 5)),
-          "poll",
+          ...pollAfter(...liveThenSave("review", review(3, 5))),
           fromWorker(worker(7, 8)),
         ],
       );
@@ -6326,10 +6096,8 @@ await import(pathToFileURL(process.argv[1]));
       ] as const) {
         const markers = [inventory(5), last];
         replays(`uses the last eligible marker when ${when}`, expected, [
-          fromWorker(worker(5, workerTotal)),
-          "poll",
-          live("original displayed", markers),
-          "poll",
+          ...pollWorker(5, workerTotal),
+          ...liveAndPoll("original displayed", markers),
           save("original", markers),
           ...anchor,
         ]);

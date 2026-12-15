@@ -169,13 +169,12 @@ export async function readRolloutUsage(
       return;
     }
     const turn = payload.turn_id ?? undefined;
-    if (pastEnd(time, turn)) return;
+    if (pastEnd(time, turn) || responseIds.has(id)) return;
     const responses = (receipts ??= emptyTokens());
     if (current == null) {
       current = turn;
       if (typeof turn === "string") open.add(turn);
     }
-    if (responseIds.has(id)) return;
     responseIds.add(id);
     addTokens(observed, usage);
     const turnUsage = usageCounts(payload.turn_token_usage);

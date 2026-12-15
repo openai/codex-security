@@ -180,6 +180,8 @@ test(
       return db;
     };
     const db = fixture();
+    // A release carrying the independent replay migration must still backfill 84.
+    applyMigrations(db, [migrationsThrough(85).at(-1)!]);
     applyMigrations(db);
     assert.equal(
       db.prepare("SELECT repository_generation FROM scans").get()

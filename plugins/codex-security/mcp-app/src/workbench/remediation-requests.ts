@@ -29,6 +29,7 @@ export type Attempt = {
   applied_content_digest: string | null;
   patch_path: string | null;
   patch_digest: string | null;
+  replay_paths_json: string | null;
   pending_action: string | null;
   pending_action_claimed_at: string | null;
   pending_action_delivered_at: string | null;
@@ -37,7 +38,7 @@ export type Attempt = {
 
 const columns = selectRow(`
   request_id occurrence_id version state base_revision base_content_digest applied_content_digest
-  patch_path patch_digest pending_action pending_action_claimed_at pending_action_delivered_at pending_action_claim_token
+  patch_path patch_digest replay_paths_json pending_action pending_action_claimed_at pending_action_delivered_at pending_action_claim_token
 `);
 
 export const changed =

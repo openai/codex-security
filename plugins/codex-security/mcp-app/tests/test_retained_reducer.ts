@@ -269,3 +269,89 @@ test("a legacy reducer may strengthen an identified report without duplicating i
   });
   assert.deepEqual(result.recovered, result.normal);
 });
+
+test("only newer parent rejections for the same worker attempt close pending work", async (t) => {
+  for (const head of [false, true]) {
+    for (const [time, attempt] of [
+      [200, 1],
+      [300, 1],
+      [400, 1],
+      [400, true],
+    ] as const) {
+      const { root, context } = (await recoveryPair(t, "deep")).recovered;
+      const scanId = context.scanId;
+      const dir = join(root, "workers/one");
+      const worker = savedWorker(dir, "one", "succeeded");
+      const candidateId = "candidate";
+      const surface = { ...apiSurface("needs_follow_up", []), candidateId };
+      const task = {
+        id: "todo",
+        reason: "Review",
+        candidateId,
+        surfaceIds: ["api"],
+      };
+      const coverage = {
+        mode: "deep_repository",
+        includePaths: ["."],
+        explicitExclusions: [],
+        surfaces: [surface],
+        deferred: [task],
+      };
+      const findings: unknown[] = [];
+      const draft = { scanId, complete: true, findings, coverage };
+      const bytes = JSON.stringify(draft);
+      const write = async (path: string, text: string, time = 300) => {
+        await writePrivateFile(path, text);
+        await utimes(path, time, time);
+      };
+      await write(join(dir, "result.json"), bytes);
+      await write(
+        join(root, "scan-manifest.json"),
+        JSON.stringify({ scan: { id: scanId } }),
+      );
+      await write(join(root, "findings.json"), '{"findings":[]}');
+      const merge = mergeFor(root, scanId, [worker]);
+      if (head) {
+        const checkpoint = hash("sha256", bytes) + ".json";
+        await write(join(dir, "checkpoints", checkpoint), bytes);
+        await write(
+          join(dir, "checkpoint-head.json"),
+          JSON.stringify({ checkpoint }),
+        );
+      }
+      const rejection = {
+        ...surface,
+        id: "one-attempt-1-surface-1",
+        candidateId: "one-attempt-1-candidate-" + hash("sha256", candidateId),
+        provenance: { workerId: "one", attempt, sourceId: "api", candidateId },
+        disposition: "rejected",
+      };
+      await write(
+        join(root, "coverage.json"),
+        JSON.stringify({
+          ...coverage,
+          surfaces: [rejection],
+          deferred: [],
+          reviews: [{ workerId: "one", attempt: 1, completeness: "partial" }],
+        }),
+        time,
+      );
+      const [{ scan }, , live] = await merge();
+      const [, , replay] = await merge({
+        frozenSourceDigests: scan.preservedSources,
+        checkpointHeads: scan.preservedCheckpointHeads,
+      });
+      assert.deepEqual(replay, live);
+      assert.equal(live.reviews.length, 1);
+      const pending = time <= 300 || attempt !== 1;
+      assert.equal(live.deferred.length, Number(pending));
+      if (pending) {
+        const linked = live.surfaces.filter((row: { id: string }) =>
+          live.deferred[0].surfaceIds.includes(row.id),
+        );
+        assert.equal(linked.length, 1);
+        assert.equal(linked[0].disposition, "needs_follow_up");
+      }
+    }
+  }
+});
