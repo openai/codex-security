@@ -154,6 +154,21 @@ export function storeFindings(
   });
 }
 
+/** Indexed fields checked against the seal before restoring legacy details. */
+export function occurrenceFields(
+  finding: FindingsDocument["findings"][number],
+) {
+  return [
+    finding.occurrenceId,
+    finding.findingId,
+    finding.title,
+    finding.summary,
+    finding.severity.level,
+    finding.confidence.level,
+    finding.remediation,
+  ] as const;
+}
+
 /** Index validated occurrences in the publication or recovery transaction. */
 export function indexFindings(
   database: DatabaseSync,
@@ -175,7 +190,7 @@ export function indexFindings(
   );
   const repository = database.prepare(findingTable.linkRepository);
   const occurrence = database.prepare(`
-    INSERT INTO finding_occurrences (id,finding_id,scan_id,title,summary,severity,confidence,remediation,details_json,created_at)
+    INSERT INTO finding_occurrences (id,finding_id,title,summary,severity,confidence,remediation,scan_id,details_json,created_at)
     VALUES (?,?,?,?,?,?,?,?,?,?)
     ON CONFLICT(id) DO UPDATE SET finding_id=excluded.finding_id, scan_id=excluded.scan_id,
       title=excluded.title, summary=excluded.summary, severity=excluded.severity,
@@ -188,15 +203,7 @@ export function indexFindings(
     INSERT INTO finding_locations (occurrence_id,relative_path,start_line,end_line,role,sort_order)
     VALUES (?,?,?,?,?,?)`);
   for (const finding of document.findings) {
-    const {
-      findingId,
-      occurrenceId,
-      title,
-      summary,
-      severity,
-      confidence,
-      remediation,
-    } = finding;
+    const { findingId, occurrenceId } = finding;
     const details = stringifyJson(finding, 0);
     const stored = current.get(findingId)?.details_json;
     upsert.run(
@@ -209,18 +216,7 @@ export function indexFindings(
       timestamp,
     );
     if (target !== null) repository.run(target, findingId);
-    occurrence.run(
-      occurrenceId,
-      findingId,
-      scanId,
-      title,
-      summary,
-      severity.level,
-      confidence.level,
-      remediation,
-      details,
-      timestamp,
-    );
+    occurrence.run(...occurrenceFields(finding), scanId, details, timestamp);
     clear.run(occurrenceId);
     for (const [index, site] of finding.locations.entries())
       location.run(
