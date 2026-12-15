@@ -14,6 +14,10 @@
 plugins/codex-security/scripts/dispatch_inventory_tool text eol=lf
 plugins/codex-security/scripts/launch_codex_security_mcp text eol=lf
 
+# The encryption eval verifies fixture bytes against the reviewed SHA-256 manifest.
+evals/encryption-pqc-audit/fixtures/**/*.conf text eol=lf
+evals/encryption-pqc-audit/fixtures/**/*.txt text eol=lf
+
 # Bundled dependencies contain intentional whitespace in strings and comments.
 github-action/dist/*.cjs linguist-generated=true -whitespace
 

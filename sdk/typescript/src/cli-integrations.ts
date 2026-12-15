@@ -331,6 +331,7 @@ function integrationGroups(
     .command("doctor", {
       description:
         "Check the current CLI's MCP startup and tool catalog. Connect from your client to test its registered launcher.",
+      options: z.object({}),
       run: async () => JSON.parse(await builtin(["mcp", "doctor", "--json"])),
     })
     .command("add", {
