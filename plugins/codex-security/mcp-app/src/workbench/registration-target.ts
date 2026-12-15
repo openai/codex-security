@@ -1,8 +1,13 @@
 import { lstatSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { compareCodePoints } from "../helpers/json";
-import { resolvedPathText } from "../helpers/helper-files";
-import { diffArgs, diffEntries, worktreeDiff } from "../helpers/inventory-git";
+import { fsPath, resolvedPathText } from "../helpers/helper-files";
+import {
+  decodeGitPath,
+  diffArgs,
+  diffEntries,
+  worktreeDiff,
+} from "../helpers/inventory-git";
 import { isSourceMetadata } from "../helpers/inventory-paths";
 import {
   checkoutGit,
@@ -47,7 +52,11 @@ export function selectedDiff(
 function changes(git: string, root: string, args: string[]) {
   const result = checkoutGit(git, root, diffArgs(args));
   if (result.status !== 0) return;
-  const fields = utf8.decode(result.stdout).split("\0");
+  const fields = (
+    process.platform === "win32"
+      ? utf8.decode(result.stdout)
+      : decodeGitPath(result.stdout)
+  ).split("\0");
   if (fields.at(-1) === "") fields.pop();
   for (const name of fields)
     if (!name || name.startsWith("/") || name.split("/").includes("..")) return;
@@ -74,7 +83,7 @@ export function diffPaths(git: string, root: string, diff: Diff) {
       const file = join(root, name);
       const parent = dirname(file);
       if (resolvedPathText(parent, false) !== parent) return;
-      const entry = lstatSync(file, { throwIfNoEntry: false });
+      const entry = lstatSync(fsPath(file), { throwIfNoEntry: false });
       if (!entry || entry.isSymbolicLink()) continue;
       // Git reports an untracked repository as a single directory. Expand it
       // using its own index and exclusions, including any nested repositories.
