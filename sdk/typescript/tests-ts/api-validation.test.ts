@@ -163,36 +163,16 @@ describe("CodexSecurity finding validation", () => {
     },
   );
 
-  test("uses a per-call model and reasoning effort for validation", async () => {
+  test("rejects blank validation overrides before launching Codex", async () => {
     const { client: security, options, captured } = await validationClient();
     await using client = security;
-    const request = { ...options, model: "alternate", reasoningEffort: "low" };
-    const pending = client.validate(request);
-    request.model = "next-model";
-    request.reasoningEffort = "high";
-    await pending;
-    expect(captured.codex?.config).toMatchObject({
-      model: "alternate",
-      model_reasoning_effort: "low",
-    });
-    await client.validate(options);
-    expect(captured.codex?.config).toMatchObject({
-      model: "test-model",
-      model_reasoning_effort: "high",
-    });
-  });
-
-  test.each([{ model: "" }, { reasoningEffort: " " }])(
-    "rejects a blank validation override %p before launching Codex",
-    async (override) => {
-      const { client: security, options, captured } = await validationClient();
-      await using client = security;
+    for (const override of [{ model: "" }, { reasoningEffort: " " }]) {
       await expect(
         client.validate({ ...options, ...override }),
       ).rejects.toThrow("must be a nonempty string");
-      expect(captured.thread).toBeUndefined();
-    },
-  );
+    }
+    expect(captured.thread).toBeUndefined();
+  });
 
   test("validates a literal path without a scan or implicit file reads", async () => {
     const {
@@ -423,6 +403,8 @@ describe("CodexSecurity finding validation", () => {
           profile: "review",
           profiles: {
             review: {
+              model: "profile-model",
+              model_reasoning_effort: "high",
               web_search: "cached",
               approval_policy: "on-request",
               analytics: { enabled: false },
@@ -450,10 +432,16 @@ describe("CodexSecurity finding validation", () => {
           }),
       },
     );
-    const result = await client.validate({
+    const request = {
       repositoryPath: repository,
       finding: "Candidate",
-    });
+      model: "override",
+      reasoningEffort: "low",
+    };
+    const pending = client.validate(request);
+    request.model = "too-late";
+    request.reasoningEffort = "medium";
+    const result = await pending;
     const args = JSON.parse(result.report) as string[];
     const overrides = args.flatMap((arg, index) =>
       arg === "--config" ? [args[index + 1]!] : [],
@@ -463,6 +451,8 @@ describe("CodexSecurity finding validation", () => {
       ...overrides.map((override) => parseToml(override)),
     );
     expect(config).toMatchObject({
+      model: "override",
+      model_reasoning_effort: "low",
       web_search: "disabled",
       approval_policy: "never",
       analytics: { enabled: false },

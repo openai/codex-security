@@ -539,9 +539,8 @@ export interface ValidationOptions extends Pick<
   workflowId?: string;
   /** Run supplemental validation in the host process. Omit for the unchanged Codex validator. */
   validationProvider?: ValidationProviderSettings | ValidationProvider;
-  /** Override the constructor's configured model for this validation. */
+  /** Per-call overrides for the Codex validator. */
   model?: string;
-  /** Overrides constructor effort. Support depends on the runtime, model, and provider. */
   reasoningEffort?: string;
 }
 
@@ -1123,7 +1122,7 @@ export class CodexSecurity {
       Awaited<ReturnType<typeof prepareFindingPrompt>> | undefined;
     try {
       throwIfAborted(signal);
-      const { model, reasoningEffort } = options;
+      const { model: override, reasoningEffort } = options;
       const finding = standaloneFindingForPrompt(options.finding);
       let repository = options.repositoryPath;
       let snapshot: KnowledgeBaseSnapshot | undefined;
@@ -1166,11 +1165,11 @@ export class CodexSecurity {
         temporaryRoot,
       );
       const { runtime } = session;
-      const config = resolveCodexProfile(session.sessionConfig);
-      if (model !== undefined) config["model"] = model;
+      const configuration = resolveCodexProfile(session.sessionConfig);
+      if (override !== undefined) configuration["model"] = override;
       if (reasoningEffort !== undefined)
-        config["model_reasoning_effort"] = reasoningEffort;
-      const selected = scanModelConfiguration(config);
+        configuration["model_reasoning_effort"] = reasoningEffort;
+      const model = scanModelConfiguration(configuration);
       const validationInstructions = await standaloneValidationPrompt(
         runtime.plugin.pluginRoot,
         "json",
@@ -1239,9 +1238,10 @@ export class CodexSecurity {
       // Codex resolves file-backed instructions in its validation working directory.
       const canCache = async (): Promise<boolean> => {
         if (this.config.pluginPath !== undefined) return false;
-        if (typeof config["model_instructions_file"] === "string") return false;
+        if (typeof configuration["model_instructions_file"] === "string")
+          return false;
         // Codex owns instruction discovery. Leave file-backed native guidance to it.
-        const fallback = config["project_doc_fallback_filenames"];
+        const fallback = configuration["project_doc_fallback_filenames"];
         const names = [
           "AGENTS.override.md",
           "AGENTS.md",
@@ -1301,7 +1301,7 @@ export class CodexSecurity {
               ...withoutCodexHome(git.environment),
               CODEX_HOME: runtime.codexHome,
             },
-            config,
+            configuration,
           ),
         );
         let source: JsonObject | null = null;
@@ -1326,8 +1326,8 @@ export class CodexSecurity {
             scope: {},
             scanId: options.scanId ?? null,
             stage: "scan-validation",
-            model: selected.model,
-            effort: selected.reasoningEffort,
+            model: model.model,
+            effort: model.reasoningEffort,
             settingsDigest: workflowDigest({
               configuration: session.effectiveConfig,
               cyberAccessProgram: options.cyberAccessProgram ?? null,
@@ -1434,7 +1434,7 @@ export class CodexSecurity {
         (path) => requireOutputOutsideRepositories(inputs.protectedRoots, path),
       );
       throwIfAborted(signal, outputDir);
-      session.sessionConfig = config;
+      session.sessionConfig = configuration;
       session.sessionConfig["features"] = {
         ...(session.sessionConfig["features"] as JsonObject),
         plugins: false,
@@ -1482,7 +1482,7 @@ export class CodexSecurity {
       );
       tracker = new ScanCostTracker({
         codexHome: runtime.codexHome,
-        model: selected.model,
+        model: model.model,
         pricingContext: session.pricingContext,
         repository: inputs.repository,
         onMeasurement: (measurement) => {

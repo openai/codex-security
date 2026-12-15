@@ -319,7 +319,7 @@ describe("CodexSecurity finding validation", () => {
   const settingsCases: [string, Settings[]][] = [
     [
       "model and effort",
-      [{}, { model: "alternate" }, { reasoningEffort: "low" }],
+      [{ model: "alternate" }, { reasoningEffort: "low" }, {}],
     ],
     [
       "access program",
