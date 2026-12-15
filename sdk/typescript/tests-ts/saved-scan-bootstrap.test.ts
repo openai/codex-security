@@ -231,7 +231,7 @@ function addDetachedWorktree(repository: string, linked: string) {
   git(repository, "worktree", "add", "--quiet", "--detach", linked);
 }
 
-const origin = "https://example.test/team/components.git";
+const origin = "https://git.bücher.example/team/components.git";
 function cloneWithMatchingOrigin(repository: string, clone: string) {
   git(repository, "remote", "add", "origin", origin);
   git(repository, "clone", "--quiet", repository, clone);
@@ -240,7 +240,7 @@ function cloneWithMatchingOrigin(repository: string, clone: string) {
     "remote",
     "set-url",
     "origin",
-    "git@example.test:team/components.git",
+    "git@GIT.BÜCHER.EXAMPLE:team/components.git",
   );
 }
 async function commitComponents(repository: string, ...dirs: string[]) {

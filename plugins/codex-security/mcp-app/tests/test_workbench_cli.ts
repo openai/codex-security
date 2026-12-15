@@ -54,10 +54,9 @@ test(
       });
     }
     for (const root of ["./out/..", "~/scan"])
-      assert.equal(
-        run("list-scans", "--scan-root", root).scans[0].scanId,
-        scanId,
-      );
+      assert.equal(run("list-scans", "--scan-r", root).scans[0].scanId, scanId);
+    assert.equal(run("list-scans", "--repo", ".").scans[0].scanId, scanId);
+    assert.throws(() => run("list-scans", "--s", "."), { status: 2 });
     assert.deepEqual(run("list-scans", "--repository", "missing/..").scans, []);
   },
 );

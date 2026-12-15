@@ -1,3 +1,4 @@
+import { repositoryOrigin } from "./repository-origin.js";
 import { openSqliteDatabase } from "./sqlite.js";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { scanUuid } from "./workbench-arguments.js";
@@ -553,7 +554,7 @@ async function latestTargets(
         if (await sameFile(identity.commonDirectory, candidate.commonDirectory))
           related.set(path, "same-target");
         else if (
-          origin !== null &&
+          origin !== undefined &&
           repositoryOrigin(candidate.origin) === origin
         )
           related.set(path, "clone");
@@ -603,51 +604,4 @@ function timestampOrderKey(value: string): string {
 
 function compareOrderKeys(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
-}
-
-// Match the workbench history's host/path identity across HTTPS and SSH origins.
-function repositoryOrigin(remote: string | null): string | null {
-  if (!remote) return null;
-  let host: string;
-  let path: string;
-  if (remote.includes("://")) {
-    let parsed: URL;
-    try {
-      parsed = new URL(remote);
-    } catch {
-      return null;
-    }
-    if (
-      !["https:", "ssh:"].includes(parsed.protocol) ||
-      parsed.search ||
-      parsed.hash
-    )
-      return null;
-    host = parsed.hostname.replace(/^\[|\]$/g, "");
-    if (
-      parsed.port &&
-      parsed.port !== (parsed.protocol === "https:" ? "443" : "22")
-    )
-      host += `:${parsed.port}`;
-    path = remote.match(/^[^:]+:\/\/[^/?#]*([^?#]*)/)?.[1] ?? "";
-  } else {
-    const colon = remote.indexOf(":");
-    if (colon < 0 || /[?#]/.test(remote)) return null;
-    host = remote.slice(0, colon).split("@").at(-1)!;
-    path = remote.slice(colon + 1);
-  }
-  path = trimBoundary(path, "/", "/").replace(/\.git$/, "");
-  return host && path ? JSON.stringify([host.toLowerCase(), path]) : null;
-}
-
-function trimBoundary(
-  value: string,
-  leading: string,
-  trailing: string,
-): string {
-  let start = 0;
-  let end = value.length;
-  while (value[start] === leading) start++;
-  while (end > start && value[end - 1] === trailing) end--;
-  return value.slice(start, end);
 }

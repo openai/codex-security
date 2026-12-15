@@ -412,6 +412,21 @@ test(
     });
     assert.equal(comparison.summary.new, 1);
     assert.equal(comparison.matchingInputs.crossModeOccurrenceIds, undefined);
+    git(
+      "remote",
+      "set-url",
+      "origin",
+      "https://[2001:db8::1]/owner/project.git",
+    );
+    git(
+      "-C",
+      clone,
+      "remote",
+      "set-url",
+      "origin",
+      "ssh://git@[2001:0db8::1]:22/owner/project",
+    );
+    assert.deepEqual((await compare(explicit)).summary, comparison.summary);
     assert.deepEqual((await save(record)).summary, comparison.summary);
     const automatic = await listUnmatchedScanPairs(path, { repository: clone });
     assert.equal(automatic.scanCount, 1);
@@ -444,7 +459,7 @@ test("review exclusions match character classes, path separators, and literal br
 
 test("remote matching folds only host names and ignores credentials and default ports", async () => {
   const { repositoryOrigin } = await importSource(
-    "src/workbench/comparison-history.ts",
+    "src/workbench/repository-origin.ts",
   );
   const project = repositoryOrigin("git@example.invalid:Org/project");
   assert.ok(project);

@@ -1,3 +1,4 @@
+import { repositoryOrigin } from "./repository-origin";
 import { relative } from "node:path";
 import { isUtf8 } from "node:buffer";
 import type { DatabaseSync } from "node:sqlite";
@@ -58,34 +59,6 @@ export function selectedScan(database: DatabaseSync, id: string) {
   const [scan] = scans(database, "id=?", [resolveScanId(database, id)]);
   if (!scan) throw new Error("Codex Security scan not found.");
   return scan;
-}
-
-// Compare repository paths without retaining user names or credentials. Keep
-// project names case-sensitive, including the portion after the host.
-export function repositoryOrigin(remote: string) {
-  const scp = !remote.includes("://");
-  const match = scp
-    ? /^([^:/?#]+):([^?#]+)$/u.exec(remote)
-    : /^(?:https|ssh):\/\/([^/?#]+)(\/[^?#]*)$/iu.exec(remote);
-  if (!match) return;
-  const [, authority, rawPath] = match;
-  if (
-    /[\/\\?#@:\s\p{Cc}]/u.test(
-      authority.replace(/[@:]/gu, "").normalize("NFKC"),
-    )
-  )
-    return;
-  // Validate the port and authority with URL, but compare the literal host.
-  // URL.hostname encodes Unicode differently for HTTPS and SSH.
-  const url = URL.parse(scp ? "ssh://" + authority : remote);
-  if (!url?.hostname || authority.endsWith(":")) return;
-  let host = authority
-    .slice(authority.lastIndexOf("@") + 1)
-    .replace(/:\d+$/u, "");
-  if (url.port && url.port !== (url.protocol === "ssh:" ? "22" : "443"))
-    host += ":" + url.port;
-  const path = rawPath.replace(/^\/+|\/+$/gu, "").replace(/\.git$/u, "");
-  if (path) return JSON.stringify([host.toLowerCase(), path]);
 }
 
 // Explicit comparisons can span clones. Resolve each owner only once within

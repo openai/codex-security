@@ -70,9 +70,12 @@ function fields(command: string, args: string[]) {
   for (let i = 0; i < args.length; i++) {
     const pair = /^--([\w-]+)(?:=(.*))?$/su.exec(args[i]);
     if (!pair) throw new UsageError(`Unexpected argument: ${args[i]}`);
-    const name = pair[1];
-    if (!names.includes(name))
-      throw new UsageError(`unrecognized arguments: --${name}`);
+    const matches = names.includes(pair[1])
+      ? [pair[1]]
+      : names.filter((n) => n.startsWith(pair[1]));
+    if (matches.length !== 1)
+      throw new UsageError(`unrecognized arguments: --${pair[1]}`);
+    const [name] = matches;
     seen.add(name);
     const key = payloadKey(name);
     if (flags.has(name)) {
