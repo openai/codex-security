@@ -92,10 +92,11 @@ export function unchangedSelection(
     frozenSelection(dir, id, sources, heads);
     if (preserve) return true;
 
-    const locations = savedInputs(dir, savedWorkers(db, id)).map(
-      ({ path }) => path,
+    const current = observeDrafts(
+      dir,
+      id,
+      savedInputs(dir, savedWorkers(db, id)),
     );
-    const current = observeDrafts(dir, id, locations);
     const activeHeads = new Set(Object.values(heads));
     const selected = Object.keys(sources).filter(
       (path) =>
@@ -150,10 +151,8 @@ export function extendWorkerSelection(
     return;
   const sources = { ...frozenSourceDigests };
   const pendingSnapshots = new Map<string, Buffer>();
-  const locations = savedInputs(dir, workers)
-    .map((input) => input.path)
-    .filter(Boolean);
-  const observe = () => observeDrafts(dir, id, locations, retained);
+  const inputs = savedInputs(dir, workers).filter(({ path }) => path);
+  const observe = () => observeDrafts(dir, id, inputs, retained);
   const current = observe();
   if (
     Object.keys(checkpointHeads).some(

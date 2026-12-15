@@ -15,7 +15,7 @@ export async function createRepositoryHistory(t: TestContext) {
     else process.env.CODEX_SECURITY_GIT = previous;
   });
   function git(...args: string[]) {
-    execFileSync(gitPath, args, { cwd: targetPath });
+    return execFileSync(gitPath, args, { cwd: targetPath, encoding: "utf8" });
   }
   git("init", "-q");
   git("add", "fixture.py");

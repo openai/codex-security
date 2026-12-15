@@ -16,8 +16,14 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve, relative } from "node:path";
 import { setImmediate } from "node:timers/promises";
-import { offlineGitEnvironment } from "../helpers/inventory-git";
+import {
+  decodeGitPath,
+  encodeGitPath,
+  offlineGitEnvironment,
+} from "../helpers/inventory-git";
+import { fsPath } from "../helpers/helper-files";
 import { gitPathResolver, sameFile } from "../helpers/inventory-paths";
+import { compareCodePoints } from "../helpers/json";
 import { openScanReadRoot } from "../scan-read-root";
 
 const format = "codex-security-snapshot/v1";
@@ -90,7 +96,10 @@ export function gitSelection(
     ["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "."],
     env,
   );
-  if (listing.status !== 0 || !isUtf8(listing.stdout))
+  if (
+    listing.status !== 0 ||
+    (process.platform === "win32" && !isUtf8(listing.stdout))
+  )
     throw new Error(
       "Could not inspect files in the selected Git working tree.",
     );
@@ -102,7 +111,10 @@ export function gitSelection(
     checkoutGit(git, target, ["config", "--bool", "core.ignorecase"], env)
       .stdout,
   );
-  for (const raw of [...listing.stdout.toString().split("\0"), ...retained]) {
+  for (const raw of [
+    ...decodeGitPath(listing.stdout).split("\0"),
+    ...retained,
+  ]) {
     if (!raw) continue;
     const parts = resolvePath(raw);
     const name = parts.join("/");
@@ -159,7 +171,7 @@ export async function directoryContentDigest(
     }
     if (
       child
-        ? lstatSync(join(child, ".git"), { throwIfNoEntry: false })
+        ? lstatSync(fsPath(join(child, ".git")), { throwIfNoEntry: false })
         : checkoutGit(git, path, ["rev-parse", "--show-toplevel"]).status === 0
     )
       return gitSelection(git, path);
@@ -170,7 +182,7 @@ export async function directoryContentDigest(
   field(directory, "format", "codex-security-directory/v1");
   // Earlier Git inventories sorted whole paths. Buffer only the encoded
   // metadata for that retry, never the files themselves.
-  const records: [Buffer, Buffer][] = [];
+  const records: [string, Buffer][] = [];
   const reader = openScanReadRoot(target, true);
   try {
     if (!excluded.includes(target) && !(await visit(target, "", scope))) return;
@@ -178,7 +190,7 @@ export async function directoryContentDigest(
   } finally {
     reader.close();
   }
-  for (const [, fields] of records.sort(([a], [b]) => Buffer.compare(a, b)))
+  for (const [, fields] of records.sort(([a], [b]) => compareCodePoints(a, b)))
     directory.update(fields);
   const current = format + ":sha256:" + directory.digest("hex");
   return matchSnapshot(current, scope && expected, () =>
@@ -198,25 +210,18 @@ export async function directoryContentDigest(
       process.platform === "win32"
         ? undefined
         : openSync(
-            path,
+            fsPath(path),
             constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
           );
     try {
       const parent =
         process.platform === "linux" ? "/proc/self/fd/" + fd : path;
-      // Compare path names component by component. UTF-8 byte
-      // order gives the same code-point order for well-formed names.
-      const names = readdirSync(parent, { encoding: "buffer" }).sort(
-        Buffer.compare,
-      );
-      for (const bytes of names) {
-        // The selected inventory above is valid UTF-8. Any other
-        // bytes can only belong to an excluded entry.
-        if (!isUtf8(bytes)) {
-          if (selection) continue;
-          return false;
-        }
-        const name = bytes.toString();
+      // Directory snapshots order decoded components, but hash the original
+      // filename bytes, including any undecodable POSIX bytes.
+      const entries = readdirSync(fsPath(parent), { encoding: "buffer" });
+      if (process.platform === "win32" && entries.some((name) => !isUtf8(name)))
+        return false;
+      for (const name of entries.map(decodeGitPath).sort(compareCodePoints)) {
         const relative = prefix ? prefix + "/" + name : name;
         const local = relative.slice(base.length);
         if (selection && !selection.includes(local)) continue;
@@ -234,7 +239,7 @@ export async function directoryContentDigest(
         }
         let info;
         try {
-          info = lstatSync(child);
+          info = lstatSync(fsPath(child));
         } catch (error) {
           unreadable(error);
         }
@@ -243,7 +248,7 @@ export async function directoryContentDigest(
           continue;
         }
         const hash = order === "path" ? [] : directory;
-        field(hash, "path", relative);
+        field(hash, "path", encodeGitPath(relative));
         field(
           hash,
           "mode",
@@ -251,7 +256,11 @@ export async function directoryContentDigest(
         );
         if (info.isSymbolicLink()) {
           field(hash, "kind", "symlink");
-          field(hash, "content", readlinkSync(child, { encoding: "buffer" }));
+          field(
+            hash,
+            "content",
+            readlinkSync(fsPath(child), { encoding: "buffer" }),
+          );
         } else if (info.isDirectory()) {
           field(hash, "kind", "directory");
           const nested = join(target, relative);
@@ -266,8 +275,7 @@ export async function directoryContentDigest(
           field(hash, "size", String(size));
           field(hash, "content-sha256", digest);
         } else throw new Error("Unsupported local file type: " + relative);
-        if (Array.isArray(hash))
-          records.push([Buffer.from(relative), Buffer.concat(hash)]);
+        if (Array.isArray(hash)) records.push([relative, Buffer.concat(hash)]);
       }
       return true;
     } finally {
@@ -299,22 +307,44 @@ export function checkoutGit(
     GIT_OPTIONAL_LOCKS: "0",
     ...env,
   };
-  const base = checkoutGitFlags(root);
-  const config = worktreeConfig(args);
-  if (config) {
-    const cfg = spawnSync(git, [...base, ...config.query], {
-      env: environment,
-      maxBuffer: Infinity,
-    });
-    if (cfg.status !== 0) return cfg;
-    args = config.command(cfg.stdout);
+  // An untracked nested repository may have a non-UTF-8 name. Node would
+  // replace its raw bytes in argv, potentially selecting a different tree.
+  const fd = root.isWellFormed()
+    ? undefined
+    : openSync(
+        fsPath(root),
+        constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+      );
+  try {
+    const base = checkoutGitFlags(
+      fd === undefined
+        ? root
+        : process.platform === "linux"
+          ? "/proc/self/fd/3"
+          : "/dev/fd/3",
+    );
+    const run = (argv: string[], data?: Buffer) =>
+      spawnSync(git, [...base, ...argv], {
+        env: environment,
+        maxBuffer: Infinity,
+        stdio: [
+          data ? "pipe" : "ignore",
+          "pipe",
+          data ? "pipe" : "ignore",
+          ...(fd === undefined ? [] : [fd]),
+        ],
+        input: data,
+      });
+    const config = worktreeConfig(args);
+    if (config) {
+      const cfg = run(config.query);
+      if (cfg.status !== 0) return cfg;
+      args = config.command(cfg.stdout);
+    }
+    return run(args, input);
+  } finally {
+    if (fd !== undefined) closeSync(fd);
   }
-  return spawnSync(git, [...base, ...args], {
-    env: environment,
-    maxBuffer: Infinity,
-    stdio: input ? ["pipe", "pipe", "pipe"] : ["ignore", "pipe", "ignore"],
-    input,
-  });
 }
 
 function trackedHash(diff: Buffer, stable: boolean) {
@@ -354,8 +384,12 @@ export function untrackedNames(
     ],
     replay,
   );
-  if (result.status !== 0 || !isUtf8(result.stdout)) return;
-  const names = result.stdout.toString().split("\0").filter(Boolean);
+  if (
+    result.status !== 0 ||
+    (process.platform === "win32" && !isUtf8(result.stdout))
+  )
+    return;
+  const names = decodeGitPath(result.stdout).split("\0").filter(Boolean);
   // Nested repositories require their own inventory and ignore rules.
   if (
     names.some((name) =>
@@ -366,7 +400,9 @@ export function untrackedNames(
     )
   )
     return;
-  return names.sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+  return names.sort((a, b) =>
+    Buffer.compare(encodeGitPath(a), encodeGitPath(b)),
+  );
 }
 
 async function appendUntracked(
@@ -382,9 +418,10 @@ async function appendUntracked(
   try {
     for (const name of names) {
       const path = join(root, name.replace(/\/$/u, ""));
-      const info = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+      const file = fsPath(path);
+      const info = lstatSync(file, { bigint: true, throwIfNoEntry: false });
       if (!info) throw new Error("Could not read untracked file: " + name);
-      field(hash, "untracked-path", name);
+      field(hash, "untracked-path", encodeGitPath(name));
       field(
         hash,
         "untracked-mode",
@@ -395,7 +432,7 @@ async function appendUntracked(
         field(
           hash,
           "untracked-content",
-          readlinkSync(path, { encoding: "buffer" }),
+          readlinkSync(file, { encoding: "buffer" }),
         );
         continue;
       }
@@ -412,7 +449,7 @@ async function appendUntracked(
       if (!info.isFile())
         throw new Error("Unsupported untracked file type: " + name);
       const { size, digest } = await fileHash(reader, name);
-      const current = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+      const current = lstatSync(file, { bigint: true, throwIfNoEntry: false });
       if (
         !current ||
         current.dev !== info.dev ||
@@ -439,11 +476,14 @@ export function checkSubmodules(git: string, root: string, pathspec: string) {
     "--",
     pathspec,
   ]);
-  if (staged.status !== 0)
+  if (
+    staged.status !== 0 ||
+    (process.platform === "win32" && !isUtf8(staged.stdout))
+  )
     throw new Error(
       "Could not inspect Git submodules in the selected working tree.",
     );
-  for (const record of staged.stdout.toString().split("\0")) {
+  for (const record of decodeGitPath(staged.stdout).split("\0")) {
     if (!record.startsWith("160000 ")) continue;
     const tab = record.indexOf("\t");
     const id = record.split(" ")[1];
@@ -456,16 +496,21 @@ export function checkSubmodules(git: string, root: string, pathspec: string) {
     if (
       !parts.every((part) => {
         child = join(child, part);
-        return lstatSync(child, { throwIfNoEntry: false })?.isDirectory();
+        return lstatSync(fsPath(child), {
+          throwIfNoEntry: false,
+        })?.isDirectory();
       }) ||
-      !readdirSync(child).length
+      !readdirSync(fsPath(child)).length
     )
       continue;
     const name = relative(join(root, pathspec), child);
     const gitInfo = (field: string) => {
       const result = checkoutGit(git, child, ["rev-parse", field]);
       return result.status === 0
-        ? result.stdout.toString().replace(/\r?\n$/u, "")
+        ? decodeGitPath(result.stdout).replace(
+            process.platform === "win32" ? /\r?\n$/u : /\n$/u,
+            "",
+          )
         : null;
     };
     const top = gitInfo("--show-toplevel");
