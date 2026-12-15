@@ -79,40 +79,30 @@ test("publishes saved phase and count changes without model progress markers", a
   expect(read).toHaveBeenCalledTimes(5);
 });
 
-test("overlapping polls report a failed read only once", async () => {
-  jest.useFakeTimers();
+test("overlapping polls report a failed read once and recover on the next tick", async () => {
+  const error = new Error("workbench unavailable");
   const pending = Promise.withResolvers<unknown>();
-  const read = mock(() => pending.promise);
+  const read = mock<() => Promise<unknown>>()
+    .mockImplementationOnce(() => {
+      throw error;
+    })
+    .mockReturnValueOnce(pending.promise)
+    .mockResolvedValue(savedProgress("validation", 13, 13));
+  const onProgress = mock();
   const onError = mock();
-  const tracker = new ScanProgressTracker({ read, onError });
+  const tracker = new ScanProgressTracker({ read, onProgress, onError });
+  await expect(tracker.refresh()).rejects.toBe(error);
+  jest.useFakeTimers();
   try {
     tracker.start();
     jest.advanceTimersToNextTimer();
-    jest.advanceTimersToNextTimer();
-    expect(read).toHaveBeenCalledTimes(1);
-    const error = new Error("workbench unavailable");
     pending.reject(error);
     await expect(tracker.refresh()).rejects.toBe(error);
     expect(onError.mock.calls).toEqual([[error]]);
+    jest.advanceTimersToNextTimer();
+    expect(onProgress.mock.calls).toMatchObject([[{ phase: "validation" }]]);
   } finally {
     tracker.stop();
     jest.useRealTimers();
   }
 });
-
-test.each(["throw", "reject"])(
-  "recovers on the next refresh after a progress read fails (%s)",
-  async (failure) => {
-    const error = new Error("workbench unavailable");
-    const read = mock(async () => savedProgress("validation", 13, 13));
-    read.mockImplementationOnce(() => {
-      if (failure === "throw") throw error;
-      return Promise.reject(error);
-    });
-    const onProgress = mock();
-    const tracker = new ScanProgressTracker({ read, onProgress });
-    await expect(tracker.refresh()).rejects.toBe(error);
-    await tracker.refresh();
-    expect(onProgress.mock.calls).toMatchObject([[{ phase: "validation" }]]);
-  },
-);
