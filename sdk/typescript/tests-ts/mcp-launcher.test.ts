@@ -43,6 +43,26 @@ function runBatch(
   );
 }
 
+test.skipIf(process.platform !== "win32")(
+  "Checkmarx collection never probes batch launcher runtimes",
+  async () => {
+    const root = await temporaryDirectory();
+    const launcher = await installWindowsLauncher(root);
+    const decoy = join(root, "decoy.cmd");
+    await writeFile(decoy, "@echo probed\r\n");
+    const result = runBatch(
+      `"${launcher}" --helper collect-checkmarx --help`,
+      root,
+      {
+        CODEX_BROWSER_USE_NODE_PATH: decoy,
+      },
+    );
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain("Checkmarx PowerShell");
+  },
+);
+
 function nodeCaches(root: string) {
   const runtime = join(
     "codex-runtimes",
