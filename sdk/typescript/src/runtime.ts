@@ -3044,9 +3044,24 @@ export async function cleanupSdkDirectory(path: string): Promise<void> {
 export function openCodexStdio(
   child: ChildProcessWithoutNullStreams,
   signal?: AbortSignal,
-  reject?: (reason: unknown) => void,
+  onDiagnostic?: (chunk: string) => void,
 ) {
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  const errors: { process?: Error; input?: Error; stderr: string } = {
+    stderr: "",
+  };
+  child.once("error", (error) => {
+    errors.process = error;
+    lines.close();
+  });
+  child.stdin.on("error", (error) => {
+    errors.input ??= error;
+    lines.close();
+  });
+  child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+    errors.stderr += chunk;
+    onDiagnostic?.(chunk);
+  });
   const closed = new Promise<void>((resolve) =>
     child.once("close", () => resolve()),
   );
@@ -3054,7 +3069,6 @@ export function openCodexStdio(
   let closing = false;
   const shutdown = () => {
     if (!closing && !signal?.aborted) return;
-    if (signal?.aborted) reject?.(signal.reason);
     lines.close();
     // A descendant may still hold the pipes after the direct child exits.
     if (running()) return;
@@ -3066,6 +3080,7 @@ export function openCodexStdio(
   child.once("exit", shutdown);
   return {
     lines,
+    errors,
     send: (message: object) =>
       child.stdin.write(`${JSON.stringify(message)}\n`),
     async close() {
