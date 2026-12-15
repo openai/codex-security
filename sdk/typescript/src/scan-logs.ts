@@ -10,6 +10,7 @@ import { asRecord, isRecord } from "./record.js";
 import { sessionFiles } from "./cost.js";
 import { CodexSecurityError } from "./errors.js";
 import type { JsonObject } from "./config.js";
+import type { ScanSession } from "./saved-scan.js";
 import {
   isScanArtifactDirectory,
   sessionOwnsTurn,
@@ -24,7 +25,7 @@ interface ScanLogOptions {
   threadId?: string;
   threadIds?: readonly string[];
   executionThreadIds?: readonly string[];
-  rolloutSessions?: ScanLogSource["rolloutSessions"];
+  rolloutSessions?: ScanSession[];
   codexHome: string | readonly string[];
   scanDirectory?: string;
   startedAt?: string;
@@ -38,7 +39,7 @@ export type ScanLogSource = JsonObject & {
   continuationThreadId?: string;
   threadIds?: string[];
   executionThreadIds?: string[];
-  rolloutSessions?: { threadId: string; parentThreadId: string | null }[];
+  rolloutSessions?: ScanSession[];
   mode?: string;
   scanDir?: string;
   logCompletedAt?: string | null;
@@ -239,14 +240,14 @@ export async function readScanLogs(options: ScanLogOptions) {
   }
   // A worker can outlive its parent's file. Include saved IDs without
   // widening traversal to other tasks in those threads.
-  for (const { threadId, parentThreadId } of options.rolloutSessions ?? []) {
-    const session = logs.get(threadId)?.[0];
+  for (const link of options.rolloutSessions ?? []) {
+    const session = logs.get(link.threadId)?.[0];
     if (
-      session &&
-      (!parentThreadId || session.parentThreadId === parentThreadId) &&
+      link.attribution === "recorded" &&
+      session?.parentThreadId === link.parentThreadId &&
       !startsAfterCompletion(session.timestamp)
     )
-      included.add(threadId);
+      included.add(link.threadId);
   }
   // A damaged header might belong to a missing owner or registered worker.
   if (damage.error && (!included.size || !included.isSubsetOf(logs)))

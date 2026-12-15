@@ -28,7 +28,13 @@ const scan = {
   lifecycle: { startedAt: "2026-08-21T12:01:59.500Z" },
   logCompletedAt: cutoff,
   executionThreadIds: ["owner"],
-  rolloutSessions: [{ threadId: "validator", parentThreadId: null }],
+  rolloutSessions: [
+    {
+      threadId: "validator",
+      parentThreadId: null,
+      attribution: "recorded" as const,
+    },
+  ],
 };
 async function setup() {
   const workingDirectory = await temporaryDirectory();

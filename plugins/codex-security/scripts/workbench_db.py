@@ -1152,7 +1152,7 @@ def complete_scan(
 
 def record_validator(connection: sqlite3.Connection, args: argparse.Namespace) -> dict[str, Any]:
     scan_usage.save_scan_sessions(
-        connection, args.scan_id, {args.validation_thread_id: (None, True)}, owner=args.thread_id
+        connection, args.scan_id, {args.validation_thread_id: None}, owner=args.thread_id
     )
     return {}
 

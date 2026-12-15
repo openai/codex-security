@@ -13,7 +13,7 @@ export type SavedScan = JsonObject & { scanId: string; scanDir: string };
 export type ScanSession = {
   threadId: string;
   parentThreadId: string | null;
-  attribution: "recorded" | "inferred";
+  attribution: "recorded";
 };
 
 /** Read the saved thread associations for a scan ID reported by onLifecycle. */

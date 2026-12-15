@@ -2801,12 +2801,13 @@ codex-security scans logs SCAN_ID
 ```
 
 `scans show SCAN_ID --json` lists `rolloutSessions` by `threadId`,
-`parentThreadId` (or `null`) and `attribution`. A `recorded` thread has a
-workbench association or worker receipt. An `inferred` worker descends from
-a dedicated scan thread and started its first task during the scan. Concurrent
-manual work in that thread can be misattributed.
+`parentThreadId` (or `null`) and `attribution` (`recorded`). The workbench
+indexes owners, registered workers, validators and workers identified by scan
+receipts. It records parent links only between indexed threads. Other
+descendants may appear in live logs but are omitted from the saved index.
 
-These local links survive native log cleanup until the scan record is deleted.
+Local history can keep these IDs indefinitely after native log cleanup.
+There is no automatic expiry or per-scan deletion command.
 To retain events, export `scans logs SCAN_ID --json` before cleanup. Keep
 exports private because they can include prompts and source code.
 

@@ -78,11 +78,15 @@ describe("saved scan logs", () => {
     await writeSession(home, "parent");
     const worker = await writeSession(home, "worker", [], { parent: "parent" });
     await writeSession(home, "verifier", [], { parent: "worker" });
-    const { sessions } = await readSavedScanLogs(parentScan(), home);
+    const link = {
+      threadId: "verifier",
+      parentThreadId: "worker",
+      attribution: "recorded",
+    } as const;
     unlinkSync(worker);
     await writeSession(home, "later", [], { parent: "verifier" });
     const read = () =>
-      readSavedScanLogs(parentScan(), home, { rolloutSessions: sessions });
+      readSavedScanLogs(parentScan(), home, { rolloutSessions: [link] });
     expect(ids(await read())).toEqual(["parent", "verifier"]);
     await writeSession(home, "verifier", [], { parent: "unrelated" });
     expect(ids(await read())).toEqual(["parent"]);

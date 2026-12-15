@@ -1204,15 +1204,14 @@ def test_session_index_upgrade_preserves_existing_scans():
         insert_legacy_scan(db, "then", continuation_thread_id="owner")
         apply_migrations(db)
         assert db.execute("SELECT continuation_thread_id FROM scans").fetchone()[0] == "owner"
-        # Early schema 84 stored worker identities without a validator flag.
-        db.execute("ALTER TABLE scan_rollout_sessions DROP COLUMN validator")
-        db.execute("INSERT INTO scan_rollout_sessions VALUES ('legacy-scan', 'worker', 'owner', 1)")
-        for _ in range(2):
-            apply_migrations(db)
-        row = db.execute("SELECT * FROM scan_rollout_sessions").fetchone()
-        assert tuple(row) == ("legacy-scan", "worker", "owner", 1, 0)
+        # Older branch builds had an inference-based index. Do not trust its entries.
+        db.execute("ALTER TABLE scan_session_links RENAME TO scan_rollout_sessions")
+        db.execute("INSERT INTO scan_rollout_sessions VALUES ('legacy-scan', 'other', 'owner', 0)")
+        apply_migrations(db)
+        assert db.execute("SELECT * FROM scan_session_links").fetchall() == []
+        db.execute("INSERT INTO scan_session_links VALUES ('legacy-scan', 'worker', 'owner', 0)")
         db.execute("DELETE FROM scans")
-        assert db.execute("SELECT * FROM scan_rollout_sessions").fetchall() == []
+        assert db.execute("SELECT * FROM scan_session_links").fetchall() == []
 
 
 def test_issue_ownership_upgrade_indexes_existing_receipts():

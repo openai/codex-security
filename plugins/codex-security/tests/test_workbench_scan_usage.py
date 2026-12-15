@@ -1221,10 +1221,12 @@ def test_completion_counts_deep_worker_retries_and_descendants(deep):
     for thread, tokens in [("earlier", 20), ("retry", 30)]:
         deep.write_rollout(thread, [_token_event(at, tokens)])
     deep.write_rollout("child", [_token_event(at, 7)], parent="earlier")
-    deep.locate_threads({"child": (deep.scan_dir / "artifacts" / "worker", at)})
     completed = deep.complete()["scan"]
-    child = next(s for s in completed["rolloutSessions"] if s["threadId"] == "child")
-    assert (child["parentThreadId"], child["attribution"]) == ("earlier", "inferred")
+    assert {row["threadId"] for row in completed["rolloutSessions"]} == {
+        "scan-parent",
+        "earlier",
+        "retry",
+    }
     usage = completed["usage"]
     assert usage["coverage"] == "complete"
     assert usage["totalTokens"] == 70
@@ -1809,7 +1811,7 @@ def test_stale_price_respects_observed_worker_writes(scan, priced_writes):
 def test_session_index_rollback_cannot_undo_completion(scan):
     with closing(sqlite3.connect(scan.state_dir / "workbench.sqlite3")) as db:
         db.execute(
-            "CREATE TRIGGER fail_index BEFORE INSERT ON scan_rollout_sessions "
+            "CREATE TRIGGER fail_index BEFORE INSERT ON scan_session_links "
             "BEGIN SELECT RAISE(ROLLBACK, 'index unavailable'); END"
         )
     scan.write_parent_rollout([_token_event(scan.started_at, 29)])
@@ -1830,17 +1832,13 @@ def test_failed_scan_preserves_own_lineage_after_rollout_cleanup(tmp_path):
     root = str(uuid.uuid4())
     scan.command("set-scan-thread", "--thread-id", root)
     at = scan.started_at
-    scan.write_rollout(root, []).unlink()
-    scan.write_rollout("worker", [], parent=root, task_started_at=at)
-    scan.write_rollout("verifier", [], parent="worker", task_started_at=at)
-    scan.write_rollout("early", [], parent=root, task_started_at=at - timedelta(seconds=1))
-    scan.write_rollout("late", [], parent=root, task_started_at=at + timedelta(days=1))
-    scan.write_rollout("wrong", [], parent=root, recorded_thread_id="another", task_started_at=at)
+    scan.write_rollout(root, [])
+    scan.write_rollout("manual", [], parent=root, task_started_at=at)
     scan.command("record-validator", "--thread-id", "other", "--validation-thread-id", "unrelated")
     scan.command("read-scan-usage", "--thread-id", root, "--validation-thread-id", "unrelated")
     owner = {"threadId": root, "parentThreadId": None, "attribution": "recorded"}
     assert scan.saved()["rolloutSessions"] == [owner]
-    # The validator started but failed before creating a rollout.
+    scan.write_rollout("validator", [], parent=root, task_started_at=at)
     scan.command("record-validator", "--thread-id", root, "--validation-thread-id", "validator")
     scan.fail()
     before = scan.saved()["rolloutSessions"]
@@ -1851,18 +1849,8 @@ def test_failed_scan_preserves_own_lineage_after_rollout_cleanup(tmp_path):
     assert scan.saved()["rolloutSessions"] == before
     assert before == [
         owner,
-        {"threadId": "validator", "parentThreadId": None, "attribution": "recorded"},
-        {"threadId": "worker", "parentThreadId": root, "attribution": "inferred"},
-        {"threadId": "verifier", "parentThreadId": "worker", "attribution": "inferred"},
+        {"threadId": "validator", "parentThreadId": root, "attribution": "recorded"},
     ]
-
-
-def test_custom_validation_keeps_worker_tokens_after_reconciliation(tmp_path):
-    scan = _start_scan(tmp_path, mode="deep", registered=True, custom=True)
-    scan.set_worker(str(uuid.uuid4()), scan.scan_dir / "artifacts" / "worker", 1, "worker")
-    scan.write_rollout("worker", [_token_event(scan.started_at, 20)])
-    for _ in range(2):
-        assert scan.fail()["scan"]["usage"]["byRole"]["workers"]["totalTokens"] == 20
 
 
 def test_failed_scan_reconciles_runtime_subtotals_without_double_counting(scan) -> None:

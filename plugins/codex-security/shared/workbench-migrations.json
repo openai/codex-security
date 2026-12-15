@@ -613,8 +613,7 @@
     "version": 84,
     "name": "retain scan rollout session identities",
     "statements": [
-      "CREATE TABLE scan_rollout_sessions (\n    scan_id TEXT NOT NULL REFERENCES scans(id) ON DELETE CASCADE,\n    thread_id TEXT NOT NULL,\n    parent_thread_id TEXT,\n    recorded INTEGER NOT NULL CHECK (recorded IN (0, 1)),\n    PRIMARY KEY (scan_id, thread_id)\n);",
-      "ALTER TABLE scan_rollout_sessions ADD COLUMN validator INTEGER NOT NULL DEFAULT 0 CHECK (validator IN (0, 1));"
+      "CREATE TABLE scan_session_links (\n    scan_id TEXT NOT NULL REFERENCES scans(id) ON DELETE CASCADE,\n    thread_id TEXT NOT NULL,\n    parent_thread_id TEXT,\n    validator INTEGER NOT NULL CHECK (validator IN (0, 1)),\n    PRIMARY KEY (scan_id, thread_id)\n);"
     ]
   }
 ]
