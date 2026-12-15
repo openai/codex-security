@@ -574,7 +574,6 @@ describe("CodexSecurity orchestration", () => {
       model: "gpt-5.6-sol",
       reasoningEffort: "xhigh",
     });
-    expect(preview).not.toHaveProperty("configuredParentSessionThreadLimit");
     expect(existsSync(outputDir)).toBe(false);
   });
 
@@ -9425,6 +9424,9 @@ if __name__ == "__main__":
           },
         },
       );
+      const { configuredParentSessionThreadLimit: limit } =
+        await client.preflight(repository, { mode });
+      expect(limit).toBe(mode === "standard" ? 4 : undefined);
       const postScanPrompt = "Summarize the scan.";
       const result = await client.run(repository, { mode, postScanPrompt });
       expect(result.threadId).toBe(thread);

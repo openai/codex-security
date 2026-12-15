@@ -1803,17 +1803,14 @@ export class CodexSecurity {
         ? basename(inputs.repository)
         : undefined,
     );
-    const warn =
-      options.mock || this.#dependencies.hostedScan
-        ? undefined
-        : notifyObserver(options, "onWarning");
-    return await this.#preflightInputs(inputs, options, warn);
+    const localScan = !options.mock && !this.#dependencies.hostedScan;
+    return await this.#preflightInputs(inputs, options, localScan);
   }
 
   async #preflightInputs(
     inputs: LocalScanInputs,
     options: ScanOptions,
-    onApprovalWarning?: ScanOptions["onWarning"],
+    localScan = false,
   ): Promise<ScanPreflight> {
     requireOutputOutsideRepositories(
       inputs.protectedRoots,
@@ -1845,7 +1842,8 @@ export class CodexSecurity {
       this.config,
       scanCodexHome(this.#dependencies.environment),
     );
-    if (onApprovalWarning) scanApprovalPolicy(configuration, onApprovalWarning);
+    if (localScan)
+      scanApprovalPolicy(configuration, notifyObserver(options, "onWarning"));
     const model = scanModelConfiguration(configuration);
     const resolved = resolveCodexProfile(configuration);
     const providerAuth = scanProviderAuth(configuration, resolved);
@@ -1886,9 +1884,8 @@ export class CodexSecurity {
       ),
       ...model,
       ...(typeof modelProvider === "string" ? { modelProvider } : {}),
-      ...(inputs.mode === "standard" &&
-        !options.mock &&
-        !this.#dependencies.hostedScan &&
+      ...(localScan &&
+        inputs.mode === "standard" &&
         standardThreadPreview(resolved)),
       ...(options.maxCostUsd === undefined
         ? {}
@@ -7553,7 +7550,7 @@ async function writeSharedCredentialConfig(
 }
 
 function standardThreadPreview(config: JsonObject) {
-  // A literal SDK override can shadow a nested setting when Codex reads -c flags.
+  // Literal keys can shadow a nested setting when Codex reads -c flags.
   function setting(table: unknown, key: string, path = key) {
     if (!isRecord(table)) return;
     for (const name of Object.keys(table)) {
