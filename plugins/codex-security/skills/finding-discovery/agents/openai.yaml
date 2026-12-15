@@ -1,4 +1,4 @@
 interface:
   display_name: "Finding Discovery"
-  short_description: "Discover security findings"
+  short_description: "Find potential vulnerabilities in code"
   default_prompt: "Use $finding-discovery to discover security findings in the current repository or a given code change."
