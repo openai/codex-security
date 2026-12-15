@@ -15,7 +15,7 @@ import {
   withReadOnlyDatabase,
   workbenchDatabasePath,
 } from "./database";
-import { localDedupe, type LocalDedupeRequest } from "./local-dedupe";
+import { localDedupe } from "./local-dedupe";
 import {
   listStoredFindings,
   storeFindings,
@@ -31,20 +31,13 @@ import {
   listExternalFindings,
   listExternalImports,
   storeExternalFindings,
-  type ExternalFindingSelection,
-  type ExternalFindingsImport,
 } from "./external-findings";
 import {
   listExternalFindingPublications,
   recordExternalFindingPublications,
-  type ExternalPublicationLinks,
 } from "./external-finding-publications";
 
-import {
-  readSeverityClassification,
-  severityCheckpoint,
-  type SeverityCheckpoint,
-} from "./severity";
+import { readSeverityClassification, severityCheckpoint } from "./severity";
 import {
   listGlobalFindings,
   listRepositories,
@@ -64,7 +57,7 @@ import { scanFeedback } from "./scan-feedback";
 import { listScans, type ScanList } from "./scan-list";
 import { readProgress, updateProgress } from "./scan-progress";
 import { readScanRecipe, renameScan, setScanCostLimit } from "./scan-metadata";
-import { restoreArchive, type RestoreArchive } from "./scan-archive";
+import { restoreArchive } from "./scan-archive";
 import { resumeCliScan } from "./scan-resume";
 import { registerCliScan, type Registration } from "./scan-registration";
 import { bindScanThread } from "./scan-thread";
@@ -189,6 +182,16 @@ export async function dispatchWorkbench(
   if (isCompletionCommand(command))
     return run((db) => completionCommand(db, stateDirectory, command, payload));
 
+  function runDeferred<T, R>(action: (db: DatabaseSync, request: T) => R) {
+    return run((db) => action(db, payload as T), deferred);
+  }
+
+  function runTimestamped<T>(
+    action: (db: DatabaseSync, request: T, time: string) => unknown,
+  ) {
+    return run((db) => action(db, payload as T, new Date().toISOString()));
+  }
+
   switch (command) {
     case "finding-issues":
       return findingIssues(path, payload);
@@ -261,23 +264,11 @@ export async function dispatchWorkbench(
       return run((db) => renameScan(db, id, metadata.name));
     }
     case "local-dedupe":
-      return run((db) =>
-        localDedupe(
-          db,
-          payload as LocalDedupeRequest,
-          new Date().toISOString(),
-        ),
-      );
+      return runTimestamped(localDedupe);
     case "store-external-findings":
-      return run((db) =>
-        storeExternalFindings(
-          db,
-          payload as ExternalFindingsImport,
-          new Date().toISOString(),
-        ),
-      );
+      return runTimestamped(storeExternalFindings);
     case "finding-workflow-state":
-      return run((db) => findingWorkflow(db, payload), deferred);
+      return runDeferred(findingWorkflow);
     case "finding-workflow-review": {
       const request = payload as ReviewRequest;
       return run((db) => workflowReview(db, request), {
@@ -285,40 +276,15 @@ export async function dispatchWorkbench(
       });
     }
     case "read-external-findings":
-      return run(
-        (db) => listExternalFindings(db, payload as ExternalFindingSelection),
-        deferred,
-      );
+      return runDeferred(listExternalFindings);
     case "list-external-imports":
-      return run(
-        (db) => listExternalImports(db, payload as { repository: string }),
-        deferred,
-      );
+      return runDeferred(listExternalImports);
     case "record-external-finding-publications":
-      return run((db) =>
-        recordExternalFindingPublications(
-          db,
-          payload as ExternalPublicationLinks,
-          new Date().toISOString(),
-        ),
-      );
+      return runTimestamped(recordExternalFindingPublications);
     case "list-external-finding-publications":
-      return run(
-        (db) =>
-          listExternalFindingPublications(
-            db,
-            payload as { repository: string; id?: string },
-          ),
-        deferred,
-      );
+      return runDeferred(listExternalFindingPublications);
     case "severity-classification":
-      return run((db) =>
-        severityCheckpoint(
-          db,
-          payload as SeverityCheckpoint,
-          new Date().toISOString(),
-        ),
-      );
+      return runTimestamped(severityCheckpoint);
     case "store-findings": {
       const { entries, repositoryId } = payload as {
         entries: EmbeddedFinding[];
@@ -379,12 +345,9 @@ export async function dispatchWorkbench(
       return run((db) => listStoredFindings(db, page), deferred);
     }
     case "restore-cli-scan-archive":
-      return run(
-        (db) => restoreArchive(db, payload as RestoreArchive),
-        deferred,
-      );
+      return runDeferred(restoreArchive);
     case "update-progress": {
-      const result = await run((db) => updateProgress(db, payload), deferred);
+      const result = await runDeferred(updateProgress);
       if ("readContext" in result && result.readContext)
         return getScan(path, { scanId: result.readContext });
       return result;
