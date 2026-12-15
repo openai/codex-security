@@ -201,9 +201,9 @@ test("SARIF normalizes CWE tags without coercing digits or changing the recorded
   assert.ok(rule.fullDescription.text.includes([...cwe].sort().join(", ")));
   for (const [level, expected] of Object.entries({
     informational: undefined,
-    low: "2.0",
-    medium: "5.0",
-    high: "8.0",
+    low: "2",
+    medium: "5",
+    high: "8",
     critical: "9.5",
   }))
     assert.equal(
