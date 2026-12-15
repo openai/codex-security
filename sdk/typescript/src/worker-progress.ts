@@ -134,6 +134,8 @@ function linesOutsideFences(text: string): string[] {
     if (delimiter !== null) {
       const run = delimiter[1]!;
       if (fence === null) {
+        // A backtick fence cannot contain backticks in its info string.
+        if (run[0] === "`" && delimiter[2]!.includes("`")) continue;
         fence = { marker: run[0]!, length: run.length };
       } else if (
         run[0] === fence.marker &&

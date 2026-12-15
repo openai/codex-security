@@ -190,12 +190,12 @@ test("saved knowledge cannot stage documents outside its input directory", async
   ).rejects.toThrow("plain filenames");
 });
 
-test("prompt files reject directories and links out of the source checkout", async () => {
+test("prompt files must be regular UTF-8 files and respect checkout boundaries", async () => {
   const repository = await temporaryDirectory();
   const external = await temporaryDirectory();
   const linked = join(repository, "linked");
   const file = join(external, "prompt.md");
-  await writeFile(file, "Synthetic private instructions.");
+  await writeFile(file, "Synthetic private instructions. \uFFFD");
   await symlink(
     external,
     linked,
@@ -221,6 +221,16 @@ test("prompt files reject directories and links out of the source checkout", asy
   expect(JSON.stringify(result)).not.toContain(
     "Synthetic private instructions.",
   );
+  await writeFile(file, Buffer.from("Café", "latin1"));
+  for (const option of [
+    "scanPromptFile",
+    "validationPromptFile",
+    "postScanPromptFile",
+  ] as const) {
+    await expect(
+      client.preflight(repository, { [option]: file }),
+    ).rejects.toThrow("UTF-8");
+  }
   const missing = join(external, "missing.md");
   await expect(
     client.preflight(repository, {
