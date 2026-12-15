@@ -344,9 +344,8 @@ args = ["read", "op://Private/OrcaRouter/credential"]
 
 This profile was tested up to the outgoing Responses request using a local service.
 
-Use a service authorized to receive your code that supports streaming and namespaced tools.
-Adapt the [API Route profile](#runtime-configuration-and-worker-limits). Set `model` and `base_url`.
-Match `model_provider` to the table ID so the scan uses the key you export for `env_key`.
+For a custom endpoint, use the [Responses API profile](#runtime-configuration-and-worker-limits).
+Only send code to a service authorized to receive it.
 
 For the built-in presets, set the provider key and choose a supported model.
 
@@ -384,15 +383,6 @@ Set `OPPER_API_KEY` in your environment and run
 tool calling and streaming. Verification covered profile loading and a request to
 a local Responses endpoint.
 See [Opper's Codex setup guide](https://docs.opper.ai/integrations/coding-agents/codex).
-
-Save [Standard Compute’s TOML](https://docs.standardcompute.com/agents/codex#manual-configuration)
-as `standardcompute.config.toml` in `$CODEX_HOME` (default `~/.codex`).
-Add `web_search = "disabled"` before the first table and export `STANDARD_COMPUTE_API_KEY`.
-Expect `standardcompute` for both `modelProvider` and `model`. Check the key name in `authentication.source`.
-
-```bash
-codex-security scan . --codex "profile='standardcompute'" --auth api-key --dry-run --json
-```
 
 ### xAI Responses API
 
@@ -1483,25 +1473,25 @@ Relative file paths, including `model_instructions_file`, resolve from the
 profile directory. Saved launches retain the profile name and reload its settings.
 Include custom provider definitions for the isolated Codex home. Inline `profiles` tables still work.
 
-For API Route, set `API_ROUTE_API_KEY` in the scan environment and put the
-following settings in `review.config.toml`. Replace `<model-id>` with a model
-available to your key. Its route must support streaming Responses and
-namespaced tools, plus web search if enabled. See the
-[API Route specification](https://www.api-route.com/openapi.json).
+Replace the URL and model in this `review.config.toml` example and export
+`GATEWAY_API_KEY`. The endpoint must support streaming Responses and namespaced
+tools. If you rename `gateway`, change it in both `model_provider` and the table header.
 
 ```toml
 model = "<model-id>"
-model_provider = "api-route"
+model_provider = "gateway"
+# Uncomment if the endpoint does not support hosted web search.
+# web_search = "disabled"
 
-[model_providers.api-route]
-name = "API Route"
-base_url = "https://global.api-route.com/v1"
+[model_providers.gateway]
+name = "Gateway"
+base_url = "https://gateway.invalid/v1"
 wire_api = "responses"
-env_key = "API_ROUTE_API_KEY"
+env_key = "GATEWAY_API_KEY"
 ```
 
-Verification covered a request to a local Responses endpoint. Scan completion
-through the hosted gateway remains unverified.
+Add `--auth api-key` to the preview above to require a nonblank key.
+A dry run can pass with the placeholder URL because it never contacts the endpoint.
 
 Choose plugins with `--plugin-path`; native plugin and marketplace overrides are
 rejected. New and resumed Deep Scans require the current plugin's direct engine,
