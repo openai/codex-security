@@ -260,6 +260,7 @@ export function savedSetup(db: DatabaseSync, id: string) {
   return JSON.parse(String(row.data), (_, v) =>
     v === null ? undefined : v,
   ) as Omit<WorkspaceSetup, "workspaceId"> & {
+    config?: string;
     activeScanId?: string;
     submitted: number;
     targetId?: string;

@@ -470,7 +470,7 @@ The summary shows scope limitations before up to 10 diagnostics and 30
 findings, highest severity first. If a finding does not fit, the summary omits
 it and the remaining findings. The summary counts entries omitted because
 of the display limits or the 58,000-byte budget. Check the reports for full
-findings and the logs for diagnostics.
+findings and the logs for full diagnostics, including setup errors.
 
 The job summary includes the configured provider, reported input/cached/output
 token usage, and estimated USD cost. Both the summary and the log show the

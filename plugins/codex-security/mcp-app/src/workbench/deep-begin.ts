@@ -31,7 +31,7 @@ export const begin = z.strictObject({
   confirmedConcurrentScanId: z.array(z.string()).optional(),
 });
 const positive = z.int().positive();
-const settings = z.strictObject({
+export const deepSettings = z.strictObject({
   workers: positive,
   subagents: z.int().nonnegative(),
   stopAfterNoNew: positive,
@@ -150,7 +150,7 @@ export function beginRegistered(
   if (stored.existing === null) {
     if (row.status !== "running")
       throw new Error("Only a running Deep Scan can start orchestration.");
-    const parsed = settings.safeParse(config.settings);
+    const parsed = deepSettings.safeParse(config.settings);
     if (!parsed.success)
       throw new Error("The saved Deep Scan settings are invalid.");
     if (stored.config === null)
@@ -178,7 +178,7 @@ export function beginRegistered(
 export function insertDeepRun(
   db: DatabaseSync,
   scanId: string,
-  c: z.infer<typeof settings>,
+  c: z.infer<typeof deepSettings>,
   request: Pick<z.infer<typeof begin>, "workflowVersion" | "serviceTier">,
   now: string,
   projectPath: string | null,

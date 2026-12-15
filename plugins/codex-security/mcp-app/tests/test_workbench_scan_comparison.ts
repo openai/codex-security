@@ -151,6 +151,16 @@ test(
     assert.equal(initial.summary.not_observed, 1);
     assert.equal(initial.summary.unknown, 1);
     assert.deepEqual(initial.matchingInputs.crossModeOccurrenceIds, ["a", "d"]);
+    const setLocation = db.prepare(
+      "UPDATE finding_locations SET relative_path=? WHERE occurrence_id='a'",
+    );
+    for (const spelling of ["vendor/x.py", "./vendor/x.py", "vendor//x.py"]) {
+      setLocation.run(spelling);
+      const { summary } = await compareScans(path, pair, pluginRoot);
+      assert.equal(summary.resolved, 0);
+      assert.equal(summary.unknown, 2);
+    }
+    setLocation.run("fixture.py");
     const matches = {
       matches: [
         {

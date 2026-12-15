@@ -24,7 +24,9 @@ const {
 } = (await importSource(
   "src/workbench/remediation-checkout.ts",
 )) as typeof import("../src/workbench/remediation-checkout.ts");
-const { appliedDigest } = await importSource("src/workbench/reviewed-patch.ts");
+const { appliedDigest, validateNewPatch } = await importSource(
+  "src/workbench/reviewed-patch.ts",
+);
 const { prepareTargetCheck } = await importSource(
   "src/workbench/checked-target.ts",
 );
@@ -124,6 +126,14 @@ for (const [nested, current, saved] of [
       const sibling = join(repo, "a.txt");
       await writeFile(file, "before\n", { mode: 0o600 });
       await writeFile(sibling, "sibling\n", { mode: 0o600 });
+      await writeFile(join(repo, ".git/info/exclude"), "ignored-*\n");
+      await writeFile(
+        Buffer.concat([
+          Buffer.from(join(repo, "ignored-")),
+          Buffer.from([255]),
+        ]),
+        "",
+      );
       const scanId = await start(nested ? targetPath : repo);
       const db = openDatabase();
       const path = nested ? "nested/a/x" : "a/x";
@@ -375,6 +385,7 @@ async function review(db: DatabaseSync, scanId: string, patch: string) {
   return {
     base_revision: base.revision,
     base_content_digest: base.digest,
+    replay_paths_json: validateNewPatch(db, scanId, Buffer.from(patch)),
     patch_path: "change.patch",
     patch_digest: "sha256:" + hash("sha256", patch),
   };
@@ -548,3 +559,57 @@ for (const unborn of [true, false]) {
     },
   );
 }
+
+test("reversal preserves only pre-existing parents of added files", async (t) => {
+  const { db, scanId, targetPath } = await createDeepScan(t);
+  const lib = join(targetPath, "lib");
+  await mkdir(lib, { mode: 0o700 });
+  const attempt = await review(
+    db,
+    scanId,
+    "--- /dev/null\n+++ b/lib/new/added\n@@ -0,0 +1 @@\n+new\n",
+  );
+  await mkdir(join(lib, "new"));
+  await writeFile(join(lib, "new/added"), "new\n");
+  assert.equal(
+    await appliedDigest(db, scanId, attempt),
+    (await snapshot(db, scanId))?.digest,
+  );
+  await writeFile(join(lib, "extra"), "drift");
+  await assert.rejects(
+    appliedDigest(db, scanId, attempt),
+    /outside the reviewed patch/,
+  );
+});
+
+test(
+  "scoped replay binds files hidden by new ignore rules and skips siblings",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { targetPath, start, openDatabase } =
+      await createRepositoryHistory(t);
+    const src = join(targetPath, "src");
+    await mkdir(src);
+    await writeFile(join(targetPath, ".gitignore"), "ignored\n");
+    const file = join(src, "local.tmp");
+    await writeFile(file, "original");
+    const scanId = await start(src);
+    const db = openDatabase();
+    const attempt = await review(
+      db,
+      scanId,
+      "--- /dev/null\n+++ b/.gitignore\n@@ -0,0 +1 @@\n+*.tmp\n",
+    );
+    await writeFile(join(targetPath, "sibling"), "", { mode: 0 });
+    await writeFile(join(src, ".gitignore"), "*.tmp\n");
+    assert.equal(
+      await appliedDigest(db, scanId, attempt),
+      (await snapshot(db, scanId))?.digest,
+    );
+    await writeFile(file, "unrelated");
+    await assert.rejects(
+      appliedDigest(db, scanId, attempt),
+      /outside the reviewed patch/,
+    );
+  },
+);

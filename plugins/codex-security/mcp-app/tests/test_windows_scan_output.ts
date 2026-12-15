@@ -178,3 +178,80 @@ test("Windows tracks only the output it installed", async () => {
     tracked.close();
   }
 });
+
+test("a file replacing a checkout ancestor is distinct from a missing checkout", async () => {
+  const { checkoutFailure } = await importSource(
+    "src/workbench/scan-target.ts",
+  );
+  const parent = join(await tmp.create("checkout-"), "parent");
+  const inspect = () =>
+    checkoutFailure(join(parent, "nested", "checkout"), 1, 1);
+  assert.match(inspect(), /accessible/);
+  fs.writeFileSync(parent, "file");
+  assert.match(inspect(), /replaced/);
+});
+
+test(
+  "Windows resume across Node versions preserves the full volume ID",
+  { skip: process.platform !== "win32" },
+  async (t) => {
+    const { createWorkbenchFixture, pluginRoot } =
+      await import("./workbench-command-fixture.ts");
+    const { execFileSync } = await import("node:child_process");
+    const { parseJson, stringifyJson } = await importSource(
+      "src/helpers/json.ts",
+    );
+    const { resumeCliScan } = await importSource(
+      "src/workbench/scan-resume.ts",
+    );
+    const {
+      targetPath: repository,
+      state,
+      scanRoot,
+      openDatabase,
+    } = await createWorkbenchFixture(t);
+    const scanDir = join(scanRoot, "output");
+    mkdirSync(scanDir, { recursive: true });
+    const recipe = {
+      repository,
+      mode: "deep",
+      config: {},
+      target: { kind: "repository", paths: [] },
+    };
+    const scanId = execFileSync(
+      process.env.PREVIOUS_NODE ?? process.execPath,
+      [
+        "--experimental-strip-types",
+        "--input-type=module",
+        "-e",
+        `
+    import { importSource } from "./import-module.ts";
+    const { registerCliScan } = await importSource("src/workbench/scan-registration.ts");
+    console.log((await registerCliScan(...JSON.parse(process.argv[1]))).scanId);
+  `,
+        JSON.stringify([
+          join(state, "workbench.sqlite3"),
+          { repository, scanDir, registration: JSON.stringify({ recipe }) },
+          pluginRoot,
+        ]),
+      ],
+      { encoding: "utf8", cwd: import.meta.dirname },
+    ).trim();
+    const db = openDatabase();
+    const [volume, inode] = parseJson(
+      db
+        .prepare(
+          "SELECT windows_resume_target_identity AS ids FROM scans WHERE id=?",
+        )
+        .get(scanId)!.ids,
+    );
+    db.prepare(
+      "UPDATE scans SET target_device=?,continuation_thread_id='owner' WHERE id=?",
+    ).run(BigInt.asUintN(32, BigInt(volume)), scanId);
+    assert.equal((await resumeCliScan(db, scanId)).threadId, "owner");
+    db.prepare(
+      "UPDATE scans SET windows_resume_target_identity=? WHERE id=?",
+    ).run(stringifyJson([BigInt(volume) ^ (1n << 32n), inode], 0), scanId);
+    await assert.rejects(resumeCliScan(db, scanId), /original checkout/);
+  },
+);

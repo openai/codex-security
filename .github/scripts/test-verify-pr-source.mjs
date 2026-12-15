@@ -313,6 +313,25 @@ test("stack edits verify the previous preview but identify runs by the stack des
       ...options,
     });
   }
+  const bottom = { ...branch, ref: "bottom", sha: "bottom-head" };
+  const first = { ...previous, number: 30, head: bottom };
+  const merge = { sha: "bottom-preview", parents: [stack.base, bottom] };
+  const chain = check([original], {
+    "stacks/7": [
+      {
+        open: true,
+        pull_requests: [first, { ...previous, base: bottom }, pull],
+      },
+    ],
+    [ref]: [{ ...preview, parents: [{ sha: merge.sha }, branch] }],
+    "git/ref/heads/bottom": [{ object: bottom }],
+    "commits/refs%2Fpull%2F30%2Fmerge?per_page=1": [merge],
+  });
+  assert.equal(await chain.check(), 2);
+  // The middle preview still references the old bottom preview.
+  merge.sha = "new-preview";
+  await assert.rejects(chain.finish(2), /Stale test merge/);
+  await assert.rejects(chain.check(), /Stale test merge/);
   const valid = check([original, { ...edit(3), pull_requests: [pull] }]);
   assert.equal(await valid.check(), 2);
   await valid.finish(2);

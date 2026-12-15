@@ -17,6 +17,7 @@ export {
 } from "./bundled-plugin.js";
 import {
   definedEnvironment,
+  localToolEnvironment,
   resolveBundledCodexExecutable,
 } from "./codex-sdk-environment.js";
 import {
@@ -165,15 +166,7 @@ const CREDENTIAL_LOCK_POLL_MILLISECONDS = 25;
 const INCOMPLETE_CREDENTIAL_LOCK_MILLISECONDS = 30_000;
 const MAX_PROCESS_ID = 2_147_483_647;
 const SANDBOX_PROBE_TIMEOUT_MILLISECONDS = 10_000;
-const PLUGIN_HELPER_SECRET_ENVIRONMENT_VARIABLES = new Set([
-  "OPENAI_API_KEY",
-  "CODEX_API_KEY",
-  "OPENROUTER_API_KEY",
-  "FIREWORKS_API_KEY",
-  // Existing installations may still export the retired provider's key.
-  "CHEAPER_INFERENCE_API_KEY",
-  "HF_TOKEN",
-]);
+
 export interface PluginInstall {
   pluginRoot: string;
   marketplaceRoot: string;
@@ -386,19 +379,26 @@ export async function acquireScanExecutionLock(
   await mkdir(directory, { recursive: true, mode: 0o700 });
   requirePrivateOutputDirectory(await stat(directory), directory);
   const identity = createHash("sha256").update(scanDirectory).digest("hex");
-  const path = join(directory, `${identity}.sqlite3`);
+  return acquireSqliteExecutionLock(
+    join(directory, `${identity}.sqlite3`),
+    "This scan is already running in another CLI or SDK call.",
+  );
+}
+
+export async function acquireSqliteExecutionLock(
+  path: string,
+  busyMessage: string,
+): Promise<() => void> {
   const database = openSqliteDatabase(path);
   try {
     if (process.platform !== "win32") await chmod(path, 0o600);
     database.exec("PRAGMA busy_timeout = 0");
+    // The lock stores no data. Avoid leaving a journal after a crash.
+    database.exec("PRAGMA journal_mode = MEMORY");
     database.exec("BEGIN EXCLUSIVE");
   } catch (error) {
     database.close();
-    if (sqliteBusy(error)) {
-      throw new CodexSecurityError(
-        "This scan is already running in another CLI or SDK call.",
-      );
-    }
+    if (sqliteBusy(error)) throw new CodexSecurityError(busyMessage);
     throw error;
   }
   return () => database.close();
@@ -1111,7 +1111,7 @@ export async function runWorkbench(
         join(options.pluginRoot, "mcp", "helpers.mjs"),
         command,
       ],
-      pluginHelperEnvironment({
+      localToolEnvironment({
         ...node.environment,
         ...(args[0] === "list-unmatched-scan-pairs"
           ? { CODEX_SECURITY_MATCHING_PLAN_FORMAT: "compact" }
@@ -3025,17 +3025,6 @@ export function environmentWithGit(
   return result;
 }
 
-function pluginHelperEnvironment(
-  environment: ProcessEnvironment,
-): ProcessEnvironment {
-  const child = definedEnvironment(environment);
-  for (const name of Object.keys(child)) {
-    if (PLUGIN_HELPER_SECRET_ENVIRONMENT_VARIABLES.has(name.toUpperCase()))
-      delete child[name];
-  }
-  return child;
-}
-
 export async function cleanupSdkDirectory(path: string): Promise<void> {
   await rm(path, { recursive: true, force: true });
 }
@@ -3051,9 +3040,10 @@ export function openCodexStdio(
     child.once("close", () => resolve()),
   );
   const running = () => child.exitCode === null && child.signalCode === null;
-  const cancel = () => {
-    if (!signal?.aborted) return;
-    reject?.(signal.reason);
+  let closing = false;
+  const shutdown = () => {
+    if (!closing && !signal?.aborted) return;
+    if (signal?.aborted) reject?.(signal.reason);
     lines.close();
     // A descendant may still hold the pipes after the direct child exits.
     if (running()) return;
@@ -3061,15 +3051,16 @@ export function openCodexStdio(
     child.stdout.destroy();
     child.stderr.destroy();
   };
-  signal?.addEventListener("abort", cancel, { once: true });
-  child.once("exit", cancel);
+  signal?.addEventListener("abort", shutdown, { once: true });
+  child.once("exit", shutdown);
   return {
     lines,
     send: (message: object) =>
       child.stdin.write(`${JSON.stringify(message)}\n`),
     async close() {
-      lines.close();
+      closing = true;
       child.stdin.end();
+      shutdown();
       if (running()) child.kill();
       const timer = setTimeout(() => {
         if (running()) child.kill("SIGKILL");
@@ -3078,8 +3069,8 @@ export function openCodexStdio(
         await closed;
       } finally {
         clearTimeout(timer);
-        signal?.removeEventListener("abort", cancel);
-        child.removeListener("exit", cancel);
+        signal?.removeEventListener("abort", shutdown);
+        child.removeListener("exit", shutdown);
       }
     },
   };
