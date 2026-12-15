@@ -99,7 +99,7 @@ test(
     };
     const changed = native("update-scan-context", update);
     assert.equal(changed.scan.userContext, "--note\0λ");
-    assert.ok(changed.investigationPolicy.includes("5.0"));
+    assert.match(changed.investigationPolicy, /allows 5 minutes/);
     assert.deepEqual(
       changed,
       await command("get-scan", { scanId, ...context }),
@@ -180,7 +180,7 @@ test("racing claims begin one Standard review and preserve submillisecond allowa
     ...owner,
     maxTimeMinutes: 1e-6,
   });
-  assert.match(investigationPolicy, /allows 1e-06 minutes/);
+  assert.match(investigationPolicy, /allows 0\.000001 minutes/);
   assert.match(investigationPolicy, /by \S+\.\d{3}060Z/);
 });
 
