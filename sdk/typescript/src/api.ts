@@ -2345,6 +2345,9 @@ export class CodexSecurity {
       threadId: string | null;
     } | null = null;
     let preparedTargetWarnings: unknown;
+    let writeOwnerSuggestions:
+      ((result: ScanResult, ownerSignal: AbortSignal) => Promise<void>) | null =
+      null;
     let runPostScan: (() => ReturnType<CodexThreadLike["runStreamed"]>) | null =
       null;
     let activeScan: RegisteredScan | null = null;
@@ -3720,6 +3723,57 @@ export class CodexSecurity {
           options.auth,
           git,
         );
+      const inferenceOptionsFor = (inferenceSignal: AbortSignal) => {
+        const inferenceRuntimeConfig = structuredClone(workerRuntimeConfig);
+        const inferenceFeatures = inferenceRuntimeConfig["features"];
+        if (isRecord(inferenceFeatures)) delete inferenceFeatures["plugins"];
+        return {
+          environment,
+          nativeProfile: runtime.providerProfile,
+          config: {
+            codexOverrides: {
+              ...scanPreflightCodexConfig(
+                resolveCodexProfile(session.sessionConfig),
+              ),
+              ...inferenceRuntimeConfig,
+            },
+          },
+          model,
+          cyberAccessProgram,
+          signal: inferenceSignal,
+        };
+      };
+      // Owner suggestions also follow a Deep Scan completed after its budget stop.
+      if (options.ownerSuggestions)
+        writeOwnerSuggestions = async (result, ownerSignal) => {
+          try {
+            const { writeScanOwnerSuggestions } =
+              await import("./scan-owner-suggestions.js");
+            const writer = await prepareArtifactRestorer(
+              workbenchOptions,
+              scanDir,
+              "publish",
+            );
+            result.ownerSuggestionsPath = await writeScanOwnerSuggestions(
+              repo,
+              result,
+              writer,
+              {
+                ...inferenceOptionsFor(ownerSignal),
+                auth: options.auth,
+                reasoningEffort: scanModelConfiguration(session.sessionConfig)
+                  .reasoningEffort,
+              },
+              this.#surface,
+            );
+          } catch (error) {
+            result.ownerSuggestionsError = errorMessage(error);
+            notifyObserver(
+              options,
+              "onWarning",
+            )(`Could not generate owner suggestions: ${errorMessage(error)}`);
+          }
+        };
       const threadOptions: ThreadOptions = {
         threadSource: CODEX_SECURITY_THREAD_SOURCES.scan,
         workingDirectory: scanDir,
@@ -4183,53 +4237,8 @@ export class CodexSecurity {
           )(`Could not run post-scan instructions: ${errorMessage(error)}`);
         }
       }
-      const inferenceRuntimeConfig = structuredClone(workerRuntimeConfig);
-      const inferenceFeatures = inferenceRuntimeConfig["features"];
-      if (isRecord(inferenceFeatures)) delete inferenceFeatures["plugins"];
-      const inferenceOptions = {
-        environment,
-        nativeProfile: runtime.providerProfile,
-        config: {
-          codexOverrides: {
-            ...scanPreflightCodexConfig(
-              resolveCodexProfile(session.sessionConfig),
-            ),
-            ...inferenceRuntimeConfig,
-          },
-        },
-        model,
-        cyberAccessProgram,
-        signal,
-      };
-      if (options.ownerSuggestions) {
-        try {
-          const { writeScanOwnerSuggestions } =
-            await import("./scan-owner-suggestions.js");
-          const writer = await prepareArtifactRestorer(
-            workbenchOptions,
-            scanDir,
-            "publish",
-          );
-          result.ownerSuggestionsPath = await writeScanOwnerSuggestions(
-            repo,
-            result,
-            writer,
-            {
-              ...inferenceOptions,
-              auth: options.auth,
-              reasoningEffort: scanModelConfiguration(session.sessionConfig)
-                .reasoningEffort,
-            },
-            this.#surface,
-          );
-        } catch (error) {
-          result.ownerSuggestionsError = errorMessage(error);
-          notifyObserver(
-            options,
-            "onWarning",
-          )(`Could not generate owner suggestions: ${errorMessage(error)}`);
-        }
-      }
+      const inferenceOptions = inferenceOptionsFor(signal);
+      await writeOwnerSuggestions?.(result, signal);
       result.requestedCyberAccessProgram = cyberAccessProgram;
       if (this.#dependencies.hostedScan !== undefined) return result;
       try {
@@ -4376,6 +4385,7 @@ export class CodexSecurity {
             true,
             budgetRecovery.modelPathOptions,
           );
+          await writeOwnerSuggestions?.(result, callerSignal);
           result.requestedCyberAccessProgram = cyberAccessProgram;
           notifyCompletionWarnings(
             options,

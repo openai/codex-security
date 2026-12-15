@@ -7759,6 +7759,30 @@ if __name__ == "__main__":
       expect(existsSync(f.scanDir)).toBe(true);
     });
 
+    test("reports owner suggestions for a Deep Scan completed after its budget stop", async () => {
+      using f = await overrun();
+      await using client = TestClient.withDependencies({
+        ...f.dependencies,
+        runWorkbench: async (options, args, input): Promise<JsonObject> => {
+          const result = await f.dependencies.runWorkbench(
+            options,
+            args,
+            input,
+          );
+          if (args[0] !== "complete-budget-exhausted-scan") return result;
+          await copyCompletedScan(f.root, "deep");
+          return { scan: { warnings: [] }, targetWarnings: [] };
+        },
+      });
+      const result = await client.run(f.repository, {
+        mode: "deep",
+        maxCostUsd,
+        ownerSuggestions: true,
+      });
+      expect(result.manifest.scan.status).toBe("completed");
+      expect(result.ownerSuggestionsError).toMatch(/committed Git content/);
+    });
+
     test.each(["completed", "missing worker", "failed", "unavailable"])(
       "handles %s Deep Scan recovery after budget exhaustion",
       async (outcome) => {
