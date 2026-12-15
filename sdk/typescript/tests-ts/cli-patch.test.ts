@@ -498,6 +498,21 @@ describe("scan and patch workflow", () => {
   });
 
   test.each([
+    [["patch", "--scan", "scan-1", "--json"], 130],
+    [["patch", "--scan", "scan-1", "--json"], 143],
+    [["scan", "--patch", "--headless"], 130],
+    [["scan", "--patch", "--headless"], 143],
+  ] as const)("%j keeps interrupt status %i", async (args, status) => {
+    const result = resultWithFindings(["high", "high"]);
+    const outcome = await runWorkflow([...args], {
+      result,
+      onWorkbench: () => savedScan(result),
+      onCodex: () => status,
+    });
+    expect(outcome.exitCode).toBe(status);
+  });
+
+  test.each([
     [0, false, 0],
     [0, true, 2],
     [130, true, 130],

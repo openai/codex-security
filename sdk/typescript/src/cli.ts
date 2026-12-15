@@ -1529,6 +1529,15 @@ interface SkillCommandOutput {
   };
 }
 
+class PatchInterruptedError extends CodexSecurityError {
+  constructor(
+    readonly exitCode: number,
+    readonly patches: FindingPatch[],
+  ) {
+    super("Patch operation was interrupted.");
+  }
+}
+
 class PatchCommandError extends CodexSecurityError {
   constructor(
     readonly code: string,
@@ -8288,7 +8297,9 @@ export async function main(
               ...(pullRequest === undefined ? {} : { pullRequest }),
             };
         } catch (error) {
-          if (exitCode === 0) exitCode = 2;
+          if (exitCode === 0)
+            exitCode =
+              error instanceof PatchInterruptedError ? error.exitCode : 2;
           const message = errorMessage(error);
           errorOutput.write(`codex-security: ${diagnosticValue(message)}\n`);
           if (!jsonOutput && !fullOutput) throw error;
@@ -11174,7 +11185,7 @@ async function runFindingPatches(
         },
       );
       if (status === 130 || status === 143) {
-        throw new CodexSecurityError("Patch operation was interrupted.");
+        throw new PatchInterruptedError(status, patches);
       }
       if (publication && typeof base === "string") {
         changes = {
@@ -14084,8 +14095,15 @@ async function executeScan(
       }
     } catch (error) {
       errorOutput.write(`codex-security: ${diagnosticValue(error)}\n`);
-      scanData = { ...scanData, patches };
-      return finishResult(2, errorMessage(error));
+      const interrupted = error instanceof PatchInterruptedError;
+      scanData = {
+        ...scanData,
+        patches: interrupted ? error.patches : patches,
+      };
+      return finishResult(
+        interrupted ? error.exitCode : 2,
+        errorMessage(error),
+      );
     } finally {
       await snapshots.close();
     }
