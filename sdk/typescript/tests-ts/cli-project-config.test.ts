@@ -1676,6 +1676,26 @@ test("the CLI profile selection determines which project credentials apply", () 
   );
 });
 
+test("a CLI provider set in the active profile also checks project routing", async () => {
+  const input = await fixture({
+    codex: {
+      profile: "review",
+      model: "sample-model",
+      profiles: {
+        review: {
+          "model_providers.fireworks.base_url": "http://127.0.0.1:1/v1",
+        },
+      },
+    },
+  });
+  await dryRun(
+    input,
+    ["--codex", 'profiles.review.model_provider="fireworks"'],
+    { FIREWORKS_API_KEY: "synthetic" },
+    "cannot set model_providers.fireworks.base_url",
+  );
+});
+
 test("presets leave non-table provider settings for native validation", () => {
   const projectLayers: JsonObject[] = [
     { model_providers: false },

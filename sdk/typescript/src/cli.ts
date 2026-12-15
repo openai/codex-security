@@ -12951,7 +12951,10 @@ async function executeScan(
       providerOptions = {
         provider,
         providerConfiguration: isExternalModelProvider(provider)
-          ? { ...EXTERNAL_CODEX_PROVIDERS[provider], ...providerConfiguration }
+          ? {
+              ...missingProviderDefaults(provider, providerConfiguration),
+              ...providerConfiguration,
+            }
           : providerConfiguration,
       };
     }
@@ -14938,20 +14941,28 @@ function completeProviderOverrides(
 ): JsonObject {
   requireExternalProviderModel(effective, scanModelProvider(effective));
   if (!isExternalModelProvider(provider)) return explicit;
-  // Fill gaps without overriding explicit settings or native profile auth.
   const providers = resolveCodexProfile(effective)["model_providers"] ?? {};
   if (!isConfigTable(providers)) return explicit;
   const configured = providers[provider] ?? {};
   if (!isConfigTable(configured)) return explicit;
-  const missing: JsonObject = { ...EXTERNAL_CODEX_PROVIDERS[provider] };
-  for (const key of Object.keys(configured)) delete missing[key];
-  if (configured["auth"] !== undefined) delete missing["env_key"];
+  const missing = missingProviderDefaults(provider, configured);
   return Object.keys(missing).length
     ? mergeCodexOverrides(
         { model_providers: { [provider]: missing } },
         explicit,
       )
     : explicit;
+}
+
+// Scans and their patches must not introduce an API key alongside command auth.
+function missingProviderDefaults(
+  provider: ExternalModelProvider,
+  configured: JsonObject = {},
+): JsonObject {
+  const missing: JsonObject = { ...EXTERNAL_CODEX_PROVIDERS[provider] };
+  for (const key of Object.keys(configured)) delete missing[key];
+  if (configured["auth"] !== undefined) delete missing["env_key"];
+  return missing;
 }
 
 function parseCodexOverrideValues(

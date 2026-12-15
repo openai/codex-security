@@ -17,6 +17,7 @@ import {
   deepMerge,
   isExternalModelProvider,
   providerOverrideLayer,
+  scanModelProvider,
   selectedScanProfile,
   type JsonObject,
 } from "./config.js";
@@ -348,10 +349,11 @@ export function resolveNativeConfig(project?: JsonObject, cli?: JsonObject) {
 
   const projectLayer = providerOverrideLayer(project);
   const cliLayer = providerOverrideLayer(cli);
-  // Check routing and credentials before the merge loses their origin.
-  const provider = cliLayer["model_provider"];
+  // The selected profile can come from the project even when its provider
+  // comes from --codex. Check both CLI forms before losing their origin.
+  const profile = cliLayer["profile"] ?? projectLayer["profile"] ?? null;
+  const provider = scanModelProvider({ ...cliLayer, profile });
   if (isExternalModelProvider(provider)) {
-    const { profile = projectLayer["profile"] ?? null } = cliLayer;
     const selected = selectedScanProfile({ ...projectLayer, profile });
     for (const config of [projectLayer, selected]) {
       if (!config) continue;
