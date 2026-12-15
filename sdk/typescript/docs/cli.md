@@ -474,21 +474,19 @@ model before starting a scan.
 ### Hugging Face compatibility
 
 Hugging Face’s [Responses schema](https://github.com/huggingface/responses.js/blob/0e3e84c469a9f59ad16e2eb3a0d6f1c4de637a7b/src/schemas.ts#L219-L232)
-accepts `function` and remote `mcp` tools. If the route rejects Codex’s namespaced
-scan-completion tool, [CLIProxyAPI v8.1.18](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.18)
-can translate it. **The gateway forwards source code to Hugging Face.** Testing
-covered Standard scans with a synthetic upstream only.
+omits the namespaced tool Codex uses to finish a scan. [CLIProxyAPI v8.1.18](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.18)
+translated that tool in a local Standard scan. Hosted models remain unverified.
+**The gateway forwards source code to Hugging Face.**
 
-Use the private [gateway configuration and startup command](#cliproxyapi-gateway)
-above. Rename `xai` under `api-keys` to `openai-compatibility`,
-use `https://router.huggingface.co/v1` as its `base-url`, and supply a streaming
-tool-capable model ID and a Hub token with Inference Providers permission.
-Use a separate `oauth.auth-dir`.
+In the private [gateway config](#cliproxyapi-gateway), rename `xai` under
+`api-keys` to `openai-compatibility` and set `base-url` to
+`https://router.huggingface.co/v1`. Supply a model that streams tool calls and
+a Hub token with Inference Providers permission. Choose a separate `oauth.auth-dir`.
 
-In the [Responses profile](#runtime-configuration-and-worker-limits), use that
-model ID, set `base_url = "http://127.0.0.1:8317/v1"` and disable `web_search`.
-In the scan shell, unset `HF_TOKEN` and export only the gateway client key as
-`GATEWAY_API_KEY`. Check the model, provider and key source with the profile dry run.
+Start the gateway as shown above. In the [Responses profile](#runtime-configuration-and-worker-limits),
+use the same model, disable `web_search` and set `base_url` to `http://127.0.0.1:8317/v1`.
+In the scan shell, unset `HF_TOKEN` and export the client key as `GATEWAY_API_KEY`.
+The profile dry run checks key selection without contacting the upstream model.
 
 ### Amazon Bedrock
 
