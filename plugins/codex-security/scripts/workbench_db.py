@@ -47,6 +47,7 @@ from finalize_scan_contract import (
     ContractError,
     FindingScope,
     RecoverableContractError,
+    _json_bytes,
     _prepare_scan_finalization,
     _require_scan_directory,
     _write_prepared_scan_finalization,
@@ -1088,12 +1089,16 @@ def scan_local_file_digest(scan_dir: Path, relative_path: str) -> str:
     return f"sha256:{digest.hexdigest()}"
 
 
-def published_manifest_digest(scan_dir: Path, manifest: dict[str, Any]) -> str:
-    """Return the canonical manifest digest or raise SystemExit if the published bytes differ."""
-    canonical = (json.dumps(manifest, allow_nan=False, indent=2, sort_keys=True) + "\n").encode()
-    expected = f"sha256:{hashlib.sha256(canonical).hexdigest()}"
-    actual = scan_local_file_digest(scan_dir, ARTIFACTS["manifest"])
-    if actual != expected:
+def published_manifest_digest(
+    scan_dir: Path, manifest: dict[str, Any], *, before_publish: bool = False
+) -> str:
+    expected = f"sha256:{hashlib.sha256(_json_bytes(manifest)).hexdigest()}"
+    if scan_local_file_digest(scan_dir, ARTIFACTS["manifest"]) != expected:
+        if before_publish:
+            raise RecoverableContractError(
+                "Sealed scan-manifest.json does not match the canonical manifest. "
+                "Restore the original sealed file or save a new scan draft before retrying."
+            )
         raise SystemExit("The sealed scan manifest changed while it was being published.")
     return expected
 
@@ -1373,6 +1378,9 @@ def complete_scan_locked(
                 draft_documents=draft_documents,
                 finding_scope=requested_finding_scope(scan),
             )
+        if prepared.was_sealed and scan["seal_manifest_digest"] is None:
+            # Finalization reuses a seal. Check it before writing any projections.
+            published_manifest_digest(scan_dir, prepared.manifest, before_publish=True)
         warnings.extend(warning for warning in prepared.warnings if warning not in warnings)
         add_warning()
         with connection:
