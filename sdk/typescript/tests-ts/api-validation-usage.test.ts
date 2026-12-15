@@ -1,7 +1,10 @@
 import { describe, expect, mock, test } from "bun:test";
 import type { ThreadEvent } from "@openai/codex-sdk";
 import { ScanInterruptedError } from "../src/errors.js";
-import type { OperationTelemetryEvent } from "../src/operation-telemetry.js";
+import {
+  type OperationTelemetryEvent,
+  readOperationTelemetry,
+} from "../src/operation-telemetry.js";
 import { createValidationFixtures } from "./support/validation.js";
 import { writeSession } from "./support/usage-rollout.js";
 
@@ -83,6 +86,28 @@ describe("standalone validation usage", () => {
       },
     };
   }
+
+  test("isolates pricing across observers and the saved journal", async () => {
+    const fixture = await validationClient();
+    await using client = fixture.client;
+    fixture.enableTelemetry();
+    let estimate = -1;
+    await client.validate({
+      ...fixture.options,
+      onMeasurement({ cost }) {
+        if (cost?.estimatedUsdRange) cost.estimatedUsdRange.min = -1;
+      },
+      onCost(cost) {
+        estimate = cost.estimatedUsdRange!.min;
+        cost.estimatedUsdRange!.min = -2;
+      },
+    });
+    const { events } = await readOperationTelemetry(fixture.stateDirectory);
+    expect(estimate).toBeGreaterThanOrEqual(0);
+    expect(events.at(-1)?.measurement?.cost?.estimatedUsdRange?.min).toBe(
+      estimate,
+    );
+  });
 
   test("includes native child threads in the terminal measurement", async () => {
     const fixture = await validationFixture();

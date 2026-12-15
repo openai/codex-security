@@ -2140,7 +2140,7 @@ export class CodexSecurity {
       ): void => {
         const total = addScanCosts(accumulatedCost, current);
         if (completeCost && complete && options.onCost !== undefined)
-          notifyObserver(options, "onCost")(structuredClone(total));
+          notifyObserver(options, "onCost")(total);
         if (
           options.maxCostUsd !== undefined &&
           total.estimatedUsd > options.maxCostUsd
@@ -7264,9 +7264,12 @@ function notifyObserver<Name extends ScanObserverName>(
   const observer = options[observerName] as
     ((...args: Arguments) => void) | undefined;
   const onObserverError = options.onObserverError;
+  // Tracker-owned measurements and costs also feed the budget and journal.
+  const snapshot =
+    observerName === "onMeasurement" || observerName === "onCost";
   return (...args: Arguments): void => {
     void Promise.resolve()
-      .then(() => observer?.(...args))
+      .then(() => observer?.(...(snapshot ? structuredClone(args) : args)))
       .catch((error: unknown) => onObserverError?.(observerName, error))
       .catch(() => {});
   };
