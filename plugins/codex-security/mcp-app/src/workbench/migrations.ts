@@ -27,7 +27,7 @@ export interface Migration {
 // A new shared migration can require a data backfill in addition to its SQL.
 // Review each version before letting Node record that it was applied.
 export const migrations: readonly Migration[] = history.filter(
-  ({ version }) => version <= 72 || (version >= 81 && version <= 83),
+  ({ version }) => version <= 72 || (version >= 81 && version <= 85),
 );
 const migration = (version: number) =>
   migrations.find((item) => item.version === version)!;
@@ -312,7 +312,7 @@ export function applyMigrations(
         );
       } else if (item.version === 68 && !applied.has(68)) {
         upgradeLinuxGenerations(database);
-      } else if ([69, 70, 71, 81, 82, 83].includes(item.version)) {
+      } else if ([69, 70, 71, 81, 82, 83, 85].includes(item.version)) {
         // These releases only add columns. Keep partially recorded previews.
         repairSchema(database, item.version);
       } else if (applied.has(item.version)) {

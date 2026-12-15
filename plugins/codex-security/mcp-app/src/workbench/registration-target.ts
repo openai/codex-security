@@ -154,7 +154,7 @@ export function checkoutSnapshot(inspected: Inspection) {
     digest: (expected?: string) =>
       location
         ? worktreeContentDigest(git, location.root, location.prefix, expected)
-        : directoryContentDigest(targetPath, [], "checkout", git),
+        : directoryContentDigest(targetPath, [], "checkout", git, { expected }),
   };
 }
 

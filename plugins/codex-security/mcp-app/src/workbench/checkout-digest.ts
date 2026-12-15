@@ -28,13 +28,28 @@ export class UnreadableLocalFile extends Error {
   }
 }
 
-function field(hash: Hash, label: string, value: string | Buffer) {
+function field(hash: Hash | Buffer[], label: string, value: string | Buffer) {
   // v1 uses a 32-bit label length and a 64-bit byte count, in network order.
   const header = Buffer.alloc(12 + label.length);
   header.writeUInt32BE(label.length);
   header.write(label, 4);
   header.writeBigUInt64BE(BigInt(Buffer.byteLength(value)), 4 + label.length);
-  hash.update(header).update(value);
+  if (Array.isArray(hash)) hash.push(header, Buffer.from(value));
+  else hash.update(header).update(value);
+}
+
+// Only a stored v1 digest can select an earlier serialization. New snapshots
+// and genuinely changed checkouts always use the current digest.
+async function matchSnapshot(
+  current: string | undefined,
+  expected: string | null | undefined,
+  alternate: () => Promise<string | undefined>,
+) {
+  if (current && expected != null && current !== expected) {
+    const previous = await alternate();
+    if (!previous || previous === expected) return previous;
+  }
+  return current;
 }
 
 export async function fileHash(
@@ -63,49 +78,68 @@ export async function fileHash(
 // A Git directory without a revision still has index entries and ignore rules.
 // Store the listed leaves separately so traversing a path does not add unlisted
 // parent directories to the snapshot.
-export function gitSelection(git: string, target: string, replay = false) {
-  const listing = checkoutGit(git, target, [
-    "ls-files",
-    "--cached",
-    "--others",
-    // Replay already contains only selected leaves. A tracked file can also
-    // match an ignore rule, and the private repository has no original index.
-    ...(replay ? [] : ["--exclude-standard"]),
-    "-z",
-    "--",
-    ".",
-  ]);
+export function gitSelection(
+  git: string,
+  target: string,
+  env?: NodeJS.ProcessEnv,
+) {
+  const listing = checkoutGit(
+    git,
+    target,
+    ["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "."],
+    env,
+  );
   if (listing.status !== 0 || !isUtf8(listing.stdout))
     throw new Error(
       "Could not inspect files in the selected Git working tree.",
     );
   const names = new Set<string>();
   const directories = new Set<string>();
+  const nested = new Set<string>();
   const resolvePath = gitPathResolver(
     target,
-    replay
-      ? undefined
-      : checkoutGit(git, target, ["config", "--bool", "core.ignorecase"])
-          .stdout,
+    checkoutGit(git, target, ["config", "--bool", "core.ignorecase"], env)
+      .stdout,
   );
   for (const raw of listing.stdout.toString().split("\0")) {
     if (!raw) continue;
     const parts = resolvePath(raw);
-    names.add(parts.join("/"));
+    const name = parts.join("/");
+    names.add(name);
+    // Untracked repositories end in a slash. Indexed gitlinks do not.
+    if (raw.endsWith("/")) nested.add(name);
     for (let n = 1; n < parts.length; n++)
       directories.add(parts.slice(0, n).join("/"));
   }
-  return { names, directories };
+  return {
+    names,
+    directories,
+    nested,
+    includes: (path: string) => names.has(path) || directories.has(path),
+  };
 }
 
-// Reversing a patch recreates regular files under the process umask. For
-// content-only changes keep the checkout's actual permissions in the digest.
-function snapshotMode(mode: number, original?: number) {
-  return String(
-    (original !== undefined && ((original ^ mode) & 0o100) === 0
-      ? original
-      : mode) & 0o7777,
-  );
+// Only the original checkout can supply Git metadata. Re-list the private
+// worktrees after reversal so restored files and ignore rules take effect.
+export type CheckoutReplay = {
+  modes: Map<string, number>;
+  repositories: Map<string, NodeJS.ProcessEnv>;
+};
+
+type DirectoryOptions = {
+  replay?: CheckoutReplay;
+  expected?: string | null;
+  order?: "component" | "path";
+};
+
+// Private directories remain writable for cleanup. Git patches can change
+// file type and executable bits, but cannot describe other permissions.
+function snapshotMode(mode: number, original = mode) {
+  const changed = original ^ mode;
+  const mask =
+    constants.S_IFMT |
+    ((mode & constants.S_IFMT) === constants.S_IFREG ? 0o100 : 0);
+  return String((changed & mask ? mode : original) & 0o7777);
 }
 
 export async function directoryContentDigest(
@@ -113,25 +147,45 @@ export async function directoryContentDigest(
   excluded: readonly string[] = [],
   mode: "checkout" | "source" | "evidence" = "checkout",
   git?: string,
-  replayModes?: ReadonlyMap<string, number>,
+  { replay, expected, order }: DirectoryOptions = {},
 ): Promise<string | undefined> {
   if (resolve(target) !== target) return;
-  const scope =
-    mode === "checkout" &&
-    git &&
-    checkoutGit(git, target, ["rev-parse", "--show-toplevel"]).status === 0
-      ? gitSelection(git, target, !!replayModes)
-      : undefined;
-  const hash = createHash("sha256");
-  field(hash, "format", "codex-security-directory/v1");
+  function inventory(path: string, child?: string) {
+    if (!git || mode !== "checkout") return;
+    if (replay) {
+      const env = replay.repositories.get(path);
+      return env && gitSelection(git, path, env);
+    }
+    if (
+      child
+        ? lstatSync(join(child, ".git"), { throwIfNoEntry: false })
+        : checkoutGit(git, path, ["rev-parse", "--show-toplevel"]).status === 0
+    )
+      return gitSelection(git, path);
+  }
+  const scope = inventory(target);
+  if (order === "path" && !scope) return;
+  const directory = createHash("sha256");
+  field(directory, "format", "codex-security-directory/v1");
+  // Earlier Git inventories sorted whole paths. Buffer only the encoded
+  // metadata for that retry, never the files themselves.
+  const records: [Buffer, Buffer][] = [];
   const reader = openScanReadRoot(target, true);
   try {
     if (!excluded.includes(target) && !(await visit(target, "", scope))) return;
     reader.verify();
-    return format + ":sha256:" + hash.digest("hex");
   } finally {
     reader.close();
   }
+  for (const [, fields] of records.sort(([a], [b]) => Buffer.compare(a, b)))
+    directory.update(fields);
+  const current = format + ":sha256:" + directory.digest("hex");
+  return matchSnapshot(current, scope && expected, () =>
+    directoryContentDigest(target, excluded, mode, git, {
+      replay,
+      order: "path",
+    }),
+  );
 
   async function visit(
     path: string,
@@ -155,16 +209,16 @@ export async function directoryContentDigest(
         Buffer.compare,
       );
       for (const bytes of names) {
-        if (!isUtf8(bytes)) return false;
+        // The selected inventory above is valid UTF-8. Any other
+        // bytes can only belong to an excluded entry.
+        if (!isUtf8(bytes)) {
+          if (selection) continue;
+          return false;
+        }
         const name = bytes.toString();
         const relative = prefix ? prefix + "/" + name : name;
         const local = relative.slice(base.length);
-        if (
-          selection &&
-          !selection.names.has(local) &&
-          !selection.directories.has(local)
-        )
-          continue;
+        if (selection && !selection.includes(local)) continue;
         if (
           (mode !== "evidence" && (name === ".git" || name === ".svn")) ||
           excluded.includes(join(target, relative))
@@ -187,23 +241,20 @@ export async function directoryContentDigest(
           if (!(await visit(child, relative, selection, base))) return false;
           continue;
         }
+        const hash = order === "path" ? [] : directory;
         field(hash, "path", relative);
-        const originalMode = info.isFile()
-          ? replayModes?.get(join(target, relative))
-          : undefined;
-        field(hash, "mode", snapshotMode(info.mode, originalMode));
+        field(
+          hash,
+          "mode",
+          snapshotMode(info.mode, replay?.modes.get(join(target, relative))),
+        );
         if (info.isSymbolicLink()) {
           field(hash, "kind", "symlink");
           field(hash, "content", readlinkSync(child, { encoding: "buffer" }));
         } else if (info.isDirectory()) {
           field(hash, "kind", "directory");
           const nested = join(target, relative);
-          const selected =
-            selection &&
-            git &&
-            lstatSync(join(child, ".git"), { throwIfNoEntry: false })
-              ? gitSelection(git, nested, !!replayModes)
-              : undefined;
+          const selected = selection && inventory(nested, child);
           if (!(await visit(child, relative, selected, relative + "/")))
             return false;
         } else if (info.isFile()) {
@@ -214,6 +265,8 @@ export async function directoryContentDigest(
           field(hash, "size", String(size));
           field(hash, "content-sha256", digest);
         } else throw new Error("Unsupported local file type: " + relative);
+        if (Array.isArray(hash))
+          records.push([Buffer.from(relative), Buffer.concat(hash)]);
       }
       return true;
     } finally {
@@ -240,7 +293,11 @@ export function checkoutGit(
   env?: NodeJS.ProcessEnv,
   input?: Buffer,
 ) {
-  const environment = { ...offlineGitEnvironment(), ...env };
+  const environment = {
+    ...offlineGitEnvironment(),
+    GIT_OPTIONAL_LOCKS: "0",
+    ...env,
+  };
   const base = checkoutGitFlags(root);
   const config = worktreeConfig(args);
   if (config) {
@@ -316,7 +373,8 @@ async function appendUntracked(
   root: string,
   names: string[],
   git: string,
-  replayModes?: ReadonlyMap<string, number>,
+  replay?: CheckoutReplay,
+  order?: "path",
 ) {
   if (!names.length) return true;
   const reader = openScanReadRoot(root, true);
@@ -329,10 +387,7 @@ async function appendUntracked(
       field(
         hash,
         "untracked-mode",
-        snapshotMode(
-          Number(info.mode),
-          info.isFile() ? replayModes?.get(path) : undefined,
-        ),
+        snapshotMode(Number(info.mode), replay?.modes.get(path)),
       );
       if (info.isSymbolicLink()) {
         field(hash, "untracked-kind", "symlink");
@@ -344,13 +399,10 @@ async function appendUntracked(
         continue;
       }
       if (info.isDirectory()) {
-        const digest = await directoryContentDigest(
-          path,
-          [],
-          "checkout",
-          git,
-          replayModes,
-        );
+        const digest = await directoryContentDigest(path, [], "checkout", git, {
+          replay,
+          order,
+        });
         if (!digest) return false;
         field(hash, "untracked-kind", "directory");
         field(hash, "untracked-content", digest);
@@ -449,9 +501,10 @@ export async function worktreeContentDigest(
   root: string,
   pathspec: string,
   expected?: string | null,
-  replay?: NodeJS.ProcessEnv,
-  replayModes?: ReadonlyMap<string, number>,
+  copy?: CheckoutReplay,
 ) {
+  const replay = copy?.repositories.get(root);
+  if (copy && !replay) return;
   const run = (args: string[], env?: NodeJS.ProcessEnv) =>
     checkoutGit(git, root, args, { ...replay, ...env });
   // A replay contains only files already checked in the original worktree.
@@ -545,20 +598,21 @@ export async function worktreeContentDigest(
       if (temporary) rmSync(temporary, { recursive: true, force: true });
     }
   }
-  async function calculate(stable: boolean) {
+  async function calculate(
+    stable: boolean,
+    order?: "path",
+  ): Promise<string | undefined> {
     const diff = trackedDiff(stable);
     if (diff.status !== 0) return;
-    const hash = trackedHash(diff.stdout, stable);
     const names = untrackedNames(git, root, paths, replay);
-    if (!names || !(await appendUntracked(hash, root, names, git, replayModes)))
-      return;
-    return format + ":sha256:" + hash.digest("hex");
+    if (!names) return;
+    const hash = trackedHash(diff.stdout, stable);
+    if (!(await appendUntracked(hash, root, names, git, copy, order))) return;
+    const current = format + ":sha256:" + hash.digest("hex");
+    return !order && names.some((name) => name.endsWith("/"))
+      ? matchSnapshot(current, expected, () => calculate(stable, "path"))
+      : current;
   }
-  const current = await calculate(true);
-  if (current && expected != null && current !== expected) {
-    // Older snapshots included display settings and hunk labels.
-    const legacy = await calculate(false);
-    if (!legacy || legacy === expected) return legacy;
-  }
-  return current;
+  // Older snapshots included display settings and hunk labels.
+  return matchSnapshot(await calculate(true), expected, () => calculate(false));
 }
