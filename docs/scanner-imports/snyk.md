@@ -1,49 +1,50 @@
 # Import Snyk findings
 
-Prefer native `snyk test` JSON for dependency vulnerabilities. It keeps
-individual dependency paths and remediation details. You can also import a
-`snyk-findings-export/v1` plugin bundle or self-contained Open Source SARIF.
+For dependency alerts, use `snyk test` JSON. It keeps each dependency path and
+suggested fix. You can also use a [plugin export](#snyk-plugin-export),
+[Open Source SARIF](#sarif-compatibility), or
+[issues from a monitored Open Source or Code project](#existing-issues-from-snyk).
+All support local and Cloud imports. Container, IaC, and SBOM results are unsupported.
 
-- **Saved report or new scan.** [Preview a report](#quick-start).
-  Choose a separate source key for each file format. [Native CLI JSON](#native-cli-json)
-  · [Plugin export](#snyk-plugin-export) · [SARIF](#sarif-compatibility).
-- **Monitored project.** [Collect issues from Snyk](#existing-issues-from-snyk)
-  with a read-authorized token. Both Open Source and Code projects are supported.
+## Try it in Codex
 
-Both routes support local and Cloud imports.
+> Preview `../reports/snyk.json` from Snyk Open Source for this project.
+> Show the affected packages, versions, and dependency paths. Explain any
+> skipped findings. Stop before saving or publishing.
 
-## Quick start
+<a id="quick-start"></a>
 
-From the checkout root, set the destination and choose a source key for the
-repository, branch, original scan target and format. Replace `root` with your
-target if you scanned a subdirectory such as `services/api`.
+## Preview in the terminal
+
+From the repository root, preview an ungrouped Snyk Open Source JSON report.
+Replace the path and choose a source key that identifies the project, branch,
+scan target, and format. For a subdirectory scan, replace `root` with the
+directory you scanned, such as `services/api`.
 
 ```sh
-snyk_repository=$(pwd -P)
-snyk_source_key=github.com/example/project/main/root/native-sca
+codex-security publish findings ../reports/snyk.json --to local --repository . \
+  --provider snyk --source-key example/project/main/root/native-sca \
+  --dry-run --format json
 ```
 
-For a repeat import, use the exact `repository` and `source.source_key` from
-your earlier local preview, even if you used a package subdirectory as the
-destination. Changing either value creates a separate set of records.
+Check the advisories, package versions, and exclusions, especially license
+findings. If the report lacks a Git URL, verify the project yourself.
+[Save locally or publish to Cloud](README.md#save-or-publish-and-verify).
 
-**Saved report.** Use an absolute path to the ungrouped Open Source JSON from
-the scan you want to import.
+For repeat imports, reuse the preview’s exact repository path and source key.
+Changing either creates separate records. Use a different key for each format.
 
-```sh
-snyk_report=/private/path/snyk-open-source.json
-```
+<details>
+<summary>Create a report with the Snyk CLI</summary>
 
-**Scan with Snyk.** To collect a new report, run the authenticated Snyk CLI
-with the project's package tooling. From the directory containing
-`package.json`, run this in the same shell. Snyk exits with 1 when it finds
-vulnerabilities. A higher exit code stops the export.
-[Snyk CLI test](https://docs.snyk.io/developer-tools/snyk-cli/commands/test)
+Sign in to Snyk and run this from the directory containing `package.json`
+with the project’s package tools installed. Keep the report in a private
+directory outside the repository. Use the printed path in the preview above.
 
 ```sh
-snyk_report=$(
-  snyk_dir=$(mktemp -d) || exit "$?"
-  file="$snyk_dir/snyk-open-source.json"
+(
+  dir=$(mktemp -d) || exit "$?"
+  file="$dir/snyk.json"
   snyk_status=0
   snyk test --file=package.json --json-file-output="$file" >&2 || snyk_status=$?
   [ "$snyk_status" -le 1 ] || exit "$snyk_status"
@@ -51,73 +52,29 @@ snyk_report=$(
 )
 ```
 
-For several projects under one scan root, replace `--file=package.json` with
-`--all-projects --fail-fast` so a scan failure stops collection. Without
-`--fail-fast`, Snyk can skip projects. An error in a saved project result
-stops import. Use separate reports and keys for independent scan roots.
+[`snyk test`](https://docs.snyk.io/developer-tools/snyk-cli/commands/test)
+exits with 1 for vulnerabilities. Higher codes indicate failure. For multiple
+projects under one root, replace `--file=package.json` with
+`--all-projects --fail-fast` to avoid silently skipping failed projects.
+An error in any project stops the import. Use separate reports and keys for
+independent scan roots.
 
-**Preview the report.**
-
-```sh
-codex-security publish findings "$snyk_report" --to local --repository "$snyk_repository" \
-  --provider snyk --source-key "$snyk_source_key" \
-  --dry-run --format json
-```
-
-Check the expected advisories, package versions and excluded records,
-especially license findings. If the report lacks a Git URL, confirm the
-destination checkout yourself.
-[Save locally or publish to Cloud and verify the result](README.md#save-or-publish-and-verify).
-
-## Native CLI JSON
-
-Package manager, manifest, advisory, package name and version, and dependency
-path identify each native occurrence. The reader keeps the vulnerability,
-project context and suggested fixes. Manifest paths are relative to the scan
-target. For native tests of a public GitHub URL, the reader checks the
-repository in the report's `path` against the destination. Any `#ref` stays
-in the original evidence.
-[Native result fields](https://github.com/snyk/cli/blob/main/src/lib/snyk-test/legacy.ts)
-
-## Snyk plugin export
-
-From the Git root, ask the Snyk plugin's `snyk-findings-export` skill to run
-an SCA-only scan and save the bundle outside the checkout. Set `snyk_report`
-to the bundle and use a key ending in `plugin-sca` for the preview. Like
-`snyk test`, the skill scans the current workspace. To import an earlier scan,
-use its saved report. Evo MCP's `query_issues` retrieves AI asset policy
-violations.
-[Install the plugin](https://github.com/snyk/studio-recipes/tree/main/plugins/codex) · [Studio export scope](https://github.com/snyk/studio-recipes/blob/3752dd05a462184dcce44af3c247f287b41e35de/plugins/codex/skills/snyk-findings-export/SKILL.md#L15-L20) · [Evo MCP tools](https://docs.snyk.io/agent-security/evo-by-snyk/platform-surfaces/evo-mcp-server#policies-and-issues)
-
-The bundle keeps collection context, ignored status and each selected MCP
-record. Use `evidence.advisory_ids` for the Snyk advisory and its CVE aliases.
-The export can shorten descriptions and omit alternate dependency paths.
-Paths are relative to the scan target. The reader records a commit
-only for a clean workspace with a known revision.
-[SCA mapper](https://github.com/snyk/studio-mcp/blob/main/internal/oss/map.go)
-
-## SARIF compatibility
-
-Replace `--json-file-output` with `--sarif-file-output` in the scan command
-and keep the exit-code check. Use a source key ending in `sarif-sca`. Snyk
-groups an advisory's occurrences and reports one package coordinate. The
-reader keeps the rule, result and report context. Use self-contained SARIF
-with direct URIs for any manifest locations. Indexed and base-relative
-manifest locations are unsupported.
-[Snyk Open Source SARIF formatter](https://github.com/snyk/cli/blob/main/src/lib/formatters/open-source-sarif-output.ts)
+</details>
 
 ## Existing issues from Snyk
 
-Set
-`SNYK_TOKEN` to a read-authorized token for the selected region. See the
-[Snyk API access requirements](https://docs.snyk.io/developer-tools/snyk-api/authentication-for-api)
-and [Issues API permissions](https://docs.snyk.io/developer-tools/snyk-api/reference/issues).
-Select the organization ID, project ID and source repository URL. Open Source
-is the default. For a Snyk Code project, add `--snyk-product code`. For a
-regional deployment, set `--snyk-api-origin` to its documented API origin.
+Set `SNYK_TOKEN` to a [read token](https://docs.snyk.io/developer-tools/snyk-api/authentication-for-api)
+with [Issues API access](https://docs.snyk.io/developer-tools/snyk-api/reference/issues).
+The command collects open and resolved issues across all pages, including
+ignored issues.
 
-Run the commands from a trusted directory outside the project checkout. The
-example saves a fresh report there and imports it into the checkout at `./project`.
+- For Open Source package vulnerabilities, use the command as shown.
+- For Code issues, add `--snyk-product code` to `import snyk`.
+- For a regional deployment, add `--snyk-api-origin` with its documented API origin.
+
+Run this outside the checkout. Replace the organization and project IDs, Git
+URL, and local path. This creates a private file, collects the issues, and
+previews them locally.
 
 ```sh
 report=$(mktemp ./snyk-issues.XXXXXX) &&
@@ -128,94 +85,93 @@ report=$(mktemp ./snyk-issues.XXXXXX) &&
     --source-key ORG_ID/PROJECT_ID --repository ./project --dry-run --format json
 ```
 
-Check the repository, issue keys and exclusions. To save locally, repeat the
-publish command without `--dry-run` and confirm.
-
-To preview the saved issues in Cloud, use the same source key and an authorized repository:
-
-```sh
-codex-security publish findings "$report" --to cloud --provider snyk \
-  --source-key ORG_ID/PROJECT_ID --repository https://github.com/example/project --dry-run --format json
-```
-
-Review the preview and repeat without `--dry-run` to publish. The original Snyk
-project must match the selected Cloud repository. If Cloud accepted a request
-but the response was lost, repeat the same command to resume the saved request.
-
-Collection reads open and resolved issues across all pages, including ignored issues.
-For Open Source it requests package vulnerabilities. For Code it requests code issues.
-[Troubleshoot collection errors and rate limits](README.md#troubleshoot-semgrep-and-snyk-collection).
+Check the repository, issue keys, and exclusions.
+[Save locally or publish to Cloud](README.md#save-or-publish-and-verify)
+with the same source key and matching repository.
+[Handle rate limits](README.md#troubleshoot-semgrep-and-snyk-collection).
 
 ### Monitored project evidence and SDK selection
 
-The SDK's `collectSnykIssues` defaults to Open Source and returns the same report.
-Passing the configured `SNYK_TOKEN` explicitly retains its configured regional
-API origin. Pass independently verified `sourceRepositories` in its
-dependencies when a private repository uses an SSH target. The offline reader
-`readSnykFindings(path, "local")` accepts the collector's `snyk-rest-issues/v2`
-report for Snyk REST API version `2026-03-25`. Run the collector again to replace
-an archived v1 export. The report preserves the original project and issue
-evidence. Open Snyk Code issues from an SCM integration import repository file
-paths and reported start lines. For resolved issues, closed coordinates, and
-CLI- or API-monitored projects, read the original location from
-`evidence.source_data.issueJson`.
+<details>
+<summary>Collect, filter, or replay issues with the SDK</summary>
 
-Use the same source key on later imports. The issue key within the API
-origin, organization, project and product identifies the finding. Replaying the
-same evidence leaves the version unchanged. Whitespace, object key order and
-equivalent JSON number spellings in v2 native records do not affect replay.
-JSON strings remain distinct from numbers. Importing a different capture for
-that issue updates the same row, even if the capture is older.
+- `collectSnykIssues` defaults to Open Source. Match the API origin to the region
+  configured for `SNYK_TOKEN`, even when passing it explicitly. For a private
+  SSH target, supply verified `sourceRepositories` as described below.
+- `readSnykFindings(path, "local")` reads `snyk-rest-issues/v2` reports (REST API
+  `2026-03-25`) offline. Collect a fresh report to replace a v1 export.
+- Open Code issues from a source control integration include repository paths
+  and start lines. For resolved issues, closed locations, or projects monitored
+  through the CLI or API, check `evidence.source_data.issueJson`.
+- Filter the normalized `findings` array. Keep `snykRestContext` and each row’s
+  generated `source_finding_id`, original issue, and `evidence.source_data`.
+  The context can supply the verified project. Preserve the original target,
+  repository URL, and integration relationship when present. Local records and
+  Cloud previews include the verified project and any captured target.
+- Keep each selection within one region, organization, project, and product.
+  Separate source control integrations from CLI or API monitoring. For a custom
+  projection without native evidence, supply your own stable IDs and repository
+  URL and omit the hosted context.
+- The issue key within that scope identifies a finding. Replaying identical
+  evidence leaves its version unchanged. Whitespace, object key order, and
+  equivalent numbers such as `2` and `2.0` do not matter. Strings and numbers
+  remain distinct. A different capture updates the same row, even if older.
+  [Resume an interrupted upload](schema-guide.md#retry-a-cloud-submission)
+  with its saved evidence.
 
-To select a subset in the SDK, filter the normalized report’s `findings`
-array. Keep the report’s `snykRestContext` and each selected finding’s
-`source_finding_id` and `evidence.source_data`. Every hosted row must retain
-the native issue and its generated ID. The verified report context can supply
-the monitored project for a row that retains only its original issue. The Cloud
-preview includes the verified project and any captured target in the evidence it
-will publish.
+</details>
 
-The local workbench stores the verified project and target with that issue,
-so the stored row can be imported again. All selected issues must share the
-report’s API region, organization, project and product. Keep SCM-integrated
-findings separate from CLI- or API-monitored findings. If the report identifies
-a native target or its repository URL, retain that evidence in the selected
-project and target. Snyk’s optional integration relationship is retained when
-the target supplies it.
+## Native CLI JSON
 
-SDK readers that define their own findings and IDs can use the ordinary
-normalized Snyk import with their own evidence and no hosted report context.
+The package manager, manifest, advisory, package name and version, and dependency
+path identify each occurrence. Paths are relative to the scan target.
+For tests of public GitHub URLs, Codex Security checks the repository in
+`path` against the destination and preserves any `#ref` in the
+[original result](https://github.com/snyk/cli/blob/main/src/lib/snyk-test/legacy.ts).
 
-The offline reader can interpret SCM aliases recorded in an archived project.
-Local import compares the source to the checkout’s configured external Git
-remotes. For a checkout with only filesystem remotes or none, the selected
-directory is the import destination.
-For private source-control hosts, use the same repository URL as the checkout.
-SDK callers that have independently verified a GitHub Enterprise or GitLab
-repository can pass its canonical HTTPS URL and platform to local or Cloud
-preparation. Cloud checks that source against the selected repository.
-This allows that repository's standard SSH clone URL and `.git` suffix. For
-example, a GitLab repository uses
-`sourceRepositories: [{ url: sourceRepositoryUrl, platform: "gitlab" }]`
-in the SDK dependencies. Use `platform: "github"` for GitHub Enterprise.
-When reading the saved file directly, pass the same verified sources as the
-third argument to `readSnykFindings(path, "local", sourceRepositories)`.
+## Snyk plugin export
 
-For a new normalized SDK import, keep the original Snyk issue and project
-evidence alongside its generated finding ID. If you build a projection without
-that evidence, supply your own stable finding ID and the source repository URL.
-An already approved, pending request resumes with its saved evidence.
+From the repository root, ask the [Snyk plugin](https://github.com/snyk/studio-recipes/tree/main/plugins/codex)
+to run `snyk-findings-export` for dependencies only (SCA). Save the
+`snyk-findings-export/v1` bundle outside the checkout and
+[preview it](#quick-start) with a key ending in `plugin-sca`.
+The [skill](https://github.com/snyk/studio-recipes/blob/3752dd05a462184dcce44af3c247f287b41e35de/plugins/codex/skills/snyk-findings-export/SKILL.md#L15-L20)
+scans the current workspace. Use a saved report for an earlier scan.
+[Evo’s `query_issues`](https://docs.snyk.io/agent-security/evo-by-snyk/platform-surfaces/evo-mcp-server#policies-and-issues)
+retrieves AI asset policy violations.
+
+The [export](https://github.com/snyk/studio-mcp/blob/main/internal/oss/map.go)
+keeps each selected record, ignored status, and collection context. It may
+shorten descriptions or omit alternate dependency paths. See
+`evidence.advisory_ids` for Snyk and CVE IDs. Paths are relative to the scan
+target. Only clean workspaces with a known revision record a commit.
+
+## SARIF compatibility
+
+Use `--sarif-file-output` instead of `--json-file-output` in the scan above.
+Keep the exit-code check and use a key ending in `sarif-sca`.
+[Snyk groups occurrences](https://github.com/snyk/cli/blob/main/src/lib/formatters/open-source-sarif-output.ts)
+by advisory and reports one package coordinate. Use self-contained SARIF with
+direct manifest URIs. Indexed and base-relative locations are unsupported.
 
 ## Identities and provenance
 
-Native JSON, plugin bundles and SARIF produce different source IDs. Give
-each format a separate source key. A change in collection context, such as a
-plugin scan's `issueCount`, can update a stored snapshot of the same
-occurrence. [Imported evidence and identity](schema-guide.md)
+A change in collection context, such as the plugin’s `issueCount`, can update
+a saved finding. [How repeat imports work](schema-guide.md).
 
-Known source Git URLs must match a comparable local remote when available,
-or the selected Cloud repository. Plugin and SARIF reports can identify a
-connected GitHub repository by its HTTPS or standard Git SSH clone URL.
-For Snyk Code, use the
-[monitored project collector](#existing-issues-from-snyk). These import routes
-do not support Container, IaC, or SBOM results.
+Known source URLs must match an external Git remote when available or the
+selected Cloud repository. With only filesystem remotes or none, check the
+local destination directory. Plugin and SARIF reports accept GitHub HTTPS
+and standard SSH clone URLs.
+
+<details>
+<summary>Private Git hosts and archived project aliases</summary>
+
+Use the checkout’s repository URL. The offline reader also recognizes aliases
+from archived projects. For verified GitLab or GitHub Enterprise hosts, pass
+the canonical HTTPS URL in `sourceRepositories: [{ url, platform: "gitlab" }]`
+or use `platform: "github"` in the SDK dependencies. This allows standard SSH
+clone URLs and the `.git` suffix. Pass the same list to
+`readSnykFindings(path, "local", sourceRepositories)`.
+
+</details>

@@ -1,78 +1,68 @@
 # Import Black Duck SCA findings
 
-Use a BOM-6 JSON report of vulnerable components from one Black Duck SCA project
-version. Verify the version's Git repository in the scan configuration; a project
-name or component download URL isn't enough. You can use a saved report or
-[export the collection](#export-the-bom-6-collection).
+Use a BOM-6 JSON report of vulnerable components from **one project version**.
+Check the Git repository in Black Duck's scan configuration. A project name or
+component download URL alone can't identify the scanned repository.
 
-## Quick start
+## Try it in Codex
 
-**Saved report.** Set `report` to the complete BOM-6 collection. For a selection,
-use an array of native rows that each identify the same project version.
+> Preview the Black Duck report at `../reports/blackduck.json` for
+> `https://github.com/example/project`. Show me the project version, affected
+> packages, advisories, and skipped rows. Stop before saving or publishing.
 
-```sh
-report=/private/path/blackduck.json
-```
+<a id="quick-start"></a>
 
-**Export from Black Duck.** Use a read-only token and the
-[BOM-6 export below](#export-the-bom-6-collection). Run it in the same shell
-to set `report`.
+## Preview in the terminal
 
-**Preview the report.** From the matching checkout, use the verified Git URL for
-`--source-repository-url`. It must match a comparable local remote when
-available, or the selected Cloud repository. Replace the source key with one for
-your deployment, project and version.
+From the repository root, preview a [complete export](#export-the-bom-6-collection)
+or an array of original rows for the same version. Replace the path, Git URL,
+and source key. The URL must match a comparable local remote when available
+or the selected Cloud repository. Reuse the same key for this deployment,
+project, and version.
 
 ```sh
-codex-security publish findings "$report" --to local --repository . \
+codex-security publish findings ../reports/blackduck.json --to local --repository . \
   --provider blackduck --source-repository-url https://github.com/example/project \
   --source-key blackduck/deployment-alias/project-id/version-id \
   --dry-run --format json
 ```
 
-In each finding's `evidence`, check `source_data.projectVersionUrl`,
-`packages` and `advisory_ids`. Review any excluded rows. Reuse this key for
-later exports of the same project version.
-[Save locally or publish to Cloud and verify the result](README.md#save-or-publish-and-verify).
+Check `evidence.source_data.projectVersionUrl`, packages, advisory IDs, and
+exclusions. Then [save locally or publish to Cloud](README.md#save-or-publish-and-verify).
 
 ## Identity and evidence
 
-The project version, component version, origin, advisory source and advisory
-name identify each occurrence. Package URLs and origin coordinates identify
-the package. For a GitHub dependency, a `pkg:github/owner/repo@tag` package URL
-supplies the dependency's owner, repository name and installed tag or commit.
-`--source-repository-url` identifies the repository Black Duck scanned.
-The first entry in `evidence.advisory_ids` is `vulnerabilityName`. A second
-entry identifies the related vulnerability, exactly as Black Duck reported it.
-If that entry is a URL, it points to a Black Duck resource.
-
-Look in the original row for CWE, matched-files links and remediation
-status. The reader leaves fix verification, Git revision and source location
-unknown.
-The reader does not import aggregate product BOMs, image-only scans, license
-violations, or global advisory catalogs.
-
-For SDK replay, use the `blackduck` provider and keep the repository reference
-from the reader. It must match the repository on local findings. An opaque ID
-or a description alone can't establish repository ownership.
+- Black Duck identifies each occurrence by project version, component version,
+  origin, advisory source, and advisory name. Package URLs identify dependencies.
+  For example, `pkg:github/owner/repo@tag` names a dependency and its installed
+  tag or commit. The Git URL in the command identifies your project.
+- `evidence.advisory_ids` starts with `vulnerabilityName`. A second entry can
+  name a related vulnerability or link to a Black Duck resource.
+- Check the original row for CWEs, matched files, and remediation status. The
+  import leaves the Git revision, source location, and fix verification unknown.
+- For SDK replay, use provider `blackduck` and keep the reader's repository
+  reference. It must match the local findings' repository.
 
 ## Export the BOM-6 collection
 
-In the [Black Duck SCA MCP](https://github.com/blackducksoftware/sca-mcp#capabilities),
-`search_projects_versions` can locate the project version.
-`fetch_project_vulnerabilities` returns a summary and CSV, and `scan` starts
-a new scan. To export existing BOM rows, request the project version's
-`vulnerable-components` relation with the BOM-6 media type shown below.
-This reader requires BOM-6. BOM-8 inventories, Coverity reports and Polaris
-reports use other formats.
+Use the project version's `vulnerable-components` relation. The
+[Black Duck SCA MCP](https://github.com/blackducksoftware/sca-mcp#capabilities)
+can locate the version with `search_projects_versions`.
+`fetch_project_vulnerabilities` returns a summary and CSV, and `scan` starts a
+new scan. Neither supplies the required BOM-6 rows.
 
-Install the vendor's `blackduck` Python client in a trusted virtual environment
-outside the checkout. Set `BLACKDUCK_URL` to the deployment's HTTPS URL,
+Unsupported inputs include aggregate product BOMs, image-only scans, license
+violations, global advisory catalogs, BOM-8, Coverity, and Polaris reports.
+
+<details>
+<summary>Export all pages with the Black Duck Python client</summary>
+
+Install the vendor's `blackduck` client in a trusted virtual environment outside
+the checkout. Set `BLACKDUCK_URL` to your deployment's HTTPS URL,
 `BLACKDUCK_TOKEN` to a read-only token, and `BLACKDUCK_PROJECT_ID` and
-`BLACKDUCK_VERSION_ID` to the project and version UUIDs. Keep redirects disabled
-for the client session, including the token exchange.
-
-Save this script outside the checkout as `export.py`.
+`BLACKDUCK_VERSION_ID` to the project and version UUIDs. Disable redirects,
+including during token exchange. Save this script outside the checkout as
+`export.py`.
 
 ```python
 import json
@@ -140,18 +130,19 @@ while True:
 print(json.dumps({"_meta": {"href": url}, "totalCount": total, "items": items}))
 ```
 
-Run the script in isolated mode so Python loads packages from the trusted
-environment. The example creates a private report directory under `TMPDIR`
-or, if unset, under `/tmp`.
+Run in isolated mode with a private temporary directory outside the checkout.
+Copy the printed path into the preview command.
 
 ```sh
-report=
 out=$(mktemp -d "${TMPDIR:-/tmp}/blackduck.XXXXXX") &&
   /path/to/venv/bin/python -I /private/path/export.py > "$out/blackduck.tmp" &&
   mv "$out/blackduck.tmp" "$out/blackduck.json" &&
-  report="$out/blackduck.json"
+  printf '%s\n' "$out/blackduck.json"
 ```
 
-Keep the original rows and collection total. If the BOM changes during
-pagination, export it again after the scan finishes.
+Keep the original rows and total. If the collection changes during the
+export, retry after the scan finishes.
+
 [Black Duck Python client](https://github.com/blackducksoftware/hub-rest-api-python) · [Example BOM rows from a partial collection](https://github.com/blackducksoftware/hub-client-go/blob/5f78f7257c00fe9cebabf1bf89a6fc36a4d1f095/hubapi/testdata/vulnerableBomComponents.json)
+
+</details>
