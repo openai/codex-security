@@ -1,3 +1,4 @@
+import { deepSettings } from "./deep-begin";
 import { randomUUID } from "node:crypto";
 import { rmdirSync } from "node:fs";
 import { basename, resolve } from "node:path";
@@ -82,7 +83,7 @@ async function inspect(db: DatabaseSync, args: Setup) {
       return;
     return { binding, identity, scope: ".", summary: "Uncommitted changes" };
   }
-  const inspected = inspectSetup(args, db);
+  const inspected = await inspectSetup(args, db);
   if (!inspected) return;
   const {
     setup: { target, scope, diffTarget },
@@ -132,6 +133,7 @@ function selectedWorkspace(db: DatabaseSync, id: string) {
       'targetId',target_id,'updatedAt',updated_at,'mode',default_mode,'scope',default_scope,
       'diffTargetKind',diff_target_kind,'diffBaseRevision',diff_base_revision,
       'diffHeadRevision',diff_head_revision,'diffContentDigest',diff_content_digest,
+      'config',deep_scan_config_json,
       'targetSummary',target_summary,'userContext',user_context
     ) AS data FROM workspaces WHERE id=?`,
     )
@@ -143,6 +145,7 @@ function selectedWorkspace(db: DatabaseSync, id: string) {
   const workspace = JSON.parse(String(row.data), (_, v) =>
     v === null ? undefined : v,
   ) as Setup & {
+    config?: string;
     submitted: number;
     targetId: string;
     updatedAt: string;
@@ -337,10 +340,20 @@ async function start(
         context(db, String(existing.id), true, "joined", pluginRoot) ?? defer
       );
     }
+    if (mode === "deep" && workspace.config !== undefined) {
+      const parsed = deepSettings.safeParse(
+        JSON.parse(workspace.config)?.settings,
+      );
+      if (!parsed.success)
+        throw new Error(
+          "Invalid saved Deep Scan settings. Save the setup again. " +
+            parsed.error.message,
+        );
+    }
     if (mode === "deep") {
       const pending = consent();
       if (pending) {
-        const checked = inspectSetup(setup, db);
+        const checked = await inspectSetup(setup, db);
         if (!checked) return defer;
         if (
           !thread ||
@@ -373,15 +386,12 @@ async function start(
       ? null
       : optionalText(setup.targetSummary, 2400)) ?? selected.summary;
   const userContext = optionalText(setup.userContext);
-  if (!workspace) {
-    // Recheck the checkout after waiting for writers. Never hold the write
-    // lock while hashing or wait on it after the final snapshot.
-    transaction(db, "BEGIN IMMEDIATE", () => {});
-    const current = await inspect(db, setup);
-    if (!current) return defer;
-    if (!sameTarget(selected, current)) throw new Error(changed);
-    db.exec("PRAGMA busy_timeout=0");
-  }
+  // Recheck the checkout after waiting for writers. Never hold the write
+  // lock while hashing or wait on it after the final snapshot.
+  transaction(db, "BEGIN IMMEDIATE", () => {});
+  const current = await inspect(db, setup);
+  if (!current || !sameTarget(selected, current)) throw new Error(changed);
+  db.exec("PRAGMA busy_timeout=0");
   let scanDir: string | undefined;
   try {
     return transaction(db, "BEGIN IMMEDIATE", () => {

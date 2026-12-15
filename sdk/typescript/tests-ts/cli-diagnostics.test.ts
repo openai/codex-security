@@ -366,15 +366,16 @@ test.each([
 );
 
 test("saved resume rejects Markdown before loading state", async () => {
-  const { stderr, runCli } = createCliTest(main);
+  const { stdout, stderr, runCli } = createCliTest(main);
   const code = await runCli(
-    ["scans", "resume", "saved", "--format", "md"],
+    ["scans", "resume", "saved", "--format", "md", "--full-output"],
     dependencies({
       onWorkbench: throwing("Must not load state"),
     }),
   );
   expect(code).toBe(2);
   expect(stderr.text()).toContain("Markdown output is not supported");
+  expect(stdout.text()).toBe("");
 });
 
 test.each([

@@ -12,7 +12,7 @@ import sqlite3
 import stat
 import sys
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
@@ -836,26 +836,41 @@ def _pre_release_repository_identities(identity: GitRepositoryIdentity) -> set[s
     return identities
 
 
-def _timestamp_ns(value: str) -> int | Fraction | None:
-    try:
-        # Python 3.10 requires three or six fractional digits; stored timestamps
-        # can come from newer runtimes that accept any RFC 3339 precision.
-        fraction = re.search(r"\d{2}:\d{2}:\d{2}\.(\d+)(?:[Zz]|[+-]\d{2}:\d{2})\Z", value, re.ASCII)
+_UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _timestamp_parts(value: str) -> tuple[timedelta, str] | None:
+    if not isinstance(value, str):
+        return None
+    if value.endswith(("Z", "z")):
+        value = value[:-1] + "+00:00"
+
+    # Python 3.10 reads milliseconds and microseconds directly. Skip the regex
+    # for YYYY-MM-DDTHH:MM:SS.fff[fff]+HH:MM after expanding Z.
+    fraction = None
+    if "." in value and not (len(value) in (29, 32) and value[19] == "."):
+        fraction = re.search(r"\d{2}:\d{2}:\d{2}\.(\d+)[+-]\d{2}:\d{2}\Z", value, re.ASCII)
         if fraction:
             start, end = fraction.span(1)
             value = value[:start] + fraction[1][:6].ljust(6, "0") + value[end:]
-        if value.endswith(("Z", "z")):
-            value = value[:-1] + "+00:00"
+    try:
         timestamp = datetime.fromisoformat(value)
-    except (TypeError, ValueError):
+    except ValueError:
         return None
     if timestamp.tzinfo is None:
         return None
-    delta = timestamp - datetime(1970, 1, 1, tzinfo=timezone.utc)
-    nanoseconds = (delta.days * 86400 + delta.seconds) * 1_000_000_000 + delta.microseconds * 1000
     # datetime truncates RFC 3339 fractions after six digits; sealed timestamps retain them.
-    if fraction is not None and len(fraction[1]) > 6:
-        return nanoseconds + Fraction(Decimal("0." + fraction[1][6:])) * 1000
+    return timestamp - _UNIX_EPOCH, fraction[1][6:].rstrip("0") if fraction else ""
+
+
+def _timestamp_ns(value: str) -> int | Fraction | None:
+    parts = _timestamp_parts(value)
+    if parts is None:
+        return None
+    delta, tail = parts
+    nanoseconds = (delta.days * 86400 + delta.seconds) * 1_000_000_000 + delta.microseconds * 1000
+    if tail:
+        return nanoseconds + Fraction(Decimal("0." + tail)) * 1000
     return nanoseconds
 
 

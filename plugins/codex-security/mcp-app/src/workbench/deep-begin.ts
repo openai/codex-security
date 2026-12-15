@@ -29,7 +29,7 @@ export const begin = z.strictObject({
   confirmedConcurrentScanId: z.array(z.string()).max(0).optional(),
 });
 const positive = z.int().positive();
-const settings = z.strictObject({
+export const deepSettings = z.strictObject({
   workers: positive,
   subagents: z.int().nonnegative(),
   stopAfterNoNew: positive,
@@ -82,7 +82,7 @@ export function beginRegistered(
   };
   const { path, generation, claim, thread, owner, workspace } = registration;
   if (!isRecord(config)) throw new DeepRequiresPython();
-  const parsed = settings.safeParse(config.settings);
+  const parsed = deepSettings.safeParse(config.settings);
   if (!parsed.success) throw new DeepRequiresPython();
   if (generation) {
     const live = repositoryScope(db, path, decode);
@@ -173,7 +173,7 @@ export function beginRegistered(
 export function insertDeepRun(
   db: DatabaseSync,
   scanId: string,
-  c: z.infer<typeof settings>,
+  c: z.infer<typeof deepSettings>,
   request: Pick<z.infer<typeof begin>, "workflowVersion" | "serviceTier">,
   now: string,
   projectPath: string | null,
