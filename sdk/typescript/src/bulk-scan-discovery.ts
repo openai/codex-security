@@ -41,9 +41,9 @@ interface GitHubRepositoriesResponse {
     repositories: {
       nodes: Array<{
         nameWithOwner: string;
-        pushedAt: string;
-        defaultBranchRef: { target: { oid: string } } | null;
-      }>;
+        pushedAt: string | null;
+        defaultBranchRef: { target: { oid: string } | null } | null;
+      } | null> | null;
       pageInfo: { hasNextPage: boolean; endCursor: string | null };
     };
   } | null;
@@ -64,7 +64,12 @@ export interface BulkScanPrompt {
   ): Promise<string>;
   select<Value extends string>(
     question: string,
-    options: readonly { label: string; value: Value; short?: string }[],
+    options: readonly {
+      label: string;
+      value: Value;
+      short?: string;
+      searchText?: string;
+    }[],
     presentation?: { header?: string },
     signal?: AbortSignal,
   ): Promise<Value>;
@@ -270,34 +275,40 @@ async function discoverGitHubRepositories(
   signal?: AbortSignal,
 ): Promise<GitHubRepository[]> {
   const repositories: GitHubRepository[] = [];
+  const seen = new Set<string>();
+  const cursors = new Set<string>();
   let cursor: string | null = null;
 
-  do {
+  while (true) {
     signal?.throwIfAborted();
     const result: GitHubRepositoriesResponse = await github.graphql(
       GITHUB_REPOSITORIES_QUERY,
       { owner, cursor, request: { signal } },
     );
     const connection = result.repositoryOwner?.repositories;
-    if (connection === undefined) {
+    if (!connection?.nodes) {
       throw new Error("GitHub could not list repositories for this account.");
     }
 
     for (const repository of connection.nodes) {
+      if (!repository?.pushedAt) continue;
       if (Date.parse(repository.pushedAt) < cutoff) return repositories;
-      if (repository.defaultBranchRef === null) continue;
+      if (!repository.defaultBranchRef?.target) continue;
+      const key = repository.nameWithOwner.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
       repositories.push({
         fullName: repository.nameWithOwner,
         url: `https://${host}/${repository.nameWithOwner}.git`,
         revision: repository.defaultBranchRef.target.oid.toLowerCase(),
       });
     }
-    cursor = connection.pageInfo.hasNextPage
-      ? connection.pageInfo.endCursor
-      : null;
-  } while (cursor !== null);
-
-  return repositories;
+    if (!connection.pageInfo.hasNextPage) return repositories;
+    cursor = connection.pageInfo.endCursor;
+    if (!cursor || cursors.has(cursor))
+      throw new Error("GitHub returned invalid repository pagination.");
+    cursors.add(cursor);
+  }
 }
 
 function repositoryId(fullName: string): string {
@@ -395,16 +406,20 @@ export function createTerminalPrompt(output: PromptOutput): BulkScanPrompt {
                   },
                 },
               }),
-          source: (term) =>
-            options
-              .filter(({ label }) =>
-                label.toLowerCase().includes(term?.toLowerCase() ?? ""),
+          source: (term) => {
+            const query = term?.toLowerCase() ?? "";
+            return options
+              .filter(
+                ({ label, searchText }) =>
+                  label.toLowerCase().includes(query) ||
+                  searchText?.toLowerCase().includes(query),
               )
               .map(({ label, value, short }) => ({
                 name: label,
                 value,
                 ...(short === undefined ? {} : { short }),
-              })),
+              }));
+          },
         },
         context(signal),
       );

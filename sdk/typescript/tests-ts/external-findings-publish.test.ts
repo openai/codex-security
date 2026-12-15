@@ -1,3 +1,4 @@
+import * as timers from "node:timers/promises";
 import { sonarCapture } from "./support/sonar-import-fixtures.js";
 import {
   createPublicationFixture,
@@ -1119,6 +1120,7 @@ async function privateUploadFixture<
     interruptUpload: true,
     recoverUpload: false,
     status: "completed",
+    retryAfter: "0",
     sourceCheckpoint: undefined as string | undefined,
   };
   const uploads: { id: string; bytes: string }[] = [];
@@ -1128,7 +1130,10 @@ async function privateUploadFixture<
     "import_" + hash("sha256", jobs.at(-1)!.request_id).slice(0, 32);
   const receipt = (status: string) =>
     Response.json(privateJobReceipt(jobs.at(-1)!, jobId(), status), {
-      headers: { "Retry-After": "0" },
+      headers: {
+        Date: "Sat, 01 Jan 2000 00:00:00 GMT",
+        "Retry-After": inbox.retryAfter,
+      },
     });
   const fileId = "aifile_" + "a".repeat(32);
   const deps = {
@@ -1497,7 +1502,7 @@ test("an undefined optional Snyk context permits generic SDK evidence", async ()
   ).rejects.toThrow("Expected a versioned Snyk REST report context");
 });
 
-test("a Guardian supply-chain file binds its occurrence to the selected repository and ref", async () => {
+test("a Guardian supply-chain file stays bound to the approved repository and ref across a rename", async () => {
   const capture = await guardianCapture();
   const id = "09007199254740993";
   const report = {
@@ -1511,17 +1516,12 @@ test("a Guardian supply-chain file binds its occurrence to the selected reposito
     },
   };
   const f = await hostedFixture("semgrep", report, capture.sourceRepositoryUrl);
-  const row = (await f.prepareFile()).preview.findings[0]!;
+  const initial = await f.prepareFile();
+  const row = initial.preview.findings[0]!;
   expect(row.evidence.source_data?.["finding"]).toMatchObject({
     id,
     issueType: "sca",
   });
-  f.state.repositoryUrl = "https://github.com/other/project";
-  await expect(f.prepareFile()).rejects.toThrow(/repository/iu);
-  await expect(f.prepareNormalized(selectedRows(row))).rejects.toThrow(
-    /repository/iu,
-  );
-  f.state.repositoryUrl = capture.sourceRepositoryUrl;
   const missing = structuredClone(row);
   delete missing.evidence.source_data!["sourceRepositoryUrl"];
   await expect(f.prepareNormalized(selectedRows(missing))).rejects.toThrow(
@@ -1540,8 +1540,26 @@ test("a Guardian supply-chain file binds its occurrence to the selected reposito
     ),
   ).rejects.toThrow(/original Guardian finding/);
   expect(f.posts).toHaveLength(0);
-  const published = await (await f.prepareFile()).publish();
-  expect(published.verified).toBe(1);
+  await f.loseResponse(initial);
+  f.state.repositoryUrl = "https://github.com/example/renamed";
+  await expect(f.prepareNormalized(selectedRows(row))).rejects.toThrow(
+    /repository/iu,
+  );
+  await f.verifyReplay(await f.prepareFile());
+  await expect(f.prepareFile()).rejects.toThrow(/repository/iu);
+});
+
+test("Guardian rows without a report header can replay their own approved request after a rename", async () => {
+  const report = await guardianCapture();
+  const f = await hostedFixture("semgrep", report, report.sourceRepositoryUrl);
+  const rows = selectedRows(
+    ...normalizeSemgrepFindings(report, {}, "cloud").findings,
+  );
+  const prepare = () => f.prepareNormalized(rows);
+  await f.loseResponse(await prepare());
+  f.state.repositoryUrl = "https://github.com/example/renamed";
+  await f.verifyReplay(await prepare());
+  await expect(prepare()).rejects.toThrow(/repository/iu);
 });
 
 test("a saved selection with Guardian evidence cannot resume under another provider", async () => {
@@ -5334,6 +5352,26 @@ for (const [provider, report, normalize] of [
   ["snyk", snykSarif, normalizeSnykSarif],
   ["endor", endorSarif, normalizeEndorFindings],
 ] as const) {
+  test(`${provider} checks an explicit repository for unbound SARIF`, async () => {
+    const f = await fixture(report());
+    const selected = { ...options, provider };
+    expect(
+      (
+        await f.prepareFile({
+          ...selected,
+          sourceRepositoryUrl: exampleRepository,
+        })
+      ).preview.findings,
+    ).toHaveLength(1);
+    await expect(
+      f.prepareFile({ ...selected, sourceRepositoryUrl: otherRepository }),
+    ).rejects.toThrow(/match/u);
+    for (const sourceRepositoryUrl of ["", `${exampleRepository}#main`])
+      await expect(
+        f.prepareFile({ ...selected, sourceRepositoryUrl }),
+      ).rejects.toThrow(/repository/iu);
+    expect(f.posts).toHaveLength(0);
+  });
   test(`${provider} checks empty SARIF runs before a fresh submission`, async () => {
     const source = report();
     const run = {
@@ -6529,6 +6567,35 @@ test("a private dry run shows the reviewed bytes and a changed inbox needs fresh
   expect(uploads).toHaveLength(0);
   expect(f.posts).toHaveLength(0);
 });
+
+test.each([
+  ["Sat, 01 Jan 2000 00:00:12 GMT", [12_000]],
+  ["2147484", [2_147_483_647, 353]],
+  ["later", [1_000]],
+] as const)(
+  "private import polling respects Retry-After %s",
+  async (hint, expected) => {
+    const { inbox, prepareFile, polls } = await privateUploadFixture(
+      sonarReport,
+      "sonar",
+      undefined,
+      3,
+    );
+    inbox.interruptUpload = false;
+    inbox.status = "queued";
+    inbox.retryAfter = hint;
+    const prepared = await prepareFile({
+      sourceRepositoryUrl: exampleRepository,
+    });
+    const wait = timers.setTimeout;
+    using delay = spyOn(timers, "setTimeout").mockImplementation((_, value) =>
+      wait(0, value),
+    );
+    const result = await prepared.publish();
+    expect(delay.mock.calls.map(([ms]) => ms)).toEqual([...expected]);
+    expect(polls).toEqual([result.privateJob!.id]);
+  },
+);
 
 test("a private import recovers lost upload and job responses on the original versioned route", async () => {
   const { f, inbox, uploads, jobs, polls, prepareFile } =

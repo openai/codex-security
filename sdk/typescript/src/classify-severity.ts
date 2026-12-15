@@ -227,9 +227,8 @@ async function readDocuments(
   roots?: DocumentRoots,
 ): Promise<string[]> {
   const { documents } = await readKnowledgeBaseSnapshot(paths, signal, roots);
-  const contents = Object.keys(documents)
-    .sort()
-    .map((name) => documents[name]!);
+  // The snapshot is ordered. Sorting its keys would put 10 before 2.
+  const contents = Object.values(documents);
   if (contents.every((text) => !text.trim())) {
     throw new CodexSecurityError("Classification documents must not be empty.");
   }

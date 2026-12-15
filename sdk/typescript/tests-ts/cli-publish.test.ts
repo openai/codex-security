@@ -1,3 +1,4 @@
+import stringWidth from "string-width";
 import { rm, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -890,6 +891,58 @@ describe("publish scan", () => {
       stderr.text(),
     ).toBe(0);
   });
+
+  test.each([80, 40])(
+    "fits imported scans and cancels publication on picker interrupt at %d columns",
+    async (columns) => {
+      const [scanDir] = await publicationScanDirectories(1);
+      const repository = "界".repeat(60) + "tail";
+      const deps = dependencies({
+        onWorkbench: () => ({
+          scans: [
+            {
+              scanId: "scan-abc123",
+              scanDir: scanDir!,
+              targetSummary: repository,
+              findingCount: 12,
+              progress: { status: "complete" },
+            },
+          ],
+        }),
+      });
+      deps.publishPrompt = selectionPrompt(
+        async (_question, choices, presentation) => {
+          const choice = choices[0]!;
+          expect(choice.searchText).toBe(repository);
+          expect(choice.label).toContain("...abc123");
+          expect(choice.label).toContain("12 findings");
+          expect(choice.label).toContain("…");
+          for (const line of [
+            presentation!.header!,
+            ...choice.label.split("\n"),
+          ]) {
+            expect(stringWidth(line)).toBeLessThanOrEqual(columns - 2);
+          }
+          throw Object.assign(new Error("Prompt closed"), {
+            name: "ExitPromptError",
+          });
+        },
+      );
+      const publish = mock(async () => publicationResult());
+      deps.publishScan = publish;
+      const stderr = captureCli(main, "stderr", true);
+      Object.assign(stderr.stream, { columns });
+      expect(
+        await stderr.run(
+          ["publish", "scan", ...DESTINATION_OPTIONS, "--dry-run"],
+          deps,
+        ),
+        stderr.text(),
+      ).toBe(130);
+      expect(stderr.text()).toContain("Publication canceled by Ctrl-C");
+      expect(publish).not.toHaveBeenCalled();
+    },
+  );
 
   test("fits noninteractive progress without splitting graphemes", async () => {
     const rows = [

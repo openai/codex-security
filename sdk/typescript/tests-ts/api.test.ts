@@ -431,6 +431,10 @@ describe("CodexSecurity orchestration", () => {
       "rate_limited",
     ],
     ["Provider configured in config.toml returned ECONNRESET", "network_error"],
+    ["HTTP 502: getaddrinfo EAI_AGAIN", "network_error"],
+    ["HTTP 403: getaddrinfo EAI_AGAIN", "forbidden"],
+    ["connect ENETUNREACH 2001:db8::1:443", "network_error"],
+    ["read ECONNABORTED", "network_error"],
     ["Provider configured in config.toml timed out", "timeout"],
   ] as const)("classifies %s as %s", (message, expected) => {
     expect(classifyConnectionFailure(new Error(message))).toBe(expected);
@@ -440,6 +444,10 @@ describe("CodexSecurity orchestration", () => {
     ["never", undefined, "never"],
     ["on-request", "never", "never"],
     ["never", "on-request", "on-request"],
+    ["nevre", "never", "never"],
+    ["nevre", undefined, "on-request"],
+    ["never", "nevre", "on-request"],
+    [Infinity, undefined, "on-request"],
   ] as const)(
     "preserves approvals from root %s and profile %s in the thread and recipe",
     async (root, selected, expected) => {
@@ -448,13 +456,27 @@ describe("CodexSecurity orchestration", () => {
         codexOverrides["profile"] = "review";
         codexOverrides["profiles"] = { review: { approval_policy: selected } };
       }
-      await using start = captureScanStart(await scanDirectories(), {
-        codexOverrides,
-      });
-      const { thread, recipe, codex } = await start.run();
+      const dirs = await scanDirectories();
+      await using start = captureScanStart(dirs, { codexOverrides });
+      const warnings: string[] = [];
+      const onWarning = (message: string) => {
+        if (message.includes("approval_policy")) warnings.push(message);
+      };
+      await start.client.preflight(dirs.repository, { mock: true, onWarning });
+      expect(warnings).toEqual([]);
+      await start.client.preflight(dirs.repository, { onWarning });
+      const preview = warnings.splice(0);
+      const { thread, recipe, codex } = await start.run({ onWarning });
       expect(thread.approvalPolicy).toBe(expected);
       expect(codex.config?.["approval_policy"]).toBe(expected);
       expect(recipe?.["config"]).toMatchObject({ approval_policy: expected });
+      const configured = selected ?? root;
+      expect(warnings).toEqual(
+        configured === expected
+          ? []
+          : [expect.stringContaining(String(configured))],
+      );
+      expect(preview).toEqual(warnings);
     },
   );
 
@@ -576,6 +598,23 @@ describe("CodexSecurity orchestration", () => {
     });
   });
 
+  test("omits invalid or conflicting Standard thread settings", async () => {
+    const { repository } = await repositoryDirectories();
+    const key = "max_concurrent_threads_per_session";
+    const invalid: JsonObject[] = [
+      { features: { multi_agent_v2: { [key]: 0 } } },
+      { features: { multi_agent_v2: { "enabled ": false } } },
+      { "features.multi_agent_v2": { [key]: 4 } },
+      { model_providers: { custom: { name: "Custom" } }, "features ": {} },
+    ];
+    for (const codexOverrides of invalid) {
+      await using client = localClient({ codexOverrides }).client;
+      expect(await client.preflight(repository)).not.toHaveProperty(
+        "configuredParentSessionThreadLimit",
+      );
+    }
+  });
+
   test("rejects invalid settings during preflight", async () => {
     const { repository } = await repositoryDirectories();
     const invalid: [JsonObject, ScanOptions, string | RegExp][] = [
@@ -644,7 +683,11 @@ describe("CodexSecurity orchestration", () => {
     await expect(client.preflight(repository, { rubricPath })).rejects.toThrow(
       "Rubric must not be blank",
     );
-    await writeFile(rubricPath, "Require a reachable impact.");
+    await writeFile(rubricPath, Buffer.from("Café", "latin1"));
+    await expect(client.preflight(repository, { rubricPath })).rejects.toThrow(
+      "UTF-8",
+    );
+    await writeFile(rubricPath, "Caf\uFFFD");
     await expect(
       client.preflight(repository, {
         rubricPath,
@@ -661,6 +704,18 @@ describe("CodexSecurity orchestration", () => {
         }),
       ).rejects.toThrow("repository directory links");
     }
+  });
+
+  test("API key diagnostics use the configured name on case-insensitive systems", () => {
+    const environment = new Proxy(
+      { openai_api_key: "synthetic" },
+      {
+        get: (values, name) => Reflect.get(values, String(name).toLowerCase()),
+      },
+    );
+    expect(scanAuthentication(environment)).toMatchObject({
+      source: "openai_api_key",
+    });
   });
 
   test("preflights key priority, case folding and explicit stored authentication", async () => {
@@ -681,7 +736,7 @@ describe("CodexSecurity orchestration", () => {
       verified: false,
     };
     const preview = await client.preflight(repository);
-    expect(preview.authentication).toEqual(key("OPENAI_API_KEY"));
+    expect(preview.authentication).toEqual(key("openai_api_key"));
     expect(JSON.stringify(preview)).not.toContain("synthetic-");
     expect(
       (await client.preflight(repository, { auth: "chatgpt" })).authentication,
@@ -689,7 +744,7 @@ describe("CodexSecurity orchestration", () => {
     environment.openai_api_key = " ";
     expect(
       (await client.preflight(repository, { auth: "api-key" })).authentication,
-    ).toEqual(key("CODEX_API_KEY"));
+    ).toEqual(key("Codex_Api_Key"));
     environment.Codex_Api_Key = "";
     expect((await client.preflight(repository)).authentication).toEqual(stored);
     for (const operation of ["preflight", "run"] as const)
@@ -7643,15 +7698,41 @@ if __name__ == "__main__":
     };
     const postScanPrompt = "Summarize the failure.";
 
+    test("a final usage refresh can stop a retry after a turn failure", async () => {
+      using f = await budgetFixture();
+      let input = 0;
+      const { createCodex } = captureCodexTurn(async function* () {
+        yield thread;
+        input = 2000;
+        throw new Error("Turn failed");
+      });
+      await using client = TestClient.withDependencies({
+        ...f.dependencies,
+        createCodex,
+        runWorkbench: recordingWorkbench(f.commands, () =>
+          measuredScanUsage(input, 0, 0),
+        ),
+      });
+      await expect(
+        client.run(f.repository, { maxCostUsd }),
+      ).rejects.toBeInstanceOf(ScanCostLimitExceededError);
+    });
+
     test("records the overrun with the measured cost and skips the requested follow-up", async () => {
       using f = await overrun();
       const onCost = mock();
-      await using client = TestClient.withDependencies(f.dependencies);
+      const onTelemetry = mock();
+      await using client = TestClient.withDependencies({
+        ...f.dependencies,
+        createOperationTelemetry: (options) =>
+          new OperationTelemetry({ ...options, directory: f.root }),
+      });
       const scan = client.run(f.repository, {
         maxCostUsd,
         maxTimeMinutes: 5,
         postScanPrompt,
         onCost,
+        onTelemetry,
       });
       await expect(scan).rejects.toMatchObject({
         name: ScanCostLimitExceededError.name,
@@ -7661,6 +7742,10 @@ if __name__ == "__main__":
       });
       expect(f.events).toHaveBeenCalledTimes(1);
       expect(onCost.mock.lastCall?.[0]).toMatchObject(cost);
+      expect(onTelemetry.mock.lastCall?.[0]).toMatchObject({
+        outcome: "failed",
+        failureCategory: "budget",
+      });
       expect(costReceipt(f.commands, "fail-scan")).toMatchObject({
         cost,
         usage,
@@ -7680,7 +7765,8 @@ if __name__ == "__main__":
         const missingWorker = outcome === "missing worker";
         const completed = outcome === "completed" || missingWorker;
         using f = await overrun(missingWorker);
-        const warnings: string[] = [];
+        const drift = "Synthetic target change";
+        const onWarning = mock();
         const statuses: string[] = [];
         const lifecycle = {
           scanId: "scan_example_001",
@@ -7739,9 +7825,10 @@ if __name__ == "__main__":
             return {
               scan: {
                 lifecycle: terminal,
-                warnings: [message],
+                warnings: missingWorker ? [] : [message, drift],
                 ...(completed ? { usage: { completion } } : {}),
               },
+              targetWarnings: missingWorker ? [] : [drift],
             };
           },
         });
@@ -7750,7 +7837,7 @@ if __name__ == "__main__":
           maxCostUsd,
           postScanPrompt,
           onLifecycle: (value) => statuses.push(value.status),
-          onWarning: (warning) => warnings.push(warning),
+          onWarning,
         });
         if (completed) {
           const result = await scan;
@@ -7758,7 +7845,10 @@ if __name__ == "__main__":
           expect(result.findings.findings).toHaveLength(1);
           if (missingWorker) expect(result.cost).toBeNull();
           else expect(result.cost).toMatchObject(cost);
-          expect(warnings).toEqual([expect.stringMatching(overrunMessage)]);
+          expect(onWarning.mock.calls).toEqual([
+            [expect.stringMatching(overrunMessage), undefined],
+            ...(missingWorker ? [] : [[drift, { kind: "target_changed" }]]),
+          ]);
           const finalize = f.commands.find(
             (args) => args[0] === "finalize-scan-usage",
           )!;
@@ -8535,7 +8625,7 @@ if __name__ == "__main__":
     const paths = [
       "src, v2.ts",
       `${policyDirectory}/entry.ts`,
-      ...(windows ? [] : [`audit${injected}.ts`]),
+      ...(windows ? [] : [`audit${injected.trimStart()}.ts`]),
       ...Array.from(
         { length: 1024 },
         (_, i) =>
@@ -8550,6 +8640,8 @@ if __name__ == "__main__":
       join(repository, policyDirectory, "SECURITY.md"),
       "Report verified risks",
     );
+    const state = join(root, "state");
+    await mkdir(join(state, "codex-home"), { recursive: true, mode: 0o700 });
     await mkdir(codexHome);
     await mkdir(scanDir, { mode: 0o700 });
     await Promise.all(
@@ -8578,6 +8670,7 @@ if __name__ == "__main__":
       },
       {
         ...scanRuntimeDependencies(codexHome, scanDir),
+        environment: { CODEX_SECURITY_STATE_DIR: state },
         prepareRuntime: runtimePreparer(codexHome, () => ({
           environment: { PATH: process.env["PATH"] ?? "" },
         })),
@@ -9331,6 +9424,9 @@ if __name__ == "__main__":
           },
         },
       );
+      const { configuredParentSessionThreadLimit: limit } =
+        await client.preflight(repository, { mode });
+      expect(limit).toBe(mode === "standard" ? 4 : undefined);
       const postScanPrompt = "Summarize the scan.";
       const result = await client.run(repository, { mode, postScanPrompt });
       expect(result.threadId).toBe(thread);
