@@ -2121,6 +2121,39 @@ def test_changed_target_blocks_quota_resume_and_still_allows_cancel(tmp_path, fl
     assert deep.read()["status"] == "canceled"
 
 
+@pytest.mark.cross_platform
+@pytest.mark.parametrize("flag", ["assume-unchanged", "skip-worktree"])
+def test_quota_resume_compares_hidden_files_with_the_scanned_contents(tmp_path, flag):
+    target = tmp_path / "target"
+    initialize_git_repository(target)
+    source = target / "README.md"
+    indexed = source.read_bytes()
+    git_in(target, "update-index", f"--{flag}", source.name)
+    source.write_bytes(b"scanned")
+    deep = start_target_scan(tmp_path)
+    generation = deep.claim()["deepScan"]["coordinatorGeneration"]
+    deep.dispatch_discovery_worker("accepted", coordinator_generation=generation)
+    paused = deep.pause_for_quota(generation=generation)
+    source.write_bytes(indexed)
+    reject("contents changed", deep.resume)
+    git_in(target, "update-index", f"--no-{flag}", source.name)
+    reject("contents changed", deep.resume)
+    assert deep.read() == paused
+    git_in(target, "update-index", f"--{flag}", source.name)
+    source.write_bytes(b"scanned")
+    assert deep.resume()["deepScan"]["completionSequence"] == 1
+
+
+def test_legacy_git_pause_cannot_prove_that_hidden_files_were_unchanged(tmp_path):
+    initialize_git_repository(tmp_path / "target")
+    deep = start_target_scan(tmp_path)
+    paused = deep.pause_for_quota()
+    with deep.db() as db:
+        db.execute("UPDATE scans SET source_scopes_json = '{}' WHERE id = ?", (deep.id,))
+    reject("Start a new scan", deep.resume)
+    assert deep.read() == paused
+
+
 @pytest.mark.parametrize("during_wait", ["new_pause", "edit"])
 def test_quota_resume_rechecks_after_waiting_for_completion_lock(
     tmp_path, monkeypatch, workbench_api, during_wait

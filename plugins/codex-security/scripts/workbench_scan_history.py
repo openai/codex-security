@@ -30,7 +30,6 @@ from workbench_constants import ARTIFACTS, FINDINGS_PAGE_MAX, PRIMARY_FINDING_LO
 from workbench_scan_usage import stored_scan_cost_fields
 from workbench_source_scopes import public_scan_recipe
 from workbench_target import (
-    require_no_hidden_changes,
     require_remediation_target,
     require_scan_target_identity,
     verified_windows_checkout,
@@ -157,8 +156,6 @@ def require_resume_target(scan: sqlite3.Row) -> Path:
                 raise SystemExit(
                     "Cannot resume: the original checkout revision or contents changed."
                 )
-            if current[0] != "unversioned":
-                require_no_hidden_changes(repository)
     except OSError as exc:
         if windows:
             raise SystemExit(f"Cannot verify the original Windows checkout: {exc}") from exc

@@ -88,6 +88,9 @@ def test_working_tree_uses_base_source_below_a_replaced_directory(tmp_path: Path
         parent.symlink_to(outside, target_is_directory=True)
 
     reader = load_script("workbench_target")
+    before = reader.worktree_content_digest(target)
+    (outside / "source.py").write_bytes(b"\0other bytes")
+    assert reader.worktree_content_digest(target) == before
     diff = {"kind": "working_tree", "baseRevision": base, "headRevision": head}
     assert reader.candidate_source_lines(target, diff, [], [name]) == {
         name: {"path": name, "lineCount": 2}

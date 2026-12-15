@@ -772,6 +772,15 @@ def begin_deep_scan_for_scan(
         if args.scan_id and resumable_interruption(existing["status"], scan):
             with dependencies().scan_completion_lock(scan_id):
                 # Check after waiting for this scan, before taking SQLite's writer lock.
+                # An older snapshot cannot prove that hidden edits were absent,
+                # even if the caller has since cleared every Git index flag.
+                if scan["target_revision"] != "unversioned" and not json.loads(
+                    scan["source_scopes_json"] or "{}"
+                ).get("snapshotIncludesHiddenPaths"):
+                    raise SystemExit(
+                        "Cannot resume: the original snapshot did not cover hidden files. "
+                        "Start a new scan."
+                    )
                 require_resume_target(scan)
                 return claim_deep_scan_coordinator_locked(
                     connection, args, scan_id, resume=existing["coordinator_generation"]

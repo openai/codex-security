@@ -277,6 +277,8 @@ def capture_source_scopes(
         if local:
             # HEAD cannot represent the uncommitted bytes reviewed by a working-tree scan.
             return result
+    if snapshot is not None and revision != "unversioned":
+        result["snapshotIncludesHiddenPaths"] = True
     if revision == "unversioned" or (
         snapshot is not None and snapshot != clean_worktree_content_digest()
     ):

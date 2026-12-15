@@ -51,6 +51,7 @@ def test_scan_warning_checks_hidden_edits_without_changing_index(tmp_path: Path,
     visible.write_text("original\n")
     git_in(target, "add", ".")
     git_in(target, "commit", "-qm", "Add scoped sources")
+    git_in(target, "update-index", f"--{flag}", source.name)
     visible.write_text("existing worktree edit\n")
     scan = {
         "target_path": str(target.resolve()),
@@ -60,7 +61,6 @@ def test_scan_warning_checks_hidden_edits_without_changing_index(tmp_path: Path,
         "diff_target_kind": None,
     }
     git_in(repository, "config", "core.ignoreStat", "true")
-    git_in(target, "update-index", f"--{flag}", source.name)
     # A hidden edit outside the selected directory does not affect this scan.
     git_in(repository, "update-index", f"--{flag}", "README.md")
     (repository / "README.md").write_text("out of scope\n")
@@ -68,7 +68,7 @@ def test_scan_warning_checks_hidden_edits_without_changing_index(tmp_path: Path,
     assert workbench_target.scan_target_warning(scan) is None
     source.write_text("modified\n")
     warning = workbench_target.scan_target_warning(scan)
-    assert warning is not None and "skip-worktree changed" in warning
+    assert warning is not None and "contents changed" in warning
     assert workbench_target.git_bytes(target, "ls-files", "-v", "-z") == before
 
 
