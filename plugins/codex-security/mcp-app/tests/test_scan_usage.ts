@@ -261,7 +261,7 @@ test(
     assert.equal(gap.coverage, "partial");
     assert.equal(gap.missingThreadCount, 1);
     assert.deepEqual(gap.coverageScope, [
-      ...complete.coverageScope,
+      ...completeRollout.coverageScope,
       "worker-receipts",
     ]);
     await unlink(parent);
