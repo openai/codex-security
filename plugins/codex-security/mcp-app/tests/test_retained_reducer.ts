@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { hash } from "node:crypto";
-import { readFile, utimes } from "node:fs/promises";
+import { readFile, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { mergeSavedResults } from "./support/saved-results.ts";
@@ -182,11 +182,15 @@ for (const archived of [false, true]) {
       const destination = join(output, "result.json");
       await writePrivateFile(destination, bytes);
       if (canceled) {
-        await writePrivateFile(join(dir, "result.json"), "{interrupted");
-        await writePrivateFile(
-          join(output, "checkpoints", hash("sha256", bytes) + ".json"),
-          bytes,
-        );
+        const checkpoint = (dir: string, data: string | Buffer) =>
+          join(dir, "checkpoints", hash("sha256", data) + ".json");
+        const broken = "{interrupted";
+        await writePrivateFile(join(dir, "result.json"), broken);
+        for (const attempt of [dir, output])
+          await writePrivateFile(checkpoint(attempt, broken), broken);
+        const bad = Buffer.from([0xff]);
+        await writeFile(checkpoint(output, bad), bad, { mode: 0o600 });
+        await writePrivateFile(checkpoint(output, bytes), bytes);
       }
       return destination;
     };
