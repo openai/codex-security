@@ -1,7 +1,8 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn } from "node:child_process";
 import { constants, promises as fs } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
+import { killProcessTree } from "./helpers/kill-process-tree.ts";
 import {
   configuredExecutableValue,
   isExecutableFile,
@@ -134,38 +135,6 @@ export function missingPythonHelperMessage(
   return `${error instanceof Error ? error.message : String(error)}\n${MISSING_PYTHON_HELPER_MESSAGE}`;
 }
 
-/** A target probe can be waiting on Git when discovery is canceled. */
-function killPythonProcessTree(child: ChildProcess): void {
-  if (
-    child.pid === undefined ||
-    child.exitCode !== null ||
-    child.signalCode !== null
-  )
-    return;
-  if (process.platform === "win32") {
-    const command = path.win32.join(
-      process.env.SystemRoot || "C:\\Windows",
-      "System32",
-      "taskkill.exe",
-    );
-    const killer = spawn(command, ["/PID", String(child.pid), "/T", "/F"], {
-      stdio: "ignore",
-      windowsHide: true,
-    });
-    killer.unref();
-    killer.once("error", () => child.kill("SIGKILL"));
-    killer.once("exit", (code) => {
-      if (code !== 0) child.kill("SIGKILL");
-    });
-  } else {
-    try {
-      process.kill(-child.pid, "SIGKILL");
-    } catch {
-      child.kill("SIGKILL");
-    }
-  }
-}
-
 /** Run an existing Python helper with in-memory input and preserve its output. */
 export function runPythonWithInput(
   python: string,
@@ -191,7 +160,7 @@ export function runPythonWithInput(
       .on("data", (chunk: string) => errors.push(chunk));
     let inputError: Error | undefined;
     const cancel = () => {
-      killPythonProcessTree(child);
+      killProcessTree(child);
       // A killed helper can remain in a kernel filesystem call until its mount responds.
       child.stdin.destroy();
       child.stdout.destroy();

@@ -51,6 +51,22 @@ def test_nested_read_failure_is_preserved_unless_another_selection_has_content(
     check_targets(root, ["empty", "sibling.py"], ["sibling.py"])
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX named pipe fixture")
+@pytest.mark.parametrize("tracked", [False, True])
+def test_pipe_replacing_source_does_not_start_review(tmp_path, tracked):
+    source = tmp_path / "source"
+    source.touch()
+    if tracked:
+        git(tmp_path, "init", "-q")
+        git(tmp_path, "add", "source")
+    source.unlink()
+    os.mkfifo(source)
+    with pytest.raises(ValueError, match="target is empty"):
+        check_targets(tmp_path, ["."], [])
+    (tmp_path / "sibling.py").touch()
+    check_targets(tmp_path, ["."], [])
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX directory symlink fixture")
 def test_link_to_empty_directory_counts_as_target_content(tmp_path):
     root = tmp_path / "target"

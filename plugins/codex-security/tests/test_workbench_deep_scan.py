@@ -124,22 +124,19 @@ def complete_target_scan(state, run):
 
 
 @pytest.mark.cross_platform
-def test_target_admission_stops_at_the_first_non_directory_entry(
+def test_target_admission_stops_at_the_first_reviewable_entry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     admission = load_script("check_deep_scan_target")
     events = []
 
-    class FileEntry:
-        name = "source.py"
-
-        def is_dir(self, *, follow_symlinks):
-            assert not follow_symlinks
-            return False
+    (tmp_path / "source.py").touch()
+    with os.scandir(tmp_path) as directory:
+        source = next(directory)
 
     def entries():
         events.append("read")
-        yield FileEntry()
+        yield source
         pytest.fail("admission read a second directory entry")
 
     @contextmanager

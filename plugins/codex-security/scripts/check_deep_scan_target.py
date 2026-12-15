@@ -15,7 +15,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from snapshot_sqlite import readonly_sqlite_uri
 from workbench_schema import migration_target_paths, recorded_git_checkout_roots
-from workbench_target import SOURCE_METADATA_DIRECTORIES, git_directory_paths, scoped_git_discovery
+from workbench_target import (
+    SOURCE_METADATA_DIRECTORIES,
+    _is_directory_link,
+    git_directory_paths,
+    scoped_git_discovery,
+)
 
 
 def check_selected_targets(
@@ -49,7 +54,7 @@ def check_selected_targets(
             target /= part
             info = target.lstat()
             mode = info.st_mode
-            if stat.S_ISLNK(mode) or getattr(info, "st_reparse_tag", 0) & 0x20000000:
+            if _is_directory_link(info):
                 raise ValueError(f"Requested scope must not contain symbolic links: {target}")
         if not target.resolve(strict=True).is_relative_to(root):
             raise ValueError(f"Scope must be inside repo: {target}")
@@ -61,13 +66,14 @@ def check_selected_targets(
         return target, regular
 
     # Every selection must be valid, even when another file or directory is usable.
-    selected = []
-    for selection in selections:
-        target, _ = check_path(selection)
-        if not excluded(target):
-            selected.append(selection)
-    if not files.isdisjoint(selected):
-        return
+    selected = [check_path(selection) for selection in selections]
+    directories = []
+    for target, regular in selected:
+        if excluded(target):
+            continue
+        if regular:
+            return
+        directories.append(target)
 
     failure = None
 
@@ -76,31 +82,28 @@ def check_selected_targets(
         if failure is None:
             failure = exc
 
-    def has_content(selection: str) -> bool:
-        target, regular = check_path(selection)
-        if regular:
-            return True
+    def entry_kind(path: Path) -> str | None:
+        if excluded(path):
+            return None
+        try:
+            info = path.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError as exc:
+            record_error(exc)
+            return None
+        # Snapshots include links themselves, but never sockets or pipes.
+        if stat.S_ISREG(info.st_mode) or _is_directory_link(info):
+            return "source"
+        return "directory" if stat.S_ISDIR(info.st_mode) else None
+
+    def has_content(target: Path) -> bool:
         paths = git_directory_paths(target, onerror=record_error)
         if paths is not None:
-            for path in paths:
-                if excluded(path):
-                    continue
-                try:
-                    info = path.lstat()
-                except (FileNotFoundError, NotADirectoryError):
-                    continue
-                except OSError as exc:
-                    record_error(exc)
-                    continue
-                if (
-                    not stat.S_ISDIR(info.st_mode)
-                    or getattr(info, "st_reparse_tag", 0) & 0x20000000
-                ):
-                    return True
-            return False
+            return any(entry_kind(path) == "source" for path in paths)
 
         # Unlike os.walk, scandir can stop before reading the rest of a large directory.
-        pending = [selection]
+        pending = [str(target.relative_to(root))]
         while pending:
             current = pending.pop()
             try:
@@ -109,26 +112,21 @@ def check_selected_targets(
                     return True
                 with os.scandir(target) as entries:
                     for entry in entries:
-                        if entry.name in SOURCE_METADATA_DIRECTORIES or (
-                            omitted and excluded(target / entry.name)
-                        ):
+                        if entry.name in SOURCE_METADATA_DIRECTORIES:
                             continue
-                        if not entry.is_dir(follow_symlinks=False):
+                        path = Path(entry.path)
+                        kind = entry_kind(path)
+                        if kind == "source":
                             return True
-                        # Preserve link entries as content without traversing their targets.
-                        if (
-                            getattr(entry.stat(follow_symlinks=False), "st_reparse_tag", 0)
-                            & 0x20000000
-                        ):
-                            return True
-                        pending.append(str(Path(entry.path).relative_to(root)))
+                        if kind == "directory":
+                            pending.append(str(path.relative_to(root)))
             except OSError as exc:
                 record_error(exc)
         return False
 
-    for selection in selected:
+    for target in directories:
         try:
-            if has_content(selection):
+            if has_content(target):
                 return
         except OSError as exc:
             record_error(exc)

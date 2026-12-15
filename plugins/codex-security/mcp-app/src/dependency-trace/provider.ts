@@ -25,6 +25,7 @@ import {
   resolve,
   sep,
 } from "node:path";
+import { killProcessTree } from "../helpers/kill-process-tree.ts";
 import { decodeUtf8 } from "../helpers/utf8.ts";
 import {
   isWithin,
@@ -147,30 +148,10 @@ async function invoke(
   });
   let stopping = false;
   function stop() {
-    if (stopping || child.pid === undefined) return;
+    if (stopping) return;
     stopping = true;
     // Some OpenGrep installations launch a separate native engine process.
-    if (windows) {
-      const taskkill = join(
-        process.env.SystemRoot || "C:\\Windows",
-        "System32",
-        "taskkill.exe",
-      );
-      const killer = spawn(taskkill, ["/T", "/F", "/PID", String(child.pid)], {
-        stdio: "ignore",
-        windowsHide: true,
-      });
-      killer.once("error", () => child.kill());
-      killer.once("close", (code) => {
-        if (code !== 0) child.kill();
-      });
-    } else {
-      try {
-        process.kill(-child.pid, "SIGKILL");
-      } catch {
-        child.kill("SIGKILL");
-      }
-    }
+    killProcessTree(child);
   }
   const output: Buffer[] = [],
     errors: Buffer[] = [];
