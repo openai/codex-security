@@ -1439,20 +1439,23 @@ Repeat `--codex KEY=VALUE` for supported native settings. For example,
 Command Prompt, and PowerShell. Repeated or conflicting keys are rejected,
 including a `--model` or `--effort` flag plus its native equivalent.
 
-Save a Codex profile in `$CODEX_HOME/review.config.toml` (default `~/.codex/review.config.toml`).
+To select a Codex file profile, put its settings in
+`$CODEX_HOME/review.config.toml` (or `~/.codex/review.config.toml` when
+`CODEX_HOME` is unset), then run:
 
 ```bash
 npx @openai/codex-security scan . --codex "profile='review'" --dry-run --json
 ```
 
 Check `modelProvider`, `model` and `authentication.source` before removing `--dry-run`.
-A missing file can silently select the default provider, even with `--auth api-key`.
+A missing profile can silently select the default provider even with `--auth api-key`.
 
-Use `codexOverrides: { profile: "review" }` in the SDK or `codex.profile: review`
-in project config. Include top-level Codex settings and custom provider tables
-in the file. Scan options override profile settings, which override defaults.
-Paths such as `model_instructions_file` resolve relative to the profile directory.
-Saved launches reload the profile. Inline `profiles` tables still work.
+In the SDK, set `codexOverrides: { profile: "review" }`. In a project config,
+set `codex.profile: review`. The profile file uses top-level Codex TOML keys.
+Its settings override scanner defaults. Explicit scan settings take precedence.
+Relative file paths, including `model_instructions_file`, resolve from the
+profile directory. Saved launches retain the profile name and reload its settings.
+Include custom provider definitions for the isolated Codex home. Inline `profiles` tables still work.
 
 For API Route, set `API_ROUTE_API_KEY` in the scan environment and put the
 following settings in `review.config.toml`. Replace `<model-id>` with a model
