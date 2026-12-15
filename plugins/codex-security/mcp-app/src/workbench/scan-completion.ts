@@ -11,6 +11,7 @@ import {
   RecoverableContractError,
   writePreparedScanFinalization,
 } from "../scan-finalization";
+import { isReportable } from "../scan-report";
 import {
   completionScan,
   expectedCoverageMode,
@@ -384,7 +385,14 @@ async function completeLocked(
       db.prepare(
         `UPDATE scan_progress SET reportable_findings_count=?,phase_items_total=?,phase_items_completed=?,
         phase_progress_unit='report_artifacts',scope_file_count=COALESCE(?,scope_file_count),updated_at=? WHERE scan_id=?`,
-      ).run(prepared.findings.findings.length, total, total, count, when, id);
+      ).run(
+        prepared.findings.findings.filter(isReportable).length,
+        total,
+        total,
+        count,
+        when,
+        id,
+      );
       db.prepare(
         `UPDATE scans SET status='complete',phase='reporting',completed_at=?,updated_at=?,log_completed_at=?,
         seal_manifest_digest=?,cost_json=?,completion_warnings_json=?,finalized_review_json=COALESCE(?,finalized_review_json),

@@ -21,10 +21,9 @@ const { completionCommand } = (await importSource(
 )) as typeof import("../src/workbench/scan-completion");
 const linux = { skip: process.platform !== "linux" };
 
-test(
-  "prepare preserves a scoped parent, then completion indexes once and refuses a changed seal",
-  linux,
-  async (t) => {
+for (const reportable of [0, 1]) {
+  const name = `scoped completion indexes all findings once and reports ${reportable}`;
+  test(name, linux, async (t) => {
     const {
       targetPath: repository,
       state,
@@ -60,6 +59,10 @@ test(
       ),
     );
     findings[0].locations[0].path = "fixture.py";
+    const info = structuredClone(findings[0]);
+    info.identity.anchor = "informational";
+    info.severity.level = "informational";
+    findings.splice(reportable, 1, info);
     const manifest = join(scanDir, "scan-manifest.json");
     await writeFile(
       join(scanDir, "findings.json"),
@@ -126,7 +129,12 @@ test(
     });
     assert.ok("scan" in completed);
     assert.equal(completed.scan.progress.status, "complete");
-    assert.equal(completed.scan.findings.length, 1);
+    assert.equal(completed.scan.findings.length, 1 + reportable);
+    assert.partialDeepStrictEqual(completed.scan.progress, {
+      candidates: { reportable },
+    });
+    const report = await readFile(join(scanDir, "report.md"), "utf8");
+    assert.ok(report.includes(`| Reportable findings | ${reportable} |`));
     assert.equal(
       db
         .prepare("SELECT completed_scope_file_count FROM scans WHERE id=?")
@@ -137,8 +145,8 @@ test(
     assert.deepEqual(completed, await command("complete-scan", { scanId }));
     await writeFile(manifest, Buffer.concat([sealed, Buffer.from(" ")]));
     await assert.rejects(native("complete-scan"), /changed after completion/);
-  },
-);
+  });
+}
 
 test(
   "budget exhaustion binds terminal discovery and refuses out-of-scope ledger locations",
