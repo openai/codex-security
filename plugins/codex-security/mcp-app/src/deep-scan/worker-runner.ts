@@ -523,7 +523,9 @@ export class DeepScanWorkerRunner {
     const { reason } = this.options.signal;
     const resumable =
       shouldPauseForUsageLimit(this.options.run, reason) ||
-      reason === "mcp_transport_closed";
+      reason === "mcp_transport_closed" ||
+      reason === "cli_interrupted" ||
+      reason === "cli_engine_closed";
     return this.options.store.updateWorker({
       ...worker,
       status: "canceled",
