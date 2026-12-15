@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
+import { sharedReason } from "./finding-relations";
 import { severityOrder } from "./finding-index";
 import {
   confirmedAliases,
@@ -78,8 +79,6 @@ type Group = {
 };
 const fixed = (row: Occurrence) =>
   row.status === "closed" && row.reason === "already_fixed";
-const stable =
-  "The findings share a stable identity or a previously confirmed link.";
 
 export function comparisonResult(
   database: DatabaseSync,
@@ -102,17 +101,16 @@ export function comparisonResult(
       groups.set(id, { before: [], after: [], reasons: new Set() });
     return groups.get(id)!;
   }
-  const matches = cached?.matches ?? [];
-  for (const match of matches)
-    group(previous.get(match.beforeOccurrenceIds[0])!).reasons.add(
-      match.reason,
-    );
   const uncertain = new Map<string, string>();
   for (const side of ["before", "after"] as const) {
     const rows = side === "before" ? previous : current;
-    const order = new Set(
-      matches.flatMap((match) => match[`${side}OccurrenceIds`]),
-    );
+    // Matched rows lead each group in saved order, followed by other occurrences.
+    const order = new Set<string>();
+    for (const match of cached?.matches ?? []) {
+      const ids = match[`${side}OccurrenceIds`];
+      if (side === "before") group(rows.get(ids[0])!).reasons.add(match.reason);
+      for (const id of ids) order.add(id);
+    }
     for (const id of rows.keys()) order.add(id);
     for (const id of order) {
       const row = rows.get(id)!;
@@ -151,7 +149,7 @@ export function comparisonResult(
         before.some(fixed) && after.some((row) => row.status === "open")
           ? "reopened"
           : "persisting";
-      item.matchReason = reasons.size ? [...reasons].join(" ") : stable;
+      item.matchReason = reasons.size ? [...reasons].join(" ") : sharedReason;
     } else if (ambiguous) {
       status = "unknown";
       item.reason = uncertain.get(ambiguous.id);
