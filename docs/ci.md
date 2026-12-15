@@ -1,6 +1,11 @@
 # How this repository tests pull requests
 
-To scan your own repository in CI, follow the [GitHub Action guide](../github-action/README.md). For contributions to Codex Security, [`node-ci`](../.github/workflows/node-ci.yml) selects jobs from the complete PR diff. Static checks and the final `ci` gate run on every path. The [selection rules](../.github/scripts/select-ci-checks.mjs) define the individual paths and matrices.
+This guide covers CI for contributions to Codex Security. For scans in your own
+pipeline, see the [GitHub Action guide](../github-action/README.md). The
+[`node-ci`](../.github/workflows/node-ci.yml) workflow selects jobs from the full
+pull request diff. Static checks and the final `ci` gate always run; the
+[selection rules](../.github/scripts/select-ci-checks.mjs) determine which other
+jobs and version matrices run.
 
 ## Which checks run
 
@@ -23,10 +28,11 @@ The two Linux MCP jobs split the same test files as local MCP testing. Each star
 
 Every push to `main`, nightly run, manual `node-ci` dispatch, and pull-request
 retarget runs the complete version matrices. Release automation still requires
-successful CI for the exact main commit before publication. Title and body edits
-leave source CI running. On an edit, CI checks the source result for the same
-pull request, base, head and test merge. It waits for a running source check and
-reports a verified result, including static checks, through the required checks.
+successful CI for the exact main commit before publication. Editing a title or
+body leaves source CI running. CI checks that the source result matches the pull
+request, base, head, and test merge, waits if that check is still running, and
+reports the verified source result, including static-check results, through the
+required checks.
 
 In a GitHub stack, the run title names the stack's destination branch. Each PR
 above the bottom one targets the preceding branch, but GitHub builds its test
@@ -56,9 +62,9 @@ job can be skipped. Static checks are always required. The separate `test-qualit
 workflow runs weekly property and mutation tests. Dispatch it to compare full SDK
 shard layouts.
 
-The required GitHub Actions checks on `main` are `ci` and `Validate PR Title`.
-The title check runs on pull request edits. To diagnose a failed `ci`, open
-the selected job named in the gate output.
+The required GitHub Actions checks on `main` are `ci` and `Validate PR Title`;
+the title check also runs on pull request edits. If `ci` fails, open the selected
+job named in the gate output.
 
 ## Diagnostics and local checks
 
@@ -81,7 +87,7 @@ score. Ordinary report upload failures do not replace the test result.
 Only the same pull request can reuse caches saved on `refs/pull/<number>/merge`.
 After the PR merges into `main`, a maintenance job deletes those caches.
 
-When measuring CI changes, separate time to required-green from summed job
-execution time, prerequisite waits, runner scheduling, approval waits, and
-manual retry delays. Compare matching revisions and test configurations, and
-record failures as well as successful runs.
+Measure time until required checks pass separately from summed job execution
+time, prerequisite waits, runner scheduling, approval waits, and manual retry
+delays. Compare matching revisions and test configurations, including failed
+runs.
