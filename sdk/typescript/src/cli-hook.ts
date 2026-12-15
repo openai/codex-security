@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import { randomUUID } from "node:crypto";
 import { constants, realpathSync } from "node:fs";
 import {
@@ -5,6 +6,7 @@ import {
   lstat,
   mkdir,
   open,
+  realpath,
   rename,
   rm,
   writeFile,
@@ -25,11 +27,63 @@ import {
   type FailureSeverity,
 } from "./scan-settings.js";
 import {
+  nullIfMissingPath,
+  readGitPointer,
   readTrustedGit,
+  resolveTargetPath,
   trustedGitCommand,
   UNSUPPORTED_GIT_ENVIRONMENT,
 } from "./targets.js";
-import { isWithin } from "./trusted-executable.js";
+import { isWithin, type TrustedExecutable } from "./trusted-executable.js";
+
+async function sharesGitDirectory(
+  git: TrustedExecutable,
+  common: string,
+  dir: string,
+  environment: NodeJS.ProcessEnv,
+) {
+  const enclosing = await localGitProtectionRoots(dir, environment);
+  if (enclosing.some((path) => relative(common, path) === "")) return true;
+
+  // Moving a checkout leaves its original name in .git/worktrees. If the
+  // pointer cannot be decoded as UTF-8, let Git follow it using native bytes.
+  for (const root of enclosing) {
+    if (!isWithin(root, dir)) continue;
+    const marker = join(root, ".git");
+    if (!(await lstat(marker).catch(nullIfMissingPath))?.isFile()) continue;
+    const pointer = await readGitPointer(marker, undefined, "latin1");
+    if (
+      !pointer.startsWith("gitdir: ") ||
+      isUtf8(Buffer.from(pointer, "latin1"))
+    )
+      continue;
+    const storage = await readTrustedGit(git, root, [
+      "--git-dir=.git",
+      "rev-parse",
+      "--path-format=absolute",
+      "--git-common-dir",
+    ]);
+    if (relative(common, await canonicalConfigPath(storage)) === "")
+      return true;
+  }
+  return false;
+}
+
+async function configuredPrimary(git: TrustedExecutable, common: string) {
+  // A primary checkout can have no .git marker. Read its own config.worktree
+  // from the common directory without requiring that checkout to be mounted.
+  const primary = await readTrustedGit(git, common, [
+    "--git-dir=.",
+    "--work-tree=.",
+    "config",
+    "--default",
+    "",
+    "--get",
+    "core.worktree",
+  ]);
+  if (!primary) return null;
+  return realpath(resolveTargetPath(primary, common)).catch(nullIfMissingPath);
+}
 
 export async function installPreCommitHook(
   target: string,
@@ -49,22 +103,27 @@ export async function installPreCommitHook(
   );
   const git = await trustedGitCommand(repository, true, environment, roots);
   const runtime = realpathSync(process.execPath);
-  const launcher = realpathSync(
-    join(dirname(cli), `cli-pre-commit${extname(cli)}`),
-  );
+  const sibling = join(dirname(cli), `cli-pre-commit${extname(cli)}`);
+  const launcher = realpathSync(sibling);
   const gitPath = async (...args: string[]) => {
     const command = ["rev-parse", "--path-format=absolute", ...args];
     return canonicalConfigPath(await readTrustedGit(git, repository, command));
   };
-  const root = await gitPath("--show-toplevel");
   const common = await gitPath("--git-common-dir");
-  // A branch switch or worktree removal can replace the pinned executable even
-  // with separate hooks. Git's worktree list can omit a separate primary checkout.
+  const primary = await configuredPrimary(git, common);
+
+  // A bare repository can supply the shared hook without having a toplevel.
+  const bare = await readTrustedGit(git, repository, [
+    "rev-parse",
+    "--is-bare-repository",
+  ]);
+  const selected = bare === "true" ? null : await gitPath("--show-toplevel");
+
   for (const dir of new Set([runtime, cli, launcher].map(dirname))) {
-    const enclosing = await localGitProtectionRoots(dir, environment);
     if (
-      isWithin(root, dir) ||
-      enclosing.some((path) => relative(common, path) === "")
+      (selected && isWithin(selected, dir)) ||
+      (primary && isWithin(primary, dir)) ||
+      (await sharesGitDirectory(git, common, dir, environment))
     )
       throw new Error(
         "Install the CLI and runtime outside all worktrees of this repository.",
@@ -74,13 +133,20 @@ export async function installPreCommitHook(
   // Git uses a POSIX shell for hooks on every platform.
   const quote = (path: string) => `'${path.replaceAll("'", `'"'"'`)}'`;
   const command = (path: string) => `${quote(runtime)} ${quote(path)}`;
-  await installManagedHook(hook, command(launcher), command(cli), threshold);
+  await installManagedHook(
+    hook,
+    command(launcher),
+    command(sibling),
+    command(cli),
+    threshold,
+  );
   return hook;
 }
 
 async function installManagedHook(
   hook: string,
   command: string,
+  previousLauncher: string,
   previousCommand: string,
   threshold: FailureSeverity,
 ): Promise<void> {
@@ -102,9 +168,13 @@ async function installManagedHook(
     new Error(
       `A pre-commit hook already exists at ${hook}. Review it before installing another hook.`,
     );
+  // Earlier hooks pinned the sibling path before resolving launcher symlinks.
+  // Accept that exact spelling only for migration. New hooks pin the real file.
   const templates = REPORTABLE_SEVERITIES.flatMap((level) => [
     header + unset + scan(command, level),
     header + previousUnset + scan(command, level),
+    header + unset + scan(previousLauncher, level),
+    header + previousUnset + scan(previousLauncher, level),
     header + previousUnset + scan(previousCommand, level),
     header + unset + scan(previousCommand, level),
     header +

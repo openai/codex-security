@@ -3195,7 +3195,8 @@ The hook uses the checkout's normal index, so it can include changes outside
 a partial commit and miss content staged only in a separate index.
 Use required CI for enforcement because local hooks are optional.
 
-Install the CLI and Node runtime outside all worktrees of the repository.
+Install the CLI, its pre-commit launcher, and the Node runtime outside all
+worktrees of the repository.
 Run that copy directly because `npx` can select a repository-local package.
 Switching branches or removing a linked worktree can replace or delete the
 executable pinned by the hook, even with separate `core.hooksPath` directories.
@@ -3215,13 +3216,19 @@ this repository and no hook exists, run this from outside the checkout.
 codex-security install-hook /path/to/repository
 ```
 
+For linked checkouts backed by a bare repository, you can pass the bare
+repository path to install the shared hook. If you use a relative
+`core.hooksPath`, run the installer for each checkout that needs the hook.
+
 To migrate an existing generated hook, verify it is a regular file used only by
 this repository and contains only the generated commands. Rerun `install-hook`
 with the desired `--fail-on-severity` level to enable the staged-path check
 or change the threshold. The installer recognizes the legacy `npx` hook and
-earlier generated templates with matching absolute Node and CLI paths. It
-refuses to replace hand-edited hooks. If an old hook points to a different
-installation, review it and move it aside before installing a new hook.
+earlier generated templates with matching absolute Node and CLI paths. If
+the launcher is a symlink, reinstalling updates a matching generated hook
+to use the resolved file. The installer refuses to replace hand-edited hooks.
+If an old hook points to a different installation, review it and move it
+aside before installing a new hook.
 
 On POSIX, reinstalling a recognized hook restores its owner execute bit if Git
 could not execute it. The installer checks that the resulting hook is executable.
