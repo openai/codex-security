@@ -1232,11 +1232,9 @@ export class CodexSecurity {
       // Codex resolves file-backed instructions in its validation working directory.
       const canCache = async (): Promise<boolean> => {
         if (this.config.pluginPath !== undefined) return false;
-        const configuration = resolveCodexProfile(session.effectiveConfig);
-        if (typeof configuration["model_instructions_file"] === "string")
-          return false;
+        if (typeof config["model_instructions_file"] === "string") return false;
         // Codex owns instruction discovery. Leave file-backed native guidance to it.
-        const fallback = configuration["project_doc_fallback_filenames"];
+        const fallback = config["project_doc_fallback_filenames"];
         const names = [
           "AGENTS.override.md",
           "AGENTS.md",
