@@ -6053,10 +6053,17 @@ interface ScanEventRunOptions
 export async function runScanEvents(
   options: ScanEventRunOptions,
 ): Promise<ScanResult> {
+  const { scanDir, signal } = options;
+  const interrupted = (details?: ErrorOptions) =>
+    new ScanInterruptedError(
+      `Codex Security scan was interrupted; output directory: ${scanDir}.`,
+      scanDir,
+      details,
+    );
   let scanStarted = false;
   let tacStatusReported = false;
   try {
-    options.signal.throwIfAborted();
+    signal.throwIfAborted();
     const turn = await readCodexTurn({
       thread: options.thread,
       events: options.events,
@@ -6120,12 +6127,7 @@ export async function runScanEvents(
     });
     const { status, threadId, finalResponse, lastStreamError } = turn;
     let { usage } = turn;
-    if (options.signal.aborted) {
-      throw new ScanInterruptedError(
-        `Codex Security scan was interrupted; output directory: ${options.scanDir}.`,
-        options.scanDir,
-      );
-    }
+    if (signal.aborted) throw interrupted();
     if (status !== "completed") {
       if (lastStreamError !== null) {
         const error = codexTurnError(lastStreamError);
@@ -6146,20 +6148,17 @@ export async function runScanEvents(
       const finalizedUsage = await options.onFinalize(usage);
       if (finalizedUsage !== undefined) usage = finalizedUsage;
     }
-    options.signal.throwIfAborted();
-    await requireScanArtifacts(
-      options.scanDir,
-      ["scan-manifest.json", "findings.json"],
-      options.signal,
-    );
+    signal.throwIfAborted();
+    const documents = ["scan-manifest.json", "findings.json"];
+    await requireScanArtifacts(scanDir, documents, signal);
+    const readDraft = async (name: string, context = name) => {
+      const bytes = await readScanFile(scanDir, name, context, signal);
+      return JSON.parse(
+        new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+      );
+    };
     const [manifest, findings] = await Promise.all(
-      ["scan-manifest.json", "findings.json"].map(async (name) =>
-        JSON.parse(
-          new TextDecoder("utf-8", { fatal: true }).decode(
-            await readScanFile(options.scanDir, name, name, options.signal),
-          ),
-        ),
-      ),
+      documents.map((name) => readDraft(name)),
     );
     const helper = await contractHelper();
     const draft = helper.parseCanonicalScanDraft({
@@ -6169,23 +6168,14 @@ export async function runScanEvents(
       reviewState:
         manifest.scan.reviewState ??
         (manifest.scan.coverageRef
-          ? JSON.parse(
-              new TextDecoder("utf-8", { fatal: true }).decode(
-                await readScanFile(
-                  options.scanDir,
-                  "coverage.json",
-                  "legacy review state",
-                  options.signal,
-                ),
-              ),
-            )
+          ? await readDraft("coverage.json", "legacy review state")
           : {
               surfaces: [],
               explicitExclusions: [],
               deferred: [],
             }),
     });
-    options.signal.throwIfAborted();
+    signal.throwIfAborted();
     if (draft.complete === false) {
       throw new IncompleteScanError(
         "Codex Security produced only an unfinished audit checkpoint.",
@@ -6206,23 +6196,14 @@ export async function runScanEvents(
       threadId,
       options,
     );
-    if (options.signal.aborted) {
-      throw new ScanInterruptedError(
-        `Codex Security scan was interrupted; output directory: ${options.scanDir}.`,
-        options.scanDir,
-      );
-    }
+    if (signal.aborted) throw interrupted();
     return result;
   } catch (error) {
-    if (options.signal.reason instanceof ScanCostLimitExceededError) {
-      throw options.signal.reason;
+    if (signal.reason instanceof ScanCostLimitExceededError) {
+      throw signal.reason;
     }
-    if (options.signal.aborted && !(error instanceof ScanInterruptedError)) {
-      throw new ScanInterruptedError(
-        `Codex Security scan was interrupted; output directory: ${options.scanDir}.`,
-        options.scanDir,
-        { cause: error },
-      );
+    if (signal.aborted && !(error instanceof ScanInterruptedError)) {
+      throw interrupted({ cause: error });
     }
     throw error;
   }
