@@ -758,6 +758,8 @@ export interface ScanPreflight extends DeepScanOptions, ScanModelConfiguration {
   archiveDir?: string;
   authentication: ScanAuthentication;
   modelProvider?: string;
+  /** Local Standard session ceiling, including the parent thread. */
+  configuredParentSessionThreadLimit?: number;
   maxCostUsd?: number;
   deepScanSources?: DeepScanSources;
 }
@@ -1796,17 +1798,14 @@ export class CodexSecurity {
         ? basename(inputs.repository)
         : undefined,
     );
-    const warn =
-      options.mock || this.#dependencies.hostedScan
-        ? undefined
-        : notifyObserver(options, "onWarning");
-    return await this.#preflightInputs(inputs, options, warn);
+    const localScan = !options.mock && !this.#dependencies.hostedScan;
+    return await this.#preflightInputs(inputs, options, localScan);
   }
 
   async #preflightInputs(
     inputs: LocalScanInputs,
     options: ScanOptions,
-    onApprovalWarning?: ScanOptions["onWarning"],
+    localScan = false,
   ): Promise<ScanPreflight> {
     requireOutputOutsideRepositories(
       inputs.protectedRoots,
@@ -1838,9 +1837,11 @@ export class CodexSecurity {
       this.config,
       scanCodexHome(this.#dependencies.environment),
     );
-    if (onApprovalWarning) scanApprovalPolicy(configuration, onApprovalWarning);
+    if (localScan)
+      scanApprovalPolicy(configuration, notifyObserver(options, "onWarning"));
     const model = scanModelConfiguration(configuration);
-    const providerAuth = scanProviderAuth(configuration);
+    const resolved = resolveCodexProfile(configuration);
+    const providerAuth = scanProviderAuth(configuration, resolved);
     const { modelProvider } = providerAuth;
     validateScanCyberAccessProgram(modelProvider, options.cyberAccessProgram);
     validateScanCostLimit(
@@ -1878,6 +1879,9 @@ export class CodexSecurity {
       ),
       ...model,
       ...(typeof modelProvider === "string" ? { modelProvider } : {}),
+      ...(localScan &&
+        inputs.mode === "standard" &&
+        standardThreadPreview(resolved)),
       ...(options.maxCostUsd === undefined
         ? {}
         : { maxCostUsd: options.maxCostUsd }),
@@ -7411,6 +7415,25 @@ async function writeSharedCredentialConfig(
     scanRuntimeCodexConfig(shared, credentialHome),
   );
   await writeCredentialHomeConfig(credentialHome, updated);
+}
+
+function standardThreadPreview(config: JsonObject) {
+  // Literal keys can shadow a nested setting when Codex reads -c flags.
+  function setting(table: unknown, key: string, path = key) {
+    if (!isRecord(table)) return;
+    for (const name of Object.keys(table)) {
+      if (name === key) continue;
+      const alias = name.split("=", 1)[0]!.replace(/\p{White_Space}/gu, "");
+      if (alias === key || alias === path || alias.startsWith(`${path}.`))
+        return;
+    }
+    return table[key];
+  }
+  const features = setting(config, "features", "features.multi_agent_v2");
+  const agents = setting(features, "multi_agent_v2");
+  const limit = setting(agents, "max_concurrent_threads_per_session");
+  if (setting(agents, "enabled") === true && safeInteger(limit) && limit > 0)
+    return { configuredParentSessionThreadLimit: limit };
 }
 
 export function scanPreflightCodexConfig(
