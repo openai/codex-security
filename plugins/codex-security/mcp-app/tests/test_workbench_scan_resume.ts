@@ -566,6 +566,12 @@ test(
     } = await createRepositoryHistory(t);
     git("checkout", "--quiet", "--orphan", "fresh");
     await writeFile(join(repository, ".gitignore"), "ignored\n");
+    const raw = Buffer.concat([
+      Buffer.from(repository + "/source-"),
+      Buffer.of(255),
+      Buffer.from(".ts"),
+    ]);
+    await writeFile(raw, "x");
     const scanDir = join(scanRoot, "first");
     await mkdir(scanDir, { recursive: true, mode: 0o700 });
     const recipe = {
@@ -589,6 +595,10 @@ test(
     await writeFile(join(repository, "ignored"), "transient");
     assert.equal((await resumeCliScan(db, scanId, true)).scanId, scanId);
     assert.equal(await targetWarning(db, scan), null);
+    const replacement = join(repository, "source-\ufffd.ts");
+    await rename(raw, replacement);
+    await assert.rejects(resumeCliScan(db, scanId), /contents changed/);
+    await rename(replacement, raw);
     await writeFile(join(repository, "fixture.py"), "modified");
     assert.match(
       (await resumeCliScan(db, scanId, true)).unavailable,
