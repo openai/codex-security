@@ -134,7 +134,7 @@ test("project updates preserve dependency type, manager and pnpm workspace scope
   const manifest = join(project, "package.json");
   const marker = join(project, "manager-ran");
   const env = {
-    npm_config_user_agent: "yarn/1.22",
+    NPM_CONFIG_USER_AGENT: "yarn/1.22",
     PATH: project,
     UPDATE_MARKER: marker,
   };
@@ -146,6 +146,12 @@ test("project updates preserve dependency type, manager and pnpm workspace scope
     { mode: 0o755 },
   );
 
+  expect(updateCommand({ Npm_Config_User_Agent: "bun/1.3" }, entrypoint)).toBe(
+    "bun add " + latest,
+  );
+  expect(
+    updateCommand({ ...env, npm_config_user_agent: "pnpm/11" }, entrypoint),
+  ).toBe("pnpm add " + latest);
   writeFileSync(join(project, "pnpm-workspace.yaml"), "packages: ['apps/*']");
   expect(updateCommand(env, entrypoint)).toBe("yarn add " + latest);
   writeFileSync(join(project, "npm-shrinkwrap.json"), "{}");
