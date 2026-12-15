@@ -22,6 +22,18 @@ interface Reducer {
   accepted: boolean;
 }
 
+// An interrupted attempt can leave an incomplete JSON or UTF-8 document.
+function evidence(dir: string, path: string) {
+  const artifact = readCompletionArtifact(dir, path);
+  if (!artifact) return;
+  try {
+    return parseContractJson(artifact.data);
+  } catch (error) {
+    if (!(error instanceof SyntaxError || error instanceof TypeError))
+      throw error;
+  }
+}
+
 function newest(a: Reducer, b: Reducer) {
   const left = reducerIteration(a.root),
     right = reducerIteration(b.root);
@@ -38,7 +50,7 @@ export function selectReducer<T extends Reducer>(
   dir: string,
   reducers: T[],
   frozen?: Record<string, string>,
-) {
+): (T & { malformed?: Set<string> }) | undefined {
   if (!reducers.length) return;
   const root = openScanReadRoot(dir, true);
   try {
@@ -81,31 +93,26 @@ export function selectReducer<T extends Reducer>(
         const folder = output.path + "/checkpoints";
         const names = root.readOptionalDirectory(folder);
         if (!names.length) continue;
-        const result = readCompletionArtifact(
-          dir,
-          output.path + "/result.json",
-        );
-        if (!result) continue;
-        let value;
-        try {
-          value = parseContractJson(result.data);
-        } catch (error) {
-          if (error instanceof SyntaxError) continue;
-          throw error;
-        }
+        const value = evidence(dir, output.path + "/result.json");
+        if (value === undefined) continue;
+        const malformed = new Set<string>();
+        let matched = false;
         for (const item of names) {
           const name = item.name.toString();
           if (!item.isFile() || !/^[a-f0-9]{64}\.json$/u.test(name)) continue;
-          const saved = readCompletionArtifact(dir, folder + "/" + name);
-          if (saved && isDeepStrictEqual(parseContractJson(saved.data), value))
-            return {
-              ...worker,
-              path: output.path,
-              root: join(dir, output.path),
-              attempt: output.attempt,
-              accepted: true,
-            };
+          const saved = evidence(dir, folder + "/" + name);
+          if (saved === undefined) malformed.add(name);
+          else matched ||= isDeepStrictEqual(saved, value);
         }
+        if (matched)
+          return {
+            ...worker,
+            path: output.path,
+            root: join(dir, output.path),
+            attempt: output.attempt,
+            accepted: true,
+            malformed,
+          };
       }
     }
   } finally {

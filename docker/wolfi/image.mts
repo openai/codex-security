@@ -45,7 +45,7 @@ export function collect(entry: Entry, callback: (data: Buffer) => void) {
 
 export async function readLayer(file: string, visit: (entry: Entry) => void) {
   const tar = await resolveNpmTar();
-  const parser = tar.t({ sync: true, strict: true, onReadEntry: visit });
+  const parser = tar.t({ sync: true, strict: true, onentry: visit });
   const digest = createHash("sha256");
   await pipeline(createReadStream(file), createGunzip(), async (chunks) => {
     for await (const chunk of chunks) {
@@ -71,7 +71,7 @@ export async function readImage(file: string, work: string) {
     file,
     sync: true,
     strict: true,
-    onReadEntry(entry: Entry) {
+    onentry(entry: Entry) {
       assert(
         !seen.has(entry.path),
         "Archive contains duplicate member names: " + entry.path,
