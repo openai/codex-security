@@ -512,13 +512,13 @@ def _level_mix(findings: list[dict[str, Any]], field: str, order: dict[str, int]
 
 
 def _findings_notice(scan: dict[str, Any], findings: list, note: str = "") -> str:
-    stopped = scan.get("status") in ("failed", "canceled", "interrupted")
+    if scan.get("status") not in ("failed", "canceled", "interrupted"):
+        return note if findings or note else "No findings were reported."
     if findings:
-        return "The scan stopped early. These findings reflect a partial review." if stopped else ""
-    if stopped:
-        message = note or "No findings were retained before the scan stopped."
-        return message + " The scan did not complete. No vulnerability conclusion can be drawn."
-    return note or "No findings were reported."
+        partial = "The scan stopped early. These findings reflect a partial review."
+        return f"{partial}\n\n{note}" if note else partial
+    message = note or "No findings were retained before the scan stopped."
+    return message + " The scan did not complete. No vulnerability conclusion can be drawn."
 
 
 def primary_finding_location(finding: dict[str, Any], *, root_only: bool = False) -> dict[str, Any]:
@@ -993,13 +993,12 @@ def build_report_markdown(
         noun = "finding" if informational_count == 1 else "findings"
         informational_note = (
             f"This report omits details for {informational_count} informational {noun}. "
-            "See `findings.json` or export the findings as SARIF or CSV."
+            "See `findings.json` or export the findings as SARIF, CSV or HTML."
         )
     notice = _findings_notice(scan, findings, informational_note)
     if findings:
-        for message in (notice, informational_note):
-            if message:
-                lines.extend([message, ""])
+        if notice:
+            lines.extend([notice, ""])
         if deep_presentation:
             lines.extend(
                 [
@@ -1103,7 +1102,7 @@ def build_report_markdown(
 
 _HTML_STYLE = """
 :root { color-scheme: light dark }
-body { font: 1rem/1.5 Inter, system-ui, sans-serif; max-width: 56rem; margin: 2rem auto;
+body { font: 1rem/1.5 system-ui, sans-serif; max-width: 56rem; margin: 2rem auto;
   padding: 0 1rem; overflow-wrap: anywhere }
 h1 { line-height: 1.2; margin: 0 }
 details { padding: .8rem 0; border-top: 1px solid #8886 }
@@ -1123,10 +1122,8 @@ code, dd, li { white-space: pre-wrap }
 
 def _html_details(heading_html: str, fields: dict[str, str], *, opened: bool = False) -> str:
     rows = (f"<dt>{label}</dt><dd>{escape(value)}</dd>" for label, value in fields.items() if value)
-    return (
-        f"<details{' open' if opened else ''}><summary>{heading_html}</summary>"
-        f"<dl>{''.join(rows)}</dl></details>"
-    )
+    tag = "<details open>" if opened else "<details>"
+    return f"{tag}<summary>{heading_html}</summary><dl>{''.join(rows)}</dl></details>"
 
 
 def build_html_projection(
@@ -1139,7 +1136,7 @@ def build_html_projection(
     scan = manifest["scan"]
     items = sorted(findings["findings"], key=_finding_sort_key)
     fields, warnings = _review_scope(scan, coverage)
-    revision = fields.pop("Revision range") or fields.pop("Revision")
+    revision = fields.pop("Revision range" if fields["Revision range"] else "Revision")
     title = escape(scan["target"]["displayName"] + (f" · {revision}" if revision else ""))
     fields["Scope"] = scan["scope"].get("summary", "")
     if note := deferred_review_note(scan, coverage, saved_count=saved_count):
