@@ -132,7 +132,6 @@ export class WorkbenchDeepScanStore {
     {
       input: DeepScanCoordinatorLeaseInput;
       run: DeepScanRunState;
-      adoptedAtBegin: boolean;
     }
   >();
 
@@ -213,7 +212,6 @@ export class WorkbenchDeepScanStore {
       this.rememberLease(
         { scanId: run.scanId, threadId, handoffClaimToken },
         run,
-        true,
       );
     }
     if (result.validationProviderConfiguration !== undefined) {
@@ -257,12 +255,8 @@ export class WorkbenchDeepScanStore {
     input: DeepScanCoordinatorLeaseInput,
   ): Promise<DeepScanCoordinatorClaim> {
     const lease = this.coordinatorLeases.get(input.scanId);
-    // Each invocation has its own store. Only the resuming owner has a lease here.
-    if (lease?.adoptedAtBegin) {
-      requireSameContinuation(lease.input, input);
-      lease.adoptedAtBegin = false;
-      return { run: lease.run, acquired: true };
-    }
+    // Reconfirm an adopted generation with the workbench before starting workers.
+    if (lease) requireSameContinuation(lease.input, input);
     const result = await this.enqueueWrite(
       workbenchArgs("claim-deep-scan-coordinator", {
         scanId: input.scanId,
@@ -290,14 +284,13 @@ export class WorkbenchDeepScanStore {
   private rememberLease(
     input: DeepScanCoordinatorLeaseInput,
     run: DeepScanRunState,
-    adoptedAtBegin = false,
   ): void {
     if (!run.coordinatorGeneration || run.coordinatorGeneration <= 1) {
       throw new Error(
         "Codex Security workbench returned an invalid coordinator lease.",
       );
     }
-    this.coordinatorLeases.set(input.scanId, { input, run, adoptedAtBegin });
+    this.coordinatorLeases.set(input.scanId, { input, run });
   }
 
   async heartbeatCoordinator(

@@ -1138,63 +1138,41 @@ def recover_expired_coordinator(
     scan_id = run["scan_id"]
     recover_candidate_ledger_publication(connection, scan_id)
     legacy_generation = int(run["coordinator_generation"] == 1)
-    interrupted_discoveries = int(
-        connection.execute(
-            """
-            SELECT COUNT(*)
-            FROM deep_scan_workers
-            WHERE scan_id = ? AND kind = 'discovery'
-              AND (
-                status IN ('queued', 'running')
-                OR (
-                    status = 'canceled'
-                    AND (
-                        error_message LIKE 'coordinator_shutdown:%'
-                        OR (? = 1 AND error_message IS NULL)
-                    )
-                )
-              )
-            """,
-            (scan_id, legacy_generation),
-        ).fetchone()[0]
-    )
+    # Refund and mark the same workers, including workers left active by a crash.
+    # Only legacy leases can have unmarked shutdown cancellations.
+    interrupted = """
+        (status IN ('queued', 'running') OR
+            (status = 'canceled' AND
+                (error_message GLOB 'coordinator_shutdown:*' OR (? AND error_message IS NULL))))
+    """
+    interrupted_discoveries = connection.execute(
+        f"SELECT COUNT(*) FROM deep_scan_workers "
+        f"WHERE scan_id = ? AND kind = 'discovery' AND {interrupted}",
+        (scan_id, legacy_generation),
+    ).fetchone()[0]
     connection.execute(
-        """
+        f"""
         UPDATE deep_scan_workers
         SET merge_state = 'buffered', updated_at = ?
         WHERE scan_id = ? AND merge_state = 'merging'
             AND id IN (
-                SELECT inputs.discovery_worker_id
-                FROM deep_scan_dedup_inputs AS inputs
-                JOIN deep_scan_workers AS reducers ON reducers.id = inputs.dedup_worker_id
-                WHERE reducers.scan_id = ?
-                    AND reducers.kind = 'dedup'
-                    AND (
-                        reducers.status IN ('queued', 'running', 'failed')
-                        OR (
-                            reducers.status = 'canceled'
-                            AND (
-                                reducers.error_message LIKE 'coordinator_shutdown:%'
-                                OR (? = 1 AND reducers.error_message IS NULL)
-                            )
-                        )
-                    )
+                SELECT discovery_worker_id FROM deep_scan_dedup_inputs
+                WHERE dedup_worker_id IN (
+                    SELECT id FROM deep_scan_workers
+                    WHERE scan_id = ? AND kind = 'dedup' AND (status = 'failed' OR {interrupted})
+                )
             )
         """,
         (timestamp, scan_id, scan_id, legacy_generation),
     )
-    cancel_active_workers(connection, scan_id, timestamp)
     connection.execute(
-        """
+        f"""
         UPDATE deep_scan_workers
-        SET error_message = ?, updated_at = ?
-        WHERE scan_id = ? AND status = 'canceled'
-            AND (
-                error_message LIKE 'coordinator_shutdown:%'
-                OR (? = 1 AND error_message IS NULL)
-            )
+        SET status = 'canceled', error_message = ?, updated_at = ?,
+            completed_at = COALESCE(completed_at, ?)
+        WHERE scan_id = ? AND {interrupted}
         """,
-        (_REPLACED_ATTEMPT, timestamp, scan_id, legacy_generation),
+        (_REPLACED_ATTEMPT, timestamp, timestamp, scan_id, legacy_generation),
     )
     connection.execute(
         """

@@ -766,6 +766,7 @@ def test_expired_generation_preserves_receipts_and_recovers_abandoned_workers(
     assert all(by_id[worker]["status"] == "succeeded" for worker in accepted)
     assert all(by_id[worker]["mergeState"] == "buffered" for worker in accepted)
     assert by_id[active]["status"] == "canceled"
+    assert by_id[active]["error"].startswith("coordinator_shutdown_recovered:")
     assert by_id[dedup.id]["status"] == ("canceled" if reducer_status == "running" else "failed")
     replacement_inputs = accepted if replace_all_inputs else accepted[:-1]
     resumed = deep.record_iteration(

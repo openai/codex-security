@@ -161,26 +161,27 @@ test("a failed write releases queued progress and begin calls with the original 
   );
 });
 
-test("only the adopting continuation can use the lease returned by begin, once", async () => {
-  let claims = 0;
-  const store = new WorkbenchDeepScanStore(async ([command]: string[]) => {
-    if (command === "claim-deep-scan-coordinator") claims++;
-    return {
-      ...state({ coordinatorGeneration: 3 }),
-      startDisposition: "joined",
-      coordinatorDisposition: "adopted",
-    };
-  });
-  const run = await store.begin(begin);
+test("an adopting continuation must reconfirm its generation before starting", async () => {
+  const store = new WorkbenchDeepScanStore(
+    async ([command, ...args]: string[]) => {
+      if (command === "claim-deep-scan-coordinator") {
+        assert.equal(args[args.indexOf("--coordinator-generation") + 1], "3");
+        throw new Error("lease belongs to a newer generation");
+      }
+      return {
+        ...state({ coordinatorGeneration: 3 }),
+        startDisposition: "joined",
+        coordinatorDisposition: "adopted",
+      };
+    },
+  );
+  await store.begin(begin);
   for (const other of [{ threadId: "other" }, { handoffClaimToken: "other" }])
     await assert.rejects(
       store.claimCoordinator({ ...lease, ...other }),
       /another continuation/,
     );
-  assert.equal((await store.claimCoordinator(lease)).run, run);
-  assert.equal(claims, 0);
-  await store.claimCoordinator(lease);
-  assert.equal(claims, 1);
+  await assert.rejects(store.claimCoordinator(lease), /newer generation/);
 });
 
 test(
