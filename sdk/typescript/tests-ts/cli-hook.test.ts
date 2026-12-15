@@ -115,7 +115,7 @@ test.skipIf(process.platform !== "linux").each([
       git config extensions.worktreeConfig true
       git worktree add -q --detach "$old"
       git worktree move "$old" ../linked
-      git -C ../linked config --worktree core.bare false`,
+      git -C ../linked config --worktree include.path local.inc`,
   ],
   [
     "commondir",
@@ -184,7 +184,9 @@ test("Git metadata paths can select a shared hook without a toplevel", async () 
   const repo = join(temp.path, "primary");
   const linked = join(temp.path, "linked");
   initGitFixture(repo, { file: "" });
+  git(repo, "config", "extensions.worktreeConfig", "true");
   git(repo, "worktree", "add", "-q", "--detach", linked);
+  git(linked, "config", "--worktree", "include.path", "local.inc");
   const cli = join(import.meta.dir, "../src/cli.ts");
   for (const checkout of [repo, linked]) {
     const admin = git(checkout, "rev-parse", "--absolute-git-dir");

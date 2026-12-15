@@ -59,10 +59,17 @@ async function configuredWorktrees(
   // Git takes worktree locations from these files, even if a checkout is
   // offline. Explicit --file also keeps GIT_CONFIG from redirecting the read.
   const file = join(common, "config");
-  const worktree = (fallback = "", input?: Buffer) => {
-    // Feed per-worktree files to Git directly. A moved checkout can retain
-    // a non-UTF-8 admin name that cannot be passed as a command argument.
-    const source = ["config", "--file", input ? "-" : file];
+  const worktree = async (path: string | Buffer, fallback = "") => {
+    // Only a non-UTF-8 admin name needs stdin. Match Git's repository
+    // setup, which reads core.worktree without following config includes.
+    const input =
+      Buffer.isBuffer(path) && !isUtf8(path) ? await readFile(path) : undefined;
+    const source = [
+      "config",
+      "--no-includes",
+      "--file",
+      input ? "-" : path.toString(),
+    ];
     return readTrustedGit(
       git,
       repository,
@@ -70,7 +77,7 @@ async function configuredWorktrees(
       { input },
     );
   };
-  const shared = await worktree();
+  const shared = await worktree(file);
   const perWorktree = await readTrustedGit(git, repository, [
     "config",
     "--file",
@@ -94,8 +101,8 @@ async function configuredWorktrees(
     let value = shared;
     if (perWorktree === "true") {
       const path = metadataChild(admin, "config.worktree");
-      const input = await readFile(path).catch(nullIfMissingPath);
-      if (input) value = await worktree(shared, input);
+      if (await lstat(path).catch(nullIfMissingPath))
+        value = await worktree(path, shared);
     }
     if (!value) continue;
     const path = isAbsolute(value) ? value : metadataChild(admin, value);
