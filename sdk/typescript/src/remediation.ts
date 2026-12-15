@@ -45,7 +45,7 @@ export function standaloneRemediationText(input: string): string {
   if (!input.trimStart().startsWith("{")) return input;
   let finding: Record<string, unknown>;
   try {
-    finding = JSON.parse(input);
+    finding = JSON.parse(input.replace(/^\uFEFF/u, ""));
   } catch {
     return input;
   }
