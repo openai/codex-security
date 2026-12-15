@@ -581,6 +581,8 @@ class LegacyUsage:
     # An earlier count contributes to the subtotal but cannot explain the saved time.
     earlier: dict[str, dict[str, int]] = field(default_factory=dict)
     snapshots: dict[str, dict[str, int]] = field(default_factory=dict)
+    changed_after_save: set[str] = field(default_factory=set)
+    partial_responses: set[str] = field(default_factory=set)
 
     @cached_property
     def matches(self) -> dict[tuple[str, tuple[int, ...]], datetime | None]:
@@ -600,20 +602,35 @@ class LegacyUsage:
         snapshots: dict[str, int],
         responses: dict[str, int] | None,
     ) -> None:
-        if self.at is None or at > self.at:
-            return
-        # A delayed duplicate carries the running total, which may already
-        # include a correction made after the save.
-        if rollout.tokens_updated_at is not None and rollout.tokens_updated_at > self.at:
+        worker = f"thread:{thread}"
+        if self.at is None or worker in self.changed_after_save:
             return
         counts = rollout.tokens.copy()
         _add_token_usage(counts, responses if responses is not None else snapshots)
         if responses is None:
             rollout.apply_cumulative_zero(counts)
+        prior = self.snapshots.get(worker) or self.earlier.get(worker)
+        if at > self.at:
+            # A repeat advances the clock without changing the count. Only
+            # a change makes later lines with older timestamps unreliable.
+            if counts != prior:
+                self.changed_after_save.add(worker)
+            return
+        if (
+            responses is not None
+            and responses["totalTokens"] < snapshots["totalTokens"]
+            and prior is not None
+            and prior["totalTokens"] == rollout.tokens["totalTokens"] + snapshots["totalTokens"]
+        ):
+            # The response stream is still catching up to this turn's snapshot.
+            # Keep its original time and check the final count on replay.
+            self.partial_responses.add(worker)
+            return
+        self.partial_responses.discard(worker)
         if at == self.at:
-            self.snapshots[f"thread:{thread}"] = counts
+            self.snapshots[worker] = counts
         else:
-            self.earlier[f"thread:{thread}"] = counts
+            self.earlier[worker] = counts
             key = thread, _breakdown(counts)
             if key in self.matches and self.matches[key] is None:
                 self.matches[key] = at
@@ -724,11 +741,17 @@ def _legacy_receipt_clocks(
                     reported = counts
                 elif event is None:
                     break
-                elif event.at and _timestamp_ns(event.at) > _timestamp_ns(updated_at):
+                elif event.sdk_writes or (
+                    event.at and _timestamp_ns(event.at) > _timestamp_ns(updated_at)
+                ):
                     prior_count = legacy.snapshots.get(key) or legacy.earlier.get(key)
                     # An SDK receipt extending a shorter rollout would have
                     # made coverage partial, so it cannot explain this save.
                     if prior_count is None or prior_count["totalTokens"] < counts["totalTokens"]:
+                        break
+                    if key in legacy.partial_responses and not _preserves_sdk_count(
+                        event.counts, prior_count
+                    ):
                         break
                     # The old collector kept the native count on ties. Only
                     # the live retry can supplement it with partial writes.
