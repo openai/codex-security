@@ -38,8 +38,10 @@ tenzai --output json --no-ui-links finding list \
 ## Preview and save
 
 The local reader accepts either JSON array, a complete single-page `items`
-response or one native `tenzai finding get` result with a Test ID. Cloud
-publication is unsupported. Verify every finding belongs to this checkout.
+response or one native `tenzai finding get` result with a Test ID. It rejects
+incomplete pages, application-level summaries, PDF and DOCX reports.
+
+Cloud publication is unsupported. Verify every finding belongs to this checkout.
 One Test can cover multiple repositories. Set `SOURCE_REPOSITORY_URL` to
 an HTTP(S) clone URL matching a configured Git fetch remote.
 
