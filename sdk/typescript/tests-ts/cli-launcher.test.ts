@@ -7,7 +7,7 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import { VERSION } from "../src/index.js";
 import { SYNTHETIC_CREDENTIALS } from "./cli-fixtures.js";
@@ -18,26 +18,21 @@ import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 const packageRoot = join(import.meta.dir, "..");
 
 describe("CLI launcher", () => {
-  test("a hook cannot rely on a runtime in a worktree sharing that hook", async () => {
+  test("hooks reject runtimes in any worktree, including a separate primary checkout", async () => {
     await using temp = await scopedTemporaryDirectory("hook-runtime-");
     const repo = join(temp.path, "primary");
     const sibling = join(temp.path, "linked checkout");
     const subdir = join(repo, "src");
     initGitFixture(repo, { "src/file": "fixture" });
+    // In this layout Git lists the separate metadata directory as the primary worktree.
+    const admin = join(temp.path, "metadata");
+    git(repo, "init", "-q", "--separate-git-dir", admin);
     git(repo, "worktree", "add", "-q", "--detach", sibling);
-    const runtime = join(
-      repo,
-      process.platform === "win32" ? "bun.exe" : "bun",
-    );
+    const runtime = join(repo, basename(process.execPath));
     await copyFile(process.execPath, runtime);
+    const cli = join(packageRoot, "src", "cli.ts");
     const install = (target: string) =>
-      runCommand(
-        runtime,
-        [join(packageRoot, "src", "cli.ts"), "install-hook", target],
-        {
-          timeout: 30_000,
-        },
-      );
+      runCommand(runtime, [cli, "install-hook", target], { timeout: 30_000 });
 
     for (const target of [subdir, sibling]) {
       const result = await install(target);
@@ -45,15 +40,16 @@ describe("CLI launcher", () => {
       expect(result.stderr).toContain("outside");
     }
     await expect(
-      readFile(join(repo, ".git", "hooks", "pre-commit")),
+      readFile(join(admin, "hooks", "pre-commit")),
     ).rejects.toMatchObject({ code: "ENOENT" });
 
     git(repo, "config", "core.hooksPath", ".custom hooks");
     const separate = await install(sibling);
-    expect(separate.status, separate.stderr).toBe(0);
-    expect(
-      await readFile(join(sibling, ".custom hooks", "pre-commit"), "utf8"),
-    ).toContain("cli-pre-commit");
+    expect(separate.status, separate.stderr).toBe(2);
+    expect(separate.stderr).toContain("outside");
+    await expect(
+      readFile(join(sibling, ".custom hooks", "pre-commit")),
+    ).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   test("runs through an installed npm-style bin symlink", async () => {

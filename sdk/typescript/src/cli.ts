@@ -462,10 +462,9 @@ import {
   type PolicyPrompt,
   type PolicySecurity,
 } from "./security-policy-cli.js";
-import { installManagedHook, preCommitHookPath } from "./cli-hook.js";
+import { installPreCommitHook } from "./cli-hook.js";
 import { cliShellLabel, quoteCliPath } from "./cli-argument.js";
 import { formatSecurityPolicyText as escapeTerminalText } from "./security-policy.js";
-import { commandGitProtectionRoots } from "./local-git-metadata.js";
 import type { PatchSelection } from "./patch-tui.js";
 import {
   scanPhaseLabel as scanPhase,
@@ -480,7 +479,6 @@ import {
   enclosingGitWorktreeRoots,
   gitMarkerRoot,
   normalizeRepository,
-  trustedGitCommand,
   type ScanTarget,
   relativePathIsOutside as isOutsidePath,
 } from "./targets.js";
@@ -6156,7 +6154,7 @@ export async function main(
       examples: [
         { args: { repository: "." }, options: { failOnSeverity: "high" } },
       ],
-      hint: "Install the CLI and runtime outside all worktrees sharing this hook. Require a passing scan in CI to enforce a scan before merging.",
+      hint: "Install the CLI and runtime outside all worktrees of this repository. Require a passing scan in CI to enforce a scan before merging.",
       destructive: true,
       args: z.object({
         repository: z
@@ -6178,47 +6176,14 @@ export async function main(
         .optional(),
       async run({ args, options }) {
         try {
-          const cwd = dependencies.currentDirectory();
-          const environment = dependencies.environment;
-          const requested = resolveInputPath(
+          const hook = await installPreCommitHook(
             args.repository ?? ".",
-            cwd,
-            environment,
-          );
-          const repository = await resolveParentTraversal(requested);
-          const git = await trustedGitCommand(
-            repository,
-            true,
-            environment,
-            await commandGitProtectionRoots(
-              repository,
-              environment,
-              undefined,
-              { cwd, requestedPaths: [resolve(requested)] },
-            ),
-          );
-          const runtime = realpathSync(process.execPath);
-          const cli = realpathSync(fileURLToPath(import.meta.url));
-          const launcher = join(dirname(cli), `cli-pre-commit${extname(cli)}`);
-          const hook = await preCommitHookPath(repository, git, [
-            runtime,
-            cli,
-            realpathSync(launcher),
-          ]);
-          const command = (entry: string) =>
-            [runtime, entry]
-              .map((path) => `'${path.replaceAll("'", `'"'"'`)}'`)
-              .join(" ");
-          await installManagedHook(
-            hook,
-            command(launcher),
-            command(cli),
             options.failOnSeverity,
+            realpathSync(fileURLToPath(import.meta.url)),
+            dependencies.currentDirectory(),
+            dependencies.environment,
           );
-          return {
-            hook,
-            failOnSeverity: options.failOnSeverity,
-          };
+          return { hook, failOnSeverity: options.failOnSeverity };
         } catch (error) {
           failCommand(error);
         }

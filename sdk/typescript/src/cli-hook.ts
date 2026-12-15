@@ -1,6 +1,5 @@
-import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, realpathSync } from "node:fs";
 import {
   access,
   lstat,
@@ -10,61 +9,76 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
-import { dirname, join, relative } from "node:path";
-import { canonicalConfigPath } from "./runtime.js";
+import { dirname, extname, join, relative, resolve } from "node:path";
+import { sameCheckedFileDevice } from "./contract.js";
+import {
+  commandGitProtectionRoots,
+  localGitProtectionRoots,
+} from "./local-git-metadata.js";
+import {
+  canonicalConfigPath,
+  resolveInputPath,
+  resolveParentTraversal,
+} from "./runtime.js";
 import {
   REPORTABLE_SEVERITIES,
   type FailureSeverity,
 } from "./scan-settings.js";
-import { UNSUPPORTED_GIT_ENVIRONMENT } from "./targets.js";
-import { isWithin, type TrustedExecutable } from "./trusted-executable.js";
+import {
+  readTrustedGit,
+  trustedGitCommand,
+  UNSUPPORTED_GIT_ENVIRONMENT,
+} from "./targets.js";
+import { isWithin } from "./trusted-executable.js";
 
-export async function preCommitHookPath(
-  repository: string,
-  git: TrustedExecutable,
-  installation: readonly string[],
-): Promise<string> {
-  const run = (cwd: string, ...args: string[]) =>
-    execFileSync(git.executable, ["-C", cwd, ...args], {
-      encoding: "utf8",
-      env: git.environment,
-    }).replace(/\r?\n$/u, "");
-  const hooks = (cwd: string) =>
-    run(cwd, "rev-parse", "--path-format=absolute", "--git-path", "hooks");
-  const directory = hooks(repository);
-  const containsInstallation = (root: string) =>
-    installation.some((path) => isWithin(root, path));
-  const refuse = () => {
-    throw new Error(
-      "Install the CLI and runtime outside all worktrees sharing this pre-commit hook.",
-    );
+export async function installPreCommitHook(
+  target: string,
+  threshold: FailureSeverity,
+  cli: string,
+  cwd: string,
+  environment: NodeJS.ProcessEnv,
+) {
+  const requested = resolveInputPath(target, cwd, environment);
+  const repository = await resolveParentTraversal(requested);
+  const selection = { cwd, requestedPaths: [resolve(requested)] };
+  const roots = await commandGitProtectionRoots(
+    repository,
+    environment,
+    undefined,
+    selection,
+  );
+  const git = await trustedGitCommand(repository, true, environment, roots);
+  const runtime = realpathSync(process.execPath);
+  const launcher = realpathSync(
+    join(dirname(cli), `cli-pre-commit${extname(cli)}`),
+  );
+  const gitPath = async (...args: string[]) => {
+    const command = ["rev-parse", "--path-format=absolute", ...args];
+    return canonicalConfigPath(await readTrustedGit(git, repository, command));
   };
-  const root = run(repository, "rev-parse", "--show-toplevel");
-  if (containsInstallation(await canonicalConfigPath(root))) refuse();
-
-  // Linked worktrees share hooks by default, but core.hooksPath can give
-  // each checkout its own directory. Ask Git only about relevant siblings.
-  const entries = run(repository, "worktree", "list", "--porcelain", "-z");
-  for (const entry of entries.split("\0")) {
-    if (!entry.startsWith("worktree ")) continue;
-    const sibling = entry.slice("worktree ".length);
+  const root = await gitPath("--show-toplevel");
+  const common = await gitPath("--git-common-dir");
+  // A branch switch or worktree removal can replace the pinned executable even
+  // with separate hooks. Git's worktree list can omit a separate primary checkout.
+  for (const dir of new Set([runtime, cli, launcher].map(dirname))) {
+    const enclosing = await localGitProtectionRoots(dir, environment);
     if (
-      sibling === root ||
-      !containsInstallation(await canonicalConfigPath(sibling))
+      isWithin(root, dir) ||
+      enclosing.some((path) => relative(common, path) === "")
     )
-      continue;
-    if (
-      relative(
-        await canonicalConfigPath(directory),
-        await canonicalConfigPath(hooks(sibling)),
-      ) === ""
-    )
-      refuse();
+      throw new Error(
+        "Install the CLI and runtime outside all worktrees of this repository.",
+      );
   }
-  return join(directory, "pre-commit");
+  const hook = join(await gitPath("--git-path", "hooks"), "pre-commit");
+  // Git uses a POSIX shell for hooks on every platform.
+  const quote = (path: string) => `'${path.replaceAll("'", `'"'"'`)}'`;
+  const command = (path: string) => `${quote(runtime)} ${quote(path)}`;
+  await installManagedHook(hook, command(launcher), command(cli), threshold);
+  return hook;
 }
 
-export async function installManagedHook(
+async function installManagedHook(
   hook: string,
   command: string,
   previousCommand: string,
@@ -101,16 +115,16 @@ export async function installManagedHook(
   ]);
   const selected = await lstat(hook, { bigint: true });
   if (!selected.isFile()) throw refuse();
-  const file = await open(
-    hook,
-    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-  );
+  const executableMode = (Number(selected.mode) & 0o777) | 0o100;
+  const flags =
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+  const file = await open(hook, flags);
   try {
     const opened = await file.stat({ bigint: true });
+    const checked = { path: hook, metadata: selected };
     if (
       !opened.isFile() ||
-      opened.dev !== selected.dev ||
-      opened.ino !== selected.ino ||
+      !(await sameCheckedFileDevice(file, checked, opened)) ||
       opened.nlink !== 1n ||
       opened.size > Math.max(...templates.map((t) => Buffer.byteLength(t)))
     )
@@ -119,12 +133,8 @@ export async function installManagedHook(
     if (!templates.includes(previous)) throw refuse();
     if (previous === contents) {
       if (process.platform !== "win32") {
-        try {
-          await access(hook, constants.X_OK);
-        } catch {
-          await file.chmod((Number(opened.mode) & 0o777) | 0o100);
-          await access(hook, constants.X_OK);
-        }
+        if (!(opened.mode & 0o100n)) await file.chmod(executableMode);
+        await access(hook, constants.X_OK);
       }
       return;
     }
@@ -138,8 +148,7 @@ export async function installManagedHook(
   try {
     try {
       await replacement.writeFile(contents);
-      if (process.platform !== "win32")
-        await replacement.chmod((Number(selected.mode) & 0o777) | 0o100);
+      if (process.platform !== "win32") await replacement.chmod(executableMode);
     } finally {
       await replacement.close();
     }
