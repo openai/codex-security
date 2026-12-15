@@ -38,6 +38,9 @@ from workbench_validation import optional_text, require_uuid, user_context_argum
 
 DEEP_SCAN_COORDINATOR_LEASE_SECONDS = 30
 DEEP_SCAN_LEGACY_COORDINATOR_GRACE_SECONDS = 120
+# Keep this notice stable. It records the resume even if a comparison hit quota
+# after every worker finished, leaving no interrupted worker to identify it.
+_QUOTA_RESUMED = "Deep Scan resumed after a usage limit. The original discovery deadline applies."
 _REPLACED_ATTEMPT = "coordinator_shutdown_recovered: replacement attempt required"
 DEEP_SCAN_PUBLICATION_ERROR_SEPARATOR = "\nOriginal Deep Scan failure:\n"
 
@@ -424,6 +427,7 @@ def deep_scan_state(connection: sqlite3.Connection, scan_id: str) -> dict[str, A
     return {
         "scanId": run["scan_id"],
         "sdkOwnsCompletion": scan["recipe_json"] is not None,
+        "quotaResumed": _QUOTA_RESUMED in json.loads(scan["completion_warnings_json"]),
         "model": scan["model"],
         "reasoningEffort": scan["reasoning_effort"],
         "serviceTier": run["service_tier"],
@@ -1098,6 +1102,7 @@ def claim_deep_scan_coordinator_locked(
                 "cancel_requested = 0 WHERE scan_id = ?",
                 (scan_id,),
             )
+            _record_warning(connection, scan, _QUOTA_RESUMED)
             disposition = "adopted"
         else:
             require_running_deep_scan(run, scan)
@@ -1607,6 +1612,10 @@ def warn_about_unfinished_reviews(connection: sqlite3.Connection, scan: sqlite3.
         )
     except (OSError, ValueError, TypeError):
         warning = "Could not check for unfinished review checkpoints after resuming the scan."
+    _record_warning(connection, scan, warning)
+
+
+def _record_warning(connection: sqlite3.Connection, scan: sqlite3.Row, warning: str) -> None:
     warnings = json.loads(scan["completion_warnings_json"])
     if warning not in warnings:
         connection.execute(

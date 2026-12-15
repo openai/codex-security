@@ -762,13 +762,18 @@ lifecycle(
       later,
     );
     assert.match(toolError(progress), /Resume the paused Deep Scan/);
-    // Race two processes for the pause, then expire the winner's lease.
+    // Stop the resumed owner before another process joins the expired lease.
+    const resuming = await fixture.connect();
+    await resuming.start({ scanId }, later);
+    checkWorker(fixture, (await fixture.workers(3))[2], scanId, model, "high");
+    await resuming.rpc.stop();
+    await expireCoordinator(fixture, scanId);
+    // Race two processes for immediate takeover, then expire the winner's lease.
     const clients = [next, other].map((server) => ({
       server,
       id: server.send(startTool, { scanId }, later),
     }));
-    const launches = await fixture.workers(3);
-    checkWorker(fixture, launches[2], scanId, model, "high");
+    checkWorker(fixture, (await fixture.workers(4))[3], scanId, model, "high");
     const observer = await waitFor("remote observer", () =>
       clients.find(({ server }) => server.events("coordinator_joined").length),
     );
@@ -802,8 +807,8 @@ lifecycle(
     assert.equal(finished.model, model);
     assert.equal(finished.reasoningEffort, "high");
     const workers = await fixture.starts();
-    assert.equal(workers.length, 4);
-    checkWorker(fixture, workers[3], scanId, model, "high");
+    assert.equal(workers.length, 5);
+    checkWorker(fixture, workers[4], scanId, model, "high");
   },
 );
 

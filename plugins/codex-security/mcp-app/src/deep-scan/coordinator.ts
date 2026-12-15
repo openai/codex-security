@@ -79,7 +79,7 @@ export interface CoordinatorOptions {
   store: DeepScanStore;
   executor: CodexWorkerExecutor;
   modelSettings?: Pick<DeepScanRunState, "model" | "reasoningEffort">;
-  workersForObservedTakeover?: (
+  workersWithSavedSettings?: (
     run: DeepScanRunState,
   ) => Pick<CoordinatorOptions, "executor" | "modelSettings">;
   pluginRoot: string;

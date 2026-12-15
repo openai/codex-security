@@ -2033,6 +2033,8 @@ def test_repeated_usage_limit_refunds_only_unfinished_attempts(tmp_path):
         generation += 1
         assert resumed["coordinatorGeneration"] == generation
         assert resumed["dispatchedCount"] == resumed["completionSequence"] == 1
+        assert resumed["quotaResumed"]
+    assert len(deep.command("get-scan")["scan"]["warnings"]) == 1
 
 
 @pytest.mark.cross_platform

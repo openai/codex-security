@@ -79,6 +79,7 @@ export const runSchema = z
       scanId: requiredString,
       sdkOwnsCompletion: z.boolean().optional(),
       resumeAvailable: z.boolean().optional(),
+      quotaResumed: z.boolean().optional(),
       model: optionalString,
       reasoningEffort: optionalString,
       serviceTier: optionalString,

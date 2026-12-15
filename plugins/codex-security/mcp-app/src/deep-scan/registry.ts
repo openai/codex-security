@@ -26,10 +26,20 @@ export class DeepScanCoordinatorRegistry {
       : undefined;
   }
 
-  start(options: CoordinatorOptions): DeepScanCoordinator {
+  start(
+    options: CoordinatorOptions,
+    initiatingThread?: string,
+  ): DeepScanCoordinator {
     const existing = this.get(options.run);
     if (existing) return existing;
     if (this.closed) throw new Error("Deep Scan coordinator host has closed.");
+    // Choose settings from the acquired lease, including immediate takeovers.
+    if (!initiatingThread || options.run.quotaResumed)
+      options = {
+        ...options,
+        ...options.workersWithSavedSettings?.(options.run),
+      };
+    if (initiatingThread) options.executor.watchParentTurn?.(initiatingThread);
     let coordinator!: DeepScanCoordinator;
     coordinator = new DeepScanCoordinator({
       ...options,
@@ -178,7 +188,6 @@ export class DeepScanRemoteCoordinator {
           if (claim?.acquired) {
             const coordinator = registry.start({
               ...options,
-              ...options.workersForObservedTakeover?.(claim.run),
               run: claim.run,
             });
             return deadline === undefined
@@ -232,9 +241,11 @@ export async function startOrJoinDeepScanCoordinator(
     };
   }
   // A waiter that later takes over an expired lease did not initiate the scan.
-  input.options.executor.watchParentTurn?.(threadId);
   return {
-    coordinator: input.registry.start({ ...input.options, run: claim.run }),
+    coordinator: input.registry.start(
+      { ...input.options, run: claim.run },
+      threadId,
+    ),
     joined: false,
   };
 }

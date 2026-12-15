@@ -63,7 +63,7 @@ export function startDeepScanEngine(options: {
     options: {
       store: options.store,
       ...workersWithSettings(options),
-      workersForObservedTakeover: workersWithSettings,
+      workersWithSavedSettings: workersWithSettings,
       pluginRoot,
       log: options.log,
       onStart: options.onStart,
