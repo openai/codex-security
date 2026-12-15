@@ -157,7 +157,7 @@ To use your ChatGPT sign-in, select the OpenAI provider instead.
 For custom native providers, `auto` and `api-key` use the variable named by
 `model_providers.<id>.env_key`, including in file profiles. With `auto`,
 `scan --dry-run --json` can list an unset variable in `authentication.source`.
-Add `--auth api-key` to require a value. Only a live request verifies the key.
+Add `--auth api-key` to require a nonblank value. Only the provider can verify the key.
 Use `--auth chatgpt` only with providers that support account authentication.
 
 If a custom provider sets `requires_openai_auth = false` and declares neither
