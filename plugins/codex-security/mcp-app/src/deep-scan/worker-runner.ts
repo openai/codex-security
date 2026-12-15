@@ -22,7 +22,7 @@ import {
 } from "./worker-recovery.js";
 import type {
   CodexWorkerExecutor,
-  CodexWorkerDiagnostic,
+  CodexWorkerResult,
   DeepScanClock,
   DeepScanLogger,
   DeepScanReplaceableFailureKind,
@@ -386,7 +386,7 @@ export class DeepScanWorkerRunner {
           scanId,
           run,
         ).catch((validationError) => {
-          throw withWorkerDiagnostics(validationError, result.diagnostics);
+          throw withWorkerDiagnostics(validationError, result, artifactDir);
         });
         if (signal.aborted) return await cancel(activeThreadId);
         outcome = "validated";
@@ -537,11 +537,24 @@ export class DeepScanWorkerRunner {
  */
 function withWorkerDiagnostics(
   validationError: unknown,
-  diagnostics: CodexWorkerDiagnostic[] | undefined,
+  { diagnostics = [], draftCall }: CodexWorkerResult,
+  artifactDir: string,
 ): Error {
   const normalized = asError(validationError);
   if (normalized instanceof DeepScanNonRetryableError) return normalized;
-  if (!diagnostics || diagnostics.length === 0) return normalized;
+  if (draftCall && isMissingWorkerResult(normalized, artifactDir)) {
+    const message = {
+      unobserved:
+        "No cs_artifacts draft call was observed during this worker attempt.",
+      in_progress:
+        "The cs_artifacts draft call started without a recorded outcome.",
+      failed: "The last cs_artifacts draft call failed.",
+      completed:
+        "The last cs_artifacts draft call completed but result.json is missing.",
+    }[draftCall];
+    diagnostics = [...diagnostics, { code: "worker_error", message }];
+  }
+  if (diagnostics.length === 0) return normalized;
   const namespaceFailure = diagnostics.find(
     (diagnostic) => diagnostic.code === "sandbox_namespace_exhausted",
   );

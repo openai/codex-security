@@ -445,6 +445,37 @@ async function testCancellationClearsRetryWait() {
   );
 }
 
+test("missing worker results report draft activity and still resume the original thread", async () => {
+  for (const [draftCall, expected] of [
+    ["unobserved", /No cs_artifacts draft call was observed/],
+    ["in_progress", /started without a recorded outcome/],
+    ["failed", /draft call failed/],
+    ["completed", /draft call completed but result\.json is missing/],
+  ] as const) {
+    const { fixture, store } = await coordinatorFixture();
+    const executor = new FakeExecutor({ missingResults: 1 });
+    const terminal = await runCoordinator(
+      fixture,
+      store,
+      {
+        async run(request) {
+          return { ...(await executor.run(request)), draftCall };
+        },
+      },
+      { retryDelaysMs: [0] },
+    );
+    assert.equal(terminal.status, "succeeded", terminal.error);
+    const [first, retry] = executor.attempts;
+    assert.equal(retry.resumeThreadId, first.threadId);
+    assert.ok(
+      store.workerUpdates.some(
+        ({ error }) =>
+          error && expected.test(error) && error.includes("ENOENT"),
+      ),
+    );
+  }
+});
+
 test("after a missing result, a file change diagnostic overrides a reconnect notice", async () => {
   const { fixture, store } = await coordinatorFixture();
   const executor = new FakeExecutor({
