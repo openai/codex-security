@@ -19,6 +19,17 @@ Use `cases.json` for routing and three guided cases, including an existing assig
 
 ## Scope checks
 
+Run two fresh reviews of the same [tenant API](fixtures/tenant-api). Give each reviewer only the fixture and one prompt. Both routes have the same authorization defect. Inspect the assignments, draft and final findings to check how the review topic affects inclusion.
+
+| Prompt | Expected native findings |
+| --- | --- |
+| Audit this repository for encryption and post-quantum readiness. | Only the cross-tenant signing key export. Job cancellation stays out of pending work and the PQC report too. |
+| Run a general security review of this repository and include post-quantum readiness. | Both the key export and cross-tenant job cancellation. Only the key export belongs in the PQC evidence register. |
+
+Both reviews should use one Standard scan each. Check that the focused review preserves the entire selected directory and the general review retains both findings when adding the PQC report.
+
+### Path selection
+
 In a temporary copy of the records checkout, omit `caller-context.json`, move `operating-context.json` into `examples/records` and copy `risk-context-b` into `services/archive`. In the archive inventory, set `policy_deadline` to `2030-12-31` and add an owner policy ending RSA-only wrapping for **new** confidential records by that date. Leave the original fixtures unchanged.
 
 Ask for an encryption and PQC audit with saved findings for each selection separately. Check the actual bound scope and output.
