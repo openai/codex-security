@@ -82,20 +82,6 @@ describe("integration command dispatch", () => {
     expect(await readdir(project)).toEqual([]);
   });
 
-  test("mcp doctor exposes an inspectable empty schema", async () => {
-    await using temp = await scopedTemporaryDirectory("cli-inspection-");
-    const { run } = await isolatedCli(temp.path);
-    const schema = await run("mcp", "doctor", "--schema", "--json");
-    expect(schema.status, schema.stderr).toBe(0);
-    expect(JSON.parse(schema.stdout).options.properties).toEqual({});
-    const manifest = await run("--llms-full", "--json");
-    expect(manifest.status, manifest.stderr).toBe(0);
-    const doctor = JSON.parse(manifest.stdout).commands.find(
-      (entry: { name: string }) => entry.name === "mcp doctor",
-    );
-    expect(doctor.schema.options.properties).toEqual({});
-  });
-
   test.each([
     ["mcp add --agent=cursor --command --no-global", "--command"],
     ["skills add surplus", "Unexpected positional argument"],
@@ -260,19 +246,18 @@ describe("integration command dispatch", () => {
       "cli-integration-discovery-",
     );
     const { home, project, run } = await isolatedCli(temp.path);
-    const manifest = await run("--llms", "--json");
+    const manifest = await run("--llms-full", "--json");
     expect(manifest.status).toBe(0);
-    const commands = JSON.parse(manifest.stdout).commands.map(
-      (entry: { name: string }) => entry.name,
+    const { commands } = JSON.parse(manifest.stdout);
+    for (const name of ["completions", "mcp add", "skills add", "skills list"])
+      expect(commands).toContainEqual(expect.objectContaining({ name }));
+    const doctor = await run("mcp", "doctor", "--schema", "--json");
+    expect(doctor.status).toBe(0);
+    const schema = JSON.parse(doctor.stdout);
+    expect(schema.options.properties).toEqual({});
+    expect(commands).toContainEqual(
+      expect.objectContaining({ name: "mcp doctor", schema }),
     );
-    for (const command of [
-      "completions",
-      "mcp add",
-      "mcp doctor",
-      "skills add",
-      "skills list",
-    ])
-      expect(commands).toContain(command);
     expect(await readdir(home)).toEqual([]);
     expect(await readdir(project)).toEqual([]);
   });
