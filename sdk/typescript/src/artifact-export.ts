@@ -283,9 +283,9 @@ export async function runArtifactExport(
       ...(artifact === "findings" ? [] : ["--export-artifact", artifact]),
       "--export-format",
       arguments_.format,
-      ...(arguments_.savedDeferredCount
-        ? ["--saved-deferred-count", String(arguments_.savedDeferredCount)]
-        : []),
+      ...(arguments_.savedDeferredCount === undefined
+        ? []
+        : ["--saved-deferred-count", String(arguments_.savedDeferredCount)]),
       ...(arguments_.avitTemplate === undefined
         ? []
         : ["--avit-template", arguments_.avitTemplate]),
