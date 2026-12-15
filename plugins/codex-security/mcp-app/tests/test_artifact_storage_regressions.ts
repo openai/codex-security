@@ -26,6 +26,25 @@ const {
 } = await importStorage();
 
 test(
+  "Linux scan storage refuses unbound paths without procfs",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { openArtifactRoot } = await importSource("src/scan-read-root.ts");
+    const exists = syncFs.existsSync;
+    const mock = t.mock.method(syncFs, "existsSync", (name: syncFs.PathLike) =>
+      name === "/proc/self/fd" ? false : exists(name),
+    );
+    syncBuiltinESMExports();
+    try {
+      assert.throws(() => openArtifactRoot("."), /requires \/proc\/self\/fd/);
+    } finally {
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    }
+  },
+);
+
+test(
   "publication, rollback and recovery stay in the opened scan directory",
   { skip: process.platform === "win32" },
   async (t) => {
