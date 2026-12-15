@@ -48,20 +48,20 @@ test("managed writer visibility wins over project and private profile settings",
       { name: { type: "user" }, config: config([]) },
     ],
   };
-  assert.deepEqual(effectiveWriterSettings(response, profile), {
-    filters: {},
-    unavailable: "omitted",
-  });
+  assert.match(
+    effectiveWriterSettings(response, profile).unavailable.detail,
+    /omit_tools_from/,
+  );
   // Codex can ignore omissions when a model uses strict third-party code mode.
   const strict = writerSettings({
     features: { code_mode_only_strict_3p_tools: true },
   });
   assert.deepEqual(effectiveWriterSettings(response, strict), { filters: {} });
   // An empty tool allowlist is decisive even in strict code mode.
-  assert.equal(
+  assert.match(
     effectiveWriterSettings(response, { ...strict, enabled_tools: [] })
-      .unavailable,
-    "missing",
+      .unavailable.detail,
+    /enabled_tools/,
   );
 });
 
@@ -155,7 +155,9 @@ for (const [stop, expected] of [
   ["deadline then cancel", "canceled"],
 ]) {
   test(`native writer preflight handles ${stop}`, async (t) => {
-    const { executor } = await setupWorker(t, { home: block });
+    const { executor } = await setupWorker(t, {
+      home: stop.includes("cancel") ? off : block,
+    });
     const { fixture, store } = await coordinatorFixture();
     t.after(() => temporaryDirectories.cleanup());
     t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -163,7 +165,8 @@ for (const [stop, expected] of [
       discoveryTimeoutMs: 500,
     });
 
-    // Interrupt before preflight gets a reply, or during mcp get after denial.
+    // Interrupt before preflight replies, during cleanup after a confirmed
+    // filter block, or while fetching the reason for a disabled server.
     const interrupt = t.mock.fn(() => {
       if (stop !== "cancel") t.mock.timers.tick(500);
       if (stop.includes("cancel")) coordinator.cancel("user canceled");
@@ -173,11 +176,12 @@ for (const [stop, expected] of [
       child.once("spawn", () => {
         if (basename(child.spawnfile) !== exe) return;
         const args = child.spawnargs;
-        const matches =
-          stop === "early deadline"
-            ? args.includes("app-server")
-            : args.slice(-4).join(" ") === "mcp get cs_artifacts --json";
-        if (matches) interrupt();
+        if (args.includes("app-server")) {
+          if (stop === "early deadline") interrupt();
+          if (stop === "deadline") child.once("exit", interrupt);
+        } else if (args.slice(-4).join(" ") === "mcp get cs_artifacts --json") {
+          interrupt();
+        }
       });
     };
     subscribe("child_process", onChild);
@@ -193,7 +197,7 @@ for (const [stop, expected] of [
       expected === "failed",
     );
     if (expected === "failed")
-      assert.match(terminal.error, new RegExp(missing));
+      assert.match(terminal.error, new RegExp(`${missing}.*disabled_tools`));
     else assert.deepEqual(store.failureMessages, []);
     if (expected === "succeeded")
       assert.equal(terminal.terminalReason, "capped");

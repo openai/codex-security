@@ -7,7 +7,7 @@ import { ConfirmedWriterUnavailableError } from "./errors.js";
 import type { DeepScanPermissionProfilePreflightOptions } from "./permission-profile-preflight.js";
 
 export const WORKER_DRAFT_TOOL = "record_codex_security_scan_draft";
-export type WriterUnavailable = "missing" | "omitted";
+export type WriterUnavailable = "missing" | { detail: string };
 
 // Extract only visibility settings. In particular, transport and provider
 // credentials from a private native profile must stay off argv.
@@ -48,9 +48,12 @@ export function effectiveWriterSettings(
     omit_tools_from: omitted = base.omit_tools_from,
     ...filters
   } = { ...profile, ...overrides };
-  // Avoid starting the writer at all if a filter already rules it out.
-  if (filterExplanation({ ...base, ...filters }))
-    return { filters, unavailable: "missing" };
+  // Codex can supply a policy reason for a disabled server. An explicit
+  // tool filter already explains the block, even if discovery now expires.
+  const server = { ...base, ...filters };
+  if (server.enabled === false) return { filters, unavailable: "missing" };
+  const detail = filterExplanation(server);
+  if (detail) return { filters, unavailable: { detail } };
 
   // Strict third-party code mode can ignore even complete omissions.
   if (
@@ -60,7 +63,13 @@ export function effectiveWriterSettings(
       omitted.includes(surface),
     )
   )
-    return { filters, unavailable: "omitted" };
+    return {
+      filters,
+      unavailable: {
+        detail:
+          "cs_artifacts.omit_tools_from hides the tool from direct, deferred and code_mode calls.",
+      },
+    };
   return { filters };
 }
 
@@ -76,9 +85,9 @@ export async function unavailableWriterError(
   profile: string | undefined,
 ): Promise<ConfirmedWriterUnavailableError> {
   const detail =
-    failure === "omitted"
-      ? "cs_artifacts.omit_tools_from hides the tool from direct, deferred and code_mode calls."
-      : await readWriterDisableReason(launch, profile);
+    failure === "missing"
+      ? await readWriterDisableReason(launch, profile)
+      : failure.detail;
   return new ConfirmedWriterUnavailableError(
     `Deep Scan cannot save worker results because cs_artifacts.${WORKER_DRAFT_TOOL} is unavailable. ` +
       (detail ? `${detail} ` : "") +
@@ -116,17 +125,20 @@ async function readWriterDisableReason(
         windowsHide: true,
       },
     );
-    return filterExplanation(record(JSON.parse(stdout)) ?? {});
+    const server = record(JSON.parse(stdout));
+    if (!server) return;
+    if (server.enabled === false)
+      return typeof server.disabled_reason === "string" &&
+        server.disabled_reason
+        ? `Codex disabled cs_artifacts under ${server.disabled_reason}.`
+        : "Codex reports cs_artifacts is disabled.";
+    return filterExplanation(server);
   } catch {
     // A failed diagnostic must not obscure the missing tool.
   }
 }
 
 function filterExplanation(server: JsonRecord): string | undefined {
-  if (server.enabled === false)
-    return typeof server.disabled_reason === "string" && server.disabled_reason
-      ? `Codex disabled cs_artifacts under ${server.disabled_reason}.`
-      : "Codex reports cs_artifacts is disabled.";
   if (
     Array.isArray(server.disabled_tools) &&
     server.disabled_tools.includes(WORKER_DRAFT_TOOL)
