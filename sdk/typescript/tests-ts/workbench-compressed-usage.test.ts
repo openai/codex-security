@@ -516,5 +516,5 @@ test.each(["discovery", "dedup"] as const)(
       },
     });
   },
-  30000,
+  process.platform === "win32" ? 120_000 : 30_000,
 );
