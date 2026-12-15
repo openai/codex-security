@@ -67,7 +67,7 @@ writeFileSync(process.env.SYNTHETIC_RECEIPT, JSON.stringify({
     : readFileSync(join(process.env.CODEX_SECURITY_PLUGIN_ROOT, 'skills', 'security-scan', 'SKILL.md'), 'utf8'),
 }));
 if (request.diagnosticsVersion === 1 && process.env.SYNTHETIC_OLD_ENGINE !== '1') {
-  process.send({ event: 'discovery_worker_replaced', scanId: request.scanId, reason: 'tool error' });
+  process.send({ event: 'discovery_worker_replaced', scanId: request.scanId, reason: 'tool error', retry: true });
 }
 if (process.env.SYNTHETIC_FAIL === '1') {
   process.stderr.write('first detail\\nlast detail');
@@ -199,12 +199,14 @@ test("isolates direct engine credentials and runtime snapshots across concurrent
 test("a failing diagnostic sink cannot obscure coordinator completion or child errors", async () => {
   const { env, run } = await fixture();
   const observed: string[] = [];
+  const retries: unknown[] = [];
   const collect = (flags: Record<string, string>) =>
     Array.fromAsync(
       run({
         codexOptions: { env: { ...env, ...flags } },
         async onDiagnostic(fields) {
           observed.push(String(fields["event"]));
+          retries.push(fields["retry"]);
           throw Error("unavailable sink");
         },
       }),
@@ -222,6 +224,7 @@ test("a failing diagnostic sink cannot obscure coordinator completion or child e
     "discovery_worker_replaced",
     "discovery_worker_replaced",
   ]);
+  assert.deepEqual(retries, [true, true]);
 });
 
 test("direct completion retains the discovery worker and reducer usage", async () => {
