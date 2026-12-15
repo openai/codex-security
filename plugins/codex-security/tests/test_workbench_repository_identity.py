@@ -815,14 +815,18 @@ def test_legacy_volume_upgrade_includes_target_bound_peers(
 
 
 @pytest.mark.native_macos
-@pytest.mark.parametrize("binding", ["per-scan", "target", "foreign", "replaced"])
+@pytest.mark.parametrize("binding", ["per-scan", "target", "foreign", "replaced", "peer"])
 def test_macos_upgrades_history_across_device_numbers(
-    binding, workbench_db, register, repository, monkeypatch
+    binding, workbench_db, register, repository, linked, monkeypatch
 ):
     import workbench_target_state as state
 
     set_volume = simulate_legacy_macos(monkeypatch)
-    first, second = register(repository), register(repository)
+    target = linked if binding == "peer" else repository
+    first, second = register(target), register(target)
+    expected = [first, second]
+    if binding == "peer":
+        expected.append(register(repository))
     with monkeypatch.context() as remount:
         change_repository_metadata(remount, repository, "device")
         generation = state.repository_identity(repository)
@@ -843,17 +847,18 @@ def test_macos_upgrades_history_across_device_numbers(
 
     # The next boot assigned the original device number again.
     set_volume(lambda _: ("ab" * 16, 1))
+    if binding == "peer":
+        offline = linked.rename(linked.with_name("offline"))
     with workbench_db:
         state.upgrade_repository_generations(workbench_db)
+    if binding == "peer":
+        offline.rename(linked)
     if binding in {"foreign", "replaced"}:
         with pytest.raises(SystemExit, match=FOREIGN):
             register(repository)
         assert row(workbench_db, second)["target_volume_uuid"] is None
         return
 
-    assert listed(workbench_db, repository) == sorted([first, second])
-    third = register(repository)
-    assert all(
-        row(workbench_db, scan)["target_volume_uuid"] == "ab" * 16
-        for scan in (first, second, third)
-    )
+    assert listed(workbench_db, target) == sorted(expected)
+    expected.append(register(target))
+    assert all(row(workbench_db, scan)["target_volume_uuid"] == "ab" * 16 for scan in expected)

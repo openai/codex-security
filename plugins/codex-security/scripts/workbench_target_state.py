@@ -432,14 +432,11 @@ class RepositoryTargetState:
             )
 
 
-def _generation_bindings(fields: str, generation: str = "repository_generation") -> str:
+def _generation_bindings(generation: str = "repository_generation") -> str:
     # Each scan's binding takes precedence over the older target-level binding.
     return f"""
-        SELECT {fields}, {generation} AS generation FROM scans WHERE {generation} IS NOT NULL
-        UNION ALL
-        SELECT {fields}, repository_identity AS generation FROM scans
-        JOIN security_targets ON security_targets.id = scans.target_id
-        WHERE {generation} IS NULL
+        SELECT scans.*, COALESCE({generation}, security_targets.repository_identity) AS generation
+        FROM scans LEFT JOIN security_targets ON security_targets.id = scans.target_id
     """
 
 
@@ -453,7 +450,9 @@ def _identity_for_history(
 ) -> GitRepositoryIdentity | None:
     if sys.platform != "darwin":
         return _repository_identity_details(target)
-    generation = "repository_generation" if "repository_generation" in scan_columns else "NULL"
+    bindings = _generation_bindings(
+        "repository_generation" if "repository_generation" in scan_columns else "NULL"
+    )
     has_targets = "target_id" in scan_columns and supports_repository_identity(connection)
 
     def legacy_scans() -> Iterator[sqlite3.Row]:
@@ -462,14 +461,13 @@ def _identity_for_history(
             and "target_device" in scan_columns
             and (stored is None or str(stored).startswith("repository_sha256_"))
         ):
-            # A new linked worktree can discover the shared generation through a peer.
-            bindings = _generation_bindings("target_device, target_path", generation)
+            # An upgrade rewrites every peer sharing the digest. Authenticate all
+            # their old device numbers together, including offline worktrees.
             yield from connection.execute(
                 f"SELECT DISTINCT generation, target_device FROM ({bindings}) "
                 "WHERE generation GLOB 'repository_sha256_*' AND typeof(target_device) = 'integer' "
-                "AND (?1 IS NULL OR generation = ?1 OR target_path = ?2) "
-                "ORDER BY generation = ?1 DESC",
-                (stored, str(target)),
+                "ORDER BY generation = ? DESC",
+                (stored,),
             )
 
     identity = _repository_identity_details(target, legacy_scans())
@@ -478,14 +476,12 @@ def _identity_for_history(
     # APFS restores copy directory birth times and may reuse the device number.
     # Both Git volumes must already have existed for every scan of the matched generation.
     if has_targets and "created_at" in scan_columns:
-        bindings = _generation_bindings("scans.created_at", generation)
-        for previous, _ in identity.previous_mounts:
-            dates = connection.execute(
-                f"SELECT created_at FROM ({bindings}) WHERE generation = ?", (previous,)
-            )
-            if not all(_existed_at(identity.volume_creation_ns, date) for (date,) in dates):
-                break
-        else:
+        dates = f"SELECT created_at FROM ({bindings}) WHERE generation = ?"
+        if all(
+            _existed_at(identity.volume_creation_ns, date)
+            for previous, _ in identity.previous_mounts
+            for (date,) in connection.execute(dates, (previous,))
+        ):
             return identity
     return replace(identity, previous_mounts=())
 
@@ -898,13 +894,12 @@ def _upgrade_repository_generation(
         if state.previous_generation:
             # Peers on the device authenticated by the old digest shared the
             # Git volume. Include earlier unbound scans of the same checkout.
-            bindings = _generation_bindings("target_path, target_device, target_inode")
             connection.executemany(
                 f"""
                 UPDATE scans SET target_volume_uuid = ?1 WHERE target_volume_uuid IS NULL
                   AND (repository_generation = ?2 OR repository_generation IS NULL)
                   AND (target_path, target_device, target_inode) IN (
-                    SELECT target_path, target_device, target_inode FROM ({bindings})
+                    SELECT target_path, target_device, target_inode FROM ({_generation_bindings()})
                     WHERE generation = ?2 AND target_device = ?3
                   )
                 """,
