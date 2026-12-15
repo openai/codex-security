@@ -397,10 +397,10 @@ tool calling and streaming. Verification covered profile loading and a request t
 a local Responses endpoint.
 See [Opper's Codex setup guide](https://docs.opper.ai/integrations/coding-agents/codex).
 
-Save [Standard Compute’s settings](https://docs.standardcompute.com/agents/codex#manual-configuration)
-in `$CODEX_HOME/standardcompute.config.toml`. Add `web_search = "disabled"` before
-the first table and export `STANDARD_COMPUTE_API_KEY`. Before scanning, check that
-`modelProvider` and `model` are `standardcompute` and `authentication.source` is `STANDARD_COMPUTE_API_KEY`.
+Save [Standard Compute’s TOML](https://docs.standardcompute.com/agents/codex#manual-configuration)
+as `standardcompute.config.toml` in `$CODEX_HOME` (default `~/.codex`).
+Add `web_search = "disabled"` before the first table and export `STANDARD_COMPUTE_API_KEY`.
+Expect `standardcompute` for both `modelProvider` and `model`. Check the key name in `authentication.source`.
 
 ```bash
 codex-security scan . --codex "profile='standardcompute'" --auth api-key --dry-run --json
