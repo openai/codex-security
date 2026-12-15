@@ -2297,7 +2297,7 @@ def simulate_legacy_macos(monkeypatch):
 
 @pytest.mark.native_macos
 @pytest.mark.skipif(os.name == "nt", reason="POSIX checkout identity")
-@pytest.mark.parametrize("device", ["reused", "renumbered", "separate"])
+@pytest.mark.parametrize("device", ["reused", "renumbered", "separate", "mixed"])
 def test_macos_offline_migration_recovers_resume_and_rejoin_before_registration(
     tmp_path, monkeypatch, device
 ):
@@ -2318,6 +2318,12 @@ def test_macos_offline_migration_recovers_resume_and_rejoin_before_registration(
     run("set-scan-thread", "--scan-id", cli, "--thread-id", "original")
     saved = prompt()["scan"]["scanId"]
     with sqlite3.connect(state / "workbench.sqlite3") as db:
+        if device == "mixed":
+            db.execute(
+                "UPDATE scans SET target_device=target_device+1, repository_generation=NULL "
+                "WHERE id=?",
+                (cli,),
+            )
         db.execute("ALTER TABLE scans DROP COLUMN target_volume_uuid")
         db.execute(
             "DELETE FROM schema_migrations WHERE name='stabilize macOS repository generations'"

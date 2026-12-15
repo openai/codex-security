@@ -13,7 +13,7 @@ import stat
 import sys
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from fractions import Fraction
 from functools import cache
@@ -219,10 +219,14 @@ class GitRepositoryIdentity:
     inode: int | str
     birth_time_ns: int
     object_birth_time_ns: int
-    previous_value: str | None = None
     common_volume_uuid: str | None = None
-    previous_device: int | str | None = None
     volume_creation_ns: int | None = None
+    # Each old generation must match the current Git metadata with its own device number.
+    previous_mounts: tuple[tuple[str, int | str], ...] = ()
+
+    @property
+    def previous_value(self) -> str | None:
+        return self.previous_mounts[0][0] if self.previous_mounts else None
 
     @property
     def legacy_value(self) -> str:
@@ -304,9 +308,8 @@ def _repository_identity_details(
             "repository_sha256_" if version == 2 else "repository_v3_sha256_",
         )
 
-    previous_value = None
     common_uuid = None
-    previous_device = None
+    previous_mounts = ()
     volume_creation_ns = None
     value = digest(2, device, filesystem.serialize_filesystem_identity(object_metadata.st_dev))
     if sys.platform == "linux":
@@ -315,7 +318,7 @@ def _repository_identity_details(
             object_filesystem = os.statvfs(object_directory).f_fsid
         except OSError:
             return None
-        previous_value = value
+        previous_mounts = ((value, device),)
         value = digest(3, common_filesystem, object_filesystem)
     elif sys.platform == "darwin":
         common = filesystem.volume_identity(common_directory)
@@ -323,14 +326,16 @@ def _repository_identity_details(
         if common and objects:
             common_uuid = common[0]
             volume_creation_ns = max(common[1], objects[1])
-            previous_device = device
-            previous_value, value = value, digest(3, common_uuid, objects[0])
             if common == objects:
                 legacy_digest = cache(digest)
-                for generation, saved_device in legacy_scans:
-                    if legacy_digest(2, saved_device, saved_device) == generation:
-                        previous_value, previous_device = generation, saved_device
-                        break
+                previous_mounts = tuple(
+                    (generation, saved_device)
+                    for generation, saved_device in legacy_scans
+                    if legacy_digest(2, saved_device, saved_device) == generation
+                )
+            if not previous_mounts:
+                previous_mounts = ((value, device),)
+            value = digest(3, common_uuid, objects[0])
     return GitRepositoryIdentity(
         value,
         relative,
@@ -339,10 +344,9 @@ def _repository_identity_details(
         inode,
         birth_time_ns,
         object_birth_time_ns,
-        previous_value,
         common_uuid,
-        previous_device,
         volume_creation_ns,
+        previous_mounts,
     )
 
 
@@ -459,11 +463,13 @@ def _identity_for_history(
             and (stored is None or str(stored).startswith("repository_sha256_"))
         ):
             # A new linked worktree can discover the shared generation through a peer.
-            bindings = _generation_bindings("target_device", generation)
+            bindings = _generation_bindings("target_device, target_path", generation)
             yield from connection.execute(
                 f"SELECT DISTINCT generation, target_device FROM ({bindings}) "
-                "WHERE generation GLOB ? AND typeof(target_device) = 'integer'",
-                (stored or "repository_sha256_*",),
+                "WHERE generation GLOB 'repository_sha256_*' AND typeof(target_device) = 'integer' "
+                "AND (?1 IS NULL OR generation = ?1 OR target_path = ?2) "
+                "ORDER BY generation = ?1 DESC",
+                (stored, str(target)),
             )
 
     identity = _repository_identity_details(target, legacy_scans())
@@ -473,12 +479,15 @@ def _identity_for_history(
     # Both Git volumes must already have existed for every scan of the matched generation.
     if has_targets and "created_at" in scan_columns:
         bindings = _generation_bindings("scans.created_at", generation)
-        dates = connection.execute(
-            f"SELECT created_at FROM ({bindings}) WHERE generation = ?", (identity.previous_value,)
-        )
-        if all(_existed_at(identity.volume_creation_ns, date) for (date,) in dates):
+        for previous, _ in identity.previous_mounts:
+            dates = connection.execute(
+                f"SELECT created_at FROM ({bindings}) WHERE generation = ?", (previous,)
+            )
+            if not all(_existed_at(identity.volume_creation_ns, date) for (date,) in dates):
+                break
+        else:
             return identity
-    return replace(identity, previous_value=None, previous_device=None)
+    return replace(identity, previous_mounts=())
 
 
 def _checkout_history(
@@ -515,8 +524,14 @@ def _scan_owner_status(
     if not filesystem.stored_filesystem_identity_matches(inode, metadata.st_ino):
         return "different_inode"
     expected_uuid = scan["target_volume_uuid"]
-    if expected_uuid is None and previous and device == previous.previous_device:
-        expected_uuid = previous.common_volume_uuid
+    if expected_uuid is None and previous and previous.common_volume_uuid:
+        # Target-bound scans can predate the per-scan Git generation. Only infer a
+        # remount from the verified Git volume for a checkout on that same volume.
+        generation = scan["repository_generation"]
+        if (generation, device) in previous.previous_mounts or (
+            generation is None and volume_uuid == previous.common_volume_uuid
+        ):
+            expected_uuid = previous.common_volume_uuid
     matches = (
         expected_uuid == volume_uuid
         if expected_uuid is not None
@@ -554,7 +569,8 @@ def _inspect_repository_target(
     scans = _checkout_history(connection, target_id, target_path, scan_columns) if has_paths else []
     generations = {scan["repository_generation"] for scan in scans} - {None}
     scans_match_current = repository is not None and generations == {repository.value}
-    scans_match_previous = repository is not None and generations == {repository.previous_value}
+    prior = {generation for generation, _ in repository.previous_mounts} if repository else set()
+    scans_match_previous = bool(generations) and generations <= prior
     ownership_matches = not generations or scans_match_current or scans_match_previous
     strict_owner_matches = has_paths and not scans
     if has_paths and {"target_device", "target_inode"} <= scan_columns:
@@ -564,9 +580,7 @@ def _inspect_repository_target(
             stored_identity, scans_match_current=scans_match_current
         )
         verified = stored_matches or scans_match_current or scans_match_previous
-        previous = None
-        if repository and (generations or {stored_identity}) == {repository.previous_value}:
-            previous = repository
+        previous = repository if (generations or {stored_identity}) <= prior else None
         owners = {_scan_owner_status(scan, metadata, target_uuid, previous) for scan in scans}
         strict_owner_matches = owners <= {"matched"}
         allowed = {"matched", "missing"}
@@ -812,16 +826,16 @@ def require_scan_checkout_owner(connection: sqlite3.Connection, scan: sqlite3.Ro
 
 
 SCAN_VOLUME_MATCH = """(scans.target_volume_uuid = ?
-    OR (scans.target_volume_uuid IS NULL AND scans.target_device IN (?, ?)))"""
+    OR (scans.target_volume_uuid IS NULL AND (scans.target_device = ? OR scans.target_path = ?)))"""
 
 
 def scan_volume_keys(
     connection: sqlite3.Connection, target: Path, device: int | str
-) -> tuple[str | None, int | str | None, int | str | None]:
-    """Return the volume UUID and device numbers that can match a legacy scan."""
+) -> tuple[str | None, int | str | None, str | None]:
+    """Match by UUID, current device, or a verified legacy checkout at this path."""
     volume = filesystem.volume_uuid(target)
-    # Migration can miss an offline checkout. Recover its old device for resume
-    # and rejoin without requiring a new registration to persist the UUID first.
+    # An offline checkout can miss migration. Only use its path after checking
+    # every historical owner, since a single volume can have many old device IDs.
     if (
         volume is not None
         and connection.execute(
@@ -839,7 +853,7 @@ def scan_volume_keys(
             and state.repository
             and state.repository.common_volume_uuid == volume
         ):
-            return volume, device, state.repository.previous_device
+            return volume, device, state.target_path
     return volume, device, None
 
 
@@ -885,7 +899,7 @@ def _upgrade_repository_generation(
             # Peers on the device authenticated by the old digest shared the
             # Git volume. Include earlier unbound scans of the same checkout.
             bindings = _generation_bindings("target_path, target_device, target_inode")
-            connection.execute(
+            connection.executemany(
                 f"""
                 UPDATE scans SET target_volume_uuid = ?1 WHERE target_volume_uuid IS NULL
                   AND (repository_generation = ?2 OR repository_generation IS NULL)
@@ -894,15 +908,17 @@ def _upgrade_repository_generation(
                     WHERE generation = ?2 AND target_device = ?3
                   )
                 """,
-                (identity.common_volume_uuid, state.previous_generation, identity.previous_device),
+                (
+                    (identity.common_volume_uuid, old, device)
+                    for old, device in identity.previous_mounts
+                ),
             )
-    connection.execute(
-        "UPDATE security_targets SET repository_identity = ? WHERE repository_identity = ?",
-        (identity.value, identity.previous_value),
+    updates = [(identity.value, old) for old, _ in identity.previous_mounts]
+    connection.executemany(
+        "UPDATE security_targets SET repository_identity = ? WHERE repository_identity = ?", updates
     )
-    connection.execute(
-        "UPDATE scans SET repository_generation = ? WHERE repository_generation = ?",
-        (identity.value, identity.previous_value),
+    connection.executemany(
+        "UPDATE scans SET repository_generation = ? WHERE repository_generation = ?", updates
     )
     return replace(
         state,
@@ -936,26 +952,41 @@ def _pre_release_repository_identities(identity: GitRepositoryIdentity) -> set[s
     return identities
 
 
-def _timestamp_ns(value: str) -> int | Fraction | None:
-    try:
-        # Python 3.10 requires three or six fractional digits; stored timestamps
-        # can come from newer runtimes that accept any RFC 3339 precision.
-        fraction = re.search(r"\d{2}:\d{2}:\d{2}\.(\d+)(?:[Zz]|[+-]\d{2}:\d{2})\Z", value, re.ASCII)
+_UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _timestamp_parts(value: str) -> tuple[timedelta, str] | None:
+    if not isinstance(value, str):
+        return None
+    if value.endswith(("Z", "z")):
+        value = value[:-1] + "+00:00"
+
+    # Python 3.10 reads milliseconds and microseconds directly. Skip the regex
+    # for YYYY-MM-DDTHH:MM:SS.fff[fff]+HH:MM after expanding Z.
+    fraction = None
+    if "." in value and not (len(value) in (29, 32) and value[19] == "."):
+        fraction = re.search(r"\d{2}:\d{2}:\d{2}\.(\d+)[+-]\d{2}:\d{2}\Z", value, re.ASCII)
         if fraction:
             start, end = fraction.span(1)
             value = value[:start] + fraction[1][:6].ljust(6, "0") + value[end:]
-        if value.endswith(("Z", "z")):
-            value = value[:-1] + "+00:00"
+    try:
         timestamp = datetime.fromisoformat(value)
-    except (TypeError, ValueError):
+    except ValueError:
         return None
     if timestamp.tzinfo is None:
         return None
-    delta = timestamp - datetime(1970, 1, 1, tzinfo=timezone.utc)
-    nanoseconds = (delta.days * 86400 + delta.seconds) * 1_000_000_000 + delta.microseconds * 1000
     # datetime truncates RFC 3339 fractions after six digits; sealed timestamps retain them.
-    if fraction is not None and len(fraction[1]) > 6:
-        return nanoseconds + Fraction(Decimal("0." + fraction[1][6:])) * 1000
+    return timestamp - _UNIX_EPOCH, fraction[1][6:].rstrip("0") if fraction else ""
+
+
+def _timestamp_ns(value: str) -> int | Fraction | None:
+    parts = _timestamp_parts(value)
+    if parts is None:
+        return None
+    delta, tail = parts
+    nanoseconds = (delta.days * 86400 + delta.seconds) * 1_000_000_000 + delta.microseconds * 1000
+    if tail:
+        return nanoseconds + Fraction(Decimal("0." + tail)) * 1000
     return nanoseconds
 
 

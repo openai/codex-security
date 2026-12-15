@@ -339,6 +339,15 @@ def test_budget_completion_requires_finished_discovery_and_safe_ledger_before_pu
     assert get_scan(state, scan_id)["scan"]["progress"]["status"] == "running"
     mark_deep_coordinator_succeeded(state, scan_id, scan)
     valid = ledger.read_text()
+    inventory = ledger.with_name("in_scope_files.txt")
+    saved_inventory = inventory.read_bytes()
+    inventory.write_bytes(b"\xff")
+    reject("in-scope inventory is invalid", finish)
+    inventory.write_bytes(saved_inventory)
+    ledger.write_text(valid.rstrip() + '\n\n{"id":\n')
+    reject("line 3 column 7", finish)
+    ledger.write_bytes(b"[" * 50_000)
+    reject("candidate ledger is invalid", finish)
     unsafe = "candidate location must be repository-relative"
     for candidate, error in [
         ({"candidate_id": "incomplete"}, "invalid candidate"),
@@ -1868,6 +1877,26 @@ def test_completion_regenerates_report_and_reopen_tracks_availability(tmp_path):
     assert "markdownReport" not in reopened["artifacts"]
 
 
+def test_completion_checks_existing_seal_before_writing_reports(tmp_path):
+    state, target, scan_id, directory = empty_target_scan(tmp_path)
+    write_completed_contract(directory, scan_id, target)
+    scan_command(state, "prepare-scan-completion", scan_id)
+    path = directory / "scan-manifest.json"
+    canonical = path.read_bytes()
+    path.write_bytes(canonical.rstrip())
+    report = directory / "report.md"
+    report.unlink()
+
+    result = scan_command(state, "complete-scan", scan_id, check=False)
+    assert result["returncode"] != 0
+    assert not report.exists()
+    assert "canonical manifest" in result["stderr"]
+    assert get_scan(state, scan_id)["scan"]["progress"]["status"] == "running"
+    path.write_bytes(canonical)
+    assert scan_command(state, "complete-scan", scan_id)["scan"]["progress"]["status"] == "complete"
+    assert report.is_file()
+
+
 @pytest.mark.skipif(os.name != "posix", reason="changes permissions on an open patch")
 def test_patch_digest_accepts_file_becoming_read_only(tmp_path: Path, monkeypatch) -> None:
     path = tmp_path / "reviewed.patch"
@@ -1936,3 +1965,20 @@ def test_large_patch_preview_preserves_digest_checks(
     captured = capfd.readouterr()
     assert captured.out.removeprefix("\ufeff").strip(" \t\r\n") == ""
     assert captured.err.removeprefix("\ufeff") == ""
+
+
+@pytest.mark.cross_platform
+def test_saved_patch_stats_count_header_like_source_lines(tmp_path, workbench_api):
+    patch = (
+        b"From " + b"0" * 40 + b" Mon Sep 17 00:00:00 2001\nSubject: [PATCH] Increment\n\n"
+        b"diff --git a/tool b/tool\nrename this file\nFiles which differ\n-old\n+new\n\n---\n 3 files changed\n\n"
+        b"diff --git a/tool b/tool\n--- a/tool\n+++ b/tool\nold mode 100644\nnew mode 100755\n\n"
+        b"diff --git a/first b/first\nindex 2df..4ad 100644\n@@ -1 +1 @@\n-old\n+new\n"
+        b"--- a/counter.c\n+++ b/counter.c\n@@ -1,2 +1,2 @@\n int count;\n"
+        b"--- count;\n\\ No newline at end of file\n+++ count;\n-- \n"
+    )
+    workbench_api["remediation_state"].require_valid_patch(tmp_path, patch)
+    (tmp_path / "remediation.patch").write_bytes(patch)
+    digest = f"sha256:{hashlib.sha256(patch).hexdigest()}"
+    _, stats = workbench_api["patch_artifact_preview"](tmp_path, "remediation.patch", digest)
+    assert stats == {"additions": 2, "deletions": 2, "fileCount": 3, "previewTruncated": False}

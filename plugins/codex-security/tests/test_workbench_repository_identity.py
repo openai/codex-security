@@ -812,3 +812,48 @@ def test_legacy_volume_upgrade_includes_target_bound_peers(
     change_repository_metadata(monkeypatch, tmp_path, "device")
     assert peer in listed(workbench_db, linked)
     register(linked)
+
+
+@pytest.mark.native_macos
+@pytest.mark.parametrize("binding", ["per-scan", "target", "foreign", "replaced"])
+def test_macos_upgrades_history_across_device_numbers(
+    binding, workbench_db, register, repository, monkeypatch
+):
+    import workbench_target_state as state
+
+    set_volume = simulate_legacy_macos(monkeypatch)
+    first, second = register(repository), register(repository)
+    with monkeypatch.context() as remount:
+        change_repository_metadata(remount, repository, "device")
+        generation = state.repository_identity(repository)
+        device = repository.stat().st_dev
+    if binding == "target":
+        generation = None
+    elif binding == "foreign":
+        generation = "repository_sha256_" + "0" * 64
+    with workbench_db:
+        workbench_db.execute(
+            "UPDATE scans SET target_device=?, repository_generation=? WHERE id=?",
+            (device, generation, second),
+        )
+        if binding == "replaced":
+            workbench_db.execute(
+                "UPDATE scans SET target_inode=target_inode+1 WHERE id=?", (first,)
+            )
+
+    # The next boot assigned the original device number again.
+    set_volume(lambda _: ("ab" * 16, 1))
+    with workbench_db:
+        state.upgrade_repository_generations(workbench_db)
+    if binding in {"foreign", "replaced"}:
+        with pytest.raises(SystemExit, match=FOREIGN):
+            register(repository)
+        assert row(workbench_db, second)["target_volume_uuid"] is None
+        return
+
+    assert listed(workbench_db, repository) == sorted([first, second])
+    third = register(repository)
+    assert all(
+        row(workbench_db, scan)["target_volume_uuid"] == "ab" * 16
+        for scan in (first, second, third)
+    )
