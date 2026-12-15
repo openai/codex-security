@@ -222,6 +222,22 @@ test('a failed runtime setup leaves the installed CLI version empty', async (t) 
   assert.equal(result.outputs['cli-version'], '');
 });
 
+test('long setup diagnostics survive escaping and disabled summaries', async (t) => {
+  const app = await harness(t);
+  const message = 'Setup failed: ' + '&'.repeat(220_000) + '\n::warning::end';
+  app.configure({prepare: () => { throw new Error(message); }});
+  for (const enabled of ['false', 'true']) {
+    app.setInput('summary', enabled);
+    const result = await app.run();
+    assert.equal(result.exitCode, 1);
+    assert.match(result.logs, /\[codex-security\] ::warning::end/);
+    assert.ok(Buffer.byteLength(result.summary) < 58_000);
+    assert.doesNotMatch(result.logs, /^::error::.{4001}/m);
+    if (enabled === 'true') assert.match(result.summary, /<pre>Setup failed: &amp;.*<\/pre>.*full diagnostic/s);
+    else assert.equal(result.summary, '');
+  }
+});
+
 test('scheduled complete report-only scan succeeds', async (t) => {
   const app = await harness(t);
   process.env.INPUT_FOO = 'unrelated workflow value';
@@ -246,8 +262,8 @@ test('scheduled complete report-only scan succeeds', async (t) => {
   assert.match(result.logs, /Estimated cost: \$0.1250/);
   assert.equal(result.outputs['estimated-cost'], '0.125');
   assert.ok(result.summary.includes('1,200 input (0 cached) · 50 output'));
-  assert.match(result.logs, /Scan completed\. Findings are reported without failing the job\./);
-  assert.match(result.summary, /\*\*Scan completed\. Findings are reported without failing the job\.\*\*/);
+  assert.match(result.logs, /Scan completed\. Findings are report-only\./);
+  assert.match(result.summary, /\*\*Scan completed\. Findings are report-only\.\*\*/);
 });
 
 for (const [max, expected] of [
@@ -668,7 +684,7 @@ test('missing optional CLI SARIF preserves a successful scan and uploads the rem
   assert.match(result.logs, /::warning::SARIF report is unavailable; scan results and other reports are still available\./);
   assert.match(result.logs, /^::warning .*file=src\/extract\.py/m);
   assert.doesNotMatch(result.logs, /::error::/);
-  assert.match(result.summary, /\*\*Scan completed\. Findings are reported without failing the job\.\*\*/);
+  assert.match(result.summary, /\*\*Scan completed\. Findings are report-only\.\*\*/);
   assert.match(result.summary, /SARIF report is unavailable/);
 });
 
