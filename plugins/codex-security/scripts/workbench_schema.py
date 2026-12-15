@@ -119,6 +119,7 @@ def apply_migrations(
                     61,
                     69,
                     70,
+                    84,
                 ):
                     repair_schema(connection, version)
                 elif version == 11:

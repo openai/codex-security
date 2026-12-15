@@ -1204,7 +1204,13 @@ def test_session_index_upgrade_preserves_existing_scans():
         insert_legacy_scan(db, "then", continuation_thread_id="owner")
         apply_migrations(db)
         assert db.execute("SELECT continuation_thread_id FROM scans").fetchone()[0] == "owner"
-        db.execute("INSERT INTO scan_rollout_sessions VALUES ('legacy-scan', 'owner', NULL, 1, 0)")
+        # Early schema 84 stored worker identities without a validator flag.
+        db.execute("ALTER TABLE scan_rollout_sessions DROP COLUMN validator")
+        db.execute("INSERT INTO scan_rollout_sessions VALUES ('legacy-scan', 'worker', 'owner', 1)")
+        for _ in range(2):
+            apply_migrations(db)
+        row = db.execute("SELECT * FROM scan_rollout_sessions").fetchone()
+        assert tuple(row) == ("legacy-scan", "worker", "owner", 1, 0)
         db.execute("DELETE FROM scans")
         assert db.execute("SELECT * FROM scan_rollout_sessions").fetchall() == []
 
