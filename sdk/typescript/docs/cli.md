@@ -486,10 +486,10 @@ model before starting a scan.
 
 ### Hugging Face compatibility
 
-Save [Hugging Face’s Responses settings](https://huggingface.co/docs/inference-providers/integrations/codex)
-in `$CODEX_HOME/huggingface.config.toml`. Choose a model that streams tool calls.
-Set `web_search = "disabled"` before the first table. Export `HF_TOKEN` with
-Inference Providers permission.
+Combine [Hugging Face’s profile and provider settings](https://huggingface.co/docs/inference-providers/integrations/codex)
+in `$CODEX_HOME/huggingface.config.toml`. Put `model`, `model_provider` and
+`web_search = "disabled"` above `[model_providers.huggingface]`. Choose a model
+that streams tool calls and export `HF_TOKEN` with Inference Providers permission.
 
 ```bash
 codex-security scan . --codex "profile='huggingface'" --auth api-key --dry-run --json
