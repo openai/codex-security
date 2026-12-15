@@ -86,6 +86,8 @@ async function modelLocator(
     if (file) return file;
     for (const { index } of name.matchAll(/:|$/gu)) {
       const part = name.slice(0, index);
+      // A trailing ".." can become a literal "..:name" at the next split.
+      if (posix.basename(part) === "..") continue;
       if (unsafe(part)) break;
       const candidate = posix.join(path, part);
       try {

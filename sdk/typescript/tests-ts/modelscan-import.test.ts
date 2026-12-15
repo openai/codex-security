@@ -133,8 +133,10 @@ test.skipIf(process.platform === "win32")(
     await fileAt(model);
     await symlink("z".repeat(256), join(repository, model + ":x"));
     await expect(locate(literal)).rejects.toThrow("Ambiguous");
-    const tricky = model + ":layer\\..\\weights.pkl";
-    await fileAt(tricky);
-    await expect(locate(tricky)).rejects.toThrow("Ambiguous");
+    await mkdir(join(repository, model + ":dir"));
+    for (const suffix of [":layer\\..\\weights.pkl", ":dir/..:weights.pkl"]) {
+      await fileAt(model + suffix);
+      await expect(locate(model + suffix)).rejects.toThrow("Ambiguous");
+    }
   },
 );
