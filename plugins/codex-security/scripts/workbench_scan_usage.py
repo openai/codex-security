@@ -643,7 +643,7 @@ def collect_retry_usage(
 
     legacy = None
     if previous.get("source") == "codex_runtime" and not stored.get("rolloutTokenTime"):
-        legacy = LegacyUsage(_timestamp(previous["tokensUpdatedAt"]))
+        legacy = LegacyUsage(_timestamp(previous["tokensUpdatedAt"]), stored)
     replaced: dict[str, str] = {}
     events = options.setdefault("rollout_events", {})
     parents: set[str] = set()
@@ -936,9 +936,7 @@ def collect_retry_usage(
 
     if legacy is not None:
         updated_at = previous["tokensUpdatedAt"]
-        retained = _legacy_receipt_clocks(
-            legacy, stored, roles["workers"], events, parents=parents & scope
-        )
+        retained = _legacy_receipt_clocks(legacy, roles["workers"], events, parents=parents & scope)
         if retained is not None:
             previous = previous.copy()
             previous.pop("tokensUpdatedAt")

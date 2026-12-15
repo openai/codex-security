@@ -575,6 +575,7 @@ class WorkerReceipt:
 
 @dataclass
 class _WorkerEvidence:
+    receipt_total: int | None = None
     # An earlier count contributes to the subtotal but cannot explain the saved time.
     earlier: dict[str, int] | None = None
     snapshot: dict[str, int] | None = None
@@ -607,10 +608,13 @@ class _WorkerEvidence:
             and counts["totalTokens"] < prior["totalTokens"]
             and (self.pending is not None or prior["totalTokens"] == snapshot_total)
         ):
-            # A smaller response may be complete. Keep it until this turn's
-            # responses confirm either the snapshot or the smaller count.
-            self.pending = at, counts
-            return
+            # A complete save with the SDK subtotal leaves no room for a
+            # larger count on any worker. Once this subtotal matches its
+            # receipt, later work cannot reinstate the discarded snapshot.
+            if counts["totalTokens"] != self.receipt_total:
+                self.pending = at, counts
+                return
+            self.snapshot = self.earlier = None
         self.pending = None
         self.remember(saved_at, at, counts)
 
@@ -629,18 +633,31 @@ class LegacyUsage:
     """Evidence for the single timestamp saved by older workbenches."""
 
     at: datetime | None
+    stored: Mapping[str, Any]
     receipts: dict[str, WorkerReceipt] = field(default_factory=dict)
     resumed_counts: dict[str, dict[str, int]] = field(default_factory=dict)
     segment_counts: dict[str, dict[str, int]] = field(default_factory=dict)
     provisional: dict[str, tuple[_WorkerEvidence, dict[str, int]]] = field(default_factory=dict)
 
     @cached_property
+    def attempts(self) -> set[str]:
+        scope = self.stored["usage"].get("coverageScope", [])
+        return set(
+            self.stored.get("tokenAttempts", [k for k in scope if k.startswith("worker-attempt:")])
+        )
+
+    @cached_property
     def workers(self) -> defaultdict[str, _WorkerEvidence]:
-        # Only retain matches for receipts that could explain the saved time.
         workers: defaultdict[str, _WorkerEvidence] = defaultdict(_WorkerEvidence)
-        for receipt in self.receipts.values():
+        for key in self.attempts:
+            receipt = self.receipts.get(key)
+            if receipt is None:
+                continue
+            worker = workers[f"thread:{receipt.thread}"]
+            # The SDK chooses the largest total before breaking ties on writes and time.
+            worker.receipt_total = max(worker.receipt_total or 0, receipt.tokens["totalTokens"])
             if receipt.observed == self.at:
-                workers[f"thread:{receipt.thread}"].matches[_breakdown(receipt.tokens)] = None
+                worker.matches[_breakdown(receipt.tokens)] = None
         return workers
 
     @staticmethod
@@ -672,7 +689,16 @@ class LegacyUsage:
         completed = self.resumed_counts.get(worker, rollout.tokens)
         counts = self.segment_counts.get(worker, completed).copy()
         if response is not None:
-            self.provisional.pop(worker, None)
+            provisional = self.provisional.pop(worker, None)
+            if provisional is not None:
+                # A response replaces the segment's deltas, but can also
+                # confirm what was saved. Keep the smaller count pending
+                # until the responses confirm the snapshot's breakdown.
+                candidate, _ = provisional
+                saved = candidate.snapshot or candidate.earlier
+                if saved is not None and saved["totalTokens"] == evidence.receipt_total:
+                    evidence.snapshot = candidate.snapshot
+                    evidence.earlier = candidate.earlier
             _add_token_usage(counts, response)
             self.segment_counts[worker] = counts
         elif worker not in self.segment_counts:
@@ -717,21 +743,16 @@ class LegacyUsage:
 
 def _legacy_receipt_clocks(
     legacy: LegacyUsage,
-    stored: Mapping[str, Any],
     workers: Mapping[str, Any],
     events: RolloutEvents,
     *,
     parents: set[str],
 ) -> RolloutEvents | None:
     """Return native read times to keep, or None if the saved time is still needed."""
+    stored = legacy.stored
     previous = stored["usage"]
     updated_at = previous["tokensUpdatedAt"]
-    attempts = set(
-        stored.get(
-            "tokenAttempts",
-            [key for key in previous.get("coverageScope", []) if key.startswith("worker-attempt:")],
-        )
-    )
+    attempts = legacy.attempts
     if not attempts or not attempts.issubset(legacy.receipts):
         return None
     receipts = [legacy.receipts[key] for key in sorted(attempts)]

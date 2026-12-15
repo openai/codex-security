@@ -757,11 +757,10 @@ def test_legacy_retry_carries_a_resumed_snapshot_into_the_next_segment(deep, at,
     _check_split_on_retry(deep, total=700, last=4)
 
 
-@pytest.mark.parametrize("snapshot", [100, 200])
-def test_legacy_retry_uses_the_resumed_snapshot_delta_after_a_response(deep, snapshot):
+def _save_resumed_snapshot(deep, snapshot):
     # The first segment used its 100-input receipt. After a restart, only
     # the 50 new inputs from the cumulative snapshot count.
-    path = _save_split_with_worker_d(
+    return _save_split_with_worker_d(
         deep,
         [
             _token_event(deep.at(1), snapshot, writes=None),
@@ -770,8 +769,30 @@ def test_legacy_retry_uses_the_resumed_snapshot_delta_after_a_response(deep, sna
             _token_event(deep.at(2), snapshot + 50, writes=None),
         ],
     )
-    _append(path, _token_event(deep.at(4), snapshot + 50, writes=None))
-    _check_split_on_retry(deep, total=700, last=4)
+
+
+@pytest.mark.parametrize("snapshot", [100, 200])
+@pytest.mark.parametrize("extra", [0, 25, 50, 75])
+def test_legacy_retry_uses_the_resumed_snapshot_delta_after_a_response(deep, snapshot, extra):
+    path = _save_resumed_snapshot(deep, snapshot)
+    # Later inputs can bring the running count back to the discarded snapshot.
+    _append(path, _token_event(deep.at(4), snapshot + 50 + extra, writes=None))
+    _check_split_on_retry(deep, total=700 + extra, last=4)
+
+
+@pytest.mark.parametrize("parts", [(50,), (20, 30), (50, 25)])
+def test_legacy_retry_confirms_a_resumed_snapshot_with_late_responses(deep, parts):
+    path = _save_resumed_snapshot(deep, 200)
+    for at, count in enumerate(parts, start=3):
+        _append(path, _response_event(deep.at(at), "worker-d", f"part-{at}", count, 0))
+    _check_split_on_retry(deep, total=650 + sum(parts), last=2 + len(parts))
+
+
+def test_legacy_retry_ignores_a_later_receipt_when_reconstructing_a_resumed_snapshot(deep):
+    path = _save_resumed_snapshot(deep, 200)
+    deep.receipt("worker-d", _tokens(175, writes=None), attempt=5, delay=3)
+    _append(path, _token_event(deep.at(4), 275, writes=None))
+    _check_split_on_retry(deep, total=725, last=4)
 
 
 @pytest.mark.parametrize("with_turn_id", [True, False])
@@ -783,6 +804,26 @@ def test_legacy_retry_accepts_a_smaller_response_that_covers_the_worker_receipt(
     path = _save_split_with_worker_d(deep, [_token_event(deep.at(1), 200, writes=None), response])
     _append(path, _token_event(deep.at(4), 200, writes=None))
     _check_split_on_retry(deep, total=700, last=4)
+
+
+@pytest.mark.parametrize("turn", ["turn-worker-d", "next"])
+@pytest.mark.parametrize("report", ["snapshot", "response"])
+@pytest.mark.parametrize("extra", [25, 50])
+def test_legacy_retry_keeps_a_smaller_response_when_the_worker_resumes(deep, turn, report, extra):
+    path = _save_split_with_worker_d(
+        deep,
+        [
+            _token_event(deep.at(1), 200, writes=None),
+            _response_event(deep.at(2), "worker-d", "first", 150, 0),
+        ],
+    )
+    _append(path, _task(deep.at(3), "task_started", turn))
+    if report == "snapshot":
+        _append(path, _token_event(deep.at(4), 200 + extra, writes=None))
+    else:
+        _append(path, _response_event(deep.at(4), "worker-d", "second", extra, 0, turn_id=turn))
+    _append(path, _task(deep.at(4), "task_complete", turn))
+    _check_split_on_retry(deep, total=700 + extra, last=4)
 
 
 @pytest.mark.parametrize(
