@@ -15,12 +15,12 @@ from typing import Any
 
 from finalize_scan_contract import (
     ContractError,
-    _derived_finding_identity_rows,
-    _validate_finding_locations,
     finding_candidate_id,
+    finding_identity_rows,
     finding_within_scope,
+    validate_finding_preview,
 )
-from workbench.retained_records import _ensure_finding_identities
+from workbench.retained_records import _ensure_finding_identities, _retained_findings
 from workbench.saved_sources import _latest_iteration, _read_saved_result
 from workbench_constants import (
     FINDING_LOCATION_PATH_BYTES,
@@ -68,45 +68,43 @@ def preview(finding: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _supports_publication(scan, manifest):
-    validation_mode = manifest["scan"].get("scope", {}).get("validationMode")
+def _supports_publication(scan, metadata):
+    validation_mode = metadata.get("scope", {}).get("validationMode")
     return _supports_feed(scan) and validation_mode != "custom_pending"
 
 
-def record_checkpoint_updates(connection, scan, manifest, findings, scope, *, worker_batch=False):
+def record_checkpoint_updates(connection, scan, draft, scope, *, worker_batch=False):
     """Journal an accepted draft or cumulative Deep batch under its publication lock."""
-    if not _supports_publication(scan, manifest):
+    if not _supports_publication(scan, draft):
         return
     if json.loads(scan["recipe_json"] or "{}").get("validationMode") == "custom":
         return
     exclusions = requested_exclude_paths(scan)
     visible = []
-    for finding in findings["findings"]:
+    for finding in draft["findings"]:
         # A malformed batch must not turn a previous observation into a withdrawal.
-        _validate_finding_locations(finding, "finding")
+        validate_finding_preview(finding, "finding")
         if finding_within_scope(finding, scope, exclusions):
             visible.append(finding)
     if worker_batch:
         # The terminal publisher allocates identities after filtering the union.
         _ensure_finding_identities(visible, deep=True)
-    findings = {**findings, "findings": visible}
-    identities = _derived_finding_identity_rows(manifest, findings)
-    findings_by_id = ((finding_id, finding) for _, finding, finding_id, _, _ in identities)
+    identities = finding_identity_rows(scan["id"], scan["target_id"], visible)
     # Deep batches replace the full set; other checkpoints retain ordinary omissions.
     rejected = None
     superseded = None
     if scan["mode"] != "deep":
         rejected = {
             surface["candidateId"]
-            for surface in manifest["scan"].get("reviewState", {}).get("surfaces", [])
+            for surface in draft["reviewState"].get("surfaces", [])
             if surface.get("disposition") in {"rejected", "not_applicable"}
             and surface.get("candidateId")
         }
-        superseded = _previous_finding_ids(manifest, findings)
+        superseded = _previous_finding_ids(scan, visible)
     changes = _finding_changes(
         connection,
         scan["id"],
-        findings_by_id,
+        ((finding_id, finding) for _, finding, finding_id, _, _ in identities),
         final=False,
         rejected=rejected,
         superseded=superseded,
@@ -114,27 +112,18 @@ def record_checkpoint_updates(connection, scan, manifest, findings, scope, *, wo
     connection.executemany(_INSERT_UPDATE, changes)
 
 
-def _previous_finding_ids(manifest, findings):
+def _previous_finding_ids(scan, findings):
     previous_ids = set()
-    pending = list(findings["findings"])
-    while pending:
-        provenance = pending.pop().get("provenance")
-        history = provenance.get("previousFindings") if isinstance(provenance, dict) else None
-        if not isinstance(history, list):
-            continue
-        for previous in history:
-            if not isinstance(previous, dict):
-                continue
-            pending.append(previous)
-            try:
-                # Separate revisions may share an identity, unlike an active findings batch.
-                [identity] = _derived_finding_identity_rows(
-                    manifest, {**findings, "findings": [previous]}
+    for finding in findings:
+        # Skip the current revision. Source findings are independent observations.
+        revisions = _retained_findings(finding, include_sources=False)
+        for previous in islice(revisions, 1, None):
+            # Opaque legacy provenance is not a saved finding revision.
+            with suppress(ContractError):
+                [(_, _, finding_id, _, _)] = finding_identity_rows(
+                    scan["id"], scan["target_id"], [previous]
                 )
-            except ContractError:
-                # Opaque legacy provenance is not a saved finding revision.
-                continue
-            previous_ids.add(identity[2])
+                previous_ids.add(finding_id)
     return previous_ids
 
 
@@ -249,7 +238,7 @@ def finding_update_write(connection, warnings=None):
 
 def record_final_finding_updates(connection, scan, manifest, findings, warnings):
     with finding_update_write(connection, warnings):
-        if _supports_publication(scan, manifest):
+        if _supports_publication(scan, manifest["scan"]):
             # Completion already verified and indexed these identities.
             identified = ((finding["findingId"], finding) for finding in findings["findings"])
             changes = _finding_changes(connection, scan["id"], identified, final=True)
@@ -275,15 +264,8 @@ def record_deep_iteration_updates(connection, scan, run, result_path, requested_
         )
         if draft.get("complete") is False:
             return
-        manifest = {
-            "scan": {
-                "id": scan["id"],
-                "target": {"targetId": scan["target_id"]},
-                "scope": draft.get("scope", {}),
-            }
-        }
         record_checkpoint_updates(
-            connection, scan, manifest, draft, requested_finding_scope(scan), worker_batch=True
+            connection, scan, draft, requested_finding_scope(scan), worker_batch=True
         )
 
 

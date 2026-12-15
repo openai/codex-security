@@ -20,7 +20,7 @@ from finalize_scan_contract import (
     _validate_schema_node,
     finding_candidate_id,
 )
-from finalize_scan_contract import _schema_values_equal as same_raw_value
+from scan_schema_values import schema_values_equal as same_raw_value
 from workbench.saved_coverage import _coverage_rows, _saved_coverage_id
 from workbench.saved_sources import _digest, _encoded
 from workbench_coverage_receipts import resolve_coverage_receipts
@@ -199,7 +199,9 @@ def _ensure_finding_identities(findings: list[Any], *, deep: bool = False) -> No
         used.add(key)
 
 
-def _retained_findings(finding: dict[str, Any]) -> Iterator[dict[str, Any]]:
+def _retained_findings(
+    finding: dict[str, Any], *, include_sources: bool = True
+) -> Iterator[dict[str, Any]]:
     """Yield canonical and historical findings without trusting candidate IDs."""
     pending = [finding]
     seen: set[int] = set()
@@ -217,7 +219,7 @@ def _retained_findings(finding: dict[str, Any]) -> Iterator[dict[str, Any]]:
         if isinstance(previous, list):
             pending.extend(item for item in reversed(previous) if isinstance(item, dict))
         sources = provenance.get("sourceFindings")
-        if isinstance(sources, list):
+        if include_sources and isinstance(sources, list):
             pending.extend(
                 source["finding"]
                 for source in reversed(sources)

@@ -502,22 +502,21 @@ def test_deep_feed_ignores_invalid_saved_scope(active_publication, invalid_scope
 
 
 @pytest.mark.parametrize(
-    "locations",
+    "invalid",
     [
-        None,
-        [],
-        [{"path": "subdir/extract.py", "startLine": "1"}],
-        [{"path": "subdir/extract.py", "startLine": True}],
+        {"locations": None},
+        {"locations": []},
+        {"locations": [{"path": "subdir/extract.py", "startLine": "1"}]},
+        {"locations": [{"path": "subdir/extract.py", "startLine": True}]},
+        {"severity": {"level": None}},
     ],
 )
-def test_deep_feed_keeps_prior_finding_when_saved_locations_are_malformed(
-    active_publication, locations
-):
+def test_deep_feed_keeps_prior_finding_when_saved_preview_is_malformed(active_publication, invalid):
     scan = active_publication
     admit = scan.api["deep_scan"].record_deep_scan_iteration
     admit(scan.connection, stage_iteration(scan, 1, scan.findings))
     [reviewed] = read_feed(scan)["updates"]
-    damaged = {**scan.findings[0], "locations": locations}
+    damaged = {**scan.findings[0], **invalid}
     admit(scan.connection, stage_iteration(scan, 2, [damaged]))
     assert read_feed(scan, reviewed["cursor"])["updates"] == []
     admit(scan.connection, stage_iteration(scan, 3, []))

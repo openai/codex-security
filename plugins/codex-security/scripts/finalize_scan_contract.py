@@ -47,6 +47,7 @@ from scan_schema_values import (
     normalize_finding_lines,
     normalize_integers,
     schema_pattern,
+    schema_values_equal,
 )
 
 SCHEMA_VERSION = "1.0"
@@ -1101,7 +1102,20 @@ def _stable_id(prefix: str, *parts: str) -> str:
     return f"{prefix}_{hashlib.sha256(chr(0).join(parts).encode('utf-8')).hexdigest()[:24]}"
 
 
-def _validate_finding_locations(finding: dict[str, Any], context: str) -> None:
+def validate_finding_preview(finding: dict[str, Any], context: str) -> None:
+    """Validate the fields shared by reviewed checkpoints and the sealed result."""
+    _require_str(finding, "title", context)
+    _require_str(finding, "summary", context)
+    severity = _require_dict(finding, "severity", context)
+    level = _require_str(severity, "level", f"{context}.severity")
+    if level not in SEVERITIES:
+        raise ContractError(f"{context}.severity.level: unsupported severity: {level}")
+    score = severity.get("score")
+    if score is not None:
+        if not isinstance(score, (int, float)) or isinstance(score, bool) or not 0 <= score <= 10:
+            raise ContractError(f"{context}.severity.score: expected a number from 0 through 10")
+        _require_str(severity, "scoringSystem", f"{context}.severity")
+
     locations = _require_list(finding, "locations", context)
     if not locations:
         raise ContractError(f"{context}.locations: expected at least one location")
@@ -1133,10 +1147,19 @@ def _derived_finding_identity_rows(
     if findings.get("scanId") != scan_id:
         raise ContractError("findings.scanId: must match manifest scan id")
 
+    return finding_identity_rows(
+        scan_id, target_id, _require_list(findings, "findings", "findings")
+    )
+
+
+def finding_identity_rows(
+    scan_id: str, target_id: str, findings: list[dict[str, Any]]
+) -> list[tuple[str, dict[str, Any], str, str, dict[str, str]]]:
+    """Derive identities for a batch already bound to its registered scan and target."""
     finding_ids: set[str] = set()
     occurrence_ids: set[str] = set()
     rows: list[tuple[str, dict[str, Any], str, str, dict[str, str]]] = []
-    for index, finding in enumerate(_require_list(findings, "findings", "findings")):
+    for index, finding in enumerate(findings):
         context = f"findings.findings[{index}]"
         if not isinstance(finding, dict):
             raise ContractError(f"{context}: expected an object")
@@ -1207,7 +1230,7 @@ def _recover_code_evidence(
                 _require_safe_relative_path(row["path"], f"{location}.path")
                 evidence_id = row["id"]
                 if evidence_id in by_id:
-                    if not _schema_values_equal(by_id[evidence_id], row):
+                    if not schema_values_equal(by_id[evidence_id], row):
                         # Conflicting sources cannot both identify one evidence row.
                         by_id[evidence_id] = None
                     raise ContractError(f"{location}.id: duplicate code-evidence id")
@@ -1830,7 +1853,7 @@ def finding_within_scope(
 
 
 def _validate_finding(finding: dict[str, Any], context: str) -> None:
-    for key in ("findingId", "occurrenceId", "ruleId", "title", "summary", "remediation"):
+    for key in ("findingId", "occurrenceId", "ruleId", "remediation"):
         _require_str(finding, key, context)
     _require_dict(finding, "identity", context)
     fingerprints = _require_dict(finding, "fingerprints", context)
@@ -1838,15 +1861,7 @@ def _validate_finding(finding: dict[str, Any], context: str) -> None:
         raise ContractError(f"{context}.fingerprints.algorithm: unsupported algorithm")
     _require_str(fingerprints, "primary", f"{context}.fingerprints")
 
-    severity = _require_dict(finding, "severity", context)
-    level = _require_str(severity, "level", f"{context}.severity")
-    if level not in SEVERITIES:
-        raise ContractError(f"{context}.severity.level: unsupported severity: {level}")
-    score = severity.get("score")
-    if score is not None:
-        if not isinstance(score, (int, float)) or isinstance(score, bool) or not 0 <= score <= 10:
-            raise ContractError(f"{context}.severity.score: expected a number from 0 through 10")
-        _require_str(severity, "scoringSystem", f"{context}.severity")
+    validate_finding_preview(finding, context)
 
     confidence = _require_dict(finding, "confidence", context)
     confidence_level = _require_str(confidence, "level", f"{context}.confidence")
@@ -1861,8 +1876,6 @@ def _validate_finding(finding: dict[str, Any], context: str) -> None:
     cwe = taxonomy.get("cwe", [])
     if not isinstance(cwe, list) or any(not isinstance(item, str) or not item for item in cwe):
         raise ContractError(f"{context}.taxonomy.cwe: expected an array of strings")
-
-    _validate_finding_locations(finding, context)
 
     evidence_ids: set[str] = set()
     for evidence_key in ("codeEvidence", "code_evidence"):
@@ -2095,28 +2108,6 @@ def _schema_type_matches(value: Any, expected: str) -> bool:
     )
 
 
-def _schema_values_equal(left: Any, right: Any) -> bool:
-    if (
-        isinstance(left, (int, float))
-        and not isinstance(left, bool)
-        and isinstance(right, (int, float))
-        and not isinstance(right, bool)
-    ):
-        return left == right
-    if type(left) is not type(right):
-        return False
-    if isinstance(left, dict):
-        return left.keys() == right.keys() and all(
-            _schema_values_equal(left[key], right[key]) for key in left
-        )
-    if isinstance(left, list):
-        return len(left) == len(right) and all(
-            _schema_values_equal(left_item, right_item)
-            for left_item, right_item in zip(left, right, strict=True)
-        )
-    return left == right
-
-
 def _resolve_schema_reference(
     root_schema: dict[str, Any], reference: str, context: str
 ) -> dict[str, Any]:
@@ -2171,10 +2162,10 @@ def _validate_schema_node(
             raise ContractError(f"{context}: does not match schema type {expected}")
     elif isinstance(expected, str) and not _schema_type_matches(value, expected):
         raise ContractError(f"{context}: expected schema type {expected}")
-    if "const" in schema and not _schema_values_equal(value, schema["const"]):
+    if "const" in schema and not schema_values_equal(value, schema["const"]):
         raise ContractError(f"{context}: expected {schema['const']!r}")
     if "enum" in schema and not any(
-        _schema_values_equal(value, candidate) for candidate in schema["enum"]
+        schema_values_equal(value, candidate) for candidate in schema["enum"]
     ):
         raise ContractError(f"{context}: unsupported value {value!r}")
     if isinstance(value, str):
@@ -2200,7 +2191,7 @@ def _validate_schema_node(
             raise ContractError(f"{context}: array has too many items")
         if schema.get("uniqueItems") is True:
             for index, item in enumerate(value):
-                if any(_schema_values_equal(item, candidate) for candidate in value[:index]):
+                if any(schema_values_equal(item, candidate) for candidate in value[:index]):
                     raise ContractError(f"{context}: array items must be unique")
         contains = schema.get("contains")
         if isinstance(contains, dict):

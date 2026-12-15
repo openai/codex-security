@@ -1165,7 +1165,7 @@ def write_scan_draft(db: Any, connection: Any, args: Any) -> dict[str, Any]:
         if not model_only_checkpoint and (scan["mode"] != "deep" or deep_parent):
             with connection, finding_update_write(connection):
                 record_checkpoint_updates(
-                    connection, scan, manifest, findings, db.requested_finding_scope(scan)
+                    connection, scan, projected, db.requested_finding_scope(scan)
                 )
         if scan["mode"] == "standard" and not model_only_checkpoint:
             phase = "discovery" if manifest["scan"].get("complete") is False else "reporting"

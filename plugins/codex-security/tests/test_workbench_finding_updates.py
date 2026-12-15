@@ -245,7 +245,7 @@ def test_corrected_finding_identities_withdraw_only_their_prior_versions(tmp_pat
     corrected = copy.deepcopy(original)
     corrected["identity"]["anchor"] += "-corrected"
     corrected["provenance"]["previousFindings"] = [original]
-    corrected["provenance"]["sourceFindings"] = [sibling]
+    corrected["provenance"]["sourceFindings"] = [{"finding": sibling}]
     documents["findings"]["findings"] = [corrected]
     publish()
     correction = feed(first["nextCursor"])
