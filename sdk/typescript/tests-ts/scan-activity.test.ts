@@ -201,6 +201,12 @@ describe("scan activity", () => {
       "/repo",
       ["run.sh", "options.conf"],
     ],
+    [["pwsh", "-NoProfile", "-c", "/repo/run.ps1 -Verbose"], "/repo", []],
+    [
+      ["pwsh", "-f", "/repo/run.ps1", "-c", "/repo/config.json"],
+      "/repo",
+      ["run.ps1", "config.json"],
+    ],
     [
       ["pwsh", "-Command", "/repo/script.ps1", "/repo/script text"],
       "/repo",
@@ -316,11 +322,13 @@ describe("scan activity", () => {
   ])("unwraps %s -Command only on Windows", (launcher) => {
     const script =
       'Get-Content -LiteralPath "$env:CODEX_SECURITY_REPOSITORY/app.ts"';
-    const wrapped = launcher + " -Command '" + script + "'";
-    expect(command(wrapped)).toMatchObject({
-      description: windows ? script : wrapped,
-      paths: windows ? ["app.ts"] : [],
-    });
+    for (const flag of ["-Command", "-c"]) {
+      const wrapped = launcher + " " + flag + " '" + script + "'";
+      expect(command(wrapped)).toMatchObject({
+        description: windows ? script : wrapped,
+        paths: windows ? ["app.ts"] : [],
+      });
+    }
   });
 
   test("keeps inner PowerShell literals quoted after stripping the launcher", () => {

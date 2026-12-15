@@ -184,7 +184,7 @@ function unwrapCommand(command: string) {
   const normalized = command.trim();
   const powershell =
     process.platform === "win32"
-      ? /^(?:"([^"]+)"|([^\s"'|;&<>]+))\s+(?:-NoProfile\s+)?-Command\s+(['"])(.*)\3$/isu.exec(
+      ? /^(?:"([^"]+)"|([^\s"'|;&<>]+))\s+(?:-NoProfile\s+)?-c(?:ommand)?\s+(['"])(.*)\3$/isu.exec(
           normalized,
         )
       : null;
@@ -487,9 +487,9 @@ function literalRepositoryPaths(argv: string[], repository: string): string[] {
   } else if (POWERSHELL.test(executable)) {
     for (let i = 1; i < argv.length; i++) {
       const part = argv[i]!;
-      if (!part.startsWith("-") || part === "--" || /^-file$/iu.test(part))
+      if (!part.startsWith("-") || part === "--" || /^-f(?:ile)?$/iu.test(part))
         break;
-      if (/^-command$/iu.test(part)) {
+      if (/^-c(?:ommand)?$/iu.test(part)) {
         operands = argv.slice(0, i);
         break;
       }
