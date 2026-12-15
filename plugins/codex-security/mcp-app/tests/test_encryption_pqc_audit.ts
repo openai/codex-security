@@ -145,7 +145,7 @@ test("PQC report requires domain coverage, evidence for ratings and traceable gu
       next_check: "",
     }))
     .reverse();
-  assert.ok(coverage(rows));
+  assert.equal(coverage(rows), true);
   rows[0] = { ...rows[1], statement: "Another observation" };
   assert.ok(!coverage(rows));
 
