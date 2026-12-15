@@ -8110,11 +8110,10 @@ export async function main(
               filesChanged: files.length,
               files,
             };
-            if (interrupted) throw new CodexSecurityError(PATCH_INTERRUPTED);
             if (exitCode !== 0 || files.length === 0) {
               throw new PatchCommandError(
                 exitCode === 0 ? "NO_PATCH_APPLIED" : "PATCH_FAILED",
-                `Patch did not complete successfully; ${formatItemCount(files.length, "file")} changed. Review the patch results before retrying.`,
+                `${interrupted ? PATCH_INTERRUPTED : "Patch did not complete successfully."} ${formatItemCount(files.length, "file")} changed. Review the working tree before retrying.`,
               );
             }
             errorOutput.write(

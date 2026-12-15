@@ -510,7 +510,10 @@ describe("scan and patch workflow", () => {
       expect(calls).toBe(2);
       const data = JSON.parse(outcome.stdout);
       expect(data.patches).toMatchObject([{ status: "verified" }]);
-      if (args === savedPatch) expect(data.files).toEqual(["src/finding-1.ts"]);
+      if (args === savedPatch) {
+        expect(data.files).toEqual(["src/finding-1.ts"]);
+        expect(outcome.stderr).toContain("1 file changed");
+      }
       expect(f.git("ls-remote", "origin")).toBe("");
     }
   });
