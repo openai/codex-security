@@ -93,6 +93,7 @@
 - check existing seals before writing reports ([#3816](https://github.com/openai/codex-security/pull/3816))
 - end host runs when output finishes ([#3784](https://github.com/openai/codex-security/pull/3784))
 - support uneven PQC trials and portable fixture checks ([#3800](https://github.com/openai/codex-security/pull/3800))
+- keep unrelated findings out of encryption audits ([#3799](https://github.com/openai/codex-security/pull/3799))
 
 </details>
 
