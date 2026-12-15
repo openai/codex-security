@@ -1,7 +1,7 @@
 import { hash } from "node:crypto";
 import assert from "node:assert/strict";
-import { mkdir, symlink, writeFile } from "node:fs/promises";
-import { join, relative } from "node:path";
+import { mkdir, symlink, unlink, writeFile } from "node:fs/promises";
+import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
 import { importSource } from "./import-module.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
@@ -248,6 +248,23 @@ test(
     }
     db.exec("UPDATE scans SET scan_dir='/scan'");
     const receipts = join(state, "codex-home", "worker-usage", id);
+    const parent = dirname(receipts);
+    await mkdir(dirname(parent), { recursive: true });
+    await symlink(join(state, "missing"), parent, "dir");
+    const gap = await collectScanUsage(
+      db,
+      state,
+      request,
+      env,
+      BigInt(Date.parse(end)) * 1000n,
+    );
+    assert.equal(gap.coverage, "partial");
+    assert.equal(gap.missingThreadCount, 1);
+    assert.deepEqual(gap.coverageScope, [
+      ...complete.coverageScope,
+      "worker-receipts",
+    ]);
+    await unlink(parent);
     await mkdir(receipts, { recursive: true });
     await writeFile(
       join(receipts, "attempt.json"),
@@ -422,4 +439,24 @@ test("completion usage is tied to its turn, retryable when missing, and immutabl
   await writeFile(rollout, "broken");
   await finalize();
   assert.deepEqual(saved(), usage);
+});
+
+test("worker attempts resolve saved receipt directory gaps", async () => {
+  const { mergeScanUsageFields } = await importSource(
+    "src/workbench/usage-merge.ts",
+  );
+  const saved = {
+    usage: {
+      coverage: "partial",
+      coverageScope: ["worker-receipts", "thread:worker-receipts"],
+    },
+  };
+  const merge = (coverageScope: string[]) =>
+    mergeScanUsageFields(saved, {
+      usage: { coverage: "complete", coverageScope },
+    }).usage;
+  assert.equal(merge([]).coverage, "partial");
+  const recovered = merge(["worker-attempt:retry"]);
+  assert.equal(recovered.coverage, "complete");
+  assert.deepEqual(recovered.coverageScope, ["worker-attempt:retry"]);
 });

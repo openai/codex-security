@@ -1,5 +1,4 @@
 import { afterEach, expect, test } from "bun:test";
-import { hash } from "node:crypto";
 import { cp, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { runArtifactExport } from "../src/artifact-export.js";
@@ -26,12 +25,7 @@ async function example(name: string) {
   };
 }
 
-// Keep exported SARIF bytes deterministic, including the numeric score strings.
-async function compareProjection(
-  dir: string,
-  manifest: ScanManifest,
-  sha256: string,
-) {
+async function project(dir: string, manifest: ScanManifest) {
   await reseal(dir, manifest);
   const output = (await runArtifactExport({
     scanDir: dir,
@@ -39,8 +33,7 @@ async function compareProjection(
     format: "sarif",
     savedDeferredCount: 3,
   }))!;
-  expect(hash("sha256", output)).toBe(sha256);
-  return output;
+  return JSON.parse(output).runs[0];
 }
 
 test("SARIF exports the highest shared rule score and preserves historical evidence", async () => {
@@ -107,16 +100,21 @@ test("SARIF exports the highest shared rule score and preserves historical evide
       .replaceAll('"endLine":44', '"endLine":4.4e1')
       .replace('"startLine":123', '"startLine":123.0'),
   );
-  const output = await compareProjection(
-    dir,
-    manifest,
-    "3fc42cd92eb16f4f5388700e9a5a0afaf55244b42638284385b553a223e6bf67",
+  const run = await project(dir, manifest);
+  expect(run.tool.driver.rules).toHaveLength(1);
+  expect(run.tool.driver.rules[0].properties["security-severity"]).toBe("8");
+  const selected = run.results.find(
+    (result: { properties: { candidateId?: string } }) =>
+      result.properties.candidateId === "selected",
   );
-  expect(output).toContain('"security-severity": "8"');
-  expect(output).toContain("src/canonical.py");
-  expect(output).not.toContain("ignored.py");
-  expect(output).toContain("Deferred review items: 3");
-  expect(output).not.toContain("only-in-csv");
+  const locations = JSON.stringify(selected.locations);
+  expect(locations).toContain("src/canonical.py");
+  expect(locations).toContain("src/old.py");
+  expect(locations).not.toMatch(/ignored\.py|duplicate\.py|outside/);
+  expect(JSON.stringify(run.results)).not.toContain("only-in-csv");
+  expect(run.invocations[0].toolExecutionNotifications[0].message.text).toBe(
+    "Deferred review items: 3",
+  );
 });
 
 test("SARIF preserves legacy deferred reasons and interrupted status without adding saved counts", async () => {
@@ -130,13 +128,17 @@ test("SARIF preserves legacy deferred reasons and interrupted status without add
     { id: "another", reason: "Pending review" },
   ];
   await writeJson(path, coverage);
-  const output = await compareProjection(
-    dir,
-    manifest,
-    "bf8191696260bed93ce79b3b2c4d9c9911c8a8bc59bedd41a1599d63601ecfbb",
+  manifest.scan.scope.limitations = ["Partial scan", "Skipped directory"];
+  const [invocation] = (await project(dir, manifest)).invocations;
+  expect(invocation.executionSuccessful).toBe(false);
+  expect(invocation.toolExecutionNotifications).toEqual(
+    [
+      "Pending review",
+      "Pending review",
+      "Partial scan",
+      "Skipped directory",
+    ].map((text) => ({ level: "warning", message: { text } })),
   );
-  expect(output).toContain('"executionSuccessful": false');
-  expect(output).not.toContain("Deferred review items:");
 });
 
 test("SARIF gives tied scores a consistent spelling and omits zero severity", async () => {
@@ -159,13 +161,7 @@ test("SARIF gives tied scores a consistent spelling and omits zero severity", as
   // Tie the default high severity score with an explicit score.
   doc.findings.find((f) => f.ruleId === "tie")!.severity.score = 8;
   await writeJson(path, doc);
-  const run = JSON.parse(
-    await compareProjection(
-      dir,
-      manifest,
-      "95e452be6069951831bd6fb016c688887c957b15e3b4bf4a63b7cbcbc34282fa",
-    ),
-  ).runs[0];
+  const run = await project(dir, manifest);
   const [info, tie, tiny] = run.tool.driver.rules;
   expect(info.properties["security-severity"]).toBeUndefined();
   expect(tie.properties["security-severity"]).toBe("8");

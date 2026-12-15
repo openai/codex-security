@@ -588,6 +588,67 @@ export function savedInputs(
   ];
 }
 
+// An interrupted aggregation may already have assigned parent IDs. Keep
+// those links, but only a newer decision from the same attempt is final.
+function reconcileSurfaces(
+  parent: Fields,
+  worker: Fields,
+  id: string,
+  attempt: number,
+  newer: boolean,
+) {
+  const surfaces = parent.surfaces as Fields[];
+  const occupied = new Set(surfaces.map((row) => row.id));
+  const remaining = new Map<unknown, Fields[]>();
+  for (const surface of surfaces) {
+    const p = provenance(surface);
+    if (p.workerId !== id || p.attempt !== attempt || !p.sourceId) continue;
+    const rows = remaining.get(p.sourceId) ?? [];
+    rows.push(surface);
+    remaining.set(p.sourceId, rows);
+  }
+  const links = new Map<unknown, unknown>();
+  const settled = new Set<unknown>();
+  worker.surfaces = (worker.surfaces as Fields[]).filter((row) => {
+    const origin = provenance(row);
+    const source = origin.sourceId ?? String(row.id).slice(id.length + 1);
+    const saved = remaining.get(source)?.shift();
+    if (saved) {
+      if (Array.isArray(saved.receiptRefs) && Array.isArray(row.receiptRefs))
+        saved.receiptRefs = [
+          ...new Set([...saved.receiptRefs, ...row.receiptRefs]),
+        ];
+      links.set(row.id, saved.id);
+      if (
+        newer &&
+        saved.disposition === "rejected" &&
+        provenance(saved).candidateId ===
+          (origin.candidateId ?? row.candidateId)
+      )
+        settled.add(row.id);
+      else if (row.disposition === "needs_follow_up")
+        saved.disposition = row.disposition;
+      return false;
+    }
+    if (
+      occupied.has(row.id) &&
+      !surfaces.some((other) => isDeepStrictEqual(other, row))
+    ) {
+      const original = row.id;
+      for (let i = 2; occupied.has(row.id); i++) row.id = original + "-" + i;
+      links.set(original, row.id);
+    }
+    occupied.add(row.id);
+    return true;
+  });
+  worker.deferred = (worker.deferred as Fields[]).filter((task) => {
+    if (!Array.isArray(task.surfaceIds) || !task.surfaceIds.length) return true;
+    if (task.surfaceIds.every((key) => settled.has(key))) return false;
+    task.surfaceIds = task.surfaceIds.map((key) => links.get(key) ?? key);
+    return true;
+  });
+}
+
 export async function captureSavedResults(
   dir: string,
   scanId: string,
@@ -670,6 +731,7 @@ export async function captureSavedResults(
   let parent: Fields[] = [];
   let parentTime = 0;
   let terminalParent = false;
+  let coverageTime = 0;
   let modelSource: string | undefined;
   function selectModel(value: unknown, source?: string, worker = false) {
     if (scan.threatModel) return;
@@ -709,6 +771,12 @@ export async function captureSavedResults(
       continue;
     }
     if (!id && options.ignoreInvalidParent && !replay) continue;
+    const partial = (coverage.reviews as Fields[] | undefined)?.some(
+      (row) =>
+        row.workerId === id &&
+        row.attempt === attempt &&
+        row.completeness === "partial",
+    );
     const recovered = await recoverSavedDraft(
       {
         root,
@@ -723,7 +791,7 @@ export async function captureSavedResults(
       },
       warnings,
       replay?.(path),
-      id && scanMode === "deep" && terminalParent
+      id && scanMode === "deep" && terminalParent && !partial
         ? { modifiedMs: parentTime, attempt }
         : undefined,
     );
@@ -732,6 +800,7 @@ export async function captureSavedResults(
     if (!id) {
       if (!replay && recovered.canonical)
         parentContext = recordParent(before, recovered.canonical);
+      coverageTime = recovered.modifiedMs;
       terminalParent = input.complete !== false;
       if (input.complete !== undefined) scan.complete = input.complete;
       if (input.scope) scan.scope = { ...input.scope, ...scope };
@@ -782,15 +851,16 @@ export async function captureSavedResults(
       parent = reports;
       parentTime = recovered.modifiedMs;
     } else {
-      findings.push(
-        ...combineReports(
-          parent,
-          reports,
-          id,
-          recovered.modifiedMs > parentTime,
-          reduced,
-        ),
-      );
+      if (!(partial && terminalParent && recovered.modifiedMs < parentTime))
+        findings.push(
+          ...combineReports(
+            parent,
+            reports,
+            id,
+            recovered.modifiedMs > parentTime,
+            reduced,
+          ),
+        );
       // A recorded success alone cannot promote a missing, partial or stale
       // result. Only the selected observation can own an accepted review.
       const digest = (name: string) =>
@@ -821,6 +891,14 @@ export async function captureSavedResults(
           projected,
         )
       ) {
+        if (partial) delete projected.reviews;
+        reconcileSurfaces(
+          coverage,
+          projected,
+          id,
+          attempt,
+          coverageTime > recovered.modifiedMs,
+        );
         for (const [key, values] of Object.entries(projected)) {
           if (!Array.isArray(values)) continue;
           const rows = (coverage[key] ??= []) as Fields[];

@@ -75,6 +75,7 @@ function matchedFindings(database: DatabaseSync, scope?: ScanFilter) {
 type Occurrence = {
   id: string;
   finding: string;
+  severity: string;
   generation: string;
   recorded: string | null;
   targetId: string;
@@ -107,7 +108,7 @@ export function findingGroups(database: DatabaseSync, scope?: ScanFilter) {
   const root = matchedFindings(database, scope);
   const groups = new Map<string, Group>();
   const rows = database.prepare(`
-    ${indexedScans(scope)} SELECT json_object('id',o.id,'finding',o.finding_id,'generation',s.group_key,'recorded',s.repository_generation,'targetId',s.target_id,
+    ${indexedScans(scope)} SELECT json_object('id',o.id,'finding',o.finding_id,'severity',o.severity,'generation',s.group_key,'recorded',s.repository_generation,'targetId',s.target_id,
       'scanId',s.id,'created',o.created_at,'started',s.started_at,'updated',s.updated_at,
       'completed',s.completed_at,'decided',t.updated_at,'reason',t.close_reason,'status',t.status
     ) AS history

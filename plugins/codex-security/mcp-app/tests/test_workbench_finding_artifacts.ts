@@ -33,6 +33,9 @@ test(
           "x".repeat(2 ** 21) +
           "\n-end",
       ),
+      Buffer.from(
+        "--- a\n+++ b\n@@ -1 +1 @@\n--- count;\n+++ count;\ndiff --git c d\nrename from c\nrename to d",
+      ),
       Buffer.from("x".repeat(15997) + "🧪"),
       Buffer.concat([
         Buffer.alloc(15998, 120),
@@ -60,6 +63,11 @@ test(
           patchStats: stats(2, 1, 1, false),
         },
         { patch: "x".repeat(16000) + suffix, patchStats: stats(1, 1, 1) },
+        {
+          patch:
+            "--- a\n+++ b\n@@ -1 +1 @@\n--- count;\n+++ count;\ndiff --git c d\nrename from c\nrename to d",
+          patchStats: stats(1, 1, 2, false),
+        },
         { patch: "x".repeat(15997) + suffix, patchStats: stats() },
         { patch: "x".repeat(15998) + suffix, patchStats: stats() },
         { patch: "\ufeff\ufffd\0\ufffd", patchStats: stats(0, 0, 0, false) },

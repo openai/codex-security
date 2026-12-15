@@ -16,7 +16,12 @@ const {
 } = (await importSource(
   "src/workbench/remediation-checkout.ts",
 )) as typeof import("../src/workbench/remediation-checkout.ts");
-const { appliedDigest } = await importSource("src/workbench/reviewed-patch.ts");
+const { appliedDigest, validateNewPatch } = await importSource(
+  "src/workbench/reviewed-patch.ts",
+);
+const { prepareTargetCheck } = await importSource(
+  "src/workbench/checked-target.ts",
+);
 
 // Snapshot v1 hashes for these exact bytes and permissions, independent of umask.
 function checkout(revision: string, digest: string) {
@@ -85,6 +90,70 @@ test(
     await assert.rejects(snapshot(db, scanId), /Dirty Git submodules/);
   },
 );
+
+// The current v1 order visits a/x first. Earlier Git inventories sorted a.txt first.
+for (const [nested, current, saved] of [
+  [
+    false,
+    "4df038724fb04322ce9718457cce682d5dfc3fd0b7249d7fbbfaaaa12b63a341",
+    "cfb7fe15950bd10114889f9521ad52473d47d46a4209d915fc3d8a292df2579b",
+  ],
+  [
+    true,
+    "8233072d94f84378157ec653b8ef504064919168b86dd5310997aa067457a73d",
+    "7488afbb3a916b84fd80c8745a3f14b218d3a382054da62f21c7ce624cbd394d",
+  ],
+] as const)
+  test(
+    `saved full-path snapshots still verify for ${nested ? "nested" : "unborn"} Git repositories`,
+    { skip: process.platform !== "linux" },
+    async (t) => {
+      const { targetPath, git, start, openDatabase } =
+        await createRepositoryHistory(t);
+      const repo = join(targetPath, "nested");
+      git("init", "-q", repo);
+      await chmod(repo, 0o700);
+      await mkdir(join(repo, "a"));
+      const file = join(repo, "a/x");
+      const sibling = join(repo, "a.txt");
+      await writeFile(file, "before\n", { mode: 0o600 });
+      await writeFile(sibling, "sibling\n", { mode: 0o600 });
+      await writeFile(join(repo, ".git/info/exclude"), "ignored-*\n");
+      await writeFile(
+        Buffer.concat([
+          Buffer.from(join(repo, "ignored-")),
+          Buffer.from([255]),
+        ]),
+        "",
+      );
+      const scanId = await start(nested ? targetPath : repo);
+      const db = openDatabase();
+      const path = nested ? "nested/a/x" : "a/x";
+      const attempt = await review(
+        db,
+        scanId,
+        `--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-before\n+after\n`,
+      );
+      const prefix = "codex-security-snapshot/v1:sha256:";
+      assert.equal(attempt.base_content_digest, prefix + current);
+      attempt.base_content_digest = prefix + saved;
+      db.prepare("UPDATE scans SET target_snapshot_digest=? WHERE id=?").run(
+        attempt.base_content_digest,
+        scanId,
+      );
+      assert.equal(await prepareTargetCheck(db, scanId)?.(), true);
+      await writeFile(file, "after\n");
+      assert.equal(
+        await appliedDigest(db, scanId, attempt),
+        (await snapshot(db, scanId))?.digest,
+      );
+      await writeFile(sibling, "unrelated\n");
+      await assert.rejects(
+        appliedDigest(db, scanId, attempt),
+        /outside the reviewed patch/,
+      );
+    },
+  );
 
 test(
   "ordinary directory snapshots preserve component order, links, permissions and scan exclusion",
@@ -194,6 +263,7 @@ async function review(db: DatabaseSync, scanId: string, patch: string) {
   return {
     base_revision: base.revision,
     base_content_digest: base.digest,
+    replay_paths_json: validateNewPatch(db, scanId, Buffer.from(patch)),
     patch_path: "change.patch",
     patch_digest: "sha256:" + hash("sha256", patch),
   };
@@ -367,3 +437,25 @@ for (const unborn of [true, false]) {
     },
   );
 }
+
+test("reversal preserves only pre-existing parents of added files", async (t) => {
+  const { db, scanId, targetPath } = await createDeepScan(t);
+  const lib = join(targetPath, "lib");
+  await mkdir(lib, { mode: 0o700 });
+  const attempt = await review(
+    db,
+    scanId,
+    "--- /dev/null\n+++ b/lib/new/added\n@@ -0,0 +1 @@\n+new\n",
+  );
+  await mkdir(join(lib, "new"));
+  await writeFile(join(lib, "new/added"), "new\n");
+  assert.equal(
+    await appliedDigest(db, scanId, attempt),
+    (await snapshot(db, scanId))?.digest,
+  );
+  await writeFile(join(lib, "extra"), "drift");
+  await assert.rejects(
+    appliedDigest(db, scanId, attempt),
+    /outside the reviewed patch/,
+  );
+});

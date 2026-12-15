@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { readdir, rm, stat, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
@@ -43,13 +45,22 @@ test(
         "diffTargetKind" in settings &&
         settings.diffTargetKind === "working_tree"
       )
-        await writeFile(join(targetPath, "fixture.py"), "changes");
+        await writeFile(join(targetPath, "new.py"), "changes");
       const args = { ...fields, ...settings };
       const start = (joinOnly: boolean) =>
         startScan(dbPath, name, { ...args, joinOnly });
       assert.deepEqual(await start(true), { newScanTarget: targetPath });
       const created = await start(false);
       assert.equal(created.startDisposition, "created");
+      if (
+        "diffTargetKind" in settings &&
+        settings.diffTargetKind === "working_tree"
+      ) {
+        const row = openDatabase()
+          .prepare("SELECT source_scopes_json AS scope FROM scans WHERE id=?")
+          .get(created.scan.scanId);
+        assert.deepEqual(JSON.parse(String(row!.scope)).diffPaths, ["new.py"]);
+      }
       assert.equal(created.scan.model, "model");
       assert.equal(Boolean(created.scan.handoffClaimToken), name === headless);
       assert.equal((await stat(created.scan.scanDir)).mode & 0o777, 0o700);
@@ -232,5 +243,89 @@ test(
       openDatabase().prepare("SELECT COUNT(*) n FROM workspaces").get()?.n,
       1,
     );
+  },
+);
+
+test(
+  "saved working-tree launch rechecks edits made by the previous writer",
+  linux,
+  async (t) => {
+    const { state, command, targetPath, scanRoot, openDatabase } =
+      await createRepositoryHistory(t);
+    const fields = {
+      workspaceId: randomUUID(),
+      targetPath,
+      scope: ".",
+      mode: "diff",
+      diffTargetKind: "working_tree",
+    };
+    const file = join(targetPath, "fixture.py");
+    await writeFile(file, "selected");
+    await command("create-workspace", { ...fields, threadId: "thread" });
+    await command("save-workspace", fields);
+    const db = openDatabase();
+    const { exec } = DatabaseSync.prototype;
+    db.exec("BEGIN IMMEDIATE");
+    // Hand off the writer lock exactly when launch first asks for it.
+    t.mock.method(
+      DatabaseSync.prototype,
+      "exec",
+      function (this: DatabaseSync, sql: string) {
+        if (sql === "BEGIN IMMEDIATE" && db.isTransaction) {
+          writeFileSync(file, "changed");
+          exec.call(db, "COMMIT");
+        }
+        return exec.call(this, sql);
+      },
+    );
+    await assert.rejects(
+      startScan(join(state, "workbench.sqlite3"), "start-scan", {
+        workspaceId: fields.workspaceId,
+        scanRoot,
+      }),
+      /changed/,
+    );
+    assert.equal(db.prepare("SELECT 1 FROM scans").get(), undefined);
+    await assert.rejects(stat(join(scanRoot, basename(targetPath))), {
+      code: "ENOENT",
+    });
+  },
+);
+
+test(
+  "invalid saved Deep Scan counts leave setup editable without launching",
+  linux,
+  async (t) => {
+    const { state, command, targetPath, scanRoot, openDatabase } =
+      await createWorkbenchFixture(t);
+    const fields = {
+      workspaceId: randomUUID(),
+      targetPath,
+      scope: ".",
+      mode: "deep",
+    };
+    await command("create-workspace", { ...fields, threadId: "thread" });
+    await command("save-workspace", fields);
+    const db = openDatabase();
+    const count = db.prepare(
+      "UPDATE workspaces SET deep_scan_config_json=json_set(deep_scan_config_json,'$.settings.maxDiscoveryRuns',?)",
+    );
+    const start = () =>
+      startScan(join(state, "workbench.sqlite3"), "start-scan", {
+        workspaceId: fields.workspaceId,
+        scanRoot,
+      });
+    count.run(9007199254740992n);
+    await assert.rejects(start(), /maxDiscoveryRuns/);
+    assert.equal(db.prepare("SELECT 1 FROM scans").get(), undefined);
+    await assert.rejects(stat(join(scanRoot, basename(targetPath))), {
+      code: "ENOENT",
+    });
+    await command("save-workspace", fields);
+    count.run(9007199254740991n);
+    const created = await start();
+    assert.equal(created.results.handoffStatus, "pending");
+    count.run(9007199254740992n);
+    assert.equal((await start()).results.scanId, created.results.scanId);
   },
 );

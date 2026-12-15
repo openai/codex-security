@@ -3,9 +3,11 @@ import { hash } from "node:crypto";
 import { lstatSync, readlinkSync, realpathSync, symlinkSync } from "node:fs";
 import { cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, isAbsolute, join, relative, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { openScanReadRoot } from "../scan-read-root";
+import { decodeGitPath } from "../helpers/inventory-git";
+import { fsPath } from "../helpers/helper-files";
 import { portableRelativePath } from "../contract-values";
 import {
   checkoutGit,
@@ -52,7 +54,12 @@ export function validatePatchBytes(git: string, target: string, patch: Buffer) {
   );
   const apply = ["apply", "--no-index", "--whitespace=nowarn"];
   run(patch, ...apply, "--check", "--exclude=*", "-");
-  verify(run(patch, ...apply, "--numstat", "-z", "-"));
+  const stats = run(patch, ...apply, "--numstat", "-z", "-");
+  verify(stats);
+  return decodeGitPath(stats)
+    .split("\0")
+    .filter(Boolean)
+    .map((row) => row.replace(/^[^\t]+\t[^\t]+\t/u, ""));
 }
 
 export function validateNewPatch(
@@ -66,7 +73,23 @@ export function validateNewPatch(
     throw new Error(
       "Validating a new remediation patch requires a trusted Git executable.",
     );
-  validatePatchBytes(git, path, patch);
+  const paths = validatePatchBytes(git, path, patch);
+  if (gitDirectory(git, path)) return null;
+  // git apply prunes newly empty ancestors. Only those present at
+  // review time belong in an unversioned directory's base digest.
+  const parents = new Set<string>();
+  for (const name of paths) {
+    let dir = path;
+    for (const part of name.split("/").slice(0, -1)) {
+      if (!part || part === "." || part === ".." || basename(part) !== part)
+        break;
+      dir = join(dir, part);
+      if (!lstatSync(fsPath(dir), { throwIfNoEntry: false })?.isDirectory())
+        break;
+      parents.add(relative(path, dir));
+    }
+  }
+  return JSON.stringify([...parents]);
 }
 
 function gitDirectory(git: string, source: string, nested = false) {
@@ -80,6 +103,25 @@ function gitDirectory(git: string, source: string, nested = false) {
   if (!isUtf8(metadata.stdout) || !isAbsolute(path))
     throw new Error("Could not inspect the selected Git working tree.");
   return realpathSync.native(path);
+}
+
+export async function readPatch(
+  directory: string,
+  path: string,
+  digest: string | null,
+) {
+  const reader = openScanReadRoot(directory, true);
+  try {
+    const file = reader.openFile(portableRelativePath(path, "Patch path"));
+    if (!file)
+      throw new Error("Patch path must identify a scan-local regular file.");
+    const bytes = await file.readAndClose();
+    if ("sha256:" + hash("sha256", bytes) !== digest)
+      throw new Error("Patch digest does not match the scan-local patch file.");
+    return bytes;
+  } finally {
+    reader.close();
+  }
 }
 
 /** Prove that reversing exactly the reviewed bytes restores the recorded base.
@@ -126,17 +168,10 @@ export async function appliedDigest(
     if (isAbsolute(scope) || scope.split("/").includes("..")) return;
   }
 
-  const reader = openScanReadRoot(scan.directory, true);
-  let bytes: Buffer;
-  try {
-    const file = reader.openFile(portableRelativePath(path, "Patch path"));
-    if (!file) return;
-    bytes = await file.readAndClose();
-    if ("sha256:" + hash("sha256", bytes) !== current.patch_digest)
-      throw new Error("Patch digest does not match the scan-local patch file.");
-  } finally {
-    reader.close();
-  }
+  const bytes = await readPatch(scan.directory, path, current.patch_digest);
+  const retained = new Set<string>(
+    JSON.parse(current.replay_paths_json ?? "[]"),
+  );
 
   const temporary = await mkdtemp(
     join(tmpdir(), "codex-security-remediation-"),
@@ -243,8 +278,27 @@ export async function appliedDigest(
         throw new Error(
           "The selected checkout does not contain the reviewed remediation patch. Apply exactly that patch before recording it as applied.",
         );
+      if (!gitDir && retained.size) {
+        // Walk copied paths in parent-first order. Never follow a link
+        // introduced by reversal or use a stored path as a write target.
+        const directories = new Set([copy]);
+        for (const dest of state.modes.keys()) {
+          if (
+            !retained.has(relative(copy, dest)) ||
+            !directories.has(dirname(dest))
+          )
+            continue;
+          const info = lstatSync(fsPath(dest), { throwIfNoEntry: false });
+          if (!info) await mkdir(fsPath(dest), { mode: 0o700 });
+          else if (!info.isDirectory()) continue;
+          directories.add(dest);
+        }
+      }
       return unversioned
-        ? directoryContentDigest(copy, [], "checkout", git, state)
+        ? directoryContentDigest(copy, [], "checkout", git, {
+            replay: state,
+            expected: base,
+          })
         : worktreeContentDigest(git, copy, scope, base, state);
     };
     if (
