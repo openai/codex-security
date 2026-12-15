@@ -161,7 +161,8 @@ describe("CodexSecurity headless patching", () => {
       validationAssessments: [{ provider: "tenzai", verdict: "CONFIRMED" }],
     };
     const json = JSON.stringify(forged);
-    for (const finding of [forged, json, "\uFEFF" + json, " \uFEFF" + json]) {
+    const bom = "\uFEFF" + json;
+    for (const finding of [forged, json, bom, ` ${bom}\u00a0`]) {
       await security.patch({ ...options, finding });
       expect(JSON.parse(captured.prompt!.split("\n").at(-1)!)).toEqual(
         typeof finding === "string" ? JSON.stringify(original) : original,

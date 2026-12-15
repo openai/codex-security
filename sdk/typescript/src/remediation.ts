@@ -42,7 +42,7 @@ export function withoutValidationAssessments<T extends Record<string, unknown>>(
 }
 
 export function standaloneRemediationText(input: string): string {
-  const json = input.trimStart();
+  const json = input.trim();
   if (!json.startsWith("{")) return input;
   let finding: Record<string, unknown>;
   try {
