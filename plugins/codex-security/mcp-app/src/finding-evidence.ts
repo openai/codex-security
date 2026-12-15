@@ -7,6 +7,27 @@ export function nonblank(value: unknown): value is string {
   return typeof value === "string" && hasRequiredFindingText(value);
 }
 
+const refKeys = ["evidenceRefs", "evidence_refs"];
+const codeKeys = ["codeEvidence", "code_evidence"];
+const specialKeys = new Set([...refKeys, ...codeKeys, "language"]);
+const textKeys = new Set(
+  "cause code description detail explanation rationale summary why".split(" "),
+);
+
+export function stringValues(value: unknown): string[] {
+  return (Array.isArray(value) ? value : [value]).filter(
+    (v): v is string => typeof v === "string",
+  );
+}
+
+export function evidenceRefs(section: Fields) {
+  return refKeys.flatMap((key) => stringValues(section[key]));
+}
+
+export function codeCatalogs(section: Fields): unknown[][] {
+  return codeKeys.map((key) => section[key]).filter(Array.isArray);
+}
+
 export function mergeCauses(value: Fields) {
   const keys = ["rootCause", "root_cause"].filter((key) => key in value);
   const details = keys
@@ -17,34 +38,9 @@ export function mergeCauses(value: Fields) {
     typeof v === "string" ? { summary: v } : v,
   );
   const merged: Fields = Object.create(null);
-  const refs = new Set<string>();
-  let hasRefs = false;
-  const embedded = [];
   for (const section of sections) {
     for (const [key, item] of Object.entries(section)) {
-      if (
-        [
-          "evidenceRefs",
-          "evidence_refs",
-          "codeEvidence",
-          "code_evidence",
-          "language",
-        ].includes(key)
-      )
-        continue;
-      if (
-        [
-          "cause",
-          "code",
-          "description",
-          "detail",
-          "explanation",
-          "rationale",
-          "summary",
-          "why",
-        ].includes(key) &&
-        !nonblank(item)
-      )
+      if (specialKeys.has(key) || (textKeys.has(key) && !nonblank(item)))
         continue;
       const current = merged[key];
       if (
@@ -54,18 +50,10 @@ export function mergeCauses(value: Fields) {
       )
         merged[key] = item;
     }
-    for (const key of ["evidenceRefs", "evidence_refs"]) {
-      if (!(key in section)) continue;
-      hasRefs = true;
-      const value = section[key];
-      for (const ref of Array.isArray(value) ? value : [value])
-        if (typeof ref === "string") refs.add(ref);
-    }
-    for (const key of ["codeEvidence", "code_evidence"])
-      if (Array.isArray(section[key]))
-        for (const item of section[key]) embedded.push(item);
   }
-  if (hasRefs) merged.evidenceRefs = [...refs];
+  if (sections.some((s) => refKeys.some((key) => key in s)))
+    merged.evidenceRefs = [...new Set(sections.flatMap(evidenceRefs))];
+  const embedded = sections.flatMap(codeCatalogs).flat();
   if (embedded.length) merged.codeEvidence = embedded;
   const source = sections.find(
     (s) => nonblank(s.language) && (!merged.code || s.code === merged.code),

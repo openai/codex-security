@@ -1,3 +1,4 @@
+import { requireClaim } from "./scan-owner";
 import { existsSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -16,7 +17,8 @@ import {
   failDeepScan,
   failure,
   publicationFailure,
-  requireContinuation,
+  deepClaimError,
+  requireOrchestrator,
   requireGeneration,
 } from "./deep-coordinator";
 import { finish, finishDeepScan } from "./deep-finish";
@@ -212,13 +214,10 @@ export async function deepScanCommand(
         if (!thread) throw new Error("thread-id is required.");
         if (Array.from(thread).length > 512)
           throw new Error("Text value must be no longer than 512 characters.");
-        if (
-          row.owner === null ||
-          thread !== decode.decode(row.owner as Uint8Array)
-        )
-          throw new Error(
-            "A scan can only be orchestrated from its owning Codex thread.",
-          );
+        requireOrchestrator(
+          thread,
+          row.owner === null ? null : decode.decode(row.owner as Uint8Array),
+        );
       }
       const scan = parseJson(decode.decode(row.scan as Uint8Array)) as {
         scanDir: string;
@@ -274,11 +273,9 @@ export async function deepScanCommand(
         throw new DeepRequiresPython();
       if (command === "claim-deep-scan-coordinator" && "threadId" in request) {
         const lease = request as z.infer<typeof claim>;
-        requireContinuation(
-          row.handoff_status,
-          row.token === null ? null : decode.decode(row.token as Uint8Array),
-          lease.claimToken,
-        );
+        const token =
+          row.token === null ? null : decode.decode(row.token as Uint8Array);
+        requireClaim({ row, token }, lease.claimToken, deepClaimError);
         requireRunning();
         extra.coordinatorDisposition = claimCoordinator(
           db,
