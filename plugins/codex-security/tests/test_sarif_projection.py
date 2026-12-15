@@ -243,6 +243,10 @@ def test_sarif_execution_status_and_warnings(sealed_scan, status, warnings, succ
     path = sealed_scan / "scan-manifest.json"
     manifest = json.loads(path.read_bytes())
     manifest["scan"].update(status=status, warnings=warnings)
+    limitation = "Discovery stopped before src/upload/."
+    limits = [] if status == "canceled" else [limitation]
+    manifest["scan"]["scope"]["limitations"] = warnings + limits
+    expected = warnings if status == "completed" else warnings + limits
     path.write_text(json.dumps(manifest))
     before = {file: file.read_bytes() for file in sealed_scan.iterdir()}
 
@@ -254,7 +258,7 @@ def test_sarif_execution_status_and_warnings(sealed_scan, status, warnings, succ
         (invocation,) = run["invocations"]
         assert invocation["executionSuccessful"] is success
         assert invocation["toolExecutionNotifications"] == [
-            {"level": "warning", "message": {"text": warning}} for warning in warnings
+            {"level": "warning", "message": {"text": warning}} for warning in expected
         ]
     FINALIZER.write_sarif_projection(sealed_scan)
     assert (sealed_scan / "exports/results.sarif").read_bytes() == contents

@@ -259,6 +259,14 @@ ORDER_CASES = [
         ["2026-10-08T01:00:00.000Z", "2026-10-08T01:00:00Z", "2026-10-08t03:00:00.000000+02:00"],
         [0, 1, 2],
     ),
+    (
+        [f"2026-10-08T01:00:00.000{n}00Z" for n in (1, 3, 2)],
+        [1, 2, 0],
+    ),
+    (
+        ["2026-10-08T01:00:00Z", "2026-10-08T17:00:00+15:00", "2026-10-08T03:00:00Z"],
+        [2, 1, 0],
+    ),
 ]
 
 
@@ -669,6 +677,7 @@ def test_scan_page_preserves_the_callers_transaction(workbench_api, indexed_coll
     )
 
 
+@pytest.mark.cross_platform
 @pytest.mark.parametrize(("timestamps", "order"), ORDER_CASES)
 def test_scan_pages_compare_updates_and_preserve_ties(
     workbench_api, indexed_collections, timestamps, order
@@ -694,6 +703,71 @@ def test_scan_pages_compare_updates_and_preserve_ties(
             timestamps[index] for index in order
         ]
         assert [page["nextOffset"] for page in pages] == [1, 2, None]
+    assert connection.total_changes == before
+
+
+@pytest.mark.cross_platform
+def test_scan_activity_skips_invalid_dates_before_paging(workbench_api, indexed_collections):
+    db, _ = indexed_collections
+    # The invalid date has the normal workbench shape and would sort first as text.
+    db.execute("UPDATE scans SET updated_at = '2026-02-29T00:00:00.123456Z'")
+    db.execute("UPDATE scan_progress SET updated_at = '2026-02-28T23:59:59.123Z'")
+    newest = "2026-02-28T23:59:59.1230000001Z"
+    db.execute("UPDATE scan_progress SET updated_at = ? WHERE scan_id = ?", (newest, SCAN_IDS[2]))
+    page = workbench_api["scan_history"].list_scans(db, query_args(limit=1))
+    (scan,) = page["scans"]
+    assert (scan["scanId"], scan["updatedAt"]) == (SCAN_IDS[2], newest)
+
+
+@pytest.mark.parametrize(
+    ("older", "newer", "equal"),
+    [
+        ("2026-10-08T03:00:00+02:00", "2026-10-08T01:00:00.100000Z", False),
+        ("2026-10-08T03:00:00.1+02:00", "2026-10-08t01:00:00.100000z", True),
+        ("2026-10-08T01:00:00.1Z", "2026-10-08T01:00:00.12Z", False),
+        ("2026-10-08T01:00:00.0001Z", "2026-10-08T01:00:00.0002Z", False),
+        (
+            "2026-10-08T01:00:00." + "123456789" * 8 + "Z",
+            "2026-10-08T01:00:00." + "234567891" * 8 + "Z",
+            False,
+        ),
+    ],
+)
+def test_scan_start_chronology_keeps_latest_and_first_seen_queries_consistent(
+    workbench_api, indexed_collections, older, newer, equal
+):
+    connection, targets = indexed_collections
+    target_id = stable_target_id(targets[0])
+    for scan_id, timestamp in zip(SCAN_IDS[:2], (older, newer)):
+        connection.execute(
+            "UPDATE scans SET target_id = ?, started_at = ?, updated_at = ? WHERE id = ?",
+            (target_id, timestamp, "2026-10-08T04:00:00Z", scan_id),
+        )
+        connection.execute(
+            "UPDATE scan_progress SET updated_at = ? WHERE scan_id = ?",
+            ("2026-10-08T04:00:00Z", scan_id),
+        )
+    connection.execute(
+        "UPDATE finding_occurrences SET finding_id = 'finding-0' WHERE id = 'occurrence-1'"
+    )
+    add_occurrence(connection, SCAN_IDS[1], "latest-only", finding_id="finding-1")
+    before = connection.total_changes
+    indexes = workbench_api["native_indexes"]
+    findings = {
+        row["findingId"]: row
+        for row in indexes.list_global_findings(connection, query_args())["findings"]
+    }
+    assert findings["finding-1"]["confirmedInLatestScan"] is True
+    assert findings["finding-0"]["knownSince"] == older
+    assert findings["finding-0"]["knownScanIds"] == SCAN_IDS[:2]
+    repository = indexes.list_repositories(connection, query_args(target_id=target_id))[
+        "repositories"
+    ][0]
+    assert repository["latestScan"]["scanId"] == SCAN_IDS[1]
+    history = workbench_api["scan_history"].list_scans(connection, query_args(target_id=target_id))[
+        "scans"
+    ]
+    assert [scan["scanId"] for scan in history] == (SCAN_IDS[:2] if equal else SCAN_IDS[1::-1])
     assert connection.total_changes == before
 
 
