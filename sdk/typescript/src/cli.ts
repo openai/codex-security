@@ -4968,12 +4968,9 @@ export async function main(
         }),
       )
       .optional(),
-    async run({ args, options, error: fail }) {
-      const { signal, removeSignals } = commandSignal(dependencies);
-      try {
-        return await (
-          dependencies.importGitHubAlerts ?? importGitHubCodeScanningAlerts
-        )(
+    run: ({ args, options, error }) =>
+      collectHostedFindings("GitHub", error, (signal) =>
+        (dependencies.importGitHubAlerts ?? importGitHubCodeScanningAlerts)(
           {
             repository: args.repository,
             alertNumbers: options.githubAlert.map(Number),
@@ -4985,30 +4982,17 @@ export async function main(
             environment: dependencies.environment,
             currentDirectory: dependencies.currentDirectory(),
           },
-        );
-      } catch (error) {
-        const interrupted = interruptedExitCode(signal);
-        if (interrupted) {
-          exitCode = interrupted;
-          errorOutput.write(
-            `codex-security: GitHub import ${interrupted === 130 ? "canceled" : "terminated"}.\n`,
-          );
-        } else {
-          exitCode = 2;
-          errorOutput.write(`codex-security: ${diagnosticValue(error)}\n`);
-        }
-        return fail({
-          code: "GITHUB_IMPORT_FAILED",
-          message: errorMessage(error),
-          exitCode,
-        });
-      } finally {
-        removeSignals();
-      }
-    },
+        ),
+      ),
   });
   async function collectHostedFindings<T>(
-    provider: "Continuum" | "GitHub advisory" | "Semgrep" | "Snyk" | "Tenzai",
+    provider:
+      | "Continuum"
+      | "GitHub"
+      | "GitHub advisory"
+      | "Semgrep"
+      | "Snyk"
+      | "Tenzai",
     fail: (error: { code: string; message: string; exitCode: number }) => never,
     run: (signal: AbortSignal) => Promise<T>,
   ) {
@@ -5022,24 +5006,20 @@ export async function main(
       const diagnostic = interrupted
         ? `${provider} import ${interrupted === 130 ? "canceled" : "terminated"}.`
         : message;
-      const terminalDiagnostic =
-        provider === "GitHub advisory"
-          ? diagnostic
-          : escapeTerminalText(diagnostic);
-      errorOutput.write(`codex-security: ${terminalDiagnostic}\n`);
-      if (fullOutput) {
+      const github = provider === "GitHub" || provider === "GitHub advisory";
+      errorOutput.write(
+        `codex-security: ${github ? diagnostic : escapeTerminalText(diagnostic)}\n`,
+      );
+      // GitHub code scanning reports an Incur error even without --full-output.
+      if (provider !== "GitHub") {
+        if (!fullOutput) return;
         structuredError = true;
-        return fail({
-          code:
-            provider === "GitHub advisory"
-              ? "GITHUB_IMPORT_FAILED"
-              : "HOSTED_IMPORT_FAILED",
-          message:
-            provider === "GitHub advisory" ? message : errorMessage(error),
-          exitCode,
-        });
       }
-      return undefined;
+      return fail({
+        code: github ? "GITHUB_IMPORT_FAILED" : "HOSTED_IMPORT_FAILED",
+        message: provider === "GitHub advisory" ? message : errorMessage(error),
+        exitCode,
+      });
     } finally {
       removeSignals();
     }

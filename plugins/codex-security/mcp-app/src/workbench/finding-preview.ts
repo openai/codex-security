@@ -1,5 +1,5 @@
 import { isDeepStrictEqual as equal } from "node:util";
-import { nonblank, mergeCauses } from "../finding-evidence";
+import { codeCatalogs, nonblank, mergeCauses } from "../finding-evidence";
 import { jsonFloat, parseJsonNumbers } from "../helpers/json";
 import { isRecord } from "../record";
 
@@ -48,21 +48,17 @@ function size(value: unknown): number {
 }
 
 const first = (text: string) => text[Symbol.iterator]().next().value ?? "";
+const firstItem = (list: unknown) =>
+  Array.isArray(list) && typeof list[0] === "string" ? list[0] : undefined;
 
 function testsBudget(tests: unknown, controls: unknown, budget: number) {
-  if (
-    Array.isArray(tests) &&
-    typeof tests[0] === "string" &&
-    tests[0] &&
-    Array.isArray(controls) &&
-    typeof controls[0] === "string" &&
-    controls[0]
-  ) {
-    const minimum = size([first(tests[0])]);
-    for (const control of [controls[0], first(controls[0])]) {
-      const reserved = size({ preventiveControls: [control] }) - 1;
-      if (budget >= minimum + reserved) return budget - reserved;
-    }
+  const test = firstItem(tests);
+  const control = firstItem(controls);
+  if (!test || !control) return budget;
+  const minimum = size([first(test)]);
+  for (const item of [control, first(control)]) {
+    const reserved = size({ preventiveControls: [item] }) - 1;
+    if (budget >= minimum + reserved) return budget - reserved;
   }
   return budget;
 }
@@ -73,15 +69,20 @@ function bound(value: unknown, budget: number, depth = 4, top = true): unknown {
   if (budget <= 0 || depth === 0) return null;
   if (typeof value === "string") return text(value, budget);
   let remaining = budget - 2;
+  // An undefined result means no child fits. JSON null is a valid child.
+  function take(item: unknown, available = remaining) {
+    const child = bound(item, available, depth - 1, false);
+    const bytes = size(child);
+    if (bytes > remaining || (item && child === "")) return;
+    remaining -= bytes + 1;
+    return child;
+  }
   if (Array.isArray(value)) {
     const result = [];
     for (const item of value) {
-      if (remaining <= 0) break;
-      const child = bound(item, remaining, depth - 1, false);
-      const bytes = size(child);
-      if (bytes > remaining || (item && child === "")) break;
+      const child = take(item);
+      if (child === undefined) break;
       result.push(child);
-      remaining -= bytes + 1;
     }
     return result;
   }
@@ -98,19 +99,16 @@ function bound(value: unknown, budget: number, depth = 4, top = true): unknown {
       top && key === "remediationTests"
         ? testsBudget(item, value.preventiveControls, remaining)
         : remaining;
-    const child = bound(item, available, depth - 1, false);
-    const bytes = size(child);
-    if (bytes > remaining || (item && child === "")) break;
+    const child = take(item, available);
+    if (child === undefined) break;
     entries.push([key, child]);
-    remaining -= bytes + 1;
   }
   return Object.fromEntries(entries);
 }
 
-function* evidenceRows(catalogs: unknown[]) {
+function* evidenceRows(catalogs: unknown[][]) {
   const seen = new Set<string>();
   for (const catalog of catalogs) {
-    if (!Array.isArray(catalog)) continue;
     for (const item of catalog) {
       if (
         !isRecord(item) ||
@@ -141,11 +139,11 @@ function* evidenceRows(catalogs: unknown[]) {
 
 function reserveEvidence(fields: Fields) {
   const key = "codeEvidence" in fields ? "codeEvidence" : "code_evidence";
-  const catalogs = [fields.codeEvidence, fields.code_evidence];
+  const catalogs = codeCatalogs(fields);
   if (key === "codeEvidence") delete fields.code_evidence;
   const more = evidenceRows(catalogs);
   const rows: Fields[] = [];
-  if (catalogs.some(Array.isArray)) {
+  if (catalogs.length) {
     while (rows.length < reservedRows) {
       const item = more.next();
       if (item.done) break;

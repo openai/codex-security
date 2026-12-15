@@ -8,114 +8,69 @@ import {
 } from "./artifact-io.js";
 import { artifactSchemaDocuments } from "./artifact-contracts.js";
 
-const validationDefinitions =
-  artifactSchemaDocuments["tools/candidate-validations"].$defs;
-export const candidateValidationsInputSchema = validationDefinitions.input;
-export type CandidateValidationRecord = z.infer<
-  typeof validationDefinitions.validationRecord
->;
-type CandidateValidationUpdates = Pick<
-  z.infer<typeof candidateValidationsInputSchema>,
-  "validations"
->;
+export const candidateValidationsInputSchema =
+  artifactSchemaDocuments["tools/candidate-validations"].$defs.input;
+const ledgerLabel = "Compact candidate ledger";
 
 /** Complete one existing validation phase without changing discovery or attack-path data. */
 export async function recordCodexSecurityCandidateValidations(
   context: ArtifactContext,
-  input: CandidateValidationUpdates,
-): Promise<{
-  kind: "candidate_validations";
-  operation: "replace";
-  rowsWritten: number;
-}> {
+  input: Pick<z.infer<typeof candidateValidationsInputSchema>, "validations">,
+) {
   if (context.layout !== "scan") {
     throw new Error(
       "Candidate validation requires a scan-bound artifact context.",
     );
   }
 
-  // The MCP registry validates this request before invoking the writer.
-  const { validations } = input;
-  const candidates = await readCandidateLedger(
-    context,
-    "Compact candidate ledger",
-  );
-
-  const validationByCandidateId = new Map<string, CandidateValidationRecord>();
-  for (const update of validations) {
-    if (!candidates.has(update.candidateId)) {
-      throw new Error(
-        `Validation names unknown candidate ${update.candidateId}.`,
-      );
-    }
-    if (validationByCandidateId.has(update.candidateId)) {
-      throw new Error(`Validation repeats candidate ${update.candidateId}.`);
-    }
-    validationByCandidateId.set(update.candidateId, update.validation);
+  const candidates = await readCandidateLedger(context, ledgerLabel);
+  const pending = new Set(candidates.keys());
+  for (const { candidateId, validation } of input.validations) {
+    const row = candidates.get(candidateId);
+    if (!row)
+      throw new Error(`Validation names unknown candidate ${candidateId}.`);
+    if (!pending.delete(candidateId))
+      throw new Error(`Validation repeats candidate ${candidateId}.`);
+    row.validation = validation;
   }
-
-  const missing = [...candidates.keys()].filter(
-    (candidateId) => !validationByCandidateId.has(candidateId),
-  );
-  if (missing.length > 0) {
+  if (pending.size)
     throw new Error(
-      `Validation must include every existing candidate; missing ${missing.join(", ")}.`,
+      `Validation must include every existing candidate; missing ${[...pending].join(", ")}.`,
     );
-  }
-
-  const updatedRows = [...candidates.values()].map((row) => ({
-    ...row,
-    validation: validationByCandidateId.get(row.candidate_id)!,
-  }));
-  await replaceCandidateLedger(context, updatedRows);
-  return {
-    kind: "candidate_validations",
-    operation: "replace",
-    rowsWritten: updatedRows.length,
-  };
+  return replaceCandidateLedger(context, "candidate_validations", candidates);
 }
 
 const attackPathDefinitions =
   artifactSchemaDocuments["tools/candidate-attack-paths"].$defs;
 export const candidateAttackPathsInputSchema = attackPathDefinitions.input;
-export type CandidateAttackPathRecord = z.infer<
+type CandidateAttackPathRecord = z.infer<
   typeof attackPathDefinitions.attackPath
->;
-type CandidateAttackPathsPayload = Pick<
-  z.infer<typeof candidateAttackPathsInputSchema>,
-  "attackPaths"
 >;
 
 /** Add attack-path judgments to eligible canonical Deep candidate rows. */
 export async function recordCodexSecurityCandidateAttackPaths(
   context: ArtifactContext,
-  input: CandidateAttackPathsPayload,
-): Promise<{
-  kind: "candidate_attack_paths";
-  operation: "replace";
-  rowsWritten: number;
-}> {
+  input: Pick<z.infer<typeof candidateAttackPathsInputSchema>, "attackPaths">,
+) {
   if (context.layout !== "scan") {
     throw new Error(
       "Candidate attack-path analysis requires a scan-bound artifact context.",
     );
   }
 
-  // The MCP registry validates this request before invoking the writer.
-  const { attackPaths } = input;
   const updates = new Map<string, CandidateAttackPathRecord>();
-  for (const update of attackPaths) {
-    if (updates.has(update.candidateId)) {
+  for (const { candidateId, attackPath } of input.attackPaths) {
+    if (updates.has(candidateId)) {
       throw new Error(
-        `Candidate attack-path update repeats candidate ${update.candidateId}.`,
+        `Candidate attack-path update repeats candidate ${candidateId}.`,
       );
     }
-    updates.set(update.candidateId, update.attackPath);
+    updates.set(candidateId, attackPath);
   }
 
   const candidates = await readCandidateLedger(context, "Candidate ledger");
 
-  for (const candidateId of updates.keys()) {
+  for (const [candidateId, attackPath] of updates) {
     const candidate = candidates.get(candidateId);
     if (!candidate) {
       throw new Error(
@@ -127,6 +82,7 @@ export async function recordCodexSecurityCandidateAttackPaths(
         `Candidate ${candidateId} must have a reportable or deferred validation before attack-path analysis.`,
       );
     }
+    if (attackPath) candidate.attack_path = attackPath;
   }
 
   const missing = [...candidates.values()]
@@ -139,17 +95,12 @@ export async function recordCodexSecurityCandidateAttackPaths(
     );
   }
 
-  const updatedRows = [...candidates.values()].map((row) => {
-    const attackPath = updates.get(row.candidate_id);
-    return attackPath ? { ...row, attack_path: attackPath } : row;
-  });
-  await replaceCandidateLedger(context, updatedRows);
-
-  return {
-    kind: "candidate_attack_paths",
-    operation: "replace",
-    rowsWritten: updates.size,
-  };
+  return replaceCandidateLedger(
+    context,
+    "candidate_attack_paths",
+    candidates,
+    updates.size,
+  );
 }
 
 function isAttackPathEligible(candidate: Record<string, unknown>): boolean {
@@ -185,7 +136,7 @@ async function readCandidateLedger(
   const rows = await readArtifactJsonl(
     context,
     components,
-    "Compact candidate ledger",
+    ledgerLabel,
     rowSchema,
   );
   const candidates = new Map<string, (typeof rows)[number]>();
@@ -199,14 +150,21 @@ async function readCandidateLedger(
   return candidates;
 }
 
-async function replaceCandidateLedger(
+// Rows are private to one read. Publish them in ledger order only after all
+// requested updates and coverage requirements have passed validation.
+async function replaceCandidateLedger<
+  Kind extends "candidate_validations" | "candidate_attack_paths",
+>(
   context: ArtifactContext,
-  rows: Record<string, unknown>[],
-): Promise<void> {
+  kind: Kind,
+  rows: Awaited<ReturnType<typeof readCandidateLedger>>,
+  rowsWritten = rows.size,
+) {
   const destination = await artifactDestination(
     context,
     components,
-    "Compact candidate ledger",
+    ledgerLabel,
   );
-  await replaceArtifactJsonl(destination, rows);
+  await replaceArtifactJsonl(destination, [...rows.values()]);
+  return { kind, operation: "replace" as const, rowsWritten };
 }
