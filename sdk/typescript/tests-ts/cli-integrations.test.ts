@@ -157,6 +157,8 @@ describe("integration command dispatch", () => {
     ],
     ["bash", "cs --filter-output = login scan --mode = d", undefined, "deep"],
     ["bash", "cs scan --format=m", undefined, ""],
+    ["bash", "cs scan --schema --format m", undefined, "md"],
+    ["bash", "cs scan --format m -- --schema", 3, ""],
     ["bash", "cs scans rerun --format m", undefined, ""],
     ["bash", "cs scans --format m resume", 3, ""],
     ["bash", "cs scan -- --format=j", undefined, ""],
@@ -244,19 +246,18 @@ describe("integration command dispatch", () => {
       "cli-integration-discovery-",
     );
     const { home, project, run } = await isolatedCli(temp.path);
-    const manifest = await run("--llms", "--json");
+    const manifest = await run("--llms-full", "--json");
     expect(manifest.status).toBe(0);
-    const commands = JSON.parse(manifest.stdout).commands.map(
-      (entry: { name: string }) => entry.name,
+    const { commands } = JSON.parse(manifest.stdout);
+    for (const name of ["completions", "mcp add", "skills add", "skills list"])
+      expect(commands).toContainEqual(expect.objectContaining({ name }));
+    const doctor = await run("mcp", "doctor", "--schema", "--json");
+    expect(doctor.status).toBe(0);
+    const schema = JSON.parse(doctor.stdout);
+    expect(schema.options.properties).toEqual({});
+    expect(commands).toContainEqual(
+      expect.objectContaining({ name: "mcp doctor", schema }),
     );
-    for (const command of [
-      "completions",
-      "mcp add",
-      "mcp doctor",
-      "skills add",
-      "skills list",
-    ])
-      expect(commands).toContain(command);
     expect(await readdir(home)).toEqual([]);
     expect(await readdir(project)).toEqual([]);
   });
