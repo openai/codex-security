@@ -204,6 +204,15 @@ function advisorySource(record: Record<string, unknown>) {
   return { advisory, id, selection, url, host, repository } as const;
 }
 
+/** Split a list such as "7.5.11, 8.1.6". Commas in ranges join their constraints. */
+function fixedVersions(value: string): string[] {
+  const versions = value.split(",").map((version) => version.trim());
+  return versions.length > 1 &&
+    versions.every((version) => /^v?\d\S*$/u.test(version))
+    ? versions
+    : [value];
+}
+
 function advisoryFinding(record: Record<string, unknown>): {
   source_finding_id: string;
   evidence: unknown;
@@ -239,7 +248,7 @@ function advisoryFinding(record: Record<string, unknown>): {
         vulnerable_version_range: text(
           vulnerability?.["vulnerable_version_range"],
         ),
-        fixed_versions: fixedVersion ? [fixedVersion] : [],
+        fixed_versions: fixedVersion ? fixedVersions(fixedVersion) : [],
       },
     ];
   });
