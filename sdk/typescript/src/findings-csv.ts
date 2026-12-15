@@ -62,8 +62,9 @@ export function renderFindingsCsv(
     mode === "deep_repository" ||
     (mode === "scoped_path" &&
       findings.some(
-        ({ extensions }) =>
-          hasText(extensions?.candidateId) || hasText(extensions?.reportId),
+        (finding) =>
+          explicitCandidateIds(finding).some(hasText) ||
+          hasText(finding.extensions?.reportId),
       ));
   const lines = [
     row([
