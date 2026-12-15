@@ -1,8 +1,13 @@
+import { requireClaim } from "./scan-owner";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
 import { parseJson } from "../helpers/json";
 import { isRecord } from "../record";
-import { DeepRequiresPython, requireContinuation } from "./deep-coordinator";
+import {
+  DeepRequiresPython,
+  deepClaimError,
+  requireOrchestrator,
+} from "./deep-coordinator";
 import { timestamp, upsert } from "./deep-workers";
 import { repositoryScope } from "./repository-scope";
 import { saved } from "./running-scan";
@@ -114,20 +119,13 @@ export function beginRegistered(
     throw new DeepRequiresPython();
 
   const now = timestamp();
-  if (
-    owner === null &&
-    workspace === null &&
-    row.handoff_status === "delivered"
-  ) {
-    requireContinuation(row.handoff_status, claim, request.claimToken);
-    if (
-      thread !== caller &&
-      claim === null &&
-      !(modelThreadId === undefined && thread === null)
-    )
-      throw new Error(
-        "A scan can only be orchestrated from its owning Codex thread.",
-      );
+  const adopting =
+    owner === null && workspace === null && row.handoff_status === "delivered";
+  if (!adopting) requireOrchestrator(caller, owner || workspace);
+  requireClaim({ row, token: claim }, request.claimToken, deepClaimError);
+  if (adopting) {
+    if (claim === null && (modelThreadId !== undefined || thread !== null))
+      requireOrchestrator(caller, thread);
     db.prepare("UPDATE workspaces SET thread_id=?,updated_at=? WHERE id=?").run(
       caller,
       now,
@@ -136,12 +134,6 @@ export function beginRegistered(
     db.prepare(
       "UPDATE scans SET deep_scan_owner_thread_id=?,updated_at=? WHERE id=?",
     ).run(caller, now, scanId);
-  } else {
-    if ((owner || workspace) !== caller)
-      throw new Error(
-        "A scan can only be orchestrated from its owning Codex thread.",
-      );
-    requireContinuation(row.handoff_status, claim, request.claimToken);
   }
   if (model || request.reasoningEffort !== undefined)
     db.prepare(
