@@ -1,8 +1,8 @@
 # Order Report API
 
-This small order service has three synthetic customer accounts and a regional
-report. It runs on loopback with Python's standard library; no installation,
-external service, or real customer data is needed.
+This order service has three synthetic customer accounts and a regional report.
+It runs on loopback using Python's standard library, with no dependencies or
+external services.
 
 From the directory containing `app/`, run:
 
@@ -12,8 +12,8 @@ python3 -m app.server
 
 Set `PORT=0` to select an available port. Restarting resets the database.
 
-Use `Authorization: Bearer demo-acme`, `demo-beacon`, or `demo-cedar` for the
-matching customer. The routes are:
+Send `Authorization: Bearer demo-acme`, `demo-beacon`, or `demo-cedar` for the
+matching customer:
 
 | Route | Response |
 | --- | --- |
