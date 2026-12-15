@@ -486,21 +486,20 @@ model before starting a scan.
 
 ### Hugging Face compatibility
 
-[Hugging Face documents a direct Responses profile](https://huggingface.co/docs/inference-providers/integrations/codex).
-Save `model`, `model_provider` and the provider table in `$CODEX_HOME/huggingface.config.toml`.
-Choose a model with streaming and tool support. Set `web_search = "disabled"`
-before the first table. Export `HF_TOKEN` with Inference Providers permission.
+Save [Hugging Face’s Responses settings](https://huggingface.co/docs/inference-providers/integrations/codex)
+in `$CODEX_HOME/huggingface.config.toml`. Choose a model that streams tool calls.
+Set `web_search = "disabled"` before the first table. Export `HF_TOKEN` with
+Inference Providers permission.
 
 ```bash
 codex-security scan . --codex "profile='huggingface'" --auth api-key --dry-run --json
 ```
 
-Before removing `--dry-run`, check the model, `modelProvider` (`huggingface`)
-and `authentication.source` (`HF_TOKEN`).
-
-If the route rejects namespaced tools, [CLIProxyAPI v8.1.18](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.18)
-can translate them to Chat Completions functions. Use the profile’s model ID.
-Keep this file outside the checkout, readable only by the gateway user.
+Check `model`, `modelProvider` (`huggingface`) and `authentication.source` (`HF_TOKEN`)
+before removing `--dry-run`. If the route rejects namespaced tools,
+[CLIProxyAPI v8.1.18](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.18)
+can translate them. Use the same model ID. Store this YAML outside the checkout
+and restrict read access to the gateway user.
 
 ```yaml
 config-version: 8
@@ -519,8 +518,8 @@ oauth:
 
 Run `cli-proxy-api -config /path/to/private/config.yaml -local-model` on the scan host.
 Set `base_url = "http://127.0.0.1:8317/v1"` and `env_key = "GATEWAY_API_KEY"` in
-the provider table. In the scan shell, unset `HF_TOKEN` and export the private client
-key as `GATEWAY_API_KEY`. Check that the dry run names that key in `authentication.source`.
+the provider table. Unset `HF_TOKEN` in the scan shell, export the gateway client key
+as `GATEWAY_API_KEY` and confirm the new `authentication.source` in a dry run.
 
 Gateway testing covered Standard scans against a synthetic upstream only.
 
