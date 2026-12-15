@@ -1,4 +1,4 @@
-import { expect, mock, test } from "bun:test";
+import { expect, jest, mock, test } from "bun:test";
 import {
   ScanProgressTracker,
   scanProgressFromWorkbench,
@@ -77,6 +77,27 @@ test("publishes saved phase and count changes without model progress markers", a
   tracker.stop();
   await tracker.refresh();
   expect(read).toHaveBeenCalledTimes(5);
+});
+
+test("overlapping polls report a failed read only once", async () => {
+  jest.useFakeTimers();
+  const pending = Promise.withResolvers<unknown>();
+  const read = mock(() => pending.promise);
+  const onError = mock();
+  const tracker = new ScanProgressTracker({ read, onError });
+  try {
+    tracker.start();
+    jest.advanceTimersToNextTimer();
+    jest.advanceTimersToNextTimer();
+    expect(read).toHaveBeenCalledTimes(1);
+    const error = new Error("workbench unavailable");
+    pending.reject(error);
+    await expect(tracker.refresh()).rejects.toBe(error);
+    expect(onError.mock.calls).toEqual([[error]]);
+  } finally {
+    tracker.stop();
+    jest.useRealTimers();
+  }
 });
 
 test.each(["throw", "reject"])(
