@@ -505,7 +505,10 @@ lifecycle(
     assert.equal(server.rpc.response(id), undefined);
     process.kill(worker.pid, 0);
     const message = "fixture unrecoverable failure\0source";
-    await server.success("fail_codex_security_scan", { scanId, message });
+    await server.success("fail_codex_security_scan", {
+      scanId: scanId.toUpperCase(),
+      message,
+    });
     const response = await server.rpc.waitForResponse(id);
     assert.equal(response.result?.structuredContent, undefined);
     assert.match(toolError(response), /fixture unrecoverable failure/);

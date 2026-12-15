@@ -347,7 +347,8 @@ const startDeepScanSchema = {
       "Existing Deep Scan continuation claim. Pass the same token on every scanId resume, including after an MCP server restart.",
     ),
 };
-const continuationMutationClaimSchema = {
+const scanMutationSchema = {
+  ...scanSchema,
   handoffClaimToken: handoffClaimTokenSchema
     .optional()
     .describe(
@@ -355,8 +356,7 @@ const continuationMutationClaimSchema = {
     ),
 };
 const scanContextUpdateSchema = {
-  ...scanSchema,
-  ...continuationMutationClaimSchema,
+  ...scanMutationSchema,
   maxTimeMinutes: z
     .number()
     .positive()
@@ -427,17 +427,7 @@ const progressSchema = {
     .describe(
       "Expected reviews or coverage surfaces in the current discovery pass. Increase it before assigning newly discovered work.",
     ),
-  ...scanSchema,
-  ...continuationMutationClaimSchema,
-};
-const failSchema = {
-  ...continuationMutationClaimSchema,
-  message: requiredText,
-  scanId: z.string().uuid(),
-};
-const completeScanSchema = {
-  ...scanSchema,
-  ...continuationMutationClaimSchema,
+  ...scanMutationSchema,
 };
 const occurrenceIdSchema = requiredText.max(256);
 const scanReadSchema = {
@@ -510,7 +500,7 @@ const findingRemediationClaimSchema = {
 const findingsExportSchema = {
   artifact: z.enum(["findings", "threat-model"]).default("findings"),
   format: z.enum(["csv", "json", "sarif", "md"]).optional(),
-  scanId: z.string().uuid(),
+  ...scanSchema,
 };
 const collectionPageSchema = {
   limit: positiveInteger.max(50).optional(),
@@ -535,7 +525,7 @@ const findingsPageSchema = {
   sort: z.enum(["severity_asc", "severity_desc"]).optional(),
   ...collectionPageSchema,
   ...findingCollectionFiltersSchema,
-  scanId: z.string().uuid(),
+  ...scanSchema,
 };
 const globalFindingsPageSchema = {
   ...findingCollectionFiltersSchema,
@@ -544,7 +534,7 @@ const globalFindingsPageSchema = {
   targetId: requiredText.max(256).optional(),
 };
 const scanListSchema = {
-  scanId: z.string().uuid().optional(),
+  scanId: scanSchema.scanId.optional(),
   sort: z
     .enum(["started_desc", "started_asc", "name_desc", "name_asc"])
     .optional(),
@@ -1673,7 +1663,7 @@ export function createCodexSecurityServer(): McpServer {
       title: "Complete Codex Security Scan",
       description:
         "On a completed scan, call again only if the user explicitly asks to retry or refresh supplemental validation. Finalization only for new scans: validate and seal already-authored scan-manifest.json and findings.json, generate report.md, index findings, and mark the scan complete. For an app-backed running scan, scan-manifest.json is an unsealed draft and must omit scan.artifacts; this tool supplies the exact workbench timestamps, seal, artifact digests, and derived finding identities. Call only after those canonical files exist; this tool does not create missing artifacts or run skipped phases. If it fails, surface the exact error and stop the current response without retrying completion or returning a final, no-findings, structured, or benchmark response.",
-      inputSchema: completeScanSchema,
+      inputSchema: scanMutationSchema,
       annotations: writingAnnotations,
       _meta: modelActionMeta,
     },
@@ -1737,7 +1727,7 @@ export function createCodexSecurityServer(): McpServer {
       title: "Fail Codex Security Scan",
       description:
         "Permanently mark a launched Codex Security scan as failed only after a confirmed unrecoverable blocker. For explicit user cancellation, use cancel_codex_security_scan instead. This terminal action cannot be resumed; incomplete or otherwise resumable work must remain running.",
-      inputSchema: failSchema,
+      inputSchema: { ...scanMutationSchema, message: requiredText },
       annotations: destructiveAnnotations,
       _meta: modelActionMeta,
     },
