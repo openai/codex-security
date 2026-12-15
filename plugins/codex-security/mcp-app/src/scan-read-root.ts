@@ -30,7 +30,7 @@ import { portableRelativePath } from "./contract-values.js";
 import { fsPath } from "./helpers/helper-files.js";
 import { windowsUnsafePathComponent } from "./windows-path.js";
 
-const linux = process.platform === "linux" && existsSync("/proc/self/fd");
+const linux = process.platform === "linux";
 const windows = process.platform === "win32";
 // Darwin's O_NOFOLLOW_ANY rejects links in every component of the lookup.
 const noFollow =
@@ -427,6 +427,8 @@ export function openScanReadRoot(
   versions?: FileVersions,
   digests?: ReadonlyMap<string, string>,
 ) {
+  if (linux && !existsSync("/proc/self/fd"))
+    throw new Error("Linux scan storage requires /proc/self/fd.");
   const directoryFlags = readable
     ? fileFlags | constants.O_DIRECTORY
     : searchDirectoryFlags;
