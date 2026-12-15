@@ -99,6 +99,15 @@
 - update taiki-e/install-action to v2.90.16 ([#3649](https://github.com/openai/codex-security/pull/3649))
 - resume Guardian uploads after a repository rename ([#2413](https://github.com/openai/codex-security/pull/2413))
 - clarify scan output, token limits and configuration across tools ([#3027](https://github.com/openai/codex-security/pull/3027))
+- preserve malformed settings files during registration ([#3819](https://github.com/openai/codex-security/pull/3819))
+- handle a leading BOM in standalone finding JSON ([#3822](https://github.com/openai/codex-security/pull/3822))
+- check cancellation before dispatching a publication ([#3821](https://github.com/openai/codex-security/pull/3821))
+- respect PowerShell command and file aliases in recorded paths ([#3823](https://github.com/openai/codex-security/pull/3823))
+- avoid duplicate error callbacks for pending reads ([#3820](https://github.com/openai/codex-security/pull/3820))
+- check for a missing provider key during scan preflight ([#2921](https://github.com/openai/codex-security/pull/2921))
+- verify file profile selection before starting a scan ([#2630](https://github.com/openai/codex-security/pull/2630))
+- explain how to adapt a Responses API profile ([#3590](https://github.com/openai/codex-security/pull/3590))
+- preview the configured thread limit for local Standard scans ([#2405](https://github.com/openai/codex-security/pull/2405))
 
 </details>
 

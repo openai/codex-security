@@ -201,6 +201,12 @@ describe("scan activity", () => {
       "/repo",
       ["run.sh", "options.conf"],
     ],
+    [["pwsh", "-ep", "Bypass", "-c", "/repo/run.ps1 -Verbose"], "/repo", []],
+    [
+      ["pwsh", "-f", "/repo/run.ps1", "-c", "/repo/config.json"],
+      "/repo",
+      ["run.ps1", "config.json"],
+    ],
     [
       ["pwsh", "-Command", "/repo/script.ps1", "/repo/script text"],
       "/repo",
@@ -311,16 +317,18 @@ describe("scan activity", () => {
 
   test.each([
     '"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -NoProfile',
-    "PowerShell.EXE -noprofile",
+    'PowerShell.EXE -noprofile -ExecutionPolicy Bypass -wd "C:\\scan root"',
     "pwsh",
   ])("unwraps %s -Command only on Windows", (launcher) => {
     const script =
       'Get-Content -LiteralPath "$env:CODEX_SECURITY_REPOSITORY/app.ts"';
-    const wrapped = launcher + " -Command '" + script + "'";
-    expect(command(wrapped)).toMatchObject({
-      description: windows ? script : wrapped,
-      paths: windows ? ["app.ts"] : [],
-    });
+    for (const flag of ["-Command", "-c"]) {
+      const wrapped = launcher + " " + flag + " '" + script + "'";
+      expect(command(wrapped)).toMatchObject({
+        description: windows ? script : wrapped,
+        paths: windows ? ["app.ts"] : [],
+      });
+    }
   });
 
   test("keeps inner PowerShell literals quoted after stripping the launcher", () => {
@@ -339,6 +347,7 @@ describe("scan activity", () => {
       "/bin/sh -i 'text'",
       "echo /bin/zsh -lc 'code'",
       "pwsh -File 'example.ps1'",
+      "pwsh -f example.ps1 -c 'argument'",
       "pwsh -EncodedCommand 'ZQB4AGEAbQBwAGwAZQA='",
       "other.exe -Command 'example'",
       "echo pwsh -Command 'example'",
