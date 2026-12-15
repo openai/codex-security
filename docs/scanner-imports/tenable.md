@@ -2,6 +2,8 @@
 
 Select a **Code Repository** in Tenable Exposure Management Inventory. Copy its asset UUID and the finding UUIDs you want. Verify the HTTPS clone URL independently in your source control system and use a checkout with a matching Git fetch remote. [Tenable asset details](https://docs.tenable.com/exposure-management/Content/inventory/asset-details.htm)
 
+Tenable findings can only be imported into the local workbench; Cloud publication is not supported.
+
 ## Export the selection
 
 Run the [TypeScript download and capture helpers](../../examples/tenable-one/) from the source repository's root with Node.js 22.18 or later. They use built-in Node.js modules and require no package installation.
@@ -25,6 +27,12 @@ node examples/tenable-one/download.mts --asset-id "$asset_id" \
 Repeat `--finding-id` for additional findings. The helper requests separate asset and finding exports, polls for completion, downloads the CSV chunks, and checks each finding against the selected asset. [Export assets](https://developer.tenable.com/reference/inventory-export-assets) · [Export findings](https://developer.tenable.com/reference/inventory-export-findings) · [Export status](https://developer.tenable.com/reference/inventory-export-status) · [Download chunks](https://developer.tenable.com/reference/inventory-export-download)
 
 ### From existing CSV exports
+
+Set `reports`, `asset_id`, `repository_url`, and `checkout` as shown above, but
+skip `download.mts`. Put the existing CSV files in `reports` as `assets.csv` and
+`findings.csv`, or adjust the paths in the capture command.
+Select the findings in the CSV before running `capture.mts`. It includes every
+finding row you supply and rejects the export if a row belongs to another asset.
 
 Use uncompressed CSVs with machine headers (`use_readable_name=false`). The asset export needs `asset_id,asset_class,asset_name`. The findings export needs `asset_id,finding_id,finding_name,finding_severity,state` for the selected repository. The default title header `finding_detection_name` is also accepted. Include `finding_description` and `finding_solution` when available. [Asset properties](https://developer.tenable.com/reference/inventory-asset-properties-list) · [Finding properties](https://developer.tenable.com/reference/inventory-finding-properties-list)
 

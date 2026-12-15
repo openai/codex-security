@@ -220,6 +220,8 @@ const definitions = {
     "before-scan-id after-scan-id",
     "save-if-missing expected-reverse-hash matches-json matches-json-stdin",
     {
+      description:
+        "Save a comparison of two completed scans from the same repository. The JSON payload requires matches and uncertain arrays. The related array is optional.",
       exclusive: [
         ["save-if-missing expected-reverse-hash", false],
         ["matches-json matches-json-stdin", true],
