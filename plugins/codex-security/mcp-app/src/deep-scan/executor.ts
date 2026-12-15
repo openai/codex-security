@@ -41,6 +41,7 @@ import { writePrivateFile } from "./artifacts.js";
 import { workerTokenUsage } from "./usage-receipt.js";
 import {
   classifyCodexWorkerError,
+  codexWorkerStartupError,
   codexWorkerTurnError,
   DeepScanNonRetryableError,
 } from "./errors.js";
@@ -627,6 +628,14 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
           usage: readUsage(turn.usage),
           ...(diagnostics.length > 0 ? { diagnostics } : {}),
         };
+      } catch (error) {
+        if (
+          process.platform === "win32" &&
+          !thread.id &&
+          !request.signal.aborted
+        )
+          throw codexWorkerStartupError(error);
+        throw error;
       } finally {
         request.signal.removeEventListener("abort", forwardAbort);
       }
