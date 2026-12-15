@@ -9,7 +9,6 @@ import { requireScanDirectory } from "./scan-archive";
 import { timestamp, upsert, type Worker } from "./deep-workers";
 import { microsecondKey, scanStartKey } from "./scan-summary";
 import { stripScanText } from "./scan-text";
-import { claimToken } from "./scan-owner";
 
 export class DeepStateUnavailable extends Error {
   constructor() {
@@ -36,16 +35,14 @@ export const failure = publicationFailure.extend({
   deepStatus: z.enum(["failed", "interrupted"]).default("failed"),
 });
 
-export function requireContinuation(
-  status: unknown,
-  token: string | null,
-  supplied?: string,
-) {
-  if (status === "delivered" && token === null && supplied === undefined)
-    return;
-  if (supplied !== undefined && token === claimToken(supplied)) return;
-  throw new Error("Deep Scan orchestration is owned by another continuation.");
+export function requireOrchestrator(caller: string, owner: string | null) {
+  if (caller !== owner)
+    throw new Error(
+      "A scan can only be orchestrated from its owning Codex thread.",
+    );
 }
+export const deepClaimError =
+  "Deep Scan orchestration is owned by another continuation.";
 
 export function requireGeneration(generation: number, requested?: number) {
   if (generation === 1) {
