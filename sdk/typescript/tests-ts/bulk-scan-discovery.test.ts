@@ -122,7 +122,7 @@ function wizard(root: string, firstPage = page(["personal/one"])) {
 }
 
 describe("bulk scan repository discovery", () => {
-  test("queries owned active repositories of all visibilities and stops after the cutoff page", async () => {
+  test("lists each active owned repository once across pages up to the cutoff", async () => {
     const root = await temporaryDirectory();
     const {
       dependencies,
@@ -151,9 +151,10 @@ describe("bulk scan repository discovery", () => {
       { ...node, nameWithOwner: "team/undated", pushedAt: null },
       { ...node, defaultBranchRef: { target: null } },
     ];
-    const second = page(["team/two", "team/old"], "too-old");
-    second.nodes[0]!.pushedAt = "2026-04-23T12:00:00Z";
-    second.nodes[1]!.pushedAt = "2026-04-23T11:59:59Z";
+    const second = page(["team/ONE", "team/two", "team/old"], "too-old");
+    second.nodes[0]!.defaultBranchRef.target.oid = "b".repeat(40);
+    second.nodes[1]!.pushedAt = "2026-04-23T12:00:00Z";
+    second.nodes[2]!.pushedAt = "2026-04-23T11:59:59Z";
     repositories
       .mockImplementationOnce(() => ({ ...first, nodes: [...sparse, node] }))
       .mockImplementationOnce(() => second);
@@ -182,12 +183,10 @@ describe("bulk scan repository discovery", () => {
       githubHost: "github.acme.example",
     });
     const csv = await readFile(result!.inputPath, "utf8");
-    expect(csv).toContain(
+    expect(csv.trim().split(/\r?\n/u).slice(1)).toEqual([
       `team--one,https://github.acme.example/team/one.git,${REVISION}`,
-    );
-    expect(csv).toContain("team--two");
-    expect(csv).not.toContain("undated");
-    expect(csv).not.toContain("old");
+      `team--two,https://github.acme.example/team/two.git,${REVISION}`,
+    ]);
     expect(messages.join("")).toContain("Found 2 repositories");
   });
 
