@@ -202,7 +202,11 @@ if (import.meta.main ?? import.meta.filename === process.argv[1])
         "finding-id": { type: "string", multiple: true },
       },
     });
-    if (values.help) return console.log(usage);
+    if (values.help)
+      return console.log(
+        usage +
+          "\nSet TENABLE_ACCESS_KEY and TENABLE_SECRET_KEY for the Inventory Export API on cloud.tenable.com.\nRepeat --finding-id to select more findings.",
+      );
     const {
       "asset-id": assetId,
       "finding-id": ids,
