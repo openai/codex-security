@@ -839,25 +839,36 @@ def _matches_earlier_subtotal(
     """Could the save precede a correction while including another worker's update?"""
     if not any(report.before_cutoff is not None for report in reports.values()):
         return False
-    # A worker can contribute its response, its snapshot without the late
-    # writes, or its count before the correction. Pick only one per worker.
-    possible = [(fixed, False)]
-    for key in sorted(reports):
+    # Work backwards from the save. Each remaining worker can contribute
+    # one report, so even its largest count may leave a shortfall. Reject
+    # impossible read totals before enumerating combinations of writes.
+    bounds = {counter: (workers[counter], workers[counter]) for counter in TOKEN_FIELDS.values()}
+    steps = []
+    for key in sorted(reports, reverse=True):
         report = reports[key]
-        choices = (
-            (report.counts, False),
-            (report.snapshot, False),
-            (report.before_cutoff, True),
-        )
+        choices = [(report.counts, False)]
+        if report.snapshot is not None:
+            choices.append((report.snapshot, False))
+        if report.before_cutoff is not None:
+            choices.append((report.before_cutoff, True))
+        steps.append((choices, bounds.copy()))
+        for counter, (low, high) in bounds.items():
+            values = [counts[counter] for counts, _ in choices]
+            bounds[counter] = low - max(values), high - min(values)
+
+    if any(not low <= fixed[counter] <= high for counter, (low, high) in bounds.items()):
+        return False
+    possible = [(fixed, False)]
+    for choices, bounds in reversed(steps):
         seen = set()
         following = []
         for subtotal, corrected in possible:
             for counts, before_cutoff in choices:
-                if counts is None:
-                    continue
                 total = subtotal.copy()
                 _add_token_usage(total, counts)
-                if any(total[field] > workers[field] for field in TOKEN_FIELDS.values()):
+                if any(
+                    not low <= total[counter] <= high for counter, (low, high) in bounds.items()
+                ):
                     continue
                 used = corrected or before_cutoff
                 state = (frozenset(total.items()), used)

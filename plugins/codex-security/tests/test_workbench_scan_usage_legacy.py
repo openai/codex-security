@@ -744,11 +744,32 @@ def test_snapshot_write_combinations_are_independent_of_attempt_order(workbench_
     assert _matches_snapshot_writes([3, 3, 7], 6)
 
 
+@pytest.mark.parametrize("last_writes", [None, 1024])
+def test_legacy_retry_rejects_an_impossible_read_total_with_many_writes(deep, last_writes):
+    # Each extra worker can double the number of write subtotals. None can
+    # supply the 100 reads missing if B's SDK zero replaces its rollout.
+    for i in range(11):
+        worker = f"extra-{i}"
+        writes = 1 << i
+        receipt = {**_tokens(2048, writes=writes), "cache_write_input_tokens_reported": False}
+        deep.receipt(worker, receipt, attempt=5 + i, delay=1)
+        snapshot = _token_event(deep.at(2), 2048, writes=last_writes if i == 10 else None)
+        response = _response_event(deep.at(2), worker, "saved", 2048, 0)
+        response["payload"]["usage"]["cache_write_input_tokens"] = writes
+        deep.write_rollout(worker, [snapshot, response], parent="scan-parent")
+
+    _check_late_response(deep, "worker-d", 0, 40, extra_tokens=11 * 2048, extra_writes=2047)
+
+
 @pytest.mark.parametrize("sdk_worker", ["worker-c", "worker-d"])
 @pytest.mark.parametrize("prefix, c_reads", [(None, 0), (0, 40), (20, 40)])
 def test_legacy_retry_distinguishes_saved_writes_from_a_late_response(
     deep, sdk_worker, prefix, c_reads
 ):
+    _check_late_response(deep, sdk_worker, prefix, c_reads)
+
+
+def _check_late_response(deep, sdk_worker, prefix, c_reads, *, extra_tokens=0, extra_writes=0):
     deep.write_parent_rollout([_token_event(deep.started_at, 100, writes=None)])
     paths = {}
     for attempt, (worker, reads, sdk_reads, at) in enumerate(
@@ -777,14 +798,16 @@ def test_legacy_retry_distinguishes_saved_writes_from_a_late_response(
     usage = deep.fail()["scan"]["usage"]
     assert usage["cachedInputTokens"] == 140
     # The old collector didn't add partial SDK writes to native counts.
-    usage["cacheWriteInputTokens"] = usage["byRole"]["workers"]["cacheWriteInputTokens"] = 5
+    usage["cacheWriteInputTokens"] = usage["byRole"]["workers"]["cacheWriteInputTokens"] = (
+        5 + extra_writes
+    )
     _save_runtime_usage(deep, usage)
     late = _response_event(deep.at(2), "worker-c", "late", 150, 0, cached_input_tokens=c_reads)
     late["payload"]["usage"]["cache_write_input_tokens"] = 7
     _append(paths["worker-c"], late)
     _append(paths["worker-d"], _token_event(deep.at(4), 150, writes=None))
-    _check_split_on_retry(deep, total=700, last=4, c_reads=c_reads)
-    assert deep.stored_cost()["usage"]["cacheWriteInputTokens"] == 12
+    _check_split_on_retry(deep, total=700 + extra_tokens, last=4, c_reads=c_reads)
+    assert deep.stored_cost()["usage"]["cacheWriteInputTokens"] == 12 + extra_writes
 
 
 def _save_split_with_worker_d(deep, events):
@@ -1073,13 +1096,15 @@ def test_legacy_retry_rejects_a_stale_replay_after_another_worker_updates(deep, 
     paths = {}
     # The native and SDK counts agree on B, but split C and D's reads differently.
     c_reads, d_reads = (0, 20) if correction else (140, 0)
-    workers = [("worker-c", c_reads, d_reads), ("worker-d", d_reads, c_reads)]
+    c_worker, d_worker = "worker-c", "worker-d"
     if case == "mixed-corrections-reversed":
-        workers.reverse()
+        # Make the worker with the late correction sort last.
+        c_worker, d_worker = d_worker, c_worker
+    workers = [(c_worker, c_reads, d_reads), (d_worker, d_reads, c_reads)]
     for attempt, (worker, reads, sdk_reads) in enumerate([("worker-b", 140, 140), *workers], 2):
-        at = 1 if worker == "worker-c" and correction else 2
+        at = 1 if worker == c_worker and correction else 2
         events = []
-        if worker == "worker-d" and (mixed or refined):
+        if worker == d_worker and (mixed or refined):
             # D refines its SDK zero before we save. Its 20 reads belong in the subtotal.
             events.append(_token_event(deep.at(1 if mixed else 0), 150, writes=None))
             if case == "refined-before-save":
@@ -1103,19 +1128,19 @@ def test_legacy_retry_rejects_a_stale_replay_after_another_worker_updates(deep, 
     )
     if with_writes:
         correction_event = _response_event(
-            deep.at(2), "worker-c", "correction", 150, 0, cached_input_tokens=140
+            deep.at(2), c_worker, "correction", 150, 0, cached_input_tokens=140
         )
         correction_event["payload"]["usage"]["cache_write_input_tokens"] = 5
         snapshot = _token_event(deep.at(2), 150, cached_input_tokens=140, writes=None)
         if case == "repeated-correction-with-writes":
-            _append(paths["worker-c"], snapshot)
-        _append(paths["worker-c"], snapshot, correction_event)
+            _append(paths[c_worker], snapshot)
+        _append(paths[c_worker], snapshot, correction_event)
     if mixed:
         # Only C's read correction came after the save. Both responses arrived late.
-        late = _response_event(deep.at(2), "worker-d", "late", 150, 0, cached_input_tokens=20)
+        late = _response_event(deep.at(2), d_worker, "late", 150, 0, cached_input_tokens=20)
         late["payload"]["usage"]["cache_write_input_tokens"] = 3
-        _append(paths["worker-d"], late)
-    _append(paths["worker-c"], _token_event(deep.at(3), 150, cached_input_tokens=140, writes=None))
+        _append(paths[d_worker], late)
+    _append(paths[c_worker], _token_event(deep.at(3), 150, cached_input_tokens=140, writes=None))
     check_receipt_order = case in ("on-time", "before-last", "ambiguous", "after-last")
     if case == "duplicate":
         _append(paths["worker-c"], _token_event(deep.at(1), 150, writes=None))
@@ -1200,5 +1225,5 @@ def test_legacy_retry_rejects_a_stale_replay_after_another_worker_updates(deep, 
             assert retry["totalTokens"] == 700
             assert retry["cachedInputTokens"] == 280 + d_reads
             if with_writes:
-                assert counts["thread:worker-d"]["cachedInputTokens"] == 20
+                assert counts[f"thread:{d_worker}"]["cachedInputTokens"] == 20
                 assert retry["cacheWriteInputTokens"] == (8 if mixed else 5)
