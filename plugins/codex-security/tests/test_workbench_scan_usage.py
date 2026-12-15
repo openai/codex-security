@@ -1836,7 +1836,7 @@ def test_failed_scan_preserves_own_lineage_after_rollout_cleanup(tmp_path):
     scan.write_rollout("manual", [], parent=root, task_started_at=at)
     scan.command("record-validator", "--thread-id", "other", "--validation-thread-id", "unrelated")
     scan.command("read-scan-usage", "--thread-id", root, "--validation-thread-id", "unrelated")
-    owner = {"threadId": root, "parentThreadId": None, "attribution": "recorded"}
+    owner = {"threadId": root, "parentThreadId": None}
     assert scan.saved()["rolloutSessions"] == [owner]
     scan.write_rollout("validator", [], parent=root, task_started_at=at)
     scan.command("record-validator", "--thread-id", root, "--validation-thread-id", "validator")
@@ -1849,7 +1849,7 @@ def test_failed_scan_preserves_own_lineage_after_rollout_cleanup(tmp_path):
     assert scan.saved()["rolloutSessions"] == before
     assert before == [
         owner,
-        {"threadId": "validator", "parentThreadId": root, "attribution": "recorded"},
+        {"threadId": "validator", "parentThreadId": root},
     ]
 
 
@@ -2456,10 +2456,10 @@ def test_cumulative_worker_receipts_count_once_without_native_database(deep):
         assert usage["threadCount"] == 1
         assert usage["missingThreadCount"] == 3
         assert "worker_usage_unavailable" in usage["warnings"]
-    assert {row["threadId"]: row["attribution"] for row in deep.saved()["rolloutSessions"]} == {
-        "scan-parent": "recorded",
-        "receipt-worker": "recorded",
-        "unmeasured": "recorded",
+    assert {row["threadId"] for row in deep.saved()["rolloutSessions"]} == {
+        "scan-parent",
+        "receipt-worker",
+        "unmeasured",
     }
 
 

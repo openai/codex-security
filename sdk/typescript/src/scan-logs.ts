@@ -243,7 +243,6 @@ export async function readScanLogs(options: ScanLogOptions) {
   for (const link of options.rolloutSessions ?? []) {
     const session = logs.get(link.threadId)?.[0];
     if (
-      link.attribution === "recorded" &&
       session?.parentThreadId === link.parentThreadId &&
       !startsAfterCompletion(session.timestamp)
     )

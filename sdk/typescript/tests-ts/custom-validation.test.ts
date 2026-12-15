@@ -1030,7 +1030,6 @@ describe("custom validation", () => {
           ["thread-1", "validation-thread"].map((threadId) => ({
             threadId,
             parentThreadId: null,
-            attribution: "recorded",
           })),
         );
         expect(measurements.at(-1)).toMatchObject({

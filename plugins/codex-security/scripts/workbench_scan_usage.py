@@ -715,8 +715,7 @@ def scan_thread_fields(connection: sqlite3.Connection, scan: sqlite3.Row) -> dic
         "threadIds": threads,
         "executionThreadIds": _thread_ids(execution, *workers),
         "rolloutSessions": [
-            {"threadId": thread, "parentThreadId": parent, "attribution": "recorded"}
-            for thread, parent in parents.items()
+            {"threadId": thread, "parentThreadId": parent} for thread, parent in parents.items()
         ],
     }
 

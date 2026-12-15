@@ -78,11 +78,7 @@ describe("saved scan logs", () => {
     await writeSession(home, "parent");
     const worker = await writeSession(home, "worker", [], { parent: "parent" });
     await writeSession(home, "verifier", [], { parent: "worker" });
-    const link = {
-      threadId: "verifier",
-      parentThreadId: "worker",
-      attribution: "recorded",
-    } as const;
+    const link = { threadId: "verifier", parentThreadId: "worker" };
     unlinkSync(worker);
     await writeSession(home, "later", [], { parent: "verifier" });
     const read = () =>

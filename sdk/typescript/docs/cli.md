@@ -2800,8 +2800,8 @@ codex-security scans show SCAN_ID
 codex-security scans logs SCAN_ID
 ```
 
-`scans show SCAN_ID --json` lists `rolloutSessions` by `threadId`,
-`parentThreadId` (or `null`) and `attribution` (`recorded`). The workbench
+`scans show SCAN_ID --json` lists `rolloutSessions` by `threadId` and
+`parentThreadId` (or `null`). The workbench
 indexes owners, registered workers, validators and workers identified by scan
 receipts. It records parent links only between indexed threads. Other
 descendants may appear in live logs but are omitted from the saved index.
