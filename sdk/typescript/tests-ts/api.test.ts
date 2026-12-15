@@ -598,6 +598,23 @@ describe("CodexSecurity orchestration", () => {
     });
   });
 
+  test("omits invalid or conflicting Standard thread settings", async () => {
+    const { repository } = await repositoryDirectories();
+    const key = "max_concurrent_threads_per_session";
+    const invalid: JsonObject[] = [
+      { features: { multi_agent_v2: { [key]: 0 } } },
+      { features: { multi_agent_v2: { "enabled ": false } } },
+      { "features.multi_agent_v2": { [key]: 4 } },
+      { model_providers: { custom: { name: "Custom" } }, "features ": {} },
+    ];
+    for (const codexOverrides of invalid) {
+      await using client = localClient({ codexOverrides }).client;
+      expect(await client.preflight(repository)).not.toHaveProperty(
+        "configuredParentSessionThreadLimit",
+      );
+    }
+  });
+
   test("rejects invalid settings during preflight", async () => {
     const { repository } = await repositoryDirectories();
     const invalid: [JsonObject, ScanOptions, string | RegExp][] = [
@@ -9407,6 +9424,9 @@ if __name__ == "__main__":
           },
         },
       );
+      const { configuredParentSessionThreadLimit: limit } =
+        await client.preflight(repository, { mode });
+      expect(limit).toBe(mode === "standard" ? 4 : undefined);
       const postScanPrompt = "Summarize the scan.";
       const result = await client.run(repository, { mode, postScanPrompt });
       expect(result.threadId).toBe(thread);
