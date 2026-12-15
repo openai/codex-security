@@ -365,6 +365,44 @@ def _write_split_workers(deep, *, c_writes=None):
         )
 
 
+@pytest.mark.parametrize("snapshot", [120, 150, 200])
+@pytest.mark.parametrize("parts", [(50,), (20, 30)])
+@pytest.mark.parametrize("response_at", [1, 2, 3])
+def test_legacy_retry_keeps_the_resumed_snapshot_time(deep, snapshot, parts, response_at):
+    deep.write_parent_rollout([_token_event(deep.started_at, 100, writes=None)])
+    deep.write_rollout(
+        "worker-a", [_token_event(deep.started_at, 150, writes=None)], parent="scan-parent"
+    )
+    deep.receipt("worker-a", _tokens(150, writes=0), delay=1)
+    _write_split_workers(deep)
+    # Only C's resumed snapshot explains the saved time. Its 50 new inputs
+    # bring C to 150 with no cached reads, leaving all 140 reads on B.
+    path = _rollout(
+        deep.target.parent,
+        "worker-c",
+        [
+            _token_event(deep.at(1), snapshot, cached_input_tokens=25, writes=None),
+            _response_event(deep.at(1), "worker-c", "first", 100, 0),
+            _task(deep.at(1), "task_started", "turn-worker-c"),
+            _token_event(deep.at(2), snapshot + 50, cached_input_tokens=25, writes=None),
+        ],
+        parent_thread_id="scan-parent",
+    )
+    usage = deep.fail()["scan"]["usage"]
+    assert usage["cachedInputTokens"] == 140
+    _save_runtime_usage(deep, usage)
+    for i, count in enumerate(parts):
+        _append(path, _response_event(deep.at(response_at), "worker-c", f"part-{i}", count, 0))
+    _append(path, _token_event(deep.at(4), snapshot + 50, cached_input_tokens=25, writes=None))
+    for _ in range(2):
+        retry = deep.fail()["scan"]["usage"]
+        assert retry["totalTokens"] == 550
+        assert retry["cachedInputTokens"] == 140
+        counts = deep.stored_cost()["rolloutCounts"]
+        assert counts["thread:worker-b"]["cachedInputTokens"] == 140
+        assert counts["thread:worker-c"]["cachedInputTokens"] == 0
+
+
 @pytest.mark.parametrize("save_first", [False, True])
 @pytest.mark.parametrize(
     "worker, prior_reads, later_reads",

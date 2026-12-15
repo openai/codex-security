@@ -603,17 +603,22 @@ class _WorkerEvidence:
         counts: dict[str, int],
         snapshot_total: int | None,
     ) -> None:
+        # A partial response can already match a smaller, earlier snapshot.
+        # Wait for the resumed total before choosing between the two.
+        if self.resumed is not None and counts["totalTokens"] < self.resumed.counts["totalTokens"]:
+            self.changed_after_save = self.changed_after_save or at > saved_at
+            return
+        # Responses can arrive after a snapshot but carry an earlier time.
+        # Confirm the breakdown before deciding which timestamp to keep.
+        if self.pending is not None:
+            for report in (self.resumed, self.saved):
+                if report is not None and _preserves_sdk_count(counts, report.counts):
+                    self.saved = self.pending = self.resumed = None
+                    self.remember(saved_at, report)
+                    break
         prior = self.counts
         if at > saved_at or self.changed_after_save:
-            # The two snapshots can agree on total tokens but disagree on
-            # cached reads. Wait for the responses to confirm a breakdown.
-            if self.pending is not None:
-                for report in (self.resumed, self.saved):
-                    if report is not None and _preserves_sdk_count(counts, report.counts):
-                        self.saved = self.pending = self.resumed = None
-                        self.remember(saved_at, report)
-                        break
-            if counts != self.counts:
+            if counts != prior:
                 self.changed_after_save = True
             return
         if (
