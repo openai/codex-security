@@ -39,8 +39,8 @@ importers:
         specifier: 8.20.0
         version: 8.20.0
       fflate:
-        specifier: 0.8.3
-        version: 0.8.3
+        specifier: 0.8.4
+        version: 0.8.4
       incur:
         specifier: 0.11.0
         version: 0.11.0
@@ -75,8 +75,8 @@ importers:
         specifier: 7.2.0
         version: 7.2.0
       tokenx:
-        specifier: 2.2.2
-        version: 2.2.2
+        specifier: 2.3.0
+        version: 2.3.0
       undici:
         specifier: 7.30.5
         version: 7.30.5
@@ -827,8 +827,8 @@ packages:
       picomatch:
         optional: true
 
-  fflate@0.8.3:
-    resolution: {integrity: sha512-tbZNuJrLwGUp3zshBtdy4W+ORxZuIh8a5ilyIEQDC5rY1f3U20JMry0Ll3WBzU58EZKsEuJFXhb5gwv8CsPvgA==}
+  fflate@0.8.4:
+    resolution: {integrity: sha512-31zLjOeUJqsPvFbeH42HtJbWsD1yuoqmx8qkBr34rC7FbWbN8R8wdFydoXLcT2zM+LjOdXZxUQ6e7lcub5vuoQ==}
 
   get-east-asian-width@1.7.0:
     resolution: {integrity: sha512-XjH1AECxf0giL2V1aU8vKyRR2ppRUb5c0EvT7zuJTokQ74bNo52zOtghqdWIqrhUD79fo3x0WfKZdOqxF6LG1Q==}
@@ -1042,8 +1042,8 @@ packages:
   tokenx@1.6.0:
     resolution: {integrity: sha512-CKTjk345ajvBAUp5xUI9a5KKN0zU0lBueVHQbCskH1Hp6WkUKsPW2qGCYNs0pxNyfzxfo+IIjdt2W4sMbw/qBw==}
 
-  tokenx@2.2.2:
-    resolution: {integrity: sha512-Oq0Vgd88BUj+Mey7YBdpvRx4SmV2Wv0FwWhBQ1X91L8oihNu5XR0xmK9cD4/ryml7ynVm8y9kzUk1DFABc72SQ==}
+  tokenx@2.3.0:
+    resolution: {integrity: sha512-0+P6WYAXoRWejUFJWjlTeAJF8pIokWI57rS/E04UM5iKmOqSdT/95/xZtPy72ZPOYTINF3dpmA3F1bqeTNe5fw==}
     hasBin: true
 
   type-fest@5.10.0:
@@ -1608,7 +1608,7 @@ snapshots:
     optionalDependencies:
       picomatch: 4.0.7
 
-  fflate@0.8.3: {}
+  fflate@0.8.4: {}
 
   get-east-asian-width@1.7.0: {}
 
@@ -1794,7 +1794,7 @@ snapshots:
 
   tokenx@1.6.0: {}
 
-  tokenx@2.2.2: {}
+  tokenx@2.3.0: {}
 
   type-fest@5.10.0:
     dependencies:
