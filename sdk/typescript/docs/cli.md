@@ -1411,9 +1411,10 @@ resume and rerun do not depend on later changes to legacy defaults.
 
 Scans use an isolated Codex configuration. The default model and effort are
 `gpt-5.6-sol` and `xhigh`. The [patch step](#choose-a-patch-model) can use a
-different model. Multi-agent v2 allows nine concurrent threads: the
-parent and up to eight delegated workers. That limit is separate from Deep Scan
-and bulk worker counts.
+different model. Local Standard scans default to nine concurrent threads,
+including the parent. Check `configuredParentSessionThreadLimit` in
+`scan --dry-run --json` to see the ceiling after profile and CLI overrides.
+A limit of one prevents delegation. Deep Scan and bulk worker counts are separate.
 
 ```bash
 codex-security scan . --model gpt-6.1-sol --effort high \
