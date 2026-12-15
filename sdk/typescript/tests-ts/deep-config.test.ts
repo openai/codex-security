@@ -114,7 +114,8 @@ test("does not rewrite malformed UTF-8 in unrelated ambient settings", async () 
   const original = Buffer.from('[other]\nlabel = "café"\n', "latin1");
   const resolved = await resolveDeepScanConfig({ workers: 2 }, source);
   await writeFile(source, original);
-  await expect(writeDeepScanConfig(source, resolved)).rejects.toThrow(source);
+  const write = writeDeepScanConfig(source, resolved);
+  await expect(write).rejects.toThrow(`UTF-8: ${source}`);
   expect(await readFile(source)).toEqual(original);
 });
 
