@@ -23,14 +23,17 @@ interface Reducer {
 }
 
 // An interrupted attempt can leave an incomplete JSON or UTF-8 document.
+export function malformedEvidence(error: unknown) {
+  return error instanceof SyntaxError || error instanceof TypeError;
+}
+
 function evidence(dir: string, path: string) {
   const artifact = readCompletionArtifact(dir, path);
   if (!artifact) return;
   try {
     return parseContractJson(artifact.data);
   } catch (error) {
-    if (!(error instanceof SyntaxError || error instanceof TypeError))
-      throw error;
+    if (!malformedEvidence(error)) throw error;
   }
 }
 
@@ -50,7 +53,7 @@ export function selectReducer<T extends Reducer>(
   dir: string,
   reducers: T[],
   frozen?: Record<string, string>,
-): (T & { malformed?: Set<string> }) | undefined {
+): (T & { proof?: string }) | undefined {
   if (!reducers.length) return;
   const root = openScanReadRoot(dir, true);
   try {
@@ -104,24 +107,20 @@ export function selectReducer<T extends Reducer>(
         if (!names.length) continue;
         const value = evidence(dir, output.path + "/result.json");
         if (value === undefined) continue;
-        const malformed = new Set<string>();
-        let matched = false;
         for (const item of names) {
           const name = item.name.toString();
           if (!item.isFile() || !/^[a-f0-9]{64}\.json$/u.test(name)) continue;
           const saved = evidence(dir, folder + "/" + name);
-          if (saved === undefined) malformed.add(name);
-          else matched ||= isDeepStrictEqual(saved, value);
-        }
-        if (matched)
+          if (!isDeepStrictEqual(saved, value)) continue;
           return {
             ...worker,
             path: output.path,
             root: join(dir, output.path),
             attempt: output.attempt,
             accepted: true,
-            malformed,
+            proof: name,
           };
+        }
       }
     }
   } finally {
