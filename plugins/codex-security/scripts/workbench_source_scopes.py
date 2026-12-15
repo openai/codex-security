@@ -471,8 +471,7 @@ def _require_scope(paths: Iterable[str], includes: Iterable[str], excludes: Iter
             raise SystemExit(f"Reviewed file is outside the registered scope: {path}")
 
 
-def _directory_receipts(scan: sqlite3.Row, target: Path, paths: dict[str, None]) -> dict[str, str]:
-    files = dict.fromkeys(paths, "")
+def _directory_receipts(scan: sqlite3.Row, target: Path, files: dict[str, str]) -> dict[str, str]:
     digest = directory_content_digest(
         target, excluded=(Path(scan["scan_dir"]),), capture_file_digests=files
     )
@@ -499,19 +498,20 @@ def review_file_digests(scan: sqlite3.Row, reviewed_files: list[str]) -> dict[st
     if scan["mode"] != "standard":
         raise SystemExit("Reviewed files can only be declared for a Standard scan.")
     try:
-        paths: dict[str, None] = {}
+        # Preserve declaration order and fill each distinct path exactly once.
+        files: dict[str, str] = {}
         for path in reviewed_files:
-            if _require_safe_relative_path(
-                path, "reviewed file"
-            ) != path or not SOURCE_METADATA_DIRECTORIES.isdisjoint(PurePosixPath(path).parts):
+            canonical = _require_safe_relative_path(path, "reviewed file")
+            parts = PurePosixPath(canonical).parts
+            if canonical != path or not SOURCE_METADATA_DIRECTORIES.isdisjoint(parts):
                 raise SystemExit(f"Expected a canonical repository-relative reviewed file: {path}")
-            paths[path] = None
+            files[path] = ""
         requested = requested_scan_paths(scan)
         exclusions = requested_exclude_paths(scan)
         with checked_scan_target(scan) as target:
             if scan["target_revision"] == "unversioned":
-                _require_scope(paths, requested, exclusions)
-                return _directory_receipts(scan, target, paths)
+                _require_scope(files, requested, exclusions)
+                return _directory_receipts(scan, target, files)
             context = (
                 load_source_scopes(scan, target, requested) if scan["source_scopes_json"] else None
             )
@@ -521,14 +521,11 @@ def review_file_digests(scan: sqlite3.Row, reviewed_files: list[str]) -> dict[st
                 )
             repository, tree, scopes = context
             # Resolve aliases using the same filesystem evidence as the saved includes.
-            excluded = source_scope_records(repository, tree, exclusions, target)
-            _require_scope(
-                paths,
-                (scope["canonicalPath"] for scope in scopes),
-                {*exclusions, *(scope["canonicalPath"] for scope in excluded)},
-            )
-            files = {}
-            for path in paths:
+            excluded = set(exclusions)
+            for scope in source_scope_records(repository, tree, exclusions, target):
+                excluded.add(scope["canonicalPath"])
+            _require_scope(files, (scope["canonicalPath"] for scope in scopes), excluded)
+            for path in files:
                 entry = resolve_tree_path(repository, tree, path, target)
                 if entry is None or entry[:2] != (path, "file"):
                     raise SystemExit(

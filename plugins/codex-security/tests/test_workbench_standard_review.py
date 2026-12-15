@@ -257,8 +257,10 @@ def review_draft(state: Path, repository: Path, scan_dir: Path, path: str, *, de
     drafts = scan_dir / "drafts"
     drafts.mkdir(exist_ok=True)
 
-    def submit(paths, *, complete=False):
+    def submit(paths, *, complete=False, threat_model=None):
         draft = drafts / f"{uuid.uuid4()}.json"
+        if threat_model is not None:
+            documents["manifest"]["scan"]["threatModel"] = threat_model
         documents["manifest"]["scan"]["complete"] = complete
         draft.write_text(json.dumps(documents))
         checkpoint = drafts / f"{uuid.uuid4()}.checkpoint.json"
@@ -291,6 +293,29 @@ def review_draft(state: Path, repository: Path, scan_dir: Path, path: str, *, de
 def accepted_checkpoint(scan_dir: Path):
     head = json.loads((scan_dir / "checkpoint-head.json").read_text())
     return json.loads((scan_dir / "checkpoints" / head["checkpoint"]).read_text())
+
+
+@pytest.mark.cross_platform
+def test_first_verified_file_advances_a_threat_model_checkpoint(tmp_path: Path):
+    state, repository, scan_dir = tmp_path / "state", tmp_path / "repository", tmp_path / "scan"
+    initialize_git_repository(repository)
+    registered, _, submit = review_draft(state, repository, scan_dir, "README.md", deferred=[])
+    scan_id = registered["scanId"]
+    model = {
+        "format": "markdown",
+        "content": "# Service boundaries\n\nReview the repository.\n",
+        "scope": {"includePaths": ["."]},
+        "origin": "generated",
+    }
+    submit(None, threat_model=model)
+    assert get_scan(state, scan_id)["scan"]["progress"]["phase"] == "threat_model"
+    submit(["missing.py"], threat_model=model)
+    assert get_scan(state, scan_id)["scan"]["progress"]["phase"] == "threat_model"
+
+    submit(["README.md"], threat_model=model)
+    progress = get_scan(state, scan_id, "--progress-only")["scan"]["progress"]
+    assert progress["phase"] == "discovery"
+    assert progress["coverage"]["filesReviewed"] == 1
 
 
 @pytest.mark.cross_platform

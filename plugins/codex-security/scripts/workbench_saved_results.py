@@ -1208,6 +1208,7 @@ def write_scan_draft(db: Any, connection: Any, args: Any) -> dict[str, Any]:
             and not findings.get("findings")
             and not coverage.get("surfaces")
             and not coverage.get("deferred")
+            and not review_digests
         )
         if scan["mode"] == "standard" and not model_only_checkpoint:
             phase = "discovery" if manifest["scan"].get("complete") is False else "reporting"
