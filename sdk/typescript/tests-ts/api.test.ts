@@ -1891,7 +1891,11 @@ await import(pathToFileURL(process.argv[1]));
       // the paused child closing its socket, without releasing its work gate.
       const guard = new AbortController();
       // Use a refed timer: Bun can suspend AbortSignal.timeout at this gate.
-      const guardTimer = setTimeout(() => guard.abort(), 10_000);
+      // Windows reads native directory IDs before reaching the guard update.
+      const guardTimer = setTimeout(
+        () => guard.abort(),
+        guardCreated ? 45_000 : 10_000,
+      );
       const deadline = guard.signal;
       const connected = once(server, "connection", { signal: deadline });
       const options = {
