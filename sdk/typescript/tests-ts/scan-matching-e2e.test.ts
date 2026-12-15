@@ -50,7 +50,13 @@ function related(before: Occurrence, after: Occurrence) {
   ];
 }
 
-test("matches sealed scan history end to end without merging related findings", async () => {
+test(
+  "matches sealed scan history end to end without merging related findings",
+  matchHistory,
+  process.platform === "win32" ? 180_000 : 90_000,
+);
+
+async function matchHistory() {
   await using directory = await scopedTemporaryDirectory(
     "codex-security-matching-",
   );
@@ -394,4 +400,4 @@ test("matches sealed scan history end to end without merging related findings", 
     );
   }
   expect(await digest()).toEqual(originalArtifacts);
-}, 90_000);
+}
