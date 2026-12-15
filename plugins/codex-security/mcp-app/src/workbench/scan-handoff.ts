@@ -1,3 +1,7 @@
+import {
+  renderScanTimeBudgetPolicy,
+  scanTimeBudget,
+} from "../scan-time-budget";
 import type { HandoffCommand } from "../workbench-operations";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -84,15 +88,11 @@ function updateContext(
       throw new Error(
         "max-time-minutes must be a finite positive number of minutes.",
       );
-    const ms = maxTimeMinutes * 60000;
-    const deadline = new Date(now.getTime() + ms);
-    if (!(deadline.getUTCFullYear() <= 9999))
+    if (now.getTime() + maxTimeMinutes * 60_000 >= Date.UTC(10000, 0, 1))
       throw new Error(
         "The requested investigation deadline is outside the supported date range.",
       );
     if (!row.timed) {
-      // Python renders small floats and submillisecond deadlines differently.
-      if (maxTimeMinutes < 0.0001 || !Number.isSafeInteger(ms)) return;
       const template = readFileSync(
         join(
           pluginRoot ?? join(__dirname, ".."),
@@ -100,18 +100,10 @@ function updateContext(
         ),
         "utf8",
       );
-      const policy = template
-        .replaceAll(
-          "{{budgetMinutes}}",
-          Number.isInteger(maxTimeMinutes)
-            ? maxTimeMinutes.toFixed(1)
-            : String(maxTimeMinutes),
-        )
-        .replaceAll("{{startedAt}}", now.toISOString().replace("Z", "000Z"))
-        .replaceAll(
-          "{{deadlineAt}}",
-          deadline.toISOString().replace("Z", "000Z"),
-        );
+      const policy = renderScanTimeBudgetPolicy(
+        template,
+        scanTimeBudget(maxTimeMinutes, now.getTime()),
+      );
       database
         .prepare("UPDATE scans SET investigation_policy=? WHERE id=?")
         .run(policy, id);

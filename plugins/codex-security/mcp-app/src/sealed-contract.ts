@@ -364,14 +364,11 @@ function validateReceiptFields(manifest: Record<string, unknown>) {
   }
 }
 
-type ComparisonCache = {
-  validators?: Awaited<ReturnType<typeof loadContractValidators>>;
-};
-
 /** Compile the installed schemas once per matching plan. Each scan still
  * needs its own directory identity, sealed bytes and artifact checks. */
-export function comparisonReader(pluginRoot?: string) {
-  const cache: ComparisonCache = {};
+export function comparisonReader(pluginRoot = defaultPluginRoot()) {
+  const profile = "tracking";
+  let validators: ReturnType<typeof loadContractValidators> | undefined;
   return (
     directory: string,
     expectedScanId: string,
@@ -379,20 +376,15 @@ export function comparisonReader(pluginRoot?: string) {
   ) =>
     readSealedContract(
       directory,
-      {
-        pluginRoot,
-        expectedScanId,
-        expectedManifestDigest,
-        profile: "tracking",
-      },
-      cache,
+      { pluginRoot, expectedScanId, expectedManifestDigest, profile },
+      (validators ??= loadContractValidators(pluginRoot, undefined, profile)),
     );
 }
 
 async function readSealedContract(
   scanDirectory: string,
   options: NonNullable<Parameters<typeof loadSealedContract>[1]>,
-  comparison?: ComparisonCache,
+  comparison?: ReturnType<typeof loadContractValidators>,
 ) {
   const operation =
     options.profile === "validation" ? "tracking" : (options.profile ?? "sdk");
@@ -402,11 +394,12 @@ async function readSealedContract(
   const format = options.findingsFormat ?? "json";
   const sarif = exporting && format === "sarif";
   const profile = operation === "sdk" ? "sdk" : "tracking";
-  const validators = await loadContractValidators(
-    options.pluginRoot ?? defaultPluginRoot(),
-    options.signal,
-    exporting || operation === "threat-model-export" ? "sdk" : operation,
-  );
+  const validators = await (comparison ??
+    loadContractValidators(
+      options.pluginRoot ?? defaultPluginRoot(),
+      options.signal,
+      exporting || operation === "threat-model-export" ? "sdk" : operation,
+    ));
   return withVerifiedScanRoot(
     scanDirectory,
     options.signal,

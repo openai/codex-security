@@ -134,6 +134,14 @@ test("SARIF preserves legacy deferred reasons and interrupted status without add
   const output = await compareProjection(dir, manifest);
   expect(output).toContain('"executionSuccessful": false');
   expect(output).not.toContain("Deferred review items:");
+  const sealed = await readSealedFindingsExport(dir, undefined, "sarif");
+  sealed.manifest.scan.scope.limitations = [
+    "Partial scan",
+    "Skipped directory",
+  ];
+  const sarif = findingsSarif(sealed).toString();
+  expect(sarif.match(/Partial scan/g)).toHaveLength(1);
+  expect(sarif).toContain("Skipped directory");
 });
 
 test("SARIF orders results before scoring ties and omits zero severity", async () => {

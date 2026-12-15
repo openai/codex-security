@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { hasRequiredFindingText } from "../contract-values";
-import { compareCodePoints, parseJsonNumbers } from "../helpers/json";
+import { parseJsonNumbers, rawJsonNumber } from "../helpers/json";
 import { isRecord } from "../record";
 import { databaseDecoder } from "./database";
 
@@ -27,12 +27,12 @@ export type Comparison = {
 export function parseComparisons(beforeScanId: string, matchesJson: string) {
   let payload: unknown;
   try {
+    // Extension fields can contain exact integers and decimals. Keep their
+    // original tokens without imposing a separate number serialization format.
     payload = parseJsonNumbers(matchesJson, (number, token) => {
-      // Extensions to a high-confidence match can contain floats or large
-      // integers. Let Python preserve their exact serialization in the hash.
-      if (!/^-?\d+$/u.test(token) || !Number.isSafeInteger(number))
-        throw new ComparisonUnsupported();
-      return number;
+      if (typeof number === "number" && !Number.isFinite(number))
+        throw new SyntaxError();
+      return rawJsonNumber(token);
     });
   } catch (error) {
     if (!(error instanceof SyntaxError)) throw error;
@@ -137,25 +137,7 @@ export function validateComparison(
   return payload as Comparison;
 }
 
-// Reverse guards hash these bytes. Python json.dumps(sort_keys=True)
-// keeps spaces, sorts by Unicode code point and escapes UTF-16 code units.
-function sortedJson(value: unknown): string {
-  if (Array.isArray(value)) return "[" + value.map(sortedJson).join(", ") + "]";
-  if (isRecord(value))
-    return (
-      "{" +
-      Object.keys(value)
-        .sort(compareCodePoints)
-        .map((key) => sortedJson(key) + ": " + sortedJson(value[key]))
-        .join(", ") +
-      "}"
-    );
-  return JSON.stringify(value).replace(
-    /[\u007f-\uffff]/g,
-    (char) => "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0"),
-  );
-}
-
+// Hash the stored text verbatim, including comparisons saved by older versions.
 export function reverseHash(
   database: DatabaseSync,
   beforeId: string,
@@ -202,7 +184,7 @@ export function writeComparison(
       `INSERT INTO scan_comparisons (before_scan_id,after_scan_id,result_json,created_at,updated_at)
     VALUES (?,?,?,?,?)`,
     )
-    .run(beforeId, afterId, sortedJson(payload), timestamp, timestamp);
+    .run(beforeId, afterId, JSON.stringify(payload), timestamp, timestamp);
   const insert = database.prepare(`INSERT INTO scan_comparison_matches
     (before_scan_id,after_scan_id,before_occurrence_id,after_occurrence_id,reason) VALUES (?,?,?,?,?)`);
   for (const match of payload.matches)

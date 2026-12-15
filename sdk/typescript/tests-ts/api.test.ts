@@ -666,7 +666,11 @@ describe("CodexSecurity orchestration", () => {
     await expect(client.preflight(repository, { rubricPath })).rejects.toThrow(
       "Rubric must not be blank",
     );
-    await writeFile(rubricPath, "Require a reachable impact.");
+    await writeFile(rubricPath, Buffer.from("Café", "latin1"));
+    await expect(client.preflight(repository, { rubricPath })).rejects.toThrow(
+      "UTF-8",
+    );
+    await writeFile(rubricPath, "Caf\uFFFD");
     await expect(
       client.preflight(repository, {
         rubricPath,
