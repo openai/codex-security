@@ -1877,6 +1877,26 @@ def test_completion_regenerates_report_and_reopen_tracks_availability(tmp_path):
     assert "markdownReport" not in reopened["artifacts"]
 
 
+def test_completion_checks_existing_seal_before_writing_reports(tmp_path):
+    state, target, scan_id, directory = empty_target_scan(tmp_path)
+    write_completed_contract(directory, scan_id, target)
+    scan_command(state, "prepare-scan-completion", scan_id)
+    path = directory / "scan-manifest.json"
+    canonical = path.read_bytes()
+    path.write_bytes(canonical.rstrip())
+    report = directory / "report.md"
+    report.unlink()
+
+    result = scan_command(state, "complete-scan", scan_id, check=False)
+    assert result["returncode"] != 0
+    assert not report.exists()
+    assert "canonical manifest" in result["stderr"]
+    assert get_scan(state, scan_id)["scan"]["progress"]["status"] == "running"
+    path.write_bytes(canonical)
+    assert scan_command(state, "complete-scan", scan_id)["scan"]["progress"]["status"] == "complete"
+    assert report.is_file()
+
+
 @pytest.mark.skipif(os.name != "posix", reason="changes permissions on an open patch")
 def test_patch_digest_accepts_file_becoming_read_only(tmp_path: Path, monkeypatch) -> None:
     path = tmp_path / "reviewed.patch"
