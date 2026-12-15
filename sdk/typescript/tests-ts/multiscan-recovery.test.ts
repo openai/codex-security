@@ -680,6 +680,7 @@ describe("multiscan", () => {
         { outputDir: undefined },
         { outputDir: join(paths.output, "artifacts", "repo", "attempt-2") },
         { cleanupPending: "typo" },
+        { status: "unknown" },
         { checkoutOccupied: "false" },
         { knowledgeBaseFailure: true },
         ...[undefined, "1", 0, 1.5, 2 ** 53].map((attempt) => ({ attempt })),
@@ -1193,7 +1194,6 @@ describe("multiscan", () => {
     [previousStatus, undefined, "partial", true],
     [previousStatus, incomplete, "unknown", true],
     ["failed", "Worker exited unexpectedly.", "partial", false],
-    ["unknown", undefined, "partial", false],
   ] as const)(
     "reads a sealed legacy %s receipt with %s",
     async (status, error, coverage, skip) => {
