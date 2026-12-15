@@ -20,7 +20,6 @@ export const modelscanReportFormat = "modelscan-json/v1";
 type ModelFile = { path: string; member: string | null };
 
 async function checkoutEntry(checkout: string, path: string) {
-  if (process.platform === "win32" && /[\\:]/u.test(path)) return;
   const candidate = join(checkout, path);
   // lstat detects an overlong name even when realpath stops at a missing prefix.
   const entry = await lstat(candidate);
@@ -46,16 +45,20 @@ async function modelLocator(
   const absolute = requiredText(summary["absolute_path"], "absolute_path");
   const posixSource = absolute.startsWith("/");
   function sourcePath(value: unknown) {
-    const path = text(value) ?? "";
+    const path = requiredText(value, "ModelScan path");
+    if (!path.isWellFormed())
+      throw new CodexSecurityError("Invalid Unicode in ModelScan path.");
     return posixSource ? path : path.replaceAll("\\", "/");
   }
   const rooted = (path: string) =>
     win32.isAbsolute(path) || (!posixSource && win32.parse(path).root);
   const unsafe = (path: string) =>
-    path.includes("\0") || path.split("/").includes("..");
+    path.includes("\0") ||
+    path.split("/").includes("..") ||
+    (process.platform === "win32" && /[\\:]/u.test(path));
   const checkout = await realpath(repository);
   const input = sourcePath(summary["input_path"]);
-  if (!input || rooted(input) || unsafe(input))
+  if (rooted(input) || unsafe(input))
     throw new CodexSecurityError(
       "Use a saved ModelScan report from a trusted scan environment with a checkout-relative input_path.",
     );
@@ -83,9 +86,6 @@ async function modelLocator(
     if (file) return file;
     for (const { index } of name.matchAll(/:|$/gu)) {
       const part = name.slice(0, index);
-      if (process.platform === "win32" && part.includes(":")) break;
-      // Windows separators were converted above. Backslashes in POSIX names
-      // are literal, even when they surround ".." after an archive colon.
       if (unsafe(part)) break;
       const candidate = posix.join(path, part);
       try {

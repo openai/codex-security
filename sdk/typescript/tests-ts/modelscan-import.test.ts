@@ -90,6 +90,10 @@ test("rejects absolute inputs, traversal and links outside the checkout", async 
   const { locate, fileAt, repository, root } = fixture;
   await mkdir(join(repository, "models"));
   await fileAt("models/C");
+  await fileAt("models/\uFFFD.pkl");
+  const malformed = "models/\uD800.pkl";
+  await expect(locate(malformed)).rejects.toThrow(/Unicode/);
+  await expect(locate("\uFFFD.pkl", malformed)).rejects.toThrow(/Unicode/);
   await expect(locate("C", "/models")).rejects.toThrow(
     "checkout-relative input_path",
   );

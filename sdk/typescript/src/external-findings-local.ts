@@ -265,17 +265,15 @@ function validateLocalFindings(
       );
     formats.add(finding.evidence.source_data?.["format"]);
   }
-  for (const { provider, name, format } of localOnlyReaders) {
-    if (!formats.has(format)) continue;
-    if (provider === "modelscan" && !fromFile)
-      throw new CodexSecurityError(
-        "ModelScan evidence requires the native JSON report to verify model paths.",
-      );
-    if (selected !== provider)
+  if (!fromFile && formats.has(LOCAL_ONLY_PROVIDERS.modelscan.format))
+    throw new CodexSecurityError(
+      "ModelScan evidence requires the native JSON report to verify model paths.",
+    );
+  for (const { provider, name, format } of localOnlyReaders)
+    if (selected !== provider && formats.has(format))
       throw new CodexSecurityError(
         `Retained ${name} evidence requires the ${provider} provider.`,
       );
-  }
 }
 
 function checkStoredNumber(value: number): void {
