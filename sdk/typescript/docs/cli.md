@@ -1456,17 +1456,18 @@ To select a Codex file profile, put its settings in
 `CODEX_HOME` is unset), then run:
 
 ```bash
-npx @openai/codex-security scan . --codex "profile='review'"
+codex-security scan . --codex "profile='review'" --dry-run --json
 ```
+
+Check `modelProvider`, `model` and `authentication.source` before removing `--dry-run`.
+If the file is missing, even `--auth api-key` can succeed with the default provider.
 
 In the SDK, set `codexOverrides: { profile: "review" }`. In a project config,
 set `codex.profile: review`. The profile file uses top-level Codex TOML keys.
 Its settings override scanner defaults. Explicit scan settings take precedence.
 Relative file paths, including `model_instructions_file`, resolve from the
 profile directory. Saved launches retain the profile name and reload its settings.
-Include custom provider definitions in the file so the scan
-can use them from its isolated Codex home. An absent file contributes no
-settings. Existing inline `profiles` tables still work.
+Include custom provider definitions for the isolated Codex home. Inline `profiles` tables still work.
 
 For API Route, set `API_ROUTE_API_KEY` in the scan environment and put the
 following settings in `review.config.toml`. Replace `<model-id>` with a model
