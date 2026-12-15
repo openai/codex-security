@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { hash } from "node:crypto";
 import {
   chmodSync,
   lstatSync,
@@ -47,15 +47,20 @@ export type RestoreArchive = {
   scanDir: string;
   archivedScanDir: string;
   previousScanId?: string;
+  configuredState?: string;
 };
 const invalid =
   "The archived scan must be a previous sibling of the scan directory.";
 
 function shortPrefix(path: string) {
+  return `.previous-${hash("sha256", basename(path))}-`;
+}
+
+function previousSibling(dir: string, sibling: string) {
   return (
-    ".previous-" +
-    createHash("sha256").update(basename(path)).digest("hex").slice(0, 16) +
-    "-"
+    dirname(sibling) === dirname(dir) &&
+    (sibling.startsWith(dir + ".previous-") ||
+      basename(sibling).startsWith(shortPrefix(dir)))
   );
 }
 
@@ -119,18 +124,44 @@ function relocate(
   }
 }
 
-function protectState(db: DatabaseSync, dir: string, configured?: string) {
+function protectArchivePaths(
+  db: DatabaseSync,
+  dir: string,
+  sibling?: string,
+  configured?: string,
+) {
+  const endpoints = sibling ? [dir, sibling] : [dir];
   const paths = db
     .prepare("PRAGMA database_list")
     .all()
     .filter((row) => row.file)
     .map((row) => dirname(resolvedPathText(String(row.file))));
+  const state = configured ?? paths[0];
+  const locks = state && resolvedPathText(`${state}/completion-locks`, false);
+  if (locks) paths.push(locks);
   if (configured)
     for (const path of ancestors(configured))
       paths.push(resolvedPathText(path, false));
-  if (paths.some((path) => contains(dir, path)))
+  if (
+    endpoints.some(
+      (base) =>
+        (locks && contains(locks, base)) ||
+        paths.some((path) => contains(base, path)),
+    )
+  )
     throw new Error(
-      "Cannot archive output containing the workbench state or active database.",
+      "Cannot archive or restore output overlapping the workbench state or active database.",
+    );
+  // Relocation updates only the exact owner of dir. Other scans must stay put.
+  const nested = db.prepare(
+    "SELECT 1 FROM scans WHERE instr(scan_dir, ?) = 1 LIMIT 1",
+  );
+  if (
+    (sibling && owner(db, sibling)) ||
+    endpoints.some((base) => nested.get(base + "/"))
+  )
+    throw new Error(
+      "Cannot archive or restore output containing another registered scan.",
     );
 }
 
@@ -163,14 +194,7 @@ export function archiveTransaction<T>(
     let sibling = args.archivedScanDir;
     if (sibling !== undefined) {
       requireScanDirectory(sibling);
-      if (
-        !archiveExisting ||
-        dirname(sibling) !== dirname(dir) ||
-        !(
-          sibling.startsWith(dir + ".previous-") ||
-          basename(sibling).startsWith(shortPrefix(dir))
-        )
-      )
+      if (!archiveExisting || !previousSibling(dir, sibling))
         throw new Error(invalid);
     }
     const previous = owner(db, dir);
@@ -185,9 +209,10 @@ export function archiveTransaction<T>(
       throw new Error(
         "The scan artifact directory must be empty before the scan starts.",
       );
+    if (archiveExisting)
+      protectArchivePaths(db, dir, sibling, args.configuredState);
     if (!previous && !occupied) return sibling;
     if (!sibling) {
-      protectState(db, dir, args.configuredState);
       if (
         previous &&
         !occupied &&
@@ -259,13 +284,9 @@ export function restoreArchive(db: DatabaseSync, args: RestoreArchive) {
     if (owner(db, scanDir)?.id !== args.previousScanId)
       return { ...result, disposition: "ownership-changed" };
     requireScanDirectory(args.archivedScanDir);
-    if (
-      scanDir !== args.scanDir ||
-      dirname(archivedScanDir) !== dirname(scanDir) ||
-      !archivedScanDir.startsWith(scanDir + ".previous-")
-    )
+    if (scanDir !== args.scanDir || !previousSibling(scanDir, archivedScanDir))
       throw new Error(invalid);
-    protectState(db, archivedScanDir);
+    protectArchivePaths(db, scanDir, archivedScanDir, args.configuredState);
     if (lstatSync(scanDir, { throwIfNoEntry: false }))
       requireScanDirectory(scanDir);
     // POSIX rename leaves nonempty destinations untouched on failure.
