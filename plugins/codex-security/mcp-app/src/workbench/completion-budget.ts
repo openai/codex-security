@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import { hash } from "node:crypto";
 import { parseJson, requireFiniteNumbers } from "../helpers/json";
 import { join } from "node:path";
@@ -39,9 +40,8 @@ function candidates(dir: string, inputDigests: Map<string, string>) {
         "Canonical Deep Scan candidate ledger is missing " + file + ".",
       );
     inputDigests.set("artifacts/02_discovery/" + file, hash("sha256", bytes));
-    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
-      bytes,
-    );
+    if (!isUtf8(bytes)) throw new Error(file + " must contain valid UTF-8.");
+    return bytes.toString("utf8");
   };
   const inventory = new Set(
     read("in_scope_files.txt")
@@ -52,10 +52,18 @@ function candidates(dir: string, inputDigests: Map<string, string>) {
   const ids = new Set<string>();
   return read("candidate_ledger.jsonl")
     .split(/\r\n?|\n/u)
-    .filter(stripScanText)
-    .map((line) => {
-      const row = parseJson(line);
-      requireFiniteNumbers(row);
+    .flatMap((line, index) => {
+      if (!stripScanText(line)) return [];
+      let row: unknown;
+      try {
+        row = parseJson(line);
+        requireFiniteNumbers(row);
+      } catch (cause) {
+        throw new Error(
+          `candidate_ledger.jsonl line ${index + 1}: ${(cause as Error).message}`,
+          { cause },
+        );
+      }
       if (!isRecord(row))
         throw new Error(
           "Canonical Deep Scan candidate ledger rows must be objects.",
