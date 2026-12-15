@@ -16,7 +16,7 @@ function coveragePath(value: string, label: string, allowDot: boolean) {
 export function coverageReceiptComponents(value: string): string[] {
   const label = "coverage receipt";
   try {
-    validateParsedJson(value, label, "publication");
+    validateParsedJson(value, label);
     const parts = coveragePath(value, label, false).split("/");
     if (parts.some(isWindowsUnsafePathComponent))
       throw new Error(`${label}: expected a safe scan-relative POSIX path`);
@@ -37,7 +37,7 @@ export function recordReceiptPath(paths: Map<string, string>, name: string) {
 
 export function validateWorkerReport(report: JsonObject): void {
   for (const field of ["findings", "scope", "threatModel"] as const)
-    validateParsedJson(report[field], field, "publication");
+    validateParsedJson(report[field], field);
 }
 
 export function validateRetainedCoverage(coverage: JsonObject): void {
@@ -48,7 +48,7 @@ export function validateRetainedCoverage(coverage: JsonObject): void {
     "resolvedDeferred",
     "openQuestions",
   ] as const)
-    validateParsedJson(coverage[field], `coverage.${field}`, "publication");
+    validateParsedJson(coverage[field], `coverage.${field}`);
   for (const [index, row] of (coverage.deferred as JsonObject[]).entries()) {
     if (Array.isArray(row.paths))
       for (const value of row.paths as string[])
