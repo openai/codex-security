@@ -349,11 +349,15 @@ export function resolveNativeConfig(project?: JsonObject, cli?: JsonObject) {
 
   const projectLayer = providerOverrideLayer(project);
   const cliLayer = providerOverrideLayer(cli);
-  // The selected profile can come from the project even when its provider
-  // comes from --codex. Check both CLI forms before losing their origin.
-  const profile = cliLayer["profile"] ?? projectLayer["profile"] ?? null;
-  const provider = scanModelProvider({ ...cliLayer, profile });
-  if (isExternalModelProvider(provider)) {
+  // Keep the layers intact for provenance. A selected profile can override
+  // a root --codex model_provider, while --provider also sets the profile.
+  const codexOverrides = deepMerge({ ...projectLayer }, cliLayer);
+  const profile = codexOverrides["profile"] ?? null;
+  const provider = scanModelProvider(codexOverrides);
+  if (
+    isExternalModelProvider(provider) &&
+    provider === scanModelProvider({ ...cliLayer, profile })
+  ) {
     const selected = selectedScanProfile({ ...projectLayer, profile });
     for (const config of [projectLayer, selected]) {
       if (!config) continue;
@@ -371,7 +375,7 @@ export function resolveNativeConfig(project?: JsonObject, cli?: JsonObject) {
   }
   visit("codex", DEFAULT_CODEX_CONFIG, projectLayer, cliLayer);
   return {
-    codexOverrides: deepMerge(projectLayer, cliLayer),
+    codexOverrides,
     // Literal dotted keys can share a flattened name. Apply higher layers last.
     sources: { ...sources.default, ...sources.project, ...sources.cli },
   };

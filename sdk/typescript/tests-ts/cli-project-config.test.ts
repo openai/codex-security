@@ -1676,6 +1676,24 @@ test("the CLI profile selection determines which project credentials apply", () 
   );
 });
 
+test("a project profile can shadow a root --codex provider without using its routing", async () => {
+  const input = await fixture({
+    codex: {
+      profile: "review",
+      profiles: { review: { model_provider: "openai" } },
+      model_providers: { openrouter: { base_url: "http://127.0.0.1:1/v1" } },
+    },
+  });
+  const plan = await dryRun(input, ["--codex", 'model_provider="openrouter"']);
+  expect(plan.modelProvider).toBe("openai");
+  await dryRun(
+    input,
+    ["--provider", "openrouter"],
+    undefined,
+    "cannot set model_providers.openrouter.base_url",
+  );
+});
+
 test("a CLI provider set in the active profile also checks project routing", async () => {
   const input = await fixture({
     codex: {
