@@ -1588,13 +1588,20 @@ for (const mode of [
   });
 }
 
-for (const committed of [false, true]) {
-  test(`a pause retry must confirm the durable state (committed: ${committed})`, async () => {
+for (const confirmation of ["none", "retry", "cleanup"]) {
+  test(`a pause retry must confirm the durable state (${confirmation})`, async () => {
     const { fixture, store } = await coordinatorFixture();
     const persist = store.fail.bind(store);
     let attempts = 0;
     store.fail = async (...args) => {
-      if (++attempts === 2 && committed) await persist(...args);
+      attempts++;
+      if (
+        confirmation === "cleanup" ||
+        (confirmation === "retry" && attempts === 2)
+      ) {
+        await persist(...args);
+        store.failNextTerminalGet = confirmation === "cleanup";
+      }
       throw new Error("workbench unavailable");
     };
     const result = runCoordinator(fixture, store, new FakeExecutor(), {
@@ -1602,7 +1609,8 @@ for (const committed of [false, true]) {
       threadId: "owner",
       onStopped: async () => assert.fail("must not seal a pause"),
     });
-    if (committed) assert.equal((await result)?.status, "interrupted");
+    if (confirmation !== "none")
+      assert.equal((await result)?.status, "interrupted");
     else
       await assert.rejects(
         result,

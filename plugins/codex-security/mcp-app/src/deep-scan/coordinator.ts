@@ -498,6 +498,7 @@ export class DeepScanCoordinator {
             this.logFailure("coordinator_terminal_state_read_failed", error);
           }
         } while (persistence !== this.cancellationPersistence?.promise);
+        if (unconfirmedPause && current) await this.reconcileOwnership(current);
         if (current?.status === "failed" || current?.status === "canceled") {
           this.state = current;
           this.failurePersisted = current.status === "failed";
@@ -685,6 +686,12 @@ export class DeepScanCoordinator {
       this.logFailure("coordinator_ownership_read_failed", readError);
       return this.externallyFailed;
     }
+    return this.reconcileOwnership(current);
+  }
+
+  private async reconcileOwnership(
+    current: DeepScanRunState,
+  ): Promise<boolean> {
     if (this.externallyFailed || this.terminal) return this.externallyFailed;
     const replacementConfirmed =
       current.status === "running" &&
@@ -717,8 +724,6 @@ export class DeepScanCoordinator {
           error: `Deep Scan replacement observation failed: ${errorMessage(observeError)}`,
         };
       }
-    } else {
-      this.state = current;
     }
     return true;
   }
