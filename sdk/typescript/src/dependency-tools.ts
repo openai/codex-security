@@ -1,4 +1,3 @@
-import { isUtf8 } from "node:buffer";
 import { mkdtemp, realpath, writeFile } from "node:fs/promises";
 import { basename, join, posix, relative, sep } from "node:path";
 import Papa from "papaparse";
@@ -19,10 +18,7 @@ import {
   mavenArchive,
 } from "./installed-packages.js";
 import { startLeadTools, type LeadRun } from "./lead-tools.js";
-import {
-  readRegularInputFile,
-  readRegularInputFileBytes,
-} from "./prompt-files.js";
+import { readRegularInputFile, readUtf8InputFile } from "./prompt-files.js";
 import { cleanupSdkDirectory } from "./runtime.js";
 import { isWithin } from "./trusted-executable.js";
 
@@ -119,10 +115,8 @@ export async function readSource(
     )
       return;
     if (mavenArchive.test(local)) return;
-    const bytes = await readRegularInputFileBytes(full, repository);
-    if (!isUtf8(bytes) || bytes.includes(0)) return;
-    const text = bytes.toString("utf8");
-    if (text.trim()) return { path: local, text };
+    const text = await readUtf8InputFile(full, repository);
+    if (text.trim() && !text.includes("\0")) return { path: local, text };
   } catch {
     // A missing, unreadable or unsafe file leaves the package unresolved.
     return;
