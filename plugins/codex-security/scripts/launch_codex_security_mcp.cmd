@@ -3,6 +3,10 @@ setlocal DisableDelayedExpansion
 
 set "CODEX_SECURITY_MCP_SCRIPT=%~dp0..\mcp\server.mjs"
 if "%~1"=="--helper" (
+  if "%~2"=="collect-checkmarx" (
+    echo Use the Checkmarx PowerShell instructions to run mcp/helpers.mjs with a trusted absolute Node.js path. 1>&2
+    exit /b 1
+  )
   rem An inherited ERRORLEVEL would shadow the helper exit code.
   set "ERRORLEVEL="
   set "CODEX_SECURITY_MCP_SCRIPT=%~dp0..\mcp\helpers.mjs"
