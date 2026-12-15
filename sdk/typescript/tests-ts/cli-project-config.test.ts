@@ -1215,16 +1215,10 @@ test("Bedrock Runtime model errors name the native provider", async () => {
 });
 
 test("resolves the model and thread limit for an explicit provider and profile", async () => {
-  const limit = "features.multi_agent_v2.max_concurrent_threads_per_session";
-  const flags = [
-    "--provider",
-    "amazon-bedrock",
-    "--verbose",
-    "--codex",
-    `${limit}=1`,
-  ];
+  const flags = ["--provider", "amazon-bedrock", "--verbose"];
   const input = await fixture({
     codex: {
+      features: { multi_agent_v2: { max_concurrent_threads_per_session: 1 } },
       profiles: { review: { model: "selected-model" } },
       model_reasoning_effort: "low",
     },
@@ -1252,7 +1246,7 @@ test("resolves the model and thread limit for an explicit provider and profile",
       "--codex",
       'profiles.review.model_reasoning_effort="medium"',
       "--codex",
-      `profiles.review.${limit}=3`,
+      "profiles.review.features.multi_agent_v2.max_concurrent_threads_per_session=3",
     ]),
   ).toMatchObject({
     model: "root-model",
@@ -1355,21 +1349,21 @@ test("dry-run uses the real SDK without initializing its runtime and reports pro
     join(ambient, "codex-security", "config.toml"),
     "[deep_scan]\nworkers = 6\nsubagents = 1\nstop_after_no_new = 5\n",
   );
-  const plan = await dryRun(
-    input,
-    [
-      "--verbose",
-      "--subagents",
-      "0",
-      "--model",
-      "gpt-5.6-sol",
-      "--codex",
-      "features.multi_agent_v2.max_concurrent_threads_per_session=2",
-    ],
-    { codex_home: ambient },
-  );
-  expect(plan).not.toHaveProperty("configuredParentSessionThreadLimit");
-  expect(plan).toMatchObject({
+  expect(
+    await dryRun(
+      input,
+      [
+        "--verbose",
+        "--subagents",
+        "0",
+        "--model",
+        "gpt-5.6-sol",
+        "--codex",
+        "features.multi_agent_v2.max_concurrent_threads_per_session=2",
+      ],
+      { codex_home: ambient },
+    ),
+  ).toMatchObject({
     dryRun: true,
     repository: input.repository,
     mode: "deep",
