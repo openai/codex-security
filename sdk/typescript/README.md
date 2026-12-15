@@ -1,9 +1,9 @@
 # `@openai/codex-security`
 
-Scan a repository, selected paths, or Git changes for vulnerabilities. The CLI
-and TypeScript SDK can validate findings, generate patches, verify fixes, and
-export results as SARIF, JSON, or CSV. The package includes the Codex runtime
-and security plugin.
+The CLI and TypeScript SDK scan repositories, selected paths, or Git changes
+for vulnerabilities. You can validate findings, generate patches,
+verify fixes, and export results as SARIF, JSON, or CSV. The package includes
+the Codex runtime and security plugin.
 
 ## Install
 
@@ -32,7 +32,7 @@ The CLI runs as `cs` or `codex-security`. To skip the global install, use
 
 ### Install the TypeScript SDK
 
-Install the package in your project directory.
+From your project directory, run:
 
 ```sh
 npm install @openai/codex-security
