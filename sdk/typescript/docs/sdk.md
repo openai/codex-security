@@ -526,9 +526,10 @@ returned to the caller and has no scan history entry. The example saves
 `result.report` in an existing directory. Use `outputDir` to select the
 session directory. If you need runtime evidence, arrange a separate check.
 
-`onMeasurement` reports cumulative Codex usage, even if partial. `onCost`
-requires complete usage and known pricing. Both can fire on failure or
-cancellation. Cached assessments and custom validators emit neither.
+`onMeasurement` reports cumulative Codex usage, even if partial. When validation
+ends, `onCost` fires once if final usage is complete and pricing is known.
+Both callbacks can fire on failure or cancellation. Cached assessments and
+custom validators emit neither.
 
 The disposition is `reportable`, `suppressed`, `not_applicable`, or `deferred`.
 `reportable` can rely on static analysis; `deferred` means there is insufficient

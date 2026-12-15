@@ -1,5 +1,6 @@
 import { describe, expect, mock, test } from "bun:test";
 import type { ThreadEvent } from "@openai/codex-sdk";
+import type { ScanUsageMeasurement } from "../src/cost.js";
 import { ScanInterruptedError } from "../src/errors.js";
 import {
   type OperationTelemetryEvent,
@@ -29,14 +30,17 @@ describe("standalone validation usage", () => {
     child?: Record<string, number>;
   } = {}) {
     const controller = new AbortController();
+    const observedParent = Promise.withResolvers<void>();
     const telemetry: Readonly<OperationTelemetryEvent>[] = [];
     async function* events(): AsyncGenerator<ThreadEvent> {
       const { codexHome } = fixture;
       await writeSession(codexHome, "validation-parent", parentUsage);
+      yield { type: "thread.started", thread_id: "validation-parent" };
+      // The parent alone initially looks complete, even if the child has no usage.
+      await observedParent.promise;
       await writeSession(codexHome, "validation-child", child, {
         parent: "validation-parent",
       });
-      yield { type: "thread.started", thread_id: "validation-parent" };
       if (ending === "canceled") {
         controller.abort();
         throw controller.signal.reason;
@@ -60,7 +64,12 @@ describe("standalone validation usage", () => {
     }
     const fixture = await validationClient(events);
     fixture.enableTelemetry();
-    const hooks = { onCost: mock(), onMeasurement: mock() };
+    const hooks = {
+      onCost: mock(),
+      onMeasurement: mock((measurement: Readonly<ScanUsageMeasurement>) => {
+        if (measurement.coverage === "complete") observedParent.resolve();
+      }),
+    };
     return {
       client: fixture.client,
       options: {
@@ -80,12 +89,26 @@ describe("standalone validation usage", () => {
         expect(hooks.onMeasurement).toHaveBeenCalledWith(terminal.measurement);
         if (terminal.measurement?.coverage === "complete") {
           expect(terminal.measurement.cost?.model).toBe(model);
+          expect(hooks.onCost).toHaveBeenCalledTimes(1);
           expect(hooks.onCost).toHaveBeenCalledWith(terminal.measurement.cost);
         } else expect(hooks.onCost).not.toHaveBeenCalled();
         return terminal;
       },
     };
   }
+
+  test("reports complete usage without a cost for an unpriced model", async () => {
+    const fixture = await validationClient();
+    await using client = fixture.client;
+    client.config.codexOverrides!["model"] = "synthetic-unpriced-model";
+    const onCost = mock();
+    const onMeasurement = mock();
+    await client.validate({ ...fixture.options, onCost, onMeasurement });
+    expect(onMeasurement).toHaveBeenLastCalledWith(
+      expect.objectContaining({ coverage: "complete", cost: null }),
+    );
+    expect(onCost).not.toHaveBeenCalled();
+  });
 
   test("isolates pricing across observers and the saved journal", async () => {
     const fixture = await validationClient();

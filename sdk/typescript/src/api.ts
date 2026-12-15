@@ -1095,16 +1095,11 @@ export class CodexSecurity {
     });
   }
 
-  #usageObservers(options: ValidationOptions | PatchOptions) {
-    return {
-      onMeasurement: (measurement: Readonly<ScanUsageMeasurement>) => {
-        if (this.#operationTelemetry !== null)
-          this.#operationTelemetry.measurement = measurement;
-        notifyObserver(options, "onMeasurement")(measurement);
-      },
-      onCost: (cost: Readonly<ScanCost>, complete: boolean) => {
-        if (complete && options.onCost) notifyObserver(options, "onCost")(cost);
-      },
+  #measurementObserver(options: ValidationOptions | PatchOptions) {
+    return (measurement: Readonly<ScanUsageMeasurement>) => {
+      if (this.#operationTelemetry !== null)
+        this.#operationTelemetry.measurement = measurement;
+      notifyObserver(options, "onMeasurement")(measurement);
     };
   }
 
@@ -1493,7 +1488,7 @@ export class CodexSecurity {
         model: scanModelConfiguration(session.effectiveConfig).model,
         pricingContext: session.pricingContext,
         repository: inputs.repository,
-        ...this.#usageObservers(options),
+        onMeasurement: this.#measurementObserver(options),
       });
       const thread = codex.startThread({
         threadSource: CODEX_SECURITY_THREAD_SOURCES.validation,
@@ -1585,9 +1580,9 @@ export class CodexSecurity {
       throwIfAborted(signal, outputDir);
       throw error;
     } finally {
-      await tracker?.stop(finalUsage).catch(() => {
-        // Optional usage collection must not change validation outcomes.
-      });
+      // A late child can invalidate an earlier complete measurement.
+      const snapshot = await tracker?.stop(finalUsage).catch(() => undefined);
+      if (snapshot?.cost) notifyObserver(options, "onCost")(snapshot.cost);
       await preparedPrompt?.[Symbol.asyncDispose]();
       try {
         await knowledgeBase?.cleanup();
@@ -1687,7 +1682,7 @@ export class CodexSecurity {
         model,
         pricingContext,
         repository,
-        ...this.#usageObservers(options),
+        onMeasurement: this.#measurementObserver(options),
         onActivity:
           options.onActivity === undefined
             ? undefined
@@ -1696,6 +1691,12 @@ export class CodexSecurity {
           options.onSessionEvent === undefined
             ? undefined
             : notifyObserver(options, "onSessionEvent"),
+        onCost:
+          options.onCost === undefined
+            ? undefined
+            : (cost, complete) => {
+                if (complete) notifyObserver(options, "onCost")(cost);
+              },
         onError: reportTrackingError,
       });
       const thread = codex.startThread({
