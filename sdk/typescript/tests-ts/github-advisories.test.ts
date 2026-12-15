@@ -39,6 +39,17 @@ test.each([
   },
 );
 
+test("distinguishes a secondary rate limit from an advisory permission error", async () => {
+  await expect(
+    collect(() =>
+      Response.json(
+        { message: "You have exceeded a secondary rate limit." },
+        { status: 403 },
+      ),
+    ),
+  ).rejects.toThrow("rate limited");
+});
+
 test("carries only the next cursor onto the authenticated repository route", async () => {
   const second = {
     ...defaultAdvisory.advisory,

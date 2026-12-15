@@ -157,6 +157,20 @@ test.each([
   },
 );
 
+test("recognizes secondary rate limits with primary requests remaining", async () => {
+  await expect(
+    collect(() =>
+      Response.json(
+        {
+          message:
+            "You have exceeded a secondary rate limit. Please wait a few minutes before you try again.",
+        },
+        { status: 403, headers: { "x-ratelimit-remaining": "42" } },
+      ),
+    ),
+  ).rejects.toThrow("rate limited");
+});
+
 test("preserves unclassified HTTP and transport error messages", async () => {
   const message = "Connection failed: token=SYNTHETIC_DIAGNOSTIC_VALUE";
   await expect(
