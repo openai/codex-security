@@ -1043,6 +1043,10 @@ def test_legacy_retry_confirms_a_snapshot_in_the_same_turn_before_more_work(
         "correction",
         "correction-with-writes",
         "repeated-correction-with-writes",
+        "mixed-corrections",
+        "mixed-corrections-reversed",
+        "refined-before-save",
+        "refined-at-save",
         "duplicate",
         "conflicting-responses",
         "later-turn",
@@ -1055,7 +1059,9 @@ def test_legacy_retry_confirms_a_snapshot_in_the_same_turn_before_more_work(
     ],
 )
 def test_legacy_retry_rejects_a_stale_replay_after_another_worker_updates(deep, case):
-    with_writes = case in ("correction-with-writes", "repeated-correction-with-writes")
+    mixed = case in ("mixed-corrections", "mixed-corrections-reversed")
+    refined = case in ("refined-before-save", "refined-at-save")
+    with_writes = mixed or refined or case.endswith("correction-with-writes")
     correction = with_writes or case in ("correction", "duplicate")
     deep.write_parent_rollout(
         [_token_event(deep.at(2) if correction else deep.started_at, 100, writes=None)]
@@ -1067,16 +1073,19 @@ def test_legacy_retry_rejects_a_stale_replay_after_another_worker_updates(deep, 
     paths = {}
     # The native and SDK counts agree on B, but split C and D's reads differently.
     c_reads, d_reads = (0, 20) if correction else (140, 0)
-    for attempt, (worker, reads, sdk_reads) in enumerate(
-        [("worker-b", 140, 140), ("worker-c", c_reads, d_reads), ("worker-d", d_reads, c_reads)],
-        start=2,
-    ):
-        at = deep.at(1 if worker == "worker-c" and correction else 2)
-        paths[worker] = deep.write_rollout(
-            worker,
-            [_token_event(at, 150, cached_input_tokens=reads, writes=None)],
-            parent="scan-parent",
-        )
+    workers = [("worker-c", c_reads, d_reads), ("worker-d", d_reads, c_reads)]
+    if case == "mixed-corrections-reversed":
+        workers.reverse()
+    for attempt, (worker, reads, sdk_reads) in enumerate([("worker-b", 140, 140), *workers], 2):
+        at = 1 if worker == "worker-c" and correction else 2
+        events = []
+        if worker == "worker-d" and (mixed or refined):
+            # D refines its SDK zero before we save. Its 20 reads belong in the subtotal.
+            events.append(_token_event(deep.at(1 if mixed else 0), 150, writes=None))
+            if case == "refined-before-save":
+                at = 1
+        events.append(_token_event(deep.at(at), 150, cached_input_tokens=reads, writes=None))
+        paths[worker] = deep.write_rollout(worker, events, parent="scan-parent")
         deep.receipt(
             worker,
             _tokens(150, cached_input_tokens=sdk_reads, writes=None),
@@ -1101,6 +1110,11 @@ def test_legacy_retry_rejects_a_stale_replay_after_another_worker_updates(deep, 
         if case == "repeated-correction-with-writes":
             _append(paths["worker-c"], snapshot)
         _append(paths["worker-c"], snapshot, correction_event)
+    if mixed:
+        # Only C's read correction came after the save. Both responses arrived late.
+        late = _response_event(deep.at(2), "worker-d", "late", 150, 0, cached_input_tokens=20)
+        late["payload"]["usage"]["cache_write_input_tokens"] = 3
+        _append(paths["worker-d"], late)
     _append(paths["worker-c"], _token_event(deep.at(3), 150, cached_input_tokens=140, writes=None))
     check_receipt_order = case in ("on-time", "before-last", "ambiguous", "after-last")
     if case == "duplicate":
@@ -1186,4 +1200,5 @@ def test_legacy_retry_rejects_a_stale_replay_after_another_worker_updates(deep, 
             assert retry["totalTokens"] == 700
             assert retry["cachedInputTokens"] == 280 + d_reads
             if with_writes:
-                assert retry["cacheWriteInputTokens"] == 5
+                assert counts["thread:worker-d"]["cachedInputTokens"] == 20
+                assert retry["cacheWriteInputTokens"] == (8 if mixed else 5)

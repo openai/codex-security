@@ -19,6 +19,7 @@ TOKEN_FIELDS = {
     "total_tokens": "totalTokens",
 }
 
+_MAX_REPLAY_SUBTOTALS = 4096
 _CACHE_FIELDS = ("inputTokens", "cachedInputTokens", "cacheWriteInputTokens")
 WriteCounters = list[dict[str, Any]]
 
@@ -808,7 +809,7 @@ def _matches_snapshot_writes(deltas: list[int], missing: int) -> bool:
             if missing - remaining <= candidate < missing
         }
         # When the history is too ambiguous, fall back to the SDK receipts.
-        if len(possible) > 4096:
+        if len(possible) > _MAX_REPLAY_SUBTOTALS:
             return False
     return False
 
@@ -828,6 +829,47 @@ def _matches_worker_subtotal(
     }
     missing = subtotal["cacheWriteInputTokens"] - workers["cacheWriteInputTokens"]
     return adjusted == workers and _matches_snapshot_writes(write_deltas, missing)
+
+
+def _matches_earlier_subtotal(
+    fixed: dict[str, int],
+    reports: dict[str, _WorkerReport],
+    workers: Mapping[str, Any],
+) -> bool:
+    """Could the save precede a correction while including another worker's update?"""
+    if not any(report.before_cutoff is not None for report in reports.values()):
+        return False
+    # A worker can contribute its response, its snapshot without the late
+    # writes, or its count before the correction. Pick only one per worker.
+    possible = [(fixed, False)]
+    for key in sorted(reports):
+        report = reports[key]
+        choices = (
+            (report.counts, False),
+            (report.snapshot, False),
+            (report.before_cutoff, True),
+        )
+        seen = set()
+        following = []
+        for subtotal, corrected in possible:
+            for counts, before_cutoff in choices:
+                if counts is None:
+                    continue
+                total = subtotal.copy()
+                _add_token_usage(total, counts)
+                if any(total[field] > workers[field] for field in TOKEN_FIELDS.values()):
+                    continue
+                used = corrected or before_cutoff
+                state = (frozenset(total.items()), used)
+                if state in seen:
+                    continue
+                seen.add(state)
+                following.append((total, used))
+                if len(following) > _MAX_REPLAY_SUBTOTALS:
+                    # Too many plausible histories to overrule the SDK receipts.
+                    return True
+        possible = following
+    return any(used and total == workers for total, used in possible)
 
 
 def _legacy_receipt_clocks(
@@ -895,7 +937,6 @@ def _legacy_receipt_clocks(
         # An unchanged parent or sibling can already explain the saved
         # time. Do not copy it to a worker with an earlier matching report.
         date_earlier_match = False
-        keep_split = False
         if native_time:
             at_saved_time = {
                 key: event.counts
@@ -917,21 +958,51 @@ def _legacy_receipt_clocks(
                 at_saved_time.get(f"thread:{thread}") == counts
                 for thread, (counts, _) in best.items()
             )
+
+        retained: RolloutEvents = {}
+        conflicts: RolloutEvents = {}
+        for thread, (counts, observed) in best.items():
+            key = f"thread:{thread}"
+            event = events.get(key)
+            if (
+                event is None
+                or event.at is None
+                or event.sdk_at is not None
+                or _timestamp_ns(event.at) >= _timestamp_ns(updated_at)
+                or _token_quality(event.counts) != _token_quality(counts)
+            ):
+                continue
+            if not _preserves_sdk_count(event.counts, counts):
+                # A sibling may explain the saved time, but its later repeat
+                # cannot validate a conflicting older count on this worker.
+                if native_time and observed == latest:
+                    # The worker may refine a matching count later in the
+                    # same microsecond. A lone conflicting replay has no match.
+                    match = legacy.workers[key].matches.get(_breakdown(counts))
+                    if (
+                        not date_earlier_match
+                        and match is not None
+                        and _timestamp_ns(match.isoformat()) <= _timestamp_ns(event.at)
+                    ):
+                        continue
+                    conflicts[key] = RolloutEvent(updated_at, counts)
+                    continue
+                return None
+            # When another rollout explains the saved time, filling in writes
+            # does not move this worker's earlier read to that time.
+            higher_minimum = event.counts["cacheWriteInputTokens"] > counts["cacheWriteInputTokens"]
+            if observed == latest and (date_earlier_match or (not native_time and higher_minimum)):
+                retained[key] = event.confirmed(updated_at, None)
+
+        if native_time and conflicts:
             # Compare the workers as of the save. A later correction on one
             # worker must not cancel a stale replay on another.
             replay = {**_empty_token_usage(), "threadCount": 0}
             write_deltas = []
-            # An earlier snapshot can explain a different split of the same
-            # total. Only reconstruct it when there was a correction.
-            earlier = (
-                replay.copy()
-                if any(w.saved and w.saved.before_cutoff for w in legacy.workers.values())
-                else None
-            )
-            earlier_deltas = []
-            used_correction = False
+            fixed = replay.copy()
+            reports = {}
             different_split = False
-            for thread, (counts, observed) in best.items():
+            for thread, (counts, _) in best.items():
                 key = f"thread:{thread}"
                 event = events.get(key)
                 if key == winner:
@@ -977,69 +1048,22 @@ def _legacy_receipt_clocks(
                     )
                     if delta > 0:
                         write_deltas.append(delta)
-                if earlier is not None:
-                    # Before the correction, an older conflicting rollout
-                    # could have been superseded by its receipt at the save.
-                    previous = reported
-                    if (
-                        delta > 0
-                        and saved is not None
-                        and saved.before_cutoff is not None
-                        and _breakdown(reported) != _breakdown(counts)
-                    ):
-                        previous = saved.before_cutoff
-                        used_correction = True
-                    elif (
-                        event is not None
-                        and event.at is not None
-                        and _timestamp_ns(event.at) < _timestamp_ns(updated_at)
-                        and event.sdk_at is None
-                        and observed == latest
-                        and _token_quality(reported) == _token_quality(counts)
-                        and not _preserves_sdk_count(reported, counts)
-                    ):
-                        previous = counts
-                    elif delta > 0:
-                        earlier_deltas.append(delta)
-                    _add_token_usage(earlier, previous)
-                    earlier["threadCount"] += 1
+                # Test the same SDK replacements that would be retained on retry.
+                # A refinement of a matching receipt stays in both histories.
+                if key in conflicts:
+                    _add_token_usage(fixed, counts)
+                elif delta > 0 and saved is not None:
+                    if _breakdown(reported) == _breakdown(counts):
+                        saved = replace(saved, before_cutoff=None)
+                    reports[key] = saved
+                else:
+                    _add_token_usage(fixed, reported)
+                fixed["threadCount"] += 1
             keep_split = different_split and _matches_worker_subtotal(replay, write_deltas, workers)
-            if keep_split and replay != workers and used_correction and earlier is not None:
-                keep_split = not _matches_worker_subtotal(earlier, earlier_deltas, workers)
-        retained: RolloutEvents = {}
-        for thread, (counts, observed) in best.items():
-            key = f"thread:{thread}"
-            event = events.get(key)
-            if (
-                event is None
-                or event.at is None
-                or event.sdk_at is not None
-                or _timestamp_ns(event.at) >= _timestamp_ns(updated_at)
-                or _token_quality(event.counts) != _token_quality(counts)
-            ):
-                continue
-            if not _preserves_sdk_count(event.counts, counts):
-                # A sibling may explain the saved time, but its later repeat
-                # cannot validate a conflicting older count on this worker.
-                if native_time and observed == latest:
-                    # The worker may refine a matching count later in the
-                    # same microsecond. A lone conflicting replay has no match.
-                    match = legacy.workers[key].matches.get(_breakdown(counts))
-                    if (
-                        not date_earlier_match
-                        and match is not None
-                        and _timestamp_ns(match.isoformat()) <= _timestamp_ns(event.at)
-                    ):
-                        continue
-                    if not keep_split:
-                        retained[key] = RolloutEvent(updated_at, counts)
-                    continue
-                return None
-            # When another rollout explains the saved time, filling in writes
-            # does not move this worker's earlier read to that time.
-            higher_minimum = event.counts["cacheWriteInputTokens"] > counts["cacheWriteInputTokens"]
-            if observed == latest and (date_earlier_match or (not native_time and higher_minimum)):
-                retained[key] = event.confirmed(updated_at, None)
+            if keep_split and replay != workers:
+                keep_split = not _matches_earlier_subtotal(fixed, reports, workers)
+            if not keep_split:
+                retained.update(conflicts)
         return retained
     return None
 
