@@ -5,6 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import { inspect } from "node:util";
 import type { CyberAccessProgram } from "@openai/codex-sdk";
 import { parse, stringify, TomlError } from "smol-toml";
+import { z } from "zod";
 import { ConfigurationError, errorMessage } from "./errors.js";
 
 export type JsonPrimitive = string | number | boolean | null;
@@ -386,7 +387,7 @@ export function scanApprovalPolicy(
   if (
     configured !== "untrusted" &&
     configured !== "on-failure" &&
-    !isGranularPolicy(configured)
+    !granularPolicy.safeParse(configured).success
   )
     throw new ConfigurationError(
       `Invalid ${setting}. Set approval_policy to 'never' or 'on-request' for local scans.`,
@@ -395,19 +396,15 @@ export function scanApprovalPolicy(
   return "on-request";
 }
 
-function isGranularPolicy(value: JsonValue): boolean {
-  if (!isObject(value) || Object.keys(value).length !== 1) return false;
-  const fields = value["granular"];
-  return (
-    isObject(fields) &&
-    ["sandbox_approval", "rules", "mcp_elicitations"].every(
-      (key) => typeof fields[key] === "boolean",
-    ) &&
-    ["request_permissions", "skill_approval"].every(
-      (key) => !(key in fields) || typeof fields[key] === "boolean",
-    )
-  );
-}
+const granularPolicy = z.strictObject({
+  granular: z.object({
+    sandbox_approval: z.boolean(),
+    rules: z.boolean(),
+    mcp_elicitations: z.boolean(),
+    request_permissions: z.boolean().optional(),
+    skill_approval: z.boolean().optional(),
+  }),
+});
 
 /** @internal */
 export function selectedScanProfile(

@@ -97,13 +97,8 @@ function ledger(f: Fixture): Row[] {
 }
 function expectStatus(result: ReturnType<typeof spawnSync>, expected: number) {
   const { status, signal, error, stdout, stderr } = result;
-  expect(
-    status,
-    inspect(
-      { status, signal, error, stdout, stderr },
-      { maxStringLength: 4000 },
-    ),
-  ).toBe(expected);
+  const details = { status, signal, error, stdout, stderr };
+  expect(status, inspect(details, { maxStringLength: 4000 })).toBe(expected);
 }
 afterEach(roots.cleanup);
 
