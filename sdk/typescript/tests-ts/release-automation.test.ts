@@ -2110,15 +2110,16 @@ ${verify}`,
   });
 
   test.each([
-    ["action-v0.1.1", ["0.1.2"], true],
-    ["npm-v0.1.2", ["0.1.2"], true],
-    ["action-v0.1.2", ["0.1.2"], false],
-    ["action-v0.1.10", ["0.1.2"], false],
-    ["npm-v0.1.10", ["0.1.2"], false],
-    ["action-v0.1.1", ["0.1.2", "0.1.10"], false],
+    ["action-v0.1.1", ["0.1.2"], "promote"],
+    ["action-v0.1.1", ["0.1.1"], "missing"],
+    ["npm-v0.1.2", ["0.1.2"], "promote"],
+    ["action-v0.1.2", ["0.1.2"], "skip"],
+    ["action-v0.1.10", ["0.1.2"], "skip"],
+    ["npm-v0.1.10", ["0.1.2"], "skip"],
+    ["action-v0.1.1", ["0.1.2", "0.1.10"], "skip"],
   ] as const)(
     "promotes the verified Action only when needed (Latest %s, published %j)",
-    (latestTag, registryVersions, promote) => {
+    (latestTag, registryVersions, outcome) => {
       const root = directories.create("action promotion ");
       releaseWorkspace(join(root, "automation"));
       const receipt = join(root, "requests.json");
@@ -2143,12 +2144,21 @@ ${verify}`,
         "action",
         "Promote the latest Action release",
       );
-      expect(result.status, result.stderr).toBe(0);
+      if (outcome === "missing") {
+        expect(result.status).not.toBe(0);
+        expect(result.stderr).toContain(
+          "until npm lists @openai/codex-security@0.1.2",
+        );
+      } else {
+        expect(result.status, result.stderr).toBe(0);
+      }
       const writes = existsSync(receipt)
         ? JSON.parse(readFileSync(receipt, "utf8")).writes
         : [];
       expect(writes).toEqual(
-        promote ? [{ action: "edit", latest: "--latest=true" }] : [],
+        outcome === "promote"
+          ? [{ action: "edit", latest: "--latest=true" }]
+          : [],
       );
     },
   );

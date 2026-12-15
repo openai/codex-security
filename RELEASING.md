@@ -328,7 +328,8 @@ for that exact commit:
    distribution commit SHA. The workflow leaves the previous **Latest** release
    in place while it prepares the Action. After publishing and verifying the
    Action metadata, it rechecks npm and GitHub for newer stable versions. If
-   this version is still the newest, it marks `action-vX.Y.Z` **Latest** so
+   npm lists this version and it is still the newest stable version, the workflow
+   marks `action-vX.Y.Z` **Latest** so
    Marketplace's **Use latest version** button selects the tested distribution.
    A final status job reports publication, installation smoke, Action, and
    container results.

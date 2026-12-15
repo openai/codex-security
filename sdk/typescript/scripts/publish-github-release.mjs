@@ -67,11 +67,10 @@ function latestStatus(run, base, tag, history) {
   )
     throw new Error("Unable to resolve the current Latest GitHub Release.");
   // A newer release can become Latest during pagination or notes generation.
-  if (latest) history.githubReleaseTags.push(latest.tag_name);
-  return {
-    latest: latest?.tag_name,
-    makeLatest: releaseHistory(tag, history).makeLatest,
-  };
+  const githubReleaseTags = [...history.githubReleaseTags];
+  if (latest) githubReleaseTags.push(latest.tag_name);
+  const { makeLatest } = releaseHistory(tag, { ...history, githubReleaseTags });
+  return { latest: latest?.tag_name, makeLatest };
 }
 
 export function promoteActionRelease(env, run = runCommand) {
@@ -87,6 +86,11 @@ export function promoteActionRelease(env, run = runCommand) {
     history,
   );
   if (!makeLatest || latest === tag) return;
+  if (!history.registryVersions.includes(version)) {
+    throw new Error(
+      `Cannot promote ${tag} until npm lists @openai/codex-security@${version}.`,
+    );
+  }
   output(
     run(
       "gh",

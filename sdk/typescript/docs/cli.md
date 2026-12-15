@@ -56,8 +56,10 @@ server (`cs --mcp`) on its own.
 For a project dependency, `cs update` prints the package-manager command to run
 in the declaring project. For other global installations, `cs update` prints
 the corresponding package-manager command and installation location. With npx,
-run `npx @openai/codex-security@latest` next time; for a standalone installation,
-download and extract the latest release.
+run `npx @openai/codex-security@latest` next time. For a standalone installation,
+download the CLI archive from the newest `npm-vX.Y.Z` entry in
+[GitHub Releases](https://github.com/openai/codex-security/releases).
+The **Latest** badge points to the GitHub Action.
 
 Interactive update notices use the same installation detection. Set
 `CODEX_SECURITY_NO_UPDATE_NOTICE=1` to disable these notices. The CLI also
