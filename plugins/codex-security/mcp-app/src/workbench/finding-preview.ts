@@ -1,5 +1,5 @@
 import { isDeepStrictEqual as equal } from "node:util";
-import { nonblank, mergeCauses } from "../finding-evidence";
+import { codeCatalogs, nonblank, mergeCauses } from "../finding-evidence";
 import { parseJsonNumbers } from "../helpers/json";
 import { isRecord } from "../record";
 
@@ -114,10 +114,9 @@ function bound(value: unknown, budget: number, depth = 4, top = true): unknown {
   return Object.fromEntries(entries);
 }
 
-function* evidenceRows(catalogs: unknown[]) {
+function* evidenceRows(catalogs: unknown[][]) {
   const seen = new Set<string>();
   for (const catalog of catalogs) {
-    if (!Array.isArray(catalog)) continue;
     for (const item of catalog) {
       if (
         !isRecord(item) ||
@@ -148,11 +147,11 @@ function* evidenceRows(catalogs: unknown[]) {
 
 function reserveEvidence(fields: Fields) {
   const key = "codeEvidence" in fields ? "codeEvidence" : "code_evidence";
-  const catalogs = [fields.codeEvidence, fields.code_evidence];
+  const catalogs = codeCatalogs(fields);
   if (key === "codeEvidence") delete fields.code_evidence;
   const more = evidenceRows(catalogs);
   const rows: Fields[] = [];
-  if (catalogs.some(Array.isArray)) {
+  if (catalogs.length) {
     while (rows.length < reservedRows) {
       const item = more.next();
       if (item.done) break;
