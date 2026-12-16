@@ -87,14 +87,17 @@ export function diffPaths(git: string, root: string, diff: Diff) {
   const current = changes(git, root, [diff.base]);
   if (!staged || !current) return;
   // A staged deletion can be undone. Keep removals from the worktree view.
-  const files = new Map([
+  const changesByPath = new Map([
     ...staged.filter(([, status]) => status !== "D"),
     ...current,
   ]);
+  // A deletion and an untracked replacement can share a name. Filter them
+  // independently so skipping a symlink cannot erase the deleted file.
+  const files = [...changesByPath];
   const untracked = untrackedNames(git, root);
   if (!untracked) return;
-  for (const name of untracked) files.set(name.replace(/\/$/u, ""), "A");
-  const selected: string[] = [];
+  for (const name of untracked) files.push([name.replace(/\/$/u, ""), "A"]);
+  const selected = new Set<string>();
   for (const [name, status] of files) {
     if (name.split("/").some((part) => part === ".git" || part === ".svn"))
       continue;
@@ -108,16 +111,16 @@ export function diffPaths(git: string, root: string, diff: Diff) {
       // using its own index and exclusions, including any nested repositories.
       if (entry.isDirectory() && status === "A") {
         for (const child of gitSelection(git, file).names)
-          files.set(name + "/" + child, "A");
+          files.push([name + "/" + child, "A"]);
         continue;
       }
       if (!entry.isFile()) continue;
     }
-    selected.push(name);
+    selected.add(name);
   }
   // Sort path components individually so a directory precedes a sibling
   // with the same prefix even if the next character sorts before '/'.
-  return selected.sort((a, b) =>
+  return [...selected].sort((a, b) =>
     compareCodePoints(a.replaceAll("/", "\0"), b.replaceAll("/", "\0")),
   );
 }
