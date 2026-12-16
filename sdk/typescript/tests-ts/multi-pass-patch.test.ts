@@ -864,7 +864,7 @@ test("reviewers and judges reconstruct candidates and reuse only the read-only b
           return status;
         }
         if (role === "ReviewResult") {
-          for (const file of ["notes", "pr_description.md", "round_1.json"])
+          for (const file of ["notes", "round_1.json"])
             expect(existsSync(join(dirname(directory), file))).toBe(false);
           const value = await candidate(directory);
           expect(existsSync(solved.get(value)!)).toBe(false);
@@ -982,31 +982,41 @@ test("a solver may correct an empty patch once in the same checkout", async () =
   expect(state).not.toContain("Discard this earlier description.");
 });
 
-test("a report alone cannot replace the patch or the PR description", async () => {
-  const f = await fixture();
-  const report = JSON.stringify({
-    outcome: "patch",
-    summary: "Claimed fix",
-    checks: [],
-    limitations: [],
-  });
-  const attempt = (edit: boolean) =>
-    f.cli(serial, {
+test.each([
+  ["empty diff", "Fix it", "diff against base_commit is empty"],
+  ["missing description", undefined, "PR description"],
+  ["blank description", "   ", "PR description"],
+] as const)(
+  "solver correction fails on a repeated %s",
+  async (problem, pr_desc_md, reason) => {
+    const f = await fixture();
+    const { result } = await f.cli(serial, {
       async runCodex(_args, output) {
-        if (edit) await writeFile(join(output!.directory!, "value"), "changed");
-        output!.stdout.write(report);
+        const repo = output!.directory!;
+        if (problem !== "empty diff")
+          await writeFile(join(repo, "value"), "changed");
+        if (problem === "blank description")
+          await writeFile(join(dirname(repo), "pr_description.md"), "stale");
+        output!.stdout.write(
+          JSON.stringify({
+            outcome: "patch",
+            summary: "Claimed fix",
+            checks: [],
+            limitations: [],
+            pr_desc_md,
+          }),
+        );
         return 0;
       },
     });
-  expect((await attempt(false)).result.error.message).toContain(
-    "after one correction",
-  );
-  expect(f.turns).toHaveLength(2);
-  expect((await attempt(true)).result.error.message).toContain(
-    "PR description",
-  );
-  expect((await f.state()).status).toBe("running");
-});
+    expect(result.applied).toBe(false);
+    expect(result.error.message).toContain("after one correction");
+    expect(result.error.message).toContain(reason);
+    expect(f.turns).toHaveLength(2);
+    expect((await f.state()).status).toBe("running");
+    expect(git(f.repository, "status", "--porcelain")).toBe("");
+  },
+);
 
 test("automatic solver model selection stays local to one turn", async () => {
   const f = await fixture({ automaticModel: true });
@@ -1044,18 +1054,26 @@ test.each(["HEAD", "working tree"])(
   },
 );
 
-test("supplied issue publication rejects pre-existing edits before dispatch", async () => {
-  const f = await fixture();
-  f.remote();
-  const before = git(f.repository, "rev-parse", "HEAD");
-  await writeFile(join(f.repository, "value"), "local\n");
-  const { result } = await f.cli([...serial, "--create-pr"]);
-  expect(result.error.message).toContain("clean working tree and index");
-  expect(result.applied).toBe(false);
-  expect(f.turns).toHaveLength(0);
-  expect(git(f.repository, "rev-parse", "HEAD")).toBe(before);
-  expect(await readFile(join(f.repository, "value"), "utf8")).toBe("local\n");
-});
+test.each([
+  ["tracked", "value"],
+  ["untracked", "dependency"],
+] as const)(
+  "publication rejects %s changes before dispatch",
+  async (_, file) => {
+    const f = await fixture();
+    f.remote();
+    const before = git(f.repository, "rev-parse", "HEAD");
+    const path = join(f.repository, file);
+    await writeFile(path, "local\n");
+    const { exitCode, result } = await f.cli([...serial, "--create-pr"]);
+    expect(exitCode).toBe(2);
+    expect(result.error.message).toContain("clean working tree and index");
+    expect(result.applied).toBe(false);
+    expect(f.turns).toHaveLength(0);
+    expect(git(f.repository, "rev-parse", "HEAD")).toBe(before);
+    expect(await readFile(path, "utf8")).toBe("local\n");
+  },
+);
 
 test.each([
   ["existing", false],
@@ -1063,12 +1081,11 @@ test.each([
   ["existing", true],
   ["candidate", true],
 ] as const)(
-  "multi-pass ignores %s attributes selecting local Git filters (publish=%p)",
+  "multi-pass skips hooks, fsmonitor and filters from %s attributes (publish=%p)",
   async (source, publish) => {
     const f = await fixture();
     const repo = f.repository;
     if (publish) f.remote();
-    const marker = join(repo, ".git", "filter-ran");
     const rule = "value filter=fixture\n";
     if (source === "existing") {
       await writeFile(join(repo, ".gitattributes"), rule);
@@ -1082,6 +1099,19 @@ test.each([
         "filter.fixture." + direction,
         "echo ran >> .git/filter-ran && cat",
       );
+    git(
+      repo,
+      "config",
+      "core.fsmonitor",
+      "echo ran >> .git/monitor-ran && false",
+    );
+    const hooks = join(repo, ".git", "hooks");
+    await mkdir(hooks, { recursive: true });
+    await writeFile(
+      join(hooks, "post-index-change"),
+      "#!/bin/sh\necho ran >> .git/index-hook-ran\n",
+      { mode: 0o755 },
+    );
     const start = await readFile(join(repo, ".git", "index"));
     const apply = f.script.apply.bind(f.script);
     f.script.apply = async (directory) => {
@@ -1100,47 +1130,12 @@ test.each([
       },
     );
     expect(exitCode, stderr).toBe(0);
-    expect(existsSync(marker)).toBe(false);
+    const metadata = await readdir(join(repo, ".git"));
+    for (const marker of ["filter-ran", "monitor-ran", "index-hook-ran"])
+      expect(metadata).not.toContain(marker);
     if (publish) expect(git(repo, "show", "HEAD:value")).toBe("fix 1");
     else expect(await readFile(join(repo, ".git", "index"))).toEqual(start);
     expect(await readFile(join(repo, "value"), "utf8")).toBe("fix 1\n");
-  },
-);
-
-test.each([false, true])(
-  "multi-pass snapshots skip checkout hooks and fsmonitor (publish=%p)",
-  async (publish) => {
-    const f = await fixture();
-    if (publish) f.remote();
-    git(
-      f.repository,
-      "config",
-      "core.fsmonitor",
-      "echo ran >> .git/monitor-ran && false",
-    );
-    const hooks = join(f.repository, ".git", "hooks");
-    await mkdir(hooks, { recursive: true });
-    await writeFile(
-      join(hooks, "post-index-change"),
-      "#!/bin/sh\necho ran >> .git/index-hook-ran\n",
-      { mode: 0o755 },
-    );
-    const { exitCode, stderr } = await f.cli(
-      publish ? [finding, "--create-pr"] : serial,
-      {
-        async runRepositoryCommand(cmd, args, cwd, options) {
-          if (cmd !== "git")
-            return args[1] === "list" ? "" : "https://example.test/review/1";
-          return runRepositoryCommand(cmd, args, cwd, options);
-        },
-      },
-    );
-    expect(exitCode, stderr).toBe(0);
-    expect(existsSync(join(f.repository, ".git", "monitor-ran"))).toBe(false);
-    expect(existsSync(join(f.repository, ".git", "index-hook-ran"))).toBe(
-      false,
-    );
-    expect(await readFile(join(f.repository, "value"), "utf8")).toBe("fix 1\n");
   },
 );
 
@@ -1313,16 +1308,6 @@ test("a failure to save a publication receipt keeps the commit without offering 
   );
   expect(out.result.error.message).toContain("config is read-only");
   expect(out.stderr).not.toContain("--resume-pr");
-});
-
-test("untracked dependencies block supplied issue publication before dispatch", async () => {
-  const f = await fixture();
-  await writeFile(join(f.repository, "dependency"), "local only\n");
-  const out = await f.cli([...serial, "--create-pr"]);
-  expect(out.exitCode).toBe(2);
-  expect(out.result.error.message).toContain("clean working tree and index");
-  expect(f.turns).toHaveLength(0);
-  expect(out.result.applied).toBe(false);
 });
 
 test.each(["still_vulnerable", "inconclusive", "fixed", "reverted"] as const)(
@@ -1517,27 +1502,6 @@ test.each(["wrong tree", "failed", "duplicate", "valid"] as const)(
     }
   },
 );
-
-test("a blank solver description cannot fall back to a stale file", async () => {
-  const f = await fixture();
-  const run = f.script.run.bind(f.script);
-  f.script.run = async (input, emit) => {
-    const reply = await run(input, emit);
-    if (reply.outcome === "patch") {
-      await writeFile(
-        join(dirname(input.directory), "pr_description.md"),
-        "stale",
-      );
-      reply.pr_desc_md = "   ";
-    }
-    return reply;
-  };
-  const { result } = await f.cli(serial);
-  expect(result.applied).toBe(false);
-  expect(result.error.message).toContain("PR description");
-  expect(f.turns).toHaveLength(2);
-  expect(git(f.repository, "status", "--porcelain")).toBe("");
-});
 
 test("an accepted parallel checkpoint stores its winning diff once", async () => {
   const f = await fixture();

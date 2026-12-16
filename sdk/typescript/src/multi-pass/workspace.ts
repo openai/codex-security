@@ -1,12 +1,11 @@
 import { execFile as execFileCallback } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
-import { type BigIntStats, constants, createReadStream } from "node:fs";
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
 import {
   cp,
   lstat,
   mkdir,
   mkdtemp,
-  open,
   readdir,
   readFile,
   readlink,
@@ -34,76 +33,22 @@ export interface WorkspaceSource {
   commit: string;
   root: string;
   snapshotObjects?: string;
-  alternates?: () => Promise<string>;
   submodules?: SubmoduleSnapshot;
-  pool?: Record<string, RetainedWorkspace>;
-  retained?: RetainedWorkspace;
+  cache?: { alternates?: Promise<string>; baseline?: JudgeBaseline };
   git: string;
   environment: NodeJS.ProcessEnv;
   signal: AbortSignal;
 }
 
-export interface RetainedWorkspace {
+interface JudgeBaseline {
   directory: string;
-  snapshots: Record<string, { tree: string; submodules: string }>;
-  ready?: "baseline";
-}
-
-// A role gets a fresh parent directory. Only a read-only judge baseline can
-// move to another role; solver checkouts stay separate from reviewed candidates.
-export function roleWorkspaces(source: WorkspaceSource) {
-  const pool: Record<string, RetainedWorkspace> = {};
-  // All copies of a pinned finding borrow the same immutable objects.
-  let paths: Promise<string> | undefined;
-  const alternates = () => (paths ??= gitAlternates(source));
-  return (key: string) => {
-    if (!pool[key]) {
-      const directory = join(source.root, "work-" + randomUUID());
-      pool[key] = { directory, snapshots: {} };
-    }
-    return { ...source, alternates, pool, retained: pool[key] };
-  };
+  tree: string;
+  submodules: string;
 }
 
 export class CandidateExportError extends CodexSecurityError {}
 
 const execFile = promisify(execFileCallback);
-
-// A solver can still replace its output between selection and open. Read only
-// through the handle whose identity matches the selected regular file.
-export async function readSelectedFile(
-  path: string,
-  selected: BigIntStats,
-  label: string,
-) {
-  const handle = await open(
-    path,
-    constants.O_RDONLY |
-      (constants.O_NOFOLLOW ?? 0) |
-      (constants.O_NONBLOCK ?? 0),
-  );
-  try {
-    const opened = await handle.stat({ bigint: true });
-    // Windows can report different volume serial widths for a path and a handle.
-    const current =
-      process.platform === "win32"
-        ? await lstat(path, { bigint: true })
-        : opened;
-    if (
-      !opened.isFile() ||
-      !current.isFile() ||
-      selected.ino !== opened.ino ||
-      selected.dev !== current.dev ||
-      selected.ino !== current.ino
-    )
-      throw new CodexSecurityError(
-        `The selected ${label} changed while opening it.`,
-      );
-    return await handle.readFile("utf8");
-  } finally {
-    await handle.close();
-  }
-}
 
 // Keep the caller's index, hooks, filters and Git configuration out of role checkouts.
 function localGit(source: WorkspaceSource, cwd: string, metadata?: string) {
@@ -343,32 +288,26 @@ async function checkDirectories(directory: string) {
 
 // Only completed judge baselines are reusable. Rebuild a missing or changed
 // checkout from the pinned source, including on checkpoint resume.
-async function reuse(
-  source: WorkspaceSource,
-  directory: string,
-  patch: string | undefined,
-  key: NonNullable<RetainedWorkspace["ready"]>,
-) {
-  const previous = Object.values(source.pool ?? {}).find(
-    (work) => work.ready === key,
-  );
-  if (previous) {
-    delete previous.ready;
+async function judgeBaseline(source: WorkspaceSource, directory: string) {
+  const { cache } = source;
+  if (cache?.baseline) {
+    const previous = cache.baseline;
+    delete cache.baseline;
     try {
-      return await checkout(source, directory, patch, { previous });
+      return await checkout(source, directory, undefined, { previous });
     } catch {
       source.signal.throwIfAborted();
       await rm(directory, { recursive: true, force: true });
     }
   }
-  return checkout(source, directory, patch);
+  return checkout(source, directory);
 }
 
 async function checkout(
   source: WorkspaceSource,
   directory: string,
   patch?: string,
-  { previous, solver }: { previous?: RetainedWorkspace; solver?: boolean } = {},
+  { previous, solver }: { previous?: JudgeBaseline; solver?: boolean } = {},
 ) {
   const { commit } = source;
   if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(commit))
@@ -376,8 +315,6 @@ async function checkout(
   const repo = join(directory, "repo");
   const git = localGit(source, repo);
   const patchPath = join(directory, "candidate.patch");
-  const snapshots = source.retained?.snapshots;
-  const moved = previous?.snapshots[previous.directory];
   const index = join(repo, ".git/index");
   let baseIndex: { bytes: Buffer; mtime: Date } | undefined;
 
@@ -386,7 +323,8 @@ async function checkout(
     metadata = join(worktree, ".git"),
   ) {
     const command = localGit(source, worktree, metadata);
-    const alternates = await (source.alternates?.() ?? gitAlternates(source));
+    const cache = source.cache ?? {};
+    const alternates = await (cache.alternates ??= gitAlternates(source));
     // Borrow immutable Git objects only. Refs, index and working files are private.
     await command(
       "init",
@@ -418,23 +356,22 @@ async function checkout(
     source,
     repo,
     git,
-    moved?.submodules,
+    previous?.submodules,
     patch !== undefined,
   );
   if (patch !== undefined) {
     validatePatch(patch);
     await writeFile(patchPath, patch);
-    if (!previous)
-      await git(
-        "apply",
-        "--binary",
-        "--index",
-        "--whitespace=nowarn",
-        "--",
-        patchPath,
-      );
+    await git(
+      "apply",
+      "--binary",
+      "--index",
+      "--whitespace=nowarn",
+      "--",
+      patchPath,
+    );
   }
-  const tree = moved?.tree ?? (await git("write-tree")).trim();
+  const tree = previous?.tree ?? (await git("write-tree")).trim();
   async function verify(phase: "before" | "after") {
     await checkDirectories(directory);
     if ((await git("rev-parse", "HEAD")).trim() !== commit)
@@ -451,8 +388,7 @@ async function checkout(
       throw new CodexSecurityError(
         "Working files differ from the reviewed patch.",
       );
-    // A role may leave ignored test output. Never hand it to another role:
-    // reuse() rebuilds the checkout if the incoming check fails.
+    // Ignored test output is allowed only until the next checkout.
     const exclusions = phase === "before" ? [] : ["--exclude-standard"];
     if (await git("ls-files", "--others", ...exclusions, "-z"))
       throw new CodexSecurityError(
@@ -461,8 +397,6 @@ async function checkout(
     await submodules.verify();
   }
   if (patch !== undefined || previous) await verify("before");
-  if (snapshots)
-    snapshots[directory] = { tree, submodules: submodules.original };
   const identity = await lstat(repo, { bigint: true });
   async function capturePatch() {
     await checkDirectories(directory);
@@ -512,6 +446,7 @@ async function checkout(
     repo,
     git,
     tree,
+    submodules: submodules.original,
     patchPath,
     verify,
     capturePatch,
@@ -523,12 +458,12 @@ async function temporary<T>(
   run: (dir: string) => Promise<T>,
 ) {
   source.signal.throwIfAborted();
-  if (source.retained) return run(source.retained.directory);
   const path = await mkdtemp(join(source.root, "patch-"));
   try {
     return await run(path);
   } finally {
-    await rm(path, { recursive: true, force: true });
+    if (path !== source.cache?.baseline?.directory)
+      await rm(path, { recursive: true, force: true });
   }
 }
 
@@ -542,9 +477,6 @@ export async function withCheckout<T>(
   ) => Promise<T>,
   role: "solver" | "reviewer" = patch === undefined ? "solver" : "reviewer",
 ) {
-  // Capture and the single correction share a checkout. The judge always
-  // reconstructs proposals from their diffs, so only its baseline is reusable.
-  source = { ...source, retained: undefined };
   return temporary(source, async (dir) => {
     const workspace = await checkout(source, dir, patch, {
       solver: role === "solver",
@@ -581,7 +513,7 @@ export async function withJudge<T>(
       "Expected candidates with four-hex patch IDs.",
     );
   return temporary(source, async (directory) => {
-    const base = await reuse(source, directory, undefined, "baseline");
+    const base = await judgeBaseline(source, directory);
     const checks = [base.verify];
     const entries: Record<string, JudgeWorkspace> = {};
     for (const [id, patch] of Object.entries(patches)) {
@@ -618,14 +550,17 @@ export async function withJudge<T>(
         "git --no-pager --no-replace-objects -C repo show --no-ext-diff --no-textconv --no-color --no-patch --format=MULTI_PASS_PATCH_TREE%x20base%x20%T HEAD --",
     });
     for (const check of checks) await check("after");
-    if (source.retained) {
-      source.retained.ready = "baseline";
-      // Only the baseline survives the decision.
+    if (source.cache) {
       for (const id of ids)
         await rm(join(directory, "patch-" + id), {
           recursive: true,
           force: true,
         });
+      source.cache.baseline = {
+        directory,
+        tree: base.tree,
+        submodules: base.submodules,
+      };
     }
     return result;
   });

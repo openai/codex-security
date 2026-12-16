@@ -59,6 +59,8 @@ export function createBackend(
   finding: string,
   run: RunPatchTurn,
 ): Backend {
+  // Only immutable object paths and a verified judge baseline span turns.
+  const workspace = { ...source, cache: {} };
   const input = { finding, base_commit: source.commit };
   function turn(
     signal: AbortSignal,
@@ -86,7 +88,7 @@ export function createBackend(
         ? initialSolverReportSchema
         : solverReportSchema;
       return withCheckout(
-        { ...source, signal },
+        { ...workspace, signal },
         previous?.output.patch,
         async (repo, capturePatch) => {
           const context = {
@@ -168,7 +170,7 @@ export function createBackend(
     },
     review(role, candidate, signal) {
       return withCheckout(
-        { ...source, signal },
+        { ...workspace, signal },
         candidate.output.patch,
         async (repo) => {
           const context = {
@@ -199,7 +201,7 @@ export function createBackend(
         ]),
       );
       return withJudge(
-        { ...source, signal },
+        { ...workspace, signal },
         patches,
         async (directory, entries, baseline) => {
           const inspections = new Map<string, typeof baseline>(

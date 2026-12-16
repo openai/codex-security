@@ -12,7 +12,6 @@ import type { MultiPassPatchResult } from "./contracts.js";
 import { createBackend } from "./workers.js";
 import {
   fingerprintSubmodules,
-  roleWorkspaces,
   withCheckout,
   snapshotSubmodules,
   type SubmoduleSnapshot,
@@ -281,7 +280,7 @@ export async function runMultiPassWorker(
   let root: string | undefined;
   try {
     root = await host.openRoot();
-    const workspaceFor = roleWorkspaces({
+    const workspace = {
       repository,
       commit,
       root,
@@ -290,7 +289,7 @@ export async function runMultiPassWorker(
       git: host.git,
       environment: host.environment,
       signal,
-    });
+    };
     return await runController(
       {
         checkpoint,
@@ -301,7 +300,7 @@ export async function runMultiPassWorker(
         signal,
         onProgress: input.onProgress,
       },
-      (key) => createBackend(workspaceFor(key), finding, run),
+      createBackend(workspace, finding, run),
     );
   } finally {
     release();

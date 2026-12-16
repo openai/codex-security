@@ -365,10 +365,8 @@ function verifyCheckpoint(state: RunState, input: RunInput, used: Set<string>) {
 /** One caller holds the checkpoint lock until all workers and writes have drained. */
 export async function runController(
   input: RunInput,
-  backend: Backend | ((key: string) => Backend),
+  backend: Backend,
 ): Promise<MultiPassPatchResult> {
-  const task = (key: string) =>
-    typeof backend === "function" ? backend(key) : backend;
   // An explicit count, even one, selects the parallel first-round policy.
   const serial = input.candidates === undefined;
   const { candidates = 1, maxRounds, fingerprint } = input;
@@ -477,22 +475,17 @@ export async function runController(
     signal.throwIfAborted();
     const attempts = reviewed(record);
     progress(record, reassess ? "reassessing" : "judging");
-    const response = await task(
-      `${record.round}-${reassess ? "reassess" : "judge"}`,
-    ).rank(
+    const reports = fixedReports(record);
+    const response = await backend.rank(
       attempts,
       history,
       reassess,
       signal,
       record.round,
-      fixedReports(record),
+      reports,
     );
     signal.throwIfAborted();
-    return validateDecision(
-      response,
-      attempts,
-      fixedReports(record).length > 0,
-    );
+    return validateDecision(response, attempts, reports.length > 0);
   }
 
   async function repair(record: Round) {
@@ -506,11 +499,10 @@ export async function runController(
         : undefined;
     const targets = record.attempts;
     await parallel(
-      targets.map(async (target, slot) => {
-        const key = `${record.round}-${slot}`;
+      targets.map(async (target) => {
         if (!target.candidate && !target.already_fixed) {
           signal.throwIfAborted();
-          const solved = await task(`${key}-solver`).solve(
+          const solved = await backend.solve(
             history,
             previous,
             signal,
@@ -537,7 +529,7 @@ export async function runController(
             if (target.reviews[role]) return;
             signal.throwIfAborted();
             target.reviews[role] = reviewSchema.parse(
-              await task(`${key}-${role}`).review(role, candidate, signal),
+              await backend.review(role, candidate, signal),
             );
             progress(record);
             await save();

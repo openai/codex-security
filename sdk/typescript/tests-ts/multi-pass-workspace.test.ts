@@ -13,8 +13,6 @@ import {
 import { dirname, join, sep } from "node:path";
 import {
   CandidateExportError,
-  readSelectedFile,
-  roleWorkspaces,
   snapshotSubmodules,
   type WorkspaceSource,
   withCheckout,
@@ -140,9 +138,8 @@ test("patch capture ignores solver Git filters and index changes", async () => {
   const source = await fixture();
   const config = join(source.root, "empty.gitconfig");
   source.environment["GIT_CONFIG_GLOBAL"] = config;
-  const workspace = roleWorkspaces(source);
   const patch = await withCheckout(
-    workspace("solver"),
+    source,
     undefined,
     async (repo, capturePatch) => {
       await writeFile(join(repo, "target.txt"), "staged\n");
@@ -156,7 +153,7 @@ test("patch capture ignores solver Git filters and index changes", async () => {
       return capturePatch();
     },
   );
-  await withCheckout(workspace("review"), patch, async (repo) => {
+  await withCheckout(source, patch, async (repo) => {
     expect(git(repo, "show", ":target.txt")).toBe("final");
     expect(git(repo, "show", ":new.txt")).toBe("added");
   });
@@ -250,29 +247,10 @@ test("patch capture does not follow a worktree replaced after its index is prepa
   expect(patch).toContain("+changed\n");
 });
 
-test("a finding file cannot be swapped after selection", async () => {
-  const root = await temporaryDirectory();
-  const path = join(root, "finding.md");
-  const original = join(root, "original");
-  await writeFile(path, "proposal");
-  const selected = await filesystem.lstat(path, { bigint: true });
-  await rename(path, original);
-  await writeFile(path, "replacement");
-  await expect(readSelectedFile(path, selected, "finding")).rejects.toThrow(
-    "changed while opening",
-  );
-  if (process.platform !== "win32") {
-    await unlink(path);
-    // Even a link to the selected inode must not be followed.
-    await symlink(original, path);
-    await expect(readSelectedFile(path, selected, "finding")).rejects.toThrow();
-  }
-});
-
 test("overlapping reviews isolate build output and temporary tracked edits", async () => {
-  const workspace = roleWorkspaces(await fixture());
+  const source = await fixture();
   const patch = await withCheckout(
-    workspace("solver"),
+    source,
     undefined,
     async (repo, capturePatch) => {
       await writeFile(join(repo, ".gitignore"), "*.log\n");
@@ -280,12 +258,11 @@ test("overlapping reviews isolate build output and temporary tracked edits", asy
       return capturePatch();
     },
   );
-  const review = workspace("reviews");
-  await withCheckout(review, patch, async (first, _, tree) => {
+  await withCheckout(source, patch, async (first, _, tree) => {
     await writeFile(join(first, "build.log"), "running\n");
     await writeFile(join(first, "target.txt"), "temporary\n");
     // Finish another review while the first review's test is still running.
-    await withCheckout(review, patch, async (second, _, otherTree) => {
+    await withCheckout(source, patch, async (second, _, otherTree) => {
       expect(otherTree).toBe(tree);
       expect(await readFile(join(second, "target.txt"), "utf8")).toBe(
         "candidate\n",
@@ -294,7 +271,7 @@ test("overlapping reviews isolate build output and temporary tracked edits", asy
     });
     await writeFile(join(first, "target.txt"), "candidate\n");
   });
-  await withJudge(workspace("judge"), { abcd: patch }, async (_, entries) => {
+  await withJudge(source, { abcd: patch }, async (_, entries) => {
     expect(existsSync(join(entries["abcd"]!.path, "build.log"))).toBe(false);
   });
 });
@@ -305,14 +282,14 @@ test("ignored judge build outputs cannot reach the next round", async () => {
   git(source.repository, "add", ".gitignore");
   git(source.repository, "commit", "-qm", "ignore test logs");
   source.commit = git(source.repository, "rev-parse", "HEAD");
-  const workspace = roleWorkspaces(source);
-  const patches = { abcd: await proposal(workspace("solver")) };
-  await withJudge(workspace("first"), patches, async (directory, entries) => {
+  source.cache = {};
+  const patches = { abcd: await proposal(source) };
+  await withJudge(source, patches, async (directory, entries) => {
     await writeFile(join(directory, "repo", "test.log"), "baseline");
     await writeFile(join(entries["abcd"]!.path, "test.log"), "candidate");
   });
   await expect(
-    withJudge(workspace("second"), patches, async (directory, entries) => {
+    withJudge(source, patches, async (directory, entries) => {
       expect(existsSync(join(directory, "repo", "test.log"))).toBe(false);
       expect(existsSync(join(entries["abcd"]!.path, "test.log"))).toBe(false);
       await writeFile(join(entries["abcd"]!.path, "extra.txt"), "unexpected");
@@ -430,28 +407,23 @@ test("reconstructed candidates preserve submodule checks and separate copies of 
   const dependency = join(source.repository, "dependency");
   await mkdir(dependency);
   await writeFile(join(dependency, "source.txt"), "dependency\n");
-  const workspace = roleWorkspaces(source);
-  const patch = await proposal(workspace("solver"));
-  await withCheckout(workspace("review"), patch, async (repo) => {
+  const patch = await proposal(source);
+  await withCheckout(source, patch, async (repo) => {
     expect(await readFile(join(repo, "dependency", "source.txt"), "utf8")).toBe(
       "dependency\n",
     );
   });
   await expect(
-    withJudge(
-      workspace("judge"),
-      { abcd: patch, "1000": patch },
-      async (_, entries) => {
-        const a = entries["abcd"]!;
-        const b = entries["1000"]!;
-        expect(a.path).not.toBe(b.path);
-        expect(a.tree).toBe(b.tree);
-        await writeFile(join(a.path, "dependency", "source.txt"), "changed\n");
-        expect(
-          await readFile(join(b.path, "dependency", "source.txt"), "utf8"),
-        ).toBe("dependency\n");
-      },
-    ),
+    withJudge(source, { abcd: patch, "1000": patch }, async (_, entries) => {
+      const a = entries["abcd"]!;
+      const b = entries["1000"]!;
+      expect(a.path).not.toBe(b.path);
+      expect(a.tree).toBe(b.tree);
+      await writeFile(join(a.path, "dependency", "source.txt"), "changed\n");
+      expect(
+        await readFile(join(b.path, "dependency", "source.txt"), "utf8"),
+      ).toBe("dependency\n");
+    }),
   ).rejects.toThrow("Submodule contents changed");
 });
 

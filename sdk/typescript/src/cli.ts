@@ -1372,11 +1372,7 @@ function findingProgress(
       .trim();
     const lines: string[] = [];
     if (text)
-      lines.push(
-        "",
-        paint("Summary", 1),
-        ...wrapActivity("  ", text, width),
-      );
+      lines.push("", paint("Summary", 1), ...wrapActivity("  ", text, width));
     const notes = limitations.flatMap((note) =>
       wrapActivity("  • ", note.trim(), width),
     );
