@@ -471,13 +471,21 @@ test("do not copy a linked submodule from another directory", async () => {
 
 test("do not export nested Git checkouts as source changes", async () => {
   const source = await fixture();
-  await expect(
-    withCheckout(source, undefined, async (repo, capturePatch) => {
+  const capture = withCheckout(
+    source,
+    undefined,
+    async (repo, capturePatch) => {
       const nested = join(repo, "nested");
       await mkdir(nested);
       git(nested, "init", "-q");
       git(nested, "commit", "--allow-empty", "-qm", "nested");
       await capturePatch();
-    }),
-  ).rejects.toThrow(CandidateExportError);
+    },
+  );
+  await expect(capture).rejects.toThrow(CandidateExportError);
+  await expect(capture).rejects.toThrow(
+    "cannot export nested Git repositories",
+  );
+  // The error is sent to the solver for correction.
+  await expect(capture).rejects.not.toThrow("function copyDirectory(");
 });

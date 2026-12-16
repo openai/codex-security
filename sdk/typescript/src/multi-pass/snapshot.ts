@@ -1,22 +1,28 @@
-// Run in a separate process: cwd pins each source directory while its entries
-// are copied. Never traverse a multi-component path in the solver's mutable tree.
-// Keeping the program inline also works in the installed plugin's single bundle.
-export const snapshotProgram = String.raw`
-const fs = require("node:fs");
-const path = require("node:path");
-const [source, destination, device, inode] = process.argv.slice(1);
-const flags = fs.constants.O_RDONLY |
-  (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0);
-const stat = name => fs.lstatSync(name, { bigint: true });
-const same = (a, b) => a.dev === b.dev && a.ino === b.ino && a.ino !== 0n;
+// Changing cwd pins the directory being read. Run in a separate process so
+// concurrent solvers never change each other's working directory.
+import fs, { type BigIntStats } from "node:fs";
+import { join } from "node:path";
+
+type Identity = Pick<BigIntStats, "dev" | "ino">;
+
+const flags =
+  fs.constants.O_RDONLY |
+  (fs.constants.O_NOFOLLOW || 0) |
+  (fs.constants.O_NONBLOCK || 0);
+const stat = (name: string) => fs.lstatSync(name, { bigint: true });
+const same = (a: Identity, b: Identity) =>
+  a.dev === b.dev && a.ino === b.ino && a.ino !== 0n;
+
 function changed() {
   throw new Error("Candidate checkout changed while taking its snapshot.");
 }
-function directory(expected) {
+
+function checkDirectory(expected: Identity) {
   const current = stat(".");
   if (!current.isDirectory() || !same(current, expected)) changed();
 }
-function copyFile(name, output, selected) {
+
+function copyFile(name: string, output: string, selected: BigIntStats) {
   const input = fs.openSync(name, flags);
   try {
     const opened = fs.fstatSync(input, { bigint: true });
@@ -24,7 +30,8 @@ function copyFile(name, output, selected) {
     if (!same(opened, selected)) {
       // Windows can number the device differently for a path and a handle.
       // Match a second checked handle, as well as the selected path identity.
-      if (process.platform !== "win32" || !same(stat(name), selected)) changed();
+      if (process.platform !== "win32" || !same(stat(name), selected))
+        changed();
       const reference = fs.openSync(name, flags);
       try {
         if (!same(opened, fs.fstatSync(reference, { bigint: true }))) changed();
@@ -49,13 +56,19 @@ function copyFile(name, output, selected) {
     fs.closeSync(input);
   }
 }
-function copyDirectory(name, output, selected, root = false) {
+
+function copyDirectory(
+  name: string,
+  output: string,
+  selected: Identity,
+  root = false,
+) {
   const parent = process.cwd();
   const parentIdentity = stat(".");
   process.chdir(name);
   // A rename or link replacement cannot redirect reads: cwd is now pinned,
   // and we check its identity before reading any children.
-  directory(selected);
+  checkDirectory(selected);
   fs.mkdirSync(output, { mode: 0o700 });
   for (const child of fs.readdirSync(".")) {
     if (child.toLowerCase() === ".git") {
@@ -63,15 +76,24 @@ function copyDirectory(name, output, selected, root = false) {
       throw new Error("The patch cannot export nested Git repositories.");
     }
     const entry = stat(child);
-    const target = path.join(output, child);
+    const target = join(output, child);
     if (entry.isDirectory()) copyDirectory(child, target, entry);
-    else if (entry.isSymbolicLink()) fs.symlinkSync(fs.readlinkSync(child), target);
+    else if (entry.isSymbolicLink())
+      fs.symlinkSync(fs.readlinkSync(child), target);
     else if (entry.isFile()) copyFile(child, target, entry);
     else throw new Error("Unsupported candidate file: " + child);
   }
   fs.chmodSync(output, Number(stat(".").mode & 0o777n));
   process.chdir(parent);
-  directory(parentIdentity);
+  checkDirectory(parentIdentity);
 }
-copyDirectory(source, destination, { dev: BigInt(device), ino: BigInt(inode) }, true);
-`;
+
+const [source, destination, device, inode] = process.argv.slice(2);
+if (!source || !destination || !device || !inode)
+  throw new Error("Missing snapshot paths or source directory identity.");
+copyDirectory(
+  source,
+  destination,
+  { dev: BigInt(device), ino: BigInt(inode) },
+  true,
+);

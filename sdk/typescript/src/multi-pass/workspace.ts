@@ -15,14 +15,19 @@ import {
   utimes,
   writeFile,
 } from "node:fs/promises";
-import { basename, join, relative } from "node:path";
+import { basename, extname, join, relative } from "node:path";
 import { promisify } from "node:util";
 import { localToolEnvironment } from "../codex-sdk-environment.js";
 import { safeRelativePath } from "../contract-values.js";
 import { CodexSecurityError } from "../errors.js";
 import { executablePathForSpawn } from "../executable-path.js";
 import { nullIfMissingFile } from "../targets.js";
-import { snapshotProgram } from "./snapshot.js";
+
+// The worker ships beside this module in source, the SDK and the bundled plugin.
+const snapshotPath = join(
+  import.meta.dirname,
+  "snapshot" + extname(import.meta.filename),
+);
 
 export interface WorkspaceSource {
   repository: string;
@@ -473,8 +478,7 @@ async function checkout(
       await execFile(
         process.execPath,
         [
-          "-e",
-          snapshotProgram,
+          snapshotPath,
           repo,
           captureRepo,
           String(identity.dev),
