@@ -41,7 +41,6 @@ export interface MultiPassPatchInput {
   finding: string;
   finalizeHosted?: (
     outcome: MultiPassPatchResult,
-    root: string,
     rounds: RoundRecord[],
   ) => Promise<void>;
   onProgress?: (event: MultiPassProgress) => void;
@@ -164,7 +163,7 @@ export async function applyMultiPassWinner(
   return { ...result, before, after, submodules };
 }
 
-async function patchHost(
+export async function patchHost(
   repository: string,
   environment: NodeJS.ProcessEnv,
   signal: AbortSignal,
@@ -312,7 +311,7 @@ export async function runMultiPassWorker(
         inlinePrompt: !!input.finalizeHosted,
       }),
     );
-    await input.finalizeHosted?.(outcome, root, rounds);
+    await input.finalizeHosted?.(outcome, rounds);
     return outcome;
   } finally {
     release();

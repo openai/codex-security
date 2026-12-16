@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { writeFile } from "node:fs/promises";
+import { readdir, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import { errorMessage } from "../errors.js";
 import { workflowDigest } from "../finding-workflow.js";
@@ -21,13 +21,19 @@ import {
 } from "../scan-executor.js";
 import {
   enclosingGitWorktreeRoot,
-  gitOutput,
   repositoryRevision,
   validatedGitEnvironment,
 } from "../targets.js";
 import type { RunPatchTurn } from "./turn.js";
-import { runMultiPassWorker } from "./patch.js";
-import { fingerprintSubmodules, snapshotSubmodules } from "./workspace.js";
+import { patchHost, runMultiPassWorker } from "./patch.js";
+import { cleanupSdkDirectory } from "../runtime.js";
+import {
+  snapshotSubmodules,
+  initializeGit,
+  localGit,
+  submoduleDirectory,
+  type WorkspaceSource,
+} from "./workspace.js";
 
 class RevisionChanged extends Error {
   constructor() {
@@ -35,29 +41,104 @@ class RevisionChanged extends Error {
   }
 }
 
-const gitEnvironment = { GIT_NO_REPLACE_OBJECTS: "1" };
+// Only read the host index. Git operations that inspect or write worktree
+// bytes must not load the checkout's filters, hooks or local attributes.
+async function cleanCheckout(source: WorkspaceSource) {
+  const { repository, commit, root, signal } = source;
+  const dirty = () =>
+    new Error("Hosted multi-pass patching requires a clean checkout.");
+  const original = localGit(source, repository);
+  if (
+    await original(
+      "diff",
+      "--cached",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--name-only",
+      "-z",
+      "--no-renames",
+      "--ignore-submodules=none",
+      commit,
+      "--",
+    )
+  )
+    throw dirty();
+  const metadata = join(root, randomUUID());
+  const git = await initializeGit(source, repository, metadata);
+  await git("update-ref", "HEAD", commit);
+  await git("read-tree", commit);
+  // Never let Git run a nested status with a submodule's own configuration.
+  if (
+    await git(
+      "status",
+      "--porcelain",
+      "-z",
+      "--untracked-files=all",
+      "--ignore-submodules=dirty",
+    )
+  )
+    throw dirty();
+  const entries = await git("ls-tree", "-r", "-z", commit);
+  const submodules = await snapshotSubmodules(repository, entries, signal);
+  const index = new Set(submodules.paths.length ? entries.split("\0") : []);
+  for (const name of submodules.paths) {
+    const directory = await submoduleDirectory(repository, name);
+    if (!directory || !(await readdir(directory)).length) continue;
+    const nested = localGit(source, directory);
+    if (!/^\r?\n$/u.test(await nested("rev-parse", "--show-prefix")))
+      throw dirty();
+    const revision = (await nested("rev-parse", "--verify", "HEAD")).trim();
+    if (!index.has("160000 commit " + revision + "\t" + name)) throw dirty();
+    await cleanCheckout({ ...source, repository: directory, commit: revision });
+  }
+  await checkRevision(repository, commit, signal);
+  return { metadata, submodules };
+}
 
 async function checkCheckout(
   repository: string,
   revision: string,
   signal: AbortSignal,
+  accepted?: { patch?: string; fingerprint: string },
 ) {
-  if (
-    await gitOutput(
-      repository,
-      [
-        "status",
-        "--porcelain",
-        "-z",
-        "--untracked-files=all",
-        "--ignore-submodules=none",
-      ],
-      signal,
-      gitEnvironment,
-    )
-  )
-    throw new Error("Hosted multi-pass patching requires a clean checkout.");
   await checkRevision(repository, revision, signal);
+  const host = await patchHost(repository, process.env, signal);
+  const root = await host.openRoot();
+  try {
+    const source = {
+      repository,
+      commit: revision,
+      root,
+      git: host.git,
+      environment: host.environment,
+      signal,
+    };
+    const { metadata, submodules } = await cleanCheckout(source);
+    if (accepted && submodules.fingerprint !== accepted.fingerprint)
+      throw new Error("Submodule contents changed during multi-pass review.");
+    if (accepted?.patch !== undefined) {
+      const path = join(root, "accepted.patch");
+      await writeFile(path, accepted.patch, { flag: "wx", mode: 0o600 });
+      const apply = localGit(
+        { ...source, signal: new AbortController().signal },
+        repository,
+        metadata,
+      );
+      signal.throwIfAborted();
+      // Finish local application even if cancellation arrives while Git runs.
+      await apply(
+        "apply",
+        "--binary",
+        "--index",
+        "--whitespace=nowarn",
+        "--",
+        path,
+      );
+    }
+    return submodules;
+  } finally {
+    await cleanupSdkDirectory(root);
+  }
 }
 
 async function checkRevision(
@@ -91,17 +172,7 @@ export async function runHostedMultiPass(
     throw new Error(
       "Hosted multi-pass patching requires the Git checkout root.",
     );
-  await checkCheckout(repository, revision, signal);
-  const submodules = await snapshotSubmodules(
-    repository,
-    await gitOutput(
-      repository,
-      ["ls-tree", "-r", "-z", revision],
-      signal,
-      gitEnvironment,
-    ),
-    signal,
-  );
+  const submodules = await checkCheckout(repository, revision, signal);
   const instructions: string[] = [];
   if (input.instructions)
     instructions.push(
@@ -159,42 +230,6 @@ export async function runHostedMultiPass(
     return receipt.finalResponse ?? "";
   };
 
-  async function finalize(root: string, patch?: string) {
-    // Prepare a private index against the frozen revision. The host receives
-    // unstaged changes and retains its own index.
-    const env = { ...gitEnvironment, GIT_INDEX_FILE: join(root, "index") };
-    const path = join(root, "accepted.patch");
-    if (patch !== undefined) {
-      // A new commit can also make the private index refresh fail. Keep the
-      // revision_changed result distinct from an uncommitted worktree edit.
-      await checkRevision(repository, revision, signal);
-      await writeFile(path, patch, { flag: "wx", mode: 0o600 });
-      await gitOutput(repository, ["read-tree", revision], signal, env);
-      await gitOutput(
-        repository,
-        ["update-index", "--ignore-submodules", "--refresh"],
-        signal,
-        env,
-      );
-    }
-    if (
-      (await fingerprintSubmodules(repository, submodules.paths, {
-        signal,
-      })) !== submodules.fingerprint
-    )
-      throw new Error("Submodule contents changed during multi-pass review.");
-    await checkCheckout(repository, revision, signal);
-    if (patch === undefined) return;
-    signal.throwIfAborted();
-    // Once application starts, wait for Git to finish the edit.
-    await gitOutput(
-      repository,
-      ["apply", "--binary", "--index", "--whitespace=nowarn", "--", path],
-      undefined,
-      env,
-    );
-  }
-
   let evidence: NonNullable<HostedRemediationResult["multiPass"]>["evidence"] =
     [];
   try {
@@ -211,7 +246,7 @@ export async function runHostedMultiPass(
           STANDALONE_REMEDIATION_EVIDENCE +
           "\n\n" +
           standaloneRemediationText(input.finding.context),
-        async finalizeHosted(outcome, root, rounds) {
+        async finalizeHosted(outcome, rounds) {
           signal.throwIfAborted();
           evidence = rounds.map(({ candidate, attempts, ...decision }) => ({
             ...decision,
@@ -224,7 +259,10 @@ export async function runHostedMultiPass(
             outcome.status === "accepted"
               ? outcome.candidate.output.patch
               : undefined;
-          await finalize(root, patch);
+          await checkCheckout(repository, revision, signal, {
+            patch,
+            fingerprint: submodules.fingerprint,
+          });
         },
       },
       workflowDigest({ base, instructions, model, reasoningEffort }),

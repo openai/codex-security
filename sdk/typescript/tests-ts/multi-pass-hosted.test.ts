@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { MAX_CODEX_INPUT_CHARACTERS } from "../src/codex-prompt.js";
 import type { RemediationExecutionRequest } from "../src/index.js";
@@ -20,12 +20,28 @@ import { createApiTestFixtures } from "./support/temporary-directories.js";
 const fixtures = createApiTestFixtures("hosted patch ");
 afterEach(fixtures.cleanup);
 
-async function fixture(
-  options: { candidates?: number; allowNoPatch?: boolean } = {},
-) {
+async function fixture({
+  withSubmodule,
+  ...options
+}: {
+  withSubmodule?: boolean;
+  candidates?: number;
+  allowNoPatch?: boolean;
+} = {}) {
   const root = await fixtures.temporaryDirectory();
   const repository = join(root, "repo");
   initGitFixture(repository, { value: "base\n" });
+  if (withSubmodule) {
+    const nested = join(repository, "dependency");
+    await mkdir(nested);
+    initGitFixture(nested, { guard: "safe\n" });
+    await writeFile(
+      join(repository, ".gitmodules"),
+      '[submodule "dependency"]\n\tpath = dependency\n\turl = ./dependency.git\n',
+    );
+    git(repository, "-c", "advice.addEmbeddedRepo=false", "add", ".");
+    git(repository, "commit", "-qm", "Add local dependency");
+  }
   const revision = git(repository, "rev-parse", "HEAD");
   const params = {
     ...remediationInput({ repository, revision }),
@@ -212,6 +228,76 @@ test("hosted judgments check the base independently of unanimous solver reports"
     expect(attempt.patch_id).toBeUndefined();
   }
   expect(git(repository, "status", "--porcelain")).toBe("");
+});
+
+test("hosted patching checks initialized submodules without invoking their filters", async () => {
+  const { repository, run } = await fixture({ withSubmodule: true });
+  const nested = join(repository, "dependency");
+  await mkdir(join(nested, ".git", "info"), { recursive: true });
+  await writeFile(
+    join(nested, ".git", "info", "attributes"),
+    "guard filter=fixture\n",
+  );
+  git(
+    nested,
+    "config",
+    "filter.fixture.clean",
+    "echo ran >> .git/filter-ran && cat",
+  );
+  await writeFile(join(nested, "guard"), "changed\n");
+  const dirty = await run(() => {});
+  expect(dirty.code).toBe(2);
+  expect(dirty.messages[0].error.message).toContain("clean checkout");
+  await writeFile(join(nested, "guard"), "safe\n");
+  const script = new PatchScript();
+  const { code, messages } = await run(async ({ method, params }, send) => {
+    if (method === "execution.run") await replyWithPatch(script, params, send);
+  });
+  expect(existsSync(join(nested, ".git", "filter-ran"))).toBe(false);
+  expect(messages.at(-1).result?.multiPass?.status).toBe("accepted");
+  expect(code).toBe(0);
+});
+
+test("hosted checks and application never invoke checkout Git filters", async () => {
+  const { repository, run } = await fixture();
+  const marker = join(repository, ".git", "filter-ran");
+  await mkdir(join(repository, ".git", "info"), { recursive: true });
+  await writeFile(
+    join(repository, ".git", "info", "attributes"),
+    "value filter=fixture\n",
+  );
+  for (const direction of ["clean", "smudge"])
+    git(
+      repository,
+      "config",
+      "filter.fixture." + direction,
+      "echo ran >> .git/filter-ran && cat",
+    );
+  // Force a content check even when the file's size is unchanged.
+  await writeFile(join(repository, "value"), "base\n");
+  const originalIndex = await readFile(join(repository, ".git", "index"));
+  const script = new PatchScript();
+  const { code, messages } = await run(async ({ method, params }, send) => {
+    if (method === "execution.run") await replyWithPatch(script, params, send);
+  });
+  expect(existsSync(marker)).toBe(false);
+  expect(code).toBe(0);
+  expect(messages.at(-1).result.multiPass.status).toBe("accepted");
+  expect(await readFile(join(repository, "value"), "utf8")).toMatch(/^fix /);
+  expect(await readFile(join(repository, ".git", "index"))).toEqual(
+    originalIndex,
+  );
+});
+
+test("hosted patching rejects staged edits even if the worktree matches HEAD", async () => {
+  const { repository, run } = await fixture();
+  await writeFile(join(repository, "value"), "staged\n");
+  git(repository, "add", "value");
+  await writeFile(join(repository, "value"), "base\n");
+  const { messages, code } = await run(() => {});
+  expect(code).toBe(2);
+  expect(messages[0].error.message).toContain("clean checkout");
+  expect(git(repository, "show", ":value")).toBe("staged");
 });
 
 test("an accepted patch cannot overwrite a host checkout that moved during judging", async () => {
