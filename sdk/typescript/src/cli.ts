@@ -492,6 +492,8 @@ import {
   enclosingGitWorktreeRoot,
   enclosingGitWorktreeRoots,
   gitMarkerRoot,
+  gitOutput,
+  gitProtectionRoots,
   normalizeRepository,
   trustedGitCommand,
   type ScanTarget,
@@ -7744,7 +7746,7 @@ export async function main(
           const cwd = dependencies.currentDirectory();
           if (
             !options.outputSchema &&
-            (requiresReport || (await enclosingGitWorktreeRoot(cwd)))
+            (requiresReport || (await hasValidationCommit(cwd)))
           ) {
             const { runInvestigation } =
               await import("./exploitability/cli.js");
@@ -11202,6 +11204,25 @@ async function withPatchIndex<T>(
   }
 }
 
+async function hasValidationCommit(directory: string): Promise<boolean> {
+  const checkout = await enclosingGitWorktreeRoot(directory);
+  return checkout !== null && hasGitHead((args) => gitOutput(checkout, args));
+}
+
+async function hasGitHead(
+  run: (args: string[]) => Promise<string>,
+): Promise<boolean> {
+  try {
+    await run(["rev-parse", "--verify", "--quiet", "HEAD"]);
+    return true;
+  } catch (error) {
+    if (!isJsonObject(error) || error["code"] !== 1) throw error;
+    // An unborn symbolic HEAD has no commit. Malformed refs still fail.
+    await run(["symbolic-ref", "--quiet", "HEAD"]);
+    return false;
+  }
+}
+
 async function snapshotPatchTree(
   repository: string,
   dependencies: CliDependencies,
@@ -11213,16 +11234,7 @@ async function snapshotPatchTree(
     ":(top,glob,exclude)**/.svn/**",
   ];
   return withPatchIndex(repository, dependencies, async (run) => {
-    let hasHead = true;
-    try {
-      await run(["rev-parse", "--verify", "--quiet", "HEAD"]);
-    } catch (error) {
-      if (!isJsonObject(error) || error["code"] !== 1) throw error;
-      // An unborn symbolic HEAD has no commit; malformed refs still fail.
-      await run(["symbolic-ref", "--quiet", "HEAD"]);
-      hasHead = false;
-    }
-    if (hasHead) {
+    if (await hasGitHead(run)) {
       await run(["read-tree", "HEAD"]);
     } else {
       // Preserve tracked paths, including ignored and intent-to-add files, without
@@ -11543,10 +11555,12 @@ async function executeDependencyAgent(
   }
   const projectCodex = project?.input.codex ?? {};
   const home = scanCodexHome(dependencies.environment);
-  const profile = mergeCodexOverrides(
-    resolveCodexProfile(await readCodexHomeConfig(dependencies.environment)),
-    projectCodex,
+  const ambient = resolveCodexProfile(
+    await readCodexHomeConfig(dependencies.environment),
   );
+  // Validation loads ambient providers from its private home, outside argv.
+  if (validationAuth !== undefined) delete ambient["model_providers"];
+  const profile = mergeCodexOverrides(ambient, projectCodex);
   // Only inherit model selection. Private profile provider definitions must
   // stay out of the investigator's command-line overrides.
   const selected = selectedScanProfile(projectCodex);
@@ -11620,6 +11634,21 @@ async function executeDependencyAgent(
   ) {
     throw new ConfigurationError(
       "Dependency checks cannot use provider definitions in a selected profile. Configure this provider at the top level with env_key for credentials.",
+    );
+  }
+  // A project can change an inherited provider even without selecting it.
+  // Check both the directory containing the selection and the file it resolves to.
+  if (
+    project?.path &&
+    (scanModelProvider(projectCodex) !== undefined ||
+      file["model_provider"] !== undefined ||
+      projectCodex["model_providers"] !== undefined) &&
+    ((await gitProtectionRoots(project.directory, request.signal, true))
+      .length > 0 ||
+      (await gitMarkerRoot(project.path, request.signal, "nearest", true)))
+  ) {
+    throw new ConfigurationError(
+      "Keep validation model provider settings in an operator-controlled file outside Git worktrees.",
     );
   }
   const deny = [

@@ -131,6 +131,8 @@ The API selects an affected release and calls the affected function. Its configu
 
 To reuse settings, select a trusted YAML or JSON project file with `--config project.yaml` (or `-c project.yaml`). The CLI uses `CODEX_SECURITY_PROJECT_CONFIG` when you omit the flag. Both first-party and dependency investigations read the `exploitability` section.
 
+You can keep scope and analyzer settings in the checkout. If the project file selects or defines a model provider, keep it in an operator-controlled location outside Git worktrees. This also applies to provider selection through a profile.
+
 Use `--model` and `--effort` to choose a model and reasoning effort. Individual review steps can use different effort settings. To select a [cyber access program](cli.md#select-a-cyber-access-program), pass `--cyber-access-program` with a value available to your account and model.
 
 ### Trace an input to a function
@@ -444,7 +446,7 @@ This example assumes the tenant filter exists and the gateway configuration is m
 
 ### Standalone assessments
 
-Outside Git, ordinary finding text and files also use the standalone source assessment. The built-in investigation report requires a checkout. The standalone assessment sends the claim to the configured model provider. Its tools can read source with network access and web search disabled. It skips builds, tests, proofs of concept and application execution.
+Outside Git or before the first commit, ordinary finding text and files use the standalone source assessment. The built-in investigation report requires a Git commit. The standalone assessment sends the claim to the configured model provider. Its tools can read source with network access and web search disabled. It skips builds, tests, proofs of concept and application execution.
 
 For standalone assessments, `--token-count`, `--token-limit`, `--token-offset`, `--full-output` and `--filter-output` apply to a result with the model text in `report`. If the assessment stops after producing a partial report, full output retains that text and reports `ok: false`. Token counts and excerpts use the escaped text in the requested format.
 

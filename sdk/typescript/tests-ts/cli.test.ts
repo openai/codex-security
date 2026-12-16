@@ -2621,7 +2621,7 @@ CodexSecurity.prototype.run = async (repository, options) => {
       ["export scan --format sarif", "Invalid format"],
       ["export scan --export-format xml", "Invalid option"],
       ["export scan-a scan-b", "Unexpected positional"],
-      ["validate", "requires a finding or --scan"],
+      ["validate", "requires a finding, CVE ID, --package or --scan"],
       ["export scan --output --source-root repo", "Missing value"],
       [
         "export scan --export-format json --source-root repo",
