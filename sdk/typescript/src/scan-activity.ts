@@ -7,7 +7,7 @@ const SHELL_TOKEN = /"(?:\\.|[^"\\])*"|'[^']*'|[^\s|;&<>]+/gu;
 // A leading # starts a comment. A # inside a word is literal.
 const POSIX_TOKEN =
   /\\\n|#[^\n]*|(?:"(?:\\.|[^"\\])*"|'[^']*'|\\.|[^ \t\n|;&<>()'"\\])+/gsu;
-const POSIX_SHELL = /(?:^|\/)(?:sh|bash|zsh)$/u;
+const POSIX_SHELL = /(?:^|\/)(?:sh|bash|dash|zsh)$/u;
 const POWERSHELL = /(?:^|[\\/])(?:pwsh|powershell)(?:\.exe)?$/iu;
 const POWERSHELL_VALUE_OPTION =
   /^-(?:executionpolicy|ep|ex|inputformat|inp|if|outputformat|o|of|windowstyle|w|workingdirectory|wd|version|v|configurationname|config|configurationfile|settingsfile)$/iu;
@@ -204,7 +204,7 @@ function unwrapCommand(command: string) {
     }
   }
   const match =
-    /^((?:\/(?:usr\/)?bin\/)?(?:zsh|bash|sh)(?:[ \t]+[\w+-]+)+)[ \t]+(["'].*)$/su.exec(
+    /^((?:\/(?:usr\/)?bin\/)?(?:zsh|bash|dash|sh)(?:[ \t]+[\w+-]+)+)[ \t]+(["'].*)$/su.exec(
       normalized,
     );
   const argv = match?.[1]?.split(/\s+/u);
