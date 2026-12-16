@@ -84,24 +84,19 @@ export async function smokeStackRun({
     ...process.env,
     CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1",
   };
-  const skill = run(
-    process.execPath,
-    [launcher, "exploitability", "run", "skill"],
-    {
-      cwd: repository,
-      env,
-      capture: true,
-    },
-  );
+  const hosted = [launcher, "validate", "session"];
+  const skill = run(process.execPath, [...hosted, "skill"], {
+    cwd: repository,
+    env,
+    capture: true,
+  });
   assert.match(skill, /record-observations/u);
   assert.doesNotMatch(skill, /UNTRUSTED_TARGET_SKILL/u);
   function invoke(verb, args, input) {
     return run(
       process.execPath,
       [
-        launcher,
-        "exploitability",
-        "run",
+        ...hosted,
         verb,
         "--state",
         state,
