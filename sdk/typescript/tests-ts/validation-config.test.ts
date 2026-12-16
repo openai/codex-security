@@ -136,17 +136,13 @@ test.each([
       ],
     };
     const script = `
-      if (process.argv.includes("mcp")) {
-        console.log("[]");
-      } else {
-        const fs = require("node:fs"), path = require("node:path");
-        const file = path.join(process.env.CODEX_HOME, "config.toml");
-        fs.writeFileSync(${JSON.stringify(observed)}, JSON.stringify({
-          args: process.argv.slice(1), config: fs.readFileSync(file, "utf8")
-        }));
-        console.log(JSON.stringify({type:"item.completed",item:{id:"r",type:"agent_message",text:${JSON.stringify(JSON.stringify(result))}}}));
-        console.log(JSON.stringify({type:"turn.completed"}));
-      }
+      const fs = require("node:fs"), path = require("node:path");
+      const file = path.join(process.env.CODEX_HOME, "config.toml");
+      fs.writeFileSync(${JSON.stringify(observed)}, JSON.stringify({
+        args: process.argv.slice(1), config: fs.readFileSync(file, "utf8")
+      }));
+      console.log(JSON.stringify({type:"item.completed",item:{id:"r",type:"agent_message",text:${JSON.stringify(JSON.stringify(result))}}}));
+      console.log(JSON.stringify({type:"turn.completed"}));
     `;
     const cli = createCliTest(main);
     const status = await cli.runCli(
@@ -171,10 +167,15 @@ test.each([
             fixture: provider,
           });
           expect(args.join(" ")).not.toContain("synthetic-");
+          // The main process gets the full argv. The separate MCP list
+          // preflight uses the command prefix and returns no inherited servers.
           return runCodexSkillCommand(
-            args,
+            ["-e", script, "--", ...args],
             output,
-            { command: process.execPath, args: ["-e", script, "--"] },
+            {
+              command: process.execPath,
+              args: ["-e", 'console.log("[]")', "--"],
+            },
             env,
             prompt,
           );

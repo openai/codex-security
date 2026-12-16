@@ -493,7 +493,6 @@ import {
   enclosingGitWorktreeRoots,
   gitMarkerRoot,
   gitOutput,
-  gitProtectionRoots,
   normalizeRepository,
   trustedGitCommand,
   type ScanTarget,
@@ -8850,12 +8849,12 @@ export async function main(
           remove();
         }
       },
-      async createAgent(project, signal) {
+      async createAgent(project, checkoutOwned) {
         const launch = {
           settings: await investigationSettings(
             project,
             dependencies.environment,
-            signal,
+            checkoutOwned,
           ),
           command,
           project,
@@ -11536,7 +11535,7 @@ function dependencyAgentPermissions(
 async function investigationSettings(
   project: ProjectConfigSource | undefined,
   environment: NodeJS.ProcessEnv,
-  signal: AbortSignal,
+  checkoutOwned: boolean,
 ) {
   const projectCodex = project?.input.codex ?? {};
   const home = scanCodexHome(environment);
@@ -11552,16 +11551,14 @@ async function investigationSettings(
     const value = selected?.[key] ?? projectCodex[key] ?? file[key];
     if (value !== undefined) profile[key] = value;
   }
-  // A project can change an inherited provider even without selecting it.
-  // Check both the directory containing the selection and the file it resolves to.
+  // Providers and MCP servers can run host commands or route credentials.
   const checkoutSettings =
-    project?.path !== undefined &&
-    (project.input.auth !== undefined ||
+    checkoutOwned &&
+    (project?.input.auth !== undefined ||
       scanModelProvider(projectCodex) !== undefined ||
       file["model_provider"] !== undefined ||
-      projectCodex["model_providers"] !== undefined) &&
-    ((await gitProtectionRoots(project.directory, signal, true)).length > 0 ||
-      (await gitMarkerRoot(project.path, signal, "nearest", true)) !== null);
+      projectCodex["mcp_servers"] !== undefined ||
+      projectCodex["model_providers"] !== undefined);
   return { projectCodex, home, profile, selected, file, checkoutSettings };
 }
 
@@ -11716,7 +11713,7 @@ async function executeDependencyAgent(
   }
   if (checkoutSettings) {
     throw new ConfigurationError(
-      "Keep validation authentication and model provider settings in an operator-controlled file outside Git worktrees.",
+      "Keep validation authentication, model provider and MCP server settings in an operator-controlled file outside Git worktrees.",
     );
   }
   const deny = [

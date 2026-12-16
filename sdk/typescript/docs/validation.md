@@ -139,9 +139,9 @@ The API selects an affected release and calls the affected function. Its configu
 
 To reuse settings, select a trusted YAML or JSON project file with `--config project.yaml` (or `-c project.yaml`). The CLI uses `CODEX_SECURITY_PROJECT_CONFIG` when you omit the flag. Both first-party and dependency investigations read the `exploitability` section.
 
-Keep project files that set `auth`, select a model provider or define providers outside Git worktrees. The CLI reads the project once per investigation. An explicit `--auth` overrides the project’s `auth` setting, which defaults to `auto`.
+You can keep scope and analyzer settings in the checkout. Store project files that set `auth`, select or define a model provider, or configure MCP servers in a trusted location outside Git worktrees. This also applies to provider selection through a profile.
 
-You can keep scope and analyzer settings in the checkout. If the project file selects or defines a model provider, keep it in an operator-controlled location outside Git worktrees. This also applies to provider selection through a profile.
+The CLI reads the project once per investigation. An explicit `--auth` overrides the project’s `auth` setting, which defaults to `auto`.
 
 Use `--model` and `--effort` to choose a model and reasoning effort. Individual review steps can use different effort settings. To select a [cyber access program](cli.md#select-a-cyber-access-program), pass `--cyber-access-program` with a value available to your account and model.
 
@@ -166,7 +166,7 @@ Set `exploitability.scope.instructions` to describe the callers you want to chec
 
 For first-party findings, add [context](#add-context) or [stack captures](#captured-stacks). For dependencies, you can also connect Model Context Protocol (MCP) servers. For example, a service catalog can identify the deployed revision, an artifact inventory can list its packages, and telemetry can help assess endpoint reachability.
 
-Add each server to `codex.mcp_servers` in `project.yaml` and reference its name under `exploitability.evidence_sources`. Describe the questions each source should answer, and replace the example commands and tool names with your own.
+Save this example outside Git worktrees, such as in `~/.config/codex-security/project.yaml`. Add each server to `codex.mcp_servers` and reference its name under `exploitability.evidence_sources`. Describe the questions each source should answer, and replace the example commands and tool names with your own.
 
 ```yaml
 exploitability:
@@ -189,7 +189,7 @@ codex:
       enabled_tools: [get_artifact_components]
 ```
 
-Run `cs validate CVE-2019-10744 --config project.yaml`. In the report, **Evidence** shows which external records support the finding. Missing evidence remains an open question.
+Run `cs validate CVE-2019-10744 --config ~/.config/codex-security/project.yaml`. In the report, **Evidence** shows which external records support the finding. Missing evidence remains an open question.
 
 Describe each source’s scope and how to tell whether its results are complete, so an incomplete search is not mistaken for evidence of absence. An isolated lookup failure is recorded as a limitation. The coordinator can stop an advisory if distinct checks show multiple missing required records, a provider declares the affected scope unavailable, or a required server fails to start.
 
@@ -248,7 +248,7 @@ exploitability:
 cs validate CVE-2019-10744 --config stacks-only.yaml --format md
 ```
 
-Add `repository: {}` alongside `stacks` to run both. The configured input is relative to the project file. To use a different directory for one run, append `--analyzer-input stacks=./other-capture`. That path resolves relative to your working directory. Without a capture, the CLI skips stacks. If that leaves no analyzer, the command asks for input.
+Add `repository: {}` alongside `stacks` to run both. The configured input is relative to the project file. A project file in a Git worktree can select captures inside the checkout. For external captures, use a trusted project file outside Git worktrees or pass `--analyzer-input stacks=./other-capture` directly. The flag overrides the configured input and resolves relative to your working directory. Without a capture, the CLI skips stacks. If that leaves no analyzer, the command asks for input.
 
 ### Identify the loaded dependency
 

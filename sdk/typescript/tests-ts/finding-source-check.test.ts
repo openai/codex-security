@@ -151,6 +151,39 @@ test("a preexisting untracked caller invalidates a search even if removed before
   expect(result.stderr).toContain("scope");
 });
 
+test("the caller can select an external capture but a checkout configuration cannot", async () => {
+  const { root, validate } = await fixture();
+  const capture = join(await temporaryDirectory(), "stacks.json");
+  await writeJson(capture, {
+    format: "codex-security.stacks/v2",
+    captures: [{ query: { coverage: "partial" }, stacks: [] }],
+  });
+  const config = join(root, "project.json");
+  await writeJson(config, {
+    exploitability: {
+      analyzers: { repository: {}, stacks: { input: capture } },
+    },
+  });
+  let launches = 0;
+  const inspect: OnCodex = (...args) => {
+    launches++;
+    return answer(...args);
+  };
+  const denied = await validate(inspect, "-c", config);
+  expect(denied.status).toBe(2);
+  expect(denied.stderr).toContain("--analyzer-input");
+  expect(launches).toBe(0);
+  const selected = await validate(
+    inspect,
+    "-c",
+    config,
+    "--analyzer-input",
+    "stacks=" + capture,
+  );
+  expect(selected.status, selected.stderr).toBe(0);
+  expect(launches).toBe(1);
+});
+
 test("directory and glob stack inputs exempt only the selected captures and keep local names out of the prompt", async () => {
   const { root, validate } = await fixture();
   const traces = join(root, "private-traces");

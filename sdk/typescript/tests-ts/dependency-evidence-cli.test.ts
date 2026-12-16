@@ -1,5 +1,5 @@
 import { parse as parseToml } from "smol-toml";
-import { expect, test } from "bun:test";
+import { expect, mock, test } from "bun:test";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Writable } from "node:stream";
@@ -19,6 +19,7 @@ import {
   promptPacket,
 } from "./support/dependency-cli-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
+import { writeJson } from "./support/json.js";
 import { requestMetadata } from "./support/request-metadata.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
@@ -168,6 +169,55 @@ test.each([
   },
 );
 
+test.each(["stdio", "remote"])(
+  "both dependency commands reject checkout-owned %s MCP evidence before launch",
+  async (transport) => {
+    await using repo = await scopedTemporaryDirectory("checkout-evidence-");
+    await using home = await scopedTemporaryDirectory("operator-home-");
+    preparePackage(repo.path);
+    const config = join(repo.path, "project.json");
+    const server =
+      transport === "stdio"
+        ? { command: "fixture-server" }
+        : { url: "https://catalog.invalid/mcp" };
+    await writeJson(config, {
+      codex: { mcp_servers: { builds: server } },
+      exploitability: {
+        evidence_sources: [
+          { server: "builds", instructions: "Look up the deployed build." },
+        ],
+      },
+    });
+    const onCodex = mock(() => 1);
+    for (const args of [
+      ["validate", "--package", "npm:sample", "A parser issue"],
+      [
+        "exploitability",
+        "check",
+        "npm:sample",
+        "--vuln-description",
+        "A parser issue",
+      ],
+    ]) {
+      const { runCli, stdout, stderr } = createCliTest(main);
+      const status = await runCli(
+        [...args, "-c", config, "--json"],
+        dependencies({
+          currentDirectory: repo.path,
+          environment: { CODEX_HOME: home.path },
+          onCodex,
+        }),
+      );
+      expect(onCodex).not.toHaveBeenCalled();
+      expect(status, stderr.text()).toBe(2);
+      expect(JSON.parse(stdout.text())).toMatchObject({
+        status: "blocked",
+        reason: expect.stringContaining("outside Git worktrees"),
+      });
+    }
+  },
+);
+
 test.each(["inline", "native"] as const)(
   "loads the %s profile and selects settings for each role",
   checkReviewed,
@@ -178,8 +228,8 @@ async function checkReviewed(source: "inline" | "native") {
   await using repo = await scopedTemporaryDirectory("dependency-evidence-cli-");
   preparePackage(repo.path);
   const server = { command: "fixture-server", enabled_tools: ["read_build"] };
-  const config = join(repo.path, "investigation.json");
   await using home = await scopedTemporaryDirectory("investigator-home-");
+  const config = join(home.path, "investigation.json");
   if (source === "native") {
     await writeFile(
       join(home.path, "review.config.toml"),
