@@ -29,7 +29,7 @@ import {
   requireOutputOutsideRepositories,
   requirePrivateOutputDirectory,
 } from "../runtime.js";
-import { trustedGitCommand } from "../targets.js";
+import { nullIfMissingFile, trustedGitCommand } from "../targets.js";
 
 export interface MultiPassPatchInput {
   repository: string;
@@ -65,6 +65,27 @@ async function pinTree(git: PatchGit, before: string, parent: string) {
     );
   }
   return commit;
+}
+
+// Check the actual parent directories, including Windows junctions. Git's
+// --numstat -z lists raw destination names even for binary or quoted paths.
+export async function checkPatchDirectories(
+  repository: string,
+  numstat: string,
+) {
+  for (const row of numstat.split("\0")) {
+    const [, , ...name] = row.split("\t");
+    let directory = repository;
+    for (const part of name.join("\t").split("/").slice(0, -1)) {
+      directory = join(directory, part);
+      const entry = await lstat(directory).catch(nullIfMissingFile);
+      if (entry?.isSymbolicLink())
+        throw new CodexSecurityError(
+          "Patch destination crosses a symbolic link.",
+        );
+      if (!entry?.isDirectory()) break;
+    }
+  }
 }
 
 /** Apply a terminal winner using the caller's temporary Git index. */
@@ -117,14 +138,18 @@ export async function applyMultiPassWinner(
       "Accepted output differs from the reviewed candidate.",
     );
   await worktree(["read-tree", before]);
-  await worktree(["update-index", "--ignore-submodules", "--refresh"]);
-  signal.throwIfAborted();
-  await worktree(
-    ["apply", "--binary", "--index", "--whitespace=nowarn", "-"],
+  // Compute the reviewed tree separately. With --index, Git checks the index
+  // for symlink ancestors and can write through an ignored worktree symlink.
+  const apply = ["apply", "--binary", "--whitespace=nowarn"];
+  const paths = await worktree(
+    [...apply, "--cached", "--numstat", "-z", "--apply", "-"],
     output.patch,
   );
-  onApplied();
   const after = await worktree(["write-tree"]);
+  await checkPatchDirectories(repository, paths);
+  signal.throwIfAborted();
+  await worktree([...apply, "-"], output.patch);
+  onApplied();
   if (!(await unchanged(after)))
     throw new CodexSecurityError(
       "The checkout differs from the applied candidate. Local edits were kept for review.",

@@ -4,7 +4,14 @@ import { afterEach, expect, test } from "bun:test";
 import { git, initGitFixture } from "./git-fixture.js";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  readFile,
+  readdir,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { dirname, join, sep } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { exportEnvironment } from "../src/artifact-export.js";
@@ -1090,6 +1097,70 @@ test.each([
   },
 );
 
+test.each([false, true])(
+  "multi-pass snapshots skip checkout hooks and fsmonitor (publish=%p)",
+  async (publish) => {
+    const f = await fixture();
+    if (publish) f.remote();
+    git(
+      f.repository,
+      "config",
+      "core.fsmonitor",
+      "echo ran >> .git/monitor-ran && false",
+    );
+    const hooks = join(f.repository, ".git", "hooks");
+    await mkdir(hooks, { recursive: true });
+    await writeFile(
+      join(hooks, "post-index-change"),
+      "#!/bin/sh\necho ran >> .git/index-hook-ran\n",
+      { mode: 0o755 },
+    );
+    const { exitCode, stderr } = await f.cli(
+      publish ? [finding, "--create-pr"] : serial,
+      {
+        async runRepositoryCommand(cmd, args, cwd, options) {
+          if (cmd !== "git")
+            return args[1] === "list" ? "" : "https://example.test/review/1";
+          return runRepositoryCommand(cmd, args, cwd, options);
+        },
+      },
+    );
+    expect(exitCode, stderr).toBe(0);
+    expect(existsSync(join(f.repository, ".git", "monitor-ran"))).toBe(false);
+    expect(existsSync(join(f.repository, ".git", "index-hook-ran"))).toBe(
+      false,
+    );
+    expect(await readFile(join(f.repository, "value"), "utf8")).toBe("fix 1\n");
+  },
+);
+
+test("an ignored checkout symlink cannot redirect the accepted patch", async () => {
+  const { repository, script, cli } = await fixture();
+  const outside = await fixtures.temporaryDirectory();
+  const ignore = join(repository, ".gitignore");
+  await writeFile(ignore, "generated\n");
+  git(repository, "add", ".gitignore");
+  git(repository, "commit", "-qm", "Ignore generated files");
+  await symlink(outside, join(repository, "generated"), "junction");
+  const apply = script.apply.bind(script);
+  script.apply = async (directory) => {
+    await apply(directory);
+    await writeFile(
+      join(directory, ".gitignore"),
+      "# Include generated files\n",
+    );
+    await mkdir(join(directory, "generated"));
+    await writeFile(join(directory, "generated", "new.txt"), "check\n");
+  };
+  const { result, exitCode, stderr } = await cli(serial);
+  expect(existsSync(join(outside, "new.txt"))).toBe(false);
+  expect(await readFile(ignore, "utf8")).toBe("generated\n");
+  expect(await readFile(join(repository, "value"), "utf8")).toBe("base\n");
+  expect(exitCode).toBe(2);
+  expect(result.applied).toBe(false);
+  expect(stderr).toContain("symbolic link");
+});
+
 test("private multi-pass snapshots preserve literal untracked names and local excludes", async () => {
   const f = await fixture();
   await mkdir(join(f.repository, ".git", "info"), { recursive: true });
@@ -1117,7 +1188,8 @@ test("cancellation during apply still reports the changed files", async () => {
   const { exitCode, result } = await f.cli(serial, {
     async runRepositoryCommand(command, args, cwd, options) {
       const response = await runRepositoryCommand(command, args, cwd, options);
-      if (args[0] === "apply") f.signals.emit("SIGINT");
+      if (args[0] === "apply" && !args.includes("--cached"))
+        f.signals.emit("SIGINT");
       return response;
     },
   });
@@ -1135,7 +1207,7 @@ test.each([false, true])(
       {
         async runRepositoryCommand(cmd, args, cwd, options) {
           const response = await runRepositoryCommand(cmd, args, cwd, options);
-          if (args[0] === "apply")
+          if (args[0] === "apply" && !args.includes("--cached"))
             await writeFile(join(cwd, "outside"), "separate change\n");
           return response;
         },

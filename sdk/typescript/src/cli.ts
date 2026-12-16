@@ -1868,6 +1868,7 @@ interface CliDependencies {
       trim?: boolean;
       environment?: NodeJS.ProcessEnv;
       input?: string;
+      disableGitHooks?: boolean;
     },
   ): Promise<string>;
   bulkScan?: BulkScanDiscoveryDependencies;
@@ -1905,11 +1906,21 @@ export const runRepositoryCommand: CliDependencies["runRepositoryCommand"] =
         `${command} is not available on a trusted PATH.`,
       );
     }
-    const childEnvironment =
-      command === "git" && args[0] !== "push"
-        ? localToolEnvironment
-        : definedEnvironment;
-    const result = execFile(executable.executable, [...args], {
+    const localGit = command === "git" && args[0] !== "push";
+    const childEnvironment = localGit
+      ? localToolEnvironment
+      : definedEnvironment;
+    const argv =
+      localGit && options?.disableGitHooks
+        ? [
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            ...args,
+          ]
+        : [...args];
+    const result = execFile(executable.executable, argv, {
       cwd: repository,
       env: childEnvironment({
         ...executable.environment,
@@ -12163,6 +12174,8 @@ async function runMultiPassPatches(
     runRepositoryCommand(command, args, cwd, opts) {
       return dependencies.runRepositoryCommand(command, args, cwd, {
         ...opts,
+        // Even a temporary index can trigger post-index-change and fsmonitor.
+        disableGitHooks: true,
         environment: { ...opts?.environment, GIT_NO_REPLACE_OBJECTS: "1" },
       });
     },
