@@ -64,6 +64,10 @@ await test("unsupported settings and contradictory time aliases fail before laun
       [{ scan: { max_time_minutes: 5761 } }, /no greater than 5760/],
       [{ scan: { mode: "standard" } }, /scan.mode: deep/],
       [
+        { validation: { scope: { instructions: "Check workers." } } },
+        /Unsupported native Deep Scan project settings: validation/,
+      ],
+      [
         {
           codex: { model: "fixture" },
           scan: { knowledge_base: ["context.md"] },

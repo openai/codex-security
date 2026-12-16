@@ -160,7 +160,7 @@ test("the caller can select an external capture but a checkout configuration can
   });
   const config = join(root, "project.json");
   await writeJson(config, {
-    exploitability: {
+    validation: {
       analyzers: { repository: {}, stacks: { input: capture } },
     },
   });

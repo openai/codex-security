@@ -139,7 +139,7 @@ The API selects an affected release and calls the affected function. Its configu
 
 ## Set the scope and evidence sources
 
-To reuse settings, select a trusted YAML or JSON project file with `--config project.yaml` (or `-c project.yaml`). The CLI uses `CODEX_SECURITY_PROJECT_CONFIG` when you omit the flag. Both first-party and dependency investigations read the `exploitability` section.
+To reuse settings, select a trusted YAML or JSON project file with `--config project.yaml` (or `-c project.yaml`). The CLI uses `CODEX_SECURITY_PROJECT_CONFIG` when you omit the flag. Both first-party and dependency investigations read the `validation` section.
 
 You can keep scope and analyzer settings in the checkout. Store project files that set `auth`, select or define a model provider, or configure MCP servers in a trusted location outside Git worktrees. This also applies to provider selection through a profile.
 
@@ -162,16 +162,16 @@ In the report, **Call path** shows how `handle` or `loadConfig` reaches `default
 
 ### Limit the search
 
-Set `exploitability.scope.instructions` to describe the callers you want to check. This replaces the default scope of production services, jobs and workers. Use `exploitability.scope.exclude_paths` to skip checkout-relative paths in broad symbol searches. A targeted lookup or a nested `SECURITY.md` can still bring those paths into scope.
+Set `validation.scope.instructions` to describe the callers you want to check. This replaces the default scope of production services, jobs and workers. Use `validation.scope.exclude_paths` to skip checkout-relative paths in broad symbol searches. A targeted lookup or a nested `SECURITY.md` can still bring those paths into scope.
 
 ### Connect evidence sources
 
 For first-party findings, add [context](#add-context) or [stack captures](#captured-stacks). For dependencies, you can also connect Model Context Protocol (MCP) servers. For example, a service catalog can identify the deployed revision, an artifact inventory can list its packages, and telemetry can help assess endpoint reachability.
 
-Save this example outside Git worktrees, such as in `~/.config/codex-security/project.yaml`. Add each server to `codex.mcp_servers` and reference its name under `exploitability.evidence_sources`. Describe the questions each source should answer, and replace the example commands and tool names with your own.
+Save this example outside Git worktrees, such as in `~/.config/codex-security/project.yaml`. Add each server to `codex.mcp_servers` and reference its name under `validation.evidence_sources`. Describe the questions each source should answer, and replace the example commands and tool names with your own.
 
 ```yaml
-exploitability:
+validation:
   scope:
     instructions: Assess the checkout API and checkout worker in services/checkout.
     exclude_paths:
@@ -237,10 +237,10 @@ Only dependency checks with directory inputs load catalogs. When a catalog lists
 
 ### Run only the stacks analyzer
 
-By default, `cs validate` investigates the repository and any supplied capture. First-party findings always require the repository analyzer. If you specify `exploitability.analyzers`, include `repository: {}` and add `stacks: {}` to allow captures for those findings. To investigate a dependency using only stacks, save this as `stacks-only.yaml` beside the `capture` directory.
+By default, `cs validate` investigates the repository and any supplied capture. First-party findings always require the repository analyzer. If you specify `validation.analyzers`, include `repository: {}` and add `stacks: {}` to allow captures for those findings. To investigate a dependency using only stacks, save this as `stacks-only.yaml` beside the `capture` directory.
 
 ```yaml
-exploitability:
+validation:
   analyzers:
     stacks:
       input: ./capture
@@ -525,7 +525,7 @@ npm 11 accepts that locked prerelease for a literal `"*"` or `""` request in `pa
 Two catalog jobs share the requirement `map-kit[render]==4.7.0 ; python_version < "3.13"` and the constraint `map-kit==4.7.0+site.7`. Investigate the `map-kit` distribution. Its `render` extra selects optional dependencies. In `project.yaml`, scope the check to each interpreter.
 
 ```yaml
-exploitability:
+validation:
   scope:
     instructions: Trace the requirements and constraints of each catalog job on Python 3.12 and 3.13.
 ```
