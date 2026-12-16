@@ -1,3 +1,4 @@
+import { hash } from "node:crypto";
 import { copyFileSync, lstatSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, posix, resolve } from "node:path";
@@ -11,6 +12,7 @@ import {
   checkoutGit,
   directoryContentDigest,
   fileHash,
+  gitSelection,
   worktreeContentDigest,
 } from "./checkout-digest";
 import { databaseDecoder } from "./database";
@@ -86,7 +88,11 @@ export function prepareCheckoutSnapshot(
   source: string | ReturnType<typeof readScan>,
   expectedRevision?: string,
   expectedDigest?: string | null,
-  validation?: { headChanged: string; fullCheckout: boolean },
+  validation?: {
+    headChanged?: string;
+    fullCheckout?: boolean;
+    replayPaths?: string | null;
+  },
 ) {
   const scan = typeof source === "string" ? readScan(database, source) : source;
   function verified() {
@@ -113,6 +119,37 @@ export function prepareCheckoutSnapshot(
     return;
   return async () => {
     if (!verified()) return;
+    // Applying .gitignore can hide reviewed files from the ordinary Git
+    // snapshot. Bind only paths missing from that selection, keeping the
+    // existing digest when all retained files are still visible. Outside
+    // Git the replay list contains only pre-existing parent directories.
+    const git = scope?.checkout?.git ?? directoryGit;
+    let reviewed;
+    if (
+      git &&
+      validation?.replayPaths &&
+      (scope?.checkout ||
+        checkoutGit(git, scan.path, ["rev-parse", "--show-toplevel"]).status ===
+          0)
+    ) {
+      const paths: string[] = JSON.parse(validation.replayPaths);
+      const visible = gitSelection(git, scan.path);
+      const retained = paths.filter(
+        (name) => !visible.names.has(name.replace(/\/$/u, "")),
+      );
+      if (retained.length) {
+        reviewed = await directoryContentDigest(
+          scan.path,
+          [scan.directory],
+          "checkout",
+          git,
+          { retained },
+        );
+        if (!reviewed) return;
+      }
+    }
+    // A combined digest cannot select a legacy serialization of the ordinary snapshot.
+    const expected = reviewed ? undefined : expectedDigest;
     let digest;
     if (!scope?.checkout) {
       const check = () => {
@@ -132,7 +169,7 @@ export function prepareCheckoutSnapshot(
         [scan.directory],
         "checkout",
         directoryGit,
-        { expected: expectedDigest },
+        { expected },
       );
       check();
     } else {
@@ -149,7 +186,7 @@ export function prepareCheckoutSnapshot(
         git,
         root,
         scope.checkout.relative,
-        expectedDigest,
+        expected,
       );
       if (!digest || !checkHead()) return;
       if (validation?.fullCheckout) {
@@ -163,6 +200,10 @@ export function prepareCheckoutSnapshot(
         if (/(?:^|\0)h /u.test(entries)) verifyAssumedUnchanged(git, scan.path);
       }
     }
+    if (reviewed && digest)
+      digest =
+        "codex-security-snapshot/v1:sha256:" +
+        hash("sha256", digest + "\0" + reviewed);
     if (!digest || !verified()) return;
     return { revision, digest };
   };
@@ -173,12 +214,14 @@ export async function remediationCheckoutSnapshot(
   scanId: string,
   expectedRevision?: string,
   expectedDigest?: string | null,
+  replayPaths?: string | null,
 ): Promise<{ revision: string; digest: string } | undefined> {
   const snapshot = await prepareCheckoutSnapshot(
     database,
     scanId,
     expectedRevision,
     expectedDigest,
+    { replayPaths },
   )?.();
   if (!snapshot) return;
   const { revision, digest } = snapshot;
