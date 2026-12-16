@@ -815,6 +815,43 @@ def test_legacy_volume_upgrade_includes_target_bound_peers(
 
 
 @pytest.mark.native_macos
+@pytest.mark.parametrize("target_bound", [True, False])
+def test_offline_peer_keeps_its_generation_until_all_mounts_are_verified(
+    target_bound, workbench_db, register, repository, linked, monkeypatch
+):
+    db = workbench_db
+    set_volume = simulate_legacy_macos(monkeypatch)
+    root, older, newer = register(repository), register(linked), register(linked)
+    generation = row(db, newer)["repository_generation"]
+    with db:
+        if not target_bound:
+            db.execute(
+                "UPDATE security_targets SET repository_identity=NULL WHERE current_path=?",
+                (str(linked),),
+            )
+        db.execute(
+            "UPDATE scans SET repository_generation=NULL, target_device=target_device+1 WHERE id=?",
+            (older,),
+        )
+
+    set_volume(lambda _: ("ab" * 16, 1))
+    assert listed(db, linked) == sorted([root, older, newer])
+    offline = linked.rename(linked.with_name("offline"))
+    latest = register(repository)
+    offline.rename(linked)
+    expected = [root, older, newer, latest]
+    assert listed(db, linked) == sorted(expected)
+    assert row(db, newer)["repository_generation"] == generation
+    assert row(db, older)["target_volume_uuid"] is None
+
+    expected.append(register(linked))
+    assert all(row(db, scan)["target_volume_uuid"] == "ab" * 16 for scan in expected)
+    assert row(db, newer)["repository_generation"] != generation
+    assert row(db, older)["repository_generation"] is None
+    assert listed(db, linked) == sorted(expected)
+
+
+@pytest.mark.native_macos
 @pytest.mark.parametrize("binding", ["per-scan", "target", "foreign", "replaced", "peer"])
 def test_macos_upgrades_history_across_device_numbers(
     binding, workbench_db, register, repository, linked, monkeypatch

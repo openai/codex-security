@@ -882,6 +882,34 @@ def upgrade_repository_generations(connection: sqlite3.Connection) -> None:
         _upgrade_repository_generation(connection, state)
 
 
+def _backfill_peer_volumes(connection: sqlite3.Connection, identity: GitRepositoryIdentity) -> bool:
+    """Return whether all checkouts sharing the old generations have verified volumes."""
+    bindings = _generation_bindings()
+    # Peers on the device authenticated by the old digest shared the Git volume.
+    # Include earlier unbound scans of the same checkout.
+    connection.executemany(
+        f"""
+        UPDATE scans SET target_volume_uuid = ?1 WHERE target_volume_uuid IS NULL
+          AND (repository_generation = ?2 OR repository_generation IS NULL)
+          AND (target_path, target_device, target_inode) IN (
+            SELECT target_path, target_device, target_inode FROM ({bindings})
+            WHERE generation = ?2 AND target_device = ?3
+          )
+        """,
+        ((identity.common_volume_uuid, old, device) for old, device in identity.previous_mounts),
+    )
+    # An older scan on a different device may lack its own generation. Keep the
+    # shared digest until that checkout returns and can verify the whole path.
+    pending = f"""
+        SELECT 1 FROM scans WHERE target_volume_uuid IS NULL AND target_path IN (
+            SELECT target_path FROM ({bindings}) WHERE generation = ?
+        ) LIMIT 1
+    """
+    return not any(
+        connection.execute(pending, (old,)).fetchone() for old, _ in identity.previous_mounts
+    )
+
+
 def _upgrade_repository_generation(
     connection: sqlite3.Connection, state: RepositoryTargetState
 ) -> RepositoryTargetState:
@@ -901,23 +929,8 @@ def _upgrade_repository_generation(
             "UPDATE scans SET target_volume_uuid = ? WHERE target_path = ? AND target_volume_uuid IS NULL",
             (state.target_volume_uuid, state.target_path),
         )
-        if state.previous_generation:
-            # Peers on the device authenticated by the old digest shared the
-            # Git volume. Include earlier unbound scans of the same checkout.
-            connection.executemany(
-                f"""
-                UPDATE scans SET target_volume_uuid = ?1 WHERE target_volume_uuid IS NULL
-                  AND (repository_generation = ?2 OR repository_generation IS NULL)
-                  AND (target_path, target_device, target_inode) IN (
-                    SELECT target_path, target_device, target_inode FROM ({_generation_bindings()})
-                    WHERE generation = ?2 AND target_device = ?3
-                  )
-                """,
-                (
-                    (identity.common_volume_uuid, old, device)
-                    for old, device in identity.previous_mounts
-                ),
-            )
+        if state.previous_generation and not _backfill_peer_volumes(connection, identity):
+            return state
     updates = [(identity.value, old) for old, _ in identity.previous_mounts]
     connection.executemany(
         "UPDATE security_targets SET repository_identity = ? WHERE repository_identity = ?", updates
