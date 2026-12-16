@@ -1,6 +1,6 @@
 {
   "name": "@openai/codex-security",
-  "version": "0.13.0",
+  "version": "0.14.1",
   "description": "TypeScript SDK and CLI for Codex Security",
   "license": "Apache-2.0",
   "author": "OpenAI",
@@ -50,6 +50,7 @@
     "LICENSE",
     "README.md",
     "docs/cli.md",
+    "docs/validation.md",
     "docs/dependency-exploitability.md",
     "docs/dependency-exploitability/SKILL.md",
     "docs/dependency-repository/SKILL.md",
