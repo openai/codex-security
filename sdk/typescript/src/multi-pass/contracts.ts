@@ -113,8 +113,7 @@ export interface Backend {
     role: ReviewerRole,
     candidate: Candidate,
     signal: AbortSignal,
-    round: number,
-  ): Promise<z.infer<typeof reviewSchema>>;
+  ): Promise<unknown>;
   rank(
     attempts: Attempt[],
     history: RoundRecord[],

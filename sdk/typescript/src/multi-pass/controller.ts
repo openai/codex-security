@@ -456,12 +456,7 @@ export async function runController(
             if (target.reviews[role]) return;
             signal.throwIfAborted();
             target.reviews[role] = reviewSchema.parse(
-              await task(`${key}-${role}`).review(
-                role,
-                candidate,
-                signal,
-                record.round,
-              ),
+              await task(`${key}-${role}`).review(role, candidate, signal),
             );
             progress(record);
             await save();

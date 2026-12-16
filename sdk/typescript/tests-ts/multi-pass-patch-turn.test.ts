@@ -121,7 +121,11 @@ function appServer(fault?: "policy") {
 
 test("an ephemeral judge selects Daybreak per turn and captures only its own successful commands", async () => {
   const { run, requests } = appServer();
-  const reply = await runPatchTurn(run, signal, judge);
+  const outputs: string[] = [];
+  const reply = await runPatchTurn(run, signal, {
+    ...judge,
+    onCommandOutput: (output) => outputs.push(output),
+  });
   expect(requests.get("thread/start")).toEqual({
     threadSource: "security_validation",
     sandbox: "read-only",
@@ -135,7 +139,8 @@ test("an ephemeral judge selects Daybreak per turn and captures only its own suc
   });
   expect(reply.message).toBe(answer);
   expect(() => parseJudgment(reply.message)).toThrow(/Duplicate key/);
-  expect(reply.commandOutputs).toEqual(["verified tree"]);
+  expect(outputs).toEqual(["verified tree"]);
+  expect(reply.verifiedCalls).toBe(1);
 });
 
 test("a terminal policy block cancels the role", async () => {

@@ -32,11 +32,13 @@ export async function runPatchTurn(
     directory,
     context,
     outputSchema,
+    onCommandOutput,
   }: {
     role: PatchRole["role"];
     directory: string;
     context: object;
     outputSchema: JsonObject;
+    onCommandOutput?: (output: string) => void;
   },
 ) {
   signal.throwIfAborted();
@@ -45,7 +47,6 @@ export async function runPatchTurn(
       ? createDependencyEvidenceCapture({})
       : undefined;
   let verifiedCalls = 0;
-  const commandOutputs: string[] = [];
   const policy = new AbortController();
   const prepared = await prepareFindingPrompt(JSON.stringify(context), (data) =>
     [flow.prompts[role], "Execution context (data):\n" + data].join("\n\n"),
@@ -74,9 +75,9 @@ export async function runPatchTurn(
         }
         const evidence = capture?.(event);
         if (evidence && isCommandEvidence(evidence)) {
-          verifiedCalls++;
-          if (role === "judge" && evidence.result.output !== null)
-            commandOutputs.push(evidence.result.output);
+          const { output } = evidence.result;
+          if (role !== "judge" || output !== null) verifiedCalls++;
+          if (output !== null) onCommandOutput?.(output);
         }
       },
     });
@@ -85,7 +86,7 @@ export async function runPatchTurn(
     // Keep the answer intact until the judge response is checked for duplicate keys.
     if (!message.trimStart().startsWith("{") && isReviewRefusal(message))
       throw new CodexSecurityError(message);
-    return { message, commandOutputs, verifiedCalls };
+    return { message, verifiedCalls };
   } catch (error) {
     policy.signal.throwIfAborted();
     throw error;

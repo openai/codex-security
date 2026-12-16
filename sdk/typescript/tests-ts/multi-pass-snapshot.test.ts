@@ -13,7 +13,8 @@ afterEach(cleanup);
 test.each(["root", "directory", "file"])(
   "snapshot rejects a %s redirected between selection and opening",
   async (kind) => {
-    const source = await temporaryDirectory();
+    const source = join(await temporaryDirectory(), "source");
+    await mkdir(source);
     const outside = await temporaryDirectory();
     const parent = await temporaryDirectory();
     const destination = join(parent, "snapshot");

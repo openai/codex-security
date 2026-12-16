@@ -29,6 +29,7 @@ export interface WorkspaceSource {
   commit: string;
   root: string;
   snapshotObjects?: string;
+  alternates?: () => Promise<string>;
   submodules?: SubmoduleSnapshot;
   pool?: Record<string, RetainedWorkspace>;
   retained?: RetainedWorkspace;
@@ -47,12 +48,15 @@ export interface RetainedWorkspace {
 // move to another role; solver checkouts stay separate from reviewed candidates.
 export function roleWorkspaces(source: WorkspaceSource) {
   const pool: Record<string, RetainedWorkspace> = {};
+  // All copies of a pinned finding borrow the same immutable objects.
+  let paths: Promise<string> | undefined;
+  const alternates = () => (paths ??= gitAlternates(source));
   return (key: string) => {
     if (!pool[key]) {
       const directory = join(source.root, "work-" + randomUUID());
       pool[key] = { directory, snapshots: {} };
     }
-    return { ...source, pool, retained: pool[key] };
+    return { ...source, alternates, pool, retained: pool[key] };
   };
 }
 
@@ -138,6 +142,21 @@ function localGit(source: WorkspaceSource, cwd: string, metadata?: string) {
 }
 
 type Git = ReturnType<typeof localGit>;
+
+async function gitAlternates(source: WorkspaceSource) {
+  const origin = localGit(source, source.repository);
+  const objects = (
+    await origin("rev-parse", "--path-format=absolute", "--git-path", "objects")
+  ).replace(/\r?\n$/u, "");
+  const alternates = source.snapshotObjects
+    ? [objects, source.snapshotObjects]
+    : [objects];
+  if (alternates.some((path) => /[\r\n]/u.test(path)))
+    throw new CodexSecurityError(
+      "Git object directory cannot contain a line break.",
+    );
+  return alternates.join("\n") + "\n";
+}
 
 export interface SubmoduleSnapshot {
   paths: string[];
@@ -271,7 +290,8 @@ async function prepareSubmodules(
   source: WorkspaceSource,
   repo: string,
   git: Git,
-  saved?: string,
+  saved: string | undefined,
+  patched: boolean,
 ) {
   const paths =
     source.submodules?.paths ??
@@ -301,7 +321,8 @@ async function prepareSubmodules(
   }
   // A role must inspect the contents bound to the checkpoint, even if the
   // caller edits a submodule between generating and reviewing a patch.
-  if (source.submodules && saved === undefined) await verify();
+  // Patched checkouts run verify("before") after applying the patch.
+  if (!patched && source.submodules && saved === undefined) await verify();
   return { original, verify };
 }
 
@@ -360,22 +381,7 @@ async function checkout(
     metadata = join(worktree, ".git"),
   ) {
     const command = localGit(source, worktree, metadata);
-    const origin = localGit(source, source.repository);
-    const objects = (
-      await origin(
-        "rev-parse",
-        "--path-format=absolute",
-        "--git-path",
-        "objects",
-      )
-    ).replace(/\r?\n$/u, "");
-    const alternates = source.snapshotObjects
-      ? [objects, source.snapshotObjects]
-      : [objects];
-    if (alternates.some((path) => /[\r\n]/u.test(path)))
-      throw new CodexSecurityError(
-        "Git object directory cannot contain a line break.",
-      );
+    const alternates = await (source.alternates?.() ?? gitAlternates(source));
     // Borrow immutable Git objects only. Refs, index and working files are private.
     await command(
       "init",
@@ -383,10 +389,7 @@ async function checkout(
       "--template=",
       `--object-format=${commit.length === 40 ? "sha1" : "sha256"}`,
     );
-    await writeFile(
-      join(metadata, "objects/info/alternates"),
-      alternates.join("\n") + "\n",
-    );
+    await writeFile(join(metadata, "objects/info/alternates"), alternates);
   }
 
   if (previous) {
@@ -411,6 +414,7 @@ async function checkout(
     repo,
     git,
     moved?.submodules,
+    patch !== undefined,
   );
   if (patch !== undefined) {
     validatePatch(patch);
@@ -534,9 +538,9 @@ export async function withCheckout<T>(
   ) => Promise<T>,
   role: "solver" | "reviewer" = patch === undefined ? "solver" : "reviewer",
 ) {
-  // Concurrent reviewers may run builds in their checkout. Give each a
-  // disposable copy and keep the solver's clean tree for the judge.
-  if (role === "reviewer") source = { ...source, retained: undefined };
+  // Capture and the single correction share a checkout. The judge always
+  // reconstructs proposals from their diffs, so only its baseline is reusable.
+  source = { ...source, retained: undefined };
   return temporary(source, async (dir) => {
     const workspace = await checkout(source, dir, patch, {
       solver: role === "solver",

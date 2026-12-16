@@ -7970,7 +7970,7 @@ export async function main(
             : [];
           const identifiers =
             selected === undefined
-              ? suppliedFindingIds(positionals, imports)
+              ? suppliedFindings(positionals, imports).map(({ id }) => id)
               : selected.findings.map(({ occurrenceId }) => occurrenceId);
           if (new Set(identifiers).size !== identifiers.length) {
             throw new CodexSecurityError(
@@ -8293,9 +8293,9 @@ export async function main(
                   environment,
                   signal: controller.signal,
                   snapshots,
-                  suppliedIds: selected
+                  supplied: selected
                     ? undefined
-                    : suppliedFindingIds(positionals, imports),
+                    : suppliedFindings(positionals, imports),
                   patchId:
                     selected?.scanId ??
                     directPatchDetails(positionals, imports).patchId,
@@ -10444,13 +10444,13 @@ function patchPullRequestBodyKey(branch: string): string {
   return `branch.${branch}.codexSecurityPatchPullRequestBody`;
 }
 
-function suppliedFindingIds(
+function suppliedFindings(
   positionals: readonly string[],
   imports: readonly ImportedIssue[],
 ) {
   return [
-    ...positionals.map((_, index) => "finding-" + (index + 1)),
-    ...imports.map(({ id }) => id),
+    ...positionals.map((_, index) => ({ id: "finding-" + (index + 1) })),
+    ...imports.map(({ id }) => ({ id, label: id })),
   ];
 }
 
@@ -11862,7 +11862,7 @@ type MultiPassOptions = SkillConfiguration &
     "repository" | "signal" | "candidates" | "maxRounds"
   > & {
     patchId: string;
-    suppliedIds?: readonly string[];
+    supplied?: readonly { id: string; label?: string }[];
     auth: ScanAuthMode;
     environment?: NodeJS.ProcessEnv;
     createPr?: boolean;
@@ -12050,7 +12050,7 @@ async function runMultiPassPatches(
   const publication = options.createPr
     ? await prepareSavedPatchPublication(repository, local, "accepted")
     : undefined;
-  if (publication && options.suppliedIds && !publication.isClean)
+  if (publication && options.supplied && !publication.isClean)
     throw new CodexSecurityError(
       "Pull request creation for supplied issues requires a clean working tree and index.",
     );
@@ -12078,15 +12078,10 @@ async function runMultiPassPatches(
       repository,
       findings.length,
     );
+    const supplied = options.supplied?.[i];
     const identifier =
-      typeof finding === "string"
-        ? options.suppliedIds![i]!
-        : finding.occurrenceId;
-    progress.startPatch(
-      finding,
-      i,
-      isLinearIssueIdentifier(identifier) ? identifier : undefined,
-    );
+      typeof finding === "string" ? supplied!.id : finding.occurrenceId;
+    progress.startPatch(finding, i, supplied?.label);
     const repair = (
       commit: string,
       submodules: MultiPassPatchInput["submodules"],

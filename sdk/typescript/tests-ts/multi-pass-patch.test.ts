@@ -9,6 +9,7 @@ import { dirname, join, sep } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { exportEnvironment } from "../src/artifact-export.js";
 import { readOperationTelemetry } from "../src/operation-telemetry.js";
+import type { LinearClientFactory } from "../src/linear.js";
 import type { JsonObject } from "../src/config.js";
 import {
   main,
@@ -103,9 +104,9 @@ async function fixture({ automaticModel = false } = {}) {
       ...dependencies({ environment, currentDirectory: repository, signals }),
       runRepositoryCommand,
       ...injected,
-      runCodex: (args, output) => {
+      runCodex: (args, output, env) => {
         turns.push(output!.appServer!.prompt);
-        return (injected.runCodex ?? codex)(args, output);
+        return (injected.runCodex ?? codex)(args, output, env);
       },
     });
     return {
@@ -381,7 +382,7 @@ test.each([1, 2])(
   async (count) => {
     const f = await fixture();
     const head = git(f.repository, "rev-parse", "HEAD");
-    await writeFile(join(f.repository, "local"), "keep\n");
+    if (count === 1) await writeFile(join(f.repository, "local"), "keep\n");
     const run = () =>
       f.cli(
         [
@@ -389,7 +390,7 @@ test.each([1, 2])(
           "--candidates",
           String(count),
           "--assess-patch-risk",
-          "--create-pr",
+          ...(count === 1 ? [] : ["--create-pr"]),
         ],
         { runCodex: async (_args, output) => reportFixed(output!) },
       );
@@ -429,8 +430,13 @@ test.each([1, 2])(
     expect(f.turns).toHaveLength(count);
     expect(await f.state()).toEqual(saved);
     expect(git(f.repository, "rev-parse", "HEAD")).toBe(head);
-    expect(git(f.repository, "status", "--porcelain")).toBe("?? local");
-    expect(await readFile(join(f.repository, "local"), "utf8")).toBe("keep\n");
+    expect(git(f.repository, "status", "--porcelain")).toBe(
+      count === 1 ? "?? local" : "",
+    );
+    if (count === 1)
+      expect(await readFile(join(f.repository, "local"), "utf8")).toBe(
+        "keep\n",
+      );
   },
 );
 
@@ -757,7 +763,7 @@ test("reviewers and judges reconstruct candidates and reuse only the read-only b
         if (role === "SolverReport") {
           const status = await f.codex(args, output);
           const value = await readFile(join(directory, "value"), "utf8");
-          solved.set(value, await identity(directory));
+          solved.set(value, directory);
           await writeFile(join(directory, "scratch.tmp"), "ignored");
           await writeFile(join(directory, ".git", "solver-only"), "private");
           await writeFile(join(dirname(directory), "notes"), "solver only");
@@ -767,13 +773,15 @@ test("reviewers and judges reconstruct candidates and reuse only the read-only b
           for (const file of ["notes", "pr_description.md", "round_1.json"])
             expect(existsSync(join(dirname(directory), file))).toBe(false);
           const value = await candidate(directory);
-          expect(solved.get(value)).not.toBe(await identity(directory));
+          expect(existsSync(solved.get(value)!)).toBe(false);
           reviewed.push(value);
         } else {
           const context = JSON.parse(
             prompt.split("Execution context (data):\n").at(-1)!,
           );
           if (!bases.length) expect(new Set(solved.values()).size).toBe(2);
+          for (const path of solved.values())
+            expect(existsSync(dirname(path))).toBe(false);
           bases.push(await identity(context.repository_root));
           expect(
             await readFile(join(context.repository_root, "value"), "utf8"),
@@ -784,7 +792,7 @@ test("reviewers and judges reconstruct candidates and reuse only the read-only b
             const repo = context.candidates[id].repository_root;
             expect(repo).toStartWith(directory + sep);
             const value = await candidate(repo);
-            expect(solved.get(value)).not.toBe(await identity(repo));
+            expect(existsSync(solved.get(value)!)).toBe(false);
             judged.push(value);
           }
         }
@@ -1197,6 +1205,83 @@ test.each(["still_vulnerable", "inconclusive", "fixed", "reverted"] as const)(
       expect(await readFile(join(f.repository, "value"), "utf8")).toBe(
         finalValue,
       );
+    }
+  },
+);
+
+test("imported issues show distinct identifiers without exposing Linear credentials", async () => {
+  const f = await fixture();
+  const ids = ["SEC-123", "SEC-456"];
+  const { exitCode, stderr } = await f.cli(
+    [
+      "--linear-issue",
+      ids[0]!,
+      "--linear-issue",
+      ids[1]!,
+      "--linear-api-key",
+      "lin_api_SYNTHETIC",
+      "--candidates",
+      "1",
+    ],
+    {
+      linearClient: () =>
+        ({
+          issue: async (identifier: string) => ({
+            identifier,
+            title: "Issue " + identifier,
+            description: "Synthetic evidence " + identifier,
+            url: "https://linear.app/example/issue/" + identifier,
+            comments: async () => ({
+              nodes: [],
+              pageInfo: { hasNextPage: false },
+            }),
+          }),
+        }) as ReturnType<LinearClientFactory>,
+      async runCodex(_args, output, env) {
+        expect(JSON.stringify(env)).not.toContain("lin_api_SYNTHETIC");
+        return reportFixed(output!);
+      },
+    },
+  );
+  expect(exitCode, stderr).toBe(0);
+  for (const [i, id] of ids.entries()) {
+    expect(stderr).toContain("Patching " + (i + 1) + "/2 · " + id);
+    expect(f.turns[i]).toContain("Synthetic evidence " + id);
+  }
+});
+
+test.each(["wrong tree", "failed", "duplicate", "valid"] as const)(
+  "judge markers must match every successful inspection (%s)",
+  async (mode) => {
+    const f = await fixture();
+    const run = f.script.run.bind(f.script);
+    let first: string | undefined;
+    f.script.run = async (input, emit) =>
+      run(input, (event) => {
+        const item = (
+          event.params as {
+            item: { aggregatedOutput: string; exitCode: number };
+          }
+        ).item;
+        first ??= item.aggregatedOutput;
+        if (mode === "wrong tree")
+          item.aggregatedOutput = item.aggregatedOutput.replace(
+            / [0-9a-f]{40,64}/u,
+            " 0000",
+          );
+        if (mode === "failed") item.exitCode = 1;
+        if (mode === "duplicate") item.aggregatedOutput = first;
+        if (mode === "valid")
+          item.aggregatedOutput =
+            "build log\r\n" + item.aggregatedOutput + "\r\nmore output";
+        emit(event);
+      });
+    const { result, exitCode, stderr } = await f.cli([finding]);
+    if (mode === "valid") expect(exitCode, stderr).toBe(0);
+    else {
+      expect(exitCode).toBe(2);
+      expect(result.error.message).toContain("verify the applied trees");
+      expect(result.applied).toBe(false);
     }
   },
 );

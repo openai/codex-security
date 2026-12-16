@@ -1,4 +1,4 @@
-import { lstat, mkdir, writeFile } from "node:fs/promises";
+import { lstat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import type { JsonObject } from "../config.js";
@@ -22,7 +22,6 @@ import {
   withCheckout,
   withJudge,
   type WorkspaceSource,
-  type JudgeWorkspace,
 } from "./workspace.js";
 
 // JSON.parse silently drops the first of two conflicting ratings. After validating
@@ -42,34 +41,6 @@ export function parseJudgment(message: string) {
     }
   }
   return judgmentSchema.parse(value);
-}
-
-// Only completed command events from the current judge thread supply evidence.
-// The judge never receives the expected trees as part of its prompt.
-function verifiedCalls(
-  outputs: string[],
-  entries: Record<string, JudgeWorkspace>,
-) {
-  const missing = new Set(Object.keys(entries));
-  for (const output of outputs) {
-    for (const line of output.split(/\r?\n/u)) {
-      const [marker, id, tree, ...extra] = line.split(" ");
-      if (
-        marker === "MULTI_PASS_PATCH_TREE" &&
-        id &&
-        tree &&
-        !extra.length &&
-        entries[id]?.tree === tree
-      )
-        missing.delete(id);
-    }
-  }
-  if (missing.size)
-    throw new CodexSecurityError(
-      "Judge did not verify the applied trees for patch IDs " +
-        [...missing].join(", "),
-    );
-  return outputs.length;
 }
 
 // Keep complete prior rounds, including diffs, outside the prompt.
@@ -106,6 +77,7 @@ export function createBackend(
     directory: string,
     context: object,
     schema: z.ZodType,
+    onCommandOutput?: (output: string) => void,
   ) {
     const outputSchema = z.toJSONSchema(schema) as JsonObject;
     delete outputSchema["$schema"];
@@ -114,6 +86,7 @@ export function createBackend(
       directory,
       context: { ...input, ...context },
       outputSchema,
+      onCommandOutput,
     });
   }
   return {
@@ -202,7 +175,7 @@ export function createBackend(
             context,
             reviewSchema,
           );
-          return reviewSchema.parse(JSON.parse(message));
+          return JSON.parse(message) as unknown;
         },
       );
     },
@@ -217,11 +190,7 @@ export function createBackend(
         { ...source, signal },
         patches,
         async (directory, entries) => {
-          const inputs = join(directory, "input");
-          await mkdir(inputs);
-          await writeFile(join(inputs, "vuln_report.md"), finding);
           const context = {
-            inputs_directory: inputs,
             repository_root: join(directory, "repo"),
             already_fixed_reports: alreadyFixed,
             shared_history: await writeHistory(directory, history),
@@ -259,17 +228,30 @@ export function createBackend(
               ),
             })
             .meta({ title: "AgenticBatchRatings" });
-          const { message, commandOutputs } = await turn(
+          // Keep only missing markers. Judge command output can contain entire build logs.
+          const missing = new Map(
+            Object.entries(entries).map(([id, entry]) => [
+              "MULTI_PASS_PATCH_TREE " + id + " " + entry.tree,
+              id,
+            ]),
+          );
+          const { message, verifiedCalls } = await turn(
             signal,
             "judge",
             directory,
             context,
             schema,
+            (output) => {
+              if (missing.size)
+                for (const line of output.split(/\r?\n/u)) missing.delete(line);
+            },
           );
-          return {
-            ...parseJudgment(message),
-            verifiedCalls: verifiedCalls(commandOutputs, entries),
-          };
+          if (missing.size)
+            throw new CodexSecurityError(
+              "Judge did not verify the applied trees for patch IDs " +
+                [...missing.values()].join(", "),
+            );
+          return { ...parseJudgment(message), verifiedCalls };
         },
       );
     },

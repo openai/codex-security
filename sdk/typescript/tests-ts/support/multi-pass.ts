@@ -54,9 +54,9 @@ export class PatchScript {
       );
       return { assessment_md: "Checked the change." };
     }
-    expect(
-      await readFile(join(context.inputs_directory, "vuln_report.md"), "utf8"),
-    ).toBe(context.finding);
+    expect(context.finding).toMatch(/\S/);
+    expect(context.inputs_directory).toBeUndefined();
+    expect(prompt).not.toContain("inputs_directory");
     expect(context.scoring_rubric).toMatch(/\S/);
     expect(context.selection_rule).toBe("score >= selection_threshold");
     const ids = Object.keys(context.candidates);
