@@ -1,6 +1,6 @@
 import { isUtf8 } from "node:buffer";
 import { readdir } from "node:fs/promises";
-import { join, posix, sep } from "node:path";
+import { join, posix } from "node:path";
 import {
   packageKey,
   releaseKey,
@@ -8,8 +8,8 @@ import {
 } from "./dependency-leads.js";
 import { ConfigurationError } from "./errors.js";
 import { isMavenPom, mavenPackages } from "./installed-maven.js";
-import { cachedGoModule, installedMetadata } from "./installed-metadata.js";
-import { isLockfile, lockedPackages } from "./locked-packages.js";
+import { installedMetadata } from "./installed-metadata.js";
+import { lockfileNames, lockfileParser } from "./locked-packages.js";
 import { withRegularInputFile } from "./prompt-files.js";
 import { isWithin } from "./trusted-executable.js";
 
@@ -32,11 +32,7 @@ const metadataNames = new Set([
   "Cargo.toml",
   "pom.xml",
   "pom.properties",
-  "go.mod",
-  "Cargo.lock",
-  "uv.lock",
-  "package-lock.json",
-  "npm-shrinkwrap.json",
+  ...lockfileNames,
 ]);
 
 function isMetadataName(name: string) {
@@ -137,21 +133,17 @@ export async function installedPackages({
         directories.push(path);
         continue;
       }
-      const locked =
-        !external &&
-        isLockfile(path) &&
-        !/(?:^|\/)(?:vendor|node_modules|site-packages|registry\/src|pkg\/mod)\//u.test(
+      const lock = external ? undefined : lockfileParser(path);
+      if (
+        lock &&
+        /(?:^|\/)(?:vendor|node_modules|site-packages|registry\/src|pkg\/mod)\//u.test(
           path,
-        );
-      // The approved directory may itself be node_modules or a cache root.
-      const absolute = external
-        ? join(repository, path).split(sep).join("/")
-        : path;
+        )
+      )
+        continue;
       const parse =
-        external && name === "go.mod"
-          ? cachedGoModule(absolute)
-          : installedMetadata(name === "modules.txt" ? path : absolute);
-      if (!locked && !parse && (external || !isMavenArtifact(path))) continue;
+        lock ?? installedMetadata(path, external ? repository : undefined);
+      if (!parse && (external || !isMavenArtifact(path))) continue;
       // A cached POM alone is not an installed artifact.
       if (path.endsWith(".pom")) {
         const jar = name.slice(0, -4) + ".jar";
@@ -167,7 +159,7 @@ export async function installedPackages({
         process.platform === "win32"
           ? path
           : Buffer.from(path).toString("latin1");
-      files.push({ path, parse, locked, parts: raw.split("/") });
+      files.push({ path, parse, locked: Boolean(lock), parts: raw.split("/") });
     }
   }
 
@@ -177,7 +169,11 @@ export async function installedPackages({
     signal.throwIfAborted();
     await readBatch(directories.splice(-128).map(visit));
   }
-  files.sort(inventoryOrder);
+  // Installed metadata wins over a lockfile for the same release. Process it
+  // first so adding a lockfile never changes the order of installed packages.
+  files.sort(
+    (a, b) => Number(a.locked) - Number(b.locked) || inventoryOrder(a, b),
+  );
 
   const malformed: string[] = [];
   async function read({ path, parse, locked }: MetadataFile) {
@@ -188,19 +184,11 @@ export async function installedPackages({
         if (mavenArchive.test(path))
           return mavenPackages(path, file.fd, signal);
         const bytes = await file.readFile({ signal });
-        if (locked) {
-          try {
-            return lockedPackages(path, bytes.toString("utf8"));
-          } catch {
-            malformed.push(path);
-            return [];
-          }
-        }
         if (!parse) return mavenPackages(path, bytes, signal);
         try {
           return parse(bytes.toString("utf8"));
         } catch {
-          // Malformed JSON or TOML does not identify an installed release.
+          if (locked) malformed.push(path);
           return [];
         }
       },
@@ -210,7 +198,30 @@ export async function installedPackages({
   }
 
   const releases = new Map<string, InstalledPackage>();
-  const lockedReleases = new Map<string, InstalledPackage>();
+  function record({
+    path,
+    packages,
+    locked,
+  }: Awaited<ReturnType<typeof read>>) {
+    for (const pin of packages) {
+      if (pin.roots) {
+        pin.roots = pin.roots.filter((root) => !excluded(root));
+        if (!pin.roots.length) continue;
+      }
+      const key = releaseKey(pin);
+      let release = releases.get(key);
+      if (!release) {
+        release = { ...pin, locations: [] };
+        releases.set(key, release);
+      } else if (pin.roots) {
+        for (const root of pin.roots) (release.roots ??= []).push(root);
+      }
+      // Lockfiles can identify affected releases but cannot supply source.
+      const paths = locked ? (release.lockfiles ??= []) : release.locations;
+      if (paths.at(-1) !== path) paths.push(path);
+    }
+  }
+
   for (let i = 0; i < files.length;) {
     signal.throwIfAborted();
     // Only expand one Maven archive at a time.
@@ -218,34 +229,7 @@ export async function installedPackages({
     const archive = batch.findIndex(({ path }) => mavenArchive.test(path));
     if (archive !== -1) batch.length = archive + 1;
     i += batch.length;
-    for (const { path, packages, locked } of await readBatch(batch.map(read))) {
-      for (const pin of packages) {
-        const key = releaseKey(pin);
-        if (locked) {
-          const release = lockedReleases.get(key);
-          if (!release)
-            lockedReleases.set(key, {
-              ...pin,
-              locations: [],
-              lockfiles: [path],
-            });
-          else if (release.lockfiles!.at(-1) !== path)
-            release.lockfiles!.push(path);
-          continue;
-        }
-        if (pin.roots) {
-          pin.roots = pin.roots.filter((root) => !excluded(root));
-          if (!pin.roots.length) continue;
-        }
-        const release = releases.get(key);
-        if (!release) releases.set(key, { ...pin, locations: [path] });
-        else {
-          if (release.locations.at(-1) !== path) release.locations.push(path);
-          if (pin.roots)
-            for (const root of pin.roots) (release.roots ??= []).push(root);
-        }
-      }
-    }
+    for (const result of await readBatch(batch.map(read))) record(result);
   }
   if (malformed.length) {
     const message = `Could not parse ${malformed.length} dependency lockfile${malformed.length === 1 ? "" : "s"}: ${malformed.sort().slice(0, 3).join(", ")}.`;
@@ -253,9 +237,16 @@ export async function installedPackages({
     warn(message);
   }
   const packages = [...releases.values()];
+  assignPythonSites(packages);
+  return packages;
+}
+
+function assignPythonSites(packages: InstalledPackage[]) {
   // Stale Python metadata can name two releases for the same installed
   // module. Keep both matches but only accept source from unambiguous sites.
-  const python = packages.filter((pkg) => pkg.ecosystem === "PyPI");
+  const python = packages.filter(
+    (pkg) => pkg.ecosystem === "PyPI" && pkg.locations.length,
+  );
   for (const versions of Map.groupBy(python, packageKey).values()) {
     if (versions.length === 1) continue;
     const owners = new Map<string, InstalledPackage | null>();
@@ -269,11 +260,4 @@ export async function installedPackages({
     }
     for (const [site, owner] of owners) owner?.roots!.push(site);
   }
-  // A lockfile identifies a candidate, never an installation.
-  for (const [key, pin] of lockedReleases) {
-    const installed = releases.get(key);
-    if (installed) installed.lockfiles = pin.lockfiles;
-    else packages.push(pin);
-  }
-  return packages;
 }

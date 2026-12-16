@@ -1,4 +1,4 @@
-import { posix } from "node:path";
+import { join, posix, sep } from "node:path";
 import semverValid from "semver/functions/valid.js";
 import { parse as parseToml } from "smol-toml";
 import { normalizedScanRelativePath } from "./contract-values.js";
@@ -19,15 +19,14 @@ export function packageRelease(
   const pkg = asRecord(value);
   const name = pkg?.["name"];
   const version = pkg?.["version"];
-  if (
-    typeof name !== "string" ||
-    !packageNames[ecosystem].test(name) ||
-    typeof version !== "string" ||
-    !(ecosystem === "PyPI"
-      ? pythonVersionMatches(version, version)
-      : semverValid(version))
-  )
+  if (typeof name !== "string" || !packageNames[ecosystem].test(name))
     return [];
+  if (typeof version !== "string") return [];
+  const valid =
+    ecosystem === "PyPI"
+      ? pythonVersionMatches(version, version)
+      : semverValid(version);
+  if (!valid) return [];
   return [{ ecosystem, name, version: version.trim() }];
 }
 
@@ -52,7 +51,7 @@ export function goModule(pair: string): PackagePin | undefined {
 type Metadata = Omit<InstalledPackage, "locations">;
 
 // Go's module cache encodes capital letters as ! followed by lowercase.
-export function cachedGoModule(path: string) {
+function cachedGoModule(path: string) {
   const dir = posix
     .dirname(path)
     .replace(/!([a-z])/gu, (_, c: string) => c.toUpperCase());
@@ -94,8 +93,16 @@ function goModules(text: string, vendor: string): Metadata[] {
 }
 
 export function installedMetadata(
-  path: string,
+  relative: string,
+  externalRoot?: string,
 ): ((text: string) => Metadata[]) | undefined {
+  if (/(?:^|\/)vendor\/modules\.txt$/u.test(relative))
+    return (text) => goModules(text, posix.dirname(relative));
+  // The selected directory may itself be node_modules or a cache root.
+  const path = externalRoot
+    ? join(externalRoot, relative).split(sep).join("/")
+    : relative;
+  if (externalRoot && path.endsWith("/go.mod")) return cachedGoModule(path);
   if (
     /(?:^|\/)(?:node_modules|vendor)\/(?:@[^/]+\/)?[^@./][^/]*\/package\.json$/u.test(
       path,
@@ -109,8 +116,6 @@ export function installedMetadata(
     )
   )
     return distribution;
-  if (/(?:^|\/)vendor\/modules\.txt$/u.test(path))
-    return (text) => goModules(text, posix.dirname(path));
   if (
     /(?:^|\/)(?:vendor|registry\/src\/[^/]+)\/[^/]+\/Cargo\.toml$/u.test(path)
   )

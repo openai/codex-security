@@ -2,27 +2,29 @@ import { posix } from "node:path";
 import { parse as parseToml } from "smol-toml";
 import type { PackagePin } from "./dependency-leads.js";
 import { goModule, packageRelease } from "./installed-metadata.js";
-import { isNodeLockfile, nodeLockedPackages } from "./locked-node.js";
+import { npmPackages, pnpmPackages } from "./locked-node.js";
 import { asRecord } from "./record.js";
 
-export function isLockfile(path: string): boolean {
-  return (
-    /(?:^|\/)(?:uv\.lock|Cargo\.lock|go\.mod)$/u.test(path) ||
-    isNodeLockfile(path)
-  );
+type Parser = (text: string) => PackagePin[];
+
+const parsers = new Map<string, Parser>([
+  ["package-lock.json", npmPackages],
+  ["npm-shrinkwrap.json", npmPackages],
+  ["pnpm-lock.yaml", pnpmPackages],
+  ["uv.lock", (text) => tomlPackages(text, "PyPI")],
+  ["Cargo.lock", (text) => tomlPackages(text, "crates.io")],
+  ["go.mod", goRequirements],
+]);
+export const lockfileNames = [...parsers.keys()];
+
+export function lockfileParser(path: string): Parser | undefined {
+  if (/(?:^|\/)pnpm-lock\/shards\/packages\/[^/]+\.yaml$/u.test(path))
+    return (text) => pnpmPackages(text, true);
+  return parsers.get(posix.basename(path));
 }
 
-export function lockedPackages(path: string, text: string): PackagePin[] {
-  switch (posix.basename(path)) {
-    case "uv.lock":
-      return tomlPackages(text, "PyPI");
-    case "Cargo.lock":
-      return tomlPackages(text, "crates.io");
-    case "go.mod":
-      return goRequirements(text);
-    default:
-      return nodeLockedPackages(path, text);
-  }
+export function isLockfile(path: string): boolean {
+  return lockfileParser(path) !== undefined;
 }
 
 // A workspace member, fork or private registry can reuse a public package name.

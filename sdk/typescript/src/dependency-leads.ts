@@ -25,6 +25,8 @@ export type InstalledPackage = PackagePin & {
   lockfiles?: string[];
 };
 export type LeadRequest = (url: string, init: RequestInit) => Promise<Response>;
+export const sarifAlternative =
+  "To use a SARIF 2.1.0 report, pass --include-dependencies=false --leads ./advisories.sarif and omit --on-lead-resolution-failure and --dependency-source.";
 
 // Download by ecosystem so private package names and versions stay local.
 async function* fetchAdvisories(
@@ -61,8 +63,7 @@ async function* fetchAdvisories(
     signal.throwIfAborted();
     // An OSV 401 or 403 is a lead input failure, not a model authentication error.
     throw new ConfigurationError(
-      `Could not load OSV advisories for ${ecosystem} (${errorMessage(error)}). ` +
-        "To use a SARIF 2.1.0 report, pass --include-dependencies=false --leads ./advisories.sarif and omit --on-lead-resolution-failure and --dependency-source.",
+      `Could not load OSV advisories for ${ecosystem} (${errorMessage(error)}). ${sarifAlternative}`,
       { cause: error },
     );
   }
@@ -73,20 +74,27 @@ export function packageKey({ ecosystem, name }: DependencyPackage) {
 }
 
 export function releaseKey(pin: PackagePin) {
-  return JSON.stringify([packageKey(pin), pin.version]);
+  const version =
+    pin.ecosystem === "npm" ? pin.version.replace(/^v/u, "") : pin.version;
+  return JSON.stringify([packageKey(pin), version]);
 }
+
+type ResolvedPackage = InstalledPackage & { source: string };
 
 export interface DependencyAlert {
   ruleId: string;
   versions: string[];
-  copies: (InstalledPackage & { source: string })[];
+  copies: ResolvedPackage[];
   message: { text: string };
   properties: { package: string; advisories: unknown[] };
 }
 
 interface MatchedAdvisory {
   key: string;
-  record: z.infer<typeof osvLeadRecord>;
+  record: Pick<
+    z.infer<typeof osvLeadRecord>,
+    "id" | "aliases" | "summary" | "details"
+  >;
   entries: { severity: string; symbols: string[]; pins: InstalledPackage[] }[];
 }
 
@@ -133,8 +141,15 @@ export async function matchDependencies(
           pins: affected,
         });
       }
+      if (!selected.length) continue;
+      // Keep only the fields reviewers need after matching version ranges.
+      const { id, aliases, summary, details } = record;
       for (const [key, entries] of Map.groupBy(selected, (entry) => entry.key))
-        advisories.push({ key, record, entries });
+        advisories.push({
+          key,
+          record: { id, aliases, summary, details },
+          entries,
+        });
     }
   }
 
@@ -154,7 +169,7 @@ function dependencyAlerts(
   const resolved = [];
   for (const { key, record, entries } of advisories) {
     const affected = [];
-    const copies = new Map<string, InstalledPackage & { source: string }>();
+    const copies = new Map<string, ResolvedPackage>();
     for (const { severity, symbols, pins } of entries) {
       const matches = [];
       for (const pin of pins) {
@@ -173,12 +188,11 @@ function dependencyAlerts(
     }
     if (!affected.length) continue;
     const versions = [...copies.keys()].sort();
-    const { id, aliases, summary, details } = record;
     resolved.push({
       key,
       versions,
       copies: versions.map((version) => copies.get(version)!),
-      advisory: { id, aliases, summary, details, affected },
+      advisory: { ...record, affected },
     });
   }
 

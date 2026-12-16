@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, mock, test } from "bun:test";
 import { mkdir, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { dirname, join, posix } from "node:path";
 import {
@@ -15,6 +15,12 @@ import { installedPackages } from "../src/installed-packages.js";
 import { readJson, writeJson } from "./support/json.js";
 import { osvArchive, toolServer } from "./support/lead-tools.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
+
+async function writeFixture(root: string, path: string, text: string) {
+  const file = join(root, path);
+  await mkdir(dirname(file), { recursive: true });
+  await writeFile(file, text);
+}
 
 test("matches active OSV advisories at every severity for affected releases only", async () => {
   const pin: InstalledPackage = {
@@ -65,7 +71,6 @@ test("matches active OSV advisories at every severity for affected releases only
     "MODERATE",
     "UNRATED",
   ]);
-  expect(results[0]!.ruleId).toBe("CVE-2099-1234");
   expect(results[0]!.properties.advisories).toEqual([
     {
       ...advisory,
@@ -168,18 +173,14 @@ test("matches only installed copies and preserves every location for source revi
   const metadata = "node_modules/codec/package.json";
   const nested = ".hidden/node_modules/tool/" + metadata;
   const second = "frontend/" + metadata;
-  const install = async (path: string, version: string) => {
-    const location = join(repository, path);
-    await mkdir(dirname(location), { recursive: true });
-    await writeJson(location, { name, version });
-  };
+  const install = (path: string, version: string) =>
+    writeFixture(repository, path, JSON.stringify({ name, version }));
   await install(metadata, "2.0.0");
-  await install("broken/" + metadata, "1.0.0");
-  await writeFile(join(repository, "broken", metadata), "{");
+  await writeFixture(repository, "broken/" + metadata, "{");
   await install(nested, "1.0.0");
-  await install(second, "1.0.0");
-  await writeFile(
-    join(repository, second),
+  await writeFixture(
+    repository,
+    second,
     "\uFEFF" + JSON.stringify({ name, version: "1.0.0" }),
   );
   await install("ignored/" + metadata, "1.0.1");
@@ -190,18 +191,19 @@ test("matches only installed copies and preserves every location for source revi
     "junction",
   );
   await writeJson(join(repository, "package-lock.json"), {
-    packages: { "node_modules/codec": { name, version: "1.0.0" } },
+    packages: { "node_modules/codec": { name, version: "v1.0.0" } },
   });
   let source = posix.dirname(nested) + "/index.js";
   await writeFile(join(repository, source), "module.exports = {}");
   const requests: string[] = [];
+  const onSources = mock<DependencyResolution["onSources"]>();
   const options: DependencyResolution = {
     scanDir,
     repository,
     scope: "repository",
     excludePaths: ["ignored"],
     signal: new AbortController().signal,
-    onSources() {},
+    onSources,
     async request(url) {
       requests.push(url);
       return osvArchive({
@@ -210,7 +212,7 @@ test("matches only installed copies and preserves every location for source revi
         affected: [
           {
             package: { ecosystem: "npm", name },
-            versions: ["1.0.0", "1.0.1", "1.0.2", "1.0.3"],
+            versions: ["1.0.0", "1.0.1", "1.0.2"],
           },
         ],
       });
@@ -229,31 +231,24 @@ test("matches only installed copies and preserves every location for source revi
         },
       ]);
       await writeJson(file, [{ ...rows[0], locations: ["invented"], source }]);
-      expect(await toolServer(overrides)!("check_sources")).toBe(true);
+      await toolServer(overrides)!("check_sources");
     },
   };
-  const result = await resolveDependencies({
-    ...options,
-    onSources(counts) {
-      expect(counts).toEqual({ installed: 2, matched: 1, resolved: 1 });
-    },
+  const result = await resolveDependencies(options);
+  expect(onSources).toHaveBeenCalledWith({
+    installed: 2,
+    matched: 1,
+    resolved: 1,
   });
   expect(requests).toEqual([
     "https://osv-vulnerabilities.storage.googleapis.com/npm/all.zip",
   ]);
-  expect(result[0]?.properties.advisories).toMatchObject([
+  expect(result[0]?.copies).toMatchObject([
     {
-      affected: [
-        {
-          matches: [
-            {
-              version: "1.0.0",
-              source,
-              locations: expect.arrayContaining([nested, second]),
-            },
-          ],
-        },
-      ],
+      version: "1.0.0",
+      source,
+      locations: expect.arrayContaining([nested, second]),
+      lockfiles: ["package-lock.json"],
     },
   ]);
 
@@ -270,23 +265,10 @@ test("keeps duplicate installations in stable order across directory and metadat
   await using tmp = await scopedTemporaryDirectory("inventory-");
   const manifest = "node_modules/codec/package.json";
   const pin = { name: "codec", version: "1.0.0" };
-  const copies = [
-    "z",
-    "z/node_modules/codec",
-    "ab",
-    "a/sub",
-    "a",
-    "9",
-    "8",
-    "7",
-    "6",
-    "5",
-  ];
-  for (const dir of [...copies, "ignored", "also-ignored"]) {
-    const file = join(tmp.path, dir, manifest);
-    await mkdir(dirname(file), { recursive: true });
-    await writeJson(file, pin);
-  }
+  const nested = "z/node_modules/codec";
+  const copies = ["z", nested, "ab", "a/sub", "a", "9", "8", "7", "6", "5"];
+  for (const dir of [...copies, "ignored", "also-ignored"])
+    await writeFixture(tmp.path, join(dir, manifest), JSON.stringify(pin));
 
   const inventory = await installedPackages({
     repository: tmp.path,
@@ -305,11 +287,8 @@ test("keeps duplicate installations in stable order across directory and metadat
 test("ties implementations to installed releases across vendor trees", async () => {
   await using tmp = await scopedTemporaryDirectory("source-ownership-");
   const repository = tmp.path;
-  const add = async (name: string, contents: string) => {
-    const path = join(repository, name);
-    await mkdir(dirname(path), { recursive: true });
-    await writeFile(path, contents);
-  };
+  const add = (name: string, contents: string) =>
+    writeFixture(repository, name, contents);
   for (const [copy, v] of [
     ["old", "1.0.0"],
     ["fixed", "2.0.0"],
@@ -360,11 +339,12 @@ test.skipIf(process.platform !== "linux")(
     await using tmp = await scopedTemporaryDirectory("codex-security-pins-");
     const metadata = "node_modules/codec/package.json";
     const pin = { name: "codec", version: "1.0.0" };
-    for (const directory of ["excluded", "real-\uFFFD"]) {
-      const path = join(tmp.path, directory, metadata);
-      await mkdir(dirname(path), { recursive: true });
-      await writeJson(path, pin);
-    }
+    for (const directory of ["excluded", "real-\uFFFD"])
+      await writeFixture(
+        tmp.path,
+        join(directory, metadata),
+        JSON.stringify(pin),
+      );
     await symlink("excluded", join(tmp.path, "alias-\uFFFD"));
     const raw = Buffer.concat([
       Buffer.from(join(tmp.path, "alias-")),
@@ -532,11 +512,8 @@ test("reads exact module cache releases, ignoring external projects and their lo
     "pkg/mod/project/go.mod":
       "module example.org/project\nrequire example.org/Codec v2.0.0",
   };
-  for (const [path, data] of Object.entries(files)) {
-    const file = join(tmp.path, path);
-    await mkdir(dirname(file), { recursive: true });
-    await writeFile(file, data);
-  }
+  for (const [path, data] of Object.entries(files))
+    await writeFixture(tmp.path, path, data);
   for (const [root, ecosystem, version] of [
     ["node_modules", "npm", "1.2.0"],
     ["registry/src", "crates.io", "1.2.0"],

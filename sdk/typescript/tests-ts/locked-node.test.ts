@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { PackagePin } from "../src/dependency-leads.js";
-import { isNodeLockfile, nodeLockedPackages } from "../src/locked-node.js";
+import { lockfileParser } from "../src/locked-packages.js";
 
 test("npm uses resolved packages, including nested installs and aliases", () => {
   const lock = JSON.stringify({
@@ -25,7 +25,7 @@ test("npm uses resolved packages, including nested installs and aliases", () => 
     },
     dependencies: { alias: { version: "1.2.3" } },
   });
-  expect(nodeLockedPackages("web/package-lock.json", lock)).toEqual([
+  expect(lockfileParser("web/package-lock.json")!(lock)).toEqual([
     { ecosystem: "npm", name: "codec", version: "1.2.3" },
     { ecosystem: "npm", name: "@lib/codec", version: "2.0.0-beta.1" },
   ]);
@@ -42,7 +42,7 @@ test("npm v1 shrinkwrap follows nested dependencies but ignores requirements", (
       },
     },
   });
-  expect(nodeLockedPackages("npm-shrinkwrap.json", lock)).toEqual([
+  expect(lockfileParser("npm-shrinkwrap.json")!(lock)).toEqual([
     { ecosystem: "npm", name: "app", version: "1.0.0" },
     { ecosystem: "npm", name: "@lib/codec", version: "2.0.0" },
   ]);
@@ -67,11 +67,13 @@ snapshots:
     { ecosystem: "npm", name: "@lib/codec", version: "1.2.3" },
     { ecosystem: "npm", name: "codec", version: "2.0.0" },
   ];
-  expect(nodeLockedPackages("pnpm-lock.yaml", lock)).toEqual(expected);
+  expect(lockfileParser("pnpm-lock.yaml")!(lock)).toEqual(expected);
   expect(
-    nodeLockedPackages("web/pnpm-lock/shards/packages/c.yaml", packages),
+    lockfileParser("web/pnpm-lock/shards/packages/c.yaml")!(packages),
   ).toEqual(expected);
-  expect(isNodeLockfile("web/pnpm-lock/shards/snapshots/c.yaml")).toBeFalse();
+  expect(
+    lockfileParser("web/pnpm-lock/shards/snapshots/c.yaml"),
+  ).toBeUndefined();
 });
 
 test("malformed npm and pnpm lockfiles throw instead of silently dropping pins", () => {
@@ -81,7 +83,8 @@ test("malformed npm and pnpm lockfiles throw instead of silently dropping pins",
     ["pnpm-lock.yaml", "packages:\n  foo@1.0.0: {"],
     ["pnpm-lock/shards/packages/c.yaml", "foo@1.0.0: *anchor"],
   ] as const) {
-    expect(isNodeLockfile(path)).toBeTrue();
-    expect(() => nodeLockedPackages(path, text)).toThrow();
+    const parse = lockfileParser(path);
+    expect(parse).toBeDefined();
+    expect(() => parse!(text)).toThrow();
   }
 });
