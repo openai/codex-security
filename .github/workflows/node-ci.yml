@@ -361,6 +361,9 @@ jobs:
         run: |
           node .github/scripts/check_plugin_source_compatibility.mjs
           node --test .github/scripts/test_check_plugin_source_compatibility.mjs
+      - name: Build bundled plugin for native tests
+        working-directory: sdk/typescript
+        run: node --run build:plugin
       - name: Test the native report gate
         run: node --test .github/scripts/test_require_native_report.mjs
       - name: Prepare private Windows test root
