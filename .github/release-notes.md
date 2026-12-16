@@ -126,5 +126,6 @@
 <!-- Replace each candidate with the affected users and the action they need to take. -->
 
 - distinguish missing SARIF results from empty findings ([#3148](https://github.com/openai/codex-security/pull/3148))
+- unify finding and dependency checks under cs validate ([#3842](https://github.com/openai/codex-security/pull/3842))
 
 <!-- release-section: upgrades:end -->

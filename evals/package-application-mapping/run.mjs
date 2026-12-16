@@ -98,15 +98,16 @@ async function run(c) {
     });
     const reportFile = join(scratch, "assessment.json");
     const args = [
-      "check",
+      "validate",
+      "--package",
       "npm:" + c.package,
-      "--vuln-description",
       "The label function in version 1.0.0 invokes conversion on its argument. Determine which configured applications invoke label and whether the caller controls its input.",
       "--config",
       config,
       "--report-file",
       reportFile,
-      "--json",
+      "--format",
+      "json",
     ];
     if (values.model) args.push("--model", values.model);
     const proc = await invokeCli(cli, repo, args, {

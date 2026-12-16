@@ -8,10 +8,7 @@ type Row = { label: string; description: string };
 type Group = readonly [title: string, names: readonly string[]];
 
 const COMMAND_GROUPS: readonly Group[] = [
-  [
-    "Scan and fix",
-    ["scan", "policy", "validate", "patch", "verify-fix", "exploitability"],
-  ],
+  ["Scan and fix", ["scan", "policy", "validate", "patch", "verify-fix"]],
   [
     "Review results",
     ["scans", "findings", "classify-severity", "dedupe", "suggest-owners"],
@@ -70,7 +67,25 @@ const PUBLISH_GROUPS: readonly Group[] = [
   ["Publishing", ["dry-run", "skip-existing"]],
 ];
 
+const VALIDATE_GROUPS: readonly Group[] = [
+  [
+    "Investigation",
+    ["package", "sources", "sinks", "analyzer-input", "config"],
+  ],
+  ["Finding context", ["context", "context-file", "knowledge-base"]],
+  ["Reports", ["report-file", "progress-events", "output-schema"]],
+  ["Saved scans and integrations", ["scan", "provider", "history", "records"]],
+  [
+    "Model and authentication",
+    ["model", "effort", "auth", "cyber-access-program", "codex"],
+  ],
+];
+
 const VALUE_LABELS: Record<string, string> = {
+  sources: "function",
+  sinks: "function",
+  "analyzer-input": "name=path",
+  "progress-events": "file",
   context: "text",
   "context-file": "file",
   "output-schema": "file",
@@ -201,6 +216,7 @@ function optionRow(row: Row, command: string): Row {
     if (choices.length > 1) {
       description += `${description.endsWith(".") ? "" : "."} Choices: ${choices.join(", ")}.`;
     }
+    if (command === "validate" && name === "package") return "<ecosystem:name>";
     return `<${VALUE_LABELS[name] ?? (type === "number" ? "count" : name)}>`;
   });
   if (name === "token-limit")
@@ -228,9 +244,7 @@ function globalRows(
   dependencyReport: boolean,
 ): Row[] {
   const scan = command === "scan" || command === "scan import";
-  const plainOutput = ["validate", "login", "logout", "export"].includes(
-    command,
-  );
+  const plainOutput = ["login", "logout", "export"].includes(command);
   const visible = rows.filter(({ label }) => {
     if (label === "--update") return false;
     if (scan && label.startsWith("--filter-output")) return false;
@@ -367,9 +381,11 @@ export function formatCliHelp(
       sections.push(
         ...(command === "scan"
           ? groupedRows(rows, SCAN_GROUPS, "Advanced", width)
-          : command === "publish scan"
-            ? groupedRows(rows, PUBLISH_GROUPS, "Options", width)
-            : [renderRows("Options", rows, width)]),
+          : command === "validate"
+            ? groupedRows(rows, VALIDATE_GROUPS, "Options", width)
+            : command === "publish scan"
+              ? groupedRows(rows, PUBLISH_GROUPS, "Options", width)
+              : [renderRows("Options", rows, width)]),
       );
       const deprecated = options.filter((row) =>
         row.description.startsWith("[deprecated]"),
