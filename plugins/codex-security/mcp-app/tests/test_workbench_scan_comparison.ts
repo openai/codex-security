@@ -149,6 +149,30 @@ test(
     assert.equal(initial.summary.not_observed, 1);
     assert.equal(initial.summary.unknown, 1);
     assert.deepEqual(initial.matchingInputs.crossModeOccurrenceIds, ["a", "d"]);
+    const original = db
+      .prepare(
+        "SELECT mode, diff_target_kind, source_scopes_json FROM scans WHERE id=?",
+      )
+      .get(second)!;
+    const setInventory = db.prepare(
+      "UPDATE scans SET mode=?, diff_target_kind=?, source_scopes_json=? WHERE id=?",
+    );
+    for (const kind of ["working_tree", "range"]) {
+      for (const covered of [false, true]) {
+        const diffPaths = [covered ? "fixture.py" : "docs.md", "vendor/包.py"];
+        setInventory.run("diff", kind, JSON.stringify({ diffPaths }), second);
+        const { summary } = await compareScans(path, pair, pluginRoot);
+        assert.equal(summary.resolved, covered ? 1 : 0);
+        assert.equal(summary.not_observed, covered ? 1 : 0);
+        assert.equal(summary.unknown, covered ? 1 : 3);
+      }
+    }
+    setInventory.run(
+      original.mode,
+      original.diff_target_kind,
+      original.source_scopes_json,
+      second,
+    );
     const setLocation = db.prepare(
       "UPDATE finding_locations SET relative_path=? WHERE occurrence_id='a'",
     );

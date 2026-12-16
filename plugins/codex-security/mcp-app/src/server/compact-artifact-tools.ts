@@ -55,6 +55,7 @@ import {
 
 export interface CompactArtifactToolOptions {
   threadIdFromExtra: (requestContext: unknown) => string | undefined;
+  isSubagent: (requestContext: unknown) => boolean;
   runWorkbench: RunArtifactWorkbench;
   savedScanCommand?: typeof import("../workbench-client.js").savedScanCommand;
   pluginRoot: string;
@@ -362,10 +363,12 @@ async function scanContext(
   access: "read" | "write" | "draft",
   requestContext?: unknown,
 ): Promise<ArtifactContext> {
+  // A subagent can write an assigned scan, but cannot claim its parent's scan.
+  const canBind = access === "draft" && !options.isSubagent(requestContext);
   return createScanArtifactContext(input.scanId, options.runWorkbench, {
     savedScanCommand: options.savedScanCommand,
     requireRunning: access !== "read",
-    command: access === "draft" ? "prepare-scan-draft" : "get-scan",
+    command: canBind ? "prepare-scan-draft" : "get-scan",
     requireClaim: true,
     modelThreadId: options.threadIdFromExtra(requestContext) ?? "",
     handoffClaimToken:

@@ -511,6 +511,8 @@ test.each([
   ["UTF8", "Projet 東京", "Projet 東京", "utf8"],
   ["ASCII", "Projet", "Projet", "ascii"],
   ["ISO-8859-1", "café", "café", "latin1"],
+  ["ISO-8859-2", "Pr\xb1d", "Prąd", "latin1"],
+  ["windows-1250", "Pr\xb9d", "Prąd", "latin1"],
   ["windows-1252", "Prix \x80", "Prix €", "latin1"],
 ] as const)(
   "imports the same project from a collected %s report",

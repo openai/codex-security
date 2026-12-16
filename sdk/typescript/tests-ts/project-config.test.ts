@@ -5,7 +5,9 @@ import { afterEach, describe, expect, test } from "bun:test";
 import Ajv from "ajv";
 import packagedSchema from "../schemas/project-config.schema.json" with { type: "json" };
 import {
+  loadProjectConfig,
   readProjectConfig,
+  resolveProjectConfig,
   resolveScanSettings,
 } from "../src/project-config.js";
 import {
@@ -74,6 +76,51 @@ test("the explicit time unit overrides both file units", () => {
 describe("project configuration input contract", () => {
   const validate = new Ajv({ strict: true }).compile(packagedSchema);
 
+  const settings = {
+    scope: { instructions: "Check workers.", exclude_paths: ["examples"] },
+    analyzers: { repository: {}, stacks: { input: "capture.json" } },
+    evidence_sources: [
+      { server: "inventory", instructions: "Check versions." },
+    ],
+  };
+
+  test.each(["validation", "exploitability"] as const)(
+    "loads %s as validation alongside the scan provider",
+    async (key) => {
+      const path = join(await temporaryDirectory(), "project.yaml");
+      const provider = { continuum: { environment_id: "env-1" } };
+      const input = { [key]: settings, scan: { validation: provider } };
+      expect(validate(input), JSON.stringify(validate.errors)).toBe(true);
+      expect(ProjectConfigInputSchema.parse(input)).toEqual(input);
+      await writeFile(
+        path,
+        `${key}: ${JSON.stringify(settings)}\nscan:\n  validation: ${JSON.stringify(provider)}\n`,
+      );
+      for (const result of [
+        await loadProjectConfig(path),
+        resolveProjectConfig(input),
+      ]) {
+        expect(result.validation).toEqual(settings);
+        expect(result.validation?.scope).not.toBe(settings.scope);
+        expect(result.options.validationProvider).toEqual(provider);
+        if (key === "exploitability")
+          expect(result.exploitability).toEqual(settings);
+        else expect(result).not.toHaveProperty("exploitability");
+      }
+    },
+  );
+
+  test("rejects conflicting investigation keys before resolving either block", async () => {
+    const input = { validation: {}, exploitability: settings };
+    expect(validate(input)).toBe(false);
+    expect(ProjectConfigInputSchema.safeParse(input).success).toBe(false);
+    const conflict = /Combine validation and exploitability/;
+    expect(() => resolveProjectConfig(input)).toThrow(conflict);
+    const path = join(await temporaryDirectory(), "project.json");
+    await writeFile(path, JSON.stringify(input));
+    await expect(loadProjectConfig(path)).rejects.toThrow(conflict);
+  });
+
   test("the editor and SDK accept literal values and defer active-mode combinations until resolution", () => {
     for (const input of [
       {},
@@ -124,6 +171,12 @@ describe("project configuration input contract", () => {
       { limits: { maxCostUsdPerScan: 5 } },
       { limits: { max_cost_usd_per_scan: 0 } },
       { codex: { model: 42 } },
+      { validation: { sources: [{ function: "handle" }] } },
+      { validation: { sinks: [{ function: "decode" }] } },
+      { validation: { provider: "continuum" } },
+      { validation: { analyzers: {} } },
+      { validation: { evidence_sources: [{ server: "inventory" }] } },
+      { validation: { scope: { exclude_paths: "examples" } } },
       { exploitability: { sources: [{ function: "handle" }] } },
       { exploitability: { sinks: [{ function: "decode" }] } },
       { scan: { knowledgeBase: [] } },

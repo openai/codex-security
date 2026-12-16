@@ -130,7 +130,7 @@ export async function readAsset(chunks: Chunks, id: string, exact = false) {
       throw new Error(
         context + ": multiple inventory rows match the selected asset ID",
       );
-    asset = selected();
+    asset = structuredClone(selected());
     if (asset["asset_class"] !== "CODE_REPOSITORY")
       throw new Error(
         context + ": selected asset must have asset_class CODE_REPOSITORY",
@@ -190,7 +190,10 @@ export async function readFindings(
         finding["code_line_number"] = number;
       }
     }
-    findings.set(key, finding);
+    // Sliced strings can keep the entire decoded CSV chunk alive, including
+    // unused columns. Detach both the selected record and its map key.
+    const copy = structuredClone(finding);
+    findings.set(String(copy["finding_id"]), copy);
   }
   return [...findings.values()];
 }

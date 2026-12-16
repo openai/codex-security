@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { unlinkSync, writeFileSync } from "node:fs";
 import {
   mkdir,
   readFile,
@@ -42,6 +43,7 @@ test(
     } = await createRepositoryHistory(t);
     const scanDir = join(scanRoot, "output");
     await mkdir(scanDir, { recursive: true, mode: 0o700 });
+    await writeFile(join(repository, "log.txt"), "untracked");
     const recipe = {
       repository,
       mode: "standard",
@@ -73,7 +75,18 @@ test(
       "UPDATE scans SET continuation_thread_id='owner' WHERE id=?",
     ).run(scanId);
     assert.equal((await compare()).recipe._codexSecurityHostedScanId, scanId);
-    // A clean digest is the same across commits. Resume must check HEAD
+    // The SDK inspects again before starting a resumed turn. An edit during
+    // that inspection cannot be detected at completion if it is restored.
+    for (const name of ["fixture.py", "late.txt"]) {
+      const inspection = resumeCliScan(db, scanId, true);
+      writeFileSync(join(repository, name), "edited during digest");
+      const result = await inspection;
+      if (name === "fixture.py") git("checkout", "--", name);
+      else unlinkSync(join(repository, name));
+      assert.equal(result.recipe, undefined);
+      assert.equal((await compare()).recipe._codexSecurityHostedScanId, scanId);
+    }
+    // The digest is the same across empty commits. Resume must check HEAD
     // again after the asynchronous digest calculation.
     const pending = resumeCliScan(db, scanId, true);
     git(

@@ -218,3 +218,57 @@ test("worker attempts resolve saved receipt directory gaps", async () => {
   assert.equal(recovered.coverage, "complete");
   assert.deepEqual(recovered.coverageScope, ["worker-attempt:retry"]);
 });
+
+test("worker directory matching follows Windows case and separator rules only on Windows", async (t) => {
+  const { discoverRollouts } = await importSource(
+    "src/workbench/usage-graph.ts",
+  );
+  const dirs = createTemporaryDirectories(true);
+  const state = await dirs.create("worker-cwd-");
+  const graph = join(state, "state.sqlite");
+  const db = openRaw(t, graph);
+  t.after(() => dirs.cleanup());
+  db.exec(`
+    CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, created_at INTEGER);
+    CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT);
+  `);
+  const cwd = "C:\\Project\\worker";
+  const variants = [
+    cwd,
+    "c:/PROJECT/worker/",
+    "\\\\?\\C:\\Project\\Worker",
+    cwd + "\0other",
+  ];
+  for (const [i, path] of variants.entries()) {
+    const id = String(i);
+    const file = join(state, id + ".jsonl");
+    await writeFile(
+      file,
+      JSON.stringify({
+        type: "session_meta",
+        payload: { id, timestamp: begin },
+      }) + "\n",
+    );
+    db.prepare("INSERT INTO threads VALUES (?,?,?,?)").run(
+      id,
+      file,
+      path,
+      Math.floor(Date.parse(begin) / 1000),
+    );
+  }
+  const { sessions } = await discoverRollouts(
+    graph,
+    {
+      scanDir: "C:\\Project",
+      roots: new Set(),
+      warnings: new Set(),
+      directories: new Map([[cwd, true]]),
+    },
+    BigInt(Date.parse(begin)) * 1000n,
+    BigInt(Date.parse(end)) * 1000n,
+  );
+  assert.deepEqual(
+    [...sessions.keys()],
+    process.platform === "win32" ? ["0", "1", "2"] : ["0"],
+  );
+});
