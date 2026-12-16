@@ -44,7 +44,7 @@ describe("CLI help", () => {
     "hides deprecated spellings and gates validate session (%j)",
     async (value) => {
       const deps = dependencies({
-        environment: { CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: value },
+        environment: { CODEX_SECURITY_ENABLE_VALIDATION_SESSION: value },
       });
       const enabled = value === "1";
       const root = await expectCliExit(0, ["--help"], deps);
@@ -73,7 +73,7 @@ describe("CLI help", () => {
         expect(alias.stderr).toContain("deprecated. Use cs validate session");
       } else
         expect(hosted.stderr).toContain(
-          "CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1",
+          "CODEX_SECURITY_ENABLE_VALIDATION_SESSION=1",
         );
       const group = await expectCliExit(
         enabled ? 0 : 2,
@@ -96,9 +96,30 @@ describe("CLI help", () => {
     },
   );
 
+  test("the legacy session opt-in only applies when the current setting is absent", async () => {
+    const environment = {
+      CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1",
+    };
+    const args = ["validate", "session", "--help"];
+    await expectCliExit(0, args, dependencies({ environment }));
+    const disabled = await expectCliExit(
+      2,
+      args,
+      dependencies({
+        environment: {
+          ...environment,
+          CODEX_SECURITY_ENABLE_VALIDATION_SESSION: "0",
+        },
+      }),
+    );
+    expect(disabled.stderr).toContain(
+      "CODEX_SECURITY_ENABLE_VALIDATION_SESSION=1",
+    );
+  });
+
   test("hosted schema discovery keeps the validation and init inputs distinct", async () => {
     const deps = dependencies({
-      environment: { CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1" },
+      environment: { CODEX_SECURITY_ENABLE_VALIDATION_SESSION: "1" },
     });
     const schema = async (...path: string[]) => {
       const { stdout } = await expectCliExit(
@@ -678,9 +699,9 @@ describe("CLI help", () => {
   });
 });
 
-test("HTML is a file format only on commands that produce an exploitability report", async () => {
+test("HTML is a file format only on commands that produce a validation report", async () => {
   const deps = dependencies({
-    environment: { CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1" },
+    environment: { CODEX_SECURITY_ENABLE_VALIDATION_SESSION: "1" },
   });
   const invoke = (code: number, args: string[]) =>
     expectCliExit(code, args, deps);
@@ -694,7 +715,7 @@ test("HTML is a file format only on commands that produce an exploitability repo
     const invalid = await invoke(2, [...path, "--format", "pdf"]);
     expect(invalid.stderr).toContain("html");
     expect(option(result.stdout, "--report-file")).toContain(
-      "exploitability_report_<timestamp>.html",
+      "validation_report_<timestamp>.html",
     );
   }
   for (const path of [["info"], ["validate", "session", "init"]]) {

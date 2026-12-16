@@ -192,7 +192,7 @@ describe("integration command dispatch", () => {
         COMPLETE: shell,
         _COMPLETE_INDEX: index?.toString(),
         PATH: join(temp.path, "no-package-runners"),
-        CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1",
+        CODEX_SECURITY_ENABLE_VALIDATION_SESSION: "1",
       });
       const result = await run("--", ...words.split(" "));
       expect(result.status).toBe(0);

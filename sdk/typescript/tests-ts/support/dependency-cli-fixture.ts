@@ -38,7 +38,7 @@ export const answer: OnCodex = async (_args, output, _env, prompt) => {
   return 0;
 };
 
-export const enabled = { CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1" };
+export const enabled = { CODEX_SECURITY_ENABLE_VALIDATION_SESSION: "1" };
 
 export async function checkPackage(
   path: string,

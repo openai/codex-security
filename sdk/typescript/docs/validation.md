@@ -23,7 +23,7 @@ The CLI prints a summary. Add `--format md` to see the evidence and open questio
 - To review findings as a scan finishes, use [`cs scan . --validate`](cli.md#follow-up-finding-validation). Without a configured validation provider, the scan reviews each finding separately.
 - To send saved occurrences to a [validation provider](cli.md#host-side-validation-providers), use `cs validate --scan SCAN_ID` with a trusted project file. Review the exported findings first. Providers can receive sensitive data and Tenzai tests incur charges. To read assessments locally without contacting a provider, use `cs validate --scan SCAN_ID --history`.
 - For a custom JSON response to a finding, [supply an output schema](#use-a-custom-output-schema).
-- If your application runs the model, use [`cs validate --records`](validate-records.md) for first-party findings. For dependencies, enable [`cs validate session`](dependency-exploitability.md) with `CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1` so your agent can save progress, resume an investigation and export a report.
+- If your application runs the model, use [`cs validate --records`](validate-records.md) for first-party findings. For dependencies, enable [`cs validate session`](validation-session.md) with `CODEX_SECURITY_ENABLE_VALIDATION_SESSION=1` so your agent can save progress, resume an investigation and export a report.
 
 ## Check first-party findings
 
@@ -64,7 +64,7 @@ Use an existing local path or a file URL such as `file:///home/reviewer/finding.
 
 Prefix literal text with `text:` to prevent file or CVE lookup. For example, `cs validate text:CVE-2019-10744` treats the ID as a claim. Use `text:/path is exposed` for path-shaped prose and `text:text:example` for a claim that starts with `text:`.
 
-`cs validate session` is reserved for [dependency validation sessions](dependency-exploitability.md). Use `cs validate text:session` for the literal word or `cs validate ./session` for a file named `session`.
+`cs validate session` is reserved for [dependency validation sessions](validation-session.md). Use `cs validate text:session` for the literal word or `cs validate ./session` for a file named `session`.
 
 ### Add context
 
@@ -102,7 +102,7 @@ cs validate CVE-2019-10744 --format html --report-file review.html
 cs validate --package npm:lodash --report-file review.json
 ```
 
-With `--report-file PATH` the default file format is JSON, regardless of the extension. Specify `--format md` or `--format html` to save a human-readable report and print a summary and path. Without a path, HTML creates a timestamped file in the working directory. For JSON on stdout, use `--format json` or `--json`.
+With `--report-file PATH` the default file format is JSON, regardless of the extension. Specify `--format md` or `--format html` to save a human-readable report and print a summary and path. Without a path, HTML creates `validation_report_<timestamp>.html` in the working directory. For JSON on stdout, use `--format json` or `--json`.
 
 Use a new filename on a filesystem that supports hard links. The CLI stages the report in the destination directory and links the complete file into place. Keep reports and progress logs in a trusted directory outside the checkout. The CLI follows directory links in the paths you choose.
 
@@ -308,7 +308,7 @@ Each completed vulnerability has a result, even if the analyzers recorded no fin
 
 ### Find results in JSON
 
-Version 4 reports separate each vulnerability’s result from the calls and searches behind it. Validate a report with `@openai/codex-security/schemas/exploitability-report.schema.json` from the installed package.
+Version 4 reports separate each vulnerability’s result from the calls and searches behind it. Validate a report with `@openai/codex-security/schemas/validation-report.schema.json` from the installed package.
 
 For `subject.kind: "findings"`, each entry in `vulnerabilities` corresponds to one input finding in order. It carries its own `coverage` and `evidence`. The result records `review.status: "not_reviewed"` and an empty `findingRefs` list. When available, the top-level `usage` covers the batch. Add `input_tokens` and `output_tokens` for the total. Cached inputs are already counted in input tokens.
 

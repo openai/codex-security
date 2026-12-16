@@ -36,6 +36,7 @@
     "./schemas/project-config.schema.json": "./schemas/project-config.schema.json",
     "./schemas/hosted-scan-v2.fixture.json": "./schemas/hosted-scan-v2.fixture.json",
     "./schemas/dependency-stack-inputs-v2.schema.json": "./schemas/dependency-stack-inputs-v2.schema.json",
+    "./schemas/validation-report.schema.json": "./schemas/validation-report.schema.json",
     "./schemas/exploitability-report.schema.json": "./schemas/exploitability-report.schema.json"
   },
   "bin": {
@@ -51,8 +52,8 @@
     "README.md",
     "docs/cli.md",
     "docs/validation.md",
-    "docs/dependency-exploitability.md",
-    "docs/dependency-exploitability/SKILL.md",
+    "docs/validation-session.md",
+    "docs/validation-session/SKILL.md",
     "docs/dependency-repository/SKILL.md",
     "docs/sdk.md",
     "docs/findings-service.md",

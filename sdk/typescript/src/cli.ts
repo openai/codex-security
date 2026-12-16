@@ -7528,10 +7528,14 @@ export async function main(
     });
 
   const hostedSessions =
-    environmentEntry(
+    (environmentEntry(
       dependencies.environment,
-      "CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY",
-    ) === "1";
+      "CODEX_SECURITY_ENABLE_VALIDATION_SESSION",
+    ) ??
+      environmentEntry(
+        dependencies.environment,
+        "CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY",
+      )) === "1";
   function createValidateCommand() {
     return Cli.create("validate", {
       alias: { config: "c" },
@@ -8956,6 +8960,7 @@ export async function main(
         return frameworkFlags.filters;
       },
       htmlReportRequested: () => frameworkFlags.htmlReport,
+      reportPrefix: legacy ? "exploitability" : "validation",
       currentDirectory: dependencies.currentDirectory,
       environment: dependencies.environment,
       stderr: errorOutput,
@@ -9096,7 +9101,7 @@ export async function main(
     if (importArgs.error) return importArgs.error;
     if (frameworkFlags.argumentError) return frameworkFlags.argumentError;
     if (!hostedSessions && sessionRequested)
-      return "Set CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1 to use cs validate session. Use text:session for a literal finding.";
+      return "Set CODEX_SECURITY_ENABLE_VALIDATION_SESSION=1 to use cs validate session. Use text:session for a literal finding.";
     if (inspection && unknownCommand)
       return `Unknown command ${diagnosticValue(unknownCommand)}.`;
     if (command === undefined) return frameworkFlags.tokenError;
@@ -11925,7 +11930,7 @@ async function executeDependencyAgent(
     allow_login_shell: false,
     shell_environment_policy: {
       inherit: "core",
-      set: { CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1" },
+      set: { CODEX_SECURITY_ENABLE_VALIDATION_SESSION: "1" },
     },
     project_doc_max_bytes: 0,
     project_root_markers: [],

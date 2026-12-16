@@ -309,7 +309,7 @@ test("invalid captures and catalogs fail before either analyzer starts", async (
       return 1;
     },
   });
-  d.environment["CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY"] = "1";
+  d.environment["CODEX_SECURITY_ENABLE_VALIDATION_SESSION"] = "1";
   for (const [pattern, message] of [
     ["no-such-*.json", /no stack capture files/i],
     ["batch-*.json", /batch-broken.json/],
@@ -443,7 +443,7 @@ test("a glob preserves identical captures from separate files in lexical order",
   ]);
 });
 
-const gate = "CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY";
+const gate = "CODEX_SECURITY_ENABLE_VALIDATION_SESSION";
 
 for (const mode of [
   "correct",

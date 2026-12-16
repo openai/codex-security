@@ -100,7 +100,10 @@ async function fixture(root: string) {
   ) {
     const deps = dependencies({
       currentDirectory: root,
-      environment: enabled,
+      environment:
+        command === "validate"
+          ? enabled
+          : { CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1" },
       onCodex: () => {
         throw new Error("A hosted investigation must not launch Codex.");
       },
@@ -197,7 +200,7 @@ test.each([
     const code = await io.runCli([command, group, "skill"], dependencies());
     expect(code).not.toBe(0);
     expect(io.stderr.text()).toContain(
-      "CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1",
+      "CODEX_SECURITY_ENABLE_VALIDATION_SESSION=1",
     );
     expect(io.stdout.text()).not.toContain(investigationSkill("Review"));
   },
@@ -211,6 +214,7 @@ test("validate session skill includes self-review but omits repository-only role
   );
   expect(code, io.stderr.text()).toBe(0);
   const skill = io.stdout.text();
+  expect(skill).toContain("name: validation-session");
   expect(skill).toContain("cs validate session");
   expect(skill).toContain(investigationSkill("Review"));
   expect(skill).not.toContain(repositorySkill("Split work"));

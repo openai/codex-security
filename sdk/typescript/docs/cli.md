@@ -3289,14 +3289,14 @@ in your agent’s environment and give it the bundled instructions.
 Replace `checkout` with your repository path.
 
 ```sh
-export CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1
+export CODEX_SECURITY_ENABLE_VALIDATION_SESSION=1
 cs validate session skill > SKILL.md
 cs validate session init CVE-2019-10744 --repo checkout --state run.sqlite
 cs validate session next --state run.sqlite
 ```
 
 To resume a session, use `next` with the same state file.
-The [session guide](dependency-exploitability.md)
+The [session guide](validation-session.md)
 shows how to record evidence and export a report. Only the `session`
 subcommands require this environment setting.
 

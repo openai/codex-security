@@ -88,7 +88,7 @@ test("the hosted runner enables validate session for the child CLI", async () =>
     cli,
     `console.log(JSON.stringify({
       args: process.argv.slice(2),
-      enabled: process.env.CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY
+      enabled: process.env.CODEX_SECURITY_ENABLE_VALIDATION_SESSION
     }));`,
   );
   const { code, stdout, stderr } = await invokeCli(cli, root, [
@@ -107,7 +107,7 @@ test("a failed investigation keeps its stdout diagnostic in the case directory",
   const diagnostic = '{\n  "error": "fixture investigation stopped"\n}\n';
   await writeFile(
     cli,
-    `if (process.argv[2] !== "validate" || process.env.CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY) process.exit(2);
+    `if (process.argv[2] !== "validate" || process.env.CODEX_SECURITY_ENABLE_VALIDATION_SESSION || process.env.CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY) process.exit(2);
 process.stdout.write(${JSON.stringify(diagnostic)});
 process.exitCode = 7;\n`,
   );
@@ -128,6 +128,7 @@ process.exitCode = 7;\n`,
       encoding: "utf8",
       env: {
         ...process.env,
+        CODEX_SECURITY_ENABLE_VALIDATION_SESSION: "1",
         CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1",
       },
     },

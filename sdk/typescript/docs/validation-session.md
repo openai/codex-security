@@ -10,16 +10,16 @@ Use `cs validate session` when your own agent investigates a dependency one step
 
 Your agent runs the model and traces dependency callers in a checkout. The CLI checks citations, saves progress in SQLite and exports a report. These experimental commands do not start Codex or an independent reviewer.
 
-Set `CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1` in every environment that calls `cs validate session`. Other `cs validate` commands work without it.
+Set `CODEX_SECURITY_ENABLE_VALIDATION_SESSION=1` in every environment that calls `cs validate session`. Other `cs validate` commands work without it.
 
 ### Start an investigation
 
 To [resume a session](#inspect-the-evidence-and-plan-the-checks) with an existing version 2 SQLite file, use `cs validate session next --state run.sqlite` with the same file path.
 
-Give the agent the [investigation skill](dependency-exploitability/SKILL.md) once. Replace `checkout` with the path of the repository and choose a new state file. Keep the checkout at the same commit throughout the investigation. If you pass a subdirectory to `--repo`, trace and cite files relative to that directory.
+Give the agent the [investigation skill](validation-session/SKILL.md) once. Replace `checkout` with the path of the repository and choose a new state file. Keep the checkout at the same commit throughout the investigation. If you pass a subdirectory to `--repo`, trace and cite files relative to that directory.
 
 ```sh
-export CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1
+export CODEX_SECURITY_ENABLE_VALIDATION_SESSION=1
 cs validate session skill > SKILL.md
 cs validate session init CVE-2019-10744 --repo checkout --state run.sqlite
 ```
