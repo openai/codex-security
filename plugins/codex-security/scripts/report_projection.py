@@ -540,14 +540,21 @@ def _lead_review_rows(scan: dict[str, Any]) -> Iterator[str]:
     if not isinstance(counts, dict):
         return
     if all(isinstance(counts.get(k), int) for k in ("installed", "matched", "resolved")):
+        inventory = f"{counts['installed']} installed"
+        locked = counts.get("locked")
+        if isinstance(locked, int) and locked:
+            inventory += f", {locked} from lockfiles only"
+            external = counts.get("external")
+            if isinstance(external, int) and external:
+                inventory += f" ({external} with matching external metadata)"
         yield (
-            f"| Dependency versions | {counts['installed']} installed, "
+            f"| Dependency versions | {inventory}, "
             f"{counts['matched']} matched, {counts['resolved']} with local source |"
         )
-        if not counts["installed"]:
+        if not counts["installed"] and not locked:
             yield (
-                "| Coverage | No installed dependencies found. "
-                "Manifest and lockfile versions were not checked. |"
+                "| Coverage | No dependency versions identified. "
+                "Check installed packages and supported lockfiles. |"
             )
     if isinstance(counts.get("inconclusive"), int) and counts["inconclusive"]:
         example = counts.get("inconclusiveExample")

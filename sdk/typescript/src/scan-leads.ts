@@ -3,6 +3,7 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import type { DependencyAlert } from "./dependency-leads.js";
+import { dependencySourceRoots } from "./dependency-sources.js";
 import type { DependencyResolution } from "./dependency-tools.js";
 import { ConfigurationError, errorMessage } from "./errors.js";
 import { readRegularInputFileBytes } from "./prompt-files.js";
@@ -57,12 +58,23 @@ export async function prepareScanLeads(
   {
     mode = DEFAULT_SCAN_MODE,
     leadSources,
+    dependencySources: directories = [],
     leadWorkers,
     onLeadResolutionFailure,
   }: Pick<ScanSettings, "mode"> & z.infer<typeof LeadSettingsSchema>,
   repository: string,
   hosted = false,
 ) {
+  if (
+    !LeadSettingsSchema.shape.dependencySources.safeParse(directories).success
+  )
+    throw new ConfigurationError(
+      "Expected a list of dependency source directories.",
+    );
+  if (directories.length && !leadSources?.includes("dependencies"))
+    throw new ConfigurationError(
+      "--dependency-source requires --include-dependencies or dependencies in scan.inputs.",
+    );
   if (onLeadResolutionFailure !== undefined) {
     if (!leadSources?.includes("dependencies"))
       throw new ConfigurationError(
@@ -80,7 +92,7 @@ export async function prepareScanLeads(
   if (!leadSources?.length) {
     if (leadWorkers !== undefined)
       throw new ConfigurationError(
-        "--lead-workers requires --leads, --include-dependencies or scan.inputs.",
+        "A reviewer count requires a SARIF report or dependency review.",
       );
     return;
   }
@@ -88,10 +100,14 @@ export async function prepareScanLeads(
     throw new ConfigurationError("Lead review requires a local Standard scan.");
   if (!LeadSettingsSchema.shape.leadWorkers.safeParse(leadWorkers).success)
     throw new ConfigurationError(
-      "--lead-workers must be a positive integer, including the coordinator.",
+      "The reviewer count must be a positive integer, including the coordinator.",
     );
 
   const sources = new Set(resolveLeadSources(leadSources, process.cwd()));
+  const dependencySources = await dependencySourceRoots(
+    directories,
+    repository,
+  );
   const inputs: LeadSourcePreview[] = [];
   const supplied = new Map<string, LeadReport & { content: Buffer }>();
   for (const source of sources) {
@@ -115,10 +131,22 @@ export async function prepareScanLeads(
   };
   const digest = inputDigest(inputs);
   return {
-    preview: { leadSources: inputs, ...settings },
+    dependencySources,
+    preview: {
+      leadSources: inputs,
+      ...(dependencySources.length && { dependencySources }),
+      ...settings,
+    },
     recipe: {
       leadSources: [...sources],
       ...settings,
+      // Verify identity on resume without persisting a grant to read these paths.
+      ...(dependencySources.length && {
+        dependencySourcesSha256: hash(
+          "sha256",
+          JSON.stringify(dependencySources),
+        ),
+      }),
       ...(digest && { leadsSha256: digest }),
     },
     supplied,
@@ -161,13 +189,13 @@ async function dependencyReport(options: DependencyResolution) {
 }
 
 export async function stageScanLeads(
-  { recipe, supplied }: ScanLeads,
+  { recipe, supplied, dependencySources }: ScanLeads,
   directory: string,
   options: DependencyResolution,
 ) {
   const reports = [...supplied.values()];
   const dependencies = recipe.leadSources.includes("dependencies")
-    ? await dependencyReport(options)
+    ? await dependencyReport({ ...options, dependencySources })
     : undefined;
   if (dependencies) reports.push(dependencies);
   if (!reports.length) return;

@@ -2,6 +2,7 @@ import { z } from "zod";
 import { contractHelper } from "./bundled-plugin.js";
 import { shellEnvironmentReference } from "./codex-prompt.js";
 import type { DependencyAlert } from "./dependency-leads.js";
+import { isExternalSource, sourceInstructions } from "./dependency-sources.js";
 import { IncompleteScanError, errorMessage } from "./errors.js";
 import type { DraftFinding } from "./lead-findings.js";
 import { startLeadTools, type LeadRun } from "./lead-tools.js";
@@ -97,6 +98,7 @@ interface Review {
   reports: Map<string, LeadReport>;
   workers: number;
   repository: string;
+  dependencySources?: readonly string[];
   includePaths: readonly string[];
   excludePaths: readonly string[];
   warn(message: string): void;
@@ -110,7 +112,7 @@ async function dependencyEvidence(
   finding: DraftFinding,
   copies: DependencyAlert["copies"],
 ) {
-  const { repository, excludePaths, includePaths, signal } = review;
+  const { includePaths, signal } = review;
   const { ownsSource, readSource } = await import("./dependency-tools.js");
   const evidence = finding.codeEvidence!;
   const implementations = [];
@@ -133,12 +135,13 @@ async function dependencyEvidence(
     if (!evidence.some((row) => row.path === path)) continue;
     let implementation = false;
     for (const copy of copies) {
-      if (!(await ownsSource(copy, file.path, repository, excludePaths)))
-        continue;
+      if (!(await ownsSource(copy, file))) continue;
       implementations.push({ version: copy.version, path: file.path });
       implementation = true;
       break;
     }
+    if (file.prefix && !implementation)
+      throw new Error("Cite only external code owned by the matched release.");
     if (
       !implementation &&
       finding.locations.some((row) => row.path === path) &&
@@ -159,7 +162,12 @@ async function dependencyEvidence(
 
 export async function reviewLeads(review: Review): Promise<DraftFinding[]> {
   const { reports, workers, context, run, signal, warn } = review;
-  const prompt = instructions(reports, workers - 1, context);
+  const prompt = instructions(
+    reports,
+    workers - 1,
+    context,
+    review.dependencySources,
+  );
   let findings: DraftFinding[] | undefined;
   const bridge = await startLeadTools(signal, {
     name: "submit_lead_findings",
@@ -175,6 +183,16 @@ export async function reviewLeads(review: Review): Promise<DraftFinding[]> {
       for (const [index, finding] of checked.entries()) {
         const lead = rows[index]!.provenance.lead;
         const input = reports.get(lead.report)!;
+        if (review.dependencySources?.length) {
+          const external = ({ path }: { path: string }) =>
+            isExternalSource(path);
+          if (finding.locations.some(external))
+            throw new Error(
+              "Keep application locations inside the repository.",
+            );
+          if (!("copies" in input) && finding.codeEvidence?.some(external))
+            throw new Error("External evidence requires a matched dependency.");
+        }
         if ("copies" in input) {
           const evidence = await dependencyEvidence(
             review,
@@ -211,6 +229,7 @@ function instructions(
   reports: Map<string, LeadReport>,
   delegates: number,
   context: string,
+  dependencySources?: readonly string[],
 ) {
   const files =
     reports.size === 1
@@ -224,6 +243,11 @@ function instructions(
       ? `Delegate ${delegates} focused investigator${delegates === 1 ? "" : "s"} with fresh context (fork_turns: none) as slots and distinct leads permit. Divide the groups once across this team and yourself. Send each worker the scope, precautions and deadline. Ask them to return file and line references for the caller, intervening checks and affected implementation in their final response, with no submission or further delegation. Verify these references and keep them in codeEvidence. If delegation is unavailable, investigate yourself.`
       : "Investigate the leads yourself. Do not delegate.",
   ];
+  if (dependencySources?.length)
+    paragraphs.push(
+      sourceInstructions(dependencySources),
+      "Share the directory mapping with delegated investigators. Use external code only as implementation evidence for the matched release. Keep application locations inside the checkout. Verify which lockfile applies to the caller. An exact copy in a cache does not establish that the application loads it.",
+    );
   if (delegates)
     paragraphs.push(
       "Before submitting, use list_agents and wait for every worker to finish its turn. A progress message is not completion. At the investigation deadline, ask running workers to finish with current evidence. Do not interrupt them or exit while any are running. That loses evidence and makes the scan cost unverifiable.",

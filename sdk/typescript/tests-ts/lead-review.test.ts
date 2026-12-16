@@ -246,85 +246,108 @@ test("lead reviewer can correct invalid submissions and cite original filtered a
   });
 });
 
-test("dependency submissions need real caller and affected source ranges, and survive a disconnect after acceptance", async () => {
-  await using tmp = await scopedTemporaryDirectory("codex-security-leads-");
-  const source = "node_modules/archive/index.js";
-  const fixed = "other/node_modules/archive/index.js";
-  const example = await exampleLeadFinding();
-  const caller = { ...example.codeEvidence[0]!, path: "app.js", startLine: 1 };
-  const implementation = { ...caller, id: "decoder", path: source };
-  for (const path of [source, fixed, caller.path, "other.js"]) {
-    const file = join(tmp.path, path);
-    await mkdir(dirname(file), { recursive: true });
-    await writeFile(file, caller.code + "\r\n");
-  }
-  const ruleId = "CVE-2099-1234";
-  const report = "report.sarif";
-  const alert = {
-    result: 0,
-    ruleId,
-    package: "npm:archive",
-    versions: ["1.0.0"],
-  };
-  const copy = {
-    ecosystem: "npm" as const,
-    name: "archive",
-    version: "1.0.0",
-    locations: ["node_modules/archive/package.json"],
-    source,
-  };
-  const warnings: string[] = [];
-  const rows = await reviewLeads({
-    reports: new Map([
-      [
-        report,
-        {
-          hasScores: false,
-          runs: [[alert]],
-          copies: [[copy]],
-        },
-      ],
-    ]),
-    workers: 1,
-    repository: tmp.path,
-    includePaths: [caller.path],
-    excludePaths: [],
-    warn: (message) => warnings.push(message),
-    signal: new AbortController().signal,
-    context: "",
-    async run(_, overrides) {
-      const call = toolServer(overrides)!;
-      const submit = (path: string, dependency: object) => {
-        const site = { ...caller, path };
-        const finding = {
-          ...example,
-          locations: [{ path, startLine: 1 }],
-          codeEvidence: [site, dependency],
+test.each([false, true])(
+  "dependency submissions need an in-scope caller and affected source (external=%s)",
+  async (external) => {
+    await using tmp = await scopedTemporaryDirectory("codex-security-leads-");
+    const repository = join(tmp.path, "repo");
+    const root = external ? join(tmp.path, "packages") : repository;
+    const prefix = external ? "__dependency_sources__/1/" : "";
+    const source = prefix + "node_modules/archive/index.js";
+    const fixed = prefix + "other/node_modules/archive/index.js";
+    const example = await exampleLeadFinding();
+    const caller = {
+      ...example.codeEvidence[0]!,
+      path: "app.js",
+      startLine: 1,
+    };
+    const implementation = { ...caller, id: "decoder", path: source };
+    for (const path of [source, fixed, caller.path, "other.js"]) {
+      const file = path.startsWith(prefix)
+        ? join(root, path.slice(prefix.length))
+        : join(repository, path);
+      await mkdir(dirname(file), { recursive: true });
+      await writeFile(file, caller.code + "\r\n");
+    }
+    const ruleId = "CVE-2099-1234";
+    const report = "report.sarif";
+    const alert = {
+      result: 0,
+      ruleId,
+      package: "npm:archive",
+      versions: ["1.0.0"],
+    };
+    const copy = {
+      ecosystem: "npm" as const,
+      name: "archive",
+      version: "1.0.0",
+      locations: [prefix + "node_modules/archive/package.json"],
+      ...(external && { lockfiles: ["package-lock.json"] }),
+      source,
+    };
+    const warnings: string[] = [];
+    const rows = await reviewLeads({
+      reports: new Map([
+        [
+          report,
+          {
+            hasScores: false,
+            runs: [[alert]],
+            copies: [[copy]],
+          },
+        ],
+        ["supplied.sarif", { sha256: "a".repeat(64), runs: [[alert]] }],
+      ]),
+      workers: 1,
+      repository,
+      dependencySources: external ? [root] : [],
+      includePaths: [caller.path],
+      excludePaths: [],
+      warn: (message) => warnings.push(message),
+      signal: new AbortController().signal,
+      context: "",
+      async run(_, overrides) {
+        const call = toolServer(overrides)!;
+        const submit = (path: string, dependency: object, input = report) => {
+          const site = { ...caller, path };
+          const finding = {
+            ...example,
+            locations: [{ path, startLine: 1 }],
+            codeEvidence: [site, dependency],
+          };
+          return call("submit_lead_findings", {
+            findings: [{ report: input, run: 0, result: 0, ruleId, finding }],
+          });
         };
-        return call("submit_lead_findings", {
-          findings: [{ report, run: 0, result: 0, ruleId, finding }],
-        });
-      };
-      await expect(submit("missing.js", implementation)).rejects.toThrow(
-        "missing.js",
-      );
-      await expect(submit("other.js", implementation)).rejects.toThrow(
-        "caller",
-      );
-      await expect(
-        submit(caller.path, { ...implementation, path: fixed }),
-      ).rejects.toThrow("implementation");
-      await expect(
-        submit(caller.path, { ...implementation, endLine: 2 }),
-      ).rejects.toThrow("lines");
-      expect(await submit(caller.path, implementation)).toBe(true);
-      throw new Error("lost connection");
-    },
-  });
-  expect(warnings[0]).toContain("lost connection");
-  expect(rows[0]?.provenance?.["lead"]).toMatchObject({
-    ruleId,
-    versions: ["1.0.0"],
-    implementations: [{ version: "1.0.0", path: source }],
-  });
-});
+        await expect(submit("missing.js", implementation)).rejects.toThrow(
+          "missing.js",
+        );
+        await expect(submit("other.js", implementation)).rejects.toThrow(
+          "caller",
+        );
+        if (external) {
+          await expect(submit(fixed, implementation)).rejects.toThrow(
+            "locations",
+          );
+          await expect(
+            submit(caller.path, implementation, "supplied.sarif"),
+          ).rejects.toThrow("matched dependency");
+        }
+        await expect(
+          submit(caller.path, { ...implementation, path: fixed }),
+        ).rejects.toThrow(external ? "matched release" : "implementation");
+        await expect(
+          submit(caller.path, { ...implementation, endLine: 2 }),
+        ).rejects.toThrow("lines");
+        expect(await submit(caller.path, implementation)).toBe(true);
+        throw new Error("lost connection");
+      },
+    });
+    expect(warnings[0]).toContain("lost connection");
+    expect(rows[0]?.provenance?.["lead"]).toMatchObject({
+      ruleId,
+      versions: ["1.0.0"],
+      implementations: [{ version: "1.0.0", path: source }],
+    });
+  },
+);

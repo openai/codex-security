@@ -115,6 +115,7 @@ export const LeadSettingsSchema = z.object({
     .describe(
       "List SARIF 2.1.0 files. Include 'dependencies' to check local package versions against OSV.",
     ),
+  dependencySources: z.array(inputPath).optional(),
   leadWorkers: positiveInteger.optional().meta({
     default: DEFAULT_LEAD_WORKERS,
     description:

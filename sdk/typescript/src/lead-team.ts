@@ -117,6 +117,7 @@ export async function startLeadTeam(
       reports: staged.reports,
       workers,
       repository: resolution.repository,
+      dependencySources: staged.hasDependencies ? leads.dependencySources : [],
       includePaths,
       excludePaths: resolution.excludePaths,
       warn,
