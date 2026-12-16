@@ -63,7 +63,7 @@ async function* fetchAdvisories(
     signal.throwIfAborted();
     // An OSV 401 or 403 is a lead input failure, not a model authentication error.
     throw new ConfigurationError(
-      `Could not load OSV advisories for ${ecosystem} (${errorMessage(error)}). ${sarifAlternative}`,
+      `Could not load OSV advisories for ${ecosystem} (${errorMessage(error)}).`,
       { cause: error },
     );
   }
@@ -81,10 +81,10 @@ export function releaseKey(pin: PackagePin) {
 
 type ResolvedPackage = InstalledPackage & { source: string };
 
-export interface DependencyAlert {
+export interface DependencyAlert<T extends InstalledPackage = ResolvedPackage> {
   ruleId: string;
   versions: string[];
-  copies: ResolvedPackage[];
+  copies: T[];
   message: { text: string };
   properties: { package: string; advisories: unknown[] };
 }
@@ -157,31 +157,38 @@ export async function matchDependencies(
     matches: [...matches],
     inconclusive,
     inconclusiveExample,
+    // SARIF export includes every match, even if the package isn't installed.
+    versionAlerts: () => dependencyAlerts(advisories, (pin) => pin),
     alerts: (sources: Map<InstalledPackage, string>) =>
-      dependencyAlerts(advisories, sources),
+      dependencyAlerts(advisories, (pin) => {
+        const source = sources.get(pin);
+        if (source) return { ...pin, source };
+      }),
   };
 }
 
-function dependencyAlerts(
+function dependencyAlerts<T extends InstalledPackage & { source?: string }>(
   advisories: MatchedAdvisory[],
-  sources: Map<InstalledPackage, string>,
-): DependencyAlert[] {
+  select: (pin: InstalledPackage) => T | undefined,
+): DependencyAlert<T>[] {
   const resolved = [];
   for (const { key, record, entries } of advisories) {
     const affected = [];
-    const copies = new Map<string, ResolvedPackage>();
+    const copies = new Map<string, T>();
     for (const { severity, symbols, pins } of entries) {
       const matches = [];
       for (const pin of pins) {
-        const source = sources.get(pin);
-        if (!source) continue;
-        copies.set(pin.version, { ...pin, source });
+        const copy = select(pin);
+        if (!copy) continue;
+        copies.set(pin.version, copy);
         matches.push({
           version: pin.version,
-          source,
+          source: copy.source,
           locations: pin.locations,
           ...(pin.lockfiles &&
-            isExternalSource(source) && { lockfiles: pin.lockfiles }),
+            (!copy.source || isExternalSource(copy.source)) && {
+              lockfiles: pin.lockfiles,
+            }),
         });
       }
       if (matches.length) affected.push({ severity, matches, symbols });
@@ -196,7 +203,7 @@ function dependencyAlerts(
     });
   }
 
-  // Group aliases only when they affect the same package and resolved releases.
+  // Group aliases only when they affect the same package and releases.
   const releases = Map.groupBy(resolved, ({ key, versions }) =>
     JSON.stringify([key, versions]),
   );

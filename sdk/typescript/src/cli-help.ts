@@ -8,7 +8,10 @@ type Row = { label: string; description: string };
 type Group = readonly [title: string, names: readonly string[]];
 
 const COMMAND_GROUPS: readonly Group[] = [
-  ["Scan and fix", ["scan", "policy", "validate", "patch", "verify-fix"]],
+  [
+    "Scan and fix",
+    ["scan", "dependency", "policy", "validate", "patch", "verify-fix"],
+  ],
   [
     "Review results",
     ["scans", "findings", "classify-severity", "dedupe", "suggest-owners"],

@@ -284,6 +284,53 @@ test("keeps duplicate installations in stable order across directory and metadat
   ]);
 });
 
+test("resolves an installed wheel from its own file list before delegating", async () => {
+  await using tmp = await scopedTemporaryDirectory("codex-security-wheel-");
+  const repository = join(tmp.path, "repo");
+  const scanDir = join(tmp.path, "work");
+  await mkdir(scanDir);
+  const dist = ".venv/lib/test_dep-1.0.dist-info/";
+  const source = ".venv/lib/test_dep/__init__.py";
+  await writeFixture(
+    repository,
+    dist + "METADATA",
+    "Name: Test-Dep\nVersion: 1.0",
+  );
+  await writeFixture(repository, dist + "RECORD", "test_dep/__init__.py,,\n");
+  await writeFixture(repository, dist + "WHEEL", "Root-Is-Purelib: true\n");
+  await writeFixture(repository, source, "def decode(): pass");
+  const options: DependencyResolution = {
+    repository,
+    scanDir,
+    scope: ".",
+    excludePaths: [],
+    signal: new AbortController().signal,
+    onSources() {},
+    async request() {
+      return osvArchive({
+        id: "PYSEC-2099-1",
+        affected: [
+          {
+            package: { ecosystem: "PyPI", name: "test-dep" },
+            versions: ["1.0"],
+          },
+        ],
+      });
+    },
+    async run() {
+      throw new Error("needs resolver");
+    },
+  };
+  const alerts = await resolveDependencies(options);
+  expect(alerts[0]?.copies[0]?.source).toBe(source);
+  await writeFixture(repository, dist + "RECORD", "other.py,,\n");
+  await expect(resolveDependencies(options)).rejects.toThrow("needs resolver");
+  await writeFixture(repository, dist + "RECORD", "test_dep/__init__.py,,\n");
+  await writeFixture(repository, dist + "WHEEL", "Root-Is-Purelib: false\n");
+  await writeFixture(repository, source, "from ._native import *");
+  await expect(resolveDependencies(options)).rejects.toThrow("needs resolver");
+});
+
 test("ties implementations to installed releases across vendor trees", async () => {
   await using tmp = await scopedTemporaryDirectory("source-ownership-");
   const repository = tmp.path;
