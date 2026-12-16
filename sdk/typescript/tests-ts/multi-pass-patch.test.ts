@@ -2,20 +2,14 @@ import {
   fixedCommand,
   fixedReport,
   PatchScript,
+  prepareIgnoredSymlink,
 } from "./support/multi-pass.js";
 import { assessment } from "./support/patch-risk.js";
 import { afterEach, expect, test } from "bun:test";
 import { git, initGitFixture } from "./git-fixture.js";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import {
-  mkdir,
-  readFile,
-  readdir,
-  stat,
-  symlink,
-  writeFile,
-} from "node:fs/promises";
+import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { dirname, join, sep } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { exportEnvironment } from "../src/artifact-export.js";
@@ -1128,24 +1122,12 @@ test.each([
 test("an ignored checkout symlink cannot redirect the accepted patch", async () => {
   const { repository, script, cli } = await fixture();
   const outside = await fixtures.temporaryDirectory();
-  const ignore = join(repository, ".gitignore");
-  await writeFile(ignore, "generated\n");
-  git(repository, "add", ".gitignore");
-  git(repository, "commit", "-qm", "Ignore generated files");
-  await symlink(outside, join(repository, "generated"), "junction");
-  const apply = script.apply.bind(script);
-  script.apply = async (directory) => {
-    await apply(directory);
-    await writeFile(
-      join(directory, ".gitignore"),
-      "# Include generated files\n",
-    );
-    await mkdir(join(directory, "generated"));
-    await writeFile(join(directory, "generated", "new.txt"), "check\n");
-  };
+  await prepareIgnoredSymlink(repository, outside, script);
   const { result, exitCode, stderr } = await cli(serial);
   expect(existsSync(join(outside, "new.txt"))).toBe(false);
-  expect(await readFile(ignore, "utf8")).toBe("generated\n");
+  expect(await readFile(join(repository, ".gitignore"), "utf8")).toBe(
+    "generated\n",
+  );
   expect(await readFile(join(repository, "value"), "utf8")).toBe("base\n");
   expect(exitCode).toBe(2);
   expect(result.applied).toBe(false);
