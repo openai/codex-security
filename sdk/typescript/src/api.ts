@@ -263,6 +263,8 @@ import { ActivityObservations } from "./observed-activities.js";
 import { writeMockScanDraft } from "./mock-scan.js";
 import {
   isWindowsActivityDrive,
+  isWindowsActivityUnc,
+  observedUncDirectoryAlias,
   sameWindowsActivityDirectory,
   scanActivitiesFromEvent,
   type ScanActivity,
@@ -780,6 +782,7 @@ interface LocalScanInputs extends Omit<
   ScanPreflight,
   "model" | "reasoningEffort" | "authentication"
 > {
+  verifyUncDirectory?: ReturnType<typeof observedUncDirectoryAlias>;
   protectedRoot: string;
   protectedRoots: readonly string[];
   stateDirectory: string;
@@ -3190,12 +3193,18 @@ export class CodexSecurity {
         );
       }
       const scanId = registeredScanId;
+      const drive = isWindowsActivityDrive(repo);
+      const unc = isWindowsActivityUnc(repo);
       const verifyDirectory =
         !hosted && process.platform === "win32"
-          ? sameWindowsActivityDirectory
+          ? drive
+            ? sameWindowsActivityDirectory
+            : !resumeThreadId
+              ? inputs.verifyUncDirectory
+              : undefined
           : undefined;
       const activityObservations =
-        isWindowsActivityDrive(repo) && (verifyDirectory || resumeThreadId)
+        (drive || unc) && (verifyDirectory || resumeThreadId)
           ? new ActivityObservations(
               runtime.codexHome,
               scanId,
@@ -5912,6 +5921,12 @@ export class CodexSecurity {
     }
     const repositoryPath = resolveRepositoryPath(repository);
     const repo = await normalizeRepository(repositoryPath, signal);
+    // Reuse the identity established by the authorized checkout lookup. Never
+    // resolve directory spellings taken from tool events or replayed logs.
+    const verifyUncDirectory =
+      process.platform === "win32"
+        ? observedUncDirectoryAlias(repositoryPath, repo)
+        : undefined;
     throwIfAborted(signal);
     const requestedTarget = options.target ?? "repository";
     validatedGitEnvironment(this.#dependencies.environment);
@@ -5958,6 +5973,7 @@ export class CodexSecurity {
     );
     return {
       repository: repo,
+      verifyUncDirectory,
       target: normalized,
       ...(excludePaths.length ? { excludePaths } : {}),
       mode,

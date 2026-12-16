@@ -9,7 +9,7 @@ import {
   scanActivitiesFromEvent,
   scanActivityFromSessionEvent,
   type ScanActivity,
-  type sameWindowsActivityDirectory,
+  type SameDirectory,
 } from "./scan-activity.js";
 import { sessionStartedAt } from "./scan-sessions.js";
 import { parseJson } from "./value.js";
@@ -24,7 +24,7 @@ export class ActivityObservations {
     readonly codexHome: string,
     readonly scanId: string,
     readonly repository: string,
-    readonly verifyDirectory?: typeof sameWindowsActivityDirectory,
+    readonly verifyDirectory?: SameDirectory,
   ) {}
 
   beginParentTurn(): void {
@@ -41,11 +41,14 @@ export class ActivityObservations {
       event,
       this.repository,
       verify &&
-        ((repository, candidate) => {
-          const same = verify(repository, candidate);
-          if (same) verifiedAlias = true;
-          return same;
-        }),
+        Object.assign(
+          (repository: string, candidate: string) => {
+            const same = verify(repository, candidate);
+            if (same) verifiedAlias = true;
+            return same;
+          },
+          { observedUnc: verify.observedUnc },
+        ),
     );
     if (verifiedAlias && threadId) {
       const lexical = scanActivitiesFromEvent(event, this.repository);

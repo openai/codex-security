@@ -7,7 +7,10 @@ import { afterAll, afterEach, expect, mock, test } from "bun:test";
 import { runScanEvents } from "../src/api.js";
 import { ScanCostTracker } from "../src/cost.js";
 import { ActivityObservations } from "../src/observed-activities.js";
-import { sameWindowsActivityDirectory } from "../src/scan-activity.js";
+import {
+  observedUncDirectoryAlias,
+  sameWindowsActivityDirectory,
+} from "../src/scan-activity.js";
 import { readScanLogs } from "../src/scan-logs.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
@@ -202,3 +205,124 @@ test.skipIf(!distinctParent)(
     await checkActivityReplay(distinctParent!, true);
   },
 );
+
+test("replays only the UNC spelling observed during checkout validation", async () => {
+  const home = await temporaryDirectory();
+  // The input and normalized paths stand in for the two spellings returned
+  // by checkout validation. Nothing in this test opens a network path.
+  const repository = "//files.invalid/Docs/Repo";
+  const selected = "//FILES.invalid/docs/Repo";
+  const verify = observedUncDirectoryAlias(selected, repository);
+  expect(verify).toBeDefined();
+
+  const scanId = "unc-observation";
+  const threadId = "unc-thread";
+  const aliases = new ActivityObservations(home, scanId, repository, verify);
+  const activities: string[][] = [];
+  async function* events() {
+    yield { type: "thread.started", thread_id: threadId };
+    yield {
+      type: "item.started",
+      item: {
+        type: "mcp_tool_call",
+        id: "read",
+        tool: "read_file",
+        arguments: {
+          paths: [
+            "//files.invalid/docs/Repo/src/Example.ts",
+            "//files.invalid/DOCS/Repo/unobserved.ts",
+            "//files.invalid/docs/repo/unobserved.ts",
+          ],
+        },
+      },
+    };
+    yield { type: "turn.failed", error: { message: "end of UNC fixture" } };
+  }
+
+  await writeSession(home, threadId, { input_tokens: 1, output_tokens: 1 });
+  await expect(
+    runScanEvents({
+      scanId,
+      thread: { id: null },
+      events: events(),
+      signal: new AbortController().signal,
+      scanDir: home,
+      pluginRoot: PLUGIN_ROOT,
+      expectation: {
+        repository,
+        repositoryRevision: null,
+        target: { kind: "repository", paths: [] },
+        mode: "standard",
+        pluginVersion: "0.1.0",
+      },
+      activityObservations: aliases,
+      onActivity: (activity) => activities.push(activity.paths),
+    }),
+  ).rejects.toThrow("end of UNC fixture");
+  expect(activities).toEqual([["src/Example.ts"]]);
+
+  const worker = "unc-worker";
+  const workerActivityPaths: string[][] = [];
+  const trackerOptions = { codexHome: home, model: "gpt-5.6-sol", repository };
+  const tracker = new ScanCostTracker({
+    ...trackerOptions,
+    activityObservations: aliases,
+    onActivity: (activity) => workerActivityPaths.push(activity.paths),
+  });
+  tracker.beginParentTurn();
+  const timestamp = new Date().toISOString();
+  const workerRollout = await writeSession(
+    home,
+    worker,
+    { input_tokens: 1, output_tokens: 1 },
+    { timestamp, parent: threadId },
+  );
+  const workerRead = {
+    type: "response_item",
+    timestamp,
+    payload: {
+      type: "local_shell_call",
+      call_id: "worker-read",
+      action: {
+        type: "exec",
+        command: ["type", "//files.invalid/docs/Repo/src/Worker.ts"],
+      },
+    },
+  };
+  await appendFile(workerRollout, JSON.stringify(workerRead) + "\n");
+  tracker.start(threadId);
+  await tracker.stop();
+  expect(workerActivityPaths).toEqual([["src/Worker.ts"]]);
+
+  const replay = await readScanLogs({ codexHome: home, threadId, scanId });
+  expect(replay.sessions[0]?.observedActivities).toEqual([
+    {
+      id: "read",
+      kind: "tool",
+      status: "running",
+      paths: ["src/Example.ts"],
+    },
+  ]);
+
+  expect(replay.events).toContainEqual({
+    threadId: worker,
+    event: workerRead,
+    paths: ["src/Worker.ts"],
+  });
+  const replayedWorkerPaths: string[][] = [];
+  const resumed = new ScanCostTracker({
+    ...trackerOptions,
+    activityObservations: new ActivityObservations(home, scanId, repository),
+    onActivity: (activity) => replayedWorkerPaths.push(activity.paths),
+  });
+  resumed.start(threadId);
+  await resumed.stop();
+  expect(replayedWorkerPaths).toEqual([["src/Worker.ts"]]);
+
+  const olderScan = await readScanLogs({
+    codexHome: home,
+    threadId,
+    scanId: "older-scan-with-no-observation",
+  });
+  expect(olderScan.sessions[0]?.observedActivities ?? []).toEqual([]);
+});

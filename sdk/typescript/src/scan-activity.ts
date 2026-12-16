@@ -10,7 +10,12 @@ const POSIX_TOKEN =
 const POSIX_SHELL = /(?:^|\/)(?:sh|bash|zsh)$/u;
 const POWERSHELL = /(?:^|[\\/])(?:pwsh|powershell)(?:\.exe)?$/iu;
 
-type SameDirectory = (repository: string, candidate: string) => boolean;
+export type SameDirectory = ((
+  repository: string,
+  candidate: string,
+) => boolean) & {
+  observedUnc?: true;
+};
 
 export type ScanActivityStatus = "running" | "completed" | "failed";
 
@@ -452,6 +457,13 @@ export function isWindowsActivityDrive(path: string): boolean {
   return WINDOWS_DRIVE.test(path);
 }
 
+export function isWindowsActivityUnc(path: string): boolean {
+  if (isWindowsActivityDrive(path)) return false;
+  const server = UNC_SERVER.exec(path)?.[0];
+  if (!server || /[\\/][.?]$/u.test(server)) return false;
+  return /^[\\/][^\\/]+/u.test(path.slice(server.length));
+}
+
 function windowsActivityRoot(path: string): string {
   // Inspect the original separators: a POSIX directory name can begin with a backslash.
   const root =
@@ -466,7 +478,12 @@ export function sameWindowsActivityDirectory(
   repository: string,
   candidate: string,
 ): boolean {
-  if (process.platform !== "win32") return false;
+  if (
+    process.platform !== "win32" ||
+    !isWindowsActivityDrive(repository) ||
+    !isWindowsActivityDrive(candidate)
+  )
+    return false;
   try {
     const directory = statSync(repository.replaceAll("/", "\\"), {
       bigint: true,
@@ -486,6 +503,33 @@ export function sameWindowsActivityDirectory(
   }
 }
 
+/** Only call with the original UNC checkout and its OS-resolved directory. */
+export function observedUncDirectoryAlias(
+  selected: string,
+  canonical: string,
+): SameDirectory | undefined {
+  if (!isWindowsActivityUnc(selected) || !isWindowsActivityUnc(canonical))
+    return;
+  const normalize = (path: string) =>
+    path.replaceAll("\\", "/").replace(/\/$/u, "");
+  const original = normalize(selected);
+  const resolved = normalize(canonical);
+  const root = windowsActivityRoot(selected);
+  if (
+    root !== windowsActivityRoot(canonical) ||
+    original.slice(root.length) === resolved.slice(root.length) ||
+    original.slice(root.length).toUpperCase() !==
+      resolved.slice(root.length).toUpperCase()
+  )
+    return;
+  const verify: SameDirectory = (repository, candidate) =>
+    normalize(repository) === resolved &&
+    windowsActivityRoot(candidate) === root &&
+    normalize(candidate).slice(root.length) === original.slice(root.length);
+  verify.observedUnc = true;
+  return verify;
+}
+
 function repositoryPathMatcher(
   repository: string,
   literal: boolean,
@@ -497,12 +541,14 @@ function repositoryPathMatcher(
   const prefix = `${normalize(repository).replace(/\/$/u, "")}/`;
   const directory = prefix.slice(root.length);
   const checkAlias =
-    sameDirectory && isWindowsActivityDrive(repository)
+    sameDirectory &&
+    (isWindowsActivityDrive(repository) ||
+      (sameDirectory.observedUnc && isWindowsActivityUnc(repository)))
       ? sameDirectory
       : undefined;
 
-  // A recorded UNC path can refer to either an SMB share or a case-sensitive
-  // WebDAV collection. Keep every component after the server exact.
+  // Keep components after the UNC server exact unless the source host
+  // already observed this particular spelling during checkout validation.
   return (raw: string, value = normalize(raw)): string | null => {
     if (
       value.startsWith(prefix) ||
