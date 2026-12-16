@@ -175,6 +175,22 @@ test("reports only the live progress and dispatch after fenced and inline exampl
   });
 });
 
+test("reads live markers after carriage-return updates and fenced samples", () => {
+  const text = [
+    "waiting",
+    "~~~",
+    progress(1),
+    dispatch(1),
+    "~~~",
+    progress(2),
+    dispatch(2),
+  ].join("\r");
+  expect(scanProgressUpdatesFromEvent(command(text))).toEqual([
+    { phase: "discovery", filesCompleted: 2, filesTotal: 2 },
+  ]);
+  expect(workerStatusFromEvent(message(text))).toMatchObject({ started: 2 });
+});
+
 test("requires a single live dispatch marker", () => {
   expect(
     workerStatusFromEvent(message(["```text", dispatch(1), "```"].join("\n"))),
