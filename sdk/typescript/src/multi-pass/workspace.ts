@@ -351,7 +351,7 @@ async function checkout(
       );
   }
   const tree = moved?.tree ?? (await git("write-tree")).trim();
-  async function verify() {
+  async function verify(phase: "before" | "after") {
     await checkDirectories(directory);
     if ((await git("rev-parse", "HEAD")).trim() !== commit)
       throw new CodexSecurityError("Candidate base commit changed.");
@@ -367,15 +367,16 @@ async function checkout(
       throw new CodexSecurityError(
         "Working files differ from the reviewed patch.",
       );
-    // A repo handed to another role must be free of ignored build artifacts.
-    const exclusions = source.retained ? [] : ["--exclude-standard"];
+    // A role may leave ignored test output. Never hand it to another role:
+    // reuse() rebuilds the checkout if the incoming check fails.
+    const exclusions = phase === "before" ? [] : ["--exclude-standard"];
     if (await git("ls-files", "--others", ...exclusions, "-z"))
       throw new CodexSecurityError(
         "Unexpected untracked files in the reviewed checkout.",
       );
     await submodules.verify();
   }
-  if (patch !== undefined || previous) await verify();
+  if (patch !== undefined || previous) await verify("before");
   if (snapshots)
     snapshots[directory] = { tree, submodules: submodules.original };
   async function capturePatch() {
@@ -453,7 +454,7 @@ export async function withCheckout<T>(
       workspace.capturePatch,
       workspace.tree,
     );
-    if (role === "reviewer") await workspace.verify();
+    if (role === "reviewer") await workspace.verify("after");
     return result;
   });
 }
@@ -514,7 +515,7 @@ export async function withJudge<T>(
       };
     }
     const result = await run(directory, entries);
-    for (const check of checks) await check();
+    for (const check of checks) await check("after");
     if (source.retained) {
       source.retained.ready = "baseline";
       // Only the baseline survives the decision.

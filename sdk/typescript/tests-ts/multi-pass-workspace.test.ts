@@ -206,6 +206,27 @@ test("overlapping reviews isolate build output and temporary tracked edits", asy
   });
 });
 
+test("ignored judge build outputs cannot reach the next round", async () => {
+  const source = await fixture();
+  await writeFile(join(source.repository, ".gitignore"), "*.log\n");
+  git(source.repository, "add", ".gitignore");
+  git(source.repository, "commit", "-qm", "ignore test logs");
+  source.commit = git(source.repository, "rev-parse", "HEAD");
+  const workspace = roleWorkspaces(source);
+  const patches = { abcd: await proposal(workspace("solver")) };
+  await withJudge(workspace("first"), patches, async (directory, entries) => {
+    await writeFile(join(directory, "repo", "test.log"), "baseline");
+    await writeFile(join(entries["abcd"]!.path, "test.log"), "candidate");
+  });
+  await expect(
+    withJudge(workspace("second"), patches, async (directory, entries) => {
+      expect(existsSync(join(directory, "repo", "test.log"))).toBe(false);
+      expect(existsSync(join(entries["abcd"]!.path, "test.log"))).toBe(false);
+      await writeFile(join(entries["abcd"]!.path, "extra.txt"), "unexpected");
+    }),
+  ).rejects.toThrow("Unexpected untracked files");
+});
+
 test("judge can inspect independent pinned trees without writing the index", async () => {
   const source = await fixture();
   const [first, second] = await Promise.all([
