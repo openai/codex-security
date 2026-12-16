@@ -2439,14 +2439,20 @@ export class ScanCostTracker {
       subtotal = addTokenUsage(subtotal, usage);
       threadCount++;
     }
+    // Either more tokens or more spending exposes a stale index. The two
+    // snapshots can overlap, so use the higher price without adding them.
+    const receiptUsd = this.#estimateCost(subtotal)?.estimatedUsd ?? 0;
+    const indexedUsd = this.#estimateCost(measured.usage)?.estimatedUsd ?? 0;
     if (
       subtotal &&
-      subtotal.total_tokens > (measured.usage?.total_tokens ?? 0)
+      (subtotal.total_tokens > (measured.usage?.total_tokens ?? 0) ||
+        receiptUsd > indexedUsd)
     ) {
+      const useIndex = indexedUsd > receiptUsd;
       this.#updateCost({
-        usage: subtotal,
+        usage: useIndex ? measured.usage : subtotal,
         complete: false,
-        threadCount,
+        threadCount: useIndex ? measured.threadCount : threadCount,
         missingThreadCount: measured.missingThreadCount,
         warnings: [
           ...new Set([...(measured.warnings ?? []), "usage_scope_incomplete"]),
@@ -2846,13 +2852,17 @@ export class ScanCostTracker {
       );
   }
 
-  #updateCost(measured: MeasuredUsage, reportCost = true): void {
-    const { usage, complete } = measured;
-    const cost = estimateScanCost(
+  #estimateCost(usage: ScanTokenUsage | null): ScanCost | null {
+    return estimateScanCost(
       this.#options.model,
       usage,
       this.#options.pricingContext,
     );
+  }
+
+  #updateCost(measured: MeasuredUsage, reportCost = true): void {
+    const { usage, complete } = measured;
+    const cost = this.#estimateCost(usage);
     this.#setSnapshot(measured, cost);
     if (complete && usage !== null) {
       const signature = JSON.stringify(usage);
