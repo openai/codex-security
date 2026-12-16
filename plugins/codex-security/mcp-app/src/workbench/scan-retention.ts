@@ -308,7 +308,9 @@ export async function prepareRetention(
     } else if (retained && !hasWorkers) parent = frozenDraft(scan, binding);
     else if (
       manifest &&
-      !recover &&
+      (!recover ||
+        (scan.mode === "diff" &&
+          !draft.versions.get("checkpoint-head.json"))) &&
       scan.retained_checkpoint_heads_json === null
     )
       parent = captureParent(scan, manifest);

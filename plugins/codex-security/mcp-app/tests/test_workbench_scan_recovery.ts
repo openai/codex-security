@@ -22,6 +22,11 @@ async function setup(t: TestContext, diff?: "working_tree" | "refs") {
   if (diff) await writeFile(join(fixture.targetPath, "fixture.py"), "updated");
   if (diff === "refs") fixture.commit("-qam", "update");
   const scan = await fixture.registerDraft(diff ?? "standard", diff);
+  if (diff) {
+    const draft = JSON.parse(await readFile(scan.manifest, "utf8"));
+    draft.scan.reviewState.explicitExclusions = [];
+    await writeFile(scan.manifest, JSON.stringify(draft));
+  }
   return {
     ...scan,
     db: fixture.openDatabase(),
@@ -31,7 +36,67 @@ async function setup(t: TestContext, diff?: "working_tree" | "refs") {
   };
 }
 
-for (const kind of ["working_tree", "refs"] as const)
+for (const kind of ["working_tree", "refs"] as const) {
+  for (const explicit of [false, true])
+    test(
+      `stopped ${kind} diffs skip malformed duplicates on ${explicit ? "explicit recovery" : "failure"}`,
+      linux,
+      async (t) => {
+        const { scanId, scanDir, findings, db, invoke, command } = await setup(
+          t,
+          kind,
+        );
+        const [valid] = findings;
+        const malformed = {
+          ...valid,
+          severity: "high",
+          summary: "Invalid duplicate",
+        };
+        const path = join(scanDir, "findings.json");
+        const rows = explicit ? [malformed, valid] : [valid, malformed];
+        if (explicit) {
+          await writeFile(
+            path,
+            JSON.stringify({ scanId: "other", findings: rows }),
+          );
+          const stopped = invoke("fail-scan", { message: "stopped" });
+          assert.equal(stopped.scan.sealManifestDigest, null);
+          assert.match(stopped.scan.warnings.join("\n"), /different scan/);
+        }
+        await writeFile(path, JSON.stringify({ scanId, findings: rows }));
+        if (explicit && kind === "refs") {
+          db.exec(
+            "CREATE TRIGGER block_publication BEFORE INSERT ON scan_artifacts BEGIN SELECT RAISE(ABORT,'fixture'); END",
+          );
+          assert.throws(() => invoke("recover-scan-results"), /fixture/);
+          db.exec("DROP TRIGGER block_publication");
+          await writeFile(path, '{"findings":[]}');
+        }
+        const result = explicit
+          ? invoke("recover-scan-results")
+          : invoke("fail-scan", { message: "stopped" });
+        assert.ok(
+          result.scan.sealManifestDigest,
+          JSON.stringify(result.scan.warnings),
+        );
+        assert.equal(result.scan.resultsRecoveryNeeded, false);
+        assert.equal(result.scan.findings.length, 1);
+        assert.match(
+          result.scan.warnings.join("\n"),
+          /Skipped malformed finding \d: .*severity/,
+        );
+        const [saved] = JSON.parse(await readFile(path, "utf8")).findings;
+        assert.equal(saved.summary, valid.summary);
+        assert.deepEqual(saved.severity, valid.severity);
+        assert.deepEqual(saved.provenance, valid.provenance);
+        assert.deepEqual(
+          result,
+          await command("recover-scan-results", { scanId }),
+        );
+        assert.deepEqual(result, invoke("preserve-scan-results"));
+      },
+    );
+
   test(
     `stopped ${kind} diffs retain the registered path inventory`,
     linux,
@@ -62,9 +127,6 @@ for (const kind of ["working_tree", "refs"] as const)
         scanId,
       );
       await writeFile(join(repository, "new.py"), "late change");
-      const draft = JSON.parse(await readFile(manifest, "utf8"));
-      draft.scan.reviewState.explicitExclusions = [];
-      await writeFile(manifest, JSON.stringify(draft));
       const withSibling = (sibling: unknown) =>
         writeFile(
           join(scanDir, "findings.json"),
@@ -105,6 +167,33 @@ for (const kind of ["working_tree", "refs"] as const)
       assert.deepEqual(result, invoke("recover-scan-results"));
     },
   );
+}
+
+test(
+  "stopped diffs retain the stronger valid duplicate with its history",
+  linux,
+  async (t) => {
+    const { scanDir, findings, invoke } = await setup(t, "working_tree");
+    const [original] = findings;
+    const stronger = {
+      ...original,
+      summary: "Higher impact",
+      severity: { ...original.severity, level: "critical" },
+    };
+    const path = join(scanDir, "findings.json");
+    await writeFile(path, JSON.stringify({ findings: [original, stronger] }));
+    const { scan } = invoke("fail-scan", { message: "stopped" });
+    assert.ok(scan.sealManifestDigest, JSON.stringify(scan.warnings));
+    assert.equal(scan.findings.length, 1);
+    const [saved] = JSON.parse(await readFile(path, "utf8")).findings;
+    assert.equal(saved.summary, stronger.summary);
+    assert.equal(saved.provenance.previousFindings.length, 1);
+    assert.equal(
+      saved.provenance.previousFindings[0].summary,
+      original.summary,
+    );
+  },
+);
 
 test(
   "stopping a typed draft preserves its accepted checkpoint head",
