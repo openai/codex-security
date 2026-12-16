@@ -29,7 +29,6 @@ export interface WorkspaceSource {
   root: string;
   snapshotObjects?: string;
   pool?: Record<string, RetainedWorkspace>;
-  reviews?: Map<string, ReviewCheckout>;
   retained?: RetainedWorkspace;
   git: string;
   environment: NodeJS.ProcessEnv;
@@ -39,20 +38,19 @@ export interface WorkspaceSource {
 export interface RetainedWorkspace {
   directory: string;
   snapshots: Record<string, { tree: string; submodules: string }>;
-  ready?: "baseline" | `solver:${string}` | `review:${string}`;
+  ready?: "baseline" | `solver:${string}`;
 }
 
 // A role gets a fresh parent directory. Only its repo can move to a later
 // role, never the solver's notes, prompts or other output files.
 export function roleWorkspaces(source: WorkspaceSource) {
   const pool: Record<string, RetainedWorkspace> = {};
-  const reviews = new Map<string, ReviewCheckout>();
   return (key: string) => {
     if (!pool[key]) {
       const directory = join(source.root, "work-" + randomUUID());
       pool[key] = { directory, snapshots: {} };
     }
-    return { ...source, pool, reviews, retained: pool[key] };
+    return { ...source, pool, retained: pool[key] };
   };
 }
 
@@ -370,7 +368,7 @@ async function checkout(
         "Working files differ from the reviewed patch.",
       );
     // A repo handed to another role must be free of ignored build artifacts.
-    const exclusions = source.pool ? [] : ["--exclude-standard"];
+    const exclusions = source.retained ? [] : ["--exclude-standard"];
     if (await git("ls-files", "--others", ...exclusions, "-z"))
       throw new CodexSecurityError(
         "Unexpected untracked files in the reviewed checkout.",
@@ -433,11 +431,6 @@ async function temporary<T>(
   }
 }
 
-interface ReviewCheckout {
-  workspace: ReturnType<typeof checkout>;
-  verified: Promise<void>;
-}
-
 export async function withCheckout<T>(
   source: WorkspaceSource,
   patch: string | undefined,
@@ -448,35 +441,9 @@ export async function withCheckout<T>(
   ) => Promise<T>,
   role: "solver" | "reviewer" = patch === undefined ? "solver" : "reviewer",
 ) {
-  if (
-    source.reviews &&
-    source.retained &&
-    role === "reviewer" &&
-    patch !== undefined
-  ) {
-    source.signal.throwIfAborted();
-    const { directory } = source.retained;
-    const digest = sha256Text(patch);
-    let shared = source.reviews.get(directory);
-    if (!shared) {
-      shared = {
-        workspace: reuse(source, directory, patch, `solver:${digest}`),
-        verified: Promise.resolve(),
-      };
-      source.reviews.set(directory, shared);
-    }
-    const workspace = await shared.workspace;
-    const result = await run(
-      workspace.repo,
-      workspace.capturePatch,
-      workspace.tree,
-    );
-    // Reviews run concurrently, but write-tree locks the shared index.
-    shared.verified = shared.verified.then(workspace.verify);
-    await shared.verified;
-    source.retained.ready = `review:${digest}`;
-    return result;
-  }
+  // Concurrent reviewers may run builds in their checkout. Give each a
+  // disposable copy and keep the solver's clean tree for the judge.
+  if (role === "reviewer") source = { ...source, retained: undefined };
   return temporary(source, async (dir) => {
     const workspace = await checkout(source, dir, patch, {
       solver: role === "solver",
@@ -521,7 +488,7 @@ export async function withJudge<T>(
         source,
         join(directory, name),
         patch,
-        `review:${sha256Text(patch)}`,
+        `solver:${sha256Text(patch)}`,
       );
       checks.push(workspace.verify);
       // A read-only judge can inspect a commit but cannot lock the index for write-tree.

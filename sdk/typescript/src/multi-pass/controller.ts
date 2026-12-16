@@ -255,10 +255,10 @@ function verifyCheckpoint(state: RunState, input: RunInput, used: Set<string>) {
 /** One caller holds the checkpoint lock until all workers and writes have drained. */
 export async function runController(
   input: RunInput,
-  backend: Backend | ((key: string, workspace: string) => Backend),
+  backend: Backend | ((key: string) => Backend),
 ): Promise<MultiPassPatchResult> {
-  const task = (key: string, workspace = key) =>
-    typeof backend === "function" ? backend(key, workspace) : backend;
+  const task = (key: string) =>
+    typeof backend === "function" ? backend(key) : backend;
   const { candidates, maxRounds, fingerprint } = input;
   if (
     !Number.isSafeInteger(candidates) ||
@@ -396,7 +396,7 @@ export async function runController(
             if (target.reviews[role]) return;
             signal.throwIfAborted();
             target.reviews[role] = reviewSchema.parse(
-              await task(`${key}-${role}`, `${key}-reviews`).review(
+              await task(`${key}-${role}`).review(
                 role,
                 candidate,
                 signal,

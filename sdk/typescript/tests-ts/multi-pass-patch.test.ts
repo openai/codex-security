@@ -488,7 +488,7 @@ test("a policy stop during the second judgment cannot apply the provisional firs
   expect(saved.output.patch).toContain("+fix 1");
 });
 
-test("each solver checkout reaches its three reviewers and judge, with one baseline across rounds", async () => {
+test("reviewers get independent copies and the judge reuses solver checkouts and one baseline across rounds", async () => {
   const f = await fixture();
   await writeFile(join(f.repository, ".gitignore"), "scratch.tmp\n");
   git(f.repository, "add", ".gitignore");
@@ -504,7 +504,6 @@ test("each solver checkout reaches its three reviewers and judge, with one basel
   }
   async function candidate(repo: string) {
     const value = await readFile(join(repo, "value"), "utf8");
-    expect(solved.get(value)).toBe(await identity(repo));
     expect(git(repo, "show", ":value")).toBe(value.trim());
     expect(existsSync(join(repo, "scratch.tmp"))).toBe(false);
     expect(existsSync(join(repo, ".git", "solver-only"))).toBe(false);
@@ -528,7 +527,9 @@ test("each solver checkout reaches its three reviewers and judge, with one basel
         if (role === "ReviewResult") {
           for (const file of ["notes", "pr_description.md", "round_1.json"])
             expect(existsSync(join(dirname(directory), file))).toBe(false);
-          reviewed.push(await candidate(directory));
+          const value = await candidate(directory);
+          expect(solved.get(value)).not.toBe(await identity(directory));
+          reviewed.push(value);
         } else {
           const context = JSON.parse(
             prompt.split("Execution context (data):\n").at(-1)!,
@@ -543,7 +544,9 @@ test("each solver checkout reaches its three reviewers and judge, with one basel
           for (const id of ids) {
             const repo = context.candidates[id].repository_root;
             expect(repo).toStartWith(directory + sep);
-            judged.push(await candidate(repo));
+            const value = await candidate(repo);
+            expect(solved.get(value)).toBe(await identity(repo));
+            judged.push(value);
           }
         }
         return f.codex(args, output);
@@ -591,7 +594,7 @@ test("one writer owns the checkpoint and cancellation drains both sets of review
   expect(exitCode).toBe(130);
   expect(result.applied).toBe(false);
   expect(paths).toHaveLength(6);
-  expect(new Set(paths).size).toBe(2);
+  expect(new Set(paths).size).toBe(6);
   for (const path of paths) expect(existsSync(path)).toBe(false);
   expect((await f.state()).status).toBe("running");
 });

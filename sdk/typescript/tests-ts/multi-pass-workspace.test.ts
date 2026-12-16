@@ -176,6 +176,36 @@ test("a solver cannot redirect index updates into the original checkout", async 
   expect(git(source.repository, "status", "--porcelain")).toBe("?? local.txt");
 });
 
+test("overlapping reviews isolate build output and temporary tracked edits", async () => {
+  const workspace = roleWorkspaces(await fixture());
+  const patch = await withCheckout(
+    workspace("solver"),
+    undefined,
+    async (repo, capturePatch) => {
+      await writeFile(join(repo, ".gitignore"), "*.log\n");
+      await writeFile(join(repo, "target.txt"), "candidate\n");
+      return capturePatch();
+    },
+  );
+  const review = workspace("reviews");
+  await withCheckout(review, patch, async (first, _, tree) => {
+    await writeFile(join(first, "build.log"), "running\n");
+    await writeFile(join(first, "target.txt"), "temporary\n");
+    // Finish another review while the first review's test is still running.
+    await withCheckout(review, patch, async (second, _, otherTree) => {
+      expect(otherTree).toBe(tree);
+      expect(await readFile(join(second, "target.txt"), "utf8")).toBe(
+        "candidate\n",
+      );
+      expect(existsSync(join(second, "build.log"))).toBe(false);
+    });
+    await writeFile(join(first, "target.txt"), "candidate\n");
+  });
+  await withJudge(workspace("judge"), { abcd: patch }, async (_, entries) => {
+    expect(existsSync(join(entries["abcd"]!.path, "build.log"))).toBe(false);
+  });
+});
+
 test("judge can inspect independent pinned trees without writing the index", async () => {
   const source = await fixture();
   const [first, second] = await Promise.all([

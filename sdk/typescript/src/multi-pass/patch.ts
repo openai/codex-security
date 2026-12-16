@@ -173,8 +173,7 @@ export async function runMultiPassWorker(
         signal,
         onProgress: input.onProgress,
       },
-      (_task, workspace) =>
-        createBackend(workspaceFor(workspace), finding, run),
+      (key) => createBackend(workspaceFor(key), finding, run),
     );
   } finally {
     release();
