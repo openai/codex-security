@@ -9,6 +9,7 @@ import {
   fixedCommand,
   fixedReport,
   PatchScript,
+  prepareIgnoredSymlink,
 } from "./support/multi-pass.js";
 import { runHostCli } from "./support/host-cli.mjs";
 import {
@@ -256,6 +257,24 @@ test("hosted patching checks initialized submodules without invoking their filte
   expect(existsSync(join(nested, ".git", "filter-ran"))).toBe(false);
   expect(messages.at(-1).result?.multiPass?.status).toBe("accepted");
   expect(code).toBe(0);
+});
+
+test("an ignored host symlink cannot redirect the accepted patch", async () => {
+  const { repository, params, run } = await fixture();
+  const script = new PatchScript();
+  const outside = await fixtures.temporaryDirectory();
+  await prepareIgnoredSymlink(repository, outside, script);
+  params.revision = git(repository, "rev-parse", "HEAD");
+  const { code, messages } = await run(async ({ method, params }, send) => {
+    if (method === "execution.run") await replyWithPatch(script, params, send);
+  });
+  expect(existsSync(join(outside, "new.txt"))).toBe(false);
+  expect(await readFile(join(repository, ".gitignore"), "utf8")).toBe(
+    "generated\n",
+  );
+  expect(await readFile(join(repository, "value"), "utf8")).toBe("base\n");
+  expect(code).toBe(1);
+  expect(messages.at(-1).result.error.message).toContain("symbolic link");
 });
 
 test("hosted checks and application never invoke checkout Git filters", async () => {

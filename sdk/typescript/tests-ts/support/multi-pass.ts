@@ -1,5 +1,5 @@
 import { expect } from "bun:test";
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { JsonObject } from "../../src/config.js";
 import type { OnCodex } from "../cli-fixtures.js";
@@ -101,6 +101,28 @@ export class PatchScript {
           : "Compared every proposal.",
     };
   }
+}
+
+export async function prepareIgnoredSymlink(
+  repository: string,
+  outside: string,
+  script: PatchScript,
+) {
+  const ignore = join(repository, ".gitignore");
+  await writeFile(ignore, "generated\n");
+  git(repository, "add", ".gitignore");
+  git(repository, "commit", "-qm", "Ignore generated files");
+  await symlink(outside, join(repository, "generated"), "junction");
+  const apply = script.apply.bind(script);
+  script.apply = async (directory) => {
+    await apply(directory);
+    await writeFile(
+      join(directory, ".gitignore"),
+      "# Include generated files\n",
+    );
+    await mkdir(join(directory, "generated"));
+    await writeFile(join(directory, "generated", "new.txt"), "check\n");
+  };
 }
 
 export const fixedReport = {

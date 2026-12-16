@@ -25,7 +25,11 @@ import {
   validatedGitEnvironment,
 } from "../targets.js";
 import type { RunPatchTurn } from "./turn.js";
-import { patchHost, runMultiPassWorker } from "./patch.js";
+import {
+  checkPatchDirectories,
+  patchHost,
+  runMultiPassWorker,
+} from "./patch.js";
 import { cleanupSdkDirectory } from "../runtime.js";
 import {
   snapshotSubmodules,
@@ -124,16 +128,21 @@ async function checkCheckout(
         repository,
         metadata,
       );
-      signal.throwIfAborted();
-      // Finish local application even if cancellation arrives while Git runs.
-      await apply(
-        "apply",
-        "--binary",
+      const args = ["apply", "--binary", "--whitespace=nowarn"];
+      const paths = await apply(
+        ...args,
         "--index",
-        "--whitespace=nowarn",
+        "--check",
+        "--numstat",
+        "-z",
         "--",
         path,
       );
+      await checkPatchDirectories(repository, paths);
+      signal.throwIfAborted();
+      // Omit --index so Git checks the worktree as it applies the patch.
+      // Finish local application even if cancellation arrives while Git runs.
+      await apply(...args, "--", path);
     }
     return submodules;
   } finally {
