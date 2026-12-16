@@ -86,8 +86,7 @@ def source_url(pkg):
 def select_scanner_payload(app):
     """Prune voice assets and check the remaining Codex files."""
     shutil.rmtree(app / VENDOR / "codex-resources/voice")
-    # Reproducing the pinned 0.7.0 recipe and backfilling older releases
-    # requires retaining their original Linux addon and notices.
+    # Backfills for older releases need the original Linux addon and notices.
     native = app / SDK / "_bundled_plugin/mcp/native"
     if native.exists():
         if {p.name for p in native.iterdir() if p.is_dir()} != OFF_TARGET_PLUGIN_TARGETS | {"licenses", "linux-x64-gnu"}:
@@ -138,7 +137,7 @@ def write_attributions(root, app, wanted):
             raise ValueError(f"Review license for {key}: {pkg.get('license')}")
         npm.append({"path": key, "name": pkg["name"], "version": pkg["version"], "license": pkg["license"],
                     "repository": source_url(pkg), "input_archive": lock_record["resolved"], "integrity": lock_record["integrity"]})
-    scanner_sha = os.environ.get("SCANNER_SHA") or "f05a0b096cc881242ddf34a4d6b3ce0f322f3cf9"
+    scanner_sha = os.environ.get("SCANNER_SHA") or "582429da47920b95ed88cbc8b5a3bb1018db80eb"
     scanner_source = f"https://github.com/openai/codex-security/tree/{scanner_sha}"
     # Identify the native archive actually installed, including npm's alias for Codex.
     native_sources = read_json(HERE / "native-sources.json")

@@ -38,7 +38,7 @@ mkdir -p src packages sbom
 cp "$root"/{wolfi-signing.rsa.pub,builder.yaml,apko.yaml,melange.yaml,build-inputs.json} .
 (cd "$scratch"; "$melange" keygen melange.rsa)
 cp "$scratch/melange.rsa.pub" .
-stamp=2026-10-26T11:30:14Z
+stamp=2026-12-10T16:34:21Z
 if [[ -n ${SCANNER_TARBALL:-} ]]; then
   : "${SCANNER_SHA:?}" "${SCANNER_VERSION:?}" "${SCANNER_RUNTIME_LOCK:?}"
   if [[ -n ${STAGED_PAYLOAD:-} ]]; then
