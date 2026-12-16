@@ -345,6 +345,7 @@ test("explicit defaults resume at the judge after a missing candidate inspection
 
 const fixedReport = {
   outcome: "already_fixed",
+  pr_desc_md: null,
   summary: "The value is already set to the safe default.",
   checks: [{ command: "git show HEAD:value", result: "base" }],
   limitations: [],
@@ -865,6 +866,7 @@ test("a solver may correct an empty patch once in the same checkout", async () =
           output!.stdout.write(
             JSON.stringify({
               outcome: "patch",
+              pr_desc_md: "Discard this earlier description.",
               summary: "No edits yet",
               checks: [],
               limitations: [],
@@ -882,6 +884,9 @@ test("a solver may correct an empty patch once in the same checkout", async () =
   expect(result.applied).toBe(true);
   expect(stderr).toContain("Retrying patch generation");
   expect(f.turns).toHaveLength(6);
+  const state = JSON.stringify(await f.state());
+  expect(state).toContain("Change the value.");
+  expect(state).not.toContain("Discard this earlier description.");
 });
 
 test("a report alone cannot replace the patch or the PR description", async () => {
@@ -1236,7 +1241,7 @@ test("imported issues show distinct identifiers without exposing Linear credenti
               pageInfo: { hasNextPage: false },
             }),
           }),
-        }) as ReturnType<LinearClientFactory>,
+        }) as unknown as ReturnType<LinearClientFactory>,
       async runCodex(_args, output, env) {
         expect(JSON.stringify(env)).not.toContain("lin_api_SYNTHETIC");
         return reportFixed(output!);
@@ -1259,7 +1264,7 @@ test.each(["wrong tree", "failed", "duplicate", "valid"] as const)(
     f.script.run = async (input, emit) =>
       run(input, (event) => {
         const item = (
-          event.params as {
+          event["params"] as {
             item: { aggregatedOutput: string; exitCode: number };
           }
         ).item;
@@ -1285,3 +1290,24 @@ test.each(["wrong tree", "failed", "duplicate", "valid"] as const)(
     }
   },
 );
+
+test("a blank solver description cannot fall back to a stale file", async () => {
+  const f = await fixture();
+  const run = f.script.run.bind(f.script);
+  f.script.run = async (input, emit) => {
+    const reply = await run(input, emit);
+    if (reply.outcome === "patch") {
+      await writeFile(
+        join(dirname(input.directory), "pr_description.md"),
+        "stale",
+      );
+      reply.pr_desc_md = "   ";
+    }
+    return reply;
+  };
+  const { result } = await f.cli(singleCandidate);
+  expect(result.applied).toBe(false);
+  expect(result.error.message).toContain("PR description");
+  expect(f.turns).toHaveLength(2);
+  expect(git(f.repository, "status", "--porcelain")).toBe("");
+});

@@ -15,7 +15,10 @@ const report = z.strictObject({
   limitations: z.array(z.string()),
 });
 export const solverReportSchema = report
-  .extend({ outcome: z.enum(["patch", "already_fixed"]) })
+  .extend({
+    outcome: z.enum(["patch", "already_fixed"]),
+    pr_desc_md: text.nullable(),
+  })
   .meta({ title: "SolverReport" });
 // The host counts successful commands. The solver explains what they establish.
 export const alreadyFixedSchema = report.extend({

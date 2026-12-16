@@ -40,9 +40,11 @@ export class PatchScript {
     );
     if (outputSchema["title"] === "SolverReport") {
       await this.apply(directory);
-      await writeFile(context.pr_description_path, "Change the value.");
+      expect(context.pr_description_path).toBeUndefined();
+      expect(prompt).not.toContain("supplied output path");
       return {
         outcome: "patch",
+        pr_desc_md: "Change the value.",
         summary: "Changed value",
         checks: [],
         limitations: ["Full suite has not run."],

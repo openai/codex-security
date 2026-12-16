@@ -1,4 +1,5 @@
-For outcome "patch", write the Markdown PR description to pr_description_path.
+For outcome "patch", include a nonempty Markdown PR description in pr_desc_md
+for the exact edits in this response. For "already_fixed", set pr_desc_md to null.
 The runtime captures the complete Git diff against base_commit, including
 new non-ignored files.
 If previous_candidate_id is set, its patch is already applied. Otherwise

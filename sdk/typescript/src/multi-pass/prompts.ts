@@ -51,10 +51,15 @@ function instructions(
   runtime: string,
 ) {
   // The CLI passes the report as execution context, including for large inputs.
-  const instructions = prompt(spec.prompt_file).replace(
-    "The original bug report and public reproduction inputs are under inputs_directory.",
-    "Read the original bug report and reproduction inputs from finding in the execution context.",
-  );
+  const instructions = prompt(spec.prompt_file)
+    .replace(
+      "write the PR description to\nthe supplied output path",
+      "return the PR description in pr_desc_md",
+    )
+    .replace(
+      "The original bug report and public reproduction inputs are under inputs_directory.",
+      "Read the original bug report and reproduction inputs from finding in the execution context.",
+    );
   return [instructions, evidence, runtime, spec.history && history]
     .filter(Boolean)
     .join("\n\n");

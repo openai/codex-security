@@ -1,11 +1,10 @@
-import { lstat, writeFile } from "node:fs/promises";
+import { writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import type { JsonObject } from "../config.js";
 import { sha256Text } from "../contract-values.js";
 import { CodexSecurityError } from "../errors.js";
 import { runPatchTurn, type PatchRole, type RunPatchTurn } from "./turn.js";
-import { nullIfMissingFile } from "../targets.js";
 import { flow } from "./prompts.js";
 import {
   alreadyFixedSchema,
@@ -18,7 +17,6 @@ import {
 } from "./contracts.js";
 import {
   CandidateExportError,
-  readSelectedFile,
   withCheckout,
   withJudge,
   type WorkspaceSource,
@@ -54,17 +52,6 @@ async function writeHistory(directory: string, history: RoundRecord[]) {
   return paths;
 }
 
-async function description(path: string) {
-  const selected = await lstat(path, { bigint: true }).catch(nullIfMissingFile);
-  if (selected?.isFile()) {
-    const text = await readSelectedFile(path, selected, "PR description");
-    if (text.trim()) return text;
-  }
-  throw new CodexSecurityError(
-    "Solver did not produce a nonempty PR description.",
-  );
-}
-
 export function createBackend(
   source: WorkspaceSource,
   finding: string,
@@ -95,11 +82,9 @@ export function createBackend(
         { ...source, signal },
         previous?.output.patch,
         async (repo, capturePatch) => {
-          const path = join(dirname(repo), "pr_description.md");
           const context = {
             shared_history: await writeHistory(dirname(repo), history),
             previous_candidate_id: previous?.candidate_id ?? null,
-            pr_description_path: path,
           };
           let correction: object | undefined;
           for (;;) {
@@ -110,8 +95,18 @@ export function createBackend(
               { ...context, ...correction },
               solverReportSchema,
             );
-            const { outcome, ...report } = solverReportSchema.parse(
-              JSON.parse(message),
+            // A missing or blank description from an older worker must not
+            // reuse a stale file or a prior turn's description on correction.
+            const reply = JSON.parse(message);
+            const { outcome, pr_desc_md, ...report } = solverReportSchema.parse(
+              {
+                ...reply,
+                pr_desc_md:
+                  typeof reply?.pr_desc_md === "string" &&
+                  reply.pr_desc_md.trim() === ""
+                    ? null
+                    : (reply?.pr_desc_md ?? null),
+              },
             );
             let problem = "The captured diff against base_commit is empty.";
             try {
@@ -121,7 +116,10 @@ export function createBackend(
                   ...report,
                   verifiedCalls,
                 });
-                if (history.length)
+                if (pr_desc_md !== null)
+                  problem =
+                    "An already_fixed report must have a null PR description.";
+                else if (history.length)
                   problem =
                     "A refinement must return a patch against base_commit.";
                 else if (patch)
@@ -132,12 +130,15 @@ export function createBackend(
                     "Inspect the base with a successful command and report the existing fix, check and observed result.";
                 else return { already_fixed: evidence.data };
               } else if (patch.trim()) {
-                const pr_desc_md = await description(path);
-                return {
-                  candidate_id: sha256Text(patch),
-                  output: { patch, pr_desc_md },
-                  report,
-                };
+                if (!pr_desc_md)
+                  problem =
+                    "Return a nonempty Markdown PR description in pr_desc_md for this patch.";
+                else
+                  return {
+                    candidate_id: sha256Text(patch),
+                    output: { patch, pr_desc_md },
+                    report,
+                  };
               }
             } catch (error) {
               if (!(error instanceof CandidateExportError)) throw error;
