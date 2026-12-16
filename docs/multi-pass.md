@@ -57,5 +57,12 @@ Solvers can write only within their own workspace. Patch capture copies files
 through checked handles into a private snapshot before running Git. Reviewers
 and judges get fresh copies of each exported patch.
 
+Multi-pass snapshots and patch application use private Git metadata so
+checkout filters cannot run while Git reads and writes the patch. The
+original repository still determines which untracked files to ignore.
+With `--create-pr`, the CLI creates the commit directly from the reviewed
+tree using `git commit-tree`. This skips local commit hooks. Run any required
+commit checks separately before publishing.
+
 See [patch options](../sdk/typescript/docs/cli.md#choose-a-patch-mode) to
 change the candidate count or round limit.

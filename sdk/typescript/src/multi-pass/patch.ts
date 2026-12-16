@@ -71,6 +71,7 @@ async function pinTree(git: PatchGit, before: string, parent: string) {
 export async function applyMultiPassWinner(
   repository: string,
   git: PatchGit,
+  worktree: PatchGit,
   snapshot: () => Promise<string>,
   run: (
     commit: string,
@@ -115,15 +116,15 @@ export async function applyMultiPassWinner(
     throw new CodexSecurityError(
       "Accepted output differs from the reviewed candidate.",
     );
-  await git(["read-tree", before]);
-  await git(["update-index", "--ignore-submodules", "--refresh"]);
+  await worktree(["read-tree", before]);
+  await worktree(["update-index", "--ignore-submodules", "--refresh"]);
   signal.throwIfAborted();
-  await git(
+  await worktree(
     ["apply", "--binary", "--index", "--whitespace=nowarn", "-"],
     output.patch,
   );
   onApplied();
-  const after = await git(["write-tree"]);
+  const after = await worktree(["write-tree"]);
   if (!(await unchanged(after)))
     throw new CodexSecurityError(
       "The checkout differs from the applied candidate. Local edits were kept for review.",

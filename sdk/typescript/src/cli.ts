@@ -10624,6 +10624,7 @@ async function prepareSavedPatchPublication(
   repository: string,
   dependencies: CliDependencies,
   status: PatchApproval = "verified",
+  privateGit?: NodeJS.ProcessEnv,
 ) {
   const git = (args: string[], options?: { trim?: boolean; input?: string }) =>
     dependencies.runRepositoryCommand("git", args, repository, options);
@@ -10667,7 +10668,11 @@ async function prepareSavedPatchPublication(
         }),
     );
   };
-  const worktree = await snapshotPatchTree(repository, dependencies);
+  const worktree = await snapshotPatchTree(
+    repository,
+    dependencies,
+    privateGit,
+  );
   const dirty = new Set([
     ...(await diff(parent, worktree)).keys(),
     ...(await diff(parent)).keys(),
@@ -10720,11 +10725,12 @@ async function prepareSavedPatchPublication(
       const next = await withPatchIndex(
         repository,
         dependencies,
-        async (run) => {
+        async (_, run) => {
           await run(["read-tree", tree]);
           await run(["update-index", "--index-info"], records.join(""));
           return run(["write-tree"]);
         },
+        privateGit,
       );
       const applied = await diff(tree, next);
       if (
@@ -10745,17 +10751,34 @@ async function prepareSavedPatchPublication(
       const selected = await diff(parent, tree);
       const later = await diff(
         tree,
-        await snapshotPatchTree(repository, dependencies),
+        await snapshotPatchTree(repository, dependencies, privateGit),
       );
       if ([...selected.keys()].some((path) => later.has(path)))
         throw new CodexSecurityError(
           `The working tree differs from the ${status} changes. Local edits were kept for review on branch ${branch}. No patch was committed or published.`,
         );
-      await withPatchIndex(repository, dependencies, async (run) => {
-        await run(["read-tree", tree]);
+      if (privateGit) {
+        // git commit refreshes the index through worktree filters. Create
+        // the commit directly from the reviewed tree and guard the branch
+        // update against concurrent moves.
         signal?.throwIfAborted();
-        await run(["commit", "-m", PATCH_PUBLICATION[status].title]);
-      });
+        const next = await git([
+          "commit-tree",
+          tree,
+          "-p",
+          parent,
+          "-m",
+          PATCH_PUBLICATION[status].title,
+        ]);
+        signal?.throwIfAborted();
+        await git(["update-ref", "refs/heads/" + branch, next, parent]);
+      } else {
+        await withPatchIndex(repository, dependencies, async (run) => {
+          await run(["read-tree", tree]);
+          signal?.throwIfAborted();
+          await run(["commit", "-m", PATCH_PUBLICATION[status].title]);
+        });
+      }
       // Once Git commits, finish local recovery even if the user cancels.
       const commit = await git(["rev-parse", "HEAD"]);
       if (
@@ -11106,6 +11129,14 @@ async function runPatchRiskAssessment(
 function patchSnapshots(dependencies: CliDependencies, publish = false) {
   const local = { ...dependencies };
   let directory: string | undefined;
+  let metadata: string | undefined;
+  let objects: string | undefined;
+  const sourceObjects = async (repository: string) =>
+    (objects ??= await dependencies.runRepositoryCommand(
+      "git",
+      ["rev-parse", "--path-format=absolute", "--git-path", "objects"],
+      repository,
+    ));
   const inherited =
     dependencies.environment["GIT_ALTERNATE_OBJECT_DIRECTORIES"];
   const alternate = (path: string) =>
@@ -11117,12 +11148,7 @@ function patchSnapshots(dependencies: CliDependencies, publish = false) {
       if (command !== "git") return run(command, args, repository, options);
       // Non-Git directories skip the private index and never need a store.
       if (!directory && options?.environment?.["GIT_INDEX_FILE"]) {
-        const objects = await run(
-          "git",
-          ["rev-parse", "--path-format=absolute", "--git-path", "objects"],
-          repository,
-        );
-        alternates = alternate(objects);
+        alternates = alternate(await sourceObjects(repository));
         directory = await mkdtemp(
           join(await realpath(tmpdir()), "codex-security-patch-objects-"),
         );
@@ -11141,6 +11167,49 @@ function patchSnapshots(dependencies: CliDependencies, publish = false) {
   }
   return {
     dependencies: local,
+    // A private index alone still consults checkout filters, even during
+    // write-tree. Only share the object store with the caller's repository.
+    async privateGit(repository: string) {
+      const format = await dependencies.runRepositoryCommand(
+        "git",
+        ["rev-parse", "--show-object-format"],
+        repository,
+      );
+      const temporary = await realpath(tmpdir());
+      requireOutputOutsideRepositories(
+        [
+          repository,
+          ...(await commandGitProtectionRoots(
+            repository,
+            dependencies.environment,
+          )),
+        ],
+        temporary,
+        "temporary",
+      );
+      metadata = await mkdtemp(join(temporary, "codex-security-patch-git-"));
+      const environment = {
+        GIT_DIR: metadata,
+        GIT_WORK_TREE: repository,
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_CONFIG_COUNT: "0",
+        GIT_CONFIG_PARAMETERS: "",
+        GIT_NO_LAZY_FETCH: "1",
+        GIT_ALLOW_PROTOCOL: "",
+      };
+      await dependencies.runRepositoryCommand(
+        "git",
+        ["init", "--quiet", "--template=", "--object-format=" + format],
+        repository,
+        { environment },
+      );
+      // For local-only patches the snapshot wrapper redirects writes to its private store.
+      return {
+        ...environment,
+        GIT_OBJECT_DIRECTORY: await sourceObjects(repository),
+      };
+    },
     get directory() {
       return directory;
     },
@@ -11153,33 +11222,45 @@ function patchSnapshots(dependencies: CliDependencies, publish = false) {
       };
     },
     async close() {
-      if (directory) await rm(directory, { recursive: true, force: true });
+      try {
+        if (metadata) await cleanupSdkDirectory(metadata);
+      } finally {
+        if (directory) await cleanupSdkDirectory(directory);
+      }
     },
   };
 }
 
+type PatchIndexGit = (
+  args: string[],
+  input?: string,
+  trim?: boolean,
+) => Promise<string>;
 async function withPatchIndex<T>(
   repository: string,
   dependencies: CliDependencies,
-  operation: (
-    git: (args: string[], input?: string) => Promise<string>,
-  ) => Promise<T>,
+  operation: (git: PatchIndexGit, worktree: PatchIndexGit) => Promise<T>,
+  privateGit?: NodeJS.ProcessEnv,
 ): Promise<T> {
   const root = await mkdtemp(
     join(await realpath(tmpdir()), "codex-security-patch-tree-"),
   );
   try {
-    return await operation((args, input) =>
-      dependencies.runRepositoryCommand("git", args, repository, {
-        environment: {
-          GIT_INDEX_FILE: join(root, "index"),
-          GIT_LITERAL_PATHSPECS: "0",
-        },
-        input,
-      }),
-    );
+    const command =
+      (environment?: NodeJS.ProcessEnv): PatchIndexGit =>
+      (args, input, trim) =>
+        dependencies.runRepositoryCommand("git", args, repository, {
+          environment: {
+            ...environment,
+            GIT_INDEX_FILE: join(root, "index"),
+            GIT_LITERAL_PATHSPECS: "0",
+          },
+          input,
+          trim,
+        });
+    return await operation(command(), command(privateGit));
   } finally {
-    await rm(root, { recursive: true, force: true });
+    await cleanupSdkDirectory(root);
   }
 }
 
@@ -11205,6 +11286,7 @@ async function hasGitHead(
 async function snapshotPatchTree(
   repository: string,
   dependencies: CliDependencies,
+  privateGit?: NodeJS.ProcessEnv,
 ): Promise<string> {
   const sourcePathspecs = [
     "--",
@@ -11212,35 +11294,62 @@ async function snapshotPatchTree(
     ":(top,glob,exclude)**/.svn",
     ":(top,glob,exclude)**/.svn/**",
   ];
-  return withPatchIndex(repository, dependencies, async (run) => {
-    if (await hasGitHead(run)) {
-      await run(["read-tree", "HEAD"]);
-    } else {
-      // Preserve tracked paths, including ignored and intent-to-add files, without
-      // copying cached stat data or flags that can hide working-tree changes.
-      // Git's quoted format preserves raw filename bytes through string transport.
-      const entries = await dependencies.runRepositoryCommand(
-        "git",
-        [
-          "-c",
-          "core.quotePath=true",
-          "ls-files",
-          "--stage",
-          "--full-name",
-          ...sourcePathspecs,
-        ],
-        repository,
-        { trim: false, environment: { GIT_LITERAL_PATHSPECS: "0" } },
-      );
-      await run(["read-tree", "--empty"]);
-      await run(
-        ["-c", "core.ignorestat=false", "update-index", "--index-info"],
-        entries,
-      );
-    }
-    await run(["add", "--all", ...sourcePathspecs]);
-    return run(["write-tree"]);
-  });
+  return withPatchIndex(
+    repository,
+    dependencies,
+    async (run, worktree) => {
+      if (await hasGitHead(run)) {
+        await run(["read-tree", "HEAD"]);
+      } else {
+        // Preserve tracked paths, including ignored and intent-to-add files, without
+        // copying cached stat data or flags that can hide working-tree changes.
+        // Git's quoted format preserves raw filename bytes through string transport.
+        const entries = await dependencies.runRepositoryCommand(
+          "git",
+          [
+            "-c",
+            "core.quotePath=true",
+            "ls-files",
+            "--stage",
+            "--full-name",
+            ...sourcePathspecs,
+          ],
+          repository,
+          { trim: false, environment: { GIT_LITERAL_PATHSPECS: "0" } },
+        );
+        await run(["read-tree", "--empty"]);
+        await run(
+          ["-c", "core.ignorestat=false", "update-index", "--index-info"],
+          entries,
+        );
+      }
+      if (privateGit) {
+        // Let the original repository select untracked paths by its ignore
+        // rules without asking it to convert any worktree contents.
+        const others = await run(
+          [
+            "-c",
+            "core.quotePath=true",
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "--full-name",
+            ...sourcePathspecs,
+          ],
+          undefined,
+          false,
+        );
+        await worktree(["add", "--update", ...sourcePathspecs]);
+        if (others)
+          await worktree(
+            ["--literal-pathspecs", "add", "--force", "--pathspec-from-file=-"],
+            others,
+          );
+      } else await run(["add", "--all", ...sourcePathspecs]);
+      return worktree(["write-tree"]);
+    },
+    privateGit,
+  );
 }
 
 async function resolvePatchValidationPrompt(
@@ -12058,8 +12167,14 @@ async function runMultiPassPatches(
       });
     },
   };
+  const privateGit = await snapshots.privateGit(repository);
   const publication = options.createPr
-    ? await prepareSavedPatchPublication(repository, local, "accepted")
+    ? await prepareSavedPatchPublication(
+        repository,
+        local,
+        "accepted",
+        privateGit,
+      )
     : undefined;
   if (publication && options.supplied && !publication.isClean)
     throw new CodexSecurityError(
@@ -12120,19 +12235,24 @@ async function runMultiPassPatches(
     let result: Awaited<ReturnType<typeof applyMultiPassWinner>>;
     let changed: string[] = [];
     try {
-      result = await withPatchIndex(repository, local, (git) =>
-        applyMultiPassWinner(
-          repository,
-          git,
-          () => snapshotPatchTree(repository, local),
-          repair,
-          signal,
-          () => {
-            // Git has already mutated the checkout. Later verification can fail.
-            output["applied"] = true;
-          },
-          head ?? publication?.worktree,
-        ),
+      result = await withPatchIndex(
+        repository,
+        local,
+        (git, worktree) =>
+          applyMultiPassWinner(
+            repository,
+            git,
+            worktree,
+            () => snapshotPatchTree(repository, local, privateGit),
+            repair,
+            signal,
+            () => {
+              // Git has already mutated the checkout. Later verification can fail.
+              output["applied"] = true;
+            },
+            head ?? publication?.worktree,
+          ),
+        privateGit,
       );
       if (result.status === "accepted") {
         changed = await patchTreePaths(

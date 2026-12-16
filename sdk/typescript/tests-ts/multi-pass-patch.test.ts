@@ -1040,6 +1040,78 @@ test("supplied issue publication rejects pre-existing edits before dispatch", as
   expect(await readFile(join(f.repository, "value"), "utf8")).toBe("local\n");
 });
 
+test.each([
+  ["existing", false],
+  ["candidate", false],
+  ["existing", true],
+  ["candidate", true],
+] as const)(
+  "multi-pass ignores %s attributes selecting local Git filters (publish=%p)",
+  async (source, publish) => {
+    const f = await fixture();
+    const repo = f.repository;
+    if (publish) f.remote();
+    const marker = join(repo, ".git", "filter-ran");
+    const rule = "value filter=fixture\n";
+    if (source === "existing") {
+      await writeFile(join(repo, ".gitattributes"), rule);
+      git(repo, "add", ".gitattributes");
+      git(repo, "commit", "-qm", "Track attributes");
+    }
+    for (const direction of ["clean", "smudge"])
+      git(
+        repo,
+        "config",
+        "filter.fixture." + direction,
+        "echo ran >> .git/filter-ran && cat",
+      );
+    const start = await readFile(join(repo, ".git", "index"));
+    const apply = f.script.apply.bind(f.script);
+    f.script.apply = async (directory) => {
+      await apply(directory);
+      if (source === "candidate")
+        await writeFile(join(directory, ".gitattributes"), rule);
+    };
+    const { exitCode, stderr } = await f.cli(
+      publish ? [finding, "--create-pr"] : serial,
+      {
+        async runRepositoryCommand(cmd, args, cwd, options) {
+          if (cmd !== "git")
+            return args[1] === "list" ? "" : "https://example.test/review/1";
+          return runRepositoryCommand(cmd, args, cwd, options);
+        },
+      },
+    );
+    expect(exitCode, stderr).toBe(0);
+    expect(existsSync(marker)).toBe(false);
+    if (publish) expect(git(repo, "show", "HEAD:value")).toBe("fix 1");
+    else expect(await readFile(join(repo, ".git", "index"))).toEqual(start);
+    expect(await readFile(join(repo, "value"), "utf8")).toBe("fix 1\n");
+  },
+);
+
+test("private multi-pass snapshots preserve literal untracked names and local excludes", async () => {
+  const f = await fixture();
+  await mkdir(join(f.repository, ".git", "info"), { recursive: true });
+  await writeFile(
+    join(f.repository, ".git", "info", "exclude"),
+    "local-only\n",
+  );
+  await writeFile(join(f.repository, "local-only"), "private\n");
+  await writeFile(join(f.repository, " [test]"), "keep\n");
+  const apply = f.script.apply.bind(f.script);
+  f.script.apply = async (directory) => {
+    expect(existsSync(join(directory, "local-only"))).toBe(false);
+    expect(await readFile(join(directory, " [test]"), "utf8")).toBe("keep\n");
+    await apply(directory);
+  };
+  const { exitCode, stderr } = await f.cli(serial);
+  expect(exitCode, stderr).toBe(0);
+  expect(await readFile(join(f.repository, "local-only"), "utf8")).toBe(
+    "private\n",
+  );
+});
+
 test("cancellation during apply still reports the changed files", async () => {
   const f = await fixture();
   const { exitCode, result } = await f.cli(serial, {
@@ -1115,7 +1187,7 @@ test.each(["commit", "before push"] as const)(
         return args[1] === "list" ? "" : "https://example.test/review/1";
       if (args[0] === "push") pushes++;
       const result = await runRepositoryCommand(cmd, args, cwd, options);
-      if (args[0] === (stage === "commit" ? "commit" : "remote"))
+      if (args[0] === (stage === "commit" ? "update-ref" : "remote"))
         f.signals.emit("SIGINT");
       return result;
     };
@@ -1429,7 +1501,7 @@ test("resume after an interrupted commit refuses a branch moved locally", async 
   const interrupted = await f.cli([...serial, "--create-pr"], {
     async runRepositoryCommand(cmd, args, cwd, opts) {
       const response = await runRepositoryCommand(cmd, args, cwd, opts);
-      if (args[0] === "commit") f.signals.emit("SIGINT");
+      if (args[0] === "update-ref") f.signals.emit("SIGINT");
       return response;
     },
   });
