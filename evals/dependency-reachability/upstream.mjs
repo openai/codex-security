@@ -173,7 +173,7 @@ async function runCase(scenario, runSkill) {
       });
       const reportFile = join(scratch, "answer.json");
       const args = [
-        "check",
+        "validate",
         scenario.cve,
         "--config",
         config,
@@ -181,7 +181,8 @@ async function runCase(scenario, runSkill) {
         "daybreak_blue",
         "--report-file",
         reportFile,
-        "--json",
+        "--format",
+        "json",
       ];
       if (values.model) args.push("--model", values.model);
       const start = performance.now();
