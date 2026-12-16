@@ -14,7 +14,7 @@ import {
   readlinkSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve, relative } from "node:path";
+import { join, resolve, relative, sep } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import {
   decodeGitPath,
@@ -100,6 +100,20 @@ export function gitSelection(
     throw new Error(
       "Could not inspect files in the selected Git working tree.",
     );
+  return pathSelection(
+    git,
+    target,
+    [...decodeGitPath(listing.stdout).split("\0"), ...retained],
+    env,
+  );
+}
+
+function pathSelection(
+  git: string,
+  target: string,
+  paths: readonly string[],
+  env?: NodeJS.ProcessEnv,
+) {
   const names = new Set<string>();
   const directories = new Set<string>();
   const nested = new Set<string>();
@@ -108,10 +122,7 @@ export function gitSelection(
     checkoutGit(git, target, ["config", "--bool", "core.ignorecase"], env)
       .stdout,
   );
-  for (const raw of [
-    ...decodeGitPath(listing.stdout).split("\0"),
-    ...retained,
-  ]) {
+  for (const raw of paths) {
     if (!raw) continue;
     const parts = resolvePath(raw);
     const name = parts.join("/");
@@ -129,6 +140,18 @@ export function gitSelection(
   };
 }
 
+export function retainedUnder(
+  retained: ReadonlySet<string> | readonly string[],
+  root: string,
+  path: string,
+) {
+  if (path === root) return retained;
+  const prefix = relative(root, path).split(sep).join("/") + "/";
+  return Array.from(retained)
+    .filter((name) => name.startsWith(prefix))
+    .map((name) => name.slice(prefix.length));
+}
+
 // Only the original checkout can supply Git metadata. Re-list the private
 // worktrees after reversal so restored files and ignore rules take effect.
 export type CheckoutReplay = {
@@ -138,6 +161,7 @@ export type CheckoutReplay = {
 
 type DirectoryOptions = {
   replay?: CheckoutReplay;
+  retained?: readonly string[];
   expected?: string | null;
   order?: "component" | "path";
 };
@@ -157,7 +181,7 @@ export async function directoryContentDigest(
   excluded: readonly string[] = [],
   mode: "checkout" | "source" | "evidence" = "checkout",
   git?: string,
-  { replay, expected, order }: DirectoryOptions = {},
+  { replay, expected, order, retained }: DirectoryOptions = {},
 ): Promise<string | undefined> {
   if (resolve(target) !== target) return;
   function inventory(path: string, child?: string) {
@@ -170,8 +194,18 @@ export async function directoryContentDigest(
       child
         ? lstatSync(fsPath(join(child, ".git")), { throwIfNoEntry: false })
         : checkoutGit(git, path, ["rev-parse", "--show-toplevel"]).status === 0
-    )
-      return gitSelection(git, path);
+    ) {
+      if (!retained) return gitSelection(git, path);
+      // The ordinary digest already covers the Git selection. Hash just the
+      // retained leaves here, respecting each nested repository's inventory.
+      if (path === target) return pathSelection(git, path, retained);
+      return gitSelection(
+        git,
+        path,
+        undefined,
+        retainedUnder(retained, target, path),
+      );
+    }
   }
   const scope = inventory(target);
   if (order === "path" && !scope) return;
@@ -193,6 +227,7 @@ export async function directoryContentDigest(
   return matchSnapshot(current, scope && expected, () =>
     directoryContentDigest(target, excluded, mode, git, {
       replay,
+      retained,
       order: "path",
     }),
   );
