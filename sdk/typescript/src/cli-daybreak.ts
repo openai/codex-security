@@ -13,6 +13,7 @@ async function* listEntries(
   method: string,
   params: JsonObject,
 ) {
+  const cursors = new Set<string>();
   let cursor: string | undefined;
   do {
     const { data, nextCursor } = await request(
@@ -23,6 +24,11 @@ async function* listEntries(
       for (const row of data) if (isRecord(row)) yield row;
     }
     cursor = typeof nextCursor === "string" ? nextCursor : undefined;
+    if (cursor !== undefined) {
+      if (!cursor || cursors.has(cursor))
+        throw new Error(`Invalid pagination from ${method}.`);
+      cursors.add(cursor);
+    }
   } while (cursor !== undefined);
 }
 
