@@ -85,13 +85,22 @@ variables, and defaults as public API.
 - Before adding CLI surface, explain the user need, exact syntax and defaults,
   why existing behavior is insufficient, and compatibility impact. Ask if those
   choices are unclear.
-- Update relevant help, schemas, documentation, and tests in the same change.
-  Describe the public CLI change in the pull request.
+- Update relevant help, schemas, [documentation](#documentation), and tests in
+  the same change. Describe the public CLI change in the pull request.
 
-## Published documentation
+## Documentation
 
-For changes to how developers use the CLI, SDK, or plugin, update the affected
-docs and examples in this repository. Maintainers update the [published docs](https://learn.chatgpt.com/docs/security).
+Only the top-level `README.md` is reserved for human editing. Agents must
+leave it unchanged, including when running formatters or generators. If it
+needs an update, name the section and explain why in your PR or handoff.
+The only exception is when a human explicitly asks you to apply their edits
+verbatim.
+
+When a change affects how developers use the CLI, SDK, or plugin, update the
+relevant [guides and examples](CONTRIBUTING.md#writing-documentation) and any
+affected subdirectory READMEs in the same change.
+
+Maintainers update the [published docs](https://learn.chatgpt.com/docs/security).
 To suggest a website edit, name the page or workflow and describe the change in your PR.
 
 ## Pull request labels

@@ -86,10 +86,25 @@ Use synthetic examples that contributors can reproduce and share publicly.
 
 ## Writing documentation
 
-Start with what the reader wants to do or what they can expect to happen. Use
-concrete verbs and direct instructions; show a working example before covering
-edge cases when that helps. Keep commands, defaults, and necessary caveats exact.
+When you change how someone uses Codex Security, update the relevant guide and
+[examples](examples/README.md) in the same pull request.
+
+- Document commands, flags, and defaults in the [CLI reference](sdk/typescript/docs/cli.md).
+- Explain API options and results in the [TypeScript SDK guide](sdk/typescript/docs/sdk.md).
+- Describe how to use the plugin in [Security workflows in Codex](docs/agent-workflows.md).
+- Update the [project configuration guide](docs/project-configuration.md) for
+  settings and the [Action guide](github-action/README.md) for workflow inputs.
+
+Start with the reader’s task. Use concrete verbs and direct instructions.
+Show a working example and the result to expect before covering edge cases.
+Run the example from the stated directory and check the defaults and caveats.
 Cut hype, filler, and strings of adjectives that do not add useful information.
+
+The [root README](README.md) is for human editors. As the human author or
+reviewer, check that the overview is accurate and the quick start still works.
+Write any necessary changes yourself and link to the detailed guide. For
+example, a new optional flag belongs in the CLI reference. A change to the
+first scan command also needs a README update.
 
 ## Report a security issue
 
