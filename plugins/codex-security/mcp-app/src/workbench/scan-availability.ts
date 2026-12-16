@@ -16,7 +16,7 @@ import { requireEmptyDrafts } from "./deep-coordinator";
 import { unchangedSelection } from "./retained-workers";
 import { observeWorkers, savedWorkers } from "./worker-observation";
 import { publicationWarning, retainedEvidence } from "./frozen-parent";
-import { setupTools } from "./repository-scope";
+import { scanCheckoutScope, setupTools } from "./repository-scope";
 import { recoverableReport } from "./scan-manifest";
 import { checkoutFailure } from "./scan-target";
 
@@ -26,8 +26,17 @@ type Row = Record<string, SQLOutputValue>;
 // metadata, or changes revision. Fail closed for remediation in each case.
 function currentRevision(database: DatabaseSync, scan: Row) {
   const path = String(scan.target_path);
-  const git = setupTools(path, database)?.git;
-  if (!git) return "unversioned";
+  const git =
+    scan.target_revision === "unversioned"
+      ? setupTools(path, database)?.git
+      : scanCheckoutScope(
+          database,
+          path,
+          scan.target_id,
+          scan.repository_generation,
+        )?.checkout?.git;
+  if (!git)
+    return scan.target_revision === "unversioned" ? "unversioned" : undefined;
   const head = checkoutGit(git, path, ["rev-parse", "--verify", "HEAD"]);
   return head.status === 0 ? head.stdout.toString().trimEnd() : "unversioned";
 }
@@ -41,6 +50,8 @@ export function remediationReason(database: DatabaseSync, scan: Row) {
   const failure = checkoutFailure(path, scan.target_inode, scan.target_device);
   if (failure !== null) return failure;
   const revision = currentRevision(database, scan);
+  if (revision === undefined)
+    return "Remediation is unavailable because the saved Git checkout could not be verified. Start a new scan.";
   return revision === scan.target_revision
     ? null
     : "Remediation is unavailable because the selected checkout is not at the revision that was scanned. Check out the scanned revision or start a new scan.";

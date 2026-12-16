@@ -1,0 +1,10 @@
+[
+  {
+    "id": "SORT-1",
+    "title": "Potential SQL injection in staff sorting",
+    "summary": "GET /staff concatenates a value derived from the order parameter into an SQL ORDER BY expression. An external user may be able to inject SQL syntax.",
+    "locations": [
+      { "path": "search.js", "startLine": 9, "endLine": 10, "role": "sink" }
+    ]
+  }
+]

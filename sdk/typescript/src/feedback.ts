@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { finished } from "node:stream/promises";
 import { configuredCodexHome, readCodexHomeConfig } from "./auth.js";
 import { definedEnvironment } from "./codex-sdk-environment.js";
 import { isConfigTable } from "./config.js";
@@ -153,6 +154,17 @@ export async function sendFeedback(
             includedLogs: includeLogs,
           };
         }
+      }
+      // On premature stdout EOF, the server can still be writing its
+      // diagnostic. Bound the wait in case a descendant holds stderr open.
+      if (!errors.process && !errors.input && !options.signal?.aborted) {
+        const timeout = AbortSignal.timeout(500);
+        await finished(child.stderr, {
+          cleanup: true,
+          signal: options.signal
+            ? AbortSignal.any([options.signal, timeout])
+            : timeout,
+        }).catch(() => {});
       }
     } finally {
       await close();

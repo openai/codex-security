@@ -56,6 +56,8 @@ export function reportEncoding(bytes: Buffer) {
   if (detected === "utf-8" && !utf8Bom) {
     if (/^(us-)?ascii$/u.test(label)) return "ascii";
     if (/^(iso[-_]?8859[-_]?1|latin-?1)$/u.test(label)) return "latin1";
+    if (/^(iso[-_]?8859[-_]?2|latin-?2)$/u.test(label)) return "iso-8859-2";
+    if (/^(windows-1250|cp1250)$/u.test(label)) return "windows-1250";
     if (/^(windows-1252|cp1252)$/u.test(label)) return "windows-1252";
   }
   throw new Error(

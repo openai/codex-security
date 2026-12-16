@@ -1,5 +1,5 @@
 import { hash } from "node:crypto";
-import { parseContractJson } from "../contract-json";
+import { contractJson, parseContractJson } from "../contract-json";
 import { canPreviewFindings } from "./finding-page";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
@@ -135,9 +135,8 @@ function sourceState(body: Fields, workerModel?: string) {
   );
 }
 
-// A Deep completion without a source map can write a single inline
-// checkpoint. Bind its head and deferred rows to the prepared aggregate
-// before replay. Do not include any late worker or parent checkpoints.
+// Deep completion can seal a projected checkpoint with a separate submitted
+// input. Replay only the pair selected by the recorded head, never a later draft.
 function deepCompletionInputs(
   existing: PreparedScanFinalization,
   review: Fields,
@@ -154,24 +153,47 @@ function deepCompletionInputs(
     !head ||
     !isRecord(selected) ||
     typeof selected.checkpoint !== "string" ||
-    Object.keys(observed.sources).length !== 2
+    (review.checkpoint !== undefined &&
+      (review.checkpoint !== selected.checkpoint ||
+        review.inputCheckpoint !== selected.inputCheckpoint)) ||
+    (review.checkpoint === undefined &&
+      Object.keys(observed.sources).length !== 2)
   )
     return;
   const canonical = "checkpoints/" + selected.checkpoint;
-  const file = readCompletionFile(dir, canonical);
-  const parent = file && parseContractJson(file);
+  const admitted = new Set([head, canonical]);
+  function checkpoint(name: string) {
+    const path = "checkpoints/" + name;
+    const file = readCompletionFile(dir, path);
+    if (!file || name !== hash("sha256", file) + ".json") return;
+    const row = parseContractJson(file);
+    if (
+      !isRecord(row) ||
+      row.scanId !== scan.id ||
+      observed.sources[path]?.digest !== hash("sha256", contractJson(row)) ||
+      (row.complete !== undefined && row.complete !== true)
+    )
+      return;
+    admitted.add(path);
+    return row;
+  }
   if (
-    !file ||
-    selected.checkpoint !== hash("sha256", file) + ".json" ||
-    !isRecord(parent) ||
-    parent.scanId !== scan.id ||
-    parent.complete !== true ||
+    typeof selected.inputCheckpoint === "string" &&
+    !checkpoint(selected.inputCheckpoint)
+  )
+    return;
+  const parent = checkpoint(selected.checkpoint);
+  if (
+    !parent ||
+    (review.checkpoint === undefined && parent.complete !== true) ||
     !isDeepStrictEqual(parent.scope, scan.scope) ||
     !isDeepStrictEqual(parent.threatModel, scan.threatModel) ||
     !isRecord(parent.reviewState) ||
     !isDeepStrictEqual(parent.reviewState.deferred, review.deferred)
   )
     return;
+  for (const path of Object.keys(observed.sources))
+    if (!admitted.has(path)) delete observed.sources[path];
   const order = sourceOrder(scan.id, observed.sources, {
     canonical,
     canonicalObservedAtNs: observed.sources[canonical].observedAtNs,

@@ -1,4 +1,4 @@
-import { basename, dirname, join, sep } from "node:path";
+import { basename, dirname, join, sep, win32 } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isWithin, relativeWithin } from "../trusted-executable";
 import { compareCodePoints } from "../helpers/json";
@@ -127,8 +127,9 @@ function directorySources(
            AND id IN (SELECT value FROM json_each(?))`,
       )
       .all(JSON.stringify([...roots]))
-      .map((row) => String(row.cwd)),
+      .map((row) => workerPath(String(row.cwd))),
   );
+  const boundPaths = new Set([...bound].map(workerDirectory));
   const parent = dirname(scanDir);
   const candidates = new Set<string>();
   for (const path of [...bound, ...directories.keys()]) {
@@ -136,7 +137,13 @@ function directorySources(
     const name = relativeWithin(parent, path)?.split(sep)[0];
     if (name === undefined) continue;
     const original = join(parent, name);
-    if (previousSibling(original, scanDir)) candidates.add(original);
+    // Keep the original spelling for archives named with a basename hash.
+    if (
+      previousSibling(original, scanDir) ||
+      (process.platform === "win32" &&
+        previousSibling(workerDirectory(original), workerDirectory(scanDir)))
+    )
+      candidates.add(original);
   }
   for (const original of candidates) {
     const aliases = new Map<string, string>();
@@ -145,8 +152,10 @@ function directorySources(
       if (local !== undefined) aliases.set(join(original, local), path);
     }
     if (
-      !bound.has(original) &&
-      ![...aliases.keys()].some((path) => bound.has(path)) &&
+      !boundPaths.has(workerDirectory(original)) &&
+      ![...aliases.keys()].some((path) =>
+        boundPaths.has(workerDirectory(path)),
+      ) &&
       ![...directories.keys()].some((path) => isWithin(original, path))
     )
       continue;
@@ -157,6 +166,23 @@ function directorySources(
     }
   }
   return sources;
+}
+
+function workerPath(path: string) {
+  if (process.platform !== "win32") return path;
+  const normalized = win32.normalize(path);
+  const value = normalized.toLowerCase().startsWith("\\\\?\\unc\\")
+    ? "\\\\" + normalized.slice(8)
+    : normalized.startsWith("\\\\?\\")
+      ? normalized.slice(4)
+      : normalized;
+  return value.endsWith("\\") && value !== win32.parse(value).root
+    ? value.slice(0, -1)
+    : value;
+}
+
+function workerDirectory(path: string) {
+  return process.platform === "win32" ? workerPath(path).toLowerCase() : path;
 }
 
 export async function discoverRollouts(
@@ -186,15 +212,23 @@ export async function discoverRollouts(
       if (!columns.includes("cwd") || !columns.includes("created_at"))
         warnings.add("worker_directories_unavailable");
       else {
+        let column = "cwd";
+        if (process.platform === "win32") {
+          db.function("worker_directory", { deterministic: true }, (value) =>
+            typeof value === "string" ? workerDirectory(value) : null,
+          );
+          // Older Node SQLite versions truncate text at embedded NULs.
+          column = "instr(cwd, char(0)) = 0 AND worker_directory(cwd)";
+        }
         const byDirectory = db.prepare(`
-          SELECT json_quote(id) AS id FROM threads WHERE cwd = ?
+          SELECT json_quote(id) AS id FROM threads WHERE ${column} = ?
             AND created_at >= ? AND created_at <= ? ORDER BY id
         `);
         sources = directorySources(db, scan);
         for (const cwd of [...sources.keys()].sort(compareCodePoints)) {
           if (directories.get(cwd)) unmatched.add(cwd);
           for (const row of byDirectory.all(
-            cwd,
+            workerDirectory(cwd),
             started / 1_000_000n,
             ended / 1_000_000n,
           ))

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { unlinkSync, writeFileSync } from "node:fs";
 import {
   mkdir,
   readFile,
@@ -8,7 +9,7 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { join, sep } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import type { Registration } from "../src/workbench/scan-registration.ts";
@@ -18,12 +19,16 @@ import {
   importSource,
 } from "./import-module.ts";
 import { apiSurface } from "./scan-draft-fixture.ts";
+import { replaceEnvironment } from "./support/fake-codex-source.ts";
 import {
   createWorkbenchFixture,
   writePrivateFile,
   createDeepScan,
 } from "./workbench-command-fixture.ts";
-import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
+import {
+  createRepositoryHistory,
+  gitPath,
+} from "./workbench-repository-fixture.ts";
 
 const { registerCliScan } = await importPluginSource(
   "src/workbench/scan-registration.ts",
@@ -67,6 +72,7 @@ test(
     } = await createRepositoryHistory(t);
     const scanDir = join(scanRoot, "output");
     await mkdir(scanDir, { recursive: true, mode: 0o700 });
+    await writeFile(join(repository, "log.txt"), "untracked");
     const recipe = {
       repository,
       mode: "standard",
@@ -98,7 +104,18 @@ test(
       "UPDATE scans SET continuation_thread_id='owner' WHERE id=?",
     ).run(scanId);
     assert.equal((await compare()).recipe._codexSecurityHostedScanId, scanId);
-    // A clean digest is the same across commits. Resume must check HEAD
+    // The SDK inspects again before starting a resumed turn. An edit during
+    // that inspection cannot be detected at completion if it is restored.
+    for (const name of ["fixture.py", "late.txt"]) {
+      const inspection = resumeCliScan(db, scanId, true);
+      writeFileSync(join(repository, name), "edited during digest");
+      const result = await inspection;
+      if (name === "fixture.py") git("checkout", "--", name);
+      else unlinkSync(join(repository, name));
+      assert.equal(result.recipe, undefined);
+      assert.equal((await compare()).recipe._codexSecurityHostedScanId, scanId);
+    }
+    // The digest is the same across empty commits. Resume must check HEAD
     // again after the asynchronous digest calculation.
     const pending = resumeCliScan(db, scanId, true);
     commit("--allow-empty", "-qm", "new head");
@@ -120,7 +137,7 @@ test(
 
 test(
   "resume ignores other scans' writes but rejects changed sessions and protected tools",
-  linux,
+  { skip: process.platform === "win32" },
   async (t) => {
     const { registerStandard, openDatabase, state } =
       await createRepositoryHistory(t);
@@ -144,11 +161,30 @@ test(
     bind.run("new-owner", scanId);
     await assert.rejects(rebound, /saved scan changed/);
 
-    const protectedGit = resume();
-    writer.exec(
-      `UPDATE workspaces SET rejected_checkout_roots_json='["/usr/bin"]'`,
+    // A former checkout path may now name a file. Exclude Git itself
+    // without also hiding system tools such as /usr/bin/stat.
+    const reject = writer.prepare(
+      "UPDATE workspaces SET rejected_checkout_roots_json=?",
     );
-    await assert.rejects(protectedGit, /saved scan changed/);
+    for (const configured of [undefined, gitPath]) {
+      const restore = replaceEnvironment({
+        PATH: dirname(gitPath),
+        CODEX_SECURITY_GIT: configured,
+      });
+      try {
+        reject.run(null);
+        const protectedGit = resume();
+        reject.run(JSON.stringify([gitPath]));
+        await assert.rejects(
+          protectedGit,
+          configured
+            ? /CODEX_SECURITY_GIT must stay outside the protected repository/
+            : /saved scan changed/,
+        );
+      } finally {
+        restore();
+      }
+    }
   },
 );
 
@@ -227,6 +263,39 @@ for (const inline of [false, true])
         }),
       );
       assert.ok(!("sealedProducerVersion" in (await compare())));
+      const draft = await readFile(manifest);
+      if (inline) {
+        db.exec(`CREATE TRIGGER interrupt_seal BEFORE UPDATE OF finalized_review_json ON scans
+          WHEN OLD.finalized_review_json IS NOT NULL
+          BEGIN SELECT RAISE(ABORT, 'interrupted seal'); END;`);
+        await assert.rejects(
+          command("prepare-scan-completion", { scanId }),
+          /interrupted seal/,
+        );
+        db.exec("DROP TRIGGER interrupt_seal");
+        // Recreate a stop between recording the selection and publishing the seal.
+        await writeFile(manifest, draft);
+        const findings = join(scanDir, "findings.json");
+        const savedFindings = await readFile(findings);
+        assert.ok((await compare()).recipe);
+        await writeFile(findings, '{"findings":[]}');
+        assert.match(
+          (await compare()).unavailable,
+          /Cannot resume sealed scan/,
+        );
+        await writeFile(findings, savedFindings);
+        await unlink(manifest);
+        assert.match(
+          (await compare()).unavailable,
+          /Cannot resume sealed scan/,
+        );
+        await writePrivateFile(manifest, draft.toString() + " ");
+        assert.match(
+          (await compare()).unavailable,
+          /Cannot resume sealed scan/,
+        );
+        await writeFile(manifest, draft);
+      }
       await command("prepare-scan-completion", { scanId });
       const published = await readFile(manifest, "utf8");
       const saved = JSON.parse(published);
@@ -235,6 +304,13 @@ for (const inline of [false, true])
         saved.scan.producer.version,
       );
       assert.equal(await readFile(manifest, "utf8"), published);
+      if (inline) {
+        await writeFile(manifest, draft);
+        assert.match(
+          (await compare()).unavailable,
+          /Cannot resume sealed scan/,
+        );
+      }
       saved.scan.producer.version = "0.0.8";
       await writeFile(manifest, JSON.stringify(saved));
       if (inline) {
@@ -573,5 +649,75 @@ test(
       /contents changed/,
     );
     assert.match(await targetWarning(db, scan), /Directory contents changed/);
+  },
+);
+
+test(
+  "budget recovery without a draft manifest verifies the pending head and findings on resume",
+  linux,
+  async (t) => {
+    const {
+      targetPath: repository,
+      request,
+      command,
+      openDatabase,
+    } = await createWorkbenchFixture(t);
+    const {
+      deepScan: { scanId, scanDir },
+    } = await command("begin-deep-scan", request);
+    const db = openDatabase();
+    db.prepare(
+      `UPDATE scans SET recipe_json=?, continuation_thread_id='owner',
+       handoff_status='delivered',handoff_claim_token=NULL WHERE id=?`,
+    ).run(
+      JSON.stringify({
+        repository,
+        mode: "deep",
+        config: {},
+        target: { kind: "repository", paths: [] },
+        maxCostUsd: 1,
+      }),
+      scanId,
+    );
+    const discovery = join(scanDir, "artifacts", "02_discovery");
+    db.prepare(
+      `UPDATE deep_scan_runs SET status='succeeded',terminal_reason='saturated',
+       manifest_path=? WHERE scan_id=?`,
+    ).run(join(discovery, "discovery.json"), scanId);
+    await writePrivateFile(
+      join(discovery, "in_scope_files.txt"),
+      "fixture.py\n",
+    );
+    await writePrivateFile(join(discovery, "candidate_ledger.jsonl"), "");
+    const costJson = JSON.stringify({
+      model: "test",
+      inputTokens: 1,
+      cacheWriteInputTokens: 0,
+      cachedInputTokens: 0,
+      outputTokens: 1,
+      estimatedUsd: 2,
+    });
+    db.exec(`CREATE TRIGGER interrupt_seal BEFORE UPDATE OF finalized_review_json ON scans
+      WHEN OLD.finalized_review_json IS NOT NULL
+      BEGIN SELECT RAISE(ABORT, 'interrupted seal'); END;`);
+    await assert.rejects(
+      command("complete-budget-exhausted-scan", { scanId, costJson }),
+      /interrupted seal/,
+    );
+    db.exec("DROP TRIGGER interrupt_seal");
+    // Recreate the instant before the first manifest was written.
+    const manifest = join(scanDir, "scan-manifest.json");
+    await unlink(manifest);
+    const resume = () => resumeCliScan(db, scanId, true);
+    assert.ok((await resume()).recipe);
+    for (const name of ["checkpoint-head.json", "findings.json"]) {
+      const path = join(scanDir, name);
+      const saved = await readFile(path);
+      await writeFile(path, Buffer.concat([saved, Buffer.from(" ")]));
+      assert.match((await resume()).unavailable, /Cannot resume sealed scan/);
+      await writeFile(path, saved);
+    }
+    await writePrivateFile(manifest, '{"scan":{}}');
+    assert.match((await resume()).unavailable, /Cannot resume sealed scan/);
   },
 );
