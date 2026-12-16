@@ -245,7 +245,14 @@ def replacement_filters(repository: Path) -> None:
     )
     assert not marker.exists(), "source capture executed a working-tree filter"
     assert json.loads(record["source_scopes_json"])["scopes"] == []
-    assert json.loads(record["recipe_json"]) == recipe
+    assert json.loads(record["recipe_json"]) == {
+        **recipe,
+        "_codexSecurityHostedScanId": None,
+    }
+    assert (
+        command(repository, "get-scan-recipe", "--scan-id", record["id"])["recipe"]
+        == recipe
+    )
 
 
 def replacement_snapshot(repository: Path) -> None:
