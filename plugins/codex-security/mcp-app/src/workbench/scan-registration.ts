@@ -18,6 +18,7 @@ import { expandHome } from "../helpers/resolve-security-md";
 import { registerWorkflowScan } from "./finding-workflow";
 import { registrationTarget } from "./registration-target";
 import { scanContract } from "./scan-contract";
+import { recheckScanTarget, retryScanStart } from "./scan-start";
 import { inspectTarget, resolveScanTarget } from "./setup-inspection";
 import { requireUuid } from "./scan-owner";
 import { targetBinding } from "./workspace-setup";
@@ -186,24 +187,24 @@ export async function registerCliScan(
       args.archivedScanDir === undefined
         ? undefined
         : expandHome(args.archivedScanDir, process.env.HOME);
-    return await register(
-      db,
-      { ...args, scanDir, archivedScanDir },
-      pluginRoot,
-    );
+    const options = { ...args, scanDir, archivedScanDir };
+    const inspect = () => inspectRegistration(db, options);
+    const selected = await inspect();
+    return await retryScanStart(db, async () => {
+      const current = await recheckScanTarget(db, selected, inspect);
+      return register(db, options, current, pluginRoot);
+    });
   } finally {
     db.close();
   }
 }
 
-async function register(
-  db: DatabaseSync,
-  args: Registration,
-  pluginRoot?: string,
-) {
-  const dataVersion = () =>
-    db.prepare("PRAGMA data_version").get()!.data_version;
-  const before = dataVersion();
+function dataVersion(db: DatabaseSync) {
+  return db.prepare("PRAGMA data_version").get()!.data_version;
+}
+
+async function inspectRegistration(db: DatabaseSync, args: Registration) {
+  const before = dataVersion(db);
   const { scanDir } = args;
   const inspected = inspectTarget(args.repository, db);
   const repository = inspected.target.targetPath;
@@ -215,13 +216,26 @@ async function register(
   if (!args.archiveExisting || args.archivedScanDir)
     requireOutput(repository, scanDir);
   const launch = launchRecipe({ ...args, repository });
-  const { registration, recipe, paths } = launch;
+  const { paths } = launch;
   const binding = targetBinding(db, target, tools);
   const identity = await registrationTarget(inspected, launch.target, paths);
   if (!identity)
     throw new Error("Could not snapshot the selected working-tree changes.");
-  const { diff, revision } = identity;
-  const mode = diff ? "diff" : launch.mode;
+  const scope = paths.length === 1 ? paths[0] : ".";
+  return { repository, target, launch, binding, identity, scope, before };
+}
+
+function register(
+  db: DatabaseSync,
+  args: Registration,
+  selected: Awaited<ReturnType<typeof inspectRegistration>>,
+  pluginRoot?: string,
+) {
+  const { scanDir } = args;
+  const { repository, target, launch, binding, identity, scope, before } =
+    selected;
+  const { registration, recipe } = launch;
+  const mode = identity.diff ? "diff" : launch.mode;
   const kind = isRecord(recipe.import)
     ? "import"
     : recipe.mock === true
@@ -261,7 +275,6 @@ async function register(
     throw new Error("Scan registration requires well-formed Unicode text.");
   const workspace = randomUUID();
   const now = new Date().toISOString();
-  const scope = paths.length === 1 ? paths[0] : ".";
   const standard = kind === "scan" && mode === "standard";
   const resume =
     process.platform === "win32" &&
@@ -280,7 +293,7 @@ async function register(
     args,
     now,
     (archive) => {
-      if (dataVersion() !== before)
+      if (dataVersion(db) !== before)
         throw new Error(
           "The selected scan target changed while the scan was starting. Try again.",
         );
@@ -361,7 +374,7 @@ async function register(
         scanId,
         scopeFileCount: null,
         targetId: binding.id,
-        targetRevision: revision,
+        targetRevision: identity.revision,
       };
     },
     resume,

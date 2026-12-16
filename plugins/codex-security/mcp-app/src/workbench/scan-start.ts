@@ -120,7 +120,10 @@ async function inspect(
   return { binding, identity, scope, summary };
 }
 
-type Selection = Awaited<ReturnType<typeof inspect>>;
+type Selection = Pick<
+  Awaited<ReturnType<typeof inspect>>,
+  "binding" | "scope" | "identity"
+>;
 
 function sameTarget(first: Selection, second: Selection) {
   return (
@@ -133,6 +136,20 @@ function sameTarget(first: Selection, second: Selection) {
     first.identity.snapshot === second.identity.snapshot &&
     JSON.stringify(first.identity.diff) === JSON.stringify(second.identity.diff)
   );
+}
+
+// Recheck the checkout after waiting for writers. Never hold the write
+// lock while hashing or wait on it after the final snapshot.
+export async function recheckScanTarget<T extends Selection>(
+  db: DatabaseSync,
+  selected: T,
+  inspect: () => Promise<T>,
+) {
+  transaction(db, "BEGIN IMMEDIATE", () => {});
+  const current = await inspect();
+  if (!sameTarget(selected, current)) throw new Error(changed);
+  db.exec("PRAGMA busy_timeout=0");
+  return current;
 }
 
 function selectedWorkspace(db: DatabaseSync, id: string) {
@@ -406,12 +423,7 @@ async function start(
       ? null
       : optionalText(setup.targetSummary, 2400)) ?? selected.summary;
   const userContext = optionalText(setup.userContext);
-  // Recheck the checkout after waiting for writers. Never hold the write
-  // lock while hashing or wait on it after the final snapshot.
-  transaction(db, "BEGIN IMMEDIATE", () => {});
-  const current = await inspect(db, setup, checkCurrent);
-  if (!sameTarget(selected, current)) throw new Error(changed);
-  db.exec("PRAGMA busy_timeout=0");
+  await recheckScanTarget(db, selected, () => inspect(db, setup, checkCurrent));
   let scanDir: string | undefined;
   try {
     return transaction(db, "BEGIN IMMEDIATE", () => {

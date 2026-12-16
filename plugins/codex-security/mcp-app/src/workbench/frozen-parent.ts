@@ -14,6 +14,25 @@ import { completionDocument, simpleParent } from "./completion-parent";
 export const publicationWarning =
   "Saved scan evidence remains on disk; result publication needs follow-up:";
 
+export function frozenInputs(sources: unknown, heads: unknown) {
+  if (
+    !isRecord(sources) ||
+    !Object.values(sources).every((value) => typeof value === "string")
+  )
+    throw new Error("Invalid saved source digest.");
+  if (
+    !isRecord(heads) ||
+    !Object.values(heads).every(
+      (value) => value === null || typeof value === "string",
+    )
+  )
+    throw new Error("Invalid saved checkpoint head.");
+  return {
+    frozenSourceDigests: sources as Record<string, string>,
+    checkpointHeads: heads as Record<string, string | null>,
+  };
+}
+
 export function retainedEvidence(scan: CompletionScan) {
   if (scan.retained_source_digests_json === null) return;
   const state: unknown = JSON.parse(String(scan.retained_source_digests_json));
@@ -23,8 +42,6 @@ export function retainedEvidence(scan: CompletionScan) {
   if (!isRecord(state) || (selected !== null && !isRecord(selected)))
     throw new Error("Malformed stopped scan state.");
   const sources = isRecord(state.sources) ? state.sources : state;
-  if (!Object.values(sources).every((value) => typeof value === "string"))
-    throw new Error("Invalid saved source digest.");
   if (
     isRecord(selected?.heads) &&
     selected.recoveryBaseDigest !== scan.seal_manifest_digest
@@ -32,20 +49,13 @@ export function retainedEvidence(scan: CompletionScan) {
     throw new Error("Stopped scan changed after selection.");
   const heads = isRecord(selected?.heads) ? selected.heads : (selected ?? {});
   if (
-    !Object.values(heads).every(
-      (value) => value === null || typeof value === "string",
-    )
-  )
-    throw new Error("Invalid saved checkpoint head.");
-  if (
     state.threatModelSource !== undefined &&
     (typeof state.threatModelSource !== "string" ||
       !Object.hasOwn(sources, state.threatModelSource))
   )
     throw new Error("Missing saved threat model source.");
   return {
-    frozenSourceDigests: sources as Record<string, string>,
-    checkpointHeads: heads as Record<string, string | null>,
+    ...frozenInputs(sources, heads),
     replayingRecovery: isRecord(selected?.heads),
     modelSource: state.threatModelSource,
     pendingOrder:

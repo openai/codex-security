@@ -204,6 +204,7 @@ export async function prepareWorker(
         scanId,
         current.base_revision,
         expected,
+        action === "verify" ? current.replay_paths_json : null,
       ))
     )
       return;

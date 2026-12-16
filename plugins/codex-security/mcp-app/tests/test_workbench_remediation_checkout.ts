@@ -389,10 +389,18 @@ async function review(db: DatabaseSync, scanId: string, patch: string) {
     patch_path: "change.patch",
     patch_digest: "sha256:" + hash("sha256", patch),
     async check() {
-      const observed = await snapshot(db, scanId);
+      const capture = () =>
+        snapshot(
+          db,
+          scanId,
+          base.revision,
+          undefined,
+          attempt.replay_paths_json,
+        );
+      const observed = await capture();
       assert.ok(observed);
       assert.equal(await appliedDigest(db, scanId, attempt), observed.digest);
-      assert.deepEqual(await snapshot(db, scanId), observed);
+      assert.deepEqual(await capture(), observed);
     },
     rejectDrift: () =>
       assert.rejects(
@@ -558,5 +566,19 @@ linuxTest(
     await attempt.check();
     await writeFile(file, "unrelated");
     await attempt.rejectDrift();
+  },
+);
+
+linuxTest(
+  "changing ignore rules preserves the existing digest for visible files",
+  async (t) => {
+    const { db, scanId, targetPath } = await scannedRepo(t);
+    await writeFile(join(targetPath, "local.conf"), "present\n");
+    const attempt = await review(db, scanId, addedFile(".gitignore", "*.tmp"));
+    await writeFile(join(targetPath, ".gitignore"), "*.tmp\n");
+    assert.equal(
+      await appliedDigest(db, scanId, attempt),
+      (await snapshot(db, scanId))?.digest,
+    );
   },
 );
