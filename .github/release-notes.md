@@ -4,12 +4,7 @@
 
 ## Highlights
 
-<details>
-<summary>Changes to review for highlights</summary>
-
-- accept prepared worktrees in hosted repository and path scans ([#3864](https://github.com/openai/codex-security/pull/3864))
-
-</details>
+**Hosted repository and path scans** now accept reports from checkouts that had local changes before the scan started. In 0.14.0, a lockfile generated during setup could cause the CLI to reject the report after the scan finished. The [scan manifest](https://github.com/openai/codex-security/blob/npm-v0.14.1/sdk/typescript/docs/hosted-scans.md#wire-contract) records the revision and a snapshot digest for a `git_worktree` target.
 
 <!-- release-section: highlights:end -->
 
@@ -17,6 +12,6 @@
 
 ## Upgrade notes
 
-No additional migration steps are documented for this release.
+No changes to CLI arguments or SDK calls are required. If you need the exact committed files, start with a clean checkout. Hosted scans still reject changes detected during execution. Committed diff scans still require a clean checkout.
 
 <!-- release-section: upgrades:end -->
