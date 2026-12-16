@@ -45,6 +45,177 @@ const findingFor = (candidateId: string) =>
     provenance: { source: "local_plugin", candidateId },
   });
 
+test("standard rejects candidate substitutions before saving and replays old task IDs once", async (t) => {
+  const f = await fixture(t, "standard");
+  const old = await fixture(t, "standard");
+  const rows = Array.from({ length: 12 }, (_, index) => ({
+    ...findingFor("c" + index),
+    locations: [{ path: "src/example.py", startLine: index + 1 }],
+  }));
+  const pending = {
+    ...f.draft({
+      deferred: rows.map((row, index) => ({
+        id: "task-" + index,
+        ...generic,
+        candidate: {
+          candidateId: "c" + index,
+          locations: row.locations,
+          title: row.title,
+        },
+      })),
+    }),
+    findings: rows,
+  };
+  await f.write(pending);
+  await old.write(pending);
+  await dateDraftFiles(old.root, 100);
+  const aliases = rows.map((row, index) => ({
+    ...row,
+    provenance: { ...row.provenance, candidateId: "task-" + index },
+  }));
+  const before = await snapshotFiles(f.root);
+  for (const invalid of [
+    aliases,
+    rows.map((row, index) => ({
+      ...row,
+      extensions: { candidateId: "task-" + index },
+    })),
+    rows.map((row, index) => ({
+      ...row,
+      extensions: { candidateId: "task-" + index, reportId: "report-" + index },
+    })),
+    rows.map((row, index) => ({
+      ...row,
+      provenance: rows[(index + 1) % rows.length]!.provenance,
+    })),
+  ])
+    await assert.rejects(
+      f.writeFindings(invalid, { complete: true }),
+      /deferral\.candidate\.candidateId \(c0\)/,
+    );
+  assert.deepEqual(await snapshotFiles(f.root), before);
+  await old.checkpoint(old.findingsDraft(aliases, { complete: true }));
+  await f.writeFindings(rows, { complete: true });
+  const result = await recoverAndFinalize(f, old);
+  const bySite = (items: typeof result.normal) =>
+    items
+      .map((row) => [
+        row.locations[0]!.startLine,
+        row.candidateId,
+        row.findingId,
+      ])
+      .sort();
+  assert.deepEqual(bySite(result.recovered), bySite(result.normal));
+  for (let retry = 0; retry < 2; retry++) {
+    const saved = await old.writeFindings(rows, { complete: true });
+    assert.equal(saved.findingCount, rows.length);
+    assert.equal((await old.read()).deferred.length, 0);
+  }
+});
+
+test("standard preserves independent report IDs through draft recovery", async (t) => {
+  const f = await fixture(t, "standard");
+  const rows = [{ reportId: "first" }, { ledgerRowId: "second" }].map(
+    (ids) => ({
+      ...findingFor("discovery"),
+      extensions: { candidateId: "shared", ...ids },
+    }),
+  );
+  await f.writeFindings(rows, { complete: true });
+  const { normal, recovered, warnings } = await recoverAndFinalize(f, f);
+  assert.deepEqual(warnings, []);
+  assert.equal(recovered.length, 2);
+  assert.deepEqual(
+    recovered.map((row) => [row.candidateId, row.identity]),
+    [
+      ["discovery", { anchor: "shared", instance: "first" }],
+      ["discovery", { anchor: "shared", instance: "second" }],
+    ],
+  );
+  assert.deepEqual(
+    recovered.map((row) => row.findingId),
+    normal.map((row) => row.findingId),
+  );
+});
+
+test("standard task names do not capture independent anchored findings", async (t) => {
+  const f = await fixture(t, "standard");
+  const first = { ...findingFor("first"), identity: { anchor: "one" } };
+  const second = {
+    ...findingFor("second"),
+    identity: { anchor: "two" },
+    summary: "Independent evidence for another finding.",
+  };
+  const pending = {
+    ...f.draft({
+      deferred: [
+        { id: "second", ...generic, candidate: { candidateId: "first" } },
+      ],
+    }),
+    findings: [first, second],
+  };
+  const prior = await fixture(t, "standard");
+  await prior.writeFindings([second]);
+  await dateDraftFiles(prior.root, 100);
+  assert.equal(
+    (await prior.write({ ...pending, findings: [first] })).findingCount,
+    2,
+  );
+  await f.write({ ...pending, findings: [] });
+  await assert.rejects(
+    f.writeFindings([{ ...first, provenance: second.provenance }]),
+    /deferral\.candidate\.candidateId/,
+  );
+  await f.write(pending);
+  await assert.rejects(
+    f.writeFindings([{ ...first, provenance: second.provenance }, second]),
+    /deferral\.candidate\.candidateId/,
+  );
+  await f.writeFindings([first, second], { complete: true });
+  assert.deepEqual(
+    (await readJson(f.findingsPath)).findings.map(
+      (row: FixtureFinding) => row.identity?.anchor,
+    ),
+    ["one", "two"],
+  );
+});
+
+test("an authored task-like anchor is ambiguous, even if it looks generated", async (t) => {
+  const f = await fixture(t, "standard");
+  const old = await fixture(t, "standard");
+  const first = findingFor("first");
+  const pending = {
+    ...f.draft({
+      deferred: [
+        { id: "review", ...generic, candidate: { candidateId: "first" } },
+      ],
+    }),
+    findings: [first],
+  };
+  await f.write(pending);
+  await old.write(pending);
+  await dateDraftFiles(old.root, 100);
+  await old.checkpoint(
+    old.findingsDraft(
+      [{ ...findingFor("review"), identity: { anchor: "review" } }],
+      { complete: true },
+    ),
+  );
+  await assert.rejects(
+    old.writeFindings([first], { complete: true }),
+    /ambiguous saved candidate identity/,
+  );
+  const result = await recoverAndFinalize(f, old);
+  assert.deepEqual(
+    result.recovered.map((row) => row.candidateId),
+    ["first"],
+  );
+  assert.match(
+    JSON.stringify(result.warnings),
+    /Ambiguous saved candidate identity/,
+  );
+});
+
 async function finalizeParentFindings({
   root,
   context,
@@ -289,6 +460,12 @@ test("diff: parent writes return receipt repairs and workbench warnings", async 
 
 test("title, candidate and sibling metadata generate stable valid semantic identifiers", async (t) => {
   const f = await fixture(t, "standard");
+  await assert.rejects(
+    f.writeFindings([
+      { ...findingFor("first"), extensions: { candidateId: "other" } },
+    ]),
+    /provenance\.candidateId and extensions\.candidateId/,
+  );
   const rows = [
     finding("._/Résumé review-"),
     finding("安全检查"),

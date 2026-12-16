@@ -12,6 +12,7 @@ from typing import Any
 
 from finalize_scan_contract import (
     ContractError,
+    RecoverableContractError,
     _has_identity_text,
     _read_json,
     _recover_unsealed_coverage,
@@ -396,6 +397,228 @@ def raw_scope(value: dict[str, Any]) -> tuple[Any, ...]:
         location["startLine"],
         location.get("endLine"),
     )
+
+
+def reconcile_standard_candidates(
+    drafts: list[dict[str, Any]], warnings: list[str], *, stopped: bool, valid_finding: Any
+) -> None:
+    """Reconcile raw observations and their projections before either terminal publication."""
+    tasks: dict[str, set[str]] = {}
+    candidates: set[str] = set()
+    bindings: dict[str, set[str]] = {}
+    originals = {}
+    unanchored = set()
+    authored = {}
+    anchors = {}
+    sites = {}
+    exact = {}
+    independent = set()
+
+    def conflict():
+        message = (
+            "Ambiguous saved candidate identity. Compare provenance.candidateId and "
+            "extensions.candidateId with deferral.candidate.candidateId. "
+            "Preserve the checkpoints and start a fresh scan of the same revision."
+        )
+        if not stopped:
+            raise RecoverableContractError(message)
+        warning = "Withheld conflicting evidence from publication. " + message
+        if warning not in warnings:
+            warnings.append(warning)
+
+    def candidate_ids(row):
+        return frozenset(
+            section["candidateId"]
+            for section in (row.get("provenance"), row.get("extensions"))
+            if isinstance(section, dict) and _has_identity_text(section.get("candidateId"))
+        )
+
+    def site(row):
+        metadata = row.get("extensions") or {}
+        return _digest(
+            [
+                row.get("ruleId"),
+                row.get("title"),
+                _finding_locations(row),
+                raw_owner(row, None),
+                metadata.get("reportId"),
+                metadata.get("ledgerRowId"),
+            ]
+        )
+
+    def evidence(row):
+        content = _finding_content(row)
+        if isinstance(content.get("extensions"), dict):
+            metadata = dict(content.pop("extensions"))
+            metadata.pop("candidateId", None)
+            if metadata:
+                content["extensions"] = metadata
+        source = {
+            k: v
+            for k, v in (row.get("provenance") or {}).items()
+            if k not in {"candidateId", "previousFindings", "originalCandidates"}
+        }
+        return _digest([content, source])
+
+    for draft in drafts:
+        pending = set()
+        for task in _coverage_rows(draft["reviewState"], "deferred"):
+            if not isinstance(task, dict):
+                continue
+            nested = task.get("candidate")
+            candidate = nested.get("candidateId") if isinstance(nested, dict) else None
+            if _has_identity_text(candidate):
+                if task.setdefault("candidateId", candidate) != candidate:
+                    conflict()
+                    task.pop("candidateId")
+                    continue
+            else:
+                candidate = task.get("candidateId")
+            if not _has_identity_text(candidate):
+                continue
+            pending.add(candidate)
+            candidates.add(candidate)
+            if _has_identity_text(task.get("id")) and task["id"] != candidate:
+                tasks.setdefault(task["id"], set()).add(candidate)
+        for row in draft["findings"]:
+            if not isinstance(row, dict) or not valid_finding(row):
+                continue
+            ids = candidate_ids(row)
+            if not ids:
+                continue
+            key = site(row)
+            raw = "mode" not in draft["reviewState"]
+            if raw and "identity" not in row:
+                unanchored.add((ids, evidence(row)))
+            if len(ids) != 1:
+                continue
+            candidate = next(iter(ids))
+            # A projection may carry old deferred work alongside a later,
+            # contradictory ID. Only the observation can bind the original.
+            if raw and candidate in pending:
+                bindings.setdefault(key, set()).add(candidate)
+                originals[(candidate, evidence(row))] = row
+            if raw and "identity" in row:
+                identity = row["identity"]
+                authored.setdefault(key, set()).add((candidate, _digest(identity)))
+                anchors[_digest(identity)] = identity
+                sites.setdefault(candidate, set()).add(evidence(row))
+                exact.setdefault(evidence(row), set()).add((candidate, _digest(identity)))
+                if candidate not in tasks or any(
+                    isinstance(other, dict)
+                    and valid_finding(other)
+                    and _identity_candidate(other) in tasks[candidate]
+                    and other.get("identity") != identity
+                    and evidence(other) != evidence(row)
+                    for other in draft["findings"]
+                ):
+                    independent.add((candidate, key, _digest(identity)))
+
+    for draft in drafts:
+        projected = "mode" in draft["reviewState"]
+        retained = []
+        changes = []
+        restore = []
+        for row in draft["findings"]:
+            if (
+                not isinstance(row, dict)
+                or not valid_finding(row)
+                or not (ids := candidate_ids(row))
+                # Independent reports may have distinct extension and provenance IDs.
+                or (
+                    len(ids) > 1
+                    and any(identifiers(row))
+                    and ids.isdisjoint(candidates)
+                    and ids.isdisjoint(tasks)
+                )
+            ):
+                retained.append(row)
+                continue
+            key = site(row)
+            bound = bindings.get(key, set())
+            aliases = (ids & tasks.keys()) - bound
+            if len(bound) != 1:
+                aliases -= candidates
+            if (
+                aliases
+                and len(ids) == 1
+                and "identity" in row
+                and (next(iter(ids)), key, _digest(row["identity"])) in independent
+            ):
+                retained.append(row)
+                continue
+            exchanged = len(bound) == 1 and len(ids) == 1 and ids <= candidates and not ids & bound
+            if len(ids) > 1 or aliases or exchanged:
+                # Never infer a generated anchor from its spelling alone.
+                wrong = next(iter(aliases or ids))
+                original = originals.get((next(iter(bound), None), evidence(row)))
+                if (
+                    len(bound) == 1
+                    and original is not None
+                    and (
+                        exchanged
+                        or (len(aliases) == 1 and tasks[wrong] == bound and ids <= aliases | bound)
+                    )
+                    and len(authored.get(key, ())) <= 1
+                    and (ids, evidence(row)) in unanchored
+                    and (
+                        "identity" not in row
+                        or (
+                            projected
+                            and row["identity"] == {"anchor": _semantic_identifier(wrong, wrong)}
+                        )
+                    )
+                ):
+                    if exchanged:
+                        retained.append(copy.deepcopy(original))
+                    message = "Recovered a conflicting ID from the original candidate checkpoint."
+                    if message not in warnings:
+                        warnings.append(message)
+                else:
+                    conflict()
+                continue
+            retained.append(row)
+            # A correction can exchange candidate IDs while omitting anchors.
+            # Only the raw submissions establish authored identities.
+            candidate = next(iter(ids))
+            if not sites.get(candidate, set()) - {evidence(row)}:
+                continue
+            source = exact.get(evidence(row), authored.get(key, set()))
+            previous = {old for old, _ in source} - ids
+            if not previous:
+                continue
+            changes.append((candidate, previous))
+            if (projected or "identity" not in row) and (ids, evidence(row)) in unanchored:
+                identities = {digest for _, digest in source}
+                restore.append((row, identities))
+        if restore:
+            current = {candidate for candidate, _ in changes}
+            previous = set().union(*(old for _, old in changes))
+            if (
+                len(current) == len(changes)
+                and current == previous
+                and all(len(old) == 1 for _, old in changes)
+                and all(len(values) == 1 for _, values in restore)
+            ):
+                for row, values in restore:
+                    row["identity"] = copy.deepcopy(anchors[next(iter(values))])
+                    if projected:
+                        # A partially anchored correction could also retain the
+                        # old copy under its previous candidate.
+                        retained = [
+                            other
+                            for other in retained
+                            if other is row
+                            or not isinstance(other, dict)
+                            or other.get("identity") != row["identity"]
+                            or evidence(other) != evidence(row)
+                        ]
+            else:
+                conflict()
+                retained = [
+                    row for row in retained if all(row is not changed for changed, _ in restore)
+                ]
+        draft["findings"] = retained
 
 
 def same_raw_finding(left: dict[str, Any], right: dict[str, Any]) -> bool:

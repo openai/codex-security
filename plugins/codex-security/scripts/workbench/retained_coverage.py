@@ -45,6 +45,7 @@ from workbench.retained_records import (
     identifiers,
     raw_owner,
     raw_scope,
+    reconcile_standard_candidates,
     same_raw_content,
     same_raw_finding,
     same_raw_value,
@@ -1239,6 +1240,18 @@ def merge_saved_results(
         )
         valid_findings[key] = bool(document["findings"])
         return valid_findings[key]
+
+    if scan_mode == "standard":
+        # An authored identity can predate a task with the same name.
+        ordered = sorted(
+            all_sources, key=lambda item: source_order.get(item[0], (0, parent_modified))
+        )
+        reconcile_standard_candidates(
+            [draft for _, draft, owner in ordered if owner is None],
+            warnings,
+            stopped=stopped,
+            valid_finding=valid_finding,
+        )
 
     for _, draft, owner in all_sources:
         for value in draft["findings"]:

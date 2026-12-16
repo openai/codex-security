@@ -213,6 +213,7 @@ export interface DeepScanPublication {
 }
 
 interface SavedScanDraft {
+  snapshot?: JsonObject;
   input: ScanDraftInput;
   modifiedMs: number;
   head?: boolean;
@@ -879,6 +880,8 @@ async function preserveScanDraft(
   );
   const savedSources = [...current, ...archived];
   const sources = savedSources.map(({ input }) => input);
+  if (context.mode === "standard")
+    reconcileStandardCandidates(result, savedSources);
   const ambiguousSurfaceIds = new Set<string>();
   for (const draft of [result, ...sources]) {
     const seen = new Set<string>();
@@ -2475,6 +2478,238 @@ function workbenchScanDraftConflict(error: unknown): boolean {
   const stderr =
     "stderr" in error && typeof error.stderr === "string" ? error.stderr : "";
   return `${error.message}\n${stderr}`.includes("scan_draft_conflict");
+}
+
+// Candidate IDs survive validation. Deferred task IDs only identify work.
+function reconcileStandardCandidates(
+  submitted: ScanDraftInput,
+  saved: SavedScanDraft[],
+): void {
+  const tasks = new Map<string, Set<string>>();
+  const candidates = new Set<string>();
+  const bindings = new Map<string, Set<string>>();
+  const raw = saved.filter(
+    ({ snapshot }) => snapshot && !asRecord(snapshot.reviewState)?.mode,
+  );
+  const drafts = [submitted, ...saved.map(({ input }) => input)];
+  const idsOf = (row: JsonObject) =>
+    [
+      asRecord(row.provenance)?.candidateId,
+      asRecord(row.extensions)?.candidateId,
+    ].filter(isNonEmptyString);
+  const site = (row: JsonObject) =>
+    JSON.stringify([
+      row.ruleId,
+      row.title,
+      (row.locations as JsonObject[])
+        .map(({ path, startLine, endLine }) =>
+          JSON.stringify([path, startLine, endLine ?? startLine]),
+        )
+        .sort(),
+      asRecord(row.provenance)?.workerId,
+      asRecord(row.extensions)?.reportId,
+      asRecord(row.extensions)?.ledgerRowId,
+    ]);
+  const evidence = (row: JsonObject) => {
+    const { identity, provenance, extensions, ...content } = row;
+    const { candidateId, ...tracking } = asRecord(extensions) ?? {};
+    const {
+      candidateId: owner,
+      originalCandidates,
+      previousFindings,
+      ...source
+    } = asRecord(provenance) ?? {};
+    return { content, tracking, source };
+  };
+  const ambiguous =
+    "scan draft: ambiguous saved candidate identity. Preserve the checkpoints and start a fresh scan of the same revision.";
+  for (const draft of drafts) {
+    const pending = new Set<string>();
+    for (const row of draft.reviewState.deferred) {
+      const nested = asRecord(row.candidate)?.candidateId;
+      if (isNonEmptyString(nested)) {
+        if (row.candidateId && row.candidateId !== nested)
+          throw new Error(
+            `scan draft: deferred candidateId must match candidate.candidateId (${nested}).`,
+          );
+        row.candidateId = nested;
+      }
+      if (!isNonEmptyString(row.candidateId)) continue;
+      pending.add(row.candidateId);
+      candidates.add(row.candidateId);
+      if (!isNonEmptyString(row.id) || row.id === row.candidateId) continue;
+      const owners = tasks.get(row.id) ?? new Set<string>();
+      owners.add(row.candidateId);
+      tasks.set(row.id, owners);
+    }
+    // A projection can retain earlier deferrals alongside a later, incorrect ID.
+    if (!raw.some(({ input }) => input === draft)) continue;
+    for (const row of draft.findings) {
+      const ids = new Set(idsOf(row));
+      const id = findingIdentityCandidate(row);
+      if (!id || ids.size !== 1 || !pending.has(id)) continue;
+      const bound = bindings.get(site(row)) ?? new Set<string>();
+      bound.add(id);
+      bindings.set(site(row), bound);
+    }
+  }
+  const observations = raw.flatMap(({ input }) => input.findings);
+  const rawRows = new Set(observations);
+  const independent = new Set<string>();
+  const explicitKey = (row: JsonObject) =>
+    JSON.stringify([
+      findingIdentityCandidate(row),
+      site(row),
+      scanFindingIdentity(row),
+    ]);
+  const seenTasks = new Set<string>();
+  for (const input of [...raw.map(({ input }) => input).reverse(), submitted]) {
+    for (const row of input.reviewState.deferred)
+      if (isNonEmptyString(row.id)) seenTasks.add(row.id);
+    for (const row of input.findings) {
+      const id = findingIdentityCandidate(row);
+      const owners = id && tasks.get(id);
+      if (!row.identity || !owners) continue;
+      // The identity must predate the task or appear alongside its owner.
+      if (
+        !seenTasks.has(id) ||
+        input.findings.some(
+          (other) =>
+            owners.has(findingIdentityCandidate(other) ?? "") &&
+            scanFindingIdentity(other) !== scanFindingIdentity(row) &&
+            !isDeepStrictEqual(evidence(row), evidence(other)),
+        )
+      )
+        independent.add(explicitKey(row));
+    }
+  }
+  for (const draft of drafts) {
+    draft.findings = draft.findings.filter((row) => {
+      const ids = [...new Set(idsOf(row))];
+      if (!ids.length) return true;
+      // A report or ledger may use its own ID outside deferred work.
+      const extensions = asRecord(row.extensions);
+      if (
+        ids.length > 1 &&
+        [extensions?.reportId, extensions?.ledgerRowId].some(
+          isNonEmptyString,
+        ) &&
+        !ids.some((id) => candidates.has(id) || tasks.has(id))
+      )
+        return true;
+      const bound = bindings.get(site(row));
+      const task = ids.find(
+        (id) =>
+          tasks.has(id) &&
+          !bound?.has(id) &&
+          (!candidates.has(id) || bound?.size === 1),
+      );
+      const conflict =
+        bound?.size === 1 &&
+        ids.some((id) => candidates.has(id) && !bound.has(id));
+      if (ids.length === 1 && !task && !conflict) return true;
+      const owners = task ? tasks.get(task) : undefined;
+      const expected =
+        bound?.size === 1
+          ? [...bound][0]
+          : owners
+            ? [...owners].join(", ")
+            : ids[0];
+      const matches = observations.filter((other) => site(row) === site(other));
+      if (
+        task &&
+        ids.length === 1 &&
+        row.identity &&
+        independent.has(explicitKey(row))
+      )
+        return true;
+      if (draft === submitted)
+        throw new Error(
+          `scan draft: use deferral.candidate.candidateId (${expected}) for provenance.candidateId and extensions.candidateId. Correct the draft and retry.`,
+        );
+      // Only raw checkpoint evidence can prove a task alias or exchanged ID.
+      const wrong = task ?? (conflict && ids.length === 1 ? ids[0] : undefined);
+      if (
+        !wrong ||
+        !expected ||
+        bound?.size !== 1 ||
+        (owners && (owners.size !== 1 || !owners.has(expected))) ||
+        !ids.every((id) => id === wrong || id === expected)
+      )
+        throw new Error(ambiguous);
+      const same = matches.filter((other) =>
+        isDeepStrictEqual(evidence(row), evidence(other)),
+      );
+      const originals = same.filter(
+        (other) => findingIdentityCandidate(other) === expected,
+      );
+      const anchors = new Set(
+        originals.filter((other) => other.identity).map(scanFindingIdentity),
+      );
+      const generated =
+        !rawRows.has(row) &&
+        isDeepStrictEqual(row.identity, {
+          anchor: semanticIdentifier(wrong, wrong),
+        }) &&
+        same.some(
+          (other) =>
+            !other.identity &&
+            isDeepStrictEqual(new Set(ids), new Set(idsOf(other))),
+        );
+      if (!originals.length || anchors.size > 1 || (row.identity && !generated))
+        throw new Error(ambiguous);
+      return false;
+    });
+  }
+  // An omitted identity must not follow a candidate ID to a different site.
+  // Require a one-to-one exchange, including rows that kept their anchor.
+  for (const { input } of raw) {
+    const previous = input.findings.filter((row) => row.identity);
+    const changes = new Map<string, string>();
+    const restore = new Map<JsonObject, unknown>();
+    for (const row of submitted.findings) {
+      const id = findingIdentityCandidate(row);
+      if (
+        !id ||
+        !previous.some((other) => findingIdentityCandidate(other) === id)
+      )
+        continue;
+      let matches = previous.filter((other) => site(row) === site(other));
+      if (!matches.length) continue;
+      if (matches.length > 1) {
+        matches = matches.filter((other) =>
+          row.identity
+            ? isDeepStrictEqual(row.identity, other.identity)
+            : isDeepStrictEqual(evidence(row), evidence(other)),
+        );
+        if (matches.length !== 1) {
+          if (!row.identity)
+            throw new Error(
+              "scan draft: ambiguous candidate identity. Supply the original identity.anchor and instance for each sibling.",
+            );
+          continue;
+        }
+      }
+      const prior = matches[0]!;
+      const old = findingIdentityCandidate(prior);
+      if (
+        !old ||
+        old === id ||
+        (row.identity && !isDeepStrictEqual(row.identity, prior.identity))
+      )
+        continue;
+      if (changes.has(id)) throw new Error(ambiguous);
+      changes.set(id, old);
+      if (!row.identity) restore.set(row, prior.identity);
+    }
+    if (!restore.size) continue;
+    if (!isDeepStrictEqual(new Set(changes.keys()), new Set(changes.values())))
+      throw new Error(
+        "scan draft: candidate IDs moved between findings. Retry with the original identity.anchor and instance for each finding.",
+      );
+    for (const [row, identity] of restore)
+      row.identity = structuredClone(identity);
+  }
 }
 
 function sameSavedFinding(left: JsonObject, right: JsonObject): boolean {
