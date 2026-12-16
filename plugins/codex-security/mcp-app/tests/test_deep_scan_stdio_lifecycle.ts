@@ -167,8 +167,10 @@ for (const restart of [false, true])
       await appendFile(rollout, terminal.slice(32));
       const answer = await server.rpc.waitForResponse(id);
       assert.ok(toolError(answer).includes(refusal));
+      assert.ok(toolError(answer).includes(scanId));
       const joined = await server.call(startTool, { scanId });
       assert.ok(toolError(joined).includes(refusal));
+      assert.ok(toolError(joined).includes(scanId));
       const state = await fixture.deep(scanId);
       assert.equal(state.status, "failed");
       assert.equal(state.error, refusal);
@@ -436,8 +438,9 @@ lifecycle(
     assert.match(toolError(failed), /injected cancel-scan failure/);
     for (const waiter of waiters) {
       const response = await server.rpc.waitForResponse(waiter);
-      assert.equal(response.result?.structuredContent, undefined);
+      assert.equal(response.result.structuredContent.scanId, scanId);
       assert.match(toolError(response), /injected cancel-scan failure/);
+      assert.ok(toolError(response).includes(scanId));
     }
     assert.equal((await fixture.scan(scanId)).progress.status, "running");
     assert.equal((await fixture.deep(scanId)).cancelRequested, false);
@@ -739,6 +742,62 @@ lifecycle(
 );
 
 lifecycle(
+  "an early receipt lets the owning thread rejoin by ID without repeating discovery",
+  async (fixture) => {
+    const { targetPath, projectConfigPath } = fixture;
+    await writeFile(
+      projectConfigPath,
+      "scan: {deep: {max_discovery_runs: 1, stop_after_no_new: 1}}\n",
+    );
+    const server = await fixture.connect();
+    const receipt = await server.call(startTool, {
+      targetPath,
+      projectConfigPath,
+      returnScanIdEarly: true,
+    });
+    assertNoError(receipt);
+    const { scanId, instructions, completion } =
+      receipt.result.structuredContent;
+    assert.ok(scanId);
+    assert.ok(receipt.result.content[0].text.includes(scanId));
+    assert.match(
+      instructions,
+      /start_codex_security_deep_scan with only scanId/,
+    );
+    assert.equal(completion, undefined);
+
+    const invalid = await server.call(startTool, {
+      scanId,
+      returnScanIdEarly: true,
+    });
+    assert.match(toolError(invalid), /omit .*returnScanIdEarly/);
+    const wrong = await server.call(
+      startTool,
+      { scanId },
+      { "openai/threadId": "another-thread" },
+    );
+    assert.match(
+      toolError(wrong),
+      /owned by another continuation|owning Codex thread/,
+    );
+    assert.equal(wrong.result.structuredContent, undefined);
+    await waitFor(
+      "publication without a waiter",
+      async () => (await fixture.scan(scanId)).reportAvailable,
+    );
+    assert.ok(
+      !(await fixture.helpers()).some(
+        (call) => call.command === "acknowledge-deep-scan-result",
+      ),
+    );
+    const result = await server.success(startTool, { scanId });
+    assert.equal(result.scanId, scanId);
+    assert.equal(result.completion.scan.reportAvailable, true);
+    assert.equal((await fixture.starts()).length, 1);
+  },
+);
+
+lifecycle(
   "detached validation replays once and a later failed completion retries by ID",
   async (fixture) => {
     const { targetPath, projectConfigPath } = fixture;
@@ -814,6 +873,26 @@ const severityRubric = {
 };
 const userContext =
   "  Review café authentication.\r\nPreserve exact context.\t";
+
+lifecycle(
+  "a managed writer denial stops discovery before the first worker turn",
+  async (fixture) => {
+    const { scanId, launch } = await registerCli(fixture);
+    const engine = launch(true, { FAKE_WRITER_DISABLED: "1" });
+    const { code, stderr } = await engine.result;
+    assert.notEqual(code, 0);
+    assert.match(stderr, /cs_artifacts\.record_codex_security_scan_draft/);
+    assert.match(stderr, /requirements \(fixture\)/);
+    assert.match(stderr, /--artifact-writer/);
+    assert.doesNotMatch(stderr, /CODEX_SECURITY_ARTIFACT_ROOT/);
+    assert.deepEqual(await fixture.starts(), []);
+    assert.ok(!engine.events.includes("worker_retry_scheduled"));
+    const saved = await fixture.deep(scanId);
+    assert.equal(saved.status, "failed");
+    assert.equal(saved.workers.length, 1);
+    assert.equal(saved.workers[0].attempt, 1);
+  },
+);
 
 lifecycle(
   "CLI discovery sends diagnostics and leaves its scoped draft for the SDK to seal",
@@ -1311,7 +1390,11 @@ async function writeFakeCodex(executablePath: string) {
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
-if (process.argv.includes('app-server')) {
+if (process.argv.includes('mcp') && process.argv.includes('get')) {
+  const writer = process.argv.find(arg => arg.startsWith('mcp_servers='));
+  if (!writer?.includes('cs_artifacts') || !writer.includes('--artifact-writer')) process.exit(2);
+  console.log(JSON.stringify({ enabled: false, disabled_reason: 'requirements (fixture)' }));
+} else if (process.argv.includes('app-server')) {
 const profileOverride = process.argv.find(arg => arg.startsWith('permissions.codex_security_deep_scan_worker='));
 const workerProfile = (await import(${JSON.stringify(import.meta.resolve("smol-toml"))})).parse(profileOverride ?? '').permissions?.codex_security_deep_scan_worker;
 ${jsonLineInputSource(`      if (message.method === 'initialized') return;
@@ -1324,6 +1407,9 @@ ${jsonLineInputSource(`      if (message.method === 'initialized') return;
         result = { config: { default_permissions: 'codex_security_deep_scan_worker', permissions: { codex_security_deep_scan_worker: workerProfile } }, origins: {}, layers: null };
       } else if (message.method === 'permissionProfile/list') {
         result = { data: [{ id: 'codex_security_deep_scan_worker', description: null, allowed: true }], nextCursor: null };
+      } else if (message.method === 'mcpServerStatus/list') {
+        const tools = process.env.FAKE_WRITER_DISABLED ? {} : { record_codex_security_scan_draft: {} };
+        result = { data: [{ name: 'cs_artifacts', tools, toolsError: null }] };
       } else if (message.method === 'account/read') {
         result = { account: null, requiresOpenaiAuth: true };
       } else {
