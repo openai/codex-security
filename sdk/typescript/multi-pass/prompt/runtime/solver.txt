@@ -1,6 +1,9 @@
-Write the PR description to pr_description_path. The runtime captures the
-complete Git diff against base_commit, including new non-ignored files.
+For outcome "patch", write the Markdown PR description to pr_description_path.
+The runtime captures the complete Git diff against base_commit, including
+new non-ignored files.
 If previous_candidate_id is set, its patch is already applied. Otherwise
 start from the reported base and use any prior feedback to guide the repair.
+Only use "already_fixed" when shared_history is empty. For a refinement
+return the full patch even if the previous candidate already fixes the issue.
 If deliverable_correction is present, inspect the existing edits and correct
-the patch before returning an updated report. This is the only retry.
+the deliverable before returning an updated report. This is the only retry.

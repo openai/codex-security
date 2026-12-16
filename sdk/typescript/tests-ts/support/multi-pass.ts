@@ -42,6 +42,7 @@ export class PatchScript {
       await this.apply(directory);
       await writeFile(context.pr_description_path, "Change the value.");
       return {
+        outcome: "patch",
         summary: "Changed value",
         checks: [],
         limitations: ["Full suite has not run."],

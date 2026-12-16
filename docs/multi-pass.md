@@ -6,9 +6,18 @@ Run from the root of your Git checkout.
 cs patch finding.md --mode multi-pass
 ```
 
-Codex generates two patches in parallel, each in a separate checkout that
-includes your local edits. Read-only reviewers check completeness, behavior
-and maintainability. A judge scores each patch out of 10.
+By default, two solvers independently check the finding in separate
+checkouts that include your local edits. If both find the fix already in
+place, the CLI reports `already_fixed` and leaves your checkout unchanged.
+Each solver must explain the existing fix, run a successful command, report
+its checks and leave an empty diff. The CLI checks that a command succeeded.
+The solvers assess what the checks prove, without a separate review or score.
+An empty diff alone gets a retry.
+
+Read-only reviewers check each proposed patch for completeness, behavior
+and maintainability. A judge scores each patch out of 10. If the solvers
+disagree about whether the issue is already fixed, the judge also receives
+the evidence for the existing fix.
 
 A score of 9 or higher ends the run early. Otherwise, Codex can propose one
 patch per round for up to three rounds total. The CLI applies the best patch

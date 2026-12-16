@@ -1278,6 +1278,7 @@ function findingProgress(
     const done = roles.reduce((n, [, count]) => n + count, 0);
     const activity = {
       generating: "Generating patch",
+      already_fixed: "Already fixed",
       retry: "Retrying patch generation",
       reviewing: `Reviewing patch · ${done}/${roles.length * candidates} reviews complete`,
       judging: "Judging patch",
@@ -1305,7 +1306,11 @@ function findingProgress(
         .map(([role, count]) => (candidates > 1 ? `${role} ${count}` : role));
       message = `Generated ${generated}/${candidates} · ${done}/${roles.length * candidates} reviews complete`;
       if (counts.length) message += ` (${counts.join(", ")})`;
-    } else if (progress.interactive && stage !== "reassessing") {
+    } else if (
+      progress.interactive &&
+      stage !== "reassessing" &&
+      stage !== "already_fixed"
+    ) {
       const row = (title: string, count: number) => {
         const mark = count === candidates ? paint("✓", 32) : "·";
         return `    ${mark} ${title}${candidates > 1 ? ` · ${count}/${candidates}` : ""}`;
@@ -1335,7 +1340,9 @@ function findingProgress(
     const outcome =
       result.status === "accepted"
         ? `${paint("ACCEPTED", 32)} · ${result.rating.score}/10 · Round ${result.accepted_round} of ${result.rounds}`
-        : `${paint("NO PATCH", 33)} · ${formatItemCount(result.rounds, "round")}`;
+        : result.status === "already_fixed"
+          ? paint("ALREADY FIXED", 32)
+          : `${paint("NO PATCH", 33)} · ${formatItemCount(result.rounds, "round")}`;
     notify(() =>
       progress.updateTimer(
         `${outcome} · ${formatItemCount(files, "file")} changed`,
@@ -8129,7 +8136,7 @@ export async function main(
           .optional()
           .meta({ default: "standard" })
           .describe(
-            "Choose standard or multi-pass patching (default: standard).",
+            "Choose standard or multi-pass patching (default: standard). Multi-pass reports already-fixed findings without editing files.",
           ),
         candidates: positiveInteger
           .optional()
@@ -12001,6 +12008,12 @@ async function runMultiPassPatches(
     } finally {
       progress.stop();
     }
+    if (result.status === "already_fixed") {
+      const { status, rounds, report } = result;
+      patches.push({ ...id, status, rounds, files: [], ...report });
+      notify(() => progress.reportRepair(report.summary, report.limitations));
+      continue;
+    }
     if (result.status === "failed") {
       rejected++;
       const reason = "No candidate qualified after multi-pass review.";
@@ -12057,6 +12070,7 @@ async function runMultiPassPatches(
   }
 
   signal.throwIfAborted();
+  if (patches.every((patch) => patch["status"] === "already_fixed")) return;
   if (!base || !head || base === head) {
     Object.assign(output, { applied: false, filesChanged: 0, files: [] });
     throw new PatchCommandError(

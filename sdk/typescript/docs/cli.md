@@ -3637,9 +3637,15 @@ Both options require positive integers and `--mode multi-pass`. More candidates
 and rounds increase model usage. Validation and sandbox flags below require
 standard mode.
 
-With `--json`, each entry in `patches` reports `accepted` or `failed`. The CLI
-continues after a rejection and exits nonzero if any patch failed.
-Use `verify-fix` for a separate assessment of an accepted patch.
+With `--json`, each entry in `patches` reports `accepted`, `already_fixed` or
+`failed`. An `already_fixed` result includes the explanation and checks when
+all first-round solvers find the fix in the starting checkout. It has no
+score or changed files. If every finding is already fixed, the command exits
+0 with `applied: false` and skips patch risk assessment and PR creation.
+
+Only accepted patches enter assessment and publication. The CLI continues
+after a rejection and exits nonzero if any patch failed. Use `verify-fix`
+for a separate assessment of an accepted patch.
 
 #### Standard patch
 

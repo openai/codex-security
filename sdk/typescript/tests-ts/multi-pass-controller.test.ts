@@ -78,6 +78,88 @@ async function fixture(candidates = 1, maxRounds = 3) {
   };
 }
 
+const existingFix = {
+  summary: "The parser already enforces the limit.",
+  checks: [{ command: "cat parser", result: "Limit enforced" }],
+  limitations: [],
+  verifiedCalls: 1,
+};
+
+test.each([6, 9])(
+  "a mixed round scores only the real patch (%i/10) and preserves the dissenting report",
+  async (score) => {
+    const f = await fixture(2, 1);
+    f.backend.solve = async () =>
+      ++f.calls.solves === 1
+        ? { already_fixed: existingFix }
+        : proposal("fix second path");
+    f.backend.rank = async (
+      attempts,
+      _history,
+      _reassess,
+      _signal,
+      _round,
+      reports,
+    ) => {
+      f.calls.judges++;
+      expect(reports).toEqual([existingFix]);
+      expect(attempts).toHaveLength(1);
+      return scoreAll(attempts, score);
+    };
+    const result = await f.run();
+    expect(result).toMatchObject(
+      score === 6
+        ? { status: "failed" }
+        : {
+            status: "accepted",
+            candidate: { output: { patch: "fix second path" } },
+          },
+    );
+    expect(await f.run()).toEqual(result);
+    expect(f.calls).toEqual({ solves: 2, reviews: 3, judges: 1 });
+    const round = (await f.read()).rounds[0]!;
+    expect(round.selected_slot).toBe(score === 6 ? undefined : 2);
+    expect(round).toMatchObject({
+      attempts: [
+        { candidate: null, rating: null, reviews: {} },
+        { rating: { score } },
+      ],
+    });
+  },
+);
+
+test("a refinement cannot count the previous candidate as an existing fix", async () => {
+  const f = await fixture();
+  f.backend.rank = async (attempts) => scoreAll(attempts, 8);
+  f.backend.solve = async (_history, previous) =>
+    previous ? { already_fixed: existingFix } : proposal("new limit");
+  await expect(f.run()).rejects.toThrow(/initial solvers/);
+  expect((await f.read()).status).toBe("running");
+});
+
+test("a resumed already_fixed round requires every solver's evidence and no competing patch", async () => {
+  const f = await fixture(2);
+  f.backend.solve = async () => {
+    f.calls.solves++;
+    return { already_fixed: existingFix };
+  };
+  const result = await f.run();
+  expect(result.status).toBe("already_fixed");
+  const state = await f.read();
+  const attempt = state.rounds[0]!.attempts![1]!;
+  delete attempt.already_fixed;
+  await f.write(state);
+  await expect(f.run()).rejects.toThrow(/checkpoint/);
+  state.status = "running";
+  await f.write(state);
+  expect(await f.run()).toEqual(result);
+  expect(f.calls).toEqual({ solves: 3, reviews: 0, judges: 0 });
+  attempt.already_fixed = existingFix;
+  attempt.candidate = proposal("conflicting patch");
+  await f.write(state);
+  await expect(f.run()).rejects.toThrow(/checkpoint/);
+});
+
 test("parallel proposals break hash collisions and ties deterministically, including on resume", async () => {
   const f = await fixture(2);
   const barrier = Promise.withResolvers<void>();

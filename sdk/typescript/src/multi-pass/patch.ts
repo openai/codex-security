@@ -69,18 +69,18 @@ export async function applyMultiPassWinner(
   }
   const result = await run(commit);
   signal.throwIfAborted();
-  if (result.status !== "accepted") return result;
+  if (result.status === "failed") return result;
+  if (!(await unchanged(before)))
+    throw new CodexSecurityError(
+      "The checkout changed during multi-pass review. No patch was applied.",
+    );
+  if (result.status === "already_fixed") return result;
 
   const { candidate_id, output } = result.candidate;
   if (sha256Text(output.patch) !== candidate_id)
     throw new CodexSecurityError(
       "Accepted output differs from the reviewed candidate.",
     );
-  if (!(await unchanged(before)))
-    throw new CodexSecurityError(
-      "The checkout changed during multi-pass review. No patch was applied.",
-    );
-
   await git(["read-tree", before]);
   await git(["update-index", "--ignore-submodules", "--refresh"]);
   signal.throwIfAborted();

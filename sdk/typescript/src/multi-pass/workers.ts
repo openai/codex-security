@@ -8,6 +8,7 @@ import { runPatchTurn, type PatchRole, type RunPatchTurn } from "./turn.js";
 import { nullIfMissingFile } from "../targets.js";
 import { flow } from "./prompts.js";
 import {
+  alreadyFixedSchema,
   judgmentSchema,
   ratingSchema,
   reviewSchema,
@@ -127,18 +128,35 @@ export function createBackend(
           };
           let correction: object | undefined;
           for (;;) {
-            const { message } = await turn(
+            const { message, verifiedCalls } = await turn(
               signal,
               "solver",
               repo,
               { ...context, ...correction },
               solverReportSchema,
             );
-            const report = solverReportSchema.parse(JSON.parse(message));
+            const { outcome, ...report } = solverReportSchema.parse(
+              JSON.parse(message),
+            );
             let problem = "The captured diff against base_commit is empty.";
             try {
               const patch = await capturePatch();
-              if (patch.trim()) {
+              if (outcome === "already_fixed") {
+                const evidence = alreadyFixedSchema.safeParse({
+                  ...report,
+                  verifiedCalls,
+                });
+                if (history.length)
+                  problem =
+                    "A refinement must return a patch against base_commit.";
+                else if (patch)
+                  problem =
+                    "An already_fixed report requires an unchanged checkout.";
+                else if (!evidence.success)
+                  problem =
+                    "Inspect the base with a successful command and report the existing fix, check and observed result.";
+                else return { already_fixed: evidence.data };
+              } else if (patch.trim()) {
                 const pr_desc_md = await description(path);
                 return {
                   candidate_id: sha256Text(patch),
@@ -156,7 +174,7 @@ export function createBackend(
               );
             onRetry?.();
             correction = {
-              previous_solver_report: report,
+              previous_solver_report: { outcome, ...report },
               deliverable_correction: problem,
             };
           }
@@ -186,7 +204,7 @@ export function createBackend(
         },
       );
     },
-    rank(attempts, history, reassess, signal) {
+    rank(attempts, history, reassess, signal, _round, alreadyFixed) {
       const patches = Object.fromEntries(
         attempts.map(({ candidate }) => [
           candidate.patch_id,
@@ -203,6 +221,7 @@ export function createBackend(
           const context = {
             inputs_directory: inputs,
             repository_root: join(directory, "repo"),
+            already_fixed_reports: alreadyFixed,
             shared_history: await writeHistory(directory, history),
             candidates: Object.fromEntries(
               attempts.map(({ candidate, reviews }) => {

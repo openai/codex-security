@@ -6,6 +6,7 @@ import { writeAtomicJson } from "../publication-state.js";
 import { nullIfMissingFile } from "../targets.js";
 import { notify } from "../value.js";
 import {
+  alreadyFixedSchema,
   candidateSchema,
   reviewSchema,
   reviewedAttempt,
@@ -29,6 +30,7 @@ export interface MultiPassProgress {
   reviews: Record<ReviewerRole, number>;
   stage:
     | "generating"
+    | "already_fixed"
     | "retry"
     | "reviewing"
     | "judging"
@@ -67,11 +69,27 @@ function createRound(round: number, count: number): RoundRecord {
   };
 }
 
+// A pending slot still counts toward generation. Only completed no-op
+// reports are excluded from patch IDs, reviews and ratings.
+function patchProposals(record: RoundRecord) {
+  return (record.attempts ?? [record]).filter((p) => !p.already_fixed);
+}
+
+function fixedReports(record: RoundRecord) {
+  return (record.attempts ?? [record]).flatMap((p) => p.already_fixed ?? []);
+}
+
+function alreadyFixed(record: RoundRecord) {
+  return (
+    record.round === 1 &&
+    (record.attempts ?? [record]).every((p) => p.already_fixed)
+  );
+}
+
 // Reserve previous rounds first. For colliding hash prefixes the full digest,
 // then solver slot, determines identity independently of completion order.
 function assignIds(record: RoundRecord, used: Set<string>) {
-  const proposals = record.attempts ?? [record];
-  const candidates = proposals.map((p) => p.candidate);
+  const candidates = patchProposals(record).map((p) => p.candidate);
   if (!candidates.every((c) => c !== null))
     throw new CodexSecurityError("Missing candidate for review.");
   for (const candidate of candidates.sort((a, b) =>
@@ -93,7 +111,7 @@ function assignIds(record: RoundRecord, used: Set<string>) {
 }
 
 function reviewed(record: RoundRecord): Attempt[] {
-  return (record.attempts ?? [record]).map((proposal) =>
+  return patchProposals(record).map((proposal) =>
     reviewedAttempt.parse(proposal),
   );
 }
@@ -107,6 +125,7 @@ function recordDecision(record: RoundRecord, decision: Decision) {
     return;
   }
   for (const attempt of record.attempts) {
+    if (attempt.already_fixed) continue;
     const id = attempt.candidate!.patch_id!;
     attempt.rating = decision.ratings[id]!;
     if (id === decision.selected_patch_id) {
@@ -119,6 +138,7 @@ function recordDecision(record: RoundRecord, decision: Decision) {
 }
 
 function canStop(record: RoundRecord, maxRounds: number) {
+  if (!record.aggregator_container_calls) return alreadyFixed(record);
   return (
     record.round === maxRounds ||
     (record.aggregate?.score ?? 0) >= flow.stopThreshold
@@ -126,6 +146,18 @@ function canStop(record: RoundRecord, maxRounds: number) {
 }
 
 function bestResult(rounds: RoundRecord[]): MultiPassPatchResult {
+  if (rounds[0] && alreadyFixed(rounds[0])) {
+    const reports = fixedReports(rounds[0]);
+    return {
+      status: "already_fixed",
+      rounds: 1,
+      report: {
+        summary: [...new Set(reports.map((r) => r.summary))].join("\n\n"),
+        checks: reports.flatMap((r) => r.checks),
+        limitations: [...new Set(reports.flatMap((r) => r.limitations))],
+      },
+    };
+  }
   let best: MultiPassPatchResult = { status: "failed", rounds: rounds.length };
   for (const record of rounds) {
     const rating = record.reassessment ?? record.aggregate;
@@ -166,8 +198,7 @@ function verifyCheckpoint(state: RunState, input: RunInput, used: Set<string>) {
     );
   const { rounds, status } = state;
   const last = rounds.at(-1);
-  const finished =
-    last?.aggregator_container_calls && canStop(last, input.maxRounds);
+  const finished = last && canStop(last, input.maxRounds);
   if (status !== "running" && !finished) throw invalid;
 
   for (const [index, r] of rounds.entries()) {
@@ -176,7 +207,14 @@ function verifyCheckpoint(state: RunState, input: RunInput, used: Set<string>) {
       r.round > input.maxRounds ||
       r.attempts?.length !==
         (index === 0 && input.candidates > 1 ? input.candidates : undefined) ||
-      r.attempts?.some((a, i) => a.slot !== i + 1) ||
+      r.attempts?.some(
+        (a, i) =>
+          a.slot !== i + 1 ||
+          (a.already_fixed &&
+            (a.candidate || a.rating || Object.keys(a.reviews).length)),
+      ) ||
+      (r.already_fixed && (r.round !== 1 || r.attempts || r.candidate)) ||
+      (alreadyFixed(r) && r.aggregator_container_calls) ||
       (r !== last && canStop(r, input.maxRounds))
     )
       throw invalid;
@@ -185,8 +223,13 @@ function verifyCheckpoint(state: RunState, input: RunInput, used: Set<string>) {
       if (
         r !== last ||
         r.aggregate ||
-        (r.attempts && (r.candidate || r.attempts.some((a) => a.rating))) ||
+        (r.attempts &&
+          (r.candidate ||
+            Object.keys(r.reviews).length ||
+            r.attempts.some((a) => a.rating))) ||
         r.reassessment ||
+        r.reassessment_container_calls ||
+        r.reassessment_justification ||
         r.aggregator_justification ||
         r.selected_patch_id ||
         r.selected_slot ||
@@ -202,9 +245,9 @@ function verifyCheckpoint(state: RunState, input: RunInput, used: Set<string>) {
     validateDecision(
       {
         ratings: Object.fromEntries(
-          attempts.map((a, i) => [
-            a.candidate.patch_id,
-            r.attempts ? r.attempts[i]!.rating : r.aggregate,
+          patchProposals(r).map((p) => [
+            p.candidate!.patch_id!,
+            "rating" in p ? p.rating : p.aggregate,
           ]),
         ),
         selected_patch_id: r.selected_patch_id ?? null,
@@ -295,7 +338,8 @@ export async function runController(
   ) {
     const { onProgress } = input;
     if (!onProgress) return;
-    const attempts = record.attempts ?? [record];
+    const attempts = patchProposals(record);
+    if (!attempts.length) stage = "already_fixed";
     const reviews = { completeness: 0, behavior: 0, maintainability: 0 };
     let generated = 0;
     for (const attempt of attempts) {
@@ -307,7 +351,7 @@ export async function runController(
     if (record.aggregator_container_calls) {
       // A parallel round with no qualifying candidate has no aggregate.
       score ??= record.attempts?.reduce(
-        (best, attempt) => Math.max(best, attempt.rating!.score),
+        (best, attempt) => Math.max(best, attempt.rating?.score ?? 0),
         0,
       );
       stage ??= record.reassessment ? "reassessed" : "scored";
@@ -360,7 +404,14 @@ export async function runController(
     progress(record, reassess ? "reassessing" : "judging");
     const response = await task(
       `${record.round}-${reassess ? "reassess" : "judge"}`,
-    ).rank(attempts, history, reassess, signal, record.round);
+    ).rank(
+      attempts,
+      history,
+      reassess,
+      signal,
+      record.round,
+      fixedReports(record),
+    );
     signal.throwIfAborted();
     return validateDecision(response, attempts);
   }
@@ -376,21 +427,29 @@ export async function runController(
     await parallel(
       targets.map(async (target, slot) => {
         const key = `${record.round}-${slot}`;
-        if (!target.candidate) {
+        if (!target.candidate && !target.already_fixed) {
           signal.throwIfAborted();
-          target.candidate = candidateSchema.parse(
-            await task(`${key}-solver`).solve(
-              history,
-              previous,
-              signal,
-              record.round,
-              () => progress(record, "retry"),
-            ),
+          const solved = await task(`${key}-solver`).solve(
+            history,
+            previous,
+            signal,
+            record.round,
+            () => progress(record, "retry"),
           );
+          if ("already_fixed" in solved) {
+            if (record.round !== 1)
+              throw new CodexSecurityError(
+                "Only the initial solvers can report already_fixed.",
+              );
+            target.already_fixed = alreadyFixedSchema.parse(
+              solved.already_fixed,
+            );
+          } else target.candidate = candidateSchema.parse(solved);
           progress(record);
           await save();
         }
         const candidate = target.candidate;
+        if (!candidate) return;
         await parallel(
           reviewerRole.options.map(async (role) => {
             if (target.reviews[role]) return;
@@ -409,6 +468,7 @@ export async function runController(
         );
       }),
     );
+    if (alreadyFixed(record)) return;
     assignIds(record, used);
     await save();
     recordDecision(record, await judge(record, history, false));

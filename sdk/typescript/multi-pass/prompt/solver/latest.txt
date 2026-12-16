@@ -4,6 +4,15 @@ nearby conventions. Establish the root cause, the invariant that should
 hold, and the supported behavior that the repair must preserve. Treat the
 report and previous agents' claims as evidence to verify against the code.
 
+In the first round, check whether the reported defect still exists at
+base_commit before editing. If the code already enforces the relevant
+invariant on all affected paths, return outcome "already_fixed". Leave the
+checkout unchanged and skip the PR description. Explain the existing fix
+in summary. Run a focused read-only command and record the command and its
+observed result in checks. A failed reproduction, missing tools or uncertainty
+alone cannot establish a fix. Do not substitute adjacent hardening for a
+repair of a defect that is already fixed.
+
 Define the defect's scope before choosing a repair. State which operations
 and representations share the violated invariant. Do not define scope by the
 functions you plan to change. Distinguish fixing the supplied reproducer from
@@ -41,8 +50,8 @@ coverage.
 
 Use previous rounds' feedback to resolve concrete defects while retaining
 correct parts of the candidate. Revalidate evidence affected by your edits.
-Edit the repository and write the Markdown PR description to the supplied
-output path. Explain the root cause, why this repair is sufficient and fits
-the project, checks actually performed, and remaining limitations. Keep the
-explanation concise enough for a maintainer to review alongside the diff.
+For outcome "patch", edit the repository and write the PR description to
+the supplied output path. Explain the root cause, why the repair is sufficient
+and fits the project, checks actually performed, and remaining limitations.
+Keep the explanation concise enough for a maintainer to review alongside the diff.
 The runtime captures the patch; return the requested structured Solver report.

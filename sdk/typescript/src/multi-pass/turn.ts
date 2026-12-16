@@ -41,7 +41,10 @@ export async function runPatchTurn(
 ) {
   signal.throwIfAborted();
   const capture =
-    role === "judge" ? createDependencyEvidenceCapture({}) : undefined;
+    role === "judge" || role === "solver"
+      ? createDependencyEvidenceCapture({})
+      : undefined;
+  let verifiedCalls = 0;
   const commandOutputs: string[] = [];
   const policy = new AbortController();
   const prepared = await prepareFindingPrompt(JSON.stringify(context), (data) =>
@@ -70,12 +73,11 @@ export async function runPatchTurn(
             );
         }
         const evidence = capture?.(event);
-        if (
-          evidence &&
-          isCommandEvidence(evidence) &&
-          evidence.result.output !== null
-        )
-          commandOutputs.push(evidence.result.output);
+        if (evidence && isCommandEvidence(evidence)) {
+          verifiedCalls++;
+          if (role === "judge" && evidence.result.output !== null)
+            commandOutputs.push(evidence.result.output);
+        }
       },
     });
     policy.signal.throwIfAborted();
@@ -83,7 +85,7 @@ export async function runPatchTurn(
     // Keep the answer intact until the judge response is checked for duplicate keys.
     if (!message.trimStart().startsWith("{") && isReviewRefusal(message))
       throw new CodexSecurityError(message);
-    return { message, commandOutputs };
+    return { message, commandOutputs, verifiedCalls };
   } catch (error) {
     policy.signal.throwIfAborted();
     throw error;

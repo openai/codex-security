@@ -9,15 +9,21 @@ const text = z.string().regex(/\S/);
 const patchId = z.string().regex(/^[0-9a-f]{4}$/);
 const count = z.int().positive();
 
-export const solverReportSchema = z
-  .strictObject({
-    summary: z.string(),
-    checks: z.array(
-      z.strictObject({ command: z.string(), result: z.string() }),
-    ),
-    limitations: z.array(z.string()),
-  })
+const report = z.strictObject({
+  summary: z.string(),
+  checks: z.array(z.strictObject({ command: z.string(), result: z.string() })),
+  limitations: z.array(z.string()),
+});
+export const solverReportSchema = report
+  .extend({ outcome: z.enum(["patch", "already_fixed"]) })
   .meta({ title: "SolverReport" });
+// The host counts successful commands. The solver explains what they establish.
+export const alreadyFixedSchema = report.extend({
+  summary: text,
+  checks: z.array(z.strictObject({ command: text, result: text })).min(1),
+  verifiedCalls: count,
+});
+type AlreadyFixed = z.infer<typeof alreadyFixedSchema>;
 export const reviewSchema = z
   .strictObject({ assessment_md: text })
   .meta({ title: "ReviewResult" });
@@ -40,7 +46,7 @@ export const candidateSchema = z
     candidate_id: z.string(),
     patch_id: patchId.optional(),
     output,
-    report: solverReportSchema,
+    report,
   })
   .refine(
     (c) => c.candidate_id === sha256Text(c.output.patch),
@@ -58,6 +64,7 @@ export type Attempt = z.infer<typeof reviewedAttempt>;
 // retains every solver slot, including proposals that did not qualify.
 const proposal = {
   candidate: candidateSchema.nullable(),
+  already_fixed: alreadyFixedSchema.optional(),
   reviews: z.partialRecord(reviewerRole, reviewSchema),
 };
 const roundSchema = z.strictObject({
@@ -86,7 +93,7 @@ export type RoundRecord = z.infer<typeof roundSchema>;
 export const stateSchema = z.strictObject({
   version: z.literal(3),
   fingerprint: z.string(),
-  status: z.enum(["running", "accepted", "failed"]),
+  status: z.enum(["running", "accepted", "already_fixed", "failed"]),
   rounds: z.array(roundSchema),
   accepted_round: count.nullable(),
   output: output.nullable(),
@@ -101,7 +108,7 @@ export interface Backend {
     signal: AbortSignal,
     round: number,
     onRetry?: () => void,
-  ): Promise<Candidate>;
+  ): Promise<Candidate | { already_fixed: AlreadyFixed }>;
   review(
     role: ReviewerRole,
     candidate: Candidate,
@@ -114,11 +121,13 @@ export interface Backend {
     reassess: boolean,
     signal: AbortSignal,
     round: number,
+    alreadyFixed: AlreadyFixed[],
   ): Promise<Decision>;
 }
 
 export type MultiPassPatchResult =
   | { status: "failed"; rounds: number }
+  | { status: "already_fixed"; rounds: 1; report: z.infer<typeof report> }
   | {
       status: "accepted";
       rounds: number;
