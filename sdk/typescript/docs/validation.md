@@ -29,6 +29,10 @@ The CLI prints a summary. Add `--format md` to see the evidence and open questio
 
 Pass a description, a file or several findings together. The repository analyzer shares source searches across the batch. It checks the current commit even if the findings came from a different scan. It leaves the input files and saved scan unchanged.
 
+Run the command from the directory that finding paths refer to. If you run it in `services/payments`, a finding in `src/api.ts` refers to `services/payments/src/api.ts` in the Git repository. The report uses that repository-relative path.
+
+Use a clean checkout. The CLI checks cited files against the commit and rejects decisive verdicts if tracked changes or untracked source files could affect the search. You can keep the supplied findings and context files in the working directory. Save unrelated files and redirected output outside the search directory.
+
 A `.json` file can contain a single finding object, an array of findings or a scan export with a top-level `findings` array. Give each finding a `title`, `summary` or `description`. For example, save these two claims as `findings.json`.
 
 ```json
@@ -52,6 +56,8 @@ cs validate findings.json --format md
 
 Each result uses the first available ID from `occurrenceId`, `findingId` and `id`. The CLI assigns `finding-1`, `finding-2` and so on by position when no ID is present. IDs must be unique across the batch. An empty array produces an empty report without a model call.
 
+You can also pass captured GitHub code scanning alerts and Continuum findings, including captures with patch or validation artifacts. The investigator receives the original evidence. If `cs scans show ID --json` sets `findingsTruncated` to `true`, use the scan’s full `findings.json` artifact or pass an explicit array of the findings you want to check.
+
 ### Pass text or files
 
 Use an existing local path or a file URL such as `file:///home/reviewer/finding.md` or `file:///C:/reviews/finding.md`. In Node, use `pathToFileURL(absolutePath).href` to encode spaces and special characters. For file URLs, absolute paths and paths starting with `~/`, `./` or `../`, a missing file stops the command before the model runs. A missing `.json` file also stops the investigation.
@@ -72,7 +78,7 @@ cs validate findings.json --context-file context.md --knowledge-base ../architec
 
 ## Check a dependency
 
-Pass a single exact CVE ID to look up the advisory through OSV and GitHub. To check a package, use `--package ecosystem:name`, such as `--package npm:lodash` or `--package PyPI:Pillow`. A bare package name is ordinary finding text.
+Pass a single exact CVE ID to look up the advisory through OSV and GitHub. To check a package, use `--package ecosystem:name`, such as `--package npm:lodash` or `--package PyPI:Pillow`. Specify one package per command. You cannot combine a CVE ID with `--package`. A bare package name is ordinary finding text.
 
 For an unpublished issue, add one quoted description of the affected versions, operation and triggering input after the package. The report labels it **Supplied advisory**.
 
@@ -130,6 +136,8 @@ The API selects an affected release and calls the affected function. Its configu
 ## Set the scope and evidence sources
 
 To reuse settings, select a trusted YAML or JSON project file with `--config project.yaml` (or `-c project.yaml`). The CLI uses `CODEX_SECURITY_PROJECT_CONFIG` when you omit the flag. Both first-party and dependency investigations read the `exploitability` section.
+
+Keep project files that set `auth`, select a model provider or define providers outside Git worktrees. The CLI reads the project once per investigation. An explicit `--auth` overrides the project’s `auth` setting, which defaults to `auto`.
 
 You can keep scope and analyzer settings in the checkout. If the project file selects or defines a model provider, keep it in an operator-controlled location outside Git worktrees. This also applies to provider selection through a profile.
 
@@ -368,7 +376,7 @@ If a complete result returns no rows, it cites no findings. Inspect `analyses[].
 
 ### Handle a blocked check
 
-A **blocked** dependency check exits with code 2 and does not create a `--report-file`. Capture JSON stdout and preserve the original exit status to retain partial results.
+A **blocked** dependency check exits with code 2 and does not create a `--report-file`. Capture JSON stdout and preserve the original exit status to retain partial results. With `--json --full-output`, the envelope contains `ok: false` and the partial report in `data`.
 
 ```sh
 (
@@ -558,4 +566,4 @@ A second, independent model call checks that proposal against the original findi
 
 Validation can share supplied findings, context, stack captures, source excerpts, tool replies and linked records with the configured model provider. Grant tools only the read permissions they need. A stack check also writes to a temporary directory.
 
-For public advisory lookups, the CLI sends advisory identifiers to OSV and GitHub. It does not send stack frames to those services. Requests for GitHub source include a repository, commit and path. They omit credentials and reject redirects.
+For public advisory lookups, the CLI sends advisory identifiers to OSV and GitHub. **A package check without a description sends the ecosystem and full package name, including any scope, to OSV.** To skip the public lookup, supply a vulnerability description with `--package`. The CLI does not send stack frames to these services. Requests for GitHub source include a repository, commit and path. They omit credentials and reject redirects.
