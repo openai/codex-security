@@ -46,8 +46,12 @@ _FINAL_FEED_WARNING = (
 def _supports_feed(scan: sqlite3.Row) -> bool:
     if scan["mode"] not in {"standard", "diff", "deep"} or scan["launch_kind"] == "import":
         return False
-    recipe = json.loads(scan["recipe_json"] or "{}")
-    return recipe.get("_codexSecurityHostedScanId") != scan["id"]
+    if scan["recipe_json"] is None or scan["launch_kind"] == "mock":
+        return True
+    recipe = json.loads(scan["recipe_json"])
+    if scan["diff_target_kind"] == "range" and "_codexSecurityHostedScanId" not in recipe:
+        return False
+    return recipe.get("_codexSecurityHostedScanId") is None
 
 
 def preview(finding: dict[str, Any]) -> dict[str, Any]:

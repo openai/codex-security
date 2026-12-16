@@ -1763,8 +1763,10 @@ def register_cli_scan(
                 launch_kind=launch_kind,
                 hosted=hosted,
             )
-            if hosted and launch_kind == "scan":
-                recipe["_codexSecurityHostedScanId"] = scan_id
+            if launch_kind == "scan" and (hosted or requested_target["kind"] == "refs"):
+                # A local range needs an explicit null. Older ranges omitted the key
+                # for both local and hosted runs.
+                recipe["_codexSecurityHostedScanId"] = scan_id if hosted else None
             connection.execute(
                 "UPDATE scans SET recipe_json = ?, parent_scan_id = ?, user_context = ? WHERE id = ?",
                 (

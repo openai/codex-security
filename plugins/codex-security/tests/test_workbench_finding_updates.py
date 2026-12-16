@@ -119,6 +119,30 @@ def test_diff_finding_feed_matches_the_sealed_snapshot(tmp_path: Path, kind: str
     assert read(terminal["nextCursor"])["updates"] == []
 
 
+@pytest.mark.parametrize("kind", ["range", "working_tree"])
+def test_diff_replay_requires_known_local_origin_after_upgrade(tmp_path, kind):
+    draft, _ = _diff_draft(tmp_path, kind)
+    draft.run()
+    read = partial(finding_updates, draft.state, draft.scan_id)
+    [final] = read()["updates"]
+    assert final["kind"] == "finalized"
+
+    # Before the journal, hosted and local refs scans saved the same public recipe.
+    recipe = scan_command(draft.state, "get-scan-recipe", draft.scan_id)["recipe"]
+    with draft.db() as db:
+        db.execute("UPDATE scans SET recipe_json = ?", (json.dumps(recipe),))
+        db.execute("DROP TABLE scan_finding_updates")
+        db.execute("DELETE FROM schema_migrations WHERE version = 87")
+
+    if kind == "range":
+        with pytest.raises(SystemExit, match="available for local"):
+            read()
+    else:
+        # Hosted scans cannot target a working tree.
+        assert read()["updates"] == [final]
+    assert draft.findings()[0]["findingId"] == final["findingId"]
+
+
 def test_diff_feed_ignores_out_of_scope_replacements(tmp_path):
     state, scan_id, directory, docs = checkpoint(tmp_path, "range")
     publish = partial(publish_draft, state, scan_id, directory, docs)

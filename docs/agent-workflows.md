@@ -203,6 +203,11 @@ In a host with the Codex Security plugin, call
 Standard and Diff scans publish findings from accepted review checkpoints.
 Deep publishes findings after the coordinator commits a merged batch of
 completed passes. Individual workers can finish before that batch appears.
+
+Older CLI and SDK scans between two Git revisions didn't record whether
+they ran locally or on a host. The feed rejects requests for those scans.
+You can still open their saved results.
+
 The first page starts at the beginning. Pass its `nextCursor` as
 `afterCursor` on the next call. Drain pages while `hasMore` is true. While
 the scan is running, poll again from the last cursor, even after an empty
