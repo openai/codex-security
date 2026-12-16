@@ -17,6 +17,7 @@ import {
   type Decision,
   type MultiPassPatchResult,
   type ReviewerRole,
+  type Round,
   type RoundRecord,
   type RunState,
 } from "./contracts.js";
@@ -51,44 +52,61 @@ interface RunInput {
   signal: AbortSignal;
 }
 
-function createRound(round: number, count: number): RoundRecord {
+function createRound(round: number, count: number): Round {
   return {
     round,
-    candidate: null,
-    reviews: {},
-    aggregate: null,
-    attempts:
-      count > 1
-        ? Array.from({ length: count }, (_, index) => ({
-            slot: index + 1,
-            candidate: null,
-            reviews: {},
-            rating: null,
-          }))
-        : undefined,
+    attempts: Array.from({ length: count }, (_, i) => ({
+      slot: i + 1,
+      candidate: null,
+      reviews: {},
+      rating: null,
+    })),
+  };
+}
+
+// A rejected serial proposal can still be refined or reassessed. A rejected
+// parallel batch has no single proposal to carry into the next round.
+function proposalFor(record: Round) {
+  return record.attempts.length === 1
+    ? record.attempts[0]
+    : record.attempts.find(
+        (a) =>
+          a.candidate?.patch_id === record.selected_patch_id &&
+          record.selected_patch_id != null,
+      );
+}
+
+function roundHistory(record: Round): RoundRecord {
+  const { attempts, ...decision } = record;
+  const proposal = proposalFor(record);
+  return {
+    ...decision,
+    candidate: proposal?.candidate ?? null,
+    reviews: proposal?.reviews ?? {},
+    aggregate: proposal?.rating ?? null,
+    ...(attempts.length === 1
+      ? { already_fixed: proposal?.already_fixed }
+      : { attempts, selected_slot: proposal?.slot }),
   };
 }
 
 // A pending slot still counts toward generation. Only completed no-op
 // reports are excluded from patch IDs, reviews and ratings.
-function patchProposals(record: RoundRecord) {
-  return (record.attempts ?? [record]).filter((p) => !p.already_fixed);
+function patchProposals(record: Round) {
+  return record.attempts.filter((p) => !p.already_fixed);
 }
 
-function fixedReports(record: RoundRecord) {
-  return (record.attempts ?? [record]).flatMap((p) => p.already_fixed ?? []);
+function fixedReports(record: Round) {
+  return record.attempts.flatMap((p) => p.already_fixed ?? []);
 }
 
-function alreadyFixed(record: RoundRecord) {
-  return (
-    record.round === 1 &&
-    (record.attempts ?? [record]).every((p) => p.already_fixed)
-  );
+function alreadyFixed(record: Round) {
+  return record.round === 1 && record.attempts.every((p) => p.already_fixed);
 }
 
 // Reserve previous rounds first. For colliding hash prefixes the full digest,
 // then solver slot, determines identity independently of completion order.
-function assignIds(record: RoundRecord, used: Set<string>) {
+function assignIds(record: Round, used: Set<string>) {
   const candidates = patchProposals(record).map((p) => p.candidate);
   if (!candidates.every((c) => c !== null))
     throw new CodexSecurityError("Missing candidate for review.");
@@ -110,42 +128,31 @@ function assignIds(record: RoundRecord, used: Set<string>) {
   }
 }
 
-function reviewed(record: RoundRecord): Attempt[] {
+function reviewed(record: Round): Attempt[] {
   return patchProposals(record).map((proposal) =>
     reviewedAttempt.parse(proposal),
   );
 }
 
-function recordDecision(record: RoundRecord, decision: Decision) {
+function recordDecision(record: Round, decision: Decision) {
   record.aggregator_justification = decision.justification;
   record.aggregator_container_calls = decision.verifiedCalls;
   record.selected_patch_id = decision.selected_patch_id;
-  if (!record.attempts) {
-    record.aggregate = decision.ratings[record.candidate!.patch_id!]!;
-    return;
-  }
   for (const attempt of record.attempts) {
-    if (attempt.already_fixed) continue;
-    const id = attempt.candidate!.patch_id!;
-    attempt.rating = decision.ratings[id]!;
-    if (id === decision.selected_patch_id) {
-      record.selected_slot = attempt.slot;
-      record.candidate = attempt.candidate;
-      record.reviews = attempt.reviews;
-      record.aggregate = attempt.rating;
-    }
+    if (attempt.candidate)
+      attempt.rating = decision.ratings[attempt.candidate.patch_id!]!;
   }
 }
 
-function canStop(record: RoundRecord, maxRounds: number) {
+function canStop(record: Round, maxRounds: number) {
   if (!record.aggregator_container_calls) return alreadyFixed(record);
   return (
     record.round === maxRounds ||
-    (record.aggregate?.score ?? 0) >= flow.stopThreshold
+    (proposalFor(record)?.rating?.score ?? 0) >= flow.stopThreshold
   );
 }
 
-function bestResult(rounds: RoundRecord[]): MultiPassPatchResult {
+function bestResult(rounds: Round[]): MultiPassPatchResult {
   if (rounds[0] && alreadyFixed(rounds[0])) {
     const reports = fixedReports(rounds[0]);
     return {
@@ -161,14 +168,15 @@ function bestResult(rounds: RoundRecord[]): MultiPassPatchResult {
   }
   let best: MultiPassPatchResult = { status: "failed", rounds: rounds.length };
   for (const record of rounds) {
-    const rating = record.reassessment ?? record.aggregate;
+    const proposal = proposalFor(record);
+    const rating = record.reassessment ?? proposal?.rating;
     if (
       !rating ||
       rating.score < flow.acceptThreshold ||
       (best.status === "accepted" && best.rating.score >= rating.score)
     )
       continue;
-    const candidate = record.candidate;
+    const candidate = proposal?.candidate;
     if (!candidate?.patch_id)
       throw new CodexSecurityError("Missing accepted patch.");
     best = {
@@ -187,7 +195,65 @@ function bestResult(rounds: RoundRecord[]): MultiPassPatchResult {
 function retain(state: RunState, result: MultiPassPatchResult) {
   state.accepted_round =
     result.status === "accepted" ? result.accepted_round : null;
-  state.output = result.status === "accepted" ? result.candidate.output : null;
+  state.accepted_patch_id =
+    result.status === "accepted" ? result.candidate.patch_id : null;
+}
+
+function readState(raw: unknown): RunState {
+  const saved = stateSchema.parse(raw);
+  if (saved.version === 4) return saved;
+  // Check every redundant v3 copy before discarding it. Never prefer a
+  // retained winner over a conflicting solver attempt or rating.
+  const { output, rounds, ...fields } = saved;
+  const invalid = new CodexSecurityError("Inconsistent multi-pass checkpoint.");
+  const converted = rounds.map(
+    ({
+      candidate,
+      reviews,
+      already_fixed,
+      aggregate,
+      attempts,
+      selected_slot,
+      ...decision
+    }) => {
+      if (!attempts) {
+        if (selected_slot !== undefined) throw invalid;
+        return {
+          ...decision,
+          attempts: [
+            { slot: 1, candidate, reviews, already_fixed, rating: aggregate },
+          ],
+        };
+      }
+      const selected = attempts.find(
+        (a) =>
+          decision.selected_patch_id != null &&
+          a.candidate?.patch_id === decision.selected_patch_id,
+      );
+      if (
+        attempts.length < 2 ||
+        already_fixed ||
+        selected_slot !== selected?.slot ||
+        !isDeepStrictEqual(candidate, selected?.candidate ?? null) ||
+        !isDeepStrictEqual(aggregate, selected?.rating ?? null) ||
+        !isDeepStrictEqual(reviews, selected?.reviews ?? {})
+      )
+        throw invalid;
+      return { ...decision, attempts };
+    },
+  );
+  const retained =
+    fields.accepted_round === null
+      ? undefined
+      : converted[fields.accepted_round - 1];
+  const winner = retained && proposalFor(retained)?.candidate;
+  if (!isDeepStrictEqual(output, winner?.output ?? null)) throw invalid;
+  return {
+    ...fields,
+    version: 4,
+    rounds: converted,
+    accepted_patch_id: winner?.patch_id ?? null,
+  };
 }
 
 /** Check saved decisions against the actual reviewed proposals before reuse. */
@@ -206,15 +272,16 @@ function verifyCheckpoint(state: RunState, input: RunInput, used: Set<string>) {
     if (
       r.round !== index + 1 ||
       r.round > input.maxRounds ||
-      r.attempts?.length !==
-        (index === 0 && input.candidates > 1 ? input.candidates : undefined) ||
-      r.attempts?.some(
+      r.attempts.length !== (index === 0 ? input.candidates : 1) ||
+      r.attempts.some(
         (a, i) =>
           a.slot !== i + 1 ||
           (a.already_fixed &&
-            (a.candidate || a.rating || Object.keys(a.reviews).length)),
+            (index !== 0 ||
+              a.candidate ||
+              a.rating ||
+              Object.keys(a.reviews).length)),
       ) ||
-      (r.already_fixed && (r.round !== 1 || r.attempts || r.candidate)) ||
       (alreadyFixed(r) && r.aggregator_container_calls) ||
       (r !== last && canStop(r, input.maxRounds))
     )
@@ -223,33 +290,29 @@ function verifyCheckpoint(state: RunState, input: RunInput, used: Set<string>) {
     if (!r.aggregator_container_calls) {
       if (
         r !== last ||
-        r.aggregate ||
-        (r.attempts &&
-          (r.candidate ||
-            Object.keys(r.reviews).length ||
-            r.attempts.some((a) => a.rating))) ||
         r.reassessment ||
         r.reassessment_container_calls ||
         r.reassessment_justification ||
         r.aggregator_justification ||
-        r.selected_patch_id ||
-        r.selected_slot ||
-        (r.attempts ?? [r]).some(
-          (p) => !p.candidate && Object.keys(p.reviews).length,
+        r.selected_patch_id !== undefined ||
+        r.attempts.some(
+          (a) => a.rating || (!a.candidate && Object.keys(a.reviews).length),
         )
       )
         throw invalid;
       continue;
     }
+    if (
+      r.selected_patch_id === undefined ||
+      patchProposals(r).some((p) => !p.candidate?.patch_id)
+    )
+      throw invalid;
     assignIds(r, used);
     const attempts = reviewed(r);
     validateDecision(
       {
         ratings: Object.fromEntries(
-          patchProposals(r).map((p) => [
-            p.candidate!.patch_id!,
-            "rating" in p ? p.rating : p.aggregate,
-          ]),
+          patchProposals(r).map((p) => [p.candidate!.patch_id!, p.rating]),
         ),
         selected_patch_id: r.selected_patch_id ?? null,
         justification: r.aggregator_justification,
@@ -257,18 +320,6 @@ function verifyCheckpoint(state: RunState, input: RunInput, used: Set<string>) {
       },
       attempts,
     );
-    if (r.attempts) {
-      const selected = r.attempts.find(
-        (a) => a.candidate?.patch_id === r.selected_patch_id,
-      );
-      if (
-        r.selected_slot !== selected?.slot ||
-        !isDeepStrictEqual(r.candidate, selected?.candidate ?? null) ||
-        !isDeepStrictEqual(r.aggregate, selected?.rating ?? null) ||
-        !isDeepStrictEqual(r.reviews, selected?.reviews ?? {})
-      )
-        throw invalid;
-    }
     const needsReassessment = input.candidates === 1 && finished && r !== last;
     if (r.reassessment) {
       if (
@@ -277,23 +328,29 @@ function verifyCheckpoint(state: RunState, input: RunInput, used: Set<string>) {
         !r.reassessment_justification
       )
         throw invalid;
-    } else if (needsReassessment && status !== "running") throw invalid;
-  }
-  if (status === "running") return;
-  const result = bestResult(rounds);
-  if (
-    result.status !== status ||
-    state.accepted_round !==
-      (result.status === "accepted" ? result.accepted_round : null) ||
-    !isDeepStrictEqual(
-      state.output,
-      result.status === "accepted" ? result.candidate.output : null,
+    } else if (
+      r.reassessment_container_calls ||
+      r.reassessment_justification ||
+      (needsReassessment && status !== "running")
     )
+      throw invalid;
+  }
+  // Running checkpoints retain the initial winner until reassessment finishes.
+  const result = bestResult(
+    status === "running"
+      ? rounds.map((r) => ({ ...r, reassessment: undefined }))
+      : rounds,
+  );
+  const accepted = result.status === "accepted" ? result : undefined;
+  if (
+    (status !== "running" && result.status !== status) ||
+    state.accepted_round !== (accepted?.accepted_round ?? null) ||
+    state.accepted_patch_id !== (accepted?.candidate.patch_id ?? null)
   )
     throw new CodexSecurityError(
       "Accepted output differs from the reviewed candidate.",
     );
-  return result;
+  return status === "running" ? undefined : result;
 }
 
 /** One caller holds the checkpoint lock until all workers and writes have drained. */
@@ -320,20 +377,20 @@ export async function runController(
   const state: RunState =
     saved === null
       ? {
-          version: 3,
+          version: 4,
           fingerprint,
           status: "running",
           rounds: [],
           accepted_round: null,
-          output: null,
+          accepted_patch_id: null,
           error: null,
         }
-      : stateSchema.parse(JSON.parse(saved));
+      : readState(JSON.parse(saved));
   const used = new Set<string>();
   // Only validated, checkpointable work counts toward progress. A failed turn
   // or an empty first solver response must never advance a completion count.
   function progress(
-    record: RoundRecord,
+    record: Round,
     stage?: MultiPassProgress["stage"],
     resumed = false,
   ) {
@@ -348,10 +405,11 @@ export async function runController(
       for (const role of reviewerRole.options)
         if (attempt.reviews[role]) reviews[role]++;
     }
-    let score = record.reassessment?.score ?? record.aggregate?.score;
+    let score =
+      record.reassessment?.score ?? proposalFor(record)?.rating?.score;
     if (record.aggregator_container_calls) {
       // A parallel round with no qualifying candidate has no aggregate.
-      score ??= record.attempts?.reduce(
+      score ??= record.attempts.reduce(
         (best, attempt) => Math.max(best, attempt.rating?.score ?? 0),
         0,
       );
@@ -396,7 +454,7 @@ export async function runController(
   }
 
   async function judge(
-    record: RoundRecord,
+    record: Round,
     history: RoundRecord[],
     reassess: boolean,
   ) {
@@ -417,14 +475,14 @@ export async function runController(
     return validateDecision(response, attempts);
   }
 
-  async function repair(record: RoundRecord) {
-    const history = state.rounds.slice(0, -1);
+  async function repair(record: Round) {
+    const history = state.rounds.slice(0, -1).map(roundHistory);
     const prior = history.at(-1);
     const previous =
       candidates === 1 || prior?.selected_patch_id
         ? (prior?.candidate ?? undefined)
         : undefined;
-    const targets = record.attempts ?? [record];
+    const targets = record.attempts;
     await parallel(
       targets.map(async (target, slot) => {
         const key = `${record.round}-${slot}`;
@@ -493,7 +551,7 @@ export async function runController(
     if (candidates === 1 && rounds.length > 1) {
       // Every reassessment sees the same initial evidence, including on resume.
       const history = rounds.map((r) => ({
-        ...r,
+        ...roundHistory(r),
         reassessment: undefined,
         reassessment_justification: undefined,
         reassessment_container_calls: undefined,
@@ -501,7 +559,8 @@ export async function runController(
       for (const record of rounds.slice(0, -1)) {
         if (record.reassessment) continue;
         const decision = await judge(record, history, true);
-        record.reassessment = decision.ratings[record.candidate!.patch_id!]!;
+        record.reassessment =
+          decision.ratings[proposalFor(record)!.candidate!.patch_id!]!;
         record.reassessment_justification = decision.justification;
         record.reassessment_container_calls = decision.verifiedCalls;
         progress(record);

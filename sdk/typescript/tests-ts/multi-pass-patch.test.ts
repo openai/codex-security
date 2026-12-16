@@ -253,7 +253,11 @@ test("a TTY shows partial review progress before judgment and restores the curso
   expect(report).not.toContain(feedback);
   expect(report).not.toContain(justification);
   expect((await f.state()).rounds[0]).toMatchObject({
-    aggregate: { feedback },
+    attempts: expect.arrayContaining([
+      expect.objectContaining({
+        rating: expect.objectContaining({ feedback }),
+      }),
+    ]),
     aggregator_justification: justification,
   });
 });
@@ -279,7 +283,7 @@ test("patch --candidates 1 reassesses earlier rounds before rejecting a patch", 
   expect(stderr).toContain("NO PATCH · 3 rounds · 0 files changed");
   expect(stderr).not.toMatch(/ACCEPTED|\u001B|\r/u);
   const saved = await f.state();
-  expect(saved.output).toBeNull();
+  expect(saved.accepted_patch_id).toBeNull();
   expect(git(f.repository, "status", "--porcelain")).toBe("");
   const retry = await f.cli(singleCandidate);
   expect(retry.exitCode).toBe(exitCode);
@@ -420,7 +424,7 @@ test.each([1, 2])(
     const saved = await f.state();
     expect(saved).toMatchObject({
       status: "already_fixed",
-      output: null,
+      accepted_patch_id: null,
       accepted_round: null,
       error: null,
     });
@@ -731,7 +735,9 @@ test("a policy stop during the second judgment cannot apply the provisional firs
   expect(git(f.repository, "status", "--porcelain")).toBe("");
   const saved = await f.state();
   expect(saved.status).toBe("running");
-  expect(saved.output.patch).toContain("+fix 1");
+  expect(
+    saved.rounds[saved.accepted_round - 1].attempts[0].candidate.output.patch,
+  ).toContain("+fix 1");
 });
 
 test("reviewers and judges reconstruct candidates and reuse only the read-only baseline across rounds", async () => {
@@ -1027,7 +1033,7 @@ test("replay enforces the same skill overrides as a cold run", async () => {
 });
 
 test.each(["commit", "before push"] as const)(
-  "interruption after %s saves a resumable commit and reconciles staging",
+  "interruption at %s saves a resumable commit and reconciles staging",
   async (stage) => {
     const f = await fixture();
     f.remote();
@@ -1310,4 +1316,64 @@ test("a blank solver description cannot fall back to a stale file", async () => 
   expect(result.error.message).toContain("PR description");
   expect(f.turns).toHaveLength(2);
   expect(git(f.repository, "status", "--porcelain")).toBe("");
+});
+
+test("an accepted parallel checkpoint stores its winning diff once", async () => {
+  const f = await fixture();
+  await addSubmodule(f.repository);
+  const { exitCode, stderr } = await f.cli([finding]);
+  expect(exitCode, stderr).toBe(0);
+  const state = await f.state();
+  expect(state.version).toBe(4);
+  expect(state.output).toBeUndefined();
+  const attempts = state.rounds[state.accepted_round - 1].attempts;
+  const winner = attempts.find(
+    (a: { candidate: { patch_id: string } }) =>
+      a.candidate.patch_id === state.accepted_patch_id,
+  );
+  expect(winner.candidate.output.patch).toContain("+fix");
+  expect(
+    JSON.stringify(state).split(JSON.stringify(winner.candidate.output.patch)),
+  ).toHaveLength(2);
+  expect(f.turns).toHaveLength(9);
+});
+
+test("cancellation before committing keeps the working edit without a receipt", async () => {
+  const f = await fixture();
+  f.remote();
+  const head = git(f.repository, "rev-parse", "HEAD");
+  const { exitCode, result, stderr } = await f.cli(
+    [...singleCandidate, "--create-pr"],
+    {
+      async runRepositoryCommand(cmd, args, cwd, opts) {
+        const response = await runRepositoryCommand(cmd, args, cwd, opts);
+        if (args[0] === "switch") f.signals.emit("SIGINT");
+        return response;
+      },
+    },
+  );
+  expect(exitCode).toBe(130);
+  expect(result.applied).toBe(true);
+  expect(git(f.repository, "rev-parse", "HEAD")).toBe(head);
+  expect(git(f.repository, "diff", "--cached")).toBe("");
+  expect(stderr).not.toContain("--resume-pr");
+});
+
+test("resume after an interrupted commit refuses a branch moved locally", async () => {
+  const f = await fixture();
+  f.remote();
+  const interrupted = await f.cli([...singleCandidate, "--create-pr"], {
+    async runRepositoryCommand(cmd, args, cwd, opts) {
+      const response = await runRepositoryCommand(cmd, args, cwd, opts);
+      if (args[0] === "commit") f.signals.emit("SIGINT");
+      return response;
+    },
+  });
+  expect(interrupted.exitCode).toBe(130);
+  const branch = git(f.repository, "branch", "--show-current");
+  git(f.repository, "commit", "-qm", "Separate work", "--allow-empty");
+  const resumed = await f.cli(["--resume-pr", branch]);
+  expect(resumed.exitCode).toBe(2);
+  expect(resumed.result.error.message).toContain("branch has changed");
+  expect(git(f.repository, "ls-remote", "origin")).toBe("");
 });

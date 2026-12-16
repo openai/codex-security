@@ -63,46 +63,64 @@ export const reviewedAttempt = z.object({
 });
 export type Attempt = z.infer<typeof reviewedAttempt>;
 
-// Single proposals live directly on the round. A parallel first round also
-// retains every solver slot, including proposals that did not qualify.
 const proposal = {
   candidate: candidateSchema.nullable(),
   already_fixed: alreadyFixedSchema.optional(),
   reviews: z.partialRecord(reviewerRole, reviewSchema),
 };
-const roundSchema = z.strictObject({
-  round: count,
+const attemptSchema = z.strictObject({
+  slot: count,
   ...proposal,
-  aggregate: ratingSchema.nullable(),
+  rating: ratingSchema.nullable(),
+});
+const decisionFields = {
+  round: count,
   aggregator_justification: text.optional(),
   aggregator_container_calls: count.optional(),
-  attempts: z
-    .array(
-      z.strictObject({
-        slot: count,
-        ...proposal,
-        rating: ratingSchema.nullable(),
-      }),
-    )
-    .optional(),
   selected_patch_id: patchId.nullish(),
-  selected_slot: count.optional(),
   reassessment: ratingSchema.optional(),
   reassessment_justification: text.optional(),
   reassessment_container_calls: count.optional(),
-});
-export type RoundRecord = z.infer<typeof roundSchema>;
-
-export const stateSchema = z.strictObject({
-  version: z.literal(3),
+};
+const stateFields = {
   fingerprint: z.string(),
   status: z.enum(["running", "accepted", "already_fixed", "failed"]),
-  rounds: z.array(roundSchema),
   accepted_round: count.nullable(),
-  output: output.nullable(),
   error: z.string().nullable(),
+};
+
+// Keep the worker history format independent of the on-disk representation.
+const historySchema = z.strictObject({
+  ...decisionFields,
+  ...proposal,
+  aggregate: ratingSchema.nullable(),
+  attempts: z.array(attemptSchema).optional(),
+  selected_slot: count.optional(),
 });
-export type RunState = z.infer<typeof stateSchema>;
+export type RoundRecord = z.infer<typeof historySchema>;
+const legacyState = z.strictObject({
+  version: z.literal(3),
+  ...stateFields,
+  rounds: z.array(historySchema),
+  output: output.nullable(),
+});
+
+const roundSchema = z.strictObject({
+  ...decisionFields,
+  attempts: z.array(attemptSchema).min(1),
+});
+export type Round = z.infer<typeof roundSchema>;
+const currentState = z.strictObject({
+  version: z.literal(4),
+  ...stateFields,
+  rounds: z.array(roundSchema),
+  accepted_patch_id: patchId.nullable(),
+});
+export type RunState = z.infer<typeof currentState>;
+export const stateSchema = z.discriminatedUnion("version", [
+  legacyState,
+  currentState,
+]);
 
 export interface Backend {
   solve(

@@ -74,7 +74,7 @@ async function fixture(candidates = 1, maxRounds = 3) {
     run: () => runController(input, backend),
     read: async (): Promise<RunState> =>
       JSON.parse(await readFile(path, "utf8")),
-    write: (state: RunState) => writeFile(path, JSON.stringify(state)),
+    write: (state: unknown) => writeFile(path, JSON.stringify(state)),
   };
 }
 
@@ -118,7 +118,9 @@ test.each([6, 9])(
     expect(await f.run()).toEqual(result);
     expect(f.calls).toEqual({ solves: 2, reviews: 3, judges: 1 });
     const round = (await f.read()).rounds[0]!;
-    expect(round.selected_slot).toBe(score === 6 ? undefined : 2);
+    expect(round.selected_patch_id).toBe(
+      score === 6 ? null : round.attempts[1]!.candidate!.patch_id!,
+    );
     expect(round).toMatchObject({
       attempts: [
         { candidate: null, rating: null, reviews: {} },
@@ -195,7 +197,7 @@ test("parallel proposals break hash collisions and ties deterministically, inclu
   await expect(f.run()).rejects.toThrow(/lowest patch ID/);
   const partial = await f.read();
   expect(partial.status).toBe("running");
-  expect(partial.output).toBeNull();
+  expect(partial.accepted_patch_id).toBeNull();
   expect(
     partial.rounds[0]?.attempts?.map((a) => a.candidate?.patch_id).sort(),
   ).toEqual(["20e4", "20e5"]);
@@ -264,7 +266,7 @@ test("resumes a failed reassessment with the same evidence and discards a provis
   expect(await f.read()).toMatchObject({
     status: "running",
     accepted_round: 1,
-    output: { patch: "round 1 proposal 1" },
+    accepted_patch_id: expect.any(String),
   });
   const result = await f.run();
   expect(result).toEqual({ status: "failed", rounds: 3 });
@@ -275,7 +277,7 @@ test("resumes a failed reassessment with the same evidence and discards a provis
   });
   expect(await f.read()).toMatchObject({
     accepted_round: null,
-    output: null,
+    accepted_patch_id: null,
     error: null,
   });
   expect(await f.run()).toEqual(result);
@@ -332,19 +334,19 @@ test("replaying a checkpoint verifies identity, patch content, retained output a
   f.input.fingerprint = original.fingerprint;
   for (const corrupt of [
     (s: RunState) => {
-      s.output!.patch = "changed";
+      s.accepted_patch_id = s.accepted_patch_id === "0000" ? "ffff" : "0000";
     },
     (s: RunState) => {
-      s.rounds[0]!.candidate!.output.patch = "changed";
+      s.rounds[0]!.attempts[0]!.candidate!.output.patch = "changed";
     },
     (s: RunState) => {
       delete s.rounds[0]!.aggregator_container_calls;
     },
     (s: RunState) => {
-      delete s.rounds[0]!.reviews.behavior;
+      delete s.rounds[0]!.attempts[0]!.reviews.behavior;
     },
     (s: RunState) => {
-      s.rounds[0]!.aggregate!.score = 6;
+      s.rounds[0]!.attempts[0]!.rating!.score = 6;
     },
   ]) {
     const state = structuredClone(original);
@@ -374,3 +376,63 @@ test("the judge cannot skip a candidate, supply its own evidence or decline a qu
     rating: { score: 7 },
   });
 });
+
+test.each([1, 2])(
+  "legacy v3 replay checks retained copies before upgrading %i candidates",
+  async (candidates) => {
+    const f = await fixture(candidates, 1);
+    const result = await f.run();
+    if (result.status !== "accepted") throw new Error("expected winner");
+    const saved = await f.read();
+    const { attempts, ...decision } = saved.rounds[0]!;
+    const selected = attempts.find(
+      (a) => a.candidate?.patch_id === result.candidate.patch_id,
+    )!;
+    const legacy = {
+      version: 3,
+      fingerprint: saved.fingerprint,
+      status: saved.status,
+      accepted_round: 1,
+      error: null,
+      output: structuredClone(result.candidate.output),
+      rounds: [
+        {
+          ...decision,
+          candidate: structuredClone(selected.candidate),
+          reviews: structuredClone(selected.reviews),
+          aggregate: structuredClone(selected.rating),
+          ...(candidates === 1
+            ? {}
+            : { attempts, selected_slot: selected.slot }),
+        },
+      ],
+    };
+    await f.write(legacy);
+    expect(await f.run()).toEqual(result);
+    expect(f.calls.judges).toBe(1);
+    for (const corrupt of [
+      () => {
+        legacy.output.pr_desc_md = "tampered";
+      },
+      () => {
+        legacy.rounds[0]!.candidate!.output.patch = "tampered";
+      },
+      () => {
+        legacy.rounds[0]!.aggregate!.score = 5;
+      },
+      () => {
+        legacy.rounds[0]!.reviews.behavior!.assessment_md = "tampered";
+      },
+    ].slice(0, candidates === 1 ? 3 : 4)) {
+      const original = structuredClone(legacy);
+      corrupt();
+      await f.write(legacy);
+      await expect(f.run()).rejects.toThrow();
+      Object.assign(legacy, original);
+    }
+    await f.write({ ...legacy, status: "running" });
+    expect(await f.run()).toEqual(result);
+    expect((await f.read()).version).toBe(4);
+    expect(f.calls.judges).toBe(1);
+  },
+);
