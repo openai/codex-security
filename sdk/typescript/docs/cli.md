@@ -3812,8 +3812,9 @@ stops publication and keeps the edits for review. If staging changed
 during the run and Git cannot update the index, the CLI reports it and keeps
 the existing staging.
 Existing reviews are reused only for the same commit in the same project.
-For supplied issues in standard mode, `--create-pr` requires a clean working tree and index.
-If publication fails, run the printed
+For supplied issues, including imported Linear issues, `--create-pr` requires a clean working tree and index.
+If the CLI saves a commit and publication receipt before cancellation or a
+publication failure, run the printed
 `patch --resume-pr BRANCH` command in the same repository. It reuses the saved
 commit and refuses changed branches. Retain the GitLab host setting on resume.
 
