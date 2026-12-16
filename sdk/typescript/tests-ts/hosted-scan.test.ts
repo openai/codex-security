@@ -749,10 +749,13 @@ async function hostedDraftTool(
         },
       });
     },
-    draft(threadId?: string) {
+    draft(threadId?: string, parentThreadId?: string) {
       return client.callTool({
         name: "record_codex_security_scan_draft",
-        _meta: { "openai/threadId": threadId },
+        _meta: {
+          "openai/threadId": threadId,
+          "x-codex-turn-metadata": { parent_thread_id: parentThreadId },
+        },
         arguments: {
           scanId,
           findings: [],
@@ -802,6 +805,9 @@ test.each([false, true])(
           }
           await using tool = await hostedDraftTool(request);
           if (!prebound) {
+            expect(await tool.draft("subagent", owner)).toMatchObject({
+              isError: true,
+            });
             expect(await tool.read("reader-thread")).toMatchObject({
               isError: true,
               content: [
@@ -819,7 +825,10 @@ test.each([false, true])(
             expect(await tool.draft("other-thread")).toMatchObject({
               isError: true,
             });
-          const saved = await tool.draft(owner);
+          const saved = await tool.draft(
+            owner,
+            prebound ? "supervisor" : undefined,
+          );
           expect(saved, JSON.stringify(saved)).toMatchObject({
             structuredContent: { status: "draft_written" },
           });
