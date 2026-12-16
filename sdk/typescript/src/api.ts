@@ -475,6 +475,8 @@ export interface ScanOptions extends ScanSettings {
    * observed. Resume keeps the scan ID and reports only the final outcome.
    */
   onLifecycle?: (scan: ScanLifecycle) => void;
+  /** @internal Keep a bulk checkout once registration may have committed. */
+  onScanRegistrationStart?: () => void;
   /** @internal Authoritative registration receipt for CLI scan navigation. */
   onScanRegistered?: (scan: {
     scanId: string;
@@ -2931,6 +2933,7 @@ export class CodexSecurity {
           CODEX_SECURITY_STATE_DIR: stateDirectory,
         },
         signal,
+        onRegistrationStart: options.onScanRegistrationStart,
         failureMessage: "Could not save the Codex Security scan",
       };
       checkOpen();
@@ -5593,6 +5596,7 @@ export class CodexSecurity {
           CODEX_SECURITY_STATE_DIR: local.stateDirectory,
         },
         signal,
+        onRegistrationStart: options.onScanRegistrationStart,
         failureMessage: "Could not save the mock scan",
       };
       throwIfAborted(signal, scanDir);

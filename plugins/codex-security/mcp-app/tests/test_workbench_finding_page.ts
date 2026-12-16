@@ -91,6 +91,11 @@ test(
     ]);
     await compare({ offset: 10 }, []);
     db.exec("CREATE TABLE scan_admissions(scan_id TEXT)");
+    const index = () => command("list-global-findings", {});
+    assert.equal((await index()).findings.length, 3);
+    db.prepare("INSERT INTO scan_admissions VALUES (?)").run(scanId);
+    await assert.rejects(index(), /scan admission history.*scans show/);
+    // The recovery command still reads each occurrence and its own decision.
     await compare({}, ["b", "c", "a"]);
     db.exec(
       "DROP TABLE scan_admissions; UPDATE finding_occurrences SET details_json='{}' WHERE id='a'",

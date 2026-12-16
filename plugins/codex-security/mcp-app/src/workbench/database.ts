@@ -27,17 +27,22 @@ export function databaseDecoder(database: DatabaseSync) {
   });
 }
 
-// Admission-based histories use a different order for finding decisions.
+// Admission records change the order of finding decisions. A leftover
+// empty preview table has no decisions to reorder.
 export function usesScanAdmissions(database: DatabaseSync) {
-  return !!database
-    .prepare("SELECT 1 FROM sqlite_schema WHERE name='scan_admissions'")
-    .get();
+  return !!(
+    database
+      .prepare(
+        "SELECT 1 FROM sqlite_schema WHERE name='scan_admissions' COLLATE NOCASE",
+      )
+      .get() && database.prepare("SELECT 1 FROM scan_admissions LIMIT 1").get()
+  );
 }
 
 export function requireSupportedHistory(database: DatabaseSync) {
   if (usesScanAdmissions(database))
     throw new Error(
-      "This workbench cannot read decisions from scan admission history.",
+      "This workbench cannot combine decisions from scan admission history. To recover individual findings and triage notes, run `codex-security scans list --json` and then `codex-security scans show <scan-id> --json --full-output` for each scan.",
     );
 }
 

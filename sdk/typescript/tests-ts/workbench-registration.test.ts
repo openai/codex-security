@@ -63,7 +63,15 @@ const workflowId="registration";
 const workflow=action=>runWorkbench(options,["finding-workflow"],JSON.stringify({id:workflowId,action,stage:"scan"}));
 await workflow("begin");
 const input = JSON.stringify({scanId, workflowId, recipe:{repository,providerProfile:{name:"saved-profile"},config:{},target:{kind:"repository",paths:[]},mode:"standard"}});
-const registration = await runWorkbench(options,args,input);
+let claims = 0;
+const controller = new AbortController();
+const registrationOptions = {...options, signal:controller.signal, onRegistrationStart(){claims++}};
+const pending = runWorkbench(registrationOptions,args,input);
+controller.abort();
+await assert.rejects(pending,{name:"AbortError"});
+assert.equal(claims,0);
+const registration = await runWorkbench({...registrationOptions, signal:new AbortController().signal},args,input);
+assert.equal(claims,1);
 assert.partialDeepStrictEqual(registration, { scanId, scanDir, phase: "threat_model" });
 assert.equal((await workflow("get")).workflow.scanId, scanId);
 // Cleanup must retain a profile referenced by an existing registration.

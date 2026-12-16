@@ -230,6 +230,32 @@ test.each([
   },
 );
 
+test("preserves a final diagnostic after the reply stream closes early", async () => {
+  const { options } = await setup();
+  const child = Object.assign(new EventEmitter(), {
+    exitCode: null,
+    signalCode: null,
+    stdin: new PassThrough(),
+    stdout: new PassThrough(),
+    stderr: new PassThrough(),
+    kill: () => {
+      child.stderr.destroy();
+      child.emit("close", 1, null);
+      return true;
+    },
+  });
+  child.stdin.once("data", () => {
+    child.stdout.end();
+    setImmediate(() => child.stderr.end(diagnostic));
+  });
+  await expect(
+    sendFeedback(
+      options,
+      () => child as unknown as ChildProcessWithoutNullStreams,
+    ),
+  ).rejects.toMatchObject({ message: diagnostic });
+});
+
 for (const [index, stderr] of [diagnostic, " \n\t", ""].entries()) {
   test(`stdin failure case ${index + 1} preserves ${stderr ? "stderr through cleanup" : "the transport error without stderr"}`, async () => {
     const context = await setup();

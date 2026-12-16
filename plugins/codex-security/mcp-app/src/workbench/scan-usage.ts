@@ -247,6 +247,11 @@ export async function collectScanUsage(
     measure(id, usage.tokens, usage.tokensUpdatedAt);
   }
 
+  // A missing or rejected owner rollout never reaches the turn check in
+  // readRolloutUsage. Worker receipts alone cannot establish completion.
+  if (completedTurnId !== undefined && !measured.has(request.threadId))
+    warnings.add("completion_turn_unavailable");
+
   // SDK receipts are cumulative. A larger subtotal improves measurement but
   // does not establish coverage for descendants or compaction requests.
   let usedReceipt = false;

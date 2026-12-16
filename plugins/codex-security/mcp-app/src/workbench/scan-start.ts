@@ -136,6 +136,8 @@ function sameTarget(first: Selection, second: Selection) {
   );
 }
 
+export { inspect as inspectScanTarget };
+
 // Recheck the checkout after waiting for writers. Never hold the write
 // lock while hashing or wait on it after the final snapshot.
 export async function recheckScanTarget<T extends Selection>(

@@ -1,6 +1,7 @@
 import { normalizePosixPath } from "../helpers/posix-path";
 import type { DatabaseSync } from "node:sqlite";
-import { compareCodePoints } from "../helpers/json";
+import { isRecord } from "../record";
+import { compareCodePoints, parseJson } from "../helpers/json";
 import { sharedReason } from "./finding-relations";
 import { severityOrder } from "./finding-index";
 import {
@@ -75,7 +76,23 @@ export function glob(name: string, pattern: string) {
   return tokens.slice(j).every((token) => token === "*");
 }
 
-function covers(scope: Scope, path: string | null) {
+function registeredDiffPaths(database: DatabaseSync, scan: Scan) {
+  if (scan.mode !== "diff") return;
+  const saved = database
+    .prepare("SELECT source_scopes_json FROM scans WHERE id=?")
+    .get(scan.id)?.source_scopes_json;
+  if (!saved) return;
+  const scopes = parseJson(String(saved));
+  // Older scans without an inventory retain their original scope semantics.
+  if (!isRecord(scopes) || !("diffPaths" in scopes)) return;
+  return new Set(Array.isArray(scopes.diffPaths) ? scopes.diffPaths : []);
+}
+
+function covers(
+  scope: Scope,
+  path: string | null,
+  diffPaths?: ReadonlySet<string>,
+) {
   if (!path) return false;
   const name = normalizePosixPath(path);
   function within(value: string) {
@@ -83,6 +100,7 @@ function covers(scope: Scope, path: string | null) {
     return parent === "." || name === parent || name.startsWith(parent + "/");
   }
   return (
+    (!diffPaths || diffPaths.has(name)) &&
     scope.includePaths.some(within) &&
     !scope.excludePaths.some(within) &&
     !scope.patterns.some(
@@ -108,6 +126,7 @@ export function comparisonResult(
   cached: Comparison | undefined,
   scope: Scope,
 ) {
+  const diffPaths = registeredDiffPaths(database, after);
   const aliases = confirmedAliases(database, [
     ...previous.keys(),
     ...current.keys(),
@@ -173,7 +192,7 @@ export function comparisonResult(
       status = "unknown";
       item.reason = uncertain.get(ambiguous.id);
     } else if (after.length) status = "new";
-    else if (!before.every((row) => covers(scope, row.path))) {
+    else if (!before.every((row) => covers(scope, row.path, diffPaths))) {
       status = "unknown";
       item.reason =
         "The affected path was excluded or outside the later scope.";
