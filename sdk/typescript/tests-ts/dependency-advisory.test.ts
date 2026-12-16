@@ -347,6 +347,21 @@ test("frozen advisories match Python distribution aliases only in their ecosyste
   ).toBeUndefined();
 });
 
+test("npm version lists and ranges agree with or without a leading v", () => {
+  const range = {
+    type: "SEMVER",
+    events: [{ introduced: "1.2.3" }, { last_affected: "1.2.3" }],
+  };
+  for (const version of ["1.2.3", "v1.2.3", "1.2.4"]) {
+    const match = version !== "1.2.4";
+    expect(affectedByOsvEntry("npm", version, { ranges: [range] })).toBe(match);
+    for (const listed of ["1.2.3", "v1.2.3"])
+      expect(affectedByOsvEntry("npm", version, { versions: [listed] })).toBe(
+        match,
+      );
+  }
+});
+
 test("compares numeric Maven releases and ordered prereleases conservatively", () => {
   const affected = (version: string, fixed: string) =>
     affectedByOsvEntry("Maven", version, {

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { isLockfile, lockedPackages } from "../src/locked-packages.js";
+import { lockfileParser } from "../src/locked-packages.js";
 
 test("uv pins come from PyPI package records, including versions selected by different markers", () => {
   const lock = `
@@ -22,7 +22,7 @@ name = "codec"
 version = "3.0"
 source = { registry = "https://packages.example/simple" }
 `;
-  expect(lockedPackages("tools/uv.lock", lock)).toEqual([
+  expect(lockfileParser("tools/uv.lock")!(lock)).toEqual([
     { ecosystem: "PyPI", name: "codec", version: "1.0rc1" },
     { ecosystem: "PyPI", name: "codec", version: "2.0" },
   ]);
@@ -42,7 +42,7 @@ name = "codec"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 `;
-  expect(lockedPackages("Cargo.lock", lock)).toEqual([
+  expect(lockfileParser("Cargo.lock")!(lock)).toEqual([
     { ecosystem: "crates.io", name: "codec", version: "3.0.0" },
   ]);
 });
@@ -64,7 +64,7 @@ replace (
   example.org/a => ../local
   example.org/b v1.0.0 => "C:/my packages/other"
 )`;
-  expect(lockedPackages("server/go.mod", mod)).toEqual([
+  expect(lockfileParser("server/go.mod")!(mod)).toEqual([
     { ecosystem: "Go", name: "example.org/unmodified", version: "v1.0.1" },
     { ecosystem: "Go", name: "example.org/fork", version: "v1.2.4" },
   ]);
@@ -84,7 +84,8 @@ source = {registry = "https://pypi.org/simple"}`,
     ["go.mod", "require (\nexample.org/lib v1.0.0"],
     ["go.mod", "require example.org/lib latest"],
   ] as const) {
-    expect(isLockfile(path)).toBeTrue();
-    expect(() => lockedPackages(path, text)).toThrow();
+    const parse = lockfileParser(path);
+    expect(parse).toBeDefined();
+    expect(() => parse!(text)).toThrow();
   }
 });

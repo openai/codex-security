@@ -3,16 +3,6 @@ import type { PackagePin } from "./dependency-leads.js";
 import { packageRelease } from "./installed-metadata.js";
 import { asRecord, isRecord } from "./record.js";
 
-const pnpmShard = /(?:^|\/)pnpm-lock\/shards\/packages\/[^/]+\.yaml$/u;
-
-export function isNodeLockfile(path: string): boolean {
-  return (
-    /(?:^|\/)(?:package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml)$/u.test(
-      path,
-    ) || pnpmShard.test(path)
-  );
-}
-
 // Both managers can omit registry URLs. A file, Git checkout or arbitrary
 // tarball can declare the same name and version as a published package.
 function registryTarball(url: unknown) {
@@ -22,11 +12,12 @@ function registryTarball(url: unknown) {
   );
 }
 
-function npmPackages(text: string) {
+export function npmPackages(text: string) {
   const lock = asRecord(JSON.parse(text.replace(/^\uFEFF/u, "")));
   if (!lock) throw new Error("Expected an npm lockfile.");
   const pins: PackagePin[] = [];
-  function read(entries: unknown, legacy: boolean) {
+  const legacy = !("packages" in lock);
+  function read(entries: unknown) {
     if (!isRecord(entries)) throw new Error("Expected an npm package map.");
     for (const [path, pkg] of Object.entries(entries)) {
       if (!isRecord(pkg)) throw new Error("Expected an npm package record.");
@@ -48,18 +39,17 @@ function npmPackages(text: string) {
           }),
         );
       }
-      if (legacy && pkg["dependencies"]) read(pkg["dependencies"], true);
+      if (legacy && pkg["dependencies"]) read(pkg["dependencies"]);
     }
   }
-  if ("packages" in lock) read(lock["packages"], false);
-  else if ("dependencies" in lock) read(lock["dependencies"], true);
-  return pins;
+  if (!legacy) read(lock["packages"]);
+  else if ("dependencies" in lock) read(lock["dependencies"]);
+  return distinctReleases(pins);
 }
 
-function pnpmPackages(path: string, text: string) {
+export function pnpmPackages(text: string, shard = false) {
   // Only packages contains resolved releases. Importers and snapshots can
   // dwarf that section and repeat a version for every peer configuration.
-  const shard = pnpmShard.test(path);
   const start = shard ? -1 : text.search(/^packages:/mu);
   if (start !== -1) {
     text = text.slice(start);
@@ -96,15 +86,11 @@ function pnpmPackages(path: string, text: string) {
         ...packageRelease("npm", { name: match[1], version: match[2] }),
       );
   }
-  return pins;
+  return distinctReleases(pins);
 }
 
-export function nodeLockedPackages(path: string, text: string): PackagePin[] {
-  if (!isNodeLockfile(path)) return [];
-  const pins = path.endsWith(".yaml")
-    ? pnpmPackages(path, text)
-    : npmPackages(text);
-  return [
-    ...new Map(pins.map((pin) => [pin.name + "@" + pin.version, pin])).values(),
-  ];
+function distinctReleases(pins: PackagePin[]) {
+  const unique = new Map<string, PackagePin>();
+  for (const pin of pins) unique.set(pin.name + "@" + pin.version, pin);
+  return [...unique.values()];
 }
