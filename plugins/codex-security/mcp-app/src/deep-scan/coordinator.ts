@@ -142,7 +142,9 @@ export class DeepScanCoordinator {
       }
     };
     this.artifacts = createDeepScanArtifacts(this.state.scanDir);
-    const workerOptions = {
+    this.discoveryWorkers = new DeepScanWorkerRunner({
+      signal: this.discoveryAbortController.signal,
+      scanSignal: this.abortController.signal,
       run: this.state,
       store: options.store,
       executor: options.executor,
@@ -152,14 +154,7 @@ export class DeepScanCoordinator {
       random: options.random ?? Math.random,
       log: this.log,
       retryDelaysMs: options.retryDelaysMs ?? RETRY_DELAYS_MS,
-      onNonRetryableError: (error: Error) => this.abortController.abort(error),
-    } satisfies Omit<
-      ConstructorParameters<typeof DeepScanWorkerRunner>[0],
-      "signal"
-    >;
-    this.discoveryWorkers = new DeepScanWorkerRunner({
-      ...workerOptions,
-      signal: this.discoveryAbortController.signal,
+      onNonRetryableError: (error) => this.abortController.abort(error),
     });
     this.abortController.signal.addEventListener(
       "abort",
