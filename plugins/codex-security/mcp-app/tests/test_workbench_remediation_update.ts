@@ -201,3 +201,75 @@ test(
     }
   },
 );
+
+test(
+  "verification and closure require the reviewed file even when the patch ignores it",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { cliDb, targetPath, command, scanId, scanDir, baseRevision } =
+      await createRemediationHistory(t, "test", "cause");
+    const grant = {
+      occurrenceId: "test",
+      requestId: randomUUID(),
+      actionToken: randomUUID(),
+    };
+    await command("request-finding-remediation", grant);
+    const manifest = JSON.stringify({ scan: { id: scanId } });
+    writeFileSync(join(scanDir, "scan-manifest.json"), manifest);
+    cliDb
+      .prepare("UPDATE scans SET seal_manifest_digest=? WHERE id=?")
+      .run("sha256:" + hash("sha256", manifest), scanId);
+    const update = "set-finding-remediation";
+    const action = "request-finding-remediation-action";
+    const assigned = { ...grant, assignedFinding: true };
+    await command(
+      update,
+      {
+        ...assigned,
+        state: "generated",
+        expectedVersion: 1,
+        patchStdin: true,
+      },
+      "--- /dev/null\n+++ b/.gitignore\n@@ -0,0 +1 @@\n+*.conf\n" +
+        "--- /dev/null\n+++ b/local.conf\n@@ -0,0 +1 @@\n+requireAuth = true\n",
+    );
+    await command(action, { ...grant, action: "apply", expectedVersion: 2 });
+    const file = join(targetPath, "local.conf");
+    const fixed = "requireAuth = true\n";
+    writeFileSync(join(targetPath, ".gitignore"), "*.conf\n");
+    writeFileSync(file, fixed);
+    const applied = { ...assigned, baseRevision };
+    await command(update, { ...applied, state: "applied", expectedVersion: 3 });
+    const verify = { ...grant, action: "verify", expectedVersion: 4 };
+    writeFileSync(file, "requireAuth = false\n");
+    await assert.rejects(command(action, verify), /contents changed/);
+    writeFileSync(file, fixed);
+    // An unrelated ignored file is outside the reviewed patch.
+    writeFileSync(join(targetPath, "other.conf"), "unrelated");
+    await command(action, verify);
+    await command(update, {
+      ...applied,
+      state: "verifying",
+      expectedVersion: 5,
+    });
+    const finish = {
+      ...applied,
+      state: "verified",
+      verificationSummary: "Checked",
+      expectedVersion: 6,
+    };
+    unlinkSync(file);
+    await assert.rejects(command(update, finish), /contents changed/);
+    writeFileSync(file, fixed);
+    await command(update, finish);
+    unlinkSync(file);
+    await assert.rejects(
+      command("set-finding-triage", {
+        occurrenceId: "test",
+        status: "closed",
+        closeReason: "already_fixed",
+      }),
+      /contents changed/,
+    );
+  },
+);

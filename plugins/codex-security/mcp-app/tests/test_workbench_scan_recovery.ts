@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
+import { hash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { importSource } from "./import-module.ts";
 import { finding } from "./scan-draft-fixture.ts";
 import { scanCommand } from "./support/commands.ts";
 import {
+  createDeepScan,
   createRunningWorker,
   writeWorkerCheckpoint,
 } from "./workbench-command-fixture.ts";
@@ -205,6 +208,176 @@ test(
       refreshed,
       await command("preserve-scan-results", { scanId }),
     );
+  },
+);
+
+test(
+  "stopping after preparation preserves the validated completion checkpoint",
+  linux,
+  async (t) => {
+    const { manifest, invoke, findings } = await setup(t);
+    invoke("prepare-scan-completion");
+    const before = JSON.parse(await readFile(manifest, "utf8")).scan;
+    assert.equal(before.status, "completed");
+    const stopped = invoke("fail-scan", { message: "stopped" });
+    assert.ok(
+      stopped.scan.sealManifestDigest,
+      JSON.stringify(stopped.scan.warnings),
+    );
+    assert.equal(stopped.scan.progress.status, "failed");
+    assert.equal(stopped.scan.resultsRecoveryNeeded, false);
+    assert.deepEqual(
+      stopped.scan.findings.map((row: { title: string }) => row.title),
+      [findings[0].title],
+    );
+    const after = JSON.parse(await readFile(manifest, "utf8")).scan;
+    assert.equal(after.status, "failed");
+    assert.deepEqual(after.preservedSources, before.preservedSources);
+    assert.deepEqual(
+      after.preservedCheckpointHeads,
+      before.preservedCheckpointHeads,
+    );
+    assert.deepEqual(invoke("recover-scan-results"), stopped);
+    assert.deepEqual(invoke("preserve-scan-results"), stopped);
+  },
+);
+
+test(
+  "an interrupted Deep aggregate needs its recorded digest before parent capture",
+  linux,
+  async (t) => {
+    const { state, scanDir, scanId, db } = await createDeepScan(t);
+    const invoke = scanCommand(state, scanId);
+    const manifest = join(scanDir, "scan-manifest.json");
+    db.prepare(
+      "UPDATE deep_scan_runs SET status='succeeded', terminal_reason='saturated', manifest_path=? WHERE scan_id=?",
+    ).run(manifest, scanId);
+    await writeFile(
+      manifest,
+      JSON.stringify({
+        scan: {
+          mode: "deep_repository",
+          scope: { includePaths: ["."], excludePaths: [] },
+          reviewState: {
+            surfaces: [],
+            explicitExclusions: [],
+            deferred: [{ id: "open", reason: "Review remains open." }],
+          },
+        },
+      }),
+    );
+    await writeFile(
+      join(scanDir, "findings.json"),
+      JSON.stringify({
+        findings: [finding("deep", "fixture.py")],
+      }),
+    );
+    invoke("prepare-scan-completion");
+    const before = await readFile(manifest);
+    assert.equal(
+      JSON.parse(before.toString()).scan.preservedSources,
+      undefined,
+    );
+    const saved = db
+      .prepare("SELECT finalized_review_json FROM scans WHERE id=?")
+      .get(scanId)!;
+    assert.ok(saved.finalized_review_json);
+    const setReview = db.prepare(
+      "UPDATE scans SET finalized_review_json=? WHERE id=?",
+    );
+    setReview.run(null, scanId);
+    const stopped = invoke("fail-scan", { message: "stopped" });
+    assert.equal(stopped.scan.sealManifestDigest, null);
+    assert.deepEqual(stopped.scan.findings, []);
+    assert.deepEqual(await readFile(manifest), before);
+    setReview.run(saved.finalized_review_json, scanId);
+    const restored = invoke("preserve-scan-results");
+    assert.equal(restored.scan.findings.length, 1);
+    assert.equal(restored.scan.resultsRecoveryNeeded, false);
+    const after = JSON.parse(await readFile(manifest, "utf8")).scan;
+    assert.equal(after.status, "failed");
+    assert.equal(after.review.deferredCount, 2);
+    assert.ok(after.preservedSources);
+    assert.deepEqual(invoke("preserve-scan-results"), restored);
+  },
+);
+
+test(
+  "a prepared seal must verify before its sources can be replayed",
+  linux,
+  async (t) => {
+    const { manifest, scanDir, invoke } = await setup(t);
+    invoke("prepare-scan-completion");
+    const original = await readFile(manifest);
+    const path = join(scanDir, "findings.json");
+    const bytes = await readFile(path);
+    await writeFile(path, '{"findings":[]}');
+    const stopped = invoke("fail-scan", { message: "stopped" });
+    assert.equal(stopped.scan.sealManifestDigest, null);
+    assert.equal(stopped.scan.resultsRecoveryNeeded, true);
+    assert.deepEqual(stopped.scan.findings, []);
+    assert.deepEqual(await readFile(manifest), original);
+    await writeFile(path, bytes);
+    const result = invoke("recover-scan-results");
+    assert.equal(result.scan.findings.length, 1);
+    assert.equal(result.scan.resultsRecoveryNeeded, false);
+  },
+);
+
+test(
+  "an interrupted stopped publication indexes only the frozen selection",
+  linux,
+  async (t) => {
+    const { db, scanId, scanDir, manifest, invoke } = await setup(t);
+    const stopped = invoke("fail-scan", { message: "stopped" });
+    const original = await readFile(manifest);
+    const { retained_source_digests_json: sources } = db
+      .prepare("SELECT retained_source_digests_json FROM scans WHERE id=?")
+      .get(scanId)!;
+    // Simulate a crash after publishing the seal but before indexing it.
+    db.prepare("DELETE FROM finding_occurrences WHERE scan_id=?").run(scanId);
+    db.prepare("DELETE FROM scan_artifacts WHERE scan_id=?").run(scanId);
+    const reset = db.prepare(
+      "UPDATE scans SET seal_manifest_digest=NULL,retained_source_digests_json=? WHERE id=?",
+    );
+    reset.run("{}", scanId);
+    assert.throws(
+      () => invoke("recover-scan-results"),
+      /changed|could not be published/,
+    );
+    assert.deepEqual(invoke("get-scan").scan.findings, []);
+    reset.run(sources, scanId);
+
+    // A self-consistent replacement seal must not supersede the frozen row.
+    const { canonicalManifestBytes } = await importSource(
+      "src/contract-json.ts",
+    );
+    const path = join(scanDir, "findings.json");
+    const bytes = await readFile(path);
+    const edited = JSON.parse(bytes.toString());
+    edited.findings[0].summary = "Replaced after publication.";
+    const forged = canonicalManifestBytes(edited);
+    const replacement = JSON.parse(original.toString());
+    replacement.scan.artifacts.find(
+      (row: { path: string }) => row.path === "findings.json",
+    ).sha256 = hash("sha256", forged);
+    await writeFile(path, forged);
+    await writeFile(manifest, canonicalManifestBytes(replacement));
+    assert.throws(
+      () => invoke("preserve-scan-results"),
+      /changed|could not be published/,
+    );
+    assert.deepEqual(invoke("get-scan").scan.findings, []);
+    await writeFile(path, bytes);
+    await writeFile(manifest, original);
+    const result = invoke("preserve-scan-results");
+    assert.equal(
+      result.scan.sealManifestDigest,
+      stopped.scan.sealManifestDigest,
+    );
+    assert.equal(result.scan.findings.length, 1);
+    assert.equal(result.scan.resultsRecoveryNeeded, false);
+    assert.deepEqual(await readFile(manifest), original);
   },
 );
 

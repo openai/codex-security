@@ -82,6 +82,24 @@ test("local diffs keep a file replacing a staged directory", async (t) => {
   assert.deepEqual(diffPaths(gitPath, root, working), ["new"]);
 });
 
+test("an untracked replacement cannot hide a tracked deletion", async (t) => {
+  const { root, git, init } = await checkout(t);
+  const path = join(root, "README.md");
+  git("rm", "README.md");
+  symlinkSync("missing", path);
+  symlinkSync("missing", join(root, "unrelated"));
+  assert.deepEqual(diffPaths(gitPath, root, working), ["README.md"]);
+  unlinkSync(path);
+  writeFileSync(path, "replacement");
+  assert.deepEqual(diffPaths(gitPath, root, working), ["README.md"]);
+  unlinkSync(path);
+  init("repo/README.md");
+  assert.deepEqual(diffPaths(gitPath, root, working), [
+    "README.md",
+    "README.md/README.md",
+  ]);
+});
+
 test(
   "untracked repositories contribute tracked and unignored files to local diffs and snapshots",
   linux,
