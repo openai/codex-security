@@ -57,6 +57,7 @@ async function lineHashes(
       const bytes = file.read(buffer);
       if (!bytes.length) break;
       consume(decoder.write(bytes));
+      if (hashes.size === lines.size) return hashes;
       await setImmediate();
     }
     consume(decoder.end());

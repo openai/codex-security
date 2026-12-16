@@ -159,8 +159,8 @@ const MARKETPLACE_MANIFEST = `${JSON.stringify(
 
 const MAX_ZIP_ENTRIES = 4_096;
 const MAX_ZIP_CENTRAL_DIRECTORY = 16 * 1024 * 1024;
-const MAX_ZIP_ENTRY_SIZE = 128 * 1024 * 1024;
-const MAX_ZIP_EXPANDED_SIZE = 512 * 1024 * 1024;
+export const MAX_ZIP_ENTRY_SIZE = 128 * 1024 * 1024;
+export const MAX_ZIP_EXPANDED_SIZE = 512 * 1024 * 1024;
 const MODEL_UNSAFE_PATH = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u;
 const CREDENTIAL_LOCK_NAME = ".codex-security-scan.lock";
 const CREDENTIAL_LOCK_DATABASE = ".codex-security-scan.sqlite3";

@@ -14,6 +14,7 @@ import {
   saved,
 } from "./running-scan";
 import { otherRunningDeepScans } from "./scan-context";
+import { inspectScanTarget, recheckScanTarget } from "./scan-start";
 import { deepSetup, inspectSetup, optionalText } from "./setup-inspection";
 import { transaction } from "./transaction";
 import { targetBinding } from "./workspace-setup";
@@ -120,6 +121,10 @@ export async function launchDeepScan<T>(
     { kind: "repository" },
     [scope],
   );
+  if (!identity) throw new DeepRequiresPython();
+  await recheckScanTarget(db, { binding, identity, scope, summary: null }, () =>
+    inspectScanTarget(db, { ...args, mode: "deep" }),
+  );
   let scanDir: string | undefined;
   try {
     return transaction(db, "BEGIN IMMEDIATE", () => {
@@ -136,7 +141,7 @@ export async function launchDeepScan<T>(
         );
       // A concurrent launch or checkout repair invalidates the admission and
       // owner checks. Retry through the workbench before publishing any state.
-      if (before !== version() || !identity) throw new DeepRequiresPython();
+      if (before !== version()) throw new DeepRequiresPython();
       const previous = db
         .prepare(
           `SELECT s.id,s.target_id,w.deep_scan_config_json ${terminal}
@@ -228,6 +233,8 @@ export async function launchDeepScan<T>(
     });
   } catch (error) {
     if (scanDir) rmdirSync(scanDir);
+    if ((error as { errcode?: number }).errcode === 5)
+      throw new DeepRequiresPython();
     throw error;
   }
 }
