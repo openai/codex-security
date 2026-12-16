@@ -13,6 +13,9 @@ export class DeepScanNonRetryableError extends Error {
   }
 }
 
+/** Writer absence confirmed while discovery was active, before optional diagnostics. */
+export class ConfirmedWriterUnavailableError extends DeepScanNonRetryableError {}
+
 const USAGE_LIMIT_MESSAGES = new Set([
   "Quota exceeded. Check your plan and billing details.",
   "To use Codex with your ChatGPT plan, upgrade to Plus: https://chatgpt.com/explore/plus.",
@@ -47,6 +50,8 @@ function isAccessDenied(reason: string): boolean {
   if (
     body === "Your workspace inference hook blocked this request." ||
     body === "The requested access program is not enabled." ||
+    body ===
+      "The requested Cyber access program is not authorized for this workspace." ||
     body === "The requested access program cannot be used with this model."
   )
     return true;
@@ -124,6 +129,30 @@ export function isStaleCoordinatorGenerationError(error: unknown): boolean {
       return true;
   }
   return false;
+}
+
+// Before thread.started, Codex exec can fail without emitting turn.failed.
+export function codexWorkerStartupError(error: unknown): Error {
+  const original = classifyCodexWorkerError(error);
+  const prefix = "Codex Exec exited with code 1: ";
+  if (!original.message.startsWith(prefix)) return original;
+  const last = original.message
+    .slice(prefix.length)
+    .trimEnd()
+    .split("\n")
+    .at(-1);
+  if (
+    !last?.startsWith("Error: thread/start: thread/start failed: ") ||
+    !last.endsWith(
+      "failed to prepare Windows sandbox: windows unelevated restricted-token sandbox cannot enforce deny-read restrictions directly; refusing to run unsandboxed (code -32603)",
+    )
+  )
+    return original;
+  return new DeepScanNonRetryableError(
+    'Ask your administrator to set up the elevated Codex Windows sandbox for this account (windows.sandbox = "elevated"). Keep the required read restrictions in place.\n' +
+      original.message,
+    { cause: original },
+  );
 }
 
 export function classifyCodexWorkerError(error: unknown): Error {

@@ -18,6 +18,7 @@ import { DeferredRepositoryRepair } from "./migrations";
 import { registerWorkflowScan } from "./finding-workflow";
 import { registrationTarget } from "./registration-target";
 import { scanContract } from "./scan-contract";
+import { recheckScanTarget } from "./scan-start";
 import { inspectTarget } from "./setup-inspection";
 import { hasUnversionedFeedback } from "./scan-feedback";
 import { requireUuid } from "./scan-owner";
@@ -204,9 +205,34 @@ export async function registerCliScan(
   if (!db) return defer;
   try {
     return await register(db, args, pluginRoot);
+  } catch (error) {
+    if ((error as { errcode?: number }).errcode === 5) return defer;
+    throw error;
   } finally {
     db.close();
   }
+}
+
+async function inspectRegistration(db: DatabaseSync, args: Registration) {
+  const { repository, scanDir } = args;
+  const inspected = inspectTarget(repository, db);
+  if (!inspected) return;
+  const { target, tools } = inspected;
+  if (target.targetMetadata.isGit && !target.targetMetadata.isWorktree)
+    throw new Error(
+      "Codex Security requires a checked-out worktree, not a bare Git repository.",
+    );
+  if (!args.archiveExisting || args.archivedScanDir)
+    requireOutput(repository, scanDir);
+  const launch = launchRecipe(args);
+  if (!launch) return;
+  const { paths } = launch;
+  const binding = targetBinding(db, target, tools);
+  if (!binding) return;
+  const identity = await registrationTarget(inspected, launch.target, paths);
+  if (!identity) return;
+  const scope = paths.length === 1 ? paths[0] : ".";
+  return { target, launch, binding, identity, scope };
 }
 
 async function register(
@@ -217,23 +243,13 @@ async function register(
   const dataVersion = () =>
     db.prepare("PRAGMA data_version").get()!.data_version;
   const before = dataVersion();
+  const inspect = () => inspectRegistration(db, args);
+  const selected = await inspect();
+  if (!selected) return defer;
+  const current = await recheckScanTarget(db, selected, inspect);
   const { repository, scanDir } = args;
-  const inspected = inspectTarget(repository, db);
-  if (!inspected) return defer;
-  const { target, tools } = inspected;
-  if (target.targetMetadata.isGit && !target.targetMetadata.isWorktree)
-    throw new Error(
-      "Codex Security requires a checked-out worktree, not a bare Git repository.",
-    );
-  if (!args.archiveExisting || args.archivedScanDir)
-    requireOutput(repository, scanDir);
-  const launch = launchRecipe(args);
-  if (!launch) return defer;
-  const { registration, recipe, paths } = launch;
-  const binding = targetBinding(db, target, tools);
-  if (!binding) return defer;
-  const identity = await registrationTarget(inspected, launch.target, paths);
-  if (!identity) return defer;
+  const { target, launch, binding, identity, scope } = current;
+  const { registration, recipe } = launch;
   const { diff, revision } = identity;
   const mode = diff ? "diff" : launch.mode;
   const kind = isRecord(recipe.import)
@@ -275,7 +291,6 @@ async function register(
     return defer;
   const workspace = randomUUID();
   const now = new Date().toISOString();
-  const scope = paths.length === 1 ? paths[0] : ".";
   const standard = kind === "scan" && mode === "standard";
   const hosted = registration.hosted === true;
   if (standard && hosted) recipe._codexSecurityHostedScanId = scanId;

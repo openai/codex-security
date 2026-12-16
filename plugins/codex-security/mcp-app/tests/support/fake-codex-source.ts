@@ -64,6 +64,11 @@ ${jsonLineInputSource(`      if (message.method === 'initialized') return;
         result = { config: { default_permissions: 'codex_security_deep_scan_worker', permissions: { codex_security_deep_scan_worker: preflightProfile }, mcp_servers: { 'fixture.catalog': { command: 'node' }, 'codex-security': { url: 'https://fixture.invalid/mcp' } } }, origins: {}, layers: null };
       } else if (message.method === 'permissionProfile/list') {
         result = { data: [{ id: 'codex_security_deep_scan_worker', description: null, allowed: preflightAllowed }], nextCursor: null };
+      } else if (message.method === 'mcpServerStatus/list') {
+        preflight.requests.push({ method: message.method, ...message.params });
+        writeFileSync(preflightMarkerPath, JSON.stringify(preflight));
+        result = { data: env.FAKE_CODEX_WRITER_CATALOG ? JSON.parse(env.FAKE_CODEX_WRITER_CATALOG) :
+          [{ name: 'cs_artifacts', tools: { record_codex_security_scan_draft: {} }, toolsError: null }] };
       } else if (message.method === 'account/read') {
         result = accountResult;
       } else if (message.method === 'configRequirements/read') {
