@@ -114,6 +114,7 @@
 - bump ghcr.io/devcontainers/features/docker-in-docker from 4.1.3 to 4.1.4 ([#3371](https://github.com/openai/codex-security/pull/3371))
 - show the scan ID before waiting for results ([#3797](https://github.com/openai/codex-security/pull/3797))
 - verify the draft tool with the worker’s effective MCP filters ([#3792](https://github.com/openai/codex-security/pull/3792))
+- keep subagents from claiming hosted scan drafts ([#3847](https://github.com/openai/codex-security/pull/3847))
 
 </details>
 
