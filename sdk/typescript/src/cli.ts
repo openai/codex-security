@@ -8138,7 +8138,7 @@ export async function main(
       }),
       options: commandOptions({
         host: optInFlag(
-          "Run one hosted patch over JSON-RPC stdin/stdout; use alone.",
+          'Run one hosted patch over JSON-RPC stdin/stdout (use alone). Set "mode": "multi-pass" in the request to compare patches.',
         ),
         mode: z
           .enum(["standard", "multi-pass"])

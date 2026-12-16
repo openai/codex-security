@@ -398,6 +398,21 @@ test.each([
   ["patch", "verify", {}, "requires operation"],
   ["verify-fix", "patch", {}, "requires operation"],
   ["patch", "patch", { model: "" }, "model"],
+  ["patch", "patch", { candidates: 2 }, "multi-pass"],
+  ["patch", "patch", { allowNoPatch: true }, "multi-pass"],
+  [
+    "patch",
+    "patch",
+    { mode: "multi-pass", allowNoPatch: true },
+    "allowNoPatch requires candidates",
+  ],
+  ["verify-fix", "verify", { mode: "multi-pass" }, "operation patch"],
+  [
+    "patch",
+    "patch",
+    { mode: "multi-pass", verificationMode: "static" },
+    "verificationMode",
+  ],
 ] as const)(
   "%s --host rejects an invalid %s request without execution",
   async (command, operation, overrides, expected) => {

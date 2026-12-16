@@ -7,8 +7,11 @@ import { sha256Text } from "../contract-values.js";
 import { CodexSecurityError } from "../errors.js";
 import { workflowDigest } from "../finding-workflow.js";
 import { commandGitProtectionRoots } from "../local-git-metadata.js";
-import { runController, type MultiPassProgress } from "./controller.js";
-import type { MultiPassPatchResult } from "./contracts.js";
+import {
+  runControllerWithHistory,
+  type MultiPassProgress,
+} from "./controller.js";
+import type { MultiPassPatchResult, RoundRecord } from "./contracts.js";
 import { createBackend } from "./workers.js";
 import {
   fingerprintSubmodules,
@@ -36,6 +39,11 @@ export interface MultiPassPatchInput {
   commit: string;
   submodules: SubmoduleSnapshot;
   finding: string;
+  finalizeHosted?: (
+    outcome: MultiPassPatchResult,
+    root: string,
+    rounds: RoundRecord[],
+  ) => Promise<void>;
   onProgress?: (event: MultiPassProgress) => void;
   onCheckpoint?: (path: string) => void;
   candidates?: number;
@@ -290,7 +298,7 @@ export async function runMultiPassWorker(
       environment: host.environment,
       signal,
     };
-    return await runController(
+    const { outcome, rounds } = await runControllerWithHistory(
       {
         checkpoint,
         fingerprint,
@@ -300,8 +308,12 @@ export async function runMultiPassWorker(
         signal,
         onProgress: input.onProgress,
       },
-      createBackend(workspace, finding, run),
+      createBackend(workspace, finding, run, {
+        inlinePrompt: !!input.finalizeHosted,
+      }),
     );
+    await input.finalizeHosted?.(outcome, root, rounds);
+    return outcome;
   } finally {
     release();
     if (root) await cleanupSdkDirectory(root);

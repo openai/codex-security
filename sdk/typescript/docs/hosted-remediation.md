@@ -8,7 +8,7 @@ It is separate from the Standard scan API and creates no scan or workbench state
 The host prepares an isolated checkout at a frozen HEAD, supplies the original
 finding evidence and repository instructions, and enforces the requested sandbox.
 
-- For patching, the agent must edit the checkout and leave changes uncommitted so
+- For standard patching, the agent must edit the checkout and leave changes uncommitted so
   the host can capture the diff.
 - For verification, the host must first apply the exact candidate patch to its
   recorded base. The API does not apply the patch or infer a branch from the
@@ -64,7 +64,7 @@ verification are separate operations.
 
 Set `verificationMode: "static"` to review attack paths, bypasses, and legitimate
 behavior from source and diffs, without installing dependencies or executing
-builds, tests, reproducers, or the application. Select it for both `patch` and
+builds, tests, reproducers, or the application. Select it for standard `patch` and
 `verify` requests when both stages should be static. Use `"standard"` (the
 default) when runtime checks are appropriate.
 
@@ -75,7 +75,7 @@ that runtime checks were not performed. Retain and display the selected mode
 with each attempt. Static mode sets an assessment policy; it does not change
 sandbox permissions or enforce the scope itself.
 
-The executor receives one request with a unique `requestId`, operation,
+For standard patching and verification, the executor receives one request with a unique `requestId`, operation,
 repository/revision, identity, finding ID, prompt, model, reasoning effort,
 `sandbox` (`workspace-write` for patch, `read-only` for verify), and
 `runtime: { pluginRoot, pluginVersion }`. Its receipt contains the same
@@ -119,6 +119,57 @@ The host saves attempts and artifacts, handles cancellation and reconciliation,
 tracks usage, and controls publication. Neither operation publishes a pull
 request or closes a finding. If saving a result fails, retry that write without
 resubmitting execution.
+
+## Hosted multi-pass patching
+
+Use `cs patch --host` alone. Add these fields to the JSON-RPC `run` parameters
+or the SDK input above. Omitting `mode` keeps standard patching.
+
+```json
+{
+  "operation": "patch",
+  "mode": "multi-pass",
+  "candidates": 2,
+  "allowNoPatch": true,
+  "maxRounds": 3
+}
+```
+
+Start at a clean Git checkout root pinned to `revision`. Omit `candidates` for
+serial repair. An explicit positive count, including `1`, selects a parallel
+first round. `maxRounds` defaults to `3`. Set `allowNoPatch` to `true` with
+`candidates` to enable first-round reports of an existing fix. This option
+defaults off. The CLI uses the [local review and scoring rules](../../../docs/multi-pass.md).
+Omit `verificationMode` for multi-pass runs.
+
+For each `execution.run`, start a fresh agent in `multiPass.directory` using
+the supplied prompt, model, reasoning effort and `multiPass.outputSchema`.
+Expose `multiPass.workspace` at the same path and allow read access to the
+borrowed Git objects. Enforce the requested sandbox. Only solvers can write
+to their own workspace. Keep the original checkout and checkpoints private.
+
+- Include `pr_desc_md` in each solver reply. Return the Markdown description
+  for that exact patch, or `null` for `already_fixed`. A correction replaces
+  both the patch and its description.
+- Solvers and reviewers can run concurrently. Match progress and receipts by
+  `requestId`. Return the raw JSON response in `finalResponse` and settle
+  every `execution.cancel` with a receipt.
+- Forward actual solver and judge command events through `execution.progress`
+  or the SDK's `onEvent`. Send `item/completed` with the `commandExecution`
+  item in `params.item`, including `command`, `cwd`, `status`, `exitCode` and
+  `aggregatedOutput`. An existing fix needs a successful solver command.
+  The judge must run the supplied verification command and return its output
+  for every candidate tree. When any solver reports an existing fix, the
+  judge must also inspect the common base and return `nothing_to_patch`.
+  This applies even if no solver submitted a patch. Only a confirmed fix
+  with no qualifying patch yields `already_fixed`.
+- Read per-role receipts from `executions` and round evidence from
+  `multiPass.evidence`. A completed run applies only an `accepted` patch,
+  leaving it unstaged. `already_fixed` and `failed` leave the checkout unchanged.
+
+To resume an interrupted run, reuse the same input, checkout and private
+state directory. The CLI reuses completed work. Reconcile any
+`acceptance_unknown` receipt with the host before retrying.
 
 ## JSON-RPC launcher
 

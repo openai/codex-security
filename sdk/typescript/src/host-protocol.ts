@@ -55,6 +55,7 @@ export type HostExecute = (
   request: unknown,
   onProgress?: (event: unknown) => void,
   method?: string,
+  signal?: AbortSignal,
 ) => Promise<unknown>;
 
 /** One bidirectional run, shared with dedupe. This transport never replays. */
@@ -66,7 +67,9 @@ export async function runHostProtocol(
     requestMethod: string;
     takeDiagnostics?: TakeHostDiagnostics;
     progressMethod?: string;
-    /** Scan cancellation must retain the host's eventual receipt and usage. */
+    /** Permit independently correlated execution requests within the same run. */
+    parallelExecutions?: boolean;
+    /** Cancellation must retain the host's eventual receipts and usage. */
     awaitCancellationReceipt?: boolean;
     errorData?: (error: unknown) => object | undefined;
     run(
@@ -91,15 +94,18 @@ export async function runHostProtocol(
   let runId: string | number | undefined;
   let terminalCode: number | undefined;
   let completed = false;
-  let pending:
-    | {
-        id: string;
-        acceptsPendingReview: boolean;
-        resolve(value: unknown): void;
-        reject(error: Error): void;
-        onProgress?: (event: unknown) => void;
-      }
-    | undefined;
+  const pending = new Map<
+    z.infer<typeof rpcId>,
+    {
+      flushed: boolean;
+      acceptsPendingReview: boolean;
+      resolve(value: unknown): void;
+      reject(error: Error): void;
+      onProgress?: (event: unknown) => void;
+      cancel(): void;
+      detach(): void;
+    }
+  >();
   const { promise: completion, resolve: resolveCompletion } =
     Promise.withResolvers<number>();
   const complete = (code: number) => {
@@ -160,8 +166,10 @@ export async function runHostProtocol(
     }
     terminalCode = 2;
     controller.abort(new Error(message));
-    pending?.reject(new Error(message));
-    pending = undefined;
+    for (const execution of pending.values()) {
+      execution.detach();
+      execution.reject(new Error(message));
+    }
     // A peer that stopped reading cannot receive an error. Unblock both the
     // request write and completion instead of waiting for a write callback.
     if (!canWrite || outputBlocked()) return stopOutput();
@@ -187,20 +195,68 @@ export async function runHostProtocol(
     else fail(-32800, `${operation.label} canceled.`);
   };
   const canceled = () => {
+    // A terminal error aborts workers before its write drains. The host must
+    // still be able to cancel that write.
+    if (controller.signal.aborted && terminalCode === undefined) return;
+    // A host can cancel the first request while another prompt is flushing.
+    // If no request reached the host, there are no receipts to wait for.
     if (
       !operation.awaitCancellationReceipt ||
       terminalCode !== undefined ||
-      outputBlocked()
+      (outputBlocked() &&
+        (pending.size <= 1 ||
+          ![...pending.values()].some((request) => request.flushed)))
     )
       return interrupted();
-    if (controller.signal.aborted) return;
     controller.abort(new Error(`${operation.label} canceled.`));
-    if (pending)
+    for (const execution of pending.values()) execution.cancel();
+  };
+  const execute: HostExecute = (
+    id,
+    params,
+    onProgress,
+    method = operation.requestMethod,
+    requestSignal,
+  ) => {
+    if (terminalCode !== undefined || controller.signal.aborted)
+      return Promise.reject(controller.signal.reason);
+    if (requestSignal?.aborted) return Promise.reject(requestSignal.reason);
+    if (pending.has(id) || (!operation.parallelExecutions && pending.size))
+      return Promise.reject(new Error("Execution is already pending."));
+
+    const { promise, resolve, reject } = Promise.withResolvers<unknown>();
+    // A run cancellation can also abort each worker signal. Notify the host
+    // once and keep the request pending until its final receipt arrives.
+    let cancelSent = false;
+    const cancel = () => {
+      if (cancelSent || terminalCode !== undefined) return;
+      cancelSent = true;
       void send({
         jsonrpc: "2.0",
         method: "execution.cancel",
-        params: { requestId: pending.id },
+        params: { requestId: id },
       }).catch(outputError);
+    };
+    const execution = {
+      flushed: false,
+      resolve,
+      reject,
+      onProgress,
+      acceptsPendingReview:
+        method === "review.run" &&
+        acceptsPendingReview.safeParse(params).success,
+      cancel,
+      detach() {
+        pending.delete(id);
+        requestSignal?.removeEventListener("abort", cancel);
+      },
+    };
+    pending.set(id, execution);
+    requestSignal?.addEventListener("abort", cancel, { once: true });
+    void send({ jsonrpc: "2.0", id, method, params }, () => {
+      execution.flushed = true;
+    }).catch(outputError);
+    return promise;
   };
   input.on("error", inputError);
   input.on("close", disconnected);
@@ -234,41 +290,14 @@ export async function runHostProtocol(
       }
       runId = run.data.id;
       void operation
-        .run(
-          run.data.params,
-          (id, params, onProgress, method = operation.requestMethod) => {
-            if (terminalCode !== undefined || controller.signal.aborted)
-              return Promise.reject(controller.signal.reason);
-            if (pending)
-              return Promise.reject(new Error("Execution is already pending."));
-            return new Promise((resolve, reject) => {
-              pending = {
-                id,
-                resolve,
-                reject,
-                onProgress,
-                acceptsPendingReview:
-                  method === "review.run" &&
-                  acceptsPendingReview.safeParse(params).success,
-              };
-              void send({
-                jsonrpc: "2.0",
-                id,
-                method,
-                params,
-              }).catch(outputError);
-            });
-          },
-          controller.signal,
-          (event) => {
-            if (terminalCode === undefined)
-              void send({
-                jsonrpc: "2.0",
-                method: operation.progressMethod ?? "scan.progress",
-                params: { id: runId, event },
-              }).catch(outputError);
-          },
-        )
+        .run(run.data.params, execute, controller.signal, (event) => {
+          if (terminalCode === undefined)
+            void send({
+              jsonrpc: "2.0",
+              method: operation.progressMethod ?? "scan.progress",
+              params: { id: runId, event },
+            }).catch(outputError);
+        })
         .then(
           async (result) => {
             if (terminalCode !== undefined) return;
@@ -295,25 +324,22 @@ export async function runHostProtocol(
       return;
     }
     const event = progress.safeParse(message);
-    if (
-      event.success &&
-      operation.awaitCancellationReceipt &&
-      pending &&
-      event.data.params.requestId === pending.id
-    ) {
-      // Optional progress must never interrupt execution, including bad events
-      // or host observer exceptions. Correlation still rejects stale messages.
-      try {
-        pending.onProgress?.(event.data.params.event);
-      } catch {}
-      return;
+    if (event.success && operation.awaitCancellationReceipt) {
+      const execution = pending.get(event.data.params.requestId);
+      if (execution) {
+        // Observer exceptions cannot interrupt execution. Stale IDs still fail.
+        try {
+          execution.onProgress?.(event.data.params.event);
+        } catch {}
+        return;
+      }
     }
     const reply = response.safeParse(message);
+    const execution = reply.success ? pending.get(reply.data.id) : undefined;
     if (
       !reply.success ||
-      !pending ||
-      reply.data.id !== pending.id ||
-      ("reviewPending" in reply.data && !pending.acceptsPendingReview)
+      !execution ||
+      ("reviewPending" in reply.data && !execution.acceptsPendingReview)
     ) {
       fail(
         -32600,
@@ -321,8 +347,7 @@ export async function runHostProtocol(
       );
       return;
     }
-    const execution = pending;
-    pending = undefined;
+    execution.detach();
     if ("error" in reply.data)
       execution.reject(new Error(reply.data.error.message));
     else if ("reviewPending" in reply.data)
