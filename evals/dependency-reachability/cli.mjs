@@ -2,9 +2,11 @@ import { spawn } from "node:child_process";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
+export const hostedCommand = ["validate", "run"];
+
 export async function invokeCli(cli, repo, args, { input, signal } = {}) {
   const env = { ...process.env };
-  if (args[0] === "exploitability") {
+  if (hostedCommand.every((word, index) => args[index] === word)) {
     env.CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY = "1";
   } else {
     delete env.CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY;

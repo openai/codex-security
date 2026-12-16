@@ -28,6 +28,9 @@ async function* commandOutput(...events: object[]) {
 }
 
 test.each([
+  "validate run finalize --json --full-output",
+  "--json --full-output validate run finalize",
+  "--json --full-output -- validate run finalize",
   "exploitability run finalize --json --full-output",
   "--json --full-output -- exploitability run finalize",
 ])("names the missing option in the nested command for %s", async (command) => {
@@ -39,7 +42,11 @@ test.each([
       code: "VALIDATION_ERROR",
       message: "Missing required option --state.",
     },
-    meta: { command: "exploitability run finalize" },
+    meta: {
+      command: command.includes("exploitability")
+        ? "exploitability run finalize"
+        : "validate run finalize",
+    },
   });
 });
 

@@ -23,7 +23,7 @@ The CLI prints a summary. Add `--format md` to see the evidence and open questio
 - To review findings as a scan finishes, use [`cs scan . --validate`](cli.md#follow-up-finding-validation). Without a configured validation provider, the scan reviews each finding separately.
 - To send saved occurrences to a [validation provider](cli.md#host-side-validation-providers), use `cs validate --scan SCAN_ID` with a trusted project file. Review the exported findings first. Providers can receive sensitive data and Tenzai tests incur charges. To read assessments locally without contacting a provider, use `cs validate --scan SCAN_ID --history`.
 - For a custom JSON response to a finding, [supply an output schema](#use-a-custom-output-schema).
-- If your application runs the model, use the [findings protocol](validate-records.md) or the [hosted dependency workflow](dependency-exploitability.md).
+- If your application runs the model, use [`cs validate --records`](validate-records.md) for first-party findings. For dependencies, enable [`cs validate run`](dependency-exploitability.md) with `CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1` to save progress, resume an investigation and export a report.
 
 ## Check first-party findings
 
@@ -63,6 +63,8 @@ You can also pass captured GitHub code scanning alerts and Continuum findings, i
 Use an existing local path or a file URL such as `file:///home/reviewer/finding.md` or `file:///C:/reviews/finding.md`. In Node, use `pathToFileURL(absolutePath).href` to encode spaces and special characters. For file URLs, absolute paths and paths starting with `~/`, `./` or `../`, a missing file stops the command before the model runs. A missing `.json` file also stops the investigation.
 
 Prefix literal text with `text:` to prevent file or CVE lookup. For example, `cs validate text:CVE-2019-10744` treats the ID as a claim. Use `text:/path is exposed` for path-shaped prose and `text:text:example` for a claim that starts with `text:`.
+
+`cs validate run` is reserved for the hosted workflow. Use `cs validate text:run` for the literal word or `cs validate ./run` for a file named `run`.
 
 ### Add context
 

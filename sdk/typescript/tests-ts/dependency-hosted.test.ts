@@ -16,6 +16,7 @@ import { exploitabilityReportSchema } from "../src/exploitability/report/schema.
 import { dependencies } from "./cli-fixtures.js";
 import { git } from "./git-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
+import { enabled } from "./support/dependency-cli-fixture.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 const cve = "CVE-2099-0001";
@@ -92,19 +93,23 @@ async function fixture(root: string) {
   git(repo, "add", path);
   git(repo, "-c", "commit.gpgSign=false", "commit", "-qm", "Example callers");
 
-  async function run(args: string[], input?: unknown) {
+  async function invoke(
+    command: "validate" | "exploitability",
+    args: string[],
+    input?: unknown,
+  ) {
     const deps = dependencies({
       currentDirectory: root,
+      environment: enabled,
       onCodex: () => {
         throw new Error("A hosted investigation must not launch Codex.");
       },
     });
-    deps.environment["CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY"] = "1";
     if (input) deps.recordsInput = Readable.from([JSON.stringify(input)]);
     const io = createCliTest(main);
     const code = await io.runCli(
       [
-        "exploitability",
+        command,
         "run",
         ...args,
         "--state",
@@ -114,9 +119,20 @@ async function fixture(root: string) {
       deps,
     );
     if (code) throw new Error(io.stderr.text());
+    if (command === "exploitability") {
+      expect(io.stderr.text()).toContain("deprecated");
+      expect(io.stderr.text()).toContain("cs validate run");
+    } else {
+      expect(io.stderr.text()).not.toContain("deprecated");
+    }
     return JSON.parse(io.stdout.text());
   }
-  return { repo, run, state: join(root, "run.sqlite") };
+  return {
+    repo,
+    run: (args: string[], input?: unknown) => invoke("validate", args, input),
+    legacyRun: (args: string[]) => invoke("exploitability", args),
+    state: join(root, "run.sqlite"),
+  };
 }
 
 test("trace coverage keeps exact manifest paths and identifies changes in scope", async () => {
@@ -171,8 +187,24 @@ test("trace coverage keeps exact manifest paths and identifies changes in scope"
   );
 });
 
-test("the hosted skill includes self-review but omits repository-only roles", () => {
-  const skill = investigationSkill();
+test.each(["validate", "exploitability"])(
+  "%s run skill requires the hosted investigation opt-in",
+  async (command) => {
+    const io = createCliTest(main);
+    const code = await io.runCli([command, "run", "skill"], dependencies());
+    expect(code).not.toBe(0);
+    expect(io.stdout.text()).not.toContain(investigationSkill("Review"));
+  },
+);
+
+test("validate run skill includes self-review but omits repository-only roles", async () => {
+  const io = createCliTest(main);
+  const code = await io.runCli(
+    ["validate", "run", "skill"],
+    dependencies({ environment: enabled }),
+  );
+  expect(code, io.stderr.text()).toBe(0);
+  const skill = io.stdout.text();
   expect(skill).toContain(investigationSkill("Review"));
   expect(skill).not.toContain(repositorySkill("Split work"));
   expect(skill).not.toContain(repositorySkill("Repository review"));
@@ -541,6 +573,16 @@ const hypothesis = [
   "Does the decoder consume external bytes?",
 ];
 const window = { start: "2026-01-01T00:00:00Z", end: "2026-01-02T00:00:00Z" };
+
+test("deprecated exploitability run shares state with validate run and warns on stderr", async () => {
+  await using dir = await scopedTemporaryDirectory("hosted-alias-");
+  const { repo, run, legacyRun } = await fixture(dir.path);
+  await legacyRun(["init", ...hypothesis, "--repo", repo]);
+  await run(["record-observations"], document("handler"));
+  const { observations } = await legacyRun(["next"]);
+  expect(observations).toMatchObject([{ id: "captures/0/stacks/0" }]);
+  expect((await run(["next"])).observations).toEqual(observations);
+});
 
 test("captured uses stay within the selected labels, query window and workload", async () => {
   await using dir = await scopedTemporaryDirectory("hosted-scope-");

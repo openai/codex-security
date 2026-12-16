@@ -11,7 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { invokeCli, writeCliLogs } from "./cli.mjs";
+import { hostedCommand, invokeCli, writeCliLogs } from "./cli.mjs";
 import { gradeMixed, gradeStack } from "./grade.mjs";
 import {
   git,
@@ -89,7 +89,7 @@ async function runJson(repo, args, input) {
   const result = await invokeCli(
     cli,
     repo,
-    ["exploitability", ...args, "--json"],
+    [...hostedCommand, ...args, "--json"],
     {
       input,
       signal: abort.signal,
@@ -107,7 +107,6 @@ async function initialize(fixture) {
   const [sink] = fixture.docs.sinks.sinks;
   const { summary } = fixture.advisory;
   const initial = await runJson(fixture.repo, [
-    "run",
     "init",
     summaryCve,
     "--state",
@@ -122,7 +121,6 @@ async function initialize(fixture) {
     runJson(
       fixture.repo,
       [
-        "run",
         verb,
         "--state",
         state,

@@ -41,7 +41,7 @@ function option(helpText: string, flag: string): string {
 
 describe("CLI help", () => {
   test.each([undefined, "true", "1"])(
-    "keeps the deprecated check out of help and gates the experimental run command (%j)",
+    "hides deprecated spellings and gates validate run (%j)",
     async (value) => {
       const deps = dependencies({
         environment: { CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: value },
@@ -49,16 +49,37 @@ describe("CLI help", () => {
       const enabled = value === "1";
       const root = await expectCliExit(0, ["--help"], deps);
       expect(root.stdout).toMatch(/^  validate\s/mu);
-      expect(root.stdout).not.toContain("exploitability check");
-      expect(/^  exploitability\s/mu.test(root.stdout)).toBe(enabled);
+      expect(root.stdout).not.toMatch(/^  exploitability\s/mu);
+      const validate = await expectCliExit(0, ["validate", "--help"], deps);
+      expect(validate.stdout).toContain("--package");
+      expect(/^  run\s/mu.test(validate.stdout)).toBe(enabled);
+      expect(validate.stdout.includes("validate run <command>")).toBe(enabled);
+      const hosted = await expectCliExit(
+        enabled ? 0 : 2,
+        ["validate", "run", "--help"],
+        deps,
+      );
+      if (enabled) {
+        expect(hosted.stdout).toMatch(/^  init\s/mu);
+        const alias = await expectCliExit(
+          0,
+          ["exploitability", "run", "--help"],
+          deps,
+        );
+        expect(alias.stdout).toBe(hosted.stdout);
+        expect(alias.stderr).toContain("deprecated. Use cs validate run");
+      } else
+        expect(hosted.stderr).toContain(
+          "CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1",
+        );
       const group = await expectCliExit(
         enabled ? 0 : 2,
         ["exploitability", "--help"],
         deps,
       );
       if (enabled) {
-        expect(group.stdout).toMatch(/^  run\s/mu);
-        expect(group.stdout).not.toMatch(/^  check\s/mu);
+        expect(group.stdout).toBe(validate.stdout);
+        expect(group.stderr).toContain("deprecated");
       } else expect(group.stderr).toContain("Unknown command exploitability");
       const legacy = await expectCliExit(
         0,
@@ -71,6 +92,28 @@ describe("CLI help", () => {
       expect(legacy.stderr).toContain("deprecated");
     },
   );
+
+  test("hosted schema discovery keeps the validation and init inputs distinct", async () => {
+    const deps = dependencies({
+      environment: { CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1" },
+    });
+    const schema = async (...path: string[]) => {
+      const { stdout } = await expectCliExit(
+        0,
+        [...path, "--schema", "--json"],
+        deps,
+      );
+      return JSON.parse(stdout).options.properties;
+    };
+    const validate = await schema("validate");
+    expect(validate.package).toBeDefined();
+    expect(validate.state).toBeUndefined();
+    const init = await schema("validate", "run", "init");
+    expect(init.state).toBeDefined();
+    expect(init.vulnDescription).toBeDefined();
+    expect(init.package).toBeUndefined();
+    expect(await schema("exploitability", "run", "init")).toEqual(init);
+  });
 
   test.each(["scan", "patch", "verify-fix"])(
     "%s advertises hosted mode without entering the protocol",
@@ -638,7 +681,7 @@ test("HTML is a file format only on commands that produce an exploitability repo
   for (const path of [
     ["validate"],
     ["exploitability", "check"],
-    ["exploitability", "run", "finalize"],
+    ["validate", "run", "finalize"],
   ]) {
     const result = await invoke(0, [...path, "--help"]);
     expect(option(result.stdout, "--format")).toContain("html");
@@ -648,7 +691,7 @@ test("HTML is a file format only on commands that produce an exploitability repo
       "exploitability_report_<timestamp>.html",
     );
   }
-  for (const path of [["info"], ["exploitability", "run", "init"]]) {
+  for (const path of [["info"], ["validate", "run", "init"]]) {
     const result = await invoke(0, [...path, "--help"]);
     expect(option(result.stdout, "--format")).not.toContain("html");
     expect((await invoke(2, [...path, "--format=html"])).stderr).toContain(

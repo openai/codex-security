@@ -7472,8 +7472,15 @@ export async function main(
           failCommand(error);
         }
       },
-    })
-    .command("validate", {
+    });
+
+  const hostedRuns =
+    environmentEntry(
+      dependencies.environment,
+      "CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY",
+    ) === "1";
+  function createValidateCommand() {
+    return Cli.create("validate", {
       alias: { config: "c" },
       usage: [
         { suffix: "<findings...> [options]" },
@@ -7482,6 +7489,7 @@ export async function main(
         { suffix: "--scan ID -c FILE [--provider NAME] [FINDING_ID...]" },
         { suffix: "--scan ID --history [FINDING_ID...]" },
         { suffix: "--records" },
+        ...(hostedRuns ? [{ suffix: "run <command> [options]" }] : []),
       ],
       examples: [
         { args: { findings: ["findings.json"] } },
@@ -7835,7 +7843,60 @@ export async function main(
         }
         if (exitCode !== 0) frameworkExit = exitCode;
       },
-    })
+    });
+  }
+
+  // Keep both retired spellings out of help and completion. A leading --
+  // can introduce a command, but "validate -- run" passes a literal finding.
+  const route = firstNonGlobal(argv, 0) === argv.length ? literalArgs : argv;
+  let groupIndex = firstNonGlobal(route, 0);
+  if (route[groupIndex] === "codex-security")
+    groupIndex = firstNonGlobal(route, groupIndex + 1);
+  const legacy = route[groupIndex] === "exploitability";
+  const verb = route[firstNonGlobal(route, groupIndex + 1)];
+  const helpRequested = argv.includes("--help") || argv.includes("-h");
+  if (legacy && verb === undefined && helpRequested && hostedRuns) {
+    writeOptionalDiagnostic(
+      errorOutput,
+      "Warning: cs exploitability is deprecated. Use cs validate.\n",
+    );
+    return main(["validate", "--help"], output, errorOutput, dependencies);
+  }
+  if (legacy && verb === "check") {
+    writeOptionalDiagnostic(
+      errorOutput,
+      "Warning: cs exploitability check is deprecated. Use cs validate CVE-ID, cs validate findings.json, or cs validate --package ecosystem:name [description].\n",
+    );
+    if (helpRequested)
+      return main(["validate", "--help"], output, errorOutput, dependencies);
+    const { createLegacyCheckCli } = await import("./exploitability/cli.js");
+    cli.command(createLegacyCheckCli(investigationContext("exploitability")));
+  }
+
+  const validate = createValidateCommand();
+  const legacyRun = legacy && verb === "run";
+  if (legacyRun) {
+    writeOptionalDiagnostic(
+      errorOutput,
+      "Warning: cs exploitability run is deprecated. Use cs validate run.\n",
+    );
+    if (inspection || !hostedRuns) {
+      if (route === literalArgs) literalArgs[groupIndex] = "validate";
+      else argv = argv.toSpliced(groupIndex, 1, "validate");
+    }
+  }
+  if (hostedRuns) {
+    const { createValidationRunCli } = await import("./exploitability/cli.js");
+    const run = createValidationRunCli(investigationContext("validate"));
+    if (legacyRun && !inspection) {
+      // Keep the original command path in existing scripts' --full-output metadata.
+      cli.command(Cli.create("exploitability").command(run));
+    } else {
+      validate.command(run);
+    }
+  }
+  cli
+    .command(validate)
     .command("verify-fix", {
       usage: [
         { suffix: "FINDING... [options]" },
@@ -8866,39 +8927,6 @@ export async function main(
     };
   }
 
-  // Only register the retired command when it was explicitly requested. It
-  // stays out of root help, completion and the hosted command listing.
-  const route = [...argv, ...literalArgs];
-  let groupIndex = firstNonGlobal(route, 0);
-  if (route[groupIndex] === "codex-security")
-    groupIndex = firstNonGlobal(route, groupIndex + 1);
-  const legacyCheck =
-    route[groupIndex] === "exploitability" &&
-    route[firstNonGlobal(route, groupIndex + 1)] === "check";
-  if (legacyCheck) {
-    writeOptionalDiagnostic(
-      errorOutput,
-      "Warning: cs exploitability check is deprecated. Use cs validate CVE-ID, cs validate findings.json, or cs validate --package ecosystem:name [description].\n",
-    );
-    if (argv.includes("--help") || argv.includes("-h"))
-      return main(["validate", "--help"], output, errorOutput, dependencies);
-  }
-  if (
-    legacyCheck ||
-    environmentEntry(
-      dependencies.environment,
-      "CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY",
-    ) === "1"
-  ) {
-    const { createExploitabilityCli } = await import("./exploitability/cli.js");
-    cli.command(
-      createExploitabilityCli(
-        investigationContext("exploitability"),
-        legacyCheck,
-      ),
-    );
-  }
-
   if (completion.success) {
     await writeCliOutput(
       output,
@@ -8951,15 +8979,15 @@ export async function main(
   );
   argv = importArgs.args;
   if (
-    command === "scan" &&
-    !scanImport &&
+    ((command === "scan" && !scanImport) ||
+      (command === "validate" && following !== "run")) &&
     (literalArgs.length ||
       argv.some(
         (value, index) => index > commandIndex && isPositional(value, index),
       ))
   ) {
-    // A repository such as "imports" or "./import" is a positional even when
-    // shared options precede it. Bypass Incur's subcommand typo suggestions.
+    // Repositories and findings can resemble subcommands. Bypass Incur's
+    // typo suggestions for positional inputs such as "imports" or "sun".
     if (entry && "_group" in entry && entry.root)
       commands.set(command, entry.root);
   }
@@ -8985,7 +9013,7 @@ export async function main(
   const protocolFlag =
     ["scan", "patch", "verify-fix"].includes(command ?? "") && !scanImport
       ? "--host"
-      : ["validate", "classify-severity", "dedupe"].includes(command ?? "")
+      : ["validate", "classify-severity", "dedupe"].includes(commandPath)
         ? "--records"
         : undefined;
   let protocol = false;
@@ -8999,6 +9027,8 @@ export async function main(
       return "Select a command before --.";
     if (importArgs.error) return importArgs.error;
     if (frameworkFlags.argumentError) return frameworkFlags.argumentError;
+    if (!hostedRuns && command === "validate" && verb === "run")
+      return "Set CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1 to use cs validate run. Use text:run for a literal finding.";
     if (inspection && unknownCommand)
       return `Unknown command ${diagnosticValue(unknownCommand)}.`;
     if (command === undefined) return frameworkFlags.tokenError;
@@ -9117,7 +9147,7 @@ export async function main(
         /[A-Z]/g,
         (letter) => `-${letter.toLowerCase()}`,
       );
-      if (command === "validate" && canonicalOption === "--package") {
+      if (commandPath === "validate" && canonicalOption === "--package") {
         if (packageSeen)
           return `Supply --package only once. ${VALIDATION_INPUT_EXAMPLES}`;
         packageSeen = true;
@@ -9156,7 +9186,9 @@ export async function main(
       index += 1;
     }
     const variadic =
-      command === "validate" || command === "verify-fix" || command === "patch";
+      commandPath === "validate" ||
+      command === "verify-fix" ||
+      command === "patch";
     const beforeDelimiter = positionals.length;
     positionals.push(...literalArgs);
     if (command === "login" && !subcommand && positionals.length)

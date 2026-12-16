@@ -3248,7 +3248,24 @@ descriptions, [scope and evidence](validation.md#set-the-scope-and-evidence-sour
 For a caller-defined JSON response, see the
 [output schema example](validation.md#use-a-custom-output-schema).
 For saved occurrences, use [`validate --scan`](#host-side-validation-providers).
-Hosts that run their own model can use [`validate --records`](validate-records.md).
+Hosts that run their own model can use [`validate --records`](validate-records.md)
+for first-party findings or [`validate run`](#experimental-hosted-dependency-investigations)
+for dependencies.
+
+### Experimental hosted dependency investigations
+
+Use `cs validate run` when your agent manages a dependency investigation
+one step at a time. Enable the commands in the agent’s environment and
+give it the bundled instructions.
+
+```sh
+export CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1
+cs validate run skill
+```
+
+The [hosted investigation guide](dependency-exploitability.md#integrate-with-a-hosted-agent-platform)
+shows how to initialize a run, record evidence and export a report. Only
+the `run` subcommands require this environment setting.
 
 ## Patch existing findings
 
@@ -3656,22 +3673,6 @@ capabilities, no-new-privileges, and seccomp policy. Hosts that permit nested us
 namespaces do not need it. The legacy Landlock fallback is unsupported.
 See the [Docker guide](https://github.com/openai/codex-security/blob/main/docker/README.md)
 for deployment and source-build instructions.
-
-## Experimental hosted dependency investigations
-
-If your platform already runs an agent, it can drive a dependency investigation
-with `cs exploitability run`. Enable the hosted commands and give the agent
-the bundled instructions.
-
-```sh
-export CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1
-cs exploitability run skill
-```
-
-The [hosted investigation guide](dependency-exploitability.md#integrate-with-a-hosted-agent-platform)
-explains how your agent can record and assess evidence without starting another
-model. [`cs validate`](validation.md) works without this
-environment setting.
 
 ## Experimental container migration
 
