@@ -87,9 +87,9 @@ codex-security publish findings "$report" --to cloud --repository "$repo" \
 ```
 
 Check the account, destination, and finding ARNs before confirming. Match the
-[receipt](README.md#verify-the-import) to those ARNs. Retry with the same
-settings. Changed evidence for an existing ARN can trigger
-[`source_order_unknown`](schema-guide.md) in a private inbox.
+[receipt](README.md#verify-the-import) to those ARNs. If the private inbox
+reports [`source_order_unknown`](schema-guide.md#verify-local-and-cloud-imports),
+pause retries until you resolve the evidence conflict for that ARN.
 
 ## Identity and repository mapping
 

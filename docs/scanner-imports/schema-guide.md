@@ -112,30 +112,32 @@ Check the source key, finding IDs, packages and locations. The scanner name
 can differ from the stored provider. For example, OpenGrep findings use
 the `semgrep` provider.
 
+**Both Cloud destinations**
+
+Cloud limits each finding’s evidence to 256 KiB and 20 levels of nesting.
+Check the preview for excluded findings, even if you saved them locally.
+
 **Private Cloud inbox** (`privateImport` in the preview)
 
 Check the upload format, size and digest. The repository is a suggested
 assessment target. Verify that `privateJob.status` is `completed`, the counts
 cover the selected findings and no errors or unprocessed rows remain.
-Review exclusions. You can open an inbox finding to assess it and share
-the assessment later.
+You can open an inbox finding to assess it and share the assessment later.
 
-If the job reports `source_order_unknown`, Cloud received different evidence
-for an existing finding. Compare it with the saved observation and supply
-the current observation version before retrying. A newer timestamp alone
-is insufficient.
+If the job reports `source_order_unknown`, pause retries and compare the
+incoming evidence with the saved observation. A newer timestamp alone
+won’t resolve the conflict. If the preview includes
+`privateImport.sourceCheckpoint`, follow the
+[Continuum checkpoint instructions](continuum.md#publish-to-your-cloud-inbox).
 
 **Cloud repository** (`requests` in the preview)
 
+The repository publisher batches up to 100 items and 5 MiB per request.
 Check each destination and receipt. Review the verified and unacknowledged
-counts, failures, version conflicts and exclusions. Use the source report
-to inspect the uploaded evidence. If the repository requires a severity,
-findings without one are excluded. You can keep those locally or in a
-private inbox when available.
-
-The repository publisher accepts up to 256 KiB and 20 levels of nesting per
-finding, with up to 100 items and 5 MiB per request. These limits apply
-only to repository publication.
+counts, failures and version conflicts. Use the source report to inspect
+the uploaded evidence. If the repository requires a severity, findings
+without one are excluded. You can keep those locally or in a private inbox
+when available.
 
 To check either Cloud destination in Codex, [connect the Cloud app](../../sdk/typescript/docs/sdk.md#read-existing-cloud-findings).
 Ask for your private import history or the repository’s imported findings.
