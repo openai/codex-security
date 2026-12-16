@@ -3,6 +3,7 @@ import { lstat, mkdir, readFile, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Codex, CodexOptions } from "@openai/codex-sdk";
+import { decodeUtf8Input } from "./prompt-files.js";
 import { parse } from "smol-toml";
 import { configuredCodexHome, environmentEntry } from "./auth.js";
 import { startXaiAdapter } from "./responses-compat-proxy.js";
@@ -230,14 +231,12 @@ export async function restoreProviderProfile(
   }
   let saved: unknown;
   try {
-    saved = JSON.parse(
-      await readFile(join(codexHome, `${profile["name"]}.config.json`), "utf8"),
-    );
+    const path = join(codexHome, `${profile["name"]}.config.json`);
+    saved = JSON.parse(decodeUtf8Input(await readFile(path), path));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    saved = parse(
-      await readFile(join(codexHome, `${profile["name"]}.config.toml`), "utf8"),
-    );
+    const path = join(codexHome, `${profile["name"]}.config.toml`);
+    saved = parse(decodeUtf8Input(await readFile(path), path));
   }
   if (
     !isRecord(saved) ||

@@ -188,6 +188,32 @@ test.each([false, true])(
   },
 );
 
+test.each(["json", "toml"])(
+  "rejects malformed UTF-8 in saved %s profiles",
+  async (extension) => {
+    const root = await temporaryDirectory();
+    const environment = { CODEX_SECURITY_STATE_DIR: join(root, "state") };
+    const home = codexSecurityCredentialHome(environment);
+    const profile = await createProviderProfile(home, config);
+    const content =
+      extension === "json"
+        ? '{"model_providers":{"custom":{"name":"café"}}}'
+        : '[model_providers.custom]\nname = "café"';
+    await writeFile(
+      join(home, profile.name + ".config." + extension),
+      Buffer.from(content, "latin1"),
+      { mode: 0o600 },
+    );
+    await expect(
+      restoreProviderProfile(
+        {},
+        { name: profile.name, home: "managed" },
+        environment,
+      ),
+    ).rejects.toThrow("UTF-8");
+  },
+);
+
 test("saved provider reads preserve JSON parse and permission failures", async () => {
   const root = await temporaryDirectory();
   const environment = { CODEX_SECURITY_STATE_DIR: join(root, "state") };
