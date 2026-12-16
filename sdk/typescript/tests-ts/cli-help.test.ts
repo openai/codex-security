@@ -41,22 +41,34 @@ function option(helpText: string, flag: string): string {
 
 describe("CLI help", () => {
   test.each([undefined, "true", "1"])(
-    "registers the experimental dependency command only for the exact opt-in (%j)",
+    "keeps the deprecated check out of help and gates the experimental run command (%j)",
     async (value) => {
       const deps = dependencies({
         environment: { CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: value },
       });
       const enabled = value === "1";
       const root = await expectCliExit(0, ["--help"], deps);
+      expect(root.stdout).toMatch(/^  validate\s/mu);
+      expect(root.stdout).not.toContain("exploitability check");
       expect(/^  exploitability\s/mu.test(root.stdout)).toBe(enabled);
       const group = await expectCliExit(
         enabled ? 0 : 2,
         ["exploitability", "--help"],
         deps,
       );
-      if (enabled)
-        expect(group.stdout).toContain("Usage: codex-security exploitability");
-      else expect(group.stderr).toContain("Unknown command exploitability");
+      if (enabled) {
+        expect(group.stdout).toMatch(/^  run\s/mu);
+        expect(group.stdout).not.toMatch(/^  check\s/mu);
+      } else expect(group.stderr).toContain("Unknown command exploitability");
+      const legacy = await expectCliExit(
+        0,
+        ["exploitability", "check", "--help"],
+        deps,
+      );
+      expect(legacy.stdout).toContain("codex-security validate");
+      expect(legacy.stdout).toContain("--package");
+      expect(legacy.stdout).not.toContain("--vuln-description");
+      expect(legacy.stderr).toContain("deprecated");
     },
   );
 
@@ -217,7 +229,7 @@ describe("CLI help", () => {
     }
   });
 
-  test.each(["validate", "login", "logout"])(
+  test.each(["login", "logout"])(
     "%s does not promise unsupported JSON command output",
     async (command) => {
       const text = await help([command, "--help"]);
@@ -228,8 +240,21 @@ describe("CLI help", () => {
     },
   );
 
-  test("documents optional validation context and structured output", async () => {
+  test("documents investigation inputs, optional validation context and structured output", async () => {
     const text = await help(["validate", "--help"]);
+    for (const flag of [
+      "--package",
+      "--sources",
+      "--sinks",
+      "--progress-events",
+      "--report-file",
+      "--json",
+    ]) {
+      expect(option(text, flag)).not.toBe("");
+    }
+    expect(option(text, "--format")).toMatch(/\bjson\b/u);
+    expect(text).not.toContain("exploitability check");
+    expect(text).not.toContain("--vuln-description");
     expect(option(text, "--context")).toContain("<text>");
     expect(option(text, "--context-file")).toContain("<file>");
     expect(option(text, "--knowledge-base")).toContain("<path>");
@@ -610,15 +635,14 @@ test("HTML is a file format only on commands that produce an exploitability repo
   });
   const invoke = (code: number, args: string[]) =>
     expectCliExit(code, args, deps);
-  for (const path of [["check"], ["run", "finalize"]]) {
-    const result = await invoke(0, ["exploitability", ...path, "--help"]);
+  for (const path of [
+    ["validate"],
+    ["exploitability", "check"],
+    ["exploitability", "run", "finalize"],
+  ]) {
+    const result = await invoke(0, [...path, "--help"]);
     expect(option(result.stdout, "--format")).toContain("html");
-    const invalid = await invoke(2, [
-      "exploitability",
-      ...path,
-      "--format",
-      "pdf",
-    ]);
+    const invalid = await invoke(2, [...path, "--format", "pdf"]);
     expect(invalid.stderr).toContain("html");
     expect(option(result.stdout, "--report-file")).toContain(
       "exploitability_report_<timestamp>.html",

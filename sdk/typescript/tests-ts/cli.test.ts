@@ -2154,7 +2154,6 @@ CodexSecurity.prototype.run = async (repository, options) => {
 
   test("rejects structured modes before starting interactive Codex commands", async () => {
     for (const [command, ...args] of [
-      ["validate", "finding", "--json"],
       ["login", "--format", "json"],
       ["logout", "--format", "jsonl"],
     ] as const) {

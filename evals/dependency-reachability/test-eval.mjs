@@ -82,11 +82,11 @@ after(async () => {
 });
 
 test("a failed investigation keeps its stdout diagnostic in the case directory", async () => {
-  const cli = join(root, "failed-check.mjs");
+  const cli = join(root, "failed-validate.mjs");
   const diagnostic = '{\n  "error": "fixture investigation stopped"\n}\n';
   await writeFile(
     cli,
-    `if (process.env.CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY !== "1") process.exit(2);
+    `if (process.argv[2] !== "validate" || process.env.CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY) process.exit(2);
 process.stdout.write(${JSON.stringify(diagnostic)});
 process.exitCode = 7;\n`,
   );

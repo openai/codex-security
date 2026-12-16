@@ -1,8 +1,8 @@
 # Project configuration
 
-Save reusable scan settings in a UTF-8 YAML or JSON file. The CLI and SDK
+Save reusable scan and validation settings in a UTF-8 YAML or JSON file. The CLI and SDK
 reject invalid UTF-8 before applying settings. Select the file with `-c FILE`
-(or `--config FILE`) on `scan`, `bulk-scan`, `scan-components`, or `info`.
+(or `--config FILE`) on `scan`, `bulk-scan`, `scan-components`, `validate`, or `info`.
 Scan commands take their own target arguments. `info` needs no target.
 
 **Choose a file you trust.** Native Codex settings in the file can start MCP
@@ -96,22 +96,29 @@ the schema in this checkout. For a copy at your project root with
 `./node_modules/@openai/codex-security/schemas/project-config.schema.json`.
 You can also omit the hint. The CLI validates the file using its bundled schema.
 
-### Configure an experimental dependency investigation
+### Configure validation
 
-Set `CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1` to enable
-[experimental dependency investigations](../sdk/typescript/docs/cli.md#experimental-dependency-investigations).
-Then run `cs exploitability check CVE-2099-0001 --config FILE` to investigate a
-subject with each eligible analyzer that has input. Use
-`exploitability.analyzers` to restrict which analyzers are eligible. For the
-stacks analyzer, set `exploitability.analyzers.stacks.input` to a capture file,
-directory, or glob such as `./profiles/**/stacks.json`. Paths in the file resolve
-relative to that file. A one-run override such as
-`--analyzer-input stacks=./capture` resolves from the working directory; quote
-command-line globs so the CLI can expand them.
+Use `exploitability.scope` to set the default search scope when you
+[validate findings, CVEs or packages](../sdk/typescript/docs/dependency-exploitability.md)
+in a Git checkout. Narrow a run to specific functions with `--sources` and
+`--sinks`. Repeat either flag to select several functions.
 
-To narrow an investigation, use
-`cs exploitability check CVE-2099-0001 --config FILE --sources handle --sinks decode`. Repeat
-either flag to investigate several functions.
+```sh
+cs validate findings.json --config project.yaml
+cs validate CVE-2019-10744 -c project.yaml --sources handle --sinks defaultsDeep
+cs validate --package npm:lodash -c project.yaml
+```
+
+Use `exploitability.analyzers` to restrict which analyzers are eligible.
+Set `exploitability.analyzers.stacks.input` to a capture file, directory or glob
+such as `./profiles/**/stacks.json`. Paths resolve relative to the configuration
+file. A one-run override such as `--analyzer-input stacks=./capture` resolves
+from the working directory. Quote command-line globs so the CLI can expand them.
+
+First-party findings require the repository analyzer. For dependency
+investigations, use `exploitability.evidence_sources` to select
+[MCP servers](../sdk/typescript/docs/dependency-exploitability.md#connect-evidence-sources)
+that can supply deployment or runtime evidence.
 
 ## Standard scans and change reviews in the plugin
 
@@ -206,6 +213,7 @@ when `$CODEX_HOME` is unset.
 | `scan.validation.provider`     | Default for `validate --scan` and `scan --validate`                                  | None                               |
 | `scan.owner_suggestions`       | Generate an owner-suggestions report after a committed Git scan                      | `false`                            |
 | `scan.deep`                    | Deep discovery settings shown below                                                  | Existing deep defaults             |
+| `exploitability`               | [Scope, analyzers and evidence sources for validation](#configure-validation)        | Automatic analyzer selection       |
 | `codex`                        | Native Codex settings and profiles                                                   | Existing isolated configuration    |
 | `limits.max_cost_usd_per_scan` | Estimated USD limit for one scan attempt                                             | No limit                           |
 | `policy.fail_on_severity`      | Exit threshold: `critical`, `high`, `medium`, or `low`                               | Report-only                        |

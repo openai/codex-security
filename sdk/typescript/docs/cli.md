@@ -34,11 +34,11 @@ including file names that begin with a dash.
 - [Inspect saved scans and rerun them](#scan-history-and-reruns),
   [classify severity](#classify-finding-severity), or
   [suggest owners](#suggest-finding-owners).
-- [Validate and patch findings](#validate-and-patch-findings) or
+- [Validate findings, CVEs and packages](#validate-findings-cves-and-packages),
+  [patch a finding](#validate-and-patch-findings) or
   [verify an existing fix](#verify-fixes).
 - [Publish to Cloud](#publish-findings-to-cloud) or
   [Linear](#publish-completed-scans-to-linear), or [export results](#exports-and-ci).
-- [Investigate a dependency vulnerability](dependency-exploitability.md).
 - [Draft a security policy](#generate-a-security-policy).
 - [Use a hosted executor](#hosted-standard-scan) or
   [run bulk scans in containers](#containerized-bulk-scans).
@@ -297,7 +297,8 @@ a private catalog URL, the scan warns and requests Standard. This can override
 an API default of Blue. Supply a local `model_catalog_json` or choose a program
 explicitly to avoid that fallback.
 
-For `scan` and `scan-components`, pass `--cyber-access-program` with `standard`,
+For `scan`, `scan-components` and local `validate` investigations,
+pass `--cyber-access-program` with `standard`,
 `daybreak_blue`, or `daybreak_red`. An explicit CLI or SDK choice overrides
 `scan.cyber_access_program` in the project file. For `bulk-scan`, set
 `scan.cyber_access_program` in the project file. The bulk command does
@@ -3175,8 +3176,9 @@ exits with `0` or `1`, use these steps:
 3. If the scan exited with `1`, keep the CI job failed so the severity threshold
    remains enforced.
 
-JSON scans have no interactive controls. `validate`, `login`, and `logout` reject
-`--json`. Use `validate --output-schema FILE` for a schema-checked JSON assessment.
+JSON scans have no interactive controls. `login` and `logout` reject `--json`.
+Use `validate --format json` for a [validation report](#validate-findings-cves-and-packages)
+or `validate --output-schema FILE` for a caller-defined JSON assessment.
 For GitHub Actions setup, see the
 [Action guide](https://github.com/openai/codex-security/blob/main/github-action/README.md)
 or the [Bedrock workflow](https://github.com/openai/codex-security/blob/main/examples/github-actions/README.md).
@@ -3220,20 +3222,71 @@ could not execute it. The installer checks that the resulting hook is executable
 The installer uses host Git for the selected repository and respects
 `core.hooksPath`.
 
+## Validate findings, CVEs and packages
+
+Run `cs validate` in a Git checkout to investigate a suspected vulnerability
+at the current commit. Choose what to validate by supplying the claim,
+a findings file, an exact CVE ID or a package.
+
+```sh
+cs validate "Could a guest read another user's document?"
+cs validate findings.json --format md
+cs validate CVE-2019-10744
+cs validate --package npm:lodash
+cs validate --package npm:example-parser "The decoder may read beyond the input in 1.x"
+```
+
+- **Your code.** Pass text or a file. A `.json` file can contain one finding,
+  an array of findings or a scan export with a top-level `findings` array.
+  One read-only investigation shares searches across the supplied claims.
+  Each finding gets its own verdict, source citations and open questions.
+- **A published vulnerability.** Pass the exact CVE ID for advisory lookup.
+  Use `text:CVE-2019-10744` to assess that string as a local claim.
+- **A package.** Pass `--package ecosystem:name` to investigate each published
+  advisory. Add one quoted description to skip public lookup and check just
+  that suspected issue. A package name without `--package` is ordinary text.
+
+Use `--sources` and `--sinks` to narrow the call paths. Repeat either flag to
+select more functions. Add observed calls with `--analyzer-input stacks=PATH`
+for first-party findings, an exact CVE or a package with a description.
+For reusable settings, select a trusted project file with `-c` or `--config`.
+Select an available [cyber access program](#select-a-cyber-access-program)
+with `--cyber-access-program`.
+
+```sh
+cs validate findings.json --sources getDocument --sinks findById
+cs validate findings.json --analyzer-input stacks=./capture/stacks.json --format json
+cs validate CVE-2019-10744 -c project.yaml --format html --report-file review.html
+cs validate --package PyPI:Pillow --progress-events events.jsonl --report-file review.json
+```
+
+By default you get a summary. Use `--format md` for Markdown, `--format json`
+or `--json` for the version 4 report, or `--format html` for a browser view.
+`--report-file PATH` saves the report as JSON unless you also select a format.
+HTML chooses a timestamped file when the path is omitted. Use new paths for the
+report and the optional JSON Lines log selected with `--progress-events PATH`.
+
+The [validation guide](dependency-exploitability.md) covers
+[first-party evidence](dependency-exploitability.md#check-first-party-findings),
+[captures](dependency-exploitability.md#captured-stacks),
+[verdicts](dependency-exploitability.md#read-a-report) and
+[automation](dependency-exploitability.md#automate-checks).
+For saved occurrences, use [`validate --scan`](#host-side-validation-providers).
+For a caller-defined result, see [structured validation](#structured-validation-example).
+
 ## Validate and patch findings
 
 Hosts that manage their own model execution can use `codex-security validate --records`.
 This mode exchanges a review over JSON-RPC and checks the returned answer against a caller-provided schema.
 See [host-provided standalone validation](validate-records.md) for the protocol and execution requirements.
 
-To compare external evidence for a saved scan, use
-[`validate --scan`](#host-side-validation-providers). For standalone validation,
-`validate` sends a file or text to the configured model provider. Its review
-tools can read the checkout, with network access and web search disabled.
-The assessment uses source evidence and skips builds, tests, PoCs and application
-execution. Both `validate` and `patch` accept files or literal text in the
-current directory. Patching by saved finding or occurrence ID selects the
-original repository.
+Outside a Git checkout, ordinary finding text and files use the standalone
+source assessment. You can also request this assessment inside a checkout with
+`--output-schema PATH`. The assessment sends the supplied claim to the configured
+model provider. Its tools can read source with network access and web search
+disabled. It skips builds, tests, PoCs and application execution.
+Both `validate` and `patch` accept files or literal text in the current directory.
+Patching by saved finding or occurrence ID selects the original repository.
 
 For standalone validation, `--token-count`, `--token-limit`, `--token-offset`,
 `--full-output` and `--filter-output` apply to a result with the model text
@@ -3265,7 +3318,7 @@ special characters correctly. Absolute paths and paths starting with `~/`, `./`,
 also require an existing file. Use `text:/path is exposed` to pass path-shaped
 prose verbatim, or `text:text:example` for a finding that starts with `text:`.
 
-Context inputs are optional and can be combined:
+You can combine these optional context inputs when validating first-party findings.
 
 - `--context TEXT` adds inline security context or reviewer feedback.
 - `--context-file PATH` reads a single UTF-8 file.
@@ -3279,11 +3332,12 @@ prepared in a temporary directory for Codex to read during the assessment, then
 removed. Context is separate from findings and checked against source evidence;
 feedback alone does not dismiss a finding.
 
-By default, `validate` prints a readable assessment without JSON-schema checking.
-`--output-schema PATH` supplies the schema to Codex **before generation** using
-native structured output. The CLI also checks the completed JSON before writing
-stdout; it does not convert a prose assessment into JSON afterward. Invalid JSON
-or a schema mismatch fails with exit code 2 and no assessment on stdout.
+For a custom assessment, `--output-schema PATH` supplies the schema to Codex
+**before generation** using native structured output. Use it on finding text or
+files, separately from investigation options such as `--sources`,
+`--analyzer-input` and `--report-file`. The CLI also checks the completed JSON
+before writing stdout. Invalid JSON or a schema mismatch fails with exit code 2
+and no assessment on stdout.
 
 Save the output schema as UTF-8 without a byte-order mark so both the CLI and
 Codex can read it. Invalid UTF-8 in the context file or output schema stops
@@ -3295,10 +3349,11 @@ locally does not guarantee provider support. Keep the schema small and use it on
 when the caller needs structured results. It checks the result's shape, not whether
 the security conclusion is correct. Relative paths resolve from the current directory.
 
-Save the assessment by redirecting stdout:
-`codex-security validate findings.json > assessment.md`. For runtime proof, run a
-separate reproduction step. Missing facts are reported as proof gaps; a finding
-supported by source evidence does not require runtime reproduction.
+To save the built-in Markdown report, run
+`codex-security validate findings.json --format md --report-file assessment.md`.
+For runtime proof, run a separate reproduction step. The assessment records
+missing facts as proof gaps. Source evidence can support a finding without
+runtime reproduction.
 
 ### Structured validation example
 
@@ -3769,20 +3824,21 @@ namespaces do not need it. The legacy Landlock fallback is unsupported.
 See the [Docker guide](https://github.com/openai/codex-security/blob/main/docker/README.md)
 for deployment and source-build instructions.
 
-## Experimental dependency investigations
+## Experimental hosted dependency investigations
 
-Use `cs exploitability check` to investigate whether a CVE or suspected vulnerability applies to a dependency used by your checkout. Enable the experimental command with `CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1`.
+If your platform already runs an agent, it can drive a dependency investigation
+with `cs exploitability run`. Enable the hosted commands and give the agent
+the bundled instructions.
 
 ```sh
 export CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1
-cs exploitability check CVE-2019-10744 --format md --report-file review.md
+cs exploitability run skill
 ```
 
-To trace a particular path, add `--sources handle --sinks defaultsDeep`. Repeat either flag for more functions. Omit a flag to discover that end of the path.
-
-If your platform already runs an agent, give it the Markdown from `cs exploitability run skill`. The agent can drive the investigation with `cs exploitability run` without starting another model.
-
-The [dependency exploitability guide](dependency-exploitability.md) covers [source and sink selection](dependency-exploitability.md#trace-an-input-to-a-vulnerable-function), captured stacks, report verdicts and hosted agent integration.
+The [hosted investigation guide](dependency-exploitability.md#integrate-with-a-hosted-agent-platform)
+explains how your agent can record and assess evidence without starting another
+model. [`cs validate`](#validate-findings-cves-and-packages) works without this
+environment setting.
 
 ## Experimental container migration
 

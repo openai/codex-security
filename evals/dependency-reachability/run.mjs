@@ -86,10 +86,15 @@ for (const signal of ["SIGTERM", "SIGINT"]) {
 console.log("Results: " + out);
 
 async function runJson(repo, args, input) {
-  const result = await invokeCli(cli, repo, [...args, "--json"], {
-    input,
-    signal: abort.signal,
-  });
+  const result = await invokeCli(
+    cli,
+    repo,
+    ["exploitability", ...args, "--json"],
+    {
+      input,
+      signal: abort.signal,
+    },
+  );
   if (result.code !== 0)
     throw new Error(result.stderr || "CLI terminated: " + result.signal);
   return JSON.parse(result.stdout.toString("utf8"));
@@ -309,12 +314,10 @@ try {
       const reportFile = join(answerDir, "report.json");
       const subject =
         id === "mixed-package"
-          ? "npm:linkify-it"
-          : mixed
-            ? reviewedCve
-            : summaryCve;
+          ? ["--package", "npm:linkify-it"]
+          : [mixed ? reviewedCve : summaryCve];
       const config = join(answerDir, "project.json");
-      const args = ["check", subject, "--config", config];
+      const args = ["validate", ...subject, "--config", config];
       let transcript;
       if (!mixed) {
         await jsonFile(config, {
@@ -359,7 +362,7 @@ try {
         });
       } else await jsonFile(config, {});
       if (values.model) args.push("--model", values.model);
-      args.push("--json", "--report-file", reportFile);
+      args.push("--format", "json", "--report-file", reportFile);
       assert.equal(git(fixture.repo, "status", "--porcelain"), "");
       const result = {
         id,

@@ -2,6 +2,7 @@
 
 Start with the [deterministic triage checks](triage-finding/README.md#check-the-harness) or another suite's harness tests. They run locally without model calls. Model evaluations are opt-in and consume usage on the account you configure.
 
+- [First-party findings](first-party-findings/README.md) compares verdicts and token usage across two builds of `cs validate` on the same findings.
 - [Dependency reachability](dependency-reachability/README.md) grades CVE and package investigations against controlled builds and measured stack evidence.
 - [Package-to-application mapping](package-application-mapping/README.md) checks how the dependency investigator identifies applications that use a package.
 - [Triage finding](triage-finding/README.md) tests supported inputs, OSS calibration cases, and SastBench. It has its own package and lockfile.

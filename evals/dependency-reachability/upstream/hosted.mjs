@@ -19,10 +19,15 @@ export async function runHosted({
   await mkdir(directory, { mode: 0o700 });
   const state = join(directory, "run.sqlite");
   async function command(args, input) {
-    const result = await invokeCli(cli, directory, ["run", ...args], {
-      input,
-      signal,
-    });
+    const result = await invokeCli(
+      cli,
+      directory,
+      ["exploitability", "run", ...args],
+      {
+        input,
+        signal,
+      },
+    );
     if (result.code !== 0)
       throw Error(result.stderr || "Investigation command failed: " + args[0]);
     return result.stdout.toString("utf8");
