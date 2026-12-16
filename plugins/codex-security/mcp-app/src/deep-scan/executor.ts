@@ -1,3 +1,8 @@
+import {
+  WORKER_DRAFT_TOOL,
+  writerSettings,
+  unavailableWriterError,
+} from "./worker-writer.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
   type BigIntStats,
@@ -41,6 +46,7 @@ import { writePrivateFile } from "./artifacts.js";
 import { workerTokenUsage } from "./usage-receipt.js";
 import {
   classifyCodexWorkerError,
+  codexWorkerStartupError,
   codexWorkerTurnError,
   DeepScanNonRetryableError,
 } from "./errors.js";
@@ -97,6 +103,7 @@ interface CodexSdkWorkerRuntimeSettings {
   preflightProviderOverrides?: string[];
   nativeProfile?: string;
   profileMcpServerNames?: string[];
+  profileWriterSettings?: ReturnType<typeof writerSettings>;
   completeToolCatalog?: boolean;
   cyberAccessProgram?: CyberAccessProgram;
 }
@@ -173,9 +180,8 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
   }
 
   async run(request: CodexWorkerRequest): Promise<CodexWorkerResult> {
-    const { threadId, turnId, usage, diagnostics } =
-      await this.runTurn(request);
-    return { threadId, turnId, usage, ...(diagnostics && { diagnostics }) };
+    const { finalResponse: _, ...result } = await this.runTurn(request);
+    return result;
   }
 
   async compareFindings(
@@ -465,9 +471,19 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         // Explicit per-scan feature settings remain authoritative.
         configOverrides.push("features.api_key_cyber_access_programs=true");
       }
-      const { useOpenAiApiKey, mcpServerNames } =
+      const verifyExecutable = () =>
+        verifyBoundCodexExecutable(executable, request.signal);
+      const artifactServer =
+        discovery && this.compactArtifactServer(discovery, includePathsFile);
+      const { useOpenAiApiKey, mcpServerNames, writerUnavailable } =
         await preflightDeepScanWorkerPermissionProfile({
           ...preflightOptions,
+          artifactWriter: artifactServer && {
+            registration: artifactServer.cs_artifacts,
+            profileSettings: runtimeSettings.profileWriterSettings,
+            model: this.modelSettings.model,
+            verifyExecutable,
+          },
           expectedProfile: workerProfile,
           allowOpenAiApiKeyFallback: Boolean(
             openAiApiKey && !codexApiKey && !runtimeSettings.hasProviderEnvKey,
@@ -484,12 +500,23 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
             "codex-security": inheritedServers.has("codex-security")
               ? { enabled: false }
               : { command: "node", enabled: false },
-            ...this.compactArtifactServer(discovery, includePathsFile),
+            ...artifactServer,
           }
         : Object.fromEntries(
             [...inheritedServers].map((name) => [name, { enabled: false }]),
           );
       configOverrides.push(...profileConfigOverrides({ mcp_servers: servers }));
+      if (artifactServer && writerUnavailable) {
+        const error = await unavailableWriterError(
+          writerUnavailable,
+          artifactServer.cs_artifacts,
+          { ...preflightOptions, verifyExecutable },
+          runtimeSettings.nativeProfile,
+        );
+        discovery?.onNonRetryableError?.(error);
+        request.signal.throwIfAborted();
+        throw error;
+      }
       const prompt =
         request.kind === "compare"
           ? request.prompt
@@ -554,12 +581,25 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
             parentProgram ?? runtimeSettings.cyberAccessProgram,
         });
         const diagnostics: CodexWorkerDiagnostic[] = [];
+        let draftCall: CodexWorkerResult["draftCall"] = artifactServer
+          ? "unobserved"
+          : undefined;
         let turnId: string | undefined;
         const turn = await readCodexSessionTurn({
           thread,
           events,
           stopOnCompletion: true,
           onEvent: async (event) => {
+            if (
+              artifactServer &&
+              (event.type === "item.started" ||
+                event.type === "item.completed") &&
+              event.item.type === "mcp_tool_call" &&
+              event.item.server === "cs_artifacts" &&
+              event.item.tool === WORKER_DRAFT_TOOL
+            ) {
+              draftCall = event.item.status;
+            }
             if (
               (event.type === "turn.started" ||
                 event.type === "turn.completed") &&
@@ -622,11 +662,20 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         }
         return {
           finalResponse: turn.finalResponse,
+          ...(draftCall && { draftCall }),
           threadId: turn.threadId ?? thread.id ?? undefined,
-          ...(turnId === undefined ? {} : { turnId }),
+          turnId,
           usage: readUsage(turn.usage),
-          ...(diagnostics.length > 0 ? { diagnostics } : {}),
+          ...(diagnostics.length > 0 && { diagnostics }),
         };
+      } catch (error) {
+        if (
+          process.platform === "win32" &&
+          !thread.id &&
+          !request.signal.aborted
+        )
+          throw codexWorkerStartupError(error);
+        throw error;
       } finally {
         request.signal.removeEventListener("abort", forwardAbort);
       }
@@ -648,7 +697,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
     includePathsFile?: string,
   ) {
     const scan = this.modelSettings.artifactContext;
-    if (!scan) return {};
+    if (!scan) return;
 
     const assigned = request.artifactContext;
     if (!assigned) {
@@ -1093,6 +1142,7 @@ export async function workerRuntimeSettings(
     settings.completeToolCatalog =
       isRecord(nativeProfileConfig.features) &&
       nativeProfileConfig.features.incremental_tools === false;
+    settings.profileWriterSettings = writerSettings(nativeProfileConfig);
     if (isRecord(nativeProfileConfig.mcp_servers)) {
       settings.profileMcpServerNames = Object.keys(
         nativeProfileConfig.mcp_servers,
