@@ -139,14 +139,27 @@ test("a refinement cannot count the previous candidate as an existing fix", asyn
 
 test("a resumed already_fixed round requires every solver's evidence and no competing patch", async () => {
   const f = await fixture(2);
+  const second = {
+    summary: "The limit is already checked.",
+    checks: [{ command: "test-parser", result: "Passed" }],
+    limitations: ["Tested locally."],
+    verifiedCalls: 2,
+  };
   f.backend.solve = async () => {
-    f.calls.solves++;
-    return { already_fixed: existingFix };
+    return { already_fixed: ++f.calls.solves === 1 ? existingFix : second };
   };
   const result = await f.run();
-  expect(result.status).toBe("already_fixed");
+  expect(result).toMatchObject({
+    status: "already_fixed",
+    report: {
+      summary: existingFix.summary,
+      checks: [...existingFix.checks, ...second.checks],
+      limitations: second.limitations,
+    },
+  });
   const state = await f.read();
   const attempt = state.rounds[0]!.attempts![1]!;
+  expect(attempt.already_fixed).toEqual(second);
   delete attempt.already_fixed;
   await f.write(state);
   await expect(f.run()).rejects.toThrow(/checkpoint/);
@@ -154,7 +167,7 @@ test("a resumed already_fixed round requires every solver's evidence and no comp
   await f.write(state);
   expect(await f.run()).toEqual(result);
   expect(f.calls).toEqual({ solves: 3, reviews: 0, judges: 0 });
-  attempt.already_fixed = existingFix;
+  attempt.already_fixed = second;
   attempt.candidate = proposal("conflicting patch");
   await f.write(state);
   await expect(f.run()).rejects.toThrow(/checkpoint/);

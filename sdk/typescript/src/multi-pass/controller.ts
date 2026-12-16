@@ -152,7 +152,8 @@ function bestResult(rounds: RoundRecord[]): MultiPassPatchResult {
       status: "already_fixed",
       rounds: 1,
       report: {
-        summary: [...new Set(reports.map((r) => r.summary))].join("\n\n"),
+        // Keep one explanation in slot order and all evidence in the checkpoint.
+        summary: reports[0]!.summary,
         checks: reports.flatMap((r) => r.checks),
         limitations: [...new Set(reports.flatMap((r) => r.limitations))],
       },
