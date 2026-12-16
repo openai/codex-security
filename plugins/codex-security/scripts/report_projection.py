@@ -556,10 +556,11 @@ def _lead_review_rows(scan: dict[str, Any]) -> Iterator[str]:
                 "| Coverage | No dependency versions identified. "
                 "Check installed packages and supported lockfiles. |"
             )
-    if isinstance(counts.get("inconclusive"), int) and counts["inconclusive"]:
+    inconclusive = counts.get("inconclusive")
+    if isinstance(inconclusive, int) and inconclusive:
         example = counts.get("inconclusiveExample")
         detail = f" ({_cell(example)})" if example else ""
-        yield f"| Inconclusive version comparisons | {counts['inconclusive']}{detail} |"
+        yield f"| Inconclusive version comparisons | {inconclusive}{detail} |"
 
 
 def lead_citations(finding: dict[str, Any]) -> Iterator[dict[str, Any]]:
@@ -567,7 +568,9 @@ def lead_citations(finding: dict[str, Any]) -> Iterator[dict[str, Any]]:
     if not isinstance(provenance, dict):
         return
     supporting = provenance.get("corroboratingLeads")
-    for lead in chain([provenance.get("lead")], supporting if isinstance(supporting, list) else []):
+    if not isinstance(supporting, list):
+        supporting = []
+    for lead in chain([provenance.get("lead")], supporting):
         if (
             isinstance(lead, dict)
             and isinstance(lead.get("report"), str)

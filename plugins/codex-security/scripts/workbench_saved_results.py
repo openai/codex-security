@@ -983,15 +983,13 @@ def save_scan_artifact(db: Any, connection: Any, args: Any) -> dict[str, Any]:
     return {"scanId": scan_id, "path": str(scan_dir / output)}
 
 
-def _append_coverage(scan_dir: Path, scan_id: str) -> dict[str, Any] | None:
+def _matching_checkpoint_coverage(scan_dir: Path, scan_id: str) -> dict[str, Any] | None:
+    """Return coverage only when appending findings would preserve all saved work."""
     manifest, current = _read_saved_parent_result(scan_dir, scan_id)
-    coverage = current["reviewState"]
-    # A writer can stop after saving a checkpoint, before advancing the head or
-    # replacing the canonical files. A new publication would hide that work.
-    # Leave frozen recovery sources and newer observations to normal completion.
     scan = manifest["scan"]
     if scan.get("preservedSources"):
         return None
+    # A writer can stop after saving a checkpoint but before publishing it.
     files = ["findings.json", "scan-manifest.json"]
     if uses_legacy_review(scan):
         files.append("coverage.json")
@@ -1003,11 +1001,11 @@ def _append_coverage(scan_dir: Path, scan_id: str) -> dict[str, Any] | None:
         if observed > published:
             return None
     if not os.path.lexists(scan_dir / "checkpoint-head.json"):
-        return coverage
+        return current["reviewState"]
     head, _, _ = _read_saved_result(scan_dir, "checkpoint-head.json", scan_id)
     saved, _, _ = _read_saved_result(scan_dir, f"checkpoints/{head['checkpoint']}", scan_id)
     # The inline review omits recovery metadata such as the inventory strategy.
-    original = {**coverage, **saved["reviewState"]}
+    original = {**current["reviewState"], **saved["reviewState"]}
     for draft in (current, saved):
         draft["reviewState"] = checkpoint_review_state(draft["reviewState"])
     return original if saved == current else None
@@ -1051,7 +1049,7 @@ def write_scan_draft(db: Any, connection: Any, args: Any) -> dict[str, Any]:
             draft.get("reviewState", draft.get("coverage")),
         )
         if draft.get("requireMatchingCheckpoint"):
-            original = _append_coverage(scan_dir, scan_id)
+            original = _matching_checkpoint_coverage(scan_dir, scan_id)
             if original is None:
                 return {"scanId": scan_id, "status": "checkpoint_conflict"}
             coverage = {**original, **coverage}

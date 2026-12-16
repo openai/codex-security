@@ -53,13 +53,6 @@ async function standardDraft(
     scanRegistrationArguments(repo, scanDir, "standard", scope ? [scope] : []),
   );
   const scanId = String(registration["scanId"]);
-  const options = {
-    scanDir,
-    scanId,
-    workbench,
-    customValidation,
-    warn: mock(),
-  };
   const example = await readJson<FindingsDocument>(
     join(PLUGIN_ROOT, "examples/completed-scan/findings.json"),
   );
@@ -110,7 +103,11 @@ async function standardDraft(
     remediation: "Enforce a size limit",
   };
   return {
-    ...options,
+    scanDir,
+    scanId,
+    workbench,
+    customValidation,
+    warn: mock(),
     finding,
     standard,
     reviewState,
@@ -134,11 +131,43 @@ test("alert review appends distinct findings to Standard and seals both together
     ...finding,
     identity: { ...finding.identity, instance: "second-archive" },
   };
+  const caller = { path: "src/import.js", startLine: 8 };
+  const implementation = {
+    version: "1.0.0",
+    path: "node_modules/archive/index.js",
+  };
+  const citation = {
+    report: "report.sarif",
+    run: 0,
+    result: 0,
+    ruleId: "CVE-2099-1234",
+    package: "npm:archive",
+    versions: [implementation.version],
+    implementations: [implementation],
+  };
+  const second = { ...citation, result: 1, ruleId: "CVE-2099-1235" };
   const lead = {
     ...finding,
     title: "A second archive entry point",
-    locations: [{ path: "src/import.py", startLine: 8 }],
-    provenance: { source: "local_plugin", lead: { ruleId: "OTHER" } },
+    locations: [caller],
+    codeEvidence: [
+      {
+        ...caller,
+        id: "caller",
+        label: "Import",
+        code: "archive.extract(entry)",
+        explanation: "Passes the uploaded entry.",
+      },
+      {
+        path: implementation.path,
+        startLine: 2,
+        id: "write",
+        label: "Extraction",
+        code: "write(entry.name)",
+        explanation: "Uses the supplied path directly.",
+      },
+    ],
+    provenance: { source: "local_plugin", lead: citation },
   };
   const compare = mock(async (prompt: string) => {
     expect(prompt).toContain(repeated.title);
@@ -156,6 +185,7 @@ test("alert review appends distinct findings to Standard and seals both together
         sibling,
         lead,
         lead,
+        { ...lead, provenance: { source: "local_plugin", lead: second } },
       ],
       compare,
     ),
@@ -175,6 +205,9 @@ test("alert review appends distinct findings to Standard and seals both together
       identity: { ...finding.identity, instance: expect.any(String) },
       provenance: {
         ...lead.provenance,
+        corroboratingLeads: [
+          { ...second, locations: [caller], codeEvidence: lead.codeEvidence },
+        ],
         preservedIdentity: finding.identity,
         originalSeverity: lead.severity,
       },

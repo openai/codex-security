@@ -181,9 +181,10 @@ async function readDraft({ scanDir, signal }: LeadDraft) {
   }
   const manifest = await read("scan-manifest.json");
   const { scan } = manifest;
-  const sealed =
-    scan.artifacts != null &&
-    (!Array.isArray(scan.artifacts) || scan.artifacts.length > 0);
+  const { artifacts } = scan;
+  const sealed = Array.isArray(artifacts)
+    ? artifacts.length > 0
+    : artifacts != null;
   if (
     scan.complete === false ||
     (scan.status && scan.status !== "completed") ||
@@ -317,12 +318,12 @@ export async function appendLeadFindings(
   for (const [key, reviews] of groups) {
     const first = reviews[0]!;
     const exact = originals.get(key);
-    const targets = exact ? [exact] : (citationTargets.get(first) ?? []);
-    if (!targets.length) {
+    const targets = exact ? [exact] : citationTargets.get(first);
+    if (!targets) {
       const addition = identifySite(first);
       additions.push(addition);
-      if (reviews.length === 1) continue;
-      targets.push(addition);
+      if (reviews.length > 1) corroborate(addition, reviews.slice(1));
+      continue;
     }
     for (const target of targets) {
       const assessments = reviewsByFinding.get(target) ?? [];

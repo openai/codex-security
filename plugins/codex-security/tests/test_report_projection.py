@@ -50,34 +50,22 @@ def canonical_documents() -> tuple[dict[str, object], dict[str, object], dict[st
     return manifest, findings, coverage
 
 
-def test_empty_inventory_is_visible_in_a_scan_without_findings():
+def dependency_report(status, **counts):
     manifest, findings, coverage = canonical_documents()
     findings["findings"] = []
-    manifest["scan"]["extensions"] = {
-        "leadReview": {
-            "status": "skipped",
-            "dependencies": {"installed": 0, "matched": 0, "resolved": 0},
-        }
-    }
-    report = PROJECTION.build_report_markdown(manifest, findings, coverage)
+    manifest["scan"]["extensions"] = {"leadReview": {"status": status, "dependencies": counts}}
+    return PROJECTION.build_report_markdown(manifest, findings, coverage)
+
+
+def test_empty_inventory_is_visible_in_a_scan_without_findings():
+    report = dependency_report("skipped", installed=0, matched=0, resolved=0)
     assert "skipped" in report and "0 installed" in report and "lockfile" in report
 
 
 def test_lockfile_matches_distinguish_external_metadata_from_readable_source():
-    manifest, findings, coverage = canonical_documents()
-    manifest["scan"]["extensions"] = {
-        "leadReview": {
-            "status": "completed",
-            "dependencies": {
-                "installed": 0,
-                "locked": 8,
-                "matched": 4,
-                "external": 3,
-                "resolved": 2,
-            },
-        }
-    }
-    report = PROJECTION.build_report_markdown(manifest, findings, coverage)
+    report = dependency_report(
+        "completed", installed=0, locked=8, matched=4, external=3, resolved=2
+    )
     assert "8 from lockfiles only" in report
     assert "3 with matching external metadata" in report
     assert "4 matched, 2 with local source" in report

@@ -225,7 +225,8 @@ def _indexed_findings(
             {generation_sql("scans")} AS repository_generation,
             scans.updated_at,
             CASE WHEN json_valid({recipe}) THEN
-                CASE WHEN json_array_length({recipe}, '$.leadSources') AND json_valid(occurrences.details_json)
+                CASE WHEN json_array_length({recipe}, '$.leadSources')
+                          AND json_valid(occurrences.details_json)
                     THEN json_type(occurrences.details_json, '$.provenance.lead') = 'object'
                 END
             END AS is_lead,
@@ -242,14 +243,13 @@ def _indexed_findings(
     ):
         rows[row["occurrence_id"]] = row
 
-    # A legacy sibling can reuse a finding ID, as can a Standard reviewer
-    # who picks up the other caller on a later scan. Separate those IDs by
-    # site before joining explicit matches. Ordinary Standard IDs can move.
+    # Lead and Standard findings can reuse an ID for different callers. Split
+    # those IDs by site before applying explicit matches. Other IDs can move.
     identities_by_id = {
         oid: (repository_group(row), row["finding_id"]) for oid, row in rows.items()
     }
     site_sensitive = {identities_by_id[oid] for oid, row in rows.items() if row["is_lead"]}
-    links = list(matches)
+    links = matches.fetchall()
     for before, after in links:
         if rows[before]["is_lead"] or rows[after]["is_lead"]:
             site_sensitive.update((identities_by_id[before], identities_by_id[after]))
@@ -263,13 +263,15 @@ def _indexed_findings(
         )
     )
 
-    def key(oid: str):
+    def finding_key(oid: str):
         return identities_by_id[oid], sites.get(oid)
 
-    aliases = scan_history._finding_aliases((key(before), key(after)) for before, after in links)
+    aliases = scan_history._finding_aliases(
+        (finding_key(before), finding_key(after)) for before, after in links
+    )
     grouped: dict[tuple, list[sqlite3.Row]] = {}
     for oid, row in rows.items():
-        identity = key(oid)
+        identity = finding_key(oid)
         grouped.setdefault(aliases.get(identity, identity), []).append(row)
 
     # When a match group spans current targets, keep decisions within each verified

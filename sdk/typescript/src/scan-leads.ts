@@ -65,25 +65,23 @@ export async function prepareScanLeads(
   repository: string,
   hosted = false,
 ) {
-  if (
-    !LeadSettingsSchema.shape.dependencySources.safeParse(directories).success
-  )
+  const schema = LeadSettingsSchema.shape;
+  const dependencies = leadSources?.includes("dependencies");
+  if (!schema.dependencySources.safeParse(directories).success)
     throw new ConfigurationError(
       "Expected a list of dependency source directories.",
     );
-  if (directories.length && !leadSources?.includes("dependencies"))
+  if (directories.length && !dependencies)
     throw new ConfigurationError(
       "--dependency-source requires --include-dependencies or dependencies in scan.inputs.",
     );
   if (onLeadResolutionFailure !== undefined) {
-    if (!leadSources?.includes("dependencies"))
+    if (!dependencies)
       throw new ConfigurationError(
         "--on-lead-resolution-failure requires --include-dependencies or dependencies in scan.inputs.",
       );
     if (
-      !LeadSettingsSchema.shape.onLeadResolutionFailure.safeParse(
-        onLeadResolutionFailure,
-      ).success
+      !schema.onLeadResolutionFailure.safeParse(onLeadResolutionFailure).success
     )
       throw new ConfigurationError(
         "--on-lead-resolution-failure must be fail or warn.",
@@ -98,7 +96,7 @@ export async function prepareScanLeads(
   }
   if (mode !== "standard" || hosted)
     throw new ConfigurationError("Lead review requires a local Standard scan.");
-  if (!LeadSettingsSchema.shape.leadWorkers.safeParse(leadWorkers).success)
+  if (!schema.leadWorkers.safeParse(leadWorkers).success)
     throw new ConfigurationError(
       "The reviewer count must be a positive integer, including the coordinator.",
     );
@@ -124,7 +122,7 @@ export async function prepareScanLeads(
 
   const settings = {
     leadWorkers: leadWorkers ?? DEFAULT_LEAD_WORKERS,
-    ...(sources.has("dependencies") && {
+    ...(dependencies && {
       onLeadResolutionFailure:
         onLeadResolutionFailure ?? DEFAULT_ON_LEAD_RESOLUTION_FAILURE,
     }),
@@ -226,8 +224,8 @@ function activeReport(bytes: Buffer) {
     if (report["version"] !== "2.1.0")
       throw new Error("Expected version 2.1.0.");
     let alerts = 0;
-    let filtered = false;
-    let linked: boolean | undefined;
+    // Only inspect links if an inactive result needs to be removed.
+    let inactive: "omit" | "placeholder" | undefined;
     const runs: LeadReport["runs"] = [];
     for (const value of array(report["runs"], "SARIF runs")) {
       const run = record(value, "SARIF run");
@@ -243,10 +241,11 @@ function activeReport(bytes: Buffer) {
         if (!activeResult(result)) {
           // A SARIF link in any run can point into a different run. Leave
           // inactive slots uncitable and strip their contents before staging.
-          linked ??= /sarif:\//iu.test(JSON.stringify(report));
-          if (linked)
+          inactive ??= /sarif:\//iu.test(JSON.stringify(report))
+            ? "placeholder"
+            : "omit";
+          if (inactive === "placeholder")
             active.push({ kind: "pass", message: { text: "Inactive" } });
-          filtered = true;
           continue;
         }
         // The reviewer sees filtered indexes. Preserve the input index as well.
@@ -255,12 +254,12 @@ function activeReport(bytes: Buffer) {
         alerts++;
       }
       runs.push(ids);
-      if (filtered) run["results"] = active;
+      if (inactive) run["results"] = active;
     }
     return {
       alerts,
       runs,
-      content: filtered ? Buffer.from(JSON.stringify(report)) : bytes,
+      content: inactive ? Buffer.from(JSON.stringify(report)) : bytes,
     };
   } catch (cause) {
     throw new ConfigurationError(

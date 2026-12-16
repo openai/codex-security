@@ -160,32 +160,25 @@ test("lead reviewer can correct invalid submissions and cite original filtered a
       const call = toolServer(overrides)!;
       const submit = (...findings: unknown[]) =>
         call("submit_lead_findings", { findings });
-      for (const row of [
-        { ...first, run: 0 },
-        { ...first, result: 1 },
-        { ...first, ruleId: "invented" },
-        { ...first, finding: { ...finding, codeEvidence: [] } },
-        {
-          ...first,
-          finding: { ...finding, validation: { disposition: "deferred" } },
-        },
-        { ...first, finding: { ...finding, identity: undefined } },
-        {
-          ...first,
-          finding: { ...finding, identity: { anchor: "not a slug" } },
-        },
-        { ...first, finding: { ...finding, findingId: "forged" } },
-        { ...first, finding: { ...finding, provenance: { source: "forged" } } },
-        { ...first, finding: { ...finding, ruleId: ruleId.toLowerCase() } },
-        {
-          ...first,
-          finding: {
-            ...finding,
-            locations: [{ path: "../other", startLine: 1 }],
-          },
-        },
+      for (const citation of [
+        { run: 0 },
+        { result: 1 },
+        { ruleId: "invented" },
       ])
-        await expect(submit(row)).rejects.toThrow();
+        await expect(submit({ ...first, ...citation })).rejects.toThrow();
+      for (const invalid of [
+        { codeEvidence: [] },
+        { validation: { disposition: "deferred" } },
+        { identity: undefined },
+        { identity: { anchor: "not a slug" } },
+        { findingId: "forged" },
+        { provenance: { source: "forged" } },
+        { ruleId: ruleId.toLowerCase() },
+        { locations: [{ path: "../other", startLine: 1 }] },
+      ])
+        await expect(
+          submit({ ...first, finding: { ...finding, ...invalid } }),
+        ).rejects.toThrow();
       await expect(
         submit(first, {
           ...first,
