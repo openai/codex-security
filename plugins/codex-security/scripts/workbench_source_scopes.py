@@ -471,7 +471,36 @@ def _require_scope(paths: Iterable[str], includes: Iterable[str], excludes: Iter
             raise SystemExit(f"Reviewed file is outside the registered scope: {path}")
 
 
-def _directory_receipts(scan: sqlite3.Row, target: Path, files: dict[str, str]) -> dict[str, str]:
+def _require_directory_scope(
+    target: Path, files: dict[str, str], includes: list[str], excludes: list[str]
+) -> None:
+    # Only verified snapshot names can supply a receipt. Check alternate scope
+    # spellings one component at a time so distinct case-sensitive names stay distinct.
+    children: dict[tuple[str, str], set[str]] = {}
+    for path in files:
+        parent = target
+        for name in PurePosixPath(path).parts:
+            key = (str(parent), normalized_path_component(name))
+            children.setdefault(key, set()).add(name)
+            parent /= name
+
+    def resolve(scope: str) -> str:
+        parent = target
+        for name in PurePosixPath(scope).parts:
+            names = children.get((str(parent), normalized_path_component(name)), ())
+            if name not in names:
+                selected = parent / name
+                alias = next((n for n in names if filesystem_alias(selected, parent / n)), None)
+                if alias is None:
+                    return scope
+                name = alias
+            parent /= name
+        return parent.relative_to(target).as_posix()
+
+    _require_scope(files, map(resolve, includes), map(resolve, excludes))
+
+
+def _verify_directory_snapshot(scan: sqlite3.Row, target: Path, files: dict[str, str]) -> None:
     digest = directory_content_digest(
         target, excluded=(Path(scan["scan_dir"]),), capture_file_digests=files
     )
@@ -484,7 +513,6 @@ def _directory_receipts(scan: sqlite3.Row, target: Path, files: dict[str, str]) 
             raise SystemExit(
                 f"Reviewed file is not a regular file in the registered snapshot: {path}"
             )
-    return files
 
 
 def review_file_digests(scan: sqlite3.Row, reviewed_files: list[str]) -> dict[str, str]:
@@ -510,8 +538,9 @@ def review_file_digests(scan: sqlite3.Row, reviewed_files: list[str]) -> dict[st
         exclusions = requested_exclude_paths(scan)
         with checked_scan_target(scan) as target:
             if scan["target_revision"] == "unversioned":
-                _require_scope(files, requested, exclusions)
-                return _directory_receipts(scan, target, files)
+                _verify_directory_snapshot(scan, target, files)
+                _require_directory_scope(target, files, requested, exclusions)
+                return files
             context = (
                 load_source_scopes(scan, target, requested) if scan["source_scopes_json"] else None
             )

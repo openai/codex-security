@@ -88,9 +88,11 @@ def test_reviewed_file_must_match_the_registered_blob_and_scope(tmp_path: Path, 
 
 
 @pytest.mark.cross_platform
-def test_exclusions_follow_filesystem_aliases_only(tmp_path: Path, review) -> None:
+@pytest.mark.parametrize("git", [True, False], ids=["git", "directory"])
+def test_exclusions_follow_filesystem_aliases_only(tmp_path: Path, review, git: bool) -> None:
     repo = tmp_path / "repo"
-    initialize_git_repository(repo)
+    if git:
+        initialize_git_repository(repo)
     selected = repo / "src" / "Private" / "main.py"
     selected.parent.mkdir(parents=True)
     selected.write_bytes(b"pass")
@@ -99,7 +101,8 @@ def test_exclusions_follow_filesystem_aliases_only(tmp_path: Path, review) -> No
     if not alias:
         excluded.mkdir()
         (excluded / "main.py").write_bytes(b"other")
-    commit_files(repo)
+    if git:
+        commit_files(repo)
     scan = registered_scan(tmp_path, repo, "src/private")
     path = "src/Private/main.py"
     if alias:
