@@ -115,21 +115,21 @@ export function createBackend(
             try {
               const patch = await capturePatch();
               if (outcome === "already_fixed") {
+                if (pr_desc_md !== null || patch)
+                  throw new CodexSecurityError(
+                    "An already_fixed report requires an unchanged checkout and a null PR description.",
+                  );
                 const evidence = alreadyFixedSchema.safeParse({
                   ...report,
                   verifiedCalls,
                 });
-                if (pr_desc_md !== null)
-                  problem =
-                    "An already_fixed report must have a null PR description.";
-                else if (patch)
-                  problem =
-                    "An already_fixed report requires an unchanged checkout.";
-                else if (!evidence.success)
-                  problem =
-                    "Inspect the base with a successful command and report the existing fix, check and observed result.";
-                else return { already_fixed: evidence.data };
-              } else if (patch.trim()) {
+                if (!evidence.success)
+                  throw new CodexSecurityError(
+                    "An already_fixed report requires a successful command, an explanation and observed results.",
+                  );
+                return { already_fixed: evidence.data };
+              }
+              if (patch.trim()) {
                 if (!pr_desc_md)
                   problem =
                     "Return a nonempty Markdown PR description in pr_desc_md for this patch.";
@@ -141,7 +141,12 @@ export function createBackend(
                   };
               }
             } catch (error) {
-              if (!(error instanceof CandidateExportError)) throw error;
+              // The correction turn only repairs an invalid patch deliverable.
+              if (
+                outcome === "already_fixed" ||
+                !(error instanceof CandidateExportError)
+              )
+                throw error;
               problem = error.message;
             }
             if (correction)

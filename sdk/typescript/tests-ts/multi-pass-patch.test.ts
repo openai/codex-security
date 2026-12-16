@@ -396,6 +396,17 @@ function existingFixRun(codex: Run): Run {
   };
 }
 
+test("turning off existing-fix judgments starts a fresh patch run", async () => {
+  const f = await fixture();
+  const enabled = await f.cli(checkExisting, {
+    runCodex: existingFixRun(f.codex),
+  });
+  expect(enabled.result.patches[0].status).toBe("already_fixed");
+  const disabled = await f.cli([finding, "--candidates", "1"]);
+  expect(disabled.result.patches[0].status).toBe("accepted");
+  expect(f.turns[2]).not.toContain("already_fixed");
+});
+
 test("unanimous solver evidence still requires an independent inspection of the base on resume", async () => {
   const f = await fixture();
   const run = () => f.cli(checkExisting, { runCodex: existingFixRun(f.codex) });
@@ -506,8 +517,8 @@ test.each(["edit", "missing check", "failed command"] as const)(
       },
     });
     expect(exitCode).toBe(2);
-    expect(result.error.message).toContain("after one correction");
-    expect(f.turns).toHaveLength(2);
+    expect(result.error.message).toContain("An already_fixed report requires");
+    expect(f.turns).toHaveLength(1);
     expect((await f.state()).status).toBe("running");
     expect(git(f.repository, "status", "--porcelain")).toBe("");
   },
