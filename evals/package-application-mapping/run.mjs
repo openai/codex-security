@@ -65,7 +65,7 @@ async function run(c) {
       config = join(scratch, "project.json");
     if (c.catalog) await jsonFile(catalog, c.catalog);
     await jsonFile(config, {
-      exploitability: {
+      validation: {
         scope: {
           instructions:
             "Identify the applications that launch the affected dependency's consuming code. Trace importers through shared libraries, distinguish CI and similarly named projects, and check actual launcher settings. When finished, query the graph by each matching source file path to record its mappings.",
@@ -98,15 +98,16 @@ async function run(c) {
     });
     const reportFile = join(scratch, "assessment.json");
     const args = [
-      "check",
+      "validate",
+      "--package",
       "npm:" + c.package,
-      "--vuln-description",
       "The label function in version 1.0.0 invokes conversion on its argument. Determine which configured applications invoke label and whether the caller controls its input.",
       "--config",
       config,
       "--report-file",
       reportFile,
-      "--json",
+      "--format",
+      "json",
     ];
     if (values.model) args.push("--model", values.model);
     const proc = await invokeCli(cli, repo, args, {

@@ -1,5 +1,5 @@
 import { iterateRows } from "./sqlite-rows";
-import { basename, join } from "node:path";
+import { basename, join, win32 } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
 import { isRecord } from "../record";
@@ -128,6 +128,19 @@ async function sessionCreatedAt(path: string, id: string) {
   throw new Error("Missing session header.");
 }
 
+function workerDirectory(path: string) {
+  if (process.platform !== "win32") return path;
+  const normalized = win32.normalize(path).toLowerCase();
+  const value = normalized.startsWith("\\\\?\\unc\\")
+    ? "\\\\" + normalized.slice(8)
+    : normalized.startsWith("\\\\?\\")
+      ? normalized.slice(4)
+      : normalized;
+  return value.endsWith("\\") && value !== win32.parse(value).root
+    ? value.slice(0, -1)
+    : value;
+}
+
 export async function discoverRollouts(
   path: string,
   { directories, roots, warnings }: UsageScan,
@@ -153,14 +166,22 @@ export async function discoverRollouts(
       if (!columns.includes("cwd") || !columns.includes("created_at"))
         warnings.add("worker_directories_unavailable");
       else {
+        let column = "cwd";
+        if (process.platform === "win32") {
+          db.function("worker_directory", { deterministic: true }, (value) =>
+            typeof value === "string" ? workerDirectory(value) : null,
+          );
+          // Older Node SQLite versions truncate text at embedded NULs.
+          column = "instr(cwd, char(0)) = 0 AND worker_directory(cwd)";
+        }
         const byDirectory = db.prepare(`
-          SELECT json_quote(id) AS id FROM threads WHERE cwd = ?
+          SELECT json_quote(id) AS id FROM threads WHERE ${column} = ?
             AND created_at >= ? AND created_at <= ? ORDER BY id
         `);
         for (const cwd of [...directories.keys()].sort(compareCodePoints)) {
           if (directories.get(cwd)) unmatched.add(cwd);
           for (const row of byDirectory.all(
-            cwd,
+            workerDirectory(cwd),
             started / 1_000_000n,
             ended / 1_000_000n,
           ))

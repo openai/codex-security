@@ -18,7 +18,15 @@ import type {
   DependencyCoordinatorRecovery,
   DependencyCoordinatorEvents,
 } from "./exploitability/analyzers/repository/coordinator.js";
-import type { DependencyAgentRequest } from "./exploitability/cli.js";
+import type {
+  DependencyAgentRequest,
+  DependencyCliContext,
+} from "./exploitability/cli.js";
+import { investigationOptions } from "./exploitability/options.js";
+import {
+  cveIdSchema,
+  parseDependencyPackage,
+} from "./exploitability/package.js";
 import { investigationSkill } from "./exploitability/instructions.js";
 import {
   preflightConfigOverrides,
@@ -483,8 +491,10 @@ import {
   abortable,
   DiffTarget,
   resolveRepositoryPath,
+  enclosingGitWorktreeRoot,
   enclosingGitWorktreeRoots,
   gitMarkerRoot,
+  gitOutput,
   normalizeRepository,
   trustedGitCommand,
   type ScanTarget,
@@ -510,6 +520,7 @@ import {
 
 import {
   readProjectConfig,
+  projectValidation,
   resolveScanSettings,
   projectScopeTarget,
   configurationSources,
@@ -518,6 +529,7 @@ import {
   type ConfigurationSource,
   type ScopeProvenanceKey,
   type ProjectConfigProvenance,
+  type ProjectConfigSource,
 } from "./project-config.js";
 import type { ProjectScope } from "./project-config-schema.js";
 import {
@@ -539,6 +551,7 @@ import {
 } from "./validation-provider.js";
 import { resolveConfigPath, type AbsolutePath } from "./config-path.js";
 import { deepScanOptions, resolveDeepScanConfig } from "./deep-config.js";
+import type { LeadRequest } from "./dependency-leads.js";
 import { SCAN_MODES } from "./scan-modes.js";
 import {
   DEEP_SCAN_SETTINGS,
@@ -589,6 +602,8 @@ const SKILL_CONFIG_OPTIONS = MODEL_OPTIONS.extend({
   codex: repeatedValue("--codex").describe(SKILL_CODEX_OVERRIDE_DESCRIPTION),
 });
 type SkillConfiguration = z.infer<typeof SKILL_CONFIG_OPTIONS>;
+const VALIDATION_INPUT_EXAMPLES =
+  'Use cs validate CVE-2019-10744 or cs validate --package npm:lodash "Untrusted input reaches defaultsDeep".';
 const CODEX_OVERRIDE_DESCRIPTION = `Override a Codex setting with TOML KEY=VALUE; repeat for more settings, e.g. --codex "model_reasoning_effort='high'". Prefer --effort for reasoning effort.`;
 const RUNTIME_OPTION_SCHEMAS = runtimeOptions(optionValue);
 
@@ -1682,6 +1697,7 @@ interface CliDependencies {
   linearClient?: LinearClientFactory;
   importGitHubAlerts?: typeof importGitHubCodeScanningAlerts;
   importGitHubAdvisories?: typeof importGitHubAdvisories;
+  requestLeadData?: LeadRequest;
   hostedScannerFetch?: HostedScannerHttpOptions["fetch"];
   importScan?: typeof importScan;
   readSavedFindings?: typeof readSavedFindings;
@@ -2122,17 +2138,20 @@ async function runCodexSkillProcess(
       // Load just the selected provider in a private home, keeping inherited
       // headers and credentials out of the process arguments.
       const validationProvider =
-        output.command === "validate" &&
         typeof provider === "string" &&
         providerConfiguration !== undefined &&
-        (authentication.method === "command" ||
-          asRecord(ambientConfig["model_providers"])?.[provider] !== undefined);
+        (output.investigationServers !== undefined ||
+          (output.command === "validate" &&
+            (authentication.method === "command" ||
+              asRecord(ambientConfig["model_providers"])?.[provider] !==
+                undefined)));
       let credentialConfig: JsonObject | undefined;
       let selected = resolved.environment;
-      args = [
-        ...args,
-        ...resolved.configOverrides.flatMap((value) => ["--config", value]),
-      ];
+      if (output.investigationServers === undefined)
+        args = [
+          ...args,
+          ...resolved.configOverrides.flatMap((value) => ["--config", value]),
+        ];
       const stored =
         authentication.method === "stored_credentials" && requiresOpenAiAuth;
       const isolated =
@@ -2288,8 +2307,12 @@ async function runCodexSkillProcess(
           "--disable",
           "plugins",
         ];
-      } else if (isolatedHome) {
-        credentialConfig = ambientConfig;
+      }
+      if (
+        isolatedHome &&
+        (!validationProvider || output.investigationServers !== undefined)
+      ) {
+        if (!validationProvider) credentialConfig = ambientConfig;
         args = [
           ...args,
           "--config",
@@ -2307,6 +2330,7 @@ async function runCodexSkillProcess(
           )}`,
         ];
       } else if (
+        !validationProvider &&
         output.command === "validate" &&
         !output.modelProvider &&
         typeof provider === "string"
@@ -2337,7 +2361,12 @@ async function runCodexSkillProcess(
         await releaseCredentialHome?.();
       adapter = await startXaiAdapter(resolved.config, selected, provider);
       if (adapter) {
-        const routed = mergeCodexOverrides(resolved.overrides, adapter.config);
+        // Investigations already loaded provider settings from the private
+        // home. Only the adapter's loopback URL belongs on the command line.
+        const routed =
+          output.investigationServers !== undefined
+            ? adapter.config
+            : mergeCodexOverrides(resolved.overrides, adapter.config);
         const overrides = await preflightConfigOverrides({
           features: adapter.config.features,
         });
@@ -2920,6 +2949,14 @@ export async function main(
   ): format is "json" | "jsonl" | "toon" | "yaml" =>
     fullOutput &&
     (isJsonFormat(format) || format === "toon" || format === "yaml");
+  function recordValidationFailure(format: string) {
+    if (exitCode !== 0 && includeFailureResults(format))
+      failedResultOutput = {
+        format,
+        code: "VALIDATION_FAILED",
+        message: `Validation exited with status ${exitCode}.`,
+      };
+  }
   const finishScan = (
     outcome: ScanOutcome,
     format: string,
@@ -3370,6 +3407,55 @@ export async function main(
       }
     },
   });
+
+  const dependency = Cli.create("dependency", {
+    description: "Check dependencies against security advisories.",
+  }).command("alerts", {
+    description: "Write dependency version matches against OSV as SARIF 2.1.0.",
+    hint: "Reads installed package metadata and lockfiles without running a model. Review matches to assess reachability.",
+    examples: [{ args: { repository: "." } }],
+    destructive: false,
+    format: "json",
+    args: z.object({
+      repository: optionalArgument.describe(
+        "Repository directory (default: current directory).",
+      ),
+    }),
+    options: z.object({}),
+    output: z.record(z.string(), z.unknown()),
+    async run({ args }) {
+      const controller = new AbortController();
+      const remove = listenForAbort(dependencies, controller);
+      try {
+        const repository = await normalizeRepository(
+          resolveRepositoryPath(
+            args.repository ?? ".",
+            dependencies.currentDirectory(),
+          ),
+          controller.signal,
+        );
+        const { exportDependencyAlerts } =
+          await import("./dependency-tools.js");
+        return await exportDependencyAlerts(
+          repository,
+          controller.signal,
+          (warning) =>
+            writeOptionalDiagnostic(
+              errorOutput,
+              `codex-security: ${diagnosticValue(warning)}\n`,
+            ),
+          dependencies.requestLeadData,
+        );
+      } catch (error) {
+        exitCode = interruptedExitCode(controller.signal) ?? 2;
+        errorOutput.write(`codex-security: ${diagnosticValue(error)}\n`);
+        throw error;
+      } finally {
+        remove();
+      }
+    },
+  });
+
   const scanHistory = Cli.create("scans", {
     description: "Review saved scans (default: list).",
   })
@@ -5700,6 +5786,7 @@ export async function main(
       },
     })
     .command(scanHistory)
+    .command(dependency)
     .command("policy", {
       description: "Draft SECURITY.md for review.",
       destructive: true,
@@ -7463,20 +7550,34 @@ export async function main(
           failCommand(error);
         }
       },
-    })
-    .command("validate", {
+    });
+
+  const hostedSessions =
+    environmentEntry(
+      dependencies.environment,
+      "CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY",
+    ) === "1";
+  function createValidateCommand() {
+    return Cli.create("validate", {
       alias: { config: "c" },
       usage: [
         { suffix: "<findings...> [options]" },
+        { suffix: "CVE-ID [options]" },
+        { suffix: "--package ECOSYSTEM:NAME [DESCRIPTION] [options]" },
         { suffix: "--scan ID -c FILE [--provider NAME] [FINDING_ID...]" },
         { suffix: "--scan ID --history [FINDING_ID...]" },
         { suffix: "--records" },
+        ...(hostedSessions ? [{ suffix: "session <command> [options]" }] : []),
       ],
-      examples: [{ args: { findings: ["findings.json"] } }],
-      hint: "Review findings with codex-security export --scan ID --export-format json --output -. For Tenzai, pass -c FILE and occurrence IDs explicitly. Each new test is paid, actively tests the target and sends details that can include code or secrets. Continuum defaults to all open findings and sends the full validation method and summary with include_local_validation enabled, including any secrets. Use --records alone for host-provided reviews over JSON-RPC.",
-      output: jsonDocument.optional(),
+      examples: [
+        { args: { findings: ["findings.json"] } },
+        { args: { findings: ["CVE-2019-10744"] } },
+        { options: { package: "npm:lodash" } },
+      ],
+      hint: "Check findings.json, pass a CVE ID or use --package npm:example. Add one description to investigate a suspected package issue instead of looking up published advisories. Save a report with --format html or --report-file review.json. Review findings with codex-security export --scan ID --export-format json --output -. For Tenzai, pass -c FILE and occurrence IDs explicitly. Each new test is paid, actively tests the target and sends details that can include code or secrets. Continuum defaults to all open findings and sends the full validation method and summary with include_local_validation enabled, including any secrets. Use --records alone for host-provided reviews over JSON-RPC.",
+      output: z.union([jsonDocument, z.string()]).optional(),
       description:
-        "Assess candidate security findings using source evidence, or submit sealed findings to a validation provider.",
+        "Investigate findings, CVEs and packages, or validate saved findings with a provider.",
       destructive: true,
       args: z.object({
         findings: z
@@ -7489,6 +7590,10 @@ export async function main(
           ),
       }),
       options: z.object({
+        ...investigationOptions.shape,
+        package: optionalValue("--package").describe(
+          "Check a package such as npm:lodash against published advisories or one supplied description.",
+        ),
         config: PROJECT_CONFIG_OPTION,
         scan: optionalValue("--scan").describe(
           "Select a completed scan by ID or latest. Submissions use open findings.",
@@ -7502,7 +7607,7 @@ export async function main(
         records: optInFlag(
           "Run the versioned validation JSON-RPC protocol on stdin/stdout; use alone.",
         ),
-        auth: SKILL_AUTH_OPTION,
+        auth: SCAN_AUTH_OPTION,
         ...SKILL_CONFIG_OPTIONS.shape,
         context: optionalValue("--context").describe(
           "Add inline security context and reviewer feedback.",
@@ -7517,25 +7622,26 @@ export async function main(
           "Return JSON matching a Codex-supported JSON Schema file.",
         ),
       }),
-      async run({ options, format }) {
-        const validationResult = (data: Record<string, unknown>) => {
-          if (exitCode !== 0 && includeFailureResults(format))
-            failedResultOutput = {
-              format,
-              code: "VALIDATION_FAILED",
-              message: `Validation exited with status ${exitCode}.`,
-            };
-          return data;
-        };
+      async run({ options, format, formatExplicit }) {
         let knowledgeBase: PreparedKnowledgeBase | undefined;
         try {
           if (options.records)
             throw new CodexSecurityError("Use validate --records alone.");
+          const investigationFlags =
+            options.package ||
+            options.sources ||
+            options.sinks ||
+            options.analyzerInput.length ||
+            options.reportFile ||
+            options.progressEvents ||
+            options.cyberAccessProgram ||
+            frameworkFlags.htmlReport;
           if (options.scan !== undefined) {
             if (
+              investigationFlags ||
               options.model !== undefined ||
               options.effort !== undefined ||
-              options.auth !== "auto" ||
+              (options.auth !== undefined && options.auth !== "auto") ||
               options.codex.length ||
               options.knowledgeBase.length ||
               options.outputSchema ||
@@ -7642,12 +7748,13 @@ export async function main(
                 results,
               );
               if (!useDefaultOutput(format)) {
-                return validationResult({
+                recordValidationFailure(format);
+                return {
                   schemaVersion: 1,
                   scanId: selected.scanId,
                   status,
                   items,
-                });
+                };
               }
               await writeCliOutput(
                 output,
@@ -7665,13 +7772,64 @@ export async function main(
               removeSignals();
             }
           }
-          if (options.history || options.provider || options.config)
+          if (options.history || options.provider)
             throw new CodexSecurityError(
-              "Use --history, --provider or --config with validate --scan.",
+              "Use --history or --provider with validate --scan.",
             );
+          const cve =
+            positionals.length === 1 &&
+            cveIdSchema.safeParse(positionals[0]!.trim().toUpperCase()).success;
+          if (options.package && cve)
+            throw new CodexSecurityError(
+              `Cannot combine a CVE ID with --package. ${VALIDATION_INPUT_EXAMPLES}`,
+            );
+          if (options.package || cve) {
+            if (
+              options.context ||
+              options.contextFile ||
+              options.knowledgeBase.length ||
+              options.outputSchema
+            )
+              throw new CodexSecurityError(
+                "Use finding context and --output-schema with first-party findings only.",
+              );
+            if (options.package) {
+              parseDependencyPackage(options.package);
+              if (
+                positionals.length > 1 ||
+                (positionals.length && !positionals[0]!.trim())
+              )
+                throw new CodexSecurityError(
+                  "--package accepts at most one nonempty vulnerability description.",
+                );
+            }
+            const { runInvestigation } =
+              await import("./exploitability/cli.js");
+            return await runInvestigation(
+              investigationContext("validate", options.auth),
+              {
+                kind: "dependency",
+                subject:
+                  options.package?.trim() ??
+                  positionals[0]!.trim().toUpperCase(),
+                description: options.package
+                  ? positionals[0]?.trim()
+                  : undefined,
+              },
+              options,
+              format,
+              formatExplicit,
+            );
+          }
           if (!positionals.length)
             throw new CodexSecurityError(
-              "Validation requires a finding or --scan.",
+              "Validation requires a finding, CVE ID, --package or --scan.",
+            );
+          const requiresReport =
+            investigationFlags || options.config || frameworkFlags.jsonFormat;
+          if (options.outputSchema && requiresReport)
+            throw new CodexSecurityError(
+              "Use --output-schema on its own for custom JSON, without investigation or report options.",
             );
           if (options.knowledgeBase.length > 0) {
             const directory = dependencies.currentDirectory();
@@ -7689,6 +7847,44 @@ export async function main(
               checkout ? [checkout] : [],
             );
             knowledgeBase = await prepareKnowledgeBase(snapshot);
+          }
+          const cwd = dependencies.currentDirectory();
+          if (
+            !options.outputSchema &&
+            (requiresReport || (await hasValidationCommit(cwd)))
+          ) {
+            const { runInvestigation } =
+              await import("./exploitability/cli.js");
+            const inputs = [];
+            for (const value of positionals) {
+              const input = await readValidationInput(value, cwd);
+              if (
+                !input.fromFile &&
+                !value.startsWith("text:") &&
+                /\.json$/iu.test(value)
+              )
+                throw new CodexSecurityError(
+                  `Could not find findings file ${diagnosticValue(value)}. Use text:VALUE for literal text.`,
+                );
+              inputs.push(input);
+            }
+            const context = await readValidationContext(cwd, options);
+            return await runInvestigation(
+              investigationContext("validate", options.auth),
+              {
+                kind: "findings",
+                inputs,
+                context,
+                contextPaths: [
+                  ...options.knowledgeBase,
+                  ...(options.contextFile ? [options.contextFile] : []),
+                ].map((path) => resolveCliPath(cwd, path)),
+                knowledgeBasePath: knowledgeBase?.path,
+              },
+              options,
+              format,
+              formatExplicit,
+            );
           }
           const report = captureOutput();
           exitCode = await runSkill(
@@ -7712,8 +7908,10 @@ export async function main(
             return 2;
           });
           const text = report.text();
-          if (frameworkFlags.transformFlag && (text || exitCode === 0))
-            return validationResult({ report: text });
+          if (frameworkFlags.transformFlag && (text || exitCode === 0)) {
+            recordValidationFailure(format);
+            return { report: text };
+          }
           if (text)
             await writeCliOutput(output, escapeTerminalText(text, true));
         } catch (error) {
@@ -7723,7 +7921,70 @@ export async function main(
         }
         if (exitCode !== 0) frameworkExit = exitCode;
       },
-    })
+    });
+  }
+
+  // Keep both retired spellings out of help and completion. A leading --
+  // can introduce a command, but "validate -- session" passes a literal finding.
+  const route =
+    firstNonGlobal(argv, 0) === argv.length ? literalArgs : [...argv];
+  let groupIndex = firstNonGlobal(route, 0);
+  if (route[groupIndex] === "codex-security")
+    groupIndex = firstNonGlobal(route, groupIndex + 1);
+  const legacy = route[groupIndex] === "exploitability";
+  const routeVerbIndex = firstNonGlobal(route, groupIndex + 1);
+  const verb = route[routeVerbIndex];
+  const helpRequested = argv.includes("--help") || argv.includes("-h");
+  if (legacy && verb === undefined && helpRequested && hostedSessions) {
+    writeOptionalDiagnostic(
+      errorOutput,
+      "Warning: cs exploitability is deprecated. Use cs validate.\n",
+    );
+    return main(["validate", "--help"], output, errorOutput, dependencies);
+  }
+  if (legacy && verb === "check") {
+    writeOptionalDiagnostic(
+      errorOutput,
+      "Warning: cs exploitability check is deprecated. Use cs validate CVE-ID, cs validate findings.json, or cs validate --package ecosystem:name [description].\n",
+    );
+    if (helpRequested)
+      return main(["validate", "--help"], output, errorOutput, dependencies);
+    const { createLegacyCheckCli } = await import("./exploitability/cli.js");
+    cli.command(createLegacyCheckCli(investigationContext("exploitability")));
+  }
+
+  const validate = createValidateCommand();
+  const legacyRun = legacy && verb === "run";
+  if (legacyRun) {
+    writeOptionalDiagnostic(
+      errorOutput,
+      "Warning: cs exploitability run is deprecated. Use cs validate session.\n",
+    );
+    if (inspection || !hostedSessions) {
+      route[groupIndex] = "validate";
+      route[routeVerbIndex] = "session";
+      if (route !== literalArgs) argv = route;
+    }
+  }
+  const sessionRequested =
+    route[groupIndex] === "validate" && route[routeVerbIndex] === "session";
+  if (hostedSessions) {
+    const { createValidationSessionCli } =
+      await import("./exploitability/cli.js");
+    const context = investigationContext("validate");
+    if (legacyRun && !inspection) {
+      // Keep the original command path in existing scripts' --full-output metadata.
+      cli.command(
+        Cli.create("exploitability").command(
+          createValidationSessionCli(context, "run"),
+        ),
+      );
+    } else {
+      validate.command(createValidationSessionCli(context));
+    }
+  }
+  cli
+    .command(validate)
     .command("verify-fix", {
       usage: [
         { suffix: "FINDING... [options]" },
@@ -8711,37 +8972,52 @@ export async function main(
       },
     });
 
-  if (
-    environmentEntry(
-      dependencies.environment,
-      "CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY",
-    ) === "1"
-  ) {
-    const { createExploitabilityCli } = await import("./exploitability/cli.js");
-    cli.command(
-      createExploitabilityCli({
-        hasOutputFilter: () => frameworkFlags.filters.length > 0,
-        htmlReportRequested: () => frameworkFlags.htmlReport,
-        currentDirectory: dependencies.currentDirectory,
-        environment: dependencies.environment,
-        stderr: errorOutput,
-        setExitCode(code) {
-          exitCode = code;
-        },
-        recordsInput: dependencies.recordsInput ?? process.stdin,
-        async withSignal(run) {
-          const controller = new AbortController();
-          const remove = listenForAbort(dependencies, controller);
-          try {
-            return await run(controller.signal);
-          } finally {
-            remove();
-          }
-        },
-        runAgent: (request) =>
-          runDependencyAgent(request, dependencies, errorOutput),
-      }),
-    );
+  function investigationContext(
+    command: InvestigationLaunch["command"],
+    auth?: ScanAuthMode,
+  ): DependencyCliContext {
+    return {
+      get outputFilters() {
+        return frameworkFlags.filters;
+      },
+      htmlReportRequested: () => frameworkFlags.htmlReport,
+      currentDirectory: dependencies.currentDirectory,
+      environment: dependencies.environment,
+      stderr: errorOutput,
+      setExitCode(code, format) {
+        exitCode = code;
+        recordValidationFailure(format);
+      },
+      recordsInput: dependencies.recordsInput ?? process.stdin,
+      async withSignal(run) {
+        const controller = new AbortController();
+        const remove = listenForAbort(dependencies, controller);
+        try {
+          return await run(controller.signal);
+        } finally {
+          remove();
+        }
+      },
+      async createAgent(project, checkoutOwned) {
+        if (project?.input.exploitability !== undefined)
+          writeOptionalDiagnostic(
+            errorOutput,
+            "Warning: The exploitability project setting is deprecated. Rename it to validation.\n",
+          );
+        const launch = {
+          settings: await investigationSettings(
+            project,
+            dependencies.environment,
+            checkoutOwned,
+          ),
+          command,
+          project,
+          auth: auth ?? project?.input.auth ?? DEFAULT_SCAN_AUTH,
+        };
+        return (request) =>
+          runDependencyAgent(request, dependencies, errorOutput, launch);
+      },
+    };
   }
 
   if (completion.success) {
@@ -8796,15 +9072,15 @@ export async function main(
   );
   argv = importArgs.args;
   if (
-    command === "scan" &&
-    !scanImport &&
+    ((command === "scan" && !scanImport) ||
+      (command === "validate" && following !== "session")) &&
     (literalArgs.length ||
       argv.some(
         (value, index) => index > commandIndex && isPositional(value, index),
       ))
   ) {
-    // A repository such as "imports" or "./import" is a positional even when
-    // shared options precede it. Bypass Incur's subcommand typo suggestions.
+    // Repositories and findings can resemble subcommands. Bypass Incur's
+    // typo suggestions for positional inputs such as "imports" or "sessions".
     if (entry && "_group" in entry && entry.root)
       commands.set(command, entry.root);
   }
@@ -8830,7 +9106,7 @@ export async function main(
   const protocolFlag =
     ["scan", "patch", "verify-fix"].includes(command ?? "") && !scanImport
       ? "--host"
-      : ["validate", "classify-severity", "dedupe"].includes(command ?? "")
+      : ["validate", "classify-severity", "dedupe"].includes(commandPath)
         ? "--records"
         : undefined;
   let protocol = false;
@@ -8844,6 +9120,8 @@ export async function main(
       return "Select a command before --.";
     if (importArgs.error) return importArgs.error;
     if (frameworkFlags.argumentError) return frameworkFlags.argumentError;
+    if (!hostedSessions && sessionRequested)
+      return "Set CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1 to use cs validate session. Use text:session for a literal finding.";
     if (inspection && unknownCommand)
       return `Unknown command ${diagnosticValue(unknownCommand)}.`;
     if (command === undefined) return frameworkFlags.tokenError;
@@ -8917,11 +9195,7 @@ export async function main(
       }
     }
     const structuredOutput = frameworkFlags.formats.some(isJsonFormat);
-    if (
-      structuredOutput &&
-      !supportsJsonOutput(commandPath, argv) &&
-      !inspection
-    ) {
+    if (structuredOutput && !supportsJsonOutput(commandPath) && !inspection) {
       return `${command} does not support noninteractive JSON output; run it without --json, --format json, or --format jsonl.`;
     }
     if (command === "scan" && !inspection) {
@@ -8952,6 +9226,7 @@ export async function main(
       }
     }
     let lastPositionalIndex = -1;
+    let packageSeen = false;
     for (let index = selectedIndex + 1; index < argv.length; index += 1) {
       const value = argv[index]!;
       if (value === "-" || !value.startsWith("-")) {
@@ -8965,6 +9240,11 @@ export async function main(
         /[A-Z]/g,
         (letter) => `-${letter.toLowerCase()}`,
       );
+      if (commandPath === "validate" && canonicalOption === "--package") {
+        if (packageSeen)
+          return `Supply --package only once. ${VALIDATION_INPUT_EXAMPLES}`;
+        packageSeen = true;
+      }
       if (equals >= 0 && !["true", "false"].includes(value.slice(equals + 1))) {
         const positiveOption = canonicalOption.replace(/^--no-/, "--");
         if (
@@ -8999,7 +9279,9 @@ export async function main(
       index += 1;
     }
     const variadic =
-      command === "validate" || command === "verify-fix" || command === "patch";
+      commandPath === "validate" ||
+      command === "verify-fix" ||
+      command === "patch";
     const beforeDelimiter = positionals.length;
     positionals.push(...literalArgs);
     if (command === "login" && !subcommand && positionals.length)
@@ -10058,10 +10340,40 @@ function isWindowsNetworkPath(input: string): boolean {
   return false;
 }
 
-async function readFindingFile(
-  input: string,
+async function readValidationContext(
   directory: string,
-): Promise<string | undefined> {
+  options: { context?: string; contextFile?: string },
+) {
+  const contextFile =
+    options.contextFile === undefined
+      ? undefined
+      : await readUtf8InputFile(
+          resolveCliPath(directory, options.contextFile),
+          directory,
+        );
+  return [options.context, contextFile].filter(isNonEmptyString).join("\n\n");
+}
+
+async function readValidationInput(input: string, directory: string) {
+  const literal = input.startsWith("text:")
+    ? input.slice("text:".length)
+    : undefined;
+  const file =
+    literal === undefined && input.trim() && !isWindowsNetworkPath(input)
+      ? await readFindingFile(input, directory)
+      : undefined;
+  const contents = file?.contents ?? literal ?? input;
+  if (!contents.trim())
+    throw new CodexSecurityError("Finding or issue inputs must not be empty.");
+  return {
+    contents,
+    path: file?.path,
+    json: file !== undefined && /\.json$/iu.test(input),
+    fromFile: file !== undefined,
+  };
+}
+
+async function readFindingFile(input: string, directory: string) {
   const file = /^file:\/\//iu.test(input) ? new URL(input) : undefined;
   if (file?.hostname)
     throw new CodexSecurityError(
@@ -10094,7 +10406,10 @@ async function readFindingFile(
       "Finding and issue inputs must be files or literal text.",
     );
   try {
-    return await readRegularInputFile(path, directory, metadata);
+    return {
+      path,
+      contents: await readRegularInputFile(path, directory, metadata),
+    };
   } catch {
     throw new CodexSecurityError(unreadable);
   }
@@ -11069,6 +11384,25 @@ async function withPatchIndex<T>(
   }
 }
 
+async function hasValidationCommit(directory: string): Promise<boolean> {
+  const checkout = await enclosingGitWorktreeRoot(directory);
+  return checkout !== null && hasGitHead((args) => gitOutput(checkout, args));
+}
+
+async function hasGitHead(
+  run: (args: string[]) => Promise<string>,
+): Promise<boolean> {
+  try {
+    await run(["rev-parse", "--verify", "--quiet", "HEAD"]);
+    return true;
+  } catch (error) {
+    if (!isJsonObject(error) || error["code"] !== 1) throw error;
+    // An unborn symbolic HEAD has no commit. Malformed refs still fail.
+    await run(["symbolic-ref", "--quiet", "HEAD"]);
+    return false;
+  }
+}
+
 async function snapshotPatchTree(
   repository: string,
   dependencies: CliDependencies,
@@ -11080,16 +11414,7 @@ async function snapshotPatchTree(
     ":(top,glob,exclude)**/.svn/**",
   ];
   return withPatchIndex(repository, dependencies, async (run) => {
-    let hasHead = true;
-    try {
-      await run(["rev-parse", "--verify", "--quiet", "HEAD"]);
-    } catch (error) {
-      if (!isJsonObject(error) || error["code"] !== 1) throw error;
-      // An unborn symbolic HEAD has no commit; malformed refs still fail.
-      await run(["symbolic-ref", "--quiet", "HEAD"]);
-      hasHead = false;
-    }
-    if (hasHead) {
+    if (await hasGitHead(run)) {
       await run(["read-tree", "HEAD"]);
     } else {
       // Preserve tracked paths, including ignored and intent-to-add files, without
@@ -11330,14 +11655,54 @@ function dependencyAgentPermissions(
   };
 }
 
+// Snapshot the selected project and profile before the first model launch.
+// Each role can still choose its own reasoning effort.
+async function investigationSettings(
+  project: ProjectConfigSource | undefined,
+  environment: NodeJS.ProcessEnv,
+  checkoutOwned: boolean,
+) {
+  const projectCodex = project?.input.codex ?? {};
+  const home = scanCodexHome(environment);
+  const ambient = resolveCodexProfile(await readCodexHomeConfig(environment));
+  // The launcher loads ambient provider definitions directly from the private home.
+  delete ambient["model_providers"];
+  const profile = mergeCodexOverrides(ambient, projectCodex);
+  // Only inherit model selection. Private profile provider definitions must
+  // stay out of the investigator's command-line overrides.
+  const selected = selectedScanProfile(projectCodex);
+  const file = await readCodexFileProfile(projectCodex, home);
+  for (const key of ["model", "model_provider", "model_reasoning_effort"]) {
+    const value = selected?.[key] ?? projectCodex[key] ?? file[key];
+    if (value !== undefined) profile[key] = value;
+  }
+  // Providers and MCP servers can run host commands or route credentials.
+  const checkoutSettings =
+    checkoutOwned &&
+    (project?.input.auth !== undefined ||
+      scanModelProvider(projectCodex) !== undefined ||
+      file["model_provider"] !== undefined ||
+      projectCodex["mcp_servers"] !== undefined ||
+      projectCodex["model_providers"] !== undefined);
+  return { projectCodex, home, profile, selected, file, checkoutSettings };
+}
+
+type InvestigationLaunch = {
+  settings: Awaited<ReturnType<typeof investigationSettings>>;
+  command: "validate" | "exploitability";
+  project?: ProjectConfigSource;
+  auth: ScanAuthMode;
+};
+
 /** Use one host tool session for the coordinator and its native child threads. */
 async function runDependencyAgent(
   request: DependencyAgentRequest,
   dependencies: CliDependencies,
   stderr: Writable,
+  launch: InvestigationLaunch,
 ): Promise<string> {
   if (!request.investigationTools)
-    return executeDependencyAgent(request, dependencies, stderr);
+    return executeDependencyAgent(request, dependencies, stderr, launch);
   const { startInvestigationTools } =
     await import("./exploitability/investigation-session.js");
   const bridge = await startInvestigationTools(request.investigationTools);
@@ -11346,6 +11711,7 @@ async function runDependencyAgent(
       request,
       dependencies,
       stderr,
+      launch,
       bridge.url,
     );
   } finally {
@@ -11357,9 +11723,10 @@ async function executeDependencyAgent(
   request: DependencyAgentRequest,
   dependencies: CliDependencies,
   stderr: Writable,
+  launch: InvestigationLaunch,
   toolsUrl?: string,
 ): Promise<string> {
-  const project = await selectedProjectConfig(request.config, dependencies);
+  const { command, project, auth } = launch;
   const explicit = parseCodexOverrideValues(
     request.codex ?? [],
     request.model,
@@ -11400,20 +11767,8 @@ async function executeDependencyAgent(
         "Unsupported investigator --codex setting: " + key,
       );
   }
-  const projectCodex = project?.input.codex ?? {};
-  const home = scanCodexHome(dependencies.environment);
-  const profile = mergeCodexOverrides(
-    resolveCodexProfile(await readCodexHomeConfig(dependencies.environment)),
-    projectCodex,
-  );
-  // Only inherit model selection. Private profile provider definitions must
-  // stay out of the investigator's command-line overrides.
-  const selected = selectedScanProfile(projectCodex);
-  const file = await readCodexFileProfile(projectCodex, home);
-  for (const key of ["model", "model_provider", "model_reasoning_effort"]) {
-    const value = selected?.[key] ?? projectCodex[key] ?? file[key];
-    if (value !== undefined) profile[key] = value;
-  }
+  const { projectCodex, home, profile, selected, file, checkoutSettings } =
+    launch.settings;
   const agents = profile["agents"];
   const nativeFeatures = profile["features"];
   const multiAgent = isJsonObject(nativeFeatures)
@@ -11481,6 +11836,11 @@ async function executeDependencyAgent(
       "Dependency checks cannot use provider definitions in a selected profile. Configure this provider at the top level with env_key for credentials.",
     );
   }
+  if (checkoutSettings) {
+    throw new ConfigurationError(
+      "Keep validation authentication, model provider and MCP server settings in an operator-controlled file outside Git worktrees.",
+    );
+  }
   const deny = [
     configuredCodexHome(dependencies.environment),
     codexSecurityCredentialHome(dependencies.environment),
@@ -11494,7 +11854,7 @@ async function executeDependencyAgent(
     : undefined;
   const servers = evidence
     ? evidence.selectDependencyEvidenceServers(
-        project?.input.exploitability?.evidence_sources ?? [],
+        projectValidation(project?.input)?.evidence_sources ?? [],
         project?.input.codex?.["mcp_servers"],
       )
     : {};
@@ -11561,14 +11921,22 @@ async function executeDependencyAgent(
       default_tools_approval_mode: "approve",
     };
   }
-  const command = "exploitability";
-  const { metadata } = codexSecurityRequestContext(overrides, {
+  // Pass only the selected provider to host authentication. Its credentials
+  // belong in the private Codex home, never in a child process argument.
+  const { model_providers: definitions, ...publicSettings } = overrides;
+  const selectedDefinition =
+    provider &&
+    isJsonObject(definitions) &&
+    Object.hasOwn(definitions, provider)
+      ? definitions[provider]
+      : undefined;
+  const { metadata } = codexSecurityRequestContext(publicSettings, {
     surface: "cli",
     command,
     providerResolved: provider !== undefined || !linkedEvidence,
   });
   const settings: JsonObject = {
-    ...overrides,
+    ...publicSettings,
     developer_instructions: investigationSkill("Search the checkout"),
     responses_api_metadata: metadata,
     model: model.model,
@@ -11632,6 +12000,9 @@ async function executeDependencyAgent(
             "--json",
             "--thread-source",
             CODEX_SECURITY_THREAD_SOURCES.validation,
+            ...(request.outputSchemaPath
+              ? ["--output-schema", request.outputSchemaPath]
+              : []),
           ]),
       "--disable",
       "plugins",
@@ -11647,9 +12018,15 @@ async function executeDependencyAgent(
       command,
       directory: request.directory,
       signal: request.signal,
-      auth: "auto",
+      auth,
       modelProvider: provider,
-      codexOverrides: overrides,
+      codexOverrides: {
+        ...publicSettings,
+        ...(provider &&
+          selectedDefinition !== undefined && {
+            model_providers: { [provider]: selectedDefinition },
+          }),
+      },
       requestMetadata: metadata,
       investigationServers: servers,
       ...(linkedEvidence && {
@@ -11753,16 +12130,7 @@ async function runSkill(
     scanCodexHome(options.environment ?? dependencies.environment),
   );
   const directory = options.directory ?? dependencies.currentDirectory();
-  const contextFile =
-    options.contextFile === undefined
-      ? undefined
-      : await readUtf8InputFile(
-          resolveCliPath(directory, options.contextFile),
-          directory,
-        );
-  const context = [options.context, contextFile]
-    .filter(isNonEmptyString)
-    .join("\n\n");
+  const context = await readValidationContext(directory, options);
   const schemaPath =
     options.outputSchema === undefined
       ? undefined
@@ -11787,24 +12155,12 @@ async function runSkill(
       );
       continue;
     }
-    const literal = input.startsWith("text:")
-      ? input.slice("text:".length)
-      : undefined;
-    const fileContents =
-      literal === undefined && input.trim() && !isWindowsNetworkPath(input)
-        ? await readFindingFile(input, directory)
-        : undefined;
-    const value = fileContents ?? literal ?? input;
-    if (!value.trim())
-      throw new CodexSecurityError(
-        "Finding or issue inputs must not be empty.",
-      );
+    const { contents: value, fromFile } = await readValidationInput(
+      input,
+      directory,
+    );
     const data = patch || verify ? standaloneRemediationText(value) : value;
-    if (
-      fileContents !== undefined &&
-      inputs.length === 1 &&
-      contents.length === 0
-    )
+    if (fromFile && inputs.length === 1 && contents.length === 0)
       standaloneFileContents = data;
     contents.push(data);
   }
