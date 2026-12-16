@@ -175,12 +175,16 @@ remain readable as context, but findings located only in excluded paths are
 removed. Hosts must support the added scope field before requesting exclusions;
 requests without exclusions retain the previous scope shape.
 
-Every included path must exist and remain inside
-the repository at the frozen revision before any execution request. Missing paths fail the whole
-request. Paths available only in the working tree are rejected. A detected
-checkout change fails the receipt even when HEAD stayed the same. Canonical path aliases
-are rejected with an actionable correction. Working-tree diffs, Deep, resume,
-mock, local workflow and post-scan execution are unsupported in this API.
+Repository and path scans can start with local changes at the requested commit.
+The manifest records a `git_worktree` target with the revision and snapshot
+digest when those changes affect the snapshot. A detected change during the
+scan still fails the receipt, even when HEAD stays the same.
+
+Every included path must exist at the frozen revision and resolve inside the
+repository before execution. A missing path, including one that exists only in
+the working tree, fails the whole request. Canonical path aliases are rejected
+with an actionable correction. Working-tree diffs, Deep, resume, mock, local
+workflow and post-scan execution are unsupported in this API.
 
 The CLI verifies HEAD before path existence, registers the scan with its bundled
 workbench, and sends one `execution.run` request. Its JSON-RPC ID equals the
