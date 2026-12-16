@@ -8,6 +8,7 @@
 <summary>Changes to review for highlights</summary>
 
 - use the validation project section for investigations ([#3862](https://github.com/openai/codex-security/pull/3862))
+- simplify the quick start and reserve the root README for human editing ([#3871](https://github.com/openai/codex-security/pull/3871))
 
 </details>
 

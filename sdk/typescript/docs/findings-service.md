@@ -11,6 +11,11 @@ groups:
   holds your candidates. [Publish the scan](#publish-a-scan) or import its
   findings into the service with the matching `repositoryId` first.
 
+The local `serve` command and browser dashboard have been retired.
+Your existing databases and scan artifacts remain accessible. Run
+`cs scans list` from the repository to [find a saved scan](cli.md#scan-history-and-reruns),
+then use `cs scans show SCAN_ID` to inspect it.
+
 ## Deduplicate a scan
 
 For the local workbench, run:
