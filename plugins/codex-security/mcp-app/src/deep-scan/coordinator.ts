@@ -156,6 +156,7 @@ export class DeepScanCoordinator {
       retryDelaysMs: options.retryDelaysMs ?? RETRY_DELAYS_MS,
       onNonRetryableError: (error) => this.abortController.abort(error),
       signal: this.discoverySignal,
+      scanSignal: this.abortController.signal,
     });
     this.terminalResult = Promise.withResolvers<DeepScanRunState>();
   }
