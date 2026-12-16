@@ -112,6 +112,7 @@ test(
     await compare(["d"]);
 
     db.exec("CREATE TABLE scan_admissions (scan_id TEXT)");
+    db.prepare("INSERT INTO scan_admissions VALUES (?)").run(first);
     assert.throws(feedback, /scan admission history/);
     db.exec("DROP TABLE scan_admissions");
 

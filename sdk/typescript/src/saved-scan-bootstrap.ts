@@ -117,7 +117,7 @@ export async function savedScanWorkbench(
       throw new CodexSecurityError(
         "Saved scan history changed during lookup. Retry the command.",
       );
-    const execute = (command: readonly string[]) =>
+    const execute = (command: readonly string[], payload = input) =>
       runWorkbench(
         {
           environment,
@@ -129,7 +129,7 @@ export async function savedScanWorkbench(
           failureMessage: "Could not read Codex Security scan history",
         },
         command,
-        input,
+        payload,
       );
     if (selectingLatest) {
       // Let the workbench enforce the caller's persisted generation and component scope,
@@ -138,13 +138,14 @@ export async function savedScanWorkbench(
       const scansAt = async (repository: string): Promise<JsonValue[]> => {
         let scans = scoped.get(repository);
         if (scans === undefined) {
-          const result = await execute([
-            "list-scans",
-            "--repository",
-            repository,
-            "--status",
-            "complete",
-          ]);
+          const result = await execute(
+            ["list-scans"],
+            JSON.stringify({
+              repository,
+              status: "complete",
+              skipUnverifiedRepository: true,
+            }),
+          );
           scans = Array.isArray(result["scans"]) ? result["scans"] : [];
           scoped.set(repository, scans);
         }

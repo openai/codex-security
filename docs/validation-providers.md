@@ -4,6 +4,9 @@ After a scan, assess exploitability with AWS Continuum, test a running
 application with Tenzai, or compare both. The sealed report, Codex severities,
 and `--fail-on-severity` result reflect the original scan.
 
+To investigate a findings file, CVE or package against your checkout, use the
+[validation guide](../sdk/typescript/docs/validation.md).
+
 ## Choose the destination
 
 In a [trusted project file](project-configuration.md#validation-provider-settings),

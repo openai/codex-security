@@ -2,7 +2,8 @@ import { scanRegistrationArguments } from "./support/workbench-command.js";
 import { readJson, writeJson } from "./support/json.js";
 import { reseal } from "./support/sealed-scan.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
-import {
+import { hash } from "node:crypto";
+import fs, {
   chmod,
   lstat,
   mkdir,
@@ -15,7 +16,7 @@ import {
 } from "node:fs/promises";
 import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
-import { describe, expect, test, mock, afterEach } from "bun:test";
+import { describe, expect, test, mock, spyOn, afterEach } from "bun:test";
 import {
   runArtifactExport,
   writeArtifactOutput,
@@ -116,6 +117,7 @@ describe("CLI", () => {
     expect(
       exportEnvironment({
         Path: "C:\\Python;C:\\Windows\\System32",
+        ProgramFiles: "C:\\Program Files",
         PYTHON: "/managed/python",
         XDG_CACHE_HOME: "/managed/cache",
         LD_LIBRARY_PATH: "/managed/libraries",
@@ -129,6 +131,7 @@ describe("CLI", () => {
       }),
     ).toEqual({
       Path: "C:\\Python;C:\\Windows\\System32",
+      ProgramFiles: "C:\\Program Files",
       XDG_CACHE_HOME: "/managed/cache",
       TMPDIR: "/tmp",
     });
@@ -221,6 +224,36 @@ describe("CLI", () => {
       expect(deps.exportFindings).not.toHaveBeenCalled();
     },
   );
+
+  test("saved JSON exports keep the manifest pin without hard links", async () => {
+    const directory = await temporaryDirectory();
+    const scanDir = await copyCompletedScan(directory);
+    const manifestDigest =
+      "sha256:" +
+      hash("sha256", await readFile(join(scanDir, "scan-manifest.json")));
+    const deps = {
+      ...dependencies({ currentDirectory: directory }),
+      exportFindings: runArtifactExport,
+      runWorkbench: async () => ({ scan: { scanDir, manifestDigest } }),
+    };
+    using link = spyOn(fs, "link").mockRejectedValue(
+      Object.assign(new Error("Links unsupported"), { code: "ENOTSUP" }),
+    );
+    const args = [
+      "export",
+      "--scan",
+      "scan_example_001",
+      "--export-format",
+      "json",
+    ];
+    for (const output of [[], ["--output", "saved.json"]]) {
+      expect(await runCapturedCli(main, [...args, ...output], deps)).toBe(0);
+      expect(
+        await readFile(join(directory, output[1] ?? "findings.json")),
+      ).toEqual(await readFile(join(scanDir, "findings.json")));
+    }
+    expect(link).toHaveBeenCalledTimes(1);
+  });
 
   test("atomically preserves the default file and explicitly replaces a requested output", async () => {
     const directory = await temporaryDirectory("export-no-clobber-");

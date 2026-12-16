@@ -216,3 +216,54 @@ test(
     );
   },
 );
+
+test(
+  "a stopped prepared Deep draft recovers its projected and input checkpoints",
+  linux,
+  async (t) => {
+    const f = await fixture(t, true);
+    const { req, db, scanId, read } = f;
+    const partial = { ...f.input, complete: false, findings: [] };
+    const partialDraft = {
+      ...f.draft,
+      deepScanPublication: undefined,
+      findings: { findings: [] },
+      manifest: { scan: { ...f.draft.manifest.scan, complete: false } },
+    };
+    await writeFile(req.checkpointPath, JSON.stringify(partial));
+    await writeFile(req.draftPath, JSON.stringify(partialDraft));
+    await f.native(writeCommand, req);
+    const previous = JSON.parse(await read("checkpoint-head.json"));
+    await writeFile(req.checkpointPath, JSON.stringify(f.input));
+    await writeFile(req.draftPath, JSON.stringify(f.draft));
+    await f.native(writeCommand, req);
+    db.prepare(
+      "UPDATE deep_scan_runs SET status='succeeded', terminal_reason='saturated' WHERE scan_id=?",
+    ).run(scanId);
+    const head = JSON.parse(await read("checkpoint-head.json"));
+    assert.notEqual(head.checkpoint, head.inputCheckpoint);
+    await f.command("prepare-scan-completion", { scanId });
+    const inputPath = join(f.scanDir, "checkpoints", head.inputCheckpoint);
+    const input = await readFile(inputPath);
+    await writeFile(inputPath, Buffer.concat([input, Buffer.from(" ")]));
+    const stopped = await f.command("fail-scan", {
+      scanId,
+      message: "stopped",
+    });
+    assert.equal(stopped.scan.sealManifestDigest, null);
+    await writeFile(inputPath, input);
+    const restored = await f.command("recover-scan-results", { scanId });
+    assert.equal(restored.scan.findings.length, 1);
+    assert.equal(restored.scan.resultsRecoveryNeeded, false);
+    const saved = JSON.parse(await read("scan-manifest.json")).scan
+      .preservedSources;
+    assert.ok(saved["checkpoints/" + head.inputCheckpoint]);
+    assert.ok(saved["checkpoints/" + head.checkpoint]);
+    assert.equal(saved["checkpoints/" + previous.checkpoint], undefined);
+    assert.equal(saved["checkpoints/" + previous.inputCheckpoint], undefined);
+    assert.deepEqual(
+      await f.command("preserve-scan-results", { scanId }),
+      restored,
+    );
+  },
+);

@@ -511,6 +511,7 @@ export function exportEnvironment(
       "PATH",
       "Path",
       "PATHEXT",
+      "ProgramFiles",
       "SystemRoot",
       "SYSTEMROOT",
       "WINDIR",

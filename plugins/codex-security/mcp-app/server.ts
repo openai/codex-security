@@ -1964,6 +1964,8 @@ export function createCodexSecurityServer(): McpServer {
     runWorkbench,
     savedScanCommand: workbench,
     threadIdFromExtra,
+    isSubagent: (extra) =>
+      isNonEmptyString(codexTurnMetadataFromExtra(extra)?.parent_thread_id),
     pluginRoot: PLUGIN_ROOT,
     resolveScanRoot: scanRoot,
     resolveHandoffClaimToken: (scanId, requestContext) => {

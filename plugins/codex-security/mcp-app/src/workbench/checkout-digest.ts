@@ -16,6 +16,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve, relative, sep } from "node:path";
 import { setImmediate } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import {
   decodeGitPath,
   encodeGitPath,
@@ -450,12 +451,15 @@ async function appendUntracked(
 ) {
   if (!names.length) return true;
   const reader = openScanReadRoot(root, true);
+  const versions = [];
   try {
     for (const name of names) {
       const path = join(root, name.replace(/\/$/u, ""));
       const file = fsPath(path);
       const info = lstatSync(file, { bigint: true, throwIfNoEntry: false });
       if (!info) throw new Error("Could not read untracked file: " + name);
+      const { dev, ino, ctimeNs, mtimeNs, size: length } = info;
+      versions.push({ path, dev, ino, ctimeNs, mtimeNs, length });
       field(hash, "untracked-path", encodeGitPath(name));
       field(
         hash,
@@ -484,17 +488,26 @@ async function appendUntracked(
       if (!info.isFile())
         throw new Error("Unsupported untracked file type: " + name);
       const { size, digest } = await fileHash(reader, name);
-      const current = lstatSync(file, { bigint: true, throwIfNoEntry: false });
-      if (
-        !current ||
-        current.dev !== info.dev ||
-        current.ino !== info.ino ||
-        current.ctimeNs !== info.ctimeNs
-      )
-        return false;
       field(hash, "untracked-kind", "file");
       field(hash, "untracked-size", String(size));
       field(hash, "untracked-content-sha256", digest);
+    }
+    // Reading a later file can yield while an earlier one changes. Recheck
+    // every path together without keeping the file descriptors open.
+    for (const version of versions) {
+      const current = lstatSync(fsPath(version.path), {
+        bigint: true,
+        throwIfNoEntry: false,
+      });
+      if (
+        !current ||
+        current.dev !== version.dev ||
+        current.ino !== version.ino ||
+        current.ctimeNs !== version.ctimeNs ||
+        current.mtimeNs !== version.mtimeNs ||
+        current.size !== version.length
+      )
+        return false;
     }
     reader.verify();
     return true;
@@ -689,6 +702,14 @@ export async function worktreeContentDigest(
     if (!names) return;
     const hash = trackedHash(diff.stdout, stable);
     if (!(await appendUntracked(hash, root, names, git, copy, order))) return;
+    // HEAD can stay put while reading untracked files yields to other writers.
+    const latest = trackedDiff(stable);
+    if (
+      latest.status !== 0 ||
+      !latest.stdout.equals(diff.stdout) ||
+      !isDeepStrictEqual(untrackedNames(git, root, paths, replay), names)
+    )
+      return;
     const current = format + ":sha256:" + hash.digest("hex");
     return !order && names.some((name) => name.endsWith("/"))
       ? matchSnapshot(current, expected, () => calculate(stable, "path"))

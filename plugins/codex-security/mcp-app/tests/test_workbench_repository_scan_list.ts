@@ -78,14 +78,37 @@ test(
       new Set([main, other]),
     );
 
+    const db = openDatabase();
+    // A legacy target can lack a saved checkout root. Never execute an
+    // arbitrary PATH entry in this case, or hide unrelated Git history.
+    db.prepare(
+      "UPDATE security_targets SET git_checkout_root=NULL WHERE current_path=?",
+    ).run(component);
+    const legacy = (path: string) =>
+      list(
+        { repository: targetPath },
+        { ...process.env, CODEX_SECURITY_GIT: undefined, PATH: path },
+      );
+    assert.deepEqual(legacy(linked + ":/usr/bin:/bin"), checkoutPath);
+    assert.throws(() => legacy(linked), /Could not verify the checkout/);
+    db.prepare(
+      "UPDATE security_targets SET git_checkout_root=? WHERE current_path=?",
+    ).run(linked, component);
+
     // Replacing the object store must not inherit the original Git generation.
     const objects = join(targetPath, ".git", "objects");
     renameSync(objects, objects + "-old");
     mkdirSync(objects);
-    assert.deepEqual(list({ repository: targetPath }), { scans: [] });
+    assert.throws(
+      () => list({ repository: targetPath }),
+      /Could not verify the checkout/,
+    );
+    assert.deepEqual(
+      list({ repository: targetPath, skipUnverifiedRepository: true }),
+      { scans: [] },
+    );
     renameSync(objects + "-old", objects);
 
-    const db = openDatabase();
     // An offset with fractional seconds in another scope must not prevent
     // recovery of an unsequenced local completion.
     db.prepare("UPDATE scans SET completion_sequence=NULL WHERE id=?").run(
@@ -101,10 +124,16 @@ test(
     db.prepare("UPDATE scans SET target_inode=target_inode+1 WHERE id=?").run(
       main,
     );
-    assert.deepEqual(list({ repository: targetPath }), { scans: [] });
+    assert.throws(
+      () => list({ repository: targetPath }),
+      /Could not verify the checkout/,
+    );
     db.prepare(
       "UPDATE scans SET target_inode=target_inode-1, repository_generation='wrong' WHERE id=?",
     ).run(main);
-    assert.deepEqual(list({ repository: alias }), { scans: [] });
+    assert.throws(
+      () => list({ repository: alias }),
+      /Could not verify the checkout/,
+    );
   },
 );
