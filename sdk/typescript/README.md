@@ -50,6 +50,15 @@ To scan only committed changes from `origin/main` to `HEAD`, run
 even when it finds vulnerabilities. Add `--fail-on-severity high` to exit with
 code `1` for high or critical findings.
 
+In a Git checkout, use `cs validate` to investigate a finding, an exact CVE
+or a package. Use `--format md` for a Markdown report.
+
+```sh
+cs validate findings.json --format md
+cs validate CVE-2019-10744
+cs validate --package npm:lodash
+```
+
 ## Run a scan from TypeScript
 
 Run this ES module from the repository you want to scan.
@@ -82,6 +91,6 @@ credentials they need because subprocesses can inherit your environment.
 ## Documentation and security
 
 - [CLI reference](https://github.com/openai/codex-security/blob/main/sdk/typescript/docs/cli.md) for scan options, authentication, and exports.
-- [Dependency exploitability](https://github.com/openai/codex-security/blob/main/sdk/typescript/docs/dependency-exploitability.md) for checking a CVE or package against your code and captured stacks.
+- [Validate findings, CVEs and packages](https://github.com/openai/codex-security/blob/main/sdk/typescript/docs/validation.md) against your code and captured stacks.
 - [SDK guide](https://github.com/openai/codex-security/blob/main/sdk/typescript/docs/sdk.md) for configuration, progress events, and the full set of examples.
 - [Security policy](https://github.com/openai/codex-security/blob/main/SECURITY.md) for reporting vulnerabilities in this package privately.

@@ -1963,6 +1963,8 @@ export function createCodexSecurityServer(): McpServer {
   registerCompactArtifactTools(server, {
     runWorkbench,
     threadIdFromExtra,
+    isSubagent: (extra) =>
+      isNonEmptyString(codexTurnMetadataFromExtra(extra)?.parent_thread_id),
     pluginRoot: PLUGIN_ROOT,
     resolveScanRoot: scanRoot,
     resolveHandoffClaimToken: (scanId, requestContext) => {
