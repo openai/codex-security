@@ -213,6 +213,42 @@ test("a solver cannot redirect index updates into the original checkout", async 
   expect(git(source.repository, "status", "--porcelain")).toBe("?? local.txt");
 });
 
+test("patch capture does not follow a worktree replaced after its index is prepared", async () => {
+  const source = await fixture();
+  const outside = await temporaryDirectory();
+  await writeFile(join(outside, "private.txt"), "synthetic host secret\n");
+  const patch = await withCheckout(
+    source,
+    undefined,
+    async (repo, capturePatch) => {
+      await writeFile(join(repo, "target.txt"), "changed\n");
+      const original = filesystem.utimes;
+      let replacements = 0;
+      const replace = spyOn(filesystem, "utimes").mockImplementation(
+        async (...args) => {
+          await original(...args);
+          await rename(repo, repo + "-previous");
+          await symlink(
+            outside,
+            repo,
+            process.platform === "win32" ? "junction" : "dir",
+          );
+          replacements++;
+        },
+      );
+      try {
+        const result = await capturePatch();
+        expect(replacements).toBe(1);
+        return result;
+      } finally {
+        replace.mockRestore();
+      }
+    },
+  );
+  expect(patch).not.toContain("synthetic host secret");
+  expect(patch).toContain("+changed\n");
+});
+
 test("overlapping reviews isolate build output and temporary tracked edits", async () => {
   const workspace = roleWorkspaces(await fixture());
   const patch = await withCheckout(

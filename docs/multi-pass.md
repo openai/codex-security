@@ -31,8 +31,9 @@ submodule contents against the starting snapshot, and the CLI checks the origina
 contents again before returning or applying a result.
 Keep the printed checkpoint directory private. It contains source and reviews.
 
-Solvers can write only within their own workspace. Patch capture uses separate
-Git metadata, and reviewers and judges get fresh copies of each exported patch.
+Solvers can write only within their own workspace. Patch capture copies files
+through checked handles into a private snapshot before running Git. Reviewers
+and judges get fresh copies of each exported patch.
 
 See [patch options](../sdk/typescript/docs/cli.md#choose-a-patch-mode) to
 change the candidate count or round limit.

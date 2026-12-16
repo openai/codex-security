@@ -3,7 +3,6 @@ import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import {
   cp,
-  copyFile,
   lstat,
   mkdir,
   mkdtemp,
@@ -22,6 +21,7 @@ import { safeRelativePath } from "../contract-values.js";
 import { CodexSecurityError } from "../errors.js";
 import { executablePathForSpawn } from "../executable-path.js";
 import { nullIfMissingFile } from "../targets.js";
+import { snapshotProgram } from "./snapshot.js";
 
 export interface WorkspaceSource {
   repository: string;
@@ -249,15 +249,15 @@ async function prepareSubmodules(
           filter: (path) => basename(path).toLowerCase() !== ".git",
         });
     }
-  const fingerprint = () =>
-    fingerprintSubmodules(repo, paths, {
+  const fingerprint = (directory = repo) =>
+    fingerprintSubmodules(directory, paths, {
       signal: source.signal,
       omitGit: false,
     });
   const original =
     saved ?? source.submodules?.fingerprint ?? (await fingerprint());
-  async function verify() {
-    if ((await fingerprint()) !== original)
+  async function verify(directory = repo) {
+    if ((await fingerprint(directory)) !== original)
       throw new CandidateExportError(
         "Submodule contents changed. Only edits tracked by the parent repository can be exported.",
       );
@@ -276,13 +276,6 @@ async function checkDirectories(directory: string) {
       throw new CodexSecurityError(
         "Candidate checkout directory was replaced.",
       );
-}
-
-async function indexDigest(path: string, signal: AbortSignal) {
-  const hash = createHash("sha256");
-  for await (const chunk of createReadStream(path, { signal }))
-    hash.update(chunk);
-  return hash.digest("hex");
 }
 
 // Only completed judge baselines are reusable. Rebuild a missing or changed
@@ -323,10 +316,13 @@ async function checkout(
   const snapshots = source.retained?.snapshots;
   const moved = previous?.snapshots[previous.directory];
   const index = join(repo, ".git/index");
-  const saved = join(directory, "base.index");
-  let baseIndex: { digest: string; mtime: Date } | undefined;
+  let baseIndex: { bytes: Buffer; mtime: Date } | undefined;
 
-  async function initializeGit(metadata = join(repo, ".git"), command = git) {
+  async function initializeGit(
+    worktree = repo,
+    metadata = join(worktree, ".git"),
+  ) {
+    const command = localGit(source, worktree, metadata);
     const origin = localGit(source, source.repository);
     const objects = (
       await origin(
@@ -345,8 +341,6 @@ async function checkout(
       );
     // Borrow immutable Git objects only. Refs, index and working files are private.
     await command(
-      `--git-dir=${metadata}`,
-      `--work-tree=${repo}`,
       "init",
       "--quiet",
       "--template=",
@@ -369,9 +363,8 @@ async function checkout(
     await git("checkout", "--quiet", "--detach", commit);
     if (solver) {
       // Preserve the baseline stat cache for large checkouts, even on retries.
-      await copyFile(index, saved);
       baseIndex = {
-        digest: await indexDigest(saved, source.signal),
+        bytes: await readFile(index),
         mtime: (await lstat(index)).mtime,
       };
     }
@@ -424,22 +417,41 @@ async function checkout(
   if (patch !== undefined || previous) await verify("before");
   if (snapshots)
     snapshots[directory] = { tree, submodules: submodules.original };
+  const identity = await lstat(repo, { bigint: true });
   async function capturePatch() {
     await checkDirectories(directory);
-    await submodules.verify();
-    if (!baseIndex || !(await lstat(saved)).isFile())
-      throw new CodexSecurityError("Missing base index.");
-    // Surviving solver processes can still write their checkout. Keep every
-    // host-side Git write outside that role's sandbox-writable directory.
+    if (!baseIndex) throw new CodexSecurityError("Missing base index.");
+    // Surviving solver processes can still replace directories or files. Read
+    // through checked handles into a private copy before running any host Git.
     const captureDirectory = await mkdtemp(join(source.root, "capture-"));
+    const captureRepo = join(captureDirectory, "repo");
     const metadata = join(captureDirectory, "git");
-    const capture = localGit(source, repo, metadata);
+    const capture = localGit(source, captureRepo, metadata);
     const captureIndex = join(metadata, "index");
     try {
-      await initializeGit(metadata, capture);
-      await copyFile(saved, captureIndex);
-      if ((await indexDigest(captureIndex, source.signal)) !== baseIndex.digest)
-        throw new CodexSecurityError("Base index changed.");
+      await execFile(
+        process.execPath,
+        [
+          "-e",
+          snapshotProgram,
+          repo,
+          captureRepo,
+          String(identity.dev),
+          String(identity.ino),
+        ],
+        {
+          cwd: captureDirectory,
+          env: localToolEnvironment(source.environment),
+          signal: source.signal,
+          windowsHide: true,
+        },
+      ).catch((error: Error) => {
+        source.signal.throwIfAborted();
+        throw new CandidateExportError(error.message, { cause: error });
+      });
+      await submodules.verify(captureRepo);
+      await initializeGit(captureRepo, metadata);
+      await writeFile(captureIndex, baseIndex.bytes);
       // Preserve Git's racy-file detection for same-size edits in the same tick.
       await utimes(captureIndex, baseIndex.mtime, baseIndex.mtime);
       await capture("update-ref", "--no-deref", "HEAD", commit);
