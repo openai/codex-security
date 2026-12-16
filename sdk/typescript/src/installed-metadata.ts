@@ -6,20 +6,26 @@ import type { InstalledPackage, PackagePin } from "./dependency-leads.js";
 import { pythonVersionMatches } from "./exploitability/python-version.js";
 import { asRecord } from "./record.js";
 
-function packageRelease(
-  ecosystem: "npm" | "crates.io",
+const packageNames = {
+  npm: /^(?:@[\w.~-]+\/)?[\w~-][\w.~-]*$/u,
+  "crates.io": /^[\w-]+$/u,
+  PyPI: /^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/iu,
+};
+
+export function packageRelease(
+  ecosystem: keyof typeof packageNames,
   value: unknown,
 ): PackagePin[] {
   const pkg = asRecord(value);
   const name = pkg?.["name"];
   const version = pkg?.["version"];
-  const validName =
-    ecosystem === "npm" ? /^(?:@[\w.~-]+\/)?[\w~-][\w.~-]*$/u : /^[\w-]+$/u;
   if (
     typeof name !== "string" ||
-    !validName.test(name) ||
+    !packageNames[ecosystem].test(name) ||
     typeof version !== "string" ||
-    !semverValid(version)
+    !(ecosystem === "PyPI"
+      ? pythonVersionMatches(version, version)
+      : semverValid(version))
   )
     return [];
   return [{ ecosystem, name, version: version.trim() }];
@@ -32,17 +38,10 @@ function distribution(text: string): PackagePin[] {
     .replace(/\r?\n[ \t]+/gu, " ");
   const name = /^Name:(.*)$/imu.exec(headers)?.[1]?.trim();
   const version = /^Version:(.*)$/imu.exec(headers)?.[1]?.trim();
-  if (
-    !name ||
-    !/^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/iu.test(name) ||
-    !version ||
-    !pythonVersionMatches(version, version)
-  )
-    return [];
-  return [{ ecosystem: "PyPI", name, version }];
+  return packageRelease("PyPI", { name, version });
 }
 
-function goModule(pair: string): PackagePin | undefined {
+export function goModule(pair: string): PackagePin | undefined {
   const match = /^([a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\/[\w.~-]+)*)\s+(v\S+)$/u.exec(
     pair,
   );
@@ -51,6 +50,21 @@ function goModule(pair: string): PackagePin | undefined {
 }
 
 type Metadata = Omit<InstalledPackage, "locations">;
+
+// Go's module cache encodes capital letters as ! followed by lowercase.
+export function cachedGoModule(path: string) {
+  const dir = posix
+    .dirname(path)
+    .replace(/!([a-z])/gu, (_, c: string) => c.toUpperCase());
+  const at = dir.lastIndexOf("@");
+  if (at === -1 || dir.indexOf("/", at) !== -1) return;
+  return (text: string) => {
+    const name = /^\s*module\s+"?([^"\s]+)"?/mu.exec(text)?.[1];
+    if (!name || !dir.slice(0, at).endsWith("/" + name)) return [];
+    const pin = goModule(name + " " + dir.slice(at + 1));
+    return pin ? [pin] : [];
+  };
+}
 
 function goModules(text: string, vendor: string): Metadata[] {
   const pins: Metadata[] = [];

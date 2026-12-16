@@ -1,5 +1,6 @@
 import { unzipSync } from "fflate";
 import { z } from "zod";
+import { isExternalSource } from "./dependency-sources.js";
 import { ConfigurationError, errorMessage } from "./errors.js";
 import {
   affectedByOsvEntry,
@@ -21,6 +22,7 @@ export type PackagePin = z.infer<typeof packagePin>;
 export type InstalledPackage = PackagePin & {
   locations: string[];
   roots?: string[];
+  lockfiles?: string[];
 };
 export type LeadRequest = (url: string, init: RequestInit) => Promise<Response>;
 
@@ -60,7 +62,7 @@ async function* fetchAdvisories(
     // An OSV 401 or 403 is a lead input failure, not a model authentication error.
     throw new ConfigurationError(
       `Could not load OSV advisories for ${ecosystem} (${errorMessage(error)}). ` +
-        "To use a SARIF 2.1.0 report, pass --include-dependencies=false --leads ./advisories.sarif and omit --on-lead-resolution-failure.",
+        "To use a SARIF 2.1.0 report, pass --include-dependencies=false --leads ./advisories.sarif and omit --on-lead-resolution-failure and --dependency-source.",
       { cause: error },
     );
   }
@@ -68,6 +70,10 @@ async function* fetchAdvisories(
 
 export function packageKey({ ecosystem, name }: DependencyPackage) {
   return ecosystem + ":" + (ecosystem === "PyPI" ? pythonName(name) : name);
+}
+
+export function releaseKey(pin: PackagePin) {
+  return JSON.stringify([packageKey(pin), pin.version]);
 }
 
 export interface DependencyAlert {
@@ -159,6 +165,8 @@ function dependencyAlerts(
           version: pin.version,
           source,
           locations: pin.locations,
+          ...(pin.lockfiles &&
+            isExternalSource(source) && { lockfiles: pin.lockfiles }),
         });
       }
       if (matches.length) affected.push({ severity, matches, symbols });
