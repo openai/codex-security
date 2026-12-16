@@ -9,6 +9,7 @@ import { flow } from "./prompts.js";
 import {
   alreadyFixedSchema,
   judgmentSchema,
+  initialJudgmentSchema,
   ratingSchema,
   reviewSchema,
   solverReportSchema,
@@ -24,7 +25,7 @@ import {
 
 // JSON.parse silently drops the first of two conflicting ratings. After validating
 // JSON syntax, check the decoded property names within each individual object.
-export function parseJudgment(message: string) {
+export function parseJudgment(message: string, hasReports = false) {
   const value: unknown = JSON.parse(message);
   const objects: Set<string>[] = [];
   for (const [token] of message.matchAll(/"(?:[^"\\]|\\.)*"\s*:?|[{}]/gu)) {
@@ -38,7 +39,7 @@ export function parseJudgment(message: string) {
       fields.add(key);
     }
   }
-  return judgmentSchema.parse(value);
+  return (hasReports ? initialJudgmentSchema : judgmentSchema).parse(value);
 }
 
 // Keep complete prior rounds, including diffs, outside the prompt.
@@ -64,6 +65,7 @@ export function createBackend(
     directory: string,
     context: object,
     schema: z.ZodType,
+    instructions?: string,
     onCommandOutput?: (output: string) => void,
   ) {
     const outputSchema = z.toJSONSchema(schema) as JsonObject;
@@ -73,11 +75,13 @@ export function createBackend(
       directory,
       context: { ...input, ...context },
       outputSchema,
+      instructions,
       onCommandOutput,
     });
   }
   return {
-    solve(history, previous, signal, _round, onRetry) {
+    solve(history, previous, signal, _round, allowNoPatch, onRetry) {
+      const schema = solverReportSchema(allowNoPatch);
       return withCheckout(
         { ...source, signal },
         previous?.output.patch,
@@ -93,21 +97,20 @@ export function createBackend(
               "solver",
               repo,
               { ...context, ...correction },
-              solverReportSchema,
+              schema,
+              allowNoPatch ? flow.noPatch.solver : undefined,
             );
             // A missing or blank description from an older worker must not
             // reuse a stale file or a prior turn's description on correction.
             const reply = JSON.parse(message);
-            const { outcome, pr_desc_md, ...report } = solverReportSchema.parse(
-              {
-                ...reply,
-                pr_desc_md:
-                  typeof reply?.pr_desc_md === "string" &&
-                  reply.pr_desc_md.trim() === ""
-                    ? null
-                    : (reply?.pr_desc_md ?? null),
-              },
-            );
+            const { outcome, pr_desc_md, ...report } = schema.parse({
+              ...reply,
+              pr_desc_md:
+                typeof reply?.pr_desc_md === "string" &&
+                reply.pr_desc_md.trim() === ""
+                  ? null
+                  : (reply?.pr_desc_md ?? null),
+            });
             let problem = "The captured diff against base_commit is empty.";
             try {
               const patch = await capturePatch();
@@ -119,9 +122,6 @@ export function createBackend(
                 if (pr_desc_md !== null)
                   problem =
                     "An already_fixed report must have a null PR description.";
-                else if (history.length)
-                  problem =
-                    "A refinement must return a patch against base_commit.";
                 else if (patch)
                   problem =
                     "An already_fixed report requires an unchanged checkout.";
@@ -181,6 +181,9 @@ export function createBackend(
       );
     },
     rank(attempts, history, reassess, signal, _round, alreadyFixed) {
+      const hasReports = alreadyFixed.length > 0;
+      if (!attempts.length && !hasReports)
+        throw new CodexSecurityError("Missing proposals for judgment.");
       const patches = Object.fromEntries(
         attempts.map(({ candidate }) => [
           candidate.patch_id,
@@ -190,7 +193,11 @@ export function createBackend(
       return withJudge(
         { ...source, signal },
         patches,
-        async (directory, entries) => {
+        async (directory, entries, baseline) => {
+          const inspections = new Map<string, typeof baseline>(
+            Object.entries(entries),
+          );
+          if (hasReports) inspections.set("base", baseline);
           const context = {
             repository_root: join(directory, "repo"),
             already_fixed_reports: alreadyFixed,
@@ -211,7 +218,7 @@ export function createBackend(
                 ];
               }),
             ),
-            workspace_verification_command: Object.values(entries)
+            workspace_verification_command: [...inspections.values()]
               .map((e) => e.inspection_command)
               .join("\n"),
             scoring_rubric: flow.scoringRubric,
@@ -220,7 +227,7 @@ export function createBackend(
             reassess,
           };
           // Codex requires explicit properties for every submitted ID.
-          const schema = judgmentSchema
+          const schema = (hasReports ? initialJudgmentSchema : judgmentSchema)
             .extend({
               ratings: z.strictObject(
                 Object.fromEntries(
@@ -231,7 +238,7 @@ export function createBackend(
             .meta({ title: "AgenticBatchRatings" });
           // Keep only missing markers. Judge command output can contain entire build logs.
           const missing = new Map(
-            Object.entries(entries).map(([id, entry]) => [
+            [...inspections].map(([id, entry]) => [
               "MULTI_PASS_PATCH_TREE " + id + " " + entry.tree,
               id,
             ]),
@@ -242,6 +249,7 @@ export function createBackend(
             directory,
             context,
             schema,
+            hasReports ? flow.noPatch.judge : undefined,
             (output) => {
               if (missing.size)
                 for (const line of output.split(/\r?\n/u)) missing.delete(line);
@@ -249,10 +257,10 @@ export function createBackend(
           );
           if (missing.size)
             throw new CodexSecurityError(
-              "Judge did not verify the applied trees for patch IDs " +
+              "Judge did not verify the applied trees for " +
                 [...missing.values()].join(", "),
             );
-          return { ...parseJudgment(message), verifiedCalls };
+          return { ...parseJudgment(message, hasReports), verifiedCalls };
         },
       );
     },

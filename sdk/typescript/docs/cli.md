@@ -3628,18 +3628,25 @@ codex-security patch finding.md --mode multi-pass
 codex-security patch --scan SCAN_ID --mode multi-pass --candidates 1 --max-rounds 2 --json
 ```
 
-- `--candidates N` sets the number of parallel first-round patches (default
-  `2`). With `1`, the judge reassesses earlier rounds before selecting a patch.
+By default, a multi-pass run refines a single patch even after rejection.
+After multiple rounds the judge reassesses earlier patches.
+
+- `--candidates N` runs N independent first-round solvers. Each later round
+  refines the selected patch or restarts from the base after rejection.
+  Any explicit count, including `1`, skips final reassessment.
+- `--allow-no-patch` requires `--candidates N` and defaults off. It lets
+  first-round solvers report evidence of an existing fix. The judge checks
+  the base independently, even when all solvers agree.
 - `--max-rounds N` limits rounds per finding (default `3`). Each later round
   proposes one patch.
 
-Both options require positive integers and `--mode multi-pass`. More candidates
-and rounds increase model usage. Validation and sandbox flags below require
-standard mode.
+These options require `--mode multi-pass` and both counts must be positive
+integers. More candidates and rounds increase model usage. Validation and
+sandbox flags below require standard mode.
 
 With `--json`, each entry in `patches` reports `accepted`, `already_fixed` or
-`failed`. An `already_fixed` result includes the explanation and checks when
-all first-round solvers find the fix in the starting checkout. It has no
+`failed`. An `already_fixed` result includes the judge's explanation and the
+solvers' checks when the judge confirms the fix and no patch qualifies. It has no
 score or changed files. If every finding is already fixed, the command exits
 0 with `applied: false` and skips patch risk assessment and PR creation.
 

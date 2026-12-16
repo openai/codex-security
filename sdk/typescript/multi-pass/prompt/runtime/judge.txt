@@ -3,6 +3,3 @@ every staged tree. This records workspace access only. Report behavioral
 checks separately. Read each full diff from its patch_path and compare the
 matching repository_root against the common base. When reassess is true,
 check this exact proposal against all completed rounds, including later reviews.
-When already_fixed_reports contains contrary evidence, check it against
-the common base. Reject changes that only harden unrelated behavior or
-attempt to repair a defect that the base already prevents.

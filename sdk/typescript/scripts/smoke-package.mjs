@@ -503,7 +503,8 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
     }),
   ).options.properties;
   assert.deepEqual(patch.mode.enum, ["standard", "multi-pass"]);
-  assert.equal(patch.candidates.default, 2);
+  assert.equal(patch.candidates.default, undefined);
+  assert.equal(patch.allowNoPatch.default, false);
   const { flow } = await import(
     pathToFileURL(join(installedRoot, "dist/multi-pass/prompts.js")).href
   );

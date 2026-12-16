@@ -336,8 +336,10 @@ export const packageDistFiles = [
   "package/multi-pass/prompt/runtime/evidence.txt",
   "package/multi-pass/prompt/runtime/history.txt",
   "package/multi-pass/prompt/runtime/judge.txt",
+  "package/multi-pass/prompt/runtime/judge_no_patch.txt",
   "package/multi-pass/prompt/runtime/reviewer.txt",
   "package/multi-pass/prompt/runtime/solver.txt",
+  "package/multi-pass/prompt/runtime/solver_no_patch.txt",
   "package/multi-pass/prompt/scoring/latest.txt",
   "package/multi-pass/prompt/solver/latest.txt",
   ...distModules.flatMap((module) =>

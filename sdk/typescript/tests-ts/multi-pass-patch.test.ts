@@ -31,7 +31,9 @@ type TestDependencies = ReturnType<typeof dependencies>;
 type Run = TestDependencies["runCodex"];
 
 const finding = "Fix the value.";
-const singleCandidate = [finding, "--candidates", "1"];
+const serial = [finding];
+const parallel = [finding, "--candidates", "2"];
+const checkExisting = [finding, "--candidates", "1", "--allow-no-patch"];
 
 async function fixture({ automaticModel = false } = {}) {
   const root = await fixtures.temporaryDirectory();
@@ -195,7 +197,7 @@ test("a TTY shows partial review progress before judgment and restores the curso
   const timers = new Map<NodeJS.Timeout, () => void>();
   let now = 0;
   const { exitCode, result, stderr } = await f.cli(
-    [finding],
+    parallel,
     {
       environment: { ...f.environment, NO_COLOR: "1" },
       now: () => now,
@@ -262,10 +264,10 @@ test("a TTY shows partial review progress before judgment and restores the curso
   });
 });
 
-test("patch --candidates 1 reassesses earlier rounds before rejecting a patch", async () => {
+test("serial repair by default reassesses earlier rounds before rejecting a patch", async () => {
   const f = await fixture();
   f.script.scores = [8, 6, 6, 6, 6];
-  const { exitCode, result, stderr } = await f.cli(singleCandidate);
+  const { exitCode, result, stderr } = await f.cli(serial);
   expect(exitCode, stderr).toBe(1);
   expect(result).toMatchObject({
     ok: false,
@@ -285,14 +287,14 @@ test("patch --candidates 1 reassesses earlier rounds before rejecting a patch", 
   const saved = await f.state();
   expect(saved.accepted_patch_id).toBeNull();
   expect(git(f.repository, "status", "--porcelain")).toBe("");
-  const retry = await f.cli(singleCandidate);
+  const retry = await f.cli(serial);
   expect(retry.exitCode).toBe(exitCode);
   expect(retry.result).toEqual(result);
   expect(f.turns).toHaveLength(17);
   expect(await f.state()).toEqual(saved);
 });
 
-test("explicit defaults resume at the judge after a missing candidate inspection", async () => {
+test("explicit default round limit resumes at the judge after a missing candidate inspection", async () => {
   const f = await fixture();
   const path = join(dirname(f.repository), "finding.json");
   await writeFile(
@@ -303,7 +305,7 @@ test("explicit defaults resume at the judge after a missing candidate inspection
     }),
   );
   f.script.omitOneTree = true;
-  const first = await f.cli([path]);
+  const first = await f.cli([path, "--candidates", "2"]);
   expect(first.result.error.message).toContain("verify the applied trees");
   expect(first.stderr).toContain("Patching 1/1 · Broken value");
   expect(first.stderr).toContain("6/6 reviews complete");
@@ -382,6 +384,49 @@ function reportFixed(
   return 0;
 }
 
+function existingFixRun(codex: Run): Run {
+  return async (args, output, env) => {
+    if (output!.appServer!.patchSchema!["title"] === "SolverReport") {
+      expect(output!.appServer!.prompt).toContain(
+        'return outcome "already_fixed"',
+      );
+      return reportFixed(output!);
+    }
+    return codex(args, output, env);
+  };
+}
+
+test("unanimous solver evidence still requires an independent inspection of the base on resume", async () => {
+  const f = await fixture();
+  const run = () => f.cli(checkExisting, { runCodex: existingFixRun(f.codex) });
+  f.script.omitOneTree = true;
+  const first = await run();
+  expect(first.result.error.message).toContain(
+    "verify the applied trees for base",
+  );
+  expect((await f.state()).status).toBe("running");
+  f.script.omitOneTree = false;
+  const retry = await run();
+  expect(retry.exitCode, retry.stderr).toBe(0);
+  expect(retry.result.patches[0].status).toBe("already_fixed");
+  expect(f.turns).toHaveLength(3);
+});
+
+test("the judge can require a patch even when all solvers report an existing fix", async () => {
+  const f = await fixture();
+  f.script.confirmExistingFix = false;
+  const { exitCode, result, stderr } = await f.cli(checkExisting, {
+    runCodex: async (args, output, env) => {
+      if (f.turns.length === 1) return reportFixed(output!);
+      return f.codex(args, output, env);
+    },
+  });
+  expect(exitCode, stderr).toBe(0);
+  expect(result.patches[0]).toMatchObject({ status: "accepted", rounds: 2 });
+  expect(f.turns[2]).not.toContain('return outcome "already_fixed"');
+  expect(stderr).not.toMatch(/undefined\/10|ALREADY FIXED/u);
+});
+
 test.each([1, 2])(
   "already_fixed with %i solver(s) resumes without edits, reviews, risk assessment or publication",
   async (count) => {
@@ -394,10 +439,11 @@ test.each([1, 2])(
           finding,
           "--candidates",
           String(count),
+          "--allow-no-patch",
           "--assess-patch-risk",
           ...(count === 1 ? [] : ["--create-pr"]),
         ],
-        { runCodex: async (_args, output) => reportFixed(output!) },
+        { runCodex: existingFixRun(f.codex) },
       );
     const { exitCode, result, stderr } = await run();
     expect(exitCode, stderr).toBe(0);
@@ -412,15 +458,15 @@ test.each([1, 2])(
           status: "already_fixed",
           rounds: 1,
           files: [],
-          summary: fixedReport.summary,
+          summary: "Verified the existing fix on the base.",
           checks: Array(count).fill(fixedReport.checks[0]),
           limitations: [],
         },
       ],
     });
     expect(stderr).toContain("ALREADY FIXED");
-    expect(stderr).toContain(fixedReport.summary);
-    expect(stderr).not.toMatch(/Retrying|NO PATCH|Judging/);
+    expect(stderr).toContain("Verified the existing fix on the base.");
+    expect(stderr).not.toMatch(/Retrying|NO PATCH/);
     const saved = await f.state();
     expect(saved).toMatchObject({
       status: "already_fixed",
@@ -432,7 +478,7 @@ test.each([1, 2])(
     expect(retry.exitCode).toBe(0);
     expect(retry.result).toEqual(result);
     expect(retry.stderr).toContain("Resumed from checkpoint");
-    expect(f.turns).toHaveLength(count);
+    expect(f.turns).toHaveLength(count + 1);
     expect(await f.state()).toEqual(saved);
     expect(git(f.repository, "rev-parse", "HEAD")).toBe(head);
     expect(git(f.repository, "status", "--porcelain")).toBe(
@@ -449,7 +495,7 @@ test.each(["edit", "missing check", "failed command"] as const)(
   "already_fixed cannot hide a solver %s",
   async (fault) => {
     const f = await fixture();
-    const { exitCode, result } = await f.cli(singleCandidate, {
+    const { exitCode, result } = await f.cli(checkExisting, {
       async runCodex(_args, output) {
         if (fault === "edit")
           await writeFile(
@@ -469,8 +515,10 @@ test.each(["edit", "missing check", "failed command"] as const)(
 
 test("already_fixed applies only to the checkout the solver inspected", async () => {
   const f = await fixture();
-  const { exitCode, result } = await f.cli(singleCandidate, {
-    async runCodex(_args, output) {
+  const { exitCode, result } = await f.cli(checkExisting, {
+    async runCodex(args, output) {
+      if (output!.appServer!.patchSchema!["title"] !== "SolverReport")
+        return f.codex(args, output);
       await writeFile(join(f.repository, "value"), "changed while checking");
       return reportFixed(output!);
     },
@@ -500,7 +548,7 @@ test("submodule edits invalidate an already_fixed checkpoint without changing th
   const guard = await addSubmodule(f.repository);
   const head = git(f.repository, "rev-parse", "HEAD");
   const run = () =>
-    f.cli(singleCandidate, {
+    f.cli(checkExisting, {
       async runCodex(args, output) {
         const session = output!.appServer!;
         if (session.patchSchema!["title"] === "SolverReport") {
@@ -518,14 +566,14 @@ test("submodule edits invalidate an already_fixed checkpoint without changing th
   expect(first.result.patches[0].status).toBe("already_fixed");
   git(join(f.repository, "dependency"), "config", "user.name", "Updated");
   expect((await run()).result).toEqual(first.result);
-  expect(f.turns).toHaveLength(1);
+  expect(f.turns).toHaveLength(2);
 
   await writeFile(guard, "open\n");
   expect(git(f.repository, "rev-parse", "HEAD")).toBe(head);
   const second = await run();
   expect(second.exitCode, second.stderr).toBe(0);
   expect(second.result.patches[0].status).toBe("accepted");
-  expect(f.turns).toHaveLength(6);
+  expect(f.turns).toHaveLength(7);
   expect(await readFile(guard, "utf8")).toBe("open\n");
 });
 
@@ -534,18 +582,22 @@ test.each(["already_fixed", "review", "application"] as const)(
   async (phase) => {
     const f = await fixture();
     const guard = await addSubmodule(f.repository);
-    const { exitCode, result } = await f.cli(singleCandidate, {
-      async runCodex(args, output) {
-        const role = output!.appServer!.patchSchema!["title"];
-        if (
-          (role === "SolverReport" && phase !== "application") ||
-          (role === "AgenticBatchRatings" && phase === "application")
-        )
-          await writeFile(guard, "open\n");
-        if (phase === "already_fixed") return reportFixed(output!);
-        return f.codex(args, output);
+    const { exitCode, result } = await f.cli(
+      phase === "already_fixed" ? checkExisting : serial,
+      {
+        async runCodex(args, output) {
+          const role = output!.appServer!.patchSchema!["title"];
+          if (
+            (role === "SolverReport" && phase !== "application") ||
+            (role === "AgenticBatchRatings" && phase === "application")
+          )
+            await writeFile(guard, "open\n");
+          if (phase === "already_fixed" && role === "SolverReport")
+            return reportFixed(output!);
+          return f.codex(args, output);
+        },
       },
-    });
+    );
     expect(exitCode).toBe(2);
     expect(result.error.message).toMatch(
       /checkout changed|Submodule contents changed/,
@@ -561,10 +613,13 @@ test("an existing fix cannot hide another finding's rejection", async () => {
   const f = await fixture();
   f.script.scores = [6];
   const { exitCode, result } = await f.cli(
-    [...singleCandidate, "Other path", "--max-rounds", "1"],
+    [...checkExisting, "Other path", "--max-rounds", "1"],
     {
       async runCodex(args, output) {
-        if (output!.appServer!.prompt.includes(finding))
+        if (
+          output!.appServer!.patchSchema!["title"] === "SolverReport" &&
+          output!.appServer!.prompt.includes(finding)
+        )
           return reportFixed(output!);
         return f.codex(args, output);
       },
@@ -613,6 +668,7 @@ test("a saved batch publishes only its accepted winner and reports the rejection
     [
       "--scan",
       "example",
+      "--allow-no-patch",
       "--candidates",
       "1",
       "--max-rounds",
@@ -630,7 +686,10 @@ test("a saved batch publishes only its accepted winner and reports the rejection
       }),
       readSavedFindings: async () => findings,
       async runCodex(args, output) {
-        if (output!.appServer!.prompt.includes("Sealed evidence 2"))
+        if (
+          output!.appServer!.patchSchema?.["title"] === "SolverReport" &&
+          output!.appServer!.prompt.includes("Sealed evidence 2")
+        )
           return reportFixed(output!);
         if (output?.telemetryCommand !== "assess-patch-risk")
           return f.codex(args, output);
@@ -655,7 +714,7 @@ test("a saved batch publishes only its accepted winner and reports the rejection
     },
   );
   expect(exitCode, stderr).toBe(1);
-  expect(f.turns).toHaveLength(12);
+  expect(f.turns).toHaveLength(13);
   expect(f.turns[0]).toContain("Sealed evidence 0");
   expect(result).toMatchObject({
     ok: false,
@@ -692,7 +751,7 @@ test("the earlier winner is applied at its reassessed score", async () => {
   const f = await fixture();
   f.script.scores = [8, 6, 7];
   const { result, exitCode, stderr } = await f.cli(
-    [...singleCandidate, "--max-rounds", "2"],
+    [...serial, "--max-rounds", "2"],
     { environment: { ...f.environment, NO_COLOR: "1" } },
     createCliTest(main, { stderr: true }),
   );
@@ -729,7 +788,7 @@ test("a policy stop during the second judgment cannot apply the provisional firs
     }
     return f.codex(args, output);
   };
-  const { result } = await f.cli(singleCandidate, { runCodex: blocked });
+  const { result } = await f.cli(serial, { runCodex: blocked });
   expect(result.error.message).toContain("Policy stop");
   expect(result.applied).toBe(false);
   expect(git(f.repository, "status", "--porcelain")).toBe("");
@@ -826,7 +885,7 @@ test("one writer owns the checkpoint and cancellation drains both sets of review
     const stopped = once(output!.signal!, "abort");
     paths.push(output!.directory!);
     if (paths.length === 6) {
-      const other = await f.cli();
+      const other = await f.cli(parallel);
       expect(other.result.error.message).toContain("already running");
       f.signals.emit("SIGINT");
     }
@@ -835,7 +894,7 @@ test("one writer owns the checkpoint and cancellation drains both sets of review
     return 143;
   };
   const { exitCode, result, stderr } = await f.cli(
-    [finding],
+    parallel,
     {
       runCodex: interrupted,
     },
@@ -863,7 +922,7 @@ test("config under the original checkout cannot choose the provider for temporar
 test("a solver may correct an empty patch once in the same checkout", async () => {
   const f = await fixture();
   let first = "";
-  const { result, stderr } = await f.cli(singleCandidate, {
+  const { result, stderr } = await f.cli(serial, {
     async runCodex(args, output) {
       const session = output!.appServer!;
       if (session.patchSchema!["title"] === "SolverReport") {
@@ -904,7 +963,7 @@ test("a report alone cannot replace the patch or the PR description", async () =
     limitations: [],
   });
   const attempt = (edit: boolean) =>
-    f.cli(singleCandidate, {
+    f.cli(serial, {
       async runCodex(_args, output) {
         if (edit) await writeFile(join(output!.directory!, "value"), "changed");
         output!.stdout.write(report);
@@ -962,7 +1021,7 @@ test("supplied issue publication rejects pre-existing edits before dispatch", as
   f.remote();
   const before = git(f.repository, "rev-parse", "HEAD");
   await writeFile(join(f.repository, "value"), "local\n");
-  const { result } = await f.cli([...singleCandidate, "--create-pr"]);
+  const { result } = await f.cli([...serial, "--create-pr"]);
   expect(result.error.message).toContain("clean working tree and index");
   expect(result.applied).toBe(false);
   expect(f.turns).toHaveLength(0);
@@ -972,7 +1031,7 @@ test("supplied issue publication rejects pre-existing edits before dispatch", as
 
 test("cancellation during apply still reports the changed files", async () => {
   const f = await fixture();
-  const { exitCode, result } = await f.cli(singleCandidate, {
+  const { exitCode, result } = await f.cli(serial, {
     async runRepositoryCommand(command, args, cwd, options) {
       const response = await runRepositoryCommand(command, args, cwd, options);
       if (args[0] === "apply") f.signals.emit("SIGINT");
@@ -989,11 +1048,7 @@ test.each([false, true])(
   async (full) => {
     const f = await fixture();
     const { exitCode, result } = await f.cli(
-      [
-        ...singleCandidate,
-        "--assess-patch-risk",
-        ...(full ? ["--full-output"] : []),
-      ],
+      [...serial, "--assess-patch-risk", ...(full ? ["--full-output"] : [])],
       {
         async runRepositoryCommand(cmd, args, cwd, options) {
           const response = await runRepositoryCommand(cmd, args, cwd, options);
@@ -1019,17 +1074,17 @@ test.each([false, true])(
 
 test("replay enforces the same skill overrides as a cold run", async () => {
   const f = await fixture();
-  const fixed: Run = async (_args, output) => reportFixed(output!);
-  const bad = [...singleCandidate, "--codex", 'web_search="disabled"'];
+  const fixed: Run = existingFixRun(f.codex);
+  const bad = [...checkExisting, "--codex", 'web_search="disabled"'];
   const cold = await f.cli(bad, { runCodex: fixed });
   expect(cold.exitCode).toBe(2);
   expect(f.turns).toHaveLength(0);
-  expect((await f.cli(singleCandidate, { runCodex: fixed })).exitCode).toBe(0);
+  expect((await f.cli(checkExisting, { runCodex: fixed })).exitCode).toBe(0);
   const resumed = await f.cli(bad, { runCodex: fixed });
   expect(resumed.exitCode).toBe(2);
   expect(resumed.result.error).toEqual(cold.result.error);
-  expect((await f.cli(singleCandidate, { runCodex: fixed })).exitCode).toBe(0);
-  expect(f.turns).toHaveLength(1);
+  expect((await f.cli(checkExisting, { runCodex: fixed })).exitCode).toBe(0);
+  expect(f.turns).toHaveLength(2);
 });
 
 test.each(["commit", "before push"] as const)(
@@ -1053,7 +1108,7 @@ test.each(["commit", "before push"] as const)(
         f.signals.emit("SIGINT");
       return result;
     };
-    const out = await f.cli([...singleCandidate, "--create-pr"], {
+    const out = await f.cli([...serial, "--create-pr"], {
       runRepositoryCommand: run,
     });
     const branch = git(f.repository, "branch", "--show-current");
@@ -1077,7 +1132,7 @@ test.each(["commit", "before push"] as const)(
 test("a failure to save a publication receipt keeps the commit without offering resume", async () => {
   const f = await fixture();
   f.remote();
-  const out = await f.cli([...singleCandidate, "--create-pr"], {
+  const out = await f.cli([...serial, "--create-pr"], {
     async runRepositoryCommand(cmd, args, cwd, options) {
       if (args[0] === "config" && args[1] === "--local")
         throw new Error("config is read-only");
@@ -1098,7 +1153,7 @@ test("a failure to save a publication receipt keeps the commit without offering 
 test("untracked dependencies block supplied issue publication before dispatch", async () => {
   const f = await fixture();
   await writeFile(join(f.repository, "dependency"), "local only\n");
-  const out = await f.cli([...singleCandidate, "--create-pr"]);
+  const out = await f.cli([...serial, "--create-pr"]);
   expect(out.exitCode).toBe(2);
   expect(out.result.error.message).toContain("clean working tree and index");
   expect(f.turns).toHaveLength(0);
@@ -1131,7 +1186,7 @@ test.each(["still_vulnerable", "inconclusive", "fixed", "reverted"] as const)(
         await writeFile(join(directory, second), "fix 2\n");
     };
     const { exitCode, result, stderr } = await f.cli(
-      [...singleCandidate, "Other path", "--create-pr"],
+      [...serial, "Other path", "--create-pr"],
       {
         async runCodex(args, output) {
           const session = output!.appServer!;
@@ -1231,6 +1286,7 @@ test("imported issues show distinct identifiers without exposing Linear credenti
       ids[1]!,
       "--linear-api-key",
       "lin_api_SYNTHETIC",
+      "--allow-no-patch",
       "--candidates",
       "1",
     ],
@@ -1248,16 +1304,16 @@ test("imported issues show distinct identifiers without exposing Linear credenti
             }),
           }),
         }) as unknown as ReturnType<LinearClientFactory>,
-      async runCodex(_args, output, env) {
+      async runCodex(args, output, env) {
         expect(JSON.stringify(env)).not.toContain("lin_api_SYNTHETIC");
-        return reportFixed(output!);
+        return existingFixRun(f.codex)(args, output, env);
       },
     },
   );
   expect(exitCode, stderr).toBe(0);
   for (const [i, id] of ids.entries()) {
     expect(stderr).toContain("Patching " + (i + 1) + "/2 · " + id);
-    expect(f.turns[i]).toContain("Synthetic evidence " + id);
+    expect(f.turns[2 * i]).toContain("Synthetic evidence " + id);
   }
 });
 
@@ -1287,7 +1343,7 @@ test.each(["wrong tree", "failed", "duplicate", "valid"] as const)(
             "build log\r\n" + item.aggregatedOutput + "\r\nmore output";
         emit(event);
       });
-    const { result, exitCode, stderr } = await f.cli([finding]);
+    const { result, exitCode, stderr } = await f.cli(parallel);
     if (mode === "valid") expect(exitCode, stderr).toBe(0);
     else {
       expect(exitCode).toBe(2);
@@ -1311,7 +1367,7 @@ test("a blank solver description cannot fall back to a stale file", async () => 
     }
     return reply;
   };
-  const { result } = await f.cli(singleCandidate);
+  const { result } = await f.cli(serial);
   expect(result.applied).toBe(false);
   expect(result.error.message).toContain("PR description");
   expect(f.turns).toHaveLength(2);
@@ -1321,7 +1377,7 @@ test("a blank solver description cannot fall back to a stale file", async () => 
 test("an accepted parallel checkpoint stores its winning diff once", async () => {
   const f = await fixture();
   await addSubmodule(f.repository);
-  const { exitCode, stderr } = await f.cli([finding]);
+  const { exitCode, stderr } = await f.cli(parallel);
   expect(exitCode, stderr).toBe(0);
   const state = await f.state();
   expect(state.version).toBe(4);
@@ -1342,16 +1398,13 @@ test("cancellation before committing keeps the working edit without a receipt", 
   const f = await fixture();
   f.remote();
   const head = git(f.repository, "rev-parse", "HEAD");
-  const { exitCode, result, stderr } = await f.cli(
-    [...singleCandidate, "--create-pr"],
-    {
-      async runRepositoryCommand(cmd, args, cwd, opts) {
-        const response = await runRepositoryCommand(cmd, args, cwd, opts);
-        if (args[0] === "switch") f.signals.emit("SIGINT");
-        return response;
-      },
+  const { exitCode, result, stderr } = await f.cli([...serial, "--create-pr"], {
+    async runRepositoryCommand(cmd, args, cwd, opts) {
+      const response = await runRepositoryCommand(cmd, args, cwd, opts);
+      if (args[0] === "switch") f.signals.emit("SIGINT");
+      return response;
     },
-  );
+  });
   expect(exitCode).toBe(130);
   expect(result.applied).toBe(true);
   expect(git(f.repository, "rev-parse", "HEAD")).toBe(head);
@@ -1362,7 +1415,7 @@ test("cancellation before committing keeps the working edit without a receipt", 
 test("resume after an interrupted commit refuses a branch moved locally", async () => {
   const f = await fixture();
   f.remote();
-  const interrupted = await f.cli([...singleCandidate, "--create-pr"], {
+  const interrupted = await f.cli([...serial, "--create-pr"], {
     async runRepositoryCommand(cmd, args, cwd, opts) {
       const response = await runRepositoryCommand(cmd, args, cwd, opts);
       if (args[0] === "commit") f.signals.emit("SIGINT");

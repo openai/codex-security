@@ -14,12 +14,18 @@ const report = z.strictObject({
   checks: z.array(z.strictObject({ command: z.string(), result: z.string() })),
   limitations: z.array(z.string()),
 });
-export const solverReportSchema = report
+const solverReport = report
   .extend({
     outcome: z.enum(["patch", "already_fixed"]),
     pr_desc_md: text.nullable(),
   })
   .meta({ title: "SolverReport" });
+export const solverReportSchema = (allowNoPatch: boolean) =>
+  allowNoPatch
+    ? solverReport
+    : solverReport
+        .extend({ outcome: z.literal("patch") })
+        .meta({ title: "SolverReport" });
 // The host counts successful commands. The solver explains what they establish.
 export const alreadyFixedSchema = report.extend({
   summary: text,
@@ -40,7 +46,13 @@ export const judgmentSchema = z.strictObject({
   justification: text,
 });
 // The host supplies the evidence count, never the judge.
-const decisionSchema = judgmentSchema.extend({ verifiedCalls: count });
+export const initialJudgmentSchema = judgmentSchema.extend({
+  nothing_to_patch: z.boolean(),
+});
+const decisionSchema = judgmentSchema.extend({
+  verifiedCalls: count,
+  nothing_to_patch: z.boolean().optional(),
+});
 export type Decision = z.infer<typeof decisionSchema>;
 
 const output = z.strictObject({ patch: text, pr_desc_md: text });
@@ -78,6 +90,7 @@ const decisionFields = {
   aggregator_justification: text.optional(),
   aggregator_container_calls: count.optional(),
   selected_patch_id: patchId.nullish(),
+  no_patch_needed: z.boolean().optional(),
   reassessment: ratingSchema.optional(),
   reassessment_justification: text.optional(),
   reassessment_container_calls: count.optional(),
@@ -128,6 +141,7 @@ export interface Backend {
     previous: Candidate | undefined,
     signal: AbortSignal,
     round: number,
+    allowNoPatch: boolean,
     onRetry?: () => void,
   ): Promise<Candidate | { already_fixed: AlreadyFixed }>;
   review(
@@ -160,18 +174,32 @@ export type MultiPassPatchResult =
 export function validateDecision(
   value: unknown,
   attempts: Attempt[],
+  hasReports = false,
 ): Decision {
   const decision = decisionSchema.parse(value);
-  const { ratings, selected_patch_id } = decision;
+  const { ratings, selected_patch_id, nothing_to_patch } = decision;
+  if (hasReports !== (nothing_to_patch !== undefined))
+    throw new CodexSecurityError(
+      "Only solver reports of an existing fix require a judge verdict.",
+    );
+  if (nothing_to_patch && selected_patch_id !== null)
+    throw new CodexSecurityError(
+      "An existing fix cannot be confirmed alongside a selected patch.",
+    );
   const ids = attempts.map((a) => a.candidate.patch_id);
   if (
-    !ids.length ||
+    (!ids.length && !hasReports) ||
     Object.keys(ratings).length !== ids.length ||
     ids.some((id) => !ratings[id])
   ) {
     throw new CodexSecurityError(
       "Judge must rate exactly the submitted patch IDs.",
     );
+  }
+  if (!ids.length) {
+    if (selected_patch_id !== null)
+      throw new CodexSecurityError("No patch was submitted for selection.");
+    return decision;
   }
   const best = ids
     .sort()

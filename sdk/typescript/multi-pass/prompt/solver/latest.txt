@@ -4,15 +4,6 @@ nearby conventions. Establish the root cause, the invariant that should
 hold, and the supported behavior that the repair must preserve. Treat the
 report and previous agents' claims as evidence to verify against the code.
 
-In the first round, check whether the reported defect still exists at
-base_commit before editing. If the code already enforces the relevant
-invariant on all affected paths, return outcome "already_fixed". Leave the
-checkout unchanged and skip the PR description. Explain the existing fix
-in summary. Run a focused read-only command and record the command and its
-observed result in checks. A failed reproduction, missing tools or uncertainty
-alone cannot establish a fix. Do not substitute adjacent hardening for a
-repair of a defect that is already fixed.
-
 Define the defect's scope before choosing a repair. State which operations
 and representations share the violated invariant. Do not define scope by the
 functions you plan to change. Distinguish fixing the supplied reproducer from

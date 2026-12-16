@@ -10,6 +10,7 @@ export class PatchScript {
   private solves = 0;
   scores: number[] = [];
   omitOneTree = false;
+  confirmExistingFix = true;
 
   constructor(private readonly file = "value") {}
 
@@ -82,7 +83,10 @@ export class PatchScript {
         },
       });
     }
-    const score = this.scores.shift() ?? 9;
+    const reported = context.already_fixed_reports.length > 0;
+    expect(prompt.includes("Set nothing_to_patch")).toBe(reported);
+    expect(commands.length).toBe(ids.length + Number(reported));
+    const score = ids.length ? (this.scores.shift() ?? 9) : 0;
     const best = ids.at(-1)!;
     return {
       ratings: Object.fromEntries(
@@ -92,7 +96,11 @@ export class PatchScript {
         ]),
       ),
       selected_patch_id: score >= 7 ? best : null,
-      justification: "Compared every proposal.",
+      ...(reported ? { nothing_to_patch: this.confirmExistingFix } : {}),
+      justification:
+        reported && this.confirmExistingFix
+          ? "Verified the existing fix on the base."
+          : "Compared every proposal.",
     };
   }
 }

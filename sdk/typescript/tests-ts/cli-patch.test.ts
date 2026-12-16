@@ -192,12 +192,19 @@ describe("scan and patch workflow", () => {
         .options.properties;
     expect(await schema("patch")).toMatchObject({
       mode: { enum: ["standard", "multi-pass"], default: "standard" },
-      candidates: { type: "integer", default: 2 },
+      candidates: { type: "integer" },
+      allowNoPatch: { type: "boolean", default: false },
       maxRounds: { type: "integer", default: 3 },
     });
+    expect((await schema("patch")).candidates).not.toHaveProperty("default");
     expect(await schema("scan")).not.toHaveProperty("candidates");
     const help = await runWorkflow(["patch", "--help"]);
-    for (const flag of ["--mode", "--candidates", "--max-rounds"])
+    for (const flag of [
+      "--mode",
+      "--candidates",
+      "--allow-no-patch",
+      "--max-rounds",
+    ])
       expect(help.stdout).toContain(flag);
   });
 
@@ -206,6 +213,9 @@ describe("scan and patch workflow", () => {
     for (const [options, error] of [
       ["--mode deep", "--mode"],
       ["--candidates 1", "--mode multi-pass"],
+      ["--allow-no-patch", "--mode multi-pass"],
+      ["--mode multi-pass --allow-no-patch", "--candidates"],
+      ["--allow-no-patch --resume-pr branch", "--resume-pr"],
       ["--mode standard --max-rounds 2", "--mode multi-pass"],
       ["--mode multi-pass --candidates 1.5", "--candidates"],
       ["--mode multi-pass --max-rounds 0", "--max-rounds"],

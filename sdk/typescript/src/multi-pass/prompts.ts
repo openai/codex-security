@@ -79,6 +79,10 @@ export const flow = {
   acceptThreshold: config.accept_thresh,
   stopThreshold: config.iter_stop_thresh,
   scoringRubric: prompt(config.review_agg.scoring_rubric_file),
+  noPatch: {
+    solver: prompt("runtime/solver_no_patch.txt"),
+    judge: prompt("runtime/judge_no_patch.txt"),
+  },
   prompts: {
     solver: instructions(config.solver, prompt("runtime/solver.txt")),
     ...reviews,

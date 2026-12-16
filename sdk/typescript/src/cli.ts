@@ -1285,7 +1285,7 @@ function findingProgress(
       already_fixed: "Already fixed",
       retry: "Retrying patch generation",
       reviewing: `Reviewing patch · ${done}/${roles.length * candidates} reviews complete`,
-      judging: "Judging patch",
+      judging: candidates ? "Judging patch" : "Checking the existing fix",
       reassessing: `Reassessing round ${round}`,
       scored: event.revise ? "Revising patch" : "Finalizing review",
       reassessed: "Finalizing review",
@@ -1298,7 +1298,8 @@ function findingProgress(
         : stage === "reassessed"
           ? "Reassessed"
           : "Scored";
-      const score = `${event.score}/10`;
+      const score =
+        event.score === undefined ? "No patch" : `${event.score}/10`;
       rounds[round - 1] = {
         score: `  ${label}   ${score.padStart(6)}`,
         decision,
@@ -1312,6 +1313,7 @@ function findingProgress(
       if (counts.length) message += ` (${counts.join(", ")})`;
     } else if (
       progress.interactive &&
+      candidates > 0 &&
       stage !== "reassessing" &&
       stage !== "already_fixed"
     ) {
@@ -8136,12 +8138,16 @@ export async function main(
           .optional()
           .meta({ default: "standard" })
           .describe(
-            "Choose standard or multi-pass patching (default: standard). Multi-pass reports already-fixed findings without editing files.",
+            "Choose standard or multi-pass patching (default: standard).",
           ),
         candidates: positiveInteger
           .optional()
-          .meta({ default: 2 })
-          .describe("First-round patches in multi-pass mode (default: 2)."),
+          .describe(
+            "Parallel first-round solvers in multi-pass mode, including 1. Omit for serial repair.",
+          ),
+        allowNoPatch: optInFlag(
+          "Allow the judge to confirm an existing fix in the first round (requires --candidates, default: false).",
+        ),
         maxRounds: positiveInteger
           .optional()
           .meta({ default: 3 })
@@ -8212,6 +8218,10 @@ export async function main(
             return;
           }
           if (options.mode === "multi-pass") {
+            if (options.allowNoPatch && options.candidates === undefined)
+              throw new CodexSecurityError(
+                "--allow-no-patch requires --candidates.",
+              );
             if (
               options.externalSandbox ||
               options.verificationMode !== undefined ||
@@ -8222,10 +8232,11 @@ export async function main(
               );
           } else if (
             options.candidates !== undefined ||
+            options.allowNoPatch ||
             options.maxRounds !== undefined
           ) {
             throw new CodexSecurityError(
-              "--candidates and --max-rounds require --mode multi-pass.",
+              "--candidates, --allow-no-patch and --max-rounds require --mode multi-pass.",
             );
           }
           const { savedFindings, linear } = resolveRemediationInputs(
@@ -11859,7 +11870,7 @@ async function executeDependencyAgent(
 type MultiPassOptions = SkillConfiguration &
   Pick<
     MultiPassPatchInput,
-    "repository" | "signal" | "candidates" | "maxRounds"
+    "repository" | "signal" | "candidates" | "allowNoPatch" | "maxRounds"
   > & {
     patchId: string;
     supplied?: readonly { id: string; label?: string }[];
@@ -12093,6 +12104,7 @@ async function runMultiPassPatches(
           commit,
           submodules,
           candidates,
+          allowNoPatch: options.allowNoPatch,
           maxRounds,
           snapshotObjects: snapshots.directory,
           finding: hasValidationAssessment(finding)

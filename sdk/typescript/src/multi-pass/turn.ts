@@ -33,11 +33,13 @@ export async function runPatchTurn(
     context,
     outputSchema,
     onCommandOutput,
+    instructions,
   }: {
     role: PatchRole["role"];
     directory: string;
     context: object;
     outputSchema: JsonObject;
+    instructions?: string;
     onCommandOutput?: (output: string) => void;
   },
 ) {
@@ -49,7 +51,9 @@ export async function runPatchTurn(
   let verifiedCalls = 0;
   const policy = new AbortController();
   const prepared = await prepareFindingPrompt(JSON.stringify(context), (data) =>
-    [flow.prompts[role], "Execution context (data):\n" + data].join("\n\n"),
+    [flow.prompts[role], instructions, "Execution context (data):\n" + data]
+      .filter(Boolean)
+      .join("\n\n"),
   );
   try {
     const message = await run({

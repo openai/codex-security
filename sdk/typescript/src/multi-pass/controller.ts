@@ -47,7 +47,8 @@ interface RunInput {
   onProgress?: (event: MultiPassProgress) => void;
   checkpoint: string;
   fingerprint: string;
-  candidates: number;
+  candidates?: number;
+  allowNoPatch?: boolean;
   maxRounds: number;
   signal: AbortSignal;
 }
@@ -76,15 +77,18 @@ function proposalFor(record: Round) {
       );
 }
 
-function roundHistory(record: Round): RoundRecord {
+function roundHistory(record: Round, parallelFirst = false): RoundRecord {
   const { attempts, ...decision } = record;
-  const proposal = proposalFor(record);
+  const proposal =
+    parallelFirst && !record.selected_patch_id
+      ? undefined
+      : proposalFor(record);
   return {
     ...decision,
     candidate: proposal?.candidate ?? null,
     reviews: proposal?.reviews ?? {},
     aggregate: proposal?.rating ?? null,
-    ...(attempts.length === 1
+    ...(!parallelFirst && attempts.length === 1
       ? { already_fixed: proposal?.already_fixed }
       : { attempts, selected_slot: proposal?.slot }),
   };
@@ -101,7 +105,7 @@ function fixedReports(record: Round) {
 }
 
 function alreadyFixed(record: Round) {
-  return record.round === 1 && record.attempts.every((p) => p.already_fixed);
+  return record.round === 1 && record.no_patch_needed === true;
 }
 
 // Reserve previous rounds first. For colliding hash prefixes the full digest,
@@ -138,6 +142,7 @@ function recordDecision(record: Round, decision: Decision) {
   record.aggregator_justification = decision.justification;
   record.aggregator_container_calls = decision.verifiedCalls;
   record.selected_patch_id = decision.selected_patch_id;
+  record.no_patch_needed = decision.nothing_to_patch;
   for (const attempt of record.attempts) {
     if (attempt.candidate)
       attempt.rating = decision.ratings[attempt.candidate.patch_id!]!;
@@ -145,7 +150,8 @@ function recordDecision(record: Round, decision: Decision) {
 }
 
 function canStop(record: Round, maxRounds: number) {
-  if (!record.aggregator_container_calls) return alreadyFixed(record);
+  if (!record.aggregator_container_calls) return false;
+  if (alreadyFixed(record)) return true;
   return (
     record.round === maxRounds ||
     (proposalFor(record)?.rating?.score ?? 0) >= flow.stopThreshold
@@ -159,8 +165,7 @@ function bestResult(rounds: Round[]): MultiPassPatchResult {
       status: "already_fixed",
       rounds: 1,
       report: {
-        // Keep one explanation in slot order and all evidence in the checkpoint.
-        summary: reports[0]!.summary,
+        summary: rounds[0]!.aggregator_justification!,
         checks: reports.flatMap((r) => r.checks),
         limitations: [...new Set(reports.flatMap((r) => r.limitations))],
       },
@@ -272,17 +277,18 @@ function verifyCheckpoint(state: RunState, input: RunInput, used: Set<string>) {
     if (
       r.round !== index + 1 ||
       r.round > input.maxRounds ||
-      r.attempts.length !== (index === 0 ? input.candidates : 1) ||
+      r.attempts.length !== (index === 0 ? (input.candidates ?? 1) : 1) ||
       r.attempts.some(
         (a, i) =>
           a.slot !== i + 1 ||
           (a.already_fixed &&
-            (index !== 0 ||
+            (!input.allowNoPatch ||
+              index !== 0 ||
               a.candidate ||
               a.rating ||
               Object.keys(a.reviews).length)),
       ) ||
-      (alreadyFixed(r) && r.aggregator_container_calls) ||
+      (r.no_patch_needed !== undefined && !r.aggregator_container_calls) ||
       (r !== last && canStop(r, input.maxRounds))
     )
       throw invalid;
@@ -317,10 +323,13 @@ function verifyCheckpoint(state: RunState, input: RunInput, used: Set<string>) {
         selected_patch_id: r.selected_patch_id ?? null,
         justification: r.aggregator_justification,
         verifiedCalls: r.aggregator_container_calls,
+        nothing_to_patch: r.no_patch_needed,
       },
       attempts,
+      fixedReports(r).length > 0,
     );
-    const needsReassessment = input.candidates === 1 && finished && r !== last;
+    const needsReassessment =
+      input.candidates === undefined && finished && r !== last;
     if (r.reassessment) {
       if (
         !needsReassessment ||
@@ -360,7 +369,13 @@ export async function runController(
 ): Promise<MultiPassPatchResult> {
   const task = (key: string) =>
     typeof backend === "function" ? backend(key) : backend;
-  const { candidates, maxRounds, fingerprint } = input;
+  // An explicit count, even one, selects the parallel first-round policy.
+  const serial = input.candidates === undefined;
+  const { candidates = 1, maxRounds, fingerprint } = input;
+  if (input.allowNoPatch && serial)
+    throw new CodexSecurityError(
+      "No-patch judgments require a parallel first round.",
+    );
   if (
     !Number.isSafeInteger(candidates) ||
     !Number.isSafeInteger(maxRounds) ||
@@ -397,7 +412,7 @@ export async function runController(
     const { onProgress } = input;
     if (!onProgress) return;
     const attempts = patchProposals(record);
-    if (!attempts.length) stage = "already_fixed";
+    if (alreadyFixed(record)) stage = "already_fixed";
     const reviews = { completeness: 0, behavior: 0, maintainability: 0 };
     let generated = 0;
     for (const attempt of attempts) {
@@ -409,10 +424,11 @@ export async function runController(
       record.reassessment?.score ?? proposalFor(record)?.rating?.score;
     if (record.aggregator_container_calls) {
       // A parallel round with no qualifying candidate has no aggregate.
-      score ??= record.attempts.reduce(
-        (best, attempt) => Math.max(best, attempt.rating?.score ?? 0),
-        0,
-      );
+      if (attempts.length)
+        score ??= record.attempts.reduce(
+          (best, attempt) => Math.max(best, attempt.rating?.score ?? 0),
+          0,
+        );
       stage ??= record.reassessment ? "reassessed" : "scored";
     }
     const event: MultiPassProgress = {
@@ -472,14 +488,20 @@ export async function runController(
       fixedReports(record),
     );
     signal.throwIfAborted();
-    return validateDecision(response, attempts);
+    return validateDecision(
+      response,
+      attempts,
+      fixedReports(record).length > 0,
+    );
   }
 
   async function repair(record: Round) {
-    const history = state.rounds.slice(0, -1).map(roundHistory);
+    const history = state.rounds
+      .slice(0, -1)
+      .map((r) => roundHistory(r, !serial && r.round === 1));
     const prior = history.at(-1);
     const previous =
-      candidates === 1 || prior?.selected_patch_id
+      serial || prior?.selected_patch_id
         ? (prior?.candidate ?? undefined)
         : undefined;
     const targets = record.attempts;
@@ -493,12 +515,13 @@ export async function runController(
             previous,
             signal,
             record.round,
+            record.round === 1 && !!input.allowNoPatch,
             () => progress(record, "retry"),
           );
           if ("already_fixed" in solved) {
-            if (record.round !== 1)
+            if (!input.allowNoPatch || record.round !== 1)
               throw new CodexSecurityError(
-                "Only the initial solvers can report already_fixed.",
+                "Only the initial solvers with no-patch judgments enabled can report already_fixed.",
               );
             target.already_fixed = alreadyFixedSchema.parse(
               solved.already_fixed,
@@ -522,7 +545,6 @@ export async function runController(
         );
       }),
     );
-    if (alreadyFixed(record)) return;
     assignIds(record, used);
     await save();
     recordDecision(record, await judge(record, history, false));
@@ -548,7 +570,7 @@ export async function runController(
       await repair(current);
     }
 
-    if (candidates === 1 && rounds.length > 1) {
+    if (serial && rounds.length > 1) {
       // Every reassessment sees the same initial evidence, including on resume.
       const history = rounds.map((r) => ({
         ...roundHistory(r),

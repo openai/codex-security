@@ -568,10 +568,11 @@ export async function withJudge<T>(
   run: (
     directory: string,
     entries: Record<string, JudgeWorkspace>,
+    baseline: Pick<JudgeWorkspace, "tree" | "inspection_command">,
   ) => Promise<T>,
 ) {
   const ids = Object.keys(patches);
-  if (!ids.length || ids.some((id) => !/^[0-9a-f]{4}$/u.test(id)))
+  if (ids.some((id) => !/^[0-9a-f]{4}$/u.test(id)))
     throw new CodexSecurityError(
       "Expected candidates with four-hex patch IDs.",
     );
@@ -607,7 +608,11 @@ export async function withJudge<T>(
         inspection_command: `git --no-pager --no-replace-objects -C ${name}/repo show --no-ext-diff --no-textconv --no-color --stat=100,50,12 --format=MULTI_PASS_PATCH_TREE%x20${id}%x20%T ${ref} --`,
       };
     }
-    const result = await run(directory, entries);
+    const result = await run(directory, entries, {
+      tree: base.tree,
+      inspection_command:
+        "git --no-pager --no-replace-objects -C repo show --no-ext-diff --no-textconv --no-color --no-patch --format=MULTI_PASS_PATCH_TREE%x20base%x20%T HEAD --",
+    });
     for (const check of checks) await check("after");
     if (source.retained) {
       source.retained.ready = "baseline";
