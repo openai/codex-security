@@ -72,6 +72,17 @@
             },
             "required": ["category", "cwe"]
           },
+          "affectedAssets": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": { "type": "string", "pattern": "\\S" },
+                "type": { "type": "string", "pattern": "\\S" }
+              },
+              "required": ["name", "type"]
+            }
+          },
           "locations": {
             "minItems": 1,
             "type": "array",

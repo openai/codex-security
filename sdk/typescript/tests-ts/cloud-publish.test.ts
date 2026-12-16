@@ -1,4 +1,7 @@
 import { sha256 } from "./support/finding-identity.js";
+import { readJson, writeJson } from "./support/json.js";
+import { reseal } from "./support/sealed-scan.js";
+import type { FindingsDocument } from "../src/models.js";
 import { VERSION } from "../src/version.js";
 import { responding } from "./support/responses.js";
 import { rejecting } from "./support/errors.js";
@@ -412,6 +415,26 @@ describe("Cloud publication", () => {
       expect(fetch).not.toHaveBeenCalled();
     },
   );
+
+  test("forwards supplied affected assets in order", async () => {
+    const { scan, environment } = await fixture(undefined, "completed-scan");
+    const path = join(scan, "findings.json");
+    const document = await readJson<FindingsDocument>(path);
+    const assets = [
+      { name: "archive-worker", type: "service" },
+      { name: "archive-parser", type: "package" },
+    ];
+    document.findings[0]!.affectedAssets = assets;
+    await writeJson(path, document);
+    await reseal(scan);
+
+    const fetch = mock((_url: string, _options: RequestInit) =>
+      receiptResponse(),
+    );
+    await publishScanToCloud(scan, { environment, fetch });
+    const payload = JSON.parse(String(fetch.mock.lastCall?.[1].body));
+    expect(payload.findings[0].affectedAssets).toEqual(assets);
+  });
 
   test("posts validated findings and scan provenance with only ChatGPT access credentials", async () => {
     const { scan, environment } = await fixture(

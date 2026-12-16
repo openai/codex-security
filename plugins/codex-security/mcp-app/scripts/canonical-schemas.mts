@@ -84,6 +84,9 @@ const finding = z.looseObject({
   severity,
   confidence,
   taxonomy: z.looseObject({ category: text, cwe: textList }),
+  affectedAssets: z
+    .array(z.looseObject({ name: pattern("\\S"), type: pattern("\\S") }))
+    .optional(),
   locations: z.array(location).min(1),
   writeup: z
     .looseObject({

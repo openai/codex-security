@@ -139,6 +139,11 @@ export interface FindingsDocument {
       cwe: string[];
       [k: string]: unknown;
     };
+    affectedAssets?: {
+      name: string;
+      type: string;
+      [k: string]: unknown;
+    }[];
     /**
      * @minItems 1
      */

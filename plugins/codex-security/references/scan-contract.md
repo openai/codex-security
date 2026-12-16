@@ -110,6 +110,8 @@ Fingerprint matching is a reconciliation signal, not proof that two findings are
 
 When a finding has multiple affected locations, label the vulnerable control location `root_control` when one is known. Adapters keep the first `root_control` location first and otherwise fall back to the first affected location, while preserving every distinct entrypoint, wrapper, sink, concrete-implementation, and code-evidence occurrence as a matchable location.
 
+The optional `affectedAssets` array records resources affected by this finding, for example `[{"name":"archive-worker","type":"service"}]`. Each entry requires nonblank `name` and `type` strings. Omit the field when the affected resources are unknown. The CLI preserves supplied entries when publishing a scan to Cloud and does not infer them from file paths or the scan's threat model. Receiving services may apply additional constraints.
+
 ## Rule ID Policy
 
 `ruleId` identifies a stable vulnerability family, not a per-scan finding.

@@ -60,6 +60,22 @@ assert.ok(
 );
 assert.ok(validateFinding({ ...finding, code_evidence: null }));
 
+assert.ok(
+  validateFinding({
+    ...finding,
+    affectedAssets: [{ name: "input-queue", type: "queue", region: "west" }],
+  }),
+);
+for (const affectedAssets of [
+  "archive-worker",
+  [{ type: "service" }],
+  [{ name: "archive-worker" }],
+  [{ name: "  ", type: "service" }],
+  [{ name: "archive-worker", type: "\t" }],
+]) {
+  assert.equal(validateFinding({ ...finding, affectedAssets }), false);
+}
+
 // Reused nested union branches must keep their constraints and error paths.
 assert.equal(
   validateFinding({
