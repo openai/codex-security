@@ -1,4 +1,4 @@
-import { lstat, mkdir, readFile, writeFile } from "node:fs/promises";
+import { lstat, mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import type { JsonObject } from "../config.js";
@@ -18,6 +18,7 @@ import {
 } from "./contracts.js";
 import {
   CandidateExportError,
+  readSelectedFile,
   withCheckout,
   withJudge,
   type WorkspaceSource,
@@ -83,8 +84,9 @@ async function writeHistory(directory: string, history: RoundRecord[]) {
 }
 
 async function description(path: string) {
-  if ((await lstat(path).catch(nullIfMissingFile))?.isFile()) {
-    const text = await readFile(path, "utf8");
+  const selected = await lstat(path, { bigint: true }).catch(nullIfMissingFile);
+  if (selected?.isFile()) {
+    const text = await readSelectedFile(path, selected, "PR description");
     if (text.trim()) return text;
   }
   throw new CodexSecurityError(

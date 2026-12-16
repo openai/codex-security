@@ -13,6 +13,7 @@ import {
 import { dirname, join, sep } from "node:path";
 import {
   CandidateExportError,
+  readSelectedFile,
   roleWorkspaces,
   snapshotSubmodules,
   type WorkspaceSource,
@@ -247,6 +248,27 @@ test("patch capture does not follow a worktree replaced after its index is prepa
   );
   expect(patch).not.toContain("synthetic host secret");
   expect(patch).toContain("+changed\n");
+});
+
+test("a PR description cannot be swapped after selection", async () => {
+  const root = await temporaryDirectory();
+  const path = join(root, "pr_description.md");
+  const original = join(root, "original");
+  await writeFile(path, "proposal");
+  const selected = await filesystem.lstat(path, { bigint: true });
+  await rename(path, original);
+  await writeFile(path, "replacement");
+  await expect(
+    readSelectedFile(path, selected, "PR description"),
+  ).rejects.toThrow("changed while opening");
+  if (process.platform !== "win32") {
+    await unlink(path);
+    // Even a link to the selected inode must not be followed.
+    await symlink(original, path);
+    await expect(
+      readSelectedFile(path, selected, "PR description"),
+    ).rejects.toThrow();
+  }
 });
 
 test("overlapping reviews isolate build output and temporary tracked edits", async () => {

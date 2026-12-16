@@ -1,11 +1,12 @@
 import { execFile as execFileCallback } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { type BigIntStats, constants, createReadStream } from "node:fs";
 import {
   cp,
   lstat,
   mkdir,
   mkdtemp,
+  open,
   readdir,
   readFile,
   readlink,
@@ -58,6 +59,42 @@ export function roleWorkspaces(source: WorkspaceSource) {
 export class CandidateExportError extends CodexSecurityError {}
 
 const execFile = promisify(execFileCallback);
+
+// A solver can still replace its output between selection and open. Read only
+// through the handle whose identity matches the selected regular file.
+export async function readSelectedFile(
+  path: string,
+  selected: BigIntStats,
+  label: string,
+) {
+  const handle = await open(
+    path,
+    constants.O_RDONLY |
+      (constants.O_NOFOLLOW ?? 0) |
+      (constants.O_NONBLOCK ?? 0),
+  );
+  try {
+    const opened = await handle.stat({ bigint: true });
+    // Windows can report different volume serial widths for a path and a handle.
+    const current =
+      process.platform === "win32"
+        ? await lstat(path, { bigint: true })
+        : opened;
+    if (
+      !opened.isFile() ||
+      !current.isFile() ||
+      selected.ino !== opened.ino ||
+      selected.dev !== current.dev ||
+      selected.ino !== current.ino
+    )
+      throw new CodexSecurityError(
+        `The selected ${label} changed while opening it.`,
+      );
+    return await handle.readFile("utf8");
+  } finally {
+    await handle.close();
+  }
+}
 
 // Keep the caller's index, hooks, filters and Git configuration out of role checkouts.
 function localGit(source: WorkspaceSource, cwd: string, metadata?: string) {
