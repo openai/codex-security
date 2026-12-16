@@ -1085,3 +1085,118 @@ test("untracked dependencies block supplied issue publication before dispatch", 
   expect(f.turns).toHaveLength(0);
   expect(out.result.applied).toBe(false);
 });
+
+test.each(["still_vulnerable", "inconclusive", "fixed", "reverted"] as const)(
+  "final-tree verification for an overlapping batch: %s",
+  async (status) => {
+    const f = await fixture();
+    f.remote();
+    const before = git(f.repository, "rev-parse", "HEAD");
+    const second = "next file";
+    let count = 0,
+      rechecks = 0;
+    let draft = "";
+    const finalValue =
+      status === "fixed"
+        ? "fix 1\nfix 2\n"
+        : status === "inconclusive"
+          ? "fix 2\n"
+          : "base\n";
+    f.script.apply = async (directory) => {
+      count++;
+      await writeFile(
+        join(directory, "value"),
+        count === 1 ? "fix 1\n" : finalValue,
+      );
+      if (count === 2 && status !== "reverted")
+        await writeFile(join(directory, second), "fix 2\n");
+    };
+    const { exitCode, result, stderr } = await f.cli(
+      [...singleCandidate, "Other path", "--create-pr"],
+      {
+        async runCodex(args, output) {
+          const session = output!.appServer!;
+          if (output!.command === "verify-fix") {
+            rechecks++;
+            expect(session.sandbox).toBe("read-only");
+            expect(session.directory).not.toBe(f.repository);
+            expect(session.prompt).toContain(finding);
+            expect(session.prompt).not.toContain("Other path");
+            expect(
+              await readFile(join(session.directory, "value"), "utf8"),
+            ).toBe(finalValue);
+            expect(
+              await readFile(join(session.directory, second), "utf8"),
+            ).toBe("fix 2\n");
+            output!.stdout.write(
+              JSON.stringify({
+                results: [
+                  {
+                    id: "finding-1",
+                    status,
+                    evidence: "Checked the final guard.",
+                  },
+                ],
+              }),
+            );
+            return 0;
+          }
+          if (session.patchSchema!["title"] === "ReviewResult") {
+            output!.stdout.write(
+              JSON.stringify({ assessment_md: "Assessed synthetic change" }),
+            );
+            return 0;
+          }
+          return f.codex(args, output);
+        },
+        async runRepositoryCommand(cmd, args, cwd, opts) {
+          if (cmd === "git") return runRepositoryCommand(cmd, args, cwd, opts);
+          if (args[1] === "list") return "";
+          draft = args.join("\n");
+          return "https://example.test/review/1";
+        },
+      },
+    );
+    expect(exitCode, stderr).toBe(
+      status === "fixed" ? 0 : status === "inconclusive" ? 2 : 1,
+    );
+    const files =
+      status === "reverted"
+        ? []
+        : status === "still_vulnerable"
+          ? [second]
+          : [second, "value"];
+    expect(result.files).toEqual(files);
+    expect(result.filesChanged).toBe(files.length);
+    expect(result.applied).toBe(files.length > 0);
+    expect(result.patches).toMatchObject([
+      { status: "accepted", files: ["value"] },
+      {
+        status: "accepted",
+        files: status === "reverted" ? ["value"] : [second, "value"],
+      },
+    ]);
+    expect(rechecks).toBe(status === "reverted" ? 0 : 1);
+    if (status !== "reverted")
+      expect(result.patches[0].finalVerification.status).toBe(status);
+    if (status === "fixed") {
+      expect(draft).toContain("Checked the final guard.");
+      expect(draft.split("Change the value.")).toHaveLength(2);
+      expect(
+        git(
+          f.repository,
+          "show",
+          "--pretty=format:",
+          "--name-only",
+          "HEAD",
+        ).split("\n"),
+      ).toEqual(files);
+    } else {
+      expect(git(f.repository, "rev-parse", "HEAD")).toBe(before);
+      expect(draft).toBe("");
+      expect(await readFile(join(f.repository, "value"), "utf8")).toBe(
+        finalValue,
+      );
+    }
+  },
+);

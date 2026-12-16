@@ -1754,7 +1754,7 @@ interface SkillRunOptions {
   cyberAccessProgram?: ScanOptions["cyberAccessProgram"];
   safetyIdentifier?: string;
   directory?: string;
-  findings?: readonly Finding[];
+  findings?: readonly (Finding | string)[];
   findingInstructions?: Readonly<Record<string, string>>;
   validationPrompt?: string;
   verificationMode?: z.infer<typeof VerificationModeSchema>;
@@ -10836,6 +10836,23 @@ async function capturePatchChanges(
     return { files };
   }
   const head = await snapshotPatchTree(repository, dependencies);
+  const files = await patchTreePaths(
+    repository,
+    dependencies,
+    base,
+    head,
+    diffOptions,
+  );
+  return { files, git: { base, head } };
+}
+
+async function patchTreePaths(
+  repository: string,
+  dependencies: CliDependencies,
+  base: string,
+  head: string,
+  diffOptions: readonly string[] = ["--no-renames"],
+) {
   const output = await dependencies.runRepositoryCommand(
     "git",
     [
@@ -10846,11 +10863,12 @@ async function capturePatchChanges(
       "-z",
       base,
       head,
+      "--",
     ],
     repository,
     { trim: false },
   );
-  return { files: output.split("\0").filter(Boolean), git: { base, head } };
+  return output.split("\0").filter(Boolean);
 }
 
 async function snapshotPatchState(
@@ -11948,7 +11966,38 @@ async function prepareMultiPassRuntime(
     return response.text();
   };
 
-  return { digest, runTurn };
+  async function verifyFinal(
+    directory: string,
+    id: string,
+    finding: string | Finding,
+  ) {
+    const response = captureOutput();
+    const diagnostic = captureOutput();
+    const status = await runSkill(
+      "verify-fix",
+      [],
+      { ...options },
+      response.stream,
+      diagnostic.stream,
+      dependencies,
+      {
+        directory,
+        environment,
+        signal,
+        auth,
+        findings: [finding],
+        verificationIds: [id],
+        skillOverrides: overrides,
+      },
+    );
+    signal.throwIfAborted();
+    if (status !== 0)
+      throw new CodexSecurityError(
+        `Could not recheck ${id} on the final tree. ${diagnostic.text().trim()}`,
+      );
+    return parseFindingVerifications(response.text(), [id])[0]!;
+  }
+  return { digest, runTurn, verifyFinal };
 }
 
 async function runMultiPassPatches(
@@ -11979,9 +12028,9 @@ async function runMultiPassPatches(
       "Multi-pass patch requires the root of a Git working tree.",
     );
 
-  const { applyMultiPassWinner, runMultiPassWorker } =
+  const { applyMultiPassWinner, runMultiPassWorker, withFinalPatch } =
     await import("./multi-pass/patch.js");
-  const { digest, runTurn } = await prepareMultiPassRuntime(
+  const { digest, runTurn, verifyFinal } = await prepareMultiPassRuntime(
     options,
     repository,
     environment,
@@ -12006,8 +12055,14 @@ async function runMultiPassPatches(
       "Pull request creation for supplied issues requires a clean working tree and index.",
     );
 
-  const files = new Set<string>();
-  const descriptions: string[] = [];
+  const accepted: {
+    index: number;
+    id: string;
+    files: string[];
+    description: string;
+  }[] = [];
+  let files: string[] = [];
+  let finalSubmodules: MultiPassPatchInput["submodules"] | undefined;
   let base: string | undefined;
   let head: string | undefined;
   let rejected = 0;
@@ -12069,24 +12124,16 @@ async function runMultiPassPatches(
             // Git has already mutated the checkout. Later verification can fail.
             output["applied"] = true;
           },
+          head ?? publication?.worktree,
         ),
       );
       if (result.status === "accepted") {
-        const paths = await local.runRepositoryCommand(
-          "git",
-          [
-            "diff",
-            "--no-renames",
-            "--name-only",
-            "-z",
-            result.before,
-            result.after,
-            "--",
-          ],
+        changed = await patchTreePaths(
           repository,
-          { trim: false },
+          local,
+          result.before,
+          result.after,
         );
-        changed = paths.split("\0").filter(Boolean);
       }
       progress.finishRepair(result, changed.length);
     } finally {
@@ -12118,7 +12165,22 @@ async function runMultiPassPatches(
     } = result;
     base ??= before;
     head = after;
-    for (const file of changed) files.add(file);
+    finalSubmodules = result.submodules;
+    // Per-step history survives later reversions. Report only the net diff.
+    files =
+      base === before
+        ? changed
+        : await patchTreePaths(repository, local, base, head);
+    accepted.push({
+      index: i,
+      id: identifier,
+      files: changed,
+      description: [
+        `Multi-pass review accepted round ${accepted_round} of ${rounds}.`,
+        candidate.output.pr_desc_md,
+        `Final score ${rating.score}/10.`,
+      ].join("\n\n"),
+    });
     patches.push({
       ...id,
       status: result.status,
@@ -12129,11 +12191,7 @@ async function runMultiPassPatches(
       justification,
       ...candidate.report,
     });
-    Object.assign(output, {
-      applied: true,
-      filesChanged: files.size,
-      files: [...files].sort(),
-    });
+    Object.assign(output, { applied: true, filesChanged: files.length, files });
     const { summary, limitations } = candidate.report;
     notify(() => progress.reportRepair(summary, limitations));
 
@@ -12143,27 +12201,86 @@ async function runMultiPassPatches(
         throw new CodexSecurityError(
           "Patch accepted and applied locally. " + reason,
         );
-      descriptions.push(
-        [
-          `Multi-pass review accepted round ${accepted_round} of ${rounds}.`,
-          candidate.output.pr_desc_md,
-          `Final score ${rating.score}/10.`,
-        ].join("\n\n"),
-      );
     }
   }
 
   signal.throwIfAborted();
   if (patches.every((patch) => patch["status"] === "already_fixed")) return;
-  if (!base || !head || base === head) {
+  if (
+    !base ||
+    !head ||
+    !finalSubmodules ||
+    base === head ||
+    publication?.hasChanges === false
+  ) {
     Object.assign(output, { applied: false, filesChanged: 0, files: [] });
     throw new PatchCommandError(
       "NO_PATCH_APPLIED",
-      "No multi-pass patch was applied.",
+      accepted.length
+        ? "No multi-pass changes remain in the final tree."
+        : "No multi-pass patch was applied.",
     );
   }
+  if (publication && publication.tree !== head) {
+    files = await patchTreePaths(
+      repository,
+      local,
+      publication.parent,
+      publication.tree,
+    );
+    Object.assign(output, { filesChanged: files.length, files });
+  }
   if (findings.length > 1)
-    stderr.write(`Patch applied. Files changed: ${files.size}.\n`);
+    stderr.write(`Patch applied. Files changed: ${files.length}.\n`);
+
+  // A later patch can undo a guard even if its file still differs from
+  // the base. Recheck only findings whose accepted paths were touched again.
+  const later = new Set<string>();
+  const affected: typeof accepted = [];
+  for (const step of [...accepted].reverse()) {
+    if (step.files.some((file) => later.has(file))) affected.unshift(step);
+    for (const file of step.files) later.add(file);
+  }
+  if (affected.length) {
+    const tree = publication?.tree ?? head;
+    const submodules = finalSubmodules;
+    await withPatchIndex(repository, local, (git) =>
+      withFinalPatch(
+        {
+          repository,
+          signal,
+          submodules,
+          snapshotObjects: snapshots.directory,
+        },
+        tree,
+        git,
+        environment,
+        async (directory) => {
+          for (const step of affected) {
+            const { id, index } = step;
+            signal.throwIfAborted();
+            stderr.write(
+              `Rechecking ${safePatchText(id)} against the final tree.\n`,
+            );
+            const verification = await verifyFinal(
+              directory,
+              id,
+              findings[index]!,
+            );
+            patches[index]!["finalVerification"] = verification;
+            // The original description may describe edits that no longer exist.
+            step.description = verification.evidence;
+            if (verification.status !== "fixed") {
+              const message = `Final verification for ${id}: ${verification.status}. Local edits were kept for review.`;
+              if (verification.status === "still_vulnerable")
+                throw new PatchCommandError("PATCH_FAILED", message);
+              throw new CodexSecurityError(message);
+            }
+          }
+        },
+      ),
+    );
+  }
   const patchRisk = options.assessPatchRisk
     ? await runPatchRiskAssessment(
         {
@@ -12174,7 +12291,7 @@ async function runMultiPassPatches(
           configuration: options,
           base: publication?.parent ?? base,
           head: publication?.tree ?? head,
-          files: publication ? undefined : [...files],
+          files: publication ? undefined : files,
         },
         stderr,
         dependencies,
@@ -12190,7 +12307,7 @@ async function runMultiPassPatches(
       stderr,
       local,
       patchRisk,
-      descriptions.join("\n\n---\n\n"),
+      accepted.map((step) => step.description).join("\n\n---\n\n"),
       signal,
     );
     if (pullRequest) output["pullRequest"] = pullRequest;
@@ -12207,7 +12324,7 @@ async function readSkillInputs(
   skill: Skill,
   inputs: readonly (string | ImportedIssue)[],
   directory: string,
-  findings?: readonly Finding[],
+  findings?: readonly (Finding | string)[],
 ) {
   const contents: Array<string | Finding> = [...(findings ?? [])];
   let standaloneFileContents: string | undefined;

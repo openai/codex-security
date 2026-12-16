@@ -13,6 +13,7 @@ import { createBackend } from "./workers.js";
 import {
   fingerprintSubmodules,
   roleWorkspaces,
+  withCheckout,
   snapshotSubmodules,
   type SubmoduleSnapshot,
 } from "./workspace.js";
@@ -43,23 +44,9 @@ export interface MultiPassPatchInput {
   signal: AbortSignal;
 }
 
-/** Apply a terminal winner using the caller's temporary Git index. */
-export async function applyMultiPassWinner(
-  repository: string,
-  git: (args: string[], input?: string) => Promise<string>,
-  snapshot: () => Promise<string>,
-  run: (
-    commit: string,
-    submodules: SubmoduleSnapshot,
-  ) => Promise<MultiPassPatchResult>,
-  signal: AbortSignal,
-  onApplied: () => void,
-) {
-  signal.throwIfAborted();
-  // --revs-only also permits an unborn HEAD.
-  const head = () => git(["rev-parse", "--revs-only", "HEAD"]);
-  const parent = await head();
-  const before = await snapshot();
+type PatchGit = (args: string[], input?: string) => Promise<string>;
+
+async function pinTree(git: PatchGit, before: string, parent: string) {
   let commit = parent;
   if (!parent || (await git(["rev-parse", parent + "^{tree}"])) !== before) {
     // Pin local edits without moving a ref. Stable metadata lets a retry use the same checkpoint.
@@ -76,6 +63,32 @@ export async function applyMultiPassWinner(
       ].join("\n"),
     );
   }
+  return commit;
+}
+
+/** Apply a terminal winner using the caller's temporary Git index. */
+export async function applyMultiPassWinner(
+  repository: string,
+  git: PatchGit,
+  snapshot: () => Promise<string>,
+  run: (
+    commit: string,
+    submodules: SubmoduleSnapshot,
+  ) => Promise<MultiPassPatchResult>,
+  signal: AbortSignal,
+  onApplied: () => void,
+  expectedBefore?: string,
+) {
+  signal.throwIfAborted();
+  // --revs-only also permits an unborn HEAD.
+  const head = () => git(["rev-parse", "--revs-only", "HEAD"]);
+  const parent = await head();
+  const before = await snapshot();
+  if (expectedBefore !== undefined && before !== expectedBefore)
+    throw new CodexSecurityError(
+      "The checkout changed between multi-pass findings. Local edits were kept for review.",
+    );
+  const commit = await pinTree(git, before, parent);
   const submodules = await snapshotSubmodules(
     repository,
     await git(["ls-tree", "-r", "-z", commit]),
@@ -114,7 +127,81 @@ export async function applyMultiPassWinner(
     throw new CodexSecurityError(
       "The checkout differs from the applied candidate. Local edits were kept for review.",
     );
-  return { ...result, before, after };
+  return { ...result, before, after, submodules };
+}
+
+async function patchHost(
+  repository: string,
+  environment: NodeJS.ProcessEnv,
+  signal: AbortSignal,
+) {
+  const roots = [
+    repository,
+    ...(await commandGitProtectionRoots(repository, environment, signal)),
+  ];
+  const outside = (path: string) =>
+    requireOutputOutsideRepositories(roots, path);
+  const git = await trustedGitCommand(
+    repository,
+    false,
+    environment,
+    roots,
+    signal,
+  );
+  return {
+    outside,
+    git: git.executable,
+    environment: git.environment,
+    openRoot: () =>
+      prepareOutputDir(undefined, "patch", tmpdir(), (path) =>
+        requireOutputOutsideRepositories(roots, path, "temporary"),
+      ),
+  };
+}
+
+/** Verify overlapping fixes against exactly the final tree, including a
+ * publication that excludes unrelated work from the original checkout. */
+export async function withFinalPatch<T>(
+  {
+    repository,
+    signal,
+    submodules,
+    snapshotObjects,
+  }: Pick<
+    MultiPassPatchInput,
+    "repository" | "signal" | "submodules" | "snapshotObjects"
+  >,
+  tree: string,
+  git: PatchGit,
+  environment: NodeJS.ProcessEnv,
+  run: (directory: string) => Promise<T>,
+) {
+  const host = await patchHost(repository, environment, signal);
+  const commit = await pinTree(
+    git,
+    tree,
+    await git(["rev-parse", "--revs-only", "HEAD"]),
+  );
+  const root = await host.openRoot();
+  try {
+    return await withCheckout(
+      {
+        repository,
+        commit,
+        submodules,
+        snapshotObjects,
+        signal,
+        git: host.git,
+        environment: host.environment,
+        root,
+      },
+      undefined,
+      run,
+      "reviewer",
+    );
+  } finally {
+    await cleanupSdkDirectory(root);
+  }
 }
 
 /** Run one pinned finding. Only terminal acceptance authorizes application. */
@@ -126,21 +213,10 @@ export async function runMultiPassWorker(
 ): Promise<MultiPassPatchResult> {
   const { signal, repository } = input;
   signal.throwIfAborted();
-  const roots = [
-    repository,
-    ...(await commandGitProtectionRoots(repository, environment, signal)),
-  ];
-  const outside = (path: string) =>
-    requireOutputOutsideRepositories(roots, path);
+  const host = await patchHost(repository, environment, signal);
+  const { outside } = host;
   const state = codexSecurityStateDirectory(environment);
   outside(await canonicalConfigPath(state));
-  const git = await trustedGitCommand(
-    repository,
-    false,
-    environment,
-    roots,
-    signal,
-  );
   const {
     commit,
     finding,
@@ -175,17 +251,15 @@ export async function runMultiPassWorker(
   );
   let root: string | undefined;
   try {
-    root = await prepareOutputDir(undefined, "patch", tmpdir(), (path) =>
-      requireOutputOutsideRepositories(roots, path, "temporary"),
-    );
+    root = await host.openRoot();
     const workspaceFor = roleWorkspaces({
       repository,
       commit,
       root,
       snapshotObjects,
       submodules,
-      git: git.executable,
-      environment: git.environment,
+      git: host.git,
+      environment: host.environment,
       signal,
     });
     return await runController(
