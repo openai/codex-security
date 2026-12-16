@@ -74,6 +74,7 @@ async function setTriage(
         scanId,
         current.base_revision,
         current.applied_content_digest,
+        current.replay_paths_json,
       );
       if (!proof) throw new Error("Could not verify the remediation checkout.");
     }

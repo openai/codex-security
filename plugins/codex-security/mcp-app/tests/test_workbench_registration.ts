@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { importPluginSource, importSource } from "./import-module.ts";
 import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
@@ -48,6 +49,58 @@ test(
       openDatabase().prepare("SELECT count(*) AS n FROM scans").get()!.n,
       2,
     );
+  },
+);
+
+test(
+  "SDK registration rejects a changed HEAD after waiting for a writer",
+  linux,
+  async (t) => {
+    const {
+      targetPath: repository,
+      scanRoot,
+      state,
+      command,
+      openDatabase,
+      commit,
+    } = await createRepositoryHistory(t);
+    await command("database-info", {});
+    const scanDir = join(scanRoot, "fresh");
+    await mkdir(scanDir, { recursive: true, mode: 0o700 });
+    const writer = openDatabase();
+    writer.exec("BEGIN IMMEDIATE");
+    let locked = true;
+    const { exec } = DatabaseSync.prototype;
+    t.mock.method(
+      DatabaseSync.prototype,
+      "exec",
+      function (this: DatabaseSync, sql: string) {
+        if (sql === "BEGIN IMMEDIATE" && locked) {
+          // Change HEAD without changing any files or database rows.
+          commit("--allow-empty", "-qm", "new revision");
+          exec.call(writer, "COMMIT");
+          locked = false;
+        }
+        return exec.call(this, sql);
+      },
+    );
+    await assert.rejects(
+      registerCliScan(join(state, "workbench.sqlite3"), {
+        repository,
+        scanDir,
+        registration: JSON.stringify({
+          surface: "sdk",
+          recipe: {
+            repository,
+            mode: "standard",
+            config: {},
+            target: { kind: "repository", paths: [] },
+          },
+        }),
+      }),
+      /changed while the scan was starting/,
+    );
+    assert.equal(writer.prepare("SELECT 1 FROM scans").get(), undefined);
   },
 );
 

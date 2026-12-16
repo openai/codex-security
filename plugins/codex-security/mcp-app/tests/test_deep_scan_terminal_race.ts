@@ -40,7 +40,11 @@ function rejected(result: Result, message: string) {
   );
 }
 
-async function scanAt(t: TestContext, stage: "worker" | "finish" | "cleanup") {
+async function scanAt(
+  t: TestContext,
+  stage: "worker" | "finish" | "cleanup",
+  earlyReceipt = false,
+) {
   const root = await temporaryDirectory("deep-scan-terminal-race-", true);
   const target = join(root, "target");
   const config = join(root, "codex-home", "codex-security");
@@ -124,12 +128,20 @@ async function scanAt(t: TestContext, stage: "worker" | "finish" | "cleanup") {
     return coordinator;
   });
   const { call, start } = await connect(t);
-  started = start(target);
+  const deepScan = "start_codex_security_deep_scan";
+  started = earlyReceipt
+    ? call(deepScan, { targetPath: target, returnScanIdEarly: true })
+    : start(target);
   const ready = stage === "worker" ? workerReady.promise : held.entered;
-  await Promise.race([
-    ready,
-    started.then((result) => assert.fail(JSON.stringify(result.content))),
-  ]);
+  if (earlyReceipt) {
+    assert.equal(ok(await started).scanId, scanId!);
+    await ready;
+  } else {
+    await Promise.race([
+      ready,
+      started.then((result) => assert.fail(JSON.stringify(result.content))),
+    ]);
+  }
   const parent = (cmd: string, ...args: string[]) =>
     run([cmd, "--scan-id", scanId, ...args]);
   return {
@@ -144,6 +156,7 @@ async function scanAt(t: TestContext, stage: "worker" | "finish" | "cleanup") {
     workerRunning: () => workerRunning,
     coordinator: coordinator!,
     release: held.release,
+    rejoin: () => call(deepScan, { scanId }),
     cancel: () => call("cancel_codex_security_scan_from_app", { scanId }),
     fail: () =>
       call("fail_codex_security_scan", { scanId, message: failureMessage }),
@@ -152,6 +165,26 @@ async function scanAt(t: TestContext, stage: "worker" | "finish" | "cleanup") {
     saved: async () => (await parent("get-scan")).workspace.results,
   };
 }
+
+test(
+  "rejoining by ID during detached publication shares one completion",
+  timeout,
+  async (t) => {
+    const scan = await scanAt(t, "cleanup", true);
+    const sealing = scan.gate();
+    scan.before["complete-scan"] = sealing.pause;
+    scan.release();
+    await sealing.entered;
+    const joined = Promise.withResolvers<void>();
+    scan.after["begin-deep-scan"] = async () => joined.resolve();
+    const result = scan.rejoin();
+    await joined.promise;
+    await setImmediate();
+    sealing.release();
+    assert.equal(ok(await result).completion.scan.reportAvailable, true);
+    assert.equal(scan.calls.filter((cmd) => cmd === "complete-scan").length, 1);
+  },
+);
 
 for (const response of ["early", "late"] as const) {
   test(
