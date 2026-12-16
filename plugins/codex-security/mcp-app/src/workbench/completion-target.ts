@@ -41,6 +41,7 @@ export async function targetWarning(db: DatabaseSync, scan: CompletionScan) {
         path: String(scan.target_path),
         revision,
         directory: String(scan.scan_dir),
+        targetId: scan.target_id as string | null,
         generation: scan.repository_generation as string | null,
         decoder: databaseDecoder(db),
         inode: scan.target_inode,

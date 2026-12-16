@@ -153,11 +153,11 @@ async function runCase(scenario, runSkill) {
     } else if (cli) {
       const config = join(scratch, "scope.json");
       await jsonFile(config, {
-        exploitability: { scope: { instructions: scenario.callerScope } },
+        validation: { scope: { instructions: scenario.callerScope } },
       });
       const reportFile = join(scratch, "answer.json");
       const args = [
-        "check",
+        "validate",
         scenario.cve,
         "--config",
         config,
@@ -165,7 +165,8 @@ async function runCase(scenario, runSkill) {
         "daybreak_blue",
         "--report-file",
         reportFile,
-        "--json",
+        "--format",
+        "json",
       ];
       if (values.model) args.push("--model", values.model);
       const start = performance.now();

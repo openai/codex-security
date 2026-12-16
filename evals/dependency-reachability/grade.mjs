@@ -508,7 +508,7 @@ function reviewedEvidence(report, conclusion, supportingClaims) {
 }
 
 // A hosted caller exports its own conclusions. Require original, pinned source
-// for every displayed range without conferring the check command's approval.
+// for every displayed range without conferring the validate command's approval.
 export function hostedCitations(report, use, read) {
   const sources = new Map();
   for (const [id, source] of Object.entries(report.claimEvidence.sources)) {

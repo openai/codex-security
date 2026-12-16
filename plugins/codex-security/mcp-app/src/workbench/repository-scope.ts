@@ -75,7 +75,8 @@ export function recordedCheckoutRoots(
   return roots;
 }
 
-// Only discover Git on PATH when every historical checkout boundary is known.
+// Without a complete set of historical checkout boundaries, do not search
+// arbitrary PATH entries. A system installation can still verify Git owners.
 function historyTools(
   database: DatabaseSync | undefined,
   targets: Target[],
@@ -83,12 +84,22 @@ function historyTools(
 ) {
   const configured = process.env.CODEX_SECURITY_GIT;
   if (configured === "") return;
+  const systemOnly =
+    configured === undefined && targets.some((target) => target.root === null);
   const savedRoots = !database
     ? new Set<string>()
     : configured === undefined
-      ? recordedCheckoutRoots(database, targets)
+      ? recordedCheckoutRoots(
+          database,
+          targets.filter((target) => target.root !== null),
+        )
       : rejectedCheckoutRoots(database);
   if (!savedRoots) return;
+  if (systemOnly) {
+    for (const target of targets) {
+      if (target.root === null) savedRoots.add(target.path);
+    }
+  }
   const paths = new Set([process.cwd(), requested]);
   const roots = new Set(savedRoots);
   // Explicit Git may still be used when historical boundaries are missing.
@@ -124,7 +135,7 @@ function historyTools(
       }
     }
   }
-  return repositoryTools(roots, true);
+  return repositoryTools(roots, true, systemOnly);
 }
 
 export type RepositoryScope = {
@@ -163,6 +174,25 @@ export function repositoryScope(
   decoder: TextDecoder,
 ): RepositoryScope | undefined {
   return repositoryScopeReader(database, decoder)(requested);
+}
+
+// Before migration 67, a Git scan could record only its own target and
+// revision. Never borrow a sibling's generation for such a scan. Callers
+// also verify the saved directory identity and HEAD.
+export function scanCheckoutScope(
+  database: DatabaseSync,
+  path: string,
+  targetId: unknown,
+  generation: unknown,
+  decoder = databaseDecoder(database),
+) {
+  const scope = repositoryScope(database, path, decoder);
+  if (!scope?.checkout) return;
+  if (generation === null) {
+    if (!scope.targetId || scope.targetId !== targetId || scope.path !== path)
+      return;
+  } else if (!generation || scope.generation !== generation) return;
+  return scope;
 }
 
 function recordedTargets(database: DatabaseSync, decoder: TextDecoder) {
@@ -353,11 +383,27 @@ export function repositoryScopeReader(
         [...ancestors(canonical)].some((parent) =>
           lstatSync(join(parent, ".git"), { throwIfNoEntry: false }),
         );
-      const tools = !hasGit
-        ? undefined
-        : byPath.has(canonical) && process.env.CODEX_SECURITY_GIT === undefined
-          ? (recordedTools ??= historyTools(database, targets, canonical))
-          : historyTools(database, targets, canonical);
+      // Old Git scans can predate both identity and checkout-root columns.
+      // Distinguish those from plain directories that gained Git later.
+      const unbound =
+        target?.root === null &&
+        target.identity === null &&
+        process.env.CODEX_SECURITY_GIT === undefined &&
+        !database
+          .prepare(
+            `SELECT 1 FROM scans WHERE target_id=?
+          AND target_device IS NOT NULL AND target_inode IS NOT NULL
+          AND length(target_revision) IN (40, 64)
+          AND target_revision NOT GLOB '*[^a-f0-9]*' LIMIT 1`,
+          )
+          .get(target.id);
+      const tools =
+        !hasGit || unbound
+          ? undefined
+          : byPath.has(canonical) &&
+              process.env.CODEX_SECURITY_GIT === undefined
+            ? (recordedTools ??= historyTools(database, targets, canonical))
+            : historyTools(database, targets, canonical);
       if (!tools) {
         if (
           hasGit &&

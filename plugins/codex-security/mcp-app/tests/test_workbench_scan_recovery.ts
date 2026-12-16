@@ -258,36 +258,63 @@ test(
   },
 );
 
+async function inlineDeep(t: TestContext) {
+  const { state, scanDir, scanId, db } = await createDeepScan(t);
+  const invoke = scanCommand(state, scanId);
+  const manifest = join(scanDir, "scan-manifest.json");
+  db.prepare(
+    "UPDATE deep_scan_runs SET status='succeeded', terminal_reason='saturated', manifest_path=? WHERE scan_id=?",
+  ).run(manifest, scanId);
+  await writeFile(
+    manifest,
+    JSON.stringify({
+      scan: {
+        mode: "deep_repository",
+        scope: { includePaths: ["."], excludePaths: [] },
+        reviewState: {
+          surfaces: [],
+          explicitExclusions: [],
+          deferred: [{ id: "open", reason: "Review remains open." }],
+        },
+      },
+    }),
+  );
+  await writeFile(
+    join(scanDir, "findings.json"),
+    JSON.stringify({
+      findings: [finding("deep", "fixture.py")],
+    }),
+  );
+  return { db, scanId, invoke, manifest, scanDir };
+}
+
+test(
+  "a failed Deep review write leaves the selected finding recoverable",
+  linux,
+  async (t) => {
+    const { db, invoke, manifest } = await inlineDeep(t);
+    db.exec(`CREATE TRIGGER interrupt_review BEFORE UPDATE OF finalized_review_json ON scans
+      WHEN NEW.finalized_review_json IS NOT NULL
+      BEGIN SELECT RAISE(ABORT, 'interrupted write'); END;`);
+    assert.throws(() => invoke("prepare-scan-completion"), /interrupted write/);
+    db.exec("DROP TRIGGER interrupt_review");
+    assert.equal(
+      JSON.parse(await readFile(manifest, "utf8")).scan.artifacts,
+      undefined,
+    );
+    invoke("fail-scan", { message: "stopped" });
+    const restored = invoke("recover-scan-results");
+    assert.equal(restored.scan.findings.length, 1);
+    assert.equal(restored.scan.resultsRecoveryNeeded, false);
+    assert.deepEqual(invoke("preserve-scan-results"), restored);
+  },
+);
+
 test(
   "an interrupted Deep aggregate needs its recorded digest before parent capture",
   linux,
   async (t) => {
-    const { state, scanDir, scanId, db } = await createDeepScan(t);
-    const invoke = scanCommand(state, scanId);
-    const manifest = join(scanDir, "scan-manifest.json");
-    db.prepare(
-      "UPDATE deep_scan_runs SET status='succeeded', terminal_reason='saturated', manifest_path=? WHERE scan_id=?",
-    ).run(manifest, scanId);
-    await writeFile(
-      manifest,
-      JSON.stringify({
-        scan: {
-          mode: "deep_repository",
-          scope: { includePaths: ["."], excludePaths: [] },
-          reviewState: {
-            surfaces: [],
-            explicitExclusions: [],
-            deferred: [{ id: "open", reason: "Review remains open." }],
-          },
-        },
-      }),
-    );
-    await writeFile(
-      join(scanDir, "findings.json"),
-      JSON.stringify({
-        findings: [finding("deep", "fixture.py")],
-      }),
-    );
+    const { db, scanId, invoke, manifest, scanDir } = await inlineDeep(t);
     invoke("prepare-scan-completion");
     const before = await readFile(manifest);
     assert.equal(
@@ -298,6 +325,11 @@ test(
       .prepare("SELECT finalized_review_json FROM scans WHERE id=?")
       .get(scanId)!;
     assert.ok(saved.finalized_review_json);
+    assert.equal(
+      JSON.parse(String(saved.finalized_review_json)).checkpoint,
+      JSON.parse(await readFile(join(scanDir, "checkpoint-head.json"), "utf8"))
+        .checkpoint,
+    );
     const setReview = db.prepare(
       "UPDATE scans SET finalized_review_json=? WHERE id=?",
     );
@@ -305,6 +337,18 @@ test(
     const stopped = invoke("fail-scan", { message: "stopped" });
     assert.equal(stopped.scan.sealManifestDigest, null);
     assert.deepEqual(stopped.scan.findings, []);
+    assert.deepEqual(await readFile(manifest), before);
+    setReview.run(
+      JSON.stringify({
+        ...JSON.parse(String(saved.finalized_review_json)),
+        checkpoint: "0".repeat(64) + ".json",
+      }),
+      scanId,
+    );
+    assert.throws(
+      () => invoke("preserve-scan-results"),
+      /could not be published/,
+    );
     assert.deepEqual(await readFile(manifest), before);
     setReview.run(saved.finalized_review_json, scanId);
     const restored = invoke("preserve-scan-results");
