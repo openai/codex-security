@@ -89,9 +89,13 @@ test.each(["project", "auto", "api-key"] as const)(
   },
 );
 
-test.each(["validate", "exploitability"] as const)(
-  "%s passes just the selected provider in a private home and none in child arguments",
-  async (command) => {
+test.each([
+  ["validate", "https://provider.invalid"],
+  ["exploitability", "https://provider.invalid"],
+  ["validate", "https://api.x.ai/v1"],
+] as const)(
+  "%s keeps provider credentials for %s out of child arguments",
+  async (command, baseUrl) => {
     const repo = await temporaryDirectory();
     const home = await temporaryDirectory();
     preparePackage(repo);
@@ -105,7 +109,7 @@ test.each(["validate", "exploitability"] as const)(
     );
     const provider = {
       name: "Fixture",
-      base_url: "https://provider.invalid",
+      base_url: baseUrl,
       env_key: "FIXTURE_KEY",
       http_headers: { "X-Fixture": "synthetic-selected" },
     };
@@ -179,7 +183,14 @@ test.each(["validate", "exploitability"] as const)(
     );
     expect(status, cli.stderr.text()).toBe(0);
     const child = await readJson<{ args: string[]; config: string }>(observed);
-    expect(child.args.join(" ")).not.toContain("model_providers=");
+    const route = child.args.find((arg) => arg.startsWith("model_providers="));
+    if (baseUrl === "https://api.x.ai/v1")
+      expect(parse(route!)["model_providers"]).toEqual({
+        fixture: {
+          base_url: expect.stringMatching(/^http:\/\/127\.0\.0\.1:/u),
+        },
+      });
+    else expect(route).toBeUndefined();
     expect(child.args.join(" ")).not.toContain("synthetic-");
     expect(parse(child.config)["model_providers"]).toEqual({
       fixture: provider,

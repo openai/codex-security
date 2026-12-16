@@ -2334,7 +2334,12 @@ async function runCodexSkillProcess(
         await releaseCredentialHome?.();
       adapter = await startXaiAdapter(resolved.config, selected, provider);
       if (adapter) {
-        const routed = mergeCodexOverrides(resolved.overrides, adapter.config);
+        // Investigations already loaded provider settings from the private
+        // home. Only the adapter's loopback URL belongs on the command line.
+        const routed =
+          output.investigationServers !== undefined
+            ? adapter.config
+            : mergeCodexOverrides(resolved.overrides, adapter.config);
         const overrides = await preflightConfigOverrides({
           features: adapter.config.features,
         });
@@ -8824,7 +8829,9 @@ export async function main(
     auth?: ScanAuthMode,
   ): DependencyCliContext {
     return {
-      hasOutputFilter: () => frameworkFlags.filters.length > 0,
+      get outputFilters() {
+        return frameworkFlags.filters;
+      },
       htmlReportRequested: () => frameworkFlags.htmlReport,
       currentDirectory: dependencies.currentDirectory,
       environment: dependencies.environment,
