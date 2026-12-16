@@ -96,9 +96,12 @@ needs an update, name the section and explain why in your PR or handoff.
 The only exception is when a human explicitly asks you to apply their edits
 verbatim.
 
-When a change affects how developers use the CLI, SDK, or plugin, update the
-relevant [guides and examples](CONTRIBUTING.md#writing-documentation) and any
-affected subdirectory READMEs in the same change.
+Keep the root README focused on what Codex Security does, how to get started,
+and where to learn more. A new feature alone does not warrant a README change.
+When a change affects how developers use the CLI, SDK, or plugin, document
+new capabilities, configuration, and limitations in the relevant
+[guides and examples](CONTRIBUTING.md#writing-documentation) alongside the
+implementation. Update affected subdirectory READMEs in the same change.
 
 Maintainers update the [published docs](https://learn.chatgpt.com/docs/security).
 To suggest a website edit, name the page or workflow and describe the change in your PR.

@@ -75,7 +75,8 @@ is available when you resume. Before starting another Deep Scan, Codex lists any
 active Deep Scans and asks whether to run them concurrently.
 
 Existing root and component `SECURITY.md` files already guide scans. Use
-[policy generation](../README.md#generate-securitymd) to draft or update one.
+[policy generation](../sdk/typescript/docs/cli.md#generate-a-security-policy)
+to draft or update one.
 
 ### Review a skill before installation
 

@@ -100,11 +100,12 @@ Show a working example and the result to expect before covering edge cases.
 Run the example from the stated directory and check the defaults and caveats.
 Cut hype, filler, and strings of adjectives that do not add useful information.
 
-The [root README](README.md) is for human editors. As the human author or
-reviewer, check that the overview is accurate and the quick start still works.
-Write any necessary changes yourself and link to the detailed guide. For
-example, a new optional flag belongs in the CLI reference. A change to the
-first scan command also needs a README update.
+The [root README](README.md) is for human editors. Keep it focused on what
+Codex Security does, how to get started, and where to learn more. As the human
+author or reviewer, check that the overview is accurate and the quick start
+still works. Write any necessary changes yourself and link to the detailed
+guide. A new optional flag belongs in the CLI reference. A change to the first
+scan command also needs a README update.
 
 ## Report a security issue
 
