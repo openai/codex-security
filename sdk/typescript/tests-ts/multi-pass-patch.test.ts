@@ -462,6 +462,81 @@ test("already_fixed applies only to the checkout the solver inspected", async ()
   );
 });
 
+async function addSubmodule(repository: string) {
+  const dependency = join(repository, "dependency");
+  await mkdir(dependency);
+  initGitFixture(dependency, { guard: "safe\n" });
+  await writeFile(
+    join(repository, ".gitmodules"),
+    '[submodule "dependency"]\n\tpath = dependency\n\turl = ./dependency.git\n',
+  );
+  git(repository, "-c", "advice.addEmbeddedRepo=false", "add", ".");
+  git(repository, "commit", "-qm", "Add local dependency");
+  return join(dependency, "guard");
+}
+
+test("submodule edits invalidate an already_fixed checkpoint without changing the parent commit", async () => {
+  const f = await fixture();
+  const guard = await addSubmodule(f.repository);
+  const head = git(f.repository, "rev-parse", "HEAD");
+  const run = () =>
+    f.cli(singleCandidate, {
+      async runCodex(args, output) {
+        const session = output!.appServer!;
+        if (session.patchSchema!["title"] === "SolverReport") {
+          const contents = await readFile(
+            join(session.directory, "dependency", "guard"),
+            "utf8",
+          );
+          if (contents === "safe\n") return reportFixed(output!);
+        }
+        return f.codex(args, output);
+      },
+    });
+  const first = await run();
+  expect(first.exitCode, first.stderr).toBe(0);
+  expect(first.result.patches[0].status).toBe("already_fixed");
+  git(join(f.repository, "dependency"), "config", "user.name", "Updated");
+  expect((await run()).result).toEqual(first.result);
+  expect(f.turns).toHaveLength(1);
+
+  await writeFile(guard, "open\n");
+  expect(git(f.repository, "rev-parse", "HEAD")).toBe(head);
+  const second = await run();
+  expect(second.exitCode, second.stderr).toBe(0);
+  expect(second.result.patches[0].status).toBe("accepted");
+  expect(f.turns).toHaveLength(6);
+  expect(await readFile(guard, "utf8")).toBe("open\n");
+});
+
+test.each(["already_fixed", "review", "application"] as const)(
+  "submodule edits during %s prevent stale results and preserve the local edit",
+  async (phase) => {
+    const f = await fixture();
+    const guard = await addSubmodule(f.repository);
+    const { exitCode, result } = await f.cli(singleCandidate, {
+      async runCodex(args, output) {
+        const role = output!.appServer!.patchSchema!["title"];
+        if (
+          (role === "SolverReport" && phase !== "application") ||
+          (role === "AgenticBatchRatings" && phase === "application")
+        )
+          await writeFile(guard, "open\n");
+        if (phase === "already_fixed") return reportFixed(output!);
+        return f.codex(args, output);
+      },
+    });
+    expect(exitCode).toBe(2);
+    expect(result.error.message).toMatch(
+      /checkout changed|Submodule contents changed/,
+    );
+    expect(result.applied).toBe(false);
+    expect(await readFile(join(f.repository, "value"), "utf8")).toBe("base\n");
+    expect(await readFile(guard, "utf8")).toBe("open\n");
+    if (phase === "review") expect(f.turns).toHaveLength(1);
+  },
+);
+
 test("an existing fix cannot hide another finding's rejection", async () => {
   const f = await fixture();
   f.script.scores = [6];

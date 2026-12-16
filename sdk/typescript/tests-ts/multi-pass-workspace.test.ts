@@ -13,6 +13,7 @@ import { dirname, join } from "node:path";
 import {
   CandidateExportError,
   roleWorkspaces,
+  snapshotSubmodules,
   type WorkspaceSource,
   withCheckout,
   withJudge,
@@ -283,6 +284,21 @@ test.each(["patch", "tracked", "untracked", "staged"])(
   },
 );
 
+test.each(["missing", "empty"])(
+  "uninitialized submodules permit patching with a %s directory",
+  async (directory) => {
+    const source = await fixture("sha1", true);
+    if (directory === "empty")
+      await mkdir(join(source.repository, "dependency"));
+    source.submodules = await snapshotSubmodules(
+      source.repository,
+      git(source.repository, "ls-tree", "-r", "-z", source.commit),
+      source.signal,
+    );
+    expect(await proposal(source)).toContain("+new\n");
+  },
+);
+
 test("submodule source is available without Git metadata and cannot be edited or replaced", async () => {
   const source = await fixture("sha1", true);
   const dependency = join(source.repository, "dependency");
@@ -294,6 +310,12 @@ test("submodule source is available without Git metadata and cannot be edited or
       const path = join(repo, "dependency", "source.txt");
       expect(await readFile(path, "utf8")).toBe("dependency\n");
       await writeFile(path, "changed\n");
+      await capturePatch();
+    }),
+  ).rejects.toThrow(CandidateExportError);
+  await expect(
+    withCheckout(source, undefined, async (repo, capturePatch) => {
+      await mkdir(join(repo, "dependency", ".git"));
       await capturePatch();
     }),
   ).rejects.toThrow(CandidateExportError);

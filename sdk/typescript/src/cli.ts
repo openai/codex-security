@@ -11957,12 +11957,16 @@ async function runMultiPassPatches(
       findings.length,
     );
     progress.startPatch(finding, i);
-    const repair = (commit: string) =>
+    const repair = (
+      commit: string,
+      submodules: MultiPassPatchInput["submodules"],
+    ) =>
       runMultiPassWorker(
         {
           repository,
           signal,
           commit,
+          submodules,
           candidates,
           maxRounds,
           snapshotObjects: snapshots.directory,
@@ -11981,6 +11985,7 @@ async function runMultiPassPatches(
     try {
       result = await withPatchIndex(repository, local, (git) =>
         applyMultiPassWinner(
+          repository,
           git,
           () => snapshotPatchTree(repository, local),
           repair,

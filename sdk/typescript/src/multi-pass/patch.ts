@@ -10,7 +10,12 @@ import { commandGitProtectionRoots } from "../local-git-metadata.js";
 import { runController, type MultiPassProgress } from "./controller.js";
 import type { MultiPassPatchResult } from "./contracts.js";
 import { createBackend } from "./workers.js";
-import { roleWorkspaces } from "./workspace.js";
+import {
+  fingerprintSubmodules,
+  roleWorkspaces,
+  snapshotSubmodules,
+  type SubmoduleSnapshot,
+} from "./workspace.js";
 import { flow } from "./prompts.js";
 import type { RunPatchTurn } from "./turn.js";
 import {
@@ -29,6 +34,7 @@ export interface MultiPassPatchInput {
   repository: string;
   snapshotObjects?: string;
   commit: string;
+  submodules: SubmoduleSnapshot;
   finding: string;
   onProgress?: (event: MultiPassProgress) => void;
   onCheckpoint?: (path: string) => void;
@@ -39,9 +45,13 @@ export interface MultiPassPatchInput {
 
 /** Apply a terminal winner using the caller's temporary Git index. */
 export async function applyMultiPassWinner(
+  repository: string,
   git: (args: string[], input?: string) => Promise<string>,
   snapshot: () => Promise<string>,
-  run: (commit: string) => Promise<MultiPassPatchResult>,
+  run: (
+    commit: string,
+    submodules: SubmoduleSnapshot,
+  ) => Promise<MultiPassPatchResult>,
   signal: AbortSignal,
 ) {
   signal.throwIfAborted();
@@ -49,8 +59,6 @@ export async function applyMultiPassWinner(
   const head = () => git(["rev-parse", "--revs-only", "HEAD"]);
   const parent = await head();
   const before = await snapshot();
-  const unchanged = async (tree: string) =>
-    (await snapshot()) === tree && (await head()) === parent;
   let commit = parent;
   if (!parent || (await git(["rev-parse", parent + "^{tree}"])) !== before) {
     // Pin local edits without moving a ref. Stable metadata lets a retry use the same checkpoint.
@@ -67,10 +75,21 @@ export async function applyMultiPassWinner(
       ].join("\n"),
     );
   }
-  const result = await run(commit);
+  const submodules = await snapshotSubmodules(
+    repository,
+    await git(["ls-tree", "-r", "-z", commit]),
+    signal,
+  );
+  const unchanged = async (tree: string, checkSignal?: AbortSignal) =>
+    (await snapshot()) === tree &&
+    (await head()) === parent &&
+    (await fingerprintSubmodules(repository, submodules.paths, {
+      signal: checkSignal,
+    })) === submodules.fingerprint;
+  const result = await run(commit, submodules);
   signal.throwIfAborted();
   if (result.status === "failed") return result;
-  if (!(await unchanged(before)))
+  if (!(await unchanged(before, signal)))
     throw new CodexSecurityError(
       "The checkout changed during multi-pass review. No patch was applied.",
     );
@@ -126,11 +145,13 @@ export async function runMultiPassWorker(
     candidates = 2,
     maxRounds = flow.maxRounds,
     snapshotObjects,
+    submodules,
   } = input;
   const fingerprint = workflowDigest({
     version: VERSION,
     repository,
     commit,
+    submodules: submodules.fingerprint,
     finding,
     runtimeDigest,
     candidates,
@@ -160,6 +181,7 @@ export async function runMultiPassWorker(
       commit,
       root,
       snapshotObjects,
+      submodules,
       git: git.executable,
       environment: git.environment,
       signal,

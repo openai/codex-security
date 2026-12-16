@@ -26,6 +26,9 @@ leaves your checkout unchanged.
 
 Use `--json` for scores, feedback, checks and limitations. Progress goes to
 stderr. To resume, repeat the command with the same checkout and options.
+Changes to local submodule contents start a new checkpoint. Workers check copied
+submodule contents against the starting snapshot, and the CLI checks the original
+contents again before returning or applying a result.
 Keep the printed checkpoint directory private. It contains source and reviews.
 
 See [patch options](../sdk/typescript/docs/cli.md#choose-a-patch-mode) to

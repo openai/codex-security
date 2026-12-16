@@ -28,6 +28,7 @@ export interface WorkspaceSource {
   commit: string;
   root: string;
   snapshotObjects?: string;
+  submodules?: SubmoduleSnapshot;
   pool?: Record<string, RetainedWorkspace>;
   retained?: RetainedWorkspace;
   git: string;
@@ -100,6 +101,11 @@ function localGit(source: WorkspaceSource, cwd: string) {
 
 type Git = ReturnType<typeof localGit>;
 
+export interface SubmoduleSnapshot {
+  paths: string[];
+  fingerprint: string;
+}
+
 async function diff(git: Git, commit: string) {
   // Canonicalize both new and tracked files independently of solver preferences.
   return git(
@@ -163,6 +169,64 @@ async function submoduleDirectory(root: string, name: string) {
   return path;
 }
 
+function submodulePaths(entries: string) {
+  return entries
+    .split("\0")
+    .filter((entry) => entry.startsWith("160000 commit "))
+    .map((entry) =>
+      safeRelativePath(entry.slice(entry.indexOf("\t") + 1), "submodule"),
+    );
+}
+
+export async function fingerprintSubmodules(
+  repository: string,
+  paths: readonly string[],
+  { signal, omitGit = true }: { signal?: AbortSignal; omitGit?: boolean } = {},
+) {
+  const hash = createHash("sha256");
+  async function children(path: string) {
+    for (const child of (await readdir(path)).sort())
+      if (!omitGit || child.toLowerCase() !== ".git")
+        await visit(join(path, child));
+  }
+  async function visit(path: string) {
+    signal?.throwIfAborted();
+    const entry = await lstat(path);
+    hash.update(`${relative(repository, path)}\0${entry.mode}\0`);
+    if (entry.isDirectory()) {
+      await children(path);
+    } else if (entry.isSymbolicLink()) {
+      hash.update(await readlink(path)).update("\0");
+    } else if (entry.isFile()) {
+      hash.update(`${entry.size}\0`);
+      for await (const chunk of createReadStream(path, { signal }))
+        hash.update(chunk);
+    } else
+      throw new CandidateExportError(`Unsupported submodule file: ${path}`);
+  }
+  for (const name of paths) {
+    signal?.throwIfAborted();
+    hash.update(`${name}\0`);
+    const path = await submoduleDirectory(repository, name);
+    // Git creates an empty directory for an uninitialized submodule. Its
+    // absence in the caller and presence in a role expose the same contents.
+    if (path) await children(path);
+  }
+  return hash.digest("hex");
+}
+
+export async function snapshotSubmodules(
+  repository: string,
+  entries: string,
+  signal: AbortSignal,
+): Promise<SubmoduleSnapshot> {
+  const paths = submodulePaths(entries);
+  return {
+    paths,
+    fingerprint: await fingerprintSubmodules(repository, paths, { signal }),
+  };
+}
+
 // Git's parent tree cannot represent source edits inside a submodule. Copy local
 // dependency sources without metadata, and check their contents independently.
 async function prepareSubmodules(
@@ -171,15 +235,11 @@ async function prepareSubmodules(
   git: Git,
   saved?: string,
 ) {
-  const entries = await git("ls-tree", "-r", "-z", source.commit);
-  const links = entries
-    .split("\0")
-    .filter((entry) => entry.startsWith("160000 commit "))
-    .map((entry) =>
-      safeRelativePath(entry.slice(entry.indexOf("\t") + 1), "submodule"),
-    );
+  const paths =
+    source.submodules?.paths ??
+    submodulePaths(await git("ls-tree", "-r", "-z", source.commit));
   if (saved === undefined)
-    for (const name of links) {
+    for (const name of paths) {
       const origin = await submoduleDirectory(source.repository, name);
       if (origin)
         await cp(origin, join(repo, name), {
@@ -188,38 +248,22 @@ async function prepareSubmodules(
           filter: (path) => basename(path).toLowerCase() !== ".git",
         });
     }
-  async function fingerprint() {
-    const hash = createHash("sha256");
-    async function visit(path: string) {
-      const entry = await lstat(path);
-      hash.update(`${relative(repo, path)}\0${entry.mode}\0`);
-      if (entry.isDirectory()) {
-        for (const child of (await readdir(path)).sort())
-          await visit(join(path, child));
-      } else if (entry.isSymbolicLink()) {
-        hash.update(await readlink(path)).update("\0");
-      } else if (entry.isFile()) {
-        hash.update(`${entry.size}\0`);
-        for await (const chunk of createReadStream(path, {
-          signal: source.signal,
-        }))
-          hash.update(chunk);
-      } else
-        throw new CandidateExportError(`Unsupported submodule file: ${path}`);
-    }
-    for (const name of links) {
-      const path = await submoduleDirectory(repo, name);
-      if (path) await visit(path);
-    }
-    return hash.digest("hex");
-  }
-  const original = saved ?? (await fingerprint());
+  const fingerprint = () =>
+    fingerprintSubmodules(repo, paths, {
+      signal: source.signal,
+      omitGit: false,
+    });
+  const original =
+    saved ?? source.submodules?.fingerprint ?? (await fingerprint());
   async function verify() {
     if ((await fingerprint()) !== original)
       throw new CandidateExportError(
         "Submodule contents changed. Only edits tracked by the parent repository can be exported.",
       );
   }
+  // A role must inspect the contents bound to the checkpoint, even if the
+  // caller edits a submodule between generating and reviewing a patch.
+  if (source.submodules && saved === undefined) await verify();
   return { original, verify };
 }
 
