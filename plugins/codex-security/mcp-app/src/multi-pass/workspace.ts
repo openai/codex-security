@@ -166,7 +166,7 @@ function validatePatch(patch: string) {
     );
 }
 
-async function submoduleDirectory(root: string, name: string) {
+export async function submoduleDirectory(root: string, name: string) {
   let path = root;
   for (const part of name.split("/")) {
     path = join(path, part);
@@ -307,6 +307,25 @@ async function judgeBaseline(source: WorkspaceSource, directory: string) {
   return checkout(source, directory);
 }
 
+export async function initializeGit(
+  source: WorkspaceSource,
+  worktree: string,
+  metadata = join(worktree, ".git"),
+) {
+  const command = localGit(source, worktree, metadata);
+  const cache = source.cache ?? {};
+  const alternates = await (cache.alternates ??= gitAlternates(source));
+  // Borrow immutable Git objects only. Refs, index and working files are private.
+  await command(
+    "init",
+    "--quiet",
+    "--template=",
+    `--object-format=${source.commit.length === 40 ? "sha1" : "sha256"}`,
+  );
+  await writeFile(join(metadata, "objects/info/alternates"), alternates);
+  return command;
+}
+
 async function checkout(
   source: WorkspaceSource,
   directory: string,
@@ -322,23 +341,6 @@ async function checkout(
   const index = join(repo, ".git/index");
   let baseIndex: { bytes: Buffer; mtime: Date } | undefined;
 
-  async function initializeGit(
-    worktree = repo,
-    metadata = join(worktree, ".git"),
-  ) {
-    const command = localGit(source, worktree, metadata);
-    const cache = source.cache ?? {};
-    const alternates = await (cache.alternates ??= gitAlternates(source));
-    // Borrow immutable Git objects only. Refs, index and working files are private.
-    await command(
-      "init",
-      "--quiet",
-      "--template=",
-      `--object-format=${commit.length === 40 ? "sha1" : "sha256"}`,
-    );
-    await writeFile(join(metadata, "objects/info/alternates"), alternates);
-  }
-
   if (previous) {
     await checkDirectories(previous.directory);
     await mkdir(directory, { recursive: true });
@@ -346,7 +348,7 @@ async function checkout(
     await checkDirectories(directory);
   } else {
     await mkdir(repo, { recursive: true });
-    await initializeGit();
+    await initializeGit(source, repo);
     await git("checkout", "--quiet", "--detach", commit);
     if (solver) {
       // Preserve the baseline stat cache for large checkouts, even on retries.
@@ -433,7 +435,7 @@ async function checkout(
         throw new CandidateExportError(error.message, { cause: error });
       });
       await submodules.verify(captureRepo);
-      await initializeGit(captureRepo, metadata);
+      await initializeGit(source, captureRepo, metadata);
       await writeFile(captureIndex, baseIndex.bytes);
       // Preserve Git's racy-file detection for same-size edits in the same tick.
       await utimes(captureIndex, baseIndex.mtime, baseIndex.mtime);
