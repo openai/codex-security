@@ -1,7 +1,7 @@
 // Observe native completion events from both CLI paths without changing their prompts.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cp, mkdtemp, rm } from "node:fs/promises";
+import { cp, mkdtemp, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Writable } from "node:stream";
@@ -88,6 +88,9 @@ for (const [name, expected] of Object.entries({
     await cp(new URL("./fixtures/" + name + "/", import.meta.url), repo, {
       recursive: true,
     });
+    // Materialize the intentionally vulnerable Flask app only in the disposable checkout.
+    if (name === "mixed")
+      await rename(join(repo, "preview.py.txt"), join(repo, "preview.py"));
     const git = (...args) =>
       execFileSync("git", args, { cwd: repo, encoding: "utf8" });
     git("init", "-q");

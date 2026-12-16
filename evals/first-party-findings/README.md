@@ -3,6 +3,9 @@
 These small synthetic cases compare the previous `cs validate findings.json`
 with the current `cs validate findings.json --format json` on the same Git revision.
 The fixture apps are for static inspection only. No application dependencies are needed.
+The mixed case stores its intentionally vulnerable handler as `preview.py.txt`.
+The driver restores `preview.py` in the temporary checkout before either CLI
+reads it. Neither run starts the application.
 
 In a separate checkout, use a revision from before `cs validate` switched to
 the investigation engine. [Install the dependencies](../../sdk/typescript/TESTING.md#install-dependencies)

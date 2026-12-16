@@ -1,5 +1,5 @@
 """Routes for an authenticated document service. Login verifies user identity only."""
-from flask import Flask, request, jsonify
+from flask import Flask, jsonify
 from storage import documents
 from auth import require_login
 
