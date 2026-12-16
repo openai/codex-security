@@ -30,10 +30,12 @@ export async function runPatchTurn(
     outputSchema,
     onCommandOutput,
     instructions,
+    inlinePrompt,
   }: {
     role: PatchRole["role"];
     directory: string;
     context: object;
+    inlinePrompt?: boolean;
     outputSchema: JsonObject;
     instructions?: string;
     onCommandOutput?: (output: string) => void;
@@ -42,17 +44,21 @@ export async function runPatchTurn(
   signal.throwIfAborted();
   let verifiedCalls = 0;
   const policy = new AbortController();
-  const prepared = await prepareFindingPrompt(JSON.stringify(context), (data) =>
+  const render = (data: string) =>
     [flow.prompts[role], instructions, "Execution context (data):\n" + data]
       .filter(Boolean)
-      .join("\n\n"),
-  );
+      .join("\n\n");
+  const data = JSON.stringify(context);
+  // The host can mount a role workspace without mounting local prompt files.
+  const prepared = inlinePrompt
+    ? undefined
+    : await prepareFindingPrompt(data, render);
   try {
     const message = await run({
       directory,
       role,
       outputSchema,
-      prompt: prepared.prompt,
+      prompt: prepared?.prompt ?? render(data),
       signal: AbortSignal.any([signal, policy.signal]),
       onEvent(event) {
         const params = asRecord(event["params"]);
@@ -100,6 +106,6 @@ export async function runPatchTurn(
     policy.signal.throwIfAborted();
     throw error;
   } finally {
-    await prepared[Symbol.asyncDispose]();
+    await prepared?.[Symbol.asyncDispose]();
   }
 }

@@ -58,6 +58,7 @@ export function createBackend(
   source: WorkspaceSource,
   finding: string,
   run: RunPatchTurn,
+  { inlinePrompt = false } = {},
 ): Backend {
   // Only immutable object paths and a verified judge baseline span turns.
   const workspace = { ...source, cache: {} };
@@ -75,6 +76,7 @@ export function createBackend(
     delete outputSchema["$schema"];
     return runPatchTurn(run, signal, {
       role,
+      inlinePrompt,
       directory,
       context: { ...input, ...context },
       outputSchema,

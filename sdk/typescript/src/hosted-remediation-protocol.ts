@@ -22,6 +22,7 @@ export async function runHostedRemediationProtocol(
       requestMethod: "execution.run",
       progressMethod: "remediation.progress",
       awaitCancellationReceipt: true,
+      parallelExecutions: true,
       errorData: (error) =>
         error instanceof HostedRemediationPreparationError
           ? { reason: error.reason }
@@ -40,9 +41,15 @@ export async function runHostedRemediationProtocol(
           onEvent,
           executor: {
             run: (request, options) =>
-              execute(request.requestId, request, (event) => {
-                if (isRecord(event)) options.onEvent?.(event);
-              }),
+              execute(
+                request.requestId,
+                request,
+                (event) => {
+                  if (isRecord(event)) options.onEvent?.(event);
+                },
+                undefined,
+                options.signal,
+              ),
           },
         });
       },

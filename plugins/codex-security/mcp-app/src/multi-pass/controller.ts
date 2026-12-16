@@ -376,11 +376,15 @@ function verifyCheckpoint(
   return status === "running" ? undefined : result;
 }
 
+export async function runController(input: RunInput, backend: Backend) {
+  return (await runControllerWithHistory(input, backend)).outcome;
+}
+
 /** One caller holds the checkpoint lock until all workers and writes have drained. */
-export async function runController(
+export async function runControllerWithHistory(
   input: RunInput,
   backend: Backend,
-): Promise<MultiPassPatchResult> {
+) {
   // An explicit count, even one, selects the parallel first-round policy.
   const serial = input.candidates === undefined;
   const { candidates = 1, maxRounds, fingerprint } = input;
@@ -412,6 +416,8 @@ export async function runController(
           error: null,
         }
       : readState(typeof saved === "string" ? JSON.parse(saved) : saved);
+  const historyFor = (record: Round) =>
+    roundHistory(record, !serial && record.round === 1);
   const routes =
     input.routes ?? (serial ? flow.graph.serial : flow.graph.parallel);
   const reviewers = input.reviewers ?? flow.reviewers;
@@ -464,7 +470,8 @@ export async function runController(
 
   const completed = verifyCheckpoint(state, input, used, actions);
   for (const record of state.rounds) progress(record, undefined, true);
-  if (completed) return completed;
+  if (completed)
+    return { outcome: completed, rounds: state.rounds.map(historyFor) };
 
   // Serialize writes so a slow reviewer cannot replace a newer checkpoint.
   let writing = Promise.resolve();
@@ -514,9 +521,7 @@ export async function runController(
   }
 
   async function repair(record: Round) {
-    const history = state.rounds
-      .slice(0, -1)
-      .map((r) => roundHistory(r, !serial && r.round === 1));
+    const history = state.rounds.slice(0, -1).map(historyFor);
     const prior = history.at(-1);
     const previous =
       actions[record.round - 2] === "refine"
@@ -612,7 +617,7 @@ export async function runController(
     retain(state, result);
     state.status = result.status;
     await save();
-    return result;
+    return { outcome: result, rounds: rounds.map(historyFor) };
   } catch (error) {
     state.error = errorMessage(error);
     await save();

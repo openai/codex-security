@@ -222,6 +222,7 @@ const distModules = [
   "multi-pass/environment",
   "multi-pass/finding",
   "multi-pass/host",
+  "multi-pass/hosted",
   "multi-pass/patch",
   "multi-pass/prompts",
   "multi-pass/snapshot",

@@ -3643,6 +3643,10 @@ With `--json`, each entry in `patches` reports one outcome.
 Each entry lists that step’s files. The total counts net changes. A failed
 check after application still reports `applied: true`.
 
+For [hosted multi-pass patching](hosted-remediation.md#hosted-multi-pass-patching),
+use `codex-security patch --host` alone and set `"mode": "multi-pass"` in the
+JSON request. Use `candidates` and `maxRounds` to override the same defaults.
+
 #### Standard patch
 
 `--validation-prompt-file PATH` supplies setup, authorized targets, expected

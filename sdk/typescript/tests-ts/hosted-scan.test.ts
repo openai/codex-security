@@ -1882,6 +1882,32 @@ test.each(["cancel", "signal"])(
   },
 );
 
+test("cancel interrupts parallel requests when the first write never reaches the host", async () => {
+  const input = new PassThrough();
+  const { output, writing, release } = blockedOutput();
+  const finished = runHostProtocol(input, output, {
+    label: "Patch",
+    requestMethod: "execution.run",
+    parallelExecutions: true,
+    awaitCancellationReceipt: true,
+    async run(_, execute) {
+      await Promise.all([execute("first", {}), execute("second", {})]);
+      return { status: "completed" };
+    },
+  });
+  try {
+    send(input, { id: "run", method: "run", params: {} });
+    await writing;
+    send(input, { method: "cancel", params: { id: "run" } });
+    expect(await finished).toBe(2);
+    expect(output.destroyed).toBe(true);
+  } finally {
+    release();
+    input.destroy();
+    output.destroy();
+  }
+});
+
 test.each(["result", "error"])(
   "output closure interrupts a blocked terminal %s without a second response",
   async (terminal) => {

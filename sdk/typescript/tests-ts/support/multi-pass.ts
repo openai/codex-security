@@ -102,3 +102,27 @@ export class PatchScript {
     };
   }
 }
+
+export const fixedReport = {
+  outcome: "already_fixed",
+  pr_desc_md: null,
+  summary: "The value is already set to the safe default.",
+  checks: [{ command: "git show HEAD:value", result: "base" }],
+  limitations: [],
+};
+
+export function fixedCommand(directory: string, exitCode = 0) {
+  return {
+    method: "item/completed",
+    params: {
+      item: {
+        type: "commandExecution",
+        command: "git show HEAD:value",
+        cwd: directory,
+        status: "completed",
+        exitCode,
+        aggregatedOutput: git(directory, "show", "HEAD:value"),
+      },
+    },
+  };
+}

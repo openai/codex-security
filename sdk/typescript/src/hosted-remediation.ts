@@ -19,20 +19,51 @@ import {
   type HostedExecutionOptions,
   type ScanExecutionResult,
 } from "./scan-executor.js";
+import type {
+  MultiPassPatchResult,
+  RoundRecord,
+} from "./multi-pass/contracts.js";
+import type { PatchRole } from "./multi-pass/turn.js";
 import { VERSION } from "./version.js";
 import { notify } from "./value.js";
 
-export const HostedRemediationInputSchema = hostedExecutionSchema.extend({
-  version: z.literal(1),
-  operation: z.enum(["patch", "verify"]),
-  finding: z.strictObject({
-    id: z.string().min(1),
-    context: z.string().trim().min(1),
-  }),
-  instructions: z.string().optional(),
-  validationInstructions: z.string().optional(),
-  verificationMode: VerificationModeSchema.optional(),
-});
+export const HostedRemediationInputSchema = hostedExecutionSchema
+  .extend({
+    version: z.literal(1),
+    operation: z.enum(["patch", "verify"]),
+    mode: z.enum(["standard", "multi-pass"]).optional(),
+    candidates: z.int().positive().optional(),
+    allowNoPatch: z.boolean().optional(),
+    maxRounds: z.int().positive().optional(),
+    finding: z.strictObject({
+      id: z.string().min(1),
+      context: z.string().trim().min(1),
+    }),
+    instructions: z.string().optional(),
+    validationInstructions: z.string().optional(),
+    verificationMode: VerificationModeSchema.optional(),
+  })
+  .refine(
+    (input) => input.operation === "patch" || input.mode === undefined,
+    "Patch mode requires operation patch.",
+  )
+  .refine(
+    (input) =>
+      input.mode === "multi-pass" ||
+      (input.candidates === undefined &&
+        input.allowNoPatch === undefined &&
+        input.maxRounds === undefined),
+    "candidates, allowNoPatch and maxRounds require multi-pass mode.",
+  )
+  .refine(
+    (input) => !input.allowNoPatch || input.candidates !== undefined,
+    "allowNoPatch requires candidates.",
+  )
+  .refine(
+    (input) =>
+      input.mode !== "multi-pass" || input.verificationMode === undefined,
+    "verificationMode is only available for standard remediation.",
+  );
 
 export type HostedRemediationInput = z.infer<
   typeof HostedRemediationInputSchema
@@ -45,6 +76,13 @@ type RemediationTarget = Pick<
   findingId: string;
 };
 
+/** The host mounts only this role's workspace and starts in directory. */
+type RoleWorkspace = {
+  workspace: string;
+  directory: string;
+  outputSchema: PatchRole["outputSchema"];
+};
+
 export type RemediationExecutionRequest = RemediationTarget & {
   requestId: string;
   prompt: string;
@@ -52,14 +90,25 @@ export type RemediationExecutionRequest = RemediationTarget & {
   reasoningEffort: string;
   runtime: { pluginRoot: string; pluginVersion: string };
 } & (
-    | { operation: "patch"; sandbox: "workspace-write" }
-    | { operation: "verify"; sandbox: "read-only" }
+    | { operation: "verify"; sandbox: "read-only"; multiPass?: never }
+    | {
+        operation: "patch";
+        sandbox: "workspace-write";
+        multiPass?: RoleWorkspace & { role: "solver" };
+      }
+    | {
+        operation: "patch";
+        sandbox: "read-only";
+        multiPass: RoleWorkspace & {
+          role: Exclude<PatchRole["role"], "solver">;
+        };
+      }
   );
 
 export type RemediationExecutionResult = ScanExecutionResult;
 export type RemediationExecutionEvent = Readonly<Record<string, unknown>>;
 
-type RemediationOptions<Receipt = RemediationExecutionResult> =
+export type RemediationOptions<Receipt = RemediationExecutionResult> =
   HostedExecutionOptions<
     RemediationExecutionRequest,
     RemediationExecutionEvent,
@@ -71,13 +120,31 @@ export interface HostedRemediationOptions extends RemediationOptions {
   executor: RemediationExecutor;
 }
 
-export type HostedRemediationResult = RemediationTarget & {
+type RoleExecution = RemediationExecutionResult & { role: PatchRole["role"] };
+type HostedPatchOutcome = MultiPassPatchResult & {
+  reason?: string;
+  evidence: (Omit<RoundRecord, "candidate" | "attempts"> & {
+    attempts?: (Omit<
+      NonNullable<RoundRecord["attempts"]>[number],
+      "candidate"
+    > & {
+      patch_id?: string;
+    })[];
+  })[];
+};
+
+export type HostedRemediationBase = RemediationTarget & {
   provenance: { cliVersion: string; pluginVersion: string; buildId: string };
-} & (
+};
+
+export type HostedRemediationResult = HostedRemediationBase &
+  (
     | ({
         status: "completed";
         execution: Extract<RemediationExecutionResult, { status: "completed" }>;
         error?: never;
+        executions?: never;
+        multiPass?: never;
       } & (
         | { operation: "patch"; patch: FindingPatch; verification?: never }
         | {
@@ -87,7 +154,19 @@ export type HostedRemediationResult = RemediationTarget & {
           }
       ))
     | {
+        operation: "patch";
+        status: "completed";
+        multiPass: HostedPatchOutcome;
+        executions: RoleExecution[];
+        execution?: never;
+        patch?: never;
+        verification?: never;
+        error?: never;
+      }
+    | {
         operation: HostedRemediationInput["operation"];
+        executions?: RoleExecution[];
+        multiPass?: never;
         status: Exclude<RemediationExecutionResult["status"], "completed">;
         // A valid execution can still fail during finalization.
         execution?: RemediationExecutionResult;
@@ -136,6 +215,34 @@ export async function runHostedRemediationInternal(
     throw new HostedRemediationPreparationError();
   const pluginRoot = await bundledPluginRoot();
   const { version: pluginVersion } = await pluginMetadata(pluginRoot);
+  const target = {
+    version: input.version,
+    repository,
+    revision: input.revision,
+    identity: input.identity,
+    findingId: input.finding.id,
+  };
+  const base = {
+    ...target,
+    operation: input.operation,
+    provenance: {
+      cliVersion: VERSION,
+      pluginVersion,
+      buildId: input.identity.buildId,
+    },
+  };
+  const onEvent = (event: RemediationExecutionEvent) =>
+    queueMicrotask(() => notify(() => options.onEvent?.(event)));
+  if (input.mode === "multi-pass") {
+    await preloadIntegrationClients();
+    const { runHostedMultiPass } = await import("./multi-pass/hosted.js");
+    return runHostedMultiPass(
+      input,
+      { ...base, operation: "patch" },
+      { pluginRoot, pluginVersion },
+      { executor: options.executor, signal, onEvent },
+    );
+  }
   let prompt = await remediationPrompt({
     operation: input.operation,
     pluginRoot,
@@ -160,13 +267,6 @@ export async function runHostedRemediationInternal(
       prompt,
     ].join("\n");
   }
-  const target = {
-    version: input.version,
-    repository,
-    revision: input.revision,
-    identity: input.identity,
-    findingId: input.finding.id,
-  };
   const request: RemediationExecutionRequest = {
     ...target,
     requestId: randomUUID(),
@@ -178,18 +278,7 @@ export async function runHostedRemediationInternal(
       : { operation: "patch", sandbox: "workspace-write" }),
     runtime: { pluginRoot, pluginVersion },
   };
-  const base = {
-    ...target,
-    operation: input.operation,
-    provenance: {
-      cliVersion: VERSION,
-      pluginVersion,
-      buildId: input.identity.buildId,
-    },
-  };
   let execution: RemediationExecutionResult | undefined;
-  const onEvent = (event: RemediationExecutionEvent) =>
-    queueMicrotask(() => notify(() => options.onEvent?.(event)));
   try {
     if (request.sandbox === "workspace-write")
       await preloadIntegrationClients();

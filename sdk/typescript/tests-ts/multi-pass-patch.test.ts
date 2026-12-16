@@ -1,4 +1,8 @@
-import { PatchScript } from "./support/multi-pass.js";
+import {
+  fixedCommand,
+  fixedReport,
+  PatchScript,
+} from "./support/multi-pass.js";
 import { assessment } from "./support/patch-risk.js";
 import { afterEach, expect, test } from "bun:test";
 import { git, initGitFixture } from "./git-fixture.js";
@@ -356,33 +360,15 @@ test("explicit default round limit resumes at the judge after a missing candidat
   expect(git(f.repository, "diff", "--cached")).toBe("");
 });
 
-const fixedReport = {
-  outcome: "already_fixed",
-  pr_desc_md: null,
-  summary: "The value is already set to the safe default.",
-  checks: [{ command: "git show HEAD:value", result: "base" }],
-  limitations: [],
-};
-
 function reportFixed(
   output: NonNullable<Parameters<Run>[1]>,
   fault?: "edit" | "missing check" | "failed command",
 ) {
   const session = output.appServer!;
   expect(session.patchSchema!["title"]).toBe("SolverReport");
-  session.onEvent!({
-    method: "item/completed",
-    params: {
-      item: {
-        type: "commandExecution",
-        command: "git show HEAD:value",
-        cwd: session.directory,
-        status: "completed",
-        exitCode: fault === "failed command" ? 1 : 0,
-        aggregatedOutput: git(session.directory, "show", "HEAD:value"),
-      },
-    },
-  });
+  session.onEvent!(
+    fixedCommand(session.directory, fault === "failed command" ? 1 : 0),
+  );
   output.stdout.write(
     JSON.stringify(
       fault === "missing check" ? { ...fixedReport, checks: [] } : fixedReport,
