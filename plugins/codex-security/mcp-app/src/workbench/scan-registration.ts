@@ -19,6 +19,7 @@ import { expandHome } from "../helpers/resolve-security-md";
 import { registerWorkflowScan } from "./finding-workflow";
 import { captureTarget, selectedDiff } from "./registration-target";
 import { scanContract } from "./scan-contract";
+import { recheckScanTarget, retryScanStart } from "./scan-start";
 import { inspectTarget, resolveScanTarget } from "./setup-inspection";
 import { requireUuid } from "./scan-owner";
 import { targetBinding } from "./workspace-setup";
@@ -174,13 +175,19 @@ export async function registerCliScan(path: string, args: Registration) {
     typeof args.registration !== "string"
   )
     throw new Error("Invalid CLI scan registration arguments.");
-  return withWorkbenchDatabase(path, { deferred: true }, (db) => {
+  return withWorkbenchDatabase(path, { deferred: true }, async (db) => {
     const scanDir = expandHome(args.scanDir, process.env.HOME);
     const archivedScanDir =
       args.archivedScanDir === undefined
         ? undefined
         : expandHome(args.archivedScanDir, process.env.HOME);
-    return register(db, { ...args, scanDir, archivedScanDir });
+    const options = { ...args, scanDir, archivedScanDir };
+    const inspect = () => inspectRegistration(db, options);
+    const selected = await inspect();
+    return retryScanStart(db, async () => {
+      const current = await recheckScanTarget(db, selected, inspect);
+      return register(db, options, current);
+    });
   });
 }
 
@@ -200,18 +207,29 @@ function prepareRegistration(db: DatabaseSync, args: Registration) {
   return { inspected, launch, binding };
 }
 
-async function register(db: DatabaseSync, args: Registration) {
-  const { scanDir } = args;
+async function inspectRegistration(db: DatabaseSync, args: Registration) {
   const { inspected, launch, binding } = transaction(db, "BEGIN", () =>
     prepareRegistration(db, args),
   );
   const repository = inspected.target.targetPath;
-  const { registration, recipe, paths } = launch;
+  const { paths } = launch;
   const diff = selectedDiff(inspected, launch.target);
   const identity = await captureTarget(inspected, paths, diff);
   if (!identity)
     throw new Error("Could not snapshot the selected working-tree changes.");
-  const mode = diff ? "diff" : launch.mode;
+  const scope = paths.length === 1 ? paths[0] : ".";
+  return { repository, launch, binding, identity, scope };
+}
+
+function register(
+  db: DatabaseSync,
+  args: Registration,
+  selected: Awaited<ReturnType<typeof inspectRegistration>>,
+) {
+  const { scanDir } = args;
+  const { repository, launch, binding, identity, scope } = selected;
+  const { registration, recipe } = launch;
+  const mode = identity.diff ? "diff" : launch.mode;
   const kind = isRecord(recipe.import)
     ? "import"
     : recipe.mock === true
@@ -251,7 +269,6 @@ async function register(db: DatabaseSync, args: Registration) {
     throw new Error("Scan registration requires well-formed Unicode text.");
   const workspaceId = randomUUID();
   const now = new Date().toISOString();
-  const scope = paths.length === 1 ? paths[0] : ".";
   const standard = kind === "scan" && mode === "standard";
   const resume =
     process.platform === "win32" &&

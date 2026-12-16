@@ -212,6 +212,7 @@ export async function prepareRequest(
       scanId,
       current.base_revision,
       digest,
+      verify ? current.replay_paths_json : null,
     ))
   )
     return;

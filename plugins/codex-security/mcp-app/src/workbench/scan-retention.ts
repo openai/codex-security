@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { isRecord } from "../record";
 import {
   prepareScanFinalization,
+  type PreparedScanFinalization,
   writePreparedScanFinalization,
 } from "../scan-finalization";
 import { manifestIsSealed } from "../sealed-contract";
@@ -25,9 +26,11 @@ import {
   checkpointSnapshot,
   readCompletionDraft,
   parentReview,
+  sourceOrder,
 } from "./completion-parent";
 import { timestamp } from "./deep-workers";
 import {
+  frozenInputs,
   frozenParent,
   retainedEvidence,
   retainedTarget,
@@ -36,7 +39,12 @@ import {
 import { publishStoppedOutputs } from "./stopped-outputs";
 import { transaction } from "./transaction";
 import { scanContext } from "./scan-context";
-import { addStoppedReview, captureSavedResults } from "./retained-coverage";
+import { finalizedReview } from "./scan-manifest";
+import {
+  addStoppedReview,
+  captureSavedResults,
+  observeDrafts,
+} from "./retained-coverage";
 import { savedWorkers } from "./worker-observation";
 import {
   captureWorkers,
@@ -127,6 +135,55 @@ function sourceState(body: Fields, workerModel?: string) {
   );
 }
 
+// A Deep completion without a source map can write a single inline
+// checkpoint. Bind its head and deferred rows to the prepared aggregate
+// before replay. Do not include any late worker or parent checkpoints.
+function deepCompletionInputs(
+  existing: PreparedScanFinalization,
+  review: Fields,
+) {
+  const {
+    scanDir: dir,
+    manifest: { scan },
+  } = existing;
+  const observed = observeDrafts(dir, scan.id, [{ path: "", reducer: false }]);
+  const head = observed.heads["."];
+  const bytes = head && observed.writes.get(head);
+  const selected = bytes && parseContractJson(bytes);
+  if (
+    !head ||
+    !isRecord(selected) ||
+    typeof selected.checkpoint !== "string" ||
+    Object.keys(observed.sources).length !== 2
+  )
+    return;
+  const canonical = "checkpoints/" + selected.checkpoint;
+  const file = readCompletionFile(dir, canonical);
+  const parent = file && parseContractJson(file);
+  if (
+    !file ||
+    selected.checkpoint !== hash("sha256", file) + ".json" ||
+    !isRecord(parent) ||
+    parent.scanId !== scan.id ||
+    parent.complete !== true ||
+    !isDeepStrictEqual(parent.scope, scan.scope) ||
+    !isDeepStrictEqual(parent.threatModel, scan.threatModel) ||
+    !isRecord(parent.reviewState) ||
+    !isDeepStrictEqual(parent.reviewState.deferred, review.deferred)
+  )
+    return;
+  const order = sourceOrder(scan.id, observed.sources, {
+    canonical,
+    canonicalObservedAtNs: observed.sources[canonical].observedAtNs,
+    head,
+  });
+  observed.writes.set(order.name, order.bytes);
+  return {
+    ...frozenInputs(order.preservedSources, observed.heads),
+    pendingSnapshots: observed.writes,
+  };
+}
+
 export async function prepareRetention(
   db: DatabaseSync,
   id: string,
@@ -155,6 +212,10 @@ export async function prepareRetention(
   if (missingParent && !hasWorkers) return;
   const manifest = missingParent ? undefined : savedManifest;
   const hasSeal = scan.seal_manifest_digest !== null;
+  const sealed =
+    isRecord(manifest?.scan) && manifestIsSealed(manifest.scan)
+      ? manifest.scan
+      : undefined;
   const { completedAt, recover } = options;
   const outcome =
     options.outcome === "failed" &&
@@ -169,12 +230,15 @@ export async function prepareRetention(
     ...workbenchCompletionBinding(
       scan,
       completedAt,
-      hasSeal ? manifest : undefined,
+      sealed ? manifest : undefined,
     ),
     status: outcome,
   };
   let parent: Parent | undefined;
   let extension: ReturnType<typeof extendWorkerSelection>;
+  let completionInputs: ReturnType<typeof frozenInputs> | undefined;
+  let completionSnapshots: ReadonlyMap<string, Buffer> | undefined;
+  let sealedFiles: Map<string, string> | undefined;
   if (hasSeal) {
     if (!isRecord(manifest?.scan) || manifest.scan.status !== outcome) return;
     if (retained?.replayingRecovery || !unchanged()) {
@@ -195,8 +259,50 @@ export async function prepareRetention(
       extension = extendWorkerSelection(scan, workers, retained);
       if (!extension) return;
     }
+  } else if (sealed) {
+    const { preservedSources, preservedCheckpointHeads } = sealed;
+    // A disk seal alone is not a trusted publication. Validate it, then
+    // replay the selected checkpoints before indexing any findings.
+    const completed = sealed.status === "completed";
+    if (!completed && (sealed.status !== outcome || !retained)) return;
+    const existing = await prepareScanFinalization(dir, {
+      expectedCoverageMode: binding.coverageMode,
+      completionBinding: { ...binding, status: sealed.status },
+      findingScope,
+    });
+    if (!existing?.wasSealed) return;
+    verifyManifestBinding(scan, existing.manifest);
+    const digest = publishedManifestDigest(dir, existing.manifest);
+    const review = completed
+      ? finalizedReview({ ...scan, seal_manifest_digest: digest })
+      : undefined;
+    if (completed && scan.finalized_review_json !== null && !review) return;
+    sealedFiles = existing.inputDigests;
+    if (
+      scan.mode === "deep" &&
+      review &&
+      preservedSources === undefined &&
+      preservedCheckpointHeads === undefined
+    ) {
+      if (!retained) {
+        const inputs = deepCompletionInputs(existing, review);
+        if (!inputs) return;
+        completionInputs = inputs;
+        completionSnapshots = inputs.pendingSnapshots;
+      }
+    } else if (retained) {
+      if (
+        !isDeepStrictEqual(preservedSources, retained.frozenSourceDigests) ||
+        !isDeepStrictEqual(preservedCheckpointHeads, retained.checkpointHeads)
+      )
+        return;
+    } else
+      completionInputs = frozenInputs(
+        preservedSources,
+        preservedCheckpointHeads,
+      );
+    if (retained && !hasWorkers) parent = frozenDraft(scan, binding);
   } else {
-    if (isRecord(manifest?.scan) && manifestIsSealed(manifest.scan)) return;
     if (hasWorkers && !retained) {
       parent = captureWorkers(db, scan, binding, manifest);
     } else if (retained && !hasWorkers) parent = frozenDraft(scan, binding);
@@ -224,7 +330,7 @@ export async function prepareRetention(
         scanMode: String(scan.mode),
         findingScope,
         ignoreInvalidParent: !!missingParent,
-        ...(extension ?? retained),
+        ...(extension ?? retained ?? completionInputs),
         pendingSnapshots: retained?.pendingOrder
           ? pendingSnapshots(
               dir,
@@ -232,7 +338,7 @@ export async function prepareRetention(
               retained.frozenSourceDigests,
               retained.checkpointHeads,
             )
-          : extension?.pendingSnapshots,
+          : (extension?.pendingSnapshots ?? completionSnapshots),
       },
     );
     const selected = result.documents[0].scan;
@@ -272,6 +378,24 @@ export async function prepareRetention(
       : {}),
   });
   if (!prepared || prepared.wasSealed !== !parent) return;
+  // Keep every input of the previous seal bound until publication.
+  if (sealedFiles)
+    for (const [name, digest] of sealedFiles) {
+      if (
+        prepared.inputDigests.has(name) &&
+        prepared.inputDigests.get(name) !== digest
+      )
+        throw new Error("Sealed scan input changed during recovery.");
+      prepared.inputDigests.set(name, digest);
+    }
+  if (
+    sealedFiles &&
+    sealedFiles.get("findings.json") !==
+      prepared.manifest.scan.artifacts.find(
+        (row) => row.path === "findings.json",
+      )?.sha256
+  )
+    throw new Error("Sealed findings changed after checkpoint selection.");
   if (!canPreviewFindings(db, id, prepared.findings)) return;
   verifyManifestBinding(scan, prepared.manifest);
   const body = prepared.manifest.scan as unknown as Fields;

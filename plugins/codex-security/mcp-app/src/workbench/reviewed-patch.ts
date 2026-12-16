@@ -22,6 +22,7 @@ import {
   type CheckoutReplay,
   directoryContentDigest,
   gitSelection,
+  retainedUnder,
   worktreeContentDigest,
   untrackedNames,
 } from "./checkout-digest";
@@ -172,6 +173,7 @@ export async function appliedDigest(
     scan,
     revision,
     base,
+    { replayPaths: current.replay_paths_json },
   )?.();
   if (!snapshot) return;
   if (snapshot.digest === base)
@@ -202,16 +204,13 @@ export async function appliedDigest(
     JSON.parse(current.replay_paths_json ?? "[]"),
   );
 
-  const replaySelection = (root: string) => {
-    const prefix = relative(scan.path, root).split(sep).join("/") + "/";
-    const names =
-      root === scan.path
-        ? retained
-        : Array.from(retained)
-            .filter((name) => name.startsWith(prefix))
-            .map((name) => name.slice(prefix.length));
-    return gitSelection(git, root, undefined, names);
-  };
+  const replaySelection = (root: string) =>
+    gitSelection(
+      git,
+      root,
+      undefined,
+      retainedUnder(retained, scan.path, root),
+    );
 
   const temporary = await mkdtemp(
     join(tmpdir(), "codex-security-remediation-"),
@@ -380,6 +379,7 @@ export async function appliedDigest(
       scanId,
       revision,
       snapshot.digest,
+      current.replay_paths_json,
     )
   )?.digest;
 }
