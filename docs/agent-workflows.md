@@ -49,7 +49,7 @@ An npm upgrade updates the copy bundled with the standalone CLI.
 | Scan a repository or selected paths                     | Ask for a [Standard scan](../plugins/codex-security/skills/security-scan/SKILL.md) (`$security-scan`).                                                                                                                                     | `cs scan .` or `cs scan . --path src`                                                                                 |
 | Review a PR, commit, branch diff, or working-tree patch | Ask for [`$security-diff-scan`](../plugins/codex-security/skills/security-diff-scan/SKILL.md) with the change to review.                                                                                                                   | `cs scan . --diff origin/main` for committed changes, or `cs scan . --working-tree` for local changes.                |
 | Run repeated audits of the same target                  | Ask for [`$deep-security-scan`](../plugins/codex-security/skills/deep-security-scan/SKILL.md). Later audits use findings from earlier ones.                                                                                                | `cs scan . --mode deep`                                                                                               |
-| Assess supplied findings against the source             | [`$triage-finding`](../plugins/codex-security/skills/triage-finding/SKILL.md) returns a verdict and any missing evidence for each claim.                                                                                                   | `cs validate findings.json` returns a [validation report](../sdk/typescript/docs/cli.md#validate-and-patch-findings). |
+| Assess supplied findings against the source             | [`$triage-finding`](../plugins/codex-security/skills/triage-finding/SKILL.md) returns a verdict and any missing evidence for each claim.                                                                                                   | [`cs validate findings.json`](../sdk/typescript/docs/validation.md#check-first-party-findings) assesses each finding. |
 | Validate a finding with an external provider            | Select a trusted file with a Continuum default for [automatic validation](validation-providers.md). Paid Tenzai tests require the CLI.                                                                                                     | `cs validate --scan SCAN_ID -c FILE --provider NAME OCCURRENCE_ID`                                                    |
 | Compare saved assessments                               | Read [validation history](validation-providers.md#compare-saved-assessments) locally without contacting providers.                                                                                                                         | `cs validate --scan SCAN_ID --history`                                                                                |
 | Shrink a container image                                | Ask [`$codex-security:optimize-container`](../plugins/codex-security/skills/optimize-container/SKILL.md) to preserve monthly exports and test an upgrade.                                                                                  | `cs optimize-container --experimental --skill`                                                                        |
@@ -180,6 +180,21 @@ for command discovery and output formats.
 | A skill is visible but its scan tools are unavailable    | Check the plugin server’s setup error and resolve it before starting a scan.                                                                            |
 | A macOS helper reports `different Team IDs`              | Update the affected CLI or plugin. For a pinned version, select a compatible [helper Node runtime](../sdk/typescript/docs/cli.md#helper-node-runtime).  |
 | Authentication fails on a headless machine               | Use [device or SSH login](../sdk/typescript/docs/cli.md#authentication), or configured API credentials for CI.                                          |
+
+Deep Scan workers save results through a separate MCP server, `cs_artifacts`.
+If Deep Scan reports that `cs_artifacts.record_codex_security_scan_draft` is
+unavailable, check `enabled`, `enabled_tools`, `disabled_tools` and
+`omit_tools_from` for that server in the worker's user, profile and trusted
+project settings. If your organization
+restricts MCP servers, ask your administrator to verify the executable and
+ordered arguments shown in the error against the trusted plugin installation
+and the MCP allowlist. Workers can save results with read-only file access.
+
+When direct calls are hidden, Deep Scan checks whether the worker can still
+use tool search or code mode to save results. If it can't determine the
+model's capabilities, it lets the worker start. If `result.json` is missing,
+check the worker's last observed draft call and any tool error. A call that
+wasn't observed may still have run.
 
 ## Recover an interrupted task
 

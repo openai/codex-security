@@ -88,6 +88,43 @@ function pomXml(pathname: string, bytes: Buffer) {
   );
 }
 
+// An unpacked source file must be identical to its entry in the release's
+// sources JAR. A matching filename or CRC alone isn't enough.
+export async function findJavaSource(
+  fd: number,
+  read: (name: string) => Promise<string | undefined>,
+  signal?: AbortSignal,
+) {
+  const zip = await fromFdPromise(fd, { autoClose: false });
+  let remaining = MAX_ZIP_EXPANDED_SIZE;
+  for await (const entry of zip.eachEntry()) {
+    signal?.throwIfAborted();
+    const name = entry.fileName;
+    if (
+      !name.endsWith(".java") ||
+      /(?:^|\/)(?:module|package)-info\.java$/.test(name)
+    )
+      continue;
+    if (
+      !entry.canDecodeFileData() ||
+      entry.uncompressedSize > MAX_ZIP_ENTRY_SIZE ||
+      entry.uncompressedSize > remaining
+    )
+      continue;
+    const source = await read(name);
+    if (!source) continue;
+    const bytes = Buffer.from(source);
+    if (bytes.length !== entry.uncompressedSize || crc32(bytes) !== entry.crc32)
+      continue;
+    remaining -= entry.uncompressedSize;
+    const stream = await zip.openReadStreamPromise(entry);
+    const content = await buffer(
+      signal ? addAbortSignal(signal, stream) : stream,
+    );
+    if (bytes.equals(content)) return name;
+  }
+}
+
 export async function mavenPackages(
   path: string,
   bytesOrFd: Buffer | number,

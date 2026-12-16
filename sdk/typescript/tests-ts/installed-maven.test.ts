@@ -2,8 +2,10 @@ import { expect, test } from "bun:test";
 import { zipSync } from "fflate";
 import { mkdir, open, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { ownsSource, resolveDependencies } from "../src/dependency-tools.js";
 import { mavenPackages } from "../src/installed-maven.js";
 import { installedPackages } from "../src/installed-packages.js";
+import { osvArchive } from "./support/lead-tools.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 const signal = new AbortController().signal;
@@ -135,6 +137,74 @@ test("recognizes a Maven cache POM only with its matching in-scope JAR", async (
   await writeFile(join(tmp.path, base + ".jar"), zipSync({}));
   expect(await inventory()).toEqual([{ ...codec, locations: [base + ".pom"] }]);
   expect(await inventory([base + ".jar"])).toEqual([]);
+});
+
+test("resolves cached Maven source and accepts only files from that release", async () => {
+  await using tmp = await scopedTemporaryDirectory("maven-");
+  const repository = tmp.path;
+  const dir = "target/.m2/repository/org/example/codec/1.2.3.Final/";
+  const base = dir + "codec-1.2.3.Final";
+  const archive = base + "-sources.jar";
+  const root = dir + "src/org/example/";
+  await mkdir(join(repository, root), { recursive: true });
+  await writeFile(
+    join(repository, base + ".pom"),
+    "<project><groupId>org.example</groupId><artifactId>codec</artifactId><version>1.2.3.Final</version></project>",
+  );
+  const shaded = {
+    ecosystem: "Maven",
+    name: "org.example:other",
+    version: "1",
+  } as const;
+  await writeFile(
+    join(repository, base + ".jar"),
+    zipSync({
+      "META-INF/maven/org.example/other/pom.properties": Buffer.from(
+        "groupId=org.example\nartifactId=other\nversion=1",
+      ),
+    }),
+  );
+  const files = {
+    "org/example/Codec.java": Buffer.from("class Codec {}"),
+    "org/example/Decoder.java": Buffer.from("class Decoder {}"),
+  };
+  await writeFile(join(repository, archive), zipSync(files));
+  for (const [path, bytes] of Object.entries(files))
+    await writeFile(join(repository, dir + "src", path), bytes);
+  const [alert] = await resolveDependencies({
+    repository,
+    scanDir: repository,
+    signal,
+    scope: "repository",
+    excludePaths: [],
+    request: async () =>
+      osvArchive({
+        id: "GHSA-example",
+        affected: [{ package: codec, versions: [codec.version] }],
+      }),
+    onSources() {},
+    async run() {
+      throw new Error("Already resolved locally");
+    },
+  });
+  const copy = alert!.copies[0]!;
+  expect(copy.source).toBe(root + "Codec.java");
+  const file = { repository, path: root + "Decoder.java" };
+  expect(await ownsSource(copy, file)).toBe(true);
+  expect(
+    await ownsSource({ ...shaded, locations: [base + ".jar"] }, file),
+  ).toBe(false);
+  expect(await ownsSource(copy, { ...file, excludePaths: [archive] })).toBe(
+    false,
+  );
+  expect(await ownsSource(copy, { ...file, excludePaths: [root] })).toBe(false);
+  await writeFile(join(repository, file.path), "class Unrelated {}");
+  expect(await ownsSource(copy, file)).toBe(false);
+  const detached = { repository, path: dir + "sources/Codec.java" };
+  expect(await ownsSource({ ...copy, source: detached.path }, detached)).toBe(
+    true,
+  );
+  expect(await ownsSource(copy, detached)).toBe(false);
 });
 
 test("propagates cancellation even for invalid archives", async () => {
