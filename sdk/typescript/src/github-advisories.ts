@@ -117,7 +117,7 @@ export async function importGitHubAdvisories(
           advisories.push(advisory);
         }
         const next = response.headers.link
-          ?.split(",")
+          ?.split(/,\s*(?=<)/u)
           .find((link) => /;\s*rel="next"/u.test(link));
         const nextUrl = next?.match(/<([^>]+)>/u)?.[1];
         // Keep requests on the authenticated route; only carry over the cursor.

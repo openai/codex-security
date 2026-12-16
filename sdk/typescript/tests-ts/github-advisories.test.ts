@@ -46,6 +46,21 @@ test("distinguishes a secondary rate limit from an advisory permission error", a
   );
 });
 
+test("preserves commas in advisory pagination targets", async () => {
+  const cursors: (string | null)[] = [];
+  await collect((url) => {
+    const cursor = url.searchParams.get("after");
+    cursors.push(cursor);
+    if (cursor !== null) return Response.json([]);
+    return Response.json([defaultAdvisory.advisory], {
+      headers: {
+        link: '<https://api.github.com/example?before=x>; rel="prev", <https://api.github.com/example?after=a,b>; rel="next"',
+      },
+    });
+  });
+  expect(cursors).toEqual([null, "a,b"]);
+});
+
 test("carries only the next cursor onto the authenticated repository route", async () => {
   const second = {
     ...defaultAdvisory.advisory,
