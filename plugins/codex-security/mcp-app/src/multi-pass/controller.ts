@@ -1,10 +1,6 @@
-import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { CodexSecurityError, errorMessage } from "../errors.js";
-import { readRegularInputFile } from "../prompt-files.js";
-import { writeAtomicJson } from "../publication-state.js";
-import { nullIfMissingFile } from "../targets.js";
-import { notify } from "../value.js";
+import { notify, openCheckpoint, type Checkpoint } from "./host.js";
 import {
   alreadyFixedSchema,
   candidateSchema,
@@ -49,7 +45,7 @@ interface RunInput {
   routes?: Routes;
   reviewers?: readonly ReviewerRole[];
   onProgress?: (event: MultiPassProgress) => void;
-  checkpoint: string;
+  checkpoint: Checkpoint;
   fingerprint: string;
   candidates?: number;
   allowNoPatch?: boolean;
@@ -403,10 +399,9 @@ export async function runController(
       "Initial patches and rounds must be positive and fit in four hex digits.",
     );
   input.signal.throwIfAborted();
-  const path = join(input.checkpoint, "state.json");
-  const saved = await readRegularInputFile(path, null).catch(nullIfMissingFile);
+  const { saved, persist } = await openCheckpoint(input.checkpoint);
   const state: RunState =
-    saved === null
+    saved == null
       ? {
           version: 4,
           fingerprint,
@@ -416,7 +411,7 @@ export async function runController(
           accepted_patch_id: null,
           error: null,
         }
-      : readState(JSON.parse(saved));
+      : readState(typeof saved === "string" ? JSON.parse(saved) : saved);
   const routes =
     input.routes ?? (serial ? flow.graph.serial : flow.graph.parallel);
   const reviewers = input.reviewers ?? flow.reviewers;
@@ -474,7 +469,7 @@ export async function runController(
   // Serialize writes so a slow reviewer cannot replace a newer checkpoint.
   let writing = Promise.resolve();
   function save() {
-    writing = writing.then(() => writeAtomicJson(path, state));
+    writing = writing.then(() => persist(state));
     return writing;
   }
 

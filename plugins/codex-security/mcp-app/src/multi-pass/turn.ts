@@ -1,10 +1,6 @@
-import type { JsonObject } from "../config.js";
+import type { JsonObject } from "./host.js";
 import { isReviewRefusal } from "../deduplication/refusal.js";
 import { CodexSecurityError } from "../errors.js";
-import {
-  createDependencyEvidenceCapture,
-  isCommandEvidence,
-} from "../validation/evidence-sources.js";
 import { prepareFindingPrompt } from "../finding-prompt.js";
 import { asRecord } from "../record.js";
 import type { ReviewerRole } from "./contracts.js";
@@ -44,10 +40,6 @@ export async function runPatchTurn(
   },
 ) {
   signal.throwIfAborted();
-  const capture =
-    role === "judge" || role === "solver"
-      ? createDependencyEvidenceCapture({})
-      : undefined;
   let verifiedCalls = 0;
   const policy = new AbortController();
   const prepared = await prepareFindingPrompt(JSON.stringify(context), (data) =>
@@ -77,11 +69,24 @@ export async function runPatchTurn(
               ),
             );
         }
-        const evidence = capture?.(event);
-        if (evidence && isCommandEvidence(evidence)) {
-          const { output } = evidence.result;
-          if (role !== "judge" || output !== null) verifiedCalls++;
-          if (output !== null) onCommandOutput?.(output);
+        if (
+          (role === "judge" || role === "solver") &&
+          method === "item/completed"
+        ) {
+          const item = asRecord(params?.["item"]);
+          if (
+            item?.["type"] === "commandExecution" &&
+            item["status"] === "completed" &&
+            item["exitCode"] === 0 &&
+            typeof item["command"] === "string" &&
+            typeof item["cwd"] === "string" &&
+            (typeof item["aggregatedOutput"] === "string" ||
+              item["aggregatedOutput"] === null)
+          ) {
+            const output = item["aggregatedOutput"];
+            if (role !== "judge" || output !== null) verifiedCalls++;
+            if (typeof output === "string") onCommandOutput?.(output);
+          }
         }
       },
     });
