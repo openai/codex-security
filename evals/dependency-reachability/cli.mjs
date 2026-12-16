@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-export const hostedCommand = ["validate", "run"];
+export const hostedCommand = ["validate", "session"];
 
 export async function invokeCli(cli, repo, args, { input, signal } = {}) {
   const env = { ...process.env };

@@ -3248,24 +3248,30 @@ descriptions, [scope and evidence](validation.md#set-the-scope-and-evidence-sour
 For a caller-defined JSON response, see the
 [output schema example](validation.md#use-a-custom-output-schema).
 For saved occurrences, use [`validate --scan`](#host-side-validation-providers).
-Hosts that run their own model can use [`validate --records`](validate-records.md)
-for first-party findings or [`validate run`](#experimental-hosted-dependency-investigations)
+If you run your own agent, use [`validate --records`](validate-records.md)
+for first-party findings or [`validate session`](#experimental-dependency-validation-sessions)
 for dependencies.
 
-### Experimental hosted dependency investigations
+<a id="experimental-hosted-dependency-investigations"></a>
 
-Use `cs validate run` when your agent manages a dependency investigation
-one step at a time. Enable the commands in the agent’s environment and
-give it the bundled instructions.
+### Experimental dependency validation sessions
+
+Use `cs validate session` to let your agent investigate a dependency one
+step at a time. The CLI saves progress in a SQLite file. Enable sessions
+in your agent’s environment and give it the bundled instructions.
+Replace `checkout` with your repository path.
 
 ```sh
 export CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1
-cs validate run skill
+cs validate session skill > SKILL.md
+cs validate session init CVE-2019-10744 --repo checkout --state run.sqlite
+cs validate session next --state run.sqlite
 ```
 
-The [hosted investigation guide](dependency-exploitability.md#integrate-with-a-hosted-agent-platform)
-shows how to initialize a run, record evidence and export a report. Only
-the `run` subcommands require this environment setting.
+To resume a session, use `next` with the same state file.
+The [session guide](dependency-exploitability.md)
+shows how to record evidence and export a report. Only the `session`
+subcommands require this environment setting.
 
 ## Patch existing findings
 

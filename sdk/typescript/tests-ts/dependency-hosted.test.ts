@@ -110,7 +110,7 @@ async function fixture(root: string) {
     const code = await io.runCli(
       [
         command,
-        "run",
+        command === "validate" ? "session" : "run",
         ...args,
         "--state",
         join(root, "run.sqlite"),
@@ -121,7 +121,7 @@ async function fixture(root: string) {
     if (code) throw new Error(io.stderr.text());
     if (command === "exploitability") {
       expect(io.stderr.text()).toContain("deprecated");
-      expect(io.stderr.text()).toContain("cs validate run");
+      expect(io.stderr.text()).toContain("cs validate session");
     } else {
       expect(io.stderr.text()).not.toContain("deprecated");
     }
@@ -187,24 +187,31 @@ test("trace coverage keeps exact manifest paths and identifies changes in scope"
   );
 });
 
-test.each(["validate", "exploitability"])(
-  "%s run skill requires the hosted investigation opt-in",
-  async (command) => {
+test.each([
+  ["validate", "session"],
+  ["exploitability", "run"],
+])(
+  "%s %s skill requires the hosted investigation opt-in",
+  async (command, group) => {
     const io = createCliTest(main);
-    const code = await io.runCli([command, "run", "skill"], dependencies());
+    const code = await io.runCli([command, group, "skill"], dependencies());
     expect(code).not.toBe(0);
+    expect(io.stderr.text()).toContain(
+      "CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1",
+    );
     expect(io.stdout.text()).not.toContain(investigationSkill("Review"));
   },
 );
 
-test("validate run skill includes self-review but omits repository-only roles", async () => {
+test("validate session skill includes self-review but omits repository-only roles", async () => {
   const io = createCliTest(main);
   const code = await io.runCli(
-    ["validate", "run", "skill"],
+    ["validate", "session", "skill"],
     dependencies({ environment: enabled }),
   );
   expect(code, io.stderr.text()).toBe(0);
   const skill = io.stdout.text();
+  expect(skill).toContain("cs validate session");
   expect(skill).toContain(investigationSkill("Review"));
   expect(skill).not.toContain(repositorySkill("Split work"));
   expect(skill).not.toContain(repositorySkill("Repository review"));
@@ -574,7 +581,7 @@ const hypothesis = [
 ];
 const window = { start: "2026-01-01T00:00:00Z", end: "2026-01-02T00:00:00Z" };
 
-test("deprecated exploitability run shares state with validate run and warns on stderr", async () => {
+test("deprecated exploitability run shares state with validate session and warns on stderr", async () => {
   await using dir = await scopedTemporaryDirectory("hosted-alias-");
   const { repo, run, legacyRun } = await fixture(dir.path);
   await legacyRun(["init", ...hypothesis, "--repo", repo]);

@@ -21,7 +21,7 @@ The mixed-services project uses the published linkify-it CVE-2026-48801, npm dis
 
 ## Run
 
-Use Node.js 22.13 or later, Git and a built CLI. The offline harness supplies a frozen synthetic advisory and uses the built CLI to initialize, draft and finalize an investigation. Point `CLI` to the JavaScript entry point of the installed package to test packed resources. For a local build use `sdk/typescript/bin/codex-security.mjs`. The runner sets `CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1` only for hosted `cs validate run` commands. Live cases use the CLI's normal model credentials. Repository cases also use OSV and OpenGrep.
+Use Node.js 22.13 or later, Git and a built CLI. The offline harness supplies a frozen synthetic advisory and uses the built CLI to initialize, draft and finalize an investigation. Point `CLI` to the JavaScript entry point of the installed package to test packed resources. For a local build use `sdk/typescript/bin/codex-security.mjs`. The runner sets `CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1` only for hosted `cs validate session` commands. Live cases use the CLI's normal model credentials. Repository cases also use OSV and OpenGrep.
 
 From the repository root, capture the expected behavior and run the offline host contracts. Each `--out` path must be new. If you omit it, the runner creates a temporary output directory.
 
@@ -34,7 +34,7 @@ node "$runner" contracts --cli "$CLI" --packets "$outputs/observed/packets" --ou
 node --test evals/dependency-reachability/test-eval.mjs
 ```
 
-The offline contract calls the hosted `cs validate run` commands from a script. It checks a finalized fixed-version report against the package attributed to the observed library frame and verifies that the grader detects altered evidence. The live run measures the model's investigation.
+The offline contract calls the hosted `cs validate session` commands from a script. It checks a finalized fixed-version report against the package attributed to the observed library frame and verifies that the grader detects altered evidence. The live run measures the model's investigation.
 
 Run all cases through actual CLI sessions or select one with `--case positive`. Set `--model MODEL` to use the same model across builds. Supplying `--packets` reuses the original input bytes, frame order and timestamps. Each investigator still gets its own clean checkout. Without that option the suite takes new measurements.
 
@@ -51,7 +51,7 @@ The benchmark initializes five fresh SQLite investigations. In each timed trial,
 
 ## Pinned upstream suites
 
-The optional suites materialize 23 source snapshots. In CLI mode, `cs validate` runs the investigator and an independent reviewer with `exploitability.scope.instructions` in the project config. With `--hosted`, the harness initializes the same CVE and caller scope with `cs validate run init`. A separate agent uses the packaged skill and investigation commands. The harness checks the draft, finalizes it and verifies that the exported report matches the draft. Each isolated checkout combines a pinned upstream source tree and the selected synthetic application or build files. The CLI never receives a case ID, expected verdict or grading rubric.
+The optional suites materialize 23 source snapshots. In CLI mode, `cs validate` runs the investigator and an independent reviewer with `exploitability.scope.instructions` in the project config. With `--hosted`, the harness initializes the same CVE and caller scope with `cs validate session init`. A separate agent uses the packaged skill and investigation commands. The harness checks the draft, finalizes it and verifies that the exported report matches the draft. Each isolated checkout combines a pinned upstream source tree and the selected synthetic application or build files. The CLI never receives a case ID, expected verdict or grading rubric.
 
 | Suite        | Cases | What changes                                                                                                                                                                  |
 | ------------ | ----: | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

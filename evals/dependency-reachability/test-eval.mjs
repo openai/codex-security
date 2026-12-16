@@ -82,7 +82,7 @@ after(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
-test("the hosted runner enables validate run for the child CLI", async () => {
+test("the hosted runner enables validate session for the child CLI", async () => {
   const cli = join(root, "hosted.mjs");
   await writeFile(
     cli,
@@ -97,7 +97,7 @@ test("the hosted runner enables validate run for the child CLI", async () => {
   ]);
   assert.equal(code, 0, stderr);
   assert.deepEqual(JSON.parse(stdout.toString("utf8")), {
-    args: ["validate", "run", "skill"],
+    args: ["validate", "session", "skill"],
     enabled: "1",
   });
 });

@@ -84,7 +84,7 @@ export async function smokeStackRun({
     ...process.env,
     CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1",
   };
-  const hosted = [launcher, "validate", "run"];
+  const hosted = [launcher, "validate", "session"];
   const skill = run(process.execPath, [...hosted, "skill"], {
     cwd: repository,
     env,

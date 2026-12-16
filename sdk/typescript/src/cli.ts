@@ -7474,7 +7474,7 @@ export async function main(
       },
     });
 
-  const hostedRuns =
+  const hostedSessions =
     environmentEntry(
       dependencies.environment,
       "CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY",
@@ -7489,7 +7489,7 @@ export async function main(
         { suffix: "--scan ID -c FILE [--provider NAME] [FINDING_ID...]" },
         { suffix: "--scan ID --history [FINDING_ID...]" },
         { suffix: "--records" },
-        ...(hostedRuns ? [{ suffix: "run <command> [options]" }] : []),
+        ...(hostedSessions ? [{ suffix: "session <command> [options]" }] : []),
       ],
       examples: [
         { args: { findings: ["findings.json"] } },
@@ -7847,15 +7847,17 @@ export async function main(
   }
 
   // Keep both retired spellings out of help and completion. A leading --
-  // can introduce a command, but "validate -- run" passes a literal finding.
-  const route = firstNonGlobal(argv, 0) === argv.length ? literalArgs : argv;
+  // can introduce a command, but "validate -- session" passes a literal finding.
+  const route =
+    firstNonGlobal(argv, 0) === argv.length ? literalArgs : [...argv];
   let groupIndex = firstNonGlobal(route, 0);
   if (route[groupIndex] === "codex-security")
     groupIndex = firstNonGlobal(route, groupIndex + 1);
   const legacy = route[groupIndex] === "exploitability";
-  const verb = route[firstNonGlobal(route, groupIndex + 1)];
+  const routeVerbIndex = firstNonGlobal(route, groupIndex + 1);
+  const verb = route[routeVerbIndex];
   const helpRequested = argv.includes("--help") || argv.includes("-h");
-  if (legacy && verb === undefined && helpRequested && hostedRuns) {
+  if (legacy && verb === undefined && helpRequested && hostedSessions) {
     writeOptionalDiagnostic(
       errorOutput,
       "Warning: cs exploitability is deprecated. Use cs validate.\n",
@@ -7878,21 +7880,29 @@ export async function main(
   if (legacyRun) {
     writeOptionalDiagnostic(
       errorOutput,
-      "Warning: cs exploitability run is deprecated. Use cs validate run.\n",
+      "Warning: cs exploitability run is deprecated. Use cs validate session.\n",
     );
-    if (inspection || !hostedRuns) {
-      if (route === literalArgs) literalArgs[groupIndex] = "validate";
-      else argv = argv.toSpliced(groupIndex, 1, "validate");
+    if (inspection || !hostedSessions) {
+      route[groupIndex] = "validate";
+      route[routeVerbIndex] = "session";
+      if (route !== literalArgs) argv = route;
     }
   }
-  if (hostedRuns) {
-    const { createValidationRunCli } = await import("./exploitability/cli.js");
-    const run = createValidationRunCli(investigationContext("validate"));
+  const sessionRequested =
+    route[groupIndex] === "validate" && route[routeVerbIndex] === "session";
+  if (hostedSessions) {
+    const { createValidationSessionCli } =
+      await import("./exploitability/cli.js");
+    const context = investigationContext("validate");
     if (legacyRun && !inspection) {
       // Keep the original command path in existing scripts' --full-output metadata.
-      cli.command(Cli.create("exploitability").command(run));
+      cli.command(
+        Cli.create("exploitability").command(
+          createValidationSessionCli(context, "run"),
+        ),
+      );
     } else {
-      validate.command(run);
+      validate.command(createValidationSessionCli(context));
     }
   }
   cli
@@ -8980,14 +8990,14 @@ export async function main(
   argv = importArgs.args;
   if (
     ((command === "scan" && !scanImport) ||
-      (command === "validate" && following !== "run")) &&
+      (command === "validate" && following !== "session")) &&
     (literalArgs.length ||
       argv.some(
         (value, index) => index > commandIndex && isPositional(value, index),
       ))
   ) {
     // Repositories and findings can resemble subcommands. Bypass Incur's
-    // typo suggestions for positional inputs such as "imports" or "sun".
+    // typo suggestions for positional inputs such as "imports" or "sessions".
     if (entry && "_group" in entry && entry.root)
       commands.set(command, entry.root);
   }
@@ -9027,8 +9037,8 @@ export async function main(
       return "Select a command before --.";
     if (importArgs.error) return importArgs.error;
     if (frameworkFlags.argumentError) return frameworkFlags.argumentError;
-    if (!hostedRuns && command === "validate" && verb === "run")
-      return "Set CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1 to use cs validate run. Use text:run for a literal finding.";
+    if (!hostedSessions && sessionRequested)
+      return "Set CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1 to use cs validate session. Use text:session for a literal finding.";
     if (inspection && unknownCommand)
       return `Unknown command ${diagnosticValue(unknownCommand)}.`;
     if (command === undefined) return frameworkFlags.tokenError;

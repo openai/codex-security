@@ -529,7 +529,7 @@ for (const mode of [
         expect(argv.some((arg) => arg.includes(gate))).toBe(true);
         const session = JSON.parse(message.split("\n").at(-1)!);
         const { state, command } = session;
-        expect(command.slice(-2)).toEqual(["validate", "run"]);
+        expect(command.slice(-2)).toEqual(["validate", "session"]);
         expect(session.repo).toBe(repo);
         originalState ??= state;
         expect(state).toBe(originalState);

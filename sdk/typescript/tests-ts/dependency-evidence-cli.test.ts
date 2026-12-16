@@ -28,9 +28,9 @@ async function* commandOutput(...events: object[]) {
 }
 
 test.each([
-  "validate run finalize --json --full-output",
-  "--json --full-output validate run finalize",
-  "--json --full-output -- validate run finalize",
+  "validate session finalize --json --full-output",
+  "--json --full-output validate session finalize",
+  "--json --full-output -- validate session finalize",
   "exploitability run finalize --json --full-output",
   "--json --full-output -- exploitability run finalize",
 ])("names the missing option in the nested command for %s", async (command) => {
@@ -45,7 +45,7 @@ test.each([
     meta: {
       command: command.includes("exploitability")
         ? "exploitability run finalize"
-        : "validate run finalize",
+        : "validate session finalize",
     },
   });
 });
