@@ -1100,8 +1100,13 @@ codex-security scan . -c codex-security.yaml --dry-run --json
 Select a YAML or JSON file with `-c`, or set `CODEX_SECURITY_PROJECT_CONFIG`.
 Keep `-c` on both `info` and the scan preview to inspect the same target and
 limits. Explicit `-c` wins. Without either, no file is discovered. `scan`, `bulk-scan`,
-`scan-components`, and `info` accept project files. SDK calls and saved reruns
-do not load them automatically.
+`scan-components`, `validate`, and `info` accept project files. SDK calls and
+saved reruns do not load them automatically.
+
+Use [`validation`](validation.md#set-the-scope-and-evidence-sources) to configure
+investigations of findings, CVEs and packages. Use
+[`scan.validation`](#host-side-validation-providers) to configure providers for
+saved findings.
 
 JSON project files and component plans (`--components-file`) accept UTF-8 with
 or without a leading byte-order mark.

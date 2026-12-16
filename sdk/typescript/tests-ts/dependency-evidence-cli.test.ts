@@ -72,7 +72,7 @@ test("check rejects invalid analyzer options before launching an investigation",
     [
       { analyzers: { repository: {} } },
       ["--analyzer-input", "stacks=unused"],
-      /unknown or disabled/,
+      /unknown or disabled in validation\.analyzers/,
     ],
     [undefined, ["--sources", "  "], /sources/],
     [undefined, ["--sinks="], /sinks/],
@@ -95,7 +95,7 @@ test("check rejects invalid analyzer options before launching an investigation",
   ] as const) {
     const { stdout, stderr, runCli } = createCliTest(main);
     if (project)
-      await writeFile(config, JSON.stringify({ exploitability: project }));
+      await writeFile(config, JSON.stringify({ validation: project }));
     const code = await runCli(
       [
         "exploitability",
@@ -189,7 +189,7 @@ test.each(["stdio", "remote"])(
         : { url: "https://catalog.invalid/mcp" };
     await writeJson(config, {
       codex: { mcp_servers: { builds: server } },
-      exploitability: {
+      validation: {
         evidence_sources: [
           { server: "builds", instructions: "Look up the deployed build." },
         ],
@@ -257,7 +257,7 @@ async function checkReviewed(source: "inline" | "native") {
         },
         mcp_servers: { builds: server, unused: { command: "unselected" } },
       },
-      exploitability: {
+      validation: {
         evidence_sources: [
           { server: "builds", instructions: "Look up the deployed build." },
         ],

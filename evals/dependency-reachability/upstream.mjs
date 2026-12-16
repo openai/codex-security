@@ -169,7 +169,7 @@ async function runCase(scenario, runSkill) {
     } else if (cli) {
       const config = join(scratch, "scope.json");
       await jsonFile(config, {
-        exploitability: { scope: { instructions: scenario.callerScope } },
+        validation: { scope: { instructions: scenario.callerScope } },
       });
       const reportFile = join(scratch, "answer.json");
       const args = [

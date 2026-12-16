@@ -465,7 +465,7 @@ for (const mode of [
     await writeFile(
       configPath,
       JSON.stringify({
-        exploitability: {
+        validation: {
           analyzers:
             mode === "combined"
               ? undefined
