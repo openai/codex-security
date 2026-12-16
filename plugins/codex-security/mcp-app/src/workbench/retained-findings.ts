@@ -2,7 +2,13 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import Ajv2020, { type ValidateFunction } from "ajv/dist/2020.js";
-import { findingsWithinScope } from "../artifact-scan-draft";
+import {
+  buildFindings,
+  findingsWithinScope,
+  isDuplicateUnidentifiedFinding,
+  validateFindingSemantics,
+  type ScanDraftInput,
+} from "../artifact-scan-draft";
 import type { FinalizationOptions } from "../scan-finalization";
 import {
   deriveFindingIdentity,
@@ -178,7 +184,10 @@ export async function recoverUnsealedFindings(
   {
     schemaDirectory = join(defaultPluginRoot(), "schemas"),
     findingScope,
-  }: Pick<FinalizationOptions, "schemaDirectory" | "findingScope"> = {},
+    beforeReconciliation,
+  }: Pick<FinalizationOptions, "schemaDirectory" | "findingScope"> & {
+    beforeReconciliation?: boolean;
+  } = {},
   onDiscard?: (value: unknown) => void,
 ) {
   if (findings.scanId !== scan.id)
@@ -204,6 +213,8 @@ export async function recoverUnsealedFindings(
   );
   const root = openScanReadRoot(dir, true);
   const discarded: string[] = [];
+  const candidates: Finding[] = [];
+  const seen = new Set<string>();
   const kept = new Map<string, Finding>();
   const owners = new Map<string, string>();
   const diff = findingScope && "has" in findingScope ? findingScope : undefined;
@@ -214,6 +225,10 @@ export async function recoverUnsealedFindings(
       try {
         if (!isRecord(value)) throw new Error("expected an object");
         const row: Fields = value;
+        // A file-authored draft may omit identity. Validate with a derived
+        // identity, but let the reconciled batch assign sibling instances.
+        const derive = beforeReconciliation && row.identity === undefined;
+        if (derive) row.identity = buildFindings([row])[0].identity;
         salvageEvidence(row, evidence, notes);
         const changed = normalize(row);
         const canonical = deriveFindingIdentity(
@@ -248,6 +263,9 @@ export async function recoverUnsealedFindings(
         validateParsedJson(row, "finding");
         if (!valid(row)) throw new Error(ajv.errorsText(valid.errors));
         validateFindingRows(scan, [value], "tracking");
+        if (beforeReconciliation)
+          validateFindingSemantics([row] as ScanDraftInput["findings"]);
+        if (derive) delete row.identity;
         if (changed.length)
           notes.push(
             `Recovered finding ${n}: normalized ${changed.join(", ")}.`,
@@ -267,6 +285,17 @@ export async function recoverUnsealedFindings(
         throw new SealedContractError(
           "The stopped scan contains findings outside the registered diff.",
         );
+      if (beforeReconciliation) {
+        if (isDuplicateUnidentifiedFinding(value, seen)) {
+          warnings.push(
+            `Skipped malformed finding ${n}: duplicate logical finding.`,
+          );
+          continue;
+        }
+        candidates.push(value);
+        warnings.push(...notes);
+        continue;
+      }
       const previous = kept.get(value.findingId);
       if (previous) {
         const replace = stronger(value, previous);
@@ -286,7 +315,7 @@ export async function recoverUnsealedFindings(
       if (value.writeup) owners.set(value.writeup.reportPath, value.findingId);
       warnings.push(...notes);
     }
-    findings.findings = [...kept.values()];
+    findings.findings = beforeReconciliation ? candidates : [...kept.values()];
     return discarded;
   } finally {
     root.close();

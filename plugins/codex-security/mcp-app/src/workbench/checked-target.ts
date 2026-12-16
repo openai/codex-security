@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { checkoutGit, checkSubmodules } from "./checkout-digest";
-import { setupTools } from "./repository-scope";
+import { scanCheckoutScope } from "./repository-scope";
 import { checkoutFailure } from "./scan-target";
 import { prepareCheckoutSnapshot, readScan } from "./remediation-checkout";
 import { cleanWorktreeDigest } from "./scan-source";
@@ -33,11 +33,18 @@ export function prepareTargetCheck(database: DatabaseSync, scanId: string) {
       scan.revision === "unversioned"
     )
       return;
-    const git = setupTools(scan.path, database)?.git;
+    const git = scanCheckoutScope(
+      database,
+      scan.path,
+      scan.targetId,
+      scan.generation,
+      scan.decoder,
+    )?.checkout?.git;
+    if (!git) return;
     return async () => {
       const failure = checkoutFailure(scan.path, scan.inode, scan.device);
       if (failure) throw new Error(failure);
-      if (failure !== null || !git) throw new Error(headChanged);
+      if (failure !== null) throw new Error(headChanged);
       const head = checkoutGit(git, scan.path, [
         "rev-parse",
         "--verify",

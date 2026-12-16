@@ -67,6 +67,18 @@ function authorize(
       request.coordinatorGeneration,
     );
   }
+  // Only the initial stop can select live drafts. If cancellation froze
+  // nothing, a worker's first checkpoint may have arrived after the stop.
+  if (
+    scan.row.canceled &&
+    db
+      .prepare(
+        `SELECT 1 FROM scans WHERE id=? AND retained_source_digests_json IS NULL
+          AND seal_manifest_digest IS NULL`,
+      )
+      .get(scanId)
+  )
+    throw new Error("Saved scan results could not be published or verified.");
   return scan;
 }
 

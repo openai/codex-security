@@ -40,12 +40,15 @@ export function workbenchArgs(
 }
 
 // Keep the common UUID spellings distinct from scan ID prefixes.
-export function scanUuid(requested: string): string | undefined {
+export function scanUuid(
+  requested: string,
+  usage?: "lookup",
+): string | undefined {
   const id = requested.toLowerCase();
   const value =
     id.startsWith("{") && id.endsWith("}")
       ? id.slice(1, -1)
-      : id.replace(/^urn:uuid:/, "");
+      : id.replace(usage === "lookup" ? /^(?:urn:)?uuid:/ : /^urn:uuid:/, "");
   if (/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value)) return value;
   if (/^[0-9a-f]{32}$/.test(value))
     return value.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, "$1-$2-$3-$4-$5");

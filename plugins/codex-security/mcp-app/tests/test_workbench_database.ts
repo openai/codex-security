@@ -133,6 +133,7 @@ test("thread binding resolves full scan IDs and unambiguous prefixes", async (t)
     id.toUpperCase(),
     id.replaceAll("-", ""),
     "urn:uuid:" + id,
+    "uuid:" + id,
     "{" + id + "}",
     "ABCDEF01",
   ]) {
@@ -142,12 +143,15 @@ test("thread binding resolves full scan IDs and unambiguous prefixes", async (t)
     "{{" + id + "}}",
     "{" + id,
     id.replace("-", "uuid:"),
+    "uuid:uuid:" + id,
     id.replace("-", "urn:"),
     id.replace("-", "--"),
     "urn:uuid:{" + id + "}",
   ]) {
     assert.throws(() => bind(invalid, "second"), /not found/);
   }
+  const { claimToken } = await importSource("src/workbench/scan-owner.ts");
+  assert.throws(() => claimToken("uuid:" + id), /claim-token must be a UUID/);
   assert.throws(() => bind("abcdef0", "second"), /at least eight/);
   assert.throws(() => bind("ffffffff", "second"), /not found/);
   insertScan(

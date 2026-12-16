@@ -5,7 +5,7 @@ export function repositoryOrigin(remote: string | null) {
   if (!remote) return;
   const scp = !remote.includes("://");
   const match = scp
-    ? /^([^:/?#]+):([^?#]+)$/u.exec(remote)
+    ? /^((?:[^:/?#]+@)?\[[0-9a-fA-F:.]+\]|[^:/?#]+):([^?#]+)$/u.exec(remote)
     : /^(?:https|ssh):\/\/([^/?#]+)(\/[^?#]*)$/iu.exec(remote);
   if (!match) return;
   const authority = match[1]!;
@@ -25,6 +25,10 @@ export function repositoryOrigin(remote: string | null) {
     : authority.slice(authority.lastIndexOf("@") + 1).replace(/:\d+$/u, "");
   if (url.port && url.port !== (url.protocol === "ssh:" ? "22" : "443"))
     host += ":" + url.port;
-  const path = rawPath.replace(/^\/+|\/+$/gu, "").replace(/\.git$/u, "");
+  let start = 0;
+  let end = rawPath.length;
+  while (rawPath[start] === "/") start++;
+  while (end > start && rawPath[end - 1] === "/") end--;
+  const path = rawPath.slice(start, end).replace(/\.git$/u, "");
   if (path) return JSON.stringify([host.toLowerCase(), path]);
 }

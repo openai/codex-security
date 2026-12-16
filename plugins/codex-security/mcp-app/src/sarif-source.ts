@@ -55,6 +55,7 @@ async function lineHashes(
     signal?.throwIfAborted();
     for (const bytes of file.chunks(buffer)) {
       consume(decoder.write(bytes));
+      if (hashes.size === lines.size) return hashes;
       await setImmediate();
       signal?.throwIfAborted();
     }

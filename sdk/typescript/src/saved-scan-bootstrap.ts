@@ -1,7 +1,7 @@
 import { repositoryOrigin } from "./repository-origin.js";
 import { openSqliteDatabase } from "./sqlite.js";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
-import { scanUuid, workbenchArgs } from "./workbench-arguments.js";
+import { scanUuid } from "./workbench-arguments.js";
 import { isRecord } from "./record.js";
 import type { JsonValue } from "./config.js";
 import { environmentEntry } from "./auth.js";
@@ -106,7 +106,7 @@ export async function savedScanWorkbench(
     signal = options.signal,
   ) => {
     signal?.throwIfAborted();
-    const execute = (command: readonly string[]) =>
+    const execute = (command: readonly string[], payload = input) =>
       runWorkbench(
         {
           environment,
@@ -117,7 +117,7 @@ export async function savedScanWorkbench(
           failureMessage: "Could not read Codex Security scan history",
         },
         command,
-        input,
+        payload,
       );
     if (requestedId === "latest" && args[0] === "list-scans") {
       // The workbench scopes history to the caller's generation and component,
@@ -127,7 +127,12 @@ export async function savedScanWorkbench(
         const cached = scoped.get(repository);
         if (cached) return cached;
         const { scans: rows } = await execute(
-          workbenchArgs("list-scans", { repository, status: "complete" }),
+          ["list-scans"],
+          JSON.stringify({
+            repository,
+            status: "complete",
+            skipUnverifiedRepository: true,
+          }),
         );
         const scans = new Map<string, JsonValue>();
         if (Array.isArray(rows)) {
@@ -355,7 +360,7 @@ function exactTargets(
       requestedId.workflowId,
     );
   }
-  const id = scanUuid(requestedId);
+  const id = scanUuid(requestedId, "lookup");
   if (id) return select("WHERE scans.id = ?", id);
   const length = Array.from(requestedId).length;
   if (length < 8)

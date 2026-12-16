@@ -444,19 +444,32 @@ test("completion usage is tied to its turn, retryable when missing, and immutabl
   graph.prepare("INSERT INTO threads VALUES (?,?)").run("owner", rollout);
   const event = (type: string, payload: unknown) =>
     JSON.stringify({ timestamp: begin, type, payload }) + "\n";
-  const log =
-    event("session_meta", { id: "owner", timestamp: begin }) +
-    event("event_msg", { type: "task_started", turn_id: "turn" }) +
+  const start = (id: string) =>
+    event("session_meta", { id, timestamp: begin }) +
+    event("event_msg", { type: "task_started", turn_id: "turn" });
+  const finish =
     event("event_msg", {
       type: "token_count",
       info: { total_token_usage: tokens },
-    }) +
-    event("event_msg", { type: "task_complete", turn_id: "turn" });
-  await writeFile(rollout, log);
+    }) + event("event_msg", { type: "task_complete", turn_id: "turn" });
+  // Usage from the original thread must not finalize another thread's turn.
+  db.prepare(
+    "UPDATE scans SET continuation_thread_id='original' WHERE id=?",
+  ).run(scanId);
+  const original = join(state, "original.jsonl");
+  graph.prepare("INSERT INTO threads VALUES (?,?)").run("original", original);
+  await writeFile(original, start("original") + finish);
+  for (const present of [false, true]) {
+    if (present) await writeFile(rollout, start("owner"));
+    assert.equal((await finalize()).scan.usage.totalTokens, 5);
+    assert.deepEqual(saved().completion, pending.completion);
+    assert.ok(saved().warnings.includes("completion_turn_unavailable"));
+  }
+  await writeFile(rollout, start("owner") + finish);
   const result = await finalize({ turnStatus: "interrupted" });
   const usage = saved();
   assert.deepEqual(usage.completion, { ...turn, finalized: true });
-  assert.equal(usage.totalTokens, 5);
+  assert.equal(usage.totalTokens, 10);
   assert.equal(usage.coverage, "partial");
   assert.ok(usage.warnings.includes("scan_turn_interrupted"));
   assert.deepEqual(result.scan.usage, usage);
@@ -484,4 +497,76 @@ test("worker attempts resolve saved receipt directory gaps", async () => {
   const recovered = merge(["worker-attempt:retry"]);
   assert.equal(recovered.coverage, "complete");
   assert.deepEqual(recovered.coverageScope, ["worker-attempt:retry"]);
+});
+
+test("worker directory matching follows Windows case and separator rules only on Windows", async (t) => {
+  const { discoverRollouts } = await importSource(
+    "src/workbench/usage-graph.ts",
+  );
+  const dirs = createTemporaryDirectories(true);
+  const state = await dirs.create("worker-cwd-");
+  const graph = join(state, "state.sqlite");
+  const db = openRaw(t, graph);
+  t.after(() => dirs.cleanup());
+  db.exec(`
+    CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, created_at INTEGER);
+    CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT);
+  `);
+  const cwd = "C:\\Project\\worker";
+  const variants = [
+    cwd,
+    "c:/PROJECT/worker/",
+    "\\\\?\\C:\\Project\\Worker",
+    cwd + "\0other",
+  ];
+  for (const [i, path] of variants.entries()) {
+    const id = String(i);
+    const file = join(state, id + ".jsonl");
+    await writeFile(
+      file,
+      JSON.stringify({
+        type: "session_meta",
+        payload: { id, timestamp: begin },
+      }) + "\n",
+    );
+    db.prepare("INSERT INTO threads VALUES (?,?,?,?)").run(
+      id,
+      file,
+      path,
+      Math.floor(Date.parse(begin) / 1000),
+    );
+  }
+  const { sessions } = await discoverRollouts(
+    graph,
+    {
+      scanDir: "C:\\Project",
+      roots: new Set(),
+      warnings: new Set(),
+      directories: new Map([[cwd, true]]),
+    },
+    BigInt(Date.parse(begin)) * 1000n,
+    BigInt(Date.parse(end)) * 1000n,
+  );
+  assert.deepEqual(
+    [...sessions.keys()],
+    process.platform === "win32" ? ["0", "1", "2"] : ["0"],
+  );
+
+  if (process.platform === "win32") {
+    db.prepare("UPDATE threads SET cwd=? WHERE id='0'").run(
+      "\\\\?\\C:\\PROJECT",
+    );
+    const archived = await discoverRollouts(
+      graph,
+      {
+        scanDir: "C:\\Project.previous-1",
+        roots: new Set(["0"]),
+        warnings: new Set(),
+        directories: new Map([["C:\\Project.previous-1\\worker", true]]),
+      },
+      BigInt(Date.parse(begin)) * 1000n,
+      BigInt(Date.parse(end)) * 1000n,
+    );
+    assert.deepEqual([...archived.sessions.keys()], ["0", "1", "2"]);
+  }
 });

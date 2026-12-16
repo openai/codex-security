@@ -500,6 +500,10 @@ test("dedupe can resume by uppercase prefix without another review or group writ
     await store.listDedupeGroups(first.duplicateGroups[0]![0]!),
   ).toHaveLength(1);
   expect(await f.select("urn:uuid:" + f.first.toUpperCase())).toBe(f.first);
+  expect(await f.select("uuid:" + f.first)).toBe(f.first);
+  await expect(f.select("uuid:uuid:" + f.first)).rejects.toThrow(
+    "scan not found",
+  );
   expect(await f.select(f.first.replaceAll("-", ""))).toBe(f.first);
   await expect(f.select("urn:uuid:{{" + f.first + "}}")).rejects.toThrow(
     "scan not found",
@@ -1294,6 +1298,22 @@ posix(
     );
   },
 );
+
+test("latest matches a clone with a bracketed SCP-style IPv6 origin", async () => {
+  const f = await workspace(true);
+  const clone = join(f.root, "clone");
+  cloneWithMatchingOrigin(f.repository, clone);
+  for (const repo of [f.repository, clone])
+    git(
+      repo,
+      "remote",
+      "set-url",
+      "origin",
+      "git@[2001:db8::1]:org/project.git",
+    );
+  const id = await f.scan();
+  expect(await f.select("latest", clone)).toBe(id);
+});
 
 test("latest enforces component scope across linked worktrees and same-origin clones", async () => {
   const f = await workspace(true);

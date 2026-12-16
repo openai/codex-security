@@ -15,7 +15,7 @@ import {
   worktreeContentDigest,
 } from "./checkout-digest";
 import { databaseDecoder } from "./database";
-import { repositoryScope, setupTools } from "./repository-scope";
+import { scanCheckoutScope, setupTools } from "./repository-scope";
 
 const changed =
   "Repository HEAD changed. Regenerate the remediation patch against the current checkout.";
@@ -23,20 +23,21 @@ const patchError = "Patch path must identify a scan-local regular file.";
 
 export function readScan(database: DatabaseSync, scanId: string) {
   const query = database.prepare(`
-    SELECT target_device, target_inode, CAST(json_array(target_path,target_revision,scan_dir,repository_generation)
+    SELECT target_device, target_inode, CAST(json_array(target_path,target_revision,scan_dir,repository_generation,target_id)
       AS BLOB) AS data FROM scans WHERE id=?`);
   query.setReadBigInts(true);
   const row = query.get(scanId);
   if (!row) throw new Error("Codex Security scan not found.");
   const decoder = databaseDecoder(database);
-  const [path, revision, directory, generation] = JSON.parse(
+  const [path, revision, directory, generation, targetId] = JSON.parse(
     decoder.decode(row.data as Uint8Array),
-  ) as [string, string, string, string | null];
+  ) as [string, string, string, string | null, string | null];
   return {
     path,
     revision,
     directory,
     generation,
+    targetId,
     decoder,
     inode: row.target_inode,
     device: row.target_device,
@@ -108,14 +109,14 @@ export function prepareCheckoutSnapshot(
   const scope =
     revision === "unversioned"
       ? undefined
-      : repositoryScope(database, scan.path, scan.decoder);
-  if (
-    revision !== "unversioned" &&
-    (!scope?.checkout ||
-      !scan.generation ||
-      scope.generation !== scan.generation)
-  )
-    return;
+      : scanCheckoutScope(
+          database,
+          scan.path,
+          scan.targetId,
+          scan.generation,
+          scan.decoder,
+        );
+  if (revision !== "unversioned" && !scope?.checkout) return;
   return async () => {
     if (!verified()) return;
     // Applying .gitignore can hide reviewed files from the ordinary Git

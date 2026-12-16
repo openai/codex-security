@@ -16,6 +16,7 @@ import {
   completionScan,
   indexScan,
   publishedManifestDigest,
+  readCompletionFile,
   requestedFindingScope,
   verifyManifestBinding,
   workbenchCompletionBinding,
@@ -25,7 +26,11 @@ import { budgetDraft } from "./completion-budget";
 import { withScanCompletionLock } from "./completion-lock";
 import { captureSavedResults } from "./retained-coverage";
 import { savedWorkers } from "./worker-observation";
-import { captureParent, readCompletionDraft } from "./completion-parent";
+import {
+  captureParent,
+  completionDocument,
+  readCompletionDraft,
+} from "./completion-parent";
 import { targetWarning, targetWarnings } from "./completion-target";
 import { requireDeepScanWorkersFinished } from "./deep-finish";
 import { timestamp } from "./deep-workers";
@@ -349,9 +354,44 @@ async function completeLocked(
           "UPDATE deep_scan_runs SET terminal_reviewed_surface_count=? WHERE scan_id=?",
         ).run(prepared.coverage.surfaces.length, id);
     });
+  // The inline Deep checkpoint exists only after writing the aggregate.
+  // Commit its content-addressed selection before the seal becomes visible.
+  const inlineDeep = run && !prepared.manifest.scan.coverageRef;
+  const { deferred } = prepared.coverage;
+  const draftDigest = prepared.inputDigests.get("scan-manifest.json");
+  const findingsDigest = prepared.manifest.scan.artifacts.find(
+    (artifact) => artifact.path === "findings.json",
+  )?.sha256;
+  let selection: Record<string, unknown> | undefined;
+  function beforeSeal(bytes: Buffer) {
+    if (!inlineDeep) return;
+    const head = readCompletionFile(dir, "checkpoint-head.json");
+    const chosen = head && completionDocument(head);
+    selection = {
+      // Old records omit the field. Null must never admit a later head.
+      checkpoint: chosen?.checkpoint ?? null,
+      inputCheckpoint: chosen?.inputCheckpoint,
+    };
+    transaction(db, "BEGIN IMMEDIATE", () => {
+      current();
+      db.prepare("UPDATE scans SET finalized_review_json=? WHERE id=?").run(
+        JSON.stringify({
+          manifestDigest: "sha256:" + hash("sha256", bytes),
+          deferred,
+          ...selection,
+          pendingDraft: {
+            manifest: draftDigest,
+            findings: findingsDigest,
+            head: head && hash("sha256", head),
+          },
+        }),
+        id,
+      );
+    });
+  }
   try {
     await writePreparedScanFinalization(
-      prepared,
+      { ...prepared, beforeSeal },
       undefined,
       warnings,
       versions,
@@ -367,7 +407,8 @@ async function completeLocked(
     !prepared.wasSealed && !prepared.manifest.scan.coverageRef
       ? JSON.stringify({
           manifestDigest: digest,
-          deferred: prepared.coverage.deferred,
+          deferred,
+          ...selection,
         })
       : null;
   transaction(db, "BEGIN IMMEDIATE", () => {

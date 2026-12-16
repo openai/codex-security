@@ -10,7 +10,7 @@ const binding = z.object({
 });
 
 export function resolveScanId(database: DatabaseSync, requested: string) {
-  const id = scanUuid(requested);
+  const id = scanUuid(requested, "lookup");
   if (id) return id;
   const length = Array.from(requested).length;
   if (length < 8)

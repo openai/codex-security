@@ -723,8 +723,8 @@ async function runCampaign(
           if (result === undefined) {
             options.signal?.throwIfAborted();
             const limits = startAttempt();
-            options.signal?.throwIfAborted();
             scanDir = attemptPath(attempt);
+            options.signal?.throwIfAborted();
             if (options.recoverScan === undefined) {
               await ensureOutputDirectory(artifactRoot);
               await validateOutputDir(scanDir);
@@ -785,8 +785,14 @@ async function runCampaign(
               .join("\n\n");
             operationId ??= randomUUID();
             options.signal?.throwIfAborted();
+            // Registration can commit before its reply arrives, even with no artifacts.
+            const claimAttempt = () => {
+              reserved = false;
+            };
             const scan: ScanOptions = {
               ...scanSettings,
+              onScanRegistrationStart: claimAttempt,
+              onScanRegistered: claimAttempt,
               knowledgeBaseSnapshot: knowledge?.snapshot,
               mode: task.mode,
               telemetryContext: { operationId },
@@ -805,7 +811,6 @@ async function runCampaign(
             if (options.postScanPrompt !== undefined)
               scan.postScanPrompt = options.postScanPrompt;
             if (options.signal !== undefined) scan.signal = options.signal;
-            reserved = false;
             result = await security.run(checkout, scan);
           }
           threatModelPath = result.threatModelPath;

@@ -4,8 +4,8 @@ import { existsSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { importSource } from "./import-module.ts";
-import { finding } from "./scan-draft-fixture.ts";
+import { importPluginSource, importSource } from "./import-module.ts";
+import { apiSurface, finding } from "./scan-draft-fixture.ts";
 import { scanCommand } from "./support/commands.ts";
 import {
   createDeepScan,
@@ -37,9 +37,14 @@ async function setup(t: TestContext, diff?: "working_tree" | "refs") {
 }
 
 for (const kind of ["working_tree", "refs"] as const) {
-  for (const explicit of [false, true])
+  for (const [explicit, candidate] of [
+    [false, false],
+    [true, false],
+    [false, true],
+    [true, true],
+  ])
     test(
-      `stopped ${kind} diffs skip malformed duplicates on ${explicit ? "explicit recovery" : "failure"}`,
+      `stopped ${kind} diffs skip malformed ${candidate ? "candidate " : ""}duplicates on ${explicit ? "explicit recovery" : "failure"}`,
       linux,
       async (t) => {
         const { scanId, scanDir, findings, db, invoke, command } = await setup(
@@ -47,6 +52,7 @@ for (const kind of ["working_tree", "refs"] as const) {
           kind,
         );
         const [valid] = findings;
+        if (candidate) valid.provenance.candidateId = "validated-1";
         const malformed = {
           ...valid,
           severity: "high",
@@ -80,6 +86,10 @@ for (const kind of ["working_tree", "refs"] as const) {
           JSON.stringify(result.scan.warnings),
         );
         assert.equal(result.scan.resultsRecoveryNeeded, false);
+        const sealed = JSON.parse(
+          await readFile(join(scanDir, "scan-manifest.json"), "utf8"),
+        );
+        assert.equal(sealed.scan.review.deferredCount, 2);
         assert.equal(result.scan.findings.length, 1);
         assert.match(
           result.scan.warnings.join("\n"),
@@ -135,6 +145,13 @@ for (const kind of ["working_tree", "refs"] as const) {
       const outside = finding("late", "new.py");
       for (const sibling of [
         { ...findings[0], locations: outside.locations },
+        {
+          ...findings[0],
+          provenance: { ...findings[0].provenance, candidateId: "validated-1" },
+          locations: outside.locations,
+          taxonomy: { category: "xss" },
+          writeup: "malformed",
+        },
         outside,
       ]) {
         await withSibling(sibling);
@@ -168,6 +185,102 @@ for (const kind of ["working_tree", "refs"] as const) {
     },
   );
 }
+
+test(
+  "live and frozen stopped diff recovery defer discarded candidates and normalize valid siblings",
+  linux,
+  async (t) => {
+    const { captureSavedResults } = await importPluginSource(
+      "src/workbench/retained-coverage.ts",
+    );
+    const { scanId, scanDir, manifest, findings } = await setup(t, "refs");
+    const draft = JSON.parse(await readFile(manifest, "utf8"));
+    draft.scan.target.targetId = "fixture";
+    draft.scan.reviewState.surfaces = [apiSurface("reported", [])];
+    await writeFile(manifest, JSON.stringify(draft));
+    const candidate = {
+      ...findings[0],
+      provenance: { ...findings[0].provenance, candidateId: "validated-1" },
+      identity: undefined,
+      taxonomy: { category: "xss" },
+      writeup: "malformed",
+    };
+    await writeFile(
+      join(scanDir, "findings.json"),
+      JSON.stringify({
+        findings: [
+          candidate,
+          { ...candidate, severity: "high" },
+          { ...candidate, summary: "" },
+          candidate,
+        ],
+      }),
+    );
+    const recover = (warnings: string[], frozen = {}) =>
+      captureSavedResults(
+        scanDir,
+        scanId,
+        {
+          status: "failed",
+          scope: draft.scan.scope,
+          target: draft.scan.target,
+          coverageMode: "branch_diff",
+        },
+        [],
+        warnings,
+        { scanMode: "diff", findingScope: new Set(["fixture.py"]), ...frozen },
+      );
+    const warnings: string[] = [];
+    const live = await recover(warnings);
+    const [{ scan }, saved, review] = live.documents;
+    assert.equal(saved.findings.length, 1);
+    assert.match(warnings.join("\n"), /finding 4: duplicate logical finding/);
+    assert.deepEqual(saved.findings[0].taxonomy.cwe, []);
+    assert.equal(saved.findings[0].writeup, undefined);
+    assert.equal(saved.findings[0].identity.anchor, "validated-1");
+    assert.equal(review.surfaces[0].disposition, "needs_follow_up");
+    assert.deepEqual(
+      review.deferred.map((row: { id: string }) => row.id),
+      ["discarded-finding-1", "discarded-finding-2"],
+    );
+    assert.match(review.deferred[0].reason, /severity/);
+    assert.match(review.deferred[1].reason, /summary/);
+    await live.publishCheckpoint();
+    const replayWarnings: string[] = [];
+    const replay = await recover(replayWarnings, {
+      frozenSourceDigests: scan.preservedSources,
+      checkpointHeads: scan.preservedCheckpointHeads,
+    });
+    assert.deepEqual(replay.documents, live.documents);
+    assert.deepEqual(replayWarnings, warnings);
+  },
+);
+
+test(
+  "stopped diffs collapse identical rows without identity and retain distinct siblings",
+  linux,
+  async (t) => {
+    const { scanDir, invoke } = await setup(t, "working_tree");
+    const row = { ...finding("legacy", "fixture.py"), identity: undefined };
+    const sibling = {
+      ...row,
+      locations: [{ path: "fixture.py", startLine: 3 }],
+    };
+    const path = join(scanDir, "findings.json");
+    await writeFile(path, JSON.stringify({ findings: [row, row, sibling] }));
+    const { scan } = invoke("fail-scan", { message: "stopped" });
+    assert.ok(scan.sealManifestDigest, JSON.stringify(scan.warnings));
+    assert.equal(scan.findings.length, 2);
+    assert.match(
+      scan.warnings.join("\n"),
+      /finding 2: duplicate logical finding/,
+    );
+    const [first, second] = JSON.parse(await readFile(path, "utf8")).findings;
+    assert.deepEqual(first.locations, row.locations);
+    assert.deepEqual(second.locations, sibling.locations);
+    assert.notEqual(first.findingId, second.findingId);
+  },
+);
 
 test(
   "stopped diffs retain the stronger valid duplicate with its history",
@@ -363,36 +476,63 @@ test(
   },
 );
 
+async function inlineDeep(t: TestContext) {
+  const { state, scanDir, scanId, db } = await createDeepScan(t);
+  const invoke = scanCommand(state, scanId);
+  const manifest = join(scanDir, "scan-manifest.json");
+  db.prepare(
+    "UPDATE deep_scan_runs SET status='succeeded', terminal_reason='saturated', manifest_path=? WHERE scan_id=?",
+  ).run(manifest, scanId);
+  await writeFile(
+    manifest,
+    JSON.stringify({
+      scan: {
+        mode: "deep_repository",
+        scope: { includePaths: ["."], excludePaths: [] },
+        reviewState: {
+          surfaces: [],
+          explicitExclusions: [],
+          deferred: [{ id: "open", reason: "Review remains open." }],
+        },
+      },
+    }),
+  );
+  await writeFile(
+    join(scanDir, "findings.json"),
+    JSON.stringify({
+      findings: [finding("deep", "fixture.py")],
+    }),
+  );
+  return { db, scanId, invoke, manifest, scanDir };
+}
+
+test(
+  "a failed Deep review write leaves the selected finding recoverable",
+  linux,
+  async (t) => {
+    const { db, invoke, manifest } = await inlineDeep(t);
+    db.exec(`CREATE TRIGGER interrupt_review BEFORE UPDATE OF finalized_review_json ON scans
+      WHEN NEW.finalized_review_json IS NOT NULL
+      BEGIN SELECT RAISE(ABORT, 'interrupted write'); END;`);
+    assert.throws(() => invoke("prepare-scan-completion"), /interrupted write/);
+    db.exec("DROP TRIGGER interrupt_review");
+    assert.equal(
+      JSON.parse(await readFile(manifest, "utf8")).scan.artifacts,
+      undefined,
+    );
+    invoke("fail-scan", { message: "stopped" });
+    const restored = invoke("recover-scan-results");
+    assert.equal(restored.scan.findings.length, 1);
+    assert.equal(restored.scan.resultsRecoveryNeeded, false);
+    assert.deepEqual(invoke("preserve-scan-results"), restored);
+  },
+);
+
 test(
   "an interrupted Deep aggregate needs its recorded digest before parent capture",
   linux,
   async (t) => {
-    const { state, scanDir, scanId, db } = await createDeepScan(t);
-    const invoke = scanCommand(state, scanId);
-    const manifest = join(scanDir, "scan-manifest.json");
-    db.prepare(
-      "UPDATE deep_scan_runs SET status='succeeded', terminal_reason='saturated', manifest_path=? WHERE scan_id=?",
-    ).run(manifest, scanId);
-    await writeFile(
-      manifest,
-      JSON.stringify({
-        scan: {
-          mode: "deep_repository",
-          scope: { includePaths: ["."], excludePaths: [] },
-          reviewState: {
-            surfaces: [],
-            explicitExclusions: [],
-            deferred: [{ id: "open", reason: "Review remains open." }],
-          },
-        },
-      }),
-    );
-    await writeFile(
-      join(scanDir, "findings.json"),
-      JSON.stringify({
-        findings: [finding("deep", "fixture.py")],
-      }),
-    );
+    const { db, scanId, invoke, manifest, scanDir } = await inlineDeep(t);
     invoke("prepare-scan-completion");
     const before = await readFile(manifest);
     assert.equal(
@@ -403,6 +543,11 @@ test(
       .prepare("SELECT finalized_review_json FROM scans WHERE id=?")
       .get(scanId)!;
     assert.ok(saved.finalized_review_json);
+    assert.equal(
+      JSON.parse(String(saved.finalized_review_json)).checkpoint,
+      JSON.parse(await readFile(join(scanDir, "checkpoint-head.json"), "utf8"))
+        .checkpoint,
+    );
     const setReview = db.prepare(
       "UPDATE scans SET finalized_review_json=? WHERE id=?",
     );
@@ -410,6 +555,18 @@ test(
     const stopped = invoke("fail-scan", { message: "stopped" });
     assert.equal(stopped.scan.sealManifestDigest, null);
     assert.deepEqual(stopped.scan.findings, []);
+    assert.deepEqual(await readFile(manifest), before);
+    setReview.run(
+      JSON.stringify({
+        ...JSON.parse(String(saved.finalized_review_json)),
+        checkpoint: "0".repeat(64) + ".json",
+      }),
+      scanId,
+    );
+    assert.throws(
+      () => invoke("preserve-scan-results"),
+      /could not be published/,
+    );
     assert.deepEqual(await readFile(manifest), before);
     setReview.run(saved.finalized_review_json, scanId);
     const restored = invoke("preserve-scan-results");
