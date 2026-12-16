@@ -2,5 +2,5 @@
   "name": "codex-security-image-payload",
   "version": "0.7.0",
   "private": true,
-  "dependencies": { "@openai/codex-security": "0.7.0" }
+  "dependencies": { "@openai/codex-security": "0.13.0" }
 }
