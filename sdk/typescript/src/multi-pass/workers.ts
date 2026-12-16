@@ -10,6 +10,7 @@ import {
   alreadyFixedSchema,
   judgmentSchema,
   initialJudgmentSchema,
+  initialSolverReportSchema,
   ratingSchema,
   reviewSchema,
   solverReportSchema,
@@ -81,7 +82,9 @@ export function createBackend(
   }
   return {
     solve(history, previous, signal, _round, allowNoPatch, onRetry) {
-      const schema = solverReportSchema(allowNoPatch);
+      const schema = allowNoPatch
+        ? initialSolverReportSchema
+        : solverReportSchema;
       return withCheckout(
         { ...source, signal },
         previous?.output.patch,

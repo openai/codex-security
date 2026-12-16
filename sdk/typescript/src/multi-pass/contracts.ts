@@ -14,18 +14,15 @@ const report = z.strictObject({
   checks: z.array(z.strictObject({ command: z.string(), result: z.string() })),
   limitations: z.array(z.string()),
 });
-const solverReport = report
+export const solverReportSchema = report
   .extend({
-    outcome: z.enum(["patch", "already_fixed"]),
+    outcome: z.literal("patch"),
     pr_desc_md: text.nullable(),
   })
   .meta({ title: "SolverReport" });
-export const solverReportSchema = (allowNoPatch: boolean) =>
-  allowNoPatch
-    ? solverReport
-    : solverReport
-        .extend({ outcome: z.literal("patch") })
-        .meta({ title: "SolverReport" });
+export const initialSolverReportSchema = solverReportSchema
+  .extend({ outcome: z.enum(["patch", "already_fixed"]) })
+  .meta({ title: "SolverReport" });
 // The host counts successful commands. The solver explains what they establish.
 export const alreadyFixedSchema = report.extend({
   summary: text,

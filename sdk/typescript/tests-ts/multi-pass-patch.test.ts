@@ -435,7 +435,17 @@ test("the judge can require a patch even when all solvers report an existing fix
   f.script.confirmExistingFix = false;
   const { exitCode, result, stderr } = await f.cli(checkExisting, {
     runCodex: async (args, output, env) => {
-      if (f.turns.length === 1) return reportFixed(output!);
+      const schema = output!.appServer!.patchSchema!;
+      if (f.turns.length === 1) {
+        expect(schema).toMatchObject({
+          properties: { outcome: { enum: ["patch", "already_fixed"] } },
+        });
+        return reportFixed(output!);
+      }
+      if (schema["title"] === "SolverReport")
+        expect(schema).toMatchObject({
+          properties: { outcome: { const: "patch" } },
+        });
       return f.codex(args, output, env);
     },
   });
