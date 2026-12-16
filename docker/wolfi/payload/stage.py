@@ -45,6 +45,7 @@ CODEX_RIPGREP_SOURCES = {
     "0.174.0-linux-x64": RIPGREP_16_SOURCE,
     "0.175.0-linux-x64": RIPGREP_16_SOURCE,
     "0.177.4-linux-x64": RIPGREP_16_SOURCE,
+    "0.178.0-linux-x64": RIPGREP_16_SOURCE,
 }
 
 # Reuse this repository's Docker scripts at their released hashes. The root

@@ -60,6 +60,7 @@ class NativeAttributionTest(unittest.TestCase):
             ("0.174.0-linux-x64", "669cb4c755db20b26c3af3d923c042ae224c7496"),
             ("0.175.0-linux-x64", "669cb4c755db20b26c3af3d923c042ae224c7496"),
             ("0.177.4-linux-x64", "669cb4c755db20b26c3af3d923c042ae224c7496"),
+            ("0.178.0-linux-x64", "669cb4c755db20b26c3af3d923c042ae224c7496"),
         ):
             with self.subTest(version=version):
                 licenses, records, _ = self.stage_attributions(version, legacy=version == "0.164.0-linux-x64")
