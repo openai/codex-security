@@ -23,13 +23,13 @@ private profile for these helpers without changing authentication/state identity
 The wrapper does not copy inherited exporter headers into arguments or
 temporarily rewrite shared settings.
 
-Request metadata includes command, surface, package/plugin versions, configured
-provider family, and scan mode when available. Patch requests include
-`codex_security_patch_mode` (`standard` or `multi-pass`). With `scan --patch`,
-requests retain the scan mode and use `standard` for the patch.
+Request metadata includes the command, surface, package/plugin versions,
+provider family and scan mode when available. Patches add
+`codex_security_patch_mode` (`standard` or `multi-pass`). `scan --patch` keeps
+the scan mode and uses `standard` for patching.
 
-Wrapper operations and workers add opaque operation, attempt, and parent-attempt
-IDs. Use them to join records and keep them out of metric labels.
+Use opaque operation, attempt and parent-attempt IDs to join records.
+Keep them out of metric labels.
 Hosted scan execution receives the same attribution in
 `request.runtime.requestMetadata`. Provider selection and forwarding belong
 to the executor. Hosted receipts omit the provider family when it is unknown.
@@ -59,9 +59,8 @@ use this SDK path. Standalone CLI patch, validation, verification, and patch-ris
 assessment also record native invocation starts and outcomes. Mock scans and
 preflight-only calls are excluded.
 
-Patch receipts include `mode`. SDK patches use `standard`. In `multi-pass` mode,
-each solver, reviewer and judge records its own start and outcome. A completed
-turn does not mean the CLI applied a patch.
+Patch receipts record `mode`. SDK patches use `standard`. In `multi-pass`,
+each role records its own start and outcome. Check `applied` for local edits.
 
 Policy generation notifies observers immediately but waits to persist its start
 until path validation establishes all protected Git stores. A policy attempt
