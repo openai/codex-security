@@ -1,8 +1,8 @@
 # Project configuration
 
-Save reusable scan settings in a UTF-8 YAML or JSON file. The CLI and SDK
+Save reusable scan and validation settings in a UTF-8 YAML or JSON file. The CLI and SDK
 reject invalid UTF-8 before applying settings. Select the file with `-c FILE`
-(or `--config FILE`) on `scan`, `bulk-scan`, `scan-components`, or `info`.
+(or `--config FILE`) on `scan`, `bulk-scan`, `scan-components`, `validate`, or `info`.
 Scan commands take their own target arguments. `info` needs no target.
 
 **Choose a file you trust.** Native Codex settings in the file can start MCP
@@ -96,22 +96,26 @@ the schema in this checkout. For a copy at your project root with
 `./node_modules/@openai/codex-security/schemas/project-config.schema.json`.
 You can also omit the hint. The CLI validates the file using its bundled schema.
 
-### Configure an experimental dependency investigation
+### Configure validation
 
-Set `CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1` to enable
-[experimental dependency investigations](../sdk/typescript/docs/cli.md#experimental-dependency-investigations).
-Then run `cs exploitability check CVE-2099-0001 --config FILE` to investigate a
-subject with each eligible analyzer that has input. Use
-`exploitability.analyzers` to restrict which analyzers are eligible. For the
-stacks analyzer, set `exploitability.analyzers.stacks.input` to a capture file,
-directory, or glob such as `./profiles/**/stacks.json`. Paths in the file resolve
-relative to that file. A one-run override such as
-`--analyzer-input stacks=./capture` resolves from the working directory; quote
-command-line globs so the CLI can expand them.
+Run [`cs validate`](../sdk/typescript/docs/validation.md) with `-c project.yaml`
+to reuse settings for findings, CVEs and packages. Put these settings in the
+top-level `validation` section.
 
-To narrow an investigation, use
-`cs exploitability check CVE-2099-0001 --config FILE --sources handle --sinks decode`. Repeat
-either flag to investigate several functions.
+- [`validation.scope`](../sdk/typescript/docs/validation.md#limit-the-search)
+  sets the callers to investigate and the paths to skip during discovery.
+- [`validation.analyzers`](../sdk/typescript/docs/validation.md#run-only-the-stacks-analyzer)
+  selects the repository and stacks analyzers. First-party findings require
+  `repository`. Resolve `stacks.input` relative to the project file.
+- [`validation.evidence_sources`](../sdk/typescript/docs/validation.md#connect-evidence-sources)
+  selects MCP servers for dependency investigations.
+
+To migrate an existing file, rename the top-level `exploitability` key to
+`validation` and keep its contents. Investigations still accept the old key
+and print a deprecation warning on stderr. A file cannot contain both keys.
+
+Leave [`scan.validation`](validation-providers.md#choose-the-destination) in
+place. It configures providers for `scan --validate` and `validate --scan`.
 
 ## Standard scans and change reviews in the plugin
 
@@ -206,6 +210,7 @@ when `$CODEX_HOME` is unset.
 | `scan.validation.provider`     | Default for `validate --scan` and `scan --validate`                                  | None                               |
 | `scan.owner_suggestions`       | Generate an owner-suggestions report after a committed Git scan                      | `false`                            |
 | `scan.deep`                    | Deep discovery settings shown below                                                  | Existing deep defaults             |
+| `validation`                   | [Scope, analyzers and evidence sources for validation](#configure-validation)        | Automatic analyzer selection       |
 | `codex`                        | Native Codex settings and profiles                                                   | Existing isolated configuration    |
 | `limits.max_cost_usd_per_scan` | Estimated USD limit for one scan attempt                                             | No limit                           |
 | `policy.fail_on_severity`      | Exit threshold: `critical`, `high`, `medium`, or `low`                               | Report-only                        |
