@@ -402,6 +402,29 @@ test("a classified terminal failure stops after the first attempt", async () => 
   assert.equal(discoveries(store)[0].status, "failed");
 });
 
+test("a thrown worker denial survives adoption if the coordinator cannot mark the run failed", async () => {
+  const { fixture, store } = await coordinatorFixture(twoRunConfig());
+  const message =
+    "cs_artifacts.record_codex_security_scan_draft is unavailable";
+  store.rejectFailurePersistence = true;
+  await runCoordinator(
+    fixture,
+    store,
+    new FakeExecutor({ nonRetryableDiscoveryMessage: message }),
+  );
+  store.rejectFailurePersistence = false;
+  const run = await store.get();
+  assert.equal(run.status, "running");
+  assert.equal(run.error, message);
+  assert.equal(discoveries(store)[0].error, message);
+  const replacement = new FakeExecutor();
+  const adopted = await runCoordinator(fixture, store, replacement, { run });
+  assert.equal(replacement.discoveryCalls, 0);
+  assert.equal(adopted.status, "failed");
+  assert.equal(adopted.error, message);
+  assert.equal(store.finishCalls.length, 0);
+});
+
 async function testDiscoveryPhasePersistenceFailureStopsDispatch() {
   const { fixture, store } = await coordinatorFixture(
     twoRunConfig({ workers: 2, subagents: 1 }),
@@ -444,6 +467,43 @@ async function testCancellationClearsRetryWait() {
     "canceling a retry delay must not launch another attempt",
   );
 }
+
+test("missing worker results report draft activity and still resume the original thread", async () => {
+  for (const [draftCall, expected] of [
+    ["unobserved", /No cs_artifacts draft call was observed/],
+    ["in_progress", /started without a recorded outcome/],
+    ["failed", /draft call failed\. EACCES/],
+    ["completed", /draft call completed but result\.json is missing/],
+  ] as const) {
+    const { fixture, store } = await coordinatorFixture();
+    const executor = new FakeExecutor({
+      missingResults: 1,
+      discoveryDiagnostics:
+        draftCall === "failed"
+          ? [{ code: "artifact_tool_failed", message: "EACCES" }]
+          : [],
+    });
+    const terminal = await runCoordinator(
+      fixture,
+      store,
+      {
+        async run(request) {
+          return { ...(await executor.run(request)), draftCall };
+        },
+      },
+      { retryDelaysMs: [0] },
+    );
+    assert.equal(terminal.status, "succeeded", terminal.error);
+    const [first, retry] = executor.attempts;
+    assert.equal(retry.resumeThreadId, first.threadId);
+    assert.ok(
+      store.workerUpdates.some(
+        ({ error }) =>
+          error && expected.test(error) && error.includes("ENOENT"),
+      ),
+    );
+  }
+});
 
 test("after a missing result, a file change diagnostic overrides a reconnect notice", async () => {
   const { fixture, store } = await coordinatorFixture();
