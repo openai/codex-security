@@ -98,27 +98,20 @@ You can also omit the hint. The CLI validates the file using its bundled schema.
 
 ### Configure validation
 
-Use `exploitability.scope` to set the default search scope when you
-[validate findings, CVEs or packages](../sdk/typescript/docs/dependency-exploitability.md)
-in a Git checkout. Narrow a run to specific functions with `--sources` and
-`--sinks`. Repeat either flag to select several functions.
+Run [`cs validate`](../sdk/typescript/docs/validation.md) with `-c project.yaml`
+to reuse settings for findings, CVEs and packages. The `exploitability` section
+controls the investigation.
 
-```sh
-cs validate findings.json --config project.yaml
-cs validate CVE-2019-10744 -c project.yaml --sources handle --sinks defaultsDeep
-cs validate --package npm:lodash -c project.yaml
-```
+- [`scope`](../sdk/typescript/docs/validation.md#set-the-scope-and-evidence-sources)
+  sets the callers to investigate and the paths to skip during discovery.
+- [`analyzers`](../sdk/typescript/docs/validation.md#run-only-the-stacks-analyzer)
+  selects the repository and stacks analyzers. First-party findings require
+  `repository`. Resolve `stacks.input` relative to the project file.
+- [`evidence_sources`](../sdk/typescript/docs/validation.md#connect-evidence-sources)
+  selects MCP servers for dependency investigations.
 
-Use `exploitability.analyzers` to restrict which analyzers are eligible.
-Set `exploitability.analyzers.stacks.input` to a capture file, directory or glob
-such as `./profiles/**/stacks.json`. Paths resolve relative to the configuration
-file. A one-run override such as `--analyzer-input stacks=./capture` resolves
-from the working directory. Quote command-line globs so the CLI can expand them.
-
-First-party findings require the repository analyzer. For dependency
-investigations, use `exploitability.evidence_sources` to select
-[MCP servers](../sdk/typescript/docs/dependency-exploitability.md#connect-evidence-sources)
-that can supply deployment or runtime evidence.
+For validation during a scan, configure
+[`scan.validation`](validation-providers.md#choose-the-destination).
 
 ## Standard scans and change reviews in the plugin
 
