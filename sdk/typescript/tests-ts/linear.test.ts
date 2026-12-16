@@ -62,6 +62,40 @@ describe("Linear issue intake", () => {
     });
   });
 
+  test.each([
+    { kind: "project", cursors: ["a", "b", "a"] },
+    { kind: "comments", cursors: ["a", "b", "a"] },
+    { kind: "comments", cursors: [undefined] },
+  ])("stops invalid Linear pagination %j", async ({ kind, cursors }) => {
+    let calls = 0;
+    const page = {
+      nodes: [],
+      get pageInfo() {
+        return { hasNextPage: true, endCursor: cursors[calls] };
+      },
+      async fetchNext() {
+        if (++calls === cursors.length) throw new Error("unexpected request");
+      },
+    };
+    await expect(
+      importLinearIssues({
+        ...(kind === "project"
+          ? { project: "Backlog", issues: [] }
+          : { issues: ["SEC-1"] }),
+        environment,
+        linearClient: () =>
+          ({
+            projects: async () => ({ nodes: [{ issues: async () => page }] }),
+            issue: async () => ({
+              ...issue("SEC-1"),
+              comments: async () => page,
+            }),
+          }) as unknown as LinearImportClient,
+      }),
+    ).rejects.toThrow("pagination");
+    expect(calls).toBe(cursors.length - 1);
+  });
+
   test("imports every issue and its own comments once across three SDK pages with an explicit state filter", async () => {
     const first = issue("SEC-1", "selected", ["alpha", "beta", "gamma"]);
     const second = issue("SEC-2", "selected", ["delta"]);
@@ -167,7 +201,7 @@ describe("Linear issue intake", () => {
               issue: async () => ({
                 comments: async () => ({
                   nodes: [],
-                  pageInfo: { hasNextPage: true },
+                  pageInfo: { hasNextPage: true, endCursor: "next" },
                   fetchNext: async () => {
                     throw error;
                   },

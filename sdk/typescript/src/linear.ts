@@ -1,7 +1,7 @@
 import { loadLinearSdk } from "./integration-clients.js";
 import { parseJson } from "./value.js";
 import type { webcrypto } from "node:crypto";
-import type { LinearClient } from "@linear/sdk";
+import type { Connection, LinearClient } from "@linear/sdk";
 import type { JsonObject } from "./config.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 
@@ -49,6 +49,19 @@ export interface ImportedIssue {
   text: string;
 }
 
+async function fetchRemainingPages(
+  page: Pick<Connection<unknown>, "pageInfo" | "fetchNext">,
+) {
+  const cursors = new Set<string>();
+  while (page.pageInfo.hasNextPage) {
+    const cursor = page.pageInfo.endCursor;
+    if (!cursor || cursors.has(cursor))
+      throw new CodexSecurityError("Linear returned invalid pagination.");
+    cursors.add(cursor);
+    await page.fetchNext();
+  }
+}
+
 export async function importLinearIssues(options: {
   issues: readonly string[];
   project?: string;
@@ -94,7 +107,7 @@ export async function importLinearIssues(options: {
       }
 
       const page = await projects.nodes[0]!.issues({ first: 50, filter });
-      while (page.pageInfo.hasNextPage) await page.fetchNext();
+      await fetchRemainingPages(page);
       issues.push(...page.nodes);
       if (issues.length === 0) {
         throw new CodexSecurityError(
@@ -125,7 +138,7 @@ export async function importLinearIssues(options: {
     const imports: ImportedIssue[] = [];
     for (const issue of issues) {
       const comments = await issue.comments({ first: 50 });
-      while (comments.pageInfo.hasNextPage) await comments.fetchNext();
+      await fetchRemainingPages(comments);
       imports.push({
         source: "linear",
         id: issue.identifier,
