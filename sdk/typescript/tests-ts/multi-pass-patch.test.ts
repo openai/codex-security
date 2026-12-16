@@ -938,16 +938,17 @@ test.each(["HEAD", "working tree"])(
   },
 );
 
-test("pre-existing edits in the accepted file leave the patch local", async () => {
+test("supplied issue publication rejects pre-existing edits before dispatch", async () => {
   const f = await fixture();
   f.remote();
   const before = git(f.repository, "rev-parse", "HEAD");
   await writeFile(join(f.repository, "value"), "local\n");
   const { result } = await f.cli([...singleCandidate, "--create-pr"]);
-  expect(result.error.message).toContain("pre-existing changes");
-  expect(result.applied).toBe(true);
+  expect(result.error.message).toContain("clean working tree and index");
+  expect(result.applied).toBe(false);
+  expect(f.turns).toHaveLength(0);
   expect(git(f.repository, "rev-parse", "HEAD")).toBe(before);
-  expect(await readFile(join(f.repository, "value"), "utf8")).toBe("fix 1\n");
+  expect(await readFile(join(f.repository, "value"), "utf8")).toBe("local\n");
 });
 
 test("cancellation during apply still reports the changed files", async () => {
@@ -962,4 +963,125 @@ test("cancellation during apply still reports the changed files", async () => {
   expect(exitCode).toBe(130);
   expect(result).toMatchObject({ ok: false, applied: true, files: ["value"] });
   expect(await readFile(join(f.repository, "value"), "utf8")).toBe("fix 1\n");
+});
+
+test.each([false, true])(
+  "post-apply drift preserves the mutation in JSON (full %p)",
+  async (full) => {
+    const f = await fixture();
+    const { exitCode, result } = await f.cli(
+      [
+        ...singleCandidate,
+        "--assess-patch-risk",
+        ...(full ? ["--full-output"] : []),
+      ],
+      {
+        async runRepositoryCommand(cmd, args, cwd, options) {
+          const response = await runRepositoryCommand(cmd, args, cwd, options);
+          if (args[0] === "apply")
+            await writeFile(join(cwd, "outside"), "separate change\n");
+          return response;
+        },
+      },
+    );
+    expect(exitCode).toBe(2);
+    expect(result.ok).toBe(false);
+    expect(result.error.message).toContain(
+      "differs from the applied candidate",
+    );
+    expect(full ? result.data : result).toMatchObject({
+      applied: true,
+      files: [],
+    });
+    expect(await readFile(join(f.repository, "value"), "utf8")).toBe("fix 1\n");
+    expect(f.turns).toHaveLength(5);
+  },
+);
+
+test("replay enforces the same skill overrides as a cold run", async () => {
+  const f = await fixture();
+  const fixed: Run = async (_args, output) => reportFixed(output!);
+  const bad = [...singleCandidate, "--codex", 'web_search="disabled"'];
+  const cold = await f.cli(bad, { runCodex: fixed });
+  expect(cold.exitCode).toBe(2);
+  expect(f.turns).toHaveLength(0);
+  expect((await f.cli(singleCandidate, { runCodex: fixed })).exitCode).toBe(0);
+  const resumed = await f.cli(bad, { runCodex: fixed });
+  expect(resumed.exitCode).toBe(2);
+  expect(resumed.result.error).toEqual(cold.result.error);
+  expect((await f.cli(singleCandidate, { runCodex: fixed })).exitCode).toBe(0);
+  expect(f.turns).toHaveLength(1);
+});
+
+test.each(["commit", "before push"] as const)(
+  "interruption after %s saves a resumable commit and reconciles staging",
+  async (stage) => {
+    const f = await fixture();
+    f.remote();
+    const before = git(f.repository, "rev-parse", "HEAD");
+    let pushes = 0;
+    const run: TestDependencies["runRepositoryCommand"] = async (
+      cmd,
+      args,
+      cwd,
+      options,
+    ) => {
+      if (cmd !== "git")
+        return args[1] === "list" ? "" : "https://example.test/review/1";
+      if (args[0] === "push") pushes++;
+      const result = await runRepositoryCommand(cmd, args, cwd, options);
+      if (args[0] === (stage === "commit" ? "commit" : "remote"))
+        f.signals.emit("SIGINT");
+      return result;
+    };
+    const out = await f.cli([...singleCandidate, "--create-pr"], {
+      runRepositoryCommand: run,
+    });
+    const branch = git(f.repository, "branch", "--show-current");
+    const commit = git(f.repository, "rev-parse", "HEAD");
+    expect(out.exitCode).toBe(130);
+    expect(out.result.applied).toBe(true);
+    expect(out.stderr).toContain("--resume-pr " + branch);
+    expect(git(f.repository, "rev-parse", "HEAD^")).toBe(before);
+    expect(git(f.repository, "diff", "--cached", "--name-only")).toBe("");
+    expect(pushes).toBe(0);
+    const resumed = await f.cli(["--resume-pr", branch], {
+      runRepositoryCommand: run,
+    });
+    expect(resumed.exitCode).toBe(0);
+    expect(git(f.repository, "rev-parse", "HEAD")).toBe(commit);
+    expect(pushes).toBe(1);
+    expect(f.turns).toHaveLength(5);
+  },
+);
+
+test("a failure to save a publication receipt keeps the commit without offering resume", async () => {
+  const f = await fixture();
+  f.remote();
+  const out = await f.cli([...singleCandidate, "--create-pr"], {
+    async runRepositoryCommand(cmd, args, cwd, options) {
+      if (args[0] === "config" && args[1] === "--local")
+        throw new Error("config is read-only");
+      return runRepositoryCommand(cmd, args, cwd, options);
+    },
+  });
+  expect(out.exitCode).toBe(2);
+  expect(out.result.error.message).toContain(
+    git(f.repository, "rev-parse", "HEAD"),
+  );
+  expect(out.result.error.message).toContain(
+    git(f.repository, "branch", "--show-current"),
+  );
+  expect(out.result.error.message).toContain("config is read-only");
+  expect(out.stderr).not.toContain("--resume-pr");
+});
+
+test("untracked dependencies block supplied issue publication before dispatch", async () => {
+  const f = await fixture();
+  await writeFile(join(f.repository, "dependency"), "local only\n");
+  const out = await f.cli([...singleCandidate, "--create-pr"]);
+  expect(out.exitCode).toBe(2);
+  expect(out.result.error.message).toContain("clean working tree and index");
+  expect(f.turns).toHaveLength(0);
+  expect(out.result.applied).toBe(false);
 });

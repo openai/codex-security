@@ -1254,10 +1254,14 @@ function findingProgress(
       );
   }
 
-  function startPatch(finding: Finding | string, index: number) {
+  function startPatch(
+    finding: Finding | string,
+    index: number,
+    label?: string,
+  ): void {
     try {
       progress.startTimer(
-        `Patching ${index + 1}/${total} · ${safePatchText(patchTitle(finding))}`,
+        `Patching ${index + 1}/${total} · ${safePatchText(label ?? patchTitle(finding))}`,
       );
     } catch {
       stop();
@@ -1737,6 +1741,7 @@ const SANDBOX_UNAVAILABLE_MESSAGE =
 interface SkillRunOptions {
   patchProgress?: ReturnType<typeof findingProgress>;
   patchRole?: PatchRole;
+  skillOverrides?: JsonObject;
   readonly signal?: AbortSignal;
   context?: string;
   contextFile?: string;
@@ -7965,12 +7970,7 @@ export async function main(
             : [];
           const identifiers =
             selected === undefined
-              ? [
-                  ...positionals.map(
-                    (_finding, index) => `finding-${index + 1}`,
-                  ),
-                  ...imports.map(({ id }) => id),
-                ]
+              ? suppliedFindingIds(positionals, imports)
               : selected.findings.map(({ occurrenceId }) => occurrenceId);
           if (new Set(identifiers).size !== identifiers.length) {
             throw new CodexSecurityError(
@@ -8293,6 +8293,9 @@ export async function main(
                   environment,
                   signal: controller.signal,
                   snapshots,
+                  suppliedIds: selected
+                    ? undefined
+                    : suppliedFindingIds(positionals, imports),
                   patchId:
                     selected?.scanId ??
                     directPatchDetails(positionals, imports).patchId,
@@ -8463,8 +8466,14 @@ export async function main(
               error instanceof PatchCommandError ? error.code : "PATCH_FAILED",
             message,
           };
-          if (jsonOutput && fullOutput && "patches" in patchResult) {
+          const multiPass = patchResult["mode"] === "multi-pass";
+          if (
+            includeFailureResults(format) &&
+            (multiPass || (jsonOutput && "patches" in patchResult))
+          ) {
             failedResultOutput = { format, ...failure };
+            if (multiPass && frameworkFlags.filters.length)
+              unfilteredFailure = patchResult;
             return patchResult;
           }
           if (jsonOutput && !fullOutput)
@@ -10435,6 +10444,16 @@ function patchPullRequestBodyKey(branch: string): string {
   return `branch.${branch}.codexSecurityPatchPullRequestBody`;
 }
 
+function suppliedFindingIds(
+  positionals: readonly string[],
+  imports: readonly ImportedIssue[],
+) {
+  return [
+    ...positionals.map((_, index) => "finding-" + (index + 1)),
+    ...imports.map(({ id }) => id),
+  ];
+}
+
 function directPatchIdentifier(
   positionals: readonly string[],
   imports: readonly ImportedIssue[],
@@ -10470,9 +10489,12 @@ async function publishPatchBranch(
   body: string,
   stderr: Writable,
   dependencies: CliDependencies,
+  signal?: AbortSignal,
 ): Promise<{ branch: string; url: string }> {
-  const run = (command: "git" | "gh" | "glab", args: readonly string[]) =>
-    dependencies.runRepositoryCommand(command, args, repository);
+  const run = (command: "git" | "gh" | "glab", args: readonly string[]) => {
+    signal?.throwIfAborted();
+    return dependencies.runRepositoryCommand(command, args, repository);
+  };
   try {
     const remote = await run("git", ["remote", "get-url", "--push", "origin"]);
     const publisher = resolvePatchReviewPublisher(
@@ -10702,11 +10724,12 @@ async function prepareSavedPatchPublication(
       tree = next;
       return undefined;
     },
-    async commit(branch: string, stderr: Writable) {
+    async commit(branch: string, stderr: Writable, signal?: AbortSignal) {
       if ((await git(["rev-parse", "HEAD"])) !== parent)
         throw new CodexSecurityError(
           `The patch base changed during ${PATCH_PUBLICATION[status].decision}. Local edits were kept for review.`,
         );
+      signal?.throwIfAborted();
       await git(["switch", "-c", branch]);
       const selected = await diff(parent, tree);
       const later = await diff(
@@ -10719,21 +10742,30 @@ async function prepareSavedPatchPublication(
         );
       await withPatchIndex(repository, dependencies, async (run) => {
         await run(["read-tree", tree]);
+        signal?.throwIfAborted();
         await run(["commit", "-m", PATCH_PUBLICATION[status].title]);
       });
+      // Once Git commits, finish local recovery even if the user cancels.
       const commit = await git(["rev-parse", "HEAD"]);
       if (
+        (signal &&
+          (await git(["rev-parse", "--verify", "refs/heads/" + branch])) !==
+            commit) ||
         (await git(["rev-parse", commit + "^@"])) !== parent ||
         (await git(["rev-parse", commit + "^{tree}"])) !== tree
       ) {
         throw new CodexSecurityError(
-          `The patch commit differs from the ${status} changes. The commit was kept locally for review.`,
+          `The patch commit differs from the ${status} changes. Review ${commit} on ${branch} locally.`,
         );
       }
       // Fast-forward just the selected entries in the real index, keeping unrelated staging.
       try {
         await git(["read-tree", "-i", "-m", parent, tree]);
       } catch (error) {
+        if (signal)
+          throw new CodexSecurityError(
+            `Could not update local staging for ${commit} on ${branch}: ${diagnosticValue(error)}`,
+          );
         stderr.write(
           `Could not update local staging to match the ${status} commit: ${diagnosticValue(error)}\n`,
         );
@@ -10751,6 +10783,7 @@ async function createPatchPullRequest(
   dependencies: CliDependencies,
   patchRisk?: PatchRiskAssessment,
   introduction = PATCH_PR_BODY,
+  signal?: AbortSignal,
 ): Promise<{ branch: string; url: string } | undefined> {
   const { status } = selection;
   if (!selection.hasChanges) {
@@ -10768,9 +10801,15 @@ async function createPatchPullRequest(
   stderr.write(
     `Creating a draft pull request or merge request for ${status} patches...\n`,
   );
-  const commit = await selection.commit(branch, stderr);
-  await run(["config", "--local", patchPullRequestBodyKey(branch), body]);
-  await run(["config", "--local", patchCommitKey(branch, status), commit]);
+  const commit = await selection.commit(branch, stderr, signal);
+  try {
+    await run(["config", "--local", patchPullRequestBodyKey(branch), body]);
+    await run(["config", "--local", patchCommitKey(branch, status), commit]);
+  } catch (error) {
+    throw new CodexSecurityError(
+      `Could not save publication details for ${commit} on ${branch}: ${diagnosticValue(error)}`,
+    );
+  }
   return publishPatchBranch(
     repository,
     branch,
@@ -10779,6 +10818,7 @@ async function createPatchPullRequest(
     body,
     stderr,
     dependencies,
+    signal,
   );
 }
 
@@ -11804,12 +11844,38 @@ type MultiPassOptions = SkillConfiguration &
     "repository" | "signal" | "candidates" | "maxRounds"
   > & {
     patchId: string;
+    suppliedIds?: readonly string[];
     auth: ScanAuthMode;
     environment?: NodeJS.ProcessEnv;
     createPr?: boolean;
     assessPatchRisk?: boolean;
     snapshots: ReturnType<typeof patchSnapshots>;
   };
+
+function skillOverrides(configuration: SkillConfiguration) {
+  const { codex, model: selectedModel, effort } = configuration;
+  const overrides = parseCodexOverrides(codex, selectedModel, effort);
+  if (
+    Object.entries(overrides).some(
+      ([key, value]) =>
+        key !== "model" &&
+        key !== "model_reasoning_effort" &&
+        key !== "model_provider" &&
+        key !== "model_providers" &&
+        key !== "daybreak" &&
+        !(
+          key === "analytics" &&
+          isJsonObject(value) &&
+          Object.keys(value).every((key) => key === "enabled")
+        ),
+    )
+  ) {
+    throw new CodexSecurityError(
+      "Skill commands only support model, model_reasoning_effort, model_provider, model_providers, daybreak, and analytics.enabled overrides.",
+    );
+  }
+  return overrides;
+}
 
 async function prepareMultiPassRuntime(
   options: MultiPassOptions,
@@ -11821,11 +11887,7 @@ async function prepareMultiPassRuntime(
     signal,
     snapshots: { dependencies },
   } = options;
-  const overrides = parseCodexOverrides(
-    options.codex,
-    options.model,
-    options.effort,
-  );
+  const overrides = skillOverrides(options);
   // Role threads start in disposable checkouts, but credentials must also
   // stay outside the original repository.
   await checkSkillHome(environment, [
@@ -11867,7 +11929,15 @@ async function prepareMultiPassRuntime(
       response.stream,
       diagnostic.stream,
       dependencies,
-      { auth, environment, directory, signal, onEvent, patchRole },
+      {
+        auth,
+        environment,
+        directory,
+        signal,
+        onEvent,
+        patchRole,
+        skillOverrides: overrides,
+      },
     );
     signal.throwIfAborted();
     if (status !== 0)
@@ -11928,16 +11998,13 @@ async function runMultiPassPatches(
       });
     },
   };
-  const publishing: CliDependencies = {
-    ...local,
-    runRepositoryCommand(...args) {
-      signal.throwIfAborted();
-      return local.runRepositoryCommand(...args);
-    },
-  };
   const publication = options.createPr
-    ? await prepareSavedPatchPublication(repository, publishing, "accepted")
+    ? await prepareSavedPatchPublication(repository, local, "accepted")
     : undefined;
+  if (publication && options.suppliedIds && !publication.isClean)
+    throw new CodexSecurityError(
+      "Pull request creation for supplied issues requires a clean working tree and index.",
+    );
 
   const files = new Set<string>();
   const descriptions: string[] = [];
@@ -11956,7 +12023,15 @@ async function runMultiPassPatches(
       repository,
       findings.length,
     );
-    progress.startPatch(finding, i);
+    const identifier =
+      typeof finding === "string"
+        ? options.suppliedIds![i]!
+        : finding.occurrenceId;
+    progress.startPatch(
+      finding,
+      i,
+      isLinearIssueIdentifier(identifier) ? identifier : undefined,
+    );
     const repair = (
       commit: string,
       submodules: MultiPassPatchInput["submodules"],
@@ -11990,6 +12065,10 @@ async function runMultiPassPatches(
           () => snapshotPatchTree(repository, local),
           repair,
           signal,
+          () => {
+            // Git has already mutated the checkout. Later verification can fail.
+            output["applied"] = true;
+          },
         ),
       );
       if (result.status === "accepted") {
@@ -12109,9 +12188,10 @@ async function runMultiPassPatches(
       options.patchId,
       publication,
       stderr,
-      publishing,
+      local,
       patchRisk,
       descriptions.join("\n\n---\n\n"),
+      signal,
     );
     if (pullRequest) output["pullRequest"] = pullRequest;
   }
@@ -12162,27 +12242,9 @@ async function runSkill(
   dependencies: CliDependencies,
   options: SkillRunOptions = {},
 ): Promise<number> {
-  const { codex, model: selectedModel, effort } = configuration;
-  let overrides = parseCodexOverrides(codex, selectedModel, effort);
-  if (
-    Object.entries(overrides).some(
-      ([key, value]) =>
-        key !== "model" &&
-        key !== "model_reasoning_effort" &&
-        key !== "model_provider" &&
-        key !== "model_providers" &&
-        key !== "daybreak" &&
-        !(
-          key === "analytics" &&
-          isJsonObject(value) &&
-          Object.keys(value).every((key) => key === "enabled")
-        ),
-    )
-  ) {
-    throw new CodexSecurityError(
-      "Skill commands only support model, model_reasoning_effort, model_provider, model_providers, daybreak, and analytics.enabled overrides.",
-    );
-  }
+  let overrides = options.skillOverrides
+    ? structuredClone(options.skillOverrides)
+    : skillOverrides(configuration);
   Object.assign(overrides, options.scanOverrides);
   const { model, reasoningEffort } = scanModelConfiguration(
     await mergedCodexConfig({ codexOverrides: overrides }),
@@ -12349,7 +12411,7 @@ async function runSkill(
         configure(`daybreak=${inlineToml(overrides["daybreak"])}`);
       for (const [key, value] of Object.entries(options.daybreakFeatures ?? {}))
         configure(`features.${key}=${inlineToml(value)}`);
-      for (const value of codex)
+      for (const value of configuration.codex)
         if (value.startsWith("analytics.") || value.startsWith("analytics="))
           configure(value);
       if (options.otel !== undefined)

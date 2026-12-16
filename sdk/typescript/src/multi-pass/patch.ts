@@ -53,6 +53,7 @@ export async function applyMultiPassWinner(
     submodules: SubmoduleSnapshot,
   ) => Promise<MultiPassPatchResult>,
   signal: AbortSignal,
+  onApplied: () => void,
 ) {
   signal.throwIfAborted();
   // --revs-only also permits an unborn HEAD.
@@ -107,6 +108,7 @@ export async function applyMultiPassWinner(
     ["apply", "--binary", "--index", "--whitespace=nowarn", "-"],
     output.patch,
   );
+  onApplied();
   const after = await git(["write-tree"]);
   if (!(await unchanged(after)))
     throw new CodexSecurityError(
