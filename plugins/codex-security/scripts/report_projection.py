@@ -570,7 +570,18 @@ def lead_citations(finding: dict[str, Any]) -> Iterator[dict[str, Any]]:
     supporting = provenance.get("corroboratingLeads")
     if not isinstance(supporting, list):
         supporting = []
-    for lead in chain([provenance.get("lead")], supporting):
+
+    def steps():
+        for primary in chain([provenance.get("lead")], supporting):
+            yield primary
+            if isinstance(primary, dict) and isinstance(primary.get("chain"), list):
+                for link in primary["chain"]:
+                    if isinstance(link, dict) and "severity" in primary:
+                        yield {**link, "severity": primary["severity"]}
+                    else:
+                        yield link
+
+    for lead in steps():
         if (
             isinstance(lead, dict)
             and isinstance(lead.get("report"), str)
@@ -582,7 +593,17 @@ def lead_citations(finding: dict[str, Any]) -> Iterator[dict[str, Any]]:
 
 def sarif_leads(finding: dict[str, Any]) -> list[dict[str, Any]]:
     """Export alert references without copying source excerpts into SARIF."""
-    fields = ("report", "run", "result", "ruleId", "package", "versions", "sha256")
+    fields = (
+        "report",
+        "run",
+        "result",
+        "ruleId",
+        "package",
+        "versions",
+        "sha256",
+        "cveIds",
+        "chainDescription",
+    )
     return [{key: lead[key] for key in fields if key in lead} for lead in lead_citations(finding)]
 
 
@@ -595,12 +616,42 @@ def finding_summary(finding: dict[str, Any]) -> str:
         for lead in lead_citations(finding)
     )
     summary = finding["summary"]
-    return summary + "\n\nLead alerts: " + ", ".join(labels) if labels else summary
+    if not labels:
+        return summary
+    summary += "\n\nLead alerts: " + ", ".join(labels)
+    for lead in lead_citations(finding):
+        if description := lead.get("chainDescription"):
+            ids = " → ".join(_string_values(lead.get("cveIds")))
+            summary += f"\n\nLinked CVEs  {ids or 'None'}\n{description}"
+    return summary
+
+
+def _attack_chains(finding: dict[str, Any]) -> Iterator[tuple[str, str, str]]:
+    for lead in lead_citations(finding):
+        links = lead.get("chain")
+        if not isinstance(links, list) or not links:
+            continue
+        steps = [lead, *(link for link in links if isinstance(link, dict))]
+        path = " → ".join(_cell(step.get("ruleId")) for step in steps)
+        # Older reviews stored only ordered citations and the review summary.
+        ids = lead.get("cveIds")
+        if ids is None:
+            rules = (str(step.get("ruleId")).upper() for step in steps)
+            ids = list(
+                dict.fromkeys(rule for rule in rules if re.fullmatch(r"CVE-\d{4}-\d{4,}", rule))
+            )
+        cves = " → ".join(_cell(value) for value in _string_values(ids))
+        description = lead.get("chainDescription") or lead.get("summary") or finding["summary"]
+        yield path, cves, _block_text(description, "")
 
 
 def _lead_evidence(findings: list[dict[str, Any]]) -> list[str]:
     rows = []
+    chains: dict[tuple[str, str, str], set[int]] = {}
     for number, finding in enumerate(findings, 1):
+        # One chain can corroborate several ordinary findings.
+        for attack in _attack_chains(finding):
+            chains.setdefault(attack, set()).add(number)
         for lead in lead_citations(finding):
             original = finding["provenance"].get("originalSeverity", finding["severity"])
             rating = lead.get("severity", original)
@@ -614,7 +665,17 @@ def _lead_evidence(findings: list[dict[str, Any]]) -> list[str]:
             )
     if not rows:
         return []
+    lines = []
+    if chains:
+        lines.extend(["", "### Attack chains"])
+        for (path, cves, description), numbers in chains.items():
+            refs = ", ".join(f"[#{n}](#finding-{n})" for n in sorted(numbers))
+            lines.extend(["", f"Linked CVEs  **{cves or 'None'}** ({refs})"])
+            if path != cves:
+                lines.extend(["", f"Lead order  {path}"])
+            lines.extend(["", description])
     return [
+        *lines,
         "",
         "### Lead evidence",
         "",
@@ -716,6 +777,10 @@ def _finding_header(number: int, finding: dict[str, Any]) -> list[str]:
         f"| Confidence rationale | {_cell(finding['confidence']['rationale'])} |",
         f"| Category | {_cell(finding['taxonomy']['category'])} |",
         f"| CWE | {_cell(cwes)} |",
+        *(
+            f"| Linked CVEs | {cves or 'None'} · [How they link](#attack-chains) |"
+            for _, cves, _ in _attack_chains(finding)
+        ),
         "| Affected lines | " + _locations(finding).replace("|", "\\|") + " |",
     ]
 

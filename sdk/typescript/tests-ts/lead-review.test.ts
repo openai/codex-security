@@ -142,7 +142,11 @@ test("lead reviewer can correct invalid submissions and cite original filtered a
   ))!;
   const [report] = leads.supplied.values();
   const finding = await exampleLeadFinding();
-  const first = { report: "report.sarif", run: 1, result: 0, ruleId, finding };
+  const reference = { report: "report.sarif", run: 1, result: 0, ruleId };
+  const first = { ...reference, finding };
+  const chainDescription =
+    "Extracting the archive replaces the file read by the next handler.";
+  const next = { ...reference, result: 1, ruleId: null };
   const rows = await reviewLeads({
     reports: new Map([[first.report, report!]]),
     workers: leads.recipe.leadWorkers,
@@ -164,6 +168,8 @@ test("lead reviewer can correct invalid submissions and cite original filtered a
         { run: 0 },
         { result: 1 },
         { ruleId: "invented" },
+        { chain: [reference], chainDescription },
+        { chain: [{ ...next, ruleId: "invented" }], chainDescription },
       ])
         await expect(submit({ ...first, ...citation })).rejects.toThrow();
       for (const invalid of [
@@ -193,6 +199,8 @@ test("lead reviewer can correct invalid submissions and cite original filtered a
         await submit(
           {
             ...first,
+            chain: [next],
+            chainDescription,
             finding: { ...finding, summary: `Different ID ${ruleId}5` },
           },
           {
@@ -222,7 +230,15 @@ test("lead reviewer can correct invalid submissions and cite original filtered a
     summary: `Different ID ${ruleId}5`,
     provenance: {
       source: "local_plugin",
-      lead: { run: 1, result: 1, ruleId, sha256: leads.recipe.leadsSha256 },
+      lead: {
+        run: 1,
+        result: 1,
+        ruleId,
+        sha256: leads.recipe.leadsSha256,
+        chain: [{ ...next, result: 2, sha256: leads.recipe.leadsSha256 }],
+        chainDescription,
+        cveIds: [ruleId],
+      },
     },
   });
   expect(rows[1]).toMatchObject({
@@ -240,7 +256,7 @@ test("lead reviewer can correct invalid submissions and cite original filtered a
 });
 
 test.each([false, true])(
-  "dependency submissions need an in-scope caller and affected source (external=%s)",
+  "dependency submissions need an in-scope caller and every affected source (external=%s)",
   async (external) => {
     await using tmp = await scopedTemporaryDirectory("codex-security-leads-");
     const repository = join(tmp.path, "repo");
@@ -255,7 +271,12 @@ test.each([false, true])(
       startLine: 1,
     };
     const implementation = { ...caller, id: "decoder", path: source };
-    for (const path of [source, fixed, caller.path, "other.js"]) {
+    const signer = {
+      ...caller,
+      id: "signer",
+      path: prefix + "node_modules/signer/verify.js",
+    };
+    for (const path of [source, signer.path, fixed, caller.path, "other.js"]) {
       const file = path.startsWith(prefix)
         ? join(root, path.slice(prefix.length))
         : join(repository, path);
@@ -264,6 +285,8 @@ test.each([false, true])(
     }
     const ruleId = "CVE-2099-1234";
     const report = "report.sarif";
+    const chainDescription =
+      "An uploaded archive replaces the verification key. The signer then accepts the attacker's package.";
     const alert = {
       result: 0,
       ruleId,
@@ -278,6 +301,19 @@ test.each([false, true])(
       ...(external && { lockfiles: ["package-lock.json"] }),
       source,
     };
+    const second = {
+      result: 1,
+      ruleId: "CVE-2099-5678",
+      package: "npm:signer",
+      versions: ["2.0.0"],
+    };
+    const signerCopy = {
+      ...copy,
+      name: "signer",
+      version: "2.0.0",
+      locations: [prefix + "node_modules/signer/package.json"],
+      source: signer.path,
+    };
     const warnings: string[] = [];
     const rows = await reviewLeads({
       reports: new Map([
@@ -285,8 +321,8 @@ test.each([false, true])(
           report,
           {
             hasScores: false,
-            runs: [[alert]],
-            copies: [[copy]],
+            runs: [[alert, second]],
+            copies: [[copy], [signerCopy]],
           },
         ],
         ["supplied.sarif", { sha256: "a".repeat(64), runs: [[alert]] }],
@@ -301,38 +337,58 @@ test.each([false, true])(
       context: "",
       async run(_, overrides) {
         const call = toolServer(overrides)!;
-        const submit = (path: string, dependency: object, input = report) => {
+        const first = { report, run: 0, result: 0, ruleId };
+        const submit = (path: string, evidence: object[], citation = first) => {
           const site = { ...caller, path };
           const finding = {
             ...example,
             locations: [{ path, startLine: 1 }],
-            codeEvidence: [site, dependency],
+            codeEvidence: [site, ...evidence],
           };
           return call("submit_lead_findings", {
-            findings: [{ report: input, run: 0, result: 0, ruleId, finding }],
+            findings: [{ ...citation, finding }],
           });
         };
-        await expect(submit("missing.js", implementation)).rejects.toThrow(
+        await expect(submit("missing.js", [implementation])).rejects.toThrow(
           "missing.js",
         );
-        await expect(submit("other.js", implementation)).rejects.toThrow(
+        await expect(submit("other.js", [implementation])).rejects.toThrow(
           "caller",
         );
         if (external) {
-          await expect(submit(fixed, implementation)).rejects.toThrow(
+          await expect(submit(fixed, [implementation])).rejects.toThrow(
             "locations",
           );
           await expect(
-            submit(caller.path, implementation, "supplied.sarif"),
+            submit(caller.path, [implementation], {
+              ...first,
+              report: "supplied.sarif",
+            }),
           ).rejects.toThrow("matched dependency");
         }
         await expect(
-          submit(caller.path, { ...implementation, path: fixed }),
+          submit(caller.path, [{ ...implementation, path: fixed }]),
         ).rejects.toThrow(external ? "matched release" : "implementation");
         await expect(
-          submit(caller.path, { ...implementation, endLine: 2 }),
+          submit(caller.path, [{ ...implementation, endLine: 2 }]),
         ).rejects.toThrow("lines");
-        expect(await submit(caller.path, implementation)).toBe(true);
+        const chained = {
+          ...first,
+          chain: [
+            { report, run: 0, result: second.result, ruleId: second.ruleId },
+          ],
+        };
+        await expect(
+          submit(caller.path, [implementation, signer], chained),
+        ).rejects.toThrow("chainDescription");
+        const explained = { ...chained, chainDescription };
+        for (const onlyOne of [implementation, signer])
+          await expect(
+            submit(caller.path, [onlyOne], explained),
+          ).rejects.toThrow("implementation");
+        expect(
+          await submit(caller.path, [implementation, signer], explained),
+        ).toBe(true);
         throw new Error("lost connection");
       },
     });
@@ -341,6 +397,16 @@ test.each([false, true])(
       ruleId,
       versions: ["1.0.0"],
       implementations: [{ version: "1.0.0", path: source }],
+      cveIds: [ruleId, second.ruleId],
+      chainDescription,
+      chain: [
+        {
+          ...second,
+          report,
+          run: 0,
+          implementations: [{ version: "2.0.0", path: signer.path }],
+        },
+      ],
     });
   },
 );

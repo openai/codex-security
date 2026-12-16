@@ -160,6 +160,7 @@ async function matchLeads(
 export interface LeadDraft {
   scanDir: string;
   scanId: string;
+  standalone?: boolean;
   customValidation?: boolean;
   leadReview?: {
     status: "completed" | "incomplete" | "skipped";
@@ -171,7 +172,17 @@ export interface LeadDraft {
   signal?: AbortSignal;
 }
 
-async function readDraft({ scanDir, signal }: LeadDraft) {
+async function readDraft({ scanDir, signal, standalone }: LeadDraft) {
+  // A standalone review writes the first draft. The workbench fills in the
+  // registered target and scope, just as it does for a Standard draft.
+  if (standalone)
+    return {
+      draft: {
+        manifest: { scan: { complete: true } },
+        findings: { findings: [] },
+        reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
+      },
+    };
   // write-scan-draft checks these original bytes under the completion lock.
   const digest = createHash("sha256");
   async function read(name: string) {
@@ -200,7 +211,7 @@ async function readDraft({ scanDir, signal }: LeadDraft) {
 
 async function writeDraft(
   options: LeadDraft,
-  expectedDraftDigest: string,
+  expectedDraftDigest: string | undefined,
   draft: JsonObject,
 ) {
   const { scanDir, scanId, signal, workbench } = options;
@@ -208,7 +219,10 @@ async function writeDraft(
   const draftPath = join(scanDir, artifactPath);
   await workbench(
     workbenchArgs("save-artifact", { artifactRoot: scanDir, artifactPath }),
-    JSON.stringify({ ...draft, requireMatchingCheckpoint: true }),
+    JSON.stringify({
+      ...draft,
+      requireMatchingCheckpoint: expectedDraftDigest !== undefined,
+    }),
   );
   try {
     signal?.throwIfAborted();

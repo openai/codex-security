@@ -153,7 +153,8 @@ export async function prepareScanLeads(
 
 // Keep the inventory tools and EPSS out of plain scans and supplied SARIF.
 async function dependencyReport(options: DependencyResolution) {
-  const { resolveDependencies } = await import("./dependency-tools.js");
+  const { dependencySarif, resolveDependencies } =
+    await import("./dependency-tools.js");
   const alerts = await resolveDependencies(options);
   if (!alerts.length) return;
 
@@ -167,12 +168,8 @@ async function dependencyReport(options: DependencyResolution) {
     message,
     properties: { ...properties, epss: scores?.[ruleId] },
   }));
-  const report = {
-    version: "2.1.0",
-    runs: [{ tool: { driver: { name: "OSV" } }, results }],
-  };
   return {
-    content: Buffer.from(JSON.stringify(report)),
+    content: Buffer.from(JSON.stringify(dependencySarif(results))),
     runs: [
       alerts.map(({ ruleId, properties, versions }, result) => ({
         ruleId,

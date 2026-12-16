@@ -1,9 +1,9 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { readScanFile } from "./contract.js";
 import type { DependencyResolution } from "./dependency-tools.js";
-import { errorMessage } from "./errors.js";
+import { ConfigurationError, errorMessage } from "./errors.js";
 import { appendLeadFindings, type LeadDraft } from "./lead-findings.js";
-import { reviewLeads } from "./lead-review.js";
+import { prepareLeadReview, reviewLeads } from "./lead-review.js";
 import type { LeadRun } from "./lead-tools.js";
 import { asRecord, isRecord } from "./record.js";
 import { disabledComparisonFeatures } from "./scan-comparison.js";
@@ -23,7 +23,7 @@ interface LeadSession extends Omit<DependencyResolution, "run"> {
   run(turn: LeadTurn, ...args: Parameters<LeadRun>): Promise<string>;
 }
 
-/** Resolve inputs before Standard starts. Only the independent reviewer sees alerts. */
+/** A supplied report can be the entire scan. Automatic dependencies augment Standard. */
 export async function startLeadTeam(
   leads: ScanLeads,
   reportDirectory: string,
@@ -58,6 +58,42 @@ export async function startLeadTeam(
     run: (prompt, overrides, signal) =>
       run({ kind: "inventory" }, prompt, [...overrides, cap(1)], signal),
   });
+
+  if (!leads.recipe.leadSources.includes("dependencies")) {
+    if (!staged)
+      throw new ConfigurationError(
+        "No active leads in the supplied SARIF reports.",
+      );
+    const reviewer = await prepareLeadReview({
+      reports: staged.reports,
+      workers,
+      repository: resolution.repository,
+      includePaths,
+      excludePaths: resolution.excludePaths,
+      signal,
+      standalone: true,
+      get context() {
+        return context();
+      },
+    });
+    return {
+      primary: {
+        reportDirectory,
+        prompt: reviewer.prompt,
+        overrides: [
+          ...reviewer.overrides,
+          cap(workers),
+          "project_doc_max_bytes=0",
+        ],
+      },
+      finish: (draft: LeadDraft) =>
+        appendLeadFindings(
+          { ...draft, standalone: true, leadReview: outcome },
+          reviewer.accepted(),
+        ),
+      close: reviewer.close,
+    };
+  }
 
   const cancel = new AbortController();
   const reviewSignal = AbortSignal.any([signal, cancel.signal]);
