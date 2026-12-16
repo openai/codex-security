@@ -16,7 +16,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { relativeWithin } from "./trusted-executable";
 import type { ArtifactExportArguments } from "./artifact-format";
 import { ancestors } from "./helpers/inventory-paths";
-import { isSealedExport } from "./sealed-contract";
+import { isSealedExport, verifyExportManifest } from "./sealed-contract";
 
 class ExportError extends Error {}
 
@@ -267,13 +267,9 @@ export async function writeExportFile(
           const code = (error as NodeJS.ErrnoException).code;
           if (code === "EEXIST") throw exists(output);
           if (code && needsExclusiveRename.has(code)) {
-            await verifyScan();
-            // Never retry a saved export after an exclusive publication failure.
             if (expectedManifestDigest !== undefined)
-              throw new ExportError(
-                `Exclusive write failed on this filesystem (${code}). Retrying could export a different version of the saved scan. Choose another output directory.`,
-                { cause: error },
-              );
+              await verifyExportManifest(scan, expectedManifestDigest, signal);
+            await verifyScan();
             await parent.verify();
             return await writeExclusive(destination, output, bytes, signal);
           }

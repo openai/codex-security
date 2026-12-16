@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { rm, symlink, readFile, utimes } from "node:fs/promises";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test, beforeEach } from "node:test";
 import { replaceEnvironment } from "./support/fake-codex-source.ts";
 import { importPluginSource, importSource } from "./import-module.ts";
@@ -431,3 +432,67 @@ test(
     assert.equal((await compare(resume)).newScanTarget, fixture.targetPath);
   },
 );
+
+for (const pending of [false, true]) {
+  test(
+    "Deep Scan rechecks HEAD after a writer wait before " +
+      (pending ? "joining a pending result" : "creating a scan"),
+    linux,
+    async (t) => {
+      const fixture = await createRepositoryHistory(t);
+      await fixture.command("database-info", {});
+      const db = fixture.openDatabase();
+      const input = { ...fixture.request, workflowVersion: "deep-scan-mcp/v1" };
+      const launch = () =>
+        deepScanCommand("begin-deep-scan", fixture.state, input);
+      if (pending) {
+        const { deepScan } = await launch();
+        db.prepare(
+          "UPDATE deep_scan_runs SET status='succeeded',phase='terminal',terminal_reason='capped',completed_at=updated_at,manifest_path=?",
+        ).run(join(deepScan.scanDir, "scan-manifest.json"));
+        db.exec("UPDATE scans SET status='complete',completed_at=updated_at");
+        assert.equal((await launch()).startDisposition, "joined");
+      }
+
+      // Exercise the launch itself, after database migration has released its writer lock.
+      const { launchDeepScan } = await importSource(
+        "src/workbench/deep-launch.ts",
+      );
+      const reader = new DatabaseSync(join(fixture.state, "workbench.sqlite3"));
+      t.after(() => reader.close());
+      db.exec("BEGIN IMMEDIATE");
+      let locked = true;
+      const { exec } = DatabaseSync.prototype;
+      t.mock.method(
+        DatabaseSync.prototype,
+        "exec",
+        function (this: DatabaseSync, sql: string) {
+          if (sql === "BEGIN IMMEDIATE" && locked) {
+            fixture.git(
+              "-c",
+              "user.name=Fixture",
+              "-c",
+              "user.email=fixture@example.invalid",
+              "commit",
+              "--no-gpg-sign",
+              "--allow-empty",
+              "-qm",
+              "new revision",
+            );
+            exec.call(db, "COMMIT");
+            locked = false;
+          }
+          return exec.call(this, sql);
+        },
+      );
+      await assert.rejects(
+        launchDeepScan(reader, new TextDecoder(), input, () => {}),
+        /changed while the scan was starting/,
+      );
+      assert.equal(
+        db.prepare("SELECT count(*) AS n FROM scans").get()!.n,
+        Number(pending),
+      );
+    },
+  );
+}

@@ -175,6 +175,36 @@ async function readOptional(
   }
 }
 
+async function readExportManifest(
+  root: ScanRoot,
+  expectedManifestDigest?: string,
+  signal?: AbortSignal,
+) {
+  const manifest = await readOptional(root, "scan-manifest.json", signal);
+  if (
+    expectedManifestDigest !== undefined &&
+    (!manifest ||
+      expectedManifestDigest !== "sha256:" + hash("sha256", manifest))
+  )
+    throw new ContractValidationError(
+      "The saved scan manifest changed during export.",
+    );
+  return manifest;
+}
+
+export async function verifyExportManifest(
+  scanDirectory: string,
+  digest: string,
+  signal?: AbortSignal,
+) {
+  await withVerifiedScanRoot(
+    scanDirectory,
+    signal,
+    (root) => readExportManifest(root, digest, signal),
+    "tracking",
+  );
+}
+
 export async function readThreatModelExport(
   scanDirectory: string,
   signal?: AbortSignal,
@@ -186,15 +216,11 @@ export async function readThreatModelExport(
 
   async function readModel(root: ScanRoot) {
     const scanIdentity = root.reader.verify();
-    const manifest = await readOptional(root, "scan-manifest.json", signal);
-    if (
-      expectedManifestDigest !== undefined &&
-      (!manifest ||
-        expectedManifestDigest !== "sha256:" + hash("sha256", manifest))
-    )
-      throw new ContractValidationError(
-        "The saved scan manifest changed during export.",
-      );
+    const manifest = await readExportManifest(
+      root,
+      expectedManifestDigest,
+      signal,
+    );
     const document =
       manifest ?? (await readOptional(root, "policy-draft.json", signal));
     let seals: Map<string, string> | undefined;

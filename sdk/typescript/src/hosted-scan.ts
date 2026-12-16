@@ -425,8 +425,6 @@ export async function runHostedScanInternal(
     });
     if (targetWarning !== undefined) throw new Error(targetWarning);
     const { target } = result.manifest.scan;
-    if (target.kind === "git_worktree")
-      throw new Error("Checkout contents differ from the frozen revision.");
     if (baseRevision)
       await validateCommittedDiffCheckout(context.repository, {
         kind: "refs",

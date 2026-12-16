@@ -78,6 +78,9 @@ lazyCommands.set("snapshot-sqlite", async (args) => {
   const { snapshotSqlite } = await import("./src/helpers/snapshot-sqlite");
   if (args.length !== 2) {
     console.error("Usage: snapshot-sqlite <source> <destination>");
+    console.error(
+      "On Node.js 22.13, use a new destination file for each snapshot, even if the previous snapshot is closed.",
+    );
     return args.includes("--help") ? 0 : 2;
   }
   await snapshotSqlite(args[0], args[1]);

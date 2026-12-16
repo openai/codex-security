@@ -39,14 +39,30 @@ async function resumePublication(scan: CompletionScan) {
   const dir = String(scan.scan_dir);
   const path = "scan-manifest.json";
   const bytes = readCompletionFile(dir, path);
-  const draft =
-    scan.seal_manifest_digest === null && scan.finalized_review_json === null
-      ? {}
-      : undefined;
-  if (!bytes) return draft;
+  function resumeDraft() {
+    if (scan.seal_manifest_digest !== null) return;
+    if (scan.finalized_review_json === null) return {};
+    // The checkpoint selection may have committed just before the seal write.
+    // Budget recovery can create the first manifest, so a missing draft
+    // digest must match an absent file. Both projected files are required.
+    const review = parseJson(String(scan.finalized_review_json));
+    if (!isRecord(review) || !isRecord(review.pendingDraft)) return;
+    const pending = review.pendingDraft;
+    const head = readCompletionFile(dir, "checkpoint-head.json");
+    const findings = readCompletionFile(dir, "findings.json");
+    if (
+      pending.manifest === (bytes ? hash("sha256", bytes) : undefined) &&
+      head &&
+      pending.head === hash("sha256", head) &&
+      findings &&
+      pending.findings === hash("sha256", findings)
+    )
+      return {};
+  }
+  if (!bytes) return resumeDraft();
   const manifest = completionDocument(bytes);
   if (!isRecord(manifest?.scan)) return;
-  if (!manifestIsSealed(manifest.scan)) return draft;
+  if (!manifestIsSealed(manifest.scan)) return resumeDraft();
   const binding = workbenchCompletionBinding(
     scan,
     String(scan.started_at),

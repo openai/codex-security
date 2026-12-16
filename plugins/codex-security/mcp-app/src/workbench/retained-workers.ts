@@ -65,9 +65,23 @@ export function unchangedSelection(
       return false;
     const dir = String(scan.scan_dir),
       id = String(scan.id);
-    frozenSelection(dir, id, sources, heads);
+    const frozen = frozenSelection(dir, id, sources, heads);
     if (preserve) return true;
 
+    // Sealing a Deep aggregate fixes the chosen projection and input.
+    // Older batches on disk are not new work to recover.
+    if (scan.mode === "deep" && heads["."] && scan.finalized_review_json) {
+      const review = JSON.parse(String(scan.finalized_review_json));
+      const head = frozen("").head;
+      if (
+        head &&
+        review.checkpoint === head.checkpoint &&
+        review.inputCheckpoint === head.inputCheckpoint
+      ) {
+        const current = observeDrafts(dir, id, [{ path: "", reducer: false }]);
+        return isDeepStrictEqual(current.heads, heads);
+      }
+    }
     const current = observeDrafts(
       dir,
       id,

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
-import { hash } from "node:crypto";
+import { hash, randomUUID } from "node:crypto";
 import {
   appendFile,
   chmod,
@@ -54,6 +54,62 @@ function rawPath(root: string | Buffer, name: string) {
 function checkout(revision: string, digest: string) {
   return { revision, digest: "codex-security-snapshot/v1:sha256:" + digest };
 }
+
+linuxTest(
+  "remediation verifies a legacy scan without a generation and rejects a conflicting one",
+  async (t) => {
+    const { scanId, db, command } = await scannedRepo(t);
+    db.exec(`UPDATE scans SET status='complete', completed_at=updated_at, repository_generation='wrong';
+    INSERT INTO findings(id,fingerprint,rule_id,identity_anchor,created_at,updated_at)
+      SELECT 'f','key','rule','anchor',created_at,updated_at FROM scans;
+    INSERT INTO finding_occurrences(id,finding_id,scan_id,title,summary,severity,confidence,remediation,details_json,created_at)
+      SELECT 'f','f',id,'title','summary','high','high','fix','{"rootCause":"cause"}',created_at FROM scans`);
+    const read = async () => (await command("get-scan", { scanId })).scan;
+    const request = () =>
+      command("request-finding-remediation", {
+        occurrenceId: "f",
+        requestId: randomUUID(),
+        actionToken: randomUUID(),
+      });
+    const conflict = await read();
+    assert.equal(conflict.remediationAvailable, false);
+    assert.match(conflict.remediationUnavailableReason, /Start a new scan/);
+    await assert.rejects(request(), /verify the remediation checkout/);
+    db.exec("UPDATE scans SET repository_generation=NULL");
+    assert.equal((await read()).remediationAvailable, true);
+    // A database from before migration 67 lacks both target columns too.
+    db.exec(
+      "UPDATE security_targets SET repository_identity=NULL, git_checkout_root=NULL",
+    );
+    delete process.env.CODEX_SECURITY_GIT;
+    assert.equal((await read()).remediationAvailable, true);
+    await request();
+  },
+);
+
+linuxTest(
+  "revision-only validation rejects a replacement Git store with the same HEAD",
+  async (t) => {
+    const { scanId, db, git, targetPath, state } = await scannedRepo(t);
+    db.exec(`UPDATE scans SET status='complete', completed_at=updated_at,
+      target_snapshot_digest=NULL, repository_generation=NULL;
+      UPDATE security_targets SET repository_identity=NULL, git_checkout_root=NULL`);
+    delete process.env.CODEX_SECURITY_GIT;
+    const { getScan } = await importSource("src/workbench/scan-context.ts");
+    const read = (checkTarget = false) =>
+      getScan(join(state, "workbench.sqlite3"), { scanId, checkTarget });
+    assert.equal((await read(true)).scan.remediationAvailable, true);
+    const revision = git("rev-parse", "HEAD");
+    const clone = targetPath + "-clone";
+    git("clone", "--quiet", "--no-local", targetPath, clone);
+    const metadata = join(targetPath, ".git");
+    await rename(metadata, targetPath + "-original");
+    await rename(join(clone, ".git"), metadata);
+    assert.equal(git("rev-parse", "HEAD"), revision);
+    assert.equal((await read()).scan.remediationAvailable, false);
+    await assert.rejects(read(true), /Could not verify the saved scan target/);
+  },
+);
 
 linuxTest(
   "remediation compares the registered revision and stable and historical Git snapshots",

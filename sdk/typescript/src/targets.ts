@@ -1231,10 +1231,11 @@ export async function gitMarkerRoot(
 export async function gitProtectionRoots(
   repository: string,
   signal?: AbortSignal,
+  skipEmptyAncestor = false,
 ): Promise<string[]> {
   const roots = await Promise.all([
-    gitMarkerRoot(repository, signal, "outermost"),
-    walkGitMarkers(resolve(repository), signal, "outermost"),
+    gitMarkerRoot(repository, signal, "outermost", skipEmptyAncestor),
+    walkGitMarkers(resolve(repository), signal, "outermost", skipEmptyAncestor),
   ]);
   return [...new Set(roots.filter((root): root is string => root !== null))];
 }

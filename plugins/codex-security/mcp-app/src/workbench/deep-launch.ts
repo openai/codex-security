@@ -6,6 +6,8 @@ import { begin, beginRegistered, insertDeepRun } from "./deep-begin";
 import {
   discardEmptyScanDirectory,
   launchBinding,
+  inspectScanTarget,
+  recheckScanTarget,
   RetryStart,
   retryScanStart,
 } from "./scan-start";
@@ -115,6 +117,9 @@ async function attemptLaunch<T>(
   const identity = await captureTarget({ target, tools, git }, [scope]);
   if (!identity)
     throw new Error("Could not snapshot the selected working-tree changes.");
+  await recheckScanTarget(db, { binding, identity, scope, summary: null }, () =>
+    inspectScanTarget(db, { ...args, mode: "deep" }, checkCurrent),
+  );
   let scanDir: string | undefined;
   try {
     return transaction(db, "BEGIN IMMEDIATE", () => {

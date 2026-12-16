@@ -23,6 +23,7 @@ export type ScanList = {
   query?: string;
   scanRoot?: string;
   repository?: string;
+  skipUnverifiedRepository?: boolean;
   preferWorktree?: boolean;
   offset?: number;
   limit?: number;
@@ -35,7 +36,14 @@ function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
   const scope = request.repository
     ? repositoryScope(database, request.repository, decoder)
     : undefined;
-  if (request.repository && !scope) return page([], 0, limit, request.offset);
+  if (request.repository && !scope) {
+    // SDK latest selection can still try an independently verified clone.
+    if (request.skipUnverifiedRepository === true)
+      return page([], 0, limit, request.offset);
+    throw new Error(
+      "Could not verify the checkout against its saved scan history. Check the repository and CODEX_SECURITY_GIT, or list by --scan-root.",
+    );
+  }
   if (scope) {
     filters.push(scope.clause);
     values.push(...scope.values);
