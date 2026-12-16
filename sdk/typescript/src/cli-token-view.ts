@@ -11,7 +11,11 @@ export function escapeReportOutput(
   value?: unknown,
 ): string {
   if (format === "md") return escapeTerminalText(output, true);
-  if (format === "toon" && controls.test(output)) {
+  if (
+    format === "toon" &&
+    (controls.test(output) ||
+      (typeof value === "string" && value.includes("\n")))
+  ) {
     // Incur writes a selected string verbatim, including any quotes,
     // delimiters and trailing newlines. Only quote the complete value.
     if (typeof value === "string")
