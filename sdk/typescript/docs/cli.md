@@ -27,6 +27,7 @@ including file names that begin with a dash.
 - [Scan a repository or selected paths](#scan-options-and-output),
   [configure a Deep Scan](#configure-deep-scans), or
   [save project settings](#project-files).
+- [Export dependency alerts](#export-dependency-alerts) as SARIF.
 - [Review one system across repositories](#review-one-system-across-repositories)
   or [run independent bulk scans](#bulk-scans).
 - [Choose an import command](#import-vendor-findings-locally) to save a scan,
@@ -1795,6 +1796,23 @@ SDK callers can use `onBudgetApproaching({ maxCostUsd, cost, signal })`, returni
 a larger total or `undefined`. It runs once per limit without blocking the scan.
 Late responses after cancellation/completion are ignored; invalid increases or
 save failures keep the existing limit. `onCost(cost, maxCostUsd)` reports changes.
+
+## Export dependency alerts
+
+Use `cs dependency alerts [repository]` to compare installed package metadata
+and lockfiles with OSV advisories. The repository defaults to the current
+directory. The command downloads advisory archives by ecosystem and compares
+versions locally, without sending package names or versions to OSV or running
+a model.
+
+```bash
+cs dependency --help
+cs dependency alerts ./project > alerts.sarif
+```
+
+The command writes SARIF 2.1.0 to standard output and warnings to standard
+error. Each result points to the files that establish the affected version.
+Review the match to determine whether the vulnerable code is reachable.
 
 ## Review one system across repositories
 

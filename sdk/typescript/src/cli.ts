@@ -548,6 +548,7 @@ import {
 } from "./validation-provider.js";
 import { resolveConfigPath, type AbsolutePath } from "./config-path.js";
 import { deepScanOptions, resolveDeepScanConfig } from "./deep-config.js";
+import type { LeadRequest } from "./dependency-leads.js";
 import { SCAN_MODES } from "./scan-modes.js";
 import {
   DEEP_SCAN_SETTINGS,
@@ -1693,6 +1694,7 @@ interface CliDependencies {
   linearClient?: LinearClientFactory;
   importGitHubAlerts?: typeof importGitHubCodeScanningAlerts;
   importGitHubAdvisories?: typeof importGitHubAdvisories;
+  requestLeadData?: LeadRequest;
   hostedScannerFetch?: HostedScannerHttpOptions["fetch"];
   importScan?: typeof importScan;
   readSavedFindings?: typeof readSavedFindings;
@@ -3379,6 +3381,55 @@ export async function main(
       }
     },
   });
+
+  const dependency = Cli.create("dependency", {
+    description: "Check dependencies against security advisories.",
+  }).command("alerts", {
+    description: "Write dependency version matches against OSV as SARIF 2.1.0.",
+    hint: "Reads installed package metadata and lockfiles without running a model. Review matches to assess reachability.",
+    examples: [{ args: { repository: "." } }],
+    destructive: false,
+    format: "json",
+    args: z.object({
+      repository: optionalArgument.describe(
+        "Repository directory (default: current directory).",
+      ),
+    }),
+    options: z.object({}),
+    output: z.record(z.string(), z.unknown()),
+    async run({ args }) {
+      const controller = new AbortController();
+      const remove = listenForAbort(dependencies, controller);
+      try {
+        const repository = await normalizeRepository(
+          resolveRepositoryPath(
+            args.repository ?? ".",
+            dependencies.currentDirectory(),
+          ),
+          controller.signal,
+        );
+        const { exportDependencyAlerts } =
+          await import("./dependency-tools.js");
+        return await exportDependencyAlerts(
+          repository,
+          controller.signal,
+          (warning) =>
+            writeOptionalDiagnostic(
+              errorOutput,
+              `codex-security: ${diagnosticValue(warning)}\n`,
+            ),
+          dependencies.requestLeadData,
+        );
+      } catch (error) {
+        exitCode = interruptedExitCode(controller.signal) ?? 2;
+        errorOutput.write(`codex-security: ${diagnosticValue(error)}\n`);
+        throw error;
+      } finally {
+        remove();
+      }
+    },
+  });
+
   const scanHistory = Cli.create("scans", {
     description: "Review saved scans (default: list).",
   })
@@ -5709,6 +5760,7 @@ export async function main(
       },
     })
     .command(scanHistory)
+    .command(dependency)
     .command("policy", {
       description: "Draft SECURITY.md for review.",
       destructive: true,
