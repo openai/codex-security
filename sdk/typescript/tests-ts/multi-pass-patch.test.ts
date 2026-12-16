@@ -55,6 +55,15 @@ async function fixture({ automaticModel = false } = {}) {
     expect(args).toContain('model_reasoning_effort="custom"');
     expect(args).toContain("daybreak=true");
     const solver = session.patchSchema!["title"] === "SolverReport";
+    if (solver) {
+      expect(args).toContain(
+        `sandbox_workspace_write.writable_roots=[${JSON.stringify(dirname(session.directory))}]`,
+      );
+      expect(args).toContain(
+        "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+      );
+      expect(args).toContain("sandbox_workspace_write.exclude_slash_tmp=true");
+    }
     expect(session.threadSource).toBe(
       solver ? "security_remediation" : "security_validation",
     );
@@ -718,7 +727,7 @@ test("a policy stop during the second judgment cannot apply the provisional firs
   expect(saved.output.patch).toContain("+fix 1");
 });
 
-test("reviewers get independent copies and the judge reuses solver checkouts and one baseline across rounds", async () => {
+test("reviewers and judges reconstruct candidates and reuse only the read-only baseline across rounds", async () => {
   const f = await fixture();
   await writeFile(join(f.repository, ".gitignore"), "scratch.tmp\n");
   git(f.repository, "add", ".gitignore");
@@ -775,7 +784,7 @@ test("reviewers get independent copies and the judge reuses solver checkouts and
             const repo = context.candidates[id].repository_root;
             expect(repo).toStartWith(directory + sep);
             const value = await candidate(repo);
-            expect(solved.get(value)).toBe(await identity(repo));
+            expect(solved.get(value)).not.toBe(await identity(repo));
             judged.push(value);
           }
         }

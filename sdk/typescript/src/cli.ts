@@ -12334,6 +12334,13 @@ async function runSkill(
       const args = ["--disable", "plugins"];
       if (validate) args.push("--ephemeral", "--color", "never", "--json");
       const configure = (value: string) => args.push("--config", value);
+      if (patchRole?.role === "solver") {
+        configure(
+          `sandbox_workspace_write.writable_roots=${inlineToml([dirname(directory)])}`,
+        );
+        configure("sandbox_workspace_write.exclude_tmpdir_env_var=true");
+        configure("sandbox_workspace_write.exclude_slash_tmp=true");
+      }
       configure(`model=${quoteTomlString(model)}`);
       configure(`model_reasoning_effort=${quoteTomlString(reasoningEffort)}`);
       for (const [key, value] of Object.entries(options.scanOverrides ?? {}))

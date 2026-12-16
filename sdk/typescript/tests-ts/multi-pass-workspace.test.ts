@@ -1,5 +1,6 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { existsSync } from "node:fs";
+import * as filesystem from "node:fs/promises";
 import {
   mkdir,
   readFile,
@@ -9,7 +10,7 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import {
   CandidateExportError,
   roleWorkspaces,
@@ -158,6 +159,41 @@ test("patch capture ignores solver Git filters and index changes", async () => {
     expect(git(repo, "show", ":target.txt")).toBe("final");
     expect(git(repo, "show", ":new.txt")).toBe("added");
   });
+});
+
+test("patch capture ignores Git metadata rewritten after its index is prepared", async () => {
+  const source = await fixture();
+  const patch = await withCheckout(
+    source,
+    undefined,
+    async (repo, capturePatch) => {
+      await writeFile(join(repo, "target.txt"), "changed\n");
+      await writeFile(join(repo, ".gitattributes"), "*.txt filter=probe\n");
+      const config =
+        (await readFile(join(repo, ".git", "config"), "utf8")) +
+        '\n[filter "probe"]\n\tclean = false\n\trequired = true\n';
+      const original = filesystem.utimes;
+      let rewrites = 0;
+      // Deterministically model a surviving solver writing after capture has
+      // initialized Git and restored its index, just before collecting edits.
+      const rewrite = spyOn(filesystem, "utimes").mockImplementation(
+        async (...args) => {
+          await original(...args);
+          expect(String(args[0])).not.toStartWith(dirname(repo) + sep);
+          await writeFile(join(repo, ".git", "config"), config);
+          rewrites++;
+        },
+      );
+      try {
+        const result = await capturePatch();
+        expect(rewrites).toBe(1);
+        return result;
+      } finally {
+        rewrite.mockRestore();
+      }
+    },
+  );
+  expect(patch).toContain("+changed\n");
 });
 
 test("a solver cannot redirect index updates into the original checkout", async () => {
@@ -333,7 +369,7 @@ test("submodule source is available without Git metadata and cannot be edited or
   );
 });
 
-test("moving a candidate preserves submodule checks and separate copies of identical patches", async () => {
+test("reconstructed candidates preserve submodule checks and separate copies of identical patches", async () => {
   const source = await fixture("sha256", true);
   const dependency = join(source.repository, "dependency");
   await mkdir(dependency);

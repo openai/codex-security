@@ -18,7 +18,7 @@ import {
 import { basename, join, relative } from "node:path";
 import { promisify } from "node:util";
 import { localToolEnvironment } from "../codex-sdk-environment.js";
-import { safeRelativePath, sha256Text } from "../contract-values.js";
+import { safeRelativePath } from "../contract-values.js";
 import { CodexSecurityError } from "../errors.js";
 import { executablePathForSpawn } from "../executable-path.js";
 import { nullIfMissingFile } from "../targets.js";
@@ -39,11 +39,11 @@ export interface WorkspaceSource {
 export interface RetainedWorkspace {
   directory: string;
   snapshots: Record<string, { tree: string; submodules: string }>;
-  ready?: "baseline" | `solver:${string}`;
+  ready?: "baseline";
 }
 
-// A role gets a fresh parent directory. Only its repo can move to a later
-// role, never the solver's notes, prompts or other output files.
+// A role gets a fresh parent directory. Only a read-only judge baseline can
+// move to another role; solver checkouts stay separate from reviewed candidates.
 export function roleWorkspaces(source: WorkspaceSource) {
   const pool: Record<string, RetainedWorkspace> = {};
   return (key: string) => {
@@ -60,7 +60,7 @@ export class CandidateExportError extends CodexSecurityError {}
 const execFile = promisify(execFileCallback);
 
 // Keep the caller's index, hooks, filters and Git configuration out of role checkouts.
-function localGit(source: WorkspaceSource, cwd: string) {
+function localGit(source: WorkspaceSource, cwd: string, metadata?: string) {
   const env = localToolEnvironment(source.environment);
   for (const name of Object.keys(env))
     if (name.toUpperCase().startsWith("GIT_")) delete env[name];
@@ -81,6 +81,7 @@ function localGit(source: WorkspaceSource, cwd: string) {
         "core.hooksPath=/dev/null",
         "-c",
         "core.fsmonitor=false",
+        ...(metadata ? [`--git-dir=${metadata}`, `--work-tree=${cwd}`] : []),
         ...args,
       ],
       {
@@ -284,8 +285,8 @@ async function indexDigest(path: string, signal: AbortSignal) {
   return hash.digest("hex");
 }
 
-// Only completed roles are reusable. A missing or changed checkout can be
-// reconstructed from the exported patch, including on checkpoint resume.
+// Only completed judge baselines are reusable. Rebuild a missing or changed
+// checkout from the pinned source, including on checkpoint resume.
 async function reuse(
   source: WorkspaceSource,
   directory: string,
@@ -325,7 +326,7 @@ async function checkout(
   const saved = join(directory, "base.index");
   let baseIndex: { digest: string; mtime: Date } | undefined;
 
-  async function initializeGit() {
+  async function initializeGit(metadata = join(repo, ".git"), command = git) {
     const origin = localGit(source, source.repository);
     const objects = (
       await origin(
@@ -343,16 +344,16 @@ async function checkout(
         "Git object directory cannot contain a line break.",
       );
     // Borrow immutable Git objects only. Refs, index and working files are private.
-    await git(
-      "--git-dir=.git",
-      "--work-tree=.",
+    await command(
+      `--git-dir=${metadata}`,
+      `--work-tree=${repo}`,
       "init",
       "--quiet",
       "--template=",
       `--object-format=${commit.length === 40 ? "sha1" : "sha256"}`,
     );
     await writeFile(
-      join(repo, ".git/objects/info/alternates"),
+      join(metadata, "objects/info/alternates"),
       alternates.join("\n") + "\n",
     );
   }
@@ -428,29 +429,27 @@ async function checkout(
     await submodules.verify();
     if (!baseIndex || !(await lstat(saved)).isFile())
       throw new CodexSecurityError("Missing base index.");
-    // The solver can change local filters and redirect the index. Discard
-    // its entire Git directory before running any Git command in this checkout.
-    await rm(join(repo, ".git"), { recursive: true });
-    await initializeGit();
-    await copyFile(saved, index);
-    if ((await indexDigest(index, source.signal)) !== baseIndex.digest)
-      throw new CodexSecurityError("Base index changed.");
-    // A newer index timestamp can hide same-size edits made in the same
-    // filesystem clock tick as checkout. Preserve Git's racy-file detection.
-    await utimes(index, baseIndex.mtime, baseIndex.mtime);
-    await git("update-ref", "--no-deref", "HEAD", commit);
-    await git("add", "--all", "--", ".");
-    const result = await diff(git, commit);
-    validatePatch(result);
-    if (result && source.retained) {
-      await git("clean", "-ffdx", "--quiet");
-      source.retained.snapshots[directory] = {
-        tree: (await git("write-tree")).trim(),
-        submodules: submodules.original,
-      };
-      source.retained.ready = `solver:${sha256Text(result)}`;
+    // Surviving solver processes can still write their checkout. Keep every
+    // host-side Git write outside that role's sandbox-writable directory.
+    const captureDirectory = await mkdtemp(join(source.root, "capture-"));
+    const metadata = join(captureDirectory, "git");
+    const capture = localGit(source, repo, metadata);
+    const captureIndex = join(metadata, "index");
+    try {
+      await initializeGit(metadata, capture);
+      await copyFile(saved, captureIndex);
+      if ((await indexDigest(captureIndex, source.signal)) !== baseIndex.digest)
+        throw new CodexSecurityError("Base index changed.");
+      // Preserve Git's racy-file detection for same-size edits in the same tick.
+      await utimes(captureIndex, baseIndex.mtime, baseIndex.mtime);
+      await capture("update-ref", "--no-deref", "HEAD", commit);
+      await capture("add", "--all", "--", ".");
+      const result = await diff(capture, commit);
+      validatePatch(result);
+      return result;
+    } finally {
+      await rm(captureDirectory, { recursive: true, force: true });
     }
-    return result;
   }
   return {
     repo,
@@ -529,12 +528,9 @@ export async function withJudge<T>(
     const entries: Record<string, JudgeWorkspace> = {};
     for (const [id, patch] of Object.entries(patches)) {
       const name = `patch-${id}`;
-      const workspace = await reuse(
-        source,
-        join(directory, name),
-        patch,
-        `solver:${sha256Text(patch)}`,
-      );
+      // Reconstruct candidates from their exported patch. A solver's writable
+      // checkout must never become a judge's trusted Git repository.
+      const workspace = await checkout(source, join(directory, name), patch);
       checks.push(workspace.verify);
       // A read-only judge can inspect a commit but cannot lock the index for write-tree.
       const ref = (
