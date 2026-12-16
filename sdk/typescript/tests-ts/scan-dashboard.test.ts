@@ -1008,6 +1008,19 @@ test("component cost rows identify partial amounts on narrow terminals", () => {
   expect(rows.find((row) => row.includes("Frontend"))).not.toContain("partial");
 });
 
+test.each(["💰", "e\u0301"])(
+  "budget backspace removes the entire grapheme %s",
+  async (suffix) => {
+    using t = terminal({ maxCostUsd: 20 }, 32, 10);
+    const response = t.dashboard.requestBudgetIncrease(budgetRequest());
+    t.send("30" + suffix);
+    t.send("\u007f");
+    expect(t.frame()).toContain("USD: 30_");
+    t.send("\r");
+    expect(await response).toBe(30);
+  },
+);
+
 test("keeps the budget value and cursor visible at 32 columns", async () => {
   using t = terminal({ maxCostUsd: 20 }, 32, 10);
   const response = t.dashboard.requestBudgetIncrease(budgetRequest());

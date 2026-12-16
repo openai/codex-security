@@ -342,7 +342,10 @@ export class ScanDashboard {
           else
             budget.error = `Enter a finite total above ${formatUsd(minimum)}.`;
         } else if (key === "\u007F" || key === "\b") {
-          budget.input = budget.input.slice(0, -1);
+          const last = graphemes
+            .segment(budget.input)
+            .containing(budget.input.length - 1);
+          budget.input = budget.input.slice(0, last?.index ?? 0);
         } else if (key === "\u0015") {
           budget.input = "";
         } else if (!key.startsWith("\u001B") && key >= " ") {
