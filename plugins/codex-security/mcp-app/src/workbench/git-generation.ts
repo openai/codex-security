@@ -34,6 +34,7 @@ function canonical(path: string): string {
 export function repositoryTools(
   roots: Set<string>,
   allowConfiguredScript: boolean,
+  systemOnly = false,
 ) {
   const external = protectedHostPathResolver(process.cwd(), [...roots]);
   const stat = process.platform === "linux" ? "/usr/bin/stat" : undefined;
@@ -53,6 +54,17 @@ export function repositoryTools(
           )
       : [configured];
   for (const candidate of candidates) {
+    if (
+      systemOnly &&
+      (windows
+        ? !process.env.ProgramFiles ||
+          relative(
+            join(process.env.ProgramFiles, "Git", "cmd", "git.exe"),
+            candidate,
+          ) !== ""
+        : candidate !== "/usr/bin/git" && candidate !== "/bin/git")
+    )
+      continue;
     if (
       !candidate ||
       !isAbsolute(candidate) ||

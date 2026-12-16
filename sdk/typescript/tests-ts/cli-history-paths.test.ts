@@ -4,7 +4,9 @@ import {
   mkdir,
   readFile,
   realpath,
+  rename,
   symlink,
+  unlink,
   writeFile,
 } from "node:fs/promises";
 import { join } from "node:path";
@@ -70,6 +72,68 @@ test.skipIf(process.platform === "win32")(
     expect(JSON.parse(scoped.stdout).scans).toMatchObject([
       { scanId: "canonical" },
     ]);
+  },
+);
+
+test.skipIf(process.platform !== "linux")(
+  "Node reads findings through a state alias without confusing raw bytes with U+FFFD or following it into the checkout",
+  async () => {
+    await using dir = await scopedTemporaryDirectory("history-alias-");
+    const root = await realpath(dir.path);
+    const repository = join(root, "repository");
+    const alias = join(root, "alias");
+    await mkdir(repository);
+    await symlink(repository, alias);
+    const state = join(root, "state");
+    seedAliasFindings(state, repository, alias);
+    const raw = (parent: string) =>
+      Buffer.concat([Buffer.from(parent + "/"), Buffer.from([0xff])]);
+    const outside = raw(root);
+    const inside = raw(repository);
+    const link = join(root, "history");
+    const sibling = join(root, "\ufffd");
+    await mkdir(sibling);
+    await rename(state, outside);
+    await symlink(outside, link);
+    const history = await bundledHistory(repository, link);
+    const result = await history("findings", "list");
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout).findings).toMatchObject([
+      { occurrenceId: "canonical" },
+    ]);
+    expect(existsSync(join(sibling, "workbench.sqlite3"))).toBe(false);
+    await mkdir(inside);
+    await unlink(link);
+    await symlink(inside, link);
+    const blocked = await history("findings", "list");
+    expect(blocked.status).toBe(2);
+    expect(blocked.stderr).toContain("outside the protected scan root");
+    expect(existsSync(join(link, "workbench.sqlite3"))).toBe(false);
+
+    // A caller in a subdirectory can still see history for its enclosing
+    // Git checkout. Reject that checkout's database before opening SQLite.
+    initGitFixture(repository, { "src/file.ts": "export {};" });
+    await rename(outside, inside);
+    const nested = await bundledHistory(
+      join(repository, "src"),
+      link,
+      "/usr/bin",
+    );
+    const fromChild = await nested("findings", "list");
+    expect(fromChild.status, fromChild.stderr).toBe(2);
+    expect(fromChild.stderr).toContain("outside the protected scan root");
+    const byId = await nested("scans", "show", "canonical");
+    expect(byId.status, byId.stderr).toBe(2);
+    expect(byId.stderr).toContain("outside the protected scan root");
+    const decision = await nested(
+      "findings",
+      "false-positive",
+      "canonical",
+      "--reason",
+      "Unreachable code",
+    );
+    expect(decision.status, decision.stderr).toBe(2);
+    expect(decision.stderr).toContain("outside the protected scan root");
   },
 );
 

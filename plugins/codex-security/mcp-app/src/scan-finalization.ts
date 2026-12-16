@@ -712,7 +712,7 @@ export function publishScanModel(
 }
 
 export async function writePreparedScanFinalization(
-  prepared: PreparedScanFinalization,
+  prepared: PreparedScanFinalization & { beforeSeal?: (bytes: Buffer) => void },
   sourceRoot?: string,
   projectionWarnings?: string[],
 ): Promise<void> {
@@ -787,7 +787,9 @@ export async function writePreparedScanFinalization(
     if (!prepared.wasSealed) {
       // Publish the manifest last. A failure after this point must never
       // restart the operation or overwrite a committed seal.
-      reader.publishFile(manifestFile, canonicalManifestBytes(manifest));
+      const bytes = canonicalManifestBytes(manifest);
+      prepared.beforeSeal?.(bytes);
+      reader.publishFile(manifestFile, bytes);
       const seal = new Map(
         scan.artifacts.map(({ path, sha256 }) => [path, sha256]),
       );

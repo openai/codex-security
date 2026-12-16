@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { mkdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -365,3 +367,77 @@ test(
     );
   },
 );
+
+for (const changed of ["fixture.py", "new.txt", "a.txt"]) {
+  test(
+    "SDK registration rejects changes to " +
+      changed +
+      " during its final digest",
+    linux,
+    async (t) => {
+      const {
+        targetPath: repository,
+        scanRoot,
+        state,
+        command,
+        openDatabase,
+      } = await createRepositoryHistory(t);
+      await command("database-info", {});
+      const scanDir = join(scanRoot, "fresh");
+      await mkdir(scanDir, { recursive: true, mode: 0o700 });
+      const untracked = join(repository, "log.txt");
+      await writeFile(join(repository, "a.txt"), "original");
+      await writeFile(untracked, "log");
+      const { readSync } = fs;
+      let reads = 0;
+      t.mock.method(
+        fs,
+        "readSync",
+        (
+          fd: number,
+          buffer: Buffer,
+          offset: number,
+          length: number,
+          position: number | null,
+        ) => {
+          const count = readSync(fd, buffer, offset, length, position);
+          // The second inspection runs after the writer wait. Modify another
+          // file while hashing the untracked file, leaving HEAD unchanged.
+          if (
+            count &&
+            fs.readlinkSync("/proc/self/fd/" + fd) === untracked &&
+            ++reads === 2
+          )
+            fs.writeFileSync(join(repository, changed), "changed");
+          return count;
+        },
+      );
+      syncBuiltinESMExports();
+      t.after(() => {
+        t.mock.restoreAll();
+        syncBuiltinESMExports();
+      });
+      await assert.rejects(
+        registerCliScan(join(state, "workbench.sqlite3"), {
+          repository,
+          scanDir,
+          registration: JSON.stringify({
+            surface: "sdk",
+            recipe: {
+              repository,
+              mode: "standard",
+              config: {},
+              target: { kind: "repository", paths: [] },
+            },
+          }),
+        }),
+        /changed while the scan was starting|Could not snapshot/,
+      );
+      assert.equal(reads, 2);
+      assert.equal(
+        openDatabase().prepare("SELECT 1 FROM scans").get(),
+        undefined,
+      );
+    },
+  );
+}

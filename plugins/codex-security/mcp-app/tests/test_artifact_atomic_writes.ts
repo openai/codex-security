@@ -156,7 +156,12 @@ for (const kind of ["directory", "symlink"]) {
   );
 }
 
-for (const race of ["created", "unsupported", "changed manifest"]) {
+for (const race of [
+  "created",
+  "unsupported",
+  "unsupported pinned",
+  "changed manifest",
+]) {
   test(
     `exclusive findings export handles ${race} without replacing files or losing the manifest pin`,
     { skip: process.platform !== "linux" },
@@ -171,7 +176,7 @@ for (const race of ["created", "unsupported", "changed manifest"]) {
       const output = join(root, "export");
       const manifest = join(scanDir, "scan-manifest.json");
       const expectedManifestDigest =
-        race === "changed manifest"
+        race === "changed manifest" || race === "unsupported pinned"
           ? "sha256:" + hash("sha256", await readFile(manifest))
           : undefined;
       const link = fs.link;
@@ -199,13 +204,13 @@ for (const race of ["created", "unsupported", "changed manifest"]) {
       if (race === "created") {
         await assert.rejects(operation, /already exists/);
         assert.equal(await readFile(output, "utf8"), "another export");
-      } else if (race === "unsupported") {
+      } else if (race.startsWith("unsupported")) {
         await operation;
         assert.deepEqual(
           await readFile(output),
           await readFile(join(scanDir, "findings.json")),
         );
-      } else await assert.rejects(operation, /Choose another output directory/);
+      } else await assert.rejects(operation, /saved scan manifest changed/);
       assert.equal(publish.mock.callCount(), 1);
       assert.deepEqual(
         (await readdir(root)).sort(),

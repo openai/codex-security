@@ -800,10 +800,13 @@ async function hostedDraftTool(
         },
       });
     },
-    draft(threadId?: string) {
+    draft(threadId?: string, parentThreadId?: string) {
       return client.callTool({
         name: "record_codex_security_scan_draft",
-        _meta: { "openai/threadId": threadId },
+        _meta: {
+          "openai/threadId": threadId,
+          "x-codex-turn-metadata": { parent_thread_id: parentThreadId },
+        },
         arguments: {
           scanId,
           findings: [],
@@ -850,6 +853,9 @@ test.each([false, true])(
           }
           await using tool = await hostedDraftTool(request);
           if (!prebound) {
+            expect(await tool.draft("subagent", owner)).toMatchObject({
+              isError: true,
+            });
             expect(await tool.read("reader-thread")).toMatchObject({
               isError: true,
               content: [
@@ -867,7 +873,10 @@ test.each([false, true])(
             expect(await tool.draft("other-thread")).toMatchObject({
               isError: true,
             });
-          const saved = await tool.draft(owner);
+          const saved = await tool.draft(
+            owner,
+            prebound ? "supervisor" : undefined,
+          );
           expect(saved, JSON.stringify(saved)).toMatchObject({
             structuredContent: { status: "draft_written" },
           });
@@ -981,11 +990,32 @@ test("a path only present on disk cannot enter the frozen scope", async () => {
   });
 });
 
-test.each([false, true])(
-  "a tracked edit at unchanged HEAD fails hosted execution (diff=%s)",
-  async (diff) => {
+test("hosted scans preserve a worktree prepared before execution", async () => {
+  const input = await fixture();
+  await appendFile(join(input.repository, "yarn.lock"), "# setup\n");
+  const result = await runHostedScan(input, { executor: draftExecutor() });
+  expect(result.status, JSON.stringify(result)).toBe("completed");
+  const manifest = await readJson(
+    join(result.outputDirectory, "scan-manifest.json"),
+  );
+  expect(manifest).toMatchObject({
+    scan: {
+      target: {
+        kind: "git_worktree",
+        revision: input.revision,
+        snapshotDigest: expect.any(String),
+      },
+    },
+  });
+});
+
+test.each(["clean", "prepared", "diff"])(
+  "a tracked edit at unchanged HEAD fails hosted execution (%s)",
+  async (checkout) => {
     const input = await fixture();
-    if (diff) {
+    if (checkout === "prepared")
+      await appendFile(join(input.repository, "service-a/index.ts"), "setup");
+    if (checkout === "diff") {
       delete input.scope;
       input.baseRevision = input.revision;
       git(input.repository, "commit", "--allow-empty", "-qm", "next");

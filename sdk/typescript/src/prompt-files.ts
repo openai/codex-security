@@ -1,6 +1,12 @@
 import { isUtf8 } from "node:buffer";
 import { constants, type BigIntStats } from "node:fs";
-import { lstat, open, readlink, realpath } from "node:fs/promises";
+import {
+  lstat,
+  open,
+  readlink,
+  realpath,
+  type FileHandle,
+} from "node:fs/promises";
 import {
   basename,
   dirname,
@@ -136,6 +142,21 @@ export async function readRegularInputFileBytes(
   repository: string | DocumentRootSource,
   metadata?: Pick<BigIntStats, "isFile" | "dev" | "ino">,
 ): Promise<Buffer> {
+  return withRegularInputFile(
+    path,
+    repository,
+    (file) => file.readFile(),
+    metadata,
+  );
+}
+
+// Keep the same checked handle for random-access readers such as ZIP parsers.
+export async function withRegularInputFile<T>(
+  path: string,
+  repository: string | DocumentRootSource,
+  read: (file: FileHandle) => Promise<T>,
+  metadata?: Pick<BigIntStats, "isFile" | "dev" | "ino">,
+): Promise<T> {
   const selected = metadata ?? (await lstat(path, { bigint: true }));
   if (!selected.isFile()) {
     throw new CodexSecurityError("Input files must be regular files.");
@@ -156,10 +177,11 @@ export async function readRegularInputFileBytes(
         )
       : roots,
   );
-  return readCheckedFileBytes(
+  return withCheckedFile(
     canonical,
     selected,
     "Input files must remain regular files.",
+    read,
   );
 }
 
@@ -170,6 +192,22 @@ export async function readCheckedFileBytes(
   mismatchMessage: string,
   signal?: AbortSignal,
 ): Promise<Buffer> {
+  return withCheckedFile(
+    path,
+    metadata,
+    mismatchMessage,
+    (file) => file.readFile({ signal }),
+    signal,
+  );
+}
+
+async function withCheckedFile<T>(
+  path: string,
+  metadata: Pick<BigIntStats, "dev" | "ino">,
+  mismatchMessage: string,
+  read: (file: FileHandle) => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
   const file = await open(
     path,
     constants.O_RDONLY |
@@ -189,7 +227,7 @@ export async function readCheckedFileBytes(
     ) {
       throw new CodexSecurityError(mismatchMessage);
     }
-    return await file.readFile({ signal });
+    return await read(file);
   } finally {
     await file.close();
   }

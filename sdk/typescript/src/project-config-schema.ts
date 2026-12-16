@@ -53,7 +53,34 @@ export const dependencyAnalyzersSchema = z
   )
   .meta({ minProperties: 1 });
 
-export const ProjectConfigInputSchema = z.strictObject({
+const validationSettingsSchema = z
+  .strictObject({
+    scope: dependencyScopeSchema,
+    analyzers: dependencyAnalyzersSchema
+      .optional()
+      .describe(
+        "Omit to enable all analyzers. An explicit map enables only the named analyzers. Stacks runs only when given input.",
+      ),
+    evidence_sources: z
+      .array(
+        z.strictObject({
+          server: nonempty.describe("Server name in codex.mcp_servers."),
+          instructions: z
+            .string()
+            .regex(/\S/u)
+            .describe(
+              "When to use this server and what evidence its tools can provide.",
+            ),
+        }),
+      )
+      .optional()
+      .describe(
+        "MCP servers the investigator can query during a reviewed dependency check.",
+      ),
+  })
+  .optional();
+
+const projectConfig = z.strictObject({
   $schema: nonempty
     .optional()
     .describe(
@@ -102,32 +129,14 @@ export const ProjectConfigInputSchema = z.strictObject({
         ),
     })
     .optional(),
-  exploitability: z
-    .strictObject({
-      scope: dependencyScopeSchema,
-      analyzers: dependencyAnalyzersSchema
-        .optional()
-        .describe(
-          "Omit to enable all analyzers. An explicit map enables only the named analyzers. Stacks runs only when given input.",
-        ),
-      evidence_sources: z
-        .array(
-          z.strictObject({
-            server: nonempty.describe("Server name in codex.mcp_servers."),
-            instructions: z
-              .string()
-              .regex(/\S/u)
-              .describe(
-                "When to use this server and what evidence its tools can provide.",
-              ),
-          }),
-        )
-        .optional()
-        .describe(
-          "MCP servers the investigator can query during a reviewed dependency check.",
-        ),
-    })
-    .optional(),
+  validation: validationSettingsSchema.describe(
+    "Scope, analyzers and evidence sources for cs validate.",
+  ),
+  exploitability: validationSettingsSchema.meta({
+    deprecated: true,
+    description:
+      "Deprecated alias for validation. Specify only one of the two keys.",
+  }),
   codex: z
     .object({
       model: nonempty.optional(),
@@ -161,6 +170,22 @@ export const ProjectConfigInputSchema = z.strictObject({
     })
     .optional(),
 });
+
+export const validationConfigConflict =
+  "Combine validation and exploitability settings under validation.";
+
+export const ProjectConfigInputSchema = projectConfig
+  .refine(
+    (input) =>
+      input.validation === undefined || input.exploitability === undefined,
+    validationConfigConflict,
+  )
+  .meta({
+    not: {
+      properties: { validation: true, exploitability: true },
+      required: ["validation", "exploitability"],
+    },
+  });
 
 export type ProjectConfigInput = z.infer<typeof ProjectConfigInputSchema>;
 export type ProjectScope = z.infer<typeof ProjectScopeSchema>;
