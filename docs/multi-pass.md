@@ -36,9 +36,8 @@ checkout filters. If a later patch touches an earlier fix, the CLI rechecks
 it on the final tree with `verify-fix`. An inconclusive or failed check
 leaves the edits for review and stops publication.
 
-To run the roles with your own executor, use
-[`cs patch --host`](../sdk/typescript/docs/hosted-remediation.md#hosted-multi-pass-patching)
-with `"mode": "multi-pass"` in the JSON request.
+Use your own executor with
+[`cs patch --host`](../sdk/typescript/docs/hosted-remediation.md#hosted-multi-pass-patching).
 
 See [patch options](../sdk/typescript/docs/cli.md#choose-a-patch-mode) to
 change the candidate count or round limit.
