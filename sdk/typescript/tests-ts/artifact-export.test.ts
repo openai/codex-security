@@ -238,6 +238,30 @@ describe("offline artifact export", () => {
     }
   });
 
+  test("preserves the abort reason during artifact streaming", async () => {
+    const pluginRoot = await fixtures.temporaryDirectory();
+    await mkdir(join(pluginRoot, "scripts"));
+    await writeFile(
+      join(pluginRoot, "scripts", "finalize_scan_contract.py"),
+      'import time\nprint("ready", flush=True)\ntime.sleep(5)\n',
+    );
+    const controller = new AbortController();
+    const reason = new Error("stop export");
+    await expect(
+      runArtifactHelper([], {
+        pluginRoot,
+        pythonPath: PYTHON,
+        signal: controller.signal,
+        output: {
+          write() {
+            controller.abort(reason);
+            return true;
+          },
+        },
+      }),
+    ).rejects.toBe(reason);
+  });
+
   test.each([0, 1])(
     "preserves split UTF-8 diagnostics at exit %i",
     async (exitCode) => {

@@ -203,6 +203,7 @@ export async function runArtifactHelper(
   } catch (error) {
     invocation.stdout.destroy();
     invocation.kill();
+    options.signal?.throwIfAborted();
     throw error;
   }
   if (status !== 0) {
