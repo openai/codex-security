@@ -1,15 +1,14 @@
-<!-- release-version: 0.13.0 -->
+<!-- release-version: 0.14.0 -->
 
 <!-- release-section: highlights:start -->
 
 ## Highlights
 
-**Daybreak Blue is now the default when available.** With bundled Codex and the built-in OpenAI provider, Codex Security 0.13.0 automatically selects Daybreak Blue when your model and credentials support it. Standard is the fallback when available. You can still [choose a program explicitly](https://github.com/openai/codex-security/blob/npm-v0.13.0/sdk/typescript/docs/cli.md#select-a-cyber-access-program).
+Use [`cs validate`](https://github.com/openai/codex-security/blob/npm-v0.14.0/sdk/typescript/docs/validation.md#quickstart) to check a finding, a CVE, or a package against your code. Run `cs validate findings.json` to check the findings together and get a verdict for each one. Use `cs validate CVE-2019-10744` to trace an advisory to callers in your code.
 
-- **Dependency investigations (experimental).** Can your application reach vulnerable code in a dependency? [Investigate a CVE or package](https://github.com/openai/codex-security/blob/npm-v0.13.0/sdk/typescript/docs/dependency-exploitability.md#quickstart) with `cs exploitability check` after setting `CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1`. Trace calls from your code to the affected function and add runtime stack captures to see which workloads made those calls. The report brings together the verdict, supporting evidence and open questions for each vulnerability.
-- **Container migration (experimental).** Test a replacement image before switching. [Compare two images](https://github.com/openai/codex-security/blob/npm-v0.13.0/sdk/typescript/docs/cli.md#experimental-container-migration) in a disposable Linux Docker environment to check startup, verify that data survives replacement and confirm the service runs with the expected non-root user and group. Run `codex-security optimize-container --experimental --skill` to get started.
-
-This release also fixes issues with scan recovery, cost estimates, patch verification and GitHub Actions. Scan summaries now show deferred reviews when available. Findings must cite a location in scope, and diff scans must cite a changed file.
+- **Compare saved scans without a model call.** [`cs scans compare --skip-model`](https://github.com/openai/codex-security/blob/npm-v0.14.0/sdk/typescript/docs/cli.md#matching-saved-scans) uses finding IDs and saved matches. If an ID changed and there’s no saved match, the same issue can appear as both new and no longer observed.
+- **Resume interrupted scans.** After a temporary DNS or socket failure, eligible Standard scans keep their saved session and show the resume command. During a Deep Scan, the Codex plugin now shows the scan ID as soon as the host provides it.
+- **Keep hosted drafts with their parent.** A subagent that calls the draft tool first can no longer claim the parent’s unassigned scan when the host forwards the parent thread ID. A subagent can still write to a scan explicitly assigned to it.
 
 <!-- release-section: highlights:end -->
 
@@ -17,21 +16,10 @@ This release also fixes issues with scan recovery, cost estimates, patch verific
 
 ## Upgrade notes
 
-- **Cyber access programs.** To keep using Standard, pass `--cyber-access-program standard` to `scan` or `scan-components`. For `bulk-scan`, set `scan.cyber_access_program` to `standard`. In the SDK, set `cyberAccessProgram` to `"standard"`. If catalog metadata is missing, automatic selection warns and requests Standard. If only Red is available, the scan stops before inference.
-- **Patch model.** With the built-in OpenAI provider, the CLI now prefers `gpt-6.2-astra` for compatible patch tasks. Discovery and validation keep their usual models. Use `--model` to [pin a model](https://github.com/openai/codex-security/blob/npm-v0.13.0/sdk/typescript/docs/cli.md#choose-a-patch-model).
-- **Working-tree scans.** `--working-tree` now includes untracked nested Git repositories. Use `--exclude-path` to omit directories. Keep scan state and output outside enclosing Git worktrees.
-- **GitHub Actions and SARIF.** Install [runner tools](https://github.com/openai/codex-security/blob/npm-v0.13.0/github-action/README.md#runtime) outside the checkout. Read scan IDs from `runs[].properties.codexSecurityScanId` so workflows can set their own upload category. Fall back to `runs[].automationDetails.id` for older, unmodified exports.
-- **Experimental dependency investigations.** Finish or export existing investigations with the CLI that created them. Start new investigations with a fresh `--state` path. Update [version 4 report readers](https://github.com/openai/codex-security/blob/npm-v0.13.0/sdk/typescript/docs/dependency-exploitability.md#find-results-in-json) and [hosted integrations](https://github.com/openai/codex-security/blob/npm-v0.13.0/sdk/typescript/docs/dependency-exploitability.md#integrate-with-a-hosted-agent-platform) as described below.
-
-<details>
-<summary>Dependency report and hosted integration changes</summary>
-
-- Replace `analyses[].coverage.observations[].assessmentId` lookups with `analyses[].coverage.observations.ids[]`. Match each ID to `observationId` on a finding or coverage disposition.
-- When `audit.usage.cache_write_input_tokens_reported` is `false`, treat `cache_write_input_tokens` as a lower bound.
-- Pass a CVE ID to `run init <subject>` or supply a package such as `npm:sample-codec` with `--vuln-description`. Remove `cve` and `hypothesis` from JSON input.
-- Read `report` from `run draft` and `run finalize` JSON responses. These no longer include `attributions`. Use the `receiptId` from `run record-evidence` with `run read-evidence` to retrieve evidence.
-- For `--progress-events`, consume `stage`, `reviewed`, `report_ready` and `finished`. The CLI no longer emits `activity_started` or `activity_finished`.
-
-</details>
+- **Local validation output.** In a Git checkout with a commit, `cs validate findings.json` now prints a summary by default. If you saved the full text from stdout, use `--format md`. For automation, use `--format json` and read [`vulnerabilities[]`](https://github.com/openai/codex-security/blob/npm-v0.14.0/sdk/typescript/docs/validation.md#automate-checks). Prefix literal input with `text:` if it looks like a CVE ID or file path.
+- **Dependency checks.** When migrating from `cs exploitability check`, pass a CVE directly to `cs validate`. For a package, use `cs validate --package npm:lodash`. Without `--package`, the CLI reads a package name as a claim about your code. For an unpublished issue, replace `--vuln-description` with a quoted argument after the package, as in `cs validate --package npm:example-parser "In 1.x, decode may read past the input"`.
+- **Agent-managed investigations.** Replace `cs exploitability run` with [`cs validate session`](https://github.com/openai/codex-security/blob/npm-v0.14.0/sdk/typescript/docs/dependency-exploitability.md#connect-your-agent). Session commands still require `CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1` and keep `--vuln-description` for `session init`. The old `cs exploitability` commands still work with a deprecation warning.
+- **SARIF imports.** A rules-only run with no `results` field now fails the entire import. Check that the scanner finished successfully and emit `"results": []` for a run with no findings. Reports with `"runs": []` and the [supported empty `endorctl` export](https://github.com/openai/codex-security/blob/npm-v0.14.0/sdk/typescript/docs/cli.md#results-and-exit-codes) remain valid.
+- **Hosted Standard scans.** [Forward the executor’s thread ID](https://github.com/openai/codex-security/blob/npm-v0.14.0/sdk/typescript/docs/hosted-scans.md#wire-contract) in `_meta["openai/threadId"]` and preserve `_meta["x-codex-turn-metadata"].parent_thread_id` on subagent calls. Have the parent save the final draft for its scan.
 
 <!-- release-section: upgrades:end -->
