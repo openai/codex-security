@@ -535,26 +535,26 @@ def interrupted_budget_stop(authored_budget_scan: tuple[Path, Path, str]) -> tup
     return state_dir, scan_dir, scan_id
 
 
-def test_budget_exhaustion_recovers_only_the_prepared_seal_after_process_exit(
-    authored_budget_scan, tmp_path: Path
-) -> None:
-    state_dir, scan_dir, scan_id = authored_budget_scan
-    expected = tmp_path / "prepared-seal.json"
-    # Exit the actual workbench process at its final canonical output write.
-    hook = dedent(
+def interrupt_budget_stop(state_dir: Path, scan_id: str, before: str) -> None:
+    # Exit the workbench process at a specific publication boundary.
+    code = dedent(
         """
-        import json
         import os
+        import sys
         import finalize_scan_contract as writer
         import workbench_db
 
+        before = sys.argv.pop()
         publish = writer.write_scan_local_bytes
         def interrupt(scan_dir, path, data, **options):
-            if path == "scan-manifest.json" and writer.manifest_is_sealed(json.loads(data)["scan"]):
-                (scan_dir.parent / "prepared-seal.json").write_bytes(data)
+            if path == before:
+                if path == "scan-manifest.json":
+                    (scan_dir.parent / "prepared-seal.json").write_bytes(data)
                 os._exit(91)
             return publish(scan_dir, path, data, **options)
         writer.write_scan_local_bytes = interrupt
+        if before == "receipt":
+            workbench_db.saved_results.record_budget_stop = lambda *args, **kwargs: os._exit(91)
         workbench_db.main()
         """
     )
@@ -562,7 +562,7 @@ def test_budget_exhaustion_recovers_only_the_prepared_seal_after_process_exit(
         [
             sys.executable,
             "-c",
-            hook,
+            code,
             "complete-budget-exhausted-scan",
             "--scan-id",
             scan_id,
@@ -570,16 +570,73 @@ def test_budget_exhaustion_recovers_only_the_prepared_seal_after_process_exit(
             json.dumps(BUDGET_COST),
             "--message",
             BUDGET_WARNING,
+            before,
         ],
         cwd=SCRIPT.parent,
         env={**os.environ, "CODEX_SECURITY_STATE_DIR": str(state_dir)},
         capture_output=True,
     )
     assert interrupted.returncode == 91, interrupted.stderr
+
+
+def test_budget_stop_keeps_partial_draft_until_receipt_is_saved(authored_budget_scan):
+    state, directory, scan_id = authored_budget_scan
+    manifest = directory / "scan-manifest.json"
+    draft = json.loads(manifest.read_bytes())
+    draft["scan"]["complete"] = False
+    manifest.write_text(json.dumps(draft))
+    original = {p: p.read_bytes() for p in directory.glob("*.json")}
+
+    interrupt_budget_stop(state, scan_id, before="receipt")
+
+    assert {p: p.read_bytes() for p in directory.glob("*.json")} == original
+    reject("draft is incomplete", scan_command, state, "complete-scan", scan_id)
+    assert complete_budget_scan(state, scan_id)["scan"]["progress"]["status"] == "failed"
+
+
+@pytest.mark.parametrize("authored", [True, False])
+def test_budget_stop_replays_from_checkpoint_before_first_output(tmp_path, authored):
+    state, target, directory, scan_id, _ = budget_scan_fixture(tmp_path)
+    if authored:
+        write_completed_contract(
+            directory, scan_id, target, relative_path="app.py", coverage_mode="deep_repository"
+        )
+    interrupt_budget_stop(state, scan_id, before="findings.json")
+
+    findings = directory / "findings.json"
+    if authored:
+        for path in (findings, directory / "coverage.json"):
+            original = path.read_bytes()
+            path.write_bytes(original + b"\n")
+            reject(f"{path.name} changed", scan_command, state, "complete-scan", scan_id)
+            assert path.read_bytes() == original + b"\n"
+            path.write_bytes(original)
+    else:
+        assert not findings.exists()
+    stopped = scan_command(state, "complete-scan", scan_id)["scan"]
+    assert stopped["progress"]["status"] == "failed"
+    assert stopped["cost"] == BUDGET_COST
+    assert stopped["findingCount"] == int(authored)
+    assert BUDGET_WARNING in stopped["warnings"]
+
+
+@pytest.mark.parametrize("legacy_receipt", [False, True])
+def test_budget_exhaustion_recovers_only_the_prepared_seal_after_process_exit(
+    authored_budget_scan, tmp_path: Path, legacy_receipt: bool
+) -> None:
+    state_dir, scan_dir, scan_id = authored_budget_scan
+    expected = tmp_path / "prepared-seal.json"
+    interrupt_budget_stop(state_dir, scan_id, before="scan-manifest.json")
     manifest = scan_dir / "scan-manifest.json"
     draft = manifest.read_bytes()
     assert not json.loads(draft)["scan"].get("artifacts")
     assert json.loads(expected.read_bytes())["scan"]["artifacts"]
+    if legacy_receipt:
+        receipt = state_dir / "completion-locks" / f"{scan_id}.budget-stop.json"
+        intent = json.loads(receipt.read_bytes())
+        intent["draftDigest"] = intent.pop("original")["scan-manifest.json"]
+        del intent["findingsEnvelope"]
+        receipt.write_text(json.dumps(intent))
 
     staged = scan_dir / "drafts" / f"{uuid.uuid4()}.json"
     staged.parent.mkdir(exist_ok=True)
@@ -589,7 +646,7 @@ def test_budget_exhaustion_recovers_only_the_prepared_seal_after_process_exit(
             {
                 "manifest": draft_manifest,
                 "findings": json.loads((scan_dir / "findings.json").read_bytes()),
-                "reviewState": draft_manifest["scan"]["reviewState"],
+                "reviewState": {"surfaces": [], "explicitExclusions": [], "deferred": []},
             }
         )
     )
@@ -606,7 +663,7 @@ def test_budget_exhaustion_recovers_only_the_prepared_seal_after_process_exit(
     assert "already stopped" in limit_change["stderr"]
 
     substituted = json.loads(draft)
-    substituted["scan"]["scope"]["limitations"].append("Substituted draft")
+    substituted["scan"]["scope"]["limitations"] = ["Substituted draft"]
     changed = json.dumps(substituted).encode()
     manifest.write_bytes(changed)
     reject("manifest changed", complete_budget_scan, state_dir, scan_id)
@@ -614,7 +671,7 @@ def test_budget_exhaustion_recovers_only_the_prepared_seal_after_process_exit(
     assert get_scan(state_dir, scan_id)["scan"]["progress"]["status"] == "running"
 
     manifest.write_bytes(draft)
-    assert scan_command(state_dir, "get-cli-scan-resume", scan_id)["scanId"] == scan_id
+    assert scan_command(state_dir, "get-cli-scan-resume", scan_id)["pendingBudgetStop"] is True
     result = complete_budget_scan(state_dir, scan_id)["scan"]
     assert result["progress"]["status"] == "failed"
     assert result["findingCount"] == 1
@@ -638,7 +695,7 @@ def test_budget_exhaustion_recovers_after_terminal_database_error(
     elif retry == "complete-scan":
         scan_command(state_dir, retry, scan_id, "--thread-id", "sdk-thread", "--turn-id", "retry")
     else:
-        assert scan_command(state_dir, "get-cli-scan-resume", scan_id)["scanId"] == scan_id
+        assert scan_command(state_dir, "get-cli-scan-resume", scan_id)["pendingBudgetStop"] is True
         # A retry can see less usage. The prepared stop owns the measurement and warning.
         complete_budget_scan(
             state_dir, scan_id, {**BUDGET_COST, "estimatedUsd": 0.001}, warning="Retry"

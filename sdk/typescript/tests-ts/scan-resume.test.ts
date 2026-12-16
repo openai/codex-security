@@ -1271,6 +1271,52 @@ test("an already finished coordinator resumes with terminal progress and cleared
   expect(result.cost).toMatchObject({ inputTokens: 10000, outputTokens: 2000 });
 });
 
+test("Deep resume finishes a recorded cost stop without another turn even when usage is lower", async () => {
+  const maxCostUsd = 0.01;
+  const f = await interruptedScan({ settings: { maxCostUsd } });
+  await finishDiscovery(f);
+  const cost = estimateScanCost("gpt-5.6-sol", basicUsage(10000, 2000))!;
+  const failure = new ScanCostLimitExceededError(maxCostUsd, cost, f.scanDir);
+  // Interrupt publication after the workbench has recorded the stop.
+  using db = new Database(
+    join(f.environment.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
+  );
+  db.exec(`CREATE TRIGGER reject_terminal_write BEFORE UPDATE OF status ON scans
+    WHEN NEW.status = 'failed'
+    BEGIN SELECT RAISE(ABORT, 'synthetic terminal write failure'); END`);
+  await expect(
+    f.scanCommand(
+      "complete-budget-exhausted-scan",
+      "--cost-json",
+      JSON.stringify(cost),
+      "--message",
+      failure.message,
+    ),
+  ).rejects.toThrow("synthetic terminal write failure");
+  db.exec("DROP TRIGGER reject_terminal_write");
+  await appendRecord(f.sessionPath, legacyUsageRecord(basicUsage(10, 2)));
+  const { code, error, output } = await f.resume(noLaunch(f), "--full-output");
+  expect(code, error).toBe(2);
+  expect(JSON.parse(output)).toMatchObject({
+    ok: false,
+    error: {
+      code: "SCAN_FAILED",
+      message: new ScanCostLimitExceededError(
+        maxCostUsd,
+        cost,
+        f.scanDir,
+        false,
+      ).message,
+    },
+    data: { manifest: { scan: { id: f.scanId, status: "failed" } } },
+  });
+  expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
+    progress: { status: "failed" },
+    failureMessage: failure.message,
+    cost,
+  });
+});
+
 test("bulk recovery registers a completed scan after exhausting the budget", async () => {
   const f = await interruptedScan({ bulk: true, overrun: true });
   await mkdir(join(f.root, "artifacts", "overrun", "attempt-1"), {

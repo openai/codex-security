@@ -240,6 +240,8 @@ def cli_scan_resume(
     # before attaching to a coordinator that has finished.
     if run is not None and run["status"] == "succeeded":
         intent = wb.saved_results.pending_budget_stop(wb, scan, scan_dir)
+        if intent is not None:
+            result["pendingBudgetStop"] = True
         manifest_path = wb.artifact_path(scan_dir, ARTIFACTS["manifest"], required=False)
         if manifest_path is not None:
             manifest = wb.read_json_object(manifest_path)

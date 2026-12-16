@@ -3357,7 +3357,6 @@ export class CodexSecurity {
               },
         onError: reportTrackingError,
       });
-      costTracker = tracker;
       const targetRevision =
         registeredRevision === "unversioned" ? null : registeredRevision;
       const targetBindings = [
@@ -3412,6 +3411,37 @@ export class CodexSecurity {
       if (options.archiveExisting || options.resumeScanId !== undefined) {
         notifyObserver(options, "onOutputDirReady")(scanDir);
       }
+      if (resumeRegistration?.["pendingBudgetStop"] === true) {
+        // The workbench already bound the stop to its original cost. Finish
+        // publication before another turn or a new usage reading can intervene.
+        const completion = await workbench(
+          workbenchOptions,
+          workbenchArgs("complete-scan", { scanId }),
+        );
+        activeScan = null;
+        const stopped = asRecord(completion["scan"]);
+        notifyScanLifecycle(options, stopped);
+        notifyCompletionWarnings(options, completion, undefined);
+        const limit = asRecord(resumeRegistration["recipe"])?.["maxCostUsd"];
+        const cost = stopped?.["cost"] as ScanCost | undefined;
+        if (typeof limit !== "number" || !cost)
+          throw new IncompleteScanError(
+            "The workbench did not return the recorded scan cost and limit.",
+          );
+        const usage = asRecord(stopped?.["usage"]);
+        const warnings = usage?.["warnings"];
+        throw new ScanCostLimitExceededError(
+          limit,
+          cost,
+          scanDir,
+          usage?.["coverage"] === "complete" &&
+            !(
+              Array.isArray(warnings) &&
+              warnings.includes("cost_estimate_covers_earlier_usage")
+            ),
+        );
+      }
+      costTracker = tracker;
       targetPathsFile =
         normalized.kind === "paths"
           ? join(
@@ -4312,7 +4342,7 @@ export class CodexSecurity {
       if (artifactRestorationFailure !== null) throw artifactRestorationFailure;
       const terminalTurnStatus = terminalScanTurnStatus();
       const verifiedCost = snapshot?.measurement.cost;
-      if (failure instanceof ScanCostLimitExceededError) {
+      if (failure instanceof ScanCostLimitExceededError && costTracker) {
         // A missing or smaller reading cannot confirm the amount that stopped the scan.
         const finalCost =
           verifiedCost && verifiedCost.estimatedUsd >= failure.cost.estimatedUsd

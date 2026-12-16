@@ -2920,6 +2920,10 @@ prints the resume command. Work since the last checkpoint may need to be repeate
 Use `scans rerun` for canceled or failed scans, including authentication failures.
 For custom validation, rerun with the original validation instructions.
 
+If Deep Scan recorded a cost stop but was interrupted while saving results,
+`scans resume` finishes saving the findings and reports the original cost
+limit failure without starting another model turn.
+
 Knowledge-bearing scans save their extracted documents in
 the private `.scan-knowledge.json` continuation file beside the scan artifacts.
 Resume verifies and uses that snapshot even if the original files changed or were

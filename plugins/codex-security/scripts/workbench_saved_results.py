@@ -19,7 +19,9 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from finalize_scan_contract import (
     ContractError,
+    PreparedScanFinalization,
     ScanLocalIOError,
+    _json_bytes,
     _populate_unsealed_artifact_envelope,
     _populate_unsealed_manifest_envelope,
     _prepare_derived_writeups,
@@ -35,7 +37,6 @@ from finalize_scan_contract import (
     _validate_completion_binding,
     _validate_existing_seal,
     _write_prepared_scan_finalization,
-    _write_scan_local_json,
     finalize_scan,
     manifest_is_sealed,
     open_scan_local_file_descriptor,
@@ -1451,17 +1452,33 @@ def retain_budget_stop_sources(db: Any, connection: Any, scan: sqlite3.Row) -> N
     )
 
 
+def _output_digest(db: Any, scan_dir: Path, name: str) -> str | None:
+    if db.artifact_path(scan_dir, name, required=False) is None:
+        return None
+    return db.scan_local_file_digest(scan_dir, name)
+
+
 def record_budget_stop(
-    db: Any, scan_id: str, draft_digest: str, cost: str, warning: str, seal: bytes, checkpoint: str
+    db: Any,
+    prepared: PreparedScanFinalization,
+    cost: str,
+    warning: str,
+    seal: bytes,
+    checkpoint: str,
 ) -> None:
-    # The host records the exact transition before replacing the last canonical output.
-    receipt = budget_stop_receipt(db, scan_id)
+    # Only the immutable checkpoint has been staged. Pin both sides of every
+    # replacement so a retry can finish publication without accepting other edits.
+    receipt = budget_stop_receipt(db, prepared.manifest["scan"]["id"])
     write_scan_local_bytes(
         receipt.parent,
         receipt.name,
         _encoded(
             {
-                "draftDigest": draft_digest,
+                "original": {
+                    name: _output_digest(db, prepared.scan_dir, name)
+                    for name in (*_DRAFT_FILES, "checkpoint-head.json")
+                },
+                "findingsEnvelope": {k: v for k, v in prepared.findings.items() if k != "findings"},
                 "seal": seal.decode("utf-8"),
                 "checkpoint": checkpoint,
                 "cost": cost,
@@ -1472,13 +1489,13 @@ def record_budget_stop(
     )
 
 
-def _read_budget_stop_review(scan_dir: Path, checkpoint: str) -> dict[str, Any]:
+def _read_budget_stop_checkpoint(scan_dir: Path, checkpoint: str) -> dict[str, Any]:
     document, contents = _read_scan_local_json_bytes(
         scan_dir, f"checkpoints/{checkpoint}", "Budget-stop checkpoint"
     )
     if checkpoint != hashlib.sha256(contents).hexdigest() + ".json":
         raise ContractError("The budget-stop checkpoint changed after the scan stopped.")
-    return document["reviewState"]
+    return document
 
 
 def _committed_budget_stop(scan: sqlite3.Row) -> dict[str, Any] | None:
@@ -1495,21 +1512,45 @@ def pending_budget_stop(
     intent = db.read_json_object(receipt)
     seal = intent["seal"].encode("utf-8")
     seal_digest = "sha256:" + hashlib.sha256(seal).hexdigest()
-    current = db.scan_local_file_digest(scan_dir, "scan-manifest.json")
-    if current not in (seal_digest, intent["draftDigest"]):
+    current = _output_digest(db, scan_dir, "scan-manifest.json")
+    original = intent.get("original")
+    draft_digest = original["scan-manifest.json"] if original else intent["draftDigest"]
+    if current not in (seal_digest, draft_digest):
         raise SystemExit("The pending cost-stop manifest changed after preparation.")
     checkpoint = intent["checkpoint"]
-    head = _read_scan_local_json(scan_dir, "checkpoint-head.json", "Budget-stop checkpoint head")
-    if head != {"checkpoint": checkpoint}:
-        raise SystemExit("The pending cost-stop checkpoint changed after preparation.")
-    review = _read_budget_stop_review(scan_dir, checkpoint)
-    if current == intent["draftDigest"]:
-        # The host stopped between publishing the receipt and replacing the manifest.
-        # Reuse the prepared seal only if its canonical artifacts still match.
-        _validate_existing_seal(scan_dir, json.loads(seal)["scan"])
+    draft = _read_budget_stop_checkpoint(scan_dir, checkpoint)
+    head = {"checkpoint": checkpoint}
+    if current == seal_digest or original is None:
+        # Earlier receipts were written after every output except the manifest.
+        saved_head = _read_scan_local_json(
+            scan_dir, "checkpoint-head.json", "Budget-stop checkpoint head"
+        )
+        if saved_head != head:
+            raise SystemExit("The pending cost-stop checkpoint changed after preparation.")
+        if current != seal_digest:
+            _validate_existing_seal(scan_dir, json.loads(seal)["scan"])
+    else:
+        # The manifest is published last. Each earlier write may still be pending.
+        outputs = {
+            "findings.json": _json_bytes(
+                {**intent["findingsEnvelope"], "findings": draft["findings"]}
+            ),
+            "checkpoint-head.json": _json_bytes(head),
+        }
+        _validate_existing_seal(scan_dir, json.loads(seal)["scan"], artifact_contents=outputs)
+        for name, contents in outputs.items():
+            digest = "sha256:" + hashlib.sha256(contents).hexdigest()
+            if _output_digest(db, scan_dir, name) not in (digest, original[name]):
+                raise SystemExit(f"The pending cost-stop {name} changed after preparation.")
+        if _output_digest(db, scan_dir, "coverage.json") not in (None, original["coverage.json"]):
+            raise SystemExit("The pending cost-stop coverage.json changed after preparation.")
         if restore:
-            write_scan_local_bytes(scan_dir, "scan-manifest.json", seal)
-    return dict(intent, manifestDigest=seal_digest, reviewState=review)
+            for name, contents in outputs.items():
+                write_scan_local_bytes(scan_dir, name, contents)
+            _remove_scan_local_file_if_exists(scan_dir, "coverage.json")
+    if restore and current != seal_digest:
+        write_scan_local_bytes(scan_dir, "scan-manifest.json", seal)
+    return dict(intent, manifestDigest=seal_digest, reviewState=draft["reviewState"])
 
 
 def complete_budget_exhausted_scan(
@@ -1554,7 +1595,7 @@ def budget_exhausted_draft(
     scan_dir: Path,
     discovery_manifest: str,
     warning: str,
-) -> None:
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     candidates = (
         []
         if discovery_manifest == str(scan_dir / db.ARTIFACTS["manifest"])
@@ -1689,8 +1730,4 @@ def budget_exhausted_draft(
     manifest["scan"].pop("coverageRef", None)
     manifest["scan"]["mode"] = db.expected_coverage_mode(scan)
     manifest["scan"]["reviewState"] = checkpoint_review_state(coverage)
-    try:
-        _write_scan_local_json(scan_dir, "findings.json", findings)
-        _write_scan_local_json(scan_dir, "scan-manifest.json", manifest)
-    except (ContractError, OSError, TypeError, ValueError) as exc:
-        raise SystemExit(f"Budget-exhausted scan draft could not be saved: {exc}") from exc
+    return manifest, findings, review_state(manifest["scan"])

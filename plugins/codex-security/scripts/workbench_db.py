@@ -1249,6 +1249,7 @@ def complete_scan_locked(
     intent = saved_results.pending_budget_stop(
         _WORKBENCH_DB_CONTEXT, scan, scan_dir, restore=not prepare_only
     )
+    draft_documents = None
     if intent is not None:
         if prepare_only:
             raise SystemExit("This scan already stopped at its cost limit.")
@@ -1256,7 +1257,7 @@ def complete_scan_locked(
         # A retrying completion turn cannot own usage for a failed scan.
         thread_id = None
     elif cost_stop is not None:
-        saved_results.budget_exhausted_draft(
+        draft_documents = saved_results.budget_exhausted_draft(
             _WORKBENCH_DB_CONTEXT, scan, scan_dir, discovery_manifest, cost_stop
         )
     if cost_stop is not None and cost_stop not in warnings:
@@ -1264,18 +1265,18 @@ def complete_scan_locked(
     add_warning()
     completion_timestamp = now()
     current_manifest_path = artifact_path(scan_dir, ARTIFACTS["manifest"], required=False)
-    current_manifest = None
-    if current_manifest_path is not None:
+    current_manifest = draft_documents[0] if draft_documents else None
+    if current_manifest is None and current_manifest_path is not None:
         current_manifest = read_json_object(current_manifest_path)
     already_sealed = (
-        current_manifest_path is not None
+        current_manifest is not None
         and isinstance(current_manifest.get("scan"), dict)
         and manifest_is_sealed(current_manifest["scan"])
     )
     completion_binding = workbench_completion_binding(scan, completion_timestamp, current_manifest)
     if cost_stop is not None:
         completion_binding["status"] = "failed"
-    if scan["recipe_json"] is not None:
+    if scan["recipe_json"] is not None and draft_documents is None:
         missing_drafts = []
         for file_name in (
             ARTIFACTS["manifest"],
@@ -1296,7 +1297,6 @@ def complete_scan_locked(
     wrote = False
     try:
         with ExitStack() as preparation:
-            draft_documents = None
             if scan["mode"] != "deep" and current_manifest_path is not None and not already_sealed:
                 created_paths = preparation.enter_context(
                     saved_results.discard_rejected_checkpoints(scan_dir)
@@ -1361,8 +1361,7 @@ def complete_scan_locked(
             before_seal = partial(
                 saved_results.record_budget_stop,
                 _WORKBENCH_DB_CONTEXT,
-                scan_id,
-                published_manifest_digest(scan_dir, current_manifest),
+                prepared,
                 cost_json,
                 cost_stop,
             )

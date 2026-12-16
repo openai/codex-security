@@ -3320,9 +3320,7 @@ def _write_prepared_scan_finalization(
     scan_dir = prepared.scan_dir
     scan = _require_dict(prepared.manifest, "scan", "manifest")
     if not prepared.was_sealed:
-        # Capture warnings before the first seal; later operation diagnostics must
-        # not change an existing scan's portable results.
-        # Escape surrogate-escaped filesystem bytes for the Unicode JSON contract.
+        # Seal warnings once, escaping filesystem bytes that JSON cannot represent.
         warnings = list(
             dict.fromkeys(
                 warning.encode("utf-8", errors="backslashreplace").decode("utf-8")
@@ -3338,9 +3336,8 @@ def _write_prepared_scan_finalization(
             validate_against_schema(
                 prepared.manifest, prepared.schema_dir / "scan-manifest.schema.json"
             )
-        _write_scan_local_json(scan_dir, "findings.json", prepared.findings)
-        if "coverageRef" in scan:
-            _write_scan_local_json(scan_dir, "coverage.json", prepared.coverage)
+        manifest_bytes = _contract_json_bytes("scan-manifest.json", prepared.manifest)
+        name = None
         if before_cost_stop_seal is not None or (
             "coverageRef" not in scan
             and "preservedSources" not in scan
@@ -3357,9 +3354,15 @@ def _write_prepared_scan_finalization(
             contents = _json_bytes(checkpoint)
             name = hashlib.sha256(contents).hexdigest() + ".json"
             write_scan_local_bytes(scan_dir, "checkpoints/" + name, contents)
+            if before_cost_stop_seal is not None:
+                before_cost_stop_seal(manifest_bytes, name)
+        _write_scan_local_json(scan_dir, "findings.json", prepared.findings)
+        if "coverageRef" in scan:
+            _write_scan_local_json(scan_dir, "coverage.json", prepared.coverage)
+        else:
+            _remove_scan_local_file_if_exists(scan_dir, "coverage.json")
+        if name is not None:
             _write_scan_local_json(scan_dir, "checkpoint-head.json", {"checkpoint": name})
-    if not prepared.was_sealed and "coverageRef" not in scan:
-        _remove_scan_local_file_if_exists(scan_dir, "coverage.json")
     sealed_paths = (
         [artifact["path"] for artifact in scan["artifacts"]] if prepared.was_sealed else []
     )
@@ -3368,9 +3371,6 @@ def _write_prepared_scan_finalization(
     if not _is_sealed_artifact(scan_dir, "report.html", sealed_paths):
         _remove_scan_local_file_if_exists(scan_dir, "report.html")
     if not prepared.was_sealed:
-        manifest_bytes = _contract_json_bytes("scan-manifest.json", prepared.manifest)
-        if before_cost_stop_seal is not None:
-            before_cost_stop_seal(manifest_bytes, name)
         write_scan_local_bytes(scan_dir, "scan-manifest.json", manifest_bytes)
         _validate_existing_seal(scan_dir, scan)
     _write_sarif_projection_if_possible(
