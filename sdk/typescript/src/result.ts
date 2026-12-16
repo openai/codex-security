@@ -71,16 +71,19 @@ export function deferredReviewCount(
   return isSafeNonNegativeInteger(count) ? count : undefined;
 }
 
+/** Saved scan artifacts and any available usage estimates or follow-up results. */
 export class ScanResult {
   public readonly mode: NonNullable<ScanManifest["scan"]["mode"]>;
   public readonly manifest: ScanManifest;
   public readonly findings: FindingsDocument;
+  /** Path exclusions and the deferred review count, when recorded. */
   public readonly review: NonNullable<ScanManifest["scan"]["review"]>;
   public readonly scanDir: string;
   public readonly threadId: string;
   public readonly turnResult: Readonly<TurnResultMetadata>;
   /** @internal Also available when a durable workflow reuses a completed scan. */
   public requestedCyberAccessProgram?: ScanSettings["cyberAccessProgram"];
+  /** Estimated model cost, or `null` when usage or pricing is unavailable. */
   public readonly cost: Readonly<ScanCost> | null;
   public readonly sarifPath: string | null;
   public readonly threatModelPath: string | null;
@@ -139,10 +142,12 @@ export class ScanResult {
     }
   }
 
+  /** The retained threat model, or `null` when the scan did not save one. */
   public get threatModel(): ThreatModel | null {
     return this.manifest.scan.threatModel ?? null;
   }
 
+  /** Path to the generated Markdown report. */
   public get reportPath(): string {
     return join(this.scanDir, "report.md");
   }
