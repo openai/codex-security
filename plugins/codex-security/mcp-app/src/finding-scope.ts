@@ -1,9 +1,24 @@
+import { isRecord } from "./record.js";
 import { posix } from "node:path";
 
 export interface FindingPathScope {
   includePaths: readonly string[] | ReadonlySet<string>;
   filePaths?: readonly string[];
   excludePaths?: readonly string[];
+}
+
+export type LocatedFinding = Record<string, unknown> & {
+  locations: { path: string }[];
+};
+
+export function hasFindingLocations(value: unknown): value is LocatedFinding {
+  return (
+    isRecord(value) &&
+    Array.isArray(value.locations) &&
+    value.locations.every(
+      (item) => isRecord(item) && typeof item.path === "string",
+    )
+  );
 }
 
 /** Match normalized paths against the frozen selection, independent of the live checkout. */

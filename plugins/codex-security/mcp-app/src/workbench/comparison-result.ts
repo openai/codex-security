@@ -1,12 +1,10 @@
 import { normalizePosixPath } from "../helpers/posix-path";
 import type { DatabaseSync } from "node:sqlite";
-import { isRecord } from "../record";
 import { findingPathMatcher } from "../finding-scope";
 import {
-  isPathList,
   registeredDiffPaths,
   registeredPathSelection,
-  scanRecipe,
+  registeredScope,
 } from "./scan-contract";
 import { compareCodePoints } from "../helpers/json";
 import { sharedReason } from "./finding-relations";
@@ -85,13 +83,12 @@ export function glob(name: string, pattern: string) {
 
 function registeredSelection(database: DatabaseSync, scan: Scan) {
   const row = database
-    .prepare("SELECT source_scopes_json,recipe_json FROM scans WHERE id=?")
+    .prepare(
+      "SELECT mode,scope,source_scopes_json,recipe_json FROM scans WHERE id=?",
+    )
     .get(scan.id)!;
-  const recipe = scanRecipe(row);
-  const excludePaths = recipe?.excludePaths ?? [];
-  if (!isPathList(excludePaths))
-    throw new Error("Invalid registered scan paths.");
-  const target = recipe?.target;
+  const scope = registeredScope(row);
+  const excludePaths = scope.requiredExcludePaths;
   if (scan.mode === "diff") {
     const inventory = registeredDiffPaths(row.source_scopes_json);
     if (inventory !== undefined)
@@ -99,13 +96,11 @@ function registeredSelection(database: DatabaseSync, scan: Scan) {
         includePaths: inventory ?? new Set<string>(),
         excludePaths,
       });
-  } else if (isRecord(target) && target.kind === "paths") {
-    return findingPathMatcher({
-      ...registeredPathSelection(target.paths, recipe?.scopeFilePaths ?? []),
-      excludePaths,
-    });
   }
-  return findingPathMatcher({ includePaths: ["."], excludePaths });
+  return findingPathMatcher({
+    ...registeredPathSelection(scope),
+    excludePaths,
+  });
 }
 
 function covers(

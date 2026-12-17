@@ -49,11 +49,12 @@ export function registeredDiffPaths(saved: SQLOutputValue) {
   return isPathList(paths) ? new Set(paths) : null;
 }
 
-export function registeredPathSelection(paths: unknown, files: unknown) {
-  if (!isPathList(files) || !isPathList(paths))
-    throw new Error("Invalid registered scan paths.");
+export function registeredPathSelection(
+  scope: ReturnType<typeof registeredScope>,
+) {
+  const paths = scope.requiredIncludePaths ?? [String(scope.requestedPath)];
   const normalize = (path: string) => registeredPathParts(path).join("/");
-  const exact = new Set(files.map(normalize));
+  const exact = new Set(scope.filePaths.map(normalize));
   return {
     includePaths: paths,
     filePaths: paths.filter((path) => exact.has(normalize(path))),
@@ -64,6 +65,29 @@ export function scanRecipe(scan: Row) {
   return scan.recipe_json === null
     ? undefined
     : publicRecipe(String(scan.recipe_json));
+}
+
+function registeredPaths(value: unknown) {
+  if (!isPathList(value)) throw new Error("Invalid registered scan paths.");
+  return value;
+}
+
+export function registeredScope(scan: Row, recipe = scanRecipe(scan)) {
+  const target = recipe?.target;
+  return {
+    requestedPath: scan.scope,
+    requiredExcludePaths: registeredPaths(recipe?.excludePaths ?? []),
+    filePaths: registeredPaths(recipe?.scopeFilePaths ?? []),
+    ...(scan.mode !== "diff"
+      ? {
+          requiredIncludePaths: registeredPaths(
+            isRecord(target) && target.kind === "paths"
+              ? target.paths
+              : [scan.scope],
+          ),
+        }
+      : {}),
+  };
 }
 
 export function scanContract(scan: Row, recipe = scanRecipe(scan)) {
@@ -80,19 +104,7 @@ export function scanContract(scan: Row, recipe = scanRecipe(scan)) {
   const digest = scan.target_snapshot_digest;
   return {
     diffTarget: storedDiffTarget(scan),
-    scope: {
-      requestedPath: scan.scope,
-      requiredExcludePaths: recipe?.excludePaths ?? [],
-      filePaths: recipe?.scopeFilePaths ?? [],
-      ...(!diff
-        ? {
-            requiredIncludePaths:
-              isRecord(target) && target.kind === "paths"
-                ? target.paths
-                : [scan.scope],
-          }
-        : {}),
-    },
+    scope: registeredScope(scan, recipe),
     target: {
       allowedKinds: allowedKinds(scan),
       displayName: basename(String(scan.target_path)),

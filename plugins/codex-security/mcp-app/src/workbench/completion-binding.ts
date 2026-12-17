@@ -57,11 +57,7 @@ export function requestedFindingScope(scan: CompletionScan): FindingScope {
       );
     if (paths) return paths;
   }
-  const { scope } = scanContract(scan, recipe);
-  return registeredPathSelection(
-    scope.requiredIncludePaths ?? [String(scan.scope)],
-    scope.filePaths,
-  );
+  return registeredPathSelection(scanContract(scan, recipe).scope);
 }
 
 export function completionTarget(

@@ -912,6 +912,13 @@ test("verified coverage is intersected with the exact frozen selection", async (
   ])
     assert.equal(compare("diff", { diffPaths }), "unknown");
 
+  // Legacy path scans can carry only the registration scope.
+  db.prepare("UPDATE scans SET scope='tests' WHERE id=?").run(after);
+  assert.equal(compare("standard", {}), "unknown");
+  db.prepare("UPDATE scans SET scope='src' WHERE id=?").run(after);
+  assert.equal(compare("standard", {}), "not_observed");
+  db.prepare("UPDATE scans SET scope='.' WHERE id=?").run(after);
+
   const target = { kind: "paths", paths: ["src"] };
   const excludePaths = ["src/handler.ts"];
   assert.equal(compare("standard", {}, { target, excludePaths }), "unknown");

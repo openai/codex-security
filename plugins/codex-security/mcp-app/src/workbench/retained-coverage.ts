@@ -41,7 +41,7 @@ import { malformedEvidence, selectReducer } from "./reducer-selection";
 import { trustedRoot } from "./finding-artifacts";
 import { recoverUnsealedFindings } from "./retained-findings";
 import { stripScanText } from "./scan-text";
-import { hasLocationPaths } from "./worker-checkpoint";
+import { hasFindingLocations } from "../finding-scope";
 
 type Fields = Record<string, unknown>;
 type RecoveryOptions = Partial<CheckpointSelection> & {
@@ -754,11 +754,7 @@ export async function captureSavedResults(
   // An excluded reduction must not absorb a discovery through sourceFindings.
   const inScope = (rows: Fields[]) => {
     if (includePaths.includes(".") && !excludePaths.length) return rows;
-    if (
-      !rows.every((row): row is Fields & { locations: { path: string }[] } =>
-        hasLocationPaths(row.locations),
-      )
-    )
+    if (!rows.every(hasFindingLocations))
       throw new Error("Invalid saved finding locations.");
     return findingsWithinScope(rows, { includePaths, filePaths, excludePaths });
   };

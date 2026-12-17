@@ -72,7 +72,7 @@ export function checkFindingScope(
   const included = new Set(
     findingsWithinScope(findings, {
       ...(diff ? { includePaths: scope } : scope),
-      excludePaths: scanContract(scan).scope.requiredExcludePaths as string[],
+      excludePaths: scanContract(scan).scope.requiredExcludePaths,
     }),
   );
   return {

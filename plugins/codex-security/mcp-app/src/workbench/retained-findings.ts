@@ -7,7 +7,6 @@ import {
   findingsWithinScope,
   isDuplicateUnidentifiedFinding,
   validateFindingSemantics,
-  type ScanDraftInput,
 } from "../artifact-scan-draft";
 import type { FinalizationOptions } from "../scan-finalization";
 import {
@@ -263,8 +262,7 @@ export async function recoverUnsealedFindings(
         validateParsedJson(row, "finding");
         if (!valid(row)) throw new Error(ajv.errorsText(valid.errors));
         validateFindingRows(scan, [value], "tracking");
-        if (beforeReconciliation)
-          validateFindingSemantics([row] as ScanDraftInput["findings"]);
+        if (beforeReconciliation) validateFindingSemantics([value]);
         if (derive) delete row.identity;
         if (changed.length)
           notes.push(
