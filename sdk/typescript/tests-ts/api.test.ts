@@ -2315,17 +2315,18 @@ await import(pathToFileURL(process.argv[1]));
     }
   });
 
-  test.skipIf(process.platform === "win32")(
-    "keeps the selected UNC spelling for tool activity at scan startup",
-    async () => {
+  test.skipIf(process.platform === "win32").each([false, true])(
+    "keeps the selected UNC spelling for tool activity at scan startup (pre-resolved: %p)",
+    async (preResolved) => {
       const { repository, codexHome, scanDir } = await scanDirectories();
       // A double slash still names the local fixture on Linux. Never open a network share.
       const resolved = "/" + repository;
       const selected = resolved.replace(/repository$/, "Repository");
+      const input = preResolved ? resolved : selected;
       using _resolve = spyOn(
         targets,
         "resolveRepositoryPath",
-      ).mockReturnValueOnce(selected);
+      ).mockReturnValueOnce(input);
       using _normalize = spyOn(
         targets,
         "normalizeRepository",
@@ -2344,7 +2345,8 @@ await import(pathToFileURL(process.argv[1]));
       });
       const paths: string[][] = [];
       await expect(
-        client.run(selected, {
+        client.run(input, {
+          ...(preResolved && { activityRepository: selected }),
           onActivity: (event) => paths.push(event.paths),
         }),
       ).rejects.toThrow("end of UNC fixture");
