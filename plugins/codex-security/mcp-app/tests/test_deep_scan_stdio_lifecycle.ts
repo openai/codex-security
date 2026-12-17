@@ -173,9 +173,7 @@ for (const restart of [false, true])
       const state = await fixture.deep(scanId);
       assert.equal(state.status, "failed");
       assert.equal(state.error, refusal);
-      const context = await server.call(contextTool, { scanId });
-      assertNoError(context);
-      assert.ok(!context.result.content[0].text.includes(startTool));
+      await server.checkDiscoveryContext(scanId, "failed");
       assert.ok(
         state.workers.every(
           (w: PersistedDeepScanWorker) =>
@@ -457,9 +455,7 @@ lifecycle(
     );
     const stopped = await fixture.deep(scanId);
     assert.equal(stopped.status, "canceled");
-    const context = await server.call(contextTool, { scanId });
-    assertNoError(context);
-    assert.ok(!context.result.content[0].text.includes(startTool));
+    await server.checkDiscoveryContext(scanId, "canceled");
     assert.equal(stopped.cancelRequested, true);
     assert.deepEqual(
       stopped.workers.map((w: PersistedDeepScanWorker) => [w.kind, w.status]),
@@ -524,10 +520,7 @@ lifecycle(
       toolError(response),
       /no successful discovery manifest was returned/,
     );
-    const { scan } = await server.success("get_codex_security_scan_context", {
-      scanId,
-    });
-    assert.equal(scan.progress.status, "failed");
+    await server.checkDiscoveryContext(scanId, "failed");
     await fixture.exited(worker.pid);
     await waitFor("failure cleanup", () =>
       server
@@ -603,23 +596,18 @@ lifecycle(
     const draft = await readJson(completed.resultManifestPath);
     assert.equal(draft.scanId, scanId);
     assert.deepEqual(draft.findings, []);
+
     first.detach(pending.id);
-    const snapshot = await first.call(contextTool, { scanId });
-    assertNoError(snapshot);
-    assert.equal(
-      snapshot.result.structuredContent.scan.progress.status,
-      "running",
-    );
-    const guidance = snapshot.result.content[0].text;
-    assert.ok(guidance.includes(startTool));
-    assert.match(guidance, /handoffClaimToken/);
-    assert.ok(!guidance.includes(handoffClaimToken));
+    const snapshot = await first.checkDiscoveryContext(scanId, "running");
+    assert.match(snapshot.content[0].text, /handoffClaimToken/);
+    assert.ok(!JSON.stringify(snapshot).includes(handoffClaimToken));
     const rejoined = first.send(startTool, resume, { [turnMetadata]: before });
     await waitFor("rejoin with the original handoff", () =>
       first.events("coordinator_joined").some((e) => e.scanId === scanId),
     );
     assert.equal(first.rpc.response(rejoined), undefined);
     assert.equal((await fixture.starts()).length, launches.length);
+
     // Another client replaces the shared install during discovery.
     await writeFile(
       path.join(fixture.installed, "scripts/workbench_db.mjs"),
@@ -1193,6 +1181,14 @@ async function initializeServer(
     assertNoError(answer);
     return answer.result.structuredContent;
   }
+  async function checkDiscoveryContext(scanId: string, status: string) {
+    const reply = await call(contextTool, { scanId });
+    assertNoError(reply);
+    const { content, structuredContent } = reply.result;
+    assert.equal(structuredContent.scan.progress.status, status);
+    assert.equal(content[0].text.includes(startTool), status === "running");
+    return reply.result;
+  }
   const detach = (requestId: number) =>
     rpc.notify("notifications/cancelled", { requestId });
   const events = (name: string) =>
@@ -1217,6 +1213,7 @@ async function initializeServer(
     send,
     call,
     success,
+    checkDiscoveryContext,
     detach,
     events,
     start,
