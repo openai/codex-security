@@ -1,5 +1,3 @@
-import { runNodePython } from "./support/python-probe.js";
-import { useTestPython } from "./support/python.js";
 import { nodeCommand } from "./support/shell.js";
 import { windowsHelperFixture } from "./windows-helper-command.js";
 import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
@@ -19,109 +17,128 @@ import { basename, dirname, join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 
-const pythonExecutable = useTestPython();
-
 const temporaryRoots = createTemporaryDirectoriesSync(true);
 const testPosix = process.platform === "win32" ? test.skip : test;
 
 afterEach(temporaryRoots.cleanup);
 
-test("diff previews stay inside the selected repository", () => {
+test("local diff previews keep Unicode paths, deleted files and links inside the selected repository", () => {
   const root = temporaryRoots.create("codex-security-diff-rank-");
-  const repository = join(root, "repository");
+  const repository = join(root, "repository-漢字");
   const nested = join(repository, "src", "nested");
   mkdirSync(nested, { recursive: true });
   git(repository, "init", "-q");
   git(repository, "config", "--local", "core.autocrlf", "false");
-  writeFileSync(join(repository, "src", "handler.py"), "value = 1\n");
-  writeFileSync(join(repository, "src", "deleted.py"), "removed = True\n");
-  writeFileSync(join(repository, "src", "entry.py"), "handler.py");
-  writeFileSync(join(nested, "linked.py"), "value = 1\n");
-  git(repository, "add", ".");
-  const originalLink = git(repository, "hash-object", "src/entry.py");
-  git(
-    repository,
-    "update-index",
-    "--cacheinfo",
-    `120000,${originalLink},src/entry.py`,
-  );
-  git(repository, "commit", "-qm", "base");
-  const base = git(repository, "rev-parse", "HEAD");
-
-  writeFileSync(join(repository, "src", "handler.py"), "value = 2\n");
-  writeFileSync(join(repository, "src", "entry.py"), "nested/linked.py");
-  writeFileSync(join(nested, "linked.py"), "value = 2\n");
-  rmSync(join(repository, "src", "deleted.py"));
-  git(repository, "add", ".");
-  const updatedLink = git(repository, "hash-object", "src/entry.py");
-  git(
-    repository,
-    "update-index",
-    "--cacheinfo",
-    `120000,${updatedLink},src/entry.py`,
-  );
-  git(repository, "commit", "-qm", "selected changes");
-  const head = git(repository, "rev-parse", "HEAD");
-
+  function commit(value: number, link: string) {
+    writeFileSync(
+      join(repository, "src", "変更.py"),
+      `const value = ${value};\n`,
+    );
+    writeFileSync(join(nested, "linked.py"), `const nested = ${value};\n`);
+    writeFileSync(join(repository, "src", "entry.py"), link);
+    git(repository, "add", ".");
+    const blob = git(repository, "hash-object", "src/entry.py");
+    git(
+      repository,
+      "update-index",
+      "--cacheinfo",
+      `120000,${blob},src/entry.py`,
+    );
+    git(repository, "commit", "-qm", String(value));
+    return git(repository, "rev-parse", "HEAD");
+  }
+  const deleted = join(repository, "src", "deleted.py");
+  writeFileSync(deleted, "const removed = true;\n");
+  const base = commit(1, "変更.py");
+  rmSync(deleted);
+  const head = commit(2, "nested/linked.py");
+  writeFileSync(join(repository, "src", "変更.py"), "const value = 3;\n");
   const externalFixture = join(root, "synthetic-fixture");
   mkdirSync(externalFixture);
-  writeFileSync(join(externalFixture, "linked.py"), "synthetic = True\n");
+  writeFileSync(
+    join(externalFixture, "linked.py"),
+    "const synthetic = true;\n",
+  );
   rmSync(nested, { recursive: true });
   symlinkSync(externalFixture, nested, "junction");
 
   const output = join(root, "rank-input.jsonl");
+  function rank(mode: string) {
+    const result = spawnSync(
+      nodeCommand().command,
+      [
+        join(PLUGIN_ROOT, "mcp", "helpers.mjs"),
+        "make-diff-rank-input",
+        "--repo",
+        repository,
+        "--base",
+        base,
+        "--head",
+        head,
+        "--mode",
+        mode,
+        "--out",
+        output,
+      ],
+      { encoding: "utf8" },
+    );
+    expect(result.status, result.stderr).toBe(0);
+    return readFileSync(output, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => {
+        const { path, preview } = JSON.parse(line);
+        return [path, preview];
+      });
+  }
+  expect(rank("local-patch")).toEqual([
+    ["src/deleted.py", ""],
+    ["src/entry.py", "nested/linked.py"],
+    ["src/nested/linked.py", ""],
+    ["src/変更.py", "const value = 3;"],
+  ]);
+  expect(rank("revisions")).toEqual([
+    ["src/deleted.py", ""],
+    ["src/nested/linked.py", "const nested = 2;"],
+    ["src/変更.py", "const value = 2;"],
+  ]);
+});
+
+function inspectCommit(repository: string, head: string) {
   const result = spawnSync(
     nodeCommand().command,
     [
-      join(PLUGIN_ROOT, "mcp", "helpers.mjs"),
-      "make-diff-rank-input",
-      "--repo",
-      repository,
-      "--base",
-      base,
-      "--head",
-      head,
+      join(PLUGIN_ROOT, "scripts", "workbench_db.mjs"),
+      "inspect-setup",
       "--mode",
-      "local-patch",
-      "--out",
-      output,
+      "diff",
+      "--scope",
+      ".",
+      "--target-path",
+      repository,
+      "--diff-target-kind",
+      "commit",
+      "--diff-head-revision",
+      head,
     ],
-    { encoding: "utf8" },
+    {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        CODEX_SECURITY_STATE_DIR: join(dirname(repository), "state"),
+      },
+    },
   );
-
   expect(result.status, result.stderr).toBe(0);
-  const rows = readFileSync(output, "utf8")
-    .trim()
-    .split("\n")
-    .map((row) => JSON.parse(row) as { path: string; preview: string });
-  expect(rows.map((row) => row.path)).toEqual([
-    "src/deleted.py",
-    "src/entry.py",
-    "src/handler.py",
-    "src/nested/linked.py",
-  ]);
-  expect(rows.find((row) => row.path === "src/handler.py")?.preview).toBe(
-    "value = 2",
-  );
-  expect(rows.find((row) => row.path === "src/nested/linked.py")?.preview).toBe(
-    "",
-  );
-});
+  return JSON.parse(result.stdout);
+}
 
-test("preserves Unicode Git paths and legacy-encoded commit metadata", () => {
-  const root = temporaryRoots.create("codex-security-diff-rank-unicode-");
+test("reads legacy-encoded commit metadata in a Unicode Git checkout", () => {
+  const root = temporaryRoots.create("diff-legacy-");
   const repository = join(root, "repository-漢字");
-  const source = join(repository, "src", "変更.py");
-  mkdirSync(join(repository, "src"), { recursive: true });
+  mkdirSync(repository);
   git(repository, "init", "-q");
-  git(repository, "config", "--local", "core.autocrlf", "false");
-  writeFileSync(source, "value = 1\n");
-  git(repository, "add", ".");
-  git(repository, "commit", "-qm", "base");
-  const base = git(repository, "rev-parse", "HEAD");
-  writeFileSync(source, "value = 2\n");
-  git(repository, "add", ".");
-  git(repository, "commit", "-qm", "変更");
+  git(repository, "commit", "--allow-empty", "-qm", "変更");
   const head = git(repository, "rev-parse", "HEAD");
   const legacyMessage = join(root, "legacy-message");
   writeFileSync(legacyMessage, Buffer.from("café\n", "latin1"));
@@ -136,65 +153,17 @@ test("preserves Unicode Git paths and legacy-encoded commit metadata", () => {
     legacyMessage,
   );
   const legacyHead = git(repository, "rev-parse", "HEAD");
-
-  const output = join(root, "rank-input.jsonl");
-  const rank = spawnSync(
-    nodeCommand().command,
-    [
-      join(PLUGIN_ROOT, "mcp", "helpers.mjs"),
-      "make-diff-rank-input",
-      "--repo",
-      repository,
-      "--base",
-      base,
-      "--head",
-      head,
-      "--out",
-      output,
-    ],
-    { encoding: "utf8" },
-  );
-  const probeSource = [
-    "import json, pathlib, sys",
-    "sys.path.insert(0, sys.argv[1])",
-    "import workbench_target as target",
-    "import workbench_db as db",
-    "repo = pathlib.Path(sys.argv[2])",
-    "root, pathspec = target.git_worktree_context(repo)",
-    "metadata = target.git_target_metadata(repo)",
-    "diff = db.require_diff_target(repo, 'commit', None, sys.argv[3], None)",
-    "print(json.dumps({'root': str(root), 'pathspec': pathspec, 'subject': metadata['commitSubject'], 'diff': diff}))",
-  ].join("\n");
-  const python = pythonExecutable();
-  expect(python).not.toBeNull();
-  const probe = runNodePython(python!, [
-    "-c",
-    probeSource,
-    join(PLUGIN_ROOT, "scripts"),
-    repository,
-    legacyHead,
-  ]);
-
-  expect(rank.status, `${rank.stderr}\n${String(rank.error ?? "")}`).toBe(0);
-  expect(
-    readFileSync(output, "utf8")
-      .trimEnd()
-      .split("\n")
-      .map((row) => JSON.parse(row) as { path: string; preview: string })
-      .map(({ path, preview }) => ({ path, preview })),
-  ).toEqual([{ path: "src/変更.py", preview: "value = 2" }]);
-  expect(probe.status, probe.stderr).toBe(0);
-  const target = JSON.parse(probe.stdout) as {
-    root: string;
-    pathspec: string;
-    subject: string;
-    diff: { kind: string; baseRevision: string; headRevision: string };
-  };
-  expect(basename(target.root)).toBe("repository-漢字");
-  expect(target).toMatchObject({
-    pathspec: ".",
-    subject: "café",
-    diff: { kind: "commit", baseRevision: head, headRevision: legacyHead },
+  expect(inspectCommit(repository, legacyHead)).toMatchObject({
+    target: {
+      targetPath: repository,
+      targetMetadata: { isWorktree: true, commitSubject: "café" },
+    },
+    scope: ".",
+    diffTarget: {
+      kind: "commit",
+      baseRevision: head,
+      headRevision: legacyHead,
+    },
   });
 });
 
@@ -212,11 +181,11 @@ testPosix(
     mkdirSync(externalBin);
     git(repository, "init", "-q");
     git(repository, "config", "--local", "core.autocrlf", "false");
-    writeFileSync(join(repository, "source.py"), "value = 1\n");
+    writeFileSync(join(repository, "source.py"), "const value = 1;\n");
     git(repository, "add", ".");
     git(repository, "commit", "-qm", "base");
     const base = git(repository, "rev-parse", "HEAD");
-    writeFileSync(join(repository, "source.py"), "value = 2\n");
+    writeFileSync(join(repository, "source.py"), "const value = 2;\n");
     git(repository, "add", ".");
     git(repository, "commit", "-qm", "head");
     const head = git(repository, "rev-parse", "HEAD");
@@ -234,12 +203,11 @@ testPosix(
       basename(hostGit!),
     );
     const output = join(root, "output");
-    const run = (script: string, args: string[], binding = trustedGit) =>
+    const run = (args: string[], binding = trustedGit) =>
       spawnSync(
         nodeCommand().command,
         [
           join(PLUGIN_ROOT, "mcp", "helpers.mjs"),
-          ...(script === "generate-in-scope-files" ? [script] : []),
           ...args,
           "--repo",
           repository,
@@ -263,16 +231,17 @@ testPosix(
       "--head",
       head,
     ];
-    const unavailable = run("rank-input", rankArguments, "");
+    const unavailable = run(rankArguments, "");
     expect(unavailable.status).not.toBe(0);
-    const rejected = run("rank-input", rankArguments, shim);
+    const rejected = run(rankArguments, shim);
     expect(rejected.status).not.toBe(0);
     expect(rejected.stderr).toContain("outside the protected repository");
-    const rank = run("rank-input", rankArguments);
+    const rank = run(rankArguments);
     expect(rank.status, rank.stderr).toBe(0);
 
     for (const diff of [true, false]) {
-      const inventory = run("generate-in-scope-files", [
+      const inventory = run([
+        "generate-in-scope-files",
         "--scope",
         ".",
         ...(diff ? ["--diff-base", base, "--diff-head", head] : []),
@@ -313,7 +282,7 @@ for (const mode of ["revisions", "local-patch"] as const)
       for (const powershell of launcher.powershells) {
         const result = await launcher.run(
           powershell,
-          "skills/security-scan/references/scan-artifacts-and-ledger.md",
+          mode === "revisions" ? "diff-revisions" : "diff-local-patch",
           {
             "<plugin_dir>": launcher.plugin,
             "<repo_root>": repository,
@@ -335,8 +304,6 @@ for (const mode of ["revisions", "local-patch"] as const)
           },
           undefined,
           root,
-          undefined,
-          mode === "revisions" ? 1 : 2,
         );
         expect(result.status, result.diagnostics).toBe(0);
         expect(result.stdout, result.diagnostics).not.toContain(
@@ -348,3 +315,35 @@ for (const mode of ["revisions", "local-patch"] as const)
       }
     },
   );
+
+test.each(["sha1", "sha256"])(
+  "a %s root commit message cannot supply a fake diff parent",
+  (algorithm) => {
+    const root = temporaryRoots.create("diff-parent-");
+    const repository = join(root, "repository");
+    mkdirSync(repository);
+    git(repository, "init", "-q", "--object-format=" + algorithm);
+    writeFileSync(join(repository, "README.md"), "Fixture\n");
+    git(repository, "add", ".");
+    git(repository, "commit", "-qm", "initial");
+    const fake = git(repository, "rev-parse", "HEAD");
+    git(
+      repository,
+      "commit",
+      "--amend",
+      "-qm",
+      "Synthetic root\n\nparent " + fake,
+    );
+    const head = git(repository, "rev-parse", "HEAD");
+    const empty = git(repository, "hash-object", "-t", "tree", "--stdin");
+    const inspection = inspectCommit(repository, head);
+    expect(inspection.diffTarget).toMatchObject({
+      kind: "commit",
+      baseRevision: empty,
+      headRevision: head,
+    });
+    expect(git(repository, "diff", "--name-only", empty, head)).toBe(
+      "README.md",
+    );
+  },
+);

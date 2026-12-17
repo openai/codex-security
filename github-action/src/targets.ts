@@ -27,7 +27,7 @@ export function validateEvent(event: EventContext): void {
     throw new Error(`Unsupported event: ${event.eventName}. Use pull_request, schedule, workflow_dispatch, or push. Privileged PR source-scanning triggers are not supported.`);
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(event.repository)) throw new Error('GITHUB_REPOSITORY is invalid.');
   if (!/^https:\/\/(?:github\.com|[a-z0-9-]+\.ghe\.com)$/.test(event.serverUrl))
-    throw new Error('This release supports GitHub.com and GitHub Enterprise Cloud on *.ghe.com; GitHub Enterprise Server has not been validated.');
+    throw new Error('This release supports GitHub.com and GitHub Enterprise Cloud on *.ghe.com. GitHub Enterprise Server is unsupported.');
   if (event.eventName === 'pull_request') {
     const pr = event.payload.pull_request;
     if (!pr || pr.head?.repo?.full_name !== event.repository || pr.base?.repo?.full_name !== event.repository)
@@ -45,7 +45,7 @@ export function gitEnvironment(): NodeJS.ProcessEnv {
 }
 async function gitResult(repository: string, args: string[], acceptedExitCodes = [0]): Promise<ProcessResult> {
   const result = await runProcess('/usr/bin/git', [
-    '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false',
+    '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false', '-c', 'core.warnAmbiguousRefs=true',
     '-c', 'credential.helper=', '-c', 'core.askPass=/bin/false', ...args,
   ], { cwd: repository, env: gitEnvironment(), timeoutMs: 30_000 });
   if (!acceptedExitCodes.includes(result.exitCode) || result.timedOut || result.interrupted || result.signal)
@@ -56,7 +56,11 @@ export async function git(repository: string, args: string[]): Promise<string> {
   return (await gitResult(repository, args)).stdout;
 }
 async function commit(repository: string, value: string): Promise<string> {
-  const sha = (await git(repository, ['rev-parse', '--verify', '--end-of-options', `${value}^{commit}`])).trim();
+  const result = await gitResult(repository, ['rev-parse', '--verify', '--end-of-options', `${value}^{commit}`]);
+  // Git can exit successfully after choosing a tag over a branch of the same name.
+  if (/\bis ambiguous\b/.test(result.stderr))
+    throw new Error('Git revision is ambiguous. Use a full ref name or commit ID.');
+  const sha = result.stdout.trim();
   if (!SHA.test(sha)) throw new Error('Git revision did not resolve to a commit ID.');
   return sha;
 }

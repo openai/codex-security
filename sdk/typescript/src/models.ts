@@ -14,7 +14,6 @@ export interface ScanManifest {
     warnings?: string[];
     startedAt: string;
     completedAt: string;
-    sealedAt: string;
     target: {
       kind: "git_revision" | "git_worktree" | "git_diff" | "directory_snapshot";
       targetId: string;
@@ -80,6 +79,7 @@ export interface ScanManifest {
       | "deep_repository";
     review?: {
       excludedPaths: string[];
+      deferredCount?: number;
       [k: string]: unknown;
     };
     reviewState?: {

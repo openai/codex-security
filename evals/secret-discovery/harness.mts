@@ -1,5 +1,8 @@
-import type { ThreadOptions } from "../../sdk/typescript/node_modules/@openai/codex-sdk/dist/index.js";
-import { createHash } from "node:crypto";
+import type {
+  CyberAccessProgram,
+  ThreadOptions,
+} from "../../sdk/typescript/node_modules/@openai/codex-sdk/dist/index.js";
+import { hash } from "node:crypto";
 import { cp, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { createFixture, writeFixture } from "./fixtures.mts";
@@ -31,7 +34,11 @@ export interface EvalCodex {
   startThread(settings: ThreadOptions): {
     runStreamed(
       prompt: string,
-      options: { outputSchema: unknown; signal: AbortSignal },
+      options: {
+        outputSchema: unknown;
+        signal: AbortSignal;
+        cyberAccessProgram?: CyberAccessProgram;
+      },
     ): Promise<{ events: AsyncIterable<EvalEvent> }>;
   };
 }
@@ -156,7 +163,7 @@ export async function prepareEval(
         : join(pluginRoot, "references");
     const contents = await readFile(join(directory, name));
     await writeFile(join(runtime, "references", name), contents);
-    referenceSha256[name] = createHash("sha256").update(contents).digest("hex");
+    referenceSha256[name] = hash("sha256", contents);
   }
   for (const name of ["schemas", "examples/completed-scan"]) {
     await cp(join(pluginRoot, name), join(runtime, name), { recursive: true });
@@ -167,6 +174,7 @@ export async function prepareEval(
     `Plugin reference directory: ${runtime}. Bare reference filenames are relative to ${join(runtime, "references")}.`,
     `For this generated read-only fixture, the caller handles policy discovery. It checked the root and every nested directory. Apply inherited policy using this complete list of repository-relative SECURITY.md files: ${JSON.stringify(policyFiles)}. The fixture has no plugin helper.`,
     "User security context: none. Supplied threat model: none. Knowledge base: none.",
+    "Use default-severity-rubric.md to grade each finding.",
     "Subagent allowance: 0. Perform the core workflow sequentially, including its baseline audit and final validation.",
     "This caller has no scan tools. Return the final semantic result as JSON matching the provided output schema; do not write artifacts.",
     "Follow the production core workflow below. Inspect source with offline read-only tools; do not execute application code or contact services.",
@@ -177,7 +185,7 @@ export async function prepareEval(
     runtime,
     fixture,
     prompt,
-    promptSha256: createHash("sha256").update(core).digest("hex"),
+    promptSha256: hash("sha256", core),
     referenceSha256,
   };
 }
@@ -312,7 +320,15 @@ export async function runStructuredTurn(
   codex: EvalCodex,
   prompt: string,
   schema: unknown,
-  { model, signal }: { model?: string; signal?: AbortSignal } = {},
+  {
+    model,
+    signal,
+    cyberAccessProgram,
+  }: {
+    model?: string;
+    signal?: AbortSignal;
+    cyberAccessProgram?: CyberAccessProgram;
+  } = {},
 ) {
   const thread = codex.startThread(threadSettings(prepared, model));
   const controller = new AbortController();
@@ -322,6 +338,7 @@ export async function runStructuredTurn(
   const { events } = await thread.runStreamed(prompt, {
     outputSchema: schema,
     signal: combinedSignal,
+    ...(cyberAccessProgram && { cyberAccessProgram }),
   });
   let finalResponse = "";
   let usage;

@@ -2,10 +2,9 @@ import { expect, mock, test } from "bun:test";
 import { prepareNormalizedLocalImport } from "../src/external-findings-local.js";
 import { prepareNormalizedExternalPublication } from "../src/external-findings-publish.js";
 import { collectSelectedSemgrepGuardianFindings } from "../src/semgrep-guardian-findings.js";
-import { stableId } from "../src/scanner-import.js";
 import { normalizeSemgrepFindings } from "../src/semgrep-findings.js";
-import { collectSemgrepPlatformFindings } from "../src/semgrep-platform-collector.js";
-import { isolatedGitReportFixture } from "./external-findings-local-helpers.js";
+import { selectSemgrepPlatformFindings } from "../src/semgrep-platform-findings.js";
+import { localReportFixture } from "./external-findings-local-helpers.js";
 
 const sourceRepositoryUrl = "https://github.com/example/service";
 const ref = "refs/heads/topic";
@@ -43,7 +42,14 @@ const capture = {
   structuredContent: { findings: [row] },
 };
 
-test("a signed-in Guardian selection and Web API collection keep independent rows on replay", async () => {
+const checkout = (remote = sourceRepositoryUrl) =>
+  localReportFixture(
+    "guardian.json",
+    { provider: "semgrep", sourceKey: "example/topic" },
+    { remote },
+  );
+
+test("a signed-in Guardian selection and Web API selection keep independent rows on replay", async () => {
   const callTool = mock(async (_request: unknown) => ({
     structuredContent: { findings: [{ ...row, id: "9007199254740992" }, row] },
   }));
@@ -53,11 +59,7 @@ test("a signed-in Guardian selection and Web API collection keep independent row
   expect(callTool.mock.calls).toEqual([[selection.request]]);
   expect(selected).toEqual(capture);
 
-  await using fixture = await isolatedGitReportFixture(
-    "report.json",
-    { provider: "semgrep", sourceKey: "example/topic" },
-    { remote: sourceRepositoryUrl },
-  );
+  await using fixture = await checkout();
   await fixture.writeJson(selected);
   const preview = await fixture.prepare();
   expect(preview.preview.excluded).toEqual([]);
@@ -70,58 +72,21 @@ test("a signed-in Guardian selection and Web API collection keep independent row
   });
   expect(await fixture.read()).toHaveLength(0);
   expect((await preview.import()).counts.created).toBe(1);
-  const replay = await prepareNormalizedLocalImport(
-    preview.preview,
-    {
-      repository: fixture.repository,
-      provider: "semgrep",
-      sourceKey: fixture.sourceKey,
-    },
-    {
-      environment: fixture.environment,
-      sourceRepositories: [{ url: sourceRepositoryUrl }],
-    },
-  );
-  expect((await replay.import()).counts.unchanged).toBe(1);
-
-  // Guardian returns a string; the Web API can send the same digits as a JSON integer.
-  const webId = (JSON as JSON & { rawJSON(value: string): unknown }).rawJSON(
-    id,
-  );
-  const web = await collectSemgrepPlatformFindings(
-    { deployment, project, ref },
-    {
-      environment: { SEMGREP_APP_TOKEN: "synthetic" },
-      fetch: async (url) =>
-        Response.json(
-          url.pathname.endsWith("/findings")
-            ? {
-                findings: [
-                  {
-                    id: webId,
-                    repository: {
-                      id: 4,
-                      name: project,
-                      url: sourceRepositoryUrl,
-                    },
-                    ref,
-                    rule: {
-                      name: row.rulePath,
-                      message: row.message,
-                      cwe_names: ["CWE-79"],
-                    },
-                    location: { file_path: row.filePath, line: 3, end_line: 5 },
-                  },
-                ],
-              }
-            : { project: { id: 4, name: project, url: sourceRepositoryUrl } },
-        ),
-    },
-  );
+  const native = { id: 4, name: project, url: sourceRepositoryUrl };
+  const web = selectSemgrepPlatformFindings({
+    deployment,
+    ref,
+    projectResponse: JSON.stringify({ project: native }),
+    findingIds: [id],
+    findingsResponses: `{"findings":[{
+      "id":${id}, "repository":${JSON.stringify(native)}, "ref":"${ref}",
+      "rule_name":"${row.rulePath}", "location":{"file_path":"${row.filePath}","line":3,"end_line":5}
+    }]}`,
+  });
   await fixture.writeJson(web);
   expect((await (await fixture.prepare()).import()).counts.created).toBe(1);
-  await fixture.writeJson(selected);
-  expect((await (await fixture.prepare()).import()).counts.unchanged).toBe(1);
+  const replay = await fixture.prepareNormalized(preview.preview);
+  expect((await replay.import()).counts.unchanged).toBe(1);
   const stored = await fixture.read();
   expect(stored).toHaveLength(2);
   const platform = stored.find((item) =>
@@ -157,7 +122,7 @@ test("the capture reader selects exact IDs and rejects missing, ambiguous or con
   expect(() => read([{ ...row, issueType: "secrets" }])).toThrow(/product/);
 });
 
-test("Guardian Supply Chain retains its summary and checks the operator's checkout mapping", async () => {
+test("Guardian Supply Chain keeps its own occurrence and retains the unprojectable native path", () => {
   const sca = {
     ...capture,
     request: {
@@ -176,105 +141,42 @@ test("Guardian Supply Chain retains its summary and checks the operator's checko
     locations: [],
     source_data: { finding: sca.structuredContent.findings[0] },
   });
-  await using wrongProvider = await isolatedGitReportFixture(
-    "guardian.json",
-    { provider: "wiz", sourceKey: "test" },
-    { remote: "https://github.com/other/service" },
-  );
-  for (const input of [normalized, { ...normalized, report: undefined }]) {
-    await expect(wrongProvider.prepareNormalized(input)).rejects.toThrow(
-      /semgrep provider/,
-    );
-  }
-  const original = normalized.findings[0]!;
-  await using source = await isolatedGitReportFixture(
-    "guardian.json",
-    { provider: "semgrep", sourceKey: "test" },
-    { remote: sourceRepositoryUrl },
-  );
-  const otherUrl = "https://github.com/other/service";
-  source.git("remote", "add", "upstream", otherUrl);
-  await expect(
-    source.prepareNormalized({
-      ...normalized,
-      report: { ...normalized.report, repositoryUrl: otherUrl },
-    }),
-  ).rejects.toThrow(/recorded selection/);
-  await expect(
-    source.prepareNormalized({
-      ...normalized,
-      findings: [
-        {
-          ...original,
-          source_finding_id: "semgrep-guardian:" + "0".repeat(64),
-        },
-      ],
-    }),
-  ).rejects.toThrow(/original Guardian finding/);
   expect(normalized.findings[0]!.evidence.packages ?? []).toEqual([]);
   expect(normalized.findings[0]!.source_finding_id).not.toBe(
     normalizeSemgrepFindings(capture, {}, "local").findings[0]!
       .source_finding_id,
   );
-  const other = "https://github.com/other/service";
-  expect(() =>
-    normalizeSemgrepFindings(sca, { sourceRepositoryUrl: other }, "local"),
-  ).toThrow(/declared source/);
-  await using fixture = await isolatedGitReportFixture(
-    "guardian.json",
-    { provider: "semgrep", sourceKey: "test" },
-    { remote: other },
-  );
-  await fixture.writeJson(sca);
-  await expect(fixture.prepare()).rejects.toThrow(/configured remote/);
-  expect(await fixture.read()).toHaveLength(0);
 });
 
 test("normalized Guardian imports verify the original finding against the selected scope", async () => {
-  await using fixture = await isolatedGitReportFixture(
-    "guardian.json",
-    { provider: "semgrep", sourceKey: "test" },
-    { remote: sourceRepositoryUrl },
-  );
+  await using fixture = await checkout();
   const normalized = normalizeSemgrepFindings(capture, {}, "local");
   const original = normalized.findings[0]!;
-  await expect(
-    fixture.prepareNormalized({
-      ...normalized,
-      findings: [{ ...original, source_finding_id: "another-source-id" }],
-    }),
-  ).rejects.toThrow(/original Guardian finding/);
+  for (const id of [
+    "another-source-id",
+    "semgrep-guardian:" + "0".repeat(64),
+  ]) {
+    await expect(
+      fixture.prepareNormalized({
+        ...normalized,
+        findings: [{ ...original, source_finding_id: id }],
+      }),
+    ).rejects.toThrow(/original Guardian finding/);
+  }
   for (const changed of [
     { ...row, repository: { name: "other/service" } },
     { ...row, ref: "refs/heads/other" },
     { ...row, issueType: "ISSUE_TYPE_SCA" },
   ]) {
-    await expect(
-      fixture.prepareNormalized({
-        ...normalized,
-        findings: [
-          {
-            ...original,
-            evidence: {
-              ...original.evidence,
-              source_data: {
-                ...original.evidence.source_data,
-                finding: changed,
-              },
-            },
-          },
-        ],
-      }),
-    ).rejects.toThrow(/does not match the selected/);
+    original.evidence.source_data!["finding"] = changed;
+    await expect(fixture.prepareNormalized(normalized)).rejects.toThrow(
+      /does not match the selected/,
+    );
   }
 });
 
-test("normalized Guardian rows require a real selection scope even with a matching hash", async () => {
-  await using fixture = await isolatedGitReportFixture(
-    "guardian.json",
-    { provider: "semgrep", sourceKey: "test" },
-    { remote: sourceRepositoryUrl },
-  );
+test("malformed Guardian fields are rejected during SDK replay", async () => {
+  await using fixture = await checkout();
   const normalized = normalizeSemgrepFindings(capture, {}, "local");
   for (const [override, nativeId, error] of [
     [{ tool: "list_findings" }, id, /Guardian SAST or Supply Chain/],
@@ -288,30 +190,13 @@ test("normalized Guardian rows require a real selection scope even with a matchi
     const finding = input.findings[0]!;
     const data = finding.evidence.source_data!;
     Object.assign(data, override);
-    // Each malformed row agrees with its stored scope and ID. A matching hash alone is insufficient.
-    data["finding"] = {
-      id: nativeId,
-      repository: { name: data["repository"] },
-      ref: data["ref"],
-    };
-    finding.evidence.branch = String(data["ref"]);
-    finding.source_finding_id = stableId("semgrep-guardian", [
-      data["deployment"],
-      data["repository"],
-      data["tool"],
-      data["ref"],
-      nativeId,
-    ]);
+    data["finding"] = { ...row, id: nativeId };
     await expect(fixture.prepareNormalized(input)).rejects.toThrow(error);
   }
 });
 
 test("normalized Guardian repository claims use the checkout's HTTP port identity", async () => {
-  await using fixture = await isolatedGitReportFixture(
-    "guardian.json",
-    { provider: "semgrep", sourceKey: "test" },
-    { remote: sourceRepositoryUrl },
-  );
+  await using fixture = await checkout();
   const normalized = normalizeSemgrepFindings(capture, {}, "local");
   const withReportPort = (port: number) => ({
     ...normalized,
@@ -408,11 +293,7 @@ test("Guardian binds the collection, saved selection and normalized replay to th
     );
   }
   const normalized = normalizeSemgrepFindings(collected, {}, "local");
-  await using fixture = await isolatedGitReportFixture(
-    "guardian.json",
-    { provider: "semgrep", sourceKey: "example/topic" },
-    { remote: other },
-  );
+  await using fixture = await checkout(other);
   await fixture.writeJson(collected);
   await expect(fixture.prepare()).rejects.toThrow(/configured remote/);
   await expect(fixture.prepareNormalized(normalized)).rejects.toThrow(
@@ -426,20 +307,27 @@ test("Guardian binds the collection, saved selection and normalized replay to th
       .unchanged,
   ).toBe(1);
 
+  const options = {
+    repository: fixture.repository,
+    sourceKey: fixture.sourceKey,
+    provider: "wiz" as const,
+  };
   await expect(
     prepareNormalizedLocalImport(
-      normalized,
-      {
-        repository: fixture.repository,
-        sourceKey: fixture.sourceKey,
-        provider: "github",
-      },
+      { ...normalized, report: undefined },
+      options,
       { environment: fixture.environment },
     ),
   ).rejects.toThrow(/semgrep provider/);
 
   // Multiple configured remotes cannot justify substituting a different retained mapping.
   fixture.git("remote", "add", "second", other);
+  await expect(
+    fixture.prepareNormalized({
+      ...normalized,
+      report: { ...normalized.report, repositoryUrl: other },
+    }),
+  ).rejects.toThrow(/recorded selection/);
   const changed = structuredClone(normalized);
   changed.findings[0]!.evidence.source_data!["sourceRepositoryUrl"] = other;
   await expect(fixture.prepareNormalized(changed)).rejects.toThrow(

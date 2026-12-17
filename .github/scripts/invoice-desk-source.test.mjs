@@ -40,9 +40,14 @@ function fixture(t) {
 
 test("extracts exact blobs despite archive attributes and dirty checkout files", (t) => {
   const { repository, app, git, destination } = fixture(t);
+  // Exceed execFileSync's default output buffer.
+  const asset = Buffer.alloc(2 * 1024 * 1024, 0xa5);
+  writeFileSync(join(app, "asset.bin"), asset);
+  git("add", ".");
   const tree = git("write-tree");
   writeFileSync(join(app, "server.mjs"), "changed working tree\n");
-  assert.equal(extractApplication(repository, tree, destination), 2);
+  assert.equal(extractApplication(repository, tree, destination), 3);
+  assert.deepEqual(readFileSync(join(destination, "asset.bin")), asset);
   assert.equal(
     readFileSync(join(destination, "server.mjs"), "utf8"),
     'export const version = "$Format:%H$";\n',
@@ -74,18 +79,6 @@ test("missing application source is an error, not an empty clean scan", (t) => {
     extractApplication(repository, git("write-tree"), destination),
   );
   assert.equal(existsSync(destination), false);
-});
-
-test("streams application assets larger than the child-process buffer", (t) => {
-  const { repository, app, git, destination } = fixture(t);
-  const bytes = Buffer.alloc(2 * 1024 * 1024, 0xa5);
-  writeFileSync(join(app, "asset.bin"), bytes);
-  git("add", ".");
-  assert.equal(
-    extractApplication(repository, git("write-tree"), destination),
-    3,
-  );
-  assert.deepEqual(readFileSync(join(destination, "asset.bin")), bytes);
 });
 
 test("rejects lossy filename decoding before any source files can collide", (t) => {

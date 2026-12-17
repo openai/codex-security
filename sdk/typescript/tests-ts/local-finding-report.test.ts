@@ -95,17 +95,43 @@ test("agent inputs account for every occurrence and validate identities and evid
   const input = report();
   const [row] = input.findings;
   const [excluded] = input.excluded;
-  await expect(prepare(input, { ...source, provider: "" })).rejects.toThrow();
+  await expect(prepare(input, { ...source, provider: "" })).rejects.toThrow(
+    "Provider must be nonempty",
+  );
   await expect(
     prepare(input, { ...source, sourceKey: String.fromCharCode(0xd800) }),
-  ).rejects.toThrow();
-  for (const invalid of [
+  ).rejects.toThrow("Source key must contain valid Unicode");
+  await expect(prepare({ ...input, read: 3 })).rejects.toThrow(
+    "Every source record",
+  );
+  await expect(
+    prepare({ ...input, findings: [row!, row!], read: 3 }),
+  ).rejects.toThrow("Duplicate source finding id");
+  for (const provider of [source.provider, "armorcode"]) {
+    const options = { ...source, provider };
+    for (const read of [0, 1, 2.5]) {
+      await expect(prepare({ ...input, read }, options)).rejects.toThrow(
+        "source record",
+      );
+    }
+    for (const positions of [[3], [1, 1]]) {
+      await expect(
+        prepare(
+          {
+            ...input,
+            read: 1 + positions.length,
+            excluded: positions.map((position) => ({ ...excluded!, position })),
+          },
+          options,
+        ),
+      ).rejects.toThrow("excluded position");
+    }
+  }
+  const subset = await prepare(
     { ...input, read: 3 },
-    { ...input, findings: [row, row], read: 3 },
-    { ...input, excluded: [{ ...excluded, position: 3 }] },
-    { ...input, read: 3, excluded: [excluded, excluded] },
-  ])
-    await expect(prepare(invalid as ExternalFindings)).rejects.toThrow();
+    { ...source, provider: "armorcode" },
+  );
+  expect(subset.preview.read).toBe(3);
   const missingSeverity = {
     ...input,
     findings: [{ ...row, evidence: { title: "Missing severity" } }],
@@ -113,7 +139,7 @@ test("agent inputs account for every occurrence and validate identities and evid
   for (const provider of [source.provider, "wiz"])
     await expect(
       prepare(missingSeverity as ExternalFindings, { ...source, provider }),
-    ).rejects.toThrow();
+    ).rejects.toThrow("severity");
 });
 
 test("a custom parser binds all declared sources to one repository", async () => {
@@ -155,6 +181,6 @@ test("a custom parser binds all declared sources to one repository", async () =>
   await expect(prepare(other, "wiz")).rejects.toThrow(/does not match/u);
   input.findings[0]!.evidence.details = details;
   details.repository.url += "/../other";
-  await expect(prepare()).rejects.toThrow();
+  await expect(prepare()).rejects.toThrow("ambiguous path segments");
   expect(existsSync(fixture.stateDirectory)).toBe(false);
 });

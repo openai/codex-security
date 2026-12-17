@@ -103,7 +103,6 @@ export interface TraceResult {
   complete: boolean;
   limits: string[];
   scopes: {
-    id: number;
     scope: TraceScope;
     hops: number;
     complete: boolean;

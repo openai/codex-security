@@ -29,6 +29,7 @@ import {
   weaknessIds,
 } from "./native-json-findings.js";
 import {
+  acceptedSarifSuppression,
   array,
   normalizeRecords,
   optionalArray,
@@ -36,11 +37,10 @@ import {
   record,
   requiredText,
   sarifRunRepositories,
-  sarifRunResults,
   stableId,
-  readSarifRuns,
+  readSarifResults,
+  resolveSarifResult,
   text,
-  validateSarifRuleReference,
 } from "./scanner-import.js";
 
 export interface SemgrepImportOptions {
@@ -236,10 +236,10 @@ function normalizeSemgrepJson(
           origin: "Semgrep",
           repositoryUrl,
           severity,
-          reportContext: context,
+          sourceData: (result) => structuredClone({ report: context, result }),
           target,
         },
-      ),
+      ).evidence,
     jsonIdentity,
     target,
   );
@@ -257,11 +257,8 @@ export function normalizeSemgrepSarif(
   const repositoryUrl = sourceRepository(options);
   const repositoryKey = cloudRepositoryUrlKey(repositoryUrl);
   const verifiedUrls = new Set([repositoryUrl]);
-  const entries = readSarifRuns(input, "Semgrep", (context) => {
-    for (const { url: declared } of sarifRunRepositories(
-      context.run,
-      "Semgrep",
-    )) {
+  const entries = readSarifResults(input, "Semgrep", (driver, run) => {
+    for (const { url: declared } of sarifRunRepositories(run, "Semgrep")) {
       if (verifiedUrls.has(declared)) continue;
       if (cloudRepositoryUrlKey(declared) !== repositoryKey)
         throw new Error(
@@ -269,13 +266,8 @@ export function normalizeSemgrepSarif(
         );
       verifiedUrls.add(declared);
     }
-    if (
-      !isSemgrepSarifDriver(
-        requiredText(context.driver["name"], "SARIF producer"),
-      )
-    )
+    if (!isSemgrepSarifDriver(requiredText(driver["name"], "SARIF producer")))
       throw new Error("Expected a Semgrep SARIF producer.");
-    return sarifRunResults(context, "Semgrep");
   });
   return normalizeRecords(
     entries,
@@ -292,14 +284,7 @@ export function normalizeSemgrepSarif(
         throw new Error(
           "This adapter supports Semgrep SAST; Supply Chain reports need separate qualification.",
         );
-      const ruleId = requiredText(result["ruleId"], "Semgrep ruleId");
-      const selectedRule = context.rulesById.get(ruleId) ?? undefined;
-      if (context.rulesById.size > 0 && !selectedRule)
-        throw new Error(
-          "Semgrep result must reference exactly one rule in its run.",
-        );
-      const rule = selectedRule?.rule;
-      validateSarifRuleReference(result, ruleId, selectedRule, "Semgrep");
+      const { ruleId, rule, sourceData } = resolveSarifResult(context, result);
       const { physical, artifact } = primarySarifLocation(result);
       const rawPath = sarifArtifactUri(artifact, context.runContext);
       const region = record(physical["region"], "Semgrep region");
@@ -355,14 +340,11 @@ export function normalizeSemgrepSarif(
             },
             source_status:
               Array.isArray(result["suppressions"]) &&
-              result["suppressions"].some((value) => {
-                const status = record(value, "Suppression")["status"];
-                return status === undefined || status === "accepted";
-              })
+              result["suppressions"].some(acceptedSarifSuppression)
                 ? "suppressed"
                 : null,
           },
-          source_data: context.sourceData(result, rule),
+          source_data: sourceData(),
         },
         target,
       );

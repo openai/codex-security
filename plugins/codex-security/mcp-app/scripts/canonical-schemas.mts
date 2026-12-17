@@ -8,7 +8,7 @@ import {
 import { findingDetailSchemas } from "../src/finding-detail-schemas.ts";
 
 // Generator-only definitions: canonical runtime validation uses the selected
-// plugin's exported JSON Schemas in AJV and Python, including legacy type arrays.
+// plugin's exported JSON Schemas in AJV, including legacy type arrays.
 function typeArray<T extends z.ZodType>(schema: T): T {
   z.globalRegistry.add(schema, { ...schema.meta(), legacyTypeArray: true });
   return schema;
@@ -194,7 +194,6 @@ const scanManifest = z.looseObject({
       warnings: textList.optional(),
       startedAt: timestamp,
       completedAt: timestamp,
-      sealedAt: timestamp,
       target,
       scope: z.looseObject({
         includePaths: strings,
@@ -212,7 +211,12 @@ const scanManifest = z.looseObject({
         .optional(),
       coverageRef: z.literal("coverage.json").optional(),
       mode: scanMode.optional(),
-      review: z.looseObject({ excludedPaths: strings }).optional(),
+      review: z
+        .looseObject({
+          excludedPaths: strings,
+          deferredCount: z.number().int().nonnegative().optional(),
+        })
+        .optional(),
       reviewState: z.record(z.string(), z.unknown()).optional(),
       findingsRef: z.literal("findings.json"),
       artifacts: z

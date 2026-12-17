@@ -33,7 +33,12 @@ import {
   type ScanPricingContext,
   type ScanTokenUsage,
 } from "./cost-model.js";
-import { formatDeepScanReviews } from "./scan-progress.js";
+import {
+  formatComponentFailures,
+  formatComponentSummary,
+  formatDeepScanReviews,
+  formatItemCount,
+} from "./scan-progress.js";
 import type { ScanActivity } from "./scan-activity.js";
 import {
   ACCOUNT_LIMITS_UNAVAILABLE,
@@ -45,6 +50,7 @@ import {
 import type { ScanMode } from "./targets.js";
 import {
   scanPhaseLabel,
+  formatScanProgressCount,
   scanProgressCount,
   type ScanProgress,
 } from "./worker-progress.js";
@@ -150,6 +156,10 @@ const LINE_STYLES: Record<DashboardActivityLine["kind"] | "title", string> = {
   warning: "33",
 };
 
+function beforeDeduplication(count = 0) {
+  return `${formatItemCount(count, "finding")} before deduplication`;
+}
+
 export class ScanDashboard {
   readonly #stream: DashboardStream;
   readonly #options: ScanDashboardOptions;
@@ -158,7 +168,7 @@ export class ScanDashboard {
   #components: ComponentView[] = [];
   #selectedComponent = 0;
   #showComponent = false;
-  #componentResult: ComponentScanResult | null = null;
+  #componentSummary: string | null = null;
   readonly #activities: TimedScanActivity[] = [];
   readonly #activityCache = new WeakMap<
     TimedScanActivity,
@@ -197,30 +207,29 @@ export class ScanDashboard {
   #noteCount = 0;
   readonly #terminalErrors: TerminalErrorListener;
   #keyInput: PassThrough | null = null;
-  #ss3Parameters = false;
   #inputKeys: {
     keys: string[];
     continued: boolean;
-    replay: boolean | string;
+    replay: string;
     text: string;
   } | null = null;
   readonly #onInput = (chunk: string | Uint8Array): void => {
     const batch = {
       keys: [] as string[],
       continued: false,
-      replay: false as boolean | string,
+      replay: "",
       text: "",
     };
     let current = chunk;
     do {
-      batch.replay = false;
+      batch.replay = "";
       this.#inputKeys = batch;
       try {
         this.#keyInput?.write(current);
       } finally {
         this.#inputKeys = null;
       }
-      if (typeof batch.replay === "string") current = batch.replay;
+      current = batch.replay;
     } while (batch.replay);
     this.#handleKeys(batch.keys);
   };
@@ -240,7 +249,7 @@ export class ScanDashboard {
     this.#keyInput = input;
     if (input === null) return;
     let pending = 0;
-    this.#ss3Parameters = false;
+    let ss3Parameters = false;
     input.setEncoding("utf8");
     input.on("data", (text: string) => {
       if (this.#inputKeys !== null) {
@@ -257,9 +266,9 @@ export class ScanDashboard {
         key: { sequence: string; meta?: boolean; code?: string },
       ) => {
         pending -= key.sequence.length;
-        if (this.#ss3Parameters) {
+        if (ss3Parameters) {
           if (/^[ -?]+$/u.test(key.sequence)) return;
-          this.#ss3Parameters = false;
+          ss3Parameters = false;
           if (/^[@-~]$/u.test(key.sequence)) return;
         }
         const escapes =
@@ -267,13 +276,11 @@ export class ScanDashboard {
             ? undefined
             : key.sequence.match(/^\u001B+(?=\u001B)/u)?.[0];
         // Readline ends modified SS3 keys at the parameter separator.
-        const modifiedSs3 =
+        ss3Parameters =
           key.code !== undefined &&
           /^\u001BO[0-?]+$/u.test(key.sequence.slice(escapes?.length ?? 0));
-        if (modifiedSs3) this.#ss3Parameters = true;
-        const keys = modifiedSs3
-          ? [...(escapes ?? ""), key.sequence.slice(escapes?.length ?? 0)]
-          : key.code !== undefined && key.sequence.endsWith("\u001B")
+        const keys =
+          key.code !== undefined && key.sequence.endsWith("\u001B")
             ? ["\u001B"]
             : (key.meta && key.code === undefined) ||
                 key.sequence.includes("\u0003")
@@ -282,10 +289,10 @@ export class ScanDashboard {
                 ? [...escapes, key.sequence.slice(escapes.length)]
                 : [key.sequence];
         const batch = this.#inputKeys;
-        const continued = batch?.continued === true;
-        if (batch !== null) batch.continued = false;
-        if (batch === null) this.#handleKeys(keys);
-        else if (
+        if (batch === null) return this.#handleKeys(keys);
+        const continued = batch.continued;
+        batch.continued = false;
+        if (
           this.#budget !== null &&
           batch.keys.length === 0 &&
           keys.length > 1 &&
@@ -493,13 +500,15 @@ export class ScanDashboard {
         dashboard.#startedAt = this.#options.clock.now();
         dashboard.setStage("Preparing scan");
       } else if (receipt.status !== "pending") {
-        const status = COMPONENT_STATUS[receipt.status];
+        const status = receipt.notStarted
+          ? "Not started"
+          : COMPONENT_STATUS[receipt.status];
         dashboard.#componentReviews = null;
         dashboard.#finishedAt = this.#options.clock.now();
         dashboard.setStage(status);
         dashboard.note(
           receipt.error ??
-            `${status} · ${receipt.findingCount ?? 0} findings before deduplication`,
+            `${status} · ${beforeDeduplication(receipt.findingCount)}`,
         );
       }
     }
@@ -569,7 +578,7 @@ export class ScanDashboard {
   }
 
   public finishComponents(result: ComponentScanResult): void {
-    this.#componentResult = result;
+    this.#componentSummary = formatComponentSummary(result);
     this.showComponents(
       result.failed || result.deduplication?.status === "failed"
         ? "Finished with errors"
@@ -863,11 +872,18 @@ export class ScanDashboard {
             ...(this.#budget === null
               ? []
               : [
-                  `  BUDGET   Raise total USD limit: ${this.#budget.input}_`,
-                  `           ${this.#budget.error || "Scan running. Enter blank/Esc keeps limit."}`,
+                  budgetField(this.#budget.input, width),
+                  width < 54
+                    ? this.#budget.error.replace(
+                        "Enter a finite total",
+                        "Total must be",
+                      ) || "Enter blank/Esc keeps limit"
+                    : `           ${this.#budget.error || "Scan running. Enter blank/Esc keeps limit."}`,
                 ]),
           ]),
-      `  TIME     ${time}  ·  ${this.#budget === null ? scrollStatus : "Enter to apply · Ctrl+C to exit"}`,
+      this.#budget !== null && width < 45
+        ? "Enter apply · Ctrl+C exit"
+        : `  TIME     ${time}  ·  ${this.#budget === null ? scrollStatus : "Enter to apply · Ctrl+C to exit"}`,
     ]);
   }
 
@@ -949,16 +965,22 @@ export class ScanDashboard {
     this.#refresh();
   }
 
-  #componentRows(): number {
-    return Math.max(
-      1,
-      (this.#stream.rows ?? 24) - 10 - this.#componentCostLines().length,
+  #compactComponents(costLines: string[]): boolean {
+    return (
+      this.#width() < 60 || (this.#stream.rows ?? 24) < 11 + costLines.length
     );
+  }
+
+  #componentRows(costLines = this.#componentCostLines()): number {
+    return this.#compactComponents(costLines)
+      ? 1
+      : (this.#stream.rows ?? 24) - 10 - costLines.length;
   }
 
   #componentFrame(): string {
     const width = this.#width();
-    const rows = this.#componentRows();
+    const costLines = this.#componentCostLines();
+    const rows = this.#componentRows(costLines);
     const first = Math.max(
       0,
       Math.min(
@@ -969,31 +991,27 @@ export class ScanDashboard {
     const visible = this.#components
       .slice(first, first + rows)
       .map(({ receipt, dashboard }) => {
-        const count =
-          dashboard.#files === null
-            ? null
-            : scanProgressCount(dashboard.#files);
         const progress =
           dashboard.#componentReviews ??
-          (count === null
+          (dashboard.#files === null
             ? "—"
-            : `${formatCount(count.completed)}/${formatCount(count.total)} ${count.label}`);
+            : formatScanProgressCount(dashboard.#files, "component"));
         const status =
           receipt.status === "started"
             ? dashboard.#stage
-            : COMPONENT_STATUS[receipt.status];
-        return { receipt, dashboard, status, progress };
+            : receipt.notStarted
+              ? "Not started"
+              : COMPONENT_STATUS[receipt.status];
+        return { receipt, status, progress };
       });
     const progressWidth = Math.max(
       "Progress".length,
       ...visible.map(({ progress }) => progress.length),
     );
-    const costWidth = Math.max(
-      8,
-      ...this.#components.map(
-        ({ dashboard }) => dashboard.#componentCostLabel().length,
-      ),
-    );
+    const costs = this.#showCost
+      ? this.#components.map(({ dashboard }) => dashboard.#componentCostLabel())
+      : [];
+    const costWidth = Math.max(8, ...costs.map((label) => label.length));
     const nameAndStatusWidth =
       width - 17 - progressWidth - (this.#showCost ? costWidth + 1 : 0);
     // When space is tight, share the original 35 status and progress columns
@@ -1015,45 +1033,74 @@ export class ScanDashboard {
       cost: string,
     ): string =>
       `  ${marker} ${fitCell(terminalText(name), nameWidth)} ${fitCell(terminalText(status), statusWidth)} ${progress.padStart(progressWidth)} ${findings.padStart(8)}${this.#showCost ? ` ${cost}` : ""}`;
-    const table = visible.map(
-      ({ receipt, dashboard, status, progress }, index) =>
-        row(
-          first + index === this.#selectedComponent ? "›" : " ",
-          receipt.name,
-          status,
-          progress,
-          receipt.findingCount === undefined
-            ? "—"
-            : formatCount(receipt.findingCount),
-          dashboard.#componentCostLabel(),
-        ),
+    const table = visible.map(({ receipt, status, progress }, index) =>
+      row(
+        first + index === this.#selectedComponent ? "›" : " ",
+        receipt.name,
+        status,
+        progress,
+        receipt.findingCount === undefined
+          ? "—"
+          : formatCount(receipt.findingCount),
+        costs[first + index] ?? "",
+      ),
     );
     if (table.length === 0) table.push(`  ${this.#stage}…`);
     while (table.length < rows) table.push("");
     const count = (status: ComponentReceipt["status"]) =>
       this.#components.filter(({ receipt }) => receipt.status === status)
         .length;
+    const notStarted = this.#components.filter(
+      ({ receipt }) => receipt.notStarted,
+    ).length;
     const selected = this.#components[this.#selectedComponent]?.receipt;
-    const rawFindings = this.#components.reduce(
-      (sum, { receipt }) => sum + (receipt.findingCount ?? 0),
-      0,
-    );
     const findings =
-      this.#componentResult === null
-        ? `${rawFindings} findings before deduplication`
-        : `${this.#componentResult.sourceFindingCount} findings → ${this.#componentResult.findingCount} groups${this.#componentResult.deduplication?.status === "failed" ? " · matching failed" : ""}`;
+      this.#componentSummary ??
+      beforeDeduplication(
+        this.#components.reduce(
+          (sum, { receipt }) => sum + (receipt.findingCount ?? 0),
+          0,
+        ),
+      );
+    if (this.#compactComponents(costLines)) {
+      const height = Math.max(1, this.#stream.rows ?? 24);
+      const item = visible[0];
+      const heading = [
+        `COMPONENTS  ${count("completed")} done · ${count("started")} running`,
+        `${count("pending")} queued · ${formatComponentFailures(count("failed"), notStarted)}`,
+        ...(item === undefined
+          ? [this.#stage]
+          : [
+              `› ${first + 1}/${this.#components.length} ${item.receipt.name}`,
+              `${item.status} · ${item.progress}`,
+              `Findings: ${item.receipt.findingCount ?? "—"}`,
+              ...(this.#showCost ? [`Cost: ${costs[first]}`] : []),
+              ...(item.receipt.error ? [item.receipt.error] : []),
+            ]),
+      ];
+      const detail = [
+        ...costLines,
+        findings,
+        selected?.paths.join(", ") ?? "",
+        this.#stage,
+      ];
+      const lines = [...heading, ...detail].slice(0, height - 1);
+      while (lines.length < height - 1) lines.push("");
+      lines.push("↑↓ select · Enter view · Ctrl+C");
+      return this.#formatFrame(lines);
+    }
     const divider = `  ${"─".repeat(Math.max(0, width - 4))}`;
     return this.#formatFrame([
       `  CODEX SECURITY  ·  COMPONENTS  ·  ${basename(this.#options.repository)}`,
       divider,
-      `  ${count("completed")} complete · ${count("started")} running · ${count("pending")} queued · ${count("failed")} failed`,
+      `  ${count("completed")} complete · ${count("started")} running · ${count("pending")} queued · ${formatComponentFailures(count("failed"), notStarted)}`,
       "",
       row(" ", "Component", "Status", "Progress", "Findings", "Cost"),
       ...table,
       divider,
       `  SCOPE    ${selected?.paths.join(", ") ?? "waiting for component plan"}`,
       `  STATUS   ${selected?.error ?? findings}`,
-      ...this.#componentCostLines(),
+      ...costLines,
       `  STAGE    ${this.#stage}`,
       `  TIME     ${formatElapsed(Math.max(0, Math.floor((this.#options.clock.now() - this.#startedAt) / 1_000)))} · ↑↓ select · Enter activity · Ctrl+C cancel`,
     ]);
@@ -1068,9 +1115,10 @@ export class ScanDashboard {
   }
 
   #componentCostLabel(): string {
-    return this.#cost === null
-      ? "—"
-      : `${formatScanCost(this.#cost)}${this.#usageCoverage === "partial" ? " (partial)" : ""}`;
+    if (this.#cost === null) return "—";
+    const cost = formatScanCost(this.#cost);
+    // Narrow terminals can clip everything after the price range.
+    return this.#usageCoverage === "partial" ? `(partial) ${cost}` : cost;
   }
 
   #componentCostLines(): string[] {
@@ -1078,14 +1126,23 @@ export class ScanDashboard {
     const costs = this.#components.flatMap(({ dashboard }) =>
       dashboard.#cost === null ? [] : [dashboard.#cost],
     );
-    const partial = this.#components.some(
-      ({ dashboard }) => dashboard.#usageCoverage !== "complete",
-    );
-    const lines = [
-      (costs.length ? formatScanCosts(costs) : "waiting for usage") +
-        (partial ? " (partial)" : ""),
-      "component scans only",
-    ];
+    let summary: string;
+    if (costs.length) {
+      const partial = this.#components.some(
+        ({ dashboard, receipt }) =>
+          !receipt.notStarted &&
+          (dashboard.#cost === null || dashboard.#usageCoverage !== "complete"),
+      );
+      summary = formatScanCosts(costs) + (partial ? " (partial)" : "");
+    } else {
+      const waiting = this.#components.every(
+        ({ dashboard, receipt }) =>
+          dashboard.#usageCoverage === null &&
+          (receipt.status === "pending" || receipt.status === "started"),
+      );
+      summary = waiting ? "waiting for usage" : "unavailable";
+    }
+    const lines = [summary, "component scans only"];
     if (this.#options.maxTotalCostUsd !== undefined)
       lines.push(`${formatUsd(this.#options.maxTotalCostUsd)} total limit`);
     const perComponent = this.#components[0]?.receipt.maxCostUsd;
@@ -1124,16 +1181,18 @@ export class ScanDashboard {
       return { footer: [], details: [] };
     }
     const width = this.#width();
+    // Short terminals can move the end of a reading into the details view.
+    const prefix = this.#usageCoverage === "partial" ? "(partial) " : "";
     const tokens =
       this.#usageCoverage === "unavailable"
         ? "usage unavailable"
-        : `${this.#tokens ?? "waiting for usage"}${this.#usageCoverage === "partial" ? " (partial)" : ""}`;
+        : prefix + (this.#tokens ?? "waiting for usage");
     const limits =
       this.#accountLimits ??
       (this.#chatGptAuth ? ACCOUNT_LIMITS_UNAVAILABLE : null);
     const lines = [
       ...wrapActivity("  TOKENS   ", tokens, width),
-      ...this.#costLines(),
+      ...this.#costLines(prefix),
       ...(this.#tokens === null
         ? []
         : wrapActivity(
@@ -1161,28 +1220,35 @@ export class ScanDashboard {
     return { footer, details: [] };
   }
 
-  #costLines(): string[] {
+  #costLines(prefix: string): string[] {
     if (!this.#showCost) return [];
-    if (
-      this.#cost === null &&
-      this.#options.maxCostUsd === undefined &&
-      estimateScanCost(
-        this.#options.model?.model,
-        { input_tokens: 0, output_tokens: 0 },
-        this.#options.pricingContext,
-      ) === null
-    ) {
-      return [];
+    const limit = this.#options.maxCostUsd;
+    let cost: string;
+    if (this.#cost === null) {
+      if (limit === undefined) {
+        if (
+          estimateScanCost(
+            this.#options.model?.model,
+            { input_tokens: 0, output_tokens: 0 },
+            this.#options.pricingContext,
+          ) === null
+        )
+          return [];
+        return wrapActivity(
+          "  COST     ",
+          this.#usageCoverage === null ? "waiting for usage" : "unavailable",
+          this.#width(),
+        );
+      }
+      cost = `— / ${formatUsd(limit)}`;
+    } else {
+      cost = formatScanCost(this.#cost);
+      if (limit !== undefined)
+        cost += `; short-context budget baseline: ${formatUsd(this.#cost.estimatedUsd)} / ${formatUsd(limit)} · ${budgetBar(this.#cost.estimatedUsd, limit)}`;
     }
-    const cost =
-      this.#cost === null
-        ? this.#options.maxCostUsd === undefined
-          ? "waiting for usage"
-          : `— / ${formatUsd(this.#options.maxCostUsd)}`
-        : `${formatScanCost(this.#cost)}${this.#options.maxCostUsd === undefined ? "" : `; short-context budget baseline: ${formatUsd(this.#cost.estimatedUsd)} / ${formatUsd(this.#options.maxCostUsd)} · ${budgetBar(this.#cost.estimatedUsd, this.#options.maxCostUsd)}`}`;
     return wrapActivity(
       "  COST     ",
-      `${cost}${this.#usageCoverage === "partial" ? " (partial)" : this.#usageCoverage === "unavailable" ? " (usage unavailable)" : ""}`,
+      `${prefix}${cost}${this.#usageCoverage === "unavailable" ? " (usage unavailable)" : ""}`,
       this.#width(),
     );
   }
@@ -1210,10 +1276,13 @@ export class ScanDashboard {
         if (this.#source !== "all" && this.#source !== (worker ?? "main")) {
           continue;
         }
-        let description = detailsDescription(event);
+        const type =
+          typeof event["type"] === "string" ? event["type"] : "event";
+        const raw = event["payload"];
+        let description = detailsDescription(type, raw);
         if (description === undefined) continue;
 
-        const payload = isRecord(event["payload"]) ? event["payload"] : {};
+        const payload = isRecord(raw) ? raw : {};
         const itemType = payload["type"];
         const prose =
           typeof itemType === "string" &&
@@ -1233,10 +1302,7 @@ export class ScanDashboard {
                 seen.add(part["text"]);
               }
             }
-            description = detailsDescription({
-              ...event,
-              payload: { ...payload, summary },
-            });
+            description = detailsDescription(type, { ...payload, summary });
           }
           if (description === undefined || seen.has(description)) continue;
           seen.add(description);
@@ -1399,10 +1465,9 @@ export class ScanDashboard {
 }
 
 function detailsDescription(
-  event: Record<string, unknown>,
+  type: string,
+  payload: unknown,
 ): string | undefined {
-  const type = typeof event["type"] === "string" ? event["type"] : "event";
-  const payload = event["payload"];
   if (!isRecord(payload)) return type.replaceAll("_", " ");
 
   if (type === "session_meta") {
@@ -1746,6 +1811,30 @@ function styleLine(
 
 function formatCount(value: number): string {
   return value.toLocaleString("en-US");
+}
+
+function budgetField(input: string, width: number): string {
+  const value = terminalText(input) + "_";
+  const columns = stringWidth(value);
+  for (const label of [
+    "  BUDGET   Raise total USD limit: ",
+    "BUDGET · Total USD: ",
+    "USD: ",
+    "",
+  ]) {
+    if (label.length + columns <= width) return label + value;
+  }
+  // Keep the insertion point visible even after a long paste.
+  const segments = graphemes.segment(value);
+  let start = value.length;
+  let available = width - 1;
+  while (start > 0) {
+    const segment = segments.containing(start - 1)!;
+    available -= stringWidth(segment.segment);
+    if (available < 0) break;
+    start = segment.index;
+  }
+  return width === 1 ? "_" : "…" + value.slice(start);
 }
 
 function budgetBar(cost: number, limit: number): string {

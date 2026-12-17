@@ -1,29 +1,24 @@
+import { invalidUtf8Offsets } from "./utf8.ts";
 import { isUtf8 } from "node:buffer";
 import { lstatSync, realpathSync } from "node:fs";
 import { posix } from "node:path";
 
 export function decodePosixBytes(bytes: Buffer): string {
-  // Node 20's fatal TextDecoder can replace invalid bytes in longer inputs.
   if (isUtf8(bytes)) return bytes.toString("utf8");
-  // Preserve undecodable POSIX bytes as lone low surrogates.
+  // Escape only undecodable bytes, keeping each valid span intact.
   let value = "";
-  for (let offset = 0; offset < bytes.length;) {
-    let decoded = false;
-    for (let size = 1; size <= 4 && offset + size <= bytes.length; size++) {
-      const part = bytes.subarray(offset, offset + size);
-      if (isUtf8(part)) {
-        value += part.toString("utf8");
-        offset += size;
-        decoded = true;
-        break;
-      }
-    }
-    if (!decoded) value += String.fromCharCode(0xdc00 + bytes[offset++]!);
+  let start = 0;
+  for (const index of invalidUtf8Offsets(bytes)) {
+    value +=
+      bytes.toString("utf8", start, index) +
+      String.fromCharCode(0xdc00 + bytes[index]!);
+    start = index + 1;
   }
-  return value;
+  return value + bytes.toString("utf8", start);
 }
 
 export function encodePosixPath(value: string): Buffer {
+  if (value.isWellFormed()) return Buffer.from(value);
   if (/[\ud800-\udc7f\udd00-\udfff]/u.test(value)) {
     throw new Error("UTF-8 cannot encode an unpaired surrogate");
   }
@@ -35,6 +30,23 @@ export function encodePosixPath(value: string): Buffer {
           ? Buffer.from([part.charCodeAt(0) - 0xdc00])
           : Buffer.from(part),
       ),
+  );
+}
+
+export function normalizePosixPath(path: string): string {
+  const prefix =
+    path.startsWith("//") && !path.startsWith("///")
+      ? "//"
+      : path.startsWith("/")
+        ? "/"
+        : "";
+  // Remove empty/dot components without changing symlink-sensitive "..".
+  return (
+    prefix +
+      path
+        .split("/")
+        .filter((part) => part && part !== ".")
+        .join("/") || "."
   );
 }
 
@@ -50,14 +62,14 @@ export function resolvePosixPath(value: Buffer, strict = true): Buffer {
         "latin1",
       );
     } catch (error) {
-      if (
-        strict ||
-        (error as NodeJS.ErrnoException).code !== "ENOENT" ||
-        lstatSync(current, { throwIfNoEntry: false }) !== undefined
-      )
+      if (strict || (error as NodeJS.ErrnoException).code !== "ENOENT")
         throw error;
-      // Existing dangling links are rejected above; only absent components
-      // may be appended to a canonical existing ancestor.
+      // Another process may have just created this entry. Resolve it once
+      // in strict mode so a dangling symlink still fails.
+      if (lstatSync(current, { throwIfNoEntry: false })) {
+        strict = true;
+        continue;
+      }
       const path = current.toString("latin1");
       const name = posix.basename(path);
       // Cancelling an unresolved component can expose an unresolved symlink.

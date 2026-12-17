@@ -21,13 +21,16 @@ const releaseSummaryStart = "<!-- codex-security-release-summary:start -->";
 const releaseSummaryEnd = "<!-- codex-security-release-summary:end -->";
 
 /** @param {unknown} tag */
-function stableReleaseTagVersion(tag) {
-  if (typeof tag !== "string" || !tag.startsWith("npm-v")) {
-    throw new Error("Release tags must identify a stable npm-vX.Y.Z version.");
-  }
+function npmTagSuffix(tag) {
+  return typeof tag === "string" && tag.startsWith("npm-v")
+    ? tag.slice("npm-v".length)
+    : null;
+}
 
-  const version = tag.slice("npm-v".length);
-  if (!stableVersion.test(version)) {
+/** @param {unknown} tag */
+function stableReleaseTagVersion(tag) {
+  const version = npmTagSuffix(tag);
+  if (version === null || !stableVersion.test(version)) {
     throw new Error("Release tags must identify a stable npm-vX.Y.Z version.");
   }
   return version;
@@ -204,7 +207,7 @@ export function requireReleaseIncrease(version, previousVersion) {
  * @returns {"publish" | "recover"}
  */
 export function publishedReleaseMode(version, publishedVersions) {
-  releaseVersion({ name: packageName, version });
+  assertStableVersion(version);
   if (!Array.isArray(publishedVersions)) {
     throw new Error("Published npm release versions must be an array.");
   }
@@ -467,26 +470,21 @@ export function releaseHistory(tag, history) {
     );
   }
 
-  const publishedVersions = new Set(
-    [
-      ...history.registryVersions,
-      ...history.githubReleaseTags
-        .filter((tag) => typeof tag === "string" && tag.startsWith("npm-v"))
-        .map((tag) => tag.slice("npm-v".length)),
-    ].filter(
-      (candidate) =>
-        typeof candidate === "string" && stableVersion.test(candidate),
-    ),
-  );
-
+  const publishedVersions = new Set([
+    ...history.registryVersions,
+    ...history.githubReleaseTags.map(npmTagSuffix),
+  ]);
+  const reachableTags = new Set(history.reachableTags);
+  let makeLatest = true;
   let previousVersion = null;
-  for (const tag of history.reachableTags) {
-    if (typeof tag !== "string" || !tag.startsWith("npm-v")) continue;
-    const candidate = tag.slice("npm-v".length);
+  for (const candidate of publishedVersions) {
+    if (typeof candidate !== "string" || !stableVersion.test(candidate))
+      continue;
+    const order = compareReleaseVersions(candidate, version);
+    if (order > 0) makeLatest = false;
     if (
-      stableVersion.test(candidate) &&
-      publishedVersions.has(candidate) &&
-      compareReleaseVersions(candidate, version) < 0 &&
+      order < 0 &&
+      reachableTags.has(`npm-v${candidate}`) &&
       (previousVersion === null ||
         compareReleaseVersions(candidate, previousVersion) > 0)
     ) {
@@ -496,9 +494,7 @@ export function releaseHistory(tag, history) {
 
   return {
     previousTag: previousVersion === null ? null : "npm-v" + previousVersion,
-    makeLatest: Array.from(publishedVersions).every(
-      (candidate) => compareReleaseVersions(version, candidate) >= 0,
-    ),
+    makeLatest,
   };
 }
 

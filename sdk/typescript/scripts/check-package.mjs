@@ -52,11 +52,27 @@ const archiveBytes = gunzipSync(compressedArchive, {
 });
 const storedArchive = readTarArchive(archiveBytes);
 const rawEntries = storedArchive.entries;
-validatePackagePaths(rawEntries.map(({ path }) => path));
+const expectedPaths = validatePackagePaths(rawEntries.map(({ path }) => path));
 assertPublicPackageContents(
   storedArchive.files,
   Buffer.concat(storedArchive.metadata),
 );
+
+if (!storedArchive.matchesNpm)
+  throw new Error("npm tarball contents differ from the npm inventory.");
+const npmManifest = storedArchive.npmFiles.get("package/package.json");
+const packageJson = JSON.parse(npmManifest.toString("utf8"));
+if (
+  packageJson.name !== "@openai/codex-security" ||
+  packageJson.license !== "Apache-2.0"
+) {
+  throw new Error("npm package does not contain the expected public metadata.");
+}
+assertExpectedGitHead(
+  packageJson,
+  process.env.CODEX_SECURITY_EXPECTED_GIT_HEAD,
+);
+
 const processEnvironment = { ...process.env };
 delete processEnvironment.TAR_OPTIONS;
 const characterLocale =
@@ -109,6 +125,12 @@ function validatePackagePaths(entries) {
     "package/package.json",
     "package/README.md",
     "package/docs/cli.md",
+    "package/docs/dependency-scans.md",
+    "package/docs/lead-scans.md",
+    "package/docs/validation.md",
+    "package/docs/dependency-exploitability.md",
+    "package/docs/dependency-exploitability/SKILL.md",
+    "package/docs/dependency-repository/SKILL.md",
     "package/docs/sdk.md",
     "package/docs/findings-service.md",
     "package/docs/dedupe-records.md",
@@ -123,9 +145,8 @@ function validatePackagePaths(entries) {
     "package/dist/index.js",
     "package/dist/index.d.ts",
     "package/dist/cli.js",
-    "package/resources/dependency-stack-investigation.md",
-    "package/schemas/dependency-stack-inputs-v1.schema.json",
-    "package/schemas/stack-investigation-report-v1.schema.json",
+    "package/schemas/dependency-stack-inputs-v2.schema.json",
+    "package/schemas/exploitability-report.schema.json",
     "package/schemas/project-config.schema.json",
     "package/schemas/external-findings.schema.json",
     "package/_bundled_plugin/.codex-plugin/plugin.json",
@@ -147,7 +168,9 @@ function validatePackagePaths(entries) {
   for (const file of [...allowedFiles]) {
     const parts = file.split("/");
     for (let index = 1; index < parts.length; index++) {
-      allowedFiles.add(`${parts.slice(0, index).join("/")}/`);
+      const parent = parts.slice(0, index).join("/");
+      if (allowedFiles.has(parent)) invalidTarEntry();
+      allowedFiles.add(parent + "/");
     }
   }
   const unsafePath = /(?:^|\/)\.{1,2}(?:\/|$)/u;
@@ -167,13 +190,10 @@ function validatePackagePaths(entries) {
       );
     }
   }
+  return allowedFiles;
 }
 
 const entries = tar(["-tzf", "-"], "utf8").split(/\r?\n/u).filter(Boolean);
-const files = new Set(entries);
-if (files.size !== entries.length) {
-  throw new Error("npm tarball contains duplicate paths.");
-}
 if (
   rawEntries.length !== entries.length ||
   rawEntries.some(({ path }, index) => path !== entries[index])
@@ -210,11 +230,7 @@ for (const [path, name] of [
     throw new Error(`npm package ${name} launcher is not executable.`);
   }
 }
-if (
-  [storedArchive.files, storedArchive.npmFiles].some((files) =>
-    files.get(posixMcpLauncher)?.includes("\r\n"),
-  )
-) {
+if (storedArchive.files.get(posixMcpLauncher).includes("\r\n")) {
   throw new Error("npm package POSIX MCP launcher contains CRLF line endings.");
 }
 
@@ -227,19 +243,7 @@ function privateExtractionDirectories(directory) {
   }
 }
 
-function extractedArchiveFiles() {
-  const expectedSizes = new Map(
-    entries.map((path, index) => [path, listingSizes[index]]),
-  );
-  for (const path of entries) {
-    const parts = path.split("/");
-    for (let depth = 1; depth < parts.length; depth++) {
-      const parent = parts.slice(0, depth).join("/");
-      if (expectedSizes.has(parent)) invalidTarEntry();
-      expectedSizes.set(parent + "/", 0);
-    }
-  }
-
+function extractedArchiveFiles(remaining) {
   const extractionRoot = mkdtempSync(
     join(tmpdir(), "codex-security-package-check-"),
   );
@@ -275,62 +279,41 @@ function extractedArchiveFiles() {
         const path = relative === "" ? name : `${relative}/${name}`;
         const extractedPath = join(extractionRoot, path);
         const stats = lstatSync(extractedPath);
-        if (expectedSizes.delete(path + "/")) {
+        if (remaining.delete(path + "/")) {
           if (!stats.isDirectory()) invalidTarEntry();
           visit(extractedPath, path);
           continue;
         }
+        const expected = storedArchive.files.get(path);
         if (
+          !remaining.delete(path) ||
           !stats.isFile() ||
           stats.nlink !== 1 ||
-          stats.size !== expectedSizes.get(path)
+          stats.size !== expected?.length
         ) {
           invalidTarEntry();
         }
-        expectedSizes.delete(path);
         chmodSync(extractedPath, 0o600);
         const contents = readFileSync(extractedPath);
-        if (!storedArchive.files.get(path)?.equals(contents)) invalidTarEntry();
+        if (!expected.equals(contents)) invalidTarEntry();
         archiveFiles.set(path, contents);
       }
     }
     visit(extractionRoot);
 
-    if (expectedSizes.size !== 0) invalidTarEntry();
+    if (remaining.size !== 0) invalidTarEntry();
     return archiveFiles;
   } finally {
     rmSync(extractionRoot, { force: true, recursive: true });
   }
 }
 
-const archiveFiles = extractedArchiveFiles();
-const npmManifest = storedArchive.npmFiles.get("package/package.json");
-if (npmManifest === undefined) invalidTarEntry();
-const packageJson = JSON.parse(npmManifest.toString("utf8"));
-if (
-  packageJson.name !== "@openai/codex-security" ||
-  packageJson.license !== "Apache-2.0"
-) {
-  throw new Error("npm package does not contain the expected public metadata.");
-}
-assertExpectedGitHead(
-  packageJson,
-  process.env.CODEX_SECURITY_EXPECTED_GIT_HEAD,
-);
-
+const archiveFiles = extractedArchiveFiles(expectedPaths);
 assertPublicPackageContents(archiveFiles);
 // Keep the separate UTF-8 decoding of headers and padding alongside the raw metadata scan.
 assertPublicText(
   storedArchive.metadata.map((part) => part.toString("utf8")).join(""),
 );
-for (const path of archiveFiles.keys()) {
-  if (
-    /\.(?:png|br(?:\.part-[0-9]+)?)$/iu.test(path) &&
-    !storedArchive.npmFiles.has(path)
-  )
-    invalidTarEntry();
-}
-assertPublicPackageContents(storedArchive.npmFiles);
 
 if (args.length === 1) {
   const smoke = spawnSync(
@@ -360,4 +343,4 @@ if (args.length === 1) {
   }
 }
 
-console.log(`Validated ${archive}: ${files.size} entries.`);
+console.log(`Validated ${archive}: ${entries.length} entries.`);

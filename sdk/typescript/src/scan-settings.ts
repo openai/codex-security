@@ -10,6 +10,8 @@ export const SCAN_AUTH_MODES = ["auto", "chatgpt", "api-key"] as const;
 export type ScanAuthMode = (typeof SCAN_AUTH_MODES)[number];
 export const DEFAULT_SCAN_AUTH = "auto";
 export const DEFAULT_SCAN_MODE = "standard";
+export const DEFAULT_LEAD_WORKERS = 1;
+export const DEFAULT_ON_LEAD_RESOLUTION_FAILURE = "warn";
 export const REPORTABLE_SEVERITIES = [
   "critical",
   "high",
@@ -49,7 +51,8 @@ export const DeepScanSettingsSchema = z.strictObject({
   }),
   stopAfterNoNew: positiveInteger.optional().meta({
     default: DEFAULT_DEEP_SCAN_SETTINGS.stopAfterNoNew,
-    description: "Stop after this many runs find no new issues.",
+    description:
+      "Stop after this many consecutive discovery runs find no new issues.",
   }),
   stopAfterConsecutiveErrors: positiveInteger.optional().meta({
     default: DEFAULT_DEEP_SCAN_SETTINGS.stopAfterConsecutiveErrors,
@@ -76,16 +79,27 @@ export type DeepScanOptions = z.infer<typeof DeepScanSettingsSchema>;
 
 const inputPath = z.string().min(1);
 
+const validationOptions = {
+  wait_minutes: z.number().positive().max(240).optional(),
+  console_base_url: z.string().min(1).optional(),
+};
+
 export const ValidationProviderSettingsSchema = z.strictObject({
-  provider: z.string().min(1),
+  provider: z.string().min(1).optional(),
   continuum: z
     .strictObject({
       environment_id: z.string().min(1),
       aws_profile: z.string().min(1).optional(),
       aws_region: z.string().min(1).optional(),
       include_local_validation: z.boolean().optional(),
-      wait_minutes: z.number().positive().max(240).optional(),
-      console_base_url: z.string().min(1).optional(),
+      ...validationOptions,
+    })
+    .optional(),
+  tenzai: z
+    .strictObject({
+      target_url: z.string().min(1),
+      application_id: z.string().min(1),
+      ...validationOptions,
     })
     .optional(),
 });
@@ -100,9 +114,26 @@ export const ScanSettingsSchema = DeepScanSettingsSchema.extend({
     .enum(["standard", "daybreak_blue", "daybreak_red"])
     .optional()
     .describe(
-      "Experimental Cyber access program for scan turns (OpenAI provider only). Omit to preserve Codex defaults.",
+      "Experimental Cyber access program for OpenAI scan turns. With bundled Codex, scans request Daybreak Blue when the selected model advertises it for the scan credentials.",
     ),
   mode: z.enum(SCAN_MODES).optional().meta({ default: DEFAULT_SCAN_MODE }),
+  leadSources: z
+    .array(inputPath)
+    .optional()
+    .describe(
+      "List SARIF 2.1.0 files. Include 'dependencies' to check local package versions against OSV.",
+    ),
+  dependencySources: z.array(inputPath).optional(),
+  leadWorkers: positiveInteger.optional().meta({
+    default: DEFAULT_LEAD_WORKERS,
+    description:
+      "Maximum concurrent lead reviewers, including the coordinator (default 1).",
+  }),
+  onLeadResolutionFailure: z.enum(["fail", "warn"]).optional().meta({
+    default: DEFAULT_ON_LEAD_RESOLUTION_FAILURE,
+    description:
+      "If a matched version lacks readable local source, warn and skip it (default) or fail before Standard review. Requires --include-dependencies or dependencies in scan.inputs.",
+  }),
   maxTimeMinutes: z
     .number()
     .positive()
@@ -140,6 +171,8 @@ export interface ResolvedScanSettings extends ScanSettings {
   mode: ScanMode;
   target: ScanTarget;
   knowledgeBasePaths: AbsolutePath[];
+  leadSources?: (AbsolutePath | "dependencies")[];
+  dependencySources?: AbsolutePath[];
   scanPromptFile?: AbsolutePath;
   validationPromptFile?: AbsolutePath;
   postScanPromptFile?: AbsolutePath;

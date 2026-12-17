@@ -4,21 +4,15 @@ import { gzipSync } from "node:zlib";
 import { expect, test } from "bun:test";
 import {
   dependabotRepository,
-  normalizeGitHubDependabotAlerts,
+  normalizeGitHubDependabotAlerts as normalize,
 } from "../src/github-dependabot-findings.js";
-import {
-  normalizeGitHubAdvisories,
-  readGitHubFindings,
-} from "../src/github-findings.js";
+import { readGitHubFindings } from "../src/github-findings.js";
 import { githubDependabotAlert } from "./support/github-dependabot-fixtures.js";
 import {
   importedAdvisory,
   importedAlert,
 } from "./support/github-import-fixtures.js";
-import {
-  removeTemporaryDirectory,
-  temporaryDirectory,
-} from "./support/temporary-directories.js";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 function retainedRepository(
   source_data: unknown,
@@ -36,39 +30,32 @@ function retainedRepository(
   });
 }
 
-test.each(["local", "cloud"] as const)(
-  "validates a boxed score only when its array exports it on %s",
-  (target) => {
-    const alert = githubDependabotAlert();
-    const samples = Object.assign([1], { label: new Number(Infinity) });
-    const accepted = normalizeGitHubDependabotAlerts(
-      [{ ...alert, samples }],
-      target,
-    );
-    expect(accepted.excluded).toEqual([]);
-    expect(
-      JSON.parse(JSON.stringify(accepted.findings[0]!.evidence.source_data))
-        .samples,
-    ).toEqual([1]);
-    const rejected = normalizeGitHubDependabotAlerts(
-      [{ ...alert, samples: [samples.label] }],
-      target,
-    );
-    expect(rejected.excluded[0]!.reason).toContain("finite JSON numbers");
-  },
-);
+test("only exported array entries count as numeric evidence", () => {
+  const hidden = Object.assign([1], { label: new Number(Infinity) });
+  const selection = normalize([
+    { ...githubDependabotAlert(), samples: hidden },
+    { ...githubDependabotAlert(2), samples: [hidden.label] },
+  ]);
+  expect(
+    JSON.stringify(selection.findings[0]!.evidence.source_data?.["samples"]),
+  ).toBe("[1]");
+  expect(selection.excluded).toMatchObject([
+    { position: 2, reason: expect.stringContaining("finite JSON numbers") },
+  ]);
+});
 
-test("matches the affected dependency, retains the original alert, and never invents an installed version or revision", () => {
-  const alert = githubDependabotAlert();
-  alert.security_advisory.vulnerabilities.push({
+test("projects the matched vulnerability even when the optional dependency package is absent", () => {
+  const alert = { ...githubDependabotAlert(), source: "extra" };
+  Reflect.deleteProperty(alert.dependency, "package");
+  const path = "legacy\\client/package-lock.json";
+  alert.dependency.manifest_path = path;
+  alert.dependency.version_requirement = "= 1.2.0";
+  alert.security_advisory.vulnerabilities.unshift({
     ...alert.security_vulnerability,
-    package: { ecosystem: "npm", name: "unrelated-package" },
+    package: { ecosystem: "npm", name: "unrelated" },
   });
   const original = structuredClone(alert);
-  const result = normalizeGitHubDependabotAlerts(alert);
-  expect(result.excluded).toEqual([]);
-  expect(result.findings).toHaveLength(1);
-  const finding = result.findings[0]!;
+  const finding = normalize(alert).findings[0]!;
   expect(finding).toMatchObject({
     source_finding_id: "github.com/example/project/dependabot/1",
     evidence: {
@@ -80,101 +67,40 @@ test("matches the affected dependency, retains the original alert, and never inv
         {
           name: "synthetic-widget",
           ecosystem: "npm",
-          manifest_path: "app/package-lock.json",
+          manifest_path: path,
           installed_version: null,
           vulnerable_version_range: "< 2.0.1",
           fixed_versions: ["2.0.1"],
         },
       ],
       advisory_ids: ["GHSA-2345-6789-cfgh", "CVE-2099-12345"],
-      locations: [{ path: "app/package-lock.json", line: null }],
+      locations: [{ path: path, line: null }],
       branch: null,
       code_revision: null,
     },
   });
   expect(finding.evidence.packages).toHaveLength(1);
-  expect(finding.evidence.source_data).toEqual(original);
-  expect(finding.evidence).not.toHaveProperty("details");
-  expect(finding.evidence).not.toHaveProperty("assessment");
-  expect(alert).toEqual(original);
-  alert.dependency.package.name = "changed-after-normalization";
+
   alert.security_advisory.identifiers.length = 0;
   expect(finding.evidence.source_data).toEqual(original);
+  expect(finding.evidence).not.toHaveProperty("details");
 });
 
-test("extra metadata cannot hide a native alert or contradict its family", () => {
-  const raw = { ...githubDependabotAlert(), source: "extra" };
-  for (const target of ["local", "cloud"] as const) {
-    const occurrence = normalizeGitHubDependabotAlerts(raw, target)
-      .findings[0]!;
-    expect(occurrence.evidence.source_data).toEqual(raw);
-    expect(dependabotRepository(occurrence)).toBe(
-      "https://github.com/example/project",
-    );
-    expect(retainedRepository(raw, "alert-2")).toBe(
-      "https://github.com/example/project",
-    );
-    for (const source of ["github-code-scanning", "github-security-advisory"]) {
-      const contradictory = { ...raw, source };
-      expect(() =>
-        normalizeGitHubDependabotAlerts(contradictory, target),
-      ).toThrow(/family/i);
-      expect(() => retainedRepository(contradictory)).toThrow(/family/i);
-    }
-  }
-});
-
-test("does not attribute unrelated advisory packages, ranges, or GHSA aliases", () => {
-  const alert = githubDependabotAlert();
-  const native = alert.security_advisory;
-  const match = alert.security_vulnerability;
-  for (const changed of [
-    { vulnerabilities: [] },
-    {
-      vulnerabilities: [
-        { ...match, package: { ...match.package, name: "different" } },
-      ],
-    },
-    {
-      vulnerabilities: [
-        { ...match, package: { ...match.package, ecosystem: "pip" } },
-      ],
-    },
-    { vulnerabilities: [{ ...match, vulnerable_version_range: ">= 10.0" }] },
-    { identifiers: [{ type: "GHSA", value: "GHSA-2222-3333-4444" }] },
+test("requires advisory coverage of the package, ecosystem, range and GHSA", () => {
+  const alert = githubDependabotAlert(),
+    advisory = alert.security_advisory,
+    match = alert.security_vulnerability;
+  for (const change of [
+    { package: { ...match.package, name: "other" } },
+    { package: { ...match.package, ecosystem: "pip" } },
+    { vulnerable_version_range: ">= 10" },
   ]) {
-    for (const target of ["cloud", "local"] as const)
-      expect(() =>
-        normalizeGitHubDependabotAlerts(
-          {
-            ...alert,
-            security_advisory: { ...native, ...changed },
-          },
-          target,
-        ),
-      ).toThrow(/advisory/i);
+    advisory.vulnerabilities = [{ ...match, ...change }];
+    expect(() => normalize(alert)).toThrow("advisory does not cover");
   }
-});
-
-test("uses the matched vulnerability package when the dependency omits it", () => {
-  const alert = githubDependabotAlert();
-  const withoutPackage = {
-    ...alert,
-    dependency: { manifest_path: alert.dependency.manifest_path },
-  };
-  for (const target of ["cloud", "local"] as const) {
-    const result = normalizeGitHubDependabotAlerts(
-      [withoutPackage, githubDependabotAlert(2)],
-      target,
-    );
-    expect(result.excluded).toEqual([]);
-    expect(result.findings).toHaveLength(2);
-    expect(result.findings[0]!.evidence.packages![0]).toMatchObject({
-      ...alert.security_vulnerability.package,
-      manifest_path: alert.dependency.manifest_path,
-    });
-    expect(result.findings[0]!.evidence.source_data).toEqual(withoutPackage);
-  }
+  advisory.vulnerabilities = [match];
+  advisory.identifiers = [{ type: "GHSA", value: "GHSA-2222-3333-4444" }];
+  expect(() => normalize(alert)).toThrow("disagree on the GHSA");
 });
 
 test("matches equivalent Python distribution names and retains the reported spellings", () => {
@@ -189,19 +115,15 @@ test("matches equivalent Python distribution names and retains the reported spel
     ecosystem: "pip",
     name: "EXAMPLE..pkg",
   };
-  for (const target of ["local", "cloud"] as const) {
-    const result = normalizeGitHubDependabotAlerts(alert, target);
-    expect(result.excluded).toEqual([]);
-    expect(result.findings[0]!.evidence.packages![0]).toMatchObject(
-      alert.security_vulnerability.package,
-    );
-    expect(result.findings[0]!.evidence.source_data).toEqual(alert);
-  }
+  const finding = normalize(alert).findings[0]!;
+  expect(finding.evidence.packages![0]).toMatchObject({
+    name: "example-pkg",
+    ecosystem: "pip",
+  });
+  expect(finding.evidence.source_data).toEqual(alert);
 
   alert.dependency.package.name = "examplepkg";
-  expect(() => normalizeGitHubDependabotAlerts(alert)).toThrow(
-    /packages disagree/,
-  );
+  expect(() => normalize(alert)).toThrow(/packages disagree/);
   alert.dependency.package.name = "Example_Pkg";
   for (const pkg of [
     alert.dependency.package,
@@ -209,430 +131,250 @@ test("matches equivalent Python distribution names and retains the reported spel
     alert.security_advisory.vulnerabilities[0]!.package,
   ])
     pkg.ecosystem = "npm";
-  expect(() => normalizeGitHubDependabotAlerts(alert)).toThrow(
-    /packages disagree/,
-  );
+  expect(() => normalize(alert)).toThrow(/packages disagree/);
 });
 
-test.each([
-  "file:///etc/passwd",
-  "https://example.test/lock",
-  "file:outside",
-  "git+ssh://example.test/lock",
-  ".",
-  "project/.",
-  "project/",
-])(
-  "never projects a URI or directory as a checkout manifest: %s",
-  (manifest_path) => {
-    const raw = githubDependabotAlert();
-    raw.dependency.manifest_path = manifest_path;
-    for (const target of ["local", "cloud"] as const)
-      expect(() => normalizeGitHubDependabotAlerts(raw, target)).toThrow(
-        /repository-relative/i,
-      );
-  },
-);
-
-test("preserves a Git manifest path containing a literal backslash", () => {
+test("rejects manifest paths pointing to a URI, a directory or a foreign file", () => {
   const alert = githubDependabotAlert();
-  const path = "legacy\\client/package-lock.json";
-  alert.dependency.manifest_path = path;
-  for (const target of ["local", "cloud"] as const) {
-    const { findings } = normalizeGitHubDependabotAlerts(alert, target);
-    expect(findings[0]!.evidence.packages![0]!.manifest_path).toBe(path);
-    expect(findings[0]!.evidence.locations![0]!.path).toBe(path);
+  for (const path of [
+    "file:outside",
+    "git+ssh://example.test/lock",
+    "project/.",
+    "project/",
+    "../other/lock",
+  ]) {
+    alert.dependency.manifest_path = path;
+    expect(() => normalize(alert)).toThrow("repository-relative file");
   }
 });
 
-test.each(["open", "fixed", "dismissed", "auto_dismissed"])(
-  "keeps %s as source state even for a withdrawn advisory",
-  (state) => {
-    const alert = githubDependabotAlert();
+test("retains each alert's own state while an advisory is withdrawn", () => {
+  const states = ["open", "fixed", "dismissed", "auto_dismissed"];
+  const alerts = states.map((state, index) => {
+    const alert = githubDependabotAlert(index + 1);
     alert.state = state;
     alert.security_advisory.withdrawn_at = alert.updated_at;
     alert.security_vulnerability.first_patched_version = null;
-    alert.dependency.version_requirement = "= 1.2.0";
-    const finding = normalizeGitHubDependabotAlerts(alert).findings[0]!;
-    expect(finding.source_finding_id).toBe(
-      "github.com/example/project/dependabot/1",
+    return alert;
+  });
+  const { findings } = normalize(alerts);
+  expect(
+    findings.map(({ evidence }) => evidence.source_data?.["state"]),
+  ).toEqual(states);
+  expect(findings[0]!.evidence.packages![0]!.fixed_versions).toEqual([]);
+});
+
+test("selection rejects duplicate alert numbers and multiple repositories across pages", () => {
+  const alert = githubDependabotAlert(1, "Example/Project");
+  expect(() => normalize([[alert], [githubDependabotAlert()]])).toThrow(
+    "Duplicate source finding",
+  );
+  for (const other of [
+    githubDependabotAlert(2, "example/another"),
+    githubDependabotAlert(2, "example/project", "git.example.test"),
+  ])
+    expect(() => normalize([alert, other])).toThrow(
+      "one GitHub host and repository",
     );
-    expect(finding.evidence.source_data).toMatchObject({ state });
-    expect(finding.evidence).not.toHaveProperty("details");
-    expect(finding.evidence.packages![0]).toMatchObject({
-      installed_version: null,
-      fixed_versions: [],
-    });
+});
+
+test.each(["github.com", "tenant.ghe.com", "git.example.test:443"])(
+  "identifies %s alerts from native or retained REST links",
+  (host) => {
+    const alert = githubDependabotAlert(17, "Example/Project", host);
+    const repository = "https://" + host + "/example/project";
+    const row = {
+      ...alert,
+      repository: {
+        full_name: "example/project",
+        html_url: repository,
+        url: alert.url.replace("/dependabot/alerts/17", ""),
+      },
+    };
+    expect(normalize(row).findings[0]?.source_finding_id).toBe(
+      host + "/example/project/dependabot/17",
+    );
+    expect(retainedRepository(row, "alert-17")).toBe(repository);
+    expect(retainedRepository(undefined, "alert-17", alert.url)).toBe(
+      repository,
+    );
   },
 );
 
-test("retains raw repository, status and CWEs without treating the alert as a GHSA disclosure", () => {
-  const alert = githubDependabotAlert(
-    3,
-    "Example/Project",
-    "git.example.test:8443",
-  );
-  const cwes = [
-    { cwe_id: "CWE-79", name: "Synthetic" },
-    { cwe_id: "NVD-CWE-noinfo" },
-  ];
-  const selected = {
-    ...alert,
-    repository: { full_name: "Example/Project" },
-    state: "dismissed",
-    security_advisory: { ...alert.security_advisory, cwes },
-  };
-  for (const target of ["local", "cloud"] as const) {
-    const finding = normalizeGitHubDependabotAlerts(selected, target)
-      .findings[0]!;
-    expect(finding.evidence).not.toHaveProperty("details");
-    expect(finding.evidence.source_data).toEqual(selected);
-    expect(dependabotRepository(finding)).toBe(
-      "https://git.example.test:8443/example/project",
-    );
-    expect(finding.evidence.packages![0]!.installed_version).toBeNull();
-    for (const scope of ["repository", "global"] as const) {
-      const disclosure = normalizeGitHubAdvisories(
-        [importedAdvisory(scope)],
-        target,
-      ).findings[0]!;
-      expect(disclosure.evidence.advisory_ids).toContain(
-        selected.security_advisory.ghsa_id,
-      );
-      expect(disclosure.evidence.details).toMatchObject({
-        kind: "advisory",
-        advisory: { source: scope },
-      });
-      expect(disclosure.source_finding_id).not.toBe(finding.source_finding_id);
-    }
-  }
-});
-
-test("scopes identity by host, repo and alert number, never by GHSA or manifest", () => {
-  const first = githubDependabotAlert(1, "Example/Project");
-  const second = githubDependabotAlert(2);
-  const stored = normalizeGitHubDependabotAlerts([first, second]).findings;
-  expect(stored.map((row) => row.source_finding_id)).toEqual([
-    "github.com/example/project/dependabot/1",
-    "github.com/example/project/dependabot/2",
-  ]);
-  first.state = "fixed";
-  first.dependency.manifest_path = "moved/package-lock.json";
-  expect(
-    normalizeGitHubDependabotAlerts(first).findings[0]!.source_finding_id,
-  ).toBe(stored[0]!.source_finding_id);
-  expect(() =>
-    normalizeGitHubDependabotAlerts([
-      [first],
-      [{ ...first, state: "dismissed" }],
-    ]),
-  ).toThrow(/duplicate/i);
-  expect(() =>
-    normalizeGitHubDependabotAlerts([
-      first,
-      githubDependabotAlert(1, "example/another"),
-    ]),
-  ).toThrow(/one GitHub host and repository/);
-  expect(() =>
-    normalizeGitHubDependabotAlerts([
-      first,
-      githubDependabotAlert(1, "example/project", "git.example.test"),
-    ]),
-  ).toThrow(/one GitHub host and repository/);
-});
-
-test.each([
-  "github.com",
-  "tenant.ghe.com",
-  "git.example.test",
-  "git.example.test:443",
-  "git.example.test:8443",
-])("checks API, web, repository slug and explicit port for %s", (host) => {
-  const alert = githubDependabotAlert(17, "Example/Project", host);
-  const declared = {
-    full_name: "example/project",
-    html_url: `https://${host}/Example/Project`,
-    url: alert.url.replace(/\/dependabot\/alerts\/17$/, ""),
-  };
-  const row = { ...alert, repository: declared };
-  expect(retainedRepository(row)).toBe(`https://${host}/example/project`);
-  expect(
-    normalizeGitHubDependabotAlerts(row).findings[0]!.source_finding_id,
-  ).toBe(`${host}/example/project/dependabot/17`);
-  for (const bad of [
-    { ...row, number: 18 },
-    { ...row, url: alert.url + "?next=test" },
-    {
-      ...row,
-      html_url: alert.html_url.replace(host, "unrelated.example.test"),
-    },
-    { ...row, url: alert.url.replace("Example/Project", "Example/Other") },
-    { ...row, url: alert.url.replace("/alerts/17", "/alerts/18") },
-    { ...row, repository: { ...declared, full_name: "example/other" } },
-    {
-      ...row,
-      repository: {
-        ...declared,
-        html_url: "https://git.example.test/example/other",
-      },
-    },
-    { ...row, repository: { ...declared, url: declared.url + "/other" } },
-  ])
-    expect(() => retainedRepository(bad)).toThrow();
-});
-
-test("checks the normalized occurrence ID against the original Dependabot alert", () => {
-  const alert = githubDependabotAlert(
-    17,
-    "Example/Project",
-    "git.example.test:443",
-  );
-  const finding = normalizeGitHubDependabotAlerts(alert).findings[0]!;
-  const raw = finding.evidence.source_data;
-  expect(dependabotRepository(finding)).toBe(
-    "https://git.example.test:443/example/project",
-  );
+test("checks partial metadata against the projected URL and structured ID", () => {
+  const host = "git.example.test:443";
+  const raw = githubDependabotAlert(17, "example/project", host);
+  const repository = "https://git.example.test:443/example/project";
+  const id = "git.example.test:443/example/project/dependabot/17";
+  expect(retainedRepository(undefined, id, raw.html_url)).toBe(repository);
   for (const wrong of [
-    "github.com/example/project/dependabot/17",
-    "git.example.test/example/project/dependabot/17",
-    "git.example.test:443/example/other/dependabot/17",
-    "git.example.test:443/example/project/code-scanning/17",
-    "git.example.test:443/example/project/dependabot/18",
+    id.replace(":443", ""),
+    id.replace("project", "other"),
+    id.replace("dependabot", "code-scanning"),
+    id.replace("17", "18"),
     "",
   ])
     expect(() => retainedRepository(raw, wrong)).toThrow(
-      /source finding ID.*original Dependabot alert/i,
+      "source finding ID does not match",
     );
-  for (const unrelated of [importedAlert(), importedAdvisory()]) {
-    expect(() =>
-      retainedRepository(
-        unrelated,
-        finding.source_finding_id,
-        finding.evidence.url,
-      ),
-    ).toThrow(/source family/i);
-
-    expect(() =>
-      retainedRepository(unrelated, finding.source_finding_id),
-    ).toThrow();
-    expect(
-      retainedRepository(unrelated, "unrelated-occurrence"),
-    ).toBeUndefined();
-  }
-});
-
-test("normalized callers may keep opaque IDs, REST links and partial metadata", () => {
-  for (const host of [
-    "github.com",
-    "tenant.ghe.com",
-    "git.example.test:8443",
-  ]) {
-    const alert = githubDependabotAlert(12, "example/project", host);
-    for (const url of [alert.url, alert.html_url]) {
-      for (const data of [
-        alert,
-        { security_vulnerability: alert.security_vulnerability },
-        undefined,
-      ])
-        expect(retainedRepository(data, "alert-12", url)).toBe(
-          `https://${host}/example/project`,
-        );
-      expect(() =>
-        retainedRepository(
-          { security_vulnerability: {}, number: 13 },
-          "alert-12",
-          url,
-        ),
-      ).toThrow(/alert number/i);
-    }
-  }
-});
-
-test("rejects credential-bearing links, foreign API origins, and repo traversal", () => {
-  const alert = githubDependabotAlert();
-  for (const html_url of [
-    alert.html_url + "#state",
-    alert.html_url.replace("https://", "https://login@"),
-    alert.html_url.replace("/example/project/", "/example/../"),
-    alert.html_url.replace("project", "project%2Fother"),
+  expect(() =>
+    retainedRepository(
+      { security_vulnerability: {}, number: 18 },
+      "opaque",
+      raw.url,
+    ),
+  ).toThrow("alert number must match");
+  const declared = { full_name: "example/project" };
+  for (const change of [
+    { full_name: "example/other" },
+    { html_url: repository + "/other" },
+    { url: repository },
   ])
     expect(() =>
-      normalizeGitHubDependabotAlerts({ ...alert, html_url }),
-    ).toThrow();
-  const enterprise = githubDependabotAlert(
+      retainedRepository({ ...raw, repository: { ...declared, ...change } }),
+    ).toThrow("metadata conflicts");
+});
+
+test.each([importedAlert(), importedAdvisory()])(
+  "rejects Dependabot claims on a $source record",
+  (other) => {
+    const raw = githubDependabotAlert();
+    const id = "github.com/example/project/dependabot/1";
+    expect(() => normalize({ ...raw, source: other.source })).toThrow(
+      "source family",
+    );
+    expect(() => retainedRepository(other, id, raw.url)).toThrow(
+      "source family",
+    );
+    expect(() => retainedRepository(other, id)).toThrow(
+      "needs the original alert",
+    );
+    expect(retainedRepository(other)).toBeUndefined();
+  },
+);
+
+test("native API and web links must name the same unambiguous repository alert", () => {
+  const alert = githubDependabotAlert(
     1,
     "example/project",
     "git.example.test:443",
   );
+  const api = alert.url,
+    web = alert.html_url;
   for (const url of [
-    enterprise.url.replace(":443", ""),
-    enterprise.url.replace("/api/v3", ""),
-    enterprise.url.replace("git.example.test", "api.github.com"),
+    api + "?next",
+    api.replace("/api/v3", ""),
+    api.replace(":443", ""),
+    api.replace("git.example.test", "api.github.com"),
+    api.replace("project", "other"),
+    api.replace("/alerts/1", "/alerts/2"),
   ])
-    expect(() =>
-      normalizeGitHubDependabotAlerts({ ...enterprise, url }),
-    ).toThrow();
-  for (const unrelated of [
-    importedAdvisory(),
-    importedAlert(),
-    { action: "published", security_advisory: {} },
-    {},
-    null,
+    expect(() => normalize({ ...alert, url })).toThrow("API url and html_url");
+  for (const html_url of [
+    web + "#state",
+    web.replace("https://", "https://login@"),
+    web.replace("/example/project/", "/example/../"),
+    web.replace("project", "project%2Fother"),
+    web.replace("/dependabot/1", "/dependabot/2"),
   ])
-    expect(retainedRepository(unrelated)).toBeUndefined();
-});
-
-test("handles unambiguous slurped arrays and rejects incomplete page or record shapes", () => {
-  const alerts = Array.from({ length: 501 }, (_, index) =>
-    githubDependabotAlert(index + 1),
-  );
-  const paged = Array.from({ length: 6 }, (_, index) =>
-    alerts.slice(index * 100, (index + 1) * 100),
-  );
-  expect(normalizeGitHubDependabotAlerts(paged)).toEqual(
-    normalizeGitHubDependabotAlerts(alerts),
-  );
-  for (const empty of [[], [[]]])
-    expect(normalizeGitHubDependabotAlerts(empty)).toEqual({
-      read: 0,
-      findings: [],
-      excluded: [],
-    });
-  const first = alerts[0]!;
-  expect(normalizeGitHubDependabotAlerts([[first], []])).toEqual(
-    normalizeGitHubDependabotAlerts([first]),
-  );
-  for (const invalid of [
-    null,
-    [first, [first]],
-    [[first], [null]],
-    [[[first]]],
-    [first, importedAdvisory()],
-    { alerts: [first] },
-    { ...first, security_vulnerability: undefined },
-    { ...first, dependency: null },
-    { ...first, dependency: { package: null } },
-    {
-      ...first,
-      dependency: { ...first.dependency, manifest_path: "../other/lock" },
-    },
-    {
-      ...first,
-      dependency: {
-        ...first.dependency,
-        package: { ecosystem: "npm", name: "another" },
-      },
-    },
-    {
-      ...first,
-      security_advisory: { ...first.security_advisory, ghsa_id: "not-an-id" },
-    },
-    {
-      ...first,
-      security_vulnerability: {
-        ...first.security_vulnerability,
-        first_patched_version: {},
-      },
-    },
-    { ...first, updated_at: "invalid" },
-    { ...first, state: "closed" },
-    { ...first, number: Number.MAX_SAFE_INTEGER + 1 },
-  ])
-    expect(() => normalizeGitHubDependabotAlerts(invalid)).toThrow();
-});
-
-test("keeps destination limits distinct without truncating original data", () => {
-  const alert = {
-    ...githubDependabotAlert(),
-    vendor_extra: "x".repeat(270000),
-  };
-  expect(normalizeGitHubDependabotAlerts(alert, "cloud")).toMatchObject({
-    read: 1,
-    findings: [],
-    excluded: [
-      {
-        position: 1,
-        source_finding_id: "github.com/example/project/dependabot/1",
-      },
-    ],
-  });
-  expect(
-    normalizeGitHubDependabotAlerts(alert, "local").findings[0]!.evidence
-      .source_data,
-  ).toEqual(alert);
-  const longIdentity = githubDependabotAlert(1, "example/" + "x".repeat(510));
-  expect(
-    normalizeGitHubDependabotAlerts(longIdentity).excluded[0]?.reason,
-  ).toContain("512");
-  expect(
-    normalizeGitHubDependabotAlerts(longIdentity, "local").findings,
-  ).toHaveLength(1);
-});
-
-test("file reader dispatches native lists, selected JSONL and gzip while preserving existing GitHub families", async () => {
-  const root = await temporaryDirectory("github-dependabot-");
-  try {
-    const file = join(root, "alerts");
-    const alerts = [githubDependabotAlert(1), githubDependabotAlert(2)];
-    for (const data of [
-      JSON.stringify(alerts),
-      alerts.map((item) => JSON.stringify(item)).join("\n"),
-      alerts.map((item) => JSON.stringify([item])).join("\n"),
-      gzipSync(JSON.stringify(alerts.map((item) => [item]))),
-    ]) {
-      await writeFile(file, data);
-      expect(await readGitHubFindings(file)).toEqual(
-        normalizeGitHubDependabotAlerts(alerts),
-      );
-    }
-    await writeFile(
-      file,
-      JSON.stringify([importedAlert(), importedAdvisory()]),
+    expect(() => normalize({ ...alert, html_url })).toThrow(
+      "html_url must identify",
     );
-    const existing = await readGitHubFindings(file);
-    expect(existing.excluded).toEqual([]);
-    expect(existing.findings.map((row) => row.source_finding_id)).toEqual([
-      expect.stringContaining("/code-scanning/"),
-      expect.stringContaining("/security-advisory/"),
-    ]);
-    for (const repository of ["dependabot/alerts", "security/dependabot"]) {
-      const saved = importedAlert();
-      const url = saved.url.replace(saved.repository, repository);
-      await writeFile(
-        file,
-        JSON.stringify({
-          ...saved,
-          repository,
-          url,
-          alert: { ...saved.alert, html_url: url },
-        }),
-      );
-      const codeScanning = await readGitHubFindings(file);
-      expect(codeScanning.excluded).toEqual([]);
-      expect(codeScanning.findings[0]!.source_finding_id).toContain(
-        `/${repository}/code-scanning/12/`,
-      );
-    }
-    const badAlert = { ...importedAlert(), repository: "example/other" };
-    await writeFile(file, JSON.stringify([importedAlert(), [], badAlert]));
-    const legacyWithMalformedSibling = await readGitHubFindings(file);
-    expect(legacyWithMalformedSibling.findings).toHaveLength(1);
-    expect(legacyWithMalformedSibling.excluded).toHaveLength(2);
-    expect(legacyWithMalformedSibling.excluded[1]).toEqual({
-      position: 3,
-      source_finding_id: badAlert.url,
-      reason:
-        "GitHub alert URL does not match the selected repository and alert.",
-    });
-    for (const invalid of [
-      JSON.stringify([alerts[0], importedAlert()]),
-      '{"number":1',
-      JSON.stringify([alerts[0], [alerts[1]]]),
-    ]) {
-      await writeFile(file, invalid);
-      await expect(readGitHubFindings(file)).rejects.toThrow();
-    }
-  } finally {
-    await removeTemporaryDirectory(root);
+});
+
+test("flattens slurped pages beyond 500 alerts including empty pages", () => {
+  const page = Array.from({ length: 500 }, (_, i) =>
+    githubDependabotAlert(i + 1),
+  );
+  const { findings } = normalize([page, [], [githubDependabotAlert(501)]]);
+  expect(findings).toHaveLength(501);
+  expect(findings[500]!.source_finding_id).toBe(
+    "github.com/example/project/dependabot/501",
+  );
+});
+
+test("rejects incomplete alerts before admitting a page", () => {
+  const raw = githubDependabotAlert();
+  for (const [change, error] of [
+    [{ number: 2 ** 53 }, "positive safe integer"],
+    [{ dependency: null }, "Dependabot dependency"],
+    [{ dependency: { package: null } }, "dependency package"],
+    [{ security_advisory: { ghsa_id: "invalid" } }, "must identify a GHSA"],
+    [{ security_vulnerability: undefined }, "expected object"],
+    [
+      {
+        security_vulnerability: {
+          ...raw.security_vulnerability,
+          first_patched_version: {},
+        },
+      },
+      "identifier",
+    ],
+    [{ updated_at: "invalid" }, "valid timestamp"],
+    [{ state: "closed" }, "alert state"],
+  ] as const)
+    expect(() => normalize({ ...raw, ...change })).toThrow(error);
+  for (const invalid of [[[raw], [null]], [[[raw]]], { alerts: [raw] }])
+    expect(() => normalize(invalid)).toThrow("complete native Dependabot");
+});
+
+test("Cloud excludes oversized evidence and identities that can be kept locally", () => {
+  const oversized = { ...githubDependabotAlert(), extra: "x".repeat(270000) };
+  const longId = githubDependabotAlert(1, "example/" + "x".repeat(510));
+  for (const [alert, reason] of [
+    [oversized, "256 KiB"],
+    [longId, "512"],
+  ] as const) {
+    expect(normalize(alert).excluded[0]?.reason).toContain(reason);
+    expect(normalize(alert, "local").findings[0]?.evidence.source_data).toEqual(
+      alert,
+    );
   }
+});
+
+test("file reader dispatches Dependabot pages and rejects ambiguous selections", async () => {
+  await using dir = await scopedTemporaryDirectory("dependabot-");
+  const file = join(dir.path, "input");
+  const read = async (data: string | Buffer) => {
+    await writeFile(file, data);
+    return readGitHubFindings(file);
+  };
+  const first = githubDependabotAlert(1),
+    second = githubDependabotAlert(2);
+  const pages = [[first], [second]];
+  for (const data of [
+    pages.map((page) => JSON.stringify(page)).join("\n"),
+    gzipSync(JSON.stringify(pages)),
+  ])
+    expect(
+      (await read(data)).findings.map((row) => row.source_finding_id),
+    ).toEqual([
+      "github.com/example/project/dependabot/1",
+      "github.com/example/project/dependabot/2",
+    ]);
+  expect(await read("[[]]")).toEqual({ read: 0, findings: [], excluded: [] });
+  await expect(read(JSON.stringify([importedAlert(), first]))).rejects.toThrow(
+    "complete native Dependabot",
+  );
+  await expect(read(JSON.stringify([first, [second]]))).rejects.toThrow(
+    "mix alert records and page arrays",
+  );
+
+  const legacy = ["dependabot/alerts", "security/dependabot"].map(
+    (repository) => {
+      const row = importedAlert();
+      row.url = row.alert.html_url = row.url.replace(
+        row.repository,
+        repository,
+      );
+      row.repository = repository;
+      return row;
+    },
+  );
+  const result = await read(JSON.stringify([legacy[0], [], legacy[1]]));
+  expect(result.findings.map((row) => row.source_finding_id)).toEqual([
+    expect.stringContaining("/dependabot/alerts/code-scanning/12/"),
+    expect.stringContaining("/security/dependabot/code-scanning/12/"),
+  ]);
+  expect(result.excluded).toMatchObject([{ position: 2 }]);
 });

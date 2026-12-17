@@ -1,11 +1,13 @@
 import { expect, onTestFinished, test } from "bun:test";
-import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { JsonObject } from "../src/config.js";
-import { DependencyAttemptStore } from "../src/dependency-attempt-store.js";
-import { createDependencySourceTools } from "../src/dependency-source-evidence.js";
+import {
+  DependencyAttemptStore,
+  dependencyRecordHash,
+} from "../src/exploitability/attempt-store.js";
+import { createDependencySourceTools } from "../src/exploitability/analyzers/repository/source-evidence.js";
 import { git } from "./git-fixture.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
@@ -19,8 +21,8 @@ type Options = Parameters<typeof createDependencySourceTools>[0];
 function sourceTools(options: Options) {
   const tools = createDependencySourceTools(options);
   return {
-    fetch: tools.find((t) => t.name === "fetch_dependency_source")!.run,
-    read: tools.find((t) => t.name === "read_dependency_source")!.run,
+    fetch: tools.find((t) => t.name === "fetch-source")!.run,
+    read: tools.find((t) => t.name === "read-source")!.run,
   };
 }
 
@@ -62,7 +64,7 @@ test("captures a pinned public source or advisory once and binds only actual lin
   expect(calls).toEqual([
     `https://raw.githubusercontent.com/example/decoder/${request.commit}/src/file%20with%20spaces.c`,
   ]);
-  const sourceId = first["sourceId"];
+  const sourceId = String(first["sourceId"]);
   expect(await reopened.read({ sourceId, search: "second" })).toMatchObject({
     matchingLines: [2],
   });
@@ -85,21 +87,43 @@ test("captures a pinned public source or advisory once and binds only actual lin
   await expect(
     reopened.read({ sourceId, startLine: 3, endLine: 4 }),
   ).rejects.toThrow();
-  await expect(
-    tools.fetch({ ...request, path: "../private" }),
-  ).rejects.toThrow();
-  await expect(tools.fetch({ ...request, commit: "main" })).rejects.toThrow();
-  const saved = options.store.get<JsonObject>(
-    "source-artifact",
-    String(sourceId),
-  );
-  options.store.set("source-artifact", String(sourceId), {
-    ...saved,
+  for (const invalid of [
+    { ...request, path: "../private" },
+    { ...request, repository: ".." },
+    { ...request, owner: "example/other" },
+    { ...request, commit: "main" },
+    { kind: "npm", name: "decoder", version: "1.2.3", path: "index.js" },
+  ])
+    await expect(tools.fetch(invalid)).rejects.toThrow();
+  expect(calls).toHaveLength(1);
+  let attempts = 0;
+  const partial = sourceTools({
+    ...options,
+    fetcher: async () =>
+      ++attempts === 1
+        ? new Response("incomplete", { status: 206 })
+        : new Response(source),
+  });
+  const retry = { ...request, path: "partial" };
+  const fail = () =>
+    partial.fetch(retry).catch((error: Error) => error.message);
+  for (const message of await Promise.all([fail(), fail()]))
+    expect(message).toContain("HTTP 206");
+  expect(await partial.fetch(retry)).toMatchObject({ sha256: first["sha256"] });
+  const { store } = options;
+  const requestId = dependencyRecordHash(retry);
+  store.set("source-request", requestId, "0".repeat(64));
+  await expect(partial.fetch(retry)).rejects.toThrow("Unknown source evidence");
+  store.set("source-request", requestId, sourceId);
+  await expect(partial.fetch(retry)).rejects.toThrow("does not match");
+  store.set("source-artifact", sourceId, {
+    ...store.get<JsonObject>("source-artifact", sourceId),
     source: "changed",
   });
-  await expect(reopened.read({ sourceId, search: "changed" })).rejects.toThrow(
-    "Saved source evidence changed",
-  );
+  await expect(
+    reopened.read({ sourceId, startLine: 1, endLine: 1 }),
+  ).rejects.toThrow("Saved source evidence changed");
+  expect(captures).toHaveLength(1);
   const advisory = await reopened.fetch({
     kind: "github_advisory",
     owner: "example",
@@ -151,80 +175,4 @@ test("reads a historical Git tree without following later worktree changes or us
     receiptId: "historical-receipt",
   });
   expect(git(repo.path, "rev-parse", "HEAD")).toBe(current);
-});
-
-test("checks the release identity, registry origin and archive digest before reading one npm member", async () => {
-  await using temp = await scopedTemporaryDirectory("dependency-npm-source-");
-  const python = process.platform === "win32" ? "python" : "python3";
-  const source = "export const fix = true;\n";
-  const archive = execFileSync(python, [
-    "-I",
-    "-B",
-    "-c",
-    [
-      "import io, sys, tarfile",
-      "with tarfile.open(fileobj=sys.stdout.buffer, mode='w|gz') as archive:",
-      "    data = sys.argv[1].encode()",
-      "    member = tarfile.TarInfo('package/index.js')",
-      "    member.size = len(data)",
-      "    archive.addfile(member, io.BytesIO(data))",
-    ].join("\n"),
-    source,
-  ]);
-  const request = {
-    kind: "npm",
-    name: "example-codec",
-    version: "1.2.3",
-    path: "index.js",
-  };
-  const tarball =
-    "https://registry.npmjs.org/example-codec/-/example-codec-1.2.3.tgz";
-  const integrity = "sha512-" + hash("sha512", archive, "base64");
-  const metadata = {
-    name: request.name,
-    version: request.version,
-    dist: { tarball, integrity },
-  };
-  function open(release: unknown) {
-    return sourceTools({
-      store: attemptStore(),
-      repository: temp.path,
-      python,
-      recordExcerpt: () => "npm-receipt",
-      async fetcher(url) {
-        if (url === tarball) return new Response(new Uint8Array(archive));
-        expect(url).toBe("https://registry.npmjs.org/example-codec/1.2.3");
-        return Response.json(release);
-      },
-    });
-  }
-  const good = open(metadata);
-  const { sourceId } = await good.fetch(request);
-  expect(await good.read({ sourceId, startLine: 1, endLine: 1 })).toMatchObject(
-    {
-      request,
-      archiveIntegrity: integrity,
-      url: tarball,
-      text: source,
-      sha256: hash("sha256", source),
-    },
-  );
-  await expect(
-    open({ ...metadata, version: "9.9.9" }).fetch(request),
-  ).rejects.toThrow("does not match");
-  await expect(
-    open({
-      ...metadata,
-      dist: { integrity, tarball: "https://example.com/other.tgz" },
-    }).fetch(request),
-  ).rejects.toThrow("must come from the npm registry");
-  await expect(
-    open({
-      ...metadata,
-      dist: {
-        tarball,
-        integrity: "sha256-" + Buffer.alloc(32).toString("base64"),
-      },
-    }).fetch(request),
-  ).rejects.toThrow("integrity digest");
 });

@@ -1,43 +1,55 @@
 import { execFile } from "node:child_process";
-import { copyFile, mkdir, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, open, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { zstdCompressSync } from "node:zlib";
+import { constants, zstdCompressSync } from "node:zlib";
 import { afterEach, beforeAll, expect, test } from "bun:test";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
-import { writeSession } from "./support/usage-rollout.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
+import {
+  writeSession,
+  basicUsage,
+  responseMessage,
+} from "./support/usage-rollout.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "codex-security-cost-node-",
 );
-afterEach(cleanup);
 
 let moduleSource: string;
 beforeAll(async () => {
-  const { stdout } = await promisify(execFile)(
-    process.execPath,
-    [
-      "build",
-      fileURLToPath(new URL("../src/cost.ts", import.meta.url)),
-      "--target=node",
-      "--format=esm",
-    ],
-    { encoding: "utf8" },
-  );
-  moduleSource = stdout;
+  const built = await Bun.build({
+    entrypoints: [fileURLToPath(new URL("../src/cost.ts", import.meta.url))],
+    target: "node",
+    format: "esm",
+  });
+  expect(built.success).toBe(true);
+  moduleSource = await built.outputs[0]!.text();
 });
 
-for (const capabilities of ["native", "without zstd"]) {
-  test.each([
-    ["complete", false],
-    ["complete", true],
-    ["truncated", false],
-    ["truncated", true],
-  ] as const)(
-    `accounts for every compressed frame in Node with ${capabilities} capabilities (%s; session events=%p)`,
-    async (tail, observeSessionEvents) => {
+async function runCostModule(
+  root: string,
+  script: string,
+  flags: string[] = [],
+) {
+  const module = join(root, "dist", "cost.mjs");
+  await mkdir(dirname(module), { recursive: true });
+  await writeFile(module, moduleSource);
+  const source = `const moduleUrl = ${JSON.stringify(pathToFileURL(module).href)};\n${script}`;
+  const { stdout } = await promisify(execFile)(
+    "node",
+    [...flags, "--input-type=module", "--eval", source],
+    { encoding: "utf8" },
+  );
+  return stdout.trim();
+}
+
+for (const observeSessionEvents of [false, true]) {
+  test.each(["complete", "truncated", "bad checksum"] as const)(
+    `accounts for every compressed frame in Node (%s; session events=${observeSessionEvents})`,
+    async (tail) => {
       const root = await temporaryDirectory();
       const home = join(root, "home");
       await writeSession(home, "parent", {
@@ -47,6 +59,9 @@ for (const capabilities of ["native", "without zstd"]) {
       const frame = (records: unknown[]) =>
         zstdCompressSync(
           `${records.map((record) => JSON.stringify(record)).join("\n")}\n`,
+          tail === "bad checksum"
+            ? { params: { [constants.ZSTD_c_checksumFlag]: 1 } }
+            : undefined,
         );
       const usage = (input: number, output: number) => ({
         type: "event_msg",
@@ -65,6 +80,10 @@ for (const capabilities of ["native", "without zstd"]) {
         usage(900, 90),
       ]);
       const lastFrame = frame([usage(1_900, 190)]);
+      if (tail === "bad checksum") {
+        const offset = lastFrame.length - 1;
+        lastFrame[offset] = lastFrame[offset]! ^ 1;
+      }
       await writeFile(
         join(home, "sessions", "rollout-worker.jsonl.zst"),
         Buffer.concat([
@@ -83,20 +102,10 @@ for (const capabilities of ["native", "without zstd"]) {
         await mkdir(dirname(destination), { recursive: true });
         await copyFile(join(PLUGIN_ROOT, relativePath), destination);
       }
-      const module = join(root, "dist", "cost.mjs");
-      await mkdir(dirname(module), { recursive: true });
-      await writeFile(module, moduleSource);
-      const { stdout } = await promisify(execFile)(
-        "node",
-        [
-          "--input-type=module",
-          "--eval",
-          `
-            import zlib from "node:zlib";
-            if (${JSON.stringify(capabilities)} === "without zstd") {
-              delete zlib.createZstdDecompress;
-            }
-            const { ScanCostTracker } = await import(${JSON.stringify(pathToFileURL(module).href)});
+      const stdout = await runCostModule(
+        root,
+        `
+            const { ScanCostTracker } = await import(moduleUrl);
             let measurement;
             const tracker = new ScanCostTracker({
               codexHome: ${JSON.stringify(home)},
@@ -114,11 +123,9 @@ for (const capabilities of ["native", "without zstd"]) {
             }
             console.log(JSON.stringify({ measurement, error }));
           `,
-        ],
-        { encoding: "utf8" },
       );
       const result = JSON.parse(stdout);
-      if (tail === "truncated") {
+      if (tail !== "complete") {
         expect(result.error).not.toBeNull();
         expect(result.measurement.coverage).toBe("partial");
         expect(result.measurement.missingThreadCount).toBeGreaterThan(0);
@@ -143,3 +150,54 @@ for (const capabilities of ["native", "without zstd"]) {
     },
   );
 }
+
+test("cost-only tracking does not retain unrelated marker-free message history", async () => {
+  const root = await temporaryDirectory();
+  await writeSession(root, "scan-thread", basicUsage(100, 10));
+  const history = await writeSession(root, "unrelated-history", {});
+  const file = await open(history, "a");
+  try {
+    for (let batch = 0; batch < 200; batch++) {
+      const lines = Array.from({ length: 1_000 }, (_, index) =>
+        JSON.stringify(
+          responseMessage(`Historical note ${batch * 1_000 + index}`),
+        ),
+      );
+      await file.write(lines.join("\n") + "\n");
+    }
+  } finally {
+    await file.close();
+  }
+  const stdout = await runCostModule(
+    root,
+    `
+      const { ScanCostTracker } = await import(moduleUrl);
+      const tracker = new ScanCostTracker({codexHome: ${JSON.stringify(root)}, model: "gpt-5.6-sol", onCost() {}});
+      tracker.start("scan-thread");
+      const result = await tracker.stop();
+      console.log(result.usage.total_tokens);
+    `,
+    ["--max-old-space-size=64"],
+  );
+  expect(stdout).toBe("110");
+});
+
+test("does not retain completed command payloads when native logs are absent", async () => {
+  const root = await temporaryDirectory();
+  const stdout = await runCostModule(
+    root,
+    `
+    const { ScanCostTracker } = await import(moduleUrl);
+    const tracker = new ScanCostTracker({codexHome: ${JSON.stringify(root)}, model: "gpt-5.6-sol", onProgress() {}});
+    for (let index = 0; index < 100; index++) {
+      const output = "x".repeat(1024 * 1024) + index;
+      output.charCodeAt(output.length - 1);
+      tracker.recordParentItem({type: "item.completed", item: {type: "command_execution", id: "item-" + index, command: "inspect-source", aggregated_output: output}});
+      global.gc();
+    }
+    console.log("processed 100 command outputs");
+  `,
+    ["--max-old-space-size=64", "--expose-gc"],
+  );
+  expect(stdout).toBe("processed 100 command outputs");
+});

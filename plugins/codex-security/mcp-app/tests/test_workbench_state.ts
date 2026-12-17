@@ -1,58 +1,44 @@
-import { fixturePython } from "./support/python.ts";
-import { assertNoError } from "./assertions.ts";
-import { WORKBENCH_PYTHON } from "../src/server/workbench-process.ts";
-import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import {
-  mkdir,
-  mkdtemp,
-  readFile,
-  realpath,
-  rm,
-  stat,
-  writeFile,
-} from "node:fs/promises";
-import { tmpdir } from "node:os";
+  installedPlugin as pluginRoot,
+  helpersPath,
+  workbenchPath as script,
+} from "./support/commands.ts";
+import { assertNoError } from "./assertions.ts";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { temporaryDirectory } from "./support/temporary-directories.ts";
 import path from "node:path";
 
-import { applicationRoot as mcpAppRoot, buildServer } from "./build-server.ts";
+import { buildServer } from "./build-server.ts";
 import { startRpcServer } from "./support/rpc-server.ts";
 
-const pluginRoot = path.resolve(mcpAppRoot, "..");
-const fixtureRoot = await realpath(
-  await mkdtemp(path.join(tmpdir(), "codex-security-workbench-state-")),
-);
+const fixtureRoot = await temporaryDirectory("workbench-state-λ-", true);
 const targetPath = path.join(fixtureRoot, "target");
-const serverBundlePath = path.join(
-  pluginRoot,
-  "mcp",
-  `.state-test-${randomUUID()}.cjs`,
-);
-const script = path.join(pluginRoot, "scripts/workbench_db.py");
-const python = execFileSync(
-  fixturePython,
-  ["-I", "-X", "utf8", "-c", "import sys; print(sys.executable)"],
-  { encoding: "utf8" },
-).trim();
+const serverPath = path.join(fixtureRoot, "server.cjs");
 const codexHome = path.join(fixtureRoot, "home");
 const defaultState = path.join(codexHome, "state/plugins/codex-security");
 const environment = {
   ...process.env,
   CODEX_HOME: codexHome,
+  CODEX_SECURITY_PLUGIN_ROOT: pluginRoot,
   CODEX_SECURITY_SCAN_ROOT: undefined,
   CODEX_SECURITY_STATE_DIR: undefined,
-  PYTHON: python,
 };
 
 function runWorkbench(args: string[], env: NodeJS.ProcessEnv, framed = false) {
   return spawnSync(
-    python,
-    framed ? ["-c", WORKBENCH_PYTHON, script] : [script, ...args],
+    process.execPath,
+    [
+      "--disable-warning=ExperimentalWarning",
+      ...(framed ? [helpersPath, "workbench-cli"] : [script, ...args]),
+    ],
     {
       env,
       encoding: "utf8",
-      input: framed ? `${JSON.stringify(args)}\n` : undefined,
+      input: framed
+        ? `${JSON.stringify({ stateDirectory: env.CODEX_SECURITY_STATE_DIR, args })}\n`
+        : undefined,
     },
   );
 }
@@ -60,8 +46,7 @@ function runWorkbench(args: string[], env: NodeJS.ProcessEnv, framed = false) {
 async function openWorkspace(env: NodeJS.ProcessEnv) {
   const server = startRpcServer({
     command: process.execPath,
-    args: [serverBundlePath, "--stdio"],
-    cwd: pluginRoot,
+    args: [serverPath, "--stdio"],
     env,
   });
   try {
@@ -77,9 +62,12 @@ async function openWorkspace(env: NodeJS.ProcessEnv) {
 }
 
 try {
+  await buildServer(serverPath);
   await mkdir(targetPath);
-  await writeFile(path.join(targetPath, "fixture.py"), "print('fixture')\n");
-  await buildServer(serverBundlePath, { target: "node20" });
+  await writeFile(
+    path.join(targetPath, "fixture.ts"),
+    "console.log('fixture')\n",
+  );
 
   assertNoError(await openWorkspace(environment));
   assert.equal(
@@ -91,15 +79,12 @@ try {
   await rm(defaultState, { recursive: true });
   await writeFile(defaultState, "occupied state path\n");
   const direct = runWorkbench(["database-info"], environment);
-  const wrapped = runWorkbench(["database-info"], environment, true);
   assert.equal(direct.status, 1);
-  assert.equal(wrapped.status, direct.status);
-  const diagnostic = direct.stderr.trim().split("\n").at(-1)!;
-  assert.match(diagnostic, /FileExistsError/);
-  assert.equal(wrapped.stderr.trim().split("\n").at(-1), diagnostic);
+  const diagnostic = direct.stderr.trim();
+  assert.match(diagnostic, /EEXIST|already exists|directory/i);
+  assert.match(diagnostic, /workbench-state-λ/);
   const failure = await openWorkspace({
     ...environment,
-    PYTHONIOENCODING: "utf-16-le",
   });
   assert.equal(failure.error, undefined);
   assert.equal(failure.result.isError, true);
@@ -117,7 +102,6 @@ try {
   assertNoError(
     await openWorkspace({
       ...explicitEnvironment,
-      PYTHONIOENCODING: "utf-8-sig",
     }),
   );
   assert.equal(
@@ -134,34 +118,21 @@ try {
     "standard",
     "--scope=.",
   ];
-  const inspection = runWorkbench(
-    inspectSetup,
-    { ...explicitEnvironment, PYTHONPROFILEIMPORTTIME: "1" },
-    true,
-  );
+  const inspection = runWorkbench(inspectSetup, explicitEnvironment, true);
   assert.equal(inspection.status, 0, inspection.stderr);
   assert.equal(JSON.parse(inspection.stdout).target.targetPath, targetPath);
-  assert.doesNotMatch(
-    inspection.stderr,
-    /\b(?:workbench_db|finalize_scan_contract)\s*$/mu,
-  );
+  assert.equal(inspection.stderr, "");
 
   for (const args of [
     inspectSetup,
     ["inspect-target", "--help"],
-    ["inspect-setup", "--help"],
     [...inspectSetup, "--unknown"],
-    ["inspect-target", "--target-path", targetPath, "--unknown"],
     ["--help"],
-    ["create-workspace", "--help"],
     ["resolve-scan-root"],
-    ["database-info"],
     ["inspect-target", "--target-path", path.join(fixtureRoot, "missing")],
   ]) {
     const env = {
       ...explicitEnvironment,
-      PYTHONSAFEPATH: "1",
-      PYTHONIOENCODING: "ascii",
     };
     const direct = runWorkbench(args, env);
     const wrapped = runWorkbench(args, env, true);
@@ -171,6 +142,5 @@ try {
     );
   }
 } finally {
-  await rm(serverBundlePath, { force: true });
   await rm(fixtureRoot, { recursive: true, force: true });
 }

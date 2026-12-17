@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
-import { Thread } from "@openai/codex-sdk";
 import type {
   CodexWorkerRequest,
   CodexWorkerResult,
@@ -89,7 +88,7 @@ try {
           case "get-deep-scan":
             reads += 1;
             if (reads === (scenario === "ordinary failure" ? 1 : 2))
-              throw new Error("sqlite3.OperationalError: database is locked");
+              throw new Error("database is locked");
             return {
               deepScan:
                 scenario === "ordinary failure"
@@ -112,9 +111,7 @@ try {
               deepScan: {
                 ...run,
                 status: "failed",
-                error: args
-                  .find((arg) => arg.startsWith("--message="))!
-                  .slice("--message=".length),
+                error: value("--message"),
               },
             };
           default:
@@ -171,28 +168,12 @@ try {
             );
           }
           if (concurrent) await secondQueued.promise;
-          // Only the process event source is synthetic; SDK iterator cleanup is real.
-          const thread: Thread = Reflect.construct(Thread, [
-            {
-              async *run() {
-                yield JSON.stringify({
-                  type: "thread.started",
-                  thread_id: `fixture-worker-${sequence}`,
-                });
-              },
-            },
-            {},
-            {},
-          ]);
           try {
-            const { events } = await thread.runStreamed("Synthetic worker");
-            for await (const event of events) {
-              assert.equal(event.type, "thread.started");
-              if (event.type !== "thread.started") continue;
-              const mutation = request.onThreadStarted!(event.thread_id);
-              if (sequence === 1) firstMetadata.resolve();
-              await mutation;
-            }
+            const mutation = request.onThreadStarted!(
+              `fixture-worker-${sequence}`,
+            );
+            if (sequence === 1) firstMetadata.resolve();
+            await mutation;
           } catch (error) {
             assert.ok(error instanceof Error);
             executorErrors.push(error);

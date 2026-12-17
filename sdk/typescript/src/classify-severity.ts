@@ -18,6 +18,7 @@ import {
   severityDecisionSchema as decisionSchema,
   severityReviewInstructions,
   parseSeverityDecision,
+  matchesDisposition,
   reviewSeverity,
   classificationRunsSchema,
   reviewRunsOption,
@@ -226,9 +227,8 @@ async function readDocuments(
   roots?: DocumentRoots,
 ): Promise<string[]> {
   const { documents } = await readKnowledgeBaseSnapshot(paths, signal, roots);
-  const contents = Object.keys(documents)
-    .sort()
-    .map((name) => documents[name]!);
+  // The snapshot is ordered. Sorting its keys would put 10 before 2.
+  const contents = Object.values(documents);
   if (contents.every((text) => !text.trim())) {
     throw new CodexSecurityError("Classification documents must not be empty.");
   }
@@ -248,13 +248,7 @@ export function validateSeverityClassification(
       assessment.occurrenceId !== (finding.occurrenceId ?? null) ||
       assessment.inputSha256 !== workflowDigest(finding) ||
       (assessment.source === "rubric") !== (result.rubricSha256 !== null) ||
-      (assessment.decision === "assessed"
-        ? assessment.level === null
-        : assessment.level !== null) ||
-      (assessment.source === "rubric" &&
-        (assessment.decision === "assessed"
-          ? assessment.rubricLabel === null
-          : assessment.rubricLabel !== null)) ||
+      !matchesDisposition(assessment, assessment.source) ||
       (assessment.source === "existing-severity" &&
         (assessment.decision !== "assessed" ||
           assessment.level !== finding.severity?.level))

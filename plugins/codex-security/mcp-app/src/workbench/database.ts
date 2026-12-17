@@ -7,13 +7,44 @@ import {
   statSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, sep } from "node:path";
-import { DatabaseSync } from "node:sqlite";
-import { sqliteFilename } from "../windows-path";
+import type { DatabaseSync } from "node:sqlite";
+import { openSqliteDatabase, sqliteBusy } from "../sqlite";
 import { setTimeout } from "node:timers/promises";
 import { applyMigrations } from "./migrations";
+import { transaction } from "./transaction";
 import { decodePosixBytes, encodePosixPath } from "../helpers/posix-path";
-import { windowsBinding } from "../native";
-import { widePath, windowsFileSystem } from "../../../native/windows-files.mjs";
+
+export function databaseEncoding(database: DatabaseSync): string {
+  // CAST(TEXT AS BLOB) returns bytes in SQLite's database encoding.
+  return database.prepare("PRAGMA encoding").get()!.encoding as string;
+}
+
+// Read CAST(TEXT AS BLOB) without losing a leading BOM or embedded NUL.
+export function databaseDecoder(database: DatabaseSync) {
+  return new TextDecoder(databaseEncoding(database), {
+    fatal: true,
+    ignoreBOM: true,
+  });
+}
+
+// Admission records change the order of finding decisions. A leftover
+// empty preview table has no decisions to reorder.
+export function usesScanAdmissions(database: DatabaseSync) {
+  return !!(
+    database
+      .prepare(
+        "SELECT 1 FROM sqlite_schema WHERE name='scan_admissions' COLLATE NOCASE",
+      )
+      .get() && database.prepare("SELECT 1 FROM scan_admissions LIMIT 1").get()
+  );
+}
+
+export function requireSupportedHistory(database: DatabaseSync) {
+  if (usesScanAdmissions(database))
+    throw new Error(
+      "This workbench cannot combine decisions from scan admission history. To recover individual findings and triage notes, run `codex-security scans list --json` and then `codex-security scans show <scan-id> --json --full-output` for each scan.",
+    );
+}
 
 export function requireSqliteText(
   values: readonly (string | null | undefined)[],
@@ -43,9 +74,7 @@ function createStateDirectory(path: string): void {
     if (parent !== path) createStateDirectory(parent);
   }
   try {
-    if (process.platform === "win32")
-      windowsFileSystem(windowsBinding()).mkdirPrivate(widePath(path));
-    else mkdirSync(nativePath, { mode: 0o700 });
+    mkdirSync(nativePath, { mode: 0o700 });
   } catch (error) {
     if (!statSync(nativePath, { throwIfNoEntry: false })?.isDirectory())
       throw error;
@@ -59,7 +88,7 @@ export async function openWorkbenchDatabase(
   try {
     createStateDirectory(dirname(databasePath));
     for (let attempt = 0; ; attempt++) {
-      const database = new DatabaseSync(sqliteFilename(databasePath));
+      const database = openSqliteDatabase(databasePath);
       try {
         database.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
         applyMigrations(database, undefined, !deferred || attempt > 0);
@@ -68,11 +97,7 @@ export async function openWorkbenchDatabase(
         return database;
       } catch (error) {
         database.close();
-        const busy =
-          error instanceof Error &&
-          "errcode" in error &&
-          [5, 6].includes(Number(error.errcode) & 0xff);
-        if (attempt === 4 || !busy) throw error;
+        if (attempt === 4 || !sqliteBusy(error, true)) throw error;
         await setTimeout(50 * 2 ** attempt);
       }
     }
@@ -80,6 +105,20 @@ export async function openWorkbenchDatabase(
     if (error instanceof Error && "errcode" in error)
       error.message += `\nWorkbench database: ${databasePath}. Ensure the state directory and SQLite journal files are writable, or set CODEX_SECURITY_STATE_DIR to a writable directory outside the scanned repository.`;
     throw error;
+  }
+}
+
+// Await the entire action, including deferred file work, before closing.
+export async function withWorkbenchDatabase<T>(
+  path: string,
+  options: { deferred?: boolean },
+  action: (db: DatabaseSync) => T,
+) {
+  const db = await openWorkbenchDatabase(path, options);
+  try {
+    return await action(db);
+  } finally {
+    db.close();
   }
 }
 
@@ -94,6 +133,21 @@ export function workbenchDatabasePath(state: string): string {
     );
   }
   return `${state}${sep}workbench.sqlite3`;
+}
+
+export function withReadOnlyDatabase<T>(
+  databasePath: string,
+  read: (database: DatabaseSync) => T,
+): T {
+  const database = openSqliteDatabase(databasePath, {
+    readOnly: true,
+  });
+  try {
+    database.exec("PRAGMA busy_timeout = 5000");
+    return read(database);
+  } finally {
+    database.close();
+  }
 }
 
 export async function databaseInfo(
@@ -112,4 +166,19 @@ export async function databaseInfo(
         );
   const databasePath = join(canonicalState, "workbench.sqlite3");
   return { databasePath };
+}
+
+export async function readHistory<T>(
+  path: string,
+  read: (database: DatabaseSync) => T,
+  prepare?: (database: DatabaseSync) => Promise<unknown>,
+): Promise<T> {
+  // Migration 16 repairs missing scan and workspace target IDs on every open,
+  // even for databases that already contain the migration receipt.
+  return withWorkbenchDatabase(path, { deferred: true }, async (database) => {
+    // Some legacy rows can recover extra fields from verified artifacts. Missing
+    // optional artifacts never prevent reading the original indexed records.
+    await prepare?.(database);
+    return transaction(database, "BEGIN", () => read(database));
+  });
 }

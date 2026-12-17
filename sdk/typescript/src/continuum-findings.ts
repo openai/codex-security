@@ -15,6 +15,7 @@ import type { ImportedPackage, Provider } from "./external-import-models.js";
 import { isRecord } from "./record.js";
 import {
   linkedIssueIds,
+  issueEvidenceDescriptor,
   selectFindingValidationArtifact,
   singleFindingValidationIssue,
 } from "./continuum-validation-evidence.js";
@@ -43,7 +44,15 @@ const findingArn =
 const issueArn =
   /^(arn:[a-z0-9-]+:continuum:[a-z0-9-]+:\d{12}:environments\/([a-z0-9]+))\/code-issues\/([a-z0-9]+)$/u;
 
-export function findingIdentity(value: unknown) {
+interface ExpectedIdentity {
+  id: string;
+  scope: string;
+}
+
+export function findingIdentity(
+  value: unknown,
+  expected?: ExpectedIdentity | { id: string; environmentId: string },
+) {
   const row = record(value, "Continuum finding");
   const arn = requiredText(row["findingArn"], "Continuum finding ARN");
   const match = findingArn.exec(arn);
@@ -55,15 +64,29 @@ export function findingIdentity(value: unknown) {
     throw new Error(
       "Expected a Continuum finding ARN matching its environmentId and findingId.",
     );
+  if (expected) {
+    const matches =
+      "scope" in expected
+        ? expected.scope === match[1]
+        : expected.environmentId === row["environmentId"];
+    if (!matches || expected.id !== match[3])
+      throw new CodexSecurityError(
+        `Unexpected detail for Continuum finding ${expected.id}.`,
+      );
+  }
   return { arn, scope: match[1]!, id: match[3]! };
 }
 
-export function issueIdentity(value: unknown) {
+export function issueIdentity(value: unknown, expected?: ExpectedIdentity) {
   const issue = record(value, "Continuum issue");
   const arn = requiredText(issue["issueArn"], "Continuum issue ARN");
   const match = issueArn.exec(arn);
   if (!match || issue["issueId"] !== match[3])
     throw new Error("Expected a Continuum issue ARN matching its issueId.");
+  if (expected && (expected.scope !== match[1] || expected.id !== match[3]))
+    throw new CodexSecurityError(
+      `Unexpected detail for Continuum issue ${expected.id}.`,
+    );
   return { arn, scope: match[1]!, environmentId: match[2]!, id: match[3]! };
 }
 
@@ -486,19 +509,6 @@ function issueEvidenceBody(artifact: Record<string, unknown>) {
     "Continuum evidence signals",
   ).map((signal) => record(signal, "Continuum evidence signal"));
   return { prevalidationSignals: { ...projection, signals } };
-}
-
-function issueEvidenceDescriptor(artifact: Record<string, unknown>) {
-  return {
-    artifactId: requiredText(
-      artifact["artifactId"],
-      "Continuum evidence artifact ID",
-    ),
-    artifactType: artifact["artifactType"],
-    ...(artifact["createdAt"] != null && { createdAt: artifact["createdAt"] }),
-    ...(artifact["mediaType"] != null && { mediaType: artifact["mediaType"] }),
-    ...(artifact["producer"] != null && { producer: artifact["producer"] }),
-  };
 }
 
 function issueEvidenceArtifacts(artifacts: Record<string, unknown>[]) {

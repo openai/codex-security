@@ -1,18 +1,18 @@
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
-import { resolvePluginPython } from "../src/runtime.js";
+import {
+  measuredScanCost,
+  measurementFromUsage,
+} from "../src/scan-measurement.js";
 import { workbenchArgs } from "../src/workbench-arguments.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import {
   scanRegistrationArguments,
   workbenchCommand,
 } from "./support/workbench-command.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
-  "workbench-arguments-",
-);
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "workbench-arguments-");
 
 test("workbench arguments preserve field order, values, and repeated flags", () => {
   expect(
@@ -56,13 +56,13 @@ test.each(["fail-scan", "cancel-scan"])(
     const scanDirectory = join(root, "scan");
     await mkdir(repository);
     await mkdir(scanDirectory, { mode: 0o700 });
-    const workbench = workbenchCommand(await resolvePluginPython(), () => ({
+    const workbench = workbenchCommand({
       PATH: process.env["PATH"],
       CODEX_SECURITY_STATE_DIR: join(root, "state"),
       CODEX_HOME: join(root, "codex-home"),
       CODEX_SQLITE_HOME: join(root, "codex-sqlite"),
       CODEX_STATE_DB: "",
-    }));
+    });
     const registration = await workbench(
       scanRegistrationArguments(repository, scanDirectory),
     );
@@ -73,36 +73,46 @@ test.each(["fail-scan", "cancel-scan"])(
         `worker-attempt:10000000-0000-4000-8000-${suffix}`,
       ];
     }).flat();
-    const usage = {
-      source: "codex_runtime",
-      coverage: "partial",
-      coverageScope,
-      threadCount: 1600,
-      missingThreadCount: 1,
-      cacheWriteInputTokensReported: false,
-      inputTokens: 40,
-      cachedInputTokens: 0,
-      cacheWriteInputTokens: 0,
-      outputTokens: 5,
-      reasoningOutputTokens: 0,
-      totalTokens: 45,
-    };
-    const payload = JSON.stringify({ usage });
+    const payload = JSON.stringify(
+      measuredScanCost({
+        ...measurementFromUsage(
+          { input_tokens: 40, output_tokens: 5 },
+          "unpriced",
+        ),
+        coverage: "partial",
+        coverageScope,
+        threadCount: 1600,
+        missingThreadCount: 1,
+      }),
+    );
     // A realistic Deep Scan scope can exceed Linux's per-argument byte limit.
     expect(Buffer.byteLength(payload)).toBeGreaterThan(128 * 1024);
     const scanId = String(registration["scanId"]);
-    await workbench([
-      command,
-      "--scan-id",
-      scanId,
-      ...(command === "fail-scan" ? ["--message=Synthetic failure."] : []),
-      "--cost-json",
-      payload,
-    ]);
+    await workbench(
+      workbenchArgs(command, {
+        scanId,
+        message: command === "fail-scan" ? "--synthetic failure" : undefined,
+        costJson: payload,
+      }),
+    );
     const stored = await workbench(["get-scan", "--scan-id", scanId]);
     expect(stored["scan"]).toMatchObject({
       progress: { status: command === "fail-scan" ? "failed" : "canceled" },
-      usage,
+      usage: {
+        source: "codex_runtime",
+        coverage: "partial",
+        coverageScope,
+        threadCount: 1600,
+        missingThreadCount: 1,
+        cacheWriteInputTokensReported: false,
+        inputTokens: 40,
+        cachedInputTokens: 0,
+        cacheWriteInputTokens: 0,
+        outputTokens: 5,
+        reasoningOutputTokens: 0,
+        totalTokens: 45,
+      },
     });
+    expect(stored["scan"]).not.toHaveProperty("cost");
   },
 );

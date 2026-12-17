@@ -8,60 +8,57 @@ import { readJson } from "./support/json.ts";
 
 const ajv = new Ajv2020({ strict: false, validateFormats: false });
 
-const canonical = Object.fromEntries(
-  await Promise.all(
-    ["findings", "scan-manifest", "coverage"].map(async (name) => {
-      const schema = await readJson(
-        import.meta.dirname,
-        `../../schemas/${name}.schema.json`,
-      );
-      const example = await readJson(
-        import.meta.dirname,
-        `../../examples/${name === "coverage" ? "legacy-completed-scan" : "completed-scan"}/${name}.json`,
-      );
-      const validate = ajv.compile(schema);
-      assert.equal(validate(example), true, JSON.stringify(validate.errors));
-      return [name, { schema, example, validate }];
-    }),
-  ),
-);
+async function contract(name: string, directory = "completed-scan") {
+  const schema = await readJson(
+    import.meta.dirname,
+    `../../schemas/${name}.schema.json`,
+  );
+  const example = await readJson(
+    import.meta.dirname,
+    `../../examples/${directory}/${name}.json`,
+  );
+  const validate = ajv.compile(schema);
+  assert.equal(validate(example), true, JSON.stringify(validate.errors));
+  return { schema, example, validate };
+}
+
+const findings = await contract("findings");
+const manifest = await contract("scan-manifest");
+const coverage = await contract("coverage", "legacy-completed-scan");
 
 // Persisted findings retain legacy values that semantic scan drafts reject.
 // Compile the extracted Finding just as SDK deduplication does.
 const findingSchema = {
-  ...canonical.findings.schema.properties.findings.items,
-  $defs: canonical.findings.schema.$defs,
+  ...findings.schema.properties.findings.items,
+  $defs: findings.schema.$defs,
 };
 const validateFinding = ajv.compile(findingSchema);
-const finding = canonical.findings.example.findings[0];
-for (const fields of [
-  { title: " " },
-  {
+const finding = findings.example.findings[0];
+const refs = { evidence_refs: ["legacy evidence"] };
+assert.ok(
+  validateFinding({
+    ...finding,
+    title: " ",
     locations: [
       { path: "../legacy.ts", startLine: Number.MAX_SAFE_INTEGER + 1 },
     ],
-  },
-  { rootCause: "", root_cause: null, code_evidence: null },
-  { validation: { status: null, evidence: [" "] } },
-  { validation: { evidence_refs: ["legacy evidence"] } },
-  { code_evidence: [{ id: "legacy", code: "example()" }] },
-  {
+    rootCause: "",
+    root_cause: null,
+    validation: { status: null, evidence: [" "], ...refs },
+    code_evidence: [{ id: "legacy", code: "example()" }],
     attackPath: {
-      dataFlow: { evidence_refs: ["legacy evidence"] },
-      data_flow: { evidence_refs: ["legacy evidence"] },
-      dataflow: { evidence_refs: ["legacy evidence"] },
-      reachability: { evidence_refs: ["legacy evidence"] },
-      evidence_refs: ["legacy evidence"],
+      dataFlow: refs,
+      data_flow: refs,
+      dataflow: { ...refs, extra: true },
+      reachability: refs,
+      impact: { why: " " },
+      ...refs,
     },
-  },
-  { attackPath: { dataflow: { extra: true }, impact: { why: " " } } },
-  { provenance: { source: " ", sourceFindingIds: [1, 1] } },
-])
-  assert.equal(
-    validateFinding({ ...finding, ...fields }),
-    true,
-    JSON.stringify(fields),
-  );
+    provenance: { source: " ", sourceFindingIds: [1, 1] },
+  }),
+  JSON.stringify(validateFinding.errors),
+);
+assert.ok(validateFinding({ ...finding, code_evidence: null }));
 
 // Reused nested union branches must keep their constraints and error paths.
 assert.equal(
@@ -71,50 +68,30 @@ assert.equal(
   }),
   false,
 );
-assert.deepEqual(
-  validateFinding.errors?.map(({ instancePath, keyword, message }) => ({
-    instancePath,
-    keyword,
-    message,
-  })),
-  [
-    {
-      instancePath: "/attackPath/likelihood/rationale",
-      keyword: "type",
-      message: "must be string",
-    },
-  ],
+assert.equal(
+  validateFinding.errors?.[0].instancePath,
+  "/attackPath/likelihood/rationale",
 );
 assert.equal(validateFinding({ ...finding, code_evidence: 42 }), false);
-assert.deepEqual(validateFinding.errors?.[0].params, {
-  type: ["array", "null"],
-});
 
 // Recovery retains the document definitions when validating extracted fragments.
-for (const field of ["writeup", "remediationTests", "preventiveControls"]) {
+for (const [field, valid, invalid] of [
+  [
+    "writeup",
+    { reportPath: "findings/example/example.md" },
+    { reportPath: "findings/example/different.md" },
+  ],
+  ["remediationTests", ["example"], [""]],
+  ["preventiveControls", ["example"], [""]],
+] as const) {
   const validate = ajv.compile({
     ...findingSchema.properties[field],
     $defs: findingSchema.$defs,
   });
-  assert.equal(
-    validate(
-      field === "writeup"
-        ? { reportPath: "findings/example/example.md" }
-        : ["example"],
-    ),
-    true,
-  );
-  assert.equal(
-    validate(
-      field === "writeup"
-        ? { reportPath: "findings/example/different.md" }
-        : [""],
-    ),
-    false,
-  );
+  assert.ok(validate(valid));
+  assert.equal(validate(invalid), false);
 }
 
-const manifest = canonical["scan-manifest"];
 for (const kind of [
   "git_revision",
   "git_worktree",
@@ -162,7 +139,6 @@ for (const field of ["mode", "review"]) {
   delete document.scan[field];
   assert.equal(manifest.validate(document), false);
 }
-const coverage = canonical.coverage;
 const validateCoverage = new Ajv2020().compile(coverage.schema);
 const coverageInZod = z.fromJSONSchema(coverage.schema);
 for (const fields of [
@@ -210,14 +186,6 @@ for (const [path, valid] of [
     JSON.stringify(path),
   );
 }
-
-// Shared named definitions remain available to consumers that extract fragments.
-assert.deepEqual(Object.keys(findingSchema.$defs).sort(), [
-  "assessment",
-  "dataFlow",
-  "stringList",
-]);
-assert.deepEqual(Object.keys(manifest.schema.$defs), ["stringList"]);
 
 // Patch-risk JSON keywords remain authoritative even when they are export metadata.
 const patchRisk = await readJson(

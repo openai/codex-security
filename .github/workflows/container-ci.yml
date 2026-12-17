@@ -7,9 +7,5 @@ permissions:
   contents: read
 
 jobs:
-  native:
-    uses: ./.github/workflows/native-artifacts.yml
-
   container:
-    needs: native
     uses: ./.github/workflows/container-validate.yml

@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { approvedCitations, sourceReader } from "../grade.mjs";
+import {
+  approvedCitations,
+  hostedCitations,
+  assertCheckout,
+  repositoryReport,
+  sourceReader,
+} from "../grade.mjs";
 import { checkoutPlacesV2 } from "./checkout-places-v2.mjs";
 
 // Each group needs one of its alternatives. A required absence across an entire
@@ -122,7 +128,7 @@ export function checkSearchAudit(searches, components) {
       packageMatch &&
       fileScope &&
       source === "Checkout trace graph" &&
-      tool === "trace_codex_security_code" &&
+      tool === "trace-code" &&
       ["error", "partial", "complete"].includes(completeness)
     )
       traced = true;
@@ -142,9 +148,18 @@ function namesComponent(label, name) {
   );
 }
 
-export function gradeSnapshot(report, scenario, repo, commit) {
-  assert.equal(report.cve, scenario.cve);
-  assert.equal(report.schemaVersion, 2);
+export function gradeSnapshot(
+  response,
+  scenario,
+  repo,
+  commit,
+  { hosted = false } = {},
+) {
+  assert.equal(response.subject.kind, "advisory");
+  assertCheckout(response, repo, commit);
+  const report = repositoryReport(response, scenario.cve, {
+    reviewed: !hosted,
+  });
   const { expected, identity, deciding } = groupsFor(scenario);
   const read = sourceReader(repo, commit);
   const allowedVersions = Object.hasOwn(scenario, "commandVersion")
@@ -160,10 +175,6 @@ export function gradeSnapshot(report, scenario, repo, commit) {
   } catch (error) {
     auditError = error.message;
   }
-  assert(
-    !Object.hasOwn(report, "status"),
-    "reviewed v2 reports contain per-use verdicts",
-  );
   const uses = report.uses.filter((u) =>
     components.some((c) => namesComponent(u.component, c)),
   );
@@ -179,7 +190,9 @@ export function gradeSnapshot(report, scenario, repo, commit) {
     const check = (ok, issue) => {
       if (!ok) errors.push(issue);
     };
-    const cites = approvedCitations(report, use, read, commit);
+    const cites = hosted
+      ? hostedCitations(report, use, read)
+      : approvedCitations(report, use, read);
     check(
       use.reason?.trim() && use.location?.trim(),
       "missing reason or location",

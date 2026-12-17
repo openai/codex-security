@@ -3,6 +3,7 @@
 
 import { spawnSync } from "node:child_process";
 import { lstatSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { basename, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -18,8 +19,6 @@ const DEPENDENCY_LOCK_NAMES = new Set([
   "yarn.lock",
 ]);
 const LIST_ITEM = /^\s*(?:[-*+]|\d+[.)])\s+/u;
-const HTML_BLOCK = /^\s*<\/?[A-Za-z][^>]*>\s*$/u;
-const NATURAL_LINE_ENDINGS = new Set("\\.?!:;。！？：；)]}'\"`>");
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 function trackedFiles(pluginRoot: string): string[] {
@@ -37,53 +36,60 @@ function trackedFiles(pluginRoot: string): string[] {
   return utf8.decode(result.stdout).split("\0").filter(Boolean);
 }
 
-function isMarkdownStructure(line: string): boolean {
-  const stripped = line.trim();
+function isMarkdownBlock(line: string): boolean {
   return (
-    !stripped ||
-    ["#", ">", "|", "<!--", "::", "```", "~~~"].some((prefix) =>
-      stripped.startsWith(prefix),
-    ) ||
-    ["---", "***", "___"].includes(stripped) ||
-    HTML_BLOCK.test(stripped) ||
     line.startsWith("    ") ||
-    line.startsWith("\t")
+    line.startsWith("\t") ||
+    /^(?:[#>|]|<!--|::|```|~~~)/u.test(line.trimStart())
   );
 }
 
-function lineEndsNaturally(line: string): boolean {
-  const stripped = line.trimEnd();
-  return (
-    line.endsWith("  ") ||
-    NATURAL_LINE_ENDINGS.has(stripped.slice(-1)) ||
-    /https?:\/\/\S+$/u.test(stripped)
-  );
+// CI compiles the checker with the plugin toolchain. Local builds use the SDK.
+const require = createRequire(import.meta.url);
+const markdownPlugin = require.resolve("prettier/plugins/markdown", {
+  paths: [
+    resolve(import.meta.dirname, "../../plugins/codex-security/mcp-app"),
+    resolve(import.meta.dirname, "../../sdk/typescript"),
+  ],
+});
+const markdown = require(markdownPlugin).parsers.markdown;
+
+type MarkdownNode = {
+  type: string;
+  children?: MarkdownNode[];
+  position: { start: { line: number }; end: { line: number } };
+};
+
+function* codeLines(node: MarkdownNode): Generator<number> {
+  if (node.type === "code") {
+    const { start, end } = node.position;
+    for (let line = start.line; line <= end.line; line++) yield line;
+  }
+  for (const child of node.children ?? []) yield* codeLines(child);
 }
 
 function* hardWrappedLines(content: string): Generator<number> {
   const lines = content.split(
     /\r\n|[\n\r\v\f\u001c-\u001e\u0085\u2028\u2029]/u,
   );
-  let inFence = false;
-  let inFrontmatter = content.startsWith("---\n");
+  if (content.startsWith("---\n")) {
+    const end = lines.findIndex(
+      (line, index) => index > 0 && line.trimEnd() === "---",
+    );
+    if (end === -1) return;
+    lines.fill("", 0, end + 1);
+  }
+  const code = new Set(codeLines(markdown.parse(lines.join("\n"))));
   for (let index = 0; index < lines.length - 1; index++) {
+    if (code.has(index + 1)) continue;
     const line = lines[index]!;
     const stripped = line.trim();
-    if (stripped.startsWith("```") || stripped.startsWith("~~~")) {
-      inFence = !inFence;
-      continue;
-    }
-    if (index > 0 && inFrontmatter && stripped === "---") {
-      inFrontmatter = false;
-      continue;
-    }
-    if (inFence || inFrontmatter) continue;
     const followingLine = lines[index + 1]!;
-    if (isMarkdownStructure(line) || isMarkdownStructure(followingLine))
-      continue;
-    if (LIST_ITEM.test(followingLine) || lineEndsNaturally(line)) continue;
-    if (!/[A-Za-z0-9`]$/u.test(stripped)) continue;
-    if (!/^[A-Za-z0-9`(]/u.test(followingLine.trim())) continue;
+    if (!/[A-Za-z0-9]$/u.test(stripped)) continue;
+    if (!/^[A-Za-z0-9`(]/u.test(followingLine.trimStart())) continue;
+    if (line.endsWith("  ") || /https?:\/\/\S+$/u.test(stripped)) continue;
+    if (isMarkdownBlock(line) || isMarkdownBlock(followingLine)) continue;
+    if (LIST_ITEM.test(followingLine)) continue;
     yield index + 1;
   }
 }

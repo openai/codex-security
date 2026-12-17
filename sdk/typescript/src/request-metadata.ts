@@ -61,9 +61,11 @@ function providerFamily(provider: unknown): string {
   if (typeof provider !== "string")
     return provider === undefined ? "openai" : "custom";
   switch (provider) {
+    case "amazon-bedrock-runtime":
+      return "amazon-bedrock";
     case "openai":
     case "amazon-bedrock":
-    case "cheaperinference":
+    case "gcp":
     case "openrouter":
     case "fireworks":
     case "ollama":

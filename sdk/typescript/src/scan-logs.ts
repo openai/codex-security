@@ -1,8 +1,12 @@
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { firstNativeSessionLine, sessionLines } from "./session-lines.js";
-import { parseJson } from "./value.js";
-import { isRecord } from "./record.js";
+import {
+  firstNativeSessionLine,
+  type HeaderDamage,
+  parseSessionLine,
+  sessionLines,
+} from "./session-lines.js";
+import { asRecord, isRecord } from "./record.js";
 import { sessionFiles } from "./cost.js";
 import { CodexSecurityError } from "./errors.js";
 import type { JsonObject } from "./config.js";
@@ -83,9 +87,9 @@ export function readSavedScanLogs(
 
 type SessionLog = NonNullable<Awaited<ReturnType<typeof findScanSession>>>;
 
-async function* scanSessions(codexHome: string, directory = "sessions") {
-  for await (const path of sessionFiles(join(codexHome, directory))) {
-    const first = await firstSessionEvent(path);
+async function* scanSessions(directory: string, damage: HeaderDamage) {
+  for await (const path of sessionFiles(directory)) {
+    const first = await firstSessionEvent(path, damage);
     if (first?.["type"] !== "session_meta" || !isRecord(first["payload"]))
       continue;
     const metadata = first["payload"];
@@ -107,9 +111,14 @@ async function* scanSessions(codexHome: string, directory = "sessions") {
 }
 
 export async function findScanSession(codexHome: string, threadId: string) {
-  for await (const session of scanSessions(codexHome)) {
+  const damage: HeaderDamage = {};
+  for await (const session of scanSessions(
+    join(codexHome, "sessions"),
+    damage,
+  )) {
     if (session.threadId === threadId) return session;
   }
+  if (damage.error) throw damage.error;
   return null;
 }
 
@@ -120,9 +129,10 @@ export async function readScanLogs(options: ScanLogOptions) {
       ? [options.codexHome]
       : options.codexHome,
   );
+  const damage: HeaderDamage = {};
   for (const directory of ["sessions", "archived_sessions"]) {
     for (const home of homes) {
-      for await (const session of scanSessions(home, directory)) {
+      for await (const session of scanSessions(join(home, directory), damage)) {
         const copies = logs.get(session.threadId);
         if (copies === undefined) logs.set(session.threadId, [session]);
         else copies.push(session);
@@ -132,6 +142,7 @@ export async function readScanLogs(options: ScanLogOptions) {
 
   const root = options.threadId ? logs.get(options.threadId)?.[0] : undefined;
   if (root === undefined && !options.allowMissingRoot) {
+    if (damage.error) throw damage.error;
     throw new CodexSecurityError(
       `No saved session logs are available for scan ${options.scanId}.`,
     );
@@ -157,12 +168,14 @@ export async function readScanLogs(options: ScanLogOptions) {
   // Comparisons have no spawn edge. The saved scan window also works for a
   // shared Desktop owner, whose unrelated child threads must stay excluded.
   const startedAt =
-    options.startedAt === undefined
-      ? root && traversed.has(root.threadId)
-        ? root.startedAt
-        : null
-      : sessionStartedAt(options.startedAt);
-  if (options.scanDirectory && startedAt !== null) {
+    options.startedAt === undefined && root && traversed.has(root.threadId)
+      ? root.timestamp
+      : options.startedAt;
+  if (
+    options.scanDirectory &&
+    typeof startedAt === "string" &&
+    sessionStartedAt(startedAt) !== null
+  ) {
     const directories = [options.scanDirectory];
     const name = basename(options.scanDirectory);
     const parent = dirname(options.scanDirectory);
@@ -222,6 +235,9 @@ export async function readScanLogs(options: ScanLogOptions) {
       traversed.add(session.threadId);
     }
   }
+  // A damaged header might belong to a missing owner or registered worker.
+  if (damage.error && (!included.size || !included.isSubsetOf(logs)))
+    throw damage.error;
   const sessions: SessionLog[] = [];
   for (const threadId of included) {
     const copies = logs.get(threadId);
@@ -233,24 +249,78 @@ export async function readScanLogs(options: ScanLogOptions) {
     sessions.push(session);
   }
   const events: Record<string, unknown>[] = [];
-  // Recorded completion can precede the scan turn's final response. Keep that
-  // turn's remaining events, then stop before a post-completion turn starts.
+  const logStart =
+    options.completedAt === null ||
+    sessionStartedAt(options.logCompletedAt) !== null
+      ? options.startedAt
+      : undefined;
+  // Keep the preamble and both boundary turns, even if a scan starts or
+  // finishes mid-turn. Another start ends an interrupted turn.
   for (const session of sessions) {
+    let pendingTurn:
+      { index: number; start: number; beforeScan: boolean } | undefined;
     let replaying = false;
+    let inTurn = false;
     for await (const event of sessionEvents(session.path)) {
-      const payload = event["payload"];
-      if (event["type"] === "session_meta" && isRecord(payload)) {
+      const payload = asRecord(event["payload"]);
+      if (event["type"] === "session_meta" && payload)
         replaying = payload["id"] !== session.threadId;
-      }
-      const taskStarted =
-        event["type"] === "event_msg" &&
-        isRecord(payload) &&
-        payload["type"] === "task_started";
-      if (replaying) {
-        if (!taskStarted || !sessionOwnsTurn(session, payload)) continue;
+      const message = event["type"] === "event_msg" ? payload : undefined;
+      const taskStarted = message?.["type"] === "task_started";
+      const timestamp = event["timestamp"];
+      if (taskStarted) {
+        if (replaying && !sessionOwnsTurn(session, message)) continue;
+        if (startsAfterCompletion(timestamp)) break;
         replaying = false;
+        // Another start ends an interrupted turn. Keep the preamble.
+        if (pendingTurn?.beforeScan) events.length = pendingTurn.index;
+        pendingTurn = {
+          index: pendingTurn?.index ?? events.length,
+          start: events.length,
+          beforeScan: false,
+        };
       }
-      if (taskStarted && startsAfterCompletion(event["timestamp"])) break;
+      // Bound orphaned messages by their own time.
+      inTurn ||= taskStarted;
+      if (
+        !inTurn &&
+        (message || event["type"] === "response_item") &&
+        typeof timestamp === "string" &&
+        (startsAfterCompletion(timestamp) ||
+          (logStart !== undefined &&
+            compareTimestamps(timestamp, logStart) < 0))
+      )
+        continue;
+      if (
+        message?.["type"] === "task_complete" ||
+        message?.["type"] === "turn_aborted"
+      )
+        inTurn = false;
+      if (replaying) continue;
+      if (
+        pendingTurn &&
+        logStart !== undefined &&
+        typeof timestamp === "string"
+      ) {
+        // A later event can place a turn even when its start has no timestamp.
+        const order = compareTimestamps(timestamp, logStart);
+        if (order >= 0) pendingTurn = undefined;
+        else if (order < 0) {
+          if (
+            message?.["type"] === "task_complete" ||
+            message?.["type"] === "turn_aborted"
+          ) {
+            events.length = pendingTurn.index;
+            pendingTurn = undefined;
+            continue;
+          }
+          // Earlier undated turns ended before the scan. The current turn
+          // may still cross the boundary, so keep it from its start.
+          const { index, start, beforeScan } = pendingTurn;
+          if (!beforeScan && index < start) events.splice(index, start - index);
+          pendingTurn.beforeScan = true;
+        }
+      }
       events.push({ threadId: session.threadId, event });
     }
   }
@@ -270,29 +340,27 @@ export async function readScanLogs(options: ScanLogOptions) {
 function belongsToScan(
   session: SessionLog,
   directories: string[],
-  startedAt: number,
+  startedAt: string,
   options: ScanLogOptions,
 ): boolean {
+  const { workingDirectory: cwd, timestamp } = session;
   if (
-    session.workingDirectory === null ||
+    cwd === null ||
+    timestamp === null ||
     session.startedAt === null ||
-    session.startedAt < startedAt
+    compareTimestamps(timestamp, startedAt) < 0
   ) {
     return false;
   }
   const beforeCompletion =
-    typeof options.logCompletedAt === "string" && session.timestamp !== null
-      ? compareTimestamps(session.timestamp, options.logCompletedAt) < 0
+    typeof options.logCompletedAt === "string"
+      ? compareTimestamps(timestamp, options.logCompletedAt) < 0
       : options.completedAt == null ||
-        session.startedAt < Date.parse(options.completedAt);
-  if (!beforeCompletion) return false;
-
-  for (const directoryRoot of directories) {
-    if (isScanArtifactDirectory(directoryRoot, session.workingDirectory)) {
-      return true;
-    }
-  }
-  return false;
+        compareTimestamps(timestamp, options.completedAt) < 0;
+  return (
+    beforeCompletion &&
+    directories.some((root) => isScanArtifactDirectory(root, cwd))
+  );
 }
 
 // Prefer a longer copy only when it preserves every event in the earlier copy.
@@ -313,30 +381,20 @@ async function extendsSessionLog(
   }
 }
 
-async function firstSessionEvent(path: string) {
-  const line = await firstNativeSessionLine(path);
-  if (line !== undefined) {
-    const event = parseJson(() => line);
-    if (isRecord(event)) return event;
-  }
+async function firstSessionEvent(path: string, damage: HeaderDamage) {
+  const event = parseSessionLine(await firstNativeSessionLine(path));
+  if (event) return event;
   // Also handles metadata split across frames and malformed prefix lines.
-  for await (const event of sessionEvents(path)) return event;
+  for await (const event of sessionEvents(path, damage)) return event;
 }
 
-async function* sessionEvents(
-  path: string,
-): AsyncGenerator<Record<string, unknown>> {
+async function* sessionEvents(path: string, damage?: HeaderDamage) {
   try {
-    for await (const line of sessionLines(path)) {
-      if (line.trim() === "") continue;
-      try {
-        const event: unknown = JSON.parse(line);
-        if (isRecord(event)) yield event;
-      } catch {
-        continue;
-      }
+    for await (const line of sessionLines(path, damage)) {
+      const event = parseSessionLine(line);
+      if (event) yield event;
     }
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    if (asRecord(error)?.["code"] !== "ENOENT") throw error;
   }
 }

@@ -4,9 +4,13 @@ import { parseJson } from "./value.js";
 const MAX_ACTIVITY_PATHS = 8;
 const MAX_PROSE_CHARACTERS = 1_000;
 const SHELL_TOKEN = /"(?:\\.|[^"\\])*"|'[^']*'|[^\s|;&<>]+/gu;
+// A leading # starts a comment. A # inside a word is literal.
 const POSIX_TOKEN =
-  /(?:"(?:\\[\s\S]|[^"\\])*"|'[^']*'|\\[\s\S]|[^\s|;&<>'"\\])+/gu;
+  /\\\n|#[^\n]*|(?:"(?:\\.|[^"\\])*"|'[^']*'|\\.|[^ \t\n|;&<>()'"\\])+/gsu;
 const POSIX_SHELL = /(?:^|\/)(?:sh|bash|zsh)$/u;
+const POWERSHELL = /(?:^|[\\/])(?:pwsh|powershell)(?:\.exe)?$/iu;
+const POWERSHELL_VALUE_OPTION =
+  /^-(?:executionpolicy|ep|ex|inputformat|inp|if|outputformat|o|of|windowstyle|w|workingdirectory|wd|version|v|configurationname|config|configurationfile|settingsfile)$/iu;
 
 export type ScanActivityStatus = "running" | "completed" | "failed";
 
@@ -35,10 +39,11 @@ export function scanActivitiesFromEvent(
     return [activity];
   }
 
-  const summaries = Array.from(item["text"].matchAll(/\*\*([^*\r\n]+)\*\*/gu));
+  const heading = /\*\*([^*\r\n]+)\*\*/gu;
+  const summaries = Array.from(item["text"].matchAll(heading));
   if (
     summaries.length < 2 ||
-    item["text"].replaceAll(/\*\*[^*\r\n]+\*\*/gu, "").trim() !== ""
+    item["text"].replaceAll(heading, "").trim() !== ""
   ) {
     return [activity];
   }
@@ -93,14 +98,7 @@ export function scanActivityFromEvent(
             repository,
             arguments_["shell"] ?? item["shell"],
           )
-        : {
-            description: toolDescription(
-              item["tool"],
-              arguments_,
-              item["arguments"],
-            ),
-            paths: argumentRepositoryPaths(arguments_, repository),
-          };
+        : toolDetails(item["tool"], arguments_, item["arguments"], repository);
     return { id: item["id"], kind: "tool", status, ...details };
   }
 
@@ -152,7 +150,7 @@ function commandDetails(
 function literalPosixWord(argument: string) {
   // A sticky match stops at the first unsupported fragment instead of skipping it.
   const fragment =
-    /'([^']*)'|"((?:\\.|[^"\\$\x60])*)"|\\(.)|[^\s'"\\$\x60|;&<>()*?\[\]{}~]+/suy;
+    /'([^']*)'|"((?:\\.|[^"\\$\x60])*)"|\\(.)|[^ \t\n'"\\$\x60|;&<>()*?\[\]{}~]+/suy;
   let word = "";
   do {
     const match = fragment.exec(argument);
@@ -165,33 +163,59 @@ function literalPosixWord(argument: string) {
   return word;
 }
 
+function posixScriptIndex(argv: string[]) {
+  const zsh = argv[0]!.endsWith("zsh");
+  let command = false;
+  let i = 1;
+  while (/^[-+]/u.test(argv[i] ?? "")) {
+    let flags = argv[i++]!;
+    if (flags === "-" || flags === "--" || (zsh && flags === "+")) break;
+    if (/^--(?:rcfile|init-file|emulate)$/u.test(flags)) i++;
+    // zsh can attach an option name to -o, e.g. -oNoRcs.
+    if (zsh) flags = flags.replace(/o.+/u, "");
+    if (!/^[-+][a-zA-Z0-9]+$/u.test(flags)) continue;
+    command ||= flags.includes("c");
+    // Each -o (or Bash -O) in a group consumes its own option name.
+    i += flags.match(zsh ? /o$/u : /[oO]/gu)?.length ?? 0;
+    if (zsh && flags.includes("b")) break;
+  }
+  return command ? i : -1;
+}
+
+// Consume launcher options up to -Command, but never scan script arguments.
+function findPowerShellCommand(next: () => string | undefined) {
+  for (let flag = next(); flag?.startsWith("-"); flag = next()) {
+    if (/^-(?:-|f|file)?$/iu.test(flag)) break;
+    if (/^-(?:c|command)$/iu.test(flag)) return true;
+    if (POWERSHELL_VALUE_OPTION.test(flag) && next() === undefined) break;
+  }
+  return false;
+}
+
 function unwrapCommand(command: string) {
   const normalized = command.trim();
-  const powershell =
-    process.platform === "win32"
-      ? /^(?:"([^"]+)"|([^\s"'|;&<>]+))\s+(?:-NoProfile\s+)?-Command\s+(['"])(.*)\3$/isu.exec(
-          normalized,
-        )
-      : null;
-  if (
-    powershell !== null &&
-    /(?:^|[\\/])(?:powershell|pwsh)(?:\.exe)?$/iu.test(
-      powershell[1] ?? powershell[2]!,
-    )
-  ) {
-    return { text: powershell[4]! };
+  if (process.platform === "win32") {
+    const word = /("[^"]*"|'[^']*'|[^\s"'|;&<>]+)\s+/uy;
+    const next = () => word.exec(normalized)?.[1];
+    const launcher = next()?.replace(/^"|"$/gu, "") ?? "";
+    if (POWERSHELL.test(launcher) && findPowerShellCommand(next)) {
+      const script = /^(['"])(.*)\1$/su.exec(normalized.slice(word.lastIndex));
+      if (script) return { text: script[2]! };
+    }
   }
   const match =
-    /^((?:\/(?:usr\/)?bin\/)?(?:zsh|bash|sh))\s+-[a-z]*c[a-z]*\s+(["'].*)$/su.exec(
+    /^((?:\/(?:usr\/)?bin\/)?(?:zsh|bash|sh)(?:[ \t]+[\w+-]+)+)[ \t]+(["'].*)$/su.exec(
       normalized,
     );
-  if (match === null) return { text: normalized, script: command };
+  const argv = match?.[1]?.split(/\s+/u);
+  if (!match || !argv || posixScriptIndex(argv) !== argv.length)
+    return { text: normalized, script: command };
   const argument = match[2]!;
   const decoded = literalPosixWord(argument);
   return {
     text: argument.slice(1, argument.endsWith(argument[0]!) ? -1 : undefined),
     script: decoded,
-    recordedShell: decoded === undefined ? undefined : match[1],
+    recordedShell: decoded === undefined ? undefined : argv[0],
   };
 }
 
@@ -277,8 +301,7 @@ export function scanActivityFromSessionEvent(
     id,
     kind: "tool",
     status: "running",
-    description: toolDescription(name, arguments_, payload["input"]),
-    paths: argumentRepositoryPaths(arguments_, repository),
+    ...toolDetails(name, arguments_, payload["input"], repository),
   };
 }
 
@@ -373,6 +396,20 @@ function customShellCommand(name: string, value: unknown): string | null {
   return quoted.slice(1, -1).replaceAll(/\\(['`\\])/gu, "$1");
 }
 
+function toolDetails(
+  name: string,
+  args: Readonly<Record<string, unknown>>,
+  input: unknown,
+  repository: string,
+) {
+  const description = toolDescription(name, args, input);
+  const candidates = [args["path"], args["file_path"], args["paths"]].flat();
+  return {
+    description,
+    paths: operandRepositoryPaths(candidates, repository),
+  };
+}
+
 function toolDescription(
   name: string,
   arguments_: Readonly<Record<string, unknown>>,
@@ -455,30 +492,13 @@ function repositoryPathMatcher(repository: string, literal: boolean) {
 function literalRepositoryPaths(argv: string[], repository: string): string[] {
   // The shell's -c argument is source text. Its positional arguments are literal.
   const executable = argv[0] ?? "";
-  const posix = POSIX_SHELL.test(executable);
-  const powershell = /(?:^|[\\/])(?:pwsh|powershell)(?:\.exe)?$/iu.test(
-    executable,
-  );
   let operands = argv;
-  if (posix || powershell) {
-    for (let i = 1; i < argv.length; i++) {
-      const part = argv[i]!;
-      if (
-        !part.startsWith("-") ||
-        part === "--" ||
-        (powershell && /^-file$/iu.test(part))
-      )
-        break;
-      if (posix && /^-[a-z]*c[a-z]*$/u.test(part)) {
-        const script = argv[i + 1] === "--" ? i + 2 : i + 1;
-        operands = argv.filter((_, index) => index !== script);
-        break;
-      }
-      if (powershell && /^-command$/iu.test(part)) {
-        operands = argv.slice(0, i);
-        break;
-      }
-    }
+  if (POSIX_SHELL.test(executable)) {
+    const script = posixScriptIndex(argv);
+    if (script !== -1) operands = argv.filter((_, index) => index !== script);
+  } else if (POWERSHELL.test(executable)) {
+    let i = 0;
+    if (findPowerShellCommand(() => argv[++i])) operands = argv.slice(0, i);
   }
   return operandRepositoryPaths(operands, repository, true);
 }
@@ -498,8 +518,9 @@ function commandRepositoryPaths(
   ].map((root) => repositoryPathMatcher(root, posixPaths));
   for (const token of command.match(posixShell ? POSIX_TOKEN : SHELL_TOKEN) ??
     []) {
-    let value = token;
     const first = token[0]!;
+    if (posixShell && first === "#") continue;
+    let value = token;
     const quote =
       (first === "'" || first === '"') && token.endsWith(first)
         ? first
@@ -548,12 +569,6 @@ function commandRepositoryPaths(
     if (paths.size >= MAX_ACTIVITY_PATHS) break;
   }
   return [...paths];
-}
-
-function argumentRepositoryPaths(value: unknown, repository: string): string[] {
-  if (!isRecord(value)) return [];
-  const candidates = [value["path"], value["file_path"], value["paths"]].flat();
-  return operandRepositoryPaths(candidates, repository);
 }
 
 function operandRepositoryPaths(

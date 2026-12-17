@@ -1,40 +1,30 @@
 import type { z } from "zod";
-import type { candidateSchemaV1 } from "../deep-scan/artifact-contracts.js";
 import { artifactSchemaDocuments } from "../artifact-contracts.js";
-import { discoveryLocationRoles } from "../discovery-location-roles.js";
 import { isRecord as object } from "../record.js";
 import { decodeUtf8 } from "./utf8";
-import { escapeControls } from "./json";
-import { createHash, randomBytes } from "node:crypto";
-import {
-  closeSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  renameSync,
-  statSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
-import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { hash } from "node:crypto";
+import { toNamespacedPath, isAbsolute, join, relative, sep } from "node:path";
 import { parseArgs } from "node:util";
-import { decodePosixBytes, encodePosixPath } from "./posix-path";
 import {
-  expandHome,
-  resolvedPath as resolveFilePath,
-  windowsFiles,
-  windowsRelativePath,
-} from "./resolve-security-md";
-import { pathText, widePath } from "../../../native/windows-files.mjs";
+  readFile,
+  replaceFile,
+  resolvedPathText as resolvedPath,
+} from "./helper-files";
+import { stat, windows } from "./inventory-paths";
+import { decodePosixBytes } from "./posix-path";
+import { expandHome, windowsRelativePath } from "./resolve-security-md";
 
-const roles: readonly string[] = discoveryLocationRoles;
-const { discoveryCandidate, rawDiscoveryLocation } =
+const { discoveryCandidate, rawDiscoveryCandidate, rawDiscoveryLocation } =
   artifactSchemaDocuments["definitions/discovery-candidate"].$defs;
+const roles: readonly string[] = rawDiscoveryLocation.shape.role.options;
 const fields = new Set(Object.keys(discoveryCandidate.shape));
 const locationFields = new Set(Object.keys(rawDiscoveryLocation.shape));
 const jsonFields = [...fields, ...locationFields].sort();
 type Row = Record<string, unknown>;
-type Candidate = Omit<z.infer<typeof candidateSchemaV1>, "candidate_id">;
+type Candidate = Pick<
+  z.infer<typeof discoveryCandidate>,
+  keyof typeof rawDiscoveryCandidate.shape
+>;
 type Location = Candidate["locations"][number];
 
 function compare(left: string, right: string): number {
@@ -45,28 +35,16 @@ export function stableJson(value: unknown): string {
   return JSON.stringify(value, jsonFields);
 }
 
-const windows = process.platform === "win32";
-const fsPath = (value: string) =>
-  windows ? widePath(value) : encodePosixPath(value);
-const readFile = (path: string) =>
-  windows ? windowsFiles().readFile(fsPath(path)) : readFileSync(fsPath(path));
-const stat = (path: string) =>
-  windows ? windowsFiles().stat(fsPath(path)) : statSync(fsPath(path));
 export const pathKey = (value: string) =>
   windows ? value.toLowerCase() : value;
-
-function resolvedPath(value: string, strict = true): string {
-  const path = resolveFilePath(fsPath(value), strict);
-  return windows ? pathText(path) : decodePosixBytes(path);
-}
 
 function inside(path: string, root: string, allowMissing = false): string {
   const result = windows
     ? windowsRelativePath(
-        widePath(path),
-        widePath(root),
+        Buffer.from(path),
+        Buffer.from(root),
         allowMissing,
-      )?.toString("utf16le")
+      )?.toString()
     : relative(root, path);
   if (
     result === undefined ||
@@ -121,15 +99,19 @@ export function relativeFile(
   return [name, path];
 }
 
+export function decodeInventory(data: Uint8Array) {
+  // Worker messages preserve the byte range but expose a Uint8Array.
+  const bytes = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  return windows ? decodeUtf8(bytes) : decodePosixBytes(bytes);
+}
+
 function readScope(
-  path: string,
+  inventory: Uint8Array,
   root: string,
   allowMissing: boolean,
   sources?: ReadonlyMap<string, CandidateSource>,
 ): Set<string> {
-  const bytes = readFile(path);
-  const contents = windows ? decodeUtf8(bytes) : decodePosixBytes(bytes);
-  const lines = contents.split("\n");
+  const lines = decodeInventory(inventory).split("\n");
   const listedRows = new Set(lines);
   const isScopeFile = (value: string): boolean => {
     try {
@@ -248,6 +230,17 @@ function positiveLine(value: unknown, field: string): number {
   return value;
 }
 
+export function sourceLineCount(data: Buffer): number {
+  let lines = 0;
+  for (let index = 0; index < data.length; index++) {
+    if (data[index] === 13 || data[index] === 10) lines++;
+    if (data[index] === 13 && data[index + 1] === 10) index++;
+  }
+  return (
+    lines + Number(data.length > 0 && data.at(-1) !== 13 && data.at(-1) !== 10)
+  );
+}
+
 function normalizeLocations(
   row: Row,
   root: string,
@@ -280,15 +273,11 @@ function normalizeLocations(
       throw new Error("end_line: must be greater than or equal to start_line");
     const key = pathKey(source);
     if (selectedLineCount === undefined && !lineCounts.has(key)) {
-      const bytes = readFile(source);
-      const contents = bytes.toString("latin1");
-      const lines =
-        contents.split(/\r\n|[\r\n]/u).length -
-        (contents === "" || /[\r\n]$/u.test(contents) ? 1 : 0);
-      lineCounts.set(key, lines);
+      lineCounts.set(key, sourceLineCount(readFile(source)));
     }
     const count = selectedLineCount ?? lineCounts.get(key)!;
-    if (end > count)
+    // Empty files have a single file-level anchor at line 1.
+    if (end > Math.max(1, count))
       throw new Error(`line range ${start}-${end} exceeds ${name}:${count}`);
     if (typeof item.role !== "string" || !roles.includes(item.role))
       throw new Error(`role: unsupported value ${String(item.role)}`);
@@ -354,7 +343,7 @@ function combine(groups: Map<string, Candidate[]>) {
           .join("\n");
       const result = {
         ...group[0]!,
-        candidate_id: `candidate-${createHash("sha256").update(key).digest("hex").slice(0, 16)}`,
+        candidate_id: `candidate-${hash("sha256", key).slice(0, 16)}`,
         summary: merged("summary"),
         evidence: merged("evidence"),
       };
@@ -364,16 +353,16 @@ function combine(groups: Map<string, Candidate[]>) {
     });
 }
 
-export function createCandidateNormalizer(
+function createCandidateNormalizer(
   repoRoot: string,
-  scopePath: string,
+  inventory: Uint8Array,
   allowMissing = false,
   sources?: ReadonlyMap<string, CandidateSource>,
 ) {
   const root = resolvedPath(repoRoot);
   if (!stat(root).isDirectory())
     throw new Error("--repo-root: expected a directory");
-  const scope = readScope(scopePath, root, allowMissing, sources);
+  const scope = readScope(inventory, root, allowMissing, sources);
   const lineCounts = new Map<string, number>();
   const groups = new Map<string, Candidate[]>();
   return {
@@ -401,7 +390,7 @@ export function createCandidateNormalizer(
 
 export interface CandidateNormalizationInput {
   repoRoot: string;
-  scopePath: string;
+  inventory: Uint8Array;
   allowMissing: boolean;
   sources?: ReadonlyMap<string, CandidateSource>;
   candidates: unknown[];
@@ -410,7 +399,7 @@ export interface CandidateNormalizationInput {
 export function normalizeCandidateBatch(input: CandidateNormalizationInput) {
   const normalizer = createCandidateNormalizer(
     input.repoRoot,
-    input.scopePath,
+    input.inventory,
     input.allowMissing,
     input.sources,
   );
@@ -493,7 +482,7 @@ export function normalizeCandidatesCommand(
       throw new Error("--out: must not replace --in-scope-files");
     const normalizer = createCandidateNormalizer(
       root,
-      scopePath,
+      readFile(scopePath),
       values["allow-missing-in-scope"] ?? false,
     );
     let rowCount = 0;
@@ -512,47 +501,12 @@ export function normalizeCandidatesCommand(
       }
     }
     const combined = normalizer.finish();
-    if (windows) windowsFiles().mkdir(fsPath(dirname(output)));
-    else mkdirSync(fsPath(dirname(output)), { recursive: true });
-    const temporary = fsPath(
-      join(
-        dirname(output),
-        `.candidates-${randomBytes(6).toString("base64url")}.tmp`,
-      ),
-    );
-    let created = false;
-    function* contents() {
-      created = true;
-      for (const row of combined) yield Buffer.from(`${stableJson(row)}\n`);
+    function* rows() {
+      for (const row of combined) yield stableJson(row) + "\n";
     }
-    try {
-      if (windows) {
-        windowsFiles().writeFile(temporary, contents(), true);
-        windowsFiles().rename(temporary, fsPath(output));
-      } else {
-        const descriptor = openSync(temporary, "wx", 0o600);
-        try {
-          for (const chunk of contents()) writeFileSync(descriptor, chunk);
-        } finally {
-          closeSync(descriptor);
-        }
-        renameSync(temporary, fsPath(output));
-      }
-    } finally {
-      try {
-        if (created) {
-          if (windows) windowsFiles().unlink(temporary);
-          else unlinkSync(temporary);
-        }
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT")
-          console.error(
-            `normalize_candidates: Could not remove temporary file: ${escapeControls((error as Error).message)}`,
-          );
-      }
-    }
+    replaceFile(output, rows());
     console.log(
-      `Combined ${rowCount} candidate rows into ${combined.length} rows in ${output}`,
+      `Combined ${rowCount} candidate rows into ${combined.length} rows in ${toNamespacedPath(output)}`,
     );
     return 0;
   } catch (error) {

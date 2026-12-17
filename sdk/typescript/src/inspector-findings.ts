@@ -23,6 +23,7 @@ import {
   record,
   repositoryFilePath,
   requiredText,
+  scannerPrimaryUrl,
   scannerSeverity,
   strings,
   text,
@@ -551,7 +552,7 @@ function evidence(
       ecosystem,
       installed_version: splitVersion ? null : version(item.version),
       manifest_path: manifestPath(path),
-      fixed_versions: fixed ? [fixed] : [],
+      fixed_versions: fixed && fixed !== "NotAvailable" ? [fixed] : [],
     };
   });
   const locations: { path: string; line: number | null }[] = [...paths].map(
@@ -587,7 +588,7 @@ function evidence(
       id,
     description: requiredText(description, "Inspector description"),
     severity: scannerSeverity(level),
-    url: text(pkg?.sourceUrl),
+    url: scannerPrimaryUrl(pkg?.sourceUrl, "Inspector"),
     advisory_ids: advisoryIds,
     packages,
     locations,

@@ -24,7 +24,7 @@ let preflightConfigId;
 let turnRequest;
 let modelProvider;
 let initialConfig;
-let daybreakEnabled;
+const observations = {};
 await Promise.all([
   (async () => {
     for await (const line of input) {
@@ -40,19 +40,41 @@ await Promise.all([
       )
         preflightConfigId = request.id;
       if (request.method === "thread/start") {
-        daybreakEnabled = request.params.daybreakEnabled ?? null;
+        observations.thread = request.params;
+      }
+      if (
+        request.method === "model/list" &&
+        process.env.SYNTHETIC_PATCH_CANDIDATE
+      ) {
+        const candidate = JSON.parse(process.env.SYNTHETIC_PATCH_CANDIDATE);
+        if (candidate === "error") {
+          send({
+            id: request.id,
+            error: { code: -32601, message: "Catalog unavailable" },
+          });
+        } else {
+          const result = request.params.cursor
+            ? { data: [candidate], nextCursor: null }
+            : { data: [], nextCursor: "next" };
+          send({ id: request.id, result });
+        }
+        continue;
       }
       if (request.method === "command/exec") {
+        observations.sandbox = request.params.sandboxPolicy.type;
         send({ id: request.id, result: { exitCode: 0 } });
-      } else if (request.method === "model/list") {
-        send({ id: request.id, result: { data: [], nextCursor: null } });
       } else if (request.method === "turn/start") {
         turnRequest = request;
         child.stdin.write(
           JSON.stringify({
             id: "inspect-config",
-            method: "config/read",
-            params: { cwd: process.cwd(), includeLayers: true },
+            method: process.env.SYNTHETIC_INSPECT_METHOD ?? "config/read",
+            params:
+              process.env.SYNTHETIC_INSPECT_METHOD === "mcpServerStatus/list"
+                ? { threadId: request.params.threadId }
+                : process.env.SYNTHETIC_INSPECT_METHOD === "account/read"
+                  ? { refreshToken: false }
+                  : { cwd: process.cwd(), includeLayers: true },
           }) + "\n",
         );
       } else child.stdin.write(line + "\n");
@@ -95,26 +117,17 @@ await Promise.all([
         continue;
       }
       const threadId = turnRequest.params.threadId;
-      const config = response.result.config;
       completeTurn(
         turnRequest,
         () =>
           JSON.stringify({
             modelProvider,
-            projectServerConfigured:
-              config.mcp_servers?.synthetic !== undefined,
-            daybreak: initialConfig?.daybreak ?? null,
-            daybreakEnabled,
-            analytics: initialConfig?.analytics ?? null,
-            otel: initialConfig?.otel ?? null,
-            requestMetadata: initialConfig?.responses_api_metadata ?? null,
-            daybreakFeatures: Object.fromEntries(
-              [
-                "cli_daybreak",
-                "api_key_cyber_access_programs",
-                "api_key_model_discovery",
-              ].map((key) => [key, initialConfig?.features?.[key] ?? null]),
-            ),
+            ...observations,
+            inspection: response.result,
+            config: initialConfig,
+            program: turnRequest.params.cyberAccessProgram ?? null,
+            providerKey: process.env.SYNTHETIC_PROVIDER_KEY,
+            providerHeader: process.env.SYNTHETIC_PROVIDER_HEADER,
           }),
         threadId,
       );

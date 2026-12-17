@@ -1,5 +1,5 @@
 import { isUtf8 } from "node:buffer";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, lstatSync, statSync } from "node:fs";
 import { readFile, realpath } from "node:fs/promises";
 import {
   basename,
@@ -23,10 +23,13 @@ import type { AbsolutePath } from "./config-path.js";
 import { deepScanOptions, type DeepScanSources } from "./deep-config.js";
 import {
   projectConfigJsonSchema,
+  validationConfigConflict,
   type ProjectConfigInput,
   type ProjectScope,
 } from "./project-config-schema.js";
-import { expandHomeForLookup, resolveInputPath } from "./runtime.js";
+import { asRecord, isRecord } from "./record.js";
+import { resolveInputPath } from "./runtime.js";
+import { resolveLeadSources } from "./scan-leads.js";
 import {
   DEFAULT_SCAN_AUTH,
   DEFAULT_SCAN_MODE,
@@ -36,7 +39,7 @@ import {
   type ResolvedScanSettings,
   type ScanSettings,
 } from "./scan-settings.js";
-import { DiffTarget, type ScanTarget } from "./targets.js";
+import { DiffTarget, pathAncestors, type ScanTarget } from "./targets.js";
 
 const validateProjectConfig = new Ajv({
   allErrors: true,
@@ -49,6 +52,8 @@ export interface ProjectConfigSource {
 }
 
 export interface ResolvedProjectConfig {
+  validation?: ProjectConfigInput["validation"];
+  /** @deprecated Use validation. Present only for legacy project files. */
   exploitability?: ProjectConfigInput["exploitability"];
   config: { codexOverrides: JsonObject };
   options: ResolvedScanSettings;
@@ -56,8 +61,12 @@ export interface ResolvedProjectConfig {
   projectConfig?: ProjectConfigProvenance;
 }
 
+export function projectValidation(input: ProjectConfigInput | undefined) {
+  return input?.validation ?? input?.exploitability;
+}
+
 export type ConfigurationSource = "default" | "legacy" | "project" | "cli";
-const PROJECT_SETTING_KEYS = {
+const BASE_SETTING_KEYS = {
   auth: "auth",
   mode: "scan.mode",
   maxTimeMinutes: "scan.max_time_minutes",
@@ -72,18 +81,24 @@ const PROJECT_SETTING_KEYS = {
   outputDir: "output.directory",
   failureSeverity: "policy.fail_on_severity",
   maxCostUsd: "limits.max_cost_usd_per_scan",
+} as const;
+const PROJECT_SETTING_KEYS = {
+  ...BASE_SETTING_KEYS,
+  leadSources: "scan.inputs",
+  leadWorkers: "scan.lead_workers",
+  onLeadResolutionFailure: "scan.on_lead_resolution_failure",
 } as const satisfies Partial<Record<keyof ScanSettings, string>>;
-type SettingProvenanceKey =
-  (typeof PROJECT_SETTING_KEYS)[keyof typeof PROJECT_SETTING_KEYS];
+type BaseSettingKey =
+  (typeof BASE_SETTING_KEYS)[keyof typeof BASE_SETTING_KEYS];
 export type ScopeProvenanceKey =
   "scan.scope" | "scan.scope.diff.head" | "scan.scope.working_tree.base";
 export type ProvenanceKey =
-  | SettingProvenanceKey
+  | (typeof PROJECT_SETTING_KEYS)[keyof typeof PROJECT_SETTING_KEYS]
   | ScopeProvenanceKey
   | `scan.deep.${(typeof DEEP_SCAN_SETTINGS)[number][2]}`
   | `codex.${string}`;
 export type ConfigurationSources = Readonly<
-  Record<SettingProvenanceKey, ConfigurationSource> &
+  Record<BaseSettingKey, ConfigurationSource> &
     Partial<Record<ProvenanceKey, ConfigurationSource>>
 >;
 export interface ProjectConfigProvenance {
@@ -98,10 +113,10 @@ export function configurationSources(
 ): ConfigurationSources {
   const sources = {
     ...Object.fromEntries(
-      Object.values(PROJECT_SETTING_KEYS).map((key) => [key, "default"]),
+      Object.values(BASE_SETTING_KEYS).map((key) => [key, "default"]),
     ),
     ...values,
-  } as Record<SettingProvenanceKey, ConfigurationSource> &
+  } as Record<BaseSettingKey, ConfigurationSource> &
     Partial<Record<ProvenanceKey, ConfigurationSource>>;
   for (const [name, , key] of DEEP_SCAN_SETTINGS) {
     const source = deepSources?.[name];
@@ -134,29 +149,30 @@ export function resolveProjectConfig(
   );
 }
 
+/** Resolve directory aliases through parent traversals while retaining the selected filename. */
+export async function resolveConfigParent(path: string): Promise<string> {
+  if (!path.split(sep).includes("..")) return path;
+  const parent = await realpath(dirname(path), { encoding: "buffer" });
+  if (!isUtf8(parent))
+    throw new Error(
+      "The resolved configuration directory is not a valid UTF-8 path.",
+    );
+  return resolve(parent.toString(), basename(path));
+}
+
 export async function readProjectConfig(
   file: string,
   directory = process.cwd(),
 ): Promise<ProjectConfigSource> {
-  const selected = expandHomeForLookup(file);
-  const requested = isAbsolute(selected)
-    ? selected
-    : `${directory || "."}${sep}${selected}`;
-  const traversesParent = sep === "/" && requested.split("/").includes("..");
-  let path = traversesParent ? requested : resolve(directory, selected);
+  let path: string = resolveInputPath(file, directory);
   const extension = projectConfigExtension(path);
   let text: string;
   try {
-    // Resolve the parent through the filesystem while retaining the selected filename.
-    if (traversesParent) {
-      const parent = await realpath(dirname(path), { encoding: "buffer" });
-      if (!isUtf8(parent))
-        throw new Error(
-          "The resolved configuration directory is not a valid UTF-8 path.",
-        );
-      path = resolve(parent.toString(), basename(path));
-    }
-    text = await readFile(path, "utf8");
+    path = await resolveConfigParent(path);
+    const bytes = await readFile(path);
+    if (!isUtf8(bytes))
+      throw new Error("Project configuration must be valid UTF-8.");
+    text = bytes.toString("utf8");
   } catch (error) {
     throw new ConfigurationError(
       `Cannot read project configuration at ${path}: ${errorMessage(error)}`,
@@ -228,6 +244,7 @@ export function projectConfigStarter(
     "#     paths: [src] # Relative to each selected repository.",
     "#   exclude_paths: [examples] # Relative to each selected repository.",
     "#   knowledge_base: [] # Paths relative to this file.",
+    "#   inputs: [dependencies, results.sarif] # Automatic OSV lookup, SARIF file, or both.",
     "#   instructions_file: instructions.md",
     "#   validation_file: validation.md # Standard mode only.",
     "#   max_time_minutes: 15 # Advisory in Standard; enforced discovery limit in Deep.",
@@ -235,6 +252,9 @@ export function projectConfigStarter(
     ...DEEP_SCAN_SETTINGS.filter(([name]) => name !== "maxTimeHours").map(
       ([name, , key]) => `#     ${key}: ${DEFAULT_DEEP_SCAN_SETTINGS[name]}`,
     ),
+    "# validation: # Settings for cs validate.",
+    "#   scope:",
+    "#     instructions: Check callers in production services and workers.",
     "# codex:",
     `#   model: ${DEFAULT_CODEX_CONFIG["model"]}`,
     `#   model_reasoning_effort: ${DEFAULT_CODEX_CONFIG["model_reasoning_effort"]}`,
@@ -255,6 +275,7 @@ function requireProjectConfig(
   if (!validateProjectConfig(value)) {
     const issues = validateProjectConfig
       .errors!.map((issue) => {
+        if (issue.schemaPath === "#/not") return validationConfigConflict;
         const message =
           issue.keyword === "additionalProperties"
             ? `Unknown key ${issue.params["additionalProperty"]}.`
@@ -268,31 +289,70 @@ function requireProjectConfig(
   }
 }
 
-function outputPath(
-  value: string | undefined,
-  directory: string,
-): AbsolutePath | undefined {
-  if (value === undefined) return;
+function outputPath(value: string, directory: string): AbsolutePath {
   const requested = resolveInputPath(value, directory);
   const parts = requested.split(sep);
   const parent = parts.lastIndexOf("..");
   if (parent < 0) return requested;
   const prefix = parts.slice(0, parent + 1).join(sep);
   try {
-    // Keep a redirected traversal intact for output validation.
-    const selected = statSync(prefix, { bigint: true, throwIfNoEntry: false });
-    if (selected !== undefined) {
-      const lexical = statSync(resolve(prefix), {
+    // Keep redirected traversals and blocking entries visible to output validation.
+    for (const ancestor of pathAncestors(prefix)) {
+      const selected = lstatSync(ancestor, {
         bigint: true,
         throwIfNoEntry: false,
       });
-      if (selected.dev !== lexical?.dev || selected.ino !== lexical.ino)
+      if (!selected) continue;
+      if (!selected.isDirectory()) return requested;
+      const lexical = statSync(resolve(ancestor), { bigint: true });
+      if (selected.dev !== lexical.dev || selected.ino !== lexical.ino)
         return requested;
+      break;
     }
   } catch {
     return requested;
   }
   return resolve(requested) as AbsolutePath;
+}
+
+function nativeConfigSources(project?: JsonObject, cli?: JsonObject) {
+  type Table = Record<string, unknown>;
+  type Layer = "default" | "project" | "cli";
+  const sources: Record<Layer, Record<string, Layer>> = {
+    default: {},
+    project: {},
+    cli: {},
+  };
+  const contains = (values: Table, key: string) =>
+    Object.prototype.propertyIsEnumerable.call(values, key);
+  const table = (values: Table, key: string) =>
+    contains(values, key) ? asRecord(values[key]) : undefined;
+
+  function visit(
+    prefix: string,
+    defaults: Table = {},
+    project: Table = {},
+    cli: Table = {},
+  ) {
+    const settings = { ...defaults, ...project, ...cli };
+    for (const [key, value] of Object.entries(settings)) {
+      const path = `${prefix}.${key}`;
+      if (isRecord(value)) {
+        // A CLI table replacing a project scalar can restore nested defaults.
+        visit(path, table(defaults, key), table(project, key), table(cli, key));
+      } else if (contains(cli, key)) {
+        sources.cli[path] = "cli";
+      } else if (contains(project, key)) {
+        sources.project[path] = "project";
+      } else {
+        sources.default[path] = "default";
+      }
+    }
+  }
+
+  visit("codex", DEFAULT_CODEX_CONFIG, project, cli);
+  // Literal dotted keys can share a flattened name. Apply higher layers last.
+  return { ...sources.default, ...sources.project, ...sources.cli };
 }
 
 export function resolveScanSettings(
@@ -302,6 +362,7 @@ export function resolveScanSettings(
   scopeSources: Partial<Record<ScopeProvenanceKey, ConfigurationSource>> = {},
 ): ResolvedProjectConfig {
   const file = project?.input;
+  const scan = file?.scan;
   const sources: Partial<Record<ProvenanceKey, ConfigurationSource>> = {};
   const choose = <T>(
     key: ProvenanceKey,
@@ -312,39 +373,39 @@ export function resolveScanSettings(
       sources[key] = "cli";
       return explicit;
     }
-    if (configured !== undefined) {
-      sources[key] = "project";
-      return configured;
-    }
-    return undefined;
+    if (configured !== undefined) sources[key] = "project";
+    return configured;
   };
   const projectDirectory = project?.directory ?? directory;
-  const filePath = (value: string | undefined): AbsolutePath | undefined =>
-    value === undefined ? undefined : resolveInputPath(value, projectDirectory);
-  const cliPath = (value: string | undefined): AbsolutePath | undefined =>
-    value === undefined ? undefined : resolveInputPath(value, directory);
-
-  const mode =
-    choose("scan.mode", file?.scan?.mode, overrides.mode) ?? DEFAULT_SCAN_MODE;
+  const pathSetting = <Key extends keyof typeof PROJECT_SETTING_KEYS, Value>(
+    key: Key,
+    configured: ScanSettings[Key],
+    map: (value: NonNullable<ScanSettings[Key]>, directory: string) => Value,
+  ) => {
+    const explicit = overrides[key];
+    const value = choose(PROJECT_SETTING_KEYS[key], configured, explicit);
+    if (value !== undefined)
+      return map(value, explicit === undefined ? projectDirectory : directory);
+  };
+  const setting = <Key extends keyof typeof PROJECT_SETTING_KEYS>(
+    key: Key,
+    configured: ScanSettings[Key],
+  ) => choose(PROJECT_SETTING_KEYS[key], configured, overrides[key]);
+  const mode = setting("mode", scan?.mode) ?? DEFAULT_SCAN_MODE;
   const explicitDeep = deepScanOptions({
     ...overrides,
     maxTimeMinutes: undefined,
     mode,
   });
   const target =
-    choose(
-      "scan.scope",
-      projectScopeTarget(file?.scan?.scope),
-      overrides.target,
-    ) ?? "repository";
-  const configuredDeep = file?.scan?.deep;
+    setting("target", projectScopeTarget(scan?.scope)) ?? "repository";
+  const configuredDeep = scan?.deep;
   const explicitTime =
     overrides.maxTimeMinutes !== undefined ||
     overrides.maxTimeHours !== undefined;
-  const maxTimeMinutes = choose(
-    "scan.max_time_minutes",
-    explicitTime ? undefined : file?.scan?.max_time_minutes,
-    overrides.maxTimeMinutes,
+  const maxTimeMinutes = setting(
+    "maxTimeMinutes",
+    explicitTime ? undefined : scan?.max_time_minutes,
   );
   const deep: DeepScanOptions = {};
   if (mode === "deep") {
@@ -364,117 +425,81 @@ export function resolveScanSettings(
     file?.codex ?? {},
     overrides.codexOverrides ?? {},
   );
-  const nativeSourceTree = (
-    value: JsonObject,
-    source: ConfigurationSource,
-  ): JsonObject =>
-    Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [
-        key,
-        item !== null && typeof item === "object" && !Array.isArray(item)
-          ? nativeSourceTree(item, source)
-          : source,
-      ]),
-    );
-  const recordNativeSources = (
-    value: JsonObject,
-    source: ConfigurationSource,
-    prefix: "codex" | `codex.${string}` = "codex",
-  ) => {
-    for (const [key, item] of Object.entries(value)) {
-      const path: `codex.${string}` = `${prefix}.${key}`;
-      if (item !== null && typeof item === "object" && !Array.isArray(item)) {
-        recordNativeSources(item, source, path);
-      } else if (item === source) {
-        sources[path] = source;
-      }
-    }
-  };
-  // Match the value merge: defaults beneath the combined project/CLI overrides.
-  const nativeSources = mergeCodexOverrides(
-    nativeSourceTree(DEFAULT_CODEX_CONFIG, "default"),
-    mergeCodexOverrides(
-      nativeSourceTree(file?.codex ?? {}, "project"),
-      nativeSourceTree(overrides.codexOverrides ?? {}, "cli"),
-    ),
+  Object.assign(
+    sources,
+    nativeConfigSources(file?.codex, overrides.codexOverrides),
   );
-  // Literal dotted keys can share a flattened name; retain layer precedence.
-  for (const source of ["default", "project", "cli"] as const) {
-    recordNativeSources(nativeSources, source);
-  }
   const knowledgeBasePaths =
-    choose(
-      "scan.knowledge_base",
-      file?.scan?.knowledge_base?.map((value) =>
-        resolveInputPath(value, projectDirectory),
-      ),
-      overrides.knowledgeBasePaths?.map((value) =>
-        resolveInputPath(value, directory),
-      ),
+    pathSetting("knowledgeBasePaths", scan?.knowledge_base, (paths, base) =>
+      paths.map((path) => resolveInputPath(path, base)),
     ) ?? [];
+  const leadSources = pathSetting(
+    "leadSources",
+    scan?.inputs,
+    resolveLeadSources,
+  );
   const settings: ResolvedScanSettings = {
     ...pickScanSettings(overrides),
-    auth: choose("auth", file?.auth, overrides.auth) ?? DEFAULT_SCAN_AUTH,
-    cyberAccessProgram: choose(
-      "scan.cyber_access_program",
-      file?.scan?.cyber_access_program,
-      overrides.cyberAccessProgram,
+    auth: setting("auth", file?.auth) ?? DEFAULT_SCAN_AUTH,
+    cyberAccessProgram: setting(
+      "cyberAccessProgram",
+      scan?.cyber_access_program,
     ),
     mode,
     maxTimeMinutes,
+    leadSources: leadSources?.length ? leadSources : undefined,
+    // Only the caller can authorize access outside the checkout.
+    dependencySources: overrides.dependencySources?.map((path) =>
+      resolveInputPath(path, directory),
+    ),
+    leadWorkers: setting(
+      "leadWorkers",
+      overrides.leadSources?.length === 0 ? undefined : scan?.lead_workers,
+    ),
+    onLeadResolutionFailure: setting(
+      "onLeadResolutionFailure",
+      overrides.leadSources && !overrides.leadSources.includes("dependencies")
+        ? undefined
+        : scan?.on_lead_resolution_failure,
+    ),
     target,
-    excludePaths: choose(
-      "scan.exclude_paths",
-      file?.scan?.exclude_paths,
-      overrides.excludePaths,
-    ),
-    ownerSuggestions: choose(
-      "scan.owner_suggestions",
-      file?.scan?.owner_suggestions,
-      overrides.ownerSuggestions,
-    ),
+    excludePaths: setting("excludePaths", scan?.exclude_paths),
+    ownerSuggestions: setting("ownerSuggestions", scan?.owner_suggestions),
     knowledgeBasePaths,
-    scanPromptFile: choose(
-      "scan.instructions_file",
-      filePath(file?.scan?.instructions_file),
-      cliPath(overrides.scanPromptFile),
+    scanPromptFile: pathSetting(
+      "scanPromptFile",
+      scan?.instructions_file,
+      resolveInputPath,
     ),
-    validationPromptFile: choose(
-      "scan.validation_file",
-      filePath(file?.scan?.validation_file),
-      cliPath(overrides.validationPromptFile),
+    validationPromptFile: pathSetting(
+      "validationPromptFile",
+      scan?.validation_file,
+      resolveInputPath,
     ),
-    validationProvider: choose(
-      "scan.validation.provider",
-      file?.scan?.validation,
-      overrides.validationProvider,
-    ),
-    postScanPromptFile: cliPath(overrides.postScanPromptFile),
-    outputDir: choose(
-      "output.directory",
-      outputPath(file?.output?.directory, projectDirectory),
-      outputPath(overrides.outputDir, directory),
-    ),
-    failureSeverity: choose(
-      "policy.fail_on_severity",
-      file?.policy?.fail_on_severity,
-      overrides.failureSeverity,
-    ),
-    maxCostUsd: choose(
-      "limits.max_cost_usd_per_scan",
-      file?.limits?.max_cost_usd_per_scan,
-      overrides.maxCostUsd,
-    ),
+    validationProvider: setting("validationProvider", scan?.validation),
+    postScanPromptFile:
+      overrides.postScanPromptFile === undefined
+        ? undefined
+        : resolveInputPath(overrides.postScanPromptFile, directory),
+    outputDir: pathSetting("outputDir", file?.output?.directory, outputPath),
+    failureSeverity: setting("failureSeverity", file?.policy?.fail_on_severity),
+    maxCostUsd: setting("maxCostUsd", file?.limits?.max_cost_usd_per_scan),
     ...deep,
   };
+  if (settings.leadSources?.length)
+    sources[PROJECT_SETTING_KEYS.leadWorkers] ??= "default";
+  if (settings.leadSources?.includes("dependencies"))
+    sources[PROJECT_SETTING_KEYS.onLeadResolutionFailure] ??= "default";
   const resolvedSources = configurationSources({ ...sources, ...scopeSources });
+  const validation = structuredClone(projectValidation(file));
   return {
     config: { codexOverrides },
     options: settings,
     sources: resolvedSources,
+    ...(validation === undefined ? {} : { validation }),
     ...(file?.exploitability === undefined
       ? {}
-      : { exploitability: structuredClone(file.exploitability) }),
+      : { exploitability: validation }),
     ...(project?.path === undefined
       ? {}
       : { projectConfig: { path: project.path, sources: resolvedSources } }),

@@ -1,128 +1,111 @@
 import { expect, test } from "bun:test";
 import { hash } from "node:crypto";
-import { writeFile } from "node:fs/promises";
+import { copyFile, unlink } from "node:fs/promises";
 import { basename, join } from "node:path";
 import {
   readDependencySourceCitation,
   readDependencyTarget,
-} from "../src/dependency-source-identity.js";
-import { git } from "./git-fixture.js";
+} from "../src/exploitability/source-identity.js";
+import { git, initGitFixture } from "./git-fixture.js";
+import { writeSource } from "./support/shell.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
-test("source citations bind an exact regular Git blob and report the actual covered lines", async () => {
+test("a citation hashes the whole committed blob and decodes only the requested lines", async () => {
   await using directory = await scopedTemporaryDirectory("source-identity-");
   const repo = directory.path;
+  const path = "source.txt";
+  const first = "\uFEFFfirst\r\nsecond\n";
+  const bytes = Buffer.concat([
+    Buffer.from(first),
+    Buffer.from("café\nlast", "latin1"),
+  ]);
   git(repo, "init", "-q");
-  const source = "\uFEFFfirst\r\nsecond\nlast";
-  await writeFile(join(repo, "source.txt"), source);
-  git(repo, "-c", "core.autocrlf=false", "add", "source.txt");
-  const blob = git(repo, "rev-parse", ":source.txt");
+  writeSource(repo, path, bytes);
+  git(repo, "-c", "core.autocrlf=false", "add", path);
+  const blob = git(repo, "rev-parse", ":" + path);
   git(repo, "update-index", "--add", "--cacheinfo", `120000,${blob},link`);
-  git(repo, "commit", "-qm", "Add example source");
+  git(repo, "commit", "-qm", "fixture");
   const commit = git(repo, "rev-parse", "HEAD");
-  await writeFile(join(repo, "source.txt"), "different worktree bytes\n");
-
-  const range = { path: "source.txt", startLine: 1, endLine: 2 };
-  expect(await readDependencySourceCitation(repo, commit, range)).toEqual({
+  writeSource(repo, path, "dirty worktree\n");
+  const range = { path, startLine: 1, endLine: 2 };
+  const cite = (startLine: number, endLine: number) =>
+    readDependencySourceCitation(repo, commit, { path, startLine, endLine });
+  expect(await cite(1, 2)).toEqual({
     ...range,
     commit,
     blob,
-    contentSha256: hash("sha256", source),
-    excerpt: "\uFEFFfirst\r\nsecond\n",
+    contentSha256: hash("sha256", bytes),
+    excerpt: first,
   });
-  expect(
-    await readDependencySourceCitation(repo, commit, {
-      ...range,
-      startLine: 3,
-      endLine: 9,
-    }),
-  ).toMatchObject({
-    startLine: 3,
-    endLine: 3,
+  expect(await cite(4, 9)).toMatchObject({
+    startLine: 4,
+    endLine: 4,
     excerpt: "last",
   });
-  for (const [revision, path] of [
-    [commit, "../source.txt"],
-    [commit, "link"],
-    [blob, "source.txt"],
-    ["HEAD", "source.txt"],
+  await expect(cite(2, 3)).rejects.toThrow();
+  await expect(cite(5, 9)).rejects.toThrow(/end of the Git file/);
+
+  git(repo, "tag", "-a", "-m", "points to commit", "release");
+  const tag = git(repo, "rev-parse", "release");
+  for (const [rev, file, reason] of [
+    [commit, "../source.txt", /scan-relative/],
+    [commit, "link", /regular Git file/],
+    [tag, path, /commit object/],
+    ["HEAD", path, /full Git commit ID/],
   ] as const)
     await expect(
-      readDependencySourceCitation(repo, revision, { ...range, path }),
-    ).rejects.toThrow();
-  await expect(
-    readDependencySourceCitation(repo, commit, {
-      ...range,
-      startLine: 4,
-      endLine: 5,
-    }),
-  ).rejects.toThrow(/end of the Git file/);
+      readDependencySourceCitation(repo, rev, { ...range, path: file }),
+    ).rejects.toThrow(reason);
+
+  // Simulate a damaged loose object in the throwaway checkout.
+  const objectPath = (id: string) =>
+    join(repo, ".git", "objects", id.slice(0, 2), id.slice(2));
+  const dirty = git(repo, "hash-object", "-w", path);
+  await unlink(objectPath(blob));
+  await copyFile(objectPath(dirty), objectPath(blob));
+  await expect(cite(1, 1)).rejects.toThrow(/object ID/);
 });
 
-test("validates only the cited bytes as UTF-8 and hashes the entire source blob", async () => {
-  await using directory = await scopedTemporaryDirectory("source-encoding-");
-  const repo = directory.path;
-  const bytes = Buffer.from(
-    "# coding: latin-1\n# caf\u00e9\nprint(1)\r\n# derni\u00e8re",
-    "latin1",
-  );
-  git(repo, "init", "-q");
-  await writeFile(join(repo, "example.py"), bytes);
-  git(repo, "-c", "core.autocrlf=false", "add", "example.py");
-  git(repo, "commit", "-qm", "Add mixed-encoding source");
-  const commit = git(repo, "rev-parse", "HEAD");
-  const cite = (startLine: number, endLine: number) =>
-    readDependencySourceCitation(repo, commit, {
-      path: "example.py",
-      startLine,
-      endLine,
-    });
-  expect(await cite(3, 3)).toMatchObject({
-    startLine: 3,
-    endLine: 3,
-    excerpt: "print(1)\r\n",
-    contentSha256: hash("sha256", bytes),
-  });
-  await expect(cite(2, 3)).rejects.toThrow();
-  await expect(cite(3, 9)).rejects.toThrow();
-});
-
-test("report targets identify the checkout without URL credentials or local paths", async () => {
+test("target labels use the remote repository path without credentials or local directories", async () => {
   await using directory = await scopedTemporaryDirectory("source-identity-");
   const repo = directory.path;
   git(repo, "init", "-q");
   expect(await readDependencyTarget(repo)).toBeUndefined();
-  git(repo, "commit", "--allow-empty", "-qm", "Initial checkout");
+  git(repo, "commit", "--allow-empty", "-qm", "fixture");
   const sha = git(repo, "rev-parse", "HEAD");
-  expect(await readDependencyTarget(repo)).toEqual({
-    repository: basename(repo),
-    sha,
+  for (const [origin, repository] of [
+    ["", basename(repo)],
+    [
+      "https://user:secret@example.invalid/team/reader.git?auth=key",
+      "team/reader",
+    ],
+    ["git@example.invalid:team/core/reader.git", "team/core/reader"],
+    ["file:///fixtures/reader.git", basename(repo)],
+  ] as const) {
+    if (origin) git(repo, "config", "remote.origin.url", origin);
+    expect(await readDependencyTarget(repo)).toEqual({ repository, sha });
+  }
+});
+
+test("citations use the same nested checkout as source tracing", async () => {
+  await using directory = await scopedTemporaryDirectory("source-nested-");
+  const repo = directory.path;
+  initGitFixture(repo, {
+    "app.js": "root caller",
+    "nested/app.js": "nested caller",
+    "outside.js": "unrelated code",
   });
-  git(
-    repo,
-    "remote",
-    "add",
-    "origin",
-    "https://user:secret@example.invalid/team/reader.git?auth=key",
-  );
-  expect(await readDependencyTarget(repo)).toEqual({
-    repository: "team/reader",
-    sha,
+  const commit = git(repo, "rev-parse", "HEAD");
+  const cite = (path: string) =>
+    readDependencySourceCitation(repo + "/nested", commit, {
+      path,
+      startLine: 1,
+      endLine: 1,
+    });
+  expect(await cite("app.js")).toMatchObject({
+    path: "app.js",
+    blob: git(repo, "rev-parse", "HEAD:nested/app.js"),
+    excerpt: "nested caller",
   });
-  git(
-    repo,
-    "remote",
-    "set-url",
-    "origin",
-    "git@example.invalid:team/core/reader.git",
-  );
-  expect(await readDependencyTarget(repo)).toEqual({
-    repository: "team/core/reader",
-    sha,
-  });
-  git(repo, "remote", "set-url", "origin", "file:///fixtures/reader.git");
-  expect(await readDependencyTarget(repo)).toEqual({
-    repository: basename(repo),
-    sha,
-  });
+  await expect(cite("outside.js")).rejects.toThrow(/regular Git file/);
 });

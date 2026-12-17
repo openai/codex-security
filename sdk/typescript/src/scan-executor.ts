@@ -16,7 +16,9 @@ export interface ScanExecutionRequest {
   scanId: string;
   repository: string;
   revision: string;
-  scope: { paths: string[] };
+  /** When set, review committed changes from this commit to revision. */
+  baseRevision?: string;
+  scope: { paths: string[]; excludePaths?: string[] };
   identity: { runId: string; attemptId: string; buildId: string };
   severityRubric?: z.infer<typeof severityRubricSnapshotSchema>;
   prompt: string;
@@ -143,6 +145,7 @@ export function hostedScanFailureStatus(
     error instanceof ScanExecutionError ? error.result : execution
   )?.status;
   if (status === "acceptance_unknown") return status;
+  if (error instanceof ScanCostLimitExceededError) return "failed";
   if (signal?.aborted)
     return explicitlyCanceled(signal) ? "canceled" : "failed";
   return status === "canceled" ||

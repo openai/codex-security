@@ -1,19 +1,19 @@
 import { createHash, randomUUID } from "node:crypto";
-import {
-  appendFile,
-  mkdir,
-  readFile,
-  readdir,
-  writeFile,
-} from "node:fs/promises";
+import { appendFile, mkdir, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { ScanUsageMeasurement } from "./cost.js";
+import { writeAtomicJson } from "./publication-state.js";
 import {
   canonicalConfigPath,
   requireOutputOutsideRepositories,
   requireSecureOutputAncestry,
 } from "./runtime.js";
 import { gitProtectionRoots } from "./targets.js";
+import {
+  isSafeNonNegativeInteger,
+  normalizeTokenUsage,
+} from "./token-usage.js";
+import { isNonEmptyString } from "./value.js";
 import { VERSION } from "./version.js";
 
 export type OperationOutcome =
@@ -45,7 +45,8 @@ export interface OperationTelemetryEvent {
     | "policy"
     | "verify-fix"
     | "assess-patch-risk"
-    | "exploitability check";
+    | "exploitability"
+    | "exploitability check"; // Older local journals.
   surface: "cli" | "sdk";
   packageVersion: string;
   mode?: "standard" | "deep";
@@ -87,26 +88,22 @@ export class OperationTelemetry {
   operationId: string;
   measurement: Readonly<ScanUsageMeasurement> | undefined;
   reusedResult = false;
-  nativeTurnFailed = false;
   readonly #started = performance.now();
   readonly #startedAt = new Date().toISOString();
   readonly #options: OperationTelemetryOptions;
   readonly #directory: string;
-  #persisted = 0;
-  #writeFailures = 0;
+  readonly #collection = { persisted: 0, writeFailures: 0 };
   #ready = false;
   #runtime: Pick<OperationTelemetryEvent, "pluginVersion" | "providerFamily"> =
     {};
   #finished = false;
   #usageScopeId: string = this.attemptId;
-  #deferred: boolean;
-  #startedEvent: OperationTelemetryEvent | undefined;
+  #pendingStart: OperationTelemetryEvent | undefined;
 
   constructor(options: OperationTelemetryOptions) {
     this.#options = options;
     this.operationId = options.context?.operationId ?? randomUUID();
     this.#directory = join(options.directory, "telemetry");
-    this.#deferred = options.deferPersistence === true;
   }
 
   get context() {
@@ -120,7 +117,7 @@ export class OperationTelemetry {
   }
 
   async start(): Promise<void> {
-    if (!this.#deferred) await this.#preparePersistence();
+    if (!this.#options.deferPersistence) await this.#preparePersistence();
     await this.#emit("attempt_started");
   }
 
@@ -129,23 +126,18 @@ export class OperationTelemetry {
     protectedRoots: readonly string[],
     savedOutput?: string,
   ): Promise<void> {
-    if (!this.#deferred || this.#finished) return;
-    this.#deferred = false;
+    const pending = this.#pendingStart;
+    if (pending === undefined || this.#finished) return;
+    this.#pendingStart = undefined;
     await this.#preparePersistence(protectedRoots, savedOutput);
-    if (this.#startedEvent !== undefined) {
-      const event = {
-        ...this.#startedEvent,
-        ...this.context,
-        usageScopeId: this.#usageScopeId,
-        collection: {
-          persisted: this.#persisted + (this.#ready ? 1 : 0),
-          writeFailures: this.#writeFailures,
-        },
-      };
-      if (this.#ready) await this.#persist(event);
-      if (this.#options.resumeScanId !== undefined) this.#notify(event);
-    }
-    this.#startedEvent = undefined;
+    const event = {
+      ...pending,
+      ...this.context,
+      usageScopeId: this.#usageScopeId,
+      collection: { ...this.#collection },
+    };
+    if (this.#ready) await this.#persist(event);
+    if (this.#options.resumeScanId !== undefined) this.#notify(event);
   }
 
   async #preparePersistence(
@@ -179,14 +171,18 @@ export class OperationTelemetry {
       this.#ready = true;
       if (this.#options.resumeScanId !== undefined) {
         try {
-          const saved = JSON.parse(
+          const { operationId, usageScopeId } = JSON.parse(
             await readFile(
               this.#bindingPath(this.#options.resumeScanId),
               "utf8",
             ),
-          ) as { operationId: string; usageScopeId: string };
-          this.operationId = saved.operationId;
-          this.#usageScopeId = saved.usageScopeId;
+          ) as { operationId?: string; usageScopeId?: string };
+          const hasOperation = typeof operationId === "string";
+          const hasScope = isNonEmptyString(usageScopeId);
+          if (hasOperation) this.operationId = operationId;
+          if (hasScope) this.#usageScopeId = usageScopeId;
+          if (!hasOperation || !hasScope)
+            throw new Error("Invalid scan telemetry binding.");
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT")
             this.#error(error);
@@ -200,25 +196,21 @@ export class OperationTelemetry {
   async bindScan(scanId: string): Promise<void> {
     if (!this.#ready) return;
     try {
-      await writeFile(
-        this.#bindingPath(scanId),
-        JSON.stringify({
-          ...this.context,
-          usageScopeId: this.#usageScopeId,
-        }),
-        {
-          mode: 0o600,
-        },
-      );
+      // A concurrent resume must never read a truncated cumulative usage scope.
+      await writeAtomicJson(this.#bindingPath(scanId), {
+        ...this.context,
+        usageScopeId: this.#usageScopeId,
+      });
     } catch (error) {
       this.#error(error);
     }
   }
 
-  describe(
-    runtime: Pick<OperationTelemetryEvent, "pluginVersion" | "providerFamily">,
-  ): void {
-    this.#runtime = runtime;
+  describe(metadata: Readonly<Record<string, string>>): void {
+    this.#runtime = {
+      pluginVersion: metadata["codex_security_plugin_version"],
+      providerFamily: metadata["codex_security_provider"],
+    };
   }
 
   async finish(
@@ -235,13 +227,10 @@ export class OperationTelemetry {
   ): Promise<void> {
     if (this.#finished) return;
     this.#finished = true;
-    if (
-      this.#startedEvent !== undefined &&
-      this.#options.resumeScanId !== undefined
-    ) {
-      this.#notify(this.#startedEvent);
-      this.#startedEvent = undefined;
+    if (this.#pendingStart && this.#options.resumeScanId !== undefined) {
+      this.#notify(this.#pendingStart);
     }
+    this.#pendingStart = undefined;
     await this.#emit("attempt_finished", {
       outcome,
       reusedResult: this.reusedResult,
@@ -262,26 +251,25 @@ export class OperationTelemetry {
   }
 
   #error(error: unknown): void {
-    this.#writeFailures++;
+    this.#collection.writeFailures++;
     try {
       this.#options.onError?.(error);
     } catch {}
   }
 
   async #persist(event: OperationTelemetryEvent): Promise<void> {
+    // Include this append in the durable receipt, then commit the count on success.
+    event.collection.persisted++;
     try {
       await appendFile(
         join(this.#directory, `${this.attemptId}.jsonl`),
         `${JSON.stringify(event)}\n`,
         { mode: 0o600 },
       );
-      this.#persisted++;
+      this.#collection.persisted++;
     } catch (error) {
       this.#error(error);
-      event.collection = {
-        persisted: this.#persisted,
-        writeFailures: this.#writeFailures,
-      };
+      event.collection = { ...this.#collection };
     }
   }
 
@@ -304,14 +292,11 @@ export class OperationTelemetry {
       ...(this.#options.mode === undefined ? {} : { mode: this.#options.mode }),
       resumed: this.#options.resumeScanId !== undefined,
       ...details,
-      collection: {
-        persisted: this.#persisted + (this.#ready ? 1 : 0),
-        writeFailures: this.#writeFailures,
-      },
+      collection: { ...this.#collection },
     };
     if (this.#ready) await this.#persist(event);
-    else if (this.#deferred && type === "attempt_started") {
-      this.#startedEvent = event;
+    else if (this.#options.deferPersistence && type === "attempt_started") {
+      this.#pendingStart = event;
       // Resume identity is restored only after the caller protects output paths.
       if (this.#options.resumeScanId !== undefined) return;
     }
@@ -324,6 +309,10 @@ export class OperationTelemetry {
       .then(() => this.#options.onEvent?.(event))
       .catch(() => {});
   }
+}
+
+function validAmount(value: number): boolean {
+  return Number.isFinite(value) && value >= 0;
 }
 
 /** Read durable receipts, retaining explicit evidence of truncated/corrupt records. */
@@ -349,15 +338,20 @@ export async function readOperationTelemetry(stateDirectory: string): Promise<{
         const event = JSON.parse(line) as OperationTelemetryEvent;
         if (
           event.schemaVersion !== 1 ||
-          typeof event.eventId !== "string" ||
-          typeof event.attemptId !== "string" ||
+          !isNonEmptyString(event.eventId) ||
+          !isNonEmptyString(event.attemptId) ||
           typeof event.operationId !== "string" ||
-          typeof event.usageScopeId !== "string" ||
-          !["attempt_started", "attempt_finished"].includes(event.type) ||
-          ((event.type === "attempt_finished" || event.outcome !== undefined) &&
-            !["completed", "failed", "canceled", "unresolved"].includes(
-              event.outcome ?? "",
-            )) ||
+          !isNonEmptyString(event.usageScopeId) ||
+          (event.type === "attempt_finished"
+            ? !["completed", "failed", "canceled", "unresolved"].includes(
+                event.outcome ?? "",
+              )
+            : event.type !== "attempt_started" ||
+              event.outcome !== undefined) ||
+          (event.resumed !== undefined && typeof event.resumed !== "boolean") ||
+          (event.reusedResult !== undefined &&
+            typeof event.reusedResult !== "boolean") ||
+          (event.durationMs !== undefined && !validAmount(event.durationMs)) ||
           (event.measurement !== undefined &&
             !["complete", "partial", "unavailable"].includes(
               event.measurement?.coverage,
@@ -393,6 +387,27 @@ export function summarizeOperationTelemetry(
     )
       attempts.set(event.attemptId, event);
   }
+  // A damaged binding can assign multiple operation IDs to the same scope.
+  // Join them before counting, including retries under any of those IDs.
+  const aliases = new Map<string, string>();
+  function root(id: string): string {
+    let current = id;
+    while (aliases.has(current)) current = aliases.get(current)!;
+    if (id !== current) aliases.set(id, current);
+    return current;
+  }
+  const origins = new Map<string, OperationTelemetryEvent>();
+  for (const event of attempts.values()) {
+    if (event.reusedResult === true) continue;
+    const origin = origins.get(event.usageScopeId);
+    if (origin) {
+      const from = root(event.operationId);
+      const to = root(origin.operationId);
+      if (from !== to) aliases.set(from, to);
+    }
+    if (!origin || event.resumed !== true)
+      origins.set(event.usageScopeId, event);
+  }
   const operations = new Map<string, boolean>();
   const outcomes = { completed: 0, failed: 0, canceled: 0, unresolved: 0 };
   const usageCoverage = { complete: 0, partial: 0, unavailable: 0 };
@@ -400,28 +415,58 @@ export function summarizeOperationTelemetry(
   let observedCostUsd = 0;
   let pricedAttempts = 0;
   let reusedAttempts = 0;
+  let measuredAttempts = 0;
+  const tokensByScope = new Map<string, number>();
   const costsByScope = new Map<string, number>();
   for (const event of attempts.values()) {
-    operations.set(
-      event.operationId,
-      operations.get(event.operationId) === true ||
-        event.outcome === "completed",
-    );
     outcomes[event.outcome ?? "unresolved"]++;
-    if (event.reusedResult === true) reusedAttempts++;
-    else usageCoverage[event.measurement?.coverage ?? "unavailable"]++;
     if (event.durationMs !== undefined) durationMs.push(event.durationMs);
-    if (event.measurement?.cost != null) {
-      costsByScope.set(
+    if (event.reusedResult === true) {
+      reusedAttempts++;
+      continue;
+    }
+    const origin = origins.get(event.usageScopeId)!;
+    const operationId = root(event.operationId);
+    operations.set(
+      operationId,
+      operations.get(operationId) === true || event.outcome === "completed",
+    );
+    usageCoverage[event.measurement?.coverage ?? "unavailable"]++;
+    const estimate = event.measurement?.cost?.estimatedUsd;
+    const priced = estimate !== undefined && validAmount(estimate);
+    if (priced) pricedAttempts++;
+    // Without the initial attempt, resumed usage may overlap another scope.
+    if (origin.resumed === true) continue;
+    const usage = event.measurement?.usage;
+    if (
+      usage &&
+      isSafeNonNegativeInteger(usage.total_tokens) &&
+      normalizeTokenUsage({ ...usage })?.total_tokens === usage.total_tokens
+    ) {
+      tokensByScope.set(
         event.usageScopeId,
         Math.max(
-          costsByScope.get(event.usageScopeId) ?? 0,
-          event.measurement.cost.estimatedUsd,
+          tokensByScope.get(event.usageScopeId) ?? 0,
+          usage.total_tokens,
         ),
       );
-      pricedAttempts++;
+      measuredAttempts++;
+    }
+    if (priced) {
+      costsByScope.set(
+        event.usageScopeId,
+        Math.max(costsByScope.get(event.usageScopeId) ?? 0, estimate),
+      );
     }
   }
+  let tokenSum = 0;
+  for (const tokens of tokensByScope.values()) tokenSum += tokens;
+  const observedTokens = Number.isSafeInteger(tokenSum) ? tokenSum : null;
+  const newAttempts = attempts.size - reusedAttempts;
+  const complete =
+    newAttempts > 0 &&
+    usageCoverage.complete === newAttempts &&
+    measuredAttempts === newAttempts;
   for (const cost of costsByScope.values()) observedCostUsd += cost;
   return {
     operations: operations.size,
@@ -430,7 +475,15 @@ export function summarizeOperationTelemetry(
     outcomes,
     usageCoverage,
     durationMs,
+    observedTokens,
+    totalTokens: complete ? observedTokens : null,
     observedCostUsd,
+    totalEstimatedCostUsd:
+      complete &&
+      pricedAttempts === newAttempts &&
+      costsByScope.size === origins.size
+        ? observedCostUsd
+        : null,
     pricedAttempts,
     reusedAttempts,
     duplicates,

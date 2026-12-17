@@ -1,4 +1,4 @@
-export function packageEnvironment(home, extraKeys = []) {
+export function packageEnvironment(home) {
   return {
     ...Object.fromEntries(
       [
@@ -11,7 +11,6 @@ export function packageEnvironment(home, extraKeys = []) {
         "TMP",
         "TEMP",
         "TMPDIR",
-        ...extraKeys,
       ]
         .filter((key) => process.env[key] !== undefined)
         .map((key) => [key, process.env[key]]),
@@ -21,3 +20,14 @@ export function packageEnvironment(home, extraKeys = []) {
     CODEX_HOME: home,
   };
 }
+
+export const readOnlyProfile = {
+  type: "managed",
+  file_system: {
+    type: "restricted",
+    entries: [
+      { path: { type: "special", value: { kind: "root" } }, access: "read" },
+    ],
+  },
+  network: "restricted",
+};

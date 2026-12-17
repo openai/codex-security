@@ -10,12 +10,14 @@ Open the [current example manifest](../examples/completed-scan/scan-manifest.jso
 | --- | --- |
 | `scan-manifest.json` | Immutable receipt with scan ID, target, scope, terminal status, seal time, and artifact digests. |
 | `findings.json` | Semantic finding records retained at the terminal outcome. The manifest's `scan.findingsRef` points to this file. See [finding detail fields](finding-detail-fields.md) for optional evidence and analysis. |
-| `scan.review` inside the manifest | Additional excluded paths (`excludedPaths`). |
+| `scan.review` inside the manifest | Additional excluded paths (`excludedPaths`) and the count of deferred review items (`deferredCount`) when recorded. |
 | `report.md` | Human-readable report generated from the canonical JSON. The [SARIF adapter](sarif-adapter.md) explains which fields survive export. |
 
 See [final report paths](scan-artifacts.md#final-report-paths) for the complete directory layout and optional outputs.
 
 For a [legacy manifest](../examples/legacy-completed-scan/scan-manifest.json) with `scan.coverageRef`, read the [referenced coverage document](../examples/legacy-completed-scan/coverage.json) alongside the findings. Check for this field before opening a separate coverage file. Keep detailed evidence in scan-local artifacts and reference it from the canonical summaries.
+
+In the Deep Scan Markdown summary, **Reportable DSS findings** counts candidate groups, using the originating worker to distinguish reused candidate IDs when available. **Report instances** counts the individual reports linked from those groups.
 
 Deep-scan SARIF results and CSV rows preserve their existing instance-level presentation and add only the canonical candidate id needed to group child reports. Standard-scan CSV presentation remains unchanged.
 
@@ -25,7 +27,7 @@ Retention is an explicit consumer decision. Producing a sealed bundle must not s
 
 ## Validation receipts
 
-Run `python scripts/validate_scan_contract.py --scan-dir <scan-dir> --json-errors` from the plugin directory to get one JSON receipt on stdout. A valid bundle exits with code 0 and returns the usual success receipt. A missing completion timestamp produces this receipt.
+From the installed plugin directory, run `scripts/launch_codex_security_mcp --helper validate-scan-contract --scan-dir <scan-dir> --json-errors` to get one JSON receipt on stdout. On Windows use `scripts\launch_codex_security_mcp.cmd` with the same arguments. Build the plugin first when running from a source checkout. A valid bundle exits with code 0 and returns the usual success receipt. A missing completion timestamp produces this receipt.
 
 ```json
 {"status":"invalid","reason":"missing_required_field","location":"manifest.scan.completedAt"}
@@ -47,7 +49,7 @@ The optional `location` identifies a standard artifact or completion field. Cons
 
 The manifest records the terminal timestamp and a SHA-256 digest for each file listed in `scan.artifacts`. Each path appears exactly once. The current example lists `findings.json` alone. A legacy bundle also lists its referenced coverage file, and scans that retain immutable evidence receipts list those files too. The manifest carries these digests and does not hash itself. Adapters read the sealed files and write reports or exports separately from the seal.
 
-Producers should use UTC ISO 8601 timestamps in the native SDK or plugin format. All schema-valid fractional widths remain readable on supported Python versions; parsing uses native microsecond precision. History and finding queries use native date precision and stable ID tie-breakers; ordering beyond millisecond precision is not guaranteed. Stored timestamp text remains unchanged.
+Producers should use UTC ISO 8601 timestamps in the native SDK or plugin format. All schema-valid fractional widths remain readable. History and finding queries use native date precision and stable ID tie-breakers; ordering beyond millisecond precision is not guaranteed. Stored timestamp text remains unchanged.
 
 `scan.status` records why the bundle was sealed:
 
@@ -64,11 +66,7 @@ Optional `scan.warnings` records run-level diagnostics available when the bundle
 
 ### Stopped Result Recovery
 
-To validate and republish retained checkpoints for a failed, non-canceled workbench scan, run:
-
-```text
-<python_command> <plugin_dir>/scripts/workbench_db.py recover-scan-results --scan-id <scan_id>
-```
+To validate and republish retained checkpoints for a failed, non-canceled workbench scan, run the [`recover-scan-results` command](skill-runtime.md) with the affected scan ID.
 
 Recovery can add only checkpoints that pass the stopped-scan source-integrity checks. It is not available for running, completed, or canceled scans. After cancellation, the owning continuation may retry publication only from the source set frozen at cancellation through `preserve-scan-results`; it cannot admit later checkpoints.
 
@@ -129,7 +127,7 @@ Use CWE taxonomy separately. Do not include file names, line numbers, scan IDs, 
 
 ## Review state
 
-New scans publish `scan-manifest.json` and `findings.json`. The manifest owns scan identity, mode, and configured scope. `scan.review` contains only `excludedPaths`, used when comparing scans. These values do not measure the percentage of files read.
+New scans publish `scan-manifest.json` and `findings.json`. The manifest owns scan identity, mode, and configured scope. `scan.review.excludedPaths` records exclusions for comparisons. `scan.review.deferredCount` counts active deferred items at publication. Older manifests without the count have unknown deferred work. A positive count appears in Markdown and SARIF without the checkpoint details. These values do not measure the percentage of files read.
 
 A Deep parent retains the configured paths and notes from accepted reviews. Worker IDs distinguish each review's surfaces and deferred items. Receipt references point to the original evidence. Merging duplicate findings preserves pending review work. If the discovery deadline arrives before a review finishes, the host preserves valid checkpoint findings and pending work with the deadline reason. See [stopped-result recovery](#stopped-result-recovery).
 

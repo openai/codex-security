@@ -3,7 +3,11 @@ import {
   parseFindingsErrorResponse,
   type FindingsErrorCode,
 } from "./findings-errors.js";
-import { retryDelay, waitForRetry } from "./deduplication/retry.js";
+import {
+  isRetryableHttpStatus,
+  retryDelay,
+  waitForRetry,
+} from "./deduplication/retry.js";
 import type { Finding } from "./models.js";
 import type {
   FindingNeighborhood,
@@ -21,6 +25,7 @@ class FindingsHttpError extends CodexSecurityError {
     readonly status: number,
     readonly retryAfter: string | null,
     readonly code?: FindingsErrorCode,
+    readonly serverDate?: string | null,
   ) {
     super(message);
   }
@@ -49,13 +54,14 @@ class FindingsHttpError extends CodexSecurityError {
       response.status,
       response.headers.get("Retry-After"),
       error?.error,
+      response.headers.get("Date"),
     );
   }
 }
 
 function isRetryable(error: unknown): boolean {
   if (error instanceof FindingsHttpError)
-    return [408, 429, 500, 502, 503, 504].includes(error.status);
+    return isRetryableHttpStatus(error.status);
   // Fetch rejects network failures with TypeError; JSON truncation can produce SyntaxError.
   return error instanceof TypeError || error instanceof SyntaxError;
 }
@@ -113,6 +119,7 @@ export class FindingsClient {
     findings: readonly Finding[],
     repositoryId: string,
   ): Promise<string[]> {
+    this.signal?.throwIfAborted();
     const receipt = await this.post("v1/bulk/findings", {
       findings,
       repositoryId,
@@ -144,15 +151,11 @@ export class FindingsClient {
       } catch (error) {
         this.signal?.throwIfAborted();
         if (attempt === 3 || !isRetryable(error)) throw error;
-        let delay = retryDelay(attempt, this.retries.random);
-        if (error instanceof FindingsHttpError && error.retryAfter !== null) {
-          const seconds = Number(error.retryAfter);
-          const serverDelay = Number.isFinite(seconds)
-            ? seconds * 1000
-            : Date.parse(error.retryAfter) - Date.now();
-          if (Number.isFinite(serverDelay))
-            delay = Math.max(delay, serverDelay);
-        }
+        const delay = retryDelay(
+          attempt,
+          this.retries.random,
+          error instanceof FindingsHttpError ? error : undefined,
+        );
         await (this.retries.wait ?? waitForRetry)(delay, this.signal);
       }
     }
