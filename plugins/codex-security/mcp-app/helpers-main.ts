@@ -1,3 +1,4 @@
+import { findingActionNames } from "./src/workbench-operations";
 export { startDependencyToolServer } from "./src/dependency-trace/host-server.js";
 import { closeSync, readFileSync, existsSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -86,6 +87,12 @@ function runHelper(): void {
   }
   const [command, ...args] = commandLine;
   const workbenchUsage: Record<string, string> = {
+    ...Object.fromEntries(
+      findingActionNames.map((command) => [
+        command,
+        `Usage: ${command}\nReads a JSON object on stdin with stateDirectory and payload. Updates the selected finding or returns requiresPython before committing.`,
+      ]),
+    ),
     "database-info":
       "Usage: database-info (reads a JSON absolute state-directory string from stdin)",
     "local-dedupe":
@@ -118,6 +125,12 @@ function runHelper(): void {
       "Usage: list-global-findings\nReads stateDirectory and finding filters from JSON on stdin. Lists indexed findings or returns requiresPython for unsupported history.",
     "list-repositories":
       "Usage: list-repositories\nReads stateDirectory and repository filters from JSON on stdin. Lists repositories or returns requiresPython for unsupported history.",
+    "list-unmatched-scan-pairs":
+      "Usage: list-unmatched-scan-pairs\nReads stateDirectory, payload.repository and optional matching filters from JSON on stdin.",
+    "compare-scans":
+      "Usage: compare-scans\nReads stateDirectory, payload.beforeScanId, afterScanId and optional matching filters from JSON on stdin.",
+    "save-scan-comparison":
+      "Usage: save-scan-comparison\nReads stateDirectory, payload.beforeScanId, afterScanId, matchesJson and optional write guards from JSON on stdin.",
     "list-scans":
       "Usage: list-scans\nReads stateDirectory and scan filters from JSON on stdin. Lists scans or returns requiresPython for unsupported filters, checkout identities or timestamps.",
     "get-deep-scan":
@@ -143,7 +156,7 @@ function runHelper(): void {
     "save-workspace":
       "Usage: save-workspace\nReads stateDirectory and a workspace setup payload from JSON on stdin.",
     "get-scan":
-      "Usage: get-scan\nReads stateDirectory, payload.scanId, occurrenceId and includeCoverageDetails from JSON on stdin. Returns plain saved scan context or requiresPython.",
+      "Usage: get-scan\nReads stateDirectory and payload.scanId from JSON on stdin. Plain reads accept occurrenceId and includeCoverageDetails. Remediation assignments require occurrenceId, requestId and actionToken. Unsupported reads return requiresPython.",
     "get-scan-progress":
       "Usage: get-scan-progress\nReads stateDirectory and payload.scanId from JSON on stdin. Returns current progress.",
     "update-progress":

@@ -122,30 +122,73 @@ export async function loadSealedContract(
   scanDirectory: string;
   fileDigests: ReadonlyMap<string, string>;
 }> {
+  return readSealedContract(scanDirectory, options);
+}
+
+type ComparisonCache = {
+  validators?: Awaited<ReturnType<typeof loadContractValidators>>;
+};
+
+/** Compile the installed schemas once per matching plan. Each scan still
+ * needs its own directory identity, sealed bytes and artifact checks. */
+export function comparisonReader(pluginRoot?: string) {
+  const cache: ComparisonCache = {};
+  return (
+    directory: string,
+    expectedScanId: string,
+    expectedManifestDigest: string,
+  ) =>
+    readSealedContract(
+      directory,
+      {
+        pluginRoot,
+        expectedScanId,
+        expectedManifestDigest,
+        profile: "tracking",
+      },
+      cache,
+    );
+}
+
+async function readSealedContract(
+  scanDirectory: string,
+  options: NonNullable<Parameters<typeof loadSealedContract>[1]>,
+  comparison?: ComparisonCache,
+) {
   const operation = options.profile ?? "sdk";
   // Saved models share tracking's file checks, but follow the current
   // projection rules for Markdown content and integral line numbers.
   const profile = operation === "sdk" ? "sdk" : "tracking";
-  const validators = await loadContractValidators(
-    options.pluginRoot ??
-      dirname(
+  const validators =
+    comparison?.validators ??
+    (await loadContractValidators(
+      options.pluginRoot ??
         dirname(
-          import.meta.url.startsWith("file:")
-            ? fileURLToPath(import.meta.url)
-            : import.meta.url,
+          dirname(
+            import.meta.url.startsWith("file:")
+              ? fileURLToPath(import.meta.url)
+              : import.meta.url,
+          ),
         ),
-      ),
-    options.signal,
-    operation,
-  );
+      options.signal,
+      operation,
+    ));
+  if (comparison) comparison.validators = validators;
   return withVerifiedScanRoot(
     scanDirectory,
     options.signal,
     readContract,
-    profile,
+    comparison ? "sdk" : profile,
   );
 
-  async function readContract(scanRoot: ScanRoot) {
+  async function readContract(root: ScanRoot) {
+    // Comparison preflight combines tracking's document rules with owned
+    // directories, required writeups and the optional report output.
+    if (comparison && root.path !== scanDirectory)
+      throw new ContractValidationError(
+        "Comparison requires a canonical scan directory.",
+      );
+    const scanRoot: ScanRoot = comparison ? { ...root, profile } : root;
     const fileDigests = new Map<string, string>();
     const payloads: Record<string, unknown> = {};
     const manifestFile = "scan-manifest.json";
@@ -277,8 +320,10 @@ export async function loadSealedContract(
       coverage,
       fileDigests,
       options.signal,
+      Boolean(comparison),
     );
-    if (operation === "tracking")
+    if (comparison) scanRoot.reader.openFile("report.md")?.close();
+    else if (operation === "tracking")
       await checkScanFile(scanRoot, "report.md", "report.md", options.signal);
     return {
       contract: { mode, manifest, findings, review },
@@ -609,6 +654,7 @@ async function validateSeal(
   coverage: CoverageDocument | undefined,
   fileDigests: Map<string, string>,
   signal?: AbortSignal,
+  requireDerivedFiles = false,
 ): Promise<void> {
   const scan = manifest.scan;
   if (scan.status === "completed" && scan["complete"] === false) {
@@ -680,7 +726,7 @@ async function validateSeal(
     requireSealedReference(imported["sourceRef"], "Import source");
   }
 
-  if (root.profile === "tracking") return;
+  if (root.profile === "tracking" && !requireDerivedFiles) return;
   for (const [index, finding] of findings.findings.entries()) {
     const writeup = finding.writeup;
     if (writeup === undefined) continue;

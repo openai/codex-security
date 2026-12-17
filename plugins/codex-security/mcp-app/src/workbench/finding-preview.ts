@@ -365,7 +365,10 @@ function compactSnippet(row: Fields, share: number) {
   return bounded;
 }
 
-export function boundedFindingDetails(json: string): Fields {
+export function boundedFindingDetails(
+  json: string,
+  fullRemediationTests = false,
+): Fields {
   let value: unknown;
   try {
     value = parseJsonNumbers(json, (number, token) =>
@@ -431,5 +434,8 @@ export function boundedFindingDetails(json: string): Fields {
       remaining -= size(row) + 1;
     }
   }
+  // Generating or verifying an assigned patch requires all saved criteria.
+  if (fullRemediationTests && Object.hasOwn(value, "remediationTests"))
+    preview.remediationTests = value.remediationTests;
   return preview;
 }

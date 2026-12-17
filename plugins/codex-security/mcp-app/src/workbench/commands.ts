@@ -1,3 +1,5 @@
+import { isFindingAction } from "../workbench-operations";
+import { assignedRemediation, findingAction } from "./finding-actions";
 import { lstatSync } from "node:fs";
 import { deepScanCommand } from "./deep-state";
 import { parseJson } from "../helpers/json";
@@ -44,6 +46,14 @@ import {
 } from "./finding-index";
 import { listFindings, type FindingPageRequest } from "./finding-page";
 import { getScan, type ScanContextRequest } from "./scan-context";
+import {
+  compareScans,
+  listUnmatchedScanPairs,
+  saveScanComparison,
+  type CompareRequest,
+  type SaveRequest,
+  type MatchingPlan,
+} from "./scan-comparison";
 import { scanFeedback } from "./scan-feedback";
 import { listScans, type ScanList } from "./scan-list";
 import { readProgress, updateProgress } from "./scan-progress";
@@ -79,6 +89,46 @@ export async function workbenchCommand(
       workbenchDatabasePath(stateDirectory),
       command,
       payload as WorkspaceSetup,
+    );
+  if (command === "list-unmatched-scan-pairs")
+    return listUnmatchedScanPairs(
+      workbenchDatabasePath(stateDirectory),
+      payload as MatchingPlan,
+    );
+  if (command === "compare-scans")
+    return compareScans(
+      workbenchDatabasePath(stateDirectory),
+      payload as CompareRequest,
+    );
+  if (command === "save-scan-comparison") {
+    const request = payload as SaveRequest;
+    if (
+      typeof request?.beforeScanId !== "string" ||
+      typeof request.afterScanId !== "string" ||
+      typeof request.matchesJson !== "string" ||
+      (request.saveIfMissing !== undefined &&
+        typeof request.saveIfMissing !== "boolean") ||
+      (request.expectedReverseHash !== undefined &&
+        typeof request.expectedReverseHash !== "string") ||
+      Object.keys(request).some(
+        (key) =>
+          ![
+            "beforeScanId",
+            "afterScanId",
+            "matchesJson",
+            "saveIfMissing",
+            "expectedReverseHash",
+          ].includes(key),
+      )
+    )
+      throw new Error("Invalid save-scan-comparison request.");
+    return saveScanComparison(workbenchDatabasePath(stateDirectory), request);
+  }
+  if (isFindingAction(command))
+    return findingAction(
+      workbenchDatabasePath(stateDirectory),
+      command,
+      payload,
     );
   if (command === "list-global-findings")
     return listGlobalFindings(
@@ -123,6 +173,11 @@ export async function workbenchCommand(
     if (typeof metadata?.scanId !== "string")
       throw new Error(`${command} requires payload.scanId.`);
     if (command === "get-scan") {
+      if ("requestId" in metadata || "actionToken" in metadata)
+        return assignedRemediation(
+          workbenchDatabasePath(stateDirectory),
+          payload,
+        );
       // Never treat an authenticated model request or a target recheck as
       // a plain history read. Python owns those authorization checks.
       if (
