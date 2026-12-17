@@ -233,9 +233,7 @@ export async function prepareScanArgumentsFromRecipe(
     maxTimeMinutes,
     dryRun: false,
     ...(recipe["mock"] === true ? { mock: true } : {}),
-    ...(operation === "rerun"
-      ? { rerunInputIdentity: recipe["scanInputs"] ?? null }
-      : { scanInputs: recipe["scanInputs"] }),
+    scanInputs: recipe["scanInputs"],
     // Resumes use the installed engine with the saved checkpoints.
     expectedPluginVersion:
       operation === "rerun" && typeof recipe["pluginVersion"] === "string"

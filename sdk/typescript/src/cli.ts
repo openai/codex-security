@@ -3788,16 +3788,20 @@ export async function main(
                   },
                 }
               : saved;
-          scanArguments = await prepareScanArgumentsFromRecipe(
+          const prepared = await prepareScanArgumentsFromRecipe(
             replay,
             "rerun",
             dependencies.currentDirectory(),
             dependencies.environment,
             options,
           );
-          scanArguments.verbose = options.verbose;
-          scanArguments.showCost = options.showCost;
-          scanArguments.parentScanId = parentScanId;
+          scanArguments = {
+            ...prepared,
+            rerunInputIdentity: prepared.scanInputs ?? null,
+            verbose: options.verbose,
+            showCost: options.showCost,
+            parentScanId,
+          };
         } catch (error) {
           const message = errorMessage(error);
           errorOutput.write(`codex-security: ${diagnosticLines(message)}\n`);
