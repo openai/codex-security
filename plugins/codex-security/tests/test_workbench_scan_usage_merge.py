@@ -3437,3 +3437,35 @@ def test_session_roots_and_replayed_worker_writes_survive_a_retry(deep):
         f"worker-attempt:{first.stem}",
         f"worker-attempt:{replay.stem}",
     ]
+
+
+@pytest.mark.parametrize("parent_delay", [0, 2])
+def test_replaced_review_keeps_new_writes_on_a_partial_retry(deep, parent_delay):
+    deep.write_parent_rollout([_token_event(deep.at(parent_delay), 10)])
+    deep.write_rollout("review", [_token_event(deep.at(2), 20, writes=None)])
+    deep.write_rollout("worker", [_token_event(deep.at(1), 100, writes=None)], parent="review")
+    deep.receipt("review", _tokens(10), kind="review")
+    initial = deep.fail()["scan"]["usage"]
+    deep.receipt("review", _tokens(20, writes=5), kind="review", attempt=2, delay=3)
+    retried = deep.fail()["scan"]["usage"]
+    assert initial["totalTokens"] == retried["totalTokens"] == 130
+    assert initial["cacheWriteInputTokens"] == 0
+    assert retried["cacheWriteInputTokens"] == 5
+    assert datetime.fromisoformat(retried["tokensUpdatedAt"]) == deep.at(max(parent_delay, 1))
+    assert retried["cacheWriteInputTokensReported"] is False
+
+
+def test_review_receipt_clock_orders_replays_and_corrections(deep):
+    deep.write_parent_rollout([_token_event(deep.at(0), 10)])
+    deep.write_rollout("review", [_token_event(deep.at(0), 20)])
+    deep.receipt("review", _tokens(50, writes=3), kind="review", delay=2)
+    latest = deep.receipt("review", _tokens(50, writes=12), kind="review", attempt=2, delay=4)
+    initial = deep.fail()["scan"]["usage"]
+    latest.unlink()
+    replay = deep.fail()["scan"]["usage"]
+    deep.receipt("review", _tokens(50, writes=3), kind="review", attempt=3, delay=5)
+    corrected = deep.fail()["scan"]["usage"]
+    assert initial["totalTokens"] == replay["totalTokens"] == corrected["totalTokens"] == 60
+    assert initial["cacheWriteInputTokens"] == 12
+    assert replay["cacheWriteInputTokens"] == 12
+    assert corrected["cacheWriteInputTokens"] == 3

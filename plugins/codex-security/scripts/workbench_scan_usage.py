@@ -564,6 +564,61 @@ def collect_scan_usage_safely(
         return _unavailable_usage("usage_collection_failed")
 
 
+def _retire_rollouts(
+    stored: dict[str, Any], surviving: dict[str, str], confirmations: Mapping[str, str]
+) -> dict[str, Any]:
+    """Remove superseded event times without moving unrelated clocks."""
+    if len(surviving) == len(stored.get("rolloutTimes", {})):
+        return stored
+    previous = stored["usage"].copy()
+    write_times = stored.get("rolloutWriteTimes", {})
+    stored = {**stored, "usage": previous, "rolloutTimes": surviving}
+    if write_times:
+        stored["rolloutWriteTimes"] = {
+            key: at for key, at in write_times.items() if key in surviving or key in confirmations
+        }
+    if "rolloutWriteCounters" in stored:
+        stored["rolloutWriteCounters"] = {
+            key: rows for key, rows in stored["rolloutWriteCounters"].items() if key in surviving
+        }
+    if surviving:
+        previous["tokensUpdatedAt"] = max(surviving.values(), key=_timestamp_ns)
+    else:
+        previous.pop("tokensUpdatedAt")
+    return stored
+
+
+def _retain_session_receipts(
+    stored: dict[str, Any], current: dict[str, Any], events: RolloutEvents, parents: set[str]
+) -> None:
+    """Order direct SDK receipts within each session, independently of other roots."""
+    observations = stored.get("sdkObservedAt", {})
+    for key in parents & observations.keys() & events.keys():
+        event = events[key]
+        saved = stored.get("rolloutCounts", {}).get(key)
+        if (
+            saved is None
+            or key in stored.get("rolloutTimes", {})
+            or event.at is not None
+            or event.sdk_at is None
+            or _timestamp_ns(event.sdk_at) >= _timestamp_ns(observations[key])
+            or _token_quality(event.counts) != _token_quality(saved)
+        ):
+            continue
+        # Losing the latest receipt on disk cannot make an earlier one a
+        # correction. Preserve this root while allowing other roots to change.
+        for token_field in TOKEN_FIELDS.values():
+            delta = saved[token_field] - event.counts[token_field]
+            current[token_field] += delta
+            current["byRole"]["parent"][token_field] += delta
+        events[key] = RolloutEvent(
+            None,
+            saved,
+            sdk_at=observations[key],
+            sdk_write_at=stored.get("sdkWriteObservedAt", {}).get(key),
+        )
+
+
 def collect_retry_usage(
     connection: sqlite3.Connection,
     scan: sqlite3.Row,
@@ -592,12 +647,14 @@ def collect_retry_usage(
     )
     scope = set(stored.get("tokenScope", previous.get("coverageScope", [])))
     parent = current.get("byRole", {}).get("parent")
+    if parent is not None:
+        _retain_session_receipts(stored, current, events, parents)
     # Losing an empty parent changes coverage but leaves the worker
     # counts comparable. Still check their timestamps on this retry.
     same_parent = roles["parent"] == parent or (
         parent is not None and roles["parent"]["totalTokens"] == parent["totalTokens"] == 0
     )
-    if not same_parent or _scope_gap(scope, current.get("coverageScope", [])):
+    if _scope_gap(scope, current.get("coverageScope", [])):
         return stored, current, False
 
     # Remove only the replaced event. Other workers can share its timestamp.
@@ -609,6 +666,13 @@ def collect_retry_usage(
         for key, at in times.items()
         if key not in replaced or _timestamp_ns(replaced[key]) < _timestamp_ns(at)
     }
+    if not same_parent:
+        # A direct session contributes to the parent role. Replacing its
+        # rollout can change that role, but cannot retire a worker's clock.
+        if _token_quality(current) >= _token_quality(previous):
+            surviving.update({key: at for key, at in times.items() if key not in parents})
+            stored = _retire_rollouts(stored, surviving, _sdk_confirmations(stored))
+        return stored, current, False
     counts = _saved_rollout_counts(stored, scope, roles["workers"], parents)
     write_times = stored.get("rolloutWriteTimes", {})
     confirmations = _sdk_confirmations(stored)
@@ -849,25 +913,7 @@ def collect_retry_usage(
         if latest is not None:
             current["tokensUpdatedAt"] = latest
     if len(surviving) != len(times):
-        previous = previous.copy()
-        stored = {**stored, "usage": previous, "rolloutTimes": surviving}
-        if write_times:
-            stored["rolloutWriteTimes"] = {
-                key: at
-                for key, at in write_times.items()
-                if key in surviving or key in confirmations
-            }
-        if "rolloutWriteCounters" in stored:
-            stored["rolloutWriteCounters"] = {
-                key: rows
-                for key, rows in stored["rolloutWriteCounters"].items()
-                if key in surviving
-            }
-        if surviving:
-            previous["tokensUpdatedAt"] = max(surviving.values(), key=_timestamp_ns)
-        else:
-            previous.pop("tokensUpdatedAt")
-        return stored, current, False
+        return _retire_rollouts(stored, surviving, confirmations), current, False
 
     if legacy is not None:
         updated_at = previous["tokensUpdatedAt"]
