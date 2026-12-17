@@ -2120,6 +2120,31 @@ describe("scan and patch workflow", () => {
     },
   );
 
+  test.each(["patch", "verify-fix"])(
+    "%s requires severity only for open findings considered by the filter",
+    async (command) => {
+      const scan = {
+        scanId: "scan-1",
+        targetPath: CURRENT_REPOSITORY,
+        findingsTruncated: true,
+      };
+      const args = [command, "--scan", scan.scanId, "--severity", "high"];
+      const run = (status: string) => {
+        const findings = [{ occurrenceId: "occ_1", triage: { status } }];
+        return runWorkflow(args, {
+          onWorkbench: ([name]): JsonObject =>
+            name === "list-findings"
+              ? { findingsPage: { findings } }
+              : { scan },
+        });
+      };
+      expect((await run("closed")).exitCode).toBe(0);
+      const open = await run("open");
+      expect(open.exitCode).toBe(2);
+      expect(open.stderr).toContain("Cannot apply --severity");
+    },
+  );
+
   test("patches a paged failed scan when its report stays unchanged", async () => {
     const result = resultWithFindings(["high"]);
     const repository = await temporaryDirectory();

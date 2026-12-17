@@ -6442,6 +6442,18 @@ await import(pathToFileURL(process.argv[1]));
     expect(commands).toEqual([]);
   });
 
+  test("stops when the findings cursor repeats", async () => {
+    let pages = 0;
+    const page = async () => {
+      if (++pages > 2) throw new Error("Requested the same page again");
+      return { findings: [], nextOffset: 7 };
+    };
+    await expect(listRepositoryFindings(page, "target")).rejects.toThrow(
+      "offset",
+    );
+    expect(pages).toBe(2);
+  });
+
   test("returns an unavailable projection when a later page disappears", async () => {
     const page = async (args: readonly string[]): Promise<JsonObject> =>
       args.includes("--offset")
