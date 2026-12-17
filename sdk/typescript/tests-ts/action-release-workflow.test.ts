@@ -342,6 +342,29 @@ test("all jobs verify and reuse the same tagged distribution before any dependen
   }
 });
 
+test("rebuilding an existing tag preserves manifest bytes and rejects a changed lock", () => {
+  const release = fixture();
+  // A historical release can encode equivalent JSON differently from today's writer.
+  release.distribution(() =>
+    release.json(action + "package.json", { name: "example-action", version }),
+  );
+  release.context.steps.distribution.outputs.existing = release.runSuccessfully(
+    "action-rebuild",
+    reuse,
+  )["existing"]!;
+  const original = release.read(action + "package.json");
+  release.runSuccessfully("action-rebuild", stage);
+  expect(release.read(action + "package.json")).toBe(original);
+  const lock = release.read(action + "runtime/package-lock.json");
+  writeSource(
+    release.directory,
+    "action-runtime-lock/package-lock.json",
+    lock + "\n",
+  );
+  expect(release.run("action-rebuild", stage).status).not.toBe(0);
+  expect(release.read(action + "runtime/package-lock.json")).toBe(lock);
+});
+
 const reviewed = "must preserve the reviewed release source";
 const scripts = { prepare: "node changed.mjs" };
 test.each([

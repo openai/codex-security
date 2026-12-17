@@ -527,11 +527,18 @@ jobs:
           digest-mismatch: error
 
       - name: Stage verified CLI runtime lock
+        env:
+          EXISTING: ${{ steps.distribution.outputs.existing }}
         run: |
-          node automation/github-action/scripts/release.mjs stage \
-            "$RELEASE_VERSION" "$RELEASE_SHA" "$CLI_INTEGRITY" \
-            "$RUNNER_TEMP/action-runtime-lock/package-lock.json" \
-            "$GITHUB_WORKSPACE/release-source/github-action"
+          action="$GITHUB_WORKSPACE/release-source/github-action"
+          lock="$RUNNER_TEMP/action-runtime-lock/package-lock.json"
+          if [[ "$EXISTING" == true ]]; then
+            # Keep the exact manifest and lock bytes covered by the verifier's digest.
+            cmp "$lock" "$action/runtime/package-lock.json"
+          else
+            node automation/github-action/scripts/release.mjs stage \
+              "$RELEASE_VERSION" "$RELEASE_SHA" "$CLI_INTEGRITY" "$lock" "$action"
+          fi
 
       - name: Install Action build dependencies
         working-directory: release-source/github-action
