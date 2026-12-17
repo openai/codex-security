@@ -1,5 +1,6 @@
 import { basename, dirname, join, sep, win32 } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
+import { openSqliteDatabase } from "../sqlite";
 import * as z from "zod/v4";
 import { isWithin, relativeWithin } from "../trusted-executable";
 import { compareCodePoints } from "../helpers/json";
@@ -224,7 +225,7 @@ export async function discoverRollouts(
   ended: bigint,
 ) {
   const { directories, roots, warnings } = scan;
-  const db = new DatabaseSync(path, { readOnly: true });
+  const db = openSqliteDatabase(path, { readOnly: true });
   try {
     db.exec("PRAGMA busy_timeout=1000; PRAGMA query_only=ON");
     const read = scanTextReader(db, warnings);
