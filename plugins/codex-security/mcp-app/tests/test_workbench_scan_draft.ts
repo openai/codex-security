@@ -101,6 +101,46 @@ test(
   },
 );
 
+test("appending leads retains checkpoint metadata and refuses a different selected draft", async (t) => {
+  const f = await fixture(t);
+  const { req, scanDir, scanId, draft, read } = f;
+  const write = async (value: unknown) => {
+    await writeFile(req.draftPath, JSON.stringify(value));
+    return f.native(writeCommand, {
+      scanId,
+      draftPath: req.draftPath,
+      modelThreadId: req.modelThreadId,
+    });
+  };
+  await write({
+    ...draft,
+    reviewState: { ...draft.reviewState, inventoryStrategy: "custom" },
+  });
+  const original = await read("findings.json");
+  const append = {
+    ...draft,
+    findings: {
+      findings: [...draft.findings.findings, finding("other", "src/api.py")],
+    },
+    requireMatchingCheckpoint: true,
+  };
+  assert.equal((await write(append)).status, "draft_written");
+  const head = await read("checkpoint-head.json");
+  const selected = JSON.parse(
+    await read("checkpoints/" + JSON.parse(head).checkpoint),
+  );
+  assert.equal(selected.reviewState.inventoryStrategy, "custom");
+  // The selected checkpoint has an extra finding even though the canonical
+  // files were written more recently.
+  await writeFile(join(scanDir, "findings.json"), original);
+  assert.deepEqual(await write(append), {
+    scanId,
+    status: "checkpoint_conflict",
+  });
+  assert.equal(await read("checkpoint-head.json"), head);
+  assert.equal(await read("findings.json"), original);
+});
+
 test(
   "Deep receipts replay across interpreters and reject changed results or lease",
   linux,

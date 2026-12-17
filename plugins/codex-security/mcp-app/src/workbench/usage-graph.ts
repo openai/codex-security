@@ -1,5 +1,6 @@
 import { basename, dirname, join, sep, win32 } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import * as z from "zod/v4";
 import { isWithin, relativeWithin } from "../trusted-executable";
 import { compareCodePoints } from "../helpers/json";
 import { iterateRows } from "./sqlite-rows";
@@ -10,24 +11,30 @@ import { previousSibling } from "./scan-archive";
 import { parseUsageJson, timestamp } from "./usage-values";
 
 export type UsageScan = ReturnType<typeof usageScan>;
-export type UsageRequest = {
-  scanId: string;
-  threadId: string;
-  validationThreadId?: string;
-};
 
 export interface Session {
   parentThreadId?: string;
   path: string;
 }
 
-export function usageScan(db: DatabaseSync, request: UsageRequest) {
+export const usageRequest = z.object({
+  scanId: z.string(),
+  threadId: z.string(),
+  validationThreadId: z.union([z.string(), z.array(z.string())]).optional(),
+});
+export type UsageRequest = z.infer<typeof usageRequest>;
+
+export function usageScan(
+  db: DatabaseSync,
+  state: string,
+  request: UsageRequest,
+) {
   const id = resolveScanId(db, request.scanId);
   const row = db
     .prepare(
       `
     SELECT json_object('mode', mode, 'scanDir', scan_dir, 'startedAt', started_at)
-      AS scan FROM scans WHERE id = ?
+      AS scan, recipe_json FROM scans WHERE id = ?
   `,
     )
     .get(id);
@@ -39,7 +46,13 @@ export function usageScan(db: DatabaseSync, request: UsageRequest) {
   };
   const { owners, workers, dedicated } = scanThreads(db, id);
   const [continuation, owner] = owners;
-  const parents = threads([request.threadId, ...owners]);
+  // Explicit sessions are required even before their cwd is indexed.
+  const additional = request.validationThreadId ?? [];
+  const parents = threads([
+    request.threadId,
+    ...owners,
+    ...(typeof additional === "string" ? [additional] : additional),
+  ]);
   const roots = threads([...parents, ...workers]);
   const warnings = new Set<string>();
   const directories = new Map<string, boolean>();
@@ -71,10 +84,17 @@ export function usageScan(db: DatabaseSync, request: UsageRequest) {
       else if (!worker.identified || worker.attempt !== 1)
         directories.set(JSON.parse(String(worker.directory)), missing);
     }
-  }
-  if (request.validationThreadId) {
-    roots.add(request.validationThreadId);
-    parents.add(request.validationThreadId);
+  } else if (
+    typeof row.recipe_json === "string" &&
+    row.recipe_json.includes('"leadSources"')
+  ) {
+    const recipe = JSON.parse(row.recipe_json);
+    if (recipe.leadSources?.length) {
+      // Independent review and validation attempts have no spawn edges.
+      directories.set(join(state, "lead-review-" + id), false);
+      if (recipe.validationMode === "custom")
+        directories.set(join(data.scanDir, "artifacts"), false);
+    }
   }
   return {
     id,
