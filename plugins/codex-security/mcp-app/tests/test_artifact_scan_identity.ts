@@ -1431,6 +1431,111 @@ const rejection = {
   receiptRefs: [],
 };
 
+for (const moved of [false, true])
+  test(`a partial worker revision only replaces an in-scope finding when the revision is in scope, moved=${moved}`, async (t) => {
+    const { normal, recovered, recover } = await recoveryPair(t, "deep");
+    // Older workers received "." when the host selected multiple files.
+    (
+      normal.context.targetContract!.scope as Record<string, unknown>
+    ).requiredIncludePaths = ["src/example.py", "src/sibling.py"];
+    const w = await worker(recovered);
+    const first = assessment("high", "First");
+    const revision = {
+      ...first,
+      summary: "Revised",
+      locations: [
+        { path: moved ? "outside.py" : "src/example.py", startLine: 2 },
+      ],
+    };
+    const extra = candidate("Independent", "other");
+    await draftApi.saveScanDraftCheckpoint(w.context, w.findingsDraft([first]));
+    await dateDraftFiles(w.root, 100);
+    await draftApi.saveScanDraftCheckpoint(
+      w.context,
+      w.findingsDraft([revision, extra]),
+    );
+    await normal.writeFindings([moved ? first : revision, extra], {
+      complete: true,
+    });
+    const result = await recover({ workers: [savedWorker(w.root)] });
+    assert.deepEqual(result.recovered.map((row) => row.title).sort(), [
+      "Independent",
+      "Review",
+    ]);
+    const selected = result.recovered.find(
+      (row) => row.candidateId === "shared",
+    )!;
+    assert.equal(selected.summary, moved ? "First" : "Revised");
+    assert.deepEqual(
+      selected.locations,
+      moved ? first.locations : revision.locations,
+    );
+  });
+
+for (const receipt of ["missing", "local", "shared", "deleted", "generic"])
+  test(`a selected rejection needs its worker or scan receipt before suppressing a report, receipt=${receipt}`, async (t) => {
+    const { normal, recovered, recover } = await recoveryPair(t, "deep");
+    const w = await worker(
+      recovered,
+      "artifacts/deep_discovery/reviewer/output",
+    );
+    w.context.scanRoot = recovered.root;
+    const report = candidate("Reported");
+    const extra = candidate("Independent", "other");
+    const succeeded = receipt === "deleted";
+    if (succeeded) await w.writeFindings([report]);
+    else
+      await draftApi.saveScanDraftCheckpoint(
+        w.context,
+        w.findingsDraft([report]),
+      );
+    await dateDraftFiles(w.root, 100);
+    const ref = "artifacts/review.txt";
+    const dir = receipt === "shared" ? recovered.root : w.root;
+    if (receipt !== "missing") {
+      await mkdir(path.join(dir, "artifacts"), { recursive: true });
+      await writeFile(path.join(dir, ref), "Verified rejection.");
+    }
+    // A surface ID alone cannot reject the candidate with that ID.
+    const surfaces = [
+      receipt === "generic"
+        ? {
+            id: "shared",
+            label: "General review",
+            disposition: "rejected",
+            receiptRefs: [ref],
+          }
+        : { ...rejection, receiptRefs: [ref] },
+    ];
+    const terminal = { ...w.draft({ surfaces }, true), findings: [extra] };
+    if (succeeded) {
+      await w.write(terminal);
+      await rm(path.join(dir, ref));
+    } else await draftApi.saveScanDraftCheckpoint(w.context, terminal);
+    await normal.writeFindings([extra], { complete: true });
+    const result = await recover({
+      workers: [
+        savedWorker(w.root, "reviewer", succeeded ? "succeeded" : "canceled"),
+      ],
+    });
+    const unavailable = receipt === "missing" || receipt === "deleted";
+    assert.deepEqual(
+      result.recovered.map((row) => row.title).sort(),
+      unavailable || receipt === "generic"
+        ? ["Independent", "Reported"]
+        : ["Independent"],
+    );
+    if (receipt === "generic") {
+      const rows = result.recoveredCoverage.surfaces as {
+        disposition: string;
+      }[];
+      assert.ok(rows.some((row) => row.disposition === "rejected"));
+    }
+    if (unavailable)
+      assert.match(String(result.warnings), /missing scan artifact/);
+    else assert.deepEqual(result.warnings, []);
+  });
+
 for (const reject of [true, false]) {
   test(`an unselected checkpoint adds evidence without withdrawing a selected report, rejection=${reject}`, async (t) => {
     const { normal, recovered, recover } = await recoveryPair(t, "deep");
