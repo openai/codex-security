@@ -477,9 +477,9 @@ describe("scan activity", () => {
   test("preserves code and strips internal markers inside fenced assistant and worker prose", () => {
     const text =
       "**Review**   `server  source.ts`\n\n" +
-      '```ts\nCODEX_SECURITY_SCAN_PROGRESS {"phase":"discovery"}\n  check();\n```\n\nThen   continue.';
+      '```ts\nCODEX_SECURITY_WORKER_STATUS\nCODEX_SECURITY_SCAN_PROGRESS {"phase":"discovery"}\n  check();\n```\n\nThen   continue.';
     const description =
-      "Review `server  source.ts`\n```ts\n  check();\n```\nThen continue.";
+      "Review `server  source.ts`\n```ts\nCODEX_SECURITY_WORKER_STATUS\n  check();\n```\nThen continue.";
     expect(live({ type: "agent_message", text })).toMatchObject({
       kind: "message",
       description,
@@ -607,10 +607,10 @@ describe("scan activity", () => {
     expect(
       message({
         type: "agent_message",
-        message: `Reviewed login.\r${status}\nDone.`,
+        message: `Reviewed login.\r${status}\nCODEX_SECURITY_SCAN_PROGRESS\n`,
       }),
     ).toMatchObject({
-      description: "Reviewed login. Done.",
+      description: "Reviewed login. CODEX_SECURITY_SCAN_PROGRESS",
       kind: "message",
       status: "completed",
     });
