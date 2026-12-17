@@ -227,13 +227,11 @@ export async function prepareSonarImport(
       ? report.repositoryUrl
       : undefined);
   if (mappedUrl) {
-    fetchRemotes = await configuredFetchRemotes(
-      repository,
-      "sonar",
-      protectedRoots,
-      workbenchEnvironment(environment),
+    fetchRemotes = await configuredFetchRemotes(repository, "sonar", {
+      protectedRoot: protectedRoots,
+      environment: workbenchEnvironment(environment),
       signal,
-    ).catch(recoverLiveSelection);
+    }).catch(recoverLiveSelection);
     const mapped = hash(
       "sha256",
       canonicalJson([repository, repositoryUrlKey(mappedUrl), fetchRemotes]),

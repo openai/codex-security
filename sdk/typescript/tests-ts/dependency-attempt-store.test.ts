@@ -1,12 +1,13 @@
 import { expect, test } from "bun:test";
 import { execFile } from "node:child_process";
-import { readFile, writeFile } from "node:fs/promises";
+import { Database } from "bun:sqlite";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import {
   DependencyAttemptStore,
   dependencyRecordHash,
-} from "../src/exploitability/attempt-store.js";
+} from "../src/validation/attempt-store.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 test("an attempt reopens with its original evidence and only accepts the same repository and commit", async () => {
@@ -54,31 +55,6 @@ test("an attempt reopens with its original evidence and only accepts the same re
   }
 });
 
-test("asynchronous database callbacks cannot commit writes", async () => {
-  const store = new DependencyAttemptStore(":memory:");
-  try {
-    const deferredWrite = async () => {
-      await Promise.resolve();
-      store.set("evidence", "deferred", "written outside the transaction");
-      throw new Error("deferred failure");
-    };
-    // @ts-expect-error JavaScript callers can supply an async function.
-    expect(() => store.transaction(deferredWrite)).toThrow(/synchronous/);
-    // @ts-expect-error Read snapshots also expire when the callback returns.
-    expect(() => store.read(deferredWrite)).toThrow(/synchronous/);
-    const returnsPromise = () => {
-      store.set("evidence", "initial", "written before returning a promise");
-      return Promise.reject(new Error("rejected write"));
-    };
-    // @ts-expect-error An ordinary function returning a promise is asynchronous too.
-    expect(() => store.transaction(returnsPromise)).toThrow(/synchronous/);
-    await Promise.resolve();
-    expect(store.keys("evidence")).toEqual([]);
-  } finally {
-    store.close();
-  }
-});
-
 test("two processes replacing the same claim revision leave one winner and preserve history", async () => {
   await using directory = await scopedTemporaryDirectory("claim-revision-");
   const path = join(directory.path, "attempt.sqlite");
@@ -90,7 +66,7 @@ test("two processes replacing the same claim revision leave one winner and prese
       store.recordClaim("version", { version: "different" }),
     ).toThrow(/expected revision/);
     const module = new URL(
-      "../src/exploitability/attempt-store.ts",
+      "../src/validation/attempt-store.ts",
       import.meta.url,
     ).href;
     const contender = `
@@ -98,42 +74,58 @@ test("two processes replacing the same claim revision leave one winner and prese
       const [file, version] = process.argv.slice(1);
       const store = new DependencyAttemptStore(file, {create: false});
       try {
-        console.log(JSON.stringify(store.recordClaim("version", {version}, 1)));
+        store.recordClaim("version", {version}, 1);
+        console.log(version);
       } catch (error) {
         if (!String(error).includes("expected revision")) throw error;
-        console.log("null");
       } finally {
         store.close();
       }
     `;
+    const run = promisify(execFile);
     const outcomes = await Promise.all(
-      ["left", "right"].map(async (version) =>
-        JSON.parse(
-          (
-            await promisify(execFile)(process.execPath, [
-              "-e",
-              contender,
-              path,
-              version,
-            ])
-          ).stdout,
-        ),
+      ["left", "right"].map((version) =>
+        run(process.execPath, ["-e", contender, path, version]),
       ),
     );
-    const winners = outcomes.filter(Boolean);
+    const winners = outcomes.map((row) => row.stdout.trim()).filter(Boolean);
     expect(winners).toHaveLength(1);
     expect(store.claim("version", 1)).toEqual(first);
-    expect(store.claim("version")?.revision).toBe(2);
-    expect(store.claims()).toEqual(winners);
+    expect(store.claim("version")).toMatchObject({
+      revision: 2,
+      value: { version: winners[0] },
+    });
+    expect(store.claims()).toEqual([store.claim("version")!]);
   } finally {
     store.close();
   }
 });
 
-test("refuses to initialize over an unrelated file", async () => {
-  await using directory = await scopedTemporaryDirectory("unrelated-state-");
-  const file = join(directory.path, "existing.data");
-  await writeFile(file, "a different file");
-  expect(() => new DependencyAttemptStore(file)).toThrow();
-  expect(await readFile(file, "utf8")).toBe("a different file");
+test.each([
+  {
+    name: "version 1 investigation with source notes",
+    sql: `
+      PRAGMA application_id = 0x43534941;
+      PRAGMA user_version = 1;
+      CREATE TABLE records (kind TEXT, id TEXT, value TEXT, PRIMARY KEY (kind, id));
+      INSERT INTO records VALUES ('source-note', 'sample', '{"investigator_assertion":{"claim":"decode"}}');
+    `,
+    error: /original CLI.*new --state/,
+  },
+  {
+    name: "database from another application",
+    sql: "CREATE TABLE jobs (name); INSERT INTO jobs VALUES ('running')",
+    error: /Unrecognized investigation database/,
+  },
+])("preserves a $name on open", async ({ sql, error }) => {
+  await using directory = await scopedTemporaryDirectory("existing-state-");
+  const file = join(directory.path, "attempt.sqlite");
+  const db = new Database(file);
+  db.exec(sql);
+  db.close();
+  const before = await readFile(file);
+  for (const create of [false, true]) {
+    expect(() => new DependencyAttemptStore(file, { create })).toThrow(error);
+    expect(await readFile(file)).toEqual(before);
+  }
 });

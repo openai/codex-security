@@ -548,9 +548,7 @@
           "type": "object",
           "properties": {
             "format": { "const": "markdown" },
-            "content": {
-              "$ref": "codex-security://schemas/definitions/artifact-common.schema.json#/$defs/nonEmptyText"
-            },
+            "content": { "type": "string", "pattern": "\\S" },
             "scope": {
               "type": "object",
               "properties": {

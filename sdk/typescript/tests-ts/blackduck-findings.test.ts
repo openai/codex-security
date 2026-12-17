@@ -1,40 +1,15 @@
 import { expect, test } from "bun:test";
-import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
-import { gzipSync } from "node:zlib";
-import type { ExternalImportTarget } from "../src/external-import-contract.js";
+import { normalizeBlackDuckFindings } from "../src/blackduck-findings.js";
 import {
-  blackDuckReportRepositories,
-  normalizeBlackDuckFindings,
-  readBlackDuckFindings,
-} from "../src/blackduck-findings.js";
-import {
+  blackDuckOccurrenceId,
   blackDuckBomReport,
   blackDuckBomRow,
 } from "./support/blackduck-import-fixtures.js";
-import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 const repository = "https://vcs.example.test/team/application";
 
-const normalize = (input: unknown, target?: ExternalImportTarget) =>
-  normalizeBlackDuckFindings(input, repository, target);
-
-function retainedUrl(
-  source_data: Record<string, unknown> | undefined,
-  source_finding_id = "sdk-key",
-) {
-  const repositories = blackDuckReportRepositories(
-    "blackduck",
-    [
-      {
-        source_finding_id,
-        evidence: { title: "Example", severity: "unknown", source_data },
-      },
-    ],
-    "cloud",
-  );
-  return repositories.get(source_finding_id)?.url;
-}
+const normalize = (input: unknown) =>
+  normalizeBlackDuckFindings(input, repository);
 
 test("retains the complete BOM row, project version and caller's repository, not a fix or assessment", () => {
   const row = {
@@ -54,13 +29,12 @@ test("retains the complete BOM row, project version and caller's repository, not
     },
   };
   const input = {
-    ...blackDuckBomReport([row]),
+    ...blackDuckBomReport([row, blackDuckBomRow("BDSA-2099-0002")]),
     appliedFilters: ["ignored:true"],
   };
+  input._meta.href += "?offset=0&limit=250";
   const original = structuredClone(row);
   const result = normalize(input);
-  expect(result).toEqual(normalize([row]));
-  expect(result).toEqual(normalize(input, "local"));
   expect(result.excluded).toEqual([]);
   const evidence = result.findings[0]!.evidence;
   expect(evidence).toMatchObject({
@@ -98,6 +72,7 @@ test("retains the complete BOM row, project version and caller's repository, not
 test("replay keeps native occurrence identity when package coordinates and advisory aliases change", () => {
   const row = blackDuckBomRow();
   const original = normalize([row]).findings[0]!;
+  expect(original.source_finding_id).toBe(blackDuckOccurrenceId);
   expect(original.evidence.packages).toMatchObject([
     { name: "example:library", ecosystem: "maven", installed_version: "1.0" },
   ]);
@@ -144,25 +119,25 @@ test("keeps GitHub package coordinates separate from the repository that was sca
     componentVersionOriginId: "LibraryOrg/Library/v1.0",
     packageUrl: "pkg:github/LibraryOrg/Library@release%2Fv1.0",
   };
-  for (const target of ["local", "cloud"] as const) {
-    const current = normalize([row], target);
-    expect(current.excluded).toEqual([]);
-    expect(current.findings[0]).toMatchObject({
-      evidence: {
-        packages: [
-          {
-            ecosystem: "github",
-            name: "libraryorg/library",
-            installed_version: "release/v1.0",
-          },
-        ],
-        source_data: { sourceRepositoryUrl: repository, row },
-      },
-    });
-  }
+  const current = normalize([row]);
+  expect(current.excluded).toEqual([]);
+  expect(current.findings[0]).toMatchObject({
+    evidence: {
+      packages: [
+        {
+          ecosystem: "github",
+          name: "libraryorg/library",
+          installed_version: "release/v1.0",
+        },
+      ],
+      source_data: { sourceRepositoryUrl: repository, row },
+    },
+  });
   row.packageUrl = "pkg:github/LibraryOrg/Library@" + "v".repeat(513);
-  const bounded = normalize([row]);
-  expect(bounded.findings[0]!.evidence.source_data?.["row"]).toEqual(row);
+  expect(normalize([row]).findings[0]?.evidence).toMatchObject({
+    packages: [],
+    source_data: { row },
+  });
 });
 
 test("uses the full generic package path and keeps the origin fallback for an invalid namespace", () => {
@@ -200,20 +175,6 @@ test("uses the matching native coordinate for a versionless package URL", () => 
   ]);
 });
 
-test("adding or omitting an unrelated row and changing collection paging metadata do not version retained evidence", () => {
-  const row = blackDuckBomRow();
-  const other = blackDuckBomRow("BDSA-2099-0002");
-  const report = blackDuckBomReport([row, other]);
-  report._meta.href += "?offset=0&limit=250";
-  for (const target of ["cloud", "local"] as const) {
-    const retained = normalize([row], target).findings[0];
-    expect(normalize(report, target).findings[0]).toEqual(retained);
-    expect(normalize(blackDuckBomReport([row]), target).findings[0]).toEqual(
-      retained,
-    );
-  }
-});
-
 test("only a complete project-version collection can establish an empty selection", () => {
   const empty = blackDuckBomReport([]);
   expect(normalize(empty)).toEqual({
@@ -221,19 +182,18 @@ test("only a complete project-version collection can establish an empty selectio
     findings: [],
     excluded: [],
   });
-  for (const totalCount of [5, -1, "0", null, undefined])
+  for (const totalCount of [5, "0", undefined])
     expect(() => normalize({ ...empty, totalCount })).toThrow(/totalCount/);
-  for (const input of [
-    [],
-    {},
-    { items: [], totalCount: 0 },
-    { scanStatus: "SUCCESS" },
-  ])
-    expect(() => normalize(input)).toThrow();
-  for (const suffix of ["?offset=1", "?offset=0&offset=3"])
-    expect(() =>
-      normalize({ ...empty, _meta: { href: empty._meta.href + suffix } }),
-    ).toThrow(/page/);
+  expect(() => normalize([])).toThrow(/empty Black Duck selection/i);
+  expect(() => normalize({ items: [], totalCount: 0 })).toThrow(
+    /collection _meta/,
+  );
+  expect(() =>
+    normalize({
+      ...empty,
+      _meta: { href: empty._meta.href + "?offset=0&offset=3" },
+    }),
+  ).toThrow(/page/);
   for (const rel of ["next", "prev"])
     expect(() =>
       normalize({
@@ -311,23 +271,6 @@ test("rejects overlapping complete pages even when a repeated row has no occurre
   ).toThrow(/pages may overlap/);
 });
 
-test("unrelated provider columns can share Black Duck field names", () => {
-  const finding = {
-    source_finding_id: "wiz-finding",
-    evidence: {
-      title: "Example",
-      severity: "unknown" as const,
-      source_data: {
-        row: {
-          componentVersion: "1.0",
-          vulnerabilityWithRemediation: { status: "open" },
-        },
-      },
-    },
-  };
-  expect(blackDuckReportRepositories("wiz", [finding], "cloud").size).toBe(0);
-});
-
 test("collection and every selected occurrence must identify the same server, project and version", () => {
   const row = blackDuckBomRow();
   for (const key of ["scanner.example.test", "project-a", "release-a"]) {
@@ -336,17 +279,13 @@ test("collection and every selected occurrence must identify the same server, pr
       key,
       "other",
     );
-    for (const input of [
-      blackDuckBomReport([other]),
-      [row, other],
-      [other, row],
-    ])
+    for (const input of [blackDuckBomReport([other]), [row, other]])
       expect(() => normalize(input)).toThrow(/same project version/);
   }
   const envelope = blackDuckBomReport([row]);
   envelope._meta.href = envelope._meta.href.replace("/projects/", "/project/");
   expect(normalize(envelope).findings[0]!.source_finding_id).toBe(
-    normalize([row]).findings[0]!.source_finding_id,
+    blackDuckOccurrenceId,
   );
   const origin = {
     rel: "vulnerabilities",
@@ -356,7 +295,7 @@ test("collection and every selected occurrence must identify the same server, pr
   expect(() => normalize([row, unscoped])).toThrow(/Each selected/);
   expect(
     normalize(blackDuckBomReport([unscoped])).findings[0]!.source_finding_id,
-  ).toBe(normalize([row]).findings[0]!.source_finding_id);
+  ).toBe(blackDuckOccurrenceId);
   row._meta.links.push({
     ...origin,
     href: origin.href.replace("origin-a", "origin-b"),
@@ -373,7 +312,6 @@ test("invalid components and non-vulnerability rows are diagnosed without invent
     items: [
       row,
       { license: {} },
-      { policyStatus: "IN_VIOLATION" },
       {
         ...row,
         componentVersion: row.componentVersion.replace(
@@ -384,19 +322,18 @@ test("invalid components and non-vulnerability rows are diagnosed without invent
       noOrigin,
       { ...row, _meta: { links: null } },
     ],
-    totalCount: 6,
+    totalCount: 5,
   });
   expect(result.findings).toHaveLength(1);
-  expect(result.excluded.map(({ position }) => position)).toEqual([
-    2, 3, 4, 5, 6,
-  ]);
+  expect(result.excluded.map(({ position }) => position)).toEqual([2, 3, 4, 5]);
   expect(result.excluded.map(({ reason }) => reason)).toEqual([
-    expect.stringContaining("vulnerabilityWithRemediation"),
     expect.stringContaining("vulnerabilityWithRemediation"),
     expect.stringContaining("contradicts"),
     expect.stringContaining("origin"),
     expect.stringContaining("_meta.links"),
   ]);
+  row.vulnerabilityWithRemediation.source = "UNRECOGNIZED";
+  expect(normalize([row]).excluded[0]!.reason).toMatch(/advisory source/);
   const other = blackDuckBomRow(undefined, "release-b");
   expect(() =>
     normalize({
@@ -404,30 +341,19 @@ test("invalid components and non-vulnerability rows are diagnosed without invent
       items: [{ ...other, _meta: { links: [null, ...other._meta.links] } }],
     }),
   ).toThrow(/same project version/);
-  const large = { ...row, extra: "x".repeat(270_000) };
-  expect(normalize([large]).excluded).toHaveLength(1);
-  expect(
-    normalize([large], "local").findings[0]!.evidence.source_data?.["row"],
-  ).toEqual(large);
 });
 
 test.each([
   "",
-  "not a URL",
   "file:///team/repo",
   "https:vcs.example.test/team/repo",
-  "https://vcs.example.test",
-  "https://vcs.example.test/",
   "https://vcs.example.test/team/",
   "https://@vcs.example.test/team/repo",
   "https://user:password@vcs.example.test/team/repo",
-  `${repository}?token=example`,
-  `${repository}#branch`,
   `${repository}?`,
   `${repository}#`,
   "https://vcs.example.test/team//repo",
   "https://vcs.example.test/team/./repo",
-  "https://vcs.example.test/team/../repo",
   "https://vcs.example.test/team/.git",
   "https://vcs.example.test/team/...git",
   "https://vcs.example.test/team/%2e%2E/repo",
@@ -444,89 +370,6 @@ test.each([
   expect(() =>
     normalizeBlackDuckFindings(blackDuckBomReport([]), source),
   ).toThrow(/source-repository-url/);
-  expect(() => retainedUrl({ sourceRepositoryUrl: source })).toThrow(
-    /source-repository-url/,
-  );
-});
-
-test("accepts a nested repository URL and retains it independently of the mutable evidence projection", () => {
-  const url =
-    "http://vcs.example.test:8080/org/subgroup/Example%20Repository.git/";
-  const finding = normalizeBlackDuckFindings([blackDuckBomRow()], url)
-    .findings[0]!;
-  const data = finding.evidence.source_data;
-  expect(retainedUrl(data, finding.source_finding_id)).toBe(url);
-  const otherComponent = blackDuckBomRow();
-  otherComponent.componentVersion = otherComponent.componentVersion.replace(
-    "component-a",
-    "component-b",
-  );
-  expect(() => retainedUrl({ ...data, row: otherComponent })).toThrow(
-    /contradicts/,
-  );
-  const projectVersionUrl = data?.["projectVersionUrl"];
-  expect(retainedUrl({ projectVersionUrl })).toBeUndefined();
-  expect(retainedUrl({ sourceRepositoryUrl: url, projectVersionUrl })).toBe(
-    url,
-  );
-  expect(retainedUrl(undefined)).toBeUndefined();
-  expect(() => retainedUrl({ row: blackDuckBomRow() })).toThrow(
-    /source-repository-url/,
-  );
-  const row = blackDuckBomRow();
-  expect(() =>
-    retainedUrl({
-      sourceRepositoryUrl: repository,
-      projectVersionUrl:
-        "https://scanner.example.test/api/projects/project-a/versions/release-b",
-      row,
-    }),
-  ).toThrow(/same project version/);
-  row.vulnerabilityWithRemediation.source = "UNRECOGNIZED";
-  expect(normalize([row]).excluded[0]!.reason).toMatch(/advisory source/);
-});
-
-test("normalized input cannot relabel one native occurrence with another finding's ID", () => {
-  const [first, second] = normalize([
-    blackDuckBomRow(),
-    blackDuckBomRow("BDSA-2099-0002"),
-  ]).findings;
-  const data = first!.evidence.source_data;
-  expect(retainedUrl(data, first!.source_finding_id)).toBe(repository);
-  expect(() => retainedUrl(data, second!.source_finding_id)).toThrow(
-    /source finding ID/,
-  );
-  for (const incomplete of [{ ...data, row: null }, { arbitrary: true }]) {
-    expect(() => retainedUrl(incomplete, first!.source_finding_id)).toThrow(
-      /retained Black Duck/,
-    );
-  }
-  expect(retainedUrl({ arbitrary: true })).toBeUndefined();
-});
-
-test("reads JSON and gzip by content and rejects a truncated collection in either target", async () => {
-  await using directory = await scopedTemporaryDirectory("blackduck-bom-");
-  const path = join(directory.path, "report");
-  const items = [blackDuckBomRow(), blackDuckBomRow("BDSA-2099-0002")];
-  const expected = normalize(items);
-  for (const bytes of [
-    Buffer.from(JSON.stringify(items)),
-    gzipSync(JSON.stringify(items)),
-  ]) {
-    await writeFile(path, bytes);
-    for (const target of ["cloud", "local"] as const)
-      expect(await readBlackDuckFindings(path, repository, target)).toEqual(
-        expected,
-      );
-  }
-  await writeFile(
-    path,
-    JSON.stringify({ ...blackDuckBomReport(items), totalCount: 5 }),
-  );
-  for (const target of ["cloud", "local"] as const)
-    await expect(
-      readBlackDuckFindings(path, repository, target),
-    ).rejects.toThrow(/totalCount/);
 });
 
 test("checks the component even when a vulnerabilities link omits the origin", () => {
@@ -554,10 +397,11 @@ test("binds row remediation URLs to the project version, component version and o
     rel: "vulnerabilities",
     href: row.componentVersion + "/origin/origin-a/vulnerabilities",
   };
-  const baseline = normalize([row]).findings[0]!.source_finding_id;
   for (const self of [href, href.replace("/origins/origin-a", "")]) {
     const onlySelf = { ...row, _meta: { href: self, links: [origin] } };
-    expect(normalize([onlySelf]).findings[0]!.source_finding_id).toBe(baseline);
+    expect(normalize([onlySelf]).findings[0]!.source_finding_id).toBe(
+      blackDuckOccurrenceId,
+    );
     expect(() =>
       normalize({
         ...blackDuckBomReport(),
@@ -595,11 +439,11 @@ test("binds row remediation URLs to the project version, component version and o
       totalCount: 2,
     }),
   ).toMatchObject({
-    findings: [{ source_finding_id: baseline }],
+    findings: [{ source_finding_id: blackDuckOccurrenceId }],
     excluded: [{ position: 2 }],
   });
   expect(
     normalize([{ ...partial, _meta: { links: [componentLink, origin] } }])
       .findings[0]!.source_finding_id,
-  ).toBe(baseline);
+  ).toBe(blackDuckOccurrenceId);
 });

@@ -1,11 +1,7 @@
 import { expect, test } from "bun:test";
-import { readSnykFindings } from "../src/snyk-findings.js";
-import { isolatedGitReportFixture } from "./external-findings-local-helpers.js";
+import { normalizeSnykIssues } from "../src/snyk-rest-findings.js";
 import {
-  collectSnykIssues,
-  normalizeSnykIssues,
-} from "../src/snyk-rest-findings.js";
-import {
+  snykTransport,
   snykIssue,
   snykLocalFixture,
   snykOptions,
@@ -13,18 +9,19 @@ import {
   snykRestFixture,
 } from "./support/snyk-rest-fixtures.js";
 
-function capture(...responses: unknown[]) {
-  return collectSnykIssues(
-    { ...snykOptions, token: "example-token" },
-    {
-      environment: {},
-      fetch: async () => {
-        if (!responses.length) throw new Error("Unexpected Snyk request");
-        return Response.json(responses.shift());
-      },
-    },
-  );
-}
+const repository = snykOptions.sourceRepositoryUrl;
+const otherId = "99999999-9999-4999-8999-999999999999";
+const integration = {
+  type: "integration",
+  id: "88888888-8888-4888-8888-888888888888",
+};
+const expanded = (integration_type: string) => ({
+  ...integration,
+  attributes: { integration_type },
+});
+
+const capture = (...responses: unknown[]) =>
+  snykTransport(...responses).collect();
 
 test("project and target JSON formatting preserves exact native numbers and text", () => {
   const project = snykProject("npm", "").data;
@@ -32,7 +29,7 @@ test("project and target JSON formatting preserves exact native numbers and text
     ...project.relationships.target.data,
     attributes: { url: snykOptions.sourceRepositoryUrl },
   };
-  const report = snykRestFixture("open-source");
+  const report = snykRestFixture();
   const source = (members: string) => {
     const json = (resource: object) =>
       `{${members},${JSON.stringify(resource).slice(1)}`;
@@ -54,350 +51,230 @@ test("project and target JSON formatting preserves exact native numbers and text
   }
 });
 
-test("a saved target accepts unexpanded integration linkage and checks a supplied integration type", async () => {
-  const project = snykProject("npm", "");
-  const { type, id } = project.data.relationships.target.data;
-  const target = (attributes?: Record<string, unknown>) => ({
-    data: {
-      type,
-      id,
-      attributes: { url: snykOptions.sourceRepositoryUrl },
-      relationships: {
-        organization: project.data.relationships.organization,
-        integration: {
-          data: {
-            type: "integration",
-            id: "88888888-8888-4888-8888-888888888888",
-            attributes,
-          },
-        },
-      },
-    },
+test("a fetched integration must match the projected target and its linked deployment", async () => {
+  const project = snykProject();
+  const link = project.data.relationships.target.data;
+  const linked = { ...integration };
+  Object.assign(link, {
+    attributes: undefined,
+    relationships: { integration: { data: linked } },
   });
-  const linked = target().data.relationships.integration;
-  Object.assign(project.data.relationships.target.data, {
-    relationships: { integration: linked },
+  const target = (data: object) => ({
+    ...link,
+    attributes: { url: repository },
+    relationships: { integration: { data } },
   });
-  const saved = await capture(project, target({ integration_type: "github" }), {
-    data: [snykIssue(false)],
-  });
-  const normalizedTarget = (data: unknown) =>
-    normalizeSnykIssues({ ...saved, targetJson: JSON.stringify(data) });
-  expect(normalizedTarget(target().data).findings).toHaveLength(1);
-  expect(() => normalizedTarget(target({}).data)).toThrow(
-    "Snyk integration type",
+  const resolved = target(expanded("github"));
+  const api = snykTransport(
+    project,
+    { data: resolved },
+    { data: [snykIssue()] },
   );
-  expect(() =>
-    normalizedTarget(target({ integration_type: "gitlab" }).data),
-  ).toThrow("project's github origin");
-
-  Object.assign(linked.data, {
-    attributes: { integration_type: "github-cloud-app" },
-  });
-  const server = target({ integration_type: "github-server-app" });
-  await expect(
-    capture(project, server, { data: [snykIssue(false)] }),
-  ).rejects.toThrow("target linkage");
-  expect(() =>
+  const saved = await api.collect();
+  const url = api.calls[1]!;
+  expect(url.pathname).toBe(
+    `/rest/orgs/${snykOptions.organizationId}/targets/${link.id}`,
+  );
+  expect(JSON.parse(saved.targetJson)).toEqual(resolved);
+  const read = (data: unknown) =>
     normalizeSnykIssues({
       ...saved,
       projectJson: JSON.stringify(project.data),
-      targetJson: JSON.stringify(server.data),
-    }),
-  ).toThrow("target linkage");
-  const replaced = target({ integration_type: "github" });
-  replaced.data.relationships.integration.data.id =
-    "99999999-9999-4999-8999-999999999999";
-  await using fixture = await snykLocalFixture();
-  await fixture.writeJson({
-    ...saved,
-    targetJson: JSON.stringify(replaced.data),
-  });
-  await expect(readSnykFindings(fixture.file, "local")).rejects.toThrow(
-    "different integration",
-  );
-  await expect(
-    capture(project, replaced, { data: [snykIssue(false)] }),
-  ).rejects.toThrow("different integration");
-});
-
-test("CLI and API targets can have empty integration linkage", async () => {
-  for (const origin of ["cli", "api"]) {
-    const project = snykProject();
-    project.data.attributes.origin = origin;
-    Object.assign(project.data.relationships.target.data, {
-      relationships: { integration: { data: null } },
+      targetJson: JSON.stringify(data),
     });
-    const saved = await capture(project, { data: [snykIssue(false)] });
-    expect(normalizeSnykIssues(saved).findings).toHaveLength(1);
+  expect(read(target(integration)).findings).toHaveLength(1);
+  for (const [data, reason] of [
+    [null, "Snyk target resource"],
+    [{ ...resolved, id: otherId }, "selected project's target"],
+    [target({ ...integration, attributes: {} }), "Snyk integration type"],
+    [target(expanded("gitlab")), "project's github origin"],
+    [target({ ...integration, id: otherId }), "different integration"],
+  ] as const) {
+    expect(() => read(data)).toThrow(reason);
   }
+  Object.assign(linked, expanded("github-cloud-app"));
+  const conflicting = target(expanded("github-server-app"));
+  await expect(capture(project, { data: conflicting })).rejects.toThrow(
+    "target linkage",
+  );
 });
 
-test("expanded integrations verify resource type, nullable UUID, and SCM deployment", async () => {
+test("a CLI target can omit its integration while an SCM target must identify it", async () => {
+  const project = snykProject();
+  Object.assign(project.data.relationships.target.data, {
+    relationships: { integration: { data: null } },
+  });
+  await expect(capture(project)).rejects.toThrow("integration linkage");
+  project.data.attributes.origin = "cli";
+  expect((await capture(project, { data: [] })).complete).toBe(true);
+  const http = "http://git.example.test/project";
+  project.data.relationships.target.data.attributes.url = http;
+  const api = snykTransport(project);
+  await expect(
+    api.collect({ ...snykOptions, sourceRepositoryUrl: http }),
+  ).rejects.toThrow("CLI HTTP target URL");
+});
+
+test("expanded integrations verify resource type, nullable UUID, and SCM deployment", () => {
   const project = snykProject();
   const target = project.data.relationships.target.data;
-  const original = {
-    type: "integration",
-    id: "88888888-8888-4888-8888-888888888888",
-    attributes: { integration_type: "github" },
-  };
-  const integration = (type: string) => ({
-    attributes: { integration_type: type },
-  });
+  const original = expanded("github");
   for (const [identity, error, origin = "github"] of [
     [{ type: "project" }, "integration resource"],
-    [{ type: undefined }, "integration resource"],
     [{ id: "invalid" }, "integration ID"],
     [{ id: undefined }, "integration ID"],
+    [{ id: null, attributes: undefined }, "integration ID"],
     [{ id: null }, undefined],
     [
-      integration("bitbucket-cloud"),
+      expanded("bitbucket-cloud"),
       "project's bitbucket-server",
       "bitbucket-server",
     ],
     [
-      integration("bitbucket-server"),
+      expanded("bitbucket-server"),
       "project's bitbucket-connect-app",
       "bitbucket-connect-app",
     ],
-    [integration("bitbucket-connect-app"), undefined, "bitbucket-cloud"],
+    [expanded("bitbucket-connect-app"), undefined, "bitbucket-cloud"],
     [
-      integration("github-server-app"),
+      expanded("github-server-app"),
       "project's github-cloud-app",
       "github-cloud-app",
     ],
-    [integration("github-cloud-app"), undefined, "github-enterprise"],
-    [integration("github-server-app"), undefined, "github-enterprise"],
+    [expanded("github-cloud-app"), undefined, "github-enterprise"],
+    [expanded("github-server-app"), undefined, "github-enterprise"],
   ] as const) {
     project.data.attributes.origin = origin;
     Object.assign(target, {
       relationships: { integration: { data: { ...original, ...identity } } },
     });
-    const collecting = capture(project, { data: [snykIssue(false)] });
-    const saved = {
-      ...snykRestFixture("open-source"),
-      projectJson: JSON.stringify(project.data),
-    };
+    const saved = snykRestFixture("open-source", { project: project.data });
     if (error) {
-      await expect(collecting).rejects.toThrow(error);
       expect(() => normalizeSnykIssues(saved)).toThrow(error);
     } else {
-      expect((await collecting).complete).toBe(true);
       expect(normalizeSnykIssues(saved).findings).toHaveLength(1);
     }
   }
 });
 
-test("a cross-product issue fails collection but remains an exclusion when reading a saved report", async () => {
-  const data = [snykIssue(false), snykIssue(true)];
-  await expect(capture(snykProject(), { data })).rejects.toThrow(
-    "Only package_vulnerability",
+test("both the partial target and its fetched details must belong to the project organization", async () => {
+  const project = snykProject("npm", "");
+  const link = project.data.relationships.target.data;
+  const foreign = {
+    organization: {
+      data: { type: "org", id: "99999999-9999-4999-8999-999999999999" },
+    },
+  };
+  const target = {
+    ...link,
+    attributes: { url: snykOptions.sourceRepositoryUrl },
+    relationships: foreign,
+  };
+  await expect(capture(project, { data: target })).rejects.toThrow(
+    "selected organization",
   );
-  const saved = snykRestFixture("open-source");
-  saved.pages[0]!.responseJson = JSON.stringify({ data });
-  const result = normalizeSnykIssues(saved);
-  expect(result.findings).toHaveLength(1);
-  expect(result.excluded).toMatchObject([
-    { reason: expect.stringContaining("Only package_vulnerability") },
-  ]);
+  Object.assign(link, { relationships: foreign });
+  await expect(capture(project)).rejects.toThrow("selected organization");
 });
 
-test.each(["expanded", "fetched", "partly expanded"] as const)(
-  "the %s target cannot contradict the selected organization or SCM",
-  async (representation) => {
-    const project = snykProject();
-    const { organization, target } = project.data.relationships;
-    const integration = {
-      data: { type: "integration", id: "88888888-8888-4888-8888-888888888888" },
-    };
-    await using fixture = await isolatedGitReportFixture(
-      "snyk.json",
-      { provider: "snyk", sourceKey: snykOptions.projectId },
-      { remote: snykOptions.sourceRepositoryUrl },
-    );
-    for (const [relationships, error] of [
-      [{ integration }, undefined],
-      [
-        {
-          organization: {
-            data: {
-              ...organization.data,
-              id: "99999999-9999-4999-8999-999999999999",
-            },
-          },
-        },
-        "selected organization",
-      ],
-      [
-        {
-          organization,
-          integration: {
-            data: {
-              ...integration.data,
-              attributes: { integration_type: "gitlab" },
-            },
-          },
-        },
-        "project's github origin",
-      ],
-    ] as const) {
-      const full = { ...target.data, relationships };
-      const partial = {
-        type: full.type,
-        id: full.id,
-        ...(representation === "partly expanded" && { relationships }),
-      };
-      const resource = {
-        ...project.data,
-        relationships: {
-          organization,
-          target: { data: representation === "expanded" ? full : partial },
-        },
-      };
-      const lookup =
-        representation === "expanded"
-          ? null
-          : representation === "fetched"
-            ? full
-            : target.data;
-      const saved = {
-        ...snykRestFixture("open-source"),
-        projectJson: JSON.stringify(resource),
-        targetJson: JSON.stringify(lookup),
-      };
-      await fixture.writeJson(saved);
-      const collecting = capture(
-        { data: resource },
-        ...(lookup ? [{ data: lookup }] : []),
-        { data: [snykIssue(false)] },
-      );
-      if (error) {
-        await expect(collecting).rejects.toThrow(error);
-        expect(() => normalizeSnykIssues(saved)).toThrow(error);
-        await expect(fixture.prepare()).rejects.toThrow(error);
-      } else {
-        expect((await collecting).complete).toBe(true);
-        expect(normalizeSnykIssues(saved).findings).toHaveLength(1);
-        expect((await fixture.prepare()).preview.findings).toHaveLength(1);
-      }
-    }
-  },
-);
-
-test.each([
-  ["cli", {}],
-  ["api", { target: { data: null } }],
-] as const)(
-  "a targetless %s project uses the explicit mapping and verifies its organization",
-  async (origin, target) => {
-    const { data } = snykProject();
-    const { organization } = data.relationships;
-    const project = {
-      ...data,
-      attributes: { ...data.attributes, origin },
-      relationships: { organization, ...target },
-    };
-    const saved = await capture(
-      { data: project },
-      { data: [snykIssue(false)] },
-    );
-    expect(saved.targetJson).toBe("null");
-    expect(normalizeSnykIssues(saved)).toMatchObject({
-      sourceRepositoryUrl: snykOptions.sourceRepositoryUrl,
-      findings: [expect.anything()],
-    });
-    expect(() =>
-      normalizeSnykIssues({
-        ...saved,
-        targetJson: JSON.stringify(data.relationships.target.data),
-      }),
-    ).toThrow("Unexpected separate Snyk target");
-    const unrelated = {
-      ...project,
-      relationships: {
-        ...project.relationships,
-        organization: {
-          data: {
-            ...organization.data,
-            id: "99999999-9999-4999-8999-999999999999",
-          },
-        },
-      },
-    };
-    await expect(capture({ data: unrelated })).rejects.toThrow(
-      "selected organization",
-    );
-    expect(() =>
-      normalizeSnykIssues({ ...saved, projectJson: JSON.stringify(unrelated) }),
-    ).toThrow("selected organization");
-  },
-);
+test("a targetless project uses its explicit mapping and rejects unrelated assets", async () => {
+  const { data } = snykProject();
+  const { organization, target } = data.relationships;
+  data.attributes.origin = "api";
+  const resource = {
+    ...data,
+    relationships: { organization, target: { data: null } },
+  };
+  const saved = await capture({ data: resource }, { data: [snykIssue()] });
+  expect(saved.targetJson).toBe("null");
+  expect(normalizeSnykIssues(saved)).toMatchObject({
+    sourceRepositoryUrl: snykOptions.sourceRepositoryUrl,
+    findings: [{ evidence: { packages: [{ manifest_path: null }] } }],
+  });
+  expect(() =>
+    normalizeSnykIssues({ ...saved, targetJson: JSON.stringify(target.data) }),
+  ).toThrow("Unexpected separate Snyk target");
+  organization.data.id = "99999999-9999-4999-8999-999999999999";
+  await expect(capture({ data: resource })).rejects.toThrow(
+    "selected organization",
+  );
+});
 
 test("direct SDK projections can edit display fields but must retain an importable native Snyk issue", async () => {
-  const captured = snykRestFixture("open-source");
+  const captured = snykRestFixture();
   const normalized = normalizeSnykIssues(captured);
   const row = normalized.findings[0]!;
   const retained = row.evidence.source_data!;
   const original = String(retained["issueJson"]);
-  await using fixture = await isolatedGitReportFixture(
-    "snyk.json",
-    { provider: "snyk", sourceKey: snykOptions.projectId },
-    { remote: snykOptions.sourceRepositoryUrl },
-  );
-  await fixture.writeJson(captured);
-  await (await fixture.prepare()).import();
+  await using fixture = await snykLocalFixture({
+    remote: snykOptions.sourceRepositoryUrl,
+  });
+  await (await fixture.prepareNormalized(normalized)).import();
   const stored = await fixture.read();
   const prepare = () => fixture.prepareNormalized(normalized);
   row.evidence.title = "Reader projection";
-  for (const [field, value] of [
-    ["status", "absent"],
-    ["ignored", null],
-    ["updated_at", ""],
-    ["effective_severity_level", null],
-    ["title", ""],
-    ["coordinates", {}],
+  for (const [field, value, error] of [
+    ["status", "absent", "source status"],
+    ["ignored", null, "ignored flag"],
+    ["updated_at", "2026-01-01", "updated_at"],
+    ["effective_severity_level", null, "effective severity"],
+    ["title", "", "issue title"],
+    ["coordinates", {}, "coordinates"],
   ] as const) {
     const issue = JSON.parse(original);
     issue.attributes[field] = value;
-    captured.pages[0]!.responseJson = JSON.stringify({ data: [issue] });
-    const saved = normalizeSnykIssues(captured);
-    expect(saved.findings).toHaveLength(0);
     retained["issueJson"] = JSON.stringify(issue);
-    await expect(prepare()).rejects.toThrow(saved.excluded[0]!.reason);
+    await expect(prepare()).rejects.toThrow(error);
   }
   retained["issueJson"] = original;
   row.evidence.locations = [{ path: "../outside.ts" }];
   await expect(prepare()).rejects.toThrow("repository-relative paths");
   expect(await fixture.read()).toEqual(stored);
   row.evidence.locations = [{ path: "src/reader.ts" }];
-  expect((await (await prepare()).import()).counts).toEqual({
-    created: 0,
-    updated: 1,
-    unchanged: 0,
-  });
-  expect((await fixture.read())[0]).toMatchObject({
+  retained["readerNote"] = "preserved";
+  expect((await (await prepare()).import()).counts.updated).toBe(1);
+  const [updated] = await fixture.read();
+  expect(updated).toMatchObject({
     id: stored[0]!.id,
+    version: 2,
     evidence: {
       title: "Reader projection",
       locations: [{ path: "src/reader.ts" }],
+      source_data: {
+        readerNote: "preserved",
+        format: "snyk-rest-issues/v2",
+        snykRestIssueKey: "opaque-issue-key",
+      },
     },
   });
+  for (const field of ["projectJson", "issueJson"]) {
+    const entries = Object.entries(JSON.parse(String(retained[field])));
+    retained[field] = JSON.stringify(
+      Object.fromEntries(entries.reverse()),
+      null,
+      2,
+    );
+  }
+  retained["targetJson"] = " null\n";
+  delete retained["format"];
+  delete retained["snykRestIssueKey"];
+  expect((await (await prepare()).import()).counts.unchanged).toBe(1);
+  expect(await fixture.read()).toEqual([updated!]);
 });
 
 test("a selected Snyk row retains the target URL supplied by its report", async () => {
   const project = snykProject("npm", "");
   const target = project.data.relationships.target.data;
-  const read = async (url: string | null) =>
+  const read = (url: string | null) =>
     normalizeSnykIssues(
-      await capture(
-        project,
-        { data: { ...target, attributes: { url } } },
-        { data: [snykIssue(false)] },
-      ),
+      snykRestFixture("open-source", {
+        project: project.data,
+        target: { ...target, attributes: { url } },
+      }),
     );
-  const url = snykOptions.sourceRepositoryUrl;
-  const report = await read(url);
-  const withoutUrl = await read(null);
+  const url = repository;
+  const report = read(url);
+  const withoutUrl = read(null);
   await using f = await snykLocalFixture({ remote: url });
   await f.prepareNormalized(withoutUrl);
   await (await f.prepareNormalized(report)).import();

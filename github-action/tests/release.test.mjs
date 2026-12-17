@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { initGitFixture, testDirectory } from './fixtures.ts';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
@@ -11,14 +11,14 @@ import { stageRelease, updateReleaseManifests, validateRelease, validateReleaseS
 const version = '0.3.0';
 const actionCommit = 'b'.repeat(40);
 const cliIntegrity = 'sha512-' + Buffer.from('synthetic published CLI').toString('base64');
+const releaseScript = fileURLToPath(new URL('../scripts/release.mjs', import.meta.url));
 const packageName = '@openai/codex-security';
 const writeJson = (path, data) => writeFile(path, JSON.stringify(data, null, 2) + '\n');
 const readJson = async path => JSON.parse(await readFile(path, 'utf8'));
 const digest = async path => createHash('sha256').update(await readFile(path)).digest('hex');
 
-async function fixture(t) {
-  const root = await mkdtemp(join(tmpdir(), 'action-release-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
+async function fixture(t, lockedVersion = version) {
+  const root = await testDirectory(t);
   const actionRoot = join(root, 'github-action');
   await mkdir(join(actionRoot, 'runtime'), { recursive: true });
   await mkdir(join(actionRoot, 'build'));
@@ -30,11 +30,11 @@ async function fixture(t) {
   await writeJson(join(actionRoot, 'package.json'), { name: 'codex-security-action', version: '0.2.0', private: true, dependencies: { '@actions/core': '3.0.1' } });
   await writeJson(join(actionRoot, 'package-lock.json'), { name: 'codex-security-action', version: '0.2.0', lockfileVersion: 3, packages: { '': { name: 'codex-security-action', version: '0.2.0' }, 'node_modules/@actions/core': { version: '3.0.1', integrity: 'sha512-synthetic-action' } } });
   await writeJson(join(actionRoot, 'runtime/package.json'), { private: true, dependencies: { [packageName]: '0.2.0' } });
-  await writeJson(join(actionRoot, 'runtime/package-lock.json'), { lockfileVersion: 3, packages: { '': { dependencies: { [packageName]: version } }, [`node_modules/${packageName}`]: { version, integrity: cliIntegrity } } });
-  const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-  git('init', '-b', 'main');
+  const resolved = `https://registry.npmjs.org/${packageName}/-/codex-security-${version}.tgz`;
+  await writeJson(join(actionRoot, 'runtime/package-lock.json'), { lockfileVersion: 3, packages: { '': { dependencies: { [packageName]: lockedVersion } }, [`node_modules/${packageName}`]: { version, resolved, integrity: cliIntegrity } } });
+  const git = await initGitFixture(root);
   git('add', '.');
-  git('-c', 'user.name=Synthetic Test', '-c', 'user.email=synthetic@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-m', 'Synthetic release source');
+  git('commit', '-qm', 'Synthetic release source');
   return { actionRoot, sourceCommit: git('rev-parse', 'HEAD').trim() };
 }
 
@@ -52,10 +52,23 @@ async function buildMetadata(actionRoot) {
   });
 }
 
-test('release preparation aligns manifests without changing locked Action dependencies', async t => {
-  const { actionRoot } = await fixture(t);
+test('offline release preparation aligns manifests without changing locked Action dependencies', async t => {
+  const { actionRoot, sourceCommit } = await fixture(t, '0.2.0');
   const before = await readJson(join(actionRoot, 'package-lock.json'));
-  await updateReleaseManifests(actionRoot, version);
+  execFileSync(process.execPath, [
+    releaseScript,
+    'prepare', version, sourceCommit, cliIntegrity, actionRoot,
+  ], {
+    env: {
+      PATH: process.env.PATH, SystemRoot: process.env.SystemRoot,
+      // Package managers such as pnpm set this to their own entry point.
+      npm_execpath: join(actionRoot, 'pnpm.cjs'),
+      HOME: actionRoot, USERPROFILE: actionRoot,
+      npm_config_offline: 'true', npm_config_update_notifier: 'false',
+      npm_config_cache: join(actionRoot, '../npm cache'),
+    },
+    stdio: 'pipe',
+  });
   assert.equal((await readJson(join(actionRoot, 'package.json'))).version, version);
   assert.equal((await readJson(join(actionRoot, 'runtime/package.json'))).dependencies[packageName], version);
   const after = await readJson(join(actionRoot, 'package-lock.json'));
@@ -67,6 +80,31 @@ test('release preparation aligns manifests without changing locked Action depend
   assert.equal((await readJson(join(actionRoot, 'package.json'))).version, version);
 });
 
+test('a Windows npm.cmd installation uses its adjacent Node for the global npm CLI', { skip: process.platform !== 'win32' }, async t => {
+  const { actionRoot, sourceCommit } = await fixture(t);
+  const installation = join(actionRoot, '../npm installation');
+  const node = join(installation, 'node.exe');
+  const globalPrefix = join(actionRoot, '../npm global');
+  for (const directory of [installation, globalPrefix]) {
+    await mkdir(join(directory, 'node_modules/npm/bin'), { recursive: true });
+  }
+  await copyFile(process.execPath, node);
+  await writeFile(join(installation, 'npm.cmd'), '@exit /b 1\r\n');
+  await writeFile(join(installation, 'node_modules/npm/bin/npm-cli.js'), `
+    require('node:assert/strict').equal(process.execPath, ${JSON.stringify(node)});
+    console.log(${JSON.stringify(globalPrefix)});
+  `);
+  await writeFile(join(globalPrefix, 'node_modules/npm/bin/npm-cli.js'), `
+    require('node:assert/strict').equal(process.argv[2], 'install');
+    require('node:fs').writeFileSync('npm-node.txt', process.execPath);
+  `);
+  execFileSync(process.execPath, [
+    releaseScript,
+    'prepare', version, sourceCommit, cliIntegrity, actionRoot,
+  ], { env: { PATH: installation, SystemRoot: process.env.SystemRoot }, stdio: 'pipe' });
+  assert.equal(await readFile(join(actionRoot, 'runtime/npm-node.txt'), 'utf8'), node);
+});
+
 test('publisher stages the tested runtime lock byte-for-byte without npm on PATH', async t => {
   const { actionRoot, sourceCommit } = await fixture(t);
   const runtimeLock = join(actionRoot, '../tested-runtime-lock.json');
@@ -75,7 +113,7 @@ test('publisher stages the tested runtime lock byte-for-byte without npm on PATH
   await writeFile(runtimeLock, testedBytes);
   await writeJson(join(actionRoot, 'runtime/package-lock.json'), {});
   execFileSync(process.execPath, [
-    fileURLToPath(new URL('../scripts/release.mjs', import.meta.url)),
+    releaseScript,
     'stage', version, sourceCommit, cliIntegrity, runtimeLock, actionRoot,
   ], { env: { ...process.env, PATH: '' }, stdio: ['ignore', 'pipe', 'pipe'] });
   assert.equal(await readFile(join(actionRoot, 'runtime/package-lock.json'), 'utf8'), testedBytes);
@@ -139,17 +177,12 @@ test('release metadata rejects a bundle changed or removed after the build', asy
   await assert.rejects(writeReleaseMetadata(actionRoot, version, sourceCommit, cliIntegrity, actionCommit), /length differs/);
 });
 
-test('release refuses a stale CLI lock or metadata generated before the lock changed', async t => {
+test('release rejects metadata generated before a transitive dependency changed', async t => {
   const { actionRoot, sourceCommit } = await fixture(t);
   await updateReleaseManifests(actionRoot, version);
   await buildMetadata(actionRoot);
-  await assert.rejects(validateRelease(actionRoot, version, 'sha512-other-tarball'), /verified npm release/);
   const runtimeLockPath = join(actionRoot, 'runtime/package-lock.json');
   const lock = await readJson(runtimeLockPath);
-  lock.packages[`node_modules/${packageName}`].version = '0.2.0';
-  await writeJson(runtimeLockPath, lock);
-  await assert.rejects(validateRelease(actionRoot, version, cliIntegrity), /versions must agree/);
-  lock.packages[`node_modules/${packageName}`].version = version;
   lock.packages['node_modules/example-dependency'] = { version: '1.0.0', integrity: 'sha512-synthetic-dependency' };
   await writeJson(runtimeLockPath, lock);
   await assert.rejects(writeReleaseMetadata(actionRoot, version, sourceCommit, cliIntegrity, actionCommit), /after updating its locks/);

@@ -16,7 +16,6 @@ import { draftFixture } from "./scan-draft-recovery-fixture.ts";
 import { finding, workerDraft } from "./scan-draft-fixture.ts";
 
 const { startDeepScanEngine } = await importSource("src/deep-scan/engine.ts", {
-  loader: { ".md": "text" },
   define: {
     "import.meta.url": JSON.stringify(
       new URL("../src/deep-scan/engine.ts", import.meta.url).href,
@@ -36,20 +35,28 @@ test("Deep engine preserves stopped results for an option-shaped thread ID", asy
   registry.start = (options: CoordinatorOptions) =>
     start({ ...options, executor, checkFreshTarget: async () => {} });
   const calls: string[][] = [];
-  const { coordinator } = await startDeepScanEngine({
+  const runWorkbench = async (args: string[]) => {
+    calls.push(args);
+    return {};
+  };
+  const { WorkbenchDeepScanStore } = await importSource(
+    "src/deep-scan/store.ts",
+  );
+  const persistence = new WorkbenchDeepScanStore(runWorkbench);
+  Object.assign(store, {
+    preserveResults: persistence.preserveResults.bind(persistence),
+  });
+  const { coordinator, joined } = await startDeepScanEngine({
     run: store.run,
     store,
     registry,
     pluginRoot: fixture.pluginRoot,
-    pythonCommand: "fixture-python",
     parentSandbox: { filesystemDenies: [] },
     threadId: "--fixture-owner",
     handoffClaimToken,
-    runWorkbench: async (args: string[]) => {
-      calls.push(args);
-      return {};
-    },
+    runWorkbench,
   });
+  assert.equal(joined, false);
   await executor.discoveryStarted.promise;
   store.run.status = "canceled";
   coordinator.cancel("fixture canceled");
@@ -104,20 +111,20 @@ test("Deep engine publishes an accepted historical scan without another model tu
     mergeState: "buffered" as const,
   };
   store.workers.set(worker.id, worker);
-  run.persistedWorkers = [worker];
+  run.workers = [worker];
   run.dispatchedCount = 1;
   const staged: { draft: string; checkpoint: string }[] = [];
   const context = draftFixture(run.scanDir, "deep").context;
-  const { coordinator } = await startDeepScanEngine({
+  const { coordinator, joined } = await startDeepScanEngine({
     run,
     store,
     registry,
     pluginRoot: fixture.pluginRoot,
-    pythonCommand: "fixture-python",
     parentSandbox: { filesystemDenies: [] },
     threadId: "fixture-owner",
     runWorkbench: async (args: string[]) => {
-      if (args[0] === "get-scan")
+      if (args[0] === "get-scan") {
+        assert.deepEqual(args, ["get-scan", "--scan-id", run.scanId]);
         return {
           scan: {
             scanId: run.scanId,
@@ -125,11 +132,12 @@ test("Deep engine publishes an accepted historical scan without another model tu
             targetPath: run.targetPath,
             scope: ".",
             mode: "deep",
-            status: "running",
+            progress: { status: "running" },
             contract: context.targetContract,
             targetRevision: context.targetRevision,
           },
         };
+      }
       if (args[0] === "preserve-scan-results") return {};
       assert.equal(args[0], "write-scan-draft");
       staged.push({
@@ -142,6 +150,7 @@ test("Deep engine publishes an accepted historical scan without another model tu
       return {};
     },
   });
+  assert.equal(joined, false);
   const terminal = await coordinator.wait(undefined, 30_000);
   assert.equal(terminal?.status, "succeeded", terminal?.error);
   assert.equal(staged.length, 1);

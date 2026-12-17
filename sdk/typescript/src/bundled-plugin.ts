@@ -1,13 +1,16 @@
 import { lstat, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import type { ContractHelpers } from "./contract-helpers.js";
+import type { InvestigationHelpers } from "./validation/investigation-session.js";
 import { PluginBootstrapError } from "./errors.js";
 
 export function bundledPluginCandidates(moduleUrl: string): string[] {
   // The MCP build replaces import.meta.url with the loader's __filename.
   if (isAbsolute(moduleUrl)) {
     const directory = dirname(moduleUrl);
-    return basename(moduleUrl) === "server.mjs" && basename(directory) === "mcp"
+    return ["server.mjs", "helpers.mjs"].includes(basename(moduleUrl)) &&
+      basename(directory) === "mcp"
       ? [dirname(directory)]
       : [];
   }
@@ -34,4 +37,12 @@ export async function bundledPluginRoot(): Promise<string> {
   throw new PluginBootstrapError(
     "The bundled Codex Security plugin is missing.",
   );
+}
+
+export async function contractHelper(): Promise<
+  ContractHelpers & InvestigationHelpers
+> {
+  const root = await bundledPluginRoot();
+  return (await import(pathToFileURL(join(root, "mcp/helpers.mjs")).href))
+    .default;
 }

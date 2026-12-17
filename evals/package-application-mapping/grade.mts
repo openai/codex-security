@@ -1,4 +1,4 @@
-import { isRecord } from "../../sdk/typescript/src/record.ts";
+import { asRecord, isRecord } from "../../sdk/typescript/src/record.ts";
 import { catalogServer, catalogTool, type MappingCase } from "./cases.mts";
 
 const catalogCitation = `${catalogServer}/${catalogTool}`;
@@ -134,37 +134,40 @@ export function gradeMapping(c: MappingCase, snapshots: readonly unknown[]) {
   return { pass: errors.length === 0, errors, applications };
 }
 
+function repositoryAnalysis(report: unknown) {
+  if (!isRecord(report) || report.status !== "complete") return;
+  const issues = report.vulnerabilities;
+  if (!Array.isArray(issues) || issues.length !== 1) return;
+  const issue = asRecord(issues[0]);
+  if (issue?.status !== "complete" || !Array.isArray(issue.analyses)) return;
+  const active = issue.analyses.filter(
+    (a) => asRecord(a)?.status !== "skipped",
+  );
+  if (active.length !== 1) return;
+  const analysis = asRecord(active[0]);
+  if (analysis?.analyzer === "repository" && analysis.status === "complete")
+    return analysis;
+}
+
 // Only host-captured graph replies establish the identity and scope of an
 // application. The investigator's generated reasoning is not a graph record.
-export function graphReplies(report: unknown): unknown[] {
-  if (
-    !isRecord(report) ||
-    !Array.isArray(report.checks) ||
-    report.checks.length !== 1
-  )
-    return [];
-  const check = report.checks[0];
-  if (
-    !isRecord(check) ||
-    !isRecord(check.claimEvidence) ||
-    !isRecord(check.claimEvidence.receipts)
-  )
-    return [];
-  const replies = [];
-  for (const row of Object.values(check.claimEvidence.receipts)) {
+export function mappingEvidence(report: unknown) {
+  const analysis = repositoryAnalysis(report);
+  const usage = asRecord(analysis?.audit)?.usage ?? null;
+  const receipts = asRecord(analysis?.evidence)?.receipts;
+  const replies: unknown[] = [];
+  for (const row of Object.values(asRecord(receipts) ?? {})) {
     if (
       !isRecord(row) ||
       row.server !== "dependency_investigation" ||
-      ![
-        "query_codex_security_graph",
-        "trace_codex_security_code",
-        "resolve_codex_security_services",
-      ].includes(String(row.tool)) ||
+      !["query-graph", "trace-code", "resolve-services"].includes(
+        String(row.tool),
+      ) ||
       !isRecord(row.result)
     )
       continue;
     const data = row.result.structuredContent ?? row.result;
     if (isRecord(data)) replies.push(data);
   }
-  return replies;
+  return { replies, usage };
 }

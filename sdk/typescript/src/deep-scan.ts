@@ -1,12 +1,11 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { CodexOptions } from "@openai/codex-sdk";
 import { parse } from "smol-toml";
 import {
+  isBundledExecutable,
   nativeCodexLaunch,
-  resolveBundledCodexExecutable,
 } from "./codex-sdk-environment.js";
 import { CodexSecurityError } from "./errors.js";
 import {
@@ -16,9 +15,10 @@ import {
   type JsonValue,
 } from "./config.js";
 import { isRecord } from "./record.js";
+import { notify } from "./value.js";
 import {
+  captureCommandOutput,
   executablePathForSpawn,
-  isDisconnectedChildStdin,
   PLUGIN_NAME,
   runCodexCommand,
   type CodexCommand,
@@ -26,11 +26,12 @@ import {
 import { resolveTrustedExecutable } from "./trusted-executable.js";
 import {
   nativePermissionPreflight,
-  nativeProfileClient,
+  preflightConfigOverrides,
   withCodexPreflightLock,
 } from "./provider-profile.js";
 
-export type DeepScanDiagnostic = Readonly<Record<string, string | number>>;
+type DiagnosticFields = Record<string, string | number | boolean>;
+export type DeepScanDiagnostic = Readonly<DiagnosticFields>;
 
 export interface DirectDeepScanOptions {
   onDiagnostic?: (event: DeepScanDiagnostic) => void;
@@ -42,16 +43,6 @@ export interface DirectDeepScanOptions {
   scanId: string;
   prompt: string;
   signal: AbortSignal;
-}
-
-// The stock SDK emits one flag per leaf, including literal dotted keys in order.
-function sdkConfigFlags(config: JsonObject, prefix = ""): string[] {
-  return Object.entries(config).flatMap(([key, value]) => {
-    const path = prefix ? `${prefix}.${key}` : key;
-    return isRecord(value) && Object.keys(value).length
-      ? sdkConfigFlags(value, path)
-      : [`${path}=${inlineToml(value)}`];
-  });
 }
 
 // An older custom launcher must start in the caller's directory. Only use
@@ -133,11 +124,10 @@ export async function readDeepScanParentConfig(
 ): Promise<JsonObject | undefined> {
   const { codexOptions } = options;
   const config = codexOptions.config ?? {};
-  // The provider-profile launcher emits whole top-level tables instead.
-  const overrides =
-    codexOptions.nativeProfile === undefined
-      ? sdkConfigFlags(config)
-      : (await nativeProfileClient()).profileConfigOverrides(config);
+  const overrides = await preflightConfigOverrides(
+    config,
+    codexOptions.nativeProfile !== undefined,
+  );
   const { command, environment } = await deepScanLaunch(options);
   const configOverrides = [
     ...overrides,
@@ -188,17 +178,6 @@ export async function readDeepScanParentConfig(
       ) => inspectFilteredPeers(config, options.pluginServers, hasEmptyCatalog),
     ),
   );
-}
-
-function isBundledExecutable(command: string): boolean {
-  try {
-    return (
-      realpathSync.native(command) ===
-      realpathSync.native(resolveBundledCodexExecutable())
-    );
-  } catch {
-    return false; // An installation may supply only an external launcher.
-  }
 }
 
 async function inspectFilteredPeers(
@@ -459,44 +438,29 @@ function runEngine(
   if (onDiagnostic) {
     child.on("message", (message) => {
       if (!isRecord(message) || typeof message["event"] !== "string") return;
-      const fields: Record<string, string | number> = {};
+      const fields: DiagnosticFields = {};
       for (const [name, value] of Object.entries(message)) {
         if (
           /^[a-zA-Z][a-zA-Z0-9]*$/u.test(name) &&
-          (typeof value === "number" || typeof value === "string")
+          (typeof value === "number" ||
+            typeof value === "string" ||
+            typeof value === "boolean")
         )
           fields[name] = value;
       }
-      try {
-        void Promise.resolve(onDiagnostic(fields)).catch(() => {});
-      } catch {
-        // The optional diagnostic sink cannot stop the scan.
-      }
+      notify(() => onDiagnostic(fields));
     });
   }
   // EOF requests graceful coordinator/worker cleanup on Windows as well as Unix.
   // Keep the control pipe open until completion or explicit cancellation.
   const cancel = () => child.stdin.end();
-  let stdout = "";
-  let stderr = "";
-  let processError: Error | undefined;
-  child.stdout.setEncoding("utf8").on("data", (chunk) => {
-    stdout += chunk;
-  });
-  child.stderr.setEncoding("utf8").on("data", (chunk) => {
-    stderr += chunk;
-  });
-  child.once("error", (error) => {
-    processError = error;
-  });
-  child.stdin.on("error", (error: NodeJS.ErrnoException) => {
-    if (!isDisconnectedChildStdin(error)) processError = error;
-  });
+  const output = captureCommandOutput(child);
   const result = new Promise<string>((resolve, reject) => {
     child.once("close", (code) => {
       signal.removeEventListener("abort", cancel);
+      const { stdout, stderr, error } = output;
       if (signal.aborted) reject(signal.reason);
-      else if (processError) reject(processError);
+      else if (error) reject(error);
       else if (code !== 0)
         reject(
           new CodexSecurityError(

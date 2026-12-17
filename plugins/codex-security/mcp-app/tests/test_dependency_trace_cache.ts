@@ -36,48 +36,40 @@ test("reads and replacement refresh the recency of a complete scope", () => {
   assert.equal(cache.read("c"), undefined);
   assert.deepEqual(cache.read("a"), changed);
   assert.deepEqual(cache.read("d"), large);
+  const other = createTraceCache();
+  assert.equal(other.read("a"), undefined);
+  other.store("a", large);
+  cache.clear();
+  assert.deepEqual(other.read("a"), large);
+  assert.equal(cache.read("d"), undefined);
+  cache.store("1", large);
+  cache.store("2", large);
+  assert.deepEqual(cache.read("1"), large);
 });
 
-test("oversized and incomplete results do not displace other entries", () => {
+test("only complete leaf evidence that fits can displace other entries", () => {
   const cache = createTraceCache(4096);
-  const small = result("observation");
+  const small = { ...result("observation"), omissions: [] };
   cache.store("a", small);
   const huge = "x".repeat(8192);
-  cache.store("oversized-evidence", result(huge));
-  cache.store("oversized-text", {
-    ...small,
-    textMatches: [{ source: "registry.ts", text: huge }],
-  });
-  cache.store("oversized-scope", {
-    ...small,
-    next: [{ kind: "file", package: "pkg", path: huge }],
-  });
+  for (const entry of [
+    result(huge),
+    { ...small, textMatches: [{ source: "registry.ts", text: huge }] },
+    { ...small, next: [{ kind: "file", package: "pkg", path: huge }] },
+    {
+      ...small,
+      next: [{ kind: "source_batch", package: "pkg", files: [huge] }],
+    },
+    { ...small, next: [{ kind: "file", package: "pkg", path: "src/a.ts" }] },
+    { ...small, omissions: [{ path: "test", excludedBy: "scope" }] },
+    { ...small, complete: false },
+  ] satisfies ScopeResult[]) {
+    cache.store("b", entry);
+    assert.equal(cache.read("b"), undefined);
+  }
   cache.store(huge, small);
-  cache.store("incomplete", { ...small, complete: false });
-  for (const key of [
-    "oversized-evidence",
-    "oversized-text",
-    "oversized-scope",
-    huge,
-    "incomplete",
-  ])
-    assert.equal(cache.read(key), undefined);
+  assert.equal(cache.read(huge), undefined);
   assert.deepEqual(cache.read("a"), small);
-});
-
-test("each cache owns its entries and clears both data and size accounting", () => {
-  const cache = createTraceCache(6800);
-  const value = result("x".repeat(1000));
-  cache.store("first", value);
-  cache.store("second", value);
-  assert.equal(createTraceCache().read("first"), undefined);
-  cache.clear();
-  assert.equal(cache.read("first"), undefined);
-  assert.equal(cache.read("second"), undefined);
-  cache.store("third", value);
-  cache.store("fourth", value);
-  assert.deepEqual(cache.read("third"), value);
-  assert.deepEqual(cache.read("fourth"), value);
 });
 
 test("small entries also obey the entry-count limit", () => {

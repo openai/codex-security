@@ -1,12 +1,16 @@
 import { expect, test } from "bun:test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { DependencyAttemptStore } from "../src/exploitability/attempt-store.js";
-import { createInvestigationWorkspace } from "../src/exploitability/investigation-workspace.js";
+import { DependencyAttemptStore } from "../src/validation/attempt-store.js";
+import { createInvestigationWorkspace } from "../src/validation/investigation-workspace.js";
 import { git } from "./git-fixture.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
+import { runTestInSubprocess } from "./support/test-subprocess.js";
 
-test("independent workspace connections retain source work and the original graph inputs", async () => {
+const sharedWorkspace =
+  "independent workspace connections retain source work and the original graph inputs";
+test(sharedWorkspace, async () => {
+  if (runTestInSubprocess(import.meta.filename, sharedWorkspace)) return;
   await using tmp = await scopedTemporaryDirectory("investigation-workspace-");
   const repository = join(tmp.path, "repo");
   await mkdir(repository);
@@ -61,6 +65,7 @@ test("independent workspace connections retain source work and the original grap
     });
     return {
       ...workspace,
+      store,
       async [Symbol.asyncDispose]() {
         await workspace.close();
         store.close();
@@ -71,22 +76,21 @@ test("independent workspace connections retain source work and the original grap
   await using b = connect();
   const { call: write } = await a.tools(),
     { call: read } = await b.tools();
-  const update = "update_codex_security_graph",
-    query = "query_codex_security_graph";
+  const update = "update-graph",
+    query = "query-graph";
   const plan = { plan: [{ step: "Check caller", status: "in_progress" }] };
-  await write("update_plan", plan);
-  await write(update, {
-    sourceWork: {
-      operation: "append_roster_page",
-      id: "apps",
-      owner: "one",
-      paths,
-      search: "manifests",
-      sourceRefs: [],
-      gaps: [],
-      declaredComplete: true,
-    },
-  });
+  await write("update-plan", plan);
+  const roster = {
+    operation: "append_roster_page",
+    id: "apps",
+    owner: "one",
+    paths,
+    search: "manifests",
+    sourceRefs: [],
+    gaps: [],
+    declaredComplete: true,
+  };
+  await write(update, { sourceWork: roster });
   const assign = {
     operation: "assign_partition",
     id: "app",
@@ -106,6 +110,21 @@ test("independent workspace connections retain source work and the original grap
     sourceWork: { operation: "record_examined", partitionId: "app", paths },
   });
   expect(a.coverage().limitations).toEqual([]);
+  // Reading a file for one question must not close a separate search.
+  await read(update, {
+    sourceWork: { ...roster, id: "versions", search: "selected versions" },
+  });
+  await write(update, {
+    sourceWork: { ...assign, id: "pins", rosterId: "versions" },
+  });
+  expect(
+    await read(query, {
+      sourceWork: {
+        partitionId: "pins",
+        page: { view: "remaining", limit: 1 },
+      },
+    }),
+  ).toMatchObject({ source_work: { page: { items: paths } } });
   const saved = (await write(update, {
     note: {
       claim: "App declares codec",
@@ -115,16 +134,17 @@ test("independent workspace connections retain source work and the original grap
     },
   })) as { note: { id: string } };
   expect(await read(query, { note: saved.note })).toMatchObject({
-    note: { excerpts: [{ text: manifest }] },
+    note: { value: { kind: "note", sources: [{ excerpt: manifest }] } },
   });
 
-  await write("trace_codex_security_code", {
+  const trace = {
     package: "example-codec",
     files: paths,
     max_hops: 0,
-    time_budget_ms: 5000,
-  });
-  await write("ingest_dependency_graph_evidence", {
+    time_budget_ms: 25_000,
+  };
+  await write("trace-code", trace);
+  await write("ingest-graph-evidence", {
     receiptId: receipt.sha256,
     textBlock: null,
   });
@@ -135,5 +155,17 @@ test("independent workspace connections retain source work and the original grap
   // The next connection recovers static facts without rescanning changed files.
   await writeFile(join(repository, file), "{}");
   expect(await read(query, {})).toEqual(graph);
+  // A fresh search reads the edited manifest without removing the earlier match.
+  expect(await read("trace-code", trace)).toMatchObject({
+    trace: [],
+  });
   expect(await read(query, { search: "example-codec" })).toEqual(facts);
+  // Hosted graph queries are read-only. The trace itself records the history note.
+  expect(b.store.values("search").at(-1)).toMatchObject({
+    tool: "trace-code",
+    details: expect.arrayContaining([
+      expect.stringContaining("working tree"),
+      expect.stringContaining("earlier"),
+    ]),
+  });
 });

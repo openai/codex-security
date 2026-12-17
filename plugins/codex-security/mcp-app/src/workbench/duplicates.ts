@@ -1,15 +1,14 @@
-import { createHash } from "node:crypto";
+import { hash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { DatabaseSync } from "node:sqlite";
-import { parseJson } from "../helpers/json";
+import { compareCodePoints, escapeNonAscii, parseJson } from "../helpers/json";
+import { iterateRows } from "./sqlite-rows";
+import { writeFindingState } from "./findings";
 import { transaction } from "./transaction";
 import { requireSqliteText } from "./database";
 
-export interface DedupeGroup {
-  groupId: string;
-  findingIds: string[];
-  createdAt: string;
-}
+import type { FindingDedupeGroup as DedupeGroup } from "../finding-store";
+export type { DedupeGroup };
 
 function normalizedVector(vector: number[]): number[] {
   const maximum = vector.reduce(
@@ -68,7 +67,7 @@ export function findPotentialDuplicates(
     const ranked: { id: string; similarity: number }[] = [];
     try {
       const vector = normalizedVector(JSON.parse(anchor.vector_json as string));
-      for (const row of rows.iterate(...scope, findingId, findingId)) {
+      for (const row of iterateRows(rows, [...scope, findingId, findingId])) {
         const id: string = JSON.parse(row.finding_id_json as string);
         if (
           expectedCacheKeys !== undefined &&
@@ -163,56 +162,38 @@ export function storeDedupeGroups(
 ):
   | { groups: DedupeGroup[] }
   | { error: "finding_changed" | "finding_conflict" } {
-  try {
-    return transaction(database, "BEGIN IMMEDIATE", () => {
-      if (
-        expectedCacheKeys !== undefined &&
-        !embeddingsMatch(database, expectedCacheKeys)
-      )
-        return { error: "finding_changed" as const };
-      const insertGroup = database.prepare(
-        "INSERT INTO finding_dedupe_groups (id, created_at) VALUES (?, ?) ON CONFLICT(id) DO NOTHING",
-      );
-      const insertMember = database.prepare(
-        "INSERT INTO finding_dedupe_group_members (group_id, finding_id) VALUES (?, ?) ON CONFLICT(group_id, finding_id) DO NOTHING",
-      );
-      const created = database.prepare(
-        "SELECT created_at FROM finding_dedupe_groups WHERE id = ?",
-      );
-      const stored = new Map<string, DedupeGroup>();
-      for (const group of groups) {
-        requireSqliteText(group);
-        // Durable group IDs use code-point sorting and ASCII-escaped JSON.
-        const findingIds = [...new Set(group)].sort((left, right) =>
-          Buffer.compare(Buffer.from(left), Buffer.from(right)),
-        );
-        const encoded = JSON.stringify(findingIds).replace(
-          /[\u007f-\uffff]/g,
-          (character) =>
-            `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`,
-        );
-        const groupId =
-          "fdg_" + createHash("sha256").update(encoded).digest("hex");
-        insertGroup.run(groupId, timestamp);
-        for (const findingId of findingIds)
-          insertMember.run(groupId, findingId);
-        stored.set(groupId, {
-          groupId,
-          findingIds,
-          createdAt: created.get(groupId)!.created_at as string,
-        });
-      }
-      return { groups: [...stored.values()] };
-    });
-  } catch (error) {
+  return writeFindingState(database, () => {
     if (
-      error instanceof Error &&
-      "errcode" in error &&
-      (Number(error.errcode) & 0xff) === 19
+      expectedCacheKeys !== undefined &&
+      !embeddingsMatch(database, expectedCacheKeys)
     )
-      return { error: "finding_conflict" as const };
-    throw error;
-  }
+      return { error: "finding_changed" as const };
+    const insertGroup = database.prepare(
+      "INSERT INTO finding_dedupe_groups (id, created_at) VALUES (?, ?) ON CONFLICT(id) DO NOTHING",
+    );
+    const insertMember = database.prepare(
+      "INSERT INTO finding_dedupe_group_members (group_id, finding_id) VALUES (?, ?) ON CONFLICT(group_id, finding_id) DO NOTHING",
+    );
+    const created = database.prepare(
+      "SELECT created_at FROM finding_dedupe_groups WHERE id = ?",
+    );
+    const stored = new Map<string, DedupeGroup>();
+    for (const group of groups) {
+      requireSqliteText(group);
+      // Durable group IDs use code-point sorting and ASCII-escaped JSON.
+      const findingIds = [...new Set(group)].sort(compareCodePoints);
+      const encoded = escapeNonAscii(JSON.stringify(findingIds));
+      const groupId = "fdg_" + hash("sha256", encoded);
+      insertGroup.run(groupId, timestamp);
+      for (const findingId of findingIds) insertMember.run(groupId, findingId);
+      stored.set(groupId, {
+        groupId,
+        findingIds,
+        createdAt: created.get(groupId)!.created_at as string,
+      });
+    }
+    return { groups: [...stored.values()] };
+  });
 }
 
 function embeddingsMatch(

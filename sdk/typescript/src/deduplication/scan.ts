@@ -12,10 +12,7 @@ import {
   resolveCompletedScan,
   type SavedScanDependencies,
 } from "../saved-scan.js";
-import {
-  savedScanWorkbench,
-  type SavedToolDiscovery,
-} from "../saved-scan-bootstrap.js";
+import { savedScanWorkbench } from "../saved-scan-bootstrap.js";
 import { CodexReviewRunner, reviewSqliteHome } from "./codex-review.js";
 import { mkdir } from "node:fs/promises";
 import { isWithin } from "../trusted-executable.js";
@@ -30,17 +27,14 @@ import {
 } from "./deduplication-reviewer.js";
 import { FindingsClient, type FindingsRequest } from "../findings-client.js";
 import type { waitForRetry } from "./retry.js";
-import type {
-  FindingSearchScope,
-  FindingSourceSnapshot,
-} from "../finding-retrieval.js";
+import type { FindingSearchScope } from "../finding-retrieval.js";
 import {
   FindingWorkflow,
   scanArtifactDigest,
   workflowDestination,
-  workflowDigest,
 } from "../finding-workflow.js";
 import { publishScanToCustomInternal } from "../custom-publish.js";
+import type { WorkflowStages } from "../workflow-receipts.js";
 import {
   CheckpointedReviewRunner,
   reviewSettingsDigest,
@@ -54,11 +48,18 @@ import { comparisonEnvironment } from "../scan-comparison.js";
 import { isDeepStrictEqual } from "node:util";
 import { isRecord } from "../record.js";
 import { resolveCodexProfile, type JsonObject } from "../config.js";
-import { savedSourceContext } from "./deduplication-prompts.js";
+import {
+  savedSourceContext,
+  type FindingSourceContext,
+} from "./deduplication-prompts.js";
 import {
   emitDiagnostic,
   type DeduplicationDiagnosticObserver,
 } from "./diagnostics.js";
+
+function ownEntry<T>(values: Record<string, T> | undefined, id: string) {
+  return values && Object.hasOwn(values, id) ? values[id] : undefined;
+}
 
 export interface DeduplicateScanOptions {
   /** Resume the named findings workflow; remote mode includes custom publication. */
@@ -167,11 +168,14 @@ export async function deduplicateScanInternal(
     scan.scanId,
     options,
     bootstrap
-      ? { ...dependencies, environment: bootstrap.environment }
+      ? {
+          ...dependencies,
+          environment: bootstrap.environment,
+          runWorkbench: bootstrap,
+        }
       : dependencies,
     pluginRoot,
     false,
-    bootstrap?.nodeDiscovery,
   );
 }
 
@@ -183,7 +187,6 @@ async function deduplicateResolvedScan(
   dependencies: DeduplicateScanDependencies,
   pluginRoot: string,
   bindRepository: boolean,
-  nodeDiscovery?: SavedToolDiscovery,
 ): Promise<DeduplicateScanResult> {
   const environment = dependencies.environment ?? process.env;
   if (options.embedding !== undefined && options.findingsUrl !== undefined)
@@ -199,10 +202,11 @@ async function deduplicateResolvedScan(
     },
   );
   const scanId = contract.manifest.scan.id;
+  const repositoryId = contract.manifest.scan.target.targetId;
   const scope: FindingSearchScope =
     options.allRepositories === true
       ? { allRepositories: true }
-      : { repositoryId: contract.manifest.scan.target.targetId };
+      : { repositoryId };
   const injectedWorkbench = dependencies.runWorkbench;
   const workbench: typeof runWorkbench | undefined =
     injectedWorkbench &&
@@ -218,7 +222,6 @@ async function deduplicateResolvedScan(
           workbench,
           options.embedding,
           options.onEmbeddingUsage,
-          nodeDiscovery,
         )
       : undefined;
   const client =
@@ -232,13 +235,9 @@ async function deduplicateResolvedScan(
   const workflow =
     options.workflowId === undefined
       ? undefined
-      : new FindingWorkflow(
-          options.workflowId,
-          environment,
-          workbench,
-          undefined,
-          { protectedRoot: repositoryPath },
-        );
+      : new FindingWorkflow(options.workflowId, environment, workbench, {
+          protectedRoot: [repositoryPath, scanDirectory],
+        });
   if (workflow) {
     await workflow.protectArtifacts(scanDirectory);
     await workflow.bind({
@@ -271,55 +270,64 @@ async function deduplicateResolvedScan(
   const selectedFindingIds = new Set(
     contract.findings.findings.map((finding) => finding.findingId),
   );
-  function scanResult(result: DeduplicationResult): DeduplicateScanResult {
-    // Groups are already ranked by severity and then by finding ID.
-    const representatives = new Map<string, string>();
+  function scanResult(
+    result: DeduplicationResult & { scanRepresentativeFindingIds?: string[] },
+  ): DeduplicateScanResult {
+    const invalid = () =>
+      new CodexSecurityError(
+        "Saved deduplication does not match the sealed scan.",
+      );
+    // Each group replaces its scan-local members with one ranked representative.
+    const representatives = new Map(
+      Array.from(selectedFindingIds, (id) => [id, id]),
+    );
     for (const group of result.duplicateGroups) {
       const representative = group.find((id) => selectedFindingIds.has(id));
-      if (representative !== undefined)
-        representatives.set(group[0]!, representative);
+      const [canonical] = group;
+      if (!canonical || !representative) throw invalid();
+      for (const id of group) representatives.delete(id);
+      representatives.set(canonical, representative);
     }
-    return {
-      ...result,
-      scanId,
-      scanRepresentativeFindingIds: result.uniqueFindingIds.map(
-        (id) => representatives.get(id) ?? id,
-      ),
-    };
+    const localIds = result.uniqueFindingIds.map((id) => {
+      const local = representatives.get(id);
+      if (!local) throw invalid();
+      representatives.delete(id);
+      return local;
+    });
+    const saved = result.scanRepresentativeFindingIds;
+    if (representatives.size || (saved && !isDeepStrictEqual(saved, localIds)))
+      throw invalid();
+    return { ...result, scanId, scanRepresentativeFindingIds: localIds };
   }
-  const dedupe = async (): Promise<DeduplicateScanResult> => {
+  const dedupe = async (saved?: WorkflowStages["dedupe"]) => {
     if (local) {
       await (
         workflow ?? new FindingWorkflow(scanId, environment)
       ).protectArtifacts(scanDirectory);
       emitDiagnostic(options.onDiagnostic, { event: "preparation.started" });
-      await local.prepare(
-        contract.findings.findings,
-        contract.manifest.scan.target.targetId,
-      );
+      await local.prepare(contract.findings.findings, repositoryId);
       emitDiagnostic(options.onDiagnostic, { event: "preparation.completed" });
     }
-    const saved = (await workflow?.get())?.stages.dedupe;
-    if (saved?.pendingWrite) {
+    if (workflow && saved?.pendingWrite && saved.result) {
+      const { groups, local: prepared } = saved.pendingWrite;
       if (
         local &&
-        (saved.pendingWrite.local?.inputDigest !== local.inputDigest ||
-          workflowDigest(saved.pendingWrite.local.source) !==
-            workflowDigest(
-              await workflow!.sourceSnapshot(repositoryPath, {
-                gitDisabled: saved.pendingWrite.local.gitDisabled,
-                privateStatePaths: (saved.pendingWrite.local.source[
-                  "privateStatePaths"
-                ] ?? []) as string[],
-              }),
-            ))
+        (prepared?.inputDigest !== local.inputDigest ||
+          !isDeepStrictEqual(
+            prepared.source,
+            await workflow.sourceSnapshot(repositoryPath, {
+              gitDisabled: prepared.gitDisabled,
+              privateStatePaths: prepared.source.privateStatePaths,
+            }),
+          ))
       ) {
         throw new CodexSecurityError(
           "Local deduplication inputs changed. Use a new workflow ID to review them.",
         );
       }
-      await client.storeDedupeGroups(saved.pendingWrite.groups);
-      return saved.result as DeduplicateScanResult;
+      const result = scanResult(saved.result);
+      await client.storeDedupeGroups(groups);
+      return result;
     }
     const reviewEnvironment = dependencies.reviewer
       ? environment
@@ -375,8 +383,8 @@ async function deduplicateResolvedScan(
           options.onDiagnostic,
         )
       : undefined;
-    const sourceRepositories = new Map<Finding, readonly string[]>();
-    const sourceSnapshots = new Map<Finding, FindingSourceSnapshot>();
+    // Two queries can return different observations of the same finding ID.
+    const sources = new Map<Finding, FindingSourceContext>();
     const deduplicator = new FindingDeduplicator(
       {
         potentialDuplicates: async (findingId) => {
@@ -384,32 +392,18 @@ async function deduplicateResolvedScan(
             findingId,
             scope,
           );
-          for (const finding of [
-            neighborhood.finding,
-            ...neighborhood.potentialDuplicates,
-          ]) {
-            const repositories = Object.hasOwn(
-              neighborhood.repositoryIds ?? {},
-              finding.findingId,
-            )
-              ? neighborhood.repositoryIds![finding.findingId]
-              : undefined;
-            if (repositories !== undefined)
-              sourceRepositories.set(finding, repositories);
-            else if (
-              scope.repositoryId !== undefined ||
-              selectedFindingIds.has(finding.findingId)
-            )
-              sourceRepositories.set(finding, [
-                scope.repositoryId ?? contract.manifest.scan.target.targetId,
-              ]);
-            const snapshot = Object.hasOwn(
-              neighborhood.sourceSnapshots ?? {},
-              finding.findingId,
-            )
-              ? neighborhood.sourceSnapshots![finding.findingId]
-              : undefined;
-            if (snapshot !== undefined) sourceSnapshots.set(finding, snapshot);
+
+          const { finding, potentialDuplicates } = neighborhood;
+          for (const item of [finding, ...potentialDuplicates]) {
+            const id = item.findingId;
+            const inScope =
+              scope.repositoryId !== undefined || selectedFindingIds.has(id);
+            sources.set(item, {
+              repositoryIds:
+                ownEntry(neighborhood.repositoryIds, id) ??
+                (inScope ? [repositoryId] : []),
+              sourceSnapshot: ownEntry(neighborhood.sourceSnapshots, id),
+            });
           }
           return neighborhood;
         },
@@ -418,13 +412,7 @@ async function deduplicateResolvedScan(
         new CodexGroupingReviewer(
           checkpoints ?? runner,
           reviewConfiguration,
-          (findings) =>
-            savedSourceContext(
-              contract.manifest.scan.target.targetId,
-              findings,
-              sourceRepositories,
-              sourceSnapshots,
-            ),
+          (findings) => savedSourceContext(repositoryId, findings, sources),
         ),
       options.signal,
       options.concurrency,
@@ -450,13 +438,10 @@ async function deduplicateResolvedScan(
     return result;
   };
   const result = workflow
-    ? await workflow.run("dedupe", dedupe)
+    ? scanResult(await workflow.run("dedupe", dedupe))
     : await dedupe();
   options.signal?.throwIfAborted();
-  // Completed workflows and pending receipts from older releases omit this field.
-  return result.scanRepresentativeFindingIds === undefined
-    ? scanResult(result)
-    : result;
+  return result;
 }
 
 async function modelConfigurationForReview(

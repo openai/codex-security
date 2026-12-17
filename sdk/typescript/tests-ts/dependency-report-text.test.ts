@@ -1,17 +1,15 @@
 import { expect, test } from "bun:test";
 import {
-  renderDependencyReportMarkdown,
   renderPreparedDependencyReportMarkdown,
   summarizeDependencyReport,
-} from "../src/exploitability/report/text.js";
-import { prepareDependencyReport } from "../src/exploitability/report/model.js";
+} from "../src/validation/report/text.js";
+import { prepareDependencyReport } from "../src/validation/report/model.js";
 import {
   variantReport,
   repositoryReport,
   report,
   unresolved,
 } from "./support/dependency-report-fixtures.js";
-import { captureFixture } from "./support/dependency-stack-report-fixture.js";
 
 test("Markdown attaches the missing check and scoped exclusion to their respective uses", () => {
   const report = prepareDependencyReport(repositoryReport(variantReport()));
@@ -35,8 +33,8 @@ test("Markdown attaches the missing check and scoped exclusion to their respecti
 
 test("a grouped handoff counts once and keeps both candidate locations in JSON", () => {
   const locations = [
-    { candidateId: "upload", path: "src/upload.ts", line: 3 },
-    { candidateId: "import", path: "src/import.ts", line: 7 },
+    { path: "src/upload.ts", line: 3 },
+    { path: "src/import.ts", line: 7 },
   ];
   const output = repositoryReport(report([], [unresolved(1, { locations })]));
   const json = JSON.parse(JSON.stringify(output));
@@ -51,32 +49,21 @@ test("a grouped handoff counts once and keeps both candidate locations in JSON",
     expect(render(model)).toContain("1 unresolved coverage item");
 });
 
-test("a no-match keeps its search context but receives no sampled evidence", () => {
-  const output = renderDependencyReportMarkdown(captureFixture().output);
-  const [sampled, missing] = output.split("Receipt `sample-2`");
-  expect(sampled).toContain("Which decoder mode ran?");
-  expect(sampled).toContain("return decode(bytes);");
-  expect(missing).toContain("scheduled-job");
-  expect(missing).not.toContain("return decode(bytes);");
-  expect(missing).not.toContain("Sampled copy 1.0");
-  expect(output).not.toContain("RAW_RECEIPT_CONTENT");
-});
-
-test("Markdown annotates a caller only when its revision matches the cited code", () => {
-  const { target } = captureFixture();
-  const render = (sourceRevision: string) => {
-    const frame = {
-      name: "handle",
-      location: "src/codec.ts:3",
-      sourceRevision,
-    };
-    const { sample, output: report } = captureFixture();
-    sample.frames.push({ rawIndex: 2, frame });
-    const output = renderDependencyReportMarkdown(report);
-    return output
-      .split("**Captured stack**")[1]!
-      .split("**Source review**")[0]!;
-  };
-  expect(render(target.sha)).toContain("return decode(bytes);");
-  expect(render("d".repeat(40))).not.toContain("return decode(bytes);");
+test("Markdown renders saved identifiers literally and keeps links and code spans", () => {
+  const names = "_only_ src/pkg/__init__.py merge_deep __proto__";
+  const url = "https://example.org/_next_/guide";
+  const quoted = "https://example.org/`name`/_next_/guide";
+  const addresses =
+    "www.module.merge(__proto__) www._role@example.org `contact`_role@example.org team.__role@éxample.org www.example.org/`with __len__ here`";
+  const reason = `${names}=\`team@example.org __len__ here\` [www.module.__proto__](${url}) ${addresses} ${quoted} __proto__=${url} https://example.org/\`_next_`;
+  const model = prepareDependencyReport(
+    repositoryReport(report([], [unresolved(1, { reason })])),
+  );
+  const markdown = renderPreparedDependencyReportMarkdown(model);
+  const html = Bun.markdown.html(markdown, { autolinks: true });
+  expect(html).toContain(`${names}=<code>team@example.org __len__ here</code>`);
+  expect(html).toContain(`<a href="${url}"`);
+  expect(markdown).toContain(`${addresses} ${quoted}`);
+  expect(markdown).toContain(`\\_\\_proto\\_\\_=${url}`);
+  expect(markdown).toContain("https://example.org/\\`_next_");
 });

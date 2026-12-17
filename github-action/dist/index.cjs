@@ -26180,13 +26180,15 @@ var require_commonjs6 = __commonJS({
       return wpe ? n + 12 : n;
     };
     var copyOptions = (o) => {
-      const copy = {};
+      const copy = /* @__PURE__ */ Object.create(null);
       for (const k in o)
         copy[k] = o[k];
       return copy;
     };
+    var noOptions = {};
     var cachedMinimatch = (pattern, options) => {
-      const key = options ? optionsKey(options) : 0;
+      options ||= noOptions;
+      const key = optionsKey(options);
       let mm = cache.get(key)?.get(pattern);
       if (mm)
         return mm;
@@ -28088,17 +28090,17 @@ var require_async = __commonJS({
             readyToCheck.push(key);
             return;
           }
-          var dependencies = task.slice(0, task.length - 1);
-          var remainingDependencies = dependencies.length;
+          var dependencies2 = task.slice(0, task.length - 1);
+          var remainingDependencies = dependencies2.length;
           if (remainingDependencies === 0) {
             enqueueTask(key, task);
             readyToCheck.push(key);
             return;
           }
           uncheckedDependencies[key] = remainingDependencies;
-          dependencies.forEach((dependencyName) => {
+          dependencies2.forEach((dependencyName) => {
             if (!tasks[dependencyName]) {
-              throw new Error("async.auto task `" + key + "` has a non-existent dependency `" + dependencyName + "` in " + dependencies.join(", "));
+              throw new Error("async.auto task `" + key + "` has a non-existent dependency `" + dependencyName + "` in " + dependencies2.join(", "));
             }
             addListener(dependencyName, () => {
               remainingDependencies--;
@@ -54309,11 +54311,13 @@ var import_promises10 = require("node:fs/promises");
 function parseInputs(read, workspace) {
   const str = (name, fallback = "") => read(name).trim() || fallback;
   const choice = (name, values, fallback) => {
-    const value = str(name, fallback);
-    if (!values.includes(value)) throw new Error(`${name} must be one of: ${values.join(", ")}.`);
-    return value;
+    const value = str(name);
+    if (!value) return fallback;
+    const match = values.find((option) => option === value);
+    if (match === void 0) throw new Error(`${name} must be one of: ${values.join(", ")}.`);
+    return match;
   };
-  const bool = (name, fallback) => choice(name, ["true", "false"], String(fallback)) === "true";
+  const bool = (name, fallback) => choice(name, ["true", "false"], fallback ? "true" : "false") === "true";
   const num = (name, integer, min = 0, max = Infinity) => {
     const value = str(name);
     if (!value) return void 0;
@@ -54345,7 +54349,7 @@ function parseInputs(read, workspace) {
     throw new Error("dry-run requires fail-on-severity: none. Configuration validation cannot satisfy a required security review.");
   const provider = choice("provider", ["openai", "openrouter", "fireworks", "amazon-bedrock"], "openai");
   const model = str("model", provider === "openai" ? "gpt-5.6-sol" : "");
-  const cyberAccessProgram = str("cyber-access-program") ? choice("cyber-access-program", ["standard", "daybreak_blue", "daybreak_red"], "standard") : void 0;
+  const cyberAccessProgram = choice("cyber-access-program", ["standard", "daybreak_blue", "daybreak_red"], void 0);
   return {
     repository: str("repository", workspace),
     scope,
@@ -54361,6 +54365,7 @@ function parseInputs(read, workspace) {
     failOnSeverity,
     verbose: bool("verbose", true),
     dryRun,
+    useRunnerNpmConfig: bool("use-runner-npm-config", false),
     summary: bool("summary", true),
     annotations: bool("annotations", true),
     uploadArtifacts: bool("upload-artifacts", false),
@@ -54396,14 +54401,10 @@ function scanArguments(inputs, target, resultsDirectory) {
     `responses_api_metadata.codex_security_provider=${JSON.stringify(inputs.provider)}`
   );
   for (const path6 of inputs.paths) args.push(`--path=./${path6}`);
-  const options = [
-    ["--cyber-access-program", inputs.cyberAccessProgram],
-    ["--diff", target.diffBase],
-    ["--head", target.diffHead],
-    ["--max-cost", inputs.maxCost],
-    ["--max-time", inputs.maxTimeHours === void 0 ? void 0 : inputs.maxTimeHours * 60]
-  ];
-  for (const [name, value] of options) if (value !== void 0) args.push(name, String(value));
+  if (inputs.cyberAccessProgram) args.push("--cyber-access-program", inputs.cyberAccessProgram);
+  if (target.diffBase !== void 0) args.push("--diff", target.diffBase, "--head", target.scannedSha);
+  if (inputs.maxCost !== void 0) args.push("--max-cost", String(inputs.maxCost));
+  if (inputs.maxTimeHours !== void 0) args.push("--max-time", String(inputs.maxTimeHours * 60));
   if (inputs.failOnSeverity !== "none") args.push("--fail-on-severity", inputs.failOnSeverity);
   if (inputs.verbose) args.push("--verbose");
   if (inputs.dryRun) args.push("--dry-run");
@@ -54418,6 +54419,16 @@ var import_node_path2 = require("node:path");
 var import_node_child_process = require("node:child_process");
 var import_node_path = require("node:path");
 var import_node_string_decoder = require("node:string_decoder");
+
+// src/json.ts
+function isRecord(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function asRecord(value) {
+  return isRecord(value) ? value : void 0;
+}
+
+// src/process.ts
 function safeLogLines(value) {
   const clean = value.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/\r\n?/g, "\n").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, "").replace(/[\u2028\u2029]/g, "\n").replace(/##\[/g, "##\\[");
   return clean.split("\n").filter(Boolean).map((line) => `[codex-security] ${line}`);
@@ -54461,7 +54472,7 @@ async function runProcess(executable, args, options) {
         if (process.platform !== "win32") process.kill(-child.pid, signal);
         else child.kill(signal);
       } catch (error2) {
-        if (error2.code !== "ESRCH") child.kill(signal);
+        if (asRecord(error2)?.code !== "ESRCH") child.kill(signal);
       }
     };
     const stop = () => {
@@ -54540,13 +54551,15 @@ function validateEvent(event) {
     throw new Error(`Unsupported event: ${event.eventName}. Use pull_request, schedule, workflow_dispatch, or push. Privileged PR source-scanning triggers are not supported.`);
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(event.repository)) throw new Error("GITHUB_REPOSITORY is invalid.");
   if (!/^https:\/\/(?:github\.com|[a-z0-9-]+\.ghe\.com)$/.test(event.serverUrl))
-    throw new Error("This release supports GitHub.com and GitHub Enterprise Cloud on *.ghe.com; GitHub Enterprise Server has not been validated.");
+    throw new Error("This release supports GitHub.com and GitHub Enterprise Cloud on *.ghe.com. GitHub Enterprise Server is unsupported.");
   if (event.eventName === "pull_request") {
     const pr = event.payload.pull_request;
-    if (!pr || pr.head?.repo?.full_name !== event.repository || pr.base?.repo?.full_name !== event.repository)
+    if (!isRecord(pr) || !isRecord(pr.head) || !isRecord(pr.base) || !isRecord(pr.head.repo) || pr.head.repo.full_name !== event.repository || !isRecord(pr.base.repo) || pr.base.repo.full_name !== event.repository)
       throw new Error("Fork PR scans are not supported. Use a dedicated trusted workflow; do not switch to pull_request_target to expose secrets.");
-    if (!SHA.test(pr.head?.sha ?? "") || !SHA.test(pr.base?.sha ?? "") || !Number.isSafeInteger(pr.number ?? event.payload.number))
+    const number = pr.number ?? event.payload.number;
+    if (typeof pr.head.sha !== "string" || !SHA.test(pr.head.sha) || typeof pr.base.sha !== "string" || !SHA.test(pr.base.sha) || typeof number !== "number" || !Number.isSafeInteger(number) || number < 1)
       throw new Error("Pull request context does not identify valid immutable revisions.");
+    return { head: pr.head.sha, base: pr.base.sha, number };
   }
 }
 function gitEnvironment() {
@@ -54570,6 +54583,8 @@ async function gitResult(repository, args, acceptedExitCodes = [0]) {
     "-c",
     "core.untrackedCache=false",
     "-c",
+    "core.warnAmbiguousRefs=true",
+    "-c",
     "credential.helper=",
     "-c",
     "core.askPass=/bin/false",
@@ -54583,7 +54598,10 @@ async function git(repository, args) {
   return (await gitResult(repository, args)).stdout;
 }
 async function commit(repository, value) {
-  const sha = (await git(repository, ["rev-parse", "--verify", "--end-of-options", `${value}^{commit}`])).trim();
+  const result = await gitResult(repository, ["rev-parse", "--verify", "--end-of-options", `${value}^{commit}`]);
+  if (/\bis ambiguous\b/.test(result.stderr))
+    throw new Error("Git revision is ambiguous. Use a full ref name or commit ID.");
+  const sha = result.stdout.trim();
   if (!SHA.test(sha)) throw new Error("Git revision did not resolve to a commit ID.");
   return sha;
 }
@@ -54617,7 +54635,7 @@ function originMatches(url2, repository, serverUrl) {
   }
 }
 async function resolveTarget(inputs, event) {
-  validateEvent(event);
+  const pr = validateEvent(event);
   const repository = await (0, import_promises.realpath)((0, import_node_path2.resolve)(inputs.repository));
   if ((await git(repository, ["rev-parse", "--show-toplevel"])).trim() !== repository)
     throw new Error("repository must point to the checkout root. Use paths for folders within it.");
@@ -54627,26 +54645,23 @@ async function resolveTarget(inputs, event) {
   const origin = (await git(repository, ["config", "--no-includes", "--get", "remote.origin.url"])).trim();
   if (!originMatches(origin, event.repository, event.serverUrl)) throw new Error("The checkout origin does not match GITHUB_SERVER_URL and GITHUB_REPOSITORY. Cross-repository checkouts are not supported.");
   const scannedSha = await commit(repository, "HEAD");
-  const pr = event.eventName === "pull_request" ? event.payload.pull_request : void 0;
-  if (pr && scannedSha !== pr.head.sha) throw new Error("PR scans must check out github.event.pull_request.head.sha, not the merge commit.");
+  if (pr && scannedSha !== pr.head) throw new Error("PR scans must check out github.event.pull_request.head.sha, not the merge commit.");
   if (!pr && scannedSha !== event.sha) throw new Error("Checkout HEAD must match GITHUB_SHA. Select the intended branch when dispatching; do not silently check out a different revision.");
   const status = await git(repository, ["status", "--porcelain=v1", "-z", "--untracked-files=normal"]);
   if (status) throw new Error("The checkout has local changes. Scan a clean checkout.");
   for (const path6 of inputs.paths) await containedPath(repository, path6);
   let diffBase;
-  let diffHead;
   let emptyDiff = false;
   if (inputs.scope === "diff") {
-    diffHead = scannedSha;
     if (inputs.diffBase) diffBase = await commit(repository, inputs.diffBase);
-    else if (pr) diffBase = (await git(repository, ["merge-base", pr.base.sha, diffHead])).trim();
+    else if (pr) diffBase = (await git(repository, ["merge-base", pr.base, scannedSha])).trim();
     else throw new Error("diff-base is required for diff scans outside pull_request events.");
     if (!SHA.test(diffBase)) throw new Error("Could not resolve the diff base. Fetch full history.");
-    emptyDiff = (await gitResult(repository, ["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--quiet", diffBase, diffHead, "--"], [0, 1])).exitCode === 0;
+    emptyDiff = (await gitResult(repository, ["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--quiet", diffBase, scannedSha, "--"], [0, 1])).exitCode === 0;
   }
-  const analysisRef = pr ? `refs/pull/${pr.number ?? event.payload.number}/head` : event.ref;
+  const analysisRef = pr ? `refs/pull/${pr.number}/head` : event.ref;
   const publishable = /^refs\/(heads|tags|pull)\//.test(analysisRef);
-  return { repository, scannedSha, analysisRef: publishable ? analysisRef : "", publishable, emptyDiff, diffBase, diffHead };
+  return { repository, scannedSha, analysisRef: publishable ? analysisRef : "", publishable, emptyDiff, diffBase };
 }
 
 // src/runtime.ts
@@ -54737,11 +54752,6 @@ function runtimeEnvironment(paths, credentials) {
     LC_ALL: "C.UTF-8",
     CODEX_SECURITY_NO_UPDATE_NOTICE: "1",
     NO_UPDATE_NOTIFIER: "1",
-    // The pinned CLI preserves virtualenv launchers when resolving a PATH command.
-    PYTHON: "python3",
-    PYTHONNOUSERSITE: "1",
-    PYTHONSAFEPATH: "1",
-    PYTHONUTF8: "1",
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: "/dev/null",
     GIT_TERMINAL_PROMPT: "0",
@@ -54760,6 +54770,12 @@ function runtimeEnvironment(paths, credentials) {
     env.CODEX_MCP_NODE_PATH = (0, import_node_path4.join)(paths.root, "bin", "node");
   }
   if (paths.runnerLibraryPath !== void 0) env.LD_LIBRARY_PATH = paths.runnerLibraryPath;
+  if (paths.legacyPython) Object.assign(env, {
+    PYTHON: "python3",
+    PYTHONNOUSERSITE: "1",
+    PYTHONSAFEPATH: "1",
+    PYTHONUTF8: "1"
+  });
   if (credentials?.provider === "amazon-bedrock") {
     Object.assign(env, credentials.environment);
   } else if (credentials) {
@@ -54776,20 +54792,35 @@ async function regularFile(path6) {
   if (!info2.isFile()) throw new Error("Runtime prerequisite must be a regular file.");
   return target;
 }
-function captureRunnerPath(value = process.env.PATH ?? "/usr/bin:/bin", cwd = process.cwd()) {
-  return value.split(import_node_path4.delimiter).map((entry) => (0, import_node_path4.resolve)(cwd, entry)).join(import_node_path4.delimiter);
+function inCheckout(path6, repository) {
+  return path6 === repository || path6.startsWith((0, import_node_path4.join)(repository, import_node_path4.sep));
 }
-async function resolveTool(name, runnerPath = captureRunnerPath()) {
+async function runnerConfigurationFile(name, options) {
+  const path6 = process.env[name];
+  if (!options.useRunnerNpmConfig || path6 === void 0) return void 0;
+  if (!(0, import_node_path4.isAbsolute)(path6)) throw new Error(`${name} must be an absolute path.`);
+  const file = await regularFile(path6);
+  if (inCheckout((0, import_node_path4.resolve)(path6), options.repository) || inCheckout(file, options.repository))
+    throw new Error(`${name} must be outside the checkout.`);
+  await import_node_fs.default.promises.access(file, import_node_fs.default.constants.R_OK);
+  return file;
+}
+function captureRunnerPath(value = process.env.PATH ?? "/usr/bin:/bin", cwd = process.cwd(), repository) {
+  const directories = value.split(import_node_path4.delimiter).map((entry) => (0, import_node_path4.resolve)(cwd, entry));
+  if (!repository) return directories.join(import_node_path4.delimiter);
+  const runner = directories.filter((directory) => {
+    if (inCheckout(directory, repository)) return false;
+    return ![directory, (0, import_node_path4.join)(directory, "npm"), (0, import_node_path4.join)(directory, "node")].some((path6) => import_node_fs.default.existsSync(path6) && inCheckout(import_node_fs.default.realpathSync.native(path6), repository));
+  });
+  if (!runner.length) throw new Error("Runner PATH must include tools outside the repository.");
+  return runner.join(import_node_path4.delimiter);
+}
+async function resolveNpm(runnerPath = captureRunnerPath()) {
   for (const directory of runnerPath.split(import_node_path4.delimiter)) {
-    const executable = await which((0, import_node_path4.join)(directory, name));
+    const executable = await which((0, import_node_path4.join)(directory, "npm"));
     if (executable) return executable;
   }
-  throw new Error(`Unable to locate ${name} on the runner PATH.`);
-}
-async function checkPython(pythonPath, cwd, env) {
-  const result = await runProcess(pythonPath, ["-I", "-c", "import sys, sqlite3, tomllib; assert sys.version_info >= (3, 11)"], { cwd, env, timeoutMs: 1e4 });
-  if (result.exitCode !== 0 || result.timedOut || result.interrupted || result.signal)
-    throw new Error("Python 3.11 or later with sqlite3 and tomllib is required. Use actions/setup-python to select a compatible interpreter.");
+  throw new Error("Unable to locate npm on the runner PATH.");
 }
 var SANDBOX_UNAVAILABLE_EXIT = 75;
 var SandboxUnavailableError = class extends Error {
@@ -54872,24 +54903,40 @@ async function checkSandbox(nodePath, cliPath, options, env) {
     throw new Error(message);
   }
 }
-async function writeRuntimeLauncher(path6, executable, name, value) {
+async function writeLauncher(path6, executable, name, value) {
   const quote = (value2) => "'" + value2.replaceAll("'", "'\\''") + "'";
+  const setting = value === void 0 ? "" : `export ${name}=${quote(value)}
+`;
   await (0, import_promises3.writeFile)(path6, `#!/bin/sh
-export ${name}=${quote(value)}
-exec ${quote(executable)} "$@"
+${setting}exec ${quote(executable)} "$@"
 `, { mode: 448, flag: "wx" });
+}
+function writeNodeLauncher(path6, trackingId) {
+  return writeLauncher(path6, process.execPath, "RUNNER_TRACKING_ID", trackingId);
+}
+async function prepareLegacyCli(cliPackage, repository, paths, env) {
+  if (!import_node_fs.default.existsSync((0, import_node_path4.join)(cliPackage, "_bundled_plugin/scripts/workbench_db.py"))) return false;
+  for (const directory of paths.runnerPath.split(import_node_path4.delimiter)) {
+    const python = await which((0, import_node_path4.join)(directory, "python3"));
+    if (!python || inCheckout(await (0, import_promises3.realpath)(python), repository)) continue;
+    const launcher = (0, import_node_path4.join)(paths.root, "bin", "python3");
+    await writeLauncher(launcher, python, "LD_LIBRARY_PATH", paths.runnerLibraryPath);
+    const result = await runProcess(launcher, ["-I", "-c", "import sqlite3, tomllib"], { cwd: paths.root, env, timeoutMs: 1e4 });
+    if (result.exitCode === 0 && !result.timedOut && !result.interrupted && !result.signal) return true;
+    break;
+  }
+  throw new Error("This pinned CLI needs Python 3.11 or later with sqlite3 and tomllib. Use actions/setup-python to select a compatible interpreter.");
 }
 async function setupRuntime(options) {
   if (process.platform !== "linux" || process.arch !== "x64") throw new Error("Codex Security Action currently supports Linux x64 runners only.");
-  if (Number(process.versions.node.split(".")[0]) !== 24) throw new Error("Codex Security Action requires the Node 24 GitHub Actions runtime.");
+  if (!process.versions.node.startsWith("24.")) throw new Error("Codex Security Action requires the Node 24 GitHub Actions runtime.");
   if (!(0, import_node_path4.isAbsolute)(options.actionRoot) || !(0, import_node_path4.isAbsolute)(options.tempRoot)) throw new Error("Action and temporary roots must be absolute.");
-  const runnerPath = captureRunnerPath();
+  const runnerPath = captureRunnerPath(process.env.PATH, process.cwd(), options.repository);
   const runnerTrackingId = process.env.RUNNER_TRACKING_ID;
   const runnerLibraryPath = process.env.LD_LIBRARY_PATH;
   const tempRoot = await (0, import_promises3.realpath)(options.tempRoot);
   const actionRoot = await (0, import_promises3.realpath)(options.actionRoot);
-  const npmPath = await resolveTool("npm", runnerPath);
-  const pythonPath = await resolveTool("python3", runnerPath);
+  const npmPath = await resolveNpm(runnerPath);
   const nodePath = process.execPath;
   const root = await (0, import_promises3.mkdtemp)((0, import_node_path4.join)(tempRoot, ROOT_PREFIX));
   await (0, import_promises3.chmod)(root, 448);
@@ -54901,10 +54948,8 @@ async function setupRuntime(options) {
   try {
     for (const dir of [home, codexHome, stateDirectory, (0, import_node_path4.join)(root, "tmp"), (0, import_node_path4.join)(root, "bin"), (0, import_node_path4.join)(root, "install")]) await (0, import_promises3.mkdir)(dir, { mode: 448 });
     if (runnerTrackingId === void 0) await (0, import_promises3.symlink)(nodePath, (0, import_node_path4.join)(root, "bin", "node"));
-    else await writeRuntimeLauncher((0, import_node_path4.join)(root, "bin", "node"), nodePath, "RUNNER_TRACKING_ID", runnerTrackingId);
-    if (runnerLibraryPath !== void 0) await writeRuntimeLauncher((0, import_node_path4.join)(root, "bin", "python3"), pythonPath, "LD_LIBRARY_PATH", runnerLibraryPath);
+    else await writeNodeLauncher((0, import_node_path4.join)(root, "bin", "node"), runnerTrackingId);
     const env = runtimeEnvironment(paths);
-    await checkPython(pythonPath, root, env);
     const source = (0, import_node_path4.join)(actionRoot, "runtime");
     const lockPath = await regularFile((0, import_node_path4.join)(source, "package-lock.json"));
     const packagePath = await regularFile((0, import_node_path4.join)(source, "package.json"));
@@ -54913,17 +54958,36 @@ async function setupRuntime(options) {
     const destination = (0, import_node_path4.join)(root, "install");
     await (0, import_promises3.copyFile)(packagePath, (0, import_node_path4.join)(destination, "package.json"));
     await (0, import_promises3.writeFile)((0, import_node_path4.join)(destination, "package-lock.json"), lockBytes, { mode: 384, flag: "wx" });
-    const userConfig = (0, import_node_path4.join)(root, "npm-user.conf");
+    const userConfig = await runnerConfigurationFile("NPM_CONFIG_USERCONFIG", options);
+    const caCerts = await runnerConfigurationFile("NODE_EXTRA_CA_CERTS", options);
     const globalConfig = (0, import_node_path4.join)(root, "npm-global.conf");
-    await (0, import_promises3.writeFile)(userConfig, "", { mode: 384, flag: "wx" });
     await (0, import_promises3.writeFile)(globalConfig, "", { mode: 384, flag: "wx" });
-    const install = await runProcess(npmPath, ["ci", "--ignore-scripts", "--include=optional", `--registry=${REGISTRY}`, `--userconfig=${userConfig}`, `--globalconfig=${globalConfig}`, `--cache=${(0, import_node_path4.join)(root, "npm-cache")}`, "--no-audit", "--no-fund", "--loglevel=error"], { cwd: destination, env, timeoutMs: 10 * 60 * 1e3, log: options.log });
+    const args = [
+      "ci",
+      "--ignore-scripts",
+      "--include=optional",
+      "--no-audit",
+      "--no-fund",
+      "--loglevel=error",
+      `--userconfig=${userConfig ?? "/dev/null"}`,
+      `--globalconfig=${globalConfig}`,
+      `--cache=${(0, import_node_path4.join)(root, "npm-cache")}`
+    ];
+    if (!userConfig) args.push(`--registry=${REGISTRY}`);
+    const install = await runProcess(npmPath, args, {
+      cwd: destination,
+      env: { ...env, NODE_EXTRA_CA_CERTS: caCerts },
+      timeoutMs: 10 * 60 * 1e3,
+      log: options.log
+    });
     if (install.exitCode !== 0 || install.timedOut || install.interrupted) {
       const details = safeLogLines([install.stderr, install.stdout].join("\n")).join("\n");
       throw new Error(`Integrity-locked CLI installation failed (exit ${install.exitCode}${install.timedOut ? ", timed out" : ""}${install.interrupted ? ", interrupted" : ""}).
 ${details}`);
     }
-    const cliPath = await regularFile((0, import_node_path4.join)(destination, "node_modules", "@openai", "codex-security", "bin", "codex-security.mjs"));
+    const cliPackage = (0, import_node_path4.join)(destination, "node_modules", "@openai", "codex-security");
+    const cliPath = await regularFile((0, import_node_path4.join)(cliPackage, "bin", "codex-security.mjs"));
+    const legacyPython = await prepareLegacyCli(cliPackage, options.repository, paths, env);
     if (options.model) {
       await ensureSandbox(
         { cwd: root, env, runnerEnvironment: process.env.RUNNER_ENVIRONMENT, imageOS: process.env.ImageOS, log: options.log },
@@ -54936,7 +55000,7 @@ ${details}`);
     }
     const resultsDirectory = await (0, import_promises3.mkdtemp)((0, import_node_path4.join)(tempRoot, "codex-security-reports-"));
     await (0, import_promises3.chmod)(resultsDirectory, 448);
-    return { ...paths, nodePath, cliPath, resultsDirectory, env: (credentials) => runtimeEnvironment(paths, credentials) };
+    return { ...paths, nodePath, cliPath, resultsDirectory, legacyPython };
   } catch (error2) {
     await cleanupRuntime(root, tempRoot);
     throw error2;
@@ -54949,13 +55013,27 @@ var import_promises4 = require("node:fs/promises");
 var import_node_path5 = require("node:path");
 
 // src/sarif.ts
-function isRecord(value) {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 function safeSourcePath(value) {
   return typeof value === "string" && value.length > 0 && !/[\\\x00-\x1f\x7f]/u.test(value) && !value.startsWith("/") && !/^(?:[a-z]:|[a-z][a-z0-9+.-]*:\/\/)/iu.test(value) && value.split("/").every((part) => part !== "..");
 }
-function assertSafeSarif(value) {
+function memberCount(source) {
+  let count = 0;
+  let quoted = false;
+  for (let i = 0; i < source.length; i++) {
+    if (quoted && source[i] === "\\") i++;
+    else if (source[i] === '"') quoted = !quoted;
+    else if (!quoted && source[i] === ":") count++;
+  }
+  return count;
+}
+function isSarifReport(value) {
+  return isRecord(value) && value.version === "2.1.0" && Array.isArray(value.runs) && value.runs.length > 0 && value.runs.every((run) => isRecord(run) && isRecord(run.tool) && isRecord(run.tool.driver) && typeof run.tool.driver.name === "string" && run.tool.driver.name.length > 0);
+}
+function parseSarif(bytes) {
+  const source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  const value = JSON.parse(source);
+  if (!isSarifReport(value)) throw new Error("Invalid SARIF report.");
+  let members = 0;
   const pending = [value];
   while (pending.length) {
     const item = pending.pop();
@@ -54963,6 +55041,7 @@ function assertSafeSarif(value) {
       for (const child of item) pending.push(child);
     } else if (isRecord(item)) {
       for (const [key, child] of Object.entries(item)) {
+        members++;
         if (key === "externalPropertyFileReferences" || key === "originalUriBaseIds")
           throw new Error("External SARIF references are unsupported.");
         if (key === "artifactLocation") {
@@ -54972,9 +55051,21 @@ function assertSafeSarif(value) {
       }
     }
   }
+  if (members !== memberCount(source)) throw new Error("Duplicate SARIF object member.");
+  return value;
 }
 
 // src/results.ts
+var SEVERITY_RANK = { critical: 0, high: 1, medium: 2, low: 3, informational: 4 };
+function reportPaths(resultsDirectory = "", coverage = false) {
+  return {
+    resultsDirectory,
+    manifestPath: resultsDirectory && (0, import_node_path5.join)(resultsDirectory, "scan-manifest.json"),
+    jsonPath: resultsDirectory && (0, import_node_path5.join)(resultsDirectory, "findings.json"),
+    coveragePath: coverage ? (0, import_node_path5.join)(resultsDirectory, "coverage.json") : "",
+    sarifPath: ""
+  };
+}
 var REPORT_FILES = /* @__PURE__ */ new Set(["scan-manifest.json", "findings.json", "coverage.json", "exports/results.sarif"]);
 async function processReportFile(root, name, adapt) {
   if (!REPORT_FILES.has(name)) throw new Error("Unsupported report filename.");
@@ -54982,25 +55073,30 @@ async function processReportFile(root, name, adapt) {
   if (await (0, import_promises4.realpath)(absoluteRoot) !== absoluteRoot) throw new Error("Report root must be canonical and cannot contain symlinks.");
   const rootInfo = await (0, import_promises4.lstat)(absoluteRoot);
   if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink()) throw new Error("Report root is not a directory.");
-  const components = name.split("/");
-  let directory = absoluteRoot;
-  for (const part of components.slice(0, -1)) {
-    directory = (0, import_node_path5.join)(directory, part);
+  const path6 = (0, import_node_path5.join)(absoluteRoot, name);
+  const directory = (0, import_node_path5.dirname)(path6);
+  if (directory !== absoluteRoot) {
     const info2 = await (0, import_promises4.lstat)(directory);
     if (!info2.isDirectory() || info2.isSymbolicLink() || await (0, import_promises4.realpath)(directory) !== directory) throw new Error("Report directory contains a symlink or non-directory.");
   }
-  const path6 = (0, import_node_path5.join)(absoluteRoot, name);
   const before = await (0, import_promises4.lstat)(path6);
   if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1) throw new Error("Report must be a regular file without links.");
-  const file = await (0, import_promises4.open)(path6, (adapt ? import_node_fs2.constants.O_RDWR : import_node_fs2.constants.O_RDONLY) | import_node_fs2.constants.O_NOFOLLOW | import_node_fs2.constants.O_NONBLOCK);
+  const flags = import_node_fs2.constants.O_NOFOLLOW | import_node_fs2.constants.O_NONBLOCK;
+  let writeDenied;
+  const file = await (0, import_promises4.open)(path6, flags | (adapt ? import_node_fs2.constants.O_RDWR : import_node_fs2.constants.O_RDONLY)).catch((error2) => {
+    if (!adapt || !["EACCES", "EPERM", "EROFS"].includes(error2.code)) throw error2;
+    writeDenied = error2;
+    return (0, import_promises4.open)(path6, flags | import_node_fs2.constants.O_RDONLY);
+  });
   try {
     const opened = await file.stat();
     if (!opened.isFile() || opened.nlink !== 1 || opened.dev !== before.dev || opened.ino !== before.ino) throw new Error("Report changed while opening.");
     const bytes = await file.readFile();
     const after = await file.stat();
     if (bytes.length !== opened.size || after.size !== opened.size || after.mtimeMs !== opened.mtimeMs || after.ctimeMs !== opened.ctimeMs || await (0, import_promises4.realpath)(path6) !== path6) throw new Error("Report changed while reading.");
-    const prepared = adapt ? adapt(bytes) : bytes;
-    if (!prepared.equals(bytes)) {
+    const prepared = adapt?.(bytes);
+    if (prepared) {
+      if (writeDenied) throw writeDenied;
       let offset = 0;
       while (offset < prepared.length) {
         const { bytesWritten } = await file.write(prepared, offset, prepared.length - offset, offset);
@@ -55009,23 +55105,54 @@ async function processReportFile(root, name, adapt) {
       }
       await file.truncate(prepared.length);
     }
-    return prepared;
+    return prepared ?? bytes;
   } finally {
     await file.close();
   }
 }
-async function readReportFile(root, name) {
+function readReportFile(root, name) {
   return processReportFile(root, name);
 }
-async function prepareSarif(root) {
+async function prepareSarif(root, scanId) {
   await processReportFile(root, "exports/results.sarif", (bytes) => {
-    const sarif = JSON.parse(bytes.toString("utf8"));
-    assertSafeSarif(sarif);
-    if (isRecord(sarif) && Array.isArray(sarif.runs)) {
-      for (const run of sarif.runs) if (isRecord(run)) delete run.automationDetails;
+    const sarif = parseSarif(bytes);
+    let changed = false;
+    for (const run of sarif.runs) {
+      const properties = asRecord(run.properties) ?? {};
+      if (run.automationDetails !== void 0) {
+        const legacy = asRecord(run.automationDetails)?.id;
+        if (typeof legacy === "string") {
+          properties.codexSecurityScanId ??= legacy;
+          run.properties = properties;
+        }
+        delete run.automationDetails;
+        changed = true;
+      }
+      const id = properties.codexSecurityScanId;
+      if (id !== void 0 && id !== scanId) throw new Error("SARIF scan ID does not match the manifest.");
     }
-    return Buffer.from(JSON.stringify(sarif));
+    if (changed) return Buffer.from(JSON.stringify(sarif));
   });
+}
+function isSeverity(value) {
+  return typeof value === "string" && Object.hasOwn(SEVERITY_RANK, value);
+}
+function isCount(value, min = 0) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= min;
+}
+function isAmount(value) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+function readFinding(value) {
+  if (!isRecord(value) || typeof value.title !== "string" || typeof value.summary !== "string" || !isRecord(value.severity) || !isSeverity(value.severity.level) || !Array.isArray(value.locations))
+    throw new Error("CLI returned an invalid finding.");
+  const finding = { title: value.title, summary: value.summary, severity: value.severity.level };
+  const locations = value.locations;
+  if (!locations.length) return finding;
+  const location = locations.find((item) => isRecord(item) && item.role === "root_control") ?? locations[0];
+  if (!isRecord(location) || !safeSourcePath(location.path) || !isCount(location.startLine, 1) || location.endLine !== void 0 && !isCount(location.endLine, location.startLine))
+    throw new Error("CLI finding has an unsafe source location for GitHub annotations.");
+  return { ...finding, path: location.path, startLine: location.startLine, endLine: location.endLine ?? location.startLine };
 }
 async function analyzeResults(options) {
   const result = {
@@ -55033,82 +55160,65 @@ async function analyzeResults(options) {
     policyStatus: "not-evaluated",
     reportStatus: "failed",
     findings: [],
-    paths: { resultsDirectory: "", manifestPath: "", jsonPath: "", coveragePath: "", sarifPath: "" },
+    paths: reportPaths(),
     errors: [],
     sarifUploadReady: false
   };
+  function fail(message = "CLI did not return a usable JSON scan result. See the CLI diagnostics.") {
+    result.errors.push(message);
+    return result;
+  }
   let value;
   try {
-    value = JSON.parse(options.stdout);
-    if (isRecord(value) && value.status === "failed" && typeof value.message === "string") {
-      result.errors.push(value.message);
-      return result;
-    }
-    if (!value?.manifest?.scan?.target || !Array.isArray(value?.findings?.findings) || !(value?.review ?? value?.coverage))
-      throw new Error();
+    value = asRecord(JSON.parse(options.stdout));
   } catch {
-    result.errors.push("CLI did not return a usable JSON scan result. See the CLI diagnostics.");
-    return result;
+    return fail();
   }
-  if (value.scanDir !== options.resultsDirectory) {
-    result.errors.push("CLI report directory does not match the private output directory.");
-    return result;
-  }
-  const target = value.manifest.scan.target;
-  const revision = target.kind === "git_diff" ? target.headRevision : target.kind === "git_revision" ? target.revision : void 0;
-  if (revision !== options.scannedSha) {
-    result.errors.push("CLI scan revision does not match the requested checkout commit.");
-    return result;
-  }
+  if (!value) return fail();
+  if (value.status === "failed") return fail(typeof value.message === "string" ? value.message : void 0);
+  const { manifest, findings, coverage, warnings = [] } = value;
+  if (!isRecord(manifest) || !isRecord(manifest.scan) || !isRecord(manifest.scan.target) || typeof manifest.scan.status !== "string" || !isRecord(findings) || !Array.isArray(findings.findings) || !isRecord(value.review ?? coverage) || coverage != null && !isRecord(coverage) || !Array.isArray(warnings) || !warnings.every((item) => typeof item === "string")) return fail();
+  if (value.scanDir !== options.resultsDirectory) return fail("CLI report directory does not match the private output directory.");
+  const { id, status, target, review, scope } = manifest.scan;
+  if (typeof id !== "string" || !id || findings.scanId !== id || coverage && coverage.scanId !== id)
+    return fail("CLI scan reports do not identify the same scan.");
+  const matches = options.diffBase === void 0 ? target.kind === "git_revision" && target.revision === options.scannedSha : target.kind === "git_diff" && target.baseRevision === options.diffBase && target.headRevision === options.scannedSha;
+  if (!matches) return fail("CLI scan revision does not match the requested checkout commit or diff range.");
   try {
-    result.findings = value.findings.findings.map((finding) => {
-      const location = finding.locations.find((item) => item.role === "root_control") ?? finding.locations[0];
-      if (location && (!safeSourcePath(location.path) || !Number.isSafeInteger(location.startLine) || location.startLine < 1 || location.endLine !== void 0 && (!Number.isSafeInteger(location.endLine) || location.endLine < location.startLine)))
-        throw new Error("CLI finding has an unsafe source location for GitHub annotations.");
-      return {
-        title: finding.title,
-        summary: finding.summary,
-        severity: finding.severity.level,
-        path: location?.path,
-        startLine: location?.startLine,
-        endLine: location?.endLine ?? location?.startLine
-      };
-    });
+    result.findings = findings.findings.map(readFinding);
   } catch (error2) {
-    result.errors.push(error2.message);
-    return result;
+    return fail(error2 instanceof Error ? error2.message : String(error2));
   }
-  const limitations = value.manifest.scan.scope?.limitations;
+  const deferredCount = asRecord(value.review)?.deferredCount ?? asRecord(review)?.deferredCount;
+  if (isCount(deferredCount)) result.deferredCount = deferredCount;
+  else if (Array.isArray(coverage?.deferred)) result.deferredCount = coverage.deferred.length;
+  const limitations = asRecord(scope)?.limitations;
   if (Array.isArray(limitations)) result.scopeLimitations = limitations.filter((item) => typeof item === "string");
   result.counts = { critical: 0, high: 0, medium: 0, low: 0, informational: 0 };
   for (const finding of result.findings) result.counts[finding.severity] += 1;
-  const usage = value.turn?.usage;
-  result.usage = usage == null ? void 0 : { ...usage, cached_input_tokens: usage.cached_input_tokens ?? 0 };
-  result.estimatedCost = value.cost?.estimatedUsd;
-  result.estimatedCostRange = value.cost?.estimatedUsdRange;
-  result.paths = {
-    resultsDirectory: options.resultsDirectory,
-    manifestPath: (0, import_node_path5.join)(options.resultsDirectory, "scan-manifest.json"),
-    jsonPath: (0, import_node_path5.join)(options.resultsDirectory, "findings.json"),
-    coveragePath: value.coverage ? (0, import_node_path5.join)(options.resultsDirectory, "coverage.json") : "",
-    sarifPath: ""
-  };
-  const warnings = value.warnings ?? [];
-  if (options.executionFailed || value.manifest.scan.status !== "completed" || warnings.length > 0 || options.exitCode !== 0 && options.exitCode !== 1) {
-    result.errors.push("CLI did not complete successfully. See the CLI diagnostics.");
-  } else {
+  const usage = asRecord(value.turn)?.usage;
+  const { input_tokens, cached_input_tokens, output_tokens } = asRecord(usage) ?? {};
+  if (isCount(input_tokens) && isCount(cached_input_tokens) && isCount(output_tokens) && cached_input_tokens <= input_tokens)
+    result.usage = { input_tokens, cached_input_tokens, output_tokens };
+  const { estimatedUsd, estimatedUsdRange: range2 } = asRecord(value.cost) ?? {};
+  if (isAmount(estimatedUsd)) result.estimatedCost = estimatedUsd;
+  if (isRecord(range2) && isAmount(range2.min) && (range2.max === null || isAmount(range2.max) && range2.max >= range2.min))
+    result.estimatedCostRange = { ...range2, min: range2.min, max: range2.max };
+  result.reportIdentity = { id, status, target };
+  result.paths = reportPaths(options.resultsDirectory, coverage != null);
+  if (!options.executionFailed && status === "completed" && !warnings.length && (options.exitCode === 0 || options.exitCode === 1)) {
     result.scanStatus = "completed";
     result.policyStatus = options.exitCode === 1 ? "failed" : "passed";
-  }
-  result.errors.push(...warnings);
+  } else result.errors.push("CLI did not complete successfully. See the CLI diagnostics.");
+  for (const warning2 of warnings) result.errors.push(warning2);
   const sarifPath = (0, import_node_path5.join)(options.resultsDirectory, "exports/results.sarif");
   if (value.sarifPath != null) {
     try {
       if (value.sarifPath !== sarifPath) throw new Error("SARIF path is outside the expected report location.");
-      await prepareSarif(options.resultsDirectory);
+      await prepareSarif(options.resultsDirectory, id);
       result.paths.sarifPath = sarifPath;
     } catch {
-      result.errors.push("SARIF report is missing, unsafe, or unreadable.");
+      result.errors.push("SARIF report is missing, unsafe, unreadable, or from a different scan.");
     }
   }
   result.reportStatus = result.paths.sarifPath ? "ready" : "partial";
@@ -62419,7 +62529,7 @@ function scanAttributeTokens(attrStr) {
     while (i < len && isWhiteSpace(attrStr[i])) i++;
     if (i >= len) break;
     if (attrStr[i] === "=") {
-      i = tokenStart + 1;
+      i++;
       continue;
     }
     const leadingWs = attrStr.slice(tokenStart, i);
@@ -63270,7 +63380,7 @@ var DocTypeReader = class {
     this.xmlVersion = xmlVersion;
   }
   readDocType(xmlData, i) {
-    const entities = /* @__PURE__ */ Object.create(null);
+    const entities2 = /* @__PURE__ */ Object.create(null);
     let entityCount = 0;
     if (xmlData[i + 3] === "O" && xmlData[i + 4] === "C" && xmlData[i + 5] === "T" && xmlData[i + 6] === "Y" && xmlData[i + 7] === "P" && xmlData[i + 8] === "E") {
       i = i + 9;
@@ -63300,7 +63410,7 @@ var DocTypeReader = class {
                   `Entity count (${entityCount + 1}) exceeds maximum allowed (${this.options.maxEntityCount})`
                 );
               }
-              entities[entityName] = val;
+              entities2[entityName] = val;
               entityCount++;
             }
           } else if (hasBody && hasSeq(xmlData, "!ELEMENT", i)) {
@@ -63341,7 +63451,7 @@ var DocTypeReader = class {
     } else {
       throw new Error(`Invalid Tag instead of DOCTYPE`);
     }
-    return { entities, i };
+    return { entities: entities2, i };
   }
   readEntityExp(xmlData, i) {
     i = skipWhitespace(xmlData, i);
@@ -65660,7 +65770,10 @@ function resolveNameSpace(tagname) {
   }
   return tagname;
 }
-var attrsRegx = new RegExp(`([^\\s=]+)\\s*(=\\s*(['"])([\\s\\S]*?)\\3)?`, "gm");
+var attrsRegx = /([^\s=]+)\s*(=\s*(?:"([^"]*)"|'([^']*)'))?/gm;
+function attrValue(match) {
+  return match[3] !== void 0 ? match[3] : match[4];
+}
 function buildAttributesMap(attrStr, jPath, tagName, force = false) {
   const options = this.options;
   if (force === true || options.ignoreAttributes !== true && typeof attrStr === "string") {
@@ -65672,7 +65785,7 @@ function buildAttributesMap(attrStr, jPath, tagName, force = false) {
     const rawAttrsForMatcher = {};
     for (let i = 0; i < len; i++) {
       const attrName = this.resolveNameSpace(matches[i][1]);
-      const oldVal = matches[i][4];
+      const oldVal = attrValue(matches[i]);
       if (attrName.length && oldVal !== void 0) {
         let val = oldVal;
         if (options.trimValues) val = val.trim();
@@ -65696,7 +65809,7 @@ function buildAttributesMap(attrStr, jPath, tagName, force = false) {
           aName = options.transformAttributeName(aName);
         }
         aName = sanitizeName(aName, options);
-        if (matches[i][4] !== void 0) {
+        if (attrValue(matches[i]) !== void 0) {
           const oldVal = processedVals[i];
           const newVal = options.attributeValueProcessor(attrName, oldVal, jPathStr);
           if (newVal === null || newVal === void 0) {
@@ -66012,7 +66125,6 @@ function isItStopNode() {
   return this.matcher.matchesAny(this.stopNodeExpressionsSet);
 }
 function tagExpWithClosingIndex(xmlData, i, closingChar = ">") {
-  let attrBoundary = 0;
   const len = xmlData.length;
   const closeCode0 = closingChar.charCodeAt(0);
   const closeCode1 = closingChar.length > 1 ? closingChar.charCodeAt(1) : -1;
@@ -66020,10 +66132,9 @@ function tagExpWithClosingIndex(xmlData, i, closingChar = ">") {
   let segmentStart = i;
   for (let index = i; index < len; index++) {
     const code = xmlData.charCodeAt(index);
-    if (attrBoundary) {
-      if (code === attrBoundary) attrBoundary = 0;
-    } else if (code === 34 || code === 39) {
-      attrBoundary = code;
+    if (code === 34 || code === 39) {
+      index = xmlData.indexOf(xmlData[index], index + 1);
+      if (index === -1) return;
     } else if (code === closeCode0) {
       if (closeCode1 !== -1) {
         if (xmlData.charCodeAt(index + 1) === closeCode1) {
@@ -66034,7 +66145,7 @@ function tagExpWithClosingIndex(xmlData, i, closingChar = ">") {
         result += xmlData.substring(segmentStart, index);
         return { data: result, index };
       }
-    } else if (code === 9 && !attrBoundary) {
+    } else if (code === 9) {
       result += xmlData.substring(segmentStart, index) + " ";
       segmentStart = index + 1;
     }
@@ -66362,6 +66473,17 @@ function safeCdata(val) {
 function escapeAttribute(val) {
   return valToStr(val).replace(/"/g, "&quot;").replace(/'/g, "&apos;");
 }
+function resolveName(name, isAttribute2, options, matcher, validator) {
+  if (!options.sanitizeName) return name;
+  const isPI = !isAttribute2 && name[0] === "?";
+  const bare = isPI ? name.slice(1) : name;
+  if (validator(bare)) return name;
+  const result = options.sanitizeName(bare, { isAttribute: isAttribute2, matcher: matcher.readOnly() });
+  if (typeof result !== "string" || !validator(result)) {
+    throw new Error(`sanitizeName returned an invalid XML name for "${bare}"`);
+  }
+  return isPI ? "?" + result : result;
+}
 
 // node_modules/fast-xml-builder/src/orderedJs2Xml.js
 var EOL6 = "\n";
@@ -66377,11 +66499,6 @@ function detectXmlVersionFromArray(jArray, options) {
     }
   }
   return "1.0";
-}
-function resolveTagName(name, isAttribute2, options, matcher, qNameValidator) {
-  if (!options.sanitizeName) return name;
-  if (qNameValidator(name)) return name;
-  return options.sanitizeName(name, { isAttribute: isAttribute2, matcher: matcher.readOnly() });
 }
 function toXml(jArray, options) {
   let indentation = "";
@@ -66422,8 +66539,8 @@ function arrToStr(arr, options, indentation, matcher, stopNodeExpressions, qName
     const tagObj = arr[i];
     const rawTagName = propName2(tagObj);
     if (rawTagName === void 0) continue;
-    const isSpecialName = rawTagName === options.textNodeName || rawTagName === options.cdataPropName || rawTagName === options.commentPropName || rawTagName[0] === "?";
-    const tagName = isSpecialName ? rawTagName : resolveTagName(rawTagName, false, options, matcher, qNameValidator);
+    const isSpecialName = rawTagName === options.textNodeName || rawTagName === options.cdataPropName || rawTagName === options.commentPropName;
+    const tagName = isSpecialName ? rawTagName : resolveName(rawTagName, false, options, matcher, qNameValidator);
     const attrValues = extractAttributeValues(tagObj[":@"], options);
     matcher.push(tagName, attrValues);
     const isStopNode = checkStopNode(matcher, stopNodeExpressions);
@@ -66474,7 +66591,7 @@ function arrToStr(arr, options, indentation, matcher, stopNodeExpressions, qName
     const tagStart = indentation + `<${tagName}${attStr}`;
     let tagValue;
     if (isStopNode) {
-      tagValue = getRawContent2(tagObj[rawTagName], options);
+      tagValue = getRawContent2(tagObj[rawTagName], options, matcher.getDepth());
     } else {
       tagValue = arrToStr(tagObj[rawTagName], options, newIdentation, matcher, stopNodeExpressions, qNameValidator);
     }
@@ -66511,7 +66628,10 @@ function extractAttributeValues(attrMap, options) {
   }
   return hasAttrs ? attrValues : null;
 }
-function getRawContent2(arr, options) {
+function getRawContent2(arr, options, depth = 0) {
+  if (options.maxNestedTags && depth > options.maxNestedTags) {
+    throw new Error("Maximum nested tags exceeded");
+  }
   if (!Array.isArray(arr)) {
     if (arr !== void 0 && arr !== null) {
       return valToStr(arr);
@@ -66532,7 +66652,7 @@ function getRawContent2(arr, options) {
       continue;
     } else if (tagName) {
       const attStr = attr_to_str_raw(item[":@"], options);
-      const nestedContent = getRawContent2(item[tagName], options);
+      const nestedContent = getRawContent2(item[tagName], options, depth + 1);
       if (!nestedContent || nestedContent.length === 0) {
         content += `<${tagName}${attStr}/>`;
       } else {
@@ -66571,7 +66691,7 @@ function attr_to_str(attrMap, options, isStopNode, matcher, qNameValidator) {
     for (let attr in attrMap) {
       if (!Object.prototype.hasOwnProperty.call(attrMap, attr)) continue;
       const cleanAttrName = attr.substr(options.attributeNamePrefix.length);
-      const resolvedAttrName = isStopNode ? cleanAttrName : resolveTagName(cleanAttrName, true, options, matcher, qNameValidator);
+      const resolvedAttrName = isStopNode ? cleanAttrName : resolveName(cleanAttrName, true, options, matcher, qNameValidator);
       let attrVal;
       if (isStopNode) {
         attrVal = attrMap[attr];
@@ -66725,11 +66845,6 @@ function detectXmlVersionFromObj(jObj, options) {
   }
   return "1.0";
 }
-function resolveTagName2(name, isAttribute2, options, matcher, qNameValidator) {
-  if (!options.sanitizeName) return name;
-  if (qNameValidator(name)) return name;
-  return options.sanitizeName(name, { isAttribute: isAttribute2, matcher: matcher.readOnly() });
-}
 Builder.prototype.build = function(jObj) {
   if (this.options.preserveOrder) {
     return toXml(jObj, this.options);
@@ -66755,8 +66870,8 @@ Builder.prototype.j2x = function(jObj, level, matcher, qNameValidator) {
   const isCurrentStopNode = this.checkStopNode(matcher);
   for (let key in jObj) {
     if (!Object.prototype.hasOwnProperty.call(jObj, key)) continue;
-    const isSpecialKey = key === this.options.textNodeName || key === this.options.cdataPropName || key === this.options.commentPropName || this.options.attributesGroupName && key === this.options.attributesGroupName || this.isAttribute(key) || key[0] === "?";
-    const resolvedKey = isSpecialKey ? key : resolveTagName2(key, false, this.options, matcher, qNameValidator);
+    const isSpecialKey = key === this.options.textNodeName || key === this.options.cdataPropName || key === this.options.commentPropName || this.options.attributesGroupName && key === this.options.attributesGroupName || this.isAttribute(key);
+    const resolvedKey = isSpecialKey ? key : resolveName(key, false, this.options, matcher, qNameValidator);
     if (typeof jObj[key] === "undefined") {
       if (this.isAttribute(key)) {
         val += "";
@@ -66776,7 +66891,7 @@ Builder.prototype.j2x = function(jObj, level, matcher, qNameValidator) {
     } else if (typeof jObj[key] !== "object") {
       const attr = this.isAttribute(key);
       if (attr && !this.ignoreAttributesFn(attr, jPath)) {
-        const resolvedAttr = resolveTagName2(attr, true, this.options, matcher, qNameValidator);
+        const resolvedAttr = resolveName(attr, true, this.options, matcher, qNameValidator);
         attrStr += this.buildAttrPairStr(resolvedAttr, valToStr(jObj[key]), isCurrentStopNode);
       } else if (!attr) {
         if (key === this.options.textNodeName) {
@@ -66852,7 +66967,7 @@ Builder.prototype.j2x = function(jObj, level, matcher, qNameValidator) {
         const Ks = Object.keys(jObj[key]);
         const L = Ks.length;
         for (let j = 0; j < L; j++) {
-          const resolvedAttr = resolveTagName2(Ks[j], true, this.options, matcher, qNameValidator);
+          const resolvedAttr = resolveName(Ks[j], true, this.options, matcher, qNameValidator);
           attrStr += this.buildAttrPairStr(resolvedAttr, valToStr(jObj[key][Ks[j]]), isCurrentStopNode);
         }
       } else {
@@ -66876,7 +66991,7 @@ function processTextOrObjNode(object, key, level, matcher, qNameValidator) {
   matcher.push(key, attrValues);
   const isStopNode = this.checkStopNode(matcher);
   if (isStopNode) {
-    const rawContent2 = this.buildRawContent(object);
+    const rawContent2 = this.buildRawContent(object, matcher.getDepth());
     const attrStr = this.buildAttributesForStopNode(object);
     matcher.pop();
     return this.buildObjectNode(rawContent2, key, attrStr, level);
@@ -66915,7 +67030,10 @@ Builder.prototype.extractAttributes = function(obj) {
   }
   return hasAttrs ? attrValues : null;
 };
-Builder.prototype.buildRawContent = function(obj) {
+Builder.prototype.buildRawContent = function(obj, depth = 0) {
+  if (this.options.maxNestedTags && depth >= this.options.maxNestedTags) {
+    throw new Error("Maximum nested tags exceeded");
+  }
   if (typeof obj === "string") {
     return obj;
   }
@@ -66938,7 +67056,7 @@ Builder.prototype.buildRawContent = function(obj) {
         if (typeof item === "string" || typeof item === "number") {
           content += `<${key}>${item}</${key}>`;
         } else if (typeof item === "object" && item !== null) {
-          const nestedContent = this.buildRawContent(item);
+          const nestedContent = this.buildRawContent(item, depth + 1);
           const nestedAttrs = this.buildAttributesForStopNode(item);
           if (nestedContent === "") {
             content += `<${key}${nestedAttrs}/>`;
@@ -66948,7 +67066,7 @@ Builder.prototype.buildRawContent = function(obj) {
         }
       }
     } else if (typeof value === "object" && value !== null) {
-      const nestedContent = this.buildRawContent(value);
+      const nestedContent = this.buildRawContent(value, depth + 1);
       const nestedAttrs = this.buildAttributesForStopNode(value);
       if (nestedContent === "") {
         content += `<${key}${nestedAttrs}/>`;
@@ -98098,8 +98216,10 @@ var client = new DefaultArtifactClient();
 // src/artifacts.ts
 var import_promises9 = require("node:fs/promises");
 var import_node_path6 = require("node:path");
+var import_node_util4 = require("node:util");
 async function collectReports(result) {
   const reports = /* @__PURE__ */ new Map();
+  const expected = result.reportIdentity;
   for (const [name, path6] of [
     ["scan-manifest.json", result.paths.manifestPath],
     ["findings.json", result.paths.jsonPath],
@@ -98108,6 +98228,19 @@ async function collectReports(result) {
   ]) {
     if (!path6) continue;
     const data = await readReportFile(result.paths.resultsDirectory, name);
+    if (name !== "exports/results.sarif") {
+      let document2;
+      try {
+        document2 = asRecord(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(data)));
+      } catch (error2) {
+        throw new Error(`Invalid required report: ${name}. ${error2 instanceof Error ? error2.message : String(error2)}`);
+      }
+      const { findings, scanId, documentType } = document2 ?? {};
+      const scan = asRecord(document2?.scan);
+      const valid = name === "scan-manifest.json" ? scan?.id === expected?.id && scan?.status === expected?.status && (0, import_node_util4.isDeepStrictEqual)(scan?.target, expected?.target) : scanId === expected?.id && (name === "findings.json" ? Array.isArray(findings) && findings.length === result.findings.length : documentType === "codex-security.coverage");
+      if (!expected || !valid)
+        throw new Error(`Required report is invalid or belongs to a different scan: ${name}.`);
+    }
     reports.set(name, data);
   }
   return reports;
@@ -98137,52 +98270,92 @@ function plain(value, limit) {
   const codePoint = text.codePointAt(prefix2.length - 1);
   return codePoint !== void 0 && codePoint > 65535 ? prefix2.slice(0, -1) : prefix2;
 }
+var entities = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" };
 function html(value) {
-  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;").replace(/@/g, "&#64;").replace(/\r/g, "&#13;").replace(/\n/g, "&#10;").replace(/[\\`*_\[\]~]/g, (character) => `&#${character.charCodeAt(0)};`);
+  return value.replace(/[&<>"'@\r\n\\`*_\[\]~]/g, (character) => entities[character] ?? `&#${character.charCodeAt(0)};`);
 }
 function resultTitle(result, inputs) {
   if (result.scanStatus !== "completed") return "Scan could not complete.";
   if (result.reportStatus === "failed") return "Scan completed, but required reporting failed.";
   if (result.policyStatus === "failed") return "Scan completed. Findings meet the configured failure threshold.";
-  if (inputs.failOnSeverity === "none") return "Scan completed. Findings are reported without failing the job.";
+  if (inputs.failOnSeverity === "none") return "Scan completed. Findings are report-only.";
   return "Scan completed. No findings meet the failure threshold.";
+}
+function formatEstimatedCost(result) {
+  const range2 = result.estimatedCostRange;
+  if (range2 && range2.max !== range2.min) {
+    const lower = `$${range2.min.toFixed(4)}`;
+    if (range2.max === null) return `${lower} (upper estimate unavailable)`;
+    const upper = `$${range2.max.toFixed(4)}`;
+    return lower === upper ? lower : `${lower}\u2013${upper}`;
+  }
+  return result.estimatedCost === void 0 ? "unavailable" : `$${result.estimatedCost.toFixed(4)}`;
+}
+function formatCounts({ counts }, separator) {
+  return counts ? Object.entries(counts).map(([level, count]) => `${level}: ${count}`).join(separator) : "unavailable";
 }
 function resultSummary(result, inputs, target, artifactUrl) {
   const esc = (value, limit = 4e3) => html(plain(value, limit));
-  const counts = result.counts ? Object.entries(result.counts).map(([level, count]) => `${level}: ${count}`).join(" \xB7 ") : "unavailable";
+  const code = (value) => `<code>${esc(value)}</code>`;
   const usage = result.usage;
   const tokens = usage ? `${usage.input_tokens.toLocaleString("en-US")} input (${usage.cached_input_tokens.toLocaleString("en-US")} cached) \xB7 ${usage.output_tokens.toLocaleString("en-US")} output` : "unavailable";
-  const range2 = result.estimatedCostRange;
-  const cost = range2 && range2.max !== range2.min ? range2.max === null ? `$${range2.min.toFixed(4)} (upper estimate unavailable)` : `$${range2.min.toFixed(4)}\u2013$${range2.max.toFixed(4)}` : result.estimatedCost === void 0 ? "unavailable" : `$${result.estimatedCost.toFixed(4)}`;
   const parts = [
     `**Scan:** ${result.scanStatus} \xB7 **Findings policy:** ${result.policyStatus} \xB7 **Report:** ${result.reportStatus}`,
     ...artifactUrl ? [`**Reports:** <a href="${html(artifactUrl)}">${esc(inputs.artifactName)}</a> \xB7 Retention: up to ${inputs.retentionDays} days.`] : [],
-    `**Findings:** ${counts}`,
-    `**Scope:** ${inputs.scope}${inputs.paths.length ? ` <code>${esc(inputs.paths.join(", "))}</code>` : ""} \xB7 **Mode:** ${inputs.mode}`,
-    `**Commit:** <code>${target.scannedSha}</code>`,
-    `**Configured provider:** <code>${esc(inputs.provider)}</code> \xB7 **Model:** <code>${esc(inputs.model)}</code> \xB7 **Reasoning effort:** ${inputs.effort}`,
-    `**Tokens:** ${tokens} \xB7 **Estimated cost:** ${cost}`,
-    `**Failure threshold:** ${inputs.failOnSeverity === "none" ? "report-only findings" : inputs.failOnSeverity + " and above"}. Findings at or above the configured threshold fail the action. Scanner and required reporting errors also fail the action.`,
+    `**Findings:** ${formatCounts(result, " \xB7 ")}`,
+    `**Deferred review items:** ${result.deferredCount ?? "unavailable"}`,
+    `**Scope:** ${inputs.scope}${inputs.paths.length ? ` ${code(inputs.paths.join(", "))}` : ""} \xB7 **Mode:** ${inputs.mode}`,
+    `**Commit:** ${code(target.scannedSha)}`,
+    `**Configured provider:** ${code(inputs.provider)} \xB7 **Model:** ${code(inputs.model)} \xB7 **Reasoning effort:** ${code(inputs.effort)}`,
+    `**Tokens:** ${tokens} \xB7 **Estimated cost:** ${formatEstimatedCost(result)}`,
+    `**Failure threshold:** ${inputs.failOnSeverity === "none" ? "none (findings are report-only)" : inputs.failOnSeverity + " and above (findings fail the Action)"}. Scanner and required reporting errors also fail the Action.`,
     ...inputs.maxCost !== void 0 ? [`**Stop threshold:** $${inputs.maxCost} (estimated; in-flight requests can exceed it)`] : [],
-    "Applicable root and nested SECURITY.md policy is discovered by the scanner."
+    "The scanner uses applicable root and nested SECURITY.md guidance."
   ];
-  if (result.scopeLimitations?.length) {
-    parts.push("**Scope limitations**\n\n" + result.scopeLimitations.map((note) => `- ${esc(note)}`).join("\n"));
+  const notices = [];
+  if (result.reportStatus === "partial") notices.push("SARIF report is unavailable; scan results and other reports are still available.");
+  if (result.scanStatus !== "completed") notices.push("**Scan execution failed. Retained findings may be incomplete, and absence of findings is inconclusive.**");
+  const footer = "Use the action outputs to locate available JSON and SARIF reports. Upload SARIF only when sarif-upload-ready is true. Reports can contain source code and vulnerability details.";
+  const notes = result.scopeLimitations ?? [];
+  const omitted = { metadata: parts.length, diagnostics: result.errors.length, findings: result.findings.length, "scope limitations": notes.length };
+  const blocks2 = [];
+  let remaining = 58e3 - Buffer.byteLength([...notices, footer].join("\n\n"));
+  function append(kind, text) {
+    const bytes = Buffer.byteLength(text) + 2;
+    if (bytes > remaining) return false;
+    remaining -= bytes;
+    blocks2.push({ kind, text });
+    omitted[kind]--;
+    return true;
   }
-  if (result.reportStatus === "partial") parts.push("SARIF report is unavailable; scan results and other reports are still available.");
-  if (result.scanStatus !== "completed") parts.push("**Scan execution failed. Retained findings are shown below; absence of findings is inconclusive.**");
-  for (const error2 of result.errors.slice(0, 10)) parts.push(`<pre>${esc(error2)}</pre>`);
+  for (const part of parts) append("metadata", part);
+  for (const [index, note] of notes.entries()) {
+    if (!append("scope limitations", (index ? "" : "**Scope limitations**\n\n") + `- ${esc(note)}`)) break;
+  }
+  const noticeIndex = blocks2.length;
+  for (const error2 of result.errors.slice(0, 10)) append("diagnostics", `<pre>${esc(error2)}</pre>`);
   for (const finding of result.findings.slice(0, 30)) {
-    parts.push(`<h3>${finding.severity.toUpperCase()}: ${esc(finding.title, 200)}</h3>
+    const block = `<h3>${finding.severity.toUpperCase()}: ${esc(finding.title, 200)}</h3>
 
 <code>${esc(finding.path ?? "No source location")}:${finding.startLine ?? "?"}</code>
 
-<pre>${esc(finding.summary, 1200)}</pre>`);
+<pre>${esc(finding.summary, 1200)}</pre>`;
+    if (!append("findings", block)) break;
   }
-  const additional = result.findings.length - 30;
-  if (additional > 0) parts.push(`${additional} additional ${additional === 1 ? "finding is" : "findings are"} available in the JSON/SARIF reports.`);
-  parts.push("Use the action outputs for full JSON and SARIF. Upload SARIF only when sarif-upload-ready is true. Reports can contain source code and vulnerability details.");
-  return Buffer.from(parts.join("\n\n")).subarray(0, 58e3).toString("utf8").replace(/\uFFFD$/, "");
+  for (; ; ) {
+    const counts = Object.entries(omitted).filter(([, count]) => count > 0).map(([kind, count]) => `${kind}: ${count}`);
+    const notice2 = counts.length ? `**Omitted from this summary:** ${counts.join(" \xB7 ")}
+
+` : "";
+    if (Buffer.byteLength(notice2) <= remaining) {
+      const kept = blocks2.map((block) => block.text);
+      kept.splice(noticeIndex, 0, ...notices);
+      return [...kept, notice2 + footer].join("\n\n");
+    }
+    const last = blocks2.pop();
+    remaining += Buffer.byteLength(last.text) + 2;
+    omitted[last.kind]++;
+  }
 }
 function emitAnnotations(result) {
   for (const finding of result.findings.slice(0, 50)) {
@@ -98199,7 +98372,6 @@ function emitAnnotations(result) {
 }
 
 // src/main.ts
-var SEVERITY_RANK = { critical: 0, high: 1, medium: 2, low: 3, informational: 4 };
 var OUTPUT_NAMES = [
   "sarif-path",
   "json-path",
@@ -98211,6 +98383,7 @@ var OUTPUT_NAMES = [
   "policy-status",
   "report-status",
   "exit-code",
+  "cli-version",
   "scanned-sha",
   "analysis-ref",
   "sarif-upload-ready",
@@ -98219,13 +98392,15 @@ var OUTPUT_NAMES = [
   "medium-count",
   "low-count",
   "informational-count",
+  "deferred-count",
   "estimated-cost"
 ];
+var dependencies = { setupRuntime, runProcess, cleanupRuntime };
 async function context5() {
   const path6 = process.env.GITHUB_EVENT_PATH;
   if (!path6) throw new Error("GITHUB_EVENT_PATH is required; run this action in GitHub Actions.");
-  const payload = JSON.parse(await (0, import_promises10.readFile)(path6, "utf8"));
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("Invalid GitHub event payload.");
+  const payload = asRecord(JSON.parse(await (0, import_promises10.readFile)(path6, "utf8")));
+  if (!payload) throw new Error("Invalid GitHub event payload.");
   return {
     eventName: process.env.GITHUB_EVENT_NAME ?? "",
     repository: process.env.GITHUB_REPOSITORY ?? "",
@@ -98235,7 +98410,7 @@ async function context5() {
     payload
   };
 }
-function outputs(result, target, exitCode) {
+function outputs(result) {
   const values = {
     "sarif-path": result.paths.sarifPath,
     "json-path": result.paths.jsonPath,
@@ -98245,14 +98420,12 @@ function outputs(result, target, exitCode) {
     "scan-status": result.scanStatus,
     "policy-status": result.policyStatus,
     "report-status": result.reportStatus,
-    "exit-code": exitCode,
-    "scanned-sha": target.scannedSha,
-    "analysis-ref": target.analysisRef,
     "sarif-upload-ready": result.sarifUploadReady,
+    "deferred-count": result.deferredCount ?? "",
     "estimated-cost": result.estimatedCost ?? ""
   };
-  for (const [level, count] of Object.entries(result.counts ?? {})) values[`${level}-count`] = count;
-  for (const [key, value] of Object.entries(values)) setOutput(key, String(value));
+  for (const [key, value] of Object.entries(values)) setOutput(key, value);
+  for (const [level, count] of Object.entries(result.counts ?? {})) setOutput(`${level}-count`, count);
 }
 function elapsed(started) {
   const seconds = Math.floor((performance.now() - started) / 1e3);
@@ -98264,14 +98437,22 @@ function heartbeat(label, started) {
   return timer;
 }
 async function runAction(actionRoot, overrides = {}) {
-  const deps = { setupRuntime, runProcess, cleanupRuntime, ...overrides };
+  const deps = { ...dependencies, ...overrides };
   let inputs;
-  let target;
   let runtime;
   let tempRoot = "";
   let success = false;
   let finalSummary = "";
   let finalTitle = "Scan could not complete.";
+  function skip(reason, title, summary2) {
+    setOutput("scan-status", "skipped");
+    setOutput("skip-reason", reason);
+    setOutput("report-status", "ready");
+    success = true;
+    finalTitle = title;
+    finalSummary = summary2;
+    info(summary2);
+  }
   for (const name of OUTPUT_NAMES) setOutput(name, "");
   setOutput("scan-status", "failed");
   setOutput("policy-status", "not-evaluated");
@@ -98281,39 +98462,44 @@ async function runAction(actionRoot, overrides = {}) {
     inputs = parseInputs((name) => getInput(name, { trimWhitespace: false }), process.env.GITHUB_WORKSPACE ?? "");
     const credentials = scanCredentials(inputs.provider, process.env);
     const event = await context5();
-    target = await resolveTarget(inputs, event);
+    const target = await resolveTarget(inputs, event);
     setOutput("scanned-sha", target.scannedSha);
     setOutput("analysis-ref", target.analysisRef);
     if (target.emptyDiff && !inputs.dryRun) {
-      setOutput("scan-status", "skipped");
-      setOutput("skip-reason", "empty-diff");
-      setOutput("report-status", "ready");
-      success = true;
-      finalTitle = "No committed changes to scan";
-      finalSummary = "The requested diff is empty. No scan ran and no model cost was incurred.";
-      info(finalSummary);
+      skip(
+        "empty-diff",
+        "No committed changes to scan",
+        "The requested diff is empty. No scan ran and no model cost was incurred."
+      );
     } else {
       if (!inputs.dryRun && credentials.provider !== "amazon-bedrock" && (!credentials.apiKey || /[\r\n\u0000]/.test(credentials.apiKey))) {
         throw new Error(credentials.provider === "openai" ? "Set CODEX_SECURITY_API_KEY in Actions secrets (or Dependabot secrets for Dependabot runs) and pass it as OPENAI_API_KEY to this step. No scan was started." : `Pass ${API_KEY_ENVIRONMENT_VARIABLES[credentials.provider]} from Actions secrets to this step. No scan was started.`);
       }
       if (!process.env.RUNNER_TEMP) throw new Error("RUNNER_TEMP is required.");
       tempRoot = await (0, import_promises10.realpath)(process.env.RUNNER_TEMP);
-      info(`Preparing Codex Security ${SUPPORTED_CLI_VERSION}. Scope: ${inputs.scope}; mode: ${inputs.mode}; effort: ${inputs.effort}.`);
+      const log2 = (message) => safeLogLines(message).forEach(info);
+      log2(`Preparing Codex Security ${SUPPORTED_CLI_VERSION}. Scope: ${inputs.scope}; mode: ${inputs.mode}; effort: ${inputs.effort}.`);
       const preparationStarted = performance.now();
       let timer = heartbeat("CLI preparation", preparationStarted);
       try {
-        runtime = await deps.setupRuntime({ actionRoot, tempRoot, repository: target.repository, provider: inputs.provider, model: inputs.model, log: inputs.verbose ? info : void 0 });
+        runtime = await deps.setupRuntime({
+          actionRoot,
+          tempRoot,
+          repository: target.repository,
+          provider: inputs.provider,
+          model: inputs.model,
+          useRunnerNpmConfig: inputs.useRunnerNpmConfig,
+          log: inputs.verbose ? info : void 0
+        });
       } finally {
         clearInterval(timer);
       }
       info(`CLI preparation completed in ${elapsed(preparationStarted)}.`);
       saveState("runtime-root", runtime.root);
       saveState("runtime-temp-root", tempRoot);
+      setOutput("cli-version", SUPPORTED_CLI_VERSION);
       const args = scanArguments(inputs, target, runtime.resultsDirectory);
-      const log2 = (message) => {
-        for (const line of safeLogLines(message)) info(line);
-      };
-      log2(`Target commit: ${target.scannedSha}.${target.diffBase ? ` Diff: ${target.diffBase}..${target.diffHead}.` : ""}`);
+      log2(`Target commit: ${target.scannedSha}.${target.diffBase ? ` Diff: ${target.diffBase}..${target.scannedSha}.` : ""}`);
       if (inputs.paths.length) log2(`Paths: ${inputs.paths.join(", ")}.`);
       log2(`Model: ${inputs.model || "(not specified)"}; estimated cost stop threshold: ${inputs.maxCost === void 0 ? "unset" : `$${inputs.maxCost}`}; findings failure threshold: ${inputs.failOnSeverity}.`);
       if (inputs.cyberAccessProgram) log2(`Requested Cyber access program: ${inputs.cyberAccessProgram}.`);
@@ -98325,7 +98511,7 @@ async function runAction(actionRoot, overrides = {}) {
       try {
         execution = await deps.runProcess(runtime.nodePath, [runtime.cliPath, ...args], {
           cwd: target.repository,
-          env: inputs.dryRun ? runtimeEnvironment(runtime) : runtime.env(credentials),
+          env: runtimeEnvironment(runtime, inputs.dryRun ? void 0 : credentials),
           // Stream stderr with terminal controls escaped; structured stdout is consumed below.
           log: inputs.verbose ? info : void 0
         });
@@ -98333,38 +98519,35 @@ async function runAction(actionRoot, overrides = {}) {
         clearInterval(timer);
       }
       info(`${scanLabel} exited after ${elapsed(scanStarted)}; exit code: ${execution.exitCode}${execution.signal ? `; signal: ${execution.signal}` : ""}${execution.timedOut ? "; timed out" : ""}${execution.interrupted ? "; interrupted" : ""}.`);
-      setOutput("exit-code", String(execution.exitCode));
-      const interrupted = execution.interrupted || execution.timedOut || !!execution.signal;
+      setOutput("exit-code", execution.exitCode);
+      const interrupted = execution.interrupted || execution.timedOut || execution.signal !== null;
       if (inputs.dryRun) {
         if (execution.exitCode !== 0 || interrupted) throw new Error(`CLI configuration validation failed. ${inputs.verbose ? "See the CLI diagnostics above." : "Set verbose: true for diagnostics."}`);
-        setOutput("scan-status", "skipped");
-        setOutput("skip-reason", "dry-run");
-        setOutput("report-status", "ready");
-        success = true;
-        finalTitle = "Configuration validated; no security scan performed";
-        finalSummary = "Dry-run validated local CLI configuration without credentials. It did not verify authentication/model access, scan code, or evaluate findings. Use a separate configuration job, never the production required security check.";
-        info(finalSummary);
+        skip(
+          "dry-run",
+          "Configuration validated; no security scan performed",
+          "Dry-run validated local CLI configuration without credentials. It did not verify authentication/model access, scan code, or evaluate findings. Use a separate configuration job, never the production required security check."
+        );
       } else {
         info("Preparing CLI results for GitHub.");
-        let checkoutError = "";
+        let checkoutChanged = false;
         if (inputs.scope === "diff") {
           try {
             await resolveTarget(inputs, event);
           } catch {
-            checkoutError = "The source checkout changed during scanning. Results cannot establish a completed scan of the requested revision.";
+            checkoutChanged = true;
           }
         }
         const result = await analyzeResults({
+          ...target,
           stdout: execution.stdout,
           resultsDirectory: runtime.resultsDirectory,
-          scannedSha: target.scannedSha,
           exitCode: execution.exitCode,
-          executionFailed: interrupted || !!checkoutError,
-          publishable: target.publishable
+          executionFailed: interrupted || checkoutChanged
         });
         if (result.paths.jsonPath && !result.paths.sarifPath)
           warning("SARIF report is unavailable; scan results and other reports are still available.");
-        if (checkoutError) result.errors.unshift(checkoutError);
+        if (checkoutChanged) result.errors.unshift("The source checkout changed during scanning. Results cannot establish a completed scan of the requested revision.");
         if (interrupted) result.errors.unshift("Scan was interrupted or exceeded its execution limit.");
         let reportsValidated = false;
         let artifactUrl;
@@ -98381,26 +98564,29 @@ async function runAction(actionRoot, overrides = {}) {
           result.reportStatus = "failed";
           result.sarifUploadReady = false;
           result.errors.push(plain(error2 instanceof Error ? error2.message : "Report publication failed."));
-          if (!reportsValidated) result.paths = { resultsDirectory: "", manifestPath: "", jsonPath: "", coveragePath: "", sarifPath: "" };
+          if (!reportsValidated) result.paths = reportPaths();
         }
-        outputs(result, target, execution.exitCode);
+        outputs(result);
         info(`Scan: ${result.scanStatus}; findings policy: ${result.policyStatus}; report: ${result.reportStatus}; SARIF upload ready: ${result.sarifUploadReady}.`);
-        info(`Findings: ${result.counts ? Object.entries(result.counts).map(([level, count]) => `${level}: ${count}`).join(", ") : "unavailable"}.`);
-        info(`Estimated cost: ${result.estimatedCost === void 0 ? "unavailable" : `$${result.estimatedCost.toFixed(4)}`}.`);
+        info(`Deferred review items: ${result.deferredCount ?? "unavailable"}.`);
+        info(`Findings: ${formatCounts(result, ", ")}.`);
+        info(`Estimated cost: ${formatEstimatedCost(result)}.`);
         for (const error2 of result.errors) log2(`Report diagnostic: ${error2}`);
-        const displayResult = {
-          ...result,
-          findings: [...result.findings].sort((a, b) => SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity])
-        };
-        finalSummary = resultSummary(displayResult, inputs, target, artifactUrl);
-        if (inputs.annotations) emitAnnotations(displayResult);
+        result.findings.sort((a, b) => SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity]);
+        finalSummary = resultSummary(result, inputs, target, artifactUrl);
+        if (inputs.annotations) emitAnnotations(result);
         success = result.reportStatus !== "failed" && result.scanStatus === "completed" && result.policyStatus === "passed";
         finalTitle = resultTitle(result, inputs);
       }
     }
   } catch (error2) {
-    const message = plain(error2 instanceof Error ? error2.message : "Unexpected action failure.");
+    const diagnostic = plain(error2 instanceof Error ? error2.message : "Unexpected action failure.");
+    const message = plain(diagnostic, 4e3);
     finalSummary = `<pre>${message.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/@/g, "&#64;")}</pre>`;
+    if (message !== diagnostic) {
+      safeLogLines(diagnostic).forEach(info);
+      finalSummary += "\n\nSee the action logs for the full diagnostic.";
+    }
     setOutput("sarif-upload-ready", "false");
     error(message);
   } finally {

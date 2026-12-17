@@ -15,10 +15,7 @@ import {
 } from "./finding-schema.js";
 import {
   sourceReviewInstructions,
-  screeningInstructions,
-  pairReviewInstructions,
-  screeningFindingFormatInstructions,
-  pairFindingFormatInstructions,
+  recordsInstructions,
 } from "./deduplication-prompts.js";
 import type {
   DeduplicationReviewAttribution,
@@ -148,31 +145,33 @@ export async function runRecords(
     if (observations.has(entry.id))
       throw new Error(`Duplicate observation ID: ${entry.id}`);
     // Original finding IDs can repeat across scans; host IDs identify observations.
-    const findingId = `csf_${hash("sha256", entry.id).slice(0, 24)}`;
+    // UTF-8 replaces lone surrogates with U+FFFD. Keep existing hashes for valid
+    // Unicode and prefix raw UTF-16 code units with a byte impossible in UTF-8.
+    const identity = entry.id.isWellFormed()
+      ? entry.id
+      : Buffer.concat([Buffer.of(0xff), Buffer.from(entry.id, "utf16le")]);
+    const findingId = `csf_${hash("sha256", identity).slice(0, 24)}`;
     if (entry.kind === "imported") importedIds.add(findingId);
     observations.set(entry.id, { ...entry.finding, findingId });
     references.set(findingId, entry.id);
   }
   const relationships = new Map<string, string[]>();
-  for (const relation of data.candidateRelationships) {
-    if (
-      !observations.has(relation.observationId) ||
-      relationships.has(relation.observationId)
-    )
+  for (const {
+    observationId: anchor,
+    candidateObservationIds: candidates,
+  } of data.candidateRelationships) {
+    if (!observations.has(anchor) || relationships.has(anchor))
       throw new Error(
         "Each candidate relationship must name a different supplied observation.",
       );
     if (
-      new Set(relation.candidateObservationIds).size !==
-        relation.candidateObservationIds.length ||
-      relation.candidateObservationIds.some(
-        (id) => id === relation.observationId || !observations.has(id),
-      )
+      new Set(candidates).size !== candidates.length ||
+      candidates.some((id) => id === anchor || !observations.has(id))
     )
       throw new Error(
         "Candidates must name distinct supplied observations other than the anchor.",
       );
-    relationships.set(relation.observationId, relation.candidateObservationIds);
+    relationships.set(anchor, candidates);
   }
   const result: DeduplicateRecordsResult = {
     version: 1,
@@ -180,66 +179,53 @@ export async function runRecords(
     groups: [],
     unresolved: [],
   };
+  const observation = (id: string) => observations.get(id)!;
   const sourceFindingIds = [...relationships.keys()].map(
-    (id) => observations.get(id)!.findingId,
+    (id) => observation(id).findingId,
   );
-  const runner = {
-    async run<T>({
-      validate,
-      findingIds,
-      ...review
-    }: CodexReview<T>): Promise<T> {
-      try {
-        return await abortable(async () => {
-          signal?.throwIfAborted();
-          return validate(
-            await runReview(
-              {
-                ...review,
-                requestId: randomUUID(),
-                attribution: recordsReviewAttribution(
-                  findingIds,
-                  references,
-                  relationships,
-                ),
-                trustedInstructions: [
-                  sourceReviewInstructions,
-                  review.stage === "screening"
-                    ? screeningInstructions
-                    : pairReviewInstructions,
-                  review.stage === "screening"
-                    ? screeningFindingFormatInstructions
-                    : pairFindingFormatInstructions,
-                ].join("\n\n"),
-                findingSchema: structuredClone(
-                  reviewFindingSchema(findingIds ?? [], importedIds),
-                ),
-              },
-              validate,
-            ),
-          );
-        }, signal);
-      } catch (error) {
-        // Records mode discards the batch after any failed review.
-        if (
-          error instanceof DeduplicationReviewError &&
-          error.metadata.category === "refusal"
-        )
-          throw new Error(error.message, { cause: error });
-        throw error;
-      }
-    },
-  };
-  const reviewer = new CodexDeduplicationReviewer(runner, {}, importedIds);
+
+  async function run<T>(request: CodexReview<T>): Promise<T> {
+    const { validate, findingIds = [], ...review } = request;
+    try {
+      return await abortable(async () => {
+        signal?.throwIfAborted();
+        const assignment = {
+          ...review,
+          requestId: randomUUID(),
+          attribution: recordsReviewAttribution(
+            findingIds,
+            references,
+            relationships,
+          ),
+          trustedInstructions: [
+            sourceReviewInstructions,
+            recordsInstructions[review.stage],
+          ].join("\n\n"),
+          findingSchema: structuredClone(
+            reviewFindingSchema(findingIds, importedIds),
+          ),
+        };
+        return validate(await runReview(assignment, validate));
+      }, signal);
+    } catch (error) {
+      // Records mode discards the batch after any failed review.
+      if (
+        error instanceof DeduplicationReviewError &&
+        error.metadata.category === "refusal"
+      )
+        throw new Error(error.message, { cause: error });
+      throw error;
+    }
+  }
+
+  const reviewer = new CodexDeduplicationReviewer({ run }, {}, importedIds);
   const algorithm = new FindingDeduplicator(
     {
       async potentialDuplicates(findingId) {
-        const observationId = references.get(findingId)!;
+        const anchor = references.get(findingId)!;
         return {
-          finding: observations.get(observationId)!,
-          potentialDuplicates: relationships
-            .get(observationId)!
-            .map((id) => observations.get(id)!),
+          finding: observation(anchor),
+          potentialDuplicates: relationships.get(anchor)!.map(observation),
         };
       },
     },

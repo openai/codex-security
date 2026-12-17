@@ -55,7 +55,9 @@ interface ContinuumCollectionOptions {
   cwd: string;
   sourceRoot?: string;
   environment: NodeJS.ProcessEnv;
+  utf8Input?: boolean;
   signal?: AbortSignal;
+  resolveHostPaths?: Parameters<typeof prepareContinuumAws>[4];
 }
 
 type AwsCommand = (args: string[]) => Promise<Record<string, unknown>>;
@@ -126,34 +128,35 @@ export async function singleRepositorySource(
   };
 }
 
-async function awsCommand({
-  cwd,
-  environment,
-  signal,
-  sourceRoot,
-}: ContinuumCollectionOptions): Promise<AwsCommand> {
-  const aws = await prepareContinuumAws(cwd, environment, signal, sourceRoot);
-  return async (args) => {
-    const command = execFile(aws.executable, args, {
-      cwd: aws.cwd,
-      env: aws.environment,
-      signal,
-      maxBuffer: Infinity,
-      windowsHide: true,
-    });
-    command.child.stdin?.end();
-    const { stdout } = await command;
-    return record(JSON.parse(stdout), `AWS Continuum ${args[1]} response`);
-  };
-}
-
-async function continuumRequests(
+/** Collection and validation use the same trusted executable and AWS CLI options. */
+export async function continuumCommand(
   options: ContinuumCollectionOptions,
   runAws?: AwsCommand,
 ) {
-  const { profile, region, signal } = options;
+  const { cwd, environment, signal, sourceRoot, profile, region } = options;
   signal?.throwIfAborted();
-  const run = runAws ?? (await awsCommand(options));
+  if (!runAws) {
+    const aws = await prepareContinuumAws(
+      cwd,
+      environment,
+      signal,
+      sourceRoot,
+      options.resolveHostPaths,
+    );
+    if (options.utf8Input) aws.environment["AWS_CLI_FILE_ENCODING"] = "UTF-8";
+    runAws = async (args) => {
+      const command = execFile(aws.executable, args, {
+        cwd: aws.cwd,
+        env: aws.environment,
+        signal,
+        maxBuffer: Infinity,
+        windowsHide: true,
+      });
+      command.child.stdin?.end();
+      const { stdout } = await command;
+      return record(JSON.parse(stdout), `AWS Continuum ${args[1]} response`);
+    };
+  }
   const awsArgs = [
     "--output",
     "json",
@@ -161,60 +164,82 @@ async function continuumRequests(
     ...(profile === undefined ? [] : ["--profile", profile]),
     ...(region === undefined ? [] : ["--region", region]),
   ];
-  return (operation: string, scope: string[], ...args: string[]) => {
+  return (operation: string, args: readonly string[]) => {
     signal?.throwIfAborted();
-    return run(["continuum", operation, ...scope, ...awsArgs, ...args]);
+    return runAws(["continuum", operation, ...args, ...awsArgs]);
   };
 }
 
-type ContinuumRequest = Awaited<ReturnType<typeof continuumRequests>>;
+export type ContinuumRequest = Awaited<ReturnType<typeof continuumCommand>>;
+export type ContinuumClient = ReturnType<typeof continuumClient>;
 
-async function getIssueArtifact(
-  request: ContinuumRequest,
-  scope: string[],
-  issueId: string,
-  artifactId: string,
-  artifactType: string,
-) {
-  const artifact = await request(
-    "get-code-issue-artifact",
-    scope,
-    "--issue-id",
-    issueId,
-    "--artifact-id",
-    artifactId,
-  );
-  if (
-    artifact["artifactId"] !== artifactId ||
-    artifact["artifactType"] !== artifactType
-  )
-    throw new CodexSecurityError(
-      `Unexpected Continuum artifact ${artifactId} for issue ${issueId}.`,
-    );
-  return artifact;
+export function continuumClient(environmentId: string, send: ContinuumRequest) {
+  const request = (operation: string, ...args: string[]) =>
+    send(operation, ["--environment-id", environmentId, ...args]);
+  const getIssue = (id: string) => request("get-code-issue", "--issue-id", id);
+  return {
+    getEnvironment: () => request("get-environment"),
+    getIntegration: (id: string) =>
+      send("get-integration", ["--integration-id", id]),
+    listIssues: () => request("list-code-issues"),
+    getIssue,
+    getFinding: (id: string) => request("get-code-finding", "--finding-id", id),
+    async listArtifacts(id: string, kind?: string) {
+      const filter = kind ? ["--artifact-type", kind] : [];
+      return completeList(
+        await request("list-code-issue-artifacts", "--issue-id", id, ...filter),
+        "issue artifact",
+      );
+    },
+    async getValidationIssue(
+      issueId: string,
+      finding: ReturnType<typeof findingIdentity>,
+    ) {
+      const issue = await getIssue(issueId);
+      issueIdentity(issue, { id: issueId, scope: finding.scope });
+      return singleFindingValidationIssue(issue, issueId, finding);
+    },
+    async getArtifact(
+      issueId: string,
+      { id, type }: { id: string; type: string },
+    ) {
+      const artifact = await request(
+        "get-code-issue-artifact",
+        "--issue-id",
+        issueId,
+        "--artifact-id",
+        id,
+      );
+      if (artifact["artifactId"] !== id || artifact["artifactType"] !== type)
+        throw new CodexSecurityError(
+          `Continuum returned a different artifact than ${id} for issue ${issueId}.`,
+        );
+      return artifact;
+    },
+  };
 }
 
-function requireCompleteList(response: Record<string, unknown>, name: string) {
+// The AWS CLI assembles pages. A continuation token means the capture is incomplete.
+function completeList(
+  response: Record<string, unknown>,
+  name: "issue" | "issue artifact",
+) {
   if (
     Object.hasOwn(response, "nextToken") ||
     Object.hasOwn(response, "NextToken")
   )
     throw new CodexSecurityError(`Expected a complete Continuum ${name} list.`);
+  return array(
+    response["items"],
+    name === "issue" ? "Continuum issue list" : "Continuum issue artifacts",
+  );
 }
 
-async function getFindingValidationIssue(
-  request: ContinuumRequest,
-  scope: string[],
-  issueId: string,
-  identity: ReturnType<typeof findingIdentity>,
-) {
-  const issue = await request("get-code-issue", scope, "--issue-id", issueId);
-  const selected = issueIdentity(issue);
-  if (selected.scope !== identity.scope || selected.id !== issueId)
-    throw new CodexSecurityError(
-      `Unexpected detail for Continuum issue ${issueId}.`,
-    );
-  return singleFindingValidationIssue(issue, issueId, identity);
+function selectArtifact(item: unknown, types: readonly string[]) {
+  const summary = record(item, "Continuum issue artifact summary");
+  const type = summary["artifactType"];
+  if (typeof type !== "string" || !types.includes(type)) return;
+  return { id: continuumId.parse(summary["artifactId"]), type };
 }
 
 export async function collectContinuumFinding(
@@ -227,11 +252,13 @@ export async function collectContinuumFinding(
   runAws?: AwsCommand,
 ): Promise<Record<string, unknown>> {
   const { environmentId, findingId, repositoryName, warn, signal } = options;
-  const request = await continuumRequests(options, runAws);
-  const scope = ["--environment-id", environmentId];
+  const client = continuumClient(
+    environmentId,
+    await continuumCommand(options, runAws),
+  );
   if (repositoryName === undefined) {
     const { repositories, s3Sources } = configuredSources(
-      await request("get-environment", scope),
+      await client.getEnvironment(),
     );
     if (
       repositories.length !== 1 ||
@@ -243,36 +270,15 @@ export async function collectContinuumFinding(
       );
   }
 
-  const finding = await request(
-    "get-code-finding",
-    scope,
-    "--finding-id",
-    findingId,
-  );
-  const identity = findingIdentity(finding);
-  if (finding["environmentId"] !== environmentId || identity.id !== findingId)
-    throw new CodexSecurityError(
-      `Unexpected detail for Continuum finding ${findingId}.`,
-    );
-
+  const finding = await client.getFinding(findingId);
+  const identity = findingIdentity(finding, { id: findingId, environmentId });
   const links = linkedIssueIds(finding);
   const linkedIssue = links[0];
   if (!linkedIssue) return finding;
   const issueId = continuumId.parse(linkedIssue);
-  const list = await request(
-    "list-code-issue-artifacts",
-    scope,
-    "--issue-id",
-    issueId,
-  );
-  requireCompleteList(list, "issue artifact");
-  const artifacts = array(list["items"], "Continuum issue artifacts")
-    .flatMap((item) => {
-      const summary = record(item, "Continuum issue artifact summary");
-      const type = summary["artifactType"];
-      if (type !== "PATCH" && type !== "VALIDATION_EVIDENCE") return [];
-      return [{ id: continuumId.parse(summary["artifactId"]), type }];
-    })
+  const artifactTypes = ["PATCH", "VALIDATION_EVIDENCE"];
+  const artifacts = (await client.listArtifacts(issueId))
+    .flatMap((item) => selectArtifact(item, artifactTypes) ?? [])
     .sort((left, right) =>
       left.id < right.id ? -1 : left.id > right.id ? 1 : 0,
     );
@@ -280,25 +286,15 @@ export async function collectContinuumFinding(
   const evidenceArtifacts = [];
   let validationIssue:
     ReturnType<typeof singleFindingValidationIssue> | undefined;
-  for (const { id: artifactId, type } of artifacts) {
-    const artifact = await getIssueArtifact(
-      request,
-      scope,
-      issueId,
-      artifactId,
-      type,
-    );
+  for (const ref of artifacts) {
+    const { id: artifactId, type } = ref;
+    const artifact = await client.getArtifact(issueId, ref);
     if (type === "VALIDATION_EVIDENCE") {
       const selected = selectFindingValidationArtifact(artifact, findingId);
       if (!selected) continue;
       if (selected.scope === "issue") {
         if (validationIssue === undefined)
-          validationIssue = await getFindingValidationIssue(
-            request,
-            scope,
-            issueId,
-            identity,
-          );
+          validationIssue = await client.getValidationIssue(issueId, identity);
         if (!validationIssue) continue;
       }
       evidenceArtifacts.push(selected.artifact);
@@ -345,24 +341,23 @@ export async function collectContinuumIssues(
   runAws?: AwsCommand,
 ): Promise<z.infer<typeof continuumIssueExport>> {
   const { environmentId, signal } = options;
-  const request = await continuumRequests(options, runAws);
-  const environmentArgs = ["--environment-id", environmentId];
+  const client = continuumClient(
+    environmentId,
+    await continuumCommand(options, runAws),
+  );
   const { url: sourceRepositoryUrl, gitOnly: includePatches } =
     await singleRepositorySource(
-      await request("get-environment", environmentArgs),
-      (id) => request("get-integration", ["--integration-id", id]),
+      await client.getEnvironment(),
+      client.getIntegration,
     );
-
-  // Let the AWS CLI assemble every page. A continuation token means the
-  // capture is incomplete and cannot be published as the environment's report.
-  const list = await request("list-code-issues", environmentArgs);
-  requireCompleteList(list, "issue");
+  const artifactTypes = ["EVIDENCE", "VALIDATION_EVIDENCE"];
+  if (includePatches) artifactTypes.push("PATCH");
 
   const issues: z.infer<typeof continuumIssueExport>["issues"] = [];
   const seenIssues = new Set<string>();
   const fetchedFindings = new Map<string, Record<string, unknown>>();
   let environmentScope: string | undefined;
-  for (const summary of array(list["items"], "Continuum issue list")) {
+  for (const summary of completeList(await client.listIssues(), "issue")) {
     const selected = issueIdentity(summary);
     if (
       selected.environmentId !== environmentId ||
@@ -374,16 +369,8 @@ export async function collectContinuumIssues(
       );
     environmentScope = selected.scope;
     seenIssues.add(selected.id);
-    const issue = await request(
-      "get-code-issue",
-      environmentArgs,
-      "--issue-id",
-      selected.id,
-    );
-    if (issueIdentity(issue).arn !== selected.arn)
-      throw new CodexSecurityError(
-        `Unexpected detail for Continuum issue ${selected.id}.`,
-      );
+    const issue = await client.getIssue(selected.id);
+    issueIdentity(issue, selected);
 
     const ids = z.array(continuumId).nonempty().parse(issue["findingIds"]);
     if (new Set(ids).size !== ids.length)
@@ -394,52 +381,18 @@ export async function collectContinuumIssues(
     for (const id of ids) {
       let finding = fetchedFindings.get(id);
       if (!finding) {
-        finding = await request(
-          "get-code-finding",
-          environmentArgs,
-          "--finding-id",
-          id,
-        );
-        const identity = findingIdentity(finding);
-        if (identity.id !== id || identity.scope !== selected.scope)
-          throw new CodexSecurityError(
-            `Unexpected detail for Continuum finding ${id}.`,
-          );
+        finding = await client.getFinding(id);
+        findingIdentity(finding, { id, scope: selected.scope });
         fetchedFindings.set(id, finding);
       }
       findings.push(finding);
     }
     const issueArtifacts: Record<string, unknown>[] = [];
     if (issue["evidenceAvailability"] !== "NONE") {
-      const issueArgs = ["--issue-id", selected.id];
-      const artifacts = await request(
-        "list-code-issue-artifacts",
-        environmentArgs,
-        ...issueArgs,
-      );
-      requireCompleteList(artifacts, "issue artifact");
-      for (const item of array(
-        artifacts["items"],
-        "Continuum issue artifacts",
-      )) {
-        const summary = record(item, "Continuum issue artifact summary");
-        const type = summary["artifactType"];
-        if (
-          type !== "EVIDENCE" &&
-          type !== "VALIDATION_EVIDENCE" &&
-          !(includePatches && type === "PATCH")
-        )
-          continue;
-        const artifactId = continuumId.parse(summary["artifactId"]);
-        issueArtifacts.push(
-          await getIssueArtifact(
-            request,
-            environmentArgs,
-            selected.id,
-            artifactId,
-            type,
-          ),
-        );
+      for (const item of await client.listArtifacts(selected.id)) {
+        const ref = selectArtifact(item, artifactTypes);
+        if (ref)
+          issueArtifacts.push(await client.getArtifact(selected.id, ref));
       }
     }
     issues.push({

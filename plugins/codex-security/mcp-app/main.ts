@@ -11,6 +11,20 @@ async function createServer() {
 }
 
 async function main(): Promise<void> {
+  if (process.argv[2] === "--check-deep-scan-target") {
+    const { checkSelectedTargets } =
+      await import("./src/deep-scan/selected-targets.js");
+    const { readFileSync } = await import("node:fs");
+    try {
+      process.stdout.write(
+        checkSelectedTargets(JSON.parse(readFileSync(0, "utf8"))),
+      );
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : error);
+      process.exitCode = 1;
+    }
+    return;
+  }
   if (process.argv.includes("--deep-scan-engine")) {
     const { runCliDeepScan } = await import("./deep-scan-main.js");
     await runCliDeepScan();
@@ -46,13 +60,16 @@ async function main(): Promise<void> {
 }
 
 main().catch((error) => {
+  const deep = process.argv.includes("--deep-scan-engine");
+  if (deep && error instanceof Error && process.connected)
+    process.send?.({ event: "deep_scan.failed", stack: error.stack }, () => {});
   console.error(
-    process.argv.includes("--deep-scan-engine")
+    deep
       ? "Codex Security Deep Scan failed:"
       : process.argv.includes("--artifact-writer")
         ? "Codex Security artifact writer failed to start:"
         : "Codex Security MCP server failed to start:",
-    error,
+    deep && error instanceof Error ? error.message : error,
   );
   process.exitCode = 1;
 });
