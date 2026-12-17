@@ -262,6 +262,7 @@ test(
         nativeImageMagic.add(0x7f454c46);
         export { applyMigrations } from "./migrations";
         export { repositoryScope, setupTools } from "./repository-scope";
+        export { stableTargetId } from "./repository-migrations";
         export { targetBinding } from "./workspace-setup";
         export { findingGroups } from "./finding-groups";
         export { checkoutFailure } from "./scan-target";
@@ -283,7 +284,7 @@ test(
             Number(ns / 1_000_000_000n) + Number(ns % 1_000_000_000n) * 1e-9;
           return [
             path,
-            device,
+            filesystemId(device),
             filesystemId(info.ino),
             rounded ? BigInt(Math.trunc(seconds * 1e9)) : ns,
           ];
@@ -294,6 +295,45 @@ test(
         hash("sha256", ["git-generation-v2", ...fields, "."].join("\0"))
       );
     };
+    // Python kept a trailing slash in drafts while hashing the normalized
+    // target. An unscanned draft has no saved device to infer after remount.
+    const draft = open(t, ":memory:", migrationsThrough(85));
+    const targetId = app.stableTargetId(repo);
+    const device = statSync(join(repo, ".git"), { bigint: true }).dev;
+    draft
+      .prepare(
+        `INSERT INTO security_targets(id,current_path,display_name,repository_identity,created_at,updated_at)
+       VALUES (?,?,'repo',?,?,?)`,
+      )
+      .run(targetId, repo + "/", old(device + 1n), timestamp, timestamp);
+    draft
+      .prepare(
+        `INSERT INTO workspaces(id,target_id,target_path,created_at,updated_at)
+       VALUES ('draft',?,?,?,?)`,
+      )
+      .run(targetId, repo + "/", timestamp, timestamp);
+    app.applyMigrations(draft);
+    const bindDraft = () =>
+      app.targetBinding(
+        draft,
+        { targetPath: repo, targetMetadata: { isGit: true } },
+        app.setupTools(repo, draft),
+      );
+    assert.throws(bindDraft, /refusing to reuse/);
+    draft
+      .prepare("UPDATE security_targets SET repository_identity=?")
+      .run(old(device, true));
+    bindDraft().register(timestamp);
+    assert.equal(
+      draft.prepare("SELECT target_path FROM workspaces").get()!.target_path,
+      repo,
+    );
+    assert.equal(
+      draft.prepare("SELECT repository_identity FROM security_targets").get()!
+        .repository_identity,
+      identity.generation,
+    );
+
     for (const [id, path] of [
       ["repo", repo],
       ["linked", linked],
