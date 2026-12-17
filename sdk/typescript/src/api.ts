@@ -231,6 +231,7 @@ import type { LeadSourcePreview, ScanLeads } from "./scan-leads.js";
 import type { LeadRequest } from "./dependency-leads.js";
 import type { DependencySourceCounts } from "./dependency-tools.js";
 import type { LeadSession, LeadTeam } from "./lead-team.js";
+import { scanMetadataSchema, type ScanMetadata } from "./workflow-receipts.js";
 import { FindingWorkflow, workflowDigest } from "./finding-workflow.js";
 import { reviewSqliteHome } from "./deduplication/codex-review.js";
 import {
@@ -238,7 +239,6 @@ import {
   ScanResult,
   type RepositoryFinding,
   type TurnResultMetadata,
-  type ScanResultOptions,
 } from "./result.js";
 import {
   formatSecurityPolicyText,
@@ -1000,18 +1000,8 @@ export class CodexSecurity {
     });
     if (state.scanId && state.scanDir) await protectArtifacts(state.scanDir);
     await this.#operationTelemetry?.activatePersistence(toolRoots);
-    type ScanMetadata = Pick<
-      ScanResultOptions,
-      | "threadId"
-      | "turnResult"
-      | "requestedCyberAccessProgram"
-      | "sarifPath"
-      | "repositoryFindings"
-      | "ownerSuggestionsPath"
-      | "ownerSuggestionsError"
-    >;
     if (state.scanId && state.scanDir) {
-      let metadata = state.stages.scan.result as ScanMetadata | undefined;
+      let metadata = state.stages.scan.result ?? undefined;
       let completed = state.stages.scan.status === "completed";
       let expectedManifestDigest: string | undefined;
       if (!completed) {
@@ -1021,12 +1011,14 @@ export class CodexSecurity {
         if (typeof scan["sealManifestDigest"] === "string")
           expectedManifestDigest = scan["sealManifestDigest"];
         notifyScanLifecycle(options, scan, true);
-        completed =
-          (scan["progress"] as JsonObject | undefined)?.["status"] ===
-          "complete";
+        const { progress, continuationThreadId } = scan;
+        completed = isRecord(progress) && progress["status"] === "complete";
         if (completed)
           metadata ??= {
-            threadId: (scan["continuationThreadId"] as string) ?? "",
+            threadId:
+              typeof continuationThreadId === "string"
+                ? continuationThreadId
+                : "",
             turnResult: { status: "completed" },
             requestedCyberAccessProgram: savedCyberAccessProgram(recipe),
           };
@@ -1075,15 +1067,7 @@ export class CodexSecurity {
     let metadata: ScanMetadata | undefined;
     try {
       const result = await this.#run(repository, options, local);
-      metadata = {
-        threadId: result.threadId,
-        turnResult: result.turnResult,
-        requestedCyberAccessProgram: result.requestedCyberAccessProgram,
-        sarifPath: result.sarifPath,
-        repositoryFindings: result.repositoryFindings,
-        ownerSuggestionsPath: result.ownerSuggestionsPath,
-        ownerSuggestionsError: result.ownerSuggestionsError,
-      };
+      metadata = scanMetadataSchema.parse(result);
       await protectArtifacts(result.scanDir);
       await workflow.completeScan(result, result.scanDir, metadata, "fresh");
       return result;

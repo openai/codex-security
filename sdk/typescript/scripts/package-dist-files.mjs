@@ -260,6 +260,7 @@ const distModules = [
   "workbench-arguments",
   "executable-path",
   "finding-workflow",
+  "workflow-receipts",
   "findings-client",
   "findings-errors",
   "finding-dedupe-groups",
