@@ -176,6 +176,7 @@ const distModules = [
   "errors",
   "feedback",
   "finding-catalogue",
+  "finding-store",
   "finding-prompt",
   "findings-import",
   "finding-csv-rows",
