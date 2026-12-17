@@ -1,10 +1,12 @@
 import { isDeepStrictEqual } from "node:util";
 import {
+  assignSurfaceIds,
   closesCandidate,
   findingCandidateId,
   parseCurrentFindings,
 } from "../artifact-scan-draft";
 import { isRecord } from "../record";
+import { retainedFinding } from "./worker-retention";
 
 type Fields = Record<string, unknown>;
 
@@ -35,7 +37,7 @@ export function deadlineHistory(
   warnings: string[],
 ) {
   const scanId = drafts.at(-1)!.value.scanId;
-  return drafts.map(({ value, path }) => {
+  const history = drafts.map(({ value, path }) => {
     if (value.scanId !== scanId)
       throw new Error("Worker evidence belongs to a different scan.");
     const invalid = "complete" in value && typeof value.complete !== "boolean";
@@ -48,10 +50,18 @@ export function deadlineHistory(
     return {
       complete: !invalid && value.complete !== false,
       review,
-      updates: rows(review.surfaces),
+      source: rows(review.surfaces),
       findings: value.findings,
     };
   });
+  // A local collision suffix must not overwrite a named surface in another checkpoint.
+  const historyIds = new Set(
+    history.flatMap(({ source }) => source.map((row) => row.id)),
+  );
+  return history.map((item) => ({
+    ...item,
+    updates: assignSurfaceIds(item.source, historyIds),
+  }));
 }
 
 // A partial checkpoint is additive. Only a complete, valid result can
@@ -61,6 +71,7 @@ export function readWorkerDraft(
   payload: Fields,
   history: ReturnType<typeof deadlineHistory> | undefined,
   prepare: (review: Fields, paths?: Map<string, string>) => Fields | undefined,
+  deadline = false,
 ) {
   if (!history) {
     const raw =
@@ -71,7 +82,22 @@ export function readWorkerDraft(
       !isRecord(raw)
     )
       return;
-    const review = prepare(raw);
+    let input = raw;
+    if (
+      deadline &&
+      Array.isArray(raw.surfaces) &&
+      raw.surfaces.every(isRecord)
+    ) {
+      const named = new Set(raw.surfaces.map((row) => row.id));
+      for (const task of rows(raw.deferred))
+        if (
+          Array.isArray(task.surfaceIds) &&
+          task.surfaceIds.some((id) => !named.has(id))
+        )
+          return;
+      input = { ...raw, surfaces: assignSurfaceIds(raw.surfaces) };
+    }
+    const review = prepare(input);
     if (review)
       return { findings: payload.findings, complete: payload.complete, review };
     return;
@@ -86,15 +112,26 @@ export function readWorkerDraft(
     openQuestions: [],
     explicitExclusions: [],
   };
-  for (const { complete, review, updates } of history) {
-    for (const row of updates) {
+  // The same ID can refer to different candidates in successive checkpoints.
+  // Remember which observation each task linked to before assigning unique IDs.
+  const latest = new Map<string, number>();
+  const links = new Map<Fields, (number | undefined)[]>();
+  for (const { complete, review, source, updates } of history) {
+    for (const [i, row] of updates.entries()) {
       const previous = surfaces.findIndex(
         (item) => item.id === row.id && item.candidateId === row.candidateId,
       );
-      if (previous < 0) surfaces.push(row);
-      else surfaces[previous] = row;
+      const index = previous < 0 ? surfaces.length : previous;
+      // A link names the first explicit occurrence in this checkpoint.
+      if (row.id === source[i]!.id) latest.set(row.id, index);
+      surfaces[index] = row;
     }
     for (const row of rows(review.deferred)) {
+      if (Array.isArray(row.surfaceIds))
+        links.set(
+          row,
+          row.surfaceIds.map((id) => latest.get(id)),
+        );
       const closed = resolvedDeferred.findIndex((item) => sameTask(item, row));
       if (closed >= 0) resolvedDeferred.splice(closed, 1);
       const previous = deferred.findIndex((item) => sameTask(item, row));
@@ -117,6 +154,20 @@ export function readWorkerDraft(
             previous.push(item);
     }
   }
+  // Resolve links at the point the task was written. A suffix generated
+  // during projection or a later checkpoint cannot repair a missing link.
+  const projected = assignSurfaceIds(surfaces);
+  reviewState.surfaces = projected;
+  for (const [i, task] of deferred.entries()) {
+    const origins = links.get(task);
+    if (!origins) continue;
+    const surfaceIds: string[] = [];
+    for (const index of origins) {
+      if (index === undefined) return;
+      surfaceIds.push(projected[index]!.id);
+    }
+    deferred[i] = { ...task, surfaceIds };
+  }
   const prepared = prepare(reviewState);
   if (!prepared) return;
   const verified = prepared.surfaces as Fields[];
@@ -132,7 +183,9 @@ export function readWorkerDraft(
       current.every(validFinding)
     )
       findings = [];
-    for (const finding of current) {
+    // Validate a terminal result before discarding stale host-assigned IDs.
+    for (const row of current) {
+      const finding = retainedFinding(row, "");
       if (!findings.some((previous) => isDeepStrictEqual(previous, finding)))
         findings.push(finding);
     }
