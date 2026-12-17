@@ -5,6 +5,7 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { readJson, writeJson } from "./support/json.ts";
 import {
+  draftApi,
   draftFixture,
   fixture,
   interruptDraftWrite,
@@ -67,7 +68,7 @@ function sameFindings(
 }
 
 // Publish the same revisions normally and with interrupted writes. A worker's
-// normal result passes through parent publication before Python finalization.
+// normal result passes through parent publication before finalization.
 async function revisions(t: TestContext, layout: "parent" | "worker") {
   const { normal, recovered, recover } = await recoveryPair(
     t,
@@ -902,7 +903,8 @@ test("worker binding keeps anonymous reports independent despite shared owner me
   for (const id of ["a", "b"]) {
     const w = await worker(recovered, id);
     await w.writeFindings([candidate("Review", "shared", "discovery")]);
-    rows.push(...(await saved(w)));
+    assert.equal((await saved(w))[0].provenance.workerId, "discovery");
+    rows.push(...(await fromWorker(w, id)));
     workers.push(savedWorker(w.root, id));
   }
   await normal.writeFindings(rows);
@@ -921,12 +923,18 @@ test("a bound worker revises its own owner alias on an authored report", async (
     await published.writeFindings([row]);
     await w.checkpoint(w.findingsDraft([row]));
   }
-  await normal.writeFindings(await saved(published));
+  const { input } = await draftApi.recoverSavedDraft(
+    { ...w.context, scanRoot: recovered.root },
+    [],
+  );
+  assert.equal(input.findings[0].provenance.workerId, "revised");
+  assert.deepEqual(input.findings, await saved(published));
+  await normal.writeFindings(await fromWorker(published));
   const [row] = sameFindings(
     await recover({ workers: [savedWorker(w.root)] }),
     1,
   );
-  assert.equal(row!.workerMetadata, "revised");
+  assert.equal(row!.workerMetadata, "reviewer");
 });
 
 test("enriching an unowned checkpoint with its local worker ID cannot join separate workers", async (t) => {

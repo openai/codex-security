@@ -34,7 +34,8 @@ SARIF to the target repository's Advanced Security view.
    identity permission to publish its results. Then opt in when queuing a run.
    See [third-party SARIF publishing](https://learn.microsoft.com/en-us/azure/devops/repos/security/github-advanced-security-code-scanning-third-party?view=azure-devops).
 
-The template pins the CLI, Node, and Python. Azure Pipelines resolves task
+The template pins the CLI and Node.js. It sets up Python only for older CLI
+releases that include the Python database helper. Azure Pipelines resolves task
 updates within the selected major versions. To update `codexSecurityVersion`,
 choose a reviewed CLI release with native Bedrock authentication, committed-diff
 scans, and SARIF export. On the selected hosted agent, check

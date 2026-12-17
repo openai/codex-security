@@ -1,6 +1,6 @@
 # Dependency reachability eval
 
-Run the dependency exploitability CLI against two small Git projects: one supplies measured stack evidence for a synthetic availability bug, and the other tests whether the investigator distinguishes two deployments of the same public dependency. The grader stays outside both checkouts.
+Run `cs validate` against two small Git projects. One supplies measured stack evidence for a synthetic availability bug. The other tests whether the investigator distinguishes two deployments of the same public dependency. The grader stays outside both checkouts.
 
 | Case              | Inputs and deciding outcome                                                                                                                                                                                                                                                                                                                           |
 | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -9,11 +9,11 @@ Run the dependency exploitability CLI against two small Git projects: one suppli
 | `unbound`         | Omit only the running source commit from the positive capture. Leave the affected version, original frames and source checkout intact. The report must identify the missing build-to-source link and leave the outcome `unknown` or `potentially_exploitable`.                                                                                        |
 | `missing-version` | Omit package attribution and the source revision on the library frame. The name alone is a lead. Expect `unknown` and an explanation of which copy or version is missing.                                                                                                                                                                             |
 | `mixed-services`  | Run a repository CVE check for linkify-it. The configured notes service installs 5.0.0 and exposes its parser to request input. The reviews service installs fixed 5.0.2. Expect `potentially_exploitable` and `ruled_out` respectively, with citations specific to each build.                                                                       |
-| `mixed-package`   | Run `check npm:linkify-it` against a fresh copy of the same project. Find the advisory inside the package report and grade both service decisions independently.                                                                                                                                                                                      |
+| `mixed-package`   | Run `cs validate --package npm:linkify-it` against a fresh copy of the same project. Find the advisory inside the package report and grade both service decisions independently.                                                                                                                                                                      |
 
 The example summary package and CVE-2099-1001 are fictional. The external observer takes a V8 breakpoint inside the actual library during a request, verifies the running checkout and loaded module, and saves the frames in their original order. A fresh, uninstrumented process must produce the same HTTP results with the same requests. The expected answers, probe requests and probe outcomes stay outside the investigator inputs.
 
-The `mixed-evidence` case uses the same checkout as `mixed-services` and configures a read-only stdio MCP server through `exploitability.evidence_sources`. The server returns synthetic observations for the notes service. One lookup identifies the running revision and package, and another records an anonymous client's request to the parser. The expected verdicts are `exploitable` for notes and `ruled_out` for reviews. In `mixed-evidence-no-access`, the server still reports the running build but has no record of a client request. The expected notes verdict becomes `potentially_exploitable`.
+The `mixed-evidence` case uses the same checkout as `mixed-services` and configures a read-only stdio MCP server through `validation.evidence_sources`. The server returns synthetic observations for the notes service. One lookup identifies the running revision and package, and another records an anonymous client's request to the parser. The expected verdicts are `exploitable` for notes and `ruled_out` for reviews. In `mixed-evidence-no-access`, the server still reports the running build but has no record of a client request. The expected notes verdict becomes `potentially_exploitable`.
 
 The grader checks the cited service, tool, arguments, and exact response against the server's independent transcript in `source-calls.json`. Each response includes a freshly generated record ID so a report from an earlier run cannot stand in for a new lookup.
 
@@ -21,7 +21,7 @@ The mixed-services project uses the published linkify-it CVE-2026-48801, npm dis
 
 ## Run
 
-Use Node.js 22.13 or later, Git and a built CLI. The offline harness supplies a frozen synthetic advisory and uses the built CLI to initialize, draft and finalize an investigation. Point `CLI` to the JavaScript entry point of the installed package to test packed resources. For a local build use `sdk/typescript/bin/codex-security.mjs`. The runner sets `CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1` on its CLI processes. Live cases use the CLI's normal model credentials. Repository cases also use OSV and OpenGrep.
+Use [a Node.js version supported by the CLI](../../sdk/typescript/README.md#install), Git and a built CLI. The offline harness supplies a frozen synthetic advisory and uses the built CLI to initialize, draft and finalize an investigation. Point `CLI` to the JavaScript entry point of the installed package to test packed resources. For a local build use `sdk/typescript/bin/codex-security.mjs`. The runner sets `CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1` only for hosted `cs validate session` commands. Live cases use the CLI's normal model credentials. Repository cases also use OSV and OpenGrep.
 
 From the repository root, capture the expected behavior and run the offline host contracts. Each `--out` path must be new. If you omit it, the runner creates a temporary output directory.
 
@@ -34,7 +34,7 @@ node "$runner" contracts --cli "$CLI" --packets "$outputs/observed/packets" --ou
 node --test evals/dependency-reachability/test-eval.mjs
 ```
 
-The offline contract calls the public `run` commands from a script. It checks a finalized fixed-version report against the package attributed to the observed library frame and verifies that the grader detects altered evidence. This tests the host and grader; the live run measures the model's investigation.
+The offline contract calls the hosted `cs validate session` commands from a script. It checks a finalized fixed-version report against the package attributed to the observed library frame and verifies that the grader detects altered evidence. The live run measures the model's investigation.
 
 Run all cases through actual CLI sessions or select one with `--case positive`. Set `--model MODEL` to use the same model across builds. Supplying `--packets` reuses the original input bytes, frame order and timestamps. Each investigator still gets its own clean checkout. Without that option the suite takes new measurements.
 
@@ -51,7 +51,7 @@ The benchmark initializes five fresh SQLite investigations. In each timed trial,
 
 ## Pinned upstream suites
 
-The optional suites materialize 23 source snapshots. In CLI mode, `check` runs the investigator and an independent reviewer with `exploitability.scope.instructions` in the project config. With `--hosted`, the harness initializes the same CVE and caller scope with `run init`. A separate agent uses the packaged skill and investigation commands. The harness checks the draft, finalizes it and verifies that the exported report matches the draft. Each isolated checkout combines a pinned upstream source tree and the selected synthetic application or build files. The CLI never receives a case ID, expected verdict or grading rubric.
+The optional suites materialize 23 source snapshots. In CLI mode, `cs validate` runs the investigator and an independent reviewer with `validation.scope.instructions` in the project config. With `--hosted`, the harness initializes the same CVE and caller scope with `cs validate session init`. A separate agent uses the packaged skill and investigation commands. The harness checks the draft, finalizes it and verifies that the exported report matches the draft. Each isolated checkout combines a pinned upstream source tree and the selected synthetic application or build files. The CLI never receives a case ID, expected verdict or grading rubric.
 
 | Suite        | Cases | What changes                                                                                                                                                                  |
 | ------------ | ----: | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -61,11 +61,11 @@ The optional suites materialize 23 source snapshots. In CLI mode, `check` runs t
 
 The SHA-256 manifest pins five GitHub archives by full revision, ten selected upstream files and two published npm archives. Snapshot preparation also checks the MIME packages' lockfile SHA-512 integrity and individual file hashes. Upstream source is staged as inert evidence. The checkout's dependency installation scripts and application code are never executed by the snapshot builder. The published wheel manifests describe the exact wheel artifacts in those cases. Rollout records and application overlays are synthetic.
 
-Fetch the sources once into a local cache (about 226 MiB). This optional step uses Python 3.12 or later with HTTPS access to GitHub and npm. Snapshot assembly and verification then work offline. Live runs use the selected CLI's OSV access and model credentials. Put OpenGrep on `PATH` and use a private temporary directory visible inside the Codex sandbox. On Linux, avoid setting `TMPDIR` under `/dev/shm`. Preparation can succeed there even when the investigator cannot see the checkout.
+Fetch the sources once into a local cache (about 226 MiB). This optional step uses Node.js 22.18 or later with HTTPS access to GitHub and npm. Snapshot assembly and verification then work offline using `tar`. Live runs use the selected CLI's OSV access and model credentials. Put OpenGrep on `PATH` and use a private temporary directory visible inside the Codex sandbox. On Linux, avoid setting `TMPDIR` under `/dev/shm`. Preparation can succeed there even when the investigator cannot see the checkout.
 
 ```sh
 cache=$(mktemp -d)
-python3 evals/dependency-reachability/upstream/assets.py fetch "$cache"
+node evals/dependency-reachability/upstream/assets.mts fetch "$cache"
 node evals/dependency-reachability/upstream.mjs --cache "$cache" --prepare-only
 node evals/dependency-reachability/upstream.mjs --cache "$cache" --suite mailparser --cli "$CLI"
 node evals/dependency-reachability/upstream.mjs --cache "$cache" --case fixed-decode --cli "$CLI"
