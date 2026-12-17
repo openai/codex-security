@@ -14,9 +14,8 @@ import {
 const { inspectSetup, inspectTarget } = await importSource(
   "src/workbench/setup-inspection.ts",
 );
-const { workspaceCommand, inspectionCommand } = await importSource(
-  "src/workbench/workspace-setup.ts",
-);
+const { workspaceCommand, inspectionCommand, targetBinding } =
+  await importSource("src/workbench/workspace-setup.ts");
 const linux = { skip: process.platform !== "linux" };
 
 test(
@@ -421,6 +420,10 @@ test(
       ...setup,
       scope: "missing",
     });
+    await workspaceCommand(path, "create-workspace", {
+      workspaceId: randomUUID(),
+      targetPath,
+    });
     const db = openDatabase();
     const query = db.prepare(
       `SELECT id,current_path,repository_identity FROM security_targets`,
@@ -429,14 +432,14 @@ test(
     assert.ok(original.repository_identity);
     // Python kept the original spelling for an invalid scope, but its Path
     // conversion dropped the slash when computing the stable target ID.
-    const stage = (spelling: string) => {
+    const stage = (
+      spelling: string,
+      identity = original.repository_identity,
+    ) => {
       db.prepare(
-        "UPDATE security_targets SET current_path=?,git_checkout_root=NULL",
-      ).run(spelling);
-      db.prepare("UPDATE workspaces SET target_path=? WHERE id=?").run(
-        spelling,
-        workspaceId,
-      );
+        "UPDATE security_targets SET current_path=?,repository_identity=?,git_checkout_root=NULL",
+      ).run(spelling, identity);
+      db.prepare("UPDATE workspaces SET target_path=?").run(spelling);
     };
     const save = () => workspaceCommand(path, "save-workspace", setup);
     const moved = targetPath + "-moved";
@@ -449,17 +452,14 @@ test(
       [targetPath + "/", "foreign"],
       [targetPath + "/", null],
     ] as const) {
-      stage(spelling);
-      db.prepare("UPDATE security_targets SET repository_identity=?").run(
-        identity,
-      );
+      stage(spelling, identity);
       const before = query.get();
-      await assert.rejects(save());
+      await assert.rejects(
+        save(),
+        /already owns this target|refusing to reuse/,
+      );
       assert.deepEqual(query.get(), before);
     }
-    db.prepare("UPDATE security_targets SET repository_identity=?").run(
-      original.repository_identity,
-    );
     stage(targetPath + "/./");
     db.prepare(
       `INSERT INTO scans (id,workspace_id,target_id,target_path,target_revision,scope,mode,
@@ -470,37 +470,30 @@ test(
     assert.equal(query.get()?.current_path, targetPath + "/./");
     db.exec("DELETE FROM scans WHERE id='legacy'");
 
-    const { targetBinding } = await importSource(
-      "src/workbench/workspace-setup.ts",
-    );
-    const { target, tools } = inspectTarget(targetPath, db);
-    const pending = targetBinding(db, target, tools);
     const other = new DatabaseSync(path);
-    try {
-      other.exec("UPDATE workspaces SET submitted=1");
+    t.after(() => other.close());
+    for (const writer of [db, other]) {
+      const { target, tools } = inspectTarget(targetPath, db);
+      const pending = targetBinding(db, target, tools);
+      writer.exec("UPDATE workspaces SET submitted=1");
       assert.throws(
         () => pending.register(new Date().toISOString()),
         /target changed/,
       );
       assert.equal(query.get()?.current_path, targetPath + "/./");
-      other.exec("UPDATE workspaces SET submitted=0");
-    } finally {
-      other.close();
+      writer.exec("UPDATE workspaces SET submitted=0");
     }
 
-    const restore = replaceEnvironment({ CODEX_SECURITY_GIT: undefined });
-    try {
-      const saved = await save();
-      assert.equal(saved.targetMetadata.isGit, true);
-      assert.deepEqual(query.all(), [original]);
-      assert.equal(
-        db
-          .prepare("SELECT target_id FROM workspaces WHERE id=?")
-          .get(workspaceId)?.target_id,
-        original.id,
-      );
-    } finally {
-      restore();
+    delete process.env.CODEX_SECURITY_GIT;
+    assert.equal((await save()).targetMetadata.isGit, true);
+    assert.deepEqual(query.all(), [original]);
+    const drafts = db
+      .prepare("SELECT target_id,target_path FROM workspaces")
+      .all();
+    assert.equal(drafts.length, 2);
+    for (const draft of drafts) {
+      assert.equal(draft.target_id, original.id);
+      assert.equal(draft.target_path, targetPath);
     }
   },
 );

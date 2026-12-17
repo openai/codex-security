@@ -161,10 +161,10 @@ export function targetBinding(
         owner,
       } = verify();
       if (!saved) {
-        database
+        const inserted = database
           .prepare(
             `INSERT INTO security_targets(id,current_path,display_name,repository_identity,git_checkout_root,created_at,updated_at)
-           VALUES ($id,$path,$name,$generation,$root,$timestamp,$timestamp)`,
+           VALUES ($id,$path,$name,$generation,$root,$timestamp,$timestamp) ON CONFLICT(id) DO NOTHING`,
           )
           .run({
             id,
@@ -174,22 +174,11 @@ export function targetBinding(
             root,
             timestamp,
           });
+        if (!inserted.changes)
+          throw new Error(
+            "A saved checkout already owns this target. Verify the selected repository path.",
+          );
         return;
-      }
-      if (saved.path !== path) {
-        // The binding was rechecked under the writer lock. Move only the
-        // equivalent spelling on the target and its unsubmitted drafts.
-        const changedTarget = database
-          .prepare(
-            "UPDATE security_targets SET current_path=? WHERE id=? AND current_path=?",
-          )
-          .run(path, id, saved.path);
-        if (!changedTarget.changes) throw new Error(changed);
-        database
-          .prepare(
-            "UPDATE workspaces SET target_path=? WHERE target_id=? AND target_path=?",
-          )
-          .run(path, id, saved.path);
       }
       // Do not infer a missing historical boundary from today's checkout.
       const wider =
@@ -197,18 +186,25 @@ export function targetBinding(
           ? root
           : saved.root;
       // Only targets without history may be rebound to a generation.
-      const previous = saved.identity;
+      const { path: stored, identity: previous } = saved;
       const identity = owner.historical ? previous : generation;
-      if (wider === saved.root && identity === previous) return;
+      if (stored === path && wider === saved.root && identity === previous)
+        return;
       const result = database
         .prepare(
-          `UPDATE security_targets SET git_checkout_root=$wider,repository_identity=$identity,updated_at=$timestamp
-         WHERE id=$id AND current_path=$path AND repository_identity IS $previous
+          `UPDATE security_targets SET current_path=$path,git_checkout_root=$wider,repository_identity=$identity,updated_at=$timestamp
+         WHERE id=$id AND current_path=$stored AND repository_identity IS $previous
            AND (repository_identity IS $identity OR NOT EXISTS (
              SELECT 1 FROM scans WHERE target_id=$id OR target_path=$path))`,
         )
-        .run({ id, path, wider, previous, identity, timestamp });
+        .run({ id, path, stored, wider, previous, identity, timestamp });
       if (!result.changes) throw new Error(changed);
+      if (stored !== path)
+        database
+          .prepare(
+            "UPDATE workspaces SET target_path=? WHERE target_id=? AND target_path=?",
+          )
+          .run(path, id, stored);
     },
   };
 }
