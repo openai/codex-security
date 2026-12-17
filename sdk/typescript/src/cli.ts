@@ -386,7 +386,11 @@ import {
   type PublishScanProgress,
   type PublishScanResult,
 } from "./publish.js";
-import { deferredReviewCount, type ScanResult } from "./result.js";
+import {
+  deferredReviewCount,
+  type ScanResult,
+  type ScanResultJSON,
+} from "./result.js";
 import { importScan, type ImportScanOptions } from "./import-scan.js";
 import {
   bundledPluginRoot,
@@ -14191,11 +14195,15 @@ async function executeScan(
   const actionableFindings = findings.filter((finding) =>
     meetsSeverity(finding, "low"),
   );
-  let scanData =
-    targetWarnings.length === 0
-      ? result.toJSON()
-      : { ...result.toJSON(), warnings: targetWarnings };
-  if (validation !== undefined) scanData = { ...scanData, validation };
+  const scanData: ScanResultJSON & {
+    warnings?: string[];
+    validation?: typeof validation;
+    patchSeverity?: FailureSeverity;
+    patches?: FindingPatch[];
+    pullRequest?: Awaited<ReturnType<typeof createPatchPullRequest>>;
+  } = result.toJSON();
+  if (targetWarnings.length) scanData.warnings = targetWarnings;
+  if (validation !== undefined) scanData.validation = validation;
   let deepScanStop: DeepScanStop | undefined;
   if (arguments_.mode === "deep") {
     deepScanStop = (await readDeepScanStop(
@@ -14403,7 +14411,8 @@ async function executeScan(
         },
         progress?.interactive === true,
       );
-      scanData = { ...scanData, patchSeverity: patchThreshold, patches };
+      scanData.patchSeverity = patchThreshold;
+      scanData.patches = patches;
       if (publication && patchExitCode(patches) === 0) {
         const pullRequest = await createPatchPullRequest(
           selected.repository,
@@ -14413,12 +14422,12 @@ async function executeScan(
           dependencies,
         );
         if (pullRequest !== undefined) {
-          scanData = { ...scanData, pullRequest };
+          scanData.pullRequest = pullRequest;
         }
       }
     } catch (error) {
       errorOutput.write(`codex-security: ${diagnosticValue(error)}\n`);
-      scanData = { ...scanData, patches };
+      scanData.patches = patches;
       return finishResult(2, errorMessage(error));
     } finally {
       await snapshots.close();
