@@ -633,5 +633,12 @@
     "version": 91,
     "name": "stabilize macOS repository generations",
     "statements": ["ALTER TABLE scans ADD COLUMN target_volume_uuid TEXT;"]
+  },
+  {
+    "version": 92,
+    "name": "retain the last observed phase of stopped Standard scans",
+    "statements": [
+      "ALTER TABLE scan_progress ADD COLUMN last_observed_phase_json TEXT;"
+    ]
   }
 ]

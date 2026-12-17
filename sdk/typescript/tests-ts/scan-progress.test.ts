@@ -107,3 +107,29 @@ test.each(["throw", "reject"])(
     }
   },
 );
+
+test.each(["receipt", "error"])(
+  "stop aborts the shared poll before a late %s",
+  async (late) => {
+    const pending = Promise.withResolvers<unknown>();
+    const read = mock((_signal: AbortSignal) => pending.promise);
+    const notify = mock();
+    const tracker = new ScanProgressTracker({
+      read,
+      onProgress: notify,
+      onDeepProgress: notify,
+      onError: notify,
+    });
+    tracker.start();
+    const joined = tracker.refresh();
+    tracker.stop();
+    expect(read.mock.calls[0]![0].aborted).toBe(true);
+    if (late === "receipt") pending.resolve(savedProgress("discovery", 1, 3));
+    else pending.reject(new Error("poll aborted"));
+    await joined;
+    tracker.start();
+    await tracker.refresh();
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(notify).not.toHaveBeenCalled();
+  },
+);

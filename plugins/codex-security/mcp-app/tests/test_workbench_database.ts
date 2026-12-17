@@ -266,6 +266,19 @@ test("log completion migration leaves legacy terminal boundaries unknown", (t) =
   });
 });
 
+for (const version of [74, 79]) {
+  test(`preserves the stopped phase preview receipt from migration ${version}`, (t) => {
+    const db = memory(t, 91);
+    const phase = migrations.find((item) => item.version === 92)!;
+    applyMigrations(db, [{ ...phase, version }]);
+    const preview = migrationRecord(db, version);
+    applyMigrations(db);
+    applyMigrations(db);
+    assert.deepEqual(migrationRecord(db, 92), preview);
+    assert.equal(migrationRecord(db, version), undefined);
+  });
+}
+
 for (const version of [48, 50, 63]) {
   test(`preserves terminal logs from preview migration ${version}`, (t) => {
     const database = memory(t, version - 1);

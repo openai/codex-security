@@ -25,13 +25,19 @@ import {
   parseScanCost,
 } from "./usage-merge";
 import { parseUsageJson } from "./usage-values";
+import { phaseSchema } from "./progress-phases";
 import { scopeCount } from "./scope-count";
 import { missingParentFindings } from "./scan-availability";
 import { prepareStoppedResults } from "./scan-recovery";
 import { workspaceState } from "./scan-context";
 import { publishAfterStop, stoppedContext } from "./scan-retention";
 
-const common = { scanId: z.string(), costJson: z.string().optional() };
+const common = {
+  scanId: z.string(),
+  costJson: z.string().optional(),
+  observedPhase: z.string().optional(),
+  phaseObservedAt: z.string().optional(),
+};
 const fail = z.strictObject({
   ...common,
   claimToken: z.string().optional(),
@@ -57,10 +63,27 @@ function authorize(db: DatabaseSync, request: Stop) {
       throw new Error(
         "A scan can only be canceled from its owning Codex thread.",
       );
-    if (!scan.row.canceled && scan.row.status !== "running")
+    if (!scan.row.canceled && scan.row.status !== "running") {
+      // The coordinator can record failure before SDK cancellation arrives.
+      if (scan.row.status === "failed")
+        recordStoppedPhase(db, request, scan.row.mode);
       throw new Error("Only a running scan can be canceled.");
+    }
   }
   return scan;
+}
+
+// A late SDK cleanup may fill in a missing observation. Never change the
+// checkpoint, the first stop outcome, or a previously recorded observation.
+function recordStoppedPhase(db: DatabaseSync, request: Stop, mode: unknown) {
+  if (mode !== "standard" || !request.observedPhase) return;
+  const phase = phaseSchema.safeParse(request.observedPhase);
+  const observedAt = request.phaseObservedAt;
+  if (!phase.success || !observedAt || !Number.isFinite(Date.parse(observedAt)))
+    return;
+  db.prepare(
+    "UPDATE scan_progress SET last_observed_phase_json=? WHERE scan_id=? AND last_observed_phase_json IS NULL",
+  ).run(JSON.stringify({ phase: phase.data, observedAt }), request.scanId);
 }
 
 function transition(
@@ -194,6 +217,7 @@ async function stopLocked(db: DatabaseSync, state: string, request: Stop) {
   // leave a canceled scan running. Replaying a stop keeps the first outcome.
   const { completedAt, canceled } = transaction(db, "BEGIN IMMEDIATE", () => {
     const current = authorize(db, request);
+    recordStoppedPhase(db, request, current.row.mode);
     const row = db
       .prepare(
         "SELECT completed_at, json_quote(scan_dir) AS dir FROM scans WHERE id=?",
