@@ -11,7 +11,7 @@ import {
   type FindingEmbeddingBinding,
 } from "../src/deduplication/local.js";
 import type { FindingsDocument } from "../src/models.js";
-import { resolvePluginPython, runWorkbench } from "../src/runtime.js";
+import { runWorkbench } from "../src/runtime.js";
 import { mockEmbeddingApi } from "./support/deduplication.js";
 import { readJson } from "./support/json.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
@@ -34,7 +34,6 @@ async function fixture() {
   const options = {
     pluginRoot: PLUGIN_ROOT,
     environment: process.env,
-    python: join(root, "missing-python"),
     stateDirectory,
     protectedRoot: repository,
   };
@@ -53,7 +52,6 @@ async function fixture() {
       {
         ...options.environment,
         CODEX_SECURITY_STATE_DIR: state,
-        PYTHON: options.python,
         OPENAI_API_KEY: "synthetic-key",
       },
       { repositoryId },
@@ -77,7 +75,7 @@ test.skipIf(process.platform === "win32")(
   },
 );
 
-test("bundled local dedupe retains raw integer bytes and SDK number values without Python", async () => {
+test("bundled local dedupe retains raw integer bytes and SDK number values", async () => {
   const { local, options, prepare, finding } = await fixture();
   finding.extensions = {
     integer: "9007199254740993",
@@ -178,24 +176,17 @@ test("malformed local dedupe input cannot replace the selected state directory",
   expect(existsSync(otherState)).toBe(false);
 });
 
-test("explicit external plugins retain their Python local dedupe protocol", async () => {
+test("explicit external plugins receive the structured local dedupe request", async () => {
   const { options, stateDirectory } = await fixture();
   const pluginRoot = join(stateDirectory, "external-plugin");
-  await mkdir(join(pluginRoot, "scripts"), { recursive: true });
+  await mkdir(join(pluginRoot, "mcp"), { recursive: true });
   await writeFile(
-    join(pluginRoot, "scripts", "workbench_db.py"),
-    `import json, sys
-request = json.load(sys.stdin)
-print(json.dumps({"action": request["action"], "arguments": sys.argv[1:]}))
-`,
+    join(pluginRoot, "mcp", "helpers.mjs"),
+    'import {readFileSync} from "node:fs";\nconst {payload} = JSON.parse(readFileSync(0, "utf8"));\nconsole.log(JSON.stringify({action:payload.action,arguments:process.argv.slice(2)}));\n',
   );
-  const python = await resolvePluginPython({
-    environment: options.environment,
-    protectedRoot: options.protectedRoot,
-  });
   expect(
     await runWorkbench(
-      { ...options, pluginRoot, python },
+      { ...options, pluginRoot },
       ["local-dedupe"],
       '{"action":"embed","entries":[]}',
     ),

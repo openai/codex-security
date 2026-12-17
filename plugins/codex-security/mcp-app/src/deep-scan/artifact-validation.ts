@@ -1,14 +1,16 @@
 import { createHash } from "node:crypto";
 import { dirname, join, posix, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { workerAttemptsPath } from "../workbench/worker-archives.js";
 import { asRecord } from "../record.js";
 import type { JsonObject } from "../types.js";
-import { artifactSourcePath, type ArtifactContext } from "../artifact-io.js";
+import { artifactSource, type ArtifactContext } from "../artifact-io.js";
 import {
   validateRetainedCoverage,
   validateWorkerReport,
 } from "../coverage-publication.js";
 import {
+  recordedScanReceipts,
   parsePersistedScanDraft,
   scanDraftInputSchema,
   retainRecordedReceiptOwnership,
@@ -16,7 +18,7 @@ import {
   validateFindingSemantics,
   type ScanDraftInput,
 } from "../artifact-scan-draft.js";
-import { readJsonObject, requireRegularFile } from "./artifacts.js";
+import { readJsonObject } from "./artifacts.js";
 import type { DeepScanArtifacts } from "./artifacts.js";
 import { errorMessage } from "./errors.js";
 import type { AcceptedDiscovery } from "./worker-runner.js";
@@ -68,11 +70,11 @@ export async function validateDiscoveryArtifacts(
   > = {},
   admission: "new" | "previously-accepted" = "new",
 ): Promise<ScanDraftInput> {
-  await requireRegularFile(resultPath, artifacts.workersRoot);
   const root = dirname(resultPath);
   const context = {
     root,
     repoRoot: root,
+    scanRoot: artifacts.scanDir,
     layout: "worker" as const,
     scanId: expectedScanId,
     scope: boundScope.scope,
@@ -80,7 +82,7 @@ export async function validateDiscoveryArtifacts(
     filePaths: boundScope.filePaths,
     excludePaths: boundScope.excludePaths,
   };
-  const stored = await readJsonObject(resultPath);
+  const stored = await readJsonObject(resultPath, artifacts.workersRoot);
   await retainRecordedReceiptOwnership(context, stored);
   const result = parseStoredScanDraft(
     stored,
@@ -117,7 +119,11 @@ export async function validateDiscoveryArtifacts(
   const receiptPaths = new Map<string, string>();
   for (const row of result.reviewState.surfaces as JsonObject[]) {
     for (const ref of (row.receiptRefs as string[] | undefined) ?? []) {
-      const location = workerCoverageReceiptLocation(context, row, ref);
+      const location = workerCoverageReceiptLocation(
+        context,
+        ref,
+        recordedScanReceipts(row).includes(ref),
+      );
       const normalized = relative(
         artifacts.workersRoot,
         join(location.context.root, ...location.components),
@@ -130,7 +136,7 @@ export async function validateDiscoveryArtifacts(
           `Standard scan worker coverage receipt: duplicate artifact path: ${previous} and ${normalized}`,
         );
       receiptPaths.set(key, normalized);
-      await artifactSourcePath(
+      await artifactSource(
         location.context,
         location.components,
         "Standard scan worker coverage receipt",
@@ -146,16 +152,29 @@ export function scanCoverage(
   scanDir: string,
   additionalModel?: ScanDraftInput["threatModel"],
 ): ScanDraftInput["reviewState"] {
-  const coverage = worker.result.reviewState;
   const artifactPrefix = relative(scanDir, dirname(worker.resultPath))
     .split(sep)
     .join("/");
-  const archivePrefix = `${posix.dirname(artifactPrefix)}/attempts/`;
-  const provenance = {
-    workerId: worker.id,
-    ...(worker.attempt === undefined ? {} : { attempt: worker.attempt }),
-  };
-  const prefix = `${worker.id}-attempt-${worker.attempt ?? "unknown"}`;
+  return projectAcceptedReview(
+    worker,
+    worker.result.reviewState,
+    artifactPrefix,
+    additionalModel,
+  );
+}
+
+// Recovery has already resolved receipt paths against the saved worker or
+// archive. Live reduction still needs to qualify worker-relative paths.
+export function projectAcceptedReview(
+  worker: Pick<AcceptedDiscovery, "id" | "attempt">,
+  coverage: ScanDraftInput["reviewState"],
+  artifactPrefix?: string,
+  additionalModel?: ScanDraftInput["threatModel"],
+): ScanDraftInput["reviewState"] {
+  const archivePrefix =
+    artifactPrefix && workerAttemptsPath(artifactPrefix) + "/";
+  const provenance = { workerId: worker.id, attempt: worker.attempt };
+  const prefix = `${worker.id}-attempt-${worker.attempt}`;
   const project = <T extends Record<string, unknown>>(item: T): T => {
     const result = structuredClone(item);
     const projected = asRecord(result.provenance) ?? {};
@@ -186,22 +205,22 @@ export function scanCoverage(
   const surfaces = coverage.surfaces.map((surface, index) => {
     const id = `${prefix}-surface-${index + 1}`;
     if (!surfaceIds.has(surface.id)) surfaceIds.set(surface.id, id);
-    const shared = asRecord(surface.provenance)?.scanReceiptRefs as
-      string[] | undefined;
-    const scanRefs = new Set(shared);
+    const receipts = (surface.receiptRefs as string[] | undefined) ?? [];
+    const scanRefs = new Set(
+      artifactPrefix && receipts.length ? recordedScanReceipts(surface) : [],
+    );
     return {
       ...project(surface),
       id,
-      receiptRefs: ((surface.receiptRefs as string[] | undefined) ?? []).map(
-        (receipt) => {
-          const ref = posix.normalize(receipt);
-          return ref.startsWith(archivePrefix) ||
-            ref.startsWith(`${artifactPrefix}/`) ||
-            scanRefs.has(receipt)
-            ? ref
-            : `${artifactPrefix}/${ref}`;
-        },
-      ),
+      receiptRefs: receipts.map((receipt) => {
+        const ref = posix.normalize(receipt);
+        return !artifactPrefix ||
+          (archivePrefix && ref.startsWith(archivePrefix)) ||
+          ref.startsWith(`${artifactPrefix}/`) ||
+          scanRefs.has(receipt)
+          ? ref
+          : `${artifactPrefix}/${ref}`;
+      }),
     };
   });
   return {
