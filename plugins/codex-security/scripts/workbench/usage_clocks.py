@@ -551,6 +551,94 @@ def _confirmed_write_times(
     return updated
 
 
+def _best_usage(
+    readings: list[dict[str, Any]],
+    saved: list[dict[str, Any]],
+    restrictions: list[tuple[int, str | None]],
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Select readings by time and retain compatible partial writes for future corrections."""
+    quality = max(map(_token_quality, readings))
+    tied = [item for item in reversed(readings) if _token_quality(item) == quality]
+    # A fresh read of an old rollout can undo a newer token correction.
+    # Eliminate stale events before comparing observation times. Runtime
+    # readings without event timestamps still compete by observation time.
+    updates = [_timestamp_ns(item.get("tokensUpdatedAt")) for item in tied]
+    latest = max((update for update in updates if update is not None), default=None)
+    current = [item for item, update in zip(tied, updates, strict=True) if update in (None, latest)]
+
+    # Persisted receipts can distinguish instants within the same microsecond.
+    def observation_order(reading):
+        observed = _timestamp_ns(reading.get("observedAt"))
+        return observed is not None, observed
+
+    # Match writes by worker because different workers can have equal totals.
+    writes = {}
+    if not quality[1]:
+        for row in [*tied, *saved]:
+            if (
+                row.get("threadCount", 1) != 1
+                or row["totalTokens"] != quality[0]
+                or not row["cacheWriteInputTokens"]
+            ):
+                continue
+            key = _breakdown(row)
+            if (
+                key not in writes
+                or row["cacheWriteInputTokens"] > writes[key]["cacheWriteInputTokens"]
+            ):
+                writes[key] = {field: row[field] for field in TOKEN_FIELDS.values()}
+
+    # A later reading of the same event can hide a multi-thread observation.
+    # Keep its restriction until a newer event or token total displaces it.
+    blocked_at = [
+        when
+        for total, when in restrictions
+        if total == quality[0] and _timestamp_ns(when) in (None, latest)
+    ]
+    blocked_at.extend(
+        item.get("tokensUpdatedAt") for item in current if item.get("threadCount", 1) > 1
+    )
+    can_reuse = not blocked_at
+
+    def strongest_writes(reading):
+        if not can_reuse or not writes:
+            return reading
+        best = writes.get(_breakdown(reading))
+        if best is None or best["cacheWriteInputTokens"] == reading["cacheWriteInputTokens"]:
+            return reading
+        revised = {**reading, "cacheWriteInputTokens": best["cacheWriteInputTokens"]}
+        revised.pop("byRole", None)
+        return revised
+
+    latest_reading = max(current, key=observation_order)
+    # A delayed correction can displace the latest rollout without
+    # displacing runtime usage. Keep one observation of each kind.
+    timed = "tokensUpdatedAt" in latest_reading
+    alternate = max(
+        (item for item in current if ("tokensUpdatedAt" in item) != timed),
+        key=observation_order,
+        default=None,
+    )
+    best = strongest_writes(latest_reading)
+    retained = {}
+    if alternate is not None:
+        retained["alternateUsage"] = alternate
+    if best is not latest_reading:
+        # A delayed worker can rule out a borrowed subtotal. Restore the
+        # original reading on reload and reconsider the subtotal separately.
+        retained["tokenWrites"] = latest_reading["cacheWriteInputTokens"]
+        if "byRole" in latest_reading:
+            retained["tokenRoles"] = latest_reading["byRole"]
+    if blocked_at and not quality[1]:
+        # Runtime readings have no event timestamp and survive rollout updates.
+        retained["multiThreadAt"] = None if None in blocked_at else blocked_at[0]
+    if can_reuse and writes and best is latest_reading:
+        writes.pop(_breakdown(best), None)
+    if writes:
+        retained["partialWrites"] = [writes[key] for key in sorted(writes)]
+    return best, retained, latest_reading
+
+
 def _token_quality(usage: Mapping[str, Any]) -> tuple[int, bool]:
     return usage.get("totalTokens", -1), usage.get("cacheWriteInputTokensReported") is not False
 

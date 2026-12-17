@@ -332,6 +332,13 @@ test.each([
     "A\nB\nC\nD\tE\tF\tX-Frame\n",
   ],
   [
+    "a tracked deletion of a paragraph mark",
+    "<w:p><w:pPr><w:rPr><w:del/></w:rPr></w:pPr><w:r><w:t>auth</w:t></w:r></w:p>" +
+      "<w:p><w:r><w:t>orization</w:t></w:r></w:p>" +
+      "<w:p><w:del><w:r><w:delText>old</w:delText></w:r></w:del><w:r><w:t>policy</w:t></w:r></w:p>",
+    "authorization\npolicy\n",
+  ],
+  [
     "deleted runs and tracked moves",
     "<w:p><w:r><w:t>API</w:t></w:r><w:del><w:r><w:delText>public</w:delText></w:r></w:del><w:moveFrom><w:r><w:t>internal</w:t></w:r></w:moveFrom></w:p><w:p><w:moveTo><w:r><w:t>internal</w:t></w:r></w:moveTo></w:p>",
     "API\ninternal\n",

@@ -260,7 +260,7 @@ export interface HostedScanOptions {
   onEvent?: (event: ScanExecutionEvent) => void;
 }
 
-/** One invocation, with only scan-domain state. The host decides retry/reconciliation. */
+/** Run one hosted Standard scan. The host manages retries and reconciles its execution records. */
 export function runHostedScan(
   value: HostedScanInput,
   options: HostedScanOptions,
@@ -425,8 +425,6 @@ export async function runHostedScanInternal(
     });
     if (targetWarning !== undefined) throw new Error(targetWarning);
     const { target } = result.manifest.scan;
-    if (target.kind === "git_worktree")
-      throw new Error("Checkout contents differ from the frozen revision.");
     if (baseRevision)
       await validateCommittedDiffCheckout(context.repository, {
         kind: "refs",

@@ -155,8 +155,12 @@ class ScanFixture:
     def at(self, offset: int) -> datetime:
         return self.started_at + timedelta(microseconds=offset)
 
-    def receipt(self, thread, tokens, *, attempt=1, delay=0, directory=None, scan_id=None):
+    def receipt(
+        self, thread, tokens, *, attempt=1, delay=0, directory=None, scan_id=None, kind="discovery"
+    ):
         attempt_id = str(uuid.UUID(int=attempt))
+        if kind != "discovery":
+            attempt_id = f"session-{attempt_id}"
         path = (directory or self.receipts) / f"{attempt_id}.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
@@ -166,7 +170,7 @@ class ScanFixture:
                     "source": "codex_sdk",
                     "usageScope": "thread_cumulative",
                     "scanId": scan_id or self.scan_id,
-                    "kind": "discovery",
+                    "kind": kind,
                     "attemptId": attempt_id,
                     "threadId": thread,
                     "startedAt": self.started_at.isoformat(),
@@ -1509,6 +1513,73 @@ def test_budget_counts_compressed_comparison_or_reports_partial_usage(
     assert usage["totalTokens"] == (110 if truncated else 125)
 
 
+@pytest.mark.cross_platform
+@pytest.mark.parametrize("mode", ["standard", "deep"])
+def test_budget_reconciles_cumulative_session_receipts_with_indexed_turns(tmp_path, mode):
+    scan = _start_scan(tmp_path, mode=mode, registered=mode == "standard")
+    if mode == "standard":
+        scan.command("set-scan-thread", "--thread-id", "scan-parent")
+    at = scan.started_at
+    scan.write_parent_rollout([_token_event(at, 10)])
+    scan.write_rollout("review", [_token_event(at, 20)])
+    scan.write_rollout("child", [_token_event(at, 5)], parent="review")
+    scan.receipt("scan-parent", _tokens(100), kind="scan")
+    scan.receipt("review", _tokens(20), kind="review", attempt=2)
+    scan.receipt("review", _tokens(50), kind="review", attempt=3)
+    scan.receipt("validation", None, kind="validation", attempt=4)
+
+    partial = scan.read_usage()
+    assert partial["totalTokens"] == 155
+    assert partial["coverage"] == "partial"
+    assert partial["missingThreadCount"] == 1
+    scan.write_rollout("validation", [_token_event(at, 30)])
+    scan.receipt("validation", _tokens(25), kind="validation", attempt=4)
+    live = scan.read_usage()
+    scan.complete()
+    saved = scan.saved()
+    for usage in (live, saved["usage"]):
+        assert usage["coverage"] == "complete"
+        assert usage["totalTokens"] == 185
+        assert usage["byRole"]["parent"]["totalTokens"] == 180
+        assert usage["coverageScope"] == [
+            "thread:child",
+            "thread:review",
+            "thread:scan-parent",
+            "thread:validation",
+        ]
+    assert (
+        set(saved["threadIds"])
+        == set(saved["executionThreadIds"])
+        == {
+            "scan-parent",
+            "review",
+            "validation",
+        }
+    )
+
+
+@pytest.mark.parametrize("new_thread", [False, True])
+def test_receipts_without_an_index_only_reopen_coverage_for_new_usage(scan, new_thread):
+    scan.receipt("scan-parent", _tokens(10), kind="scan")
+    runtime = {
+        "coverage": "complete",
+        "coverageScope": ["thread:scan-parent"],
+        "source": "codex_runtime",
+        "threadCount": 1,
+        "observedAt": scan.started_at.isoformat(),
+        **_counts(20, 0, 0),
+    }
+    saved = scan.fail("--cost-json", json.dumps({"usage": runtime}))["scan"]["usage"]
+    assert saved["coverage"] == "complete"
+    if new_thread:
+        scan.receipt("validation", None, kind="validation", attempt=2)
+    else:
+        scan.receipt("scan-parent", _tokens(30), kind="scan")
+    updated = scan.fail()["scan"]["usage"]
+    assert updated["coverage"] == "partial"
+    assert updated["totalTokens"] == (20 if new_thread else 30)
+
+
 @pytest.mark.parametrize("missing_child", [False, True])
 def test_budget_usage_includes_final_receipts_and_validation_after_completion(
     scan, tmp_path: Path, missing_child: bool
@@ -2447,58 +2518,6 @@ def test_native_receipt_supersedes_equal_cumulative_sdk_measurement(deep):
         "complete",
         160,
     )
-
-
-@pytest.mark.parametrize("attempts", list(permutations([1, 2, 3])))
-@pytest.mark.parametrize("save_before_retry", [False, True])
-def test_worker_receipts_use_observation_order_for_partial_writes(
-    deep, attempts, save_before_retry
-):
-    deep.write_parent_rollout([_token_event(deep.started_at, 0)])
-    for delay, (attempt, (reads, writes)) in enumerate(
-        zip(attempts, [(0, 12), (140, 0), (0, 0)], strict=True)
-    ):
-        tokens = _tokens(150, cached_input_tokens=reads, writes=writes)
-        deep.receipt(
-            "worker",
-            {**tokens, "cache_write_input_tokens_reported": False},
-            attempt=attempt,
-            delay=delay,
-        )
-        if save_before_retry and delay == 1:
-            saved = deep.fail()["scan"]["usage"]
-            assert saved["cachedInputTokens"] == 140
-            assert saved["cacheWriteInputTokens"] == 0
-    usage = deep.fail()["scan"]["usage"]
-    assert usage["totalTokens"] == 150
-    assert usage["cachedInputTokens"] == 0
-    assert usage["cacheWriteInputTokens"] == 12
-    assert usage["cacheWriteInputTokensReported"] is False
-
-
-@pytest.mark.parametrize("native_workers", [True, False])
-def test_worker_receipts_preserve_cumulative_totals_and_known_cache_writes(deep, native_workers):
-    # Attempt order differs from observation order. The best receipt is in the middle.
-    deep.receipt("first", _tokens(150, writes=8), attempt=4, delay=1)
-    deep.receipt("first", _tokens(150, writes=12), attempt=2, delay=2)
-    deep.receipt(
-        "first", {**_tokens(150), "cache_write_input_tokens_reported": False}, attempt=3, delay=3
-    )
-    deep.receipt("first", _tokens(100, writes=5), attempt=1, delay=4)
-    deep.receipt("second", _tokens(40, writes=4), attempt=5)
-    deep.write_parent_rollout([_token_event(deep.started_at, 0)])
-    if native_workers:
-        for worker, total in [("first", 150), ("second", 40)]:
-            event = _token_event(deep.started_at, total, writes=None)
-            deep.write_rollout(worker, [event], parent="scan-parent")
-    usage = deep.fail()["scan"]["usage"]
-    assert usage["totalTokens"] == 190
-    assert usage["cacheWriteInputTokens"] == 16
-    assert "cacheWriteInputTokensReported" not in usage
-    assert usage["source"] == "codex_runtime"
-    assert usage["threadCount"] == 3
-    assert usage["coverage"] == ("complete" if native_workers else "partial")
-    assert usage.get("missingThreadCount", 0) == (0 if native_workers else 2)
 
 
 @pytest.mark.parametrize(

@@ -2154,7 +2154,6 @@ CodexSecurity.prototype.run = async (repository, options) => {
 
   test("rejects structured modes before starting interactive Codex commands", async () => {
     for (const [command, ...args] of [
-      ["validate", "finding", "--json"],
       ["login", "--format", "json"],
       ["logout", "--format", "jsonl"],
     ] as const) {
@@ -2622,7 +2621,7 @@ CodexSecurity.prototype.run = async (repository, options) => {
       ["export scan --format sarif", "Invalid format"],
       ["export scan --export-format xml", "Invalid option"],
       ["export scan-a scan-b", "Unexpected positional"],
-      ["validate", "requires a finding or --scan"],
+      ["validate", "requires a finding, CVE ID, --package or --scan"],
       ["export scan --output --source-root repo", "Missing value"],
       [
         "export scan --export-format json --source-root repo",
@@ -3928,6 +3927,7 @@ command="synthetic-auth"`,
       );
     else expect(stdout.text()).not.toContain("checkpointNote");
     expect(stdout.text()).toContain("dryRun: true");
+    expect(stdout.text()).not.toContain("costLimitNote");
     expect(stdout.text()).toContain("repository: repo");
     expect(stdout.text()).toContain(`mode: ${mode}`);
     expect(stderr.text()).toContain("Validating scan inputs");
@@ -3950,6 +3950,7 @@ command="synthetic-auth"`,
     expect(plan.costLimitNote).toContain("short-context API prices");
     expect(plan.costLimitNote).toContain("In-flight requests");
     expect(plan.costLimitNote).toContain("ChatGPT allowance");
+    expect(plan.costLimitNote).not.toContain("deferredCount");
   });
 
   test("previews an existing output archive during a dry run", async () => {

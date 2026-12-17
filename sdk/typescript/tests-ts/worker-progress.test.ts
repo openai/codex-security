@@ -151,7 +151,7 @@ test("ignores command output inside indented and nested Markdown fences", () => 
   ]);
 });
 
-test("reports only the live progress and dispatch after a tilde-fenced example", () => {
+test("reports only the live progress and dispatch after fenced and inline examples", () => {
   const event = message(
     [
       "~~~text",
@@ -159,6 +159,7 @@ test("reports only the live progress and dispatch after a tilde-fenced example",
       progress(1),
       dispatch(1),
       "~~~",
+      "```example with `ticks```",
       progress(2),
       dispatch(2),
     ].join("\n"),
