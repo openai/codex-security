@@ -13,9 +13,9 @@ import { createInterface } from "node:readline";
 import type { DatabaseSync } from "node:sqlite";
 import type { DeepScanProjectConfig } from "../deep-scan/project-config";
 import { expandHome } from "../helpers/resolve-security-md";
-import { homedir } from "node:os";
 import {
   append,
+  environmentValue,
   normalizePath,
   resolvedPathText,
 } from "../helpers/helper-files";
@@ -343,16 +343,18 @@ export function diffSummary(diff: {
 // Project settings take precedence over the user's TOML and bundled defaults.
 export function deepSetup(projectJson?: string) {
   const configured = optionalText(
-    process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH,
+    environmentValue("CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH"),
   );
-  const home = process.env.CODEX_HOME?.trim()
-    ? process.env.CODEX_HOME
-    : append(homedir(), ".codex");
+  const home = environmentValue("CODEX_HOME");
   const path = expandHome(
     configured ??
-      normalizePath(append(home, join("codex-security", "config.toml"))),
-    process.env.HOME,
+      normalizePath(
+        append(home?.trim() ? home : "~/.codex", "codex-security/config.toml"),
+      ),
+    environmentValue("HOME"),
   );
+  if (!path.isWellFormed())
+    throw new Error("Deep Scan configuration requires a Unicode path.");
   const project: DeepScanProjectConfig | undefined =
     projectJson === undefined ? undefined : JSON.parse(projectJson);
   if (

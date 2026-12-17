@@ -57,17 +57,14 @@ export function bindScanThread(database: DatabaseSync, payload: unknown) {
 
 // A malformed SQLite value must not select a different thread or file after
 // replacement decoding. Keep NULL distinct from a non-text storage class.
-export function threadColumn(column: string) {
+export function textColumn(column: string) {
   return `CASE typeof(${column}) WHEN 'text' THEN CAST(${column} AS BLOB)
     WHEN 'null' THEN NULL ELSE 0 END`;
 }
 
-export function threadTextReader(
-  database: DatabaseSync,
-  warnings?: Set<string>,
-) {
+export function scanTextReader(database: DatabaseSync, warnings?: Set<string>) {
   const decoder = databaseDecoder(database);
-  return (value: unknown, warning: string) => {
+  return (value: unknown, warning?: string) => {
     if (value === null) return null;
     if (value instanceof Uint8Array) {
       try {
@@ -76,7 +73,7 @@ export function threadTextReader(
         // Retain valid measurements for the rest of the graph.
       }
     }
-    warnings?.add(warning);
+    if (warning) warnings?.add(warning);
     return null;
   };
 }
@@ -84,15 +81,14 @@ export function threadTextReader(
 export function scanThreads(
   database: DatabaseSync,
   scanId: string,
-  warnings?: Set<string>,
+  read = scanTextReader(database),
 ) {
-  const read = threadTextReader(database, warnings);
   const scan = database
     .prepare(
       `
-    SELECT ${threadColumn("s.continuation_thread_id")} AS continuation,
-      ${threadColumn("s.deep_scan_owner_thread_id")} AS owner,
-      ${threadColumn("w.thread_id")} AS workspace,
+    SELECT ${textColumn("s.continuation_thread_id")} AS continuation,
+      ${textColumn("s.deep_scan_owner_thread_id")} AS owner,
+      ${textColumn("w.thread_id")} AS workspace,
       s.mode, s.recipe_json IS NOT NULL AS dedicated
     FROM scans s LEFT JOIN workspaces w ON w.id=s.workspace_id WHERE s.id=?
   `,
@@ -106,7 +102,7 @@ export function scanThreads(
       ? database
           .prepare(
             `
-      SELECT DISTINCT ${threadColumn("sdk_thread_id")} AS thread
+      SELECT DISTINCT ${textColumn("sdk_thread_id")} AS thread
       FROM deep_scan_worker_threads WHERE scan_id=? ORDER BY sdk_thread_id
     `,
           )

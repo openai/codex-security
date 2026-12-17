@@ -7,18 +7,22 @@ import {
   realpathSync,
   statSync,
 } from "node:fs";
-import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join } from "node:path";
 import { pipeline, Readable } from "node:stream";
-import { append, normalizePath } from "../helpers/helper-files";
+import {
+  append,
+  environmentValue,
+  normalizePath,
+} from "../helpers/helper-files";
 import { openScanReadRoot } from "../scan-read-root";
 import { createZstdDecompress } from "../session-decompression";
 import { stripScanText } from "./scan-text";
 import { expandHome } from "../helpers/resolve-security-md";
 
 function expand(path: string) {
-  if (!path.isWellFormed()) throw new Error("Invalid rollout path.");
-  return normalizePath(expandHome(path, homedir()));
+  const expanded = expandHome(path, environmentValue("HOME"));
+  if (!expanded.isWellFormed()) throw new Error("Invalid rollout path.");
+  return normalizePath(expanded);
 }
 
 function canonical(path: string): string {
@@ -39,16 +43,15 @@ function readable(path: string) {
 /** The first configured home with a readable state DB wins. */
 export function stateDatabase(env: NodeJS.ProcessEnv): string | undefined {
   const setting = (name: string) => {
-    const value = env[name];
-    if (!value || !stripScanText(value)) return;
-    return value;
+    const value = env === process.env ? environmentValue(name) : env[name];
+    return value && stripScanText(value) ? value : undefined;
   };
   const explicit = setting("CODEX_STATE_DB");
   if (explicit) {
     const path = expand(explicit);
     return readable(path) ? canonical(path) : undefined;
   }
-  const home = setting("CODEX_HOME") ?? append(homedir(), ".codex");
+  const home = setting("CODEX_HOME") ?? "~/.codex";
   for (const root of [
     setting("CODEX_SQLITE_HOME"),
     home,
