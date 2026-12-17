@@ -756,13 +756,13 @@ export class ScanDashboard {
     const activityRows = Math.max(1, availableRows);
     const divider = `  ${"─".repeat(Math.max(0, width - 4))}`;
     const time = formatElapsed(this.#elapsed(this.#finishedAt));
-    const { groups, length } = this.#activityLines(width);
-    groups.push(details);
-    const history = historyRows(groups, length + details.length);
+    const history = this.#activityLines(width);
+    history.groups.push(details);
+    history.length += details.length;
     const maximumOffset = Math.max(0, history.length - activityRows);
     this.#scrollOffset = Math.min(this.#scrollOffset, maximumOffset);
     const first = maximumOffset - this.#scrollOffset;
-    const activity = history.slice(first, first + activityRows);
+    const activity = sliceHistory(history, first, first + activityRows);
     if (activity.length === 0) {
       activity.push({
         text: `  [${formatLocalTime(this.#options.clock.now())}] · Waiting for ${this.#view === "details" ? "session events" : publication ? "publication activity" : verification ? "verification activity" : "scan activity"}…`,
@@ -1222,16 +1222,18 @@ export class ScanDashboard {
         ? inlineMarkup(description, "details")
         : { text: description };
       const paragraphs = content.split(/\r?\n/u);
-      const wrap = paragraphs.length === 1 ? wrapActivity : wrapCode;
-      const indent = " ".repeat(prefix.length);
-      for (const [index, paragraph] of paragraphs.entries()) {
-        const label = index ? indent : prefix;
-        for (const text of wrap(label, paragraph, width))
-          cache.lines.push({
-            text,
-            kind: "path",
-            markup: markup?.(text, label.length),
-          });
+      const lines =
+        paragraphs.length === 1
+          ? wrapActivity(prefix, content, width)
+          : paragraphs.flatMap((line, index) =>
+              wrapCode(index ? " ".repeat(prefix.length) : prefix, line, width),
+            );
+      for (const text of lines) {
+        cache.lines.push({
+          text,
+          kind: "path",
+          markup: markup?.(text, prefix.length),
+        });
       }
     }
     return { groups: [cache.lines], length: cache.lines.length };
@@ -1307,24 +1309,22 @@ export class ScanDashboard {
 }
 
 // Most refreshes show the live end. Walk back only to the first visible row.
-function historyRows(groups: DashboardActivityLine[][], length: number) {
-  return {
-    length,
-    slice(start: number, end: number) {
-      const result: DashboardActivityLine[] = [];
-      start = Math.trunc(start);
-      end = Math.trunc(end);
-      let offset = length;
-      for (let i = groups.length - 1; i >= 0 && offset > start; i--) {
-        const rows = groups[i]!;
-        offset -= rows.length;
-        const last = Math.min(rows.length, end - offset);
-        const first = Math.max(0, start - offset);
-        for (let j = last - 1; j >= first; j--) result.push(rows[j]!);
-      }
-      return result.reverse();
-    },
-  };
+function sliceHistory(
+  { groups, length }: { groups: DashboardActivityLine[][]; length: number },
+  start: number,
+  end: number,
+) {
+  const result: DashboardActivityLine[] = [];
+  start = Math.trunc(start);
+  end = Math.trunc(end);
+  for (let i = groups.length - 1; i >= 0 && length > start; i--) {
+    const rows = groups[i]!;
+    length -= rows.length;
+    const last = Math.min(rows.length, end - length);
+    const first = Math.max(0, start - length);
+    for (let j = last - 1; j >= first; j--) result.push(rows[j]!);
+  }
+  return result.reverse();
 }
 
 function detailsDescription(
