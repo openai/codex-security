@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import { preloadIntegrationClients } from "./integration-clients.js";
 import { DEFAULT_REVIEW_RUNS, reviewRunsOption } from "./severity-review.js";
-import { severityRubricSchema } from "./severity-rubric.js";
+import { resolvedTargetSchema } from "./target-schema.js";
+import { prepareScanArgumentsFromRecipe } from "./scan-recipe.js";
 import { explicitlyCanceled } from "./scan-executor.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import {
@@ -31,7 +32,6 @@ import { investigationSkill } from "./exploitability/instructions.js";
 import {
   preflightConfigOverrides,
   providerPreflightCommand,
-  restoreProviderProfile,
   withCodexPreflightLock,
 } from "./provider-profile.js";
 import { startXaiAdapter } from "./responses-compat-proxy.js";
@@ -552,7 +552,7 @@ import { deepScanOptions, resolveDeepScanConfig } from "./deep-config.js";
 import type { LeadRequest } from "./dependency-leads.js";
 import { SCAN_MODES } from "./scan-modes.js";
 import type { DependencySourceCounts } from "./dependency-tools.js";
-import { leadSourcePreview, resolveLeadSources } from "./scan-leads.js";
+import { leadSourcePreview } from "./scan-leads.js";
 import {
   DEEP_SCAN_SETTINGS,
   DeepScanSettingsSchema,
@@ -565,7 +565,6 @@ import {
   meetsSeverity,
   type FailureSeverity,
   type ResolvedScanSettings,
-  type ScanPromptSettings,
 } from "./scan-settings.js";
 
 const PROGRESS_REFRESH_MILLISECONDS = 1_000;
@@ -1449,14 +1448,7 @@ const scanPreflightOutput = z.looseObject({
   ...DeepScanSettingsSchema.shape,
   dryRun: z.literal(true),
   repository: z.string(),
-  target: z.object({
-    kind: z.enum(["repository", "paths", "refs", "working_tree"]),
-    paths: z.array(z.string()),
-    base: z.string().optional(),
-    head: z.string().optional(),
-    baseRef: z.string().optional(),
-    headRef: z.string().optional(),
-  }),
+  target: resolvedTargetSchema,
   mode: ScanSettingsSchema.shape.mode.unwrap(),
   model: z.string(),
   reasoningEffort: z.string(),
@@ -3659,27 +3651,30 @@ export async function main(
               "The workbench returned invalid scan resume context.",
             );
           }
-          scanArguments = await prepareScanArgumentsFromRecipe(
-            saved,
-            "resume",
-            dependencies.currentDirectory(),
-            dependencies.environment,
-            options,
-          );
-          scanArguments.resumeScanId = saved["scanId"];
-          scanArguments.outputDir = resolveCliPath(
-            dependencies.currentDirectory(),
-            saved["scanDir"],
-          );
-          if (scanArguments.knowledgeBasePaths.length > 0) {
-            scanArguments.knowledgeBaseSnapshot = await restoreScanKnowledge(
-              scanArguments.outputDir,
-              scanArguments.repository!,
-              (saved["recipe"] as JsonObject)["scanInputs"],
+          const directory = dependencies.currentDirectory();
+          const { scanInputs, ...replay } =
+            await prepareScanArgumentsFromRecipe(
+              saved,
+              "resume",
+              directory,
+              dependencies.environment,
+              options,
             );
-          }
-          scanArguments.verbose = options.verbose;
-          scanArguments.showCost = options.showCost;
+          const outputDir = resolveCliPath(directory, saved["scanDir"]);
+          scanArguments = {
+            ...replay,
+            resumeScanId: saved["scanId"],
+            outputDir,
+            knowledgeBaseSnapshot: replay.knowledgeBasePaths.length
+              ? await restoreScanKnowledge(
+                  outputDir,
+                  replay.repository,
+                  scanInputs,
+                )
+              : undefined,
+            verbose: options.verbose,
+            showCost: options.showCost,
+          };
         } catch (error) {
           const message = errorMessage(error);
           errorOutput.write(`codex-security: ${diagnosticLines(message)}\n`);
@@ -3751,8 +3746,11 @@ export async function main(
           const saved = await dependencies.runWorkbench(
             workbenchArgs("get-scan-recipe", { scanId }),
           );
-          const recipe = saved["recipe"];
-          const parentScanId = saved["scanId"] as string;
+          const { recipe, scanId: parentScanId } = saved;
+          if (parentScanId !== undefined && !isNonEmptyString(parentScanId))
+            throw new CodexSecurityError(
+              "The workbench returned invalid scan rerun context.",
+            );
           if (
             isJsonObject(recipe) &&
             recipe["import"] !== undefined &&
@@ -3801,16 +3799,21 @@ export async function main(
                   },
                 }
               : saved;
-          scanArguments = await prepareScanArgumentsFromRecipe(
-            replay,
-            "rerun",
-            dependencies.currentDirectory(),
-            dependencies.environment,
-            options,
-          );
-          scanArguments.verbose = options.verbose;
-          scanArguments.showCost = options.showCost;
-          scanArguments.parentScanId = parentScanId;
+          const { scanInputs, ...prepared } =
+            await prepareScanArgumentsFromRecipe(
+              replay,
+              "rerun",
+              dependencies.currentDirectory(),
+              dependencies.environment,
+              options,
+            );
+          scanArguments = {
+            ...prepared,
+            rerunInputIdentity: scanInputs ?? null,
+            verbose: options.verbose,
+            showCost: options.showCost,
+            parentScanId,
+          };
         } catch (error) {
           const message = errorMessage(error);
           errorOutput.write(`codex-security: ${diagnosticLines(message)}\n`);
@@ -7270,7 +7273,7 @@ export async function main(
                       codexOverrides: recipe.codexOverrides,
                     });
                     try {
-                      return await security.run(recipe.repository!, {
+                      return await security.run(recipe.repository, {
                         ...pickScanSettings(recipe),
                         ...budget,
                         knowledgeBaseSnapshot: prompts.knowledgeBaseSnapshot,
@@ -8845,11 +8848,7 @@ export async function main(
           resolved.options.mode === "deep"
             ? await resolveDeepScanConfig(
                 resolved.options,
-                join(
-                  scanCodexHome(dependencies.environment),
-                  "codex-security",
-                  "config.toml",
-                ),
+                join(home, "codex-security", "config.toml"),
               )
             : undefined;
         const model = scanModelConfiguration(codex);
@@ -9744,233 +9743,6 @@ async function runScanImport(
   } finally {
     removeSignals();
   }
-}
-
-async function prepareScanArgumentsFromRecipe(
-  { recipe, userContext }: JsonObject,
-  operation: "resume" | "rerun",
-  directory: string,
-  environment: CliDependencies["environment"],
-  {
-    scanPromptFile,
-    validationPromptFile,
-    dependencySource,
-  }: Pick<ScanPromptSettings, "scanPromptFile" | "validationPromptFile"> & {
-    dependencySource?: string[];
-  } = {},
-): Promise<ScanArguments> {
-  if (recipe === undefined || !isJsonObject(recipe)) {
-    throw new CodexSecurityError(
-      "This scan does not have a saved launch recipe.",
-    );
-  }
-  const requiresRerunPrompt =
-    operation === "rerun" && recipe["requiresScanPrompt"] === true;
-  if (requiresRerunPrompt && scanPromptFile === undefined) {
-    throw new CodexSecurityError(
-      "This scan used additional instructions. Supply --scan-prompt-file to rerun it.",
-    );
-  }
-  if (
-    recipe["validationMode"] === "custom" &&
-    validationPromptFile === undefined
-  ) {
-    throw new CodexSecurityError(
-      "This scan used custom validation. Supply --validation-prompt-file to rerun it.",
-    );
-  }
-  const replayFields = {
-    ...ScanSettingsSchema.shape,
-    failOnSeverity: ScanSettingsSchema.shape.failureSeverity,
-    mode: ScanSettingsSchema.shape.mode.unwrap(),
-  };
-
-  function invalidRecipe(detail: string): never {
-    throw new CodexSecurityError(`The saved scan recipe ${detail}.`);
-  }
-  const read = <Key extends keyof typeof replayFields>(
-    key: Key,
-    detail: string,
-  ) => {
-    const schema = replayFields[key];
-    const result = schema.safeParse(recipe[key]);
-    if (!result.success) invalidRecipe(`contains ${detail}`);
-    return result.data as z.infer<typeof schema>;
-  };
-  const repository = recipe["repository"];
-  if (!isNonEmptyString(repository)) {
-    invalidRecipe("does not contain a repository");
-  }
-  const target = recipe["target"];
-  if (target === undefined || !isJsonObject(target)) {
-    invalidRecipe("contains no target");
-  }
-  const paths = target["paths"];
-  if (!Array.isArray(paths) || !paths.every(isNonEmptyString)) {
-    invalidRecipe("contains invalid paths");
-  }
-  const knowledgeBasePaths = recipe["knowledgeBasePaths"] ?? [];
-  if (
-    !Array.isArray(knowledgeBasePaths) ||
-    !knowledgeBasePaths.every(isNonEmptyString)
-  ) {
-    invalidRecipe("contains invalid knowledge base paths");
-  }
-  const kind = target["kind"];
-  if (
-    kind !== "repository" &&
-    kind !== "paths" &&
-    kind !== "refs" &&
-    kind !== "working_tree"
-  ) {
-    invalidRecipe("contains an invalid target");
-  }
-  const mode = read("mode", "an invalid mode");
-  const leadSources = read("leadSources", "invalid scan inputs");
-  if (
-    recipe["dependencySourcesSha256"] !== undefined &&
-    !dependencySource?.length
-  )
-    throw new CodexSecurityError(
-      `Supply --dependency-source again to ${operation} this scan with external dependencies.`,
-    );
-  const config = recipe["config"];
-  if (config === undefined || !isJsonObject(config)) {
-    invalidRecipe("contains invalid configuration");
-  }
-  const reference = target["baseRef"] ?? target["base"];
-  if (
-    (reference !== undefined && typeof reference !== "string") ||
-    (kind === "refs" && !reference)
-  ) {
-    invalidRecipe("has an invalid Git base");
-  }
-  const head = target["headRef"];
-  if (head !== undefined && !isNonEmptyString(head)) {
-    invalidRecipe("has an invalid Git head");
-  }
-  const failureSeverity = read("failOnSeverity", "an invalid severity policy");
-  const maxCostUsd = read("maxCostUsd", "an invalid cost limit");
-  const maxTimeMinutes = read(
-    "maxTimeMinutes",
-    "an invalid investigation time limit",
-  );
-  const excludePaths = read("excludePaths", "an invalid excluded paths");
-  const deepScan = DeepScanSettingsSchema.optional().safeParse(
-    recipe["deepScan"],
-  );
-  if (!deepScan.success) invalidRecipe("contains invalid deep scan settings");
-  if (
-    recipe["deepScanResolved"] === true &&
-    DEEP_SCAN_SETTINGS.some(([name]) => deepScan.data?.[name] === undefined)
-  ) {
-    invalidRecipe("is missing resolved deep scan settings");
-  }
-  const ownerSuggestions = read(
-    "ownerSuggestions",
-    "an invalid owner suggestions setting",
-  );
-  const cyberAccessProgram = read(
-    "cyberAccessProgram",
-    "an invalid Cyber access program",
-  );
-  const auth = read("auth", "an invalid authentication choice");
-  if (
-    mode !== "deep" &&
-    deepScan.data !== undefined &&
-    Object.keys(deepScan.data).length > 0
-  ) {
-    invalidRecipe("contains deep scan settings for a standard scan");
-  }
-  const safetyIdentifier = recipe["safetyIdentifier"];
-  const postScanPrompt = recipe["postScanPrompt"];
-  const severityRubric =
-    operation === "rerun"
-      ? severityRubricSchema.optional().parse(recipe["severityRubric"])
-      : undefined;
-  if (
-    (safetyIdentifier !== undefined && typeof safetyIdentifier !== "string") ||
-    (postScanPrompt !== undefined && typeof postScanPrompt !== "string")
-  ) {
-    invalidRecipe("contains invalid launch settings");
-  }
-  const scanPrompt =
-    operation === "resume" && typeof userContext === "string"
-      ? userContext
-      : undefined;
-  const prompts = await resolveScanPrompts(
-    { scanPrompt, scanPromptFile, validationPromptFile },
-    repository,
-    directory,
-  );
-  if (requiresRerunPrompt && !prompts.scanPrompt?.trim()) {
-    throw new CodexSecurityError(
-      "This scan used additional instructions. The --scan-prompt-file must not be empty.",
-    );
-  }
-  const replayConfig = await restoreProviderProfile(
-    config,
-    recipe["providerProfile"],
-    environment,
-  );
-  return {
-    repository,
-    auth: auth ?? DEFAULT_SCAN_AUTH,
-    cyberAccessProgram,
-    ownerSuggestions,
-    excludePaths,
-    ...(severityRubric === undefined ? {} : { severityRubric }),
-    // Saved scopes contain literal repository names, not home-relative inputs.
-    target:
-      paths.length > 0
-        ? paths.map((path) =>
-            path === "~" || path.startsWith("~/") || path.startsWith("~\\")
-              ? `./${path}`
-              : path,
-          )
-        : kind === "refs"
-          ? DiffTarget.refs({ base: reference!, head: head ?? "HEAD" })
-          : kind === "working_tree"
-            ? DiffTarget.workingTree({ base: reference ?? "HEAD" })
-            : "repository",
-    leadSources: leadSources && resolveLeadSources(leadSources, directory),
-    dependencySources: dependencySource?.map((path) =>
-      resolveInputPath(path, directory),
-    ),
-    leadWorkers: read(
-      "leadWorkers",
-      "an invalid reviewer count. Start a new scan with a positive integer for --dependency-workers or --lead-workers",
-    ),
-    onLeadResolutionFailure: read(
-      "onLeadResolutionFailure",
-      "an invalid lead resolution failure policy",
-    ),
-    knowledgeBasePaths: knowledgeBasePaths.map((path) =>
-      resolveInputPath(path, directory),
-    ),
-    ...prompts,
-    safetyIdentifier,
-    postScanPrompt,
-    mode,
-    ...deepScan.data,
-    archiveExisting: false,
-    codexOverrides: Object.hasOwn(replayConfig, "approval_policy")
-      ? replayConfig
-      : { ...replayConfig, approval_policy: "never" },
-    failureSeverity,
-    maxCostUsd,
-    maxTimeMinutes,
-    dryRun: false,
-    ...(recipe["mock"] === true ? { mock: true } : {}),
-    ...(operation === "rerun"
-      ? { rerunInputIdentity: recipe["scanInputs"] ?? null }
-      : {}),
-    // Resumes use the installed engine with the saved checkpoints.
-    expectedPluginVersion:
-      operation === "rerun" && typeof recipe["pluginVersion"] === "string"
-        ? recipe["pluginVersion"]
-        : undefined,
-  };
 }
 
 /** Translate historical input flags only within their original command. */
@@ -13845,7 +13617,7 @@ async function executeScan(
         options.knowledgeBaseSnapshot,
       );
       const changes = isJsonObject(previousInputs)
-        ? ["scanPromptSha256", "knowledgeBase"]
+        ? (["scanPromptSha256", "knowledgeBase"] as const)
             .filter(
               (key) =>
                 workflowDigest(previousInputs[key] ?? null) !==

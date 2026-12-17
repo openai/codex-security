@@ -3097,7 +3097,7 @@ export async function resolvePluginPython(
 export function pluginExecutionEnvironment(
   environmentOrLegacyPath: ProcessEnvironment | string = process.env,
   legacyEnvironment: ProcessEnvironment = process.env,
-): ProcessEnvironment {
+): ProcessEnvironment & { CODEX_CLI_PATH: string } {
   const environment =
     typeof environmentOrLegacyPath === "string"
       ? legacyEnvironment

@@ -6760,30 +6760,37 @@ await import(pathToFileURL(process.argv[1]));
         expect(result.ownerSuggestionsPath).toBe(ownerPath);
         const matching = match.mock.lastCall![1]!;
         const owners = owner.mock.lastCall![3];
-        for (const options of [matching, owners]) {
-          expect(options).toMatchObject({
-            cyberAccessProgram,
-            model,
-            config: {
-              codexOverrides: {
-                ...telemetry,
-                model_provider: "synthetic.gateway",
-                model_providers: providers,
-                features,
-                model_instructions_file: join(f.root, "instructions.md"),
-                model_catalog_json: join(f.root, "catalog.json"),
-                experimental_compact_prompt_file: join(f.root, "compact.md"),
-                responses_api_metadata: {
-                  ...metadata,
-                  codex_security_command: "scan",
-                  codex_security_scan_mode: "standard",
-                  codex_security_provider: "custom",
-                },
+        expect(owners).toEqual({
+          model,
+          reasoningEffort: "medium",
+          signal: expect.any(AbortSignal),
+          environment: expect.objectContaining({
+            CODEX_SECURITY_GIT: expect.any(String),
+          }),
+        });
+        for (const name of Object.keys(credentials))
+          expect(owners.environment).not.toHaveProperty(name);
+        expect(matching).toMatchObject({
+          cyberAccessProgram,
+          model,
+          config: {
+            codexOverrides: {
+              ...telemetry,
+              model_provider: "synthetic.gateway",
+              model_providers: providers,
+              features,
+              model_instructions_file: join(f.root, "instructions.md"),
+              model_catalog_json: join(f.root, "catalog.json"),
+              experimental_compact_prompt_file: join(f.root, "compact.md"),
+              responses_api_metadata: {
+                ...metadata,
+                codex_security_command: "scan",
+                codex_security_scan_mode: "standard",
+                codex_security_provider: "custom",
               },
             },
-          });
-          expect(options.nativeProfile).toBe(matching.nativeProfile!);
-        }
+          },
+        });
         const [worker, name] = native.mock.lastCall!;
         expect(name).toBe(matching.nativeProfile!.name);
         expect(
@@ -7060,7 +7067,8 @@ await import(pathToFileURL(process.argv[1]));
               targetRevision: "deadbeef",
               recipe: {
                 repository,
-                target: { kind: "repository", paths: [] },
+                // The workbench can serialize a target's members in a different order.
+                target: { paths: [], kind: "repository" },
                 ...leads,
               },
               contract: { target: { allowedKinds: ["git_revision"] } },

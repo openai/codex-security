@@ -21,6 +21,7 @@ import { ScanInterruptedError } from "../src/errors.js";
 import { TestClient } from "./support/api-client.js";
 import { capture, dependencies, fakeResult } from "./cli-fixtures.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
+import { captureCli } from "./support/cli-run.js";
 import { runCommand } from "./support/shell.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { rejecting, throwing } from "./support/errors.js";
@@ -54,6 +55,69 @@ async function fixture(workbench: typeof runWorkbench = runWorkbench) {
   );
   return { root, repository, client, environment };
 }
+
+test("mock workflows preserve the original prompt and knowledge identity for reruns", async () => {
+  let originalFile = "";
+  let userContext: unknown;
+  const { repository, root, client, environment } = await fixture(
+    async (options, args, input) => {
+      if (
+        args[0] === "finding-workflow" &&
+        input &&
+        JSON.parse(input).action === "bind"
+      )
+        await rm(originalFile);
+      if (args[0] === "register-cli-scan" && input)
+        userContext = JSON.parse(input).userContext;
+      return runWorkbench(options, args, input);
+    },
+  );
+  try {
+    originalFile = join(root, "prompt.md");
+    await writeFile(originalFile, "Original instructions");
+    const knowledge = join(root, "context.md");
+    await writeFile(knowledge, "Original knowledge");
+    const result = await client.run(repository, {
+      mock: true,
+      knowledgeBasePaths: [knowledge],
+      workflowId: "mock-prompt",
+      scanPromptFile: originalFile,
+    });
+    expect(userContext).toBe("Original instructions");
+    const id = result.manifest.scan.id;
+    const saved = await runWorkbench({ pluginRoot: PLUGIN_ROOT, environment }, [
+      "get-scan-recipe",
+      "--scan-id",
+      id,
+    ]);
+    const replay = dependencies({
+      currentDirectory: repository,
+      onWorkbench: async () => saved,
+    });
+    const diagnostic = captureCli(main, "stderr");
+    expect(await diagnostic.run(["scans", "rerun", id], replay)).toBe(2);
+    expect(diagnostic.text()).toContain("Supply --scan-prompt-file");
+    const updated = join(root, "updated.md");
+    await writeFile(updated, "Changed instructions");
+    await writeFile(knowledge, "Changed knowledge");
+    const changes = captureCli(main, "stderr");
+    expect(
+      await changes.run(
+        ["scans", "rerun", id, "--scan-prompt-file", updated],
+        replay,
+      ),
+    ).toBe(0);
+    expect(changes.text()).toContain(
+      "Changed inputs: scan instructions, knowledge base",
+    );
+
+    await expect(readFile(originalFile)).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  } finally {
+    await client.close();
+  }
+});
 
 test("mock scans seal real artifacts and index shared and unique findings without Codex", async () => {
   const { repository, client, environment } = await fixture();
