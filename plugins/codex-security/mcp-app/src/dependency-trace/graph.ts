@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
+import { isRecord } from "../record.ts";
 import { executionSummary } from "./rule-config.ts";
 import type {
   TraceEntity,
@@ -118,6 +119,7 @@ const detailFields = [
   "reason",
   "calleeText",
   "sourceText",
+  "text",
 ] as const;
 type Detail = (typeof detailFields)[number];
 const removable = new Set<string>(detailFields);
@@ -149,29 +151,23 @@ export function boundGraphResponse(result: object) {
   if (bytes(result) <= MAX_GRAPH_RESPONSE_BYTES) return result;
   const bounded: object & Omissions = structuredClone(result);
   bounded.truncated = true;
+  function omitItem(items: unknown[]) {
+    items.pop();
+    bounded.response_omitted_items = (bounded.response_omitted_items ?? 0) + 1;
+  }
   while (bytes(bounded) > MAX_GRAPH_RESPONSE_BYTES) {
     let largest = 0;
     let omit: (() => void) | undefined;
     let citationFallback: (() => void) | undefined;
-    function visit(value: unknown) {
-      if (!value || typeof value !== "object") return;
-      if (Array.isArray(value)) {
-        for (const item of value) visit(item);
-        return;
-      }
-      const object = value as Record<string, unknown>;
+    function visit(object: unknown) {
+      if (Array.isArray(object)) return object.forEach(visit);
+      if (!isRecord(object)) return;
       for (const [key, child] of Object.entries(object)) {
         if (key === "omitted_fields") continue;
         if (key === "receiptSelections") {
-          const selections = child as CatalogReceiptSelection[];
-          // Only a citation larger than the entire response budget needs this.
-          // Drop the whole selection rather than return an invalid selector.
-          if (selections.length)
-            citationFallback = () => {
-              selections.pop();
-              bounded.response_omitted_items =
-                (bounded.response_omitted_items ?? 0) + 1;
-            };
+          // A citation must be retained or dropped as a whole.
+          if (Array.isArray(child) && child.length)
+            citationFallback = () => omitItem(child);
           continue;
         }
         const size = bytes(child);
@@ -179,7 +175,9 @@ export function boundGraphResponse(result: object) {
           largest = size;
           omit = () => {
             delete object[key];
-            ((object.omitted_fields ??= []) as string[]).push(key);
+            const fields = object.omitted_fields;
+            if (Array.isArray(fields)) fields.push(key);
+            else object.omitted_fields = [key];
             bounded.response_omitted_fields =
               (bounded.response_omitted_fields ?? 0) + 1;
           };
@@ -189,11 +187,10 @@ export function boundGraphResponse(result: object) {
           if (size > largest) {
             largest = size;
             omit = () => {
-              child.pop();
-              bounded.response_omitted_items =
-                (bounded.response_omitted_items ?? 0) + 1;
-              object[`${key}_omitted`] =
-                Number(object[`${key}_omitted`] ?? 0) + 1;
+              omitItem(child);
+              const counter = key + "_omitted";
+              const count = object[counter];
+              object[counter] = typeof count === "number" ? count + 1 : 1;
             };
           }
         }

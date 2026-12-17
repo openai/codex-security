@@ -110,7 +110,7 @@ export async function processTrace(
       source_symbol: request.source_symbol,
       ...(request.rules === undefined
         ? {}
-        : { rules: JSON.parse(JSON.stringify(request.rules)) }),
+        : { rules: structuredClone(request.rules) }),
     };
     for (const path of request.paths ?? (request.files ? [] : ["."])) {
       schedule(

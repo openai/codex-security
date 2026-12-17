@@ -1030,7 +1030,7 @@ export function localProvider(
     async fingerprint(scope, signal) {
       if (scope.kind === "source_batch") {
         if (!scope.rules?.length) return undefined;
-        const inputs = await Promise.all(scope.files!.map(sourceSnapshot));
+        const inputs = await Promise.all(scope.files.map(sourceSnapshot));
         return snapshotFingerprint(scope, signal, "opengrep", inputs);
       }
       if (scope.kind !== "file") return undefined;
@@ -1054,7 +1054,7 @@ export function localProvider(
         }
         if (scope.kind === "source_batch") {
           const snapshots = await Promise.allSettled(
-            scope.files!.map(async (file) => ({
+            scope.files.map(async (file) => ({
               file,
               contents: await sourceSnapshot(file),
             })),

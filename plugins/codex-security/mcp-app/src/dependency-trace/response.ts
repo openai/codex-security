@@ -4,6 +4,7 @@ import type { DiscoveryOmission } from "./discovery-scope.ts";
 import type {
   TraceEntity,
   TraceResult,
+  RuleExecution,
   TraceStep,
   TextMatch,
   NativeMatch,
@@ -70,18 +71,24 @@ export function traceResponse(result: TraceResult) {
   const searched = new Set<string>();
   const omissions = new Map<string, DiscoveryOmission>();
   const partial = [];
-  const batches = result.scopes.filter(
-    ({ scope }) => scope.kind === "source_batch",
-  );
+  const batches = { scheduled: 0, completed: 0, files: 0 };
+  const executions = new Map<string, RuleExecution>();
   for (const {
     scope,
     evidence,
     textMatches: hits,
+    ruleExecution,
     complete,
     reason,
     hops,
     omissions: omitted,
   } of result.scopes) {
+    if (ruleExecution) executions.set(ruleExecution.id, ruleExecution);
+    if (scope.kind === "source_batch") {
+      batches.scheduled++;
+      if (complete) batches.completed++;
+      batches.files += scope.files.length;
+    }
     for (const entry of omitted ?? []) omissions.set(entry.path, entry);
     if (
       complete &&
@@ -145,23 +152,13 @@ export function traceResponse(result: TraceResult) {
       ...(matches.size > 0 && { matches: [...matches.values()] }),
     })),
   }));
-  const executions = new Map(
-    result.scopes.flatMap(({ ruleExecution }) =>
-      ruleExecution ? [[ruleExecution.id, ruleExecution] as const] : [],
-    ),
-  );
   return {
     ...(executions.size > 0 && { ruleExecutions: [...executions.values()] }),
     trace,
-    textMatches: Array.from(
-      textMatches.values(),
-      ({ source, text, lines, ...provenance }) => ({
-        source,
-        text,
-        ...provenance,
-        lines: [...lines].sort((a, b) => a - b),
-      }),
-    ),
+    textMatches: Array.from(textMatches.values(), ({ lines, ...hit }) => ({
+      ...hit,
+      lines: [...lines].sort((a, b) => a - b),
+    })),
     coverage: {
       complete: result.complete,
       limits: result.limits,
@@ -172,16 +169,7 @@ export function traceResponse(result: TraceResult) {
         ),
       }),
       partial,
-      ...(batches.length > 0 && {
-        source_batches: {
-          scheduled: batches.length,
-          completed: batches.filter(({ complete }) => complete).length,
-          files: batches.reduce(
-            (total, { scope }) => total + scope.files!.length,
-            0,
-          ),
-        },
-      }),
+      ...(batches.scheduled > 0 && { source_batches: batches }),
       frontier: result.frontier.map(scopeSummary),
     },
   };
