@@ -26,7 +26,7 @@ describe("scan history renderer", () => {
     const entry = {
       title: "Earlier finding",
       severity: "low",
-      matches: [{ title: "Earlier" }],
+      matches: [{ title: "Earlier" }, { scanId: "historic" }],
       knownSince: "unknown",
       locations: [],
     };
@@ -39,7 +39,10 @@ describe("scan history renderer", () => {
       showLinkedFindings: true,
     });
     expect(expanded).toContain("↳ Earlier");
+    expect(expanded).toContain("historic");
     expect(expanded).not.toContain("undefined");
+    const progress = { status: "running", coverage: { worklistRows: 10 } };
+    expect(show({ progress })).not.toContain("undefined");
   });
 
   test("unrecognized comparison outcomes do not hide findings", () => {
@@ -49,9 +52,9 @@ describe("scan history renderer", () => {
       status: "future",
       path: "a.ts",
     };
-    expect(
-      renderScanHistory({ findings: [entry] }, "compare", plain),
-    ).toContain(entry.title);
+    const text = renderScanHistory({ findings: [entry] }, "compare", plain);
+    expect(text).toContain(entry.title);
+    expect(text).not.toContain("undefine");
   });
 
   test("distinguishes recorded coverage from the saved recipe", () => {

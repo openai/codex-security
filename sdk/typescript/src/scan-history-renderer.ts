@@ -110,7 +110,7 @@ const KNOWN_SINCE_DATE = new Intl.DateTimeFormat("en-US", {
 });
 
 function clean(value: unknown): string {
-  return String(value)
+  return String(value ?? "—")
     .replace(/\u001B\[[0-?]*[ -/]*[@-~]/g, "")
     .replace(/[\u0000-\u001F\u007F-\u009F]/g, " ");
 }
@@ -259,7 +259,7 @@ export function renderScanHistory(
         lines.push(
           `                ${strong(kind + " SCAN")} ${accent(shortId(item["scanId"]))}`,
         );
-      wrap(`↳ ${clean(item["title"])}`, 18);
+      if (item["title"]) wrap(`↳ ${clean(item["title"])}`, 18);
     };
     if (matches?.length && expanded) {
       lines.push(`              ${accent("↔")} ${strong("LINKED FINDINGS")}`);
