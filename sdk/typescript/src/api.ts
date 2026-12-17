@@ -6405,10 +6405,8 @@ function codexTurnError(error: unknown): CodexSecurityError {
 }
 
 function startedThreadId(event: ScanEvent) {
-  return event.type === "thread.started" &&
-    typeof event["thread_id"] === "string"
-    ? event["thread_id"]
-    : undefined;
+  const id = event.type === "thread.started" ? event["thread_id"] : undefined;
+  return typeof id === "string" ? id : undefined;
 }
 
 async function readCodexTurn(options: {
