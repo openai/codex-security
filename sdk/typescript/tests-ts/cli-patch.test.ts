@@ -485,7 +485,7 @@ describe("scan and patch workflow", () => {
           },
         },
       );
-      expect(outcome.exitCode).not.toBe(0);
+      expect(outcome.exitCode).toBe(status === "error" ? 2 : status);
       expect(setInterval.mock.calls.length).toBe(
         clearInterval.mock.calls.length,
       );
@@ -497,22 +497,26 @@ describe("scan and patch workflow", () => {
     }
   });
 
-  test.each([130, 143])("status %i stops publication", async (status) => {
-    for (const args of [savedPatch, ["scan", "--patch", "--json"]]) {
+  test.each([130, 143])("interrupt %i stops publication", async (status) => {
+    for (const command of [savedPatch, ["scan", "--patch", "--json"]]) {
       const f = await publicationFixtures({}, ["high", "high", "high"]);
       let calls = 0;
-      const outcome = await runWorkflow([...args, "--create-pr"], {
+      const outcome = await runWorkflow([...command, "--create-pr"], {
         ...f,
         onRepositoryCommand: runGitRepositoryCommand,
-        onCodex: (...args) => (++calls === 1 ? f.onCodex(...args) : status),
+        onCodex: (...args) => {
+          if (++calls === 1) return f.onCodex(...args);
+          writeSource(f.currentDirectory, "src/finding-2.ts", "unfinished\n");
+          return status;
+        },
       });
       expect(outcome.exitCode, outcome.stderr).toBe(status);
       expect(calls).toBe(2);
       const data = JSON.parse(outcome.stdout);
       expect(data.patches).toMatchObject([{ status: "verified" }]);
-      if (args === savedPatch) {
-        expect(data.files).toEqual(["src/finding-1.ts"]);
-        expect(outcome.stderr).toContain("1 file changed");
+      if (command === savedPatch) {
+        expect(data.files).toEqual(["src/finding-1.ts", "src/finding-2.ts"]);
+        expect(outcome.stderr).toContain("2 files changed");
       }
       expect(f.git("ls-remote", "origin")).toBe("");
     }
@@ -1564,7 +1568,10 @@ describe("scan and patch workflow", () => {
         }
         await writeFile(join(repository, "unrelated.ts"), "later local work\n");
         firstAttempt = false;
-        const retry = await runWorkflow(resume, fixtures);
+        const retry = await runWorkflow(
+          [...resume, "--auth", "auto"],
+          fixtures,
+        );
         expect(retry.exitCode, retry.stderr).toBe(0);
         expect(retry.stderr).toContain(
           `${gitlab ? "Merge" : "Pull"} request: ${url}`,
@@ -1622,6 +1629,7 @@ describe("scan and patch workflow", () => {
   test("rejects new patch inputs when resuming publication", async () => {
     for (const input of [
       ["--scan", "scan-1"],
+      ["--codex", "daybreak=true", "--codex", "analytics.enabled=false"],
       ["--model", "gpt-6-astra"],
       ["--linear-issue", "SEC-123"],
       ["--create-pr"],

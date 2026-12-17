@@ -2,8 +2,20 @@
 
 Start with the [deterministic triage checks](triage-finding/README.md#check-the-harness) or another suite's harness tests. They run locally without model calls. Model evaluations are opt-in and consume usage on the account you configure.
 
-- [Dependency reachability](dependency-reachability/README.md) grades CVE and package investigations against controlled builds and measured stack evidence.
-- [Package-to-application mapping](package-application-mapping/README.md) checks how the dependency investigator identifies applications that use a package.
+## Validation
+
+Choose a suite by what you want to measure in [`cs validate`](../sdk/typescript/docs/validation.md).
+
+| Suite                                                                   | What it measures                                                                                                                                                                              |
+| ----------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [First-party findings](first-party-findings/README.md)                  | Compare verdicts and token usage across two CLI builds on the same findings.                                                                                                                  |
+| [Dependency reachability](dependency-reachability/README.md)            | Check whether a caller reaches an affected dependency using build and stack evidence. The [23 upstream cases](dependency-reachability/README.md#pinned-upstream-suites) cover three projects. |
+| [Package-to-application mapping](package-application-mapping/README.md) | Check which applications use a package across five synthetic checkouts.                                                                                                                       |
+
+## Other evaluations
+
+- [Lead scans](lead-scan/README.md) compare Standard and SARIF-only review on two applications using the same dependency.
+- [Chain findings](chain-findings/README.md) checks whether a leaked token lets a customer perform a protected action in one service and why the same token fails in another.
 - [Triage finding](triage-finding/README.md) tests supported inputs, OSS calibration cases, and SastBench. It has its own package and lockfile.
 - [Secret discovery](secret-discovery/README.md) checks whether the core audit finds synthetic credentials in source and includes them in its final findings.
 - [Standard time budget](standard-time-budget/README.md) compares Standard scans with and without an advisory time allowance using synthetic vulnerabilities and safe controls.
@@ -22,4 +34,4 @@ pnpm --dir evals/triage-finding install --frozen-lockfile
 pnpm --dir sdk/typescript run build:evals
 ```
 
-For Promptfoo triage and SastBench runs, use the [triage setup](triage-finding/README.md#set-up-the-runner), which also builds the native policy helper for your platform.
+For Promptfoo triage and SastBench runs, use the [triage setup](triage-finding/README.md#set-up-the-runner).
