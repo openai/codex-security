@@ -36,6 +36,7 @@ including file names that begin with a dash.
   or [run independent bulk scans](#bulk-scans).
 - [Choose an import command](#import-vendor-findings-locally) to save a scan,
   collect upstream alerts, or store vendor evidence locally or in Cloud.
+- [Export selected HackerOne reports](#export-selected-hackerone-reports) to a private JSON file.
 - [Inspect saved scans and rerun them](#scan-history-and-reruns),
   [classify severity](#classify-finding-severity), or
   [suggest owners](#suggest-finding-owners).
@@ -63,8 +64,14 @@ server (`cs --mcp`) on its own.
 For a project dependency, `cs update` prints the package-manager command to run
 in the declaring project. For other global installations, `cs update` prints
 the corresponding package-manager command and installation location. With npx,
-run `npx @openai/codex-security@latest` next time; for a standalone installation,
-download and extract the latest release.
+run `npx @openai/codex-security@latest` next time. For a standalone installation,
+download the CLI archive from the newest `npm-vX.Y.Z` entry in
+[GitHub Releases](https://github.com/openai/codex-security/releases).
+The **Latest** badge points to the GitHub Action.
+
+On Windows, if `cs update` shows an npm prefix like `"C:\\Tools\\npm"` that
+differs from `npm prefix -g`, target that directory in PowerShell with
+`npm install -g --prefix 'C:\Tools\npm' @openai/codex-security@latest`.
 
 Interactive update notices use the same installation detection. Set
 `CODEX_SECURITY_NO_UPDATE_NOTICE=1` to disable these notices. The CLI also
@@ -141,9 +148,13 @@ the stored login. Patch follow-up assessments and `scan --patch` retain the
 chosen authentication. Environment keys do not replace the saved login.
 The SDK uses `auth` on `run()`, `validate()`, and `preflight()`.
 
-The `openrouter` and `fireworks` presets use their provider API key even
-with `--auth chatgpt`. This also applies when you override the preset's
-endpoint or `env_key`. Requests use the account associated with that key.
+By default, the `openrouter` and `fireworks` presets use their provider API
+key even with `--auth chatgpt`. Requests use the account associated with
+that key. To change the endpoint or credentials, use a native Codex profile
+or `--codex`. If you configure a credential helper, the scan and its inline
+patches use that helper without adding the preset's default `env_key`.
+When the CLI selects either preset, project files cannot set its endpoint,
+headers, query parameters, or authentication.
 To use your ChatGPT sign-in, select the OpenAI provider instead.
 
 For custom native providers, `auto` and `api-key` use the variable named by
@@ -481,12 +492,16 @@ model before starting a scan.
 
 ### Hugging Face compatibility
 
-In compatibility testing, Codex 0.166.0 sent its scan-completion tool inside a
-`namespace` and could request `web_search`. Hugging Face's published Responses
-implementation accepts `function` and remote `mcp` tool declarations. A named
-Hugging Face scan provider is deferred until the scanner and router can exchange
-the tools a complete scan requires. [Hugging Face's implementation notes](https://huggingface.co/docs/inference-providers/en/guides/gpt-oss#responses-api)
-and [request schema](https://github.com/huggingface/responses.js/blob/0e3e84c469a9f59ad16e2eb3a0d6f1c4de637a7b/src/schemas.ts#L219-L232).
+For a direct [Responses profile](#runtime-configuration-and-worker-limits), use
+`base_url = "https://router.huggingface.co/v1"` and `env_key = "HF_TOKEN"` from
+[Hugging Face's Codex guide](https://huggingface.co/docs/inference-providers/integrations/codex).
+If you use a gateway, set its URL and `env_key = "GATEWAY_API_KEY"` instead. Keep the
+Hub token on the gateway.
+
+Hugging Face's [published schema](https://github.com/huggingface/responses.js/blob/0e3e84c469a9f59ad16e2eb3a0d6f1c4de637a7b/src/schemas.ts#L219-L232)
+omits `namespace`, which Codex uses for its scan-completion tool. Support can
+vary by route. A dry run checks configuration only. Verify a full Standard scan
+with code you can share with Hugging Face and the selected inference provider.
 
 ### Amazon Bedrock
 
@@ -720,6 +735,12 @@ Standard mode runs discovery and validation for the selected scope. Once it
 has a usable threat model, it can save a first draft before validating any
 findings. Deep mode uses repeated discovery workers, then combines and
 validates their findings. Deep scans support repository and path targets.
+
+Before the first discovery worker starts, Deep Scan checks the selected paths
+for files or links. Directory searches skip `.git`, `.svn`, excluded paths and
+untracked files ignored by Git. An explicitly selected regular file can still
+be reviewed if Git ignores it. Exclusions always take precedence. If the
+selection is empty, the scan stops and reports that no audit was performed.
 
 `--path` selects files or directories. A finding must have at least one location
 in the selected scope. For a diff, include a location in a changed file, even
@@ -1615,7 +1636,7 @@ Repeat `--codex KEY=VALUE` for supported native settings. For example,
 Command Prompt, and PowerShell. Repeated or conflicting keys are rejected,
 including a `--model` or `--effort` flag plus its native equivalent.
 
-To select a Codex file profile, put its settings in
+To select a Codex file profile, save its settings as UTF-8 in
 `$CODEX_HOME/review.config.toml` (or `~/.codex/review.config.toml` when
 `CODEX_HOME` is unset), then run:
 
@@ -1924,16 +1945,20 @@ usage fails verification, with one exception for Deep Scan.
 The workbench uses its bundled Node.js decoder for compressed `.jsonl.zst` sessions.
 Without a limit, usage reporting remains best effort.
 
-If the limit stops Deep Scan before discovery finishes, the workbench can
-seal partial results from saved checkpoints with `scan.status` set to `failed`.
-If there is no manifest, run
-`codex-security scans show SCAN_ID` with the ID from the failure summary.
+When Deep Scan exceeds its cost limit, the CLI emits `scan.failed` with
+`classification="cost_limit_exceeded"` and exits with code 2. Before discovery
+finishes, the workbench can save partial results from checkpoints. If there is
+no manifest, run `codex-security scans show SCAN_ID` with the ID from the
+failure summary.
 
-After discovery, a measured overrun can produce a completed report with
-unfinished validation. Check `scan.review.deferredCount` and
-`scan.scope.limitations` in `scan-manifest.json`. If worker usage is incomplete,
-the SDK returns `cost: null` and warns that the estimate is partial.
-Completed scans exit with `0` by default or `1` when findings meet the failure threshold.
+After discovery, the workbench can save a report even when some worker usage
+is missing if the measured cost already exceeds the limit. In that case the
+cost estimate is partial. The report retains accepted findings and lists
+unvalidated candidates for follow-up. Check `scan.review.deferredCount` and
+`scan.scope.limitations` in `scan-manifest.json`.
+
+A cost-stopped scan records `scan.status: "failed"` in the manifest and
+`executionSuccessful: false` in SARIF. An empty findings list is inconclusive.
 
 When a worker turn fails with a known policy refusal or an
 exhausted usage limit, Deep Scan stops retries and replacements, cancels active
@@ -2312,6 +2337,7 @@ These providers import locally only:
 
 - **Tenable One Code Repository.** Use `--provider tenable --to local` and set `--source-repository-url` to the checkout’s verified HTTPS remote. See the [Tenable export and import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/tenable.md).
 - **Tenzai Test.** Run `codex-security import tenzai TEST_ID --format json` with `TENZAI_SERVICE_ACCOUNT_TOKEN` to collect all findings from a Test. Save the array outside the checkout. Verify each finding belongs to this repository before importing with `--provider tenzai --to local` and a `--source-repository-url` matching a Git fetch remote. The import retains native code references and runtime evidence without guessing checkout locations. See the [Tenzai export and import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/tenzai.md).
+- **ModelScan.** Import a saved JSON report with a checkout-relative input path. Use `--provider modelscan --to local` and set `--source-repository-url` to a Git fetch remote of the checkout containing the models. See the [ModelScan import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/modelscan.md).
 - **CrowdStrike FCS CLI 4.x IaC.** Use `--provider crowdstrike --to local` and select the directory where FCS ran with `--repository`. It does not need to be a Git checkout, but each scanned file must be unchanged since the scan. Add `--source-repository-url` to record the repository; it must match a fetch remote when the directory is a Git checkout. A `git::https://` report names its repository, and a different `--source-repository-url` stops the import. See the [CrowdStrike import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/crowdstrike.md).
 
 For Endor and Snyk file imports, an explicit `--source-repository-url` must
@@ -3099,6 +3125,11 @@ and accumulated cost. A Standard scan continues in its original Codex session wi
 the same `--max-cost` limit and `--max-time` deadline. Only one CLI or SDK call
 can run it at a time. If the connection fails after the session is saved, the CLI
 prints the resume command. Work since the last checkpoint may need to be repeated.
+
+If the CLI reports that `scan-manifest.json` does not match the canonical
+manifest and offers a resume command, use it to have the original Standard
+scan session save a fresh draft. The SDK validates and seals the draft.
+
 Use `scans rerun` for canceled or failed scans, including authentication failures.
 For custom validation, rerun with the original validation instructions.
 Resume uses the saved alert sources and reviewer limit. For `--leads`,
@@ -3108,6 +3139,10 @@ again if needed. If you used `--dependency-source`, pass it again on
 `scans resume` or `scans rerun`. Resume requires the same directories in
 the same order. Use `scans rerun` after editing local package files because
 resume does not check them for changes.
+
+If Deep Scan recorded a cost stop but was interrupted while saving results,
+`scans resume` finishes saving the findings and reports the original cost
+limit failure without starting another model turn.
 
 Knowledge-bearing scans save their extracted documents in
 the private `.scan-knowledge.json` continuation file beside the scan artifacts.
@@ -3195,6 +3230,36 @@ Progress callback failures do not stop matching.
 ## Exports and CI
 
 Export saved findings and threat models without rerunning a scan or signing in.
+
+### Export selected HackerOne reports
+
+Use `hackerone export` to save selected fields from 1–100 distinct reports in
+one program. Set `HACKERONE_API_USERNAME` to the Customer API token identifier
+and `HACKERONE_API_TOKEN` to its value in the command environment. Use a token
+authorized to read the selected reports. Keep credentials out of command arguments.
+
+```sh
+codex-security hackerone export --program-id 11 --report-ids 7101,7102 --output reports.json
+```
+
+On success, the command prints the report count and file path. It checks every
+report and program ID before publishing the file. If a report is unavailable
+or invalid, the command leaves no partial export.
+
+Choose a new file in an existing directory you control on a filesystem that
+supports hard links. The command rejects existing files and directory links
+inside the checkout. On Windows, it uses Windows PowerShell to create a private
+staging directory. The export stops if private permissions are unavailable.
+
+The file contains the IDs, title, state and available severity, timestamps,
+CVEs and scope metadata. It omits report bodies, reporter identity fields,
+attachments and API credentials. **Titles are copied verbatim** and may contain
+personal or sensitive information. Review the file before sharing it.
+
+If your import UI supplied a capture ticket before collection, use
+`--capture PATH` with a regular UTF-8 file containing just that ticket. The CLI
+includes the ticket in the local export for the importer to verify. It does
+not upload the file.
 
 ### Export findings
 
@@ -3555,6 +3620,11 @@ Patching first checks that its sandbox can start. Failure reports
 `SANDBOX_UNAVAILABLE`; no file changes from the task reports `NO_PATCH_APPLIED`.
 Results list `applied`, `filesChanged`, and `files`, excluding preexisting edits.
 File changes alone do not prove a fix. Saved findings require a verified result.
+If a saved-finding patch fails or is interrupted, `patch --scan --json` keeps
+completed patches. With `--full-output`, JSON and JSONL keep these results
+under `data` alongside `ok: false` and `error`. The final comparison includes
+unfinished edits in `files`. If the comparison cannot finish, the result omits
+`applied`, `filesChanged`, and `files`. Inspect the working tree before retrying.
 For supplied issues, output controls such as `--token-count`, `--full-output`
 and `--filter-output` apply to a single result with the model text in `report`.
 

@@ -62,14 +62,14 @@ try {
   }
   git('add', '.');
   git('commit', '-m', 'Literal paths');
-  const diffHead = git('rev-parse', 'HEAD');
+  const scannedSha = git('rev-parse', 'HEAD');
   const scopes = ['--help', 'src/[slug]', ...literalFiles.slice(2)];
   const paths = scopes.join('\n');
 
   type Values = Record<string, string>;
   function scan(values: Values, output: string) {
     const inputs = parseInputs(name => values[name] ?? '', repository);
-    const target = inputs.scope === 'diff' ? {repository, diffBase, diffHead} : {repository};
+    const target = {repository, scannedSha, diffBase: inputs.scope === 'diff' ? diffBase : undefined};
     return scanArguments(inputs, target, output);
   }
   function run(args: string[], exitCode = 0, environment: NodeJS.ProcessEnv = env) {
@@ -95,7 +95,7 @@ try {
       await rm(report.sarifPath);
       run(['export', resultsDirectory, '--export-format', 'sarif', '--source-root', repository, '--output', report.sarifPath]);
     }
-    const result = await analyzeResults({stdout, resultsDirectory, exitCode, publishable: true, scannedSha: diffHead});
+    const result = await analyzeResults({stdout, resultsDirectory, exitCode, publishable: true, scannedSha});
     assert.equal(result.scanStatus, 'completed', result.errors.join('\n'));
     assert.equal(result.policyStatus, policy === 'none' ? 'passed' : 'failed');
     assert.equal(result.reportStatus, 'ready');
@@ -135,11 +135,11 @@ try {
   const diff = await example('pull-request', {'cyber-access-program': 'daybreak_red'});
   assert.equal(diff.mode, 'standard');
   assert.equal(diff.target.base, diffBase);
-  assert.equal(diff.target.head, diffHead);
+  assert.equal(diff.target.head, scannedSha);
   git('commit', '--allow-empty', '-m', 'Checkout advances past requested diff');
   const stale = scan({scope: 'diff', 'dry-run': 'true'}, join(root, 'stale'));
   const {message} = JSON.parse(run(stale, 2));
-  assert.ok(message.includes(diffHead) && message.includes(git('rev-parse', 'HEAD')), message);
+  assert.ok(message.includes(scannedSha) && message.includes(git('rev-parse', 'HEAD')), message);
   for (const [provider, mode] of [['amazon-bedrock', 'deep'], ['openrouter', 'standard'], ['fireworks', 'deep']]) {
     const result = dryRun({provider, mode, model: 'synthetic/model', effort: 'medium'});
     assert.equal(result.mode, mode);
@@ -331,7 +331,7 @@ try {
   const stdout = run([...scan({}, resultsDirectory), '--mock'], 2);
   const cliError = JSON.parse(stdout);
   assert.equal(cliError.status, 'failed');
-  const result = await analyzeResults({ stdout, resultsDirectory, exitCode: 2, publishable: true, scannedSha: diffHead });
+  const result = await analyzeResults({ stdout, resultsDirectory, exitCode: 2, publishable: true, scannedSha });
   assert.equal(result.scanStatus, 'failed');
   assert.equal(result.policyStatus, 'not-evaluated');
   assert.equal(result.sarifUploadReady, false);
