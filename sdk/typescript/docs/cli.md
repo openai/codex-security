@@ -3382,9 +3382,9 @@ the first CWE when available, otherwise the Codex finding ID. Technical details
 include that ID, the primary file and line, the summary, and remediation. For
 **Steps to reproduce**, review any recorded attack-path steps and complete blank
 cells before uploading. Both text fields have a 1,000-character limit. An ellipsis
-marks shortened text. If the finding has an attack chain, Technical details
-lists the linked CVEs and their connection before the summary. If this field
-doesn't fit, the CLI directs you to the full scan report.
+marks shortened text. If a finding has multiple attack chains, Technical
+details lists each chain's steps before explaining how they connect. If the
+field is too short, the CLI directs you to the full scan report.
 Other template columns keep their original values.
 
 The output defaults to `servicenow-avit.csv`. Upload the completed file in the

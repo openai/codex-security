@@ -158,6 +158,26 @@ test("a Linear issue explains a chain that corroborates the published finding", 
   expect(description).toContain("The leaked key signs the archive manifest.");
 });
 
+test.each(["CVE-2099-2000", "unsafe-extract"])(
+  "Linear preserves the application step leading to %s in an older scan",
+  async (ruleId) => {
+    const lead = { report: "audit.sarif", run: 0, result: 0 };
+    const description = await describeFinding({
+      provenance: {
+        source: "local_plugin",
+        lead: {
+          ...lead,
+          ruleId: "upload[0]",
+          chain: [{ ...lead, result: 1, ruleId }],
+          summary: "The importer reads the overwritten file.",
+        },
+      },
+    });
+    expect(description).toContain("upload\\[0\\] → " + ruleId);
+    expect(description).toContain("The importer reads the overwritten file.");
+  },
+);
+
 test("puts actionable evidence ahead of scan metadata and shows each limitation once", async () => {
   const unrun = "No runtime reproduction was run.";
   const description = await describeFinding({

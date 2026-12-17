@@ -130,16 +130,27 @@ test("AVIT preserves template columns, embedded newlines, code points and missin
   expect(empty.stderr).toBe("");
 });
 
-test("a long summary cannot hide a chain from the ServiceNow export", () => {
+test("ServiceNow keeps both CVE pairs when the first explanation fills the field", () => {
   const f = finding();
   f.summary = "x".repeat(1000);
   const alert = { report: "alerts.sarif", run: 0, result: 0 };
   f.provenance["lead"] = {
     ...alert,
-    chain: [{ ...alert, result: 1 }],
+    ruleId: "CVE-2099-1000",
+    chain: [{ ...alert, result: 1, ruleId: "CVE-2099-2000" }],
     cveIds: ["CVE-2099-1000", "CVE-2099-2000"],
-    chainDescription: "The leaked key signs the archive manifest.",
+    chainDescription: "The leaked key signs the archive manifest. ".repeat(25),
   };
+  // Older scans stored the CVE IDs in the citations and the explanation in summary.
+  f.provenance["corroboratingLeads"] = [
+    {
+      ...alert,
+      result: 2,
+      ruleId: "CVE-2099-3000",
+      chain: [{ ...alert, result: 3, ruleId: "CVE-2099-4000" }],
+      summary: "The importer reads the overwritten file.",
+    },
+  ];
   const { contents, stderr } = renderServiceNowAvit(
     [f],
     Buffer.from(example),
@@ -149,6 +160,7 @@ test("a long summary cannot hide a chain from the ServiceNow export", () => {
     data: [row],
   } = Papa.parse<Record<string, string>>(contents.toString(), { header: true });
   expect(row?.["Technical details"]).toContain("CVE-2099-1000 → CVE-2099-2000");
+  expect(row?.["Technical details"]).toContain("CVE-2099-3000 → CVE-2099-4000");
   expect(row?.["Technical details"]).toContain(
     "The leaked key signs the archive manifest.",
   );

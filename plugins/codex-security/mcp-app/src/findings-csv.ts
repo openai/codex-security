@@ -6,7 +6,11 @@ import {
   primaryLocation,
   explicitCandidateIds,
 } from "./contract-values.js";
-import { findingSummary, findingSummaryParts } from "./lead-citations.js";
+import {
+  findingSummary,
+  summaryWithLeadIds,
+  ticketChains,
+} from "./lead-citations.js";
 import type { Finding } from "./models.js";
 
 function hasIdentity(value: unknown): value is string {
@@ -176,9 +180,16 @@ export function renderServiceNowAvit(
   for (const finding of findings) {
     const { path, startLine, endLine = startLine } = primaryLocation(finding);
     const range = endLine === startLine ? startLine : `${startLine}-${endLine}`;
-    const { summary, chains } = findingSummaryParts(finding);
-    const body = [...chains, summary].join("\n\n");
-    const details = `${finding.findingId} | ${path}:${range}\n${finding.title}\n${body}\n${finding.remediation}`;
+    const chains = ticketChains(finding);
+    const label = (i: number) => (chains.length > 1 ? `Chain ${i + 1}  ` : "");
+    const details = [
+      ...chains.map(({ path }, i) => label(i) + path),
+      `${finding.findingId} | ${path}:${range}`,
+      finding.title,
+      ...chains.map(({ description }, i) => label(i) + description),
+      summaryWithLeadIds(finding),
+      finding.remediation,
+    ].join("\n");
     const raw = finding.attackPath?.steps;
     const steps = (Array.isArray(raw) ? raw : [raw]).filter(hasText).join("\n");
     if (!steps) missing++;

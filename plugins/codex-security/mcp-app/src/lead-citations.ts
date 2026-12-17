@@ -95,11 +95,38 @@ export function* groupedChains(findings: CitedFinding[]) {
       }
     }
     yield {
+      cves: linkedCves(first.lead, first.reference.citations),
       reference: first.reference,
       numbers: [...numbers].sort((a, b) => a - b),
       reviews: Array.from(reviews, (row) => row.lead),
     };
   }
+}
+
+function linkedCves(lead: Fields, citations: Fields[]) {
+  if (lead["cveIds"] != null) return stringValues(lead["cveIds"]);
+  // Older reviews stored only ordered citations and the review summary.
+  return [
+    ...new Set(
+      citations
+        .map((step) => String(step["ruleId"]).toUpperCase())
+        .filter((id) => /^CVE-\d{4}-\d{4,}$/u.test(id)),
+    ),
+  ];
+}
+
+export function ticketChains(finding: Finding) {
+  return Array.from(groupedChains([finding]), ({ reference, cves }) => {
+    const ids = cves.join(" → ");
+    const rules = reference.citations.map(citationLabel).join(" → ");
+    const lines = [];
+    if (ids) lines.push(`Linked CVEs  ${ids}`);
+    if (rules !== ids) lines.push(`Lead order  ${rules}`);
+    return {
+      path: lines.join("\n"),
+      description: String(reference.description ?? ""),
+    };
+  });
 }
 
 const referenceFields = [
@@ -127,18 +154,23 @@ export function sarifLeads(finding: Finding) {
   return leads.length ? leads : undefined;
 }
 
+function citationLabel(lead: Fields) {
+  const id = lead["ruleId"];
+  return isNonEmptyString(id)
+    ? id
+    : `${lead["report"]} runs[${lead["run"]}].results[${lead["result"]}]`;
+}
+
+export function summaryWithLeadIds(finding: Finding) {
+  const labels = new Set(Array.from(leadCitations(finding), citationLabel));
+  return labels.size
+    ? finding.summary + "\n\nLead alerts: " + [...labels].join(", ")
+    : finding.summary;
+}
+
 /** Index exact alert IDs without changing the authored finding. */
-export function findingSummaryParts(finding: Finding) {
-  const labels = new Set<string>();
+export function findingSummary(finding: Finding) {
   const chains = [];
-  for (const lead of leadCitations(finding)) {
-    const id = lead["ruleId"];
-    labels.add(
-      isNonEmptyString(id)
-        ? id
-        : `${lead["report"]} runs[${lead["run"]}].results[${lead["result"]}]`,
-    );
-  }
   for (const { reviews } of groupedChains([finding])) {
     const lead = reviews[0]!;
     if (lead["chainDescription"]) {
@@ -146,13 +178,5 @@ export function findingSummaryParts(finding: Finding) {
       chains.push(`Linked CVEs  ${ids || "None"}\n${lead["chainDescription"]}`);
     }
   }
-  const summary = labels.size
-    ? finding.summary + "\n\nLead alerts: " + [...labels].join(", ")
-    : finding.summary;
-  return { summary, chains };
-}
-
-export function findingSummary(finding: Finding) {
-  const { summary, chains } = findingSummaryParts(finding);
-  return [summary, ...chains].join("\n\n");
+  return [summaryWithLeadIds(finding), ...chains].join("\n\n");
 }
