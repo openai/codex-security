@@ -15,6 +15,7 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { asRecord, isRecord } from "./record.js";
 import { errorMessage } from "./errors.js";
+import type { ActivityObservations } from "./observed-activities.js";
 import { writeAtomicJson } from "./publication-state.js";
 import { sessionLines } from "./session-lines.js";
 import {
@@ -190,6 +191,7 @@ export interface ScanCostTrackerOptions {
   pricingContext?: ScanPricingContext;
   model: string;
   repository?: string;
+  activityObservations?: ActivityObservations;
   scanDirectory?: string;
   reviewDirectory?: string;
   /** Host-bound store outside model-writable scan artifacts. */
@@ -359,6 +361,7 @@ export class ScanCostTracker {
 
   /** Called before launching a turn, after loading any resumed history. */
   public beginParentTurn(resumed = false): void {
+    this.#options.activityObservations?.beginParentTurn();
     this.#parentTurnFilesTotal = this.#expectedFilesTotal;
     this.#parentTurnStartKnown = this.#parentSession !== null || !resumed;
     for (const live of this.#liveParentItems) {
@@ -1865,6 +1868,7 @@ export class ScanCostTracker {
       this.#options.onMeasurement === undefined &&
       this.#options.onUsageObservation === undefined &&
       this.#options.onActivity === undefined &&
+      this.#options.activityObservations?.verifyDirectory === undefined &&
       this.#options.onProgress === undefined &&
       this.#options.onSessionEvent === undefined &&
       this.#options.onWorkerEvent === undefined
@@ -1925,6 +1929,7 @@ export class ScanCostTracker {
     if (root === undefined) return;
     if (
       this.#options.onActivity ||
+      this.#options.activityObservations?.verifyDirectory ||
       this.#options.onProgress ||
       this.#options.onWorkerEvent ||
       this.#options.onSessionEvent ||
@@ -2007,19 +2012,19 @@ export class ScanCostTracker {
   async #readSessions(): Promise<void> {
     if (this.#threadId === null && !this.#receipts.size) return;
     const observeUsage = this.#options.onUsageObservation !== undefined;
-    const collectionErrors: unknown[] = [];
+    const { onActivity, activityObservations: observations } = this.#options;
     // Give every read its own settings so inherited values cannot bound a full read.
     const observers = {
       limit: undefined,
-      repository:
-        this.#options.onActivity === undefined
-          ? undefined
-          : this.#options.repository,
-      progressThread:
-        this.#options.onProgress === undefined
-          ? undefined
-          : (this.#threadId ?? undefined),
+      parent: this.#threadId ?? undefined,
+      progress: !!this.#options.onProgress,
+      repository: onActivity && this.#options.repository,
+      aliases:
+        onActivity || observations?.verifyDirectory
+          ? observations?.repository
+          : undefined,
     };
+    const collectionErrors: unknown[] = [];
     const observeHealthySessions =
       this.#options.maxCostUsd === undefined &&
       (this.#options.onActivity !== undefined ||
@@ -2164,11 +2169,16 @@ export class ScanCostTracker {
           // Replay raw events only through the tracked snapshot. Keep its progress,
           // usage and decoder so a failed read cannot replace authoritative state.
           await readSessionUsage(path, replay, {
+            parent: undefined,
+            progress: false,
             repository: undefined,
-            progressThread: undefined,
+            aliases: undefined,
             limit: session.offset,
           });
-          if (replay.offset === session.offset) {
+          if (
+            replay.offset === session.offset &&
+            replay.threadId === threadId
+          ) {
             session.events = replay.events;
             if (this.#timer === null)
               await readSessionUsage(path, session, {
@@ -2221,13 +2231,29 @@ export class ScanCostTracker {
       // A failed replay can leave activity/progress available without raw events.
       if (session.events !== undefined)
         reported.events = Math.max(reported.events, session.eventPosition);
-      if (worker !== undefined) {
-        for (const { position, value: activity } of session.activities.splice(
-          0,
-        )) {
+      if (worker === undefined) {
+        // Inventory polling can start before the primary thread ID is known.
+        session.activities.length = 0;
+        session.calls.clear();
+      } else {
+        for (const {
+          position,
+          value: activity,
+          source,
+        } of session.activities.splice(0)) {
           if (position <= reported.activities) continue;
-          this.#options.onActivity?.({
+          if (source?.event && observations) {
+            source.paths = await observations.workerPaths(
+              threadId,
+              path,
+              activity,
+              source.event,
+            );
+            source.event = undefined;
+          }
+          onActivity?.({
             ...activity,
+            paths: source?.paths ?? activity.paths,
             id: `${threadId}:${activity.id}`,
             worker,
           });
@@ -2839,7 +2865,7 @@ async function readSessionUsage(
   path: string,
   session: SessionUsage,
   options: SessionObservers & {
-    limit?: "archive-header" | "file-size" | number;
+    limit: "archive-header" | "file-size" | number | undefined;
   },
 ): Promise<void> {
   if (session.unreadable) return;

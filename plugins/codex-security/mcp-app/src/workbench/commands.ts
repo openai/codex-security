@@ -1,3 +1,4 @@
+import { listFindingUpdates } from "./finding-updates";
 import { startScan, type ScanStart } from "./scan-start";
 import { findingWorkflow } from "./finding-workflow";
 import { handoffCommand } from "./scan-handoff";
@@ -174,6 +175,7 @@ export async function dispatchWorkbench(
     "list-global-findings": () => withPath(listGlobalFindings),
     "list-repositories": () => withPath(listRepositories),
     "list-scans": () => withPath(listScans),
+    "list-finding-updates": () => run(listFindingUpdates, deferred),
     "check-finding-scope": () => run(checkFindingScope, deferred),
     "finding-workflow-state": () => run(findingWorkflow, deferred),
     "read-external-findings": () => run(listExternalFindings, deferred),
