@@ -15,6 +15,7 @@ import {
   decodePosixBytes,
   encodePosixPath,
   normalizePosixPath,
+  resolvePosixPath,
 } from "./posix-path.ts";
 import { escapeControls } from "./json.ts";
 import {
@@ -56,6 +57,15 @@ export function resolvedPathText(path: string, strict = true): string {
   if (process.platform === "win32")
     return resolvedPath(Buffer.from(path), strict).toString();
   return decodePosixBytes(resolvedPath(encodePosixPath(path), strict));
+}
+
+export function resolvedStoragePath(
+  path: string,
+  kind: "directory" | "snapshot",
+) {
+  if (process.platform === "win32") return resolvedPathText(path, false);
+  if (kind === "directory") path = normalizePosixPath(path);
+  return decodePosixBytes(resolvePosixPath(encodePosixPath(path), false, kind));
 }
 
 // child_process.spawnSync serializes process.env through UTF-8, which loses
