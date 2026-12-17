@@ -38,9 +38,7 @@ const changed =
 
 // A successful coordinator can outlive its parent turn. A prepared seal pins
 // the original producer only after its binding and all receipts verify again.
-async function resumePublication(
-  scan: CompletionScan,
-): Promise<
+async function resumePublication(scan: CompletionScan): Promise<
   | {
       sealedProducerVersion?: string;
       review?: Record<string, unknown>;
