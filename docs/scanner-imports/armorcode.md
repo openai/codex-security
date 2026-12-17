@@ -49,6 +49,12 @@ are retained as `unknown`. The local assessment starts as `not_assessed`.
 Repeated IDs in a single input are excluded as ambiguous. Repeat imports with
 the same provider, source key and finding ID update the existing observation.
 
+The importer uses the first usable paths from `locations`, `location`, or
+`filePath` and normalizes Windows separators. Absolute paths and URLs stay in
+the original record. The `cve` field accepts one ID or a list. Blank and
+duplicate IDs are omitted. If locations or IDs exceed Cloud limits, the
+importer keeps the original record when it fits.
+
 Review the preview's findings, exclusions, repository and source key. Remove
 `--dry-run` to save the findings, then run
 `codex-security findings imported . --format json` to read them back.

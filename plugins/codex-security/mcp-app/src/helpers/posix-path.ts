@@ -1,6 +1,6 @@
 import { invalidUtf8Offsets } from "./utf8.ts";
 import { isUtf8 } from "node:buffer";
-import { lstatSync, realpathSync } from "node:fs";
+import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { posix } from "node:path";
 
 export function decodePosixBytes(bytes: Buffer): string {
@@ -50,7 +50,11 @@ export function normalizePosixPath(path: string): string {
   );
 }
 
-export function resolvePosixPath(value: Buffer, strict = true): Buffer {
+export function resolvePosixPath(
+  value: Buffer,
+  strict = true,
+  storage?: "directory" | "snapshot",
+): Buffer {
   const missing: string[] = [];
   let current = value;
   while (true) {
@@ -64,13 +68,29 @@ export function resolvePosixPath(value: Buffer, strict = true): Buffer {
     } catch (error) {
       if (strict || (error as NodeJS.ErrnoException).code !== "ENOENT")
         throw error;
+      const path = current.toString("latin1");
+      const entry = lstatSync(current, { throwIfNoEntry: false });
+      // A configured storage link may predate its target. Keep ".." until
+      // the filesystem has followed earlier links, just like a direct path.
+      if (storage && entry?.isSymbolicLink()) {
+        const link = readlinkSync(current, "latin1");
+        const target = posix.isAbsolute(link)
+          ? link
+          : `${posix.dirname(path)}/${link}`;
+        if (storage === "snapshot") {
+          // Only the final file may be missing through a snapshot link.
+          if (missing.length || link.endsWith("/")) throw error;
+          realpathSync.native(Buffer.from(posix.dirname(target), "latin1"));
+        }
+        current = Buffer.from(normalizePosixPath(target), "latin1");
+        continue;
+      }
       // Another process may have just created this entry. Resolve it once
       // in strict mode so a dangling symlink still fails.
-      if (lstatSync(current, { throwIfNoEntry: false })) {
+      if (entry) {
         strict = true;
         continue;
       }
-      const path = current.toString("latin1");
       const name = posix.basename(path);
       // Cancelling an unresolved component can expose an unresolved symlink.
       if (name === "..") throw error;
