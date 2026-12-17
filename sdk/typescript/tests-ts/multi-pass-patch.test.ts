@@ -146,48 +146,57 @@ async function fixture({ automaticModel = false } = {}) {
   };
 }
 
-test("the judge handles an empty scratch .git and still protects its whole workspace", async () => {
-  const f = await fixture();
-  const { exitCode, stderr } = await f.cli([finding], {
-    async runCodex(args, output) {
-      const session = output!.appServer!;
-      if (session.patchSchema!["title"] === "AgenticBatchRatings") {
-        const { directory } = session;
-        // Model the sandbox's empty marker without changing the system temp directory.
-        await mkdir(join(dirname(directory), ".git"));
-        const launch = (home: string) =>
-          runCodexSkillCommand(
-            [
-              join(import.meta.dirname, "fixtures/skill-provider-auth.mjs"),
-              ...args,
-            ],
-            { ...output!, stdout: capture().stream },
-            { command: process.execPath },
-            {
-              ...f.environment,
-              CODEX_HOME: home,
-              SYNTHETIC_PROVIDER_LOG: join(
-                dirname(f.repository),
-                "provider.jsonl",
-              ),
-            },
-          );
-        await expect(launch(join(directory, "input"))).rejects.toThrow(
-          "Keep CODEX_HOME",
-        );
-        expect(await launch(f.environment.CODEX_HOME)).toBe(0);
-        const { events } = await readOperationTelemetry(
-          f.environment.CODEX_SECURITY_STATE_DIR,
-        );
-        expect(events).toHaveLength(4);
-        for (const event of events)
-          expect(event).toMatchObject({ command: "patch", mode: "multi-pass" });
-      }
-      return f.codex(args, output);
-    },
-  });
-  expect(exitCode, stderr).toBe(0);
-});
+test.each([false, true])(
+  "the judge handles an empty scratch .git and still protects its whole workspace (sequential=%s)",
+  async (sequential) => {
+    const f = await fixture();
+    const { exitCode, stderr } = await f.cli(
+      sequential ? [finding, "--sequential"] : [finding],
+      {
+        async runCodex(args, output) {
+          const session = output!.appServer!;
+          if (session.patchSchema!["title"] === "AgenticBatchRatings") {
+            const { directory } = session;
+            // Model the sandbox's empty marker without changing the system temp directory.
+            await mkdir(join(dirname(directory), ".git"));
+            const launch = (home: string) =>
+              runCodexSkillCommand(
+                [
+                  join(import.meta.dirname, "fixtures/skill-provider-auth.mjs"),
+                  ...args,
+                ],
+                { ...output!, stdout: capture().stream },
+                { command: process.execPath },
+                {
+                  ...f.environment,
+                  CODEX_HOME: home,
+                  SYNTHETIC_PROVIDER_LOG: join(
+                    dirname(f.repository),
+                    "provider.jsonl",
+                  ),
+                },
+              );
+            await expect(launch(join(directory, "input"))).rejects.toThrow(
+              "Keep CODEX_HOME",
+            );
+            expect(await launch(f.environment.CODEX_HOME)).toBe(0);
+            const { events } = await readOperationTelemetry(
+              f.environment.CODEX_SECURITY_STATE_DIR,
+            );
+            expect(events).toHaveLength(4);
+            for (const event of events)
+              expect(event).toMatchObject({
+                command: "patch",
+                mode: "multi-pass",
+              });
+          }
+          return f.codex(args, output);
+        },
+      },
+    );
+    expect(exitCode, stderr).toBe(0);
+  },
+);
 
 test("a TTY shows partial review progress before judgment and restores the cursor", async () => {
   const f = await fixture();

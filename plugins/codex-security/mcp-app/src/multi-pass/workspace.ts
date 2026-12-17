@@ -421,6 +421,10 @@ async function checkout(
     if (!solver) await writeFile(dotGit, gitfile(metadata), { flag: "wx" });
     await git("checkout", "--quiet", "--detach", commit);
   }
+  // Bind external metadata to the current path for the CLI's worktree
+  // ownership checks, including after moving from review to a new solver.
+  if (metadata !== dotGit && previous?.directory !== directory)
+    await git("config", "--local", "core.worktree", repo);
   if (solver) {
     // Save the trusted stat cache before the solver can modify its own index.
     baseIndex = {
