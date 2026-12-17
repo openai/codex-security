@@ -9,7 +9,7 @@ import {
 import { asRecord, isRecord } from "./record.js";
 import { sessionFiles } from "./cost.js";
 import { CodexSecurityError } from "./errors.js";
-import type { JsonObject } from "./config.js";
+import { z } from "zod";
 import {
   isScanArtifactDirectory,
   sessionOwnsTurn,
@@ -32,17 +32,28 @@ interface ScanLogOptions {
   allowMissingRoot?: boolean;
 }
 
-export type ScanLogSource = JsonObject & {
-  scanId: string;
-  continuationThreadId?: string;
-  threadIds?: string[];
-  executionThreadIds?: string[];
-  mode?: string;
-  scanDir?: string;
-  logCompletedAt?: string | null;
-  lifecycle?: { startedAt: string; finishedAt?: string | null };
-  progress?: { status?: string; updatedAt?: string };
-};
+export const scanLogSource = z.looseObject({
+  scanId: z.string(),
+  continuationThreadId: z.string().nullish(),
+  threadIds: z.array(z.string()).optional(),
+  executionThreadIds: z.array(z.string()).optional(),
+  mode: z.string().optional(),
+  scanDir: z.string().optional(),
+  logCompletedAt: z.string().nullish(),
+  lifecycle: z
+    .looseObject({
+      startedAt: z.string().optional(),
+      finishedAt: z.string().nullish(),
+    })
+    .optional(),
+  progress: z
+    .looseObject({
+      status: z.string().optional(),
+      updatedAt: z.string().optional(),
+    })
+    .optional(),
+});
+export type ScanLogSource = z.infer<typeof scanLogSource>;
 
 export function savedScanLogBoundaries(scan: ScanLogSource) {
   const status = scan.progress?.status;
