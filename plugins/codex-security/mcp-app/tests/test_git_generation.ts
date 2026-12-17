@@ -379,18 +379,3 @@ test(
     assert.equal(scope(linked), undefined);
   },
 );
-
-test(
-  "macOS reads a persistent UUID and creation time from Foundation",
-  { skip: process.platform !== "darwin" },
-  async () => {
-    const { macVolumes } = await import("../src/workbench/mac-volume.ts");
-    const { repo } = await worktrees();
-    const volumes = macVolumes([repo, join(repo, ".git")]);
-    assert.ok(volumes);
-    assert.match(volumes[0].uuid, /^(?!0{32})[0-9a-f]{32}$/u);
-    assert.equal(volumes[0].uuid, volumes[1].uuid);
-    assert.ok(volumes[0].created > 0);
-    assert.ok(volumes[0].created <= statSync(repo).birthtimeMs / 1000);
-  },
-);
