@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { parse } from "smol-toml";
+import { definedEnvironment } from "./codex-sdk-environment.js";
 import { CODEX_AUTH_CONFIG_KEYS, type JsonObject } from "./config.js";
 import {
   CodexSecurityError,
@@ -41,14 +42,17 @@ export const OPENAI_KEY_VARIABLES: readonly string[] = [
   "CODEX_API_KEY",
 ];
 
-/** @internal */
-export function withoutOpenAiApiKeys<Value>(
+/** @internal Copy the environment without OpenAI keys or the selected provider key. */
+export function withoutProviderKeys<Value>(
   environment: Record<string, Value>,
+  providerEnvKey?: string,
 ): Record<string, Value> {
+  const providerKey = providerEnvKey?.toUpperCase();
   return Object.fromEntries(
-    Object.entries(environment).filter(
-      ([name]) => !OPENAI_KEY_VARIABLES.includes(name.toUpperCase()),
-    ),
+    Object.entries(environment).filter(([name]) => {
+      const key = name.toUpperCase();
+      return key !== providerKey && !OPENAI_KEY_VARIABLES.includes(key);
+    }),
   );
 }
 
@@ -145,7 +149,7 @@ export class CodexLoginHandle {
       executablePathForSpawn(command.command),
       [...(command.args ?? []), ...args],
       {
-        env: environment,
+        env: definedEnvironment(environment),
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
       },

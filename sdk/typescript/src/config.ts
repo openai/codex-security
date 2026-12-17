@@ -2,9 +2,15 @@ import type { ScanPricingContext } from "./cost-model.js";
 import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import { inspect } from "node:util";
 import type { CyberAccessProgram } from "@openai/codex-sdk";
 import { parse, stringify, TomlError } from "smol-toml";
-import { ConfigurationError, errorMessage } from "./errors.js";
+import {
+  CodexSecurityError,
+  ConfigurationError,
+  errorMessage,
+} from "./errors.js";
+import { readUtf8File } from "./utf8.js";
 
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonValue[] | JsonObject;
@@ -15,6 +21,7 @@ export interface JsonObject {
 export interface CodexSecurityConfig {
   pluginPath?: string;
   codexOverrides?: JsonObject;
+  /** @deprecated Ignored by the Node.js runtime. */
   pythonPath?: string;
 }
 
@@ -373,9 +380,18 @@ export function inlineToml(value: JsonValue): string {
 
 export function scanApprovalPolicy(
   config: Readonly<JsonObject>,
+  onWarning?: (warning: string) => void,
 ): "never" | "on-request" {
   const configured = selectedSetting(config, "approval_policy");
-  return configured === "never" ? "never" : "on-request";
+  const policy = configured === "never" ? "never" : "on-request";
+  if (onWarning && configured != null && configured !== policy) {
+    const profile = config["profile"];
+    const context = profile == null ? "" : ` with profile ${inspect(profile)}`;
+    onWarning(
+      `Ignoring approval_policy=${inspect(configured)}${context}. Local scans will use ${policy}.`,
+    );
+  }
+  return policy;
 }
 
 /** @internal */
@@ -436,6 +452,10 @@ function normalizeCyberSettings(layer: JsonObject): void {
     layer["features"] = features;
     delete layer[key];
   }
+  normalizeProviderTables(layer);
+}
+
+function normalizeProviderTables(layer: JsonObject): void {
   // Literal SDK overrides and nested provider tables must share the same
   // private profile. Merge provider tables last so they win over sibling fields.
   const providerFields: JsonObject = {};
@@ -454,9 +474,9 @@ function normalizeCyberSettings(layer: JsonObject): void {
       const field = { [id]: { [fields.join(".")]: value } };
       validateOverrideKeys(field);
       deepMerge(providerFields, field);
-    } else if (isObject(value)) {
+    } else {
       providerTables.push({ [id]: value });
-    } else continue;
+    }
     delete layer[key];
   }
   // Expand each source first so a dotted override can replace a nested value.
@@ -549,13 +569,14 @@ export async function readCodexFileProfile(
   }
   let nativeProfile: JsonObject;
   try {
-    nativeProfile = parse(
-      await readFile(join(profileHome, `${profileName}.config.toml`), "utf8"),
-    ) as JsonObject;
+    const path = join(profileHome, `${profileName}.config.toml`);
+    nativeProfile = parse(await readUtf8File(path)) as JsonObject;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
     throw new ConfigurationError(
-      `Could not read Codex profile ${profileName}.`,
+      error instanceof CodexSecurityError
+        ? error.message
+        : `Could not read Codex profile ${profileName}.`,
       { cause: error },
     );
   }
@@ -835,6 +856,20 @@ function validateNativeMultiAgentV2Overrides(overrides: JsonObject): void {
           : "features.multi_agent_v2 must remain a table with enabled = true.";
     throw new ConfigurationError(required + message);
   }
+}
+
+// Resolve provider tables within one configuration source.
+export function providerOverrideLayer(source: JsonObject = {}): JsonObject {
+  validateOverrideKeys(source);
+  const layer = structuredClone(source);
+  normalizeProviderTables(layer);
+  // Higher layers can replace a scalar profile. Validate the merged profiles later.
+  const profiles = layer["profiles"];
+  if (isObject(profiles)) {
+    for (const profile of Object.values(profiles))
+      if (isObject(profile)) normalizeProviderTables(profile);
+  }
+  return layer;
 }
 
 export function mergeCodexOverrides(

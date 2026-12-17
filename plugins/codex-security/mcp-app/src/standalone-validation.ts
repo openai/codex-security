@@ -44,12 +44,12 @@ export const assessPluginFindings: (...args: unknown[]) => never = unavailable;
 // Require explicit refresh for versions before the combined scoring and migration fixes.
 export const continuumAssessmentVersion = 7;
 
-export async function savedContinuumAssessments(
+export async function savedValidationAssessments(
   _environment: Record<string, string | undefined>,
   _scanId: string,
   _repositoryPath: string,
   _occurrenceIds: readonly string[],
-): Promise<Map<string, unknown>> {
+): Promise<Map<string, unknown[]>> {
   return new Map();
 }
 
