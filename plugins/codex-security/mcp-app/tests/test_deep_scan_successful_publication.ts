@@ -21,7 +21,10 @@ const linux = {
 const path = "subdir/example.ts";
 async function publication(t: TestContext, scope = ".", inline = false) {
   const workbench = await createWorkbenchFixture(t);
-  await writePrivateFile(join(workbench.targetPath, path), "// example\n");
+  await writePrivateFile(
+    join(workbench.targetPath, path),
+    "// example\nrun();\n",
+  );
   const scoped = scope !== ".";
   const register = async () => {
     const scanDir = join(workbench.scanRoot, "selected");
@@ -360,3 +363,28 @@ for (const invalid of [
     },
   );
 }
+
+test(
+  "Deep completion checks the selected findings and preserves warnings across sealing",
+  linux,
+  async (t) => {
+    const f = await publication(t, "subdir");
+    await f.save(
+      finding("excluded", "other.ts"),
+      finding("retained", "subdir/missing.ts"),
+    );
+    const prepared = await f.complete(true);
+    assert.equal(prepared.warnings.length, 1);
+    assert.match(
+      prepared.warnings[0],
+      /findings\[0\].*subdir\/missing\.ts.*not found/,
+    );
+    const completed = await f.complete();
+    assert.equal(completed.findingCount, 1);
+    assert.deepEqual(completed.warnings, prepared.warnings);
+    assert.deepEqual(
+      (await f.json("scan-manifest.json")).scan.warnings,
+      prepared.warnings,
+    );
+  },
+);
