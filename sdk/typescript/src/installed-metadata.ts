@@ -35,8 +35,8 @@ function distribution(text: string): PackagePin[] {
   const headers = text
     .split(/\r?\n\r?\n/u, 1)[0]!
     .replace(/\r?\n[ \t]+/gu, " ");
-  const name = /^Name:(.*)$/imu.exec(headers)?.[1]?.trim();
-  const version = /^Version:(.*)$/imu.exec(headers)?.[1]?.trim();
+  const name = /(?:^|\n)Name:([^\r\n]*)/iu.exec(headers)?.[1]?.trim();
+  const version = /(?:^|\n)Version:([^\r\n]*)/iu.exec(headers)?.[1]?.trim();
   return packageRelease("PyPI", { name, version });
 }
 

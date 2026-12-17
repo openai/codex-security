@@ -51,6 +51,15 @@ test("uses Python distribution headers and ignores the description", () => {
   }
 });
 
+test("keeps Unicode separators inside Python metadata header values", () => {
+  const read = installedMetadata("site/demo-1.0.dist-info/METADATA")!;
+  const text =
+    "Summary: example\u2028Name: other\u2029Version: 9\nName: demo\nVersion: 1.0\n";
+  expect(read(text)).toEqual([
+    { ecosystem: "PyPI", name: "demo", version: "1.0" },
+  ]);
+});
+
 test("requires Go vendored imports and uses the installed replacement version", () => {
   const read = installedMetadata("service/vendor/modules.txt")!;
   expect(
