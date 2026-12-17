@@ -85,6 +85,7 @@
 - align stopped draft recovery and profile helpers with the workbench ([#3949](https://github.com/openai/codex-security/pull/3949))
 - normalize ArmorCode location paths and CVE entries ([#2728](https://github.com/openai/codex-security/pull/2728))
 - warn about missing source files and out-of-range citations ([#3926](https://github.com/openai/codex-security/pull/3926))
+- export a self-contained HTML findings report ([#2647](https://github.com/openai/codex-security/pull/2647))
 
 </details>
 
