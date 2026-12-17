@@ -890,6 +890,7 @@ function parseWorkerResult(value: JsonObject) {
 }
 
 type DraftRecoveryContext = ArtifactContext & {
+  prepareStoppedDraft?: (draft: ScanDraftInput, pending: boolean) => void;
   recoverParentFindings?: (document: JsonObject) => Promise<void>;
 };
 
@@ -1012,6 +1013,18 @@ export async function recoverSavedDraft(
     });
   if (context.layout === "scan" && !checkpoint)
     await applyCustomDecisions(context, input, previousInputs);
+  if (context.layout === "scan" && context.prepareStoppedDraft) {
+    // A published head already reconciled earlier observations. A clock
+    // tie alone cannot prove that the findings were published.
+    const published =
+      !checkpoint ||
+      (checkpoint.head &&
+        checkpoint.modifiedMs === previous.modifiedMs &&
+        isDeepStrictEqual(input.findings, previous.input?.findings));
+    context.prepareStoppedDraft(input, !published);
+    for (const { input } of previousInputs)
+      context.prepareStoppedDraft(input, true);
+  }
   // A published diff already reconciled earlier observations, including
   // collisions and the scope filter. Never re-add discarded candidates.
   if (

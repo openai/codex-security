@@ -4,7 +4,9 @@ import { isDeepStrictEqual } from "node:util";
 import {
   type FrozenDraft,
   type FrozenDraftFile,
+  type ScanDraftInput,
   buildFindings,
+  closesCandidate,
   findingCandidateId,
   preserveFindingDetails,
   findingsWithinScope,
@@ -79,6 +81,19 @@ function deferDiscardedFindings(coverage: Fields, discarded: string[]) {
   }
 }
 
+function receiptChecker(root: ReturnType<typeof openScanReadRoot>) {
+  const paths = new Map<string, string>();
+  return (ref: unknown) => {
+    if (typeof ref !== "string") throw new Error("expected a string");
+    const name = coverageReceiptComponents(ref).join("/");
+    if (!name.startsWith("artifacts/"))
+      throw new Error("expected a file under artifacts/");
+    if (!root.hasFile(name)) throw new Error("missing scan artifact");
+    recordReceiptPath(paths, name);
+    return name;
+  };
+}
+
 // Salvage individual rows independently. A missing receipt can never support
 // a terminal disposition, even when other evidence on the same surface survives.
 export function recoverUnsealedCoverage(
@@ -96,7 +111,7 @@ export function recoverUnsealedCoverage(
   }
   const root = openScanReadRoot(dir);
   try {
-    const paths = new Map<string, string>();
+    const checkedReceipt = receiptChecker(root);
     const ids = new Set<string>();
     for (const [key, label] of [
       ["surfaces", "coverage surface"],
@@ -151,15 +166,7 @@ export function recoverUnsealedCoverage(
           } else
             for (const [j, ref] of row.receiptRefs.entries()) {
               try {
-                if (typeof ref !== "string")
-                  throw new Error("expected a string");
-                const name = coverageReceiptComponents(ref).join("/");
-                if (!name.startsWith("artifacts/"))
-                  throw new Error("expected a file under artifacts/");
-                if (!root.hasFile(name))
-                  throw new Error("missing scan artifact");
-                recordReceiptPath(paths, name);
-                refs.push(name);
+                refs.push(checkedReceipt(ref));
               } catch (error) {
                 warnings.push(
                   `Skipped malformed coverage receipt ${index + 1}.${j + 1}: ${error instanceof Error ? error.message : String(error)}.`,
@@ -737,13 +744,12 @@ export async function captureSavedResults(
     findingScope && "filePaths" in findingScope
       ? findingScope.filePaths
       : undefined;
+  const stopped =
+    binding.status === "failed" ||
+    binding.status === "canceled" ||
+    binding.status === "interrupted";
   const stoppedDiff =
-    scanMode === "diff" &&
-    (binding.status === "failed" ||
-      binding.status === "canceled" ||
-      binding.status === "interrupted") &&
-    findingScope &&
-    "has" in findingScope
+    scanMode === "diff" && stopped && findingScope && "has" in findingScope
       ? findingScope
       : undefined;
   // Check each stopped candidate before reconciliation can hide an
@@ -760,6 +766,38 @@ export async function captureSavedResults(
     );
     document.findings = draft.findings;
     discarded.push(...skipped);
+  }
+  function prepareStoppedDraft(draft: ScanDraftInput, pending: boolean) {
+    if (pending) {
+      const { findings } = draft;
+      draft.findings = inScope(findings) as typeof findings;
+      const warning = "Skipped out-of-scope finding from a saved checkpoint.";
+      if (
+        draft.findings.length < findings.length &&
+        !warnings.includes(warning)
+      )
+        warnings.push(warning);
+    }
+    // Don't let an unsupported rejection hide an earlier report. Keep the
+    // original receipt references for diagnostics during finalization.
+    const { surfaces } = draft.reviewState;
+    if (
+      !surfaces.some((row) => closesCandidate(row) && row.receiptRefs?.length)
+    )
+      return;
+    const root = openScanReadRoot(dir);
+    try {
+      const checkedReceipt = receiptChecker(root);
+      for (const row of surfaces)
+        for (const ref of row.receiptRefs ?? [])
+          try {
+            checkedReceipt(ref);
+          } catch {
+            if (closesCandidate(row)) row.disposition = "needs_follow_up";
+          }
+    } finally {
+      root.close();
+    }
   }
   // An excluded reduction must not absorb a discovery through sourceFindings.
   const inScope = (rows: Fields[]) => {
@@ -891,6 +929,10 @@ export async function captureSavedResults(
     const recovered = await recoverSavedDraft(
       {
         root,
+        prepareStoppedDraft:
+          stopped && (id ? scanMode === "deep" : scanMode === "standard")
+            ? prepareStoppedDraft
+            : undefined,
         repoRoot: dir,
         scanRoot: dir,
         scanId,
