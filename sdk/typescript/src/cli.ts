@@ -10384,9 +10384,15 @@ const savedOccurrences = z.array(
   z.looseObject({
     occurrenceId: z.string(),
     findingId: z.string().optional(),
-    severity: z.object({ level: z.enum(SCAN_SEVERITIES) }).optional(),
   }),
 );
+const scoredOccurrence = z
+  .object({ severity: z.object({ level: z.enum(SCAN_SEVERITIES) }) })
+  .catch(() => {
+    throw new CodexSecurityError(
+      "Cannot apply --severity to a saved finding without a valid severity level.",
+    );
+  });
 
 async function* workbenchFindings(
   arguments_: readonly string[],
@@ -10519,8 +10525,7 @@ async function selectSavedOccurrences(
       (!requested.size ||
         requested.has(finding.occurrenceId) ||
         (finding.findingId && requested.has(finding.findingId))) &&
-      (!meetsThreshold ||
-        (finding.severity && meetsThreshold({ severity: finding.severity }))),
+      (!meetsThreshold || meetsThreshold(scoredOccurrence.parse(finding))),
   );
   for (const finding of purpose === "validation" ? selected : findings) {
     if (!requested.size) break;
