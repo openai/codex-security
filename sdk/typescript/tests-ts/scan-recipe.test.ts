@@ -33,6 +33,7 @@ import {
   scanRuntimeDependencies,
 } from "./support/api-events.js";
 import { createCliTest } from "./support/cli-run.js";
+import { rejecting } from "./support/errors.js";
 import { readJson, writeJson } from "./support/json.js";
 import {
   exampleLeadFinding,
@@ -44,6 +45,8 @@ import { nodeCommand, runCommand, writeSource } from "./support/shell.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 import { buildNodeModule } from "./support/test-subprocess.js";
 import {
+  appendRecords,
+  completedMessage,
   legacyUsageRecord,
   writeSession,
   writeSessionEvents,
@@ -271,12 +274,23 @@ const codecAdvisory = {
 };
 
 // Index the synthetic rollout so the workbench can measure an actual budget.
-async function recordTurnUsage(home: string, id: string, cwd: string) {
+async function recordTurnUsage(
+  home: string,
+  id: string,
+  cwd: string,
+  resumedRollout?: string,
+) {
   const timestamp = new Date().toISOString();
-  const event = {
-    timestamp,
-    ...legacyUsageRecord({ ...completedTurn().usage, total_tokens: 13 }),
-  };
+  const turns = resumedRollout ? 2 : 1;
+  const usage = { ...completedTurn().usage, total_tokens: 13 };
+  const cumulative = Object.fromEntries(
+    Object.entries(usage).map(([k, v]) => [k, v * turns]),
+  );
+  const event = { timestamp, ...legacyUsageRecord(cumulative) };
+  if (resumedRollout) {
+    await appendRecords(resumedRollout, [event]);
+    return resumedRollout;
+  }
   const rollout = await writeSessionEvents(home, id, [event], {
     cwd,
     timestamp,
@@ -294,6 +308,7 @@ async function recordTurnUsage(home: string, id: string, cwd: string) {
     cwd,
     timestamp,
   );
+  return rollout;
 }
 
 async function prepareDependencies(
@@ -615,6 +630,273 @@ test("SARIF alone runs one reviewer, saves only cited findings and charges one s
   expect(result.findings.findings).toMatchObject([
     { title: finding["title"], provenance: { lead: { ruleId } } },
   ]);
+});
+
+async function bannerFixture(repository: string, withSarif: boolean) {
+  const ordinary = await exampleLeadFinding();
+  const evidence = ordinary.codeEvidence[0]!;
+  const caller = { path: "upload.py", startLine: 4 };
+  const callSite = "    codec.extract(name, body)";
+  const write = '    Path("uploads", name).write_text(body)';
+  const renderer = {
+    path: "src/example.ts",
+    startLine: 3,
+    code: '  return eval(readFileSync("banner.js", "utf8"));',
+    id: "render",
+    label: "Server renders the banner",
+    explanation: "The renderer executes the overwritten file.",
+  };
+  initGitFixture(repository, {
+    ...codecFiles,
+    [evidence.path]: "\n".repeat(40) + evidence.code + "\n".repeat(4),
+    [caller.path]: `import codec\n\ndef upload(name, body):\n${callSite}`,
+    [codecSource]: `from pathlib import Path\n\ndef extract(name, body):\n${write}`,
+    [renderer.path]: `import { readFileSync } from "node:fs";\nexport function render() {\n${renderer.code}\n}`,
+    "uploads/.keep": "",
+    "banner.js": '"Welcome"',
+  });
+  const overwrite = {
+    ...ordinary,
+    title: "An upload can overwrite the server banner",
+    locations: [caller],
+    codeEvidence: [
+      { ...evidence, ...caller, id: "caller", code: callSite },
+      { ...evidence, path: codecSource, startLine: 4, code: write },
+    ],
+  };
+  const report = withSarif ? "report-2.sarif" : "report.sarif";
+  const lead = { report, run: 0, result: 0, ruleId: cve };
+  const next = {
+    report: "report.sarif",
+    run: 0,
+    result: 0,
+    ruleId: "example.synthetic-rule",
+  };
+  const chainDescription =
+    "Uploading ../banner.js replaces the file that render() evaluates on the server.";
+  const execution = {
+    ...overwrite,
+    title: "The renderer executes an uploaded script",
+    summary: chainDescription,
+    ruleId: "code-execution",
+    identity: { anchor: "server-evaluates-upload" },
+    rootCause: "The renderer evaluates an attacker-writable file.",
+    remediation: "Serve the banner as text.",
+    locations: [caller, { path: renderer.path, startLine: renderer.startLine }],
+    codeEvidence: [...overwrite.codeEvidence, renderer],
+  };
+
+  return {
+    ordinary,
+    overwrite: { ...lead, finding: overwrite },
+    execution: { ...lead, finding: execution, chain: [next], chainDescription },
+  };
+}
+
+async function scanBanner({
+  withSarif = true,
+  expireBefore,
+  chain = (submit) => submit(),
+  maxCostUsd,
+}: {
+  withSarif?: boolean;
+  expireBefore?: "dependency" | "chain";
+  chain?: (
+    submit: (...findings: object[]) => Promise<boolean>,
+    fixture: Awaited<ReturnType<typeof bannerFixture>>,
+  ) => Promise<unknown>;
+  maxCostUsd?: number;
+} = {}) {
+  const { root, repository, home, scanDir, environment } = await directories();
+  const workbench = workbenchCommand(environment);
+  const file = join(root, "alerts.sarif");
+  if (withSarif) await writeFile(file, mixedSarif().document);
+  const fixture = await bannerFixture(repository, withSarif);
+  const { ordinary, overwrite } = fixture;
+  async function finishStandard(scanId: string) {
+    const draftPath = join(scanDir, "drafts", scanId + ".json");
+    const standard = { ...ordinary, provenance: { source: "local_plugin" } };
+    await mkdir(dirname(draftPath), { recursive: true });
+    await writeJson(draftPath, {
+      manifest: { scan: { complete: true } },
+      findings: { findings: [standard] },
+      reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
+    });
+    await workbench(workbenchArgs("write-scan-draft", { scanId, draftPath }));
+  }
+
+  let clock = Date.UTC(2026, 0, 1);
+  const expiry = clock + 60_000;
+  const deadline = new Date(expiry).toISOString();
+  const turns: string[] = [];
+  const rollouts = new Map<string, string>();
+  const runtime = preparedRuntime(home);
+  runtime.plugin.version = (await pluginMetadata(PLUGIN_ROOT)).version;
+  await using client = TestClient.withDependencies({
+    environment,
+    now: () => clock,
+    prepareRuntime: async () => runtime,
+    runWorkbench: (_, args, input) => workbench(args, input),
+    requestLeadData: async () => osvArchive(codecAdvisory),
+    createCodex: ({ env, configOverrides }) => {
+      const call = toolServer(configOverrides!);
+      const index = env!["CODEX_SECURITY_LEAD_INDEX"];
+      const work = env!["CODEX_SECURITY_SCAN_DIR"]!;
+      const scanId = env!["CODEX_SECURITY_SCAN_ID"]!;
+
+      async function finish(
+        id: string,
+        events?: Parameters<typeof completedEvents>[1],
+      ) {
+        if (maxCostUsd !== undefined)
+          rollouts.set(
+            id,
+            await recordTurnUsage(home, id, work, rollouts.get(id)),
+          );
+        return { events: completedEvents(id, events) };
+      }
+      if (!env!["CODEX_SECURITY_REPOSITORY"])
+        return codexWithStream(async () => {
+          turns.push("comparison");
+          async function* decision() {
+            yield completedMessage(
+              "distinct",
+              JSON.stringify({ matches: [], uncertain: [], related: [] }),
+            );
+          }
+          return finish("comparison", decision());
+        });
+      if (!call)
+        return codexWithStream(async (prompt: string) => {
+          expect(index).toBeUndefined();
+          expect(prompt).toContain(deadline);
+          await finishStandard(scanId);
+          if (expireBefore === "dependency") clock = expiry;
+          return finish("standard");
+        });
+      if (!index)
+        return codexWithStream(async () => {
+          await prepareDependencies(
+            call,
+            work,
+            join(repository, codecSource),
+            "",
+          );
+          return finish("inventory");
+        });
+
+      const submit = (...findings: object[]) =>
+        call("submit_lead_findings", { findings });
+      return {
+        resumeThread: (id) => ({
+          id,
+          async runStreamed(prompt: string) {
+            turns.push("dependency");
+            expect(id).toBe("inventory");
+            expect(prompt).toContain(deadline);
+            await submit(overwrite);
+            clock = expireBefore === "chain" ? expiry : expiry - 1;
+            return finish(id);
+          },
+        }),
+        ...codexWithStream(async (prompt: string) => {
+          turns.push("chain");
+          expect(prompt).toContain(deadline);
+          expect(configOverrides).toContain(
+            "features.multi_agent_v2.max_concurrent_threads_per_session=1",
+          );
+          const prior = await readJson(join(index, "prior-findings.json"));
+          expect(prior).toMatchObject([
+            { title: ordinary["title"] },
+            { title: overwrite.finding.title },
+          ]);
+          await chain(submit, fixture);
+          return finish("chain");
+        }),
+      };
+    },
+  });
+  const result = await client.run(repository, {
+    outputDir: scanDir,
+    leadSources: withSarif ? ["dependencies", file] : ["dependencies"],
+    leadWorkers: 1,
+    maxTimeMinutes: 1,
+    maxCostUsd,
+  });
+  const review = (result.manifest.scan["extensions"] as JsonObject)[
+    "leadReview"
+  ];
+  const findings = result.findings.findings;
+  expect(findings[0]).toMatchObject({ title: ordinary["title"] });
+  if (expireBefore !== "dependency")
+    expect(findings[1]).toMatchObject({
+      title: overwrite.finding.title,
+      provenance: { lead: { ruleId: cve } },
+    });
+  return { fixture, result, turns, findings, review };
+}
+
+test("a one-worker scan charges for chain review and its duplicate check", async () => {
+  const { result, turns, findings, review, fixture } = await scanBanner({
+    maxCostUsd: 1,
+    async chain(submit, { overwrite, execution }) {
+      await expect(submit(overwrite)).rejects.toThrow("two distinct results");
+      const missingReceiver = {
+        ...execution.finding,
+        codeEvidence: overwrite.finding.codeEvidence,
+      };
+      await expect(
+        submit({ ...execution, finding: missingReceiver }),
+      ).rejects.toThrow("src/example.ts:3");
+      await submit(execution);
+    },
+  });
+  const { finding, ...citation } = fixture.execution;
+  expect(review).toMatchObject({ status: "completed" });
+  expect(findings).toHaveLength(3);
+  expect(findings[2]).toMatchObject({
+    title: finding.title,
+    provenance: { lead: citation },
+  });
+  expect(turns).toEqual(["dependency", "chain", "comparison"]);
+  expect(result.cost).toMatchObject({ inputTokens: 50, outputTokens: 15 });
+});
+
+test.each([
+  [
+    "Standard findings are context only",
+    { withSarif: false },
+    ["dependency"],
+    null,
+  ],
+  ["an empty submission finishes review", {}, ["dependency", "chain"], null],
+  [
+    "a disconnected reviewer leaves the report incomplete",
+    { chain: rejecting("Disconnected") },
+    ["dependency", "chain"],
+    "Disconnected",
+  ],
+  [
+    "expiry prevents inventory resumption",
+    { expireBefore: "dependency" },
+    [],
+    "expired",
+  ],
+  [
+    "expiry prevents a new chain thread",
+    { expireBefore: "chain" },
+    ["dependency"],
+    "expired",
+  ],
+] as const)("%s", async (_, options, expectedTurns, error) => {
+  const { turns, findings, review } = await scanBanner(options);
+  expect(turns).toEqual([...expectedTurns]);
+  expect(findings).toHaveLength(expectedTurns.length ? 2 : 1);
+  expect(review).toMatchObject(
+    error
+      ? { status: "incomplete", reason: expect.stringContaining(error) }
+      : { status: "completed" },
+  );
 });
 
 test("a failed inventory stream retains completed usage without a local rollout", async () => {

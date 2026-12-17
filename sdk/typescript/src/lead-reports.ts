@@ -118,10 +118,16 @@ export function indexLeadReports(reports: Map<string, LeadReport>) {
     return steps;
   }
 
+  // Start only if a dependency issue and a distinct second lead are citable.
+  const id = matches[0]?.ids[0];
+  const first = id && roots.get(normalize(id));
+  const canChain =
+    first !== undefined && results.some((result) => !issues(result).has(first));
   return {
     reports,
     resolveChain,
     hasDependencies: matches.length > 0,
+    canChain,
   };
 }
 

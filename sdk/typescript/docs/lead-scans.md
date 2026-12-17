@@ -39,8 +39,19 @@ cs scan . --leads ../results.sarif --scan-prompt-file ../instructions.md
 ## Check for chains
 
 The reviewer checks whether one issue supplies a missing prerequisite for
-another. A CVE and its OSV aliases count as one issue, even across releases
-or in a reimported Codex Security report.
+another. With `--include-dependencies`, the CLI also asks a fresh reviewer
+to look for chains once both reviews finish. This requires at least two
+distinct leads, including a dependency match with readable source. A CVE
+and its OSV aliases count as one issue, even across releases or in a
+reimported Codex Security report.
+
+The reviewer checks what each step enables and how fixing it would break
+the attack. Earlier findings provide context. Each step still needs its
+own SARIF citation. For example, one matched CVE plus a Standard finding
+doesn't start this review unless another SARIF result is available.
+
+If the review is interrupted, the earlier findings stay saved and the
+report marks lead review incomplete.
 
 You can also ask Codex to check existing findings directly.
 

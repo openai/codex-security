@@ -1,8 +1,15 @@
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { readScanFile } from "./contract.js";
 import type { DependencyResolution } from "./dependency-tools.js";
 import { ConfigurationError, errorMessage } from "./errors.js";
-import { appendLeadFindings, type LeadDraft } from "./lead-findings.js";
+import {
+  appendLeadFindings,
+  summarizePriorFindings,
+  type DraftFinding,
+  type LeadDraft,
+} from "./lead-findings.js";
 import { prepareLeadReview, reviewLeads } from "./lead-review.js";
 import type { LeadRun } from "./lead-tools.js";
 import { asRecord, isRecord } from "./record.js";
@@ -12,7 +19,8 @@ import { stageScanLeads, type ScanLeads } from "./scan-leads.js";
 const threadLimit = "max_concurrent_threads_per_session";
 
 type LeadTurn =
-  { kind: "inventory" | "review" } | { kind: "compare"; schema: object };
+  | { kind: "inventory" | "review" | "chain" }
+  | { kind: "compare"; schema: object };
 
 export interface LeadSession extends Omit<DependencyResolution, "run"> {
   standardScanDir: string;
@@ -86,10 +94,12 @@ export async function startLeadTeam(
           "project_doc_max_bytes=0",
         ],
       },
-      finish: (draft: LeadDraft) =>
-        appendLeadFindings(
-          { ...draft, standalone: true, leadReview: outcome },
-          reviewer.accepted(),
+      finish: async (draft: LeadDraft) =>
+        Boolean(
+          await appendLeadFindings(
+            { ...draft, standalone: true, leadReview: outcome },
+            reviewer.accepted(),
+          ),
         ),
       close: reviewer.close,
     };
@@ -133,18 +143,33 @@ export async function startLeadTeam(
     }
   }
 
-  async function review() {
+  async function review(prior?: DraftFinding[]) {
     if (!staged) {
       outcome.status = "skipped";
       outcome.reason = "No active alerts with available evidence.";
       return [];
     }
-    const priority = staged.hasDependencies ? await dependencyContext() : "";
+    if (prior) {
+      const findings = await summarizePriorFindings(prior);
+      await writeFile(
+        join(reportDirectory, "prior-findings.json"),
+        JSON.stringify(findings),
+        {
+          flag: "wx",
+          mode: 0o600,
+          signal: reviewSignal,
+        },
+      );
+    }
+    const priority =
+      !prior && staged.hasDependencies ? await dependencyContext() : "";
+    const kind = prior ? "chain" : "review";
+    const limit = prior ? 1 : workers;
     reviewSignal.throwIfAborted();
     return reviewLeads({
-      kind: "review",
       inputs: staged,
-      workers,
+      workers: limit,
+      kind,
       repository: resolution.repository,
       dependencySources: staged.hasDependencies ? leads.dependencySources : [],
       includePaths,
@@ -152,21 +177,25 @@ export async function startLeadTeam(
       warn,
       context: [context(), priority].filter(Boolean).join("\n"),
       run: (prompt, overrides, signal) =>
-        run({ kind: "review" }, prompt, [...overrides, cap(workers)], signal),
+        run({ kind }, prompt, [...overrides, cap(limit)], signal),
       signal: reviewSignal,
+    });
+  }
+
+  function investigate(prior?: DraftFinding[]) {
+    return review(prior).catch((error: unknown) => {
+      if (!reviewSignal.aborted) {
+        outcome.status = "incomplete";
+        outcome.reason = `${prior ? "Chain" : "Lead"} review did not finish: ${errorMessage(error)}`;
+        warn(outcome.reason);
+      }
+      return [];
     });
   }
 
   let pending: ReturnType<typeof review> | undefined;
   function start() {
-    return (pending ??= review().catch((error: unknown) => {
-      if (!reviewSignal.aborted) {
-        outcome.status = "incomplete";
-        outcome.reason = errorMessage(error);
-        warn(`Lead review did not finish: ${outcome.reason}`);
-      }
-      return [];
-    }));
+    return (pending ??= investigate());
   }
 
   return {
@@ -182,12 +211,31 @@ export async function startLeadTeam(
           (key) => `features.${key}=false`,
         ),
       ];
-      return appendLeadFindings(
-        { ...draft, warn, leadReview: outcome },
+      const compare = (prompt: string, schema: object) =>
+        run({ kind: "compare", schema }, prompt, overrides, signal);
+      const options = { ...draft, warn, leadReview: outcome };
+      if (!staged?.canChain || outcome.status !== "completed")
+        return Boolean(await appendLeadFindings(options, proposals, compare));
+
+      // Checkpoint both teams' findings before starting another paid turn.
+      const prior = await appendLeadFindings(
+        {
+          ...options,
+          forChainReview: true,
+          leadReview: {
+            ...outcome,
+            status: "incomplete",
+            reason: "Chain review has not finished.",
+          },
+        },
         proposals,
-        (prompt, schema) =>
-          run({ kind: "compare", schema }, prompt, overrides, signal),
+        compare,
       );
+      if (!prior) return false;
+      const chains = await investigate(prior);
+      signal.throwIfAborted();
+      await appendLeadFindings(options, chains, compare);
+      return true;
     },
     async close() {
       cancel.abort();
