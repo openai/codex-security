@@ -31,16 +31,10 @@ import {
   scanRuntimeDependencies,
 } from "./support/api-events.js";
 import { rejecting } from "./support/errors.js";
-import { useTestPython } from "./support/python.js";
 import { workbenchCommand } from "./support/workbench-command.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const pythonExecutable = useTestPython();
-
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
-  "file-profile-replay-",
-);
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "file-profile-replay-");
 
 async function scanDirectories() {
   const root = await temporaryDirectory();
@@ -130,8 +124,7 @@ test.each([
       CODEX_SECURITY_STATE_DIR: join(root, "state"),
       OPENROUTER_API_KEY: "synthetic-api-key",
     };
-    const python = pythonExecutable()!;
-    const workbench = workbenchCommand(python, () => environment);
+    const workbench = workbenchCommand(environment);
     const controller = new AbortController();
     let submitted!: JsonObject;
     let privatePath!: string;
@@ -146,7 +139,6 @@ test.each([
       },
       {
         environment,
-        resolvePluginPython: async () => python,
         prepareRuntime: async () => preparedRuntime(runtimeHome),
         prepareOutputDir: async () => scanDir,
         runWorkbench: async (options, args, input) => {

@@ -634,14 +634,12 @@ describe("custom validation", () => {
     const root = await temporaryDirectory();
     const repository = join(root, "repository");
     const scanDir = join(root, "scan");
-    const codexHome = join(root, "codex-home");
     const stateDir = join(root, "state");
-    const python = Bun.which("python3") ?? Bun.which("python");
-    expect(python).not.toBeNull();
+    const codexHome = join(stateDir, "codex-home");
     await mkdir(join(repository, "src"), { recursive: true });
     await writeFile(join(repository, "src/extract.py"), "# source fixture\n");
     await mkdir(scanDir, { mode: 0o700 });
-    await mkdir(codexHome);
+    await mkdir(codexHome, { recursive: true });
     if (diff) {
       git(repository, "init", "-q");
       git(repository, "config", "--local", "core.autocrlf", "false");
@@ -666,11 +664,7 @@ describe("custom validation", () => {
       CODEX_SECURITY_STATE_DIR: stateDir,
     };
     const workbench = (args: readonly string[], input?: string) =>
-      runWorkbench(
-        { python: python!, pluginRoot: PLUGIN_ROOT, environment },
-        args,
-        input,
-      );
+      runWorkbench({ pluginRoot: PLUGIN_ROOT, environment }, args, input);
     const client = new TestClient(
       {
         codexOverrides: {
@@ -698,7 +692,6 @@ describe("custom validation", () => {
           ).version;
           return runtime;
         },
-        resolvePluginPython: async () => python!,
         prepareOutputDir: async () => scanDir,
         createCodex: (options) => ({
           startThread: (thread) => {
@@ -1026,6 +1019,7 @@ describe("custom validation", () => {
           f.run({ onMeasurement: (value) => measurements.push(value) }),
         ).rejects.toThrow("Validation interrupted");
         expect(f.finishCommands()).toEqual(["fail-scan"]);
+        await rm(join(f.codexHome, "worker-usage"), { recursive: true });
         expect(await f.sessions()).toEqual(
           ["thread-1", "validation-thread"].map((threadId) => ({
             threadId,

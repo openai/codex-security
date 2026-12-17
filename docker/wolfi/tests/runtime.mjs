@@ -8,6 +8,8 @@ import { createServer } from "node:http";
 import { once } from "node:events";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { DatabaseSync } from "node:sqlite";
+import { getCACertificates } from "node:tls";
 import { promisify } from "node:util";
 
 const run = (cmd, args, opts = {}) => execFileSync(cmd, args, {
@@ -25,15 +27,18 @@ assert.equal(process.env.HOME, "/state");
 assert.equal(process.env.CODEX_HOME, "/state");
 assert.equal(process.env.CODEX_SECURITY_STATE_DIR, "/output/.codex-security-state");
 assert.equal(process.env.GIT_TERMINAL_PROMPT, "0");
-assert.equal(process.env.PYTHON, "/usr/bin/python3");
+assert.equal(process.env.SSL_CERT_FILE, "/etc/ssl/certs/ca-certificates.crt");
 accessSync("/input", constants.R_OK | constants.X_OK);
 for (const p of ["/state", "/output"]) accessSync(p, constants.W_OK | constants.X_OK);
-run(process.env.PYTHON, ["-c",
-  "import ssl, sqlite3; assert ssl.create_default_context().get_ca_certs(); assert sqlite3.connect(':memory:').execute('select 1').fetchone() == (1,)"]);
-console.log("PASS non-root account, state directories, Python SQLite and CA trust");
+for (const path of ["/usr/bin/flock", "/usr/bin/stat"]) accessSync(path, constants.X_OK);
+assert.ok(getCACertificates("system").length);
+const db = new DatabaseSync(":memory:");
+assert.equal(db.prepare("SELECT 1 AS value").get().value, 1);
+db.close();
+console.log("PASS non-root account, state directories, Node SQLite and CA trust");
 
 const info = cli("info");
-const launcher = realpathSync(run("/bin/sh", ["-c", "command -v codex-security"]));
+const launcher = realpathSync("/usr/bin/codex-security");
 const pkg = dirname(dirname(launcher));
 const manifest = read(join(pkg, "package.json"));
 assert.equal(manifest.name, "@openai/codex-security");
@@ -66,43 +71,55 @@ console.log("PASS Git credential helper is limited to its configured host");
 process.umask(0o077);
 const repo = mkdtempSync("/input/codex-smoke-");
 const scanDir = join(mkdtempSync("/output/codex-smoke-"), "scan");
-const source = join(repo, "hello.py");
-const original = 'print("offline fixture")\n';
+const source = join(repo, "hello.mjs");
+const original = 'console.log("offline fixture")\n';
 writeFileSync(source, original);
 const git = (...args) => run("git", ["-C", repo, ...args]);
-git("init", "-q"); git("add", "hello.py");
+git("init", "-q"); git("add", "hello.mjs");
 git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture");
+// A working stat applet alone does not guarantee the evidence needed to
+// bind repository history. Check the exact probes on this scan's filesystem.
+const gitDir = join(repo, ".git");
+const stat = (...args) => run("/usr/bin/stat", [...args, "--", gitDir], {env:{LC_ALL:"C", TZ:"UTC0"}});
+assert.match(stat("--format=%f %i %W %w"), /^[a-f0-9]+ \d+ [1-9]\d* [^.]+\.\d{9} \+0000$/);
+assert.match(stat("--file-system", "--format=%i"), /^[a-f0-9]{1,16}$/);
 // /input is a writable, disposable tmpfs in this test. Use the exact same
 // child in both cases to distinguish Codex confinement from a Docker mount.
-const probe = ["-c", `from pathlib import Path
-import errno, sys
-p = Path("hello.py")
-assert p.read_text() == sys.argv[1]
-try: p.write_text("changed")
-except OSError as e: print(errno.errorcode[e.errno])`, original];
-run(process.env.PYTHON, probe, {cwd: repo});
+const probe = ["--input-type=module", "-e", `
+import assert from "node:assert/strict";
+import { readFileSync, writeFileSync, writeSync } from "node:fs";
+assert.equal(readFileSync("hello.mjs", "utf8"), process.argv[1]);
+try {
+  writeFileSync("hello.mjs", "changed");
+  writeSync(1, "writable");
+} catch (error) {
+  writeSync(1, error.code);
+}`, original];
+assert.equal(run(process.execPath, probe, {cwd: repo}), "writable");
 assert.equal(readFileSync(source, "utf8"), "changed");
 writeFileSync(source, original);
-const why = run(codex, ["sandbox", "--permission-profile", ":read-only", "--", process.env.PYTHON, ...probe], {cwd: repo});
+const why = run(codex, ["sandbox", "--permission-profile", ":read-only", "--", process.execPath, ...probe], {cwd: repo});
+assert.equal(readFileSync(source, "utf8"), original);
 assert.match(why, /^(EROFS|EACCES|EPERM)$/);
 assert.equal(git("status", "--porcelain"), "");
-console.log(`PASS read-only sandbox: the child read hello.py and its write failed with ${why}; the same child wrote it outside, and the checkout is clean`);
+console.log(`PASS read-only sandbox: the child read hello.mjs and its write failed with ${why}; the same child wrote it outside, and the checkout is clean`);
 
 // This turn goes through the installed native model client and its shell tool.
 // The only server is this loopback Responses fixture.
 const nonce = randomUUID();
-const draft = `python3 - <<'PY'
-import json,os
-from pathlib import Path
-assert (Path(os.environ["CODEX_SECURITY_REPOSITORY"])/"hello.py").read_text() == ${JSON.stringify(original)}
-out = Path(os.environ["CODEX_SECURITY_SCAN_DIR"])
-docs = {"scan-manifest.json":{"scan":{"target":{"kind":os.environ["CODEX_SECURITY_TARGET_KIND"]},
+const draft = `node --input-type=module - <<'JS'
+import assert from "node:assert/strict";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+assert.equal(readFileSync(join(process.env.CODEX_SECURITY_REPOSITORY, "hello.mjs"), "utf8"), ${JSON.stringify(original)});
+const docs = {"scan-manifest.json":{"scan":{"target":{"kind":process.env.CODEX_SECURITY_TARGET_KIND},
         "scope":{"summary":"Synthetic offline smoke test: ${nonce}"}}}, "findings.json":{"findings":[]},
-        "coverage.json":{"inventoryStrategy":"repository","surfaces":[],"explicitExclusions":[],"deferred":[]}}
-for name,data in docs.items():
-    with (out/name).open("x") as f: json.dump(data,f)
-print("fixture-draft-written")
-PY`;
+        "coverage.json":{"inventoryStrategy":"repository","surfaces":[],"explicitExclusions":[],"deferred":[]}};
+for (const [name, data] of Object.entries(docs)) {
+  writeFileSync(join(process.env.CODEX_SECURITY_SCAN_DIR, name), JSON.stringify(data), {flag:"wx"});
+}
+console.log("fixture-draft-written");
+JS`;
 let requests = 0;
 let fixtureError;
 const server = createServer(async (req, res) => {

@@ -1,6 +1,6 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { cp, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { unlinkSync } from "node:fs";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { zstdCompressSync } from "node:zlib";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import {
@@ -9,17 +9,13 @@ import {
   readSavedScanLogs,
   readScanLogs,
 } from "../src/scan-logs.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import {
   legacyMessage,
   writeSessionEvents as writeSession,
 } from "./support/usage-rollout.js";
 
-const { temporaryDirectory: temporaryHome, cleanup } = createApiTestFixtures(
-  "codex-security-scan-logs-",
-);
-
-afterEach(cleanup);
+const temporaryHome = useTestDirectory(afterEach, "codex-security-scan-logs-");
 
 function parentScan() {
   return {
@@ -77,15 +73,36 @@ describe("saved scan logs", () => {
     const home = await temporaryHome();
     await writeSession(home, "parent");
     const worker = await writeSession(home, "worker", [], { parent: "parent" });
-    await writeSession(home, "verifier", [], { parent: "worker" });
-    const link = { threadId: "verifier", parentThreadId: "worker" };
+    const scan = {
+      ...parentScan(),
+      lifecycle: { startedAt: start, finishedAt: later },
+      progress: completion,
+      logCompletedAt: finish,
+    };
+    const rolloutSessions = [
+      { threadId: "verifier", parentThreadId: "worker" },
+      { threadId: "independent", parentThreadId: null },
+    ];
     unlinkSync(worker);
-    await writeSession(home, "later", [], { parent: "verifier" });
-    const read = () =>
-      readSavedScanLogs(parentScan(), home, { rolloutSessions: [link] });
-    expect(ids(await read())).toEqual(["parent", "verifier"]);
-    await writeSession(home, "verifier", [], { parent: "unrelated" });
-    expect(ids(await read())).toEqual(["parent"]);
+    await writeSession(home, "independent", [], { timestamp: during });
+    await writeSession(home, "verifier", [], {
+      parent: "worker",
+      timestamp: during,
+    });
+    await writeSession(home, "unregistered", [], {
+      parent: "verifier",
+      timestamp: during,
+    });
+    const read = () => readSavedScanLogs(scan, home, { rolloutSessions });
+    expect(ids(await read())).toEqual(["independent", "parent", "verifier"]);
+    await writeSession(home, "verifier", [], {
+      parent: "unrelated",
+      timestamp: during,
+    });
+    for (const timestamp of [before, finish, undefined]) {
+      await writeSession(home, "independent", [], { timestamp });
+      expect(ids(await read())).toEqual(["parent"]);
+    }
   });
 
   test("prefers a complete active copy, then an archived compressed extension preserving every event", async () => {
@@ -108,16 +125,22 @@ describe("saved scan logs", () => {
       ]),
     );
     unlinkSync(path);
+    await cp(join(compressed, "sessions"), join(archive, "archived_sessions"), {
+      recursive: true,
+    });
     expect(await findScanSession(compressed, "parent")).toMatchObject({
       path: path + ".zst",
     });
-    const archived = join(archive, "archived_sessions", "rollout.jsonl.zst");
-    await mkdir(join(archive, "archived_sessions"));
-    await rename(path + ".zst", archived);
     const live = await readParentLogs([first, second]);
     expect(live.sessions.map((s) => s.path)).toEqual([active]);
     const result = await readParentLogs([archive, first, second]);
-    expect(result.sessions.map((s) => s.path)).toEqual([archived]);
+    expect(result.sessions.map((s) => s.path)).toEqual([
+      join(
+        archive,
+        "archived_sessions",
+        relative(join(compressed, "sessions"), path + ".zst"),
+      ),
+    ]);
     expect(result.events.slice(1).map((e) => e["event"])).toEqual([a, b, b, c]);
   });
 

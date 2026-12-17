@@ -20,7 +20,7 @@ try {
 async function trace(event) {
   await appendFile(
     process.env.PACKAGE_DEEP_TRACE,
-    `${JSON.stringify({ ...event, python: process.env.PYTHON })}\n`,
+    `${JSON.stringify({ ...event, node: process.versions.node })}\n`,
   );
 }
 
@@ -155,7 +155,7 @@ async function run() {
     await writeFile(hold, "held");
     await new Promise(() => setInterval(() => {}, 1_000));
   }
-  const file = worker === "discovery-0001" ? "account.py" : "tenant.py";
+  const file = worker === "discovery-0001" ? "account.ts" : "tenant.ts";
   const server = await startRpc(artifacts.command, artifacts.args, {
     cwd: root,
     env: { ...process.env, ...env },

@@ -6,107 +6,64 @@ import {
   sha256Text as sha256,
 } from "./contract.js";
 import { readFile } from "node:fs/promises";
-import { isAbsolute, join, posix } from "node:path";
+import { join } from "node:path";
 import Ajv2020 from "ajv/dist/2020.js";
 import { z } from "zod";
 import Papa from "papaparse";
 import { CodexSecurityError, errorMessage } from "./errors.js";
+import { scanPathParts } from "./contract-values.js";
+import { decodeExportedCsvCell } from "./finding-csv-rows.js";
 import type { Finding, FindingsDocument } from "./models.js";
 
 export const CSV_TARGET_ID = "codex-security-csv-import";
 export type FindingsImportFormat = "csv" | "json";
 
-// Match the Python exporter's str.lstrip(), including its extra C0 separators.
-const EXPORTED_CSV_ESCAPE =
-  /^'(?:['\t\r\n]|[\p{White_Space}\u001c-\u001f]*[=+\-@＝＋－＠])/u;
-const csvFindingRowSchema = z
-  .object({
-    occurrence_id: z.string().regex(/^occ_[a-f0-9]{24}$/u, {
-      error: "has an invalid occurrence_id",
-    }),
-    finding_id: z.string().regex(/^csf_[a-f0-9]{24}$/u, {
-      error: "has an invalid finding_id",
-    }),
-    candidate_id: z
-      .string()
-      .optional()
-      .transform((value) =>
-        value === undefined ||
-        (value.trim() === "" && !value.includes("\uFEFF"))
-          ? undefined
-          : value,
-      ),
-    title: requiredCsvText("title"),
-    summary: requiredCsvText("summary"),
-    severity: z.enum(["critical", "high", "medium", "low", "informational"], {
-      error: "has an invalid severity",
-    }),
-    confidence: z.enum(["high", "medium", "low"], {
-      error: "has an invalid confidence",
-    }),
-    status: z.enum(["open", "closed"], {
-      error: "has an invalid status",
-    }),
-    close_reason: z
-      .union(
-        [
-          z.literal(""),
-          z.enum(["already_fixed", "wont_fix", "false_positive"]),
-        ],
-        { error: "has an invalid close_reason" },
-      )
-      .transform((value) => (value === "" ? undefined : value)),
-    note: z
-      .string()
-      .transform((value) =>
-        value.trim() === "" && !value.includes("\uFEFF") ? undefined : value,
-      ),
-    remediation: requiredCsvText("remediation"),
-    path: z.string().refine(safeFindingPath, {
-      error: "has an invalid path",
-    }),
-    start_line: z
-      .string()
-      .refine(validCsvLine, { error: "has an invalid start_line" })
-      .transform(Number),
-    end_line: z
-      .string()
-      .refine((value) => value === "" || validCsvLine(value), {
-        error: "has an invalid end_line",
-      })
-      .transform((value) => (value === "" ? undefined : Number(value))),
-  })
-  .superRefine((row, context) => {
-    if (
-      (row.status === "open" && row.close_reason !== undefined) ||
-      (row.status === "closed" && row.close_reason === undefined)
-    ) {
-      context.addIssue({
-        code: "custom",
-        path: ["close_reason"],
-        message: "has an invalid close_reason",
-      });
-    }
-    if (
-      row.status === "closed" &&
-      (row.close_reason === "false_positive" ||
-        row.close_reason === "wont_fix") &&
-      row.note === undefined
-    ) {
-      context.addIssue({
-        code: "custom",
-        path: ["note"],
-        message: "requires a note for its close_reason",
-      });
-    }
-    if (row.end_line !== undefined && row.end_line < row.start_line) {
-      context.addIssue({
-        code: "custom",
-        path: ["end_line"],
-        message: "has end_line before start_line",
-      });
-    }
-  });
+const blankAsUndefined = z
+  .string()
+  .transform((value) =>
+    value.trim() === "" && !value.includes("\uFEFF") ? undefined : value,
+  );
+
+const csvFindingRowSchema = z.object({
+  occurrence_id: z.string().regex(/^occ_[a-f0-9]{24}$/u, {
+    error: "has an invalid occurrence_id",
+  }),
+  finding_id: z.string().regex(/^csf_[a-f0-9]{24}$/u, {
+    error: "has an invalid finding_id",
+  }),
+  candidate_id: blankAsUndefined.optional(),
+  title: requiredCsvText("title"),
+  summary: requiredCsvText("summary"),
+  severity: z.enum(["critical", "high", "medium", "low", "informational"], {
+    error: "has an invalid severity",
+  }),
+  confidence: z.enum(["high", "medium", "low"], {
+    error: "has an invalid confidence",
+  }),
+  status: z.enum(["open", "closed"], {
+    error: "has an invalid status",
+  }),
+  close_reason: z
+    .enum(["", "already_fixed", "wont_fix", "false_positive"], {
+      error: "has an invalid close_reason",
+    })
+    .transform((value) => (value === "" ? undefined : value)),
+  note: blankAsUndefined,
+  remediation: requiredCsvText("remediation"),
+  path: z.string().refine((value) => scanPathParts(value) !== undefined, {
+    error: "has an invalid path",
+  }),
+  start_line: z
+    .string()
+    .refine(validCsvLine, { error: "has an invalid start_line" })
+    .transform(Number),
+  end_line: z
+    .string()
+    .refine((value) => value === "" || validCsvLine(value), {
+      error: "has an invalid end_line",
+    })
+    .transform((value) => (value === "" ? undefined : Number(value))),
+});
 type CsvFindingRow = z.infer<typeof csvFindingRowSchema>;
 type CsvColumn = keyof typeof csvFindingRowSchema.shape;
 const CSV_COLUMNS = Object.keys(csvFindingRowSchema.shape) as CsvColumn[];
@@ -276,16 +233,25 @@ export function parseFindingsCsv(source: string): CsvFindingRow[] {
       throw csvRowError(rowNumber, parsed.error.issues[0]!.message);
     }
     const row = parsed.data;
+    if ((row.status === "closed") !== (row.close_reason !== undefined)) {
+      throw csvRowError(rowNumber, "has an invalid close_reason");
+    }
+    if (
+      (row.close_reason === "false_positive" ||
+        row.close_reason === "wont_fix") &&
+      row.note === undefined
+    ) {
+      throw csvRowError(rowNumber, "requires a note for its close_reason");
+    }
+    if (row.end_line !== undefined && row.end_line < row.start_line) {
+      throw csvRowError(rowNumber, "has end_line before start_line");
+    }
     if (occurrenceIds.has(row.occurrence_id)) {
       throw csvRowError(rowNumber, "has a duplicate occurrence_id");
     }
     occurrenceIds.add(row.occurrence_id);
     return row;
   });
-}
-
-function decodeExportedCsvCell(value: string): string {
-  return EXPORTED_CSV_ESCAPE.test(value) ? value.slice(1) : value;
 }
 
 export function csvRowFinding(row: CsvFindingRow): Finding {
@@ -350,22 +316,6 @@ function requiredCsvText(column: string) {
 function validCsvLine(value: string): boolean {
   if (!/^[1-9]\d*$/u.test(value)) return false;
   return Number.isSafeInteger(Number(value));
-}
-
-function safeFindingPath(value: string): boolean {
-  if (
-    value.length === 0 ||
-    value === "." ||
-    isAbsolute(value) ||
-    /^[A-Za-z]:/u.test(value) ||
-    value.includes("\\") ||
-    /[\u0000-\u001F]/u.test(value) ||
-    value.split("/").includes("..")
-  ) {
-    return false;
-  }
-  const normalized = posix.normalize(value).replace(/\/+$/u, "");
-  return normalized !== "." && !normalized.startsWith("../");
 }
 
 function csvRowError(rowNumber: number, detail: string): CodexSecurityError {

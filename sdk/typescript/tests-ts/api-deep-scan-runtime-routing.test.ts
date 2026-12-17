@@ -14,12 +14,12 @@ import { TestClient } from "./support/api-client.js";
 import {
   codexWithStream,
   preparedRuntime,
+  prepareScanDirectories,
   scanRuntimeDependencies,
 } from "./support/api-events.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures();
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
 test("a colliding MCP server leaves only the original coordinator's namespace direct", () => {
   const owner = "codex-security";
@@ -237,12 +237,7 @@ test.each([
   { name: "invalid code mode", defaults: allowed, invalid: true, expected: {} },
 ])("Deep Scan routes coordinator tools with $name", async (scenario) => {
   const root = await temporaryDirectory();
-  const repository = join(root, "repository");
-  const codexHome = join(root, "codex-home");
-  const scanDir = join(root, "scan");
-  await mkdir(repository);
-  await mkdir(codexHome);
-  await mkdir(scanDir, { mode: 0o700 });
+  const { repository, codexHome, scanDir } = await prepareScanDirectories(root);
   const installed = join(root, "installed-plugin");
   await mkdir(join(installed, ".codex-plugin"), { recursive: true });
   await writeFile(

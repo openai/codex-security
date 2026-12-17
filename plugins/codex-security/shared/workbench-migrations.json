@@ -611,9 +611,21 @@
   },
   {
     "version": 84,
-    "name": "retain scan rollout session identities",
+    "name": "use exact macOS repository birth times",
+    "statements": []
+  },
+  {
+    "version": 85,
+    "name": "retain reviewed patch replay paths",
     "statements": [
-      "CREATE TABLE scan_session_links (\n    scan_id TEXT NOT NULL REFERENCES scans(id) ON DELETE CASCADE,\n    thread_id TEXT NOT NULL,\n    parent_thread_id TEXT,\n    validator INTEGER NOT NULL CHECK (validator IN (0, 1)),\n    PRIMARY KEY (scan_id, thread_id)\n);"
+      "ALTER TABLE finding_remediation_attempts ADD COLUMN replay_paths_json TEXT;"
+    ]
+  },
+  {
+    "version": 86,
+    "name": "retain scan session relationships",
+    "statements": [
+      "CREATE TABLE scan_session_links (\n    scan_id TEXT NOT NULL REFERENCES scans(id) ON DELETE CASCADE,\n    thread_id TEXT NOT NULL,\n    parent_thread_id TEXT,\n    PRIMARY KEY (scan_id, thread_id)\n);"
     ]
   }
 ]

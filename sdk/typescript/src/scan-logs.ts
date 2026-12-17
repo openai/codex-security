@@ -222,9 +222,12 @@ export async function readScanLogs(options: ScanLogOptions) {
         directories.push(original);
     }
     for (const session of children.get(null) ?? []) {
+      const cwd = session.workingDirectory;
       if (
         session !== root &&
-        belongsToScan(session, directories, startedAt, options)
+        cwd !== null &&
+        withinScanWindow(session, startedAt, options) &&
+        directories.some((root) => isScanArtifactDirectory(root, cwd))
       ) {
         included.add(session.threadId);
         traversed.add(session.threadId);
@@ -244,7 +247,7 @@ export async function readScanLogs(options: ScanLogOptions) {
     const session = logs.get(link.threadId)?.[0];
     if (
       session?.parentThreadId === link.parentThreadId &&
-      !startsAfterCompletion(session.timestamp)
+      withinScanWindow(session, startedAt, options)
     )
       included.add(link.threadId);
   }
@@ -350,29 +353,19 @@ export async function readScanLogs(options: ScanLogOptions) {
   };
 }
 
-function belongsToScan(
+function withinScanWindow(
   session: SessionLog,
-  directories: string[],
-  startedAt: string,
+  startedAt: string | null | undefined,
   options: ScanLogOptions,
 ): boolean {
-  const { workingDirectory: cwd, timestamp } = session;
-  if (
-    cwd === null ||
-    timestamp === null ||
-    session.startedAt === null ||
-    compareTimestamps(timestamp, startedAt) < 0
-  ) {
-    return false;
-  }
-  const beforeCompletion =
-    typeof options.logCompletedAt === "string"
-      ? compareTimestamps(timestamp, options.logCompletedAt) < 0
-      : options.completedAt == null ||
-        compareTimestamps(timestamp, options.completedAt) < 0;
+  const { timestamp } = session;
+  const end = options.logCompletedAt ?? options.completedAt;
   return (
-    beforeCompletion &&
-    directories.some((root) => isScanArtifactDirectory(root, cwd))
+    timestamp !== null &&
+    session.startedAt !== null &&
+    typeof startedAt === "string" &&
+    compareTimestamps(timestamp, startedAt) >= 0 &&
+    (end == null || compareTimestamps(timestamp, end) < 0)
   );
 }
 
