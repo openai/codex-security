@@ -35,6 +35,10 @@ const { checkFreshTarget } = await importSource("src/deep-scan/engine.ts", {
   define: { __filename: JSON.stringify(server) },
 });
 
+const { checkSelectedTargets } = await importSource(
+  "src/deep-scan/selected-targets.ts",
+);
+
 function inspect(run: DeepScanRunState) {
   return checkFreshTarget(run, new AbortController().signal);
 }
@@ -127,6 +131,32 @@ test(
     run.filePaths = ["missing"];
     await mkdir(join(run.targetPath, "missing"));
     await assert.rejects(inspect(run), /no longer a regular file/iu);
+  },
+);
+
+test(
+  "fresh admission preserves the configured Git loader paths",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { run } = await fixtureRun();
+    await mkdir(run.targetPath);
+    git(run.targetPath, "init", "-q");
+    await writeFile(join(run.targetPath, "source.ts"), "");
+    const launcher = join(dirname(run.targetPath), "configured-git");
+    await writeFile(
+      launcher,
+      '#!/bin/sh\n[ "$LD_LIBRARY_PATH" = "$0.libs" ] || exit 127\nexec git "$@"\n',
+      { mode: 0o755 },
+    );
+    t.after(
+      replaceEnvironment({
+        CODEX_SECURITY_GIT: launcher,
+        LD_LIBRARY_PATH: launcher + ".libs",
+        NODE_OPTIONS: "--require=./missing-target-preload.js",
+      }),
+    );
+    check(run.targetPath);
+    await inspect(run);
   },
 );
 
@@ -457,9 +487,6 @@ test("prior dispatch history bypasses fresh admission", async () => {
   assert.equal(executor.discoveryCalls, 1);
 });
 
-const { checkSelectedTargets } = await importSource(
-  "src/deep-scan/selected-targets.ts",
-);
 function check(targetPath: string, includePaths = ["."]) {
   return checkSelectedTargets({ targetPath, includePaths, filePaths: [] });
 }
