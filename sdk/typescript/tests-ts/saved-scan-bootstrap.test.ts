@@ -1299,6 +1299,20 @@ posix(
   },
 );
 
+test("latest keeps literal SCP paths separate from escaped SSH paths", async () => {
+  const f = await workspace(true);
+  const clone = join(f.root, "clone");
+  cloneWithMatchingOrigin(f.repository, clone);
+  const setOrigin = (dir: string, url: string) =>
+    git(dir, "remote", "set-url", "origin", url);
+  setOrigin(f.repository, "ssh://example.test/team%2Frepo.git");
+  setOrigin(clone, "git@example.test:team%2Frepo.git");
+  const [local, other] = await f.complete([f.repository, clone]);
+  expect(await f.select("latest")).toBe(local!.scanId);
+  setOrigin(clone, "git@example.test:team/repo.git");
+  expect(await f.select("latest")).toBe(other!.scanId);
+});
+
 test("latest matches a clone with a bracketed SCP-style IPv6 origin", async () => {
   const f = await workspace(true);
   const clone = join(f.root, "clone");
