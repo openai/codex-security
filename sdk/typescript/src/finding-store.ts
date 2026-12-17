@@ -32,8 +32,8 @@ export interface FindingEmbedding {
   vector: number[];
 }
 
-export interface EmbeddedFinding {
-  finding: Finding;
+export interface EmbeddedFinding<T = Finding> {
+  finding: T;
   embedding: FindingEmbedding;
 }
 
@@ -45,33 +45,29 @@ export interface FindingsPage {
   nextOffset: number | null;
 }
 
+export type StoreCommand<Input, Output> = { input: Input; output: Output };
+
 type DedupeGroups = { groups: FindingDedupeGroup[] };
+type LocalCache = { cacheKeys?: Record<string, string> };
 
 /** Shared requests and successful replies for the findings store. */
 export interface FindingStoreCommands {
-  "database-info": { input: undefined; output: { databasePath: string } };
-  "store-findings": {
-    input: { entries: readonly EmbeddedFinding[]; repositoryId?: string };
-    output: { findingIds: string[] };
-  };
-  "list-stored-findings": {
-    input: Pick<FindingsPage, "limit" | "offset">;
-    output: FindingsPage;
-  };
-  "find-potential-duplicates": {
-    input: {
-      findingId: string;
-      scope: FindingSearchScope;
-      cacheKeys?: Record<string, string>;
-    };
-    output: FindingNeighborhood;
-  };
-  "store-dedupe-groups": {
-    input: { groups: readonly string[][]; cacheKeys?: Record<string, string> };
-    output: DedupeGroups;
-  };
-  "list-dedupe-groups": {
-    input: { findingId: string };
-    output: DedupeGroups;
-  };
+  "database-info": StoreCommand<undefined, { databasePath: string }>;
+  "store-findings": StoreCommand<
+    { entries: readonly EmbeddedFinding[]; repositoryId?: string },
+    { findingIds: string[] }
+  >;
+  "list-stored-findings": StoreCommand<
+    Pick<FindingsPage, "limit" | "offset">,
+    FindingsPage
+  >;
+  "find-potential-duplicates": StoreCommand<
+    { findingId: string; scope: FindingSearchScope } & LocalCache,
+    FindingNeighborhood
+  >;
+  "store-dedupe-groups": StoreCommand<
+    { groups: readonly string[][] } & LocalCache,
+    DedupeGroups
+  >;
+  "list-dedupe-groups": StoreCommand<{ findingId: string }, DedupeGroups>;
 }

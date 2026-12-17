@@ -264,14 +264,14 @@ export async function dispatchWorkbench(
       return runTimestamped(severityCheckpoint);
     case "store-findings": {
       const { entries, repositoryId } =
-        payload as FindingStoreCommands["store-findings"]["input"];
+        payload as FindingStoreCommands[typeof command]["input"];
       return run((db) =>
         storeFindings(db, entries, new Date().toISOString(), repositoryId),
       );
     }
     case "store-dedupe-groups": {
       const { groups, cacheKeys } =
-        payload as FindingStoreCommands["store-dedupe-groups"]["input"];
+        payload as FindingStoreCommands[typeof command]["input"];
       return run((db) =>
         storeDedupeGroups(db, groups, new Date().toISOString(), cacheKeys),
       );

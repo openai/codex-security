@@ -1,4 +1,5 @@
 import { resolve } from "node:path";
+import type { StoreCommand } from "./finding-store.js";
 import { isDeepStrictEqual } from "node:util";
 import {
   semgrepPlatformFindingBinding,
@@ -1676,17 +1677,14 @@ export async function readLocalExternalFindings(
   dependencies: LocalExternalImportDependencies,
 ) {
   dependencies.signal?.throwIfAborted();
-  if (selection.id !== undefined) requireIdentity(selection.id, "Finding id");
-  const { selectedPath, result } = await runLocalFindingWorkbench(
+  const { id } = selection;
+  if (id !== undefined) requireIdentity(id, "Finding id");
+  const { selectedPath, run } = await localFindingWorkbench(
     selection.repository,
-    "read-external-findings",
-    { id: selection.id },
     dependencies,
   );
-  return {
-    repository: selectedPath,
-    findings: result.findings,
-  };
+  const { findings } = await run("read-external-findings", { id });
+  return { repository: selectedPath, findings };
 }
 
 /** Read the precise versions selected by the caller or captured by an earlier import. */
@@ -1704,13 +1702,8 @@ export async function selectLocalExternalFindings(
     throw new CodexSecurityError(
       "Select one import ID or a list of versioned findings.",
     );
-  const { result } = await runLocalFindingWorkbench(
-    repository,
-    "read-external-findings",
-    pins,
-    dependencies,
-  );
-  return result;
+  const { run } = await localFindingWorkbench(repository, dependencies);
+  return run("read-external-findings", pins);
 }
 
 /** List this checkout's nonempty imports, most recent first. */
@@ -1718,13 +1711,8 @@ export async function listLocalExternalImports(
   { repository }: { repository: string },
   dependencies: LocalExternalImportDependencies = {},
 ): Promise<StoredExternalImport[]> {
-  const { result } = await runLocalFindingWorkbench(
-    repository,
-    "list-external-imports",
-    {},
-    dependencies,
-  );
-  return result.imports;
+  const { run } = await localFindingWorkbench(repository, dependencies);
+  return (await run("list-external-imports", {})).imports;
 }
 
 /** @internal Attach Cloud acknowledgements to the versions that were submitted. */
@@ -1733,12 +1721,8 @@ export async function recordExternalFindingPublications(
   dependencies: LocalExternalImportDependencies = {},
 ): Promise<void> {
   const { repository, ...receipt } = input;
-  await runLocalFindingWorkbench(
-    repository,
-    "record-external-finding-publications",
-    receipt,
-    dependencies,
-  );
+  const { run } = await localFindingWorkbench(repository, dependencies);
+  await run("record-external-finding-publications", receipt);
 }
 
 /** Read the destination and receipt for each acknowledged finding version. */
@@ -1746,13 +1730,8 @@ export async function listLocalFindingPublications(
   { repository, id }: { repository: string; id?: string },
   dependencies: LocalExternalImportDependencies = {},
 ): Promise<StoredFindingPublication[]> {
-  const { result } = await runLocalFindingWorkbench(
-    repository,
-    "list-external-finding-publications",
-    { id },
-    dependencies,
-  );
-  return result.publications;
+  const { run } = await localFindingWorkbench(repository, dependencies);
+  return (await run("list-external-finding-publications", { id })).publications;
 }
 
 type PublicationReceipts = CloudFindingDestination & {
@@ -1766,33 +1745,31 @@ type FindingRead =
   | (LocalFindingPins & { id?: never });
 
 type LocalFindingCommands<Selection = FindingRead> = {
-  "read-external-findings": {
-    input: FindingRead;
-    output: Selection extends LocalFindingPins
+  "read-external-findings": StoreCommand<
+    FindingRead,
+    Selection extends LocalFindingPins
       ? SelectedLocalExternalFindings
-      : FindingRows;
-  };
-  "store-external-findings": {
-    input: ExternalFindings & {
-      provider: string;
-      sourceKey: string;
-      provenance: ExternalFindingProvenance;
-    };
-    output: FindingRows &
-      Pick<LocalExternalImportResult, "importId" | "counts">;
-  };
-  "list-external-imports": {
-    input: Record<string, never>;
-    output: { imports: StoredExternalImport[] };
-  };
-  "record-external-finding-publications": {
-    input: PublicationReceipts;
-    output: { recorded: number };
-  };
-  "list-external-finding-publications": {
-    input: { id?: string };
-    output: { publications: StoredFindingPublication[] };
-  };
+      : FindingRows
+  >;
+  "store-external-findings": StoreCommand<
+    ExternalFindings &
+      Pick<NormalizedLocalImportOptions, "provider" | "sourceKey"> & {
+        provenance: ExternalFindingProvenance;
+      },
+    FindingRows & Pick<LocalExternalImportResult, "importId" | "counts">
+  >;
+  "list-external-imports": StoreCommand<
+    Record<string, never>,
+    { imports: StoredExternalImport[] }
+  >;
+  "record-external-finding-publications": StoreCommand<
+    PublicationReceipts,
+    { recorded: number }
+  >;
+  "list-external-finding-publications": StoreCommand<
+    { id?: string },
+    { publications: StoredFindingPublication[] }
+  >;
 };
 
 // Freeze the wire bytes at preparation time, including for deferred imports.
@@ -1817,13 +1794,8 @@ function prepareFindingCommand<
   };
 }
 
-async function runLocalFindingWorkbench<
-  K extends Exclude<keyof LocalFindingCommands, "store-external-findings">,
-  Input extends LocalFindingCommands[K]["input"],
->(
+async function localFindingWorkbench(
   path: string,
-  command: K,
-  selection: Input,
   dependencies: LocalExternalImportDependencies,
 ) {
   const { repository, selectedPath, options } = await localContext(
@@ -1831,6 +1803,12 @@ async function runLocalFindingWorkbench<
     dependencies,
     "read",
   );
-  const run = prepareFindingCommand(command, repository, selection);
-  return { selectedPath, result: await run(options, dependencies) };
+  function run<
+    K extends Exclude<keyof LocalFindingCommands, "store-external-findings">,
+    Input extends LocalFindingCommands[K]["input"],
+  >(command: K, selection: Input) {
+    const execute = prepareFindingCommand(command, repository, selection);
+    return execute(options, dependencies);
+  }
+  return { selectedPath, run };
 }

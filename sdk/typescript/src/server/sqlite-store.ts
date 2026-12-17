@@ -9,11 +9,8 @@ import {
 import { FindingsError } from "./errors.js";
 import type {
   EmbeddedFinding,
-  FindingDedupeGroup,
-  FindingNeighborhood,
   FindingSearchScope,
   FindingStoreCommands,
-  FindingsPage,
 } from "../finding-store.js";
 import type { FindingsStore } from "./storage.js";
 
@@ -26,38 +23,28 @@ export class SqliteFindingsStore implements FindingsStore {
     await this.run("database-info", undefined);
   }
 
-  async insert(
-    entries: readonly EmbeddedFinding[],
-    repositoryId?: string,
-  ): Promise<string[]> {
-    const result = await this.run("store-findings", {
+  async insert(entries: readonly EmbeddedFinding[], repositoryId?: string) {
+    const { findingIds } = await this.run("store-findings", {
       entries,
       repositoryId,
     });
-    return result.findingIds;
+    return findingIds;
   }
 
-  list(page: { limit: number; offset: number }): Promise<FindingsPage> {
+  list(page: FindingStoreCommands["list-stored-findings"]["input"]) {
     return this.run("list-stored-findings", page);
   }
 
-  findPotentialDuplicates(
-    findingId: string,
-    scope: FindingSearchScope,
-  ): Promise<FindingNeighborhood> {
+  findPotentialDuplicates(findingId: string, scope: FindingSearchScope) {
     return this.run("find-potential-duplicates", { findingId, scope });
   }
 
-  async storeDedupeGroups(
-    groups: readonly string[][],
-  ): Promise<FindingDedupeGroup[]> {
-    const result = await this.run("store-dedupe-groups", { groups });
-    return result.groups;
+  async storeDedupeGroups(groups: readonly string[][]) {
+    return (await this.run("store-dedupe-groups", { groups })).groups;
   }
 
-  async listDedupeGroups(findingId: string): Promise<FindingDedupeGroup[]> {
-    const result = await this.run("list-dedupe-groups", { findingId });
-    return result.groups;
+  async listDedupeGroups(findingId: string) {
+    return (await this.run("list-dedupe-groups", { findingId })).groups;
   }
 
   private async run<K extends keyof FindingStoreCommands>(
@@ -84,31 +71,31 @@ export class SqliteFindingsStore implements FindingsStore {
       },
     ));
     const result = await runWorkbench(options, [command], input);
-    const messages = {
-      finding_conflict:
+    const error = result["error"];
+    if (error === undefined) return result as FindingStoreCommands[K]["output"];
+    if (error === "finding_conflict")
+      throw new FindingsError(
+        error,
         command === "store-findings"
           ? "A finding identity conflicts with stored data."
           : "Every dedupe group member must already exist in the findings database.",
-      finding_not_indexed:
-        "The finding has no current embedding in the requested scope. Prepare its local embeddings or insert it with the matching repositoryId before requesting potential duplicates.",
-      embedding_failed:
-        "A stored embedding cannot be compared. Reimport the finding.",
-    };
-    const error = result["error"];
-    if (
-      error === "finding_conflict" ||
-      error === "finding_not_indexed" ||
-      error === "embedding_failed"
-    )
-      throw new FindingsError(error, messages[error]);
-    if (error !== undefined)
-      throw new FindingsError(
-        "internal_error",
-        typeof result["message"] === "string"
-          ? result["message"]
-          : "Unexpected findings database error.",
       );
-    return result as FindingStoreCommands[K]["output"];
+    if (error === "finding_not_indexed")
+      throw new FindingsError(
+        error,
+        "The finding has no current embedding in the requested scope. Prepare its local embeddings or insert it with the matching repositoryId before requesting potential duplicates.",
+      );
+    if (error === "embedding_failed")
+      throw new FindingsError(
+        error,
+        "A stored embedding cannot be compared. Reimport the finding.",
+      );
+    throw new FindingsError(
+      "internal_error",
+      typeof result["message"] === "string"
+        ? result["message"]
+        : "Unexpected findings database error.",
+    );
   }
 
   private async resolveOptions(): Promise<WorkbenchCommandOptions> {
