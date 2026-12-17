@@ -3741,7 +3741,7 @@ export async function main(
             workbenchArgs("get-scan-recipe", { scanId }),
           );
           const { recipe, scanId: parentScanId } = saved;
-          if (!isNonEmptyString(parentScanId))
+          if (parentScanId !== undefined && !isNonEmptyString(parentScanId))
             throw new CodexSecurityError(
               "The workbench returned invalid scan rerun context.",
             );

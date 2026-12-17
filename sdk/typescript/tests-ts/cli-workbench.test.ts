@@ -705,7 +705,7 @@ describe("CLI workbench", () => {
       ...deepScan,
     });
   });
-  test("a rerun requires the original scan identifier before launching", async () => {
+  test("a rerun rejects a malformed parent identifier before launching", async () => {
     const onRun = mock();
     expect(
       await historyError(["scans", "rerun", "saved"], {
