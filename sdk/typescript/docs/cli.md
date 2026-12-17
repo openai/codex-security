@@ -1513,6 +1513,12 @@ reviewer uses the selected scope and exclusions without plugins, apps, web
 search or workbench access. All phases share `--max-cost`. The
 [investigation allowance](#set-investigation-time) starts after setup.
 
+With a resolved dependency and a second distinct lead, the CLI saves
+both reviews and starts a [chain reviewer](lead-scans.md#check-for-chains).
+Even at a worker limit of `1`, this adds a model session. If it reports
+a chain in a file already covered by a finding, a further session may
+check whether the two describe the same bug. Both count toward `--max-cost`.
+
 #### Trace findings to their source
 
 The [combined report](lead-scans.md#read-the-combined-report) shows whether
@@ -1719,8 +1725,8 @@ Model requests include Codex Security attribution in `responses_api_metadata`:
 `codex_security_package_version`, and `codex_security_plugin_version` when the
 selected plugin declares a version. The shared context adds
 `codex_security_provider` for the configured provider family when the wrapper
-selects a provider, and
-`codex_security_scan_mode` for scans. Custom provider names use `custom`.
+selects a provider, `codex_security_scan_mode` for scans, and
+`codex_security_patch_mode` for patches. Custom provider names use `custom`.
 Provider attribution reflects the wrapper's selected profile or default;
 native managed configuration may select a different provider before inference.
 The GitHub Action supplies `codex_security_integration=github_action`;
@@ -2678,7 +2684,8 @@ codex-security publish scan --scan SCAN_ID --to linear --linear-team TEAM_ID
 
 Select one completed scan by ID, prefix, `latest`, or directory; omit the selector
 for the picker. Live publication and `--skip-existing` require local history.
-A directory-only dry run does not.
+A directory-only dry run does not. If a finding has an attack chain, the
+Linear description includes the linked CVEs and how they connect.
 
 `--linear-project PROJECT_ID` selects a project. Existing scripts using the deprecated
 `--project PROJECT_ID` spelling continue to work. Flags override
@@ -3379,7 +3386,10 @@ the first CWE when available, otherwise the Codex finding ID. Technical details
 include that ID, the primary file and line, the summary, and remediation. For
 **Steps to reproduce**, review any recorded attack-path steps and complete blank
 cells before uploading. Both text fields have a 1,000-character limit. An ellipsis
-marks shortened text. Other template columns keep their original values.
+marks shortened text. If a finding has multiple attack chains, Technical
+details lists each chain's steps before explaining how they connect. If the
+field is too short, the CLI directs you to the full scan report.
+Other template columns keep their original values.
 
 The output defaults to `servicenow-avit.csv`. Upload the completed file in the
 same ServiceNow screen. Each upload creates a new penetration-test form for the
@@ -3560,21 +3570,19 @@ for dependencies.
 ### Experimental dependency validation sessions
 
 Use `cs validate session` to let your agent investigate a dependency one
-step at a time. The CLI saves progress in a SQLite file. Enable sessions
-in your agent’s environment and give it the bundled instructions.
+step at a time. The CLI saves progress in a SQLite file. Give your agent
+the bundled instructions with `cs validate session skill`.
 Replace `checkout` with your repository path.
 
 ```sh
-export CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1
 cs validate session skill > SKILL.md
 cs validate session init CVE-2019-10744 --repo checkout --state run.sqlite
 cs validate session next --state run.sqlite
 ```
 
 To resume a session, use `next` with the same state file.
-The [session guide](dependency-exploitability.md)
-shows how to record evidence and export a report. Only the `session`
-subcommands require this environment setting.
+The [session guide](validation-session.md)
+shows how to record evidence and export a report.
 
 ## Patch existing findings
 
@@ -3598,11 +3606,42 @@ Retry the command after recovery finishes.
 completed scan across linked worktrees. `scans show latest` prefers the current
 worktree. To patch the scan you inspected, pass its ID with `--scan SCAN_ID`.
 
-Patching supports JSON for saved findings, literal text, and files. Each finding
-gets a saved Codex desktop task. See [Choose a patch model](#choose-a-patch-model)
-for defaults and overrides.
-Saved-scan patching and fix verification use the complete sealed finding evidence
-and exclude findings that are currently closed in triage.
+Use `--json` with saved findings, text or files. Standard mode saves a Codex
+desktop task per finding. Saved-scan patching and verification use the sealed
+evidence and skip findings closed in triage. See [model selection](#choose-a-patch-model).
+
+#### Choose a patch mode
+
+`patch` defaults to `--mode standard`. `scan --patch` always uses standard
+mode. For [multi-pass patching](../../../docs/multi-pass.md), run from a Git
+checkout root or select a saved finding targeting one.
+
+```bash
+codex-security patch --scan SCAN_ID --mode multi-pass --candidates 2 --max-rounds 2 --json
+```
+
+These flags customize `--mode multi-pass` (serial by default).
+
+- `--candidates N` selects parallel routing with N initial solvers, even for `1`.
+- `--allow-no-patch` enables judge-confirmed existing fixes. Requires
+  `--candidates` and defaults off.
+- `--max-rounds N` limits rounds per finding (default `3`).
+
+Counts must be positive integers. Larger values increase model usage.
+Validation and sandbox flags require standard mode.
+
+With `--json`, each entry in `patches` reports one outcome.
+
+- `accepted` applies the patch and permits risk assessment and publication.
+- `already_fixed` gives the judge’s explanation and solver checks without a
+  score or edits. If every finding is already fixed, the CLI exits 0 with
+  `applied: false` and skips assessment and publication.
+- `failed` leaves that finding unpatched. The CLI continues and exits nonzero.
+
+Each entry lists that step’s files. The total counts net changes. A failed
+check after application still reports `applied: true`.
+
+#### Standard patch
 
 `--validation-prompt-file PATH` supplies setup, authorized targets, expected
 results, and cleanup for dynamic validation. It works with saved findings,
@@ -3690,12 +3729,15 @@ behavior. With the built-in OpenAI provider, the CLI prefers `gpt-6.2-astra`
 for `patch` and the patch step of `scan --patch` when you haven't chosen a
 model. Discovery and validation keep their usual settings.
 
-Codex must list Astra for your login or API project with support for the
-selected reasoning effort and Cyber access program. If the CLI can't confirm
-compatibility, it keeps the usual model (`gpt-5.6-sol` by default). The CLI
-prints the model, effort and reason for its automatic choice on stderr.
-It uses that choice for all findings in the batch and for `--assess-patch-risk`.
-Cost and latency may differ from the scan.
+Astra requires access for your login or API project, reasoning effort and
+Cyber access program. If compatibility is unclear, the CLI keeps the usual
+model (default `gpt-5.6-sol`).
+
+- Standard mode prints the model, effort and reason on stderr and uses that
+  model for the batch and `--assess-patch-risk`.
+- In multi-pass mode, each solver selects its model independently.
+  Reviewers and the judge use the configured default. An explicit model
+  applies to all roles.
 
 `scan --patch` keeps the scan's [Cyber access program](#select-a-cyber-access-program).
 For example, if bundled Codex automatically selects Daybreak Blue for the
@@ -3755,19 +3797,22 @@ including code, HTML, and math, retain their original text.
 GITLAB_HOST=gitlab.example.com codex-security patch --scan SCAN_ID --create-pr
 ```
 
-Both providers return `pullRequest: { branch, url }`. Saved-finding publication
-includes files changed and verified in the same patch turn. If a selected file
-already had local edits, the CLI keeps the patch in the working tree for review.
-For both supplied issues and saved findings, the risk assessment and commit
-use the same Git tree. If a selected file changes during assessment, the CLI
-stops publication and keeps the edits for review. If staging changed
-during the run and Git cannot update the index, the CLI reports it and keeps
-the existing staging.
-Existing reviews are reused only for the same commit in the same project.
-For supplied issues, `--create-pr` requires a clean working tree and index.
-If publication fails, run the printed
-`patch --resume-pr BRANCH` command in the same repository. It reuses the saved
-commit and refuses changed branches. Retain the GitLab host setting on resume.
+Both providers return `pullRequest: { branch, url }` and reuse existing
+reviews only for the same project and commit. Supplied issues, including
+Linear imports, require a clean working tree and index.
+
+Standard mode publishes saved-finding changes verified in the same turn.
+Multi-pass commits only accepted changes with `git commit-tree`, which skips
+local commit hooks. Run required checks separately before publishing.
+
+Assessment and publication use the same Git tree. If selected files have
+prior edits or change during assessment, the CLI leaves the patch for review.
+If concurrent staging prevents an index update, the CLI preserves that staging
+and reports the conflict.
+
+After cancellation or failure, run the printed `patch --resume-pr BRANCH` in
+the same repository if a receipt was saved. It reuses the commit and rejects
+changed branches. Keep the same GitLab host setting.
 
 ### Patch Linear issues
 
