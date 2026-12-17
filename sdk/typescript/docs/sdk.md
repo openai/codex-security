@@ -531,6 +531,27 @@ After a registered local scan finishes, even on failure, pass its `scanId` from
 Use the same local state directory. Each entry has a `threadId` and a nullable
 `parentThreadId`. Saved links can outlive native logs and scan artifacts.
 
+Use `onFindingUpdate` to observe reviewed findings during a local Standard,
+Diff, or Deep scan.
+The same finding ID links the first assessment to later changes and the final
+disposition. For example:
+
+```ts
+await security.run(repository, {
+  onFindingUpdate(update) {
+    console.log(update.kind, update.findingId, update.severity, update.title);
+  },
+});
+```
+
+Standard and Diff publish accepted review checkpoints. Deep publishes the
+coordinator's merged findings after a batch of completed passes. Resuming a
+scan can replay earlier events. Use `(scanId, cursor)` to recognize a
+delivery your application has already processed. An SDK scan
+using the file-only handoff can first surface findings when the SDK seals its
+result. Use the [plugin MCP feed](https://github.com/openai/codex-security/blob/main/docs/agent-workflows.md#follow-reviewed-findings-during-a-scan)
+to read from a saved cursor.
+
 Use `onProgress` for scan progress and `onMeasurement` for observed token/cost
 subtotals, coverage, and collection time. `onCost` and `onUsage` report complete
 totals. `onUsageObservation` reports the native token measurement time

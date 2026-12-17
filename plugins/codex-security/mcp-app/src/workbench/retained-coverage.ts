@@ -1,3 +1,4 @@
+import { restorePublicationIdentity } from "../deep-scan/artifact-validation";
 import { hash } from "node:crypto";
 import { basename, isAbsolute, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -929,7 +930,7 @@ export async function captureSavedResults(
       if (canSelectModel) selectModel(result.threatModel, source);
       for (const row of inScope(result.findings.filter(isRecord)))
         if (!parent.some((current) => sameObservation(current, row))) {
-          delete provenance(row).deepScanRepairGroups;
+          restorePublicationIdentity(row);
           reduced.add(row);
           parent.push(row);
         }

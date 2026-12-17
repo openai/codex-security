@@ -1,3 +1,4 @@
+import { findingsWithinScope } from "../artifact-scan-draft";
 import { hash } from "node:crypto";
 import { loadedPluginVersion } from "./running-scan";
 import { join, resolve } from "node:path";
@@ -131,6 +132,16 @@ export function workbenchCompletionBinding(
   };
 }
 
+export function registeredFindings<
+  T extends { locations: readonly { path: string }[] },
+>(scan: CompletionScan, findings: T[]) {
+  const scope = requestedFindingScope(scan);
+  return findingsWithinScope(findings, {
+    ...("has" in scope ? { includePaths: scope } : scope),
+    excludePaths: scanContract(scan).scope.requiredExcludePaths,
+  });
+}
+
 export function verifyManifestBinding(scan: CompletionScan, manifest: unknown) {
   if (
     !isRecord(manifest) ||
@@ -212,7 +223,7 @@ export function publishedManifestDigest(
 }
 
 const fields = selectRow(`
-  id workspace_id status started_at completed_at mode launch_kind scope
+  id workspace_id status started_at completed_at canceled_at mode launch_kind scope
   diff_target_kind diff_base_revision diff_head_revision diff_content_digest recipe_json
   target_id target_path target_snapshot_digest target_device target_inode target_volume_uuid target_revision
   repository_generation scan_dir source_scopes_json handoff_claim_token handoff_status

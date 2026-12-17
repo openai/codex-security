@@ -57,7 +57,7 @@ export function normalizeFindingLines(finding: Finding) {
 // JSON.stringify would reorder numeric member names after sorting.
 function writeJson(
   value: unknown,
-  pretty: boolean,
+  pretty: boolean | "spaced",
   sort: boolean,
   flush: (part: string) => void,
 ): void {
@@ -84,13 +84,14 @@ function writeJson(
     }
     const array = Array.isArray(item);
     const fields = decimals.get(item);
-    const pad = pretty ? "\n" + "  ".repeat(depth) : "";
+    const pad = pretty === true ? "\n" + "  ".repeat(depth) : "";
     const gap = pad && pad + "  ";
+    const separator = pretty === "spaced" ? ", " : "," + gap;
     emit(array ? "[" : "{");
     let first = true;
     if (array) {
       for (let index = 0; index < item.length; index++) {
-        emit(first ? gap : "," + gap);
+        emit(first ? gap : separator);
         first = false;
         write(item[index] ?? null, depth + 1, fields?.has(String(index)));
       }
@@ -101,7 +102,7 @@ function writeJson(
       for (const key of keys) {
         const element = object[key];
         if (element === undefined) continue;
-        emit(first ? gap : "," + gap);
+        emit(first ? gap : separator);
         first = false;
         emit(JSON.stringify(key) + (pretty ? ": " : ":"));
         write(element, depth + 1, fields?.has(key));
@@ -116,7 +117,7 @@ function writeJson(
 
 export function contractJson(
   value: unknown,
-  pretty = false,
+  pretty: boolean | "spaced" = false,
   sort = true,
 ): string {
   const chunks: string[] = [];
