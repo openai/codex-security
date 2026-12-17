@@ -6,7 +6,14 @@ import {
 import { assertNoError } from "./assertions.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 import path from "node:path";
 
@@ -74,6 +81,57 @@ try {
     (await stat(path.join(defaultState, "workbench.sqlite3"))).isFile(),
     true,
   );
+
+  if (process.platform === "linux") {
+    // Node decodes a raw FF byte as U+FFFD. The two paths are distinct.
+    const prefix = path.join(fixtureRoot, "state-");
+    const sibling = prefix + "\ufffd";
+    const raw = spawnSync(
+      "/bin/sh",
+      [
+        "-c",
+        `export CODEX_SECURITY_STATE_DIR="$1$(printf '\\377')"
+shift
+exec "$@"`,
+        "state",
+        prefix,
+        process.execPath,
+        script,
+        "database-info",
+      ],
+      { env: environment, encoding: "utf8" },
+    );
+    assert.equal(raw.status, 1, raw.stderr);
+    assert.match(raw.stderr, /Unicode|UTF-8/);
+    await assert.rejects(stat(sibling), { code: "ENOENT" });
+    const literal = runWorkbench(["database-info"], {
+      ...environment,
+      CODEX_SECURITY_STATE_DIR: sibling,
+    });
+    assert.equal(literal.status, 0, literal.stderr);
+    assert.ok((await stat(path.join(sibling, "workbench.sqlite3"))).isFile());
+  }
+
+  if (process.platform !== "win32") {
+    // Resolve linked roots before the first write, even when the link is
+    // above a missing suffix. Looking up a scan root must stay read-only.
+    const alias = path.join(fixtureRoot, "alias");
+    const destination = path.join(fixtureRoot, "missing", "storage");
+    await symlink("relative-link/", alias);
+    await symlink(destination, path.join(fixtureRoot, "relative-link"));
+    const linked = { ...environment, CODEX_HOME: alias };
+    const result = runWorkbench(
+      ["resolve-scan-root", "--scan-root", alias],
+      linked,
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout).scanRoot, destination);
+    await assert.rejects(stat(destination), { code: "ENOENT" });
+    assertNoError(await openWorkspace(linked));
+    const state = path.join(destination, "state/plugins/codex-security");
+    assert.ok((await stat(path.join(state, "workbench.sqlite3"))).isFile());
+    assert.equal((await stat(destination)).mode & 0o777, 0o700);
+  }
 
   // A file in place of the state directory fails regardless of process privileges.
   await rm(defaultState, { recursive: true });

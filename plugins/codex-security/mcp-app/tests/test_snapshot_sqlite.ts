@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
   linkSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   rmSync,
@@ -69,6 +70,48 @@ test("failed SQLite snapshots preserve the old database, permissions and links f
   assert.equal(statSync(target).ino, original.ino);
   checkSnapshot(target);
 });
+
+test(
+  "SQLite snapshot retries preserve a chain of links to a new file",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const dir = await directory(t);
+    const source = join(dir, "source");
+    const target = join(dir, "target");
+    const alias = join(dir, "alias");
+    const second = join(dir, "second");
+    symlinkSync("target", alias);
+    symlinkSync("alias", second);
+    const identities = () => [lstatSync(alias).ino, lstatSync(second).ino];
+    const before = identities();
+    writeFileSync(source, "corrupt");
+    await assert.rejects(snapshotSqlite(source, second), /not a database/);
+    assert.equal(statSync(target).mode & 0o777, 0o600);
+    assert.equal(statSync(target).size, 0);
+    rmSync(source);
+    createSource(source);
+    await snapshotSqlite(source, second);
+    checkSnapshot(target);
+    assert.deepEqual(identities(), before);
+    await assert.rejects(snapshotSqlite(target, second), /same file as source/);
+    // The trailing slash requires a directory. A regular file would be
+    // unreachable through this link even if the backup itself succeeded.
+    const directoryLink = join(dir, "directory-link");
+    symlinkSync("directory/", directoryLink);
+    await assert.rejects(snapshotSqlite(source, directoryLink), /ENOENT/);
+    assert.equal(
+      lstatSync(join(dir, "directory"), { throwIfNoEntry: false }),
+      undefined,
+    );
+    const outside = join(dir, "other");
+    symlinkSync("missing/target", outside);
+    await assert.rejects(snapshotSqlite(source, outside), /ENOENT/);
+    assert.equal(
+      lstatSync(join(dir, "missing"), { throwIfNoEntry: false }),
+      undefined,
+    );
+  },
+);
 
 function createSource(source: string) {
   const db = new DatabaseSync(source);

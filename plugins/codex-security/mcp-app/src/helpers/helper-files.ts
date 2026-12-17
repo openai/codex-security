@@ -1,15 +1,17 @@
 import { randomBytes } from "node:crypto";
 import {
   closeSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
+  readlinkSync,
   readSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, sep } from "node:path";
+import { dirname, isAbsolute, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   decodePosixBytes,
@@ -51,6 +53,15 @@ export const append = (parent: string, child: string) =>
 
 export const fsPath = (path: string) =>
   process.platform === "win32" ? windowsPathForFs(path) : encodePosixPath(path);
+
+// A configured POSIX output link can predate its target. Preserve native
+// bytes and let the caller decide which missing components it can create.
+export function storageLinkTarget(path: string) {
+  const native = encodePosixPath(path);
+  if (!lstatSync(native, { throwIfNoEntry: false })?.isSymbolicLink()) return;
+  const target = decodePosixBytes(readlinkSync(native, { encoding: "buffer" }));
+  return isAbsolute(target) ? target : append(dirname(path), target);
+}
 
 export function resolvedPathText(path: string, strict = true): string {
   if (process.platform === "win32")
