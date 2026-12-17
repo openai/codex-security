@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { importSource } from "./import-module.ts";
 
-const { mergeScanUsageFields: merge, parseScanCost } = await importSource(
-  "src/workbench/usage-merge.ts",
-);
+const {
+  mergeScanUsageFields: merge,
+  encodeScanCost,
+  parseScanCost,
+} = await importSource("src/workbench/usage-merge.ts");
 const counts = (inputTokens: number, outputTokens = 0) => ({
   inputTokens,
   cachedInputTokens: 0,
@@ -159,4 +161,36 @@ test("unscoped observations cannot erase known or unknown gaps", () => {
   const resolved = merge(merged, { usage: { ...complete, coverageScope } });
   assert.equal(resolved.usage.coverage, "complete");
   assert.ok(!resolved.usage.missingThreadCount);
+});
+
+test("merged diagnostics can exceed the input limit without losing the estimate", () => {
+  const cost = { model: "m", ...counts(10), estimatedUsd: 0.02 };
+  const observedAt = "2026-01-01T00:00:01Z";
+  const receipt = (warnings: string[]) =>
+    parseScanCost(
+      JSON.stringify({
+        usage: {
+          ...counts(10),
+          threadCount: 1,
+          coverage: "partial",
+          source: "codex_runtime",
+          warnings,
+          observedAt,
+        },
+        cost,
+      }),
+    );
+  const codes = Array.from({ length: 32 }, (_, index) => "warning_" + index);
+  assert.throws(() => receipt([...codes, "extra"]));
+  assert.throws(() => receipt(["extra", "extra"]));
+  const merged = merge(receipt(codes), receipt([codes[0], "extra"]));
+  const saved = JSON.parse(encodeScanCost(merged));
+  assert.deepEqual(saved.usage.warnings, [...codes, "extra"].sort());
+  assert.equal(saved.usage.inputTokens, 10);
+  assert.deepEqual(saved.cost, cost);
+  assert.equal(saved.costObservedAt, observedAt);
+  saved.usage.warnings.push("turn_in_progress");
+  assert.deepEqual(JSON.parse(encodeScanCost(saved)), saved);
+  saved.usage.warnings.push("extra");
+  assert.throws(() => encodeScanCost(saved));
 });
