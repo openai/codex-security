@@ -2,6 +2,7 @@ import { lstat, realpath, stat } from "node:fs/promises";
 import { join, posix, win32 } from "node:path";
 import { CodexSecurityError } from "./errors.js";
 import { validateExternalEvidence } from "./external-import-contract.js";
+import type { LocalReaderContext } from "./external-findings-read.js";
 import { asRecord, canonicalJson } from "./record.js";
 import {
   array,
@@ -14,34 +15,36 @@ import {
   stableId,
   text,
 } from "./scanner-import.js";
+import { abortable } from "./targets.js";
 import { isWithin } from "./trusted-executable.js";
 
 export const modelscanReportFormat = "modelscan-json/v1";
 type ModelFile = { path: string; member: string | null };
 
-async function checkoutEntry(checkout: string, path: string) {
-  const candidate = join(checkout, path);
-  // lstat detects an overlong name even when realpath stops at a missing prefix.
-  const entry = await lstat(candidate);
-  try {
-    const actual = await realpath(candidate);
-    if (!isWithin(checkout, actual))
-      throw new CodexSecurityError(
-        JSON.stringify(path) +
-          " resolves outside the selected ModelScan checkout.",
-      );
-    return entry.isSymbolicLink() ? await stat(actual) : entry;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENAMETOOLONG") throw error;
-    // A short link with an overlong target doesn't rule out a longer name.
-  }
-}
-
-// ModelScan paths are relative to the directory input or the parent of a file input.
+// ModelScan writes sources relative to the input directory or a file's parent.
 async function modelLocator(
-  repository: string,
+  { repository, signal }: LocalReaderContext,
   summary: Record<string, unknown>,
 ) {
+  const checkout = await abortable(() => realpath(repository), signal);
+  async function checkoutEntry(path: string) {
+    const candidate = join(checkout, path);
+    // lstat distinguishes an overlong name from an overlong symlink target.
+    const entry = await abortable(() => lstat(candidate), signal);
+    try {
+      const actual = await abortable(() => realpath(candidate), signal);
+      if (!isWithin(checkout, actual))
+        throw new CodexSecurityError(
+          `${JSON.stringify(path)} resolves outside the selected ModelScan checkout.`,
+        );
+      return entry.isSymbolicLink()
+        ? abortable(() => stat(actual), signal)
+        : entry;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENAMETOOLONG") throw error;
+    }
+  }
+
   const absolute = requiredText(summary["absolute_path"], "absolute_path");
   const posixSource = absolute.startsWith("/");
   function sourcePath(value: unknown) {
@@ -56,18 +59,13 @@ async function modelLocator(
     path.includes("\0") ||
     path.split("/").includes("..") ||
     (process.platform === "win32" && /[\\:]/u.test(path));
-  const checkout = await realpath(repository);
   const input = sourcePath(summary["input_path"]);
   if (rooted(input) || unsafe(input))
-    throw new CodexSecurityError(
-      "Use a saved ModelScan report from a trusted scan environment with a checkout-relative input_path.",
-    );
+    throw new CodexSecurityError("Use a checkout-relative input_path.");
   const path = posix.normalize(input);
-  const entry = await checkoutEntry(checkout, path);
+  const entry = await checkoutEntry(path);
   if (!entry?.isFile() && !entry?.isDirectory())
-    throw new CodexSecurityError(
-      "ModelScan input must be a file or directory inside the checkout.",
-    );
+    throw new CodexSecurityError("Expected a ModelScan file or directory.");
   const filename = entry.isFile() ? posix.basename(path) : undefined;
   const files = new Map<string, ModelFile>();
   return async (source: unknown) => {
@@ -78,7 +76,7 @@ async function modelLocator(
     if (filename) {
       if (name !== filename && !name.startsWith(filename + ":"))
         throw new CodexSecurityError(
-          JSON.stringify(name) + " does not match the ModelScan input file.",
+          `${JSON.stringify(name)} does not match the ModelScan input file.`,
         );
       return { path, member: name.slice(filename.length + 1) || null };
     }
@@ -91,7 +89,7 @@ async function modelLocator(
       if (unsafe(part)) break;
       const candidate = posix.join(path, part);
       try {
-        if (!(await checkoutEntry(checkout, candidate))?.isFile()) continue;
+        if (!(await checkoutEntry(candidate))?.isFile()) continue;
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
         if (code === "ENAMETOOLONG") break;
@@ -101,13 +99,13 @@ async function modelLocator(
       }
       if (file)
         throw new CodexSecurityError(
-          "Ambiguous ModelScan archive source: " + JSON.stringify(name),
+          `Ambiguous ModelScan archive source: ${JSON.stringify(name)}`,
         );
       file = { path: candidate, member: name.slice(index + 1) || null };
     }
     if (!file)
       throw new CodexSecurityError(
-        JSON.stringify(name) + " is not in the selected ModelScan checkout.",
+        `${JSON.stringify(name)} is not in the selected ModelScan checkout.`,
       );
     files.set(name, file);
     return file;
@@ -117,14 +115,13 @@ async function modelLocator(
 export async function readModelScanFindings(
   path: string,
   repositoryUrl = "",
-  _references: unknown,
-  repository: string | undefined,
+  local?: LocalReaderContext,
 ) {
-  if (!repository)
+  if (!local)
     throw new CodexSecurityError("ModelScan requires a local checkout.");
   const document = record(await readScannerJson(path), "ModelScan report");
   const summary = record(document["summary"], "ModelScan summary");
-  const locate = await modelLocator(repository, summary);
+  const locate = await modelLocator(local, summary);
   const scope = {
     format: modelscanReportFormat,
     repositoryUrl,
@@ -137,9 +134,7 @@ export async function readModelScanFindings(
   // ModelScan exits 3 when it scanned nothing, even if errors is empty.
   if (scanned === 0) {
     if (issues.length)
-      throw new CodexSecurityError(
-        "ModelScan reported issues but scanned no files.",
-      );
+      throw new CodexSecurityError("ModelScan issues without scanned files.");
     errors.push({ description: "ModelScan scanned no files." });
   }
   const report = {
@@ -150,22 +145,24 @@ export async function readModelScanFindings(
     errors,
   };
   const rows = [];
-  // Identical findings occur for repeated Keras Lambda layers.
-  for (const group of Map.groupBy(issues, canonicalJson).values()) {
-    const issue = record(group[0], "ModelScan issue");
+  // Repeated Keras layers share evidence, but exclusions refer to input rows.
+  const groups = Map.groupBy(issues.keys(), (i) => canonicalJson(issues[i]));
+  for (const group of groups.values()) {
+    local.signal?.throwIfAborted();
+    const issue = record(issues[group[0]!], "ModelScan issue");
     const file = await locate(issue["source"]);
-    rows.push({ issue, ...file, occurrences: group.length });
+    rows.push({ issue, ...file, group });
   }
-  return normalizeRecords(
+  const result = normalizeRecords(
     rows,
-    ({ issue, path, member, occurrences }) =>
+    ({ issue, path, member, group }) =>
       validateExternalEvidence(
         {
           title: requiredText(issue["description"], "ModelScan description"),
           severity: scannerSeverity(text(issue["severity"])?.toLowerCase()),
           description: member && "Found in archive member " + member + ".",
           locations: [{ path }],
-          source_data: { ...scope, issue, occurrences },
+          source_data: { ...scope, issue, occurrences: group.length },
         },
         "local",
       ),
@@ -180,4 +177,10 @@ export async function readModelScanFindings(
     "local",
     { report },
   );
+  const excluded = [];
+  for (const item of result.excluded)
+    for (const index of rows[item.position - 1]!.group)
+      excluded.push({ ...item, position: index + 1 });
+  excluded.sort((a, b) => a.position - b.position);
+  return { ...result, read: issues.length, excluded };
 }

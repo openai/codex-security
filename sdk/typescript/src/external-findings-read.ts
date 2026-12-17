@@ -59,6 +59,12 @@ import { isRecord } from "./record.js";
 import { readWizSelection, wizFindingRepository } from "./wiz-findings.js";
 import { normalizeArmorCodeFindings } from "./armorcode-findings.js";
 
+export interface LocalReaderContext {
+  repository: string;
+  references: readonly ExternalSourceRepository[];
+  signal?: AbortSignal;
+}
+
 export const LOCAL_ONLY_PROVIDERS = {
   modelscan: {
     name: "ModelScan",
@@ -73,11 +79,8 @@ export const LOCAL_ONLY_PROVIDERS = {
   tenable: {
     name: "Tenable",
     format: tenableReportFormat,
-    read: (
-      path: string,
-      url = "",
-      references?: readonly ExternalSourceRepository[],
-    ) => readTenableFindings(path, url, references),
+    read: (path: string, url = "", local?: LocalReaderContext) =>
+      readTenableFindings(path, url, local?.references),
     checkout: tenableSourceRepository,
   },
   crowdstrike: {
@@ -264,17 +267,15 @@ export async function readExternalFindings(
   path: string,
   options: ExternalFindingsReaderOptions,
   target: ExternalImportTarget = "cloud",
-  references: readonly ExternalSourceRepository[] = [],
-  checkout?: string,
+  local?: LocalReaderContext,
 ): Promise<ReadExternalFindings> {
   const { provider, sourceRepositoryUrl } = options;
   if (isLocalOnly(provider)) {
     if (target === "cloud") requireCloudReader(options);
     const { read } = LOCAL_ONLY_PROVIDERS[provider];
-    return {
-      findings: await read(path, sourceRepositoryUrl, references, checkout),
-    };
+    return { findings: await read(path, sourceRepositoryUrl, local) };
   }
+  const references = local?.references ?? [];
   const url = sourceRepositoryUrl ?? "";
   if (provider === "sonar") {
     const findings = await readSonarFindings(path, url, target);

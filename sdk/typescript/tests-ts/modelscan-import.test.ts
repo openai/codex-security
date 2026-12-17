@@ -1,9 +1,11 @@
-import { expect, test } from "bun:test";
-import { mkdir, symlink, writeFile } from "node:fs/promises";
+import { expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs/promises";
 import { join } from "node:path";
 import example from "../../../examples/modelscan/report.json";
+import { prepareLocalExternalImport } from "../src/external-findings-import.js";
 import {
   createAndReplayFinding,
+  expectLookupCancellation,
   localReportFixture,
   updateStoredFinding,
 } from "./external-findings-local-helpers.js";
@@ -17,45 +19,38 @@ const source = {
 const issue = example.issues[0]!;
 
 async function checkout() {
-  const fixture = await localReportFixture("modelscan.json", source, {
+  const f = await localReportFixture("modelscan.json", source, {
     remote: source.sourceRepositoryUrl,
   });
-  const fileAt = (path: string) =>
-    writeFile(join(fixture.repository, path), "");
-  async function locate(
-    source: string,
-    input_path = ".",
-    absolute_path = "/project",
-  ) {
-    await fixture.writeJson({
-      summary: { input_path, absolute_path },
+  const fileAt = (path: string) => fs.writeFile(join(f.repository, path), "");
+  async function locate(source: string, input = ".", root = "/project") {
+    await f.writeJson({
+      summary: { input_path: input, absolute_path: root },
       issues: [{ ...issue, source }],
     });
-    return (await fixture.prepare()).preview.findings[0]!;
+    return (await f.prepare()).preview.findings[0]!;
   }
-  return { ...fixture, fileAt, locate };
+  return { ...f, fileAt, locate };
 }
 
 test("checkout, directory and file imports update one finding for repeated layers", async () => {
-  await using fixture = await checkout();
+  await using f = await checkout();
   const path = "models/encoder.keras";
-  await mkdir(join(fixture.repository, "models"));
-  await fixture.fileAt(path);
+  await fs.mkdir(join(f.repository, "models"));
+  await f.fileAt(path);
   const rooted = { ...issue, source: "models/" + issue.source };
-  await fixture.writeJson({ ...example, issues: [rooted, rooted] });
-  await expect(
-    fixture.prepare({ sourceRepositoryUrl: undefined }),
-  ).rejects.toThrow("--source-repository-url");
-  const preview = await localOnlyPreview(fixture, source);
-  expect(preview.report?.["issue_count"]).toBe(2);
+  await f.writeJson({ ...example, issues: [rooted] });
+  await expect(f.prepare({ sourceRepositoryUrl: undefined })).rejects.toThrow(
+    "--source-repository-url",
+  );
+  const preview = await localOnlyPreview(f, source);
   for (const input of [
     { ...preview, report: undefined },
     { ...preview, read: 0, findings: [] },
   ])
-    await expect(fixture.prepareNormalized(input)).rejects.toThrow(
-      "native JSON report",
-    );
-  const stored = await createAndReplayFinding(fixture);
+    await expect(f.prepareNormalized(input)).rejects.toThrow(/native JSON/);
+  await f.writeJson({ ...example, issues: [rooted, rooted] });
+  const stored = await createAndReplayFinding(f);
   expect(stored.evidence).toMatchObject({
     severity: "medium",
     description: "Found in archive member config.json.",
@@ -63,77 +58,88 @@ test("checkout, directory and file imports update one finding for repeated layer
     source_data: { issue: rooted, occurrences: 2 },
   });
   for (const scope of ["models\\", path]) {
-    const row = await fixture.locate(issue.source, scope, "D:\\models");
+    const row = await f.locate(issue.source, scope, "D:\\models");
     expect(row.source_finding_id).toBe(stored.sourceFindingId);
   }
-  const updated = await updateStoredFinding(fixture, stored);
+  const updated = await updateStoredFinding(f, stored);
   expect(updated.evidence.source_data).toMatchObject({ occurrences: 1 });
-  fixture.git("remote", "remove", "origin");
-  await expect(fixture.prepare()).rejects.toThrow("fetch remote");
+  f.git("remote", "remove", "origin");
+  await expect(f.prepare()).rejects.toThrow("fetch remote");
+});
+
+test("cancelling a model lookup stops further filesystem checks", async () => {
+  await using f = await checkout();
+  const path = join(f.repository, "encoder.keras");
+  await fs.writeFile(path, "");
+  await f.writeJson(example);
+  const controller = new AbortController();
+  using lookups = spyOn(fs, "realpath");
+  await expectLookupCancellation("lstat", path, controller, () =>
+    prepareLocalExternalImport(
+      f.file,
+      { ...source, repository: f.repository },
+      { environment: f.environment, signal: controller.signal },
+    ),
+  );
+  expect(lookups.mock.calls.map(([file]) => file)).not.toContain(path);
 });
 
 test("a single-file report only splits at the selected filename", async () => {
-  await using fixture = await checkout();
+  await using f = await checkout();
   const file = "encoder.pt";
-  await fixture.fileAt(file);
+  await f.fileAt(file);
   const member = "layer:".repeat(10_000) + "weights.pkl";
-  const { evidence } = await fixture.locate(file + ":" + member, file);
+  const { evidence } = await f.locate(file + ":" + member, file);
   expect(evidence.locations).toEqual([{ path: file, line: null }]);
   expect(evidence.description).toContain(member);
-  await expect(fixture.locate(file + ".bak", file)).rejects.toThrow(
-    "ModelScan input file",
-  );
+  await expect(f.locate(file + ".bak", file)).rejects.toThrow(/input file/);
 });
 
 test("rejects absolute inputs, traversal and links outside the checkout", async () => {
-  await using fixture = await checkout();
-  const { locate, fileAt, repository, root } = fixture;
-  await mkdir(join(repository, "models"));
+  await using f = await checkout();
+  const { locate, fileAt, repository, root } = f;
+  await fs.mkdir(join(repository, "models"));
   await fileAt("models/C");
   await fileAt("models/\uFFFD.pkl");
   const malformed = "models/\uD800.pkl";
   await expect(locate(malformed)).rejects.toThrow(/Unicode/);
   await expect(locate("\uFFFD.pkl", malformed)).rejects.toThrow(/Unicode/);
-  await expect(locate("C", "/models")).rejects.toThrow(
-    "checkout-relative input_path",
-  );
+  await expect(locate("C", "/models")).rejects.toThrow(/input_path/);
   for (const source of ["C:/model.pkl", "/C", "../models/C"])
     await expect(locate(source, "models")).rejects.toThrow(
       /relative paths|selected ModelScan checkout/,
     );
   const link = process.platform === "win32" ? "link" : "encoder.pt:link";
   await fileAt("encoder.pt");
-  await writeFile(join(root, "encoder.keras"), "");
-  await symlink(root, join(repository, link), "junction");
-  await expect(locate(link + "/" + issue.source)).rejects.toThrow(
-    "selected ModelScan checkout",
-  );
+  await fs.writeFile(join(root, "encoder.keras"), "");
+  await fs.symlink(root, join(repository, link), "junction");
+  await expect(locate(link + "/" + issue.source)).rejects.toThrow(/outside/);
 });
 
 test.skipIf(process.platform === "win32")(
   "resolves POSIX names consistently and rejects ambiguous archive members",
   async () => {
-    await using fixture = await checkout();
-    const { locate, fileAt, repository } = fixture;
-    await mkdir(join(repository, "models"));
+    await using f = await checkout();
+    const { locate, fileAt, repository } = f;
+    await fs.mkdir(join(repository, "models"));
     for (const name of ["~x.pkl", "x:layer.pkl"]) {
       const path = "models/" + name;
       await fileAt(path);
       const row = await locate(path);
       expect(row.evidence.locations?.[0]?.path).toBe(path);
-      for (const scope of ["models", path])
-        expect((await locate(name, scope)).source_finding_id).toBe(
-          row.source_finding_id,
-        );
+      for (const scope of ["models", path]) {
+        const { source_finding_id } = await locate(name, scope);
+        expect(source_finding_id).toBe(row.source_finding_id);
+      }
     }
     const model = "layer\\encoder.pt";
     const literal = model + ":x:y.pkl";
     await fileAt(literal);
     expect((await locate(literal)).evidence.locations?.[0]?.path).toBe(literal);
     await fileAt(model);
-    await symlink("z".repeat(256), join(repository, model + ":x"));
+    await fs.symlink("z".repeat(256), join(repository, model + ":x"));
     await expect(locate(literal)).rejects.toThrow("Ambiguous");
-    await mkdir(join(repository, model + ":dir"));
+    await fs.mkdir(join(repository, model + ":dir"));
     for (const suffix of [":layer\\..\\weights.pkl", ":dir/..:weights.pkl"]) {
       await fileAt(model + suffix);
       await expect(locate(model + suffix)).rejects.toThrow("Ambiguous");

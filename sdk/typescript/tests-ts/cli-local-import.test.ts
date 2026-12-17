@@ -1,7 +1,7 @@
 import { mkdir, readdir, rename, symlink } from "node:fs/promises";
 import { writeJson } from "./support/json.js";
 import { git } from "./git-fixture.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { join, sep } from "node:path";
 import { afterEach, expect, mock, test } from "bun:test";
 import modelscan from "../../../examples/modelscan/report.json";
@@ -21,9 +21,7 @@ import {
   inspectorRepositoryUrl,
 } from "./support/inspector-import-fixtures.js";
 
-const { temporaryDirectory, cleanup } =
-  createApiTestFixtures("local-import-cli-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "local-import-cli-");
 
 const url = "https://github.com/example/project";
 const readback = ["findings", "imported", "example project"];
@@ -121,10 +119,15 @@ test("ModelScan distinguishes no coverage, a clean scan and partial findings", a
   await writeJson(join(f.repository, "encoder.keras"), {});
   const errors = [{ source: "broken.pkl", description: "Parsing error" }];
   const skipped = { total_skipped: 1 };
-  await f.write({ ...modelscan, summary: { ...summary, skipped }, errors });
+  const issue = modelscan.issues[0]!;
+  const invalid = { ...issue, scanner: "" };
+  const issues = [issue, issue, invalid, { ...issue, module: "" }, invalid];
+  await f.write({ issues, summary: { ...summary, skipped }, errors });
   expect(await f.json(args)).toMatchObject({
-    read: 1,
-    report: { total_scanned: 1, total_skipped: 1, errors },
+    read: 5,
+    findings: [{ evidence: { source_data: { occurrences: 2 } } }],
+    excluded: [{ position: 3 }, { position: 4 }, { position: 5 }],
+    report: { issue_count: 5, total_scanned: 1, total_skipped: 1, errors },
   });
   const { stderr } = await f.run(args);
   expect(stderr).toContain("skipped 1 file");

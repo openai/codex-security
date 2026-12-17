@@ -1543,7 +1543,10 @@ describe("scan and patch workflow", () => {
         }
         await writeFile(join(repository, "unrelated.ts"), "later local work\n");
         firstAttempt = false;
-        const retry = await runWorkflow(resume, fixtures);
+        const retry = await runWorkflow(
+          [...resume, "--auth", "auto"],
+          fixtures,
+        );
         expect(retry.exitCode, retry.stderr).toBe(0);
         expect(retry.stderr).toContain(
           `${gitlab ? "Merge" : "Pull"} request: ${url}`,
@@ -1601,6 +1604,7 @@ describe("scan and patch workflow", () => {
   test("rejects new patch inputs when resuming publication", async () => {
     for (const input of [
       ["--scan", "scan-1"],
+      ["--codex", "daybreak=true", "--codex", "analytics.enabled=false"],
       ["--model", "gpt-6-astra"],
       ["--linear-issue", "SEC-123"],
       ["--create-pr"],

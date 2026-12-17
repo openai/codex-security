@@ -1,5 +1,4 @@
 import { readFile } from "node:fs/promises";
-import { pathToFileURL } from "node:url";
 import { normalizeTokenUsage } from "../../sdk/typescript/src/token-usage.ts";
 import type { RunRecord, Variant } from "./experiment.mts";
 import { isValidAttempt } from "./experiment.mts";
@@ -165,10 +164,7 @@ export function compareCosts(
   };
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url === pathToFileURL(process.argv[1]).href
-) {
+if (import.meta.filename === process.argv[1]) {
   if (process.argv.length !== 4 && process.argv.length !== 5)
     throw new Error(
       "Usage: compare-costs.mts runs.json prices.json [experiment.json]",

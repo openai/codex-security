@@ -18,12 +18,12 @@ for (const [field, extra, error] of [
         { ...finding("api", "api/source.py"), title: "invalid \ud800 text" },
       ],
     },
-    /well-formed Unicode/,
+    /findings\[0\]\["title"\]: expected well-formed Unicode/,
   ],
   [
     "scope",
-    { scope: { metrics: { count: Number.MAX_SAFE_INTEGER + 1 } } },
-    /unsafe integer/,
+    { scope: { metrics: { "count\nraw": Number.MAX_SAFE_INTEGER + 1 } } },
+    /scope\["metrics"\]\["count\\nraw"\]: unsafe integer/,
   ],
   [
     "threatModel",

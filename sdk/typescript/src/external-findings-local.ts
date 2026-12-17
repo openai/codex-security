@@ -237,11 +237,7 @@ function requireIdentity(
     throw new CodexSecurityError(`${field} must contain valid Unicode.`);
 }
 
-function validateLocalFindings(
-  current: ExternalFindings,
-  selected: string,
-  fromFile = false,
-) {
+function validateLocalFindings(current: ExternalFindings, selected?: string) {
   const formats = new Set([current.report?.["format"]]);
   const identities = new Set<string>();
   for (const finding of current.findings) {
@@ -265,14 +261,12 @@ function validateLocalFindings(
       );
     formats.add(finding.evidence.source_data?.["format"]);
   }
-  if (!fromFile && formats.has(LOCAL_ONLY_PROVIDERS.modelscan.format))
-    throw new CodexSecurityError(
-      "ModelScan evidence requires the native JSON report to verify model paths.",
-    );
   for (const { provider, name, format } of localOnlyReaders)
     if (selected !== provider && formats.has(format))
       throw new CodexSecurityError(
-        `Retained ${name} evidence requires the ${provider} provider.`,
+        provider === "modelscan"
+          ? "ModelScan evidence requires the native JSON report to verify model paths."
+          : `Retained ${name} evidence requires the ${provider} provider.`,
       );
 }
 
@@ -523,16 +517,10 @@ export function boundSonarWorktree(
   return enclosingGitWorktreeRoot(repository, signal, {
     requireIfPresent: true,
     readGit: (directory, args) =>
-      gitOutput(
-        directory,
-        args,
-        signal,
-        undefined,
-        undefined,
-        "utf8",
+      gitOutput(directory, args, signal, {
         protectedRoots,
-        environment,
-      ),
+        sourceEnvironment: environment,
+      }),
   });
 }
 
@@ -622,16 +610,11 @@ export async function configuredFetchRemotes(
   const readGit = (args: readonly string[]) =>
     abortable(
       () =>
-        gitOutput(
-          repository,
-          args,
-          signal,
-          { LC_ALL: "C" },
-          undefined,
-          "utf8",
-          gitProtectedRoots,
-          environment,
-        ),
+        gitOutput(repository, args, signal, {
+          overrides: { LC_ALL: "C" },
+          protectedRoots: gitProtectedRoots,
+          sourceEnvironment: environment,
+        }),
       signal,
     );
   const remoteNames = await readGitRemoteNames(readGit, signal);
@@ -885,7 +868,7 @@ export async function prepareNormalizedLocalImport(
   requireIdentity(settings.provider, "Provider");
   requireIdentity(settings.sourceKey, "Source key");
   const current = snapshotNormalizedFindings(input, checkStoredNumber);
-  validateLocalFindings(current, settings.provider);
+  validateLocalFindings(current);
   if (current.report !== undefined && !isRecord(current.report))
     throw new CodexSecurityError("Report metadata must be an object.");
   validateSourceRecords(current, "custom");
@@ -988,7 +971,7 @@ export async function prepareLocalImport(
     "local",
     options.provider,
   );
-  validateLocalFindings(current, options.provider, parsedInput !== undefined);
+  validateLocalFindings(current, options.provider);
   checkTrivyReportProvider(options.provider, current.report);
   let dependabotSource: string | undefined;
   for (const finding of current.findings) {

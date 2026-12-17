@@ -1,19 +1,9 @@
 # Project configuration
 
-Use a YAML or JSON file to reuse a scan scope, cost limit, or findings threshold.
-Save it as UTF-8. The CLI and SDK reject invalid UTF-8 before applying settings.
-Select the file with `-c FILE` (or `--config FILE`) on `scan`, `bulk-scan`,
-`scan-components`, or `info`. The repository is a separate command argument.
-
-For [experimental dependency investigations](../sdk/typescript/docs/cli.md#experimental-dependency-investigations),
-`cs exploitability check CVE-2099-0001 --config FILE` runs each analyzer with
-the inputs it needs. Use `exploitability.analyzers` to restrict the eligible
-analyzers. Set `exploitability.analyzers.stacks.input` to a capture file, directory
-or glob such as `./profiles/**/stacks.json`. Paths resolve relative to the config file.
-A one-run override such as `--analyzer-input stacks=./capture` resolves relative
-to the working directory. Quote globs on the command line so the CLI expands them.
-
-Set sources and sinks for each investigation with `cs exploitability check --sources handle --sinks decode`. Repeat either flag to investigate several functions.
+Save reusable scan and validation settings in a UTF-8 YAML or JSON file. The CLI and SDK
+reject invalid UTF-8 before applying settings. Select the file with `-c FILE`
+(or `--config FILE`) on `scan`, `bulk-scan`, `scan-components`, `validate`, or `info`.
+Scan commands take their own target arguments. `info` needs no target.
 
 **Choose a file you trust.** Native Codex settings in the file can start MCP
 servers and select where model requests go. In CI, keep the configuration in an
@@ -25,7 +15,8 @@ From your project root, run `codex-security init` to create `codex-security.yaml
 To choose a different name, pass a path ending in `.yaml`, `.yml`, or `.json`.
 The command refuses to overwrite an existing file.
 
-For a repository with a `src` directory, save these settings in the file:
+For example, these settings scan `src`, exclude `src/examples`, and fail the
+command if a finding meets the `high` severity threshold:
 
 ```yaml
 scan:
@@ -36,11 +27,11 @@ policy:
   fail_on_severity: high
 ```
 
-To supply additional context, add `knowledge_base: [SECURITY.md, docs/architecture.md]`
-under `scan` only if both files exist relative to the configuration file.
-Use the paths to your own documents or leave the list out.
+Add context with `scan.knowledge_base`, using files or directories relative to
+the configuration file, for example `[SECURITY.md, docs/architecture.md]`. The
+paths must exist; otherwise, omit the setting.
 
-To exclude files or directories you do not want scanned, set
+Exclude files or directories with a setting such as
 `scan.exclude_paths: [examples/]`. Omit `scope` to scan the rest of the repository.
 Exclusions are literal paths relative to each scanned repository and take precedence
 over inclusions. The agent can still read excluded files as context for in-scope
@@ -55,7 +46,11 @@ codex-security info -c codex-security.yaml --json
 codex-security scan . -c codex-security.yaml --dry-run --json
 ```
 
-The init command prints a preview command using the file it created. On Windows the displayed command uses PowerShell syntax. It includes an editor schema hint when the package is installed in the project. With a global installation the starter contains an empty mapping, which you can replace with your settings. The CLI always validates the file with its bundled schema.
+`init` prints a preview command for the file it created (in PowerShell syntax on
+Windows). If the package is installed in the project, the starter file also
+includes an editor schema hint. A global installation creates an empty mapping
+that you can replace with your settings. The CLI validates the file against its
+bundled schema in either case.
 
 Check that the preview shows your intended repository and scope. To start the
 scan with those settings, keep the same file selection:
@@ -64,18 +59,19 @@ scan with those settings, keep the same file selection:
 codex-security scan . -c codex-security.yaml
 ```
 
-Instead of passing `-c` each time, you can set `CODEX_SECURITY_PROJECT_CONFIG`.
+To avoid passing `-c` each time, set `CODEX_SECURITY_PROJECT_CONFIG`.
 An explicit `-c` takes precedence. Without either, the CLI uses its defaults
 even if the current directory contains a project file. SDK `run()` calls and
 saved reruns do not discover files or read this environment variable.
 
-All settings are optional; `{}` uses the existing defaults. No `version` field
-is needed. Unknown wrapper keys and invalid types are errors. Values are literal:
-the loader does not evaluate JavaScript, interpolate environment values, include remote files,
-or merge multiple files. Wrapper `null` values do not reset settings. Project-file
-keys use `snake_case`, matching native Codex configuration. Keys inside `codex`
-keep their native spelling; names and values are not converted.
-YAML anchors are supported; the parser retains its guard against excessive nested
+All settings are optional; `{}` uses the defaults. You do not need a `version`
+field. Unknown wrapper keys and invalid types are errors, and `null` does not reset
+a wrapper setting. Project-file keys use `snake_case`; keys inside `codex` keep
+their native spelling.
+
+Values are literal. The loader does not evaluate JavaScript, interpolate
+environment variables, include remote files, or merge multiple files. YAML
+anchors are supported, subject to the parser's guard against excessive nested
 alias expansion.
 
 With bundled Codex, OpenAI scans request Daybreak Blue when the model advertises
@@ -100,13 +96,38 @@ the schema in this checkout. For a copy at your project root with
 `./node_modules/@openai/codex-security/schemas/project-config.schema.json`.
 You can also omit the hint. The CLI validates the file using its bundled schema.
 
+### Configure validation
+
+Run [`cs validate`](../sdk/typescript/docs/validation.md) with `-c project.yaml`
+to reuse settings for findings, CVEs and packages. Put these settings in the
+top-level `validation` section.
+
+- [`validation.scope`](../sdk/typescript/docs/validation.md#limit-the-search)
+  sets the callers to investigate and the paths to skip during discovery.
+- [`validation.analyzers`](../sdk/typescript/docs/validation.md#run-only-the-stacks-analyzer)
+  selects the repository and stacks analyzers. First-party findings require
+  `repository`. Resolve `stacks.input` relative to the project file.
+- [`validation.evidence_sources`](../sdk/typescript/docs/validation.md#connect-evidence-sources)
+  selects MCP servers for dependency investigations.
+
+To migrate an existing file, rename the top-level `exploitability` key to
+`validation` and keep its contents. Investigations still accept the old key
+and print a deprecation warning on stderr. A file cannot contain both keys.
+
+Leave [`scan.validation`](validation-providers.md#choose-the-destination) in
+place. It configures providers for `scan --validate` and `validate --scan`.
+
 ## Standard scans and change reviews in the plugin
 
-Pass `projectConfigPath` to setup or a conversational scan. These modes accept
-only `scan.validation` and optional `scan.mode: standard`. Unsupported settings
-such as path exclusions fail before analysis. Inspection shows
-`setup.validationProvider`. Starting or saving setup records the selection.
-See [rejoining a scan](validation-providers.md#start-a-scan) for text-sharing grants.
+Select the project file explicitly in setup or when asking Codex to start a scan.
+The tool input is `projectConfigPath`. These modes accept only `scan.validation`
+and optional `scan.mode: standard`. Unsupported settings such as path exclusions
+fail before analysis.
+
+Setup shows the provider in `setup.validationProvider`. Saving setup or starting
+a scan records the selection. If you share local validation text and select a
+file again when [rejoining a scan](validation-providers.md#start-a-scan), it
+must confirm the same permission and destination.
 
 ## Desktop and conversational Deep Scans
 
@@ -136,9 +157,9 @@ spelling when the filename itself contains a backslash.
 Explicit project settings override per-user `[deep_scan]` settings, which override
 built-in defaults. The per-user file remains
 `$CODEX_HOME/codex-security/config.toml`, or the existing
-`CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH` selection. The project selection does not
-change that file or unrelated scans. No repository configuration is discovered or
-activated automatically.
+`CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH` selection. Selecting a project file does
+not change that per-user file or unrelated scans. The plugin does not discover or
+activate repository configuration automatically.
 
 Plugin scans support AWS Continuum after sealing. Explicitly select a project
 file with `scan.validation.provider: continuum` to enable it.
@@ -149,9 +170,9 @@ This integration supports `scan.mode: deep`, `scan.max_time_minutes`,
 with their names before model work starts. Use CLI/SDK configuration for those
 settings. If both minute and hour limits are present, they must agree.
 
-Saving native setup freezes the effective settings and their sources. Headless
-scans freeze them when first started. Reconnecting or resuming with the returned
-scan ID uses that snapshot even if the selected file or global defaults change.
+Saving setup records the effective settings and their sources. Headless scans
+record them when first started. Reconnecting or resuming with the returned scan
+ID uses that snapshot even if the selected file or global defaults change.
 The time limit bounds discovery; scans may stop sooner after novelty or review
 limits, and aggregation and reporting can continue afterward.
 
@@ -175,30 +196,81 @@ when `$CODEX_HOME` is unset.
 
 ## Settings
 
-| Field                          | Meaning                                                                              | Default                            |
-| ------------------------------ | ------------------------------------------------------------------------------------ | ---------------------------------- |
-| `auth`                         | Credential source: `auto`, `chatgpt`, or `api-key`; never a credential value         | `auto`                             |
-| `scan.mode`                    | `standard` or `deep`                                                                 | `standard`                         |
-| `scan.max_time_minutes`        | Advisory Standard investigation allowance; enforced Deep discovery limit, in minutes | Unset in Standard; 5760 in Deep    |
-| `scan.cyber_access_program`    | Experimental OpenAI program: `standard`, `daybreak_blue`, or `daybreak_red`          | Blue when bundled Codex offers it  |
-| `scan.scope`                   | Exactly one of `paths: [src]`, `diff: {base: HEAD}`, or `working_tree: {}`           | Whole repository                   |
-| `scan.exclude_paths`           | Literal repository-relative files or directories to exclude                          | Empty list                         |
-| `scan.knowledge_base`          | Context files or directories                                                         | Empty list                         |
-| `scan.instructions_file`       | Additional scan instructions                                                         | Unset                              |
-| `scan.validation_file`         | Custom validation instructions; incompatible with active deep mode                   | Built-in validation                |
-| `scan.validation.provider`     | Default for `validate --scan` and `scan --validate`                                  | None                               |
-| `scan.owner_suggestions`       | Generate an owner-suggestions report after a committed Git scan                      | `false`                            |
-| `scan.deep`                    | Deep discovery settings shown below                                                  | Existing deep defaults             |
-| `codex`                        | Native Codex settings and profiles                                                   | Existing isolated configuration    |
-| `limits.max_cost_usd_per_scan` | Estimated USD limit for one scan attempt                                             | No limit                           |
-| `policy.fail_on_severity`      | Exit threshold: `critical`, `high`, `medium`, or `low`                               | Report-only                        |
-| `output.directory`             | Artifact directory outside the scanned Git worktree                                  | Existing private artifact location |
+| Field                             | Meaning                                                                              | Default                            |
+| --------------------------------- | ------------------------------------------------------------------------------------ | ---------------------------------- |
+| `auth`                            | Credential source: `auto`, `chatgpt`, or `api-key`; never a credential value         | `auto`                             |
+| `scan.mode`                       | `standard` or `deep`                                                                 | `standard`                         |
+| `scan.inputs`                     | SARIF paths or `dependencies` for a local Standard scan                              | Empty list                         |
+| `scan.lead_workers`               | Maximum concurrent Leads reviewers, including the coordinator                        | `1` with inputs                    |
+| `scan.on_lead_resolution_failure` | Missing local source for a matched dependency. Use `warn` or `fail`.                 | `warn` with `dependencies`         |
+| `scan.max_time_minutes`           | Advisory Standard investigation allowance; enforced Deep discovery limit, in minutes | Unset in Standard; 5760 in Deep    |
+| `scan.cyber_access_program`       | Experimental OpenAI program: `standard`, `daybreak_blue`, or `daybreak_red`          | Blue when bundled Codex offers it  |
+| `scan.scope`                      | Exactly one of `paths: [src]`, `diff: {base: HEAD}`, or `working_tree: {}`           | Whole repository                   |
+| `scan.exclude_paths`              | Literal repository-relative files or directories to exclude                          | Empty list                         |
+| `scan.knowledge_base`             | Context files or directories                                                         | Empty list                         |
+| `scan.instructions_file`          | Additional scan instructions                                                         | Unset                              |
+| `scan.validation_file`            | Custom validation instructions; incompatible with active deep mode                   | Built-in validation                |
+| `scan.validation.provider`        | Default for `validate --scan` and `scan --validate`                                  | None                               |
+| `scan.owner_suggestions`          | Generate an owner-suggestions report after a committed Git scan                      | `false`                            |
+| `scan.deep`                       | Deep discovery settings shown below                                                  | Existing deep defaults             |
+| `validation`                      | [Scope, analyzers and evidence sources for validation](#configure-validation)        | Automatic analyzer selection       |
+| `codex`                           | Native Codex settings and profiles                                                   | Existing isolated configuration    |
+| `limits.max_cost_usd_per_scan`    | Estimated USD limit for one scan attempt                                             | No limit                           |
+| `policy.fail_on_severity`         | Exit threshold: `critical`, `high`, `medium`, or `low`                               | Report-only                        |
+| `output.directory`                | Artifact directory outside the scanned Git worktree                                  | Existing private artifact location |
 
 See [owner suggestions](../sdk/typescript/docs/cli.md#scan-options-and-output) for
 supported scan types, cost-limit behavior, and the saved report.
 
+To reuse [SARIF reports](../sdk/typescript/docs/lead-scans.md) or enable
+[dependency review](../sdk/typescript/docs/dependency-scans.md) in local
+Standard scans, set `scan.inputs` in a trusted project file. The `dependencies`
+entry corresponds to `--include-dependencies` on the command line. Codex
+checks [installed and locked versions](../sdk/typescript/docs/cli.md#match-dependency-advisories)
+against OSV. Setup counts toward the cost limit. The scanner never downloads
+or installs packages.
+
+```yaml
+scan:
+  inputs: [dependencies, ../results.sarif]
+  lead_workers: 2
+  on_lead_resolution_failure: fail
+```
+
+With only SARIF paths in `inputs`, the reviewer investigates those results
+without running general discovery or building a threat model. Including
+`dependencies` runs the [Leads team](../sdk/typescript/docs/cli.md#size-the-leads-team)
+alongside Standard. The default of `1` lets
+the coordinator review alerts alone. The example allows one more reviewer
+to work alongside it across all inputs. To override `lead_workers`, use
+`--dependency-workers` when dependency review is enabled or
+`--lead-workers` when passing `--leads` on the command line. Remove `inputs`,
+`lead_workers` and `on_lead_resolution_failure` to return to plain Standard.
+
+By default, `warn` skips unreadable lockfiles and matches without readable
+source. Choose `fail` to stop before Standard discovery in either case. Both
+policies stop on OSV archive failures or invalid SARIF. Omit this setting
+for SARIF-only scans.
+
+To look up a matched version in an external directory, pass
+[`--dependency-source`](../sdk/typescript/docs/cli.md#prepare-local-source)
+on the command line or set `dependencySources` in the SDK. Project files
+cannot grant access to these directories.
+
+Paths in `scan.inputs` resolve relative to the project file. Use
+`./dependencies` for a SARIF file literally named `dependencies`.
+On the command line, `--leads` always takes a file path relative to the
+current working directory or an absolute path.
+
+The two sources can be changed independently. With the example above,
+`--include-dependencies=false` keeps only `../results.sarif` and drops the
+dependency policy. Passing `--leads other.sarif` replaces the configured
+SARIF list and keeps dependency review enabled. To add dependency review
+to a SARIF-only project, pass `--include-dependencies`. Use
+`--dry-run --json` to inspect the selected inputs.
+
 Patching, PR creation, publication, post-scan prompt files, and machine-specific
-plugin or Python selection remain explicit CLI/SDK inputs.
+plugin selection remain explicit CLI/SDK inputs.
 
 ### Validation provider settings
 
@@ -221,10 +293,15 @@ validation. Bare `--validate` uses Codex if `scan.validation` is absent.
 | `wait_minutes`             | Shared polling deadline; positive, at most 240 minutes | 45                                                |
 | `console_base_url`         | Continuum console root used to construct issue links   | `https://REGION.console.aws.amazon.com/continuum` |
 
-Issue links use the AWS issue ARN's Region. With `include_local_validation`
-(SDK `includeLocalValidation`), AWS stores `validation.method` and
-`validation.summary` verbatim, including secrets. [Review the full export](validation-providers.md#review-a-saved-scan-before-sending)
-first. Changing this option can create a new AWS finding. Private host state
+Issue links use the Region from the AWS issue ARN. By default, local validation
+text stays on the host. Set `include_local_validation: true` (SDK
+`includeLocalValidation` on `ContinuumValidationProvider`) to append
+`validation.method` and `validation.summary` to each finding's description.
+AWS stores the text verbatim, including any secrets.
+[Review the full export](validation-providers.md#review-a-saved-scan-before-sending)
+before sending it.
+
+Changing this setting can create a new AWS finding. Private host state
 retains submitted text until acknowledgment. Codex rejects descriptions over
 [65,536 characters](https://docs.aws.amazon.com/continuum/latest/APIReference/API_FindingVulnerability.html)
 or documents over [256 KiB](https://docs.aws.amazon.com/continuum/latest/APIReference/API_CreateCodeFinding.html)
@@ -246,6 +323,9 @@ The resolver maps file keys to the existing SDK options:
 | `scan.scope.diff`                         | `target: DiffTarget.refs(...)`        | `--diff`, `--head`                                   |
 | `scan.scope.working_tree`                 | `target: DiffTarget.workingTree(...)` | `--working-tree`, `--base`                           |
 | `scan.exclude_paths`                      | `excludePaths`                        | `--exclude-path`                                     |
+| `scan.inputs`                             | `leadSources`                         | `--include-dependencies`, `--leads`                  |
+| `scan.lead_workers`                       | `leadWorkers`                         | `--dependency-workers`, `--lead-workers`             |
+| `scan.on_lead_resolution_failure`         | `onLeadResolutionFailure`             | `--on-lead-resolution-failure`                       |
 | `scan.knowledge_base`                     | `knowledgeBasePaths`                  | `--knowledge-base`                                   |
 | `scan.instructions_file`                  | `scanPromptFile`                      | `--scan-prompt-file`                                 |
 | `scan.validation_file`                    | `validationPromptFile`                | `--validation-prompt-file`                           |
@@ -295,16 +375,20 @@ const input = {
 const { config, options } = resolveProjectConfig(input, process.cwd());
 ```
 
-Both return constructor `config`, scan `options`, and an immutable `sources` map;
-the file loader also returns
-`projectConfig` path and source metadata. The optional directory argument defaults
-to the current directory. It locates a selected file or anchors an in-memory
-object's context, prompt, and output paths. Files anchor those paths to their own
-directory. On POSIX, `link/../scan.yaml` selects the file in the parent of
-the directory that `link` points to. Neither helper reads prompt contents or
-prepares a runtime.
-Resolved context, prompt, and output paths have the SDK's `AbsolutePath` type;
-scope paths remain relative to the selected repository.
+Both helpers return constructor `config`, scan `options`, and an immutable
+`sources` map. `loadProjectConfig()` also returns the selected path and setting
+sources in `projectConfig.path` and `projectConfig.sources`.
+
+The optional directory argument defaults to the current directory.
+`loadProjectConfig()` uses it to locate the file, then resolves context, prompt,
+and output paths from the file's directory. On POSIX, `link/../scan.yaml`
+selects the file in the parent of the directory that `link` points to.
+`resolveProjectConfig()` resolves paths in the supplied object from the
+directory argument.
+
+Neither helper reads prompt contents or starts a runtime. Resolved context,
+prompt, and output paths use the SDK's `AbsolutePath` type; scope paths remain
+relative to the selected repository.
 
 Use `security.preflight(repository, options)` for the same local checks as CLI
 `--dry-run`, including active-mode compatibility and remaining legacy deep
@@ -314,14 +398,14 @@ defaults. To override a resolved value or attach a callback, pass
 SDK callers can use inline `scanPrompt`, `validationPrompt`, and `postScanPrompt`,
 or the corresponding `*PromptFile` options. Inline text wins without reading the
 matching file. Direct SDK file paths resolve from the current directory and use
-the CLI's existing file protections. Post-scan instructions remain explicit
+the CLI's file protections. Post-scan instructions remain explicit
 SDK/CLI options and are not part of project files.
 
 `failureSeverity` records the policy in the scan recipe. The SDK does not throw or
 set process status when the threshold is met; call `hasFindingsAtOrAbove()` and
 choose the caller's response. The method uses the same ordering as the CLI and
-does not filter findings. The CLI/file contract keeps its four reportable levels;
-existing SDK calls also accept `informational`. An unknown threshold throws,
+does not filter findings. The CLI and project file accept four reportable levels;
+SDK calls also accept `informational`. An unknown threshold throws,
 including when the result has no findings.
 
 ## Overrides and paths
@@ -364,9 +448,10 @@ There is no general CLI reset for configured context, policy, cost limit, or sco
 Edit the file, select another file, or omit `-c` and unset
 `CODEX_SECURITY_PROJECT_CONFIG`. An empty context list is valid.
 
-Native objects merge using the existing configuration code. Duplicate native CLI
-assignments remain errors; overriding a file value is valid. Selected native
-profiles can still override root model/effort values, including convenience flags.
+Native Codex objects merge according to Codex configuration rules. Repeating a
+native assignment on the CLI is an error, but overriding a value from the project
+file is valid. A selected native profile can override root model and effort
+values, including values supplied by convenience flags.
 `--provider openai` explicitly selects OpenAI. Omit `--provider` to keep the
 configured provider. When project or CLI settings select an external provider,
 supply a model. Providers selected only in a native Codex profile file can
@@ -388,20 +473,20 @@ limits:
   max_cost_usd_per_scan: 10
 ```
 
-These deep settings show the existing defaults, shared with the Python plugin.
-The cost limit is illustrative. Legacy user `[deep_scan]` TOML remains supported,
-including `workers = "auto"`. File and CLI values override individual settings.
-All six effective values are resolved before runtime preparation and saved in new
-recipes.
-If a runtime aliases the ambient TOML file, only explicit overrides are written
-back; unrelated sections and inherited defaults remain untouched. Isolated runtime
-files still receive a complete snapshot.
+The deep settings above are the defaults shared with the plugin. The $10
+cost limit is an example. Legacy per-user `[deep_scan]` TOML is still supported,
+including `workers = "auto"`. Project-file and CLI values override individual
+settings. The SDK resolves all six effective values before preparing the runtime
+and saves them in new scan recipes. If the runtime shares the user's TOML file,
+only explicit overrides are written back. Isolated runtime files receive a
+complete snapshot.
 
-A valid deep block can stay inactive in standard mode. Explicit deep CLI options
-still require deep mode. Deep diff scans and custom validation remain unsupported.
-Counts retain their existing bounds; zero subagents is valid, and discovery time
-cannot exceed 96 hours. `stop_after_no_new` counts consecutive discovery runs
-without new findings and resets when new findings appear.
+A valid `scan.deep` block is inactive in standard mode. Deep CLI options require
+deep mode. Diff scans and custom validation prompts (`scan.validation_file`)
+require standard mode. Worker and run counts must be within their allowed
+ranges. Zero subagents is valid, and discovery time cannot exceed 96 hours.
+`stop_after_no_new` counts consecutive discovery runs without new findings and
+resets when new findings appear.
 `max_discovery_runs` includes failures. On resume, runs interrupted by
 coordinator shutdown no longer count toward the limit.
 
@@ -415,11 +500,12 @@ Explicit CLI values override project values across units; project values overrid
 legacy TOML. Only the winning source's duration is used: conflicting minute/hour
 aliases there are errors, while equivalent durations are accepted.
 
-`max_cost_usd_per_scan` has the same meaning as `--max-cost`: an estimated limit for one
-scan attempt. In-flight work may exceed it. It is not a total budget for a batch or
-follow-up actions. There is no built-in cost limit. `fail_on_severity` changes the exit status without filtering the
-retained findings. A bounded scan cannot run `--patch` or `--validate`. Select a
-finding from the saved scan to patch or validate separately.
+`max_cost_usd_per_scan` works like `--max-cost`: it limits the estimated cost of
+one scan attempt, though work already in progress may exceed it. It does not cover
+a whole batch or follow-up actions, and there is no default cost limit. A scan
+with a cost limit cannot also run `--patch` or `--validate`; patch or validate
+selected findings separately from the saved scan. `fail_on_severity` changes the
+exit status without filtering saved findings.
 
 ## Batch and component scans
 
@@ -457,13 +543,11 @@ that the selected scan configuration still matches the campaign.
 
 ## Dry run and editor support
 
-`info [-c FILE] --json` reports resolved settings and their sources without a scan
-target, prompt-file reads, credentials checks, or runtime initialization. With no
-file, it shows defaults. Active deep mode also resolves legacy TOML. It reports
-effective model details and native key sources without dumping raw native values.
-It applies the same provider and model requirements as `scan`.
-This is configuration inspection, not a filesystem, target, or model-availability
-check.
+`info [-c FILE] --json` reports resolved settings, effective model details, and
+setting sources without a scan target. It reads the selected project file and
+shows defaults when no file is selected. In deep mode it also resolves legacy
+TOML. It checks the same provider and model requirements as `scan` without
+reading prompt files, checking credentials, or starting the runtime.
 
 `scan ... --dry-run --json` checks local inputs without starting Codex, verifying
 credentials, or establishing model availability. Removing `--dry-run` starts a
@@ -512,30 +596,26 @@ separate contracts.
 
 ### Deep Scan sandbox qualification
 
-The CLI dry run and SDK `preflight()` are configuration checks, not sandbox
-qualification. They do not start a Deep Scan worker or execute a command under
-its generated permissions, so they cannot establish that the worker enforces
-filesystem, credential-store, or network restrictions. The documented CLI and
-SDK preflight surfaces do not export that generated policy or run a synthetic
-command under it. Do not use either preflight result as evidence of worker
-isolation. See the [security policy](../SECURITY.md) for the limits of read-only
-worker execution and inherited tools.
+Neither a CLI dry run nor SDK `preflight()` verifies the Deep Scan worker's
+sandbox. These checks do not start a worker, export its generated policy, or run
+a command under that policy. They cannot establish filesystem, credential-store,
+or network isolation. See the [security policy](../SECURITY.md) for the limits of
+read-only worker execution and inherited tools.
 
 ## Saved reruns
 
 New recipes retain resolved native configuration, scope, auth choice, finding
-policy, cost limit, context paths, and all active deep settings. Reruns do not load
-the project file again. Complete saved deep settings do not use the current legacy
-file; older partial recipes continue using applicable defaults for missing values.
+policy, cost limit, context paths, and all active deep settings. A rerun uses
+that saved configuration instead of loading the project file again. Complete
+saved deep settings do not use the current legacy file; older partial recipes
+still use applicable defaults for missing values.
 
-Recipes do not snapshot source or context contents. Reruns use the current checkout
-and current context files. Reruns require replacement scan instructions when the
-original scan used them: a new recipe records that requirement, and `scans rerun`
-refuses to omit them silently.
-Use `scans rerun [SCAN_ID] --scan-prompt-file FILE` to supply them again. A required
-replacement must not be empty. The file resolves from the invocation directory.
-Custom validation keeps its existing `scans rerun --validation-prompt-file FILE`
-requirement.
+A rerun reads the current checkout and context files. When you supply custom
+scan instructions, new recipes record that a rerun needs them again. Supply
+a nonempty replacement with `scans rerun [SCAN_ID] --scan-prompt-file FILE`.
+The path resolves from the invocation directory. If the original scan used a
+custom validation prompt, supply it again with
+`scans rerun --validation-prompt-file FILE`.
 
 `scans resume SCAN_ID` and eligible `bulk-scan --recover` attempts continue the
 original session with its saved instructions, authentication choice, and deep
