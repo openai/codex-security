@@ -63,7 +63,7 @@ from workbench_db import database_path, require_scan
 from workbench_scan_usage import collect_scan_usage
 with sqlite3.connect(database_path()) as db:
     db.row_factory = sqlite3.Row
-    usage = collect_scan_usage(db, require_scan(db,sys.argv[2]), thread_id="owner", validation_thread_id="validation", completed_at=sys.argv[3])
+    usage = collect_scan_usage(db, require_scan(db,sys.argv[2]), thread_id="owner", additional_thread_ids=["validation"], completed_at=sys.argv[3])
     if "observedAt" in usage:
         usage["observedAt"] = sys.argv[3]
     print(json.dumps(usage))

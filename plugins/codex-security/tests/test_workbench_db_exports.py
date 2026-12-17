@@ -78,6 +78,39 @@ def export_csv(state_dir, scan_id):
         return list(csv.DictReader(stream))
 
 
+@pytest.mark.cross_platform
+def test_lead_citations_survive_publication_and_search(tmp_path):
+    state, target, scan_id, directory = empty_target_scan(tmp_path)
+    documents = write_completed_contract(directory, scan_id, target)
+    finding = documents["findings"]["findings"][0]
+    primary = {"report": "report.sarif", "run": 0, "result": 3, "ruleId": "CVE-2099-1234"}
+    supporting = {**primary, "result": 5, "ruleId": "CVE-2099-5678"}
+    finding["summary"] = "The reviewer also mentioned CVE-2099-12345."
+    finding["provenance"].update(
+        lead=primary, corroboratingLeads=[{**supporting, "severity": {"level": "low"}}]
+    )
+    (directory / "findings.json").write_text(json.dumps(documents["findings"]))
+    scan_command(state, "complete-scan", scan_id)
+
+    report = (directory / "report.md").read_text(encoding="utf-8")
+    (saved,) = json.loads((directory / "findings.json").read_text(encoding="utf-8"))["findings"]
+    assert saved["summary"] == finding["summary"]
+    assert saved["provenance"] == finding["provenance"]
+    (row,) = export_csv(state, scan_id)
+    sarif = json.loads((directory / "exports/results.sarif").read_text(encoding="utf-8"))
+    (result,) = sarif["runs"][0]["results"]
+    assert result["properties"]["leads"] == [primary, supporting]
+    for citation in (primary, supporting):
+        rule = citation["ruleId"]
+        assert rule in report.split()
+        assert rule in row["summary"].replace(",", "").split()
+        assert rule in result["message"]["text"].replace(",", "").split()
+        scoped = call_scan(state, scan_id, "list-findings", "--query", rule.lower())
+        assert scoped["findingsPage"]["total"] == 1
+        (match,) = call_workbench(state, "list-global-findings", "--query", rule)["findings"]
+        assert match["scanId"] == scan_id
+
+
 def test_export_counts_deferred_items_from_separate_coverage(tmp_path: Path, workbench_api) -> None:
     state, target, scan_id, directory = empty_target_scan(tmp_path)
     documents = write_completed_contract(directory, scan_id, target)
