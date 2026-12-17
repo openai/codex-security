@@ -1,3 +1,4 @@
+import { posix } from "node:path";
 import { z } from "zod";
 import { contractHelper } from "./bundled-plugin.js";
 import { shellEnvironmentReference } from "./codex-prompt.js";
@@ -52,22 +53,10 @@ const submittedFinding = reference.extend({
 });
 const submission = z.strictObject({ findings: z.array(submittedFinding) });
 
-function citation(
-  reports: Map<string, LeadReport>,
-  { report, run, result, ruleId }: z.infer<typeof reference>,
-) {
-  const input = reports.get(report);
-  const alert = input?.runs[run]?.[result];
-  if (!input || !alert || alert.ruleId !== ruleId)
-    throw new Error(
-      `Check the staged report name, zero-based result and original rule ID for ${report} runs[${run}].results[${result}].`,
-    );
-  return {
-    report,
-    run,
-    ...alert,
-    ...("sha256" in input && { sha256: input.sha256 }),
-  };
+interface DependencyCitation {
+  step: z.infer<typeof reference>;
+  copies: DependencyAlert["copies"];
+  implementations: { version: string; path: string }[];
 }
 
 function bindLead(
@@ -80,20 +69,41 @@ function bindLead(
   }: z.infer<typeof submittedFinding>,
   index: number,
 ) {
-  const steps = [first, ...chain].map((ref) => citation(reports, ref));
-  const distinct = new Set(
-    steps.map(({ report, run, result }) =>
-      JSON.stringify([report, run, result]),
-    ),
-  );
-  if (distinct.size !== steps.length)
-    throw new Error("Cite each result only once in a chain.");
+  const dependencies: DependencyCitation[] = [];
+  const distinct = new Set<string>();
+  function citation(ref: z.infer<typeof reference>) {
+    const { report, run, result, ruleId } = ref;
+    const key = JSON.stringify([report, run, result]);
+    if (distinct.has(key))
+      throw new Error("Cite each result only once in a chain.");
+    distinct.add(key);
+    const input = reports.get(report);
+    const alert = input?.runs[run]?.[result];
+    if (!input || !alert || alert.ruleId !== ruleId)
+      throw new Error(
+        `Check the staged report name, zero-based result and original rule ID for ${report} runs[${run}].results[${result}].`,
+      );
+    const step = {
+      report,
+      run,
+      ...alert,
+      ...("sha256" in input && { sha256: input.sha256 }),
+    };
+    if ("copies" in input) {
+      const copies = input.copies[result];
+      if (!copies?.length)
+        throw new Error("The dependency result has no matched releases.");
+      dependencies.push({ step, copies, implementations: [] });
+    }
+    return step;
+  }
+
+  const lead = citation(first);
+  const steps = [lead, ...chain.map(citation)];
   if (chain.length && !chainDescription?.trim())
     throw new Error(
       "In chainDescription, explain how each step enables the next and what the attacker gains.",
     );
-  if (!Array.isArray(finding.codeEvidence) || !finding.codeEvidence.length)
-    throw new Error("Cite the affected code in finding.codeEvidence.");
   const disposition = asRecord(finding.validation)?.["disposition"];
   if (disposition != null && disposition !== "reportable")
     throw new Error(
@@ -115,12 +125,14 @@ function bindLead(
         `${report} runs[${run}].results[${result}]`,
       );
   return {
-    ...finding,
-    identity: semanticIdentity.parse(finding.identity),
-    summary,
-    provenance: { source: "local_plugin", lead: steps[0]! },
+    finding: {
+      ...finding,
+      summary,
+      provenance: { source: "local_plugin", lead },
+    },
     chainDescription: chainDescription?.trim(),
     steps,
+    dependencies,
   };
 }
 
@@ -136,50 +148,43 @@ interface Review {
   standalone?: boolean;
 }
 
+// The draft permits a leading "./" on either kind of citation.
+const sourcePath = ({ path }: { path: string }) => posix.normalize(path);
+
 // Check the two ends of a dependency claim against the checkout. Whether
 // the caller actually triggers the bug is still the reviewer's judgment.
 async function dependencyEvidence(
   review: Review,
-  finding: DraftFinding,
-  releases: DependencyAlert["copies"][],
+  sites: DraftFinding["locations"],
+  evidence: NonNullable<DraftFinding["codeEvidence"]>,
+  dependencies: DependencyCitation[],
 ) {
   const { includePaths, signal } = review;
   const { ownsSource, readSource } = await import("./dependency-tools.js");
-  const evidence = finding.codeEvidence!;
-  const evidencePaths = new Set(evidence.map((row) => row.path));
-  const locations = new Set(finding.locations.map((row) => row.path));
-  const implementations = releases.map(
-    (): { version: string; path: string }[] => [],
-  );
+  const evidencePaths = new Set(evidence.map(sourcePath));
+  const locations = new Set(sites.map(sourcePath));
   let caller = false;
-  const files = Map.groupBy(
-    [...finding.locations, ...evidence],
-    (row) => row.path,
-  );
-  for (const [path, ranges] of files) {
+  const byPath = Map.groupBy([...sites, ...evidence], sourcePath);
+  for (const [path, ranges] of byPath) {
     signal.throwIfAborted();
     const file = await readSource(review, path);
     if (!file)
       throw new Error(`Check the dependency finding's source path: ${path}.`);
-    const lines =
-      file.text.split(/\r\n?|\n/u).length - Number(/[\r\n]$/u.test(file.text));
-    if (ranges.some((row) => (row.endLine ?? row.startLine) > lines))
+    const lines = file.text.split(/\r\n?|\n/u);
+    if (lines.at(-1) === "") lines.pop();
+    if (ranges.some((row) => (row.endLine ?? row.startLine) > lines.length))
       throw new Error(
-        `Check the cited lines in ${path}. The file has ${lines} lines.`,
+        `Check the cited lines in ${path}. The file has ${lines.length} lines.`,
       );
     // Locations alone cannot substantiate either end of a claim.
     if (!evidencePaths.has(path)) continue;
     let owned = false;
-    for (const [index, copies] of releases.entries()) {
+    for (const { copies, implementations } of dependencies) {
       for (const copy of copies) {
-        if (await ownsSource(copy, file)) {
-          implementations[index]!.push({
-            version: copy.version,
-            path: file.path,
-          });
-          owned = true;
-          break;
-        }
+        if (!(await ownsSource(copy, file))) continue;
+        implementations.push({ version: copy.version, path: file.path });
+        owned = true;
+        break;
       }
     }
     if (owned) continue;
@@ -192,14 +197,15 @@ async function dependencyEvidence(
     )
       caller = true;
   }
-  if (implementations.some((files) => !files.length) || !caller)
+  if (!caller || dependencies.some((dep) => !dep.implementations.length))
     throw new Error(
       "Include the in-scope application caller in locations and codeEvidence, and cite the matched implementation in codeEvidence.",
     );
-  return implementations.map((files) => ({
-    implementations: files,
-    versions: [...new Set(files.map((file) => file.version))].sort(),
-  }));
+  for (const { step, implementations: files } of dependencies)
+    Object.assign(step, {
+      implementations: files,
+      versions: [...new Set(files.map((file) => file.version))].sort(),
+    });
 }
 
 async function validateSubmission(review: Review, args: unknown) {
@@ -207,34 +213,24 @@ async function validateSubmission(review: Review, args: unknown) {
     .parse(args)
     .findings.map((row, index) => bindLead(review.reports, row, index));
   const helper = await contractHelper();
-  const parsed = helper.parseCurrentFindings(
-    rows.map(({ steps, chainDescription, ...row }) => row),
-  );
-  const checked: DraftFinding[] = [];
-  const external = ({ path }: { path: string }) => isExternalSource(path);
-  for (const [index, row] of parsed.entries()) {
-    const { steps, chainDescription, identity } = rows[index]!;
-    const finding = { ...row, identity };
-    const dependencies = steps.flatMap((step) => {
-      const report = review.reports.get(step.report)!;
-      return "copies" in report
-        ? [{ step, copies: report.copies[step.result]! }]
-        : [];
-    });
+  const checked = helper
+    .parseCurrentFindings(rows.map(({ finding }) => finding))
+    .map((row) => ({ ...row, identity: semanticIdentity.parse(row.identity) }));
+  const external = (site: { path: string }) =>
+    isExternalSource(sourcePath(site));
+  for (const [index, finding] of checked.entries()) {
+    const { steps, dependencies, chainDescription } = rows[index]!;
+    const { locations, codeEvidence } = finding;
+    if (!codeEvidence?.length)
+      throw new Error("Cite the affected code in finding.codeEvidence.");
     if (review.dependencySources?.length) {
-      if (finding.locations.some(external))
+      if (locations.some(external))
         throw new Error("Keep application locations inside the repository.");
-      if (!dependencies.length && finding.codeEvidence?.some(external))
+      if (!dependencies.length && codeEvidence.some(external))
         throw new Error("External evidence requires a matched dependency.");
     }
-    if (dependencies.length) {
-      const evidence = await dependencyEvidence(
-        review,
-        finding,
-        dependencies.map((dep) => dep.copies),
-      );
-      dependencies.forEach(({ step }, i) => Object.assign(step, evidence[i]));
-    }
+    if (dependencies.length)
+      await dependencyEvidence(review, locations, codeEvidence, dependencies);
     const [lead, ...chain] = steps;
     if (chain.length) {
       // Only verified citations establish CVE links. Free text can mention unrelated IDs.
@@ -248,8 +244,7 @@ async function validateSubmission(review: Review, args: unknown) {
         cveIds: [...new Set(cves)],
         chainDescription,
       };
-    } else finding.provenance["lead"] = lead!;
-    checked.push(finding);
+    } else finding.provenance["lead"] = lead;
   }
   return checked;
 }

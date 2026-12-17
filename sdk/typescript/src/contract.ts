@@ -73,15 +73,12 @@ export function contractError(error: unknown) {
   });
 }
 
-export async function digestScanFiles(
-  scanDirectory: string,
-  paths: readonly string[],
-  expected: ReadonlyMap<string, string>,
-): Promise<{ path: string; sha256: string; bytes: number }[]> {
-  return translateContractError(undefined, (helper) =>
-    helper.digestSealedScanFiles(scanDirectory, paths, expected),
+export const digestScanFiles: ContractHelpers["digestSealedScanFiles"] = (
+  ...args
+) =>
+  translateContractError(undefined, (helper) =>
+    helper.digestSealedScanFiles(...args),
   );
-}
 
 export async function snapshotHostedSources(
   scanDirectory: string,
@@ -143,16 +140,15 @@ export async function requireScanFile(
   );
 }
 
-export async function readScanFile(
-  scanDirectory: string,
-  relativePath: string,
-  context: string,
-  signal?: AbortSignal,
-): Promise<Buffer> {
-  return translateContractError(signal, (helper) =>
-    helper.readSealedScanFile(scanDirectory, relativePath, context, signal),
+export const readScanFile: ContractHelpers["readSealedScanFile"] = (
+  directory,
+  path,
+  context,
+  signal,
+) =>
+  translateContractError(signal, (helper) =>
+    helper.readSealedScanFile(directory, path, context, signal),
   );
-}
 
 export function safeScopePath(value: string): string {
   try {

@@ -32,7 +32,7 @@ export async function recordCodexSecurityCandidateValidations(
     if (!pending.delete(candidateId))
       throw new Error(`Validation repeats candidate ${candidateId}.`);
     row.validation = validation;
-    if (!isAttackPathEligible(row)) delete row.attack_path;
+    if (!isAttackPathEligible(validation.disposition)) delete row.attack_path;
   }
   if (pending.size)
     throw new Error(
@@ -41,12 +41,8 @@ export async function recordCodexSecurityCandidateValidations(
   return replaceCandidateLedger(context, "candidate_validations", candidates);
 }
 
-const attackPathDefinitions =
-  artifactSchemaDocuments["tools/candidate-attack-paths"].$defs;
-export const candidateAttackPathsInputSchema = attackPathDefinitions.input;
-type CandidateAttackPathRecord = z.infer<
-  typeof attackPathDefinitions.attackPath
->;
+export const candidateAttackPathsInputSchema =
+  artifactSchemaDocuments["tools/candidate-attack-paths"].$defs.input;
 
 /** Add attack-path judgments to eligible canonical Deep candidate rows. */
 export async function recordCodexSecurityCandidateAttackPaths(
@@ -59,57 +55,52 @@ export async function recordCodexSecurityCandidateAttackPaths(
     );
   }
 
-  const updates = new Map<string, CandidateAttackPathRecord>();
-  for (const { candidateId, attackPath } of input.attackPaths) {
-    if (updates.has(candidateId)) {
-      throw new Error(
-        `Candidate attack-path update repeats candidate ${candidateId}.`,
-      );
-    }
-    updates.set(candidateId, attackPath);
-  }
-
   const candidates = await readCandidateLedger(context, "Candidate ledger");
-
-  for (const [candidateId, attackPath] of updates) {
+  const seen = new Set<string>();
+  for (const { candidateId, attackPath } of input.attackPaths) {
     const candidate = candidates.get(candidateId);
     if (!candidate) {
       throw new Error(
         `Candidate attack-path update refers to unknown candidate ${candidateId}.`,
       );
     }
-    if (!isAttackPathEligible(candidate)) {
+    if (!isAttackPathEligible(asRecord(candidate.validation)?.disposition))
       throw new Error(
         `Candidate ${candidateId} must have a reportable or deferred validation before attack-path analysis.`,
       );
-    }
-    if (attackPath) candidate.attack_path = attackPath;
+    if (seen.has(candidateId))
+      throw new Error(
+        `Candidate attack-path update repeats candidate ${candidateId}.`,
+      );
+    seen.add(candidateId);
+    candidate.attack_path = attackPath;
   }
 
-  const missing = [...candidates.values()]
-    .filter(isAttackPathEligible)
-    .map((candidate) => candidate.candidate_id)
-    .filter((candidateId) => !updates.has(candidateId));
-  if (missing.length > 0) {
+  const missing = [];
+  for (const [id, row] of candidates)
+    if (
+      !seen.has(id) &&
+      isAttackPathEligible(asRecord(row.validation)?.disposition)
+    )
+      missing.push(id);
+  if (missing.length)
     throw new Error(
       `Attack-path analysis must include every reportable or deferred candidate; missing ${missing.join(", ")}.`,
     );
-  }
 
   return replaceCandidateLedger(
     context,
     "candidate_attack_paths",
     candidates,
-    updates.size,
+    seen.size,
   );
 }
 
-function isAttackPathEligible(candidate: Record<string, unknown>): boolean {
-  const disposition = asRecord(candidate.validation)?.disposition;
+function isAttackPathEligible(disposition: unknown) {
   return disposition === "reportable" || disposition === "deferred";
 }
 
-const components = [
+export const candidateLedgerPath = [
   "artifacts",
   "02_discovery",
   "candidate_ledger.jsonl",
@@ -118,22 +109,20 @@ const rowSchema =
   artifactSchemaDocuments["definitions/discovery-candidate"].$defs
     .discoveryCandidate;
 
-async function readCandidateLedger(
+export async function readCandidateLedger(
   context: ArtifactContext,
-  duplicateLabel: string,
+  label: string,
 ) {
   const rows = await readArtifactJsonl(
     context,
-    components,
-    ledgerLabel,
+    candidateLedgerPath,
+    label,
     rowSchema,
   );
   const candidates = new Map<string, (typeof rows)[number]>();
   for (const row of rows) {
     if (candidates.has(row.candidate_id))
-      throw new Error(
-        `${duplicateLabel} repeats candidate ${row.candidate_id}.`,
-      );
+      throw new Error(`${label} repeats candidate ${row.candidate_id}.`);
     candidates.set(row.candidate_id, row);
   }
   return candidates;
@@ -151,7 +140,7 @@ async function replaceCandidateLedger<
 ) {
   const destination = await artifactDestination(
     context,
-    components,
+    candidateLedgerPath,
     ledgerLabel,
   );
   await replaceArtifactJsonl(destination, [...rows.values()]);

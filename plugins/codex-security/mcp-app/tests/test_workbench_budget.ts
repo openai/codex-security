@@ -73,7 +73,8 @@ test("budget recovery requires a running Deep scan, excess cost, and finished di
     budgetDraft({ ...scan, ...fields }, { ...run, ...discovery }, cost);
   assert.throws(() => prepare({ mode: "standard" }), /running CLI Deep Scan/);
   assert.throws(() => prepare({ status: "complete" }), /running CLI Deep Scan/);
-  assert.throws(() => prepare({}, {}, { estimatedUsd: 1 }), /not exceeded/);
+  for (const estimatedUsd of [1, Number.NaN, Number.POSITIVE_INFINITY])
+    assert.throws(() => prepare({}, {}, { estimatedUsd }), /not exceeded/);
   for (const incomplete of [
     { status: "running" },
     { terminal_reason: "failed" },
@@ -83,6 +84,14 @@ test("budget recovery requires a running Deep scan, excess cost, and finished di
       () => prepare({}, incomplete),
       /successfully completed Deep Scan discovery/,
     );
+  assert.throws(
+    () => prepare({}, { terminal_reason: Buffer.from("capped") }),
+    /successfully completed Deep Scan discovery/,
+  );
+  assert.throws(
+    () => prepare({ recipe_json: '{"private":"secret"' }),
+    /^Error: The saved scan recipe is not valid JSON\.$/,
+  );
   assert.throws(() => prepare(), /ledger is missing/);
 });
 

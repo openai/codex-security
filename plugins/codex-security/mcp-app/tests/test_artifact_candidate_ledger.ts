@@ -168,7 +168,7 @@ test("revalidation retires a deferred attack path only when the candidate become
   await writeAttackPaths(context, {
     attackPaths: [{ candidateId: "a", attackPath: deferred }],
   });
-  for (const disposition of ["reportable", "suppressed"]) {
+  for (const disposition of ["reportable", "deferred", "suppressed"]) {
     const updated = { ...validation, disposition };
     await writeValidations(context, {
       validations: [{ candidateId: "a", validation: updated }],
@@ -177,7 +177,7 @@ test("revalidation retires a deferred attack path only when the candidate become
       {
         ...eligible,
         validation: updated,
-        ...(disposition === "reportable" && { attack_path: deferred }),
+        ...(disposition !== "suppressed" && { attack_path: deferred }),
       },
     ]);
   }
@@ -286,6 +286,7 @@ test("corrupt ledger input prevents replacement", async () => {
     [jsonLines([eligible]) + "{bad\n", /row 2 is not valid JSON/],
   ] as const) {
     await writeFile(ledger, input);
+    await assert.rejects(listCodexSecurityCandidates({}, context), expected);
     await assert.rejects(
       writeValidations(context, {
         validations: [{ candidateId: "a", validation }],
