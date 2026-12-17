@@ -40,14 +40,18 @@ function duplicateKey({
 
 // Give even a single site the same ID it would get alongside siblings. A
 // positional suffix can transfer an earlier dismissal to the surviving site.
+function siteIdentity(finding: DraftFinding) {
+  return {
+    ...finding.identity,
+    instance: "site-" + hash("sha256", duplicateKey(finding)).slice(0, 24),
+  };
+}
+
 function identifySite(finding: DraftFinding): DraftFinding {
   const { identity, provenance } = finding;
   return {
     ...finding,
-    identity: {
-      ...identity,
-      instance: "site-" + hash("sha256", duplicateKey(finding)).slice(0, 24),
-    },
+    identity: siteIdentity(finding),
     provenance: {
       ...provenance,
       preservedIdentity: identity,
@@ -56,13 +60,8 @@ function identifySite(finding: DraftFinding): DraftFinding {
   };
 }
 
-function assessment({
-  provenance,
-  severity,
-  locations,
-  codeEvidence,
-  summary,
-}: DraftFinding) {
+function assessment(finding: DraftFinding) {
+  const { provenance, severity, locations, codeEvidence, summary } = finding;
   const lead = asRecord(provenance["lead"]);
   if (lead)
     return {
@@ -71,6 +70,16 @@ function assessment({
       locations,
       codeEvidence,
       summary,
+      ...(Array.isArray(lead["chain"]) && {
+        affectedControl: {
+          ruleId: finding.ruleId,
+          identity: siteIdentity(finding),
+        },
+        attackPath: finding.attackPath,
+        validation: finding.validation,
+        remediation: finding.remediation,
+        remediationTests: finding.remediationTests,
+      }),
     };
 }
 
