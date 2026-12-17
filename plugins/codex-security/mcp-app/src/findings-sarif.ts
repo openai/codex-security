@@ -1,6 +1,5 @@
 import { canonicalManifestBytes, isDecimalField } from "./contract-json.js";
 import {
-  hasRequiredFindingText,
   normalizedScanRelativePath,
   explicitCandidateId,
   primaryLocation,
@@ -10,6 +9,7 @@ import type { loadSealedContract } from "./sealed-contract.js";
 import { compareCodePoints } from "./helpers/json.js";
 import { sarifSourceHashes } from "./sarif-source.js";
 import { asRecord, isRecord } from "./record.js";
+import { evidenceRows, snippets } from "./finding-evidence.js";
 import { findingSummary, sarifLeads } from "./lead-citations.js";
 
 const severityDefaults: Record<
@@ -100,32 +100,18 @@ function message(finding: Finding) {
   return { text: parts.join("\n\n") };
 }
 
-function* codeEvidence(section: Record<string, unknown>) {
-  for (const rows of [section["codeEvidence"], section["code_evidence"]]) {
-    if (Array.isArray(rows))
-      for (const row of rows) if (isRecord(row)) yield row;
-  }
-}
-
-function* evidenceRows(finding: Finding) {
+function* locationEvidence(finding: Finding) {
   // Canonical evidence wins over a historical entry with the same ID.
   // Historical entries can supply coordinates even without a snippet.
   const seen = new Set<string>();
-  for (const row of codeEvidence(finding)) {
+  for (const row of evidenceRows(finding)) {
     const id = row["id"];
     if (typeof id !== "string" || !id || seen.has(id)) continue;
     seen.add(id);
     yield row;
   }
   for (const section of [finding.rootCause, finding.root_cause]) {
-    if (!isRecord(section)) continue;
-    for (const row of codeEvidence(section)) {
-      if (
-        typeof row["code"] === "string" &&
-        hasRequiredFindingText(row["code"])
-      )
-        yield row;
-    }
+    if (isRecord(section)) yield* snippets(section);
   }
 }
 
@@ -182,7 +168,7 @@ function locations(finding: Finding) {
     const item = location(row, row.role, row.path);
     if (item) locations.push(item);
   }
-  for (const evidence of evidenceRows(finding)) {
+  for (const evidence of locationEvidence(finding)) {
     const nested = asRecord(evidence["location"]) ?? evidence;
     // Historical rows with an empty nested path use the outer coordinates.
     // Treat empty arrays and objects as absent.
