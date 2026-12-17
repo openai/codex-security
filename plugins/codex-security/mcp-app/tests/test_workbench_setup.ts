@@ -428,8 +428,8 @@ test(
     const query = db.prepare(
       `SELECT id,current_path,repository_identity FROM security_targets`,
     );
-    const original = query.get()!;
-    assert.ok(original.repository_identity);
+    const original = query.get();
+    assert.ok(original?.repository_identity);
     // Python kept the original spelling for an invalid scope, but its Path
     // conversion dropped the slash when computing the stable target ID.
     const stage = (

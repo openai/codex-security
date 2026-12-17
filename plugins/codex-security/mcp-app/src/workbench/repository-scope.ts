@@ -223,13 +223,14 @@ function recordedTargets(database: DatabaseSync, decoder: TextDecoder) {
 // A Python draft could retain the submitted path while hashing its pathlib
 // spelling. Only repair that mismatch before the first scan. Never infer a
 // binding from an ID alone or collapse a parent across a symlink.
-function unscannedDraft(
+function protectDraftTarget(
   database: DatabaseSync,
   targets: Target[],
   requested: string,
 ) {
   const id = stableTargetId(requested);
-  const target = targets.find((entry) => entry.id === id);
+  const index = targets.findIndex((entry) => entry.id === id);
+  const target = targets[index];
   if (!target?.identity || legacyTargetPath(target.path) !== requested) return;
   const draft = database
     .prepare(
@@ -246,7 +247,11 @@ function unscannedDraft(
     `,
     )
     .get({ id, stored: target.path, requested });
-  return draft ? target : undefined;
+  if (!draft) return;
+  // Protect the canonical directory during Git lookup, but keep the original
+  // binding for the writer's comparison under the registration lock.
+  targets[index] = { ...target, path: requested };
+  return target;
 }
 
 // Standalone inspection has no database. Workspace operations must also
@@ -255,21 +260,12 @@ export function setupTools(requested: string, database?: DatabaseSync) {
   const targets = database
     ? recordedTargets(database, databaseDecoder(database))
     : [];
-  const exact = targets.find(({ path }) => path === requested);
-  const draft =
-    !exact && database
-      ? unscannedDraft(database, targets, requested)
-      : undefined;
+  const target =
+    targets.find(({ path }) => path === requested) ??
+    (database && protectDraftTarget(database, targets, requested));
   let tools;
   try {
-    // Keep the original binding for the writer. Protect the equivalent
-    // canonical directory when selecting Git, even if its old root is null.
-    const protectedTargets = draft
-      ? targets.map((entry) =>
-          entry === draft ? { ...entry, path: requested } : entry,
-        )
-      : targets;
-    tools = historyTools(database, protectedTargets, requested);
+    tools = historyTools(database, targets, requested);
   } catch (error) {
     if (!(error instanceof Error && "syscall" in error)) throw error;
   }
@@ -277,7 +273,7 @@ export function setupTools(requested: string, database?: DatabaseSync) {
   return {
     git: tools?.git ?? "",
     stat: tools?.stat,
-    target: exact ?? draft,
+    target,
   };
 }
 
