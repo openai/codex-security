@@ -8145,7 +8145,7 @@ export async function main(
           .optional()
           .meta({ default: "standard" })
           .describe(
-            "Choose standard or multi-pass patching (default: standard).",
+            "Choose standard or multi-pass patching (default: standard). A single local multi-pass patch starts at HEAD. Keep the checkout clean and unchanged during review.",
           ),
         candidates: positiveInteger
           .optional()
@@ -12190,6 +12190,11 @@ async function runMultiPassPatches(
       "Pull request creation for supplied issues requires a clean working tree and index.",
     );
 
+  // Batches build on preceding edits and publication must account for local changes.
+  const snapshot =
+    findings.length > 1 || publication
+      ? () => snapshotPatchTree(repository, local, privateGit)
+      : undefined;
   const accepted: {
     index: number;
     id: string;
@@ -12252,7 +12257,7 @@ async function runMultiPassPatches(
             repository,
             git,
             worktree,
-            () => snapshotPatchTree(repository, local, privateGit),
+            snapshot,
             repair,
             signal,
             () => {

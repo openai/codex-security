@@ -1,12 +1,21 @@
 # Multi-pass patching
 
-From the Git checkout root, run one of these commands. Both include local
-edits and apply the best qualifying patch.
+Run these commands from the root of a clean Git checkout. They apply the
+best qualifying patch.
 
 ```bash
 cs patch finding.md --mode multi-pass
 cs patch finding.md --mode multi-pass --candidates 2 --allow-no-patch
 ```
+
+For one local finding, the solvers start from the commit at `HEAD`.
+Keep the checkout unchanged until the command finishes. The CLI skips
+working-tree snapshots, so staged, unstaged and untracked changes are
+absent from the baseline. It checks paths in the winning patch against
+the baseline before applying it and against the reviewed tree afterward.
+When there is no patch to identify the relevant files, the CLI checks all
+tracked files against `HEAD` before reporting `already_fixed`. Batch patches
+and `--create-pr` retain their working-tree snapshots.
 
 Three read-only reviewers check completeness, behavior and maintainability.
 The judge scores each patch. **7/10** qualifies and **9/10** or higher ends
@@ -31,8 +40,14 @@ tree check resumes at the judge, reusing completed reviews. Submodule edits
 start a new checkpoint. Keep checkpoints private because they contain source
 and reviews.
 
-Each role gets an isolated workspace. Snapshots and application bypass
-checkout filters. If a later patch touches an earlier fix, the CLI rechecks
+For each finding, the CLI creates at most one checkout per initial candidate
+across all rounds. It exports the diff directly from each solver's checkout
+using a private Git index. Three independent read-only reviewer sessions
+share that candidate's verified files. The judge uses the same checkouts.
+Later rounds reuse a checkout and retain earlier proposals as diffs.
+
+Snapshots and application bypass checkout filters. If a later patch touches
+an earlier fix, the CLI rechecks
 it on the final tree with `verify-fix`. An inconclusive or failed check
 leaves the edits for review and stops publication.
 

@@ -3657,6 +3657,20 @@ These flags customize `--mode multi-pass` (serial by default).
 Counts must be positive integers. Larger values increase model usage.
 Validation and sandbox flags require standard mode.
 
+For one multi-pass finding without `--create-pr`, start with a clean checkout
+and leave it unchanged during the run. The CLI pins `HEAD` and skips
+working-tree snapshots. Candidates start from that commit, excluding local
+edits. The CLI checks the winning patch's paths before and after application,
+including added and deleted files. Before reporting `already_fixed`, the CLI
+checks all tracked files against `HEAD`. Batches and `--create-pr` still take
+working-tree snapshots.
+
+For each finding, `--candidates N` creates at most N candidate checkouts
+across all rounds. Export, three independent read-only reviews per patch,
+and judging reuse those checkouts. A later round reuses the selected
+checkout or restores one to the base after rejection. Earlier patches
+remain available as diffs.
+
 With `--json`, each entry in `patches` reports one outcome.
 
 - `accepted` applies the patch and permits risk assessment and publication.
