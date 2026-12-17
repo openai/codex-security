@@ -73,7 +73,7 @@ import {
   NO_CREDENTIALS_MESSAGE,
   accountStatus,
   isChatGPTLogin,
-  configuredCodexHome as scanCodexHome,
+  configuredCodexHome,
   CodexLoginHandle,
   loginApiKey as persistApiKey,
   prepareLoginConfig,
@@ -7979,12 +7979,13 @@ function bindRuntimeEnvironment(
   return definedEnvironment({ ...environment, ...bindings });
 }
 
-export { definedEnvironment, scanCodexHome };
-export {
-  environmentValue,
-  scanAuthentication,
-  selectedScanEnvironment,
-  withoutCodexHome,
-  type ScanAuthentication,
-};
+export { definedEnvironment, environmentValue, type ScanAuthentication };
+
+export function scanCodexHome(environment: ProcessEnvironment): string {
+  return configuredCodexHome(environment);
+}
+
+/** @internal */
+export { scanAuthentication, selectedScanEnvironment, withoutCodexHome };
+/** @internal */
 export { scanHelperEnvironment } from "./scan-environment.js";
