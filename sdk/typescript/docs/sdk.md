@@ -24,7 +24,7 @@ Before version `1.0.0`, minor releases may change the public API.
 
 Supported runtimes:
 
-- Node.js 22.13.0+ within 22.x, or Node.js 24.x or 26.x, on macOS, Linux, or Windows.
+- Node.js 22.x (22.22.2 or later), 24.x (24.15.0 or later), or 26.x on macOS, Linux, or Windows.
 - The [bundled plugin](../README.md#install) uses the Node.js SQLite module for saved scans.
 
 Compressed Codex session logs (`.jsonl.zst`) are readable on all supported Node.js
