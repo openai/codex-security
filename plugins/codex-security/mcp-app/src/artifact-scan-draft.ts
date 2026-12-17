@@ -1659,7 +1659,10 @@ async function preserveScanDraft(
       (surface) =>
         closesCandidate(surface) && typeof surface.candidateId === "string",
     );
-    const candidateRows = [...deferred, ...dispositions];
+    const candidateRows = firstByCoverageId([
+      ...deferred.filter((row) => !keepsGenericWork(row)),
+      ...dispositions,
+    ]);
     for (const pending of source.reviewState.deferred) {
       const candidateId = pending.candidateId ?? pending.id;
       if (typeof candidateId !== "string") continue;
@@ -1676,11 +1679,7 @@ async function preserveScanDraft(
         if (isObject(pending.finding))
           preserveFindingDetails(finding, pending.finding);
       } else {
-        const candidateRow = candidateRows.find(
-          (item) =>
-            !keepsGenericWork(item) &&
-            (item.candidateId === candidateId || item.id === candidateId),
-        );
+        const candidateRow = candidateRows.get(candidateId);
         if (candidateRow) {
           for (const field of ["candidate", "finding"] as const) {
             if (pending[field] !== undefined)
@@ -2707,6 +2706,7 @@ function mergeSavedFindings(
   // Match within rules, but preserve the original order across rules for
   // dispositions and nested history.
   const byRule = Map.groupBy(saved, (row) => row.ruleId);
+  const byCandidate = firstByCoverageId(dispositions);
   const identifiedMatch = (a: JsonObject, b: JsonObject) =>
     a.identity !== undefined &&
     b.identity !== undefined &&
@@ -2724,12 +2724,7 @@ function mergeSavedFindings(
   }
   for (const finding of saved) {
     const id = findingCandidateId(finding);
-    const disposition =
-      id === undefined
-        ? undefined
-        : dispositions.find(
-            (item) => item.candidateId === id || item.id === id,
-          );
+    const disposition = id === undefined ? undefined : byCandidate.get(id);
     if (disposition) {
       disposition.finding ??= structuredClone(finding);
       continue;
@@ -2778,8 +2773,9 @@ function mergeSavedFindings(
     const previous = available
       .values()
       .flatMap((row) => asArray(row.provenance.previousFindings))
-      .find((item) => isObject(item) && contains(item) && uniqueOwner(item));
-    if (isObject(previous)) preserveFindingDetails(previous, finding);
+      .filter(isObject)
+      .find((item) => contains(item) && uniqueOwner(item));
+    if (previous) preserveFindingDetails(previous, finding);
     else if (!containing.length) {
       const retained = structuredClone(finding);
       findings.push(retained);
@@ -2994,6 +2990,14 @@ function coverageEntryPresent(
     }
     return containsSavedValue(current, original);
   });
+}
+
+// Preserve the first match across both task IDs and candidate aliases.
+function firstByCoverageId<T extends Deferral | Surface>(rows: T[]) {
+  const first = new Map<string, T>();
+  for (const row of rows)
+    for (const id of coverageIds(row)) if (!first.has(id)) first.set(id, row);
+  return first;
 }
 
 function coverageIds(row: JsonObject): string[] {
