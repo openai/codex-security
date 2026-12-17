@@ -745,11 +745,7 @@ export function createCodexSecurityServer(): McpServer {
       _meta: modelActionMeta,
     },
     async ({ questions }, extra) => {
-      const answer = await elicitUserInput(
-        server,
-        questions,
-        abortSignalFromExtra(extra),
-      );
+      const answer = await elicitUserInput(server, questions, extra.signal);
       return userInputToolResult(answer.status, answer.answers);
     },
   );
@@ -960,7 +956,7 @@ export function createCodexSecurityServer(): McpServer {
               ],
             },
           ],
-          abortSignalFromExtra(extra),
+          extra.signal,
         );
         const choice = answer.answers?.concurrent_deep_scan;
         if (choice === "Cancel (Recommended)")
@@ -1209,7 +1205,7 @@ export function createCodexSecurityServer(): McpServer {
               begun.scanId,
             );
           }
-          const terminal = await coordinator.wait(abortSignalFromExtra(extra));
+          const terminal = await coordinator.wait(extra.signal);
           result = preparation.completion.result
             ? await preparation.completion.result
             : await completeDeepScan(terminal);
@@ -1580,11 +1576,7 @@ export function createCodexSecurityServer(): McpServer {
         });
         const scan = asRecord(completed.scan);
         const validation = scan
-          ? await validateCompletedScan(
-              scan,
-              undefined,
-              abortSignalFromExtra(extra),
-            )
+          ? await validateCompletedScan(scan, undefined, extra.signal)
           : undefined;
         return scanActionResult(
           modelScanContext({
@@ -2389,11 +2381,6 @@ function codexModelSettingsFromExtra(extra: unknown): {
     ...(isNonEmptyString(model) ? { model: model.trim() } : {}),
     ...(isNonEmptyString(effort) ? { reasoningEffort: effort } : {}),
   };
-}
-
-function abortSignalFromExtra(extra: unknown): AbortSignal | undefined {
-  if (!isRecord(extra)) return undefined;
-  return extra.signal instanceof AbortSignal ? extra.signal : undefined;
 }
 
 function failureDiagnostic(error: unknown): string {
