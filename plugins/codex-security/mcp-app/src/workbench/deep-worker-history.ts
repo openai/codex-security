@@ -1,9 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
 import {
+  assignSurfaceIds,
   closesCandidate,
   findingCandidateId,
   parseCurrentFindings,
-  normalizeSurfaces,
 } from "../artifact-scan-draft";
 import { isRecord } from "../record";
 
@@ -31,20 +31,12 @@ function sameTask(a: Fields, b: Fields) {
   );
 }
 
-// A raw checkpoint may predate the writer's ID assignment. Use its
-// normalization for repeated IDs, where links refer to the first occurrence.
-function surfaceIds(surfaces: Fields[]): Fields[] {
-  const normalized = normalizeSurfaces(surfaces);
-  // Only adopt IDs. Invalid receipt references still need to be checked.
-  return surfaces.map((row, index) => ({ ...row, id: normalized[index]!.id }));
-}
-
 export function deadlineHistory(
   drafts: { value: Fields; path: string }[],
   warnings: string[],
 ) {
   const scanId = drafts.at(-1)!.value.scanId;
-  return drafts.map(({ value, path }) => {
+  const history = drafts.map(({ value, path }) => {
     if (value.scanId !== scanId)
       throw new Error("Worker evidence belongs to a different scan.");
     const invalid = "complete" in value && typeof value.complete !== "boolean";
@@ -57,10 +49,18 @@ export function deadlineHistory(
     return {
       complete: !invalid && value.complete !== false,
       review,
-      updates: surfaceIds(rows(review.surfaces)),
+      source: rows(review.surfaces),
       findings: value.findings,
     };
   });
+  // A local collision suffix must not overwrite a named surface in another checkpoint.
+  const historyIds = new Set(
+    history.flatMap(({ source }) => source.map((row) => row.id)),
+  );
+  return history.map((item) => ({
+    ...item,
+    updates: assignSurfaceIds(item.source, historyIds),
+  }));
 }
 
 // A partial checkpoint is additive. Only a complete, valid result can
@@ -81,11 +81,22 @@ export function readWorkerDraft(
       !isRecord(raw)
     )
       return;
-    const review = prepare(
-      deadline && Array.isArray(raw.surfaces) && raw.surfaces.every(isRecord)
-        ? { ...raw, surfaces: surfaceIds(raw.surfaces) }
-        : raw,
-    );
+    let input = raw;
+    if (
+      deadline &&
+      Array.isArray(raw.surfaces) &&
+      raw.surfaces.every(isRecord)
+    ) {
+      const named = new Set(raw.surfaces.map((row) => row.id));
+      for (const task of rows(raw.deferred))
+        if (
+          Array.isArray(task.surfaceIds) &&
+          task.surfaceIds.some((id) => !named.has(id))
+        )
+          return;
+      input = { ...raw, surfaces: assignSurfaceIds(raw.surfaces) };
+    }
+    const review = prepare(input);
     if (review)
       return { findings: payload.findings, complete: payload.complete, review };
     return;
@@ -102,16 +113,17 @@ export function readWorkerDraft(
   };
   // The same ID can refer to different candidates in successive checkpoints.
   // Remember which observation each task linked to before assigning unique IDs.
-  const latest = new Map<unknown, number>();
+  const latest = new Map<string, number>();
   const links = new Map<Fields, (number | undefined)[]>();
-  for (const { complete, review, updates } of history) {
-    for (const row of updates) {
+  for (const { complete, review, source, updates } of history) {
+    for (const [i, row] of updates.entries()) {
       const previous = surfaces.findIndex(
         (item) => item.id === row.id && item.candidateId === row.candidateId,
       );
       const index = previous < 0 ? surfaces.length : previous;
+      // A link names the first explicit occurrence in this checkpoint.
+      if (row.id === source[i]!.id) latest.set(row.id, index);
       surfaces[index] = row;
-      latest.set(row.id, index);
     }
     for (const row of rows(review.deferred)) {
       if (Array.isArray(row.surfaceIds))
@@ -141,27 +153,20 @@ export function readWorkerDraft(
             previous.push(item);
     }
   }
-  // Check links before allocating suffixes. Otherwise a missing reference
-  // could accidentally point to an unrelated candidate after projection.
-  for (const task of deferred)
-    if (
-      Array.isArray(task.surfaceIds) &&
-      task.surfaceIds.some((id) => !latest.has(id))
-    )
-      return;
-  const projected = surfaceIds(surfaces);
+  // Resolve links at the point the task was written. A suffix generated
+  // during projection or a later checkpoint cannot repair a missing link.
+  const projected = assignSurfaceIds(surfaces);
   reviewState.surfaces = projected;
-  reviewState.deferred = deferred.map((row) => {
-    const origins = links.get(row);
-    if (!origins || !Array.isArray(row.surfaceIds)) return row;
-    return {
-      ...row,
-      surfaceIds: row.surfaceIds.map((id, i) => {
-        const index = origins[i];
-        return index === undefined ? id : projected[index]!.id;
-      }),
-    };
-  });
+  for (const [i, task] of deferred.entries()) {
+    const origins = links.get(task);
+    if (!origins) continue;
+    const surfaceIds: string[] = [];
+    for (const index of origins) {
+      if (index === undefined) return;
+      surfaceIds.push(projected[index]!.id);
+    }
+    deferred[i] = { ...task, surfaceIds };
+  }
   const prepared = prepare(reviewState);
   if (!prepared) return;
   const verified = prepared.surfaces as Fields[];

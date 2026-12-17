@@ -73,17 +73,14 @@ export function reviewRows(
     if (!Array.isArray(items) || !Array.isArray(output)) return false;
     if (!items.length) continue;
     const byId = new Map(output.map((other) => [other.id, other]));
-    const otherTasks =
-      key === "deferred"
-        ? coverage.resolvedDeferred
-        : key === "resolvedDeferred"
-          ? coverage.deferred
-          : undefined;
-    const reserved = new Set(
-      retry && Array.isArray(otherTasks)
-        ? otherTasks.flatMap((item) => [item.id, item.candidateId])
-        : [],
-    );
+    const declared = new Set(items.map((item) => item?.id));
+    const reserved = new Set<unknown>();
+    if (retry && (key === "deferred" || key === "resolvedDeferred")) {
+      const other =
+        key === "deferred" ? coverage.resolvedDeferred : coverage.deferred;
+      if (Array.isArray(other))
+        for (const task of other) reserved.add(task.id).add(task.candidateId);
+    }
     const questions =
       retry && key === "openQuestions"
         ? new Set(output.map((item) => contractJson(item)))
@@ -132,11 +129,12 @@ export function reviewRows(
       // already encoded in the projected task identifier.
       const projected =
         key === "resolvedDeferred" ? { id: row.id, reason: row.reason } : row;
-      const base = workerId + "/" + sourceId;
       // Compare only after resolving receipts and links. A retry can carry
       // an earlier task unchanged or reuse its local ID for different work.
       for (let suffix = 1; ; suffix++) {
-        const id = suffix === 1 ? base : base + "-" + suffix;
+        const local = suffix === 1 ? sourceId : sourceId + "-" + suffix;
+        if (suffix > 1 && declared.has(local)) continue;
+        const id = workerId + "/" + local;
         if (reserved.has(id)) continue;
         projected.id = id;
         const existing = byId.get(id);

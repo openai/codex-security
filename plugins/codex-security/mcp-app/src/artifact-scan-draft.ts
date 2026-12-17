@@ -4083,7 +4083,17 @@ function buildCoverage(
   };
 }
 
-export function normalizeSurfaces<T extends JsonObject>(surfaces: T[]) {
+function normalizeSurfaces(surfaces: DraftCoverage["surfaces"]) {
+  const normalized = assignSurfaceIds(surfaces);
+  for (const surface of normalized) surface.receiptRefs ??= [];
+  return normalized;
+}
+
+// Raw worker checkpoints still need their original receipt values validated.
+export function assignSurfaceIds<T extends JsonObject>(
+  surfaces: T[],
+  historyIds?: ReadonlySet<unknown>,
+) {
   const reservedSurfaceIds = new Set(surfaces.flatMap(coverageIds));
   const surfaceIds = new Set<string>();
   return surfaces.map((surface) => {
@@ -4097,10 +4107,14 @@ export function normalizeSurfaces<T extends JsonObject>(surfaces: T[]) {
       do {
         id = `${baseId}-${suffix}`;
         suffix += 1;
-      } while (surfaceIds.has(id) || reservedSurfaceIds.has(id));
+      } while (
+        surfaceIds.has(id) ||
+        reservedSurfaceIds.has(id) ||
+        historyIds?.has(id)
+      );
     }
     surfaceIds.add(id);
-    return { ...surface, id, receiptRefs: surface.receiptRefs ?? [] };
+    return { ...surface, id };
   });
 }
 
