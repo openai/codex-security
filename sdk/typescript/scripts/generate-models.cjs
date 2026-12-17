@@ -101,7 +101,6 @@ generate().then((models) => {
     "token-usage",
     "sqlite",
     "windows-path",
-    "contract-helpers",
   ].map((name) => [
     `src/${name}.ts`,
     `/* Generated from plugin ${name}.ts. Run \`pnpm generate:models\`. */\n` +

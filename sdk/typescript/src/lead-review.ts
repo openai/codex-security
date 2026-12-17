@@ -207,14 +207,14 @@ async function validateSubmission(review: Review, args: unknown) {
     .parse(args)
     .findings.map((row, index) => bindLead(review.reports, row, index));
   const helper = await contractHelper();
-  const checked: DraftFinding[] = helper
-    .parseCurrentFindings(
-      rows.map(({ steps, chainDescription, ...row }) => row),
-    )
-    .map((finding, index) => ({ ...finding, identity: rows[index]!.identity }));
+  const parsed = helper.parseCurrentFindings(
+    rows.map(({ steps, chainDescription, ...row }) => row),
+  );
+  const checked: DraftFinding[] = [];
   const external = ({ path }: { path: string }) => isExternalSource(path);
-  for (const [index, finding] of checked.entries()) {
-    const { steps, chainDescription } = rows[index]!;
+  for (const [index, row] of parsed.entries()) {
+    const { steps, chainDescription, identity } = rows[index]!;
+    const finding = { ...row, identity };
     const dependencies = steps.flatMap((step) => {
       const report = review.reports.get(step.report)!;
       return "copies" in report
@@ -249,6 +249,7 @@ async function validateSubmission(review: Review, args: unknown) {
         chainDescription,
       };
     } else finding.provenance["lead"] = lead!;
+    checked.push(finding);
   }
   return checked;
 }

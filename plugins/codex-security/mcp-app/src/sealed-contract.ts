@@ -12,7 +12,6 @@ import { renderThreatModel } from "./threat-model-render.js";
 import { rememberDecimal, normalizeFindingLines } from "./contract-json.js";
 import { isRecord } from "./record.js";
 import { validateParsedJson } from "./validate-json.js";
-import type { LoadedContract } from "./contract-helpers.js";
 import type {
   CoverageDocument,
   FindingsDocument,
@@ -31,6 +30,7 @@ import {
 import { decodePosixBytes, encodePosixPath } from "./helpers/posix-path.js";
 import { escapeControls } from "./helpers/json.js";
 import {
+  type LoadedContract,
   SealedContractError as ContractValidationError,
   SealedContractSchemaError as ContractSchemaError,
   DEFERRED_PATH_LOCATION,
@@ -58,7 +58,7 @@ type ScanRoot = {
   reader: ReturnType<typeof openScanReadRoot>;
   profile: AdmissionProfile;
 };
-export type { LoadedContract as LoadedSealedContract } from "./contract-helpers.js";
+export type { LoadedContract as LoadedSealedContract } from "./contract-values.js";
 
 export function manifestIsSealed(scan: Record<string, unknown>) {
   return (

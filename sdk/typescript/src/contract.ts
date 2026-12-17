@@ -4,9 +4,12 @@ import { ContractValidationError, throwIfAborted } from "./errors.js";
 import { isRecord } from "./record.js";
 import type { CoverageDocument, ScanManifest } from "./models.js";
 import type { NormalizedTarget, ScanMode } from "./targets.js";
-import type { LoadedContract } from "./contract-helpers.js";
 import { contractHelper } from "./bundled-plugin.js";
-import { safeScopePath as sharedSafeScopePath } from "./contract-values.js";
+import type { ContractHelpers } from "./contract-helpers.js";
+import {
+  type LoadedContract,
+  safeScopePath as sharedSafeScopePath,
+} from "./contract-values.js";
 export {
   DEFERRED_PATH_LOCATION,
   SEALED_DEFERRED_PATH_RULE,
@@ -26,7 +29,7 @@ export interface ScanExpectation {
   pluginVersion: string;
 }
 
-export type { LoadedContract } from "./contract-helpers.js";
+export type { LoadedContract } from "./contract-values.js";
 
 // Hosted receipts compare reread files with the bytes that passed validation.
 export const validatedFileDigests = new WeakMap<
@@ -47,7 +50,7 @@ type LoadContractOptions = {
 
 async function translateContractError<T>(
   signal: AbortSignal | undefined,
-  operation: (helper: Awaited<ReturnType<typeof contractHelper>>) => Promise<T>,
+  operation: (helper: ContractHelpers) => Promise<T>,
 ): Promise<T> {
   try {
     return await operation(await contractHelper());

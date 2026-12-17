@@ -68,12 +68,6 @@ import {
 } from "./src/helpers/json";
 import { decodeUtf8 } from "./src/helpers/utf8";
 
-// Keep dynamic SDK imports checked against the actual bundle entry points.
-type CheckHelpers<
-  T extends import("./src/contract-helpers.js").ContractHelpers,
-> = T;
-type CheckedHelpers = CheckHelpers<typeof import("./helpers-main.js")>;
-
 const lazyCommands = new Map<string, (args: string[]) => Promise<number>>();
 
 // Importing the bundled parser does not invoke its CLI adapter.

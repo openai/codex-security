@@ -1,23 +1,9 @@
-/* Generated from plugin contract-helpers.ts. Run `pnpm generate:models`. */
 import type {
   ArtifactExportArguments,
   ArtifactProjection,
 } from "./artifact-format.js";
-import type {
-  CoverageMode,
-  Finding,
-  FindingsDocument,
-  ScanManifest,
-} from "./models.js";
-
-export type ScanReview = NonNullable<ScanManifest["scan"]["review"]>;
-
-export interface LoadedContract {
-  mode: CoverageMode;
-  manifest: ScanManifest;
-  findings: FindingsDocument;
-  review: ScanReview;
-}
+import type { LoadedContract } from "./contract-values.js";
+import type { Finding } from "./models.js";
 
 type ScanFileReader<T> = (
   directory: string,
