@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { isRecord } from "../record";
 import { findingPathMatcher } from "../finding-scope";
 import {
+  isPathList,
   registeredDiffPaths,
   registeredPathSelection,
   scanRecipe,
@@ -86,18 +87,25 @@ function registeredSelection(database: DatabaseSync, scan: Scan) {
   const row = database
     .prepare("SELECT source_scopes_json,recipe_json FROM scans WHERE id=?")
     .get(scan.id)!;
-  if (scan.mode === "diff") {
-    const paths = registeredDiffPaths(row.source_scopes_json);
-    return paths === undefined
-      ? undefined
-      : findingPathMatcher({ includePaths: paths ?? new Set<string>() });
-  }
   const recipe = scanRecipe(row);
+  const excludePaths = recipe?.excludePaths ?? [];
+  if (!isPathList(excludePaths))
+    throw new Error("Invalid registered scan paths.");
   const target = recipe?.target;
-  if (!isRecord(target) || target.kind !== "paths") return;
-  return findingPathMatcher(
-    registeredPathSelection(target.paths, recipe?.scopeFilePaths ?? []),
-  );
+  if (scan.mode === "diff") {
+    const inventory = registeredDiffPaths(row.source_scopes_json);
+    if (inventory !== undefined)
+      return findingPathMatcher({
+        includePaths: inventory ?? new Set<string>(),
+        excludePaths,
+      });
+  } else if (isRecord(target) && target.kind === "paths") {
+    return findingPathMatcher({
+      ...registeredPathSelection(target.paths, recipe?.scopeFilePaths ?? []),
+      excludePaths,
+    });
+  }
+  return findingPathMatcher({ includePaths: ["."], excludePaths });
 }
 
 function covers(

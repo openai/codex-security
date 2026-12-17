@@ -913,6 +913,16 @@ test("verified coverage is intersected with the exact frozen selection", async (
     assert.equal(compare("diff", { diffPaths }), "unknown");
 
   const target = { kind: "paths", paths: ["src"] };
+  const excludePaths = ["src/handler.ts"];
+  assert.equal(compare("standard", {}, { target, excludePaths }), "unknown");
+  assert.equal(
+    compare("diff", { diffPaths: ["src/handler.ts"] }, { excludePaths }),
+    "unknown",
+  );
+  assert.equal(
+    compare("standard", {}, { target, excludePaths: ["src/elsewhere.ts"] }),
+    "not_observed",
+  );
   assert.equal(compare("standard", {}, { target }), "not_observed");
   assert.equal(
     compare("standard", {}, { target, scopeFilePaths: [] }),
