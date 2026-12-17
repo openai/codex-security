@@ -7,19 +7,19 @@ import {
   frozenDependencyAdvisorySchema,
   lookupDependencyAdvisory,
   lookupPackageAdvisories,
-} from "../src/exploitability/advisory.js";
-import { issueScopes } from "../src/exploitability/analyzers/repository/scopes.js";
+} from "../src/validation/advisory.js";
+import { issueScopes } from "../src/validation/analyzers/repository/scopes.js";
 import {
   affectedSinkVersion,
   effectiveSinks,
   resolveSink,
-} from "../src/exploitability/analyzers/stacks/sinks.js";
+} from "../src/validation/analyzers/stacks/sinks.js";
 import {
   matchesPackage,
   parseDependencyPackage,
-} from "../src/exploitability/package.js";
-import { dependencyRecordHash } from "../src/exploitability/attempt-store.js";
-import { versionTools } from "../src/exploitability/version-tools.js";
+} from "../src/validation/package.js";
+import { dependencyRecordHash } from "../src/validation/attempt-store.js";
+import { versionTools } from "../src/validation/version-tools.js";
 
 const cve = "CVE-2099-0001";
 const id = "SAMPLE-1";

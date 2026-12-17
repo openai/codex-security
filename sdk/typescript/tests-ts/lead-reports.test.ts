@@ -27,6 +27,7 @@ test("an uncited release can connect aliases, regardless of report order", () =>
       run: 0,
       ...row,
     }));
+    expect(inputs.canChain).toBe(false);
     expect(() => inputs.resolveChain(ends)).toThrow("same advisory");
   }
 });
@@ -55,6 +56,7 @@ test("an imported finding cites two advisories without making them aliases", () 
   const inputs = indexLeadReports(
     new Map([["scanner", { sha256: "a".repeat(64), runs: [results] }]]),
   );
+  expect(inputs.canChain).toBe(false);
   const [chain, left, right, independent] = results.map(
     ({ result, ruleId }) => ({
       report: "scanner",

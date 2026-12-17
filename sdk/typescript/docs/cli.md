@@ -1513,6 +1513,12 @@ reviewer uses the selected scope and exclusions without plugins, apps, web
 search or workbench access. All phases share `--max-cost`. The
 [investigation allowance](#set-investigation-time) starts after setup.
 
+With a resolved dependency and a second distinct lead, the CLI saves
+both reviews and starts a [chain reviewer](lead-scans.md#check-for-chains).
+Even at a worker limit of `1`, this adds a model session. If it reports
+a chain in a file already covered by a finding, a further session may
+check whether the two describe the same bug. Both count toward `--max-cost`.
+
 #### Trace findings to their source
 
 The [combined report](lead-scans.md#read-the-combined-report) shows whether
@@ -3566,21 +3572,19 @@ for dependencies.
 ### Experimental dependency validation sessions
 
 Use `cs validate session` to let your agent investigate a dependency one
-step at a time. The CLI saves progress in a SQLite file. Enable sessions
-in your agent’s environment and give it the bundled instructions.
+step at a time. The CLI saves progress in a SQLite file. Give your agent
+the bundled instructions with `cs validate session skill`.
 Replace `checkout` with your repository path.
 
 ```sh
-export CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1
 cs validate session skill > SKILL.md
 cs validate session init CVE-2019-10744 --repo checkout --state run.sqlite
 cs validate session next --state run.sqlite
 ```
 
 To resume a session, use `next` with the same state file.
-The [session guide](dependency-exploitability.md)
-shows how to record evidence and export a report. Only the `session`
-subcommands require this environment setting.
+The [session guide](validation-session.md)
+shows how to record evidence and export a report.
 
 ## Patch existing findings
 
