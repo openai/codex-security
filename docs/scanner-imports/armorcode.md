@@ -57,6 +57,12 @@ The primary link is `url`, or `findingUrl` if `url` is missing or null. A
 malformed primary link excludes the row. A blank `url` allows a valid
 `findingUrl` or no link.
 
+The importer uses the first usable paths from `locations`, `location`, or
+`filePath` and normalizes Windows separators. Absolute paths and URLs stay in
+the original record. The `cve` field accepts one ID or a list. Blank and
+duplicate IDs are omitted. If locations or IDs exceed Cloud limits, the
+importer keeps the original record when it fits.
+
 Codex Security keeps the full row, including locations, CVEs and timestamps.
 If the `scanType` array contains `SAST` (any case), it also extracts scanner
 status, origin, verdict, rule and CWE IDs, and mitigation. [Repeat imports](schema-guide.md)

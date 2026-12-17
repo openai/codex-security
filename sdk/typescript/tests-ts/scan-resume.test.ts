@@ -43,7 +43,7 @@ import {
 } from "../src/operation-telemetry.js";
 import { dependencies } from "./cli-fixtures.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { TestClient } from "./support/api-client.js";
+import { measuredScanUsage, TestClient } from "./support/api-client.js";
 import {
   completedEvents,
   failedEvents,
@@ -344,7 +344,7 @@ function resumeDependencies(
   };
 }
 
-async function finishDiscovery(f: Scan) {
+async function finishDiscovery(f: Scan, keepFinding = false) {
   // Expire the persisted coordinator so the time cap admits partial results.
   using db = new Database(
     join(f.environment.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
@@ -359,10 +359,11 @@ async function finishDiscovery(f: Scan) {
     kind: target.allowedKinds[0]!,
   });
   const findings = join(f.scanDir, "findings.json");
-  await writeJson(findings, {
-    ...(await readJson<JsonObject>(findings)),
-    findings: [],
-  });
+  if (!keepFinding)
+    await writeJson(findings, {
+      ...(await readJson<JsonObject>(findings)),
+      findings: [],
+    });
   const coverage = join(f.scanDir, "coverage.json");
   await writeJson(coverage, {
     ...(await readJson<JsonObject>(coverage)),
@@ -1324,6 +1325,129 @@ test("an already finished coordinator resumes with terminal progress and cleared
   expect(result.manifest.scan.artifacts.length).toBeGreaterThan(0);
   expect(result.manifest.scan).not.toHaveProperty("sealedAt");
   expect(result.cost).toMatchObject({ inputTokens: 10000, outputTokens: 2000 });
+});
+
+test("a cost stop exits 2 even when an older plugin seals a completed report", async () => {
+  const f = await interruptedScan({ settings: { maxCostUsd: 0.01 } });
+  await finishDiscovery(f, true);
+  const deps = resumeDependencies(
+    f,
+    () => resumingCodex(f.threadId, () => fail("Unexpected scan turn")),
+    {},
+    {
+      runWorkbench: async (options, args, input) => {
+        if (args[0] === "read-scan-usage")
+          return measuredScanUsage(10000, 0, 2000);
+        if (args[0] === "complete-budget-exhausted-scan")
+          return f.scanCommand("complete-scan");
+        return runWorkbench(options, args, input);
+      },
+    },
+  );
+  const { code, output, error } = await f.resume(deps, "--full-output");
+  expect(code, error).toBe(2);
+  expect(JSON.parse(output)).toMatchObject({
+    ok: false,
+    error: {
+      code: "SCAN_FAILED",
+      message: expect.stringContaining("exceeded"),
+    },
+    data: { manifest: { scan: { id: f.scanId, status: "completed" } } },
+  });
+  expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
+    progress: { status: "complete" },
+    findingCount: 1,
+  });
+});
+
+test("a failure recording a cost stop leaves the incomplete Deep draft untouched", async () => {
+  const f = await interruptedScan({ settings: { maxCostUsd: 0.01 } });
+  await finishDiscovery(f, true);
+  const manifest = join(f.scanDir, "scan-manifest.json");
+  const draft = await readJson<{ scan: JsonObject }>(manifest);
+  draft.scan["complete"] = false;
+  await writeJson(manifest, draft);
+  const paths = [
+    manifest,
+    join(f.scanDir, "coverage.json"),
+    join(f.scanDir, "findings.json"),
+  ];
+  const snapshot = () => Promise.all(paths.map((path) => readFile(path)));
+  const originals = await snapshot();
+  using db = new Database(
+    join(f.environment.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
+  );
+  db.exec(`CREATE TRIGGER reject_stop BEFORE UPDATE OF finalized_review_json ON scans
+    WHEN NEW.finalized_review_json IS NOT NULL
+    BEGIN SELECT RAISE(ABORT, 'synthetic stop write failure'); END`);
+  const cost = estimateScanCost("gpt-5.6-sol", basicUsage(10000, 2000))!;
+  const stop = () =>
+    f.scanCommand(
+      "complete-budget-exhausted-scan",
+      "--cost-json",
+      JSON.stringify(cost),
+    );
+  await expect(stop()).rejects.toThrow("synthetic stop write failure");
+  db.exec("DROP TRIGGER reject_stop");
+  expect(await snapshot()).toEqual(originals);
+  await expect(f.scanCommand("complete-scan")).rejects.toThrow(
+    "draft is incomplete",
+  );
+  expect((await stop())["scan"]).toMatchObject({
+    progress: { status: "failed" },
+    findingCount: 1,
+    cost,
+  });
+  const sarif = await readJson<{ runs: { results: unknown[] }[] }>(
+    join(f.scanDir, "exports/results.sarif"),
+  );
+  expect(sarif.runs[0]!.results).toHaveLength(1);
+});
+
+test("Deep resume finishes a recorded cost stop without another turn even when usage is lower", async () => {
+  const maxCostUsd = 0.01;
+  const f = await interruptedScan({ settings: { maxCostUsd } });
+  await finishDiscovery(f);
+  const cost = estimateScanCost("gpt-5.6-sol", basicUsage(10000, 2000))!;
+  const failure = new ScanCostLimitExceededError(maxCostUsd, cost, f.scanDir);
+  // Interrupt publication after the workbench has recorded the stop.
+  using db = new Database(
+    join(f.environment.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
+  );
+  db.exec(`CREATE TRIGGER reject_terminal_write BEFORE UPDATE OF status ON scans
+    WHEN NEW.status = 'failed'
+    BEGIN SELECT RAISE(ABORT, 'synthetic terminal write failure'); END`);
+  await expect(
+    f.scanCommand(
+      "complete-budget-exhausted-scan",
+      "--cost-json",
+      JSON.stringify(cost),
+      "--message",
+      failure.message,
+    ),
+  ).rejects.toThrow("synthetic terminal write failure");
+  db.exec("DROP TRIGGER reject_terminal_write");
+  await appendRecord(f.sessionPath, legacyUsageRecord(basicUsage(10, 2)));
+  const { code, error, output } = await f.resume(noLaunch(f), "--full-output");
+  expect(code, error).toBe(2);
+  expect(JSON.parse(output)).toMatchObject({
+    ok: false,
+    error: {
+      code: "SCAN_FAILED",
+      message: new ScanCostLimitExceededError(
+        maxCostUsd,
+        cost,
+        f.scanDir,
+        false,
+      ).message,
+    },
+    data: { manifest: { scan: { id: f.scanId, status: "failed" } } },
+  });
+  expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
+    progress: { status: "failed" },
+    failureMessage: failure.message,
+    cost,
+  });
 });
 
 test("bulk recovery registers a completed scan after exhausting the budget", async () => {

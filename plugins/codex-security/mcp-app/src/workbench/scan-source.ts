@@ -4,8 +4,8 @@ import { parseJson } from "../helpers/json";
 import { bomEncoding, truncateUtf8 } from "../helpers/source-preview";
 import { isRecord } from "../record";
 import { databaseDecoder } from "./database";
-import { repositoryScope } from "./repository-scope";
-import { checkoutFailure } from "./scan-target";
+import { matchesGeneration, repositoryScope } from "./repository-scope";
+import { checkoutFailure, savedVolume } from "./scan-target";
 
 // The v1 empty tracked diff.
 export const cleanWorktreeDigest =
@@ -106,7 +106,7 @@ function priority(role: string | null) {
 /** Only sealed Git blobs can supply source bytes. */
 export function sourceForScan(database: DatabaseSync, scanId: string) {
   const statement = database.prepare(`
-    SELECT target_device, target_inode, CAST(json_object('path',target_path, 'revision',target_revision,
+    SELECT target_device, target_inode, target_volume_uuid, CAST(json_object('path',target_path, 'revision',target_revision,
       'generation',repository_generation,'scope',scope,'mode',mode,'diff',diff_target_kind,
       'snapshot',target_snapshot_digest,'scopes',source_scopes_json,'recipe',recipe_json
     ) AS BLOB) AS data FROM scans WHERE id=?`);
@@ -128,14 +128,15 @@ export function sourceForScan(database: DatabaseSync, scanId: string) {
     scan.path,
     row.target_inode,
     row.target_device,
+    savedVolume(database, scan.path, row.target_volume_uuid, scan.revision),
   );
-  if (failure === undefined) return;
+  // A noncanonical legacy path cannot supply source, but the indexed findings remain readable.
   if (failure !== null) return unavailable;
   return scanSource(scan, () => {
     const scope = repositoryScope(database, scan.path, decoder);
     if (
       scope?.checkout &&
-      (scan.generation === null || scope.generation === scan.generation)
+      (scan.generation === null || matchesGeneration(scope, scan.generation))
     )
       return scope.checkout;
   });

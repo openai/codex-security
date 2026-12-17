@@ -5,7 +5,13 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { applicationRoot, buildServer } from "./build-server.ts";
 import { test } from "node:test";
-import { installedPlugin } from "./support/commands.ts";
+import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
+import { startRpcServer } from "./support/rpc-server.ts";
+import {
+  installedPlugin,
+  pipedWorkbench,
+  serverPath,
+} from "./support/commands.ts";
 import { importSource } from "./import-module.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 import type { readDeepScanProjectConfig as Reader } from "../src/deep-scan/project-config.js";
@@ -83,6 +89,74 @@ await test("unsupported settings and contradictory time aliases fail before laun
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test(
+  "Deep Scan follows the configured home through a symlink and honors an explicit config",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const { state, targetPath, writeConfig } = await createWorkbenchFixture(t);
+    await writeConfig("[deep_scan]\nworkers=1\nmax_time_hours=0.5\n");
+    const link = join(state, "../link");
+    await symlink(join(state, "../codex-home/codex-security"), link);
+    const explicit = join(state, "../override.toml");
+    await writeFile(explicit, "[deep_scan]\nworkers=2\nmax_time_hours=1\n");
+    const preview = (path?: string) =>
+      pipedWorkbench(
+        state,
+        "inspect-setup",
+        { targetPath, scope: ".", mode: "deep" },
+        {
+          ...process.env,
+          CODEX_HOME: link + "/..",
+          CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: path,
+        },
+      ).deepScanConfig.settings;
+    const defaults = preview();
+    assert.equal(defaults.workers, 1);
+    assert.equal(defaults.maxTimeHours, 0.5);
+    const overrides = preview(explicit);
+    assert.equal(overrides.workers, 2);
+    assert.equal(overrides.maxTimeHours, 1);
+  },
+);
+
+test(
+  "MCP keeps undecodable paths distinct from a literal replacement character",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { targetPath, state } = await createWorkbenchFixture(t);
+    const prefix = join(state, "../config-");
+    await writeFile(prefix + "\ufffd", "[deep_scan]\nworkers=3\n");
+    for (const raw of [true, false]) {
+      const client = startRpcServer({
+        command: "/bin/sh",
+        args: [
+          "-c",
+          'export CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH="$1$(printf %b "$2")"; exec "$3" "$4" --stdio',
+          "profile",
+          prefix,
+          raw ? "\\0377" : "\ufffd",
+          process.execPath,
+          serverPath,
+        ],
+        env: { ...process.env, CODEX_SECURITY_STATE_DIR: state },
+      });
+      t.after(() => client.stop());
+      await client.initialize("profile");
+      const { result } = await client.callTool(2, {
+        name: "inspect_codex_security_setup",
+        arguments: { targetPath, mode: "deep", scope: "." },
+        _meta: { "openai/threadId": "owner" },
+      });
+      if (raw) assert.match(result.content[0].text, /Unicode path/);
+      else
+        assert.equal(
+          result.structuredContent.setup.deepScanConfig.settings.workers,
+          3,
+        );
+    }
+  },
+);
 
 await test("built MCP setup previews and saves the selected project before scan launch", async () => {
   const root = await temporaryDirectory("deep-project-mcp-", true);

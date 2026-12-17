@@ -18,6 +18,12 @@ import { scanContract, scanRecipe } from "./scan-contract";
 import type { Observations } from "./worker-observation";
 
 type Document = Record<string, unknown>;
+// Preserve the canonical document order expected by scan finalization.
+export type ScanDocuments = [
+  manifest: Document,
+  findings: Document,
+  coverage: Document,
+];
 
 // Preserve decimal tokens in checkpoint digests, including integral floats.
 export function completionDocument(bytes: Buffer): Document | undefined {
@@ -352,7 +358,7 @@ export function captureParent(
     };
   for (const key of ["sealedAt", "artifacts", "coverageRef"])
     delete merged[key];
-  const documents: [Document, Document, Document] = [
+  const documents: ScanDocuments = [
     { ...manifest, scan: merged },
     { findings },
     parentReview(coverage),
