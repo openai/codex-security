@@ -270,6 +270,10 @@ function register(
   const workspaceId = randomUUID();
   const now = new Date().toISOString();
   const standard = kind === "scan" && mode === "standard";
+  const leadsOnly =
+    Array.isArray(recipe.leadSources) &&
+    recipe.leadSources.length > 0 &&
+    !recipe.leadSources.includes("dependencies");
   const resume =
     process.platform === "win32" &&
     kind === "scan" &&
@@ -327,7 +331,7 @@ function register(
         handoffStatus: "delivered",
         model,
         reasoningEffort: effort,
-        cli: { kind, surface, packageVersion, hosted },
+        cli: { kind, surface, packageVersion, hosted, leadsOnly },
       });
       db.prepare(
         "UPDATE scans SET recipe_json=?,user_context=?,parent_scan_id=? WHERE id=?",

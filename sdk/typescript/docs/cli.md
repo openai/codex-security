@@ -30,6 +30,7 @@ including file names that begin with a dash.
   [set an investigation time budget](#set-investigation-time),
   [configure a Deep Scan](#configure-deep-scans), or
   [save project settings](#project-files).
+- [Scan for vulnerable dependencies](dependency-scans.md).
 - [Export dependency alerts](#export-dependency-alerts) as SARIF.
 - [Review one system across repositories](#review-one-system-across-repositories)
   or [run independent bulk scans](#bulk-scans).
@@ -43,6 +44,7 @@ including file names that begin with a dash.
   [verify an existing fix](#verify-fixes).
 - [Publish to Cloud](#publish-findings-to-cloud) or
   [Linear](#publish-completed-scans-to-linear), or [export results](#exports-and-ci).
+- [Scan with leads](lead-scans.md) (advanced).
 - [Draft a security policy](#generate-a-security-policy) or
   [export a saved threat model](#export-a-threat-model).
 - [Use a hosted executor](#hosted-standard-scan) or
@@ -1369,6 +1371,152 @@ Each launched scan or rerun gets its own allowance after setup, and reconnects
 do not reset it. [Resumed Standard scans](#resuming-an-interrupted-scan) keep the original deadline. For batch and
 component scans, the project setting applies separately to each scan attempt,
 not to planning, result matching, or the total campaign.
+
+### Scan for vulnerable dependencies
+
+Add `--include-dependencies` to a local Standard scan to
+[check installed and locked dependencies](dependency-scans.md). Use `--dependency-workers`
+to set the [reviewer limit](#size-the-leads-team). A dry run leaves
+dependency checks pending.
+
+```sh
+cs scan . --include-dependencies
+```
+
+#### Match dependency advisories
+
+To inspect version matches before spending model time,
+[export them as SARIF](#export-dependency-alerts) with `cs dependency alerts`.
+
+`--include-dependencies` checks each distinct package version once. It reads
+installed and vendored packages and exact versions from the files below.
+It searches hidden and Git-ignored directories, skips excluded paths and
+ignores directory symlinks.
+
+| Ecosystem | Installed or vendored metadata                                                                                                                              | Additional versions                                                         |
+| --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
+| npm       | `package.json` in `node_modules` or `vendor`, including scoped and nested packages                                                                          | `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`                |
+| PyPI      | `METADATA` in `*.dist-info` or `*.egg-info`, or `PKG-INFO` in `*.egg-info`                                                                                  | PyPI releases in `uv.lock`                                                  |
+| Go        | Vendored packages in `vendor/modules.txt`                                                                                                                   | `go.mod` requirements, accounting for exclusions and versioned replacements |
+| crates.io | `Cargo.toml` in vendored crates or a local `registry/src` tree                                                                                              | crates.io releases in `Cargo.lock`                                          |
+| Maven     | Under `vendor` or `.m2/repository`, a `pom.xml` or a versioned `.pom` beside its matching JAR. Also `META-INF/maven/**/pom.properties` on disk or in a JAR. | None                                                                        |
+
+A lockfile can include versions for other platforms or development tools.
+A Go build can select a higher version than a `go.mod` requirement. The
+reviewer checks how the application uses the affected code before reporting a finding.
+
+Codex downloads ecosystem archives from `osv-vulnerabilities.storage.googleapis.com`
+and matches versions locally. It sends no package names or versions to OSV
+and never installs or downloads packages. It checks active advisories at
+every severity, including unrated entries, and skips malware records
+(`MAL-*`). If an archive is unavailable, setup stops. To use a saved report
+instead, disable automatic matching with `--include-dependencies=false`
+and [pass the report as leads](lead-scans.md#use-a-sarif-report).
+
+#### Prepare local source
+
+If dependencies are installed outside the checkout, pass one
+`--dependency-source <dir>` per directory. A project that uses Python and
+JavaScript can point to both installations.
+
+```sh
+cs scan . --include-dependencies --dependency-source ../.venv --dependency-source ../web/node_modules
+```
+
+You can also point to a Cargo registry source directory or a Go module cache.
+The reviewer can read these directories to check exact versions pinned
+in the checkout’s lockfiles. Other packages in those directories cannot
+generate leads. Choose directories outside the checkout that do not contain
+it. Relative paths start at the current working directory. Project files
+cannot grant this access.
+
+In citations, `__dependency_sources__/1/` refers to the first directory,
+`__dependency_sources__/2/` to the second, and so on.
+
+Before Standard discovery, the CLI reports installed versions, additional
+versions from lockfiles, advisory matches and matches with verified source.
+These counts go to stderr even with `--json` and appear in the saved report.
+Finding package metadata in an external directory does not prove that the
+implementation is available.
+
+By default, `--on-lead-resolution-failure=warn` skips malformed lockfiles
+and groups matches without readable source in one warning. Use
+`--on-lead-resolution-failure=fail` to stop before Standard starts in either
+case. Both policies allow a scan with no identified versions or inconclusive
+version comparisons.
+
+#### How Codex prioritizes dependencies
+
+The reviewer uses Standard's first saved threat model to prioritize packages
+on security-critical paths. If Standard finishes without a readable model,
+the reviewer proceeds with a warning.
+
+For CVEs, the scanner downloads the previous UTC day's
+[FIRST EPSS scores](https://github.com/empiricalsec/epss_scores) from
+`raw.githubusercontent.com` and matches them locally.
+[EPSS](https://www.first.org/epss/data) estimates the chance of exploitation
+in the wild over 30 days. It breaks ties between similarly exposed paths.
+Missing or low scores never exclude a lead.
+
+### Lead review options (advanced)
+
+See [Scan with leads](lead-scans.md) for the SARIF workflow and an example
+of [custom scan instructions](lead-scans.md#add-scan-instructions).
+
+#### SARIF inputs
+
+`--leads FILE` accepts a self-contained SARIF 2.1.0 report from a
+[previous scan](#export-findings) or another scanner. A SARIF-only scan skips
+Standard discovery, threat modeling and OSV and EPSS downloads. It stops
+before model work if no active results remain. Codex accepts active `fail` (default) and `review`
+results at any severity. It ignores absent results and accepted suppressions.
+Unreadable reports, malformed JSON and unsupported versions stop setup.
+
+If a project sets
+[`scan.inputs`](https://github.com/openai/codex-security/blob/main/docs/project-configuration.md#settings),
+`--leads` replaces only the SARIF list. Use `--include-dependencies` or
+`--include-dependencies=false` to toggle dependency review independently.
+A dry run previews SARIF paths, hashes and active result counts offline.
+
+#### Size the Leads team
+
+Use `--dependency-workers` when dependency review is enabled. Use
+`--lead-workers` only when passing `--leads`. Both flags set the same
+limit across all inputs, so choose one. The default of `1` lets the
+coordinator review leads alone. A limit of `2` allows one more reviewer.
+Use a positive integer. A lower session limit still applies. Start a new
+scan if a previous run used a percentage.
+
+When dependency review is enabled, Standard keeps its own team. The lead
+reviewer uses the selected scope and exclusions without plugins, apps, web
+search or workbench access. All phases share `--max-cost`. The
+[investigation allowance](#set-investigation-time) starts after setup.
+
+#### Trace findings to their source
+
+The [combined report](lead-scans.md#read-the-combined-report) shows whether
+review completed, was skipped for lack of usable leads or ended without
+a submission. A completed review can return zero findings. A lead without
+a finding remains inconclusive. To inspect a saved scan, run
+
+```sh
+jq '.scan.extensions.leadReview' scan-manifest.json
+jq '.findings[] | select(.provenance.lead or .provenance.corroboratingLeads)' findings.json
+```
+
+A SARIF citation includes the file's `sha256`, zero-based `run` and `result`
+indexes and `ruleId` if present. Dependency citations identify the package,
+advisory, versions and implementation files.
+
+If a lead and a Standard finding share a file, a [read-only matcher](#matching-saved-scans)
+checks whether the same fix addresses both. If matching fails, Codex warns
+and keeps them separate. A match retains the higher application severity
+until [validation](#custom-validation) revises it. The advisory's rating
+alone cannot fail CI.
+
+If an interruption leaves the saved checkpoint and draft out of sync,
+Codex warns and skips the merge to preserve Standard's work. Custom
+validation stops before it can run against a stale draft.
 
 ### Configure deep scans
 
@@ -2888,8 +3036,8 @@ Saved path scopes remain relative to the repository. Names such as `~` and
 `~/source.ts` are replayed literally; they do not select the home directory.
 
 A rerun creates a new scan. When the original has saved input identities, the
-rerun reports changes to the scan instructions or knowledge base. `scans show`
-includes the saved scope, runtime and Deep Scan settings, instruction digest,
+rerun reports changes to the scan instructions or knowledge base.
+`scans show` includes the saved scope, runtime and Deep Scan settings, instruction digest,
 and knowledge snapshot/document digests. JSON includes these identities under
 `recipe.scanInputs`. The instruction digest covers the exact UTF-8 prompt text;
 document digests cover the extracted text workers receive. These identities
@@ -2953,6 +3101,13 @@ can run it at a time. If the connection fails after the session is saved, the CL
 prints the resume command. Work since the last checkpoint may need to be repeated.
 Use `scans rerun` for canceled or failed scans, including authentication failures.
 For custom validation, rerun with the original validation instructions.
+Resume uses the saved alert sources and reviewer limit. For `--leads`,
+resume checks the hashes of supplied SARIF files. With
+`--include-dependencies`, Codex [resolves dependencies](#match-dependency-advisories)
+again if needed. If you used `--dependency-source`, pass it again on
+`scans resume` or `scans rerun`. Resume requires the same directories in
+the same order. Use `scans rerun` after editing local package files because
+resume does not check them for changes.
 
 Knowledge-bearing scans save their extracted documents in
 the private `.scan-knowledge.json` continuation file beside the scan artifacts.

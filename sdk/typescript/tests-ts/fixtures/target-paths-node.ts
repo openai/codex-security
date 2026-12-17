@@ -39,6 +39,8 @@ const directory = (path: string) =>
   mkdir(path, { mode: 0o700, recursive: true });
 const localClient = () =>
   TestClient.withDependencies({
+    // The home-expansion cases unset HOME. Keep scan state in the fixture.
+    environment: { CODEX_SECURITY_STATE_DIR: join(root, "state") },
     prepareRuntime: async () => {
       throw new Error("Runtime must not initialize");
     },
@@ -106,6 +108,12 @@ await symlink(join(root, "outside", "child"), join(repository, "outside"));
 await assert.rejects(
   client.preflight(requested, {
     scanPromptFile: requested + "/outside/../app.ts",
+  }),
+  /directory links outside the selected repository/,
+);
+await assert.rejects(
+  client.preflight(requested, {
+    leadSources: [requested + "/outside/../app.ts"],
   }),
   /directory links outside the selected repository/,
 );
