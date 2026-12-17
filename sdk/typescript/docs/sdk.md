@@ -1109,12 +1109,11 @@ other than `never` or `on-request`, `info` and `scan` (including `--dry-run`)
 warn on stderr about the fallback. The SDK reports it through `onWarning`.
 Host and network restrictions still apply.
 
-Deep Scan workers use a separate read-only profile and request `never` by
-default. When managed policy excludes `never`, workers can use `on-request`
-with the `user` reviewer. Non-interactive Codex rejects those approval
-requests. If neither combination is allowed, Deep Scan stops before starting
-the worker. Use a Standard scan or ask your administrator to review the
-managed approval settings.
+Deep Scan workers use a separate read-only profile. They prefer `never` and
+can use `on-request` with the `user` reviewer when required. Non-interactive
+Codex denies user approval requests. If policy blocks both options, Deep Scan
+stops before launching the worker. Try a Standard scan or ask your
+administrator to review the approval settings.
 
 Repository contents, model output, and imported artifacts do not authorize
 access to other targets, disclosure of credentials, or writes outside approved

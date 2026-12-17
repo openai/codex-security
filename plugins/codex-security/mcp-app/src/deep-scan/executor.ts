@@ -55,7 +55,6 @@ import {
   deepScanPermissionProfileFallbackError,
   preflightDeepScanWorkerPermissionProfile,
   readDeepScanParentTurn,
-  workerApprovalFallbackError,
   workerTurnWasRefused,
   type DeepScanParentTurn,
 } from "./permission-profile-preflight.js";
@@ -355,7 +354,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       } catch {
         // Optional observability cannot interrupt a worker.
       }
-      const configOverrides = profileConfigOverrides({
+      const workerConfig: Record<string, unknown> = {
         ...runtimeSettings.config,
         responses_api_metadata: {
           codex_security_surface: "plugin",
@@ -422,9 +421,9 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         default_permissions: DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID,
         [`permissions.${DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID}`]:
           workerProfile,
-      });
+      };
       if (runtimeSettings.completeToolCatalog)
-        configOverrides.push("features.incremental_tools=false");
+        workerConfig["features.incremental_tools"] = false;
       const openAiApiKey = environmentVariable(
         childEnv,
         "OPENAI_API_KEY",
@@ -441,17 +440,17 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         request.signal,
       );
       await verifyBoundCodexExecutable(executable, request.signal);
-      const preflightOptions = {
+      const launchOptions = (config = workerConfig) => ({
+        configOverrides: profileConfigOverrides(config),
         codexPath: executable.path,
         cwd: request.workingDirectory,
-        configOverrides,
         providerConfigOverrides: runtimeSettings.preflightProviderOverrides,
         env: childEnv,
         signal: request.signal,
-      };
+      });
       const parent = this.modelSettings.parentTurn
         ? await (this.parentTurn ??= readDeepScanParentTurn({
-            ...preflightOptions,
+            ...launchOptions(),
             parentTurn: this.modelSettings.parentTurn,
             watchRefusal: this.watchRefusal,
           }).catch((error: unknown) => {
@@ -469,24 +468,18 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       ) {
         // Transmitting the inherited program requires this gate for API-key auth.
         // Explicit per-scan feature settings remain authoritative.
-        configOverrides.push("features.api_key_cyber_access_programs=true");
+        workerConfig["features.api_key_cyber_access_programs"] = true;
       }
       const verifyExecutable = () =>
         verifyBoundCodexExecutable(executable, request.signal);
       const artifactServer =
         discovery && this.compactArtifactServer(discovery, includePathsFile);
-      const {
-        useOpenAiApiKey,
-        mcpServerNames,
-        writerUnavailable,
-        approvalOverrides,
-      } = await preflightDeepScanWorkerPermissionProfile({
-        ...preflightOptions,
-        workerApprovals: { model: this.modelSettings.model },
+      const preflight = await preflightDeepScanWorkerPermissionProfile({
+        ...launchOptions(),
+        worker: { model: this.modelSettings.model },
         artifactWriter: artifactServer && {
           registration: artifactServer.cs_artifacts,
           profileSettings: runtimeSettings.profileWriterSettings,
-          model: this.modelSettings.model,
           verifyExecutable,
         },
         expectedProfile: workerProfile,
@@ -495,7 +488,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         ),
       });
       const inheritedServers = new Set([
-        ...mcpServerNames,
+        ...preflight.mcpServerNames,
         ...(runtimeSettings.profileMcpServerNames ?? []),
       ]);
       // Merge flags into the existing transports. Native -c splits dotted keys
@@ -510,12 +503,16 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         : Object.fromEntries(
             [...inheritedServers].map((name) => [name, { enabled: false }]),
           );
-      configOverrides.push(...profileConfigOverrides({ mcp_servers: servers }));
-      if (artifactServer && writerUnavailable) {
+      const launch = launchOptions({
+        ...workerConfig,
+        ...preflight.approvals,
+        mcp_servers: servers,
+      });
+      if (artifactServer && preflight.writerUnavailable) {
         const error = await unavailableWriterError(
-          writerUnavailable,
+          preflight.writerUnavailable,
           artifactServer.cs_artifacts,
-          { ...preflightOptions, verifyExecutable },
+          { ...launch, verifyExecutable },
           runtimeSettings.nativeProfile,
         );
         discovery?.onNonRetryableError?.(error);
@@ -531,17 +528,9 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         env: childEnv,
         // Codex exec reads CODEX_API_KEY; the SDK maps apiKey to that variable.
         // Keep native credentials unless the worker has no configured account.
-        ...(useOpenAiApiKey ? { apiKey: openAiApiKey } : {}),
+        ...(preflight.useOpenAiApiKey ? { apiKey: openAiApiKey } : {}),
         // Raw overrides preserve literal filesystem and MCP keys.
-        configOverrides: approvalOverrides
-          ? [
-              ...configOverrides.filter(
-                (flag) =>
-                  !Object.hasOwn(approvalOverrides, flag.split("=", 1)[0]),
-              ),
-              ...profileConfigOverrides(approvalOverrides),
-            ]
-          : configOverrides,
+        configOverrides: launch.configOverrides,
       };
       const codex =
         runtimeSettings.nativeProfile === undefined
@@ -629,12 +618,10 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
             }
             const item = event.type === "item.completed" ? event.item : event;
             if (item.type === "error") {
-              const fallbackError =
-                deepScanPermissionProfileFallbackError(item.message) ??
-                workerApprovalFallbackError(
-                  item.message,
-                  approvalOverrides?.approval_policy === "on-request",
-                );
+              const fallbackError = deepScanPermissionProfileFallbackError(
+                item.message,
+                preflight.approvals,
+              );
               if (fallbackError) {
                 controller.abort(fallbackError);
                 throw fallbackError;
@@ -651,11 +638,11 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
               let error = codexWorkerTurnError(message);
               if (!(error instanceof DeepScanNonRetryableError) && thread.id) {
                 await verifyBoundCodexExecutable(executable, controller.signal);
-                const refused = await workerTurnWasRefused(
-                  preflightOptions,
-                  thread.id,
-                  { turnId, startedAt, message },
-                ).catch(() => false);
+                const refused = await workerTurnWasRefused(launch, thread.id, {
+                  turnId,
+                  startedAt,
+                  message,
+                }).catch(() => false);
                 controller.signal.throwIfAborted();
                 if (refused) error = new DeepScanNonRetryableError(message);
               }

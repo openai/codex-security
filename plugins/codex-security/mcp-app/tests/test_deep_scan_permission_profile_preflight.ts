@@ -419,7 +419,7 @@ test(async function testMalformedAndUnsupportedResponsesFailClosed() {
       },
       async ({ codexPath, cwd }) => {
         await assert.rejects(
-          preflight(codexPath, cwd, {}),
+          preflight(codexPath, cwd),
           (error: NodeJS.ErrnoException & { cause?: NodeJS.ErrnoException }) =>
             error?.name === "DeepScanNonRetryableError" &&
             error.message.includes(JSON.stringify(codexPath)) &&
@@ -978,17 +978,13 @@ async function assertPreflightStopped(
   }
 }
 
-function preflight(
-  codexPath: string,
-  cwd: string,
-  workerApprovals?: { model?: string },
-) {
+function preflight(codexPath: string, cwd: string) {
   return preflightDeepScanWorkerPermissionProfile({
     codexPath,
     cwd,
     configOverrides: rawOverrides,
     expectedProfile,
-    workerApprovals,
+    worker: {},
     signal: new AbortController().signal,
   });
 }

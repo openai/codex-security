@@ -2203,8 +2203,14 @@ async function testLargeScopeTransport() {
   });
 }
 
-function writerFixture(root: string, prompt: string, output: string) {
+function writerFixture(
+  root: string,
+  prompt: string,
+  output: string,
+  model?: string,
+) {
   const executor = new CodexSdkWorkerExecutor({
+    model,
     parentSandbox: trustedParentSandbox,
     artifactContext: { pluginRoot: root, repoRoot: root, scanId: randomUUID() },
   });
@@ -2231,22 +2237,13 @@ async function testManagedWorkerApprovals() {
       CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: undefined,
       FAKE_CODEX_REQUIREMENTS: "null",
     });
-    const executor = new CodexSdkWorkerExecutor({
-      parentSandbox: trustedParentSandbox,
-      model: "provider/test-model",
-      artifactContext: {
-        pluginRoot: fixture.root,
-        repoRoot: fixture.root,
-        scanId: randomUUID(),
-      },
-    });
-    const run = (resumeThreadId?: string) =>
-      executor.run(
-        workerRequest(prompt, output, {
-          artifactContext: { root: output, layout: "worker" },
-          resumeThreadId,
-        }),
-      );
+    const run = writerFixture(
+      fixture.root,
+      prompt,
+      output,
+      "provider/test-model",
+    );
+    const user = { allowedApprovalsReviewers: ["user"] };
     const managed = { allowedApprovalPolicies: ["on-request"] };
     try {
       for (const requirements of [
@@ -2264,16 +2261,9 @@ async function testManagedWorkerApprovals() {
       for (const [requirements, policy, reviewer] of [
         [null, "never", "auto_review"],
         [managed, "on-request", "user"],
+        [{ ...managed, ...user }, "on-request", "user"],
         [
-          { ...managed, allowedApprovalsReviewers: ["user"] },
-          "on-request",
-          "user",
-        ],
-        [
-          {
-            allowedApprovalPolicies: ["on-request", "never"],
-            allowedApprovalsReviewers: ["user"],
-          },
+          { ...user, allowedApprovalPolicies: ["on-request", "never"] },
           "never",
           "user",
         ],
