@@ -4,6 +4,7 @@ import {
   notify,
   parseJson,
 } from "./value.js";
+import { asRecord } from "./record.js";
 import { execFile as execFileCallback } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { type BigIntStats, constants, realpathSync } from "node:fs";
@@ -740,8 +741,7 @@ async function runCampaign(
                 await mkdir(destination, { mode: 0o700 });
                 checkout = destination;
               } catch (error) {
-                if ((error as NodeJS.ErrnoException).code !== "EEXIST")
-                  throw error;
+                if (asRecord(error)?.["code"] !== "EEXIST") throw error;
                 details.checkoutOccupied = true;
                 throw new Error(
                   `Bulk checkout is already occupied: ${destination}. Retry with --recover to use a fresh checkout, or inspect and move the retained checkout before an ordinary retry.`,
@@ -1086,7 +1086,7 @@ async function acquireLease(path: string): Promise<() => Promise<void>> {
   try {
     await mkdir(path, { mode: 0o700 });
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    if (asRecord(error)?.["code"] !== "EEXIST") throw error;
     const existing = await inspectLease(path);
     if (!existing.stale) throw new Error(LOCK_BUSY_MESSAGE);
     await recoverLease(path, existing.owner);
@@ -1153,40 +1153,39 @@ async function inspectLease(
     owner = await readFile(ownerPath, "utf8");
     modifiedAt = (await lstat(ownerPath)).mtimeMs;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    if (asRecord(error)?.["code"] !== "ENOENT") throw error;
     return {
       owner: undefined,
       stale: Date.now() - (await lstat(path)).mtimeMs > LOCK_LEASE_MS,
     };
   }
 
-  const identity = parseJson(() => owner) as {
-    pid?: number;
-    ownerId?: string;
-    hostname?: string;
-    processStartedAt?: number;
-  } | null;
+  const {
+    pid,
+    ownerId,
+    hostname: host,
+    processStartedAt,
+  } = asRecord(parseJson(() => owner)) ?? {};
   const expired = () => Date.now() - modifiedAt > LOCK_LEASE_MS;
   if (
-    typeof identity?.ownerId === "string" &&
-    typeof identity.hostname === "string" &&
-    typeof identity.processStartedAt === "number"
+    typeof ownerId === "string" &&
+    typeof host === "string" &&
+    typeof processStartedAt === "number"
   ) {
     const sameProcess =
-      identity.pid === process.pid &&
-      identity.hostname === hostname() &&
-      identity.processStartedAt === performance.timeOrigin;
+      pid === process.pid &&
+      host === hostname() &&
+      processStartedAt === performance.timeOrigin;
     return { owner, stale: !sameProcess && expired() };
   }
 
   // Older leases identify their owner by PID alone.
-  const pid = identity?.pid;
-  if (pid === undefined || !Number.isSafeInteger(pid) || pid < 1)
+  if (!isSafeNonNegativeInteger(pid) || pid === 0)
     return { owner, stale: expired() };
   try {
     process.kill(pid, 0);
   } catch (error) {
-    const { code } = error as NodeJS.ErrnoException;
+    const code = asRecord(error)?.["code"];
     if (code === "ESRCH") return { owner, stale: true };
     if (code === "EPERM") return { owner, stale: false };
     throw error;
@@ -1205,7 +1204,7 @@ async function recoverLease(
   try {
     await writeFile(recoveryPath, "", { flag: "wx", mode: 0o600 });
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    if (asRecord(error)?.["code"] !== "EEXIST") throw error;
     if (Date.now() - (await lstat(recoveryPath)).mtimeMs <= LOCK_LEASE_MS)
       throw new Error(LOCK_BUSY_MESSAGE);
     await rm(recoveryPath, { force: true });
@@ -1269,7 +1268,7 @@ async function ensureManifest(
   try {
     await writeFile(path, expected, { flag: "wx", mode: 0o600 });
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    if (asRecord(error)?.["code"] !== "EEXIST") throw error;
     const existing = await readFile(path, "utf8");
     if (existing === expected) return;
     const { knowledgeBaseDigests: savedDigests = {}, ...savedInputs } =
