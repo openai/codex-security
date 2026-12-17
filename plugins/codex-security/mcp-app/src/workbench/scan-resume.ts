@@ -18,7 +18,7 @@ import {
   verifyLegacySurfaceCount,
 } from "./completion-parent";
 import { canonicalManifestBytes } from "../contract-json";
-import { finalizedReview } from "./scan-manifest";
+import { verifiedReviewUpdate } from "./scan-manifest";
 import { resolveScanId } from "./scan-thread";
 import { scanContract } from "./scan-contract";
 import { inspectTarget } from "./setup-inspection";
@@ -39,7 +39,10 @@ const changed =
 // the original producer only after its binding and all receipts verify again.
 async function resumePublication(
   scan: CompletionScan,
-): Promise<{ sealedProducerVersion?: string; legacy?: string } | undefined> {
+): Promise<
+  | { sealedProducerVersion?: string; review?: Record<string, unknown> }
+  | undefined
+> {
   if (
     scan.mode !== "deep" ||
     scan.retained_source_digests_json !== null ||
@@ -62,11 +65,11 @@ async function resumePublication(
   const digest = hash("sha256", bytes);
   const expected = "sha256:" + digest;
   if (
-    (scan.seal_manifest_digest !== null &&
-      scan.seal_manifest_digest !== expected) ||
-    (scan.finalized_review_json !== null && !finalizedReview(scan, expected))
+    scan.seal_manifest_digest !== null &&
+    scan.seal_manifest_digest !== expected
   )
     return;
+  let review = verifiedReviewUpdate(scan, expected);
   const prepared = await prepareScanFinalization(dir, {
     completionBinding: binding,
     expectedCoverageMode: binding.coverageMode,
@@ -79,7 +82,6 @@ async function resumePublication(
     return;
   // Remember the first verified legacy seal so a later stop cannot select
   // a replacement with new, self-consistent artifact digests.
-  let legacy;
   if (
     scan.finalized_review_json === null &&
     prepared.manifest.scan.coverageRef
@@ -90,11 +92,11 @@ async function resumePublication(
       JSON.parse(String(scan.run_manifest)) === join(dir, path) &&
       bytes.equals(canonicalManifestBytes(prepared.manifest))
     )
-      legacy = JSON.stringify({ manifestDigest: expected });
+      review = { manifestDigest: expected };
   }
   return {
     sealedProducerVersion: prepared.manifest.scan.producer.version,
-    legacy,
+    review,
   };
 }
 
@@ -217,12 +219,12 @@ export async function resumeCliScan(
         "Cannot resume sealed scan: the original publication or retained checkpoint could not be verified.",
       );
     if (!checkout.current()) return unavailable(changed);
-    if (publication.legacy) {
-      const { legacy } = publication;
+    if (publication.review) {
+      const encoded = JSON.stringify(publication.review);
       transaction(db, "BEGIN IMMEDIATE", () => {
         if (!isDeepStrictEqual(query.get(id), scan)) throw new Error(retry);
         db.prepare("UPDATE scans SET finalized_review_json=? WHERE id=?").run(
-          legacy,
+          encoded,
           id,
         );
       });
