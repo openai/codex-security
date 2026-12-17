@@ -51,9 +51,10 @@ test("imports every installation of one vulnerable package, updates it in place 
   await fixture.writeJson(report(first));
   await updateStoredFinding(fixture, saved);
 
-  await expect(
-    fixture.prepareNormalized({ ...preview, read: 4 }),
-  ).rejects.toThrow("Every source record");
+  for (const read of [1, 4])
+    await expect(
+      fixture.prepareNormalized({ ...preview, read }),
+    ).rejects.toThrow("native match count");
   // Only the normalized SDK path accepts a declared Git URL.
   await expect(
     fixture.prepare({ sourceRepositoryUrl: remote }),
@@ -101,6 +102,49 @@ test("grouped matches keep their original row positions and exclude suppressed r
   ).rejects.toThrow("Exclusion reason");
   expect(() => normalizeGrypeFindings({ SchemaVersion: 2 })).toThrow(/matches/);
 });
+
+test("a Grype format tag alone cannot turn unrelated records into grouped matches", async () => {
+  await using fixture = await localReportFixture("grype.json", source);
+  const preview = normalizeGrypeFindings(report(first, first));
+  const data = preview.findings[0]!.evidence.source_data!;
+  const row = preview.findings[0]!;
+  const wrongId = { ...row, source_finding_id: "different" };
+  await expect(
+    fixture.prepareNormalized({ ...preview, findings: [wrongId] }),
+  ).rejects.toThrow("same finding");
+  for (const extra of [{}, example.matches[1]]) {
+    data["additional_matches"] = [extra];
+    await expect(fixture.prepareNormalized(preview)).rejects.toThrow(
+      "same finding",
+    );
+  }
+  delete preview.report;
+  delete data["match"];
+  data["additional_matches"] = [{}];
+  await expect(fixture.prepareNormalized(preview)).rejects.toThrow(
+    "Every source record",
+  );
+});
+
+test.each(["dist/x:one.jar", "dist!/app.jar"])(
+  "Syft separators in the outer filename %s stay literal",
+  (path) => {
+    const jar = (location: object) =>
+      project({ type: "java-archive", locations: [location] });
+    const plain = jar({ path });
+    const accessPath = "/" + path;
+    const literal = jar({ path, accessPath, fullPath: path });
+    expect(literal.source_finding_id).toBe(plain.source_finding_id);
+    expect(literal.evidence.locations).toEqual([{ path, line: null }]);
+    const member = jar({
+      path,
+      accessPath: accessPath + "!/lib/a.jar",
+      fullPath: path + "!/lib/a.jar",
+    });
+    expect(member.source_finding_id).not.toBe(plain.source_finding_id);
+    expect(member.evidence.locations).toEqual(plain.evidence.locations);
+  },
+);
 
 test("directory locations resolve relative to the scan root and identify the lockfile across reordering", () => {
   const path = "nested/package-lock.json";

@@ -25,6 +25,7 @@ import {
   readHostedGitRemotes,
 } from "./hosted-git-remotes.js";
 import { CodexSecurityError } from "./errors.js";
+import { groupedGrypeMatches } from "./grype-findings.js";
 import {
   externalImportDisposition,
   NoPublishableFindingsError,
@@ -870,6 +871,7 @@ export async function prepareNormalizedLocalImport(
   requireIdentity(settings.sourceKey, "Source key");
   const current = snapshotNormalizedFindings(input, checkStoredNumber);
   validateLocalFindings(current);
+  validateSourceRecords(current, "custom");
   return prepareUnboundImport(current, settings, dependencies, references);
 }
 
@@ -883,19 +885,6 @@ async function prepareUnboundImport(
 ) {
   if (current.report !== undefined && !isRecord(current.report))
     throw new CodexSecurityError("Report metadata must be an object.");
-  // Custom parsers can use the same provider name. Count grouped matches
-  // only on native Grype rows and still account for every input record.
-  let grouped = 0;
-  if (settings.provider === "grype") {
-    for (const { evidence } of current.findings) {
-      const data = evidence.source_data;
-      if (data?.["format"] !== LOCAL_ONLY_PROVIDERS.grype.format) continue;
-      const matches = data["additional_matches"];
-      if (Array.isArray(matches) && matches.every(isRecord))
-        grouped += matches.length;
-    }
-  }
-  validateSourceRecords(current, "custom", grouped);
 
   const platform = references.find((ref) => ref.platform)?.platform;
   const urls = new Set(references.map(({ url }) => url));
@@ -1018,8 +1007,11 @@ export async function prepareLocalImport(
     dependabotSource = native;
   }
   const references = [...readerSources, ...parsedSources];
-  if (provider === "grype")
+  if (provider === "grype") {
+    if (parsedInput === undefined)
+      validateSourceRecords(current, "custom", groupedGrypeMatches(current));
     return prepareUnboundImport(current, options, dependencies, references);
+  }
   if (parsedInput === undefined) validateSourceRecords(current, "reader");
   const context = await localContext(options.repository, dependencies);
   if (isLocalOnly(provider)) {

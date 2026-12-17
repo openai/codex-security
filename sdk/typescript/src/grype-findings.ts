@@ -1,4 +1,4 @@
-import { errorMessage } from "./errors.js";
+import { CodexSecurityError, errorMessage } from "./errors.js";
 import type { ExternalFindings } from "./external-findings.js";
 import { validateExternalEvidence } from "./external-import-contract.js";
 import type { ExternalFindingEvidence } from "./external-import-models.js";
@@ -79,14 +79,22 @@ function parseMatch(value: unknown, sourceData: Record<string, unknown>) {
   };
 }
 
-// Syft's access path may use a symlink with a different filename from the
-// resolved file. Split each path independently, including legacy Java members.
-function archivePath(path: string, java: boolean) {
-  const [file, ...members] = path.split(
-    java && !path.includes("!/") ? /:(?![\\/])/u : "!/",
+// A resolved filename can itself contain ":" or "!/". Search after that
+// filename when available, but allow a symlink to name a different archive.
+function archivePath(path: string, raw: string, java: boolean) {
+  const outer = raw.replace(/^\.?\//u, "");
+  const name = path.replace(/^\.?\//u, "");
+  if (name === outer || raw.endsWith("/" + name))
+    return { file: path, member: "" };
+  const start = name.startsWith(outer)
+    ? path.length - name.length + outer.length
+    : 0;
+  const nested = path.slice(start);
+  const [file, ...members] = nested.split(
+    java && !nested.includes("!/") ? /:(?![\\/])/u : "!/",
   );
   return {
-    file: file!,
+    file: path.slice(0, start) + file,
     member: members.length ? "!/" + members.join("!/") : "",
   };
 }
@@ -128,11 +136,11 @@ function artifactPaths(
       return windows ? path.replaceAll("\\", "/") : path;
     };
     const raw = native(location["path"]);
-    const access = archivePath(native(location["accessPath"]), java);
+    const access = archivePath(native(location["accessPath"]), raw, java);
     const member =
-      archivePath(native(location["fullPath"]), java).member ||
+      archivePath(native(location["fullPath"]), raw, java).member ||
       access.member ||
-      archivePath(native(virtual), java).member;
+      archivePath(native(virtual), raw, java).member;
     const path = directory
       ? (relative(access.file.replace(/^\//u, "")) ?? relative(raw))
       : null;
@@ -220,6 +228,41 @@ export function normalizeGrypeFindings(input: unknown): ExternalFindings {
       ...(source && { source: structuredClone(source) }),
     },
   };
+}
+
+// A custom parser may use the Grype provider name. Only credit grouped
+// records on replay if the native matches reproduce the claimed identity.
+export function groupedGrypeMatches({
+  read,
+  report,
+  findings,
+}: ExternalFindings) {
+  if (report?.["format"] !== grypeReportFormat) return 0;
+  if (report["native_match_count"] !== read)
+    throw new CodexSecurityError(
+      "Grype's native match count must agree with the reported record count.",
+    );
+  let count = 0;
+  for (const { source_finding_id, evidence } of findings) {
+    const data = evidence.source_data;
+    const additional = data?.["additional_matches"];
+    if (data?.["format"] !== grypeReportFormat || !Array.isArray(additional))
+      continue;
+    const replay = normalizeGrypeFindings({
+      source: data["source"],
+      matches: [data["match"], ...additional],
+    });
+    if (
+      replay.excluded.length ||
+      replay.findings.length !== 1 ||
+      replay.findings[0]!.source_finding_id !== source_finding_id
+    )
+      throw new CodexSecurityError(
+        "Grouped Grype matches must identify the same finding.",
+      );
+    count += additional.length;
+  }
+  return count;
 }
 
 export const readGrypeFindings = scannerJsonReader(normalizeGrypeFindings);
