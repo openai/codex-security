@@ -102,6 +102,20 @@ async function snapshot(path: string) {
   return files;
 }
 
+test("inline review defaults only an omitted scan mode", async (t) => {
+  const { directory } = await fixture(t);
+  const path = join(directory, "scan-manifest.json");
+  const manifest = JSON.parse(await readFile(path, "utf8"));
+  delete manifest.scan.mode;
+  await writeFile(path, JSON.stringify(manifest));
+  const prepared = await prepareScanFinalization(directory);
+  assert.equal(prepared?.manifest.scan.mode, "repository");
+
+  manifest.scan.mode = null;
+  await writeFile(path, JSON.stringify(manifest));
+  await assert.rejects(prepareScanFinalization(directory), /mode/);
+});
+
 for (const separate of [false, true]) {
   test(
     "finalize and replay " +
@@ -359,6 +373,40 @@ test("fresh drafts derive stable identities and reject malformed required fields
       prepareScanFinalization(directory, { recoverUnsealed: true }),
     );
     assert.deepEqual(await snapshot(directory), before);
+  }
+});
+
+test("draft repair errors identify the original finding and nested location", async (t) => {
+  const { directory } = await fixture(t);
+  const first = finding("first", "src/first.ts");
+  const second = finding("second", "src/second.ts");
+  for (const [invalid, message] of [
+    [null, /findings\[1\]: expected an object/],
+    [first, /findings\[1\]: Duplicate occurrence identity/],
+    [
+      { ...second, remediation: undefined },
+      /"path":\s*\[\s*1,\s*"remediation"\s*\]/,
+    ],
+    [
+      {
+        ...second,
+        locations: [{ ...second.locations[0], startLine: "invalid" }],
+      },
+      /"path":\s*\[\s*1,\s*"locations",\s*0,\s*"startLine"\s*\]/,
+    ],
+    [
+      {
+        ...second,
+        locations: [{ ...second.locations[0], startLine: 3, endLine: 2 }],
+      },
+      /findings\[1\]\.locations\[0\]\.endLine/,
+    ],
+  ] as const) {
+    await draftFindings(directory, [first, invalid]);
+    await assert.rejects(prepareScanFinalization(directory), {
+      name: "RecoverableContractError",
+      message,
+    });
   }
 });
 
