@@ -401,7 +401,7 @@ lifecycle(
       { code: "ENOENT" },
     );
     await server.success("update_codex_security_scan_progress", {
-      scanId,
+      scanId: scanId.toUpperCase(),
       phase: "discovery",
       reviewItemsTotal: 6,
       reviewItemsCompleted: 0,
@@ -413,7 +413,7 @@ lifecycle(
     server.detach(id);
     const waiters = [
       server.send(startTool, request),
-      server.send(startTool, { scanId }),
+      server.send(startTool, { scanId: scanId.toUpperCase() }),
     ];
     await waitFor(
       "both callers to rejoin after removing their config",
@@ -506,7 +506,10 @@ lifecycle(
     assert.equal(server.rpc.response(id), undefined);
     process.kill(worker.pid, 0);
     const message = "fixture unrecoverable failure\0source";
-    await server.success("fail_codex_security_scan", { scanId, message });
+    await server.success("fail_codex_security_scan", {
+      scanId: scanId.toUpperCase(),
+      message,
+    });
     const response = await server.rpc.waitForResponse(id);
     assert.equal(response.result?.structuredContent, undefined);
     assert.match(toolError(response), /fixture unrecoverable failure/);
@@ -954,7 +957,12 @@ lifecycle(
     ]);
     assert.ok(recovered.scan.warnings.includes(warning));
     const { scan } = await readJson(manifestPath);
-    assert.equal(scan.status, "completed");
+    assert.equal(scan.status, "failed");
+    assert.ok(
+      scan.scope.limitations.some((s: string) => s.includes("cost limit")),
+    );
+    const sarif = await readJson(path.join(scanDir, "exports/results.sarif"));
+    assert.equal(sarif.runs[0].invocations[0].executionSuccessful, false);
     assert.ok(scan.artifacts.length);
     assert.deepEqual(scan.scope.includePaths, paths);
     assert.ok(await readFile(report, "utf8"));

@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -12,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { macVolumes } from "../src/workbench/mac-volume.ts";
 import { importModule } from "./import-module.ts";
 
 const {
@@ -95,14 +97,27 @@ test("fresh and linked scans keep feedback bound to the same Git checkout genera
   const db = new DatabaseSync(path);
   try {
     const row = db
-      .prepare("SELECT repository_generation FROM scans WHERE id=?")
+      .prepare(
+        "SELECT repository_generation,target_volume_uuid FROM scans WHERE id=?",
+      )
       .get(first.scanId)!;
     assert.match(
       String(row.repository_generation),
-      process.platform === "linux"
+      process.platform === "linux" || process.platform === "darwin"
         ? /^repository_v3_sha256_/u
         : /^repository_sha256_/u,
     );
+    if (process.platform === "darwin") {
+      const volumes = macVolumes([repository, join(repository, ".git")]);
+      assert.ok(volumes);
+      assert.match(volumes[0].uuid, /^(?!0{32})[0-9a-f]{32}$/u);
+      assert.equal(volumes[0].uuid, volumes[1].uuid);
+      assert.equal(row.target_volume_uuid, volumes[0].uuid);
+      assert.ok(volumes[0].created > 0);
+      assert.ok(volumes[0].created <= statSync(repository).birthtimeMs / 1000);
+    } else {
+      assert.equal(row.target_volume_uuid, null);
+    }
     db.exec(`
       UPDATE scans SET status='complete', completed_at=started_at;
       INSERT INTO findings(id,fingerprint,rule_id,identity_anchor,created_at,updated_at)
@@ -114,6 +129,10 @@ test("fresh and linked scans keep feedback bound to the same Git checkout genera
       INSERT INTO finding_triage(occurrence_id,status,close_reason,note,updated_at)
         SELECT 'occ','closed','false_positive','reviewed',started_at FROM scans;`);
     const current = await start(linked, "current");
+    if (process.platform === "darwin") {
+      // A remount changes the numeric device while preserving the UUID.
+      db.exec("UPDATE scans SET target_device=target_device+1");
+    }
     const feedback = () => scanFeedback(path, current.scanId);
     const { falsePositives } = await feedback();
     assert.equal(falsePositives.length, 1);

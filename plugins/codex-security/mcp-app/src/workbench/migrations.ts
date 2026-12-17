@@ -11,6 +11,7 @@ import {
   backfillTargets,
   normalizePreviewIdentities,
   upgradeRepositoryGenerations,
+  upgradeMacVolumes,
 } from "./repository-migrations.ts";
 import { tableColumns } from "./sqlite-rows.ts";
 import { completionKey } from "./scan-summary.ts";
@@ -26,7 +27,8 @@ export interface Migration {
 // A new shared migration can require a data backfill in addition to its SQL.
 // Review each version before letting Node record that it was applied.
 export const migrations: readonly Migration[] = history.filter(
-  ({ version }) => version <= 72 || (version >= 81 && version <= 85),
+  ({ version }) =>
+    version <= 72 || (version >= 81 && version <= 85) || version === 91,
 );
 const migration = (version: number) =>
   migrations.find((item) => item.version === version)!;
@@ -190,6 +192,7 @@ function repairRepositorySchema(
 }
 
 function migrateWorkflowResults(database: DatabaseSync): void {
+  type LegacyStage = { error?: string; result?: unknown };
   const update = database.prepare(
     `UPDATE finding_workflows SET scan_error = ?, publish_error = ?, dedupe_error = ?,
     results_json = ? WHERE rowid = ?`,
@@ -202,12 +205,14 @@ function migrateWorkflowResults(database: DatabaseSync): void {
   update.setReadBigInts(true);
   for (const row of rows.all()) {
     const { stages } = parseJson(String(row.results_json)) as {
-      stages: Record<
-        string,
-        { error?: string; result?: unknown; pendingWrite?: unknown }
-      >;
+      stages: {
+        scan: LegacyStage;
+        publish: LegacyStage;
+        dedupe: LegacyStage & { pendingWrite?: unknown };
+      };
     };
     const results: Record<string, unknown> = Object.create(null);
+    // Migration 38 requires the three named stages. Preserve any extra results too.
     for (const [stage, value] of Object.entries(stages)) {
       if ("result" in value) results[stage] = value.result;
     }
@@ -269,6 +274,10 @@ export function applyMigrations(
           (item.version === 84 && process.platform === "darwin"))
       ) {
         upgradeRepositoryGenerations(database);
+      } else if (item.version === 91) {
+        repairSchema(database, item.version);
+        if (!applied.has(91) && process.platform === "darwin")
+          upgradeMacVolumes(database);
       } else if ([69, 70, 71, 81, 82, 83, 85].includes(item.version)) {
         // These releases only add columns. Keep partially recorded previews.
         repairSchema(database, item.version);

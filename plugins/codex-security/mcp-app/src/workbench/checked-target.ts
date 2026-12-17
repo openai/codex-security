@@ -42,7 +42,12 @@ export function prepareTargetCheck(database: DatabaseSync, scanId: string) {
     )?.checkout?.git;
     if (!git) return;
     return async () => {
-      const failure = checkoutFailure(scan.path, scan.inode, scan.device);
+      const failure = checkoutFailure(
+        scan.path,
+        scan.inode,
+        scan.device,
+        scan.volume,
+      );
       if (failure) throw new Error(failure);
       if (failure !== null) throw new Error(headChanged);
       const head = checkoutGit(git, scan.path, [
