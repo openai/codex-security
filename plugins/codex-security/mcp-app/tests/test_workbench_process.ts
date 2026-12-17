@@ -20,6 +20,7 @@ async function fixture(t: TestContext) {
   t.after(() => rm(root, { recursive: true, force: true }));
   const env = {
     CODEX_SECURITY_STATE_DIR: process.env.CODEX_SECURITY_STATE_DIR,
+    CODEX_SECURITY_SCAN_ROOT: process.env.CODEX_SECURITY_SCAN_ROOT,
     CODEX_MCP_NODE_PATH: process.env.CODEX_MCP_NODE_PATH,
     PATH: process.env.PATH,
   };
@@ -275,13 +276,11 @@ await test(
     const result = await execute(["database-info"]);
     assert.equal(result.stateDirectory, path.join(root, "other", "state"));
     assert.equal(result.configuredState, root + "/linked/../state");
+    process.env.CODEX_SECURITY_SCAN_ROOT = "linked/../artifacts";
     const { scanRoot } = await importSource("src/workbench-client.ts", {
       define: {
         __dirname: JSON.stringify(path.join(root, "mcp")),
         "process.env.CODEX_SECURITY_PLUGIN_ROOT": JSON.stringify(root),
-        "process.env.CODEX_SECURITY_SCAN_ROOT": JSON.stringify(
-          "linked/../artifacts",
-        ),
       },
     });
     assert.equal(await scanRoot(), path.join(root, "other", "artifacts"));
