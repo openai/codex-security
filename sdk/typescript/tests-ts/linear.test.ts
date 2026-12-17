@@ -149,10 +149,8 @@ describe("Linear issue intake", () => {
     }
   });
 
-  test("reports stalled pagination and preserves SDK diagnostics", async () => {
-    for (const [response, message] of [
-      ["1", "Linear pagination did not advance."],
-      [null, "Linear pagination did not advance."],
+  test("reports SDK failures with original diagnostic details", async () => {
+    for (const [error, message] of [
       [new AuthenticationLinearError(), "Linear authentication failed."],
       [new RatelimitedLinearError(), "Linear request was rate limited."],
       [
@@ -160,14 +158,21 @@ describe("Linear issue intake", () => {
         "Linear request failed: Invalid lin_api_SYNTHETIC_SECRET",
       ],
     ] as const) {
-      const page = paginated(["a", "b", "c", "d"], ["1", "2", response]);
       await expect(
         importLinearIssues({
           issues: ["SEC-123"],
           environment,
           linearClient: () =>
             ({
-              issue: async () => ({ comments: async () => page }),
+              issue: async () => ({
+                comments: async () => ({
+                  nodes: [],
+                  pageInfo: { hasNextPage: true },
+                  fetchNext: async () => {
+                    throw error;
+                  },
+                }),
+              }),
             }) as unknown as LinearImportClient,
         }),
       ).rejects.toThrow(message);

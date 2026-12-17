@@ -429,6 +429,7 @@ describe("CLI skill commands", () => {
                 return {
                   ...linearIssue(id, [
                     `Additional evidence for ${id}`,
+                    "Reproduced on the latest build.",
                     laterComment,
                   ]),
                   description,
@@ -455,7 +456,7 @@ describe("CLI skill commands", () => {
     expect(inputs[1]).toContain("Additional evidence for SEC-124");
     expect(inputs[1]).toContain(laterComment);
     expect(inputs[0]).toContain(
-      `<comment>\nURL: https://linear.app/example/issue/SEC-123#comment-1\n\n${laterComment}\n</comment>`,
+      `<comment>\nURL: https://linear.app/example/issue/SEC-123#comment-2\n\n${laterComment}\n</comment>`,
     );
     expect(environment).toEqual({
       OPENAI_API_KEY: "sk-proj-SYNTHETIC_MODEL_KEY",
