@@ -8,6 +8,10 @@ import {
 } from "../helpers/json";
 import { findingSummary } from "../lead-citations";
 import type { FindingsDocument } from "../models";
+import type {
+  EmbeddedFinding as Embedded,
+  FindingStoreCommands,
+} from "../finding-store";
 import { requireSqliteText } from "./database";
 import { transaction } from "./transaction";
 
@@ -19,10 +23,7 @@ export interface Finding {
   [key: string]: unknown;
 }
 
-export interface EmbeddedFinding {
-  finding: Finding;
-  embedding: { model: string; vector: number[] };
-}
+export type EmbeddedFinding = Embedded<Finding>;
 
 const insert = `INSERT INTO findings (id, fingerprint, rule_id, identity_anchor, identity_instance,
   details_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`;
@@ -233,7 +234,7 @@ export function indexFindings(
 
 export function listStoredFindings(
   database: DatabaseSync,
-  { limit, offset }: { limit: number; offset: number },
+  { limit, offset }: FindingStoreCommands["list-stored-findings"]["input"],
 ) {
   return transaction(database, "BEGIN", () => {
     const total = Number(

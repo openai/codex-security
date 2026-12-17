@@ -30,7 +30,8 @@ import {
   withCodexPreflightLock,
 } from "./provider-profile.js";
 
-export type DeepScanDiagnostic = Readonly<Record<string, string | number>>;
+type DiagnosticFields = Record<string, string | number | boolean>;
+export type DeepScanDiagnostic = Readonly<DiagnosticFields>;
 
 export interface DirectDeepScanOptions {
   onDiagnostic?: (event: DeepScanDiagnostic) => void;
@@ -437,11 +438,13 @@ function runEngine(
   if (onDiagnostic) {
     child.on("message", (message) => {
       if (!isRecord(message) || typeof message["event"] !== "string") return;
-      const fields: Record<string, string | number> = {};
+      const fields: DiagnosticFields = {};
       for (const [name, value] of Object.entries(message)) {
         if (
           /^[a-zA-Z][a-zA-Z0-9]*$/u.test(name) &&
-          (typeof value === "number" || typeof value === "string")
+          (typeof value === "number" ||
+            typeof value === "string" ||
+            typeof value === "boolean")
         )
           fields[name] = value;
       }

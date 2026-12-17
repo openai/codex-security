@@ -333,3 +333,25 @@ export function formatUsd(value: number): string {
     maximumFractionDigits: 9,
   }).format(value);
 }
+
+export function addTokenUsage(
+  previous: ScanTokenUsage | null,
+  next: ScanTokenUsage,
+): ScanTokenUsage {
+  if (previous === null) return next;
+  return {
+    input_tokens: previous.input_tokens + next.input_tokens,
+    cached_input_tokens:
+      previous.cached_input_tokens + next.cached_input_tokens,
+    cache_write_input_tokens:
+      previous.cache_write_input_tokens + next.cache_write_input_tokens,
+    ...(previous.cache_write_input_tokens_reported === false ||
+    next.cache_write_input_tokens_reported === false
+      ? { cache_write_input_tokens_reported: false }
+      : {}),
+    output_tokens: previous.output_tokens + next.output_tokens,
+    reasoning_output_tokens:
+      previous.reasoning_output_tokens + next.reasoning_output_tokens,
+    total_tokens: previous.total_tokens + next.total_tokens,
+  };
+}

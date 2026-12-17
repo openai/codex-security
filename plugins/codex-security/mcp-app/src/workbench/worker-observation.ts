@@ -11,7 +11,8 @@ import { openScanReadRoot } from "../scan-read-root";
 import type { CompletionScan } from "./completion-binding";
 import { trustedRoot } from "./finding-artifacts";
 import { getWorkerOutputs } from "./worker-archives";
-import { hasLocationPaths, selectWorkerCheckpoint } from "./worker-checkpoint";
+import { hasFindingLocations, type LocatedFinding } from "../finding-scope";
+import { selectWorkerCheckpoint } from "./worker-checkpoint";
 import { prepareWorkerReview } from "./worker-review";
 import { readWorkerDraft } from "./deep-worker-history";
 
@@ -25,7 +26,7 @@ export type WorkerDraft = {
   attempt: number;
   accepted: boolean;
   model?: { source: string; value: Fields };
-  findings: Fields[];
+  findings: LocatedFinding[];
   review: Fields;
 };
 
@@ -155,11 +156,10 @@ export function observeWorkers(
         const { review: prepared, complete } = draft;
         // A local writeup must never be rebound to the parent's same-named file.
         const findings = structuredClone(draft.findings).filter(
-          (item, index) => {
-            const { locations } = item;
+          (item, index): item is LocatedFinding => {
             const valid =
               typeof item.title === "string" &&
-              hasLocationPaths(locations) &&
+              hasFindingLocations(item) &&
               (item.identity === undefined || isRecord(item.identity));
             if (!valid)
               warnings.push(
@@ -167,7 +167,7 @@ export function observeWorkers(
               );
             if (
               valid &&
-              !locations.some(
+              !item.locations.some(
                 (location) =>
                   normalizedScanRelativePath(location.path) !== undefined,
               )

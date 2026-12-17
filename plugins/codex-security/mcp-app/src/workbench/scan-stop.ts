@@ -1,10 +1,12 @@
 import { hash } from "node:crypto";
 import { join } from "node:path";
+import { budgetStop, committedBudgetStop } from "./completion-stop";
+import { completeLocked } from "./scan-completion";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
 import { isRecord } from "../record";
 import { completionDocument } from "./completion-parent";
-import { readCompletionFile } from "./completion-binding";
+import { completionScan, readCompletionFile } from "./completion-binding";
 import { withScanCompletionLock } from "./completion-lock";
 import { cancelActiveWorkers, markRunningScanFailed } from "./deep-coordinator";
 import { timestamp } from "./deep-workers";
@@ -170,6 +172,13 @@ async function stopLocked(db: DatabaseSync, state: string, request: Stop) {
 
   const receipt = parseScanCost(request.costJson);
   const owner = authorize(db, request);
+  const saved = completionScan(db, scanId);
+  if (budgetStop(saved)) {
+    if (!failure)
+      throw new Error("This scan already stopped at its cost limit.");
+    return completeLocked(db, state, "complete-scan", request);
+  }
+  if (failure && committedBudgetStop(saved)) return stoppedContext(db, scanId);
   const { dir } = db
     .prepare("SELECT json_quote(scan_dir) AS dir FROM scans WHERE id=?")
     .get(scanId)!;
