@@ -78,6 +78,11 @@ function notificationDescriptors(value: unknown) {
   };
 }
 
+export function acceptedSarifSuppression(value: unknown) {
+  const status = record(value, "Suppression")["status"];
+  return status === undefined || status === "accepted";
+}
+
 export function validateSarifRun(
   run: Record<string, unknown>,
   producer: string,
