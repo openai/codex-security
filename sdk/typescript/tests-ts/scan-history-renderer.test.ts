@@ -23,10 +23,14 @@ describe("scan history renderer", () => {
   });
 
   test("incomplete historical evidence still shows the finding", () => {
+    const matches: JsonObject[] = [
+      { title: "Earlier" },
+      { scanId: "historic" },
+    ];
     const entry = {
       title: "Earlier finding",
       severity: "low",
-      matches: [{ title: "Earlier" }, { scanId: "historic" }],
+      matches,
       knownSince: "unknown",
       locations: [],
     };
