@@ -64,7 +64,6 @@ export async function runCliDeepScan(): Promise<void> {
         store,
         registry,
         runWorkbench,
-        savedScanCommand,
         pluginRoot,
         ...(input.diagnosticsVersion === 1 &&
           process.send && {

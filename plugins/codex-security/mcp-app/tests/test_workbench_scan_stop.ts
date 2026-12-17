@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   existsSync,
@@ -10,11 +9,13 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
-import { bundledMcpUrl, importSource } from "./import-module.ts";
-import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
+import { importSource } from "./import-module.ts";
+import { scanCommand } from "./support/commands.ts";
+import {
+  createWorkbenchFixture,
+  createDeepScan,
+} from "./workbench-command-fixture.ts";
 
-const helper = fileURLToPath(bundledMcpUrl("helpers"));
 test(
   "failure between import draft writes records the expected warning without publishing",
   { skip: process.platform !== "linux" || !existsSync("/usr/bin/flock") },
@@ -110,23 +111,8 @@ test(
   "stopping scans checks ownership and keeps the first outcome even with malformed evidence",
   { skip: process.platform !== "linux" || !existsSync("/usr/bin/flock") },
   async (t) => {
-    const { command, request, openDatabase, state } =
-      await createWorkbenchFixture(t);
-    const { deepScan } = await command("begin-deep-scan", request);
-    const scanId = deepScan.scanId;
-    const db = openDatabase();
-    const invoke = (name: string, fields: Record<string, string>) =>
-      JSON.parse(
-        execFileSync(process.execPath, [helper, name], {
-          encoding: "utf8",
-          stdio: "pipe",
-          env: { ...process.env, CODEX_HOME: join(state, "../codex-home") },
-          input: JSON.stringify({
-            stateDirectory: state,
-            payload: { scanId, ...fields },
-          }),
-        }),
-      );
+    const { scanId, scanDir, command, state, db } = await createDeepScan(t);
+    const invoke = scanCommand(state, scanId);
     const stateOfScan = () =>
       db.prepare("SELECT * FROM scans WHERE id=?").get(scanId);
     const claimToken = randomUUID();
@@ -151,7 +137,7 @@ test(
         }),
       /must include a model/,
     );
-    const path = join(deepScan.scanDir, "checkpoint-head.json");
+    const path = join(scanDir, "checkpoint-head.json");
     writeFileSync(path, "{}");
     assert.deepEqual(stateOfScan(), before);
     const result = invoke("cancel-scan", { threadId: "owner" });
@@ -177,11 +163,7 @@ test(
 );
 
 test("canceling during parent publication cancels a succeeded coordinator without erasing its manifest", async (t) => {
-  const { request, command, openDatabase } = await createWorkbenchFixture(t);
-  const {
-    deepScan: { scanId, scanDir },
-  } = await command("begin-deep-scan", request);
-  const db = openDatabase();
+  const { request, command, db, scanId, scanDir } = await createDeepScan(t);
   const manifest = join(scanDir, "coordinator-manifest.json");
   writeFileSync(manifest, "{}\n");
   db.prepare(

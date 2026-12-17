@@ -32,7 +32,7 @@ import {
 } from "./comparison-save";
 import {
   databaseDecoder,
-  openWorkbenchDatabase,
+  withWorkbenchDatabase,
   requireSupportedHistory,
 } from "./database";
 import { backfillLegacyDetails } from "./legacy-findings";
@@ -58,13 +58,10 @@ async function withHistory<T>(
   path: string,
   action: (db: DatabaseSync) => Promise<T>,
 ) {
-  const database = await openWorkbenchDatabase(path, { deferred: true });
-  try {
-    requireSupportedHistory(database);
-    return await action(database);
-  } finally {
-    database.close();
-  }
+  return withWorkbenchDatabase(path, { deferred: true }, (db) => {
+    requireSupportedHistory(db);
+    return action(db);
+  });
 }
 
 function verifySnapshot(previous: Scan | Scan[], current: Scan | Scan[]) {
@@ -74,12 +71,8 @@ function verifySnapshot(previous: Scan | Scan[], current: Scan | Scan[]) {
     );
 }
 
-async function ensureDetails(
-  db: DatabaseSync,
-  id: string,
-  pluginRoot?: string,
-) {
-  if (!(await backfillLegacyDetails(db, id, { pluginRoot })))
+async function ensureDetails(db: DatabaseSync, id: string) {
+  if (!(await backfillLegacyDetails(db, id)))
     throw new Error("Could not restore the sealed findings for comparison.");
 }
 
@@ -141,11 +134,7 @@ function comparisonState(
   return { cached: saved, reverse };
 }
 
-export async function compareScans(
-  path: string,
-  request: CompareRequest,
-  pluginRoot?: string,
-) {
+export async function compareScans(path: string, request: CompareRequest) {
   return withHistory(path, async (db) => {
     const before = selectedScan(db, request.beforeScanId);
     const after = selectedScan(db, request.afterScanId);
@@ -160,10 +149,10 @@ export async function compareScans(
       // unless the caller explicitly asks for evidence again.
       for (const scan of [before, after]) {
         if (!scan.digest) throw new Error("Only sealed scans can be compared.");
-        await ensureDetails(db, scan.id, pluginRoot);
+        await ensureDetails(db, scan.id);
       }
     }
-    const scope = await coverage(after, comparisonReader(pluginRoot));
+    const scope = await coverage(after, comparisonReader());
     return transaction(db, "BEGIN", () => {
       verifySnapshot(after, selectedScan(db, request.afterScanId));
       verifySnapshot(before, selectedScan(db, request.beforeScanId));
@@ -211,11 +200,7 @@ export async function compareScans(
   });
 }
 
-export async function saveScanComparison(
-  path: string,
-  request: SaveRequest,
-  pluginRoot?: string,
-) {
+export async function saveScanComparison(path: string, request: SaveRequest) {
   return withHistory(path, async (db) => {
     const { batch, comparisons } = parseComparisons(
       request.beforeScanId,
@@ -228,7 +213,7 @@ export async function saveScanComparison(
     const after = selectedScan(db, request.afterScanId);
     if (after.status !== "complete")
       throw new Error("Only completed scans can be compared.");
-    const scope = await coverage(after, comparisonReader(pluginRoot));
+    const scope = await coverage(after, comparisonReader());
     return transaction(db, "BEGIN IMMEDIATE", () => {
       verifySnapshot(after, selectedScan(db, request.afterScanId));
       const current = occurrences(db, after.id);
@@ -270,7 +255,6 @@ export async function saveScanComparison(
 export async function listUnmatchedScanPairs(
   path: string,
   request: MatchingPlan,
-  pluginRoot?: string,
 ) {
   if (resolve(request.repository) !== request.repository)
     throw new Error("Expected a canonical absolute repository path.");
@@ -300,7 +284,7 @@ export async function listUnmatchedScanPairs(
       throw new Error(
         "The scan to match is not a completed scan in this repository.",
       );
-    const read = comparisonReader(pluginRoot);
+    const read = comparisonReader();
     const available = new Set<string>();
     for (const scan of selected) {
       try {
@@ -319,8 +303,7 @@ export async function listUnmatchedScanPairs(
     if (!result.requiresDetails) return result;
     // Only uncached pairs may repair historical details. Read the requested
     // seals outside the snapshot and verify the selected scans again.
-    for (const id of result.requiresDetails)
-      await ensureDetails(db, id, pluginRoot);
+    for (const id of result.requiresDetails) await ensureDetails(db, id);
     const repaired = plan();
     if (repaired.requiresDetails)
       throw new Error("Missing finding details after repair.");

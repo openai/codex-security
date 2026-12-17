@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import {
   cp,
+  link,
   mkdir,
   readdir,
   readFile,
@@ -12,14 +13,20 @@ import {
 } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { bundledMcpUrl, importSource } from "./import-module.ts";
+import type { Finding } from "../src/models.js";
+import {
+  bundledMcpUrl,
+  importPluginSource,
+  importSource,
+} from "./import-module.ts";
 import { apiSurface, finding, scanId } from "./scan-draft-fixture.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 import { runHelper } from "./support/commands.ts";
 import { pluginRoot } from "./workbench-command-fixture.ts";
 
 const { prepareScanFinalization, writePreparedScanFinalization } =
-  await importSource("src/scan-finalization.ts");
+  await importPluginSource("src/scan-finalization.ts");
+const { readThreatModelExport } = await importSource("src/sealed-contract.ts");
 const linux = { skip: process.platform !== "linux" };
 const receipt = "artifacts/receipt.txt";
 
@@ -105,10 +112,13 @@ for (const separate of [false, true]) {
     linux,
     async (t) => {
       const { directory, cli } = await fixture(t, separate);
+      if (separate)
+        await link(
+          join(directory, "scan-manifest.json"),
+          join(directory, "report.md"),
+        );
       for (const sealed of [false, true]) {
-        const prepared = await prepareScanFinalization(directory, {
-          pluginRoot,
-        });
+        const prepared = await prepareScanFinalization(directory);
         assert.equal(prepared?.wasSealed, sealed);
         await writePreparedScanFinalization(prepared);
         await runHelper("finalize-scan-contract", "--scan-dir", cli);
@@ -132,20 +142,20 @@ test(
     const { directory, root } = await fixture(t);
     const before = await snapshot(directory);
     const prepared = await prepareScanFinalization(directory, {
-      pluginRoot,
-      findingScope: [["src", false]],
+      findingScope: { includePaths: ["src"] },
     });
     assert.equal(prepared.findings.findings.length, 1);
+    const file = await prepareScanFinalization(directory, {
+      findingScope: { includePaths: ["src/"], filePaths: ["./src"] },
+    });
+    assert.deepEqual(file.findings.findings, []);
     assert.deepEqual(await snapshot(directory), before);
     await writeFile(join(directory, receipt), "changed");
     await assert.rejects(writePreparedScanFinalization(prepared));
     before.set(receipt, "changed");
     assert.deepEqual(await snapshot(directory), before);
     await symlink(join(root, "outside"), join(directory, "report.md"));
-    await assert.rejects(
-      prepareScanFinalization(directory, { pluginRoot }),
-      /non-symlink/,
-    );
+    await assert.rejects(prepareScanFinalization(directory), /non-symlink/);
     await rm(join(directory, "report.md"));
     assert.deepEqual(await snapshot(directory), before);
   },
@@ -194,19 +204,21 @@ test(
     };
     {
       const path = join(directory, "findings.json");
-      const rows = ["outside.js", "src/app.js", "src/deps/v.js"].map(
+      const rows = ["outside.js/child", "src/app.js", "src/deps/v.js"].map(
         (name, i) => ({
           ...finding("issue" + i, name),
           writeup: { reportPath: "findings/issue" + i + "/issue" + i + ".md" },
         }),
       );
+      // The same location must satisfy both inclusion and exclusion.
+      rows[1].locations.unshift(...rows[2].locations);
+      rows[2].locations.push(...rows[0].locations);
       await writeFile(path, JSON.stringify({ findings: rows }));
     }
     const options = {
-      pluginRoot,
       completionBinding: binding,
       expectedCoverageMode: binding.coverageMode,
-      findingScope: [["src", false]],
+      findingScope: { includePaths: ["src"] },
     };
     await assert.rejects(
       prepareScanFinalization(directory, options),
@@ -218,6 +230,12 @@ test(
     });
     assert.equal(prepared.findings.findings.length, 1);
     assert.equal(prepared.warnings.length, 1);
+    const diff = await prepareScanFinalization(directory, {
+      ...options,
+      findingScope: new Set(["outside.js", "src/app.js", "src/deps/v.js"]),
+      allowMissingWriteups: true,
+    });
+    assert.deepEqual(diff.findings, prepared.findings);
     await writePreparedScanFinalization(prepared);
     const files = await snapshot(directory);
     const saved = JSON.parse(files.get("scan-manifest.json")!).scan;
@@ -225,10 +243,10 @@ test(
     assert.equal(saved.target.revision, binding.target.revision);
     assert.deepEqual(saved.scope, binding.scope);
     assert.deepEqual(
-      JSON.parse(files.get("findings.json")!).findings.map(
-        (finding: Record<string, any>) => finding.locations[0].path,
+      JSON.parse(files.get("findings.json")!).findings.map((finding: Finding) =>
+        finding.locations.map(({ path }) => path),
       ),
-      ["src/app.js"],
+      [["src/deps/v.js", "src/app.js"]],
     );
     await runHelper("validate-scan-contract", "--scan-dir", directory);
   },
@@ -243,7 +261,6 @@ const sourceEvidence = {
   explanation: "Caller input",
 };
 const stopped = {
-  pluginRoot,
   recoverUnsealed: true,
   completionBinding: {
     scanId,
@@ -280,8 +297,7 @@ test("fresh drafts derive stable identities and reject malformed required fields
       fingerprints: { algorithm: "old", primary: "forged" },
     },
   ]);
-  const first = (await prepareScanFinalization(directory, { pluginRoot }))
-    .findings.findings[0];
+  const first = (await prepareScanFinalization(directory)).findings.findings[0];
   assert.match(first.findingId, /^csf_[a-f0-9]{24}$/);
   assert.match(first.occurrenceId, /^occ_[a-f0-9]{24}$/);
   assert.equal(first.fingerprints.algorithm, "codex-security/v1");
@@ -290,9 +306,8 @@ test("fresh drafts derive stable identities and reject malformed required fields
     renamed,
     { ...renamed, identity: { ...renamed.identity, instance: "sibling" } },
   ]);
-  const [same, sibling] = (
-    await prepareScanFinalization(directory, { pluginRoot })
-  ).findings.findings;
+  const [same, sibling] = (await prepareScanFinalization(directory)).findings
+    .findings;
   assert.equal(same.findingId, first.findingId);
   assert.deepEqual(same.fingerprints, first.fingerprints);
   assert.notEqual(sibling.fingerprints.primary, first.fingerprints.primary);
@@ -306,7 +321,7 @@ test("fresh drafts derive stable identities and reject malformed required fields
     await draftFindings(directory, [{ ...row, ...invalid }]);
     const before = await snapshot(directory);
     await assert.rejects(
-      prepareScanFinalization(directory, { pluginRoot, recoverUnsealed: true }),
+      prepareScanFinalization(directory, { recoverUnsealed: true }),
     );
     assert.deepEqual(await snapshot(directory), before);
   }
@@ -330,6 +345,11 @@ test("stopped scans normalize recoverable fields, drop invalid rows and record d
     { ...row, identity: undefined },
     { ...row, confidence: { level: "high" } },
   ]);
+  const schemaDirectory = join(directory, "missing-schemas");
+  await assert.rejects(
+    prepareScanFinalization(directory, { ...stopped, schemaDirectory }),
+    { code: "ENOENT", path: join(schemaDirectory, "findings.schema.json") },
+  );
   const prepared = await prepareScanFinalization(directory, stopped);
   assert.equal(prepared.findings.findings.length, 1);
   const retained = prepared.findings.findings[0];
@@ -447,12 +467,23 @@ test("stopped scans drop unsafe deferred paths and preserve the remaining review
   const path = join(directory, "coverage.json");
   const coverage = JSON.parse(await readFile(path, "utf8"));
   const valid = { id: "review", reason: "Review is incomplete", paths: ["."] };
+  const [validSurface] = coverage.surfaces;
+  coverage.surfaces.push(
+    { ...validSurface, id: "array", disposition: ["reported"] },
+    { ...validSurface, id: "object", disposition: { toString: 0 } },
+  );
   coverage.deferred = [
     { id: "invalid", reason: "Invalid", paths: ["../escape"] },
     valid,
   ];
   await writeFile(path, JSON.stringify(coverage));
   const prepared = await prepareScanFinalization(directory, stopped);
+  assert.deepEqual(
+    prepared.coverage.surfaces.map(
+      (row: { disposition: string }) => row.disposition,
+    ),
+    ["reported", "needs_follow_up", "needs_follow_up"],
+  );
   assert.deepEqual(prepared.coverage.deferred, [valid]);
   assert.match(prepared.warnings.join("\n"), /deferred coverage item/);
 });
@@ -531,7 +562,6 @@ test(
       ]);
     const prepare = () =>
       prepareScanFinalization(directory, {
-        pluginRoot,
         allowMissingWriteups: true,
       });
     await save("../outside.md");
@@ -568,7 +598,7 @@ test("rejects non-object draft documents without publishing a seal", async (t) =
     await writeFile(file, "null");
     const before = await snapshot(directory);
     await assert.rejects(
-      prepareScanFinalization(directory, { pluginRoot }),
+      prepareScanFinalization(directory),
       /expected an object/,
     );
     assert.deepEqual(await snapshot(directory), before);
@@ -577,9 +607,6 @@ test("rejects non-object draft documents without publishing a seal", async (t) =
 });
 
 test("model exports keep authored Markdown and use the sealed model when the projection is stale", async (t) => {
-  const { readThreatModelExport } = await importSource(
-    "src/sealed-contract.ts",
-  );
   const { directory } = await fixture(t);
   const path = join(directory, "scan-manifest.json");
   const manifest = JSON.parse(await readFile(path, "utf8"));
@@ -590,7 +617,7 @@ test("model exports keep authored Markdown and use the sealed model when the pro
   const read = () =>
     readThreatModelExport(directory, undefined, undefined, pluginRoot);
   await save({ format: "markdown", content: "   \n\t" });
-  await assert.rejects(prepareScanFinalization(directory, { pluginRoot }));
+  await assert.rejects(prepareScanFinalization(directory));
   assert.equal(
     "artifacts" in JSON.parse(await readFile(path, "utf8")).scan,
     false,
@@ -607,9 +634,7 @@ test("model exports keep authored Markdown and use the sealed model when the pro
   const draft = await read();
   assert.equal(draft.provenance.provisional, true);
   assert.ok(draft.contents.toString().startsWith(body));
-  await writePreparedScanFinalization(
-    await prepareScanFinalization(directory, { pluginRoot }),
-  );
+  await writePreparedScanFinalization(await prepareScanFinalization(directory));
   const projection = join(directory, "threatmodel.md");
   const document = await readFile(projection, "utf8");
   assert.ok(document.startsWith(body));
@@ -632,9 +657,6 @@ test("model exports keep authored Markdown and use the sealed model when the pro
 });
 
 test("an invalid canonical model blocks fallback to a legacy Markdown document", async (t) => {
-  const { readThreatModelExport } = await importSource(
-    "src/sealed-contract.ts",
-  );
   const { directory } = await fixture(t);
   const path = join(directory, "scan-manifest.json");
   const legacy = join(directory, "THREAT_MODEL.md");

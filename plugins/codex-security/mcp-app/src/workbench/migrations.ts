@@ -12,9 +12,8 @@ import {
   normalizePreviewIdentities,
   upgradeLinuxGenerations,
 } from "./repository-migrations.ts";
-export { stableTargetId } from "./repository-migrations.ts";
-
-import { historicalTime, type CompletionTime } from "./completion-time.ts";
+import { tableColumns } from "./sqlite-rows.ts";
+import { completionKey } from "./scan-summary.ts";
 
 const repairHistory = JSON.stringify(history);
 
@@ -32,20 +31,11 @@ export const migrations: readonly Migration[] = history.filter(
 const migration = (version: number) =>
   migrations.find((item) => item.version === version)!;
 
-function columns(database: DatabaseSync, table: string): Set<string> {
-  return new Set(
-    database
-      .prepare(`PRAGMA table_info(${table})`)
-      .all()
-      .map((row) => String(row.name)),
-  );
-}
-
 function addColumn(database: DatabaseSync, statement: string): boolean {
   const [, table, column] = /^ALTER TABLE\s+(\w+)\s+ADD COLUMN\s+(\w+)/u.exec(
     statement,
   )!;
-  if (columns(database, table).has(column)) return false;
+  if (tableColumns(database, table).has(column)) return false;
   database.exec(statement);
   return true;
 }
@@ -82,37 +72,15 @@ function normalizeHistory(database: DatabaseSync): void {
 }
 
 function repairDeepScan(database: DatabaseSync): void {
-  const scanColumns = columns(database, "scans");
-  const missingOwner = !scanColumns.has("deep_scan_owner_thread_id");
-  const existing = new Set(
-    database
-      .prepare(
-        "SELECT name FROM sqlite_master WHERE name LIKE 'deep_scan_%' OR name = 'scans_one_running_deep_per_owner_target'",
-      )
-      .all()
-      .map((row) => row.name),
-  );
-  const expected = [
-    "scans_one_running_deep_per_owner_target",
-    "deep_scan_runs",
-    "deep_scan_workers",
-    "deep_scan_workers_completion_sequence",
-    "deep_scan_workers_by_scan_status",
-    "deep_scan_dedup_inputs",
-  ];
-  if (!missingOwner && expected.every((name) => existing.has(name))) return;
-  for (const statement of migration(11).statements) {
-    if (statement.startsWith("UPDATE scans") && !missingOwner) continue;
-    applyRepairStatement(database, statement);
-    if (
-      statement.startsWith("UPDATE scans") &&
-      scanColumns.has("continuation_thread_id")
-    ) {
+  const [owner, assign, ...schema] = migration(11).statements;
+  if (addColumn(database, owner)) {
+    database.exec(assign);
+    if (tableColumns(database, "scans").has("continuation_thread_id"))
       database.exec(
         "UPDATE scans SET deep_scan_owner_thread_id = continuation_thread_id WHERE mode = 'deep' AND status = 'running' AND continuation_thread_id IS NOT NULL",
       );
-    }
   }
+  for (const statement of schema) applyRepairStatement(database, statement);
 }
 
 function repairStableTargets(database: DatabaseSync): boolean {
@@ -121,10 +89,10 @@ function repairStableTargets(database: DatabaseSync): boolean {
       "SELECT name FROM sqlite_master WHERE name IN ('security_targets', 'scans_by_target')",
     )
     .all();
-  const workspaceColumns = columns(database, "workspaces");
+  const workspaceColumns = tableColumns(database, "workspaces");
   if (
     workspaceColumns.has("target_id") &&
-    columns(database, "scans").has("target_id") &&
+    tableColumns(database, "scans").has("target_id") &&
     existing.length === 2
   ) {
     const validated = workspaceColumns.has("target_path_unvalidated")
@@ -153,42 +121,27 @@ function repairStableTargets(database: DatabaseSync): boolean {
   return true;
 }
 
-type Completion = CompletionTime & { id: string };
-
-function compareCompletion(left: Completion, right: Completion) {
-  return (
-    left.second - right.second ||
-    (left.fraction < right.fraction
-      ? -1
-      : left.fraction > right.fraction
-        ? 1
-        : 0) ||
-    Buffer.compare(Buffer.from(left.id), Buffer.from(right.id))
-  );
-}
-
 function completionOrder(database: DatabaseSync): string[] {
-  const sequence = columns(database, "scans").has("completion_sequence");
-  const select =
-    "SELECT id, started_at, completed_at FROM scans WHERE status='complete'";
   function completions(filter: string) {
-    const result: Completion[] = [];
-    for (const row of database.prepare(select + filter).all()) {
-      const time = historicalTime(row.completed_at) ??
-        historicalTime(row.started_at) ?? { second: 0, fraction: "" };
-      result.push({ ...time, id: String(row.id) });
-    }
-    return result;
-  }
-  const pending = completions(
-    sequence ? " AND completion_sequence IS NULL" : "",
-  );
-  if (!pending.length) return [];
-  const recorded = sequence
-    ? completions(
-        " AND completion_sequence IS NOT NULL ORDER BY completion_sequence",
+    return database
+      .prepare(
+        "SELECT id, started_at, completed_at FROM scans WHERE status='complete' AND completion_sequence " +
+          filter,
       )
-    : [];
+      .all()
+      .map((row) => ({
+        id: String(row.id),
+        time: completionKey(row.completed_at, row.started_at),
+      }));
+  }
+  const pending = completions("IS NULL");
+  if (!pending.length) return [];
+  const recorded = completions("IS NOT NULL ORDER BY completion_sequence");
+  type Completion = (typeof pending)[number];
+  function compareCompletion(a: Completion, b: Completion) {
+    if (a.time !== b.time) return a.time < b.time ? -1 : 1;
+    return Buffer.compare(Buffer.from(a.id), Buffer.from(b.id));
+  }
   pending.sort(compareCompletion);
   // Preserve recorded order even across a clock rollback. Merge unsequenced
   // completions before the first recorded scan with a later completion time.
@@ -209,7 +162,7 @@ function repairRepositorySchema(
 ): boolean {
   const backfill =
     needsTargets ||
-    !columns(database, "security_targets").has("repository_identity") ||
+    !tableColumns(database, "security_targets").has("repository_identity") ||
     !database
       .prepare(
         "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'security_targets_by_repository_identity'",

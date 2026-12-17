@@ -9,8 +9,8 @@ import {
   readCompletionArtifact,
   readCompletionFile,
 } from "./completion-binding";
-import { deadlineHistory } from "./deep-worker-history";
 import { checkpointSnapshot, completionDocument } from "./completion-parent";
+import { deadlineHistory } from "./deep-worker-history";
 import type { Observations } from "./worker-observation";
 
 type Fields = Record<string, unknown>;
@@ -79,17 +79,11 @@ export function selectWorkerCheckpoint(
   warnings: string[],
   deadline: boolean,
 ) {
-  const deadlineWarnings = deadline ? warnings : undefined;
   function names(suffix: string) {
-    try {
-      return root
-        .readDirectory(path + "/" + suffix)
-        .map((item) => item.name.toString())
-        .sort();
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-      throw error;
-    }
+    return root
+      .readOptionalDirectory(path + "/" + suffix)
+      .map((item) => item.name.toString())
+      .sort();
   }
   const head = read(dir, path + "/checkpoint-head.json");
   const files = names("checkpoints");
@@ -99,7 +93,7 @@ export function selectWorkerCheckpoint(
   const snapshots = names("checkpoint-heads");
   if (
     snapshots.length > 1 ||
-    (!head && (snapshots.length || (!deadlineWarnings && files.length > 1))) ||
+    (!head && (snapshots.length || (!deadline && files.length > 1))) ||
     (head &&
       (Object.keys(head.value).length !== 1 ||
         typeof head.value.checkpoint !== "string" ||
@@ -121,7 +115,7 @@ export function selectWorkerCheckpoint(
     !isDeepStrictEqual(result.value, checkpoint.value);
   if (
     stale &&
-    !deadlineWarnings &&
+    !deadline &&
     (!head ||
       BigInt(result.observedAtNs) >= BigInt(head.observedAtNs) ||
       result.value.scanId !== checkpoint.value.scanId ||
@@ -162,9 +156,9 @@ export function selectWorkerCheckpoint(
       !prior ||
       !checkpoint ||
       prior.value.scanId !== checkpoint.value.scanId ||
-      (!head && !deadlineWarnings) ||
+      (!head && !deadline) ||
       (head && BigInt(prior.observedAtNs) > BigInt(head.observedAtNs)) ||
-      (!deadlineWarnings && !included(prior.value, checkpoint.value))
+      (!deadline && !included(prior.value, checkpoint.value))
     )
       return;
     priorDrafts.push(prior);
@@ -179,7 +173,8 @@ export function selectWorkerCheckpoint(
       ? result
       : checkpoint;
   if (!current) return;
-  if (deadlineWarnings) {
+  let history;
+  if (deadline) {
     if (checkpoint)
       priorDrafts.push({
         ...checkpoint,
@@ -190,12 +185,17 @@ export function selectWorkerCheckpoint(
       priorDrafts.length > 1 ||
       (current.value.complete !== undefined &&
         typeof current.value.complete !== "boolean")
-    )
-      current = deadlineHistory(priorDrafts, deadlineWarnings);
+    ) {
+      const sorted = priorDrafts.toSorted((a, b) =>
+        Number(BigInt(a.observedAtNs) - BigInt(b.observedAtNs)),
+      );
+      current = sorted.at(-1)!;
+      history = deadlineHistory(sorted, warnings);
+    }
   }
   const payload = current.value;
   const selected =
-    deadlineWarnings && payload.threatModel === undefined
+    deadline && payload.threatModel === undefined
       ? priorDrafts
           .filter((entry) => entry.value.threatModel !== undefined)
           .sort((a, b) =>
@@ -211,5 +211,5 @@ export function selectWorkerCheckpoint(
       true,
     );
   const model = value && { source: selected!.path, value };
-  return { hasResult: !!result && !stale, payload, model };
+  return { hasResult: !!result && !stale, payload, model, history };
 }

@@ -8,7 +8,10 @@ import { canonicalManifestBytes } from "../contract-json";
 import type { ScanManifest } from "../models";
 import { openScanReadRoot } from "../scan-read-root";
 import { portableRelativePath } from "../contract-values";
-import type { PreparedScanFinalization } from "../scan-finalization";
+import type {
+  FindingScope,
+  PreparedScanFinalization,
+} from "../scan-finalization";
 import { indexFindings } from "./findings";
 import { scanLocalRegularFile, trustedRoot } from "./finding-artifacts";
 import { scanContract } from "./scan-contract";
@@ -43,11 +46,9 @@ export function expectedCoverageMode(scan: CompletionScan) {
   return scan.mode === "deep" ? "deep_repository" : "repository";
 }
 
-export function requestedFindingScope(
-  scan: CompletionScan,
-): readonly (readonly [string, boolean])[] | ReadonlySet<string> {
+export function requestedFindingScope(scan: CompletionScan): FindingScope {
   const recipe = completionRecipe(scan);
-  if (recipe?.mock === true) return [["mock", false]];
+  if (recipe?.mock === true) return { includePaths: ["mock"] };
   if (scan.mode === "diff" && scan.source_scopes_json) {
     const saved = parseJson(String(scan.source_scopes_json));
     if (isRecord(saved) && "diffPaths" in saved) {
@@ -66,13 +67,17 @@ export function requestedFindingScope(
   const files = scope.filePaths;
   if (!Array.isArray(files) || !Array.isArray(paths))
     throw new Error("Invalid registered scan paths.");
+  // Registration treats empty segments and "." as aliases, but preserves "..".
   const normalize = (path: string) =>
     path
       .split("/")
       .filter((name) => name && name !== ".")
       .join("/");
   const exact = new Set(files.map(normalize));
-  return paths.map((path) => [path, exact.has(normalize(path))] as const);
+  return {
+    includePaths: paths,
+    filePaths: paths.filter((path) => exact.has(normalize(path))),
+  };
 }
 
 export function completionTarget(
@@ -114,7 +119,6 @@ export function workbenchCompletionBinding(
   scan: CompletionScan,
   completedAt: string,
   manifest?: unknown,
-  pluginRoot?: string,
 ) {
   const contract = scanContract(scan);
   const { requiredIncludePaths, requiredExcludePaths } = contract.scope;
@@ -124,7 +128,7 @@ export function workbenchCompletionBinding(
       ? saved
       : undefined;
   const target = completionTarget(scan, contract.target, sealed);
-  const version = loadedPluginVersion(pluginRoot);
+  const version = loadedPluginVersion();
   if (!version)
     throw new Error(
       "plugin.json: expected a nonempty Codex Security plugin version.",
@@ -185,12 +189,8 @@ export function readCompletionArtifact(
     }
     if (before.ctimeNs !== file.stat().ctimeNs)
       throw new Error("Scan artifact changed during completion.");
-    return { data, modified: before.mtimeNs };
+    return { data, modified: before.mtimeNs, stat: before };
   });
-}
-
-export function hasCompletionFile(dir: string, name: string) {
-  return withCompletionFile(dir, name, () => true) === true;
 }
 
 type ScanRoot = ReturnType<typeof openScanReadRoot>;

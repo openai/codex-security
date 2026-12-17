@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { parseContractJson } from "../contract-json";
 import { openScanReadRoot } from "../scan-read-root";
 import { readCompletionArtifact } from "./completion-binding";
-import { getWorkerOutputs } from "./worker-archives";
+import { getWorkerOutputs, workerAttemptsPath } from "./worker-archives";
 
 // Older iterations wrote directly to dedup-N, newer ones use dedup-N/output.
 export function reducerIteration(output: string) {
@@ -62,10 +62,7 @@ export function selectReducer<T extends Reducer>(
       if (frozen) {
         if (Object.hasOwn(frozen, current))
           return { ...worker, accepted: true };
-        const base =
-          (basename(worker.path) === "output"
-            ? dirname(worker.path)
-            : worker.path) + "/attempts/";
+        const base = workerAttemptsPath(worker.path) + "/";
         let latest = -1,
           archived;
         for (const name of Object.keys(frozen)) {
@@ -92,18 +89,12 @@ export function selectReducer<T extends Reducer>(
       const outputs = getWorkerOutputs(
         dir,
         { kind: "dedup", artifactDir: worker.root, attempt: worker.attempt },
-        (path) => root.readDirectory(path),
+        root,
       );
       if (!outputs) continue;
       for (const output of outputs.sort((a, b) => b.attempt - a.attempt)) {
         const folder = output.path + "/checkpoints";
-        let names;
-        try {
-          names = root.readDirectory(folder);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-          throw error;
-        }
+        const names = root.readOptionalDirectory(folder);
         if (!names.length) continue;
         const value = evidence(dir, output.path + "/result.json");
         if (value === undefined) continue;

@@ -38,6 +38,11 @@ function paths(items: string[]) {
   return items.map(pathText).join(", ") || "none";
 }
 
+// Sections can exceed the engine's function argument limit.
+function appendLines(lines: string[], section: string[]) {
+  for (const line of section) lines.push(line);
+}
+
 function coverageLines(coverage: CoverageDocument) {
   const lines: string[] = [];
   if (coverage.surfaces.length) {
@@ -78,7 +83,7 @@ function coverageLines(coverage: CoverageDocument) {
       prompt += ` Surfaces: ${strings(item.surfaceIds).join(", ")}.`;
     return `${reason}\n  - Follow-up prompt: ${prompt}`;
   });
-  lines.push(...bulletSection("## Deferred Requested Work", notes));
+  appendLines(lines, bulletSection("## Deferred Requested Work", notes));
   if (coverage.openQuestions?.length) {
     lines.push("", "## Open Questions And Follow Up", "");
     for (const row of coverage.openQuestions) {
@@ -107,7 +112,10 @@ function modelLines(scan: ScanManifest["scan"], coverage: CoverageDocument) {
       ),
     );
     for (const [heading, key] of sections)
-      lines.push(...bulletSection(`### ${heading}\n`, strings(model[key])));
+      appendLines(
+        lines,
+        bulletSection(`### ${heading}\n`, strings(model[key])),
+      );
   }
   function otherModels(rows: unknown) {
     return (
@@ -210,8 +218,8 @@ export function scanReport(
     limitations.push(
       `Excluded ${row.pattern ? pathText(row.pattern) : "unspecified"}: ${text(row.reason, "reason not recorded")}`,
     );
+  appendLines(lines, bulletSection("Limitations and exclusions:", limitations));
   lines.push(
-    ...bulletSection("Limitations and exclusions:", limitations),
     "",
     "### Scan Summary",
     "",
@@ -228,11 +236,9 @@ export function scanReport(
     `| Validation mode | ${cell(scope.validationMode ?? "not recorded")} |`,
     "",
     "Canonical artifacts: `scan-manifest.json` and `findings.json`. This report is a deterministic projection of those files.",
-    ...modelLines(scan, coverage),
-    "",
-    "## Findings",
-    "",
   );
+  appendLines(lines, modelLines(scan, coverage));
+  lines.push("", "## Findings", "");
   const count = document.findings.length - findings.length;
   const note = count
     ? `This report omits details for ${count} informational ${count === 1 ? "finding" : "findings"}. ` +
@@ -260,13 +266,13 @@ export function scanReport(
         "",
       );
     if (note) lines.push(note, "");
-    if (deepRows)
+    if (deepRows) {
       lines.push(
         "| Findings | Reports | Severity | Confidence | Detailed write-up |",
         "| --- | --- | --- | --- | --- |",
-        ...deepRows,
       );
-    else {
+      appendLines(lines, deepRows);
+    } else {
       lines.push(
         "| Finding | Severity | Confidence | Detailed write-up |",
         "| --- | --- | --- | --- |",
@@ -291,8 +297,10 @@ export function scanReport(
       "| medium | Evidence supports a plausible issue, but material runtime or reachability proof remains. |",
       "| low | Evidence is incomplete and the item is retained only for explicit follow-up. |",
     );
-    for (const [index, finding] of findings.entries())
-      lines.push("", ...findingSection(index + 1, finding, links[index]));
+    for (const [index, finding] of findings.entries()) {
+      lines.push("");
+      appendLines(lines, findingSection(index + 1, finding, links[index]));
+    }
   }
   if (scan.hardening)
     lines.push(
@@ -303,10 +311,6 @@ export function scanReport(
       "",
       `[Open the structural hardening portfolio](${scan.hardening.portfolioPath})`,
     );
-  return Buffer.from(
-    lines
-      .concat(coverageLines(coverage))
-      .join("\n")
-      .replace(/[\p{White_Space}\u001c-\u001f]+$/u, "") + "\n",
-  );
+  appendLines(lines, coverageLines(coverage));
+  return Buffer.from(lines.join("\n").trimEnd() + "\n");
 }

@@ -14,6 +14,7 @@ import {
   readCompletionFile,
   verifyManifestBinding,
 } from "./completion-binding";
+import { verifyCompletionFiles } from "./completion-parent";
 import { resolveScanId } from "./scan-thread";
 import { occurrenceFields } from "./findings";
 
@@ -21,7 +22,6 @@ type Access = {
   authorize?: (id: string) => void;
   assignedOccurrence?: string;
   checkTarget?: boolean;
-  pluginRoot?: string;
 };
 
 // Restore every matching legacy row, even when the requested page is empty.
@@ -76,7 +76,6 @@ export async function backfillLegacyDetails(
       return false;
     prepared = await prepareScanFinalization(directory, {
       expectedCoverageMode: expectedCoverageMode(scan),
-      pluginRoot: access.pluginRoot,
     });
     // Never seal or repair unverified input on behalf of a history reader.
     if (!prepared?.wasSealed) return false;
@@ -106,8 +105,9 @@ export async function backfillLegacyDetails(
     // occurrence fields, directory ownership or manifest bytes.
     if (before !== version()) return false;
     access.authorize?.(id);
+    let versions;
     try {
-      await writePreparedScanFinalization(prepared);
+      versions = await writePreparedScanFinalization(prepared);
     } catch (error) {
       // Read-only archives retain their indexed occurrence summaries.
       const cause = error instanceof Error ? error.cause : undefined;
@@ -128,6 +128,7 @@ export async function backfillLegacyDetails(
     db.prepare(
       "UPDATE scans SET seal_manifest_digest=? WHERE id=? AND seal_manifest_digest IS NULL",
     ).run(digest, id);
+    verifyCompletionFiles(directory, prepared.identity, versions);
     db.exec("COMMIT");
     committed = true;
     return true;

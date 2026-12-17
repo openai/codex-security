@@ -142,6 +142,29 @@ test(
 );
 
 test(
+  "unsupported PoC names do not hide the report or valid siblings",
+  linux,
+  async () => {
+    const dir = await temporary.create("writeup-");
+    const reportPath = "findings/item/item.md";
+    const details = { writeup: { reportPath } };
+    const poc = join(dir, "findings/item/poc");
+    mkdirSync(join(poc, "CON"), { recursive: true });
+    writeFileSync(join(poc, "CON", "hidden"), "");
+    writeFileSync(join(dir, reportPath), "report");
+    writeFileSync(join(poc, "example"), "");
+    writeFileSync(
+      Buffer.concat([Buffer.from(poc + "/"), Buffer.from([0xff])]),
+      "",
+    );
+    assert.deepEqual(artifactPaths(dir, details), [
+      reportPath,
+      "findings/item/poc/example",
+    ]);
+  },
+);
+
+test(
   "only trusted scan directories expose patch bytes and top-level artifacts",
   linux,
   async () => {

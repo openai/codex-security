@@ -4,32 +4,32 @@ import { rm, symlink, readFile, utimes } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, beforeEach } from "node:test";
-import { importSource } from "./import-module.ts";
+import { replaceEnvironment } from "./support/fake-codex-source.ts";
+import { importPluginSource, importSource } from "./import-module.ts";
 import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
 import {
-  pluginRoot,
   createWorkerFixture,
   createWorkbenchFixture,
   writePrivateFile,
 } from "./workbench-command-fixture.ts";
 
-const { deepScanCommand } = await importSource("src/workbench/deep-state.ts");
+const { deepScanCommand } = await importPluginSource(
+  "src/workbench/deep-state.ts",
+);
 const { WorkbenchDeepScanStore } = await importSource("src/deep-scan/store.ts");
 const linux = { skip: process.platform !== "linux" };
 const threadId = "owner";
 
 beforeEach((t) => {
   if (!("after" in t)) return;
-  const previous = process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH;
-  process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH = join(
-    import.meta.dirname,
-    "absent.toml",
+  t.after(
+    replaceEnvironment({
+      CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: join(
+        import.meta.dirname,
+        "absent.toml",
+      ),
+    }),
   );
-  t.after(() => {
-    if (previous === undefined)
-      delete process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH;
-    else process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH = previous;
-  });
 });
 
 test(
@@ -385,7 +385,6 @@ test(
         name,
         fixture.state,
         JSON.parse(JSON.stringify({ ...fields, userContext: stdin })),
-        pluginRoot,
       );
     const store = new WorkbenchDeepScanStore(fixture.runWorkbench, native);
     const args = {
@@ -445,7 +444,7 @@ for (const pending of [false, true]) {
       const db = fixture.openDatabase();
       const input = { ...fixture.request, workflowVersion: "deep-scan-mcp/v1" };
       const launch = () =>
-        deepScanCommand("begin-deep-scan", fixture.state, input, pluginRoot);
+        deepScanCommand("begin-deep-scan", fixture.state, input);
       if (pending) {
         const { deepScan } = await launch();
         db.prepare(

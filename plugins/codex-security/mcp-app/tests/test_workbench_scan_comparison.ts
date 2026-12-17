@@ -3,20 +3,20 @@ import { hash } from "node:crypto";
 import { appendFile, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { test } from "node:test";
-import { importSource } from "./import-module.ts";
+import { importPluginSource, importSource } from "./import-module.ts";
 import { readJson } from "./support/json.ts";
 import { pluginRoot } from "./workbench-command-fixture.ts";
-import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
+import { createLinkedHistory } from "./workbench-repository-fixture.ts";
 
 const { compareScans, saveScanComparison, listUnmatchedScanPairs } =
-  await importSource("src/workbench/scan-comparison.ts");
+  await importPluginSource("src/workbench/scan-comparison.ts");
 
 test(
   "sealed comparisons and guarded saves use linked checkout history",
   { skip: process.platform !== "linux" },
   async (t) => {
     const { start, targetPath, linked, command, openDatabase, state, git } =
-      await createRepositoryHistory(t);
+      await createLinkedHistory(t);
     const path = join(state, "workbench.sqlite3");
     const first = await start(targetPath, "2026-06-01T00:00:00Z");
     const second = await start(linked, "2026-06-02T00:00:00Z");
@@ -116,7 +116,7 @@ test(
         ? "compact"
         : "";
       assert.deepEqual(
-        await listUnmatchedScanPairs(path, { ...fields, compact }, pluginRoot),
+        await listUnmatchedScanPairs(path, { ...fields, compact }),
         await command("list-unmatched-scan-pairs", fields),
       );
     };
@@ -126,7 +126,7 @@ test(
         requireMatches?: boolean;
       },
     ) => {
-      const result = await compareScans(path, fields, pluginRoot);
+      const result = await compareScans(path, fields);
       assert.deepEqual(result, await command("compare-scans", fields));
       return result;
     };
@@ -134,7 +134,7 @@ test(
       fields: typeof pair & { requireMatches?: boolean },
       error: RegExp,
     ) => {
-      await assert.rejects(compareScans(path, fields, pluginRoot), error);
+      await assert.rejects(compareScans(path, fields), error);
       await assert.rejects(command("compare-scans", fields), error);
     };
     await rejectCompare({ ...pair, requireMatches: true }, /No saved matches/);
@@ -216,7 +216,7 @@ test(
         saveIfMissing?: boolean;
         expectedReverseHash?: string;
       },
-    ) => saveScanComparison(path, request, pluginRoot);
+    ) => saveScanComparison(path, request);
     const result = await save({ ...fields, saveIfMissing: true });
     const saved = bytes();
     assert.equal(result.summary.reopened, 1);
@@ -410,18 +410,14 @@ test(
     assert.equal(comparison.summary.new, 1);
     assert.equal(comparison.matchingInputs.crossModeOccurrenceIds, undefined);
     assert.deepEqual((await save(record)).summary, comparison.summary);
-    const automatic = await listUnmatchedScanPairs(
-      path,
-      { repository: clone },
-      pluginRoot,
-    );
+    const automatic = await listUnmatchedScanPairs(path, { repository: clone });
     assert.equal(automatic.scanCount, 1);
     assert.deepEqual(automatic.batches, []);
     db.prepare("UPDATE scans SET target_inode=target_inode+1 WHERE id=?").run(
       fourth,
     );
     await assert.rejects(
-      compareScans(path, explicit, pluginRoot),
+      compareScans(path, explicit),
       /same repository target/,
     );
   },

@@ -14,8 +14,6 @@ import {
 import {
   deriveFindingIdentity,
   portableRelativePath,
-  primaryLocation,
-  safeRelativePath,
   SealedContractError,
 } from "./contract-values";
 import { exportScanArtifact } from "./artifact-export";
@@ -27,12 +25,14 @@ import type {
   ScanManifest,
 } from "./models";
 import { asRecord, isRecord } from "./record";
-import { sarifSourceHashes } from "./sarif-source";
-import { openScanReadRoot, restoreScanArtifact } from "./scan-read-root";
+import {
+  openScanReadRoot,
+  restoreScanArtifact,
+  type FileVersions,
+} from "./scan-read-root";
 import { scanReport } from "./scan-report";
 import {
   digestSealedScanFiles,
-  defaultPluginRoot,
   loadSealedContract,
   isSealedExport,
   readThreatModelExport,
@@ -50,7 +50,8 @@ export class RecoverableContractError extends SealedContractError {}
 type Scan = ScanManifest["scan"];
 type Reader = ReturnType<typeof openScanReadRoot>;
 export type FindingScope =
-  readonly (readonly [string, boolean])[] | ReadonlySet<string>;
+  | { includePaths: readonly string[]; filePaths?: readonly string[] }
+  | ReadonlySet<string>;
 export interface FinalizationOptions {
   expectedCoverageMode?: string;
   completionBinding?: Record<string, unknown>;
@@ -58,7 +59,6 @@ export interface FinalizationOptions {
   allowMissingWriteups?: boolean;
   draftDocuments?: readonly [unknown, unknown, unknown];
   findingScope?: FindingScope;
-  pluginRoot?: string;
   schemaDirectory?: string;
 }
 
@@ -70,7 +70,6 @@ export interface PreparedScanFinalization {
   wasSealed: boolean;
   reportMarkdownBytes: Buffer;
   warnings: string[];
-  pluginRoot?: string;
   schemaDirectory?: string;
   identity: { dev: bigint; ino: bigint };
   inputDigests: Map<string, string>;
@@ -295,35 +294,6 @@ function populateFindingIdentities(scan: Scan, findings: FindingsDocument) {
   }
 }
 
-export function scopedFindings<T extends { locations: { path: string }[] }>(
-  findings: T[],
-  scope?: FindingScope,
-  exclusions: string[] = [],
-) {
-  if (!scope && !exclusions.length) return findings;
-  if (scope && "has" in scope)
-    return findings.filter((f) =>
-      f.locations.some((location) => {
-        const path = safeRelativePath(location.path, "finding location");
-        return (
-          scope.has(path) &&
-          findingsWithinScope(
-            [{ locations: [location] }],
-            ["."],
-            [],
-            exclusions,
-          ).length > 0
-        );
-      }),
-    );
-  return findingsWithinScope(
-    findings,
-    scope?.map(([name]) => name) ?? ["."],
-    scope?.filter(([, file]) => file).map(([name]) => name),
-    exclusions,
-  );
-}
-
 function available(root: Reader, path: string) {
   const file = root.openFile(portableRelativePath(path, "scan file"));
   file?.close();
@@ -443,14 +413,13 @@ export async function prepareScanFinalization(
           findings,
           scanDir,
           warnings,
-          options.schemaDirectory ??
-            join(options.pluginRoot ?? defaultPluginRoot(), "schemas"),
+          options.schemaDirectory,
         );
       } else populateFindingIdentities(scan, findings);
       if (options.recoverUnsealed) {
         const { recoverUnsealedCoverage } =
           await import("./workbench/retained-coverage");
-        await recoverUnsealedCoverage(coverage, scanDir, warnings, discarded);
+        recoverUnsealedCoverage(coverage, scanDir, warnings, discarded);
       }
       populateReview(scan, coverage);
       if (options.recoverUnsealed || !("hardening" in scan)) {
@@ -488,12 +457,12 @@ export async function prepareScanFinalization(
     if (binding) verifyBinding(scan, coverage, binding);
     if (wasSealed) {
       const result = await loadSealedContract(scanDir, {
-        pluginRoot: options.pluginRoot,
         schemaDirectory: options.schemaDirectory,
         profile: "findings-export",
         expectedManifestDigest: "sha256:" + inputDigests.get(manifestFile),
       });
-      for (const [path, digest] of result.fileDigests) {
+      for (const [raw, digest] of result.fileDigests) {
+        const path = portableRelativePath(raw, "sealed artifact");
         if (inputDigests.has(path) && inputDigests.get(path) !== digest)
           throw new SealedContractError(
             "Scan input changed during validation.",
@@ -507,7 +476,6 @@ export async function prepareScanFinalization(
       manifest,
       findings,
       coverage,
-      options.pluginRoot,
       options.schemaDirectory,
     );
     if (scan.hardening && !available(reader, scan.hardening.portfolioPath)) {
@@ -515,9 +483,12 @@ export async function prepareScanFinalization(
         "manifest.scan.hardening.portfolioPath: expected a file inside the scan directory",
       );
     }
-    const selected = scopedFindings(
+    const scope = options.findingScope ?? { includePaths: ["."] };
+    const diff = "has" in scope;
+    const selected = findingsWithinScope(
       findings.findings,
-      options.findingScope,
+      diff ? scope : scope.includePaths,
+      diff ? undefined : scope.filePaths,
       binding?.scope.excludePaths,
     );
     if (wasSealed && selected.length !== findings.findings.length)
@@ -582,7 +553,6 @@ export async function prepareScanFinalization(
       identity,
       inputDigests,
       validate,
-      pluginRoot: options.pluginRoot,
       schemaDirectory: options.schemaDirectory,
     };
   } finally {
@@ -632,8 +602,7 @@ async function publishProjections(
   sourceRoot?: string,
   warnings?: string[],
 ) {
-  const { scanDir, manifest, identity, pluginRoot } = prepared;
-  const { scan } = manifest;
+  const { scanDir, manifest } = prepared;
   const sarif = "exports/results.sarif";
   try {
     if (!sealedOutput(root, prepared, sarif)) {
@@ -643,31 +612,20 @@ async function publishProjections(
         if (!statSync(source).isDirectory())
           throw new Error("source root: expected an existing directory");
       }
-      const { contract, deferredReasons } = await loadSealedContract(scanDir, {
+      const sealed = await loadSealedContract(scanDir, {
         profile: "findings-export",
         findingsFormat: "sarif",
-        pluginRoot,
+        expectedManifestDigest:
+          "sha256:" +
+          (prepared.wasSealed
+            ? prepared.inputDigests.get(manifestFile)
+            : hash("sha256", canonicalManifestBytes(manifest))),
         schemaDirectory: prepared.schemaDirectory,
       });
-      const hashes =
-        source &&
-        (await sarifSourceHashes(
-          source,
-          contract.findings.findings.map(primaryLocation),
-        ));
-      assertIdentity(root, identity);
-      root.publishFile(
-        sarif,
-        findingsSarif(
-          {
-            ...contract,
-            deferredReasons,
-            deferredCount: scan.coverageRef ? 0 : scan.review?.deferredCount,
-          },
-          undefined,
-          hashes,
-        ),
-      );
+      const contents = await findingsSarif(sealed, undefined, source);
+      root.verifyOutputs();
+      if (!sealedOutput(root, prepared, sarif))
+        root.publishFile(sarif, contents);
     }
   } catch (error) {
     warn(
@@ -675,7 +633,7 @@ async function publishProjections(
         "Run `codex-security export <scan-dir> --export-format sarif` to retry.",
     );
   }
-  assertIdentity(root, identity);
+  root.verifyOutputs();
   publishScanModel(root, manifest, warnings);
 }
 
@@ -710,21 +668,37 @@ export function publishScanModel(
   }
 }
 
+export async function bindFinalizationInputs(
+  { scanDir, inputDigests }: PreparedScanFinalization,
+  versions: FileVersions = new Map(),
+) {
+  await digestSealedScanFiles(
+    scanDir,
+    [...inputDigests.keys()],
+    inputDigests,
+    versions,
+  );
+  return versions;
+}
+
 export async function writePreparedScanFinalization(
   prepared: PreparedScanFinalization & { beforeSeal?: (bytes: Buffer) => void },
   sourceRoot?: string,
   projectionWarnings?: string[],
-): Promise<void> {
-  const { scanDir, manifest, findings, coverage, inputDigests } = prepared;
+  versions: FileVersions = new Map(),
+) {
+  const { scanDir, manifest, findings, coverage } = prepared;
   const { scan } = manifest;
-  const reader = openScanReadRoot(scanDir, true);
+  const reader = openScanReadRoot(
+    scanDir,
+    true,
+    versions,
+    prepared.inputDigests,
+  );
   try {
     assertIdentity(reader, prepared.identity);
-    await digestSealedScanFiles(
-      scanDir,
-      [...inputDigests.keys()],
-      inputDigests,
-    );
+    await bindFinalizationInputs(prepared, versions);
+    reader.verifyOutputs();
     if (!prepared.wasSealed) {
       const warnings = [
         ...new Set(
@@ -742,20 +716,20 @@ export async function writePreparedScanFinalization(
       ];
       if (warnings.length) scan.warnings = warnings;
       prepared.validate();
-      const authored = [
-        [findingsFile, findings],
-        ...(scan.coverageRef ? [[coverageFile, coverage] as const] : []),
-      ] as const;
-      for (const [path, payload] of authored)
+      const authored: [string, Buffer][] = [
+        [findingsFile, canonicalManifestBytes(findings)],
+      ];
+      if (scan.coverageRef)
+        authored.push([coverageFile, canonicalManifestBytes(coverage)]);
+      for (const [path, bytes] of authored)
         if (
-          record(path, payload).sha256 !==
+          hash("sha256", bytes) !==
           scan.artifacts.find((item) => item.path === path)?.sha256
         )
           throw new SealedContractError(
             "Prepared scan contents changed before publication.",
           );
-      for (const [path, payload] of authored)
-        reader.publishFile(path, canonicalManifestBytes(payload));
+      for (const [path, bytes] of authored) reader.publishFile(path, bytes);
       if (!scan.coverageRef) {
         if (
           !("preservedSources" in scan) &&
@@ -770,6 +744,8 @@ export async function writePreparedScanFinalization(
             ...(scan.threatModel ? { threatModel: scan.threatModel } : {}),
           });
           const name = hash("sha256", checkpoint) + ".json";
+          if (!versions.has("checkpoint-head.json"))
+            versions.set("checkpoint-head.json", undefined);
           reader.publishFile("checkpoints/" + name, checkpoint);
           reader.publishFile(
             "checkpoint-head.json",
@@ -792,11 +768,12 @@ export async function writePreparedScanFinalization(
       const seal = new Map(
         scan.artifacts.map(({ path, sha256 }) => [path, sha256]),
       );
-      await digestSealedScanFiles(scanDir, [...seal.keys()], seal);
+      await digestSealedScanFiles(scanDir, [...seal.keys()], seal, versions);
     }
-    assertIdentity(reader, prepared.identity);
+    reader.verifyOutputs();
     await publishProjections(reader, prepared, sourceRoot, projectionWarnings);
-    assertIdentity(reader, prepared.identity);
+    reader.verifyOutputs();
+    return versions;
   } finally {
     reader.close();
   }

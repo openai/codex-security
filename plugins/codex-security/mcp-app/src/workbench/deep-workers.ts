@@ -61,45 +61,6 @@ export interface Worker {
   startedAt: string | null;
 }
 
-export function canonicalRoot(root: string) {
-  if (process.platform === "win32") return requireScanDirectory(root);
-  const invalid =
-    "Scan directory must be an existing canonical non-symlink directory.";
-  let metadata;
-  try {
-    metadata = lstatSync(root);
-    if (
-      !metadata.isDirectory() ||
-      !realpathSync
-        .native(root, { encoding: "buffer" })
-        .equals(Buffer.from(root))
-    )
-      throw new Error(invalid);
-  } catch {
-    throw new Error(invalid);
-  }
-  const uid = process.geteuid?.();
-  if (uid !== undefined && metadata.uid !== uid)
-    throw new Error("Scan directory must be owned by the current user.");
-  for (let path = root; dirname(path) !== path;) {
-    path = dirname(path);
-    let parent;
-    try {
-      parent = lstatSync(path);
-    } catch {
-      throw new Error("Scan output parent could not be inspected.");
-    }
-    if (!parent.isDirectory())
-      throw new Error("Scan output parent must be a non-symlink directory.");
-    if (uid !== undefined && parent.uid !== uid && parent.uid !== 0)
-      throw new Error("Scan output parent must have a trusted owner.");
-    if (parent.mode & 0o022 && !(parent.mode & 0o1000))
-      throw new Error(
-        "Scan output parent must not be group- or world-writable without the sticky bit.",
-      );
-  }
-}
-
 export function checkedPath(
   root: string,
   path: string,
@@ -113,7 +74,7 @@ export function checkedPath(
   } catch {
     throw new Error(invalid);
   }
-  canonicalRoot(root);
+  requireScanDirectory(root);
   const canonical =
     process.platform === "win32" ? realpathSync.native(root) : root;
   const prefix = Buffer.from(

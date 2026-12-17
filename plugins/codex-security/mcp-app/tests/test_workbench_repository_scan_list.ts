@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { mkdirSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { helpersPath as helper } from "./support/commands.ts";
+import { bundledWorkbench } from "./support/commands.ts";
 import {
-  createRepositoryHistory,
+  createLinkedHistory,
   gitPath,
 } from "./workbench-repository-fixture.ts";
 
@@ -18,7 +17,7 @@ test(
   },
   async (t) => {
     const { command, state, openDatabase, targetPath, linked, start } =
-      await createRepositoryHistory(t);
+      await createLinkedHistory(t);
     const alias = targetPath + "-alias";
     const subdir = join(targetPath, "src");
     symlinkSync(targetPath, alias);
@@ -30,11 +29,7 @@ test(
 
     function list(payload: Filters, env = process.env) {
       return JSON.parse(
-        execFileSync(process.execPath, [helper, "list-scans"], {
-          input: JSON.stringify({ stateDirectory: state, payload }),
-          encoding: "utf8",
-          env,
-        }),
+        bundledWorkbench(state, "list-scans", payload, { env }),
       );
     }
     async function compare(repository: string, fields: Filters, ids: string[]) {

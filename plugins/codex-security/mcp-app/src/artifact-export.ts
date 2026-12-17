@@ -10,47 +10,21 @@ import {
 import { checkTemplateOutput, writeExportFile } from "./artifact-output";
 import { renderFindingsCsv, renderServiceNowAvit } from "./findings-csv";
 import { findingsSarif } from "./findings-sarif";
-import { primaryLocation } from "./contract-values";
-import { sarifSourceHashes } from "./sarif-source";
 import { loadSealedContract, readThreatModelExport } from "./sealed-contract";
-
-async function readSealedFindingsExport(
-  scanDirectory: string,
-  signal: AbortSignal | undefined,
-  findingsFormat: Exclude<ExportFormat, "md">,
-  expectedManifestDigest?: string,
-  schemaDirectory?: string,
-) {
-  const { findingsBytes, deferredReasons, contract, scanIdentity } =
-    await loadSealedContract(scanDirectory, {
-      profile: "findings-export",
-      findingsFormat,
-      expectedManifestDigest,
-      schemaDirectory,
-      signal,
-    });
-  const { manifest, review } = contract;
-  // Legacy SARIF lists each reason. Other legacy exports print the count.
-  // For inline reviews a missing count can be supplied by saved history.
-  const deferredCount = manifest.scan.coverageRef
-    ? findingsFormat === "sarif"
-      ? 0
-      : (review.deferredCount ?? 0)
-    : manifest.scan.review?.deferredCount;
-  return {
-    ...contract,
-    scanIdentity: scanIdentity!,
-    findingsBytes: findingsBytes!,
-    deferredCount,
-    deferredReasons,
-  };
-}
 
 async function projectFindings(
   format: Exclude<ExportFormat, "md">,
   options: ArtifactExportArguments,
 ) {
-  const { scanDir, sourceRoot, signal } = options;
+  const {
+    scanDir,
+    sourceRoot,
+    signal,
+    savedDeferredCount,
+    avitTemplate,
+    expectedManifestDigest,
+    schemaDirectory,
+  } = options;
   let root;
   if (sourceRoot !== undefined) {
     root = await realpath(sourceRoot, { encoding: "buffer" }).catch(
@@ -59,48 +33,40 @@ async function projectFindings(
     if (!root || !(await lstat(root).catch(() => undefined))?.isDirectory())
       throw new Error("source root: expected an existing directory");
   }
-  const scan = await readSealedFindingsExport(
-    scanDir,
+  const sealed = await loadSealedContract(scanDir, {
+    profile: "findings-export",
+    findingsFormat: format,
+    expectedManifestDigest,
+    schemaDirectory,
     signal,
-    format,
-    options.expectedManifestDigest,
-    options.schemaDirectory,
-  );
-  return {
-    scanIdentity: scan.scanIdentity,
-    ...(await renderFindings(scan, format, options, root)),
-  };
-}
-
-async function renderFindings(
-  scan: Awaited<ReturnType<typeof readSealedFindingsExport>>,
-  format: Exclude<ExportFormat, "md">,
-  { savedDeferredCount, avitTemplate, signal }: ArtifactExportArguments,
-  root?: Buffer,
-) {
-  // SARIF carries review notifications inside the report.
-  if (format === "sarif") {
-    const hashes = root
-      ? await sarifSourceHashes(
-          root,
-          scan.findings.findings.map(primaryLocation),
-          signal,
-        )
-      : undefined;
+  });
+  const scanIdentity = sealed.scanIdentity!;
+  if (format === "sarif")
     return {
-      contents: findingsSarif(scan, savedDeferredCount, hashes),
+      scanIdentity,
+      contents: await findingsSarif(sealed, savedDeferredCount, root, signal),
       stderr: "",
     };
-  }
-
-  const count = scan.deferredCount ?? savedDeferredCount;
+  const {
+    manifest: { scan },
+    review,
+    findings,
+    mode,
+  } = sealed.contract;
+  const count = scan.coverageRef
+    ? review.deferredCount
+    : (scan.review?.deferredCount ?? savedDeferredCount);
   const stderr = count
     ? `codex-security: warning: Deferred review items: ${count}\n`
     : "";
-  if (format === "json") return { contents: scan.findingsBytes, stderr };
-  const rows = scan.findings.findings;
+  if (format === "json")
+    return { scanIdentity, contents: sealed.findingsBytes!, stderr };
   if (format === "csv")
-    return { contents: renderFindingsCsv(rows, scan.mode), stderr };
+    return {
+      scanIdentity,
+      contents: renderFindingsCsv(findings.findings, mode),
+      stderr,
+    };
 
   const path = avitTemplate!; // Required by resolveArtifactFormat.
   const template = await readFile(path, { signal }).catch((error: Error) => {
@@ -109,8 +75,12 @@ async function renderFindings(
       cause: error,
     });
   });
-  const avit = renderServiceNowAvit(rows, template, path);
-  return { contents: avit.contents, stderr: stderr + avit.stderr };
+  const avit = renderServiceNowAvit(findings.findings, template, path);
+  return {
+    scanIdentity,
+    contents: avit.contents,
+    stderr: stderr + avit.stderr,
+  };
 }
 
 export async function exportScanArtifact(

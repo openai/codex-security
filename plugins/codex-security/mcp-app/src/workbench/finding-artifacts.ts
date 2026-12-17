@@ -1,11 +1,10 @@
 import { createHash } from "node:crypto";
 import { dirname, posix, resolve } from "node:path";
-import { safeRelativePath } from "../contract-values";
+import { portableRelativePath, safeRelativePath } from "../contract-values";
 import { ancestors, lstat } from "../helpers/inventory-paths";
 import { decodeUtf8 } from "../helpers/utf8";
 import { isRecord } from "../record";
 import { openScanReadRoot, scanParentProblem } from "../scan-read-root";
-import { portableRelativePath } from "../contract-values";
 
 type Root = ReturnType<typeof openScanReadRoot>;
 type File = NonNullable<ReturnType<Root["openFile"]>>;
@@ -30,9 +29,18 @@ function withRoot<T>(scanDir: string, read: (root: Root) => T): T | undefined {
 
 // Remediation patches and top-level artifact paths require a trusted scan
 // directory. The writeup and feedback lists check only local file identity.
-export function trustedRoot(scanDir: string, root: Root) {
+export function trustedRoot(
+  scanDir: string,
+  root: Root,
+  expected?: { dev: bigint; ino: bigint },
+) {
   const uid = process.geteuid?.();
   const current = root.verify();
+  if (
+    expected &&
+    (current.dev !== expected.dev || current.ino !== expected.ino)
+  )
+    return false;
   if (uid !== undefined && current.uid !== BigInt(uid)) return false;
   for (const parent of ancestors(dirname(scanDir))) {
     if (scanParentProblem(lstat(parent), uid)) return false;
@@ -46,7 +54,6 @@ const previewBytes = 16000;
 function readPatch(file: File, expectedDigest: string) {
   const before = file.stat();
   const digest = createHash("sha256");
-  const buffer = Buffer.allocUnsafe(64 * 1024);
   const preview = Buffer.allocUnsafe(previewBytes);
   let size = 0;
   const edits = { additions: 0, deletions: 0, fileCount: 0 };
@@ -102,9 +109,7 @@ function readPatch(file: File, expectedDigest: string) {
     }
     prefix = tail = "";
   }
-  for (;;) {
-    const bytes = file.read(buffer);
-    if (!bytes.length) break;
+  for (const bytes of file.chunks(Buffer.allocUnsafe(64 * 1024))) {
     if (size < previewBytes) bytes.copy(preview, size);
     size += bytes.length;
     if (size > before.size) return;
@@ -241,10 +246,19 @@ export function artifactPaths(
       // UTF-8 byte order preserves Unicode code-point order.
       entries.sort((a, b) => a.name.compare(b.name));
       for (const entry of entries) {
+        let path: string;
+        try {
+          path = portableRelativePath(
+            dir + "/" + decodeUtf8(entry.name),
+            "poc entry",
+          );
+        } catch {
+          // An unrepresentable name must not hide the report or its siblings.
+          continue;
+        }
         if (entry.isDirectory() && directories.length < 80) {
-          directories.push(dir + "/" + decodeUtf8(entry.name));
+          directories.push(path);
         } else if (entry.isFile()) {
-          const path = dir + "/" + decodeUtf8(entry.name);
           if (regular(root, path)) paths.push(path);
           if (paths.length === 40) return paths;
         }

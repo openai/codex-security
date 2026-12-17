@@ -1,18 +1,18 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { importSource } from "./import-module.ts";
+import { importPluginSource } from "./import-module.ts";
 import { finding, apiSurface } from "./scan-draft-fixture.ts";
 import {
   createWorkbenchFixture,
   createWorkerFixture,
   writePrivateFile,
-  pluginRoot,
+  insertWorker,
 } from "./workbench-command-fixture.ts";
 
-const { completionCommand } = await importSource(
+const { completionCommand } = await importPluginSource(
   "src/workbench/scan-completion.ts",
 );
 const linux = {
@@ -85,7 +85,6 @@ async function publication(t: TestContext, scope = ".", inline = false) {
         workbench.state,
         prepare ? "prepare-scan-completion" : "complete-scan",
         { scanId },
-        pluginRoot,
       )
     ).scan;
   const read = (name: string) => readFile(file(name), "utf8");
@@ -251,11 +250,7 @@ for (const scope of [".", "subdir"]) {
           await writeFile(w.resultPath, content);
           sources.set(w.resultPath, content);
         }
-        f.db
-          .prepare(
-            "INSERT INTO deep_scan_workers(id,scan_id,kind,status,artifact_dir,prompt_path,attempt,created_at,updated_at) SELECT ?,scan_id,'discovery','succeeded',?,?,1,updated_at,updated_at FROM deep_scan_runs WHERE scan_id=?",
-          )
-          .run(w.id, w.artifactDir, w.promptPath, f.scanId);
+        insertWorker(f.db, w, "succeeded");
       }
       const completed = await f.complete();
       assert.equal(completed.findingCount, 1);

@@ -1,10 +1,10 @@
-import type { JsonObject } from "./types.js";
-import { isWindowsUnsafePathComponent } from "./windows-path.js";
-import { validateParsedJson } from "./contract-validation.js";
 import {
   hasRequiredFindingText,
   normalizedScanRelativePath,
 } from "./contract-values.js";
+import { validateParsedJson } from "./validate-json.js";
+import type { JsonObject } from "./types.js";
+import { isWindowsUnsafePathComponent } from "./windows-path.js";
 
 function coveragePath(value: string, label: string, allowDot: boolean) {
   const path = normalizedScanRelativePath(value, allowDot);
@@ -14,18 +14,25 @@ function coveragePath(value: string, label: string, allowDot: boolean) {
 }
 
 export function coverageReceiptComponents(value: string): string[] {
+  const label = "coverage receipt";
   try {
-    const parts = coveragePath(value, "coverage receipt", false).split("/");
+    validateParsedJson(value, label);
+    const parts = coveragePath(value, label, false).split("/");
     if (parts.some(isWindowsUnsafePathComponent))
-      throw new Error(
-        "coverage receipt: expected a safe scan-relative POSIX path",
-      );
+      throw new Error(`${label}: expected a safe scan-relative POSIX path`);
     return parts;
   } catch (error) {
     if (error instanceof Error)
       Object.assign(error, { code: "invalid_coverage_receipt_path" });
     throw error;
   }
+}
+
+export function recordReceiptPath(paths: Map<string, string>, name: string) {
+  const key = name.toLowerCase();
+  const previous = paths.get(key);
+  if (previous && previous !== name) throw new Error("duplicate artifact path");
+  paths.set(key, name);
 }
 
 export function validateWorkerReport(report: JsonObject): void {

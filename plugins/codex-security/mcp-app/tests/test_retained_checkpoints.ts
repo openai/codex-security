@@ -1,19 +1,25 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readdir, readFile, unlink, writeFile, utimes } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { fileURLToPath } from "node:url";
-import { bundledMcpUrl, importSource } from "./import-module.ts";
-import { assertRetained } from "./retention-reference.ts";
+import { importPluginSource, importSource } from "./import-module.ts";
+import { scanCommand } from "./support/commands.ts";
+import {
+  assertRetained,
+  captureWorkers,
+  completionScan,
+  stoppedBinding,
+  insertRetainedWorker,
+} from "./retention-reference.ts";
 import { finding, apiSurface } from "./scan-draft-fixture.ts";
 import {
   createWorkbenchFixture,
   createWorkerFixture,
   writePrivateFile,
-  pluginRoot,
+  createDeepScan,
+  insertWorker,
 } from "./workbench-command-fixture.ts";
 
 async function stoppedWorker(t: TestContext) {
@@ -69,6 +75,29 @@ async function stoppedWorker(t: TestContext) {
   };
 }
 
+test("a recovery extension cannot overwrite a replacement of the prior seal", async (t) => {
+  const { openDatabase, deepScan, original, manifest } = await stoppedWorker(t);
+  const db = openDatabase();
+  const { scanId, scanDir } = deepScan;
+  const { prepareRetention } = await importPluginSource(
+    "src/workbench/scan-retention.ts",
+  );
+  const scan = completionScan(db, scanId);
+  const publish = await prepareRetention(db, scanId, {
+    outcome: "failed",
+    completedAt: String(scan.completed_at),
+    recover: true,
+  });
+  assert.ok(publish);
+  await writeFile(join(scanDir, "scan-manifest.json"), original + "\n");
+  await assert.rejects(publish(), /changed/i);
+  assert.equal(await manifest(), original + "\n");
+  assert.equal(
+    completionScan(db, scanId).seal_manifest_digest,
+    scan.seal_manifest_digest,
+  );
+});
+
 test("only explicit recovery can extend a stopped worker's selected checkpoints", async (t) => {
   const { run, manifest, original, openDatabase, deepScan } =
     await stoppedWorker(t);
@@ -100,12 +129,7 @@ test("only explicit recovery can extend a stopped worker's selected checkpoints"
       reviewState: { surfaces: [], deferred: [] },
     }),
   );
-  openDatabase()
-    .prepare(
-      `INSERT INTO deep_scan_workers(id,scan_id,kind,status,prompt_path,artifact_dir,attempt,created_at,updated_at)
-     SELECT ?,scan_id,'discovery','canceled',?,?,1,updated_at,updated_at FROM deep_scan_runs WHERE scan_id=?`,
-    )
-    .run(late.id, late.promptPath, late.artifactDir, deepScan.scanId);
+  insertWorker(openDatabase(), late, "canceled");
   const combined = await run("recover-scan-results");
   assert.deepEqual(
     combined.findings.map((item: { title: string }) => item.title).sort(),
@@ -175,36 +199,12 @@ test(
     skip: process.platform !== "linux" || !existsSync("/usr/bin/flock"),
   },
   async (t) => {
-    const { state, command, request, openDatabase } =
-      await createWorkbenchFixture(t);
-    const { deepScan } = await command("begin-deep-scan", request);
-    const { scanId, scanDir } = deepScan;
-    const db = openDatabase();
-    const worker = await createWorkerFixture(
-      deepScan,
-      "workers/one",
-      "discovery",
-    );
-    db.prepare(
-      `INSERT INTO deep_scan_workers(id,scan_id,kind,status,prompt_path,artifact_dir,result_manifest_path,attempt,created_at,updated_at)
-    VALUES(?,?,'discovery','succeeded',?,?,?,1,?,?)`,
-    ).run(
-      worker.id,
-      scanId,
-      worker.promptPath,
-      worker.artifactDir,
-      worker.resultPath,
-      new Date().toISOString(),
-      new Date().toISOString(),
-    );
+    const run = await createDeepScan(t);
+    const { scanId, scanDir, command, state, db } = run;
+    const worker = await createWorkerFixture(run, "workers/one", "discovery");
+    insertRetainedWorker(db, worker, "succeeded");
     const { recordCodexSecurityWorkerScanDraft: write } = await importSource(
       "src/artifact-scan-draft.ts",
-    );
-    const { workbenchCompletionBinding, completionScan } = await importSource(
-      "src/workbench/completion-binding.ts",
-    );
-    const { captureWorkers } = await importSource(
-      "src/workbench/retained-workers.ts",
     );
     const scan = completionScan(db, scanId);
     const context = {
@@ -242,15 +242,7 @@ test(
         { ...candidate, extensions: { candidateId: identity.anchor } },
       ],
     };
-    const binding = {
-      ...workbenchCompletionBinding(
-        scan,
-        new Date().toISOString(),
-        undefined,
-        pluginRoot,
-      ),
-      status: "failed",
-    };
+    const binding = stoppedBinding(scan, "failed");
     function compare(labels: string[]) {
       const plan = captureWorkers(db, scan, binding);
       assert.ok(plan);
@@ -287,27 +279,12 @@ test(
     await unlink(join(worker.artifactDir, receipt));
     await assert.rejects(plan.publishCheckpoint(), /changed/);
     await writePrivateFile(join(worker.artifactDir, receipt), "API review");
-    const stop = JSON.parse(
-      execFileSync(
-        process.execPath,
-        [fileURLToPath(bundledMcpUrl("helpers")), "fail-scan"],
-        {
-          encoding: "utf8",
-          stdio: "pipe",
-          env: { ...process.env, CODEX_HOME: join(state, "../codex-home") },
-          input: JSON.stringify({
-            stateDirectory: state,
-            payload: {
-              scanId,
-              message: "stop",
-              ...(scan.handoff_claim_token
-                ? { claimToken: scan.handoff_claim_token }
-                : {}),
-            },
-          }),
-        },
-      ),
-    );
+    const stop = scanCommand(state, scanId)("fail-scan", {
+      message: "stop",
+      ...(scan.handoff_claim_token
+        ? { claimToken: scan.handoff_claim_token }
+        : {}),
+    });
     assert.equal(stop.scan?.findings.length, 2);
     assert.equal(stop.scan.resultsRecoveryNeeded, false);
     assert.match(

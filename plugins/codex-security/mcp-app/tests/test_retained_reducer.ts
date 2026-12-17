@@ -3,6 +3,7 @@ import { hash } from "node:crypto";
 import { readFile, unlink, utimes, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
+import { mergeSavedResults } from "./support/saved-results.ts";
 import { apiSurface } from "./scan-draft-fixture.ts";
 import {
   finding,
@@ -10,8 +11,6 @@ import {
   savedWorker,
 } from "./scan-identity-recovery-fixture.ts";
 import { writePrivateFile } from "./workbench-command-fixture.ts";
-
-import { mergeSavedResults } from "./support/retained-results.ts";
 
 function mergeFor(
   root: string,
@@ -134,7 +133,11 @@ test("registered files exclude descendant reports before merging reductions and 
       },
       workers,
       [],
-      { scanMode: "deep", findingScope: [["src", true]], ...selection },
+      {
+        scanMode: "deep",
+        findingScope: { includePaths: ["src"], filePaths: ["src"] },
+        ...selection,
+      },
     );
   const live = await merge();
   const [{ scan }, { findings }, review] = live;

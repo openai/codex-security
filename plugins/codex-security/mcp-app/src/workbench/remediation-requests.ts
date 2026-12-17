@@ -96,20 +96,19 @@ export function activeClaim(row: Attempt) {
   return when > BigInt(Date.now() - seconds * 1000) * 1000n;
 }
 
-function release(
-  database: DatabaseSync,
-  { requestId, occurrenceId, actionToken }: Credential,
-  time: string,
-) {
+const ownedClaim = `WHERE request_id=:requestId AND occurrence_id=:occurrenceId
+  AND pending_action IS NOT NULL AND pending_action_claim_token=:actionToken`;
+
+function release(database: DatabaseSync, request: Credential, time: string) {
   database
     .prepare(
       `
     UPDATE finding_remediation_attempts SET pending_action_claimed_at=NULL,
-      pending_action_claim_token=NULL,pending_action_delivered_at=NULL,updated_at=?
-    WHERE request_id=? AND occurrence_id=? AND pending_action IS NOT NULL AND pending_action_claim_token=?
+      pending_action_claim_token=NULL,pending_action_delivered_at=NULL,updated_at=:time
+    ${ownedClaim}
   `,
     )
-    .run(time, requestId, occurrenceId, actionToken);
+    .run({ ...request, time });
 }
 
 function generate(
@@ -118,7 +117,7 @@ function generate(
   time: string,
   base: { revision: string; digest: string },
 ) {
-  const { requestId, occurrenceId, actionToken } = request;
+  const { occurrenceId } = request;
   if (existingRequest(database, request)) return true;
   const latest = latestAttempt(database, occurrenceId);
   if (latest) {
@@ -156,19 +155,10 @@ function generate(
       `
     INSERT INTO finding_remediation_attempts(request_id,occurrence_id,state,version,base_revision,
       base_content_digest,pending_action,pending_action_claimed_at,pending_action_claim_token,created_at,updated_at)
-    VALUES (?,?,'requested',1,?,?,'generate',?,?,?,?)
+    VALUES (:requestId,:occurrenceId,'requested',1,:revision,:digest,'generate',:time,:actionToken,:time,:time)
   `,
     )
-    .run(
-      requestId,
-      occurrenceId,
-      base.revision,
-      base.digest,
-      time,
-      actionToken,
-      time,
-      time,
-    );
+    .run({ ...request, ...base, time });
   return true;
 }
 
@@ -184,7 +174,7 @@ export async function prepareRequest(
   scanId: string,
   request: Credential | Action,
 ) {
-  const { requestId, occurrenceId, actionToken } = request;
+  const { occurrenceId, actionToken } = request;
   requireOpen(database, occurrenceId);
   if (!("action" in request)) {
     if (existingRequest(database, request)) return () => true;
@@ -233,20 +223,12 @@ export async function prepareRequest(
     const { changes } = database
       .prepare(
         `
-      UPDATE finding_remediation_attempts SET pending_action=?,pending_action_claimed_at=?,
-        pending_action_claim_token=?,pending_action_delivered_at=NULL,version=version+1,updated_at=?
-      WHERE request_id=? AND occurrence_id=? AND version=? AND pending_action IS NULL
+      UPDATE finding_remediation_attempts SET pending_action=:action,pending_action_claimed_at=:time,
+        pending_action_claim_token=:actionToken,pending_action_delivered_at=NULL,version=version+1,updated_at=:time
+      WHERE request_id=:requestId AND occurrence_id=:occurrenceId AND version=:expectedVersion AND pending_action IS NULL
     `,
       )
-      .run(
-        request.action,
-        time,
-        actionToken,
-        time,
-        requestId,
-        occurrenceId,
-        request.expectedVersion,
-      );
+      .run({ ...request, time });
     if (changes !== 1) throw new Error(changed);
     return true;
   };
@@ -357,17 +339,11 @@ export function updateClaim(
       const { changes } = database
         .prepare(
           `
-        UPDATE finding_remediation_attempts SET pending_action_delivered_at=?,updated_at=?
-        WHERE request_id=? AND occurrence_id=? AND pending_action IS NOT NULL AND pending_action_claim_token=?
+        UPDATE finding_remediation_attempts SET pending_action_delivered_at=:time,updated_at=:time
+        ${ownedClaim}
       `,
         )
-        .run(
-          time,
-          time,
-          request.requestId,
-          request.occurrenceId,
-          request.actionToken,
-        );
+        .run({ ...request, time });
       if (changes !== 1)
         throw new Error(
           "This remediation host request is no longer owned by this action token.",

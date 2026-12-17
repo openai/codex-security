@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { renameSync } from "node:fs";
 import { hash, randomUUID } from "node:crypto";
 import {
+  cp,
+  link,
   mkdir,
   readFile,
   readdir,
@@ -10,16 +13,82 @@ import {
 } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { importSource } from "./import-module.ts";
+import { importPluginSource, importSource } from "./import-module.ts";
+import { apiSurface } from "./scan-draft-fixture.ts";
+import { readJson, writeJson } from "./support/json.ts";
 import {
-  pluginRoot,
+  createDeepScan,
   createWorkbenchFixture,
+  writePrivateFile,
 } from "./workbench-command-fixture.ts";
 import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
-const { completionCommand } = (await importSource(
+const { completionCommand } = (await importPluginSource(
   "src/workbench/scan-completion.ts",
 )) as typeof import("../src/workbench/scan-completion");
 const linux = { skip: process.platform !== "linux" };
+
+for (const [replacement, name] of [
+  [
+    "directory",
+    "failure handling cannot seal a replacement directory with the same draft",
+  ],
+  ["draft", "completion leaves newer parent findings untouched"],
+  [
+    "published",
+    "a late findings replacement rolls back the completion transition and index",
+  ],
+  [
+    "receipt",
+    "an identical receipt replacement rolls back completion and indexing",
+  ],
+] as const) {
+  test(name, linux, async (t) => {
+    const directory = replacement === "directory";
+    const receipt = replacement === "receipt" ? "artifacts/evidence.txt" : null;
+    const published = replacement === "published" || !!receipt;
+    const { registerDraft, openDatabase, state } =
+      await createWorkbenchFixture(t);
+    const { scanDir, scanId, manifest } = await registerDraft("replacement");
+    const path = directory
+      ? scanDir
+      : join(scanDir, receipt ?? "findings.json");
+    if (receipt) {
+      await writePrivateFile(path, "original evidence");
+      const draft = await readJson(manifest);
+      draft.scan.reviewState.explicitExclusions = [];
+      draft.scan.reviewState.surfaces = [
+        apiSurface("no_issue_found", [receipt]),
+      ];
+      await writeJson(manifest, draft);
+    }
+    const original = await readFile(manifest);
+    const newer = receipt ? await readFile(path, "utf8") : '{"findings":[]}';
+    if (directory) await cp(scanDir, scanDir + ".next", { recursive: true });
+    else await writeFile(path + ".next", newer);
+    const db = openDatabase();
+    db.function("replace_draft", () => {
+      renameSync(path, path + ".old");
+      renameSync(path + ".next", path);
+      return null;
+    });
+    db.exec(`CREATE TEMP TRIGGER swap AFTER UPDATE OF completion_warnings_json ON scans
+      WHEN NEW.status='${published ? "complete" : "running"}' BEGIN SELECT replace_draft(); END`);
+    await assert.rejects(
+      async () => completionCommand(db, state, "complete-scan", { scanId }),
+      /changed/i,
+    );
+    assert.equal(
+      db.prepare("SELECT status FROM scans WHERE id=?").get(scanId)?.status,
+      "running",
+    );
+    if (!published) assert.deepEqual(await readFile(manifest), original);
+    if (!directory) assert.equal(await readFile(path, "utf8"), newer);
+    assert.equal(
+      db.prepare("SELECT 1 FROM finding_occurrences").get(),
+      undefined,
+    );
+  });
+}
 
 for (const reportable of [0, 1]) {
   const name = `scoped completion indexes all findings once and reports ${reportable}`;
@@ -27,58 +96,22 @@ for (const reportable of [0, 1]) {
     const {
       targetPath: repository,
       state,
-      scanRoot,
+      registerDraft,
       command,
       openDatabase,
     } = await createRepositoryHistory(t);
-    const scanDir = join(scanRoot, "standard");
-    await mkdir(scanDir, { recursive: true, mode: 0o700 });
-    const { scanId, contract } = await command(
-      "register-cli-scan",
-      { repository, scanDir, registrationJsonStdin: true },
-      JSON.stringify({
-        recipe: {
-          repository,
-          config: {},
-          mode: "standard",
-          target: { kind: "paths", paths: ["fixture.py"] },
-        },
-        surface: "sdk",
-      }),
-    );
+    const { scanId, scanDir, contract, findings, manifest } =
+      await registerDraft("standard");
     const db = openDatabase();
     const native = async (
       command: "complete-scan" | "prepare-scan-completion",
       extra = {},
-    ) =>
-      completionCommand(db, state, command, { scanId, ...extra }, pluginRoot);
-    const { findings } = JSON.parse(
-      await readFile(
-        join(pluginRoot, "examples/completed-scan/findings.json"),
-        "utf8",
-      ),
-    );
-    findings[0].locations[0].path = "fixture.py";
+    ) => completionCommand(db, state, command, { scanId, ...extra });
     const info = structuredClone(findings[0]);
     info.identity.anchor = "informational";
     info.severity.level = "informational";
     findings.splice(reportable, 1, info);
-    const manifest = join(scanDir, "scan-manifest.json");
-    await writeFile(
-      join(scanDir, "findings.json"),
-      JSON.stringify({ findings }),
-    );
-    await writeFile(
-      manifest,
-      JSON.stringify({
-        scan: {
-          target: { kind: contract.target.allowedKinds[0] },
-          scope: { includePaths: ["fixture.py"], excludePaths: [] },
-          mode: "scoped_path",
-          reviewState: { surfaces: [], deferred: [] },
-        },
-      }),
-    );
+    await writeJson(join(scanDir, "findings.json"), { findings });
     await writeFile(
       join(scanDir, "scoped-source-input.receipt.json"),
       JSON.stringify({ scanId, repository, count: 3 }),
@@ -158,6 +191,13 @@ for (const reportable of [0, 1]) {
       3,
     );
     assert.deepEqual(await native("complete-scan"), completed);
+    const sarif = join(scanDir, "exports", "results.sarif");
+    const projection = await readFile(sarif);
+    await unlink(sarif);
+    await link(manifest, sarif);
+    assert.deepEqual(await native("complete-scan"), completed);
+    assert.deepEqual(await readFile(sarif), projection);
+    assert.deepEqual(await readFile(manifest), sealed);
     assert.deepEqual(completed, await command("complete-scan", { scanId }));
     // Legacy prices have no timestamp even when their token reading is newer.
     const cost = {
@@ -200,15 +240,12 @@ test(
   async (t) => {
     const {
       targetPath: repository,
-      state,
-      request,
       command,
-      openDatabase,
-    } = await createWorkbenchFixture(t);
-    const {
-      deepScan: { scanId, scanDir },
-    } = await command("begin-deep-scan", request);
-    const db = openDatabase();
+      state,
+      scanId,
+      scanDir,
+      db,
+    } = await createDeepScan(t);
     db.prepare("UPDATE scans SET recipe_json=? WHERE id=?").run(
       JSON.stringify({
         repository,
@@ -241,13 +278,10 @@ test(
       estimatedUsd: 2.12345678,
     });
     const native = async () =>
-      completionCommand(
-        db,
-        state,
-        "complete-budget-exhausted-scan",
-        { scanId, costJson },
-        pluginRoot,
-      );
+      completionCommand(db, state, "complete-budget-exhausted-scan", {
+        scanId,
+        costJson,
+      });
     await writeFile(ledger, record("other.py"));
     await assert.rejects(native(), /in-scope inventory/);
     assert.ok(!(await readdir(scanDir)).includes("scan-manifest.json"));
@@ -272,6 +306,31 @@ test(
       Number.MAX_VALUE,
     ])
       assert.ok(warning(price).includes(`estimated $${price};`));
+    // No draft existed when discovery reached its budget limit.
+    let file: string;
+    db.function("install_file", () => {
+      renameSync(file + ".next", file);
+      return null;
+    });
+    db.exec(
+      "CREATE TEMP TRIGGER late_draft AFTER UPDATE OF completion_warnings_json ON scans WHEN NEW.status='running' BEGIN SELECT install_file(); END",
+    );
+    for (const name of [
+      "coverage.json",
+      "checkpoint-head.json",
+      "findings.json",
+    ]) {
+      file = join(scanDir, name);
+      await writeFile(file + ".next", "{}");
+      await assert.rejects(native(), /changed/i, name);
+      assert.equal(await readFile(file, "utf8"), "{}");
+      assert.equal(
+        db.prepare("SELECT status FROM scans").get()!.status,
+        "running",
+      );
+      await unlink(file);
+    }
+    db.exec("DROP TRIGGER late_draft");
     const completed = await native();
     assert.ok("scan" in completed);
     assert.equal(completed.scan.progress.status, "complete");
@@ -296,59 +355,22 @@ test(
   async (t) => {
     const {
       targetPath: repository,
-      state,
-      scanRoot,
       command,
+      state,
       openDatabase,
-      runWorkbench,
+      registerTypedDraft,
     } = await createWorkbenchFixture(t);
-    const { finding } = await import("./scan-draft-fixture.ts");
-    const { recordCodexSecurityScanDraftViaWorkbench } = await importSource(
-      "src/artifact-scan-draft.ts",
-    );
-    const scanDir = join(scanRoot, "typed");
-    await mkdir(scanDir, { recursive: true, mode: 0o700 });
-    const { scanId, contract } = await command(
-      "register-cli-scan",
-      { repository, scanDir, registrationJsonStdin: true },
-      JSON.stringify({
-        recipe: {
-          repository,
-          config: {},
-          mode: "standard",
-          target: { kind: "repository", paths: [] },
-        },
-        surface: "sdk",
-      }),
-    );
-    await recordCodexSecurityScanDraftViaWorkbench(
-      {
-        root: scanDir,
-        repoRoot: repository,
-        scanId,
-        layout: "scan",
-        mode: "standard",
-        scope: ".",
-        status: "running",
-        targetRevision: "unversioned",
-        targetContract: contract,
-        pluginRoot,
-      },
-      {
-        scanId,
-        complete: true,
-        findings: [finding("typed", "fixture.py")],
-        reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
-      },
-      runWorkbench,
-    );
+    const { scanDir, scanId } = await registerTypedDraft("typed", {
+      scope: ".",
+      complete: true,
+    });
     const db = openDatabase();
     const files = await readdir(join(scanDir, "checkpoints"));
     const head = await readFile(join(scanDir, "checkpoint-head.json"));
     const extra = join(scanDir, "checkpoints", "0".repeat(64) + ".json");
     await writeFile(extra, "{}");
     const complete = async () =>
-      completionCommand(db, state, "complete-scan", { scanId }, pluginRoot);
+      completionCommand(db, state, "complete-scan", { scanId });
     await assert.rejects(complete(), /checkpoint/);
     assert.ok(!(await readdir(scanDir)).includes("checkpoint-heads"));
     await unlink(extra);
@@ -367,17 +389,15 @@ test(
       await readFile(join(scanDir, "checkpoint-head.json")),
       head,
     );
-    const { scan } = JSON.parse(
-      await readFile(join(scanDir, "scan-manifest.json"), "utf8"),
-    );
+    const { scan } = await readJson(scanDir, "scan-manifest.json");
     const [name] = await readdir(join(scanDir, "source-order"));
-    const { parentContext, sources } = JSON.parse(
-      await readFile(join(scanDir, "source-order", name), "utf8"),
+    const { parentContext, sources } = await readJson(
+      scanDir,
+      "source-order",
+      name,
     );
     assert.equal(scan.preservedCheckpointHeads["."], parentContext.head);
-    const reference = JSON.parse(
-      await readFile(join(scanDir, parentContext.head), "utf8"),
-    );
+    const reference = await readJson(scanDir, parentContext.head);
     assert.equal(reference.checkpoint, JSON.parse(head.toString()).checkpoint);
     for (const file of files) {
       const path = "checkpoints/" + file;

@@ -5,15 +5,14 @@ import { randomUUID } from "node:crypto";
 import { readdir, rm, stat, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { test } from "node:test";
-import { importSource } from "./import-module.ts";
+import { importPluginSource, importSource } from "./import-module.ts";
 import {
   createWorkbenchFixture,
-  pluginRoot,
   writePrivateFile,
 } from "./workbench-command-fixture.ts";
 import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
 
-const { startScan } = await importSource("src/workbench/scan-start.ts");
+const { startScan } = await importPluginSource("src/workbench/scan-start.ts");
 const linux = { skip: process.platform !== "linux" };
 
 test(
@@ -49,7 +48,7 @@ test(
         await writeFile(join(targetPath, "new.py"), "changes");
       const args = { ...fields, ...settings };
       const start = (joinOnly: boolean) =>
-        startScan(dbPath, name, { ...args, joinOnly }, pluginRoot);
+        startScan(dbPath, name, { ...args, joinOnly });
       assert.deepEqual(await start(true), { newScanTarget: targetPath });
       const created = await start(false);
       assert.equal(created.startDisposition, "created");
@@ -71,12 +70,11 @@ test(
       assert.deepEqual(joined, expected);
       assert.deepEqual(created, { ...expected, startDisposition: "created" });
       assert.deepEqual(
-        await startScan(
-          dbPath,
-          name,
-          { ...args, threadId: "other", joinOnly: true },
-          pluginRoot,
-        ),
+        await startScan(dbPath, name, {
+          ...args,
+          threadId: "other",
+          joinOnly: true,
+        }),
         { newScanTarget: targetPath },
       );
     }
@@ -110,12 +108,7 @@ test(
     });
     const args = { workspaceId: fields.workspaceId, scanRoot };
     const start = () =>
-      startScan(
-        join(state, "workbench.sqlite3"),
-        "start-scan",
-        args,
-        pluginRoot,
-      );
+      startScan(join(state, "workbench.sqlite3"), "start-scan", args);
     const db = openDatabase();
     db.exec(
       "CREATE TRIGGER reject_start BEFORE INSERT ON scans BEGIN SELECT RAISE(ABORT, 'stop launch'); END",
@@ -164,12 +157,10 @@ test(
     );
     const args = { workspaceId: fields.workspaceId, scanRoot };
     const start = (more: Record<string, unknown> = {}) =>
-      startScan(
-        join(state, "workbench.sqlite3"),
-        "start-scan",
-        { ...args, ...more },
-        pluginRoot,
-      );
+      startScan(join(state, "workbench.sqlite3"), "start-scan", {
+        ...args,
+        ...more,
+      });
     const pending = await start();
     assert.equal(pending.confirmationRequired, true);
     assert.deepEqual(pending, await command("start-scan", args));
@@ -198,21 +189,9 @@ test(
   "Git submodules must match the recorded commit and have a clean worktree",
   linux,
   async (t) => {
-    const { git, targetPath, request, command } =
+    const { git, commit, targetPath, request, command } =
       await createRepositoryHistory(t);
-    const commit = (...args: string[]) =>
-      git(
-        "-c",
-        "user.name=Fixture",
-        "-c",
-        "user.email=fixture@example.invalid",
-        "commit",
-        "--no-gpg-sign",
-        "-qm",
-        "test",
-        ...args,
-      );
-    commit("--allow-empty");
+    commit("-qm", "test", "--allow-empty");
     git(
       "-c",
       "protocol.file.allow=always",
@@ -222,7 +201,7 @@ test(
       targetPath,
       "vendor/dependency",
     );
-    commit("-a");
+    commit("-qm", "test", "-a");
     const workspaceId = randomUUID();
     const options = {
       workspaceId,

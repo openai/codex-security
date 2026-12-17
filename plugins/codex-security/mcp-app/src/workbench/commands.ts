@@ -10,7 +10,7 @@ import { deepScanCommand, isDeepScanCommand } from "./deep-state";
 import { findingIssues } from "./finding-issues";
 import { parseJson } from "../helpers/json";
 import {
-  openWorkbenchDatabase,
+  withWorkbenchDatabase,
   readHistory,
   withReadOnlyDatabase,
   workbenchDatabasePath,
@@ -169,19 +169,10 @@ export async function dispatchWorkbench(
     return metadata.scanId;
   }
 
-  // Choose migration locking at each operation. Always await the handler
-  // before closing the connection, including asynchronous filesystem work.
-  async function run<T>(
+  const run = <T>(
     action: (db: DatabaseSync) => T,
-    options?: { deferred: boolean },
-  ) {
-    const database = await openWorkbenchDatabase(path, options);
-    try {
-      return await action(database);
-    } finally {
-      database.close();
-    }
-  }
+    options: { deferred?: boolean } = {},
+  ) => withWorkbenchDatabase(path, options, action);
   const deferred = { deferred: true };
   if (isCompletionCommand(command))
     return run((db) => completionCommand(db, stateDirectory, command, payload));

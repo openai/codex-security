@@ -8,11 +8,13 @@ import { expandHome } from "../helpers/resolve-security-md";
 import { loadSealedContract } from "../sealed-contract";
 import { receiptSchema, sourceSchema } from "../server/finding-issue-tools";
 import {
-  openWorkbenchDatabase,
+  withWorkbenchDatabase,
   requireSqliteText,
   withReadOnlyDatabase,
 } from "./database";
-import { canonicalRoot, timestamp } from "./deep-workers";
+import { requireScanDirectory } from "./scan-archive";
+import { timestamp } from "./deep-workers";
+import { iterateRows, tableColumns } from "./sqlite-rows";
 import { openScanReadRoot } from "../scan-read-root";
 import { verifySeal } from "./save-reviewed-patch";
 import { transaction } from "./transaction";
@@ -55,18 +57,9 @@ function destinationKey(destination: Destination) {
   }
 }
 
-function columns(db: DatabaseSync, table: string) {
-  return new Set(
-    db
-      .prepare("SELECT name FROM pragma_table_info(?)")
-      .all(table)
-      .map((row) => row.name),
-  );
-}
-
 function requireHistory(db: DatabaseSync, source: Source) {
   const scanId = source.contract.manifest.scan.id;
-  const schema = columns(db, "scans");
+  const schema = tableColumns(db, "scans");
   const pin = schema.has("seal_manifest_digest")
     ? "seal_manifest_digest"
     : "NULL";
@@ -85,7 +78,7 @@ function requireHistory(db: DatabaseSync, source: Source) {
   if (!scan.completed)
     throw new Error("Only completed scans can publish findings to Linear.");
   const directory: string = JSON.parse(String(scan.directory));
-  canonicalRoot(directory);
+  requireScanDirectory(directory);
   if (directory !== source.scanDirectory)
     throw new Error(
       "The selected scan directory does not match its local Codex Security scan history.",
@@ -107,21 +100,17 @@ function requireHistory(db: DatabaseSync, source: Source) {
   const expected = new Map(
     source.contract.findings.findings.map((f) => [f.occurrenceId, f.findingId]),
   );
-  const rows = db
-    .prepare(
-      "SELECT json_array(id, finding_id) AS pair FROM finding_occurrences WHERE scan_id=?",
-    )
-    .all(scanId);
-  if (
-    rows.length !== expected.size ||
-    rows.some((row) => {
-      const [id, findingId] = JSON.parse(String(row.pair));
-      return expected.get(id) !== findingId;
-    })
-  )
-    throw new Error(
-      "The completed scan findings do not exactly match local Codex Security scan history.",
-    );
+  const mismatch =
+    "The completed scan findings do not exactly match local Codex Security scan history.";
+  const rows = db.prepare(
+    "SELECT json_array(id, finding_id) AS pair FROM finding_occurrences WHERE scan_id=?",
+  );
+  for (const row of iterateRows(rows, [scanId])) {
+    const [id, findingId] = JSON.parse(String(row.pair));
+    if (expected.get(id) !== findingId) throw new Error(mismatch);
+    expected.delete(id);
+  }
+  if (expected.size) throw new Error(mismatch);
 }
 
 // SQLite's JSON encoding preserves embedded NULs in tracker IDs and URLs.
@@ -151,7 +140,7 @@ function inspect(
   const selection = JSON.stringify([...ids]);
   const filter =
     "AND finding_id IN (SELECT value FROM json_each(?)) ORDER BY id";
-  const schema = columns(db, "finding_issue_receipts");
+  const schema = tableColumns(db, "finding_issue_receipts");
   if (schema.size)
     return db
       .prepare(
@@ -160,7 +149,10 @@ function inspect(
       )
       .all(key, selection)
       .map(storedReceipt);
-  if (destination.type === "linear" && columns(db, "finding_publications").size)
+  if (
+    destination.type === "linear" &&
+    tableColumns(db, "finding_publications").size
+  )
     return db
       .prepare(
         `SELECT ${projection("linear")} FROM finding_publications
@@ -355,15 +347,12 @@ export async function findingIssues(path: string, payload: unknown) {
       throw error;
     }
   }
-  const db = await openWorkbenchDatabase(path);
-  try {
+  return withWorkbenchDatabase(path, {}, (db) => {
     return transaction(db, "BEGIN IMMEDIATE", () => {
       if (data.requireHistory) requireHistory(db, source);
       return action === "prepare"
         ? result
         : { ...result, receipts: record(db, scanId, key, data.receipts!) };
     });
-  } finally {
-    db.close();
-  }
+  });
 }

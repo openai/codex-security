@@ -9,16 +9,18 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
-import { importSource } from "./import-module.ts";
+import { importPluginSource } from "./import-module.ts";
 import {
   createWorkbenchFixture,
   createWorkerFixture,
   writePrivateFile,
-  pluginRoot,
 } from "./workbench-command-fixture.ts";
 
-const { deepScanCommand } = await importSource("src/workbench/deep-state.ts");
+const { deepScanCommand } = await importPluginSource(
+  "src/workbench/deep-state.ts",
+);
 const linux = {
   skip: process.platform !== "linux" || !existsSync("/usr/bin/flock"),
 };
@@ -31,12 +33,7 @@ async function fixture(t: TestContext) {
   const { scanId, scanDir } = run;
   const db = workbench.openDatabase();
   const cmd = (command: string, fields = {}) =>
-    deepScanCommand(
-      command,
-      workbench.state,
-      { scanId, ...fields },
-      pluginRoot,
-    );
+    deepScanCommand(command, workbench.state, { scanId, ...fields });
   const owner = { threadId: workbench.request.threadId };
   const read = async () => (await cmd("get-deep-scan", owner)).deepScan;
   const expire = (seconds = 300) =>
@@ -211,6 +208,29 @@ test(
     assert.deepEqual((await record(input)).deepScan, saved.deepScan);
     await assert.rejects(record(input.toReversed()));
     assert.equal((await read()).workers.length, 3);
+  },
+);
+
+test(
+  "another writer cannot leave a failed scan running during draft recovery",
+  linux,
+  async (t) => {
+    const { db, dir, cmd, read } = await fixture(t);
+    await writeFile(join(dir, "findings.json"), "{}");
+    db.exec("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)");
+    const write = db.prepare("INSERT INTO unrelated DEFAULT VALUES");
+    const exec = DatabaseSync.prototype.exec;
+    t.mock.method(
+      DatabaseSync.prototype,
+      "exec",
+      function (this: DatabaseSync, sql: string) {
+        exec.call(this, sql);
+        if (sql === "COMMIT") write.run();
+      },
+    );
+    await cmd("fail-deep-scan", { message: "Failure" });
+    assert.ok(db.prepare("SELECT 1 FROM unrelated").get());
+    assert.equal((await read()).status, "failed");
   },
 );
 

@@ -1,38 +1,19 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join, sep } from "node:path";
 import { test } from "node:test";
-import { helpersPath as helper } from "./support/commands.ts";
 import { importSource } from "./import-module.ts";
 import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
 
-type Filters = Record<string, string | number>;
-
 test("The helper and CLI list the same unscoped scan history and pages", async (t) => {
-  const { command, state, openDatabase, scanRoot, targetPath } =
-    await createWorkbenchFixture(t);
-  function list(payload: Filters) {
-    return JSON.parse(
-      execFileSync(process.execPath, [helper, "list-scans"], {
-        input: JSON.stringify({ stateDirectory: state, payload }),
-        encoding: "utf8",
-      }),
-    );
-  }
-  async function compare(filters: Filters, ids: string[]) {
-    const result = list(filters);
-    assert.deepEqual(
-      result,
-      await command("list-scans", filters),
-      JSON.stringify(filters),
-    );
-    assert.deepEqual(
-      result.scans.map((row: { scanId: string }) => row.scanId),
-      ids,
-    );
-  }
-
+  const {
+    command,
+    state,
+    openDatabase,
+    scanRoot,
+    targetPath,
+    compareScanList: compare,
+  } = await createWorkbenchFixture(t);
   await compare({ limit: 2, offset: 1 }, []);
   assert.equal(existsSync(state), false);
   await command("database-info", {});

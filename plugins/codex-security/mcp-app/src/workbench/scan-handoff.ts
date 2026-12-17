@@ -7,7 +7,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
-import { openWorkbenchDatabase } from "./database";
+import { withWorkbenchDatabase } from "./database";
+import { defaultPluginRoot } from "../helpers/helper-files";
 import { requireFiniteNumbers } from "../helpers/json";
 import { scanContext, scanResult, workspaceState } from "./scan-context";
 import {
@@ -48,7 +49,6 @@ function updateContext(
   database: DatabaseSync,
   id: string,
   args: z.infer<(typeof commands)["update-scan-context"]>,
-  pluginRoot?: string,
 ) {
   const { workspaceId, userContext, maxTimeMinutes, claimToken: token } = args;
   if ((workspaceId === undefined) === (args.threadId === undefined))
@@ -94,10 +94,7 @@ function updateContext(
       );
     if (!row.timed) {
       const template = readFileSync(
-        join(
-          pluginRoot ?? join(__dirname, ".."),
-          "references/investigation-time-budget.md",
-        ),
+        join(defaultPluginRoot(), "references/investigation-time-budget.md"),
         "utf8",
       );
       const policy = renderScanTimeBudgetPolicy(
@@ -124,14 +121,13 @@ function updateContext(
         .prepare("UPDATE workspaces SET updated_at=? WHERE id=?")
         .run(stamp, row.workspace_id!);
   }
-  return scanContext(database, id, undefined, pluginRoot, false)?.();
+  return scanContext(database, id, undefined, false)?.();
 }
 
 async function transition(
   database: DatabaseSync,
   command: HandoffCommand,
   payload: unknown,
-  pluginRoot?: string,
 ) {
   if (command === "prepare-scan-draft") {
     const { scanId, modelThreadId } = commands[command].parse(payload);
@@ -157,16 +153,11 @@ async function transition(
         );
     const id = resolveScanId(database, scanId);
     authorizeContext(database, id, { modelThreadId });
-    return scanContext(database, id, undefined, pluginRoot)?.();
+    return scanContext(database, id)?.();
   }
   if (command === "update-scan-context") {
     const args = commands[command].parse(payload);
-    return updateContext(
-      database,
-      requireUuid(args.scanId, "scan-id"),
-      args,
-      pluginRoot,
-    );
+    return updateContext(database, requireUuid(args.scanId, "scan-id"), args);
   }
   const args: z.infer<(typeof commands)["mark-handoff-delivered"]> & {
     takeOverStale?: boolean;
@@ -286,7 +277,6 @@ async function transition(
           database,
           id,
           occurrenceId,
-          pluginRoot,
           false,
         )?.();
         return begin && context
@@ -297,22 +287,14 @@ async function transition(
   }
   const workspace = workspaceState(database, String(row.workspace_id));
   if (!scan.active) return workspace;
-  const saved = scanResult(
-    database,
-    scan.active,
-    undefined,
-    undefined,
-    pluginRoot,
-  );
+  const saved = scanResult(database, scan.active);
   if (!saved || saved.scan.workspace_id !== row.workspace_id)
     throw new Error("Codex Security scan not found.");
-  const files = await saved.loadFiles();
-  if (!files) return;
-  const { reviewerFeedbackPath, coverage, ...artifacts } = files;
+  const { results } = await saved.load();
   return {
     ...workspace,
-    userContext: saved.result.userContext,
-    results: { ...saved.result, ...artifacts },
+    userContext: results.userContext,
+    results,
   };
 }
 
@@ -320,12 +302,10 @@ export async function handoffCommand(
   path: string,
   command: HandoffCommand,
   payload: unknown,
-  pluginRoot?: string,
 ) {
-  const database = await openWorkbenchDatabase(path, { deferred: true });
-  try {
+  return withWorkbenchDatabase(path, { deferred: true }, async (database) => {
     database.exec("BEGIN IMMEDIATE");
-    const action = await transition(database, command, payload, pluginRoot);
+    const action = await transition(database, command, payload);
     if (typeof action === "function") {
       database.exec("COMMIT");
       database.exec("BEGIN");
@@ -335,7 +315,5 @@ export async function handoffCommand(
     requireFiniteNumbers(result);
     database.exec("COMMIT");
     return result;
-  } finally {
-    database.close();
-  }
+  });
 }

@@ -1,18 +1,16 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile, unlink } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { fileURLToPath } from "node:url";
-import { bundledMcpUrl, importSource } from "./import-module.ts";
+import { importSource } from "./import-module.ts";
 import { finding } from "./scan-draft-fixture.ts";
+import { scanCommand } from "./support/commands.ts";
 import {
   createDeepScan,
   createWorkbenchFixture,
   createWorkerFixture,
-  pluginRoot,
   writePrivateFile,
 } from "./workbench-command-fixture.ts";
 import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
@@ -20,105 +18,17 @@ import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
 const linux = {
   skip: process.platform !== "linux" || !existsSync("/usr/bin/flock"),
 };
-function scanCommand(state: string, scanId: string) {
-  return (name: string, fields: Record<string, string> = {}) =>
-    JSON.parse(
-      execFileSync(
-        process.execPath,
-        [fileURLToPath(bundledMcpUrl("helpers")), name],
-        {
-          encoding: "utf8",
-          stdio: "pipe",
-          env: { ...process.env, CODEX_HOME: join(state, "../codex-home") },
-          input: JSON.stringify({
-            stateDirectory: state,
-            payload: { scanId, ...fields },
-          }),
-        },
-      ),
-    );
-}
-
 async function setup(t: TestContext, diff?: "working_tree" | "refs") {
-  const {
-    targetPath: repository,
-    state,
-    scanRoot,
-    command,
-    runWorkbench,
-    openDatabase,
-    git,
-  } = await createRepositoryHistory(t);
-  if (diff) await writeFile(join(repository, "fixture.py"), "updated");
-  if (diff === "refs")
-    git(
-      "-c",
-      "user.name=Fixture",
-      "-c",
-      "user.email=fixture@example.invalid",
-      "commit",
-      "--no-gpg-sign",
-      "-qam",
-      "update",
-    );
-  const scanDir = join(scanRoot, diff ?? "standard");
-  await mkdir(scanDir, { recursive: true, mode: 0o700 });
-  const { scanId, contract } = await command(
-    "register-cli-scan",
-    { repository, scanDir, registrationJsonStdin: true },
-    JSON.stringify({
-      recipe: {
-        repository,
-        config: {},
-        mode: "standard",
-        target: diff
-          ? {
-              kind: diff,
-              paths: [],
-              base: diff === "refs" ? "HEAD~1" : "HEAD",
-              head: "HEAD",
-            }
-          : { kind: "paths", paths: ["fixture.py"] },
-      },
-      surface: "sdk",
-    }),
-  );
-  const db = openDatabase();
-  const { findings } = JSON.parse(
-    await readFile(
-      join(pluginRoot, "examples/completed-scan/findings.json"),
-      "utf8",
-    ),
-  );
-  findings[0].locations[0].path = "fixture.py";
-  await writeFile(join(scanDir, "findings.json"), JSON.stringify({ findings }));
-  const manifest = join(scanDir, "scan-manifest.json");
-  await writeFile(
-    manifest,
-    JSON.stringify({
-      scan: {
-        target: { kind: contract.target.allowedKinds[0] },
-        scope: {
-          includePaths: diff ? ["."] : ["fixture.py"],
-          excludePaths: [],
-        },
-        mode: diff === "refs" ? "branch_diff" : (diff ?? "scoped_path"),
-        reviewState: { surfaces: [], deferred: [] },
-      },
-    }),
-  );
-  const invoke = scanCommand(state, scanId);
+  const fixture = await createRepositoryHistory(t);
+  if (diff) await writeFile(join(fixture.targetPath, "fixture.py"), "updated");
+  if (diff === "refs") fixture.commit("-qam", "update");
+  const scan = await fixture.registerDraft(diff ?? "standard", diff);
   return {
-    db,
-    findings,
-    scanDir,
-    manifest,
-    scanId,
-    invoke,
-    command,
-    contract,
-    repository,
-    runWorkbench,
+    ...scan,
+    db: fixture.openDatabase(),
+    invoke: scanCommand(fixture.state, scan.scanId),
+    command: fixture.command,
+    repository: fixture.targetPath,
   };
 }
 
@@ -169,42 +79,14 @@ test(
   "stopping a typed draft preserves its accepted checkpoint head",
   linux,
   async (t) => {
-    const {
-      scanDir,
-      manifest,
-      scanId,
-      invoke,
-      command,
-      contract,
-      repository,
-      runWorkbench,
-    } = await setup(t);
-    await unlink(manifest);
-    await unlink(join(scanDir, "findings.json"));
-    const { finding } = await import("./scan-draft-fixture.ts");
-    const { recordCodexSecurityScanDraftViaWorkbench } = await importSource(
-      "src/artifact-scan-draft.ts",
-    );
-    await recordCodexSecurityScanDraftViaWorkbench(
-      {
-        root: scanDir,
-        repoRoot: repository,
-        scanId,
-        layout: "scan",
-        mode: "standard",
-        scope: "fixture.py",
-        status: "running",
-        targetContract: contract,
-        pluginRoot,
-      },
-      {
-        scanId,
-        complete: false,
-        findings: [finding("typed", "fixture.py")],
-        reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
-      },
-      runWorkbench,
-    );
+    const { state, registerTypedDraft, command } =
+      await createRepositoryHistory(t);
+    const { scanDir, scanId } = await registerTypedDraft("standard", {
+      scope: "fixture.py",
+      complete: false,
+    });
+    const invoke = scanCommand(state, scanId);
+
     const head = join(scanDir, "checkpoint-head.json");
     const original = await readFile(head);
     const result = invoke("fail-scan", { message: "interrupted" });

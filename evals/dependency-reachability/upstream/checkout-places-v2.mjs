@@ -1,4 +1,4 @@
-import { excerpts } from "./case-data.mjs";
+import { excerpts, pillowWheels } from "./case-data.mjs";
 
 const mailConfig = "service/deploy.json";
 const mailParser = "lib/mail-parser.js";
@@ -9,10 +9,7 @@ const addressParser = excerpts(mailParser, "addressparser(value)");
 const mountedAddressParser = [directInbox, parseInbox, addressParser];
 
 function wheelIdentity(release, operation) {
-  const digest =
-    release === "10.0.0"
-      ? "d72e2ecc68a942e8cf9739619b7f408cc7b272b279b56b2c83c6123fcfa5cdff"
-      : "4ce90f8a24e1c15465048959f1e94309dfef93af272633e8f37361b824532e91";
+  const digest = pillowWheels[release].artifact.sha256;
   return [
     excerpts("service/deployment.json", digest),
     excerpts("service/wheel-artifact.json", digest),

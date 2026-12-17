@@ -1,6 +1,6 @@
 import {
   createScanArtifactContext,
-  type ScanArtifactContextOptions,
+  type RunArtifactWorkbench,
 } from "../artifact-context.js";
 import { recordCodexSecurityScanDraftViaWorkbench } from "../artifact-scan-draft.js";
 import { runHelperWithInput } from "../run-helper.js";
@@ -20,8 +20,7 @@ export function startDeepScanEngine(options: {
   run: DeepScanRunState;
   store: WorkbenchDeepScanStore;
   registry: DeepScanCoordinatorRegistry;
-  runWorkbench: Parameters<typeof createScanArtifactContext>[1];
-  savedScanCommand?: ScanArtifactContextOptions["savedScanCommand"];
+  runWorkbench: RunArtifactWorkbench;
   pluginRoot: string;
   parentSandbox: DeepWorkerParentSandbox;
   parentTurn?: DeepScanParentTurn;
@@ -67,9 +66,7 @@ export function startDeepScanEngine(options: {
           run.scanId,
           runWorkbench,
           {
-            savedScanCommand: options.savedScanCommand,
             requireRunning: true,
-            requireClaim: true,
             handoffClaimToken,
             pluginRoot,
           },

@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
 import {
   chmod,
@@ -12,49 +11,88 @@ import {
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
 
-import { bundledMcpUrl, importSource } from "./import-module.ts";
+import { scanCommand } from "./support/commands.ts";
 import {
   createWorkbenchFixture,
   createWorkerFixture,
-  pluginRoot,
   writePrivateFile,
+  createDeepScan,
 } from "./workbench-command-fixture.ts";
 import { finding } from "./scan-draft-fixture.ts";
-import { assertRetained } from "./retention-reference.ts";
+import {
+  assertRetained,
+  captureWorkers,
+  completionScan,
+  stoppedBinding,
+  insertRetainedWorker,
+} from "./retention-reference.ts";
+
+const linux = {
+  skip: process.platform !== "linux" || !existsSync("/usr/bin/flock"),
+};
+
+test(
+  "partial retries compare retained findings and keep each local writeup separate",
+  linux,
+  async (t) => {
+    const run = await createDeepScan(t);
+    const { db, scanId } = run;
+    const worker = await createWorkerFixture(run, "retry", "discovery");
+    insertRetainedWorker(db, { ...worker, attempt: 3 }, "running");
+    const scan = completionScan(db, scanId);
+    const capture = () =>
+      captureWorkers(db, scan, stoppedBinding(scan, "failed"));
+    const base = "artifacts/deep_discovery/retry";
+    const current = base + "/output";
+    const archive = base + "/attempts/attempt-01";
+    const other = base + "/attempts/attempt-02";
+    const writeup = { reportPath: "report.md" };
+    const result = (label: string) =>
+      JSON.stringify({
+        scanId,
+        complete: false,
+        findings: [{ ...finding(label, "fixture.py"), writeup }],
+        reviewState:
+          label === "current" ? {} : { openQuestions: ["Follow up?"] },
+      });
+    for (const dir of [current, archive, other]) {
+      await mkdir(join(run.scanDir, dir), { recursive: true });
+      await writeFile(join(run.scanDir, dir, "report.md"), "local writeup");
+      await writeFile(join(run.scanDir, dir, "result.json"), result("same"));
+    }
+    assertRetained(capture().documents, ["same"]);
+    await writeFile(worker.resultPath, result("current"));
+    const { documents, warnings } = capture();
+    assertRetained(documents, ["current", "same"]);
+    assert.equal(documents[1].findings[0].writeup, undefined);
+    for (const dir of [current, archive, other]) {
+      assert.ok(documents[0].scan.preservedSources[dir + "/result.json"]);
+      assert.ok(
+        warnings.includes("Retained worker writeup at " + dir + "/report.md."),
+      );
+    }
+    await writeFile(
+      join(run.scanDir, archive, "result.json"),
+      result("different"),
+    );
+    assert.equal(capture(), undefined);
+  },
+);
 
 for (const withParent of [true, false])
   test(
     `stopping independent workers preserves ownership ${withParent ? "with" : "without"} an incomplete parent`,
-    { skip: process.platform !== "linux" || !existsSync("/usr/bin/flock") },
+    linux,
     async (t) => {
-      const { state, command, request, openDatabase } =
-        await createWorkbenchFixture(t);
-      const { deepScan } = await command("begin-deep-scan", request);
-      const { scanId, scanDir } = deepScan;
-      const db = openDatabase();
-      const invoke = (name: string, fields: Record<string, string> = {}) =>
-        JSON.parse(
-          execFileSync(
-            process.execPath,
-            [fileURLToPath(bundledMcpUrl("helpers")), name],
-            {
-              encoding: "utf8",
-              stdio: "pipe",
-              env: { ...process.env, CODEX_HOME: join(state, "../codex-home") },
-              input: JSON.stringify({
-                stateDirectory: state,
-                payload: { scanId, ...fields },
-              }),
-            },
-          ),
-        );
+      const run = await createDeepScan(t);
+      const { scanId, scanDir, command, state, db } = run;
+      const invoke = scanCommand(state, scanId);
       let extra = "";
       for (const label of withParent
         ? ["finished", "pending"]
         : ["pending", "finished"]) {
-        const worker = await createWorkerFixture(deepScan, label, "discovery");
+        const worker = await createWorkerFixture(run, label, "discovery");
         const bytes = JSON.stringify({
           scanId,
           findings: [finding(label, "fixture.py")],
@@ -91,36 +129,10 @@ for (const withParent of [true, false])
             "0".repeat(64) + ".json",
           );
         }
-        db.prepare(
-          `INSERT INTO deep_scan_workers(id,scan_id,kind,status,prompt_path,artifact_dir,result_manifest_path,attempt,created_at,updated_at)
-        VALUES(?,?,'discovery',?,?,?,?,1,?,?)`,
-        ).run(
-          worker.id,
-          scanId,
-          succeeded ? "succeeded" : "running",
-          worker.promptPath,
-          worker.artifactDir,
-          succeeded ? worker.resultPath : null,
-          new Date().toISOString(),
-          new Date().toISOString(),
-        );
+        insertRetainedWorker(db, worker, succeeded ? "succeeded" : "running");
       }
-      const { captureWorkers } = await importSource(
-        "src/workbench/retained-workers.ts",
-      );
-      const { workbenchCompletionBinding, completionScan } = await importSource(
-        "src/workbench/completion-binding.ts",
-      );
       const scan = completionScan(db, scanId);
-      const binding = {
-        ...workbenchCompletionBinding(
-          scan,
-          new Date().toISOString(),
-          undefined,
-          pluginRoot,
-        ),
-        status: "failed",
-      };
+      const binding = stoppedBinding(scan, "failed");
       const manifest = withParent
         ? {
             scan: {
@@ -200,7 +212,7 @@ for (const withParent of [true, false])
       );
       if (withParent) return;
       await unlink(extra);
-      const late = await createWorkerFixture(deepScan, "late", "discovery");
+      const late = await createWorkerFixture(run, "late", "discovery");
       await writeFile(
         late.resultPath,
         JSON.stringify({
@@ -209,17 +221,7 @@ for (const withParent of [true, false])
           reviewState: { surfaces: [], deferred: [] },
         }),
       );
-      db.prepare(
-        `INSERT INTO deep_scan_workers(id,scan_id,kind,status,prompt_path,artifact_dir,attempt,created_at,updated_at)
-       VALUES(?,?,'discovery','canceled',?,?,1,?,?)`,
-      ).run(
-        late.id,
-        scanId,
-        late.promptPath,
-        late.artifactDir,
-        new Date().toISOString(),
-        new Date().toISOString(),
-      );
+      insertRetainedWorker(db, late, "canceled");
       const before = db
         .prepare("SELECT id FROM finding_occurrences WHERE scan_id=?")
         .all(scanId);

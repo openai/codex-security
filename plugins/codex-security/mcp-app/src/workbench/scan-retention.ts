@@ -25,8 +25,9 @@ import {
 import {
   captureParent,
   checkpointSnapshot,
-  completionDocument,
+  readCompletionDraft,
   parentReview,
+  sourceOrder,
 } from "./completion-parent";
 import { timestamp } from "./deep-workers";
 import {
@@ -36,12 +37,15 @@ import {
   retainedTarget,
   publicationWarning,
 } from "./frozen-parent";
-import { stripScanText } from "./scan-text";
 import { publishStoppedOutputs } from "./stopped-outputs";
 import { transaction } from "./transaction";
 import { scanContext } from "./scan-context";
 import { finalizedReview } from "./scan-manifest";
-import { captureSavedResults, observeDrafts } from "./retained-coverage";
+import {
+  addStoppedReview,
+  captureSavedResults,
+  observeDrafts,
+} from "./retained-coverage";
 import { savedWorkers } from "./worker-observation";
 import {
   captureWorkers,
@@ -132,16 +136,6 @@ function sourceState(body: Fields, workerModel?: string) {
   );
 }
 
-export function markStopped(review: Fields, outcome: string, message: unknown) {
-  const deferred = Array.isArray(review.deferred) ? review.deferred : [];
-  const reason = stripScanText(
-    `Scan ${outcome}; saved findings and pending review were preserved. ${message ?? ""}`,
-  );
-  const item = { id: "scan-stopped", reason };
-  if (!deferred.some((row) => isDeepStrictEqual(row, item)))
-    review.deferred = [...deferred, item];
-}
-
 // Deep completion can seal a projected checkpoint with a separate submitted
 // input. Replay only the pair selected by the recorded head, never a later draft.
 function deepCompletionInputs(
@@ -201,24 +195,14 @@ function deepCompletionInputs(
     return;
   for (const path of Object.keys(observed.sources))
     if (!admitted.has(path)) delete observed.sources[path];
-  const order = observed.snapshot("source-order", {
-    scanId: scan.id,
-    sources: observed.sources,
-    parentContext: {
-      canonical,
-      canonicalObservedAtNs: observed.sources[canonical].observedAtNs,
-      head,
-    },
+  const order = sourceOrder(scan.id, observed.sources, {
+    canonical,
+    canonicalObservedAtNs: observed.sources[canonical].observedAtNs,
+    head,
   });
-  const preservedSources = Object.fromEntries(
-    Object.entries(observed.sources).map(([path, entry]) => [
-      path,
-      entry.digest,
-    ]),
-  );
-  preservedSources[order.name] = order.digest;
+  observed.writes.set(order.name, order.bytes);
   return {
-    ...frozenInputs(preservedSources, observed.heads),
+    ...frozenInputs(order.preservedSources, observed.heads),
     pendingSnapshots: observed.writes,
   };
 }
@@ -231,7 +215,6 @@ export async function prepareRetention(
     completedAt: string;
     message?: string;
     recover?: boolean;
-    pluginRoot?: string;
   },
 ) {
   const scan = completionScan(db, id),
@@ -246,8 +229,8 @@ export async function prepareRetention(
   const hasWorkers = workers.length > 0;
   const retained = retainedEvidence(scan);
   const unchanged = () => unchangedSelection(db, scan, !options.recover);
-  const bytes = readCompletionFile(dir, "scan-manifest.json");
-  const savedManifest = bytes ? completionDocument(bytes) : undefined;
+  const draft = readCompletionDraft(scan);
+  const { bytes, manifest: savedManifest } = draft;
   const missingParent = bytes && !isRecord(savedManifest?.scan);
   if (missingParent && !hasWorkers) return;
   const manifest = missingParent ? undefined : savedManifest;
@@ -271,7 +254,6 @@ export async function prepareRetention(
       scan,
       completedAt,
       sealed ? manifest : undefined,
-      options.pluginRoot,
     ),
     status: outcome,
   };
@@ -288,7 +270,6 @@ export async function prepareRetention(
       // Workers may extend the selection only after the previous
       // publication has passed the same sealed artifact checks as a replay.
       const existing = await prepareScanFinalization(dir, {
-        pluginRoot: options.pluginRoot,
         expectedCoverageMode: expectedCoverageMode(scan),
       });
       if (
@@ -308,7 +289,6 @@ export async function prepareRetention(
     const completed = sealed.status === "completed";
     if (!completed && (sealed.status !== outcome || !retained)) return;
     const existing = await prepareScanFinalization(dir, {
-      pluginRoot: options.pluginRoot,
       expectedCoverageMode: binding.coverageMode,
       completionBinding: { ...binding, status: sealed.status },
       findingScope,
@@ -354,7 +334,7 @@ export async function prepareRetention(
       !recover &&
       scan.retained_checkpoint_heads_json === null
     )
-      parent = captureParent(scan, manifest, true);
+      parent = captureParent(scan, manifest);
   }
   if (!parent && (!hasSeal || extension)) {
     if (
@@ -362,8 +342,7 @@ export async function prepareRetention(
       scan.launch_kind === "import"
     )
       return;
-    const warnings: string[] = [],
-      selectedModelSource: string[] = [];
+    const warnings: string[] = [];
     const result = await captureSavedResults(
       dir,
       id,
@@ -373,7 +352,6 @@ export async function prepareRetention(
       {
         scanMode: String(scan.mode),
         findingScope,
-        selectedModelSource,
         ignoreInvalidParent: !!missingParent,
         ...(extension ?? retained ?? completionInputs),
         pendingSnapshots: retained?.pendingOrder
@@ -397,8 +375,8 @@ export async function prepareRetention(
       ...result,
       warnings,
       modelSource: extension
-        ? selectedModelSource[0]
-        : (retained?.modelSource ?? selectedModelSource[0]),
+        ? result.modelSource
+        : (retained?.modelSource ?? result.modelSource),
       async publishCheckpoint() {
         extension?.verify?.();
         await result.publishCheckpoint();
@@ -406,13 +384,12 @@ export async function prepareRetention(
     };
   }
   if (parent)
-    markStopped(
+    addStoppedReview(
       parent.documents[2],
       outcome,
       options.message ?? scan.failure_message,
     );
   const prepared = await prepareScanFinalization(dir, {
-    pluginRoot: options.pluginRoot,
     expectedCoverageMode: expectedCoverageMode(scan),
     findingScope: parent || scan.mode === "diff" ? findingScope : undefined,
     ...(parent
@@ -476,6 +453,7 @@ export async function prepareRetention(
   return async () => {
     await publishStoppedOutputs(
       prepared,
+      draft.verify,
       async () => {
         if (parent) {
           const order =
@@ -512,8 +490,13 @@ export async function prepareRetention(
             "Stopped scan sources changed after terminal publication.",
           );
       },
-      async () => {
-        await writePreparedScanFinalization(prepared, undefined, warnings);
+      async (root, versions) => {
+        await writePreparedScanFinalization(
+          prepared,
+          undefined,
+          warnings,
+          versions,
+        );
         const digest = publishedManifestDigest(dir, prepared.manifest);
         if (!parent && digest !== scan.seal_manifest_digest)
           throw new Error(
@@ -547,6 +530,7 @@ export async function prepareRetention(
           db.prepare(
             "UPDATE deep_scan_runs SET publication_error_message=NULL,updated_at=? WHERE scan_id=? AND publication_error_message IS NOT NULL",
           ).run(now, id);
+          root.verifyOutputs();
         });
       },
     );

@@ -1,36 +1,19 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
 import type { WorkbenchFields } from "../src/workbench-arguments.ts";
-import { bundledMcpUrl } from "./import-module.ts";
-import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
+import { pipedWorkbench as native } from "./support/commands.ts";
+import {
+  createWorkbenchFixture,
+  createDeepScan,
+} from "./workbench-command-fixture.ts";
 import {
   applyMigrations,
   migrationsThrough,
 } from "./workbench-database-fixture.ts";
-
-function native(
-  stateDirectory: string,
-  command: string,
-  payload: WorkbenchFields,
-) {
-  return JSON.parse(
-    execFileSync(
-      process.execPath,
-      [fileURLToPath(bundledMcpUrl("helpers")), command],
-      {
-        input: JSON.stringify({ stateDirectory, payload }),
-        encoding: "utf8",
-        stdio: "pipe",
-      },
-    ),
-  );
-}
 
 test("Standard model progress enforces ownership and monotonic counters", async (t) => {
   const { state, request, command, openDatabase } =
@@ -219,13 +202,8 @@ test("progress-only upgrades a legacy progress record without loading the worksp
 });
 
 test("Deep model preflight observes committed progress without a writer lock", async (t) => {
-  const { state, request, command, openDatabase } =
-    await createWorkbenchFixture(t);
-  const {
-    deepScan: { scanId },
-  } = await command("begin-deep-scan", request);
+  const { scanId, command, state, db } = await createDeepScan(t);
   const read = () => native(state, "get-scan-progress", { scanId });
-  const db = openDatabase();
   const committed = read();
   db.exec("BEGIN IMMEDIATE");
   try {

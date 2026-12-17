@@ -3,12 +3,12 @@ import { hash } from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { test } from "node:test";
-import { importSource } from "./import-module.ts";
+import { importPluginSource } from "./import-module.ts";
 import { readJson } from "./support/json.ts";
 import { pluginRoot } from "./workbench-command-fixture.ts";
 import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
 
-const { scanFiles } = (await importSource(
+const { scanFiles } = (await importPluginSource(
   "src/workbench/scan-files.ts",
 )) as typeof import("../src/workbench/scan-files.ts");
 
@@ -16,7 +16,7 @@ test(
   "scan file fields respect the checkout, manifest seal and saved review independently",
   { skip: process.platform !== "linux" },
   async (t) => {
-    const { start, targetPath, command, openDatabase, git } =
+    const { start, targetPath, command, openDatabase, commit } =
       await createRepositoryHistory(t);
     const scanId = await start(targetPath, "2026-06-01T00:00:00Z");
     const db = openDatabase();
@@ -25,7 +25,7 @@ test(
     const saved = () => statement.get(scanId)!;
     const row = saved();
     const dir = String(row.scan_dir);
-    const native = () => scanFiles(db, saved(), true, pluginRoot)?.();
+    const native = () => scanFiles(db, saved(), true)?.();
     async function compare() {
       const result = await native();
       const { scan } = await command("get-scan", {
@@ -111,17 +111,7 @@ test(
     manifest.scan.review.deferredCount = 2;
     await pin();
     await rm(findingsPath);
-    git(
-      "-c",
-      "user.name=Fixture",
-      "-c",
-      "user.email=fixture@example.invalid",
-      "commit",
-      "--allow-empty",
-      "--no-gpg-sign",
-      "-qm",
-      "changed",
-    );
+    commit("--allow-empty", "-qm", "changed");
     const history = await compare();
     assert.equal(history.remediationAvailable, false);
     assert.equal(history.coverage?.deferredCount, 2);

@@ -131,6 +131,26 @@ test("reports keep structured content inside its section and preserve authored M
   }
 });
 
+test("reports preserve whitespace in evidence and large finding sections", () => {
+  const code = " ".repeat(40_000) + "write(value)";
+  const text = report({
+    rootCause: { summary: "Unchecked write", evidenceRefs: ["write"] },
+    codeEvidence: [
+      {
+        id: "write",
+        label: "Write",
+        path: "src/request.ts",
+        startLine: 1,
+        code,
+        explanation: "Writes the value.",
+      },
+    ],
+    preventiveControls: Array.from({ length: 130_000 }, (_, i) => String(i)),
+  });
+  assert.ok(text.includes("\n" + code + "\n"));
+  assert.ok(text.endsWith("\n- 129998\n- 129999\n"));
+});
+
 test("only distinct worker threat models link to their saved review record", () => {
   for (const external of [true, false])
     for (const distinct of [false, true]) {
@@ -160,22 +180,24 @@ test("informational and interrupted reports distinguish omitted findings from in
   assert.match(interrupted, new RegExp(issue.title));
 });
 
-function run(
+async function run(
   fields: Fields = {},
   context: Fields = {},
   mode = "repository",
   deferredReasons: string[] = [],
 ) {
-  const output = findingsSarif({
-    manifest: { scan: { ...scan, ...context } },
-    findings: { findings: [{ ...issue, ...fields }] },
-    mode,
+  const output = await findingsSarif({
+    contract: {
+      manifest: { scan: { ...scan, ...context } },
+      findings: { findings: [{ ...issue, ...fields }] },
+      mode,
+    },
     deferredReasons,
   });
   return JSON.parse(output).runs[0];
 }
 
-test("SARIF normalizes CWE tags without coercing digits or changing the recorded spelling", () => {
+test("SARIF normalizes CWE tags without coercing digits or changing the recorded spelling", async () => {
   const digits = "9".repeat(5000);
   const cwe = [
     "CWE-1",
@@ -188,7 +210,7 @@ test("SARIF normalizes CWE tags without coercing digits or changing the recorded
     "CWE-" + "0".repeat(5000) + "22",
     "CWE-" + digits,
   ];
-  const result = run({ taxonomy: { category: "path-traversal", cwe } });
+  const result = await run({ taxonomy: { category: "path-traversal", cwe } });
   const rule = result.tool.driver.rules[0];
   assert.deepEqual(rule.properties.tags, [
     "external/cwe/cwe-001",
@@ -207,19 +229,19 @@ test("SARIF normalizes CWE tags without coercing digits or changing the recorded
     critical: "9.5",
   }))
     assert.equal(
-      run({ severity: { level } }).tool.driver.rules[0].properties[
+      (await run({ severity: { level } })).tool.driver.rules[0].properties[
         "security-severity"
       ],
       expected,
     );
 });
 
-test("SARIF tracks stable fingerprints and only publishes immutable revisions", () => {
-  const initial = run();
+test("SARIF tracks stable fingerprints and only publishes immutable revisions", async () => {
+  const initial = await run();
   assert.equal(initial.invocations, undefined);
   assert.equal(initial.versionControlProvenance[0].revisionId, target.revision);
   for (const mode of ["branch_diff", "commit", "working_tree"]) {
-    const result = run(
+    const result = await run(
       { summary: "Updated details" },
       { target: { ...target, kind: "git_diff", headRevision: "b".repeat(40) } },
       mode,
@@ -233,11 +255,13 @@ test("SARIF tracks stable fingerprints and only publishes immutable revisions", 
       mode === "working_tree" ? undefined : "b".repeat(40),
     );
   }
-  const [invocation] = run(
-    {},
-    { status: "interrupted", warnings: ["Late", "Review", "Late"] },
-    "repository",
-    ["Review", "Review"],
+  const [invocation] = (
+    await run(
+      {},
+      { status: "interrupted", warnings: ["Late", "Review", "Late"] },
+      "repository",
+      ["Review", "Review"],
+    )
   ).invocations;
   assert.equal(invocation.executionSuccessful, false);
   assert.deepEqual(

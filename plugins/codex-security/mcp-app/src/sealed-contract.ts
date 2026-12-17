@@ -2,7 +2,6 @@ import { isDeepStrictEqual } from "node:util";
 import { createHash, hash } from "node:crypto";
 import { lstat, readFile, realpath } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { setImmediate } from "node:timers/promises";
 import Ajv2020, { type ErrorObject } from "ajv/dist/2020.js";
 import { regexes } from "zod";
@@ -10,16 +9,24 @@ import { normalizePersistedFindingDetails } from "./finding-normalization.js";
 import { isUtf8 } from "node:buffer";
 import { earlierUrlLiterals, nonblank } from "./threat-model-format.js";
 import { renderThreatModel } from "./threat-model-render.js";
-import { validateParsedJson } from "./contract-validation.js";
 import { rememberDecimal, normalizeFindingLines } from "./contract-json.js";
 import { isRecord } from "./record.js";
+import { validateParsedJson } from "./validate-json.js";
 import type {
   CoverageDocument,
   FindingsDocument,
   ScanManifest,
 } from "./models.js";
-import { openScanReadRoot, scanParentProblem } from "./scan-read-root.js";
-import { filesystemErrorMessage, fsPath } from "./helpers/helper-files.js";
+import {
+  openScanReadRoot,
+  scanParentProblem,
+  type FileVersions,
+} from "./scan-read-root.js";
+import {
+  defaultPluginRoot,
+  filesystemErrorMessage,
+  fsPath,
+} from "./helpers/helper-files.js";
 import { decodePosixBytes, encodePosixPath } from "./helpers/posix-path.js";
 import { escapeControls } from "./helpers/json.js";
 import {
@@ -46,6 +53,7 @@ type ContractProfile = AdmissionProfile | "threat-model";
 type ScanRoot = {
   path: string;
   digestBuffer?: Buffer;
+  versions?: FileVersions;
   reader: ReturnType<typeof openScanReadRoot>;
   profile: AdmissionProfile;
 };
@@ -310,22 +318,21 @@ export async function readThreatModelExport(
   }
 }
 
+type ContractOptions = {
+  pluginRoot?: string;
+  schemaDirectory?: string;
+  expectedScanId?: string;
+  expectedManifestDigest?: string;
+  signal?: AbortSignal;
+  // Preserve the existing readers' admission rules without changing public SDK options.
+  profile?:
+    ContractProfile | "validation" | "findings-export" | "threat-model-export";
+  findingsFormat?: "json" | "csv" | "servicenow-avit" | "sarif";
+};
+
 export async function loadSealedContract(
   scanDirectory: string,
-  options: {
-    pluginRoot?: string;
-    schemaDirectory?: string;
-    expectedScanId?: string;
-    expectedManifestDigest?: string;
-    signal?: AbortSignal;
-    // Preserve the existing readers' admission rules without changing public SDK options.
-    profile?:
-      | ContractProfile
-      | "validation"
-      | "findings-export"
-      | "threat-model-export";
-    findingsFormat?: "json" | "csv" | "servicenow-avit" | "sarif";
-  } = {},
+  options: ContractOptions = {},
 ): Promise<{
   contract: LoadedSealedContract;
   threatModelPath: string | null;
@@ -404,7 +411,7 @@ function validateReceiptFields(manifest: Record<string, unknown>) {
 
 /** Compile the installed schemas once per matching plan. Each scan still
  * needs its own directory identity, sealed bytes and artifact checks. */
-export function comparisonReader(pluginRoot = defaultPluginRoot()) {
+export function comparisonReader() {
   const profile = "tracking";
   let validators: ReturnType<typeof loadContractValidators> | undefined;
   return (
@@ -414,14 +421,14 @@ export function comparisonReader(pluginRoot = defaultPluginRoot()) {
   ) =>
     readSealedContract(
       directory,
-      { pluginRoot, expectedScanId, expectedManifestDigest, profile },
-      (validators ??= loadContractValidators(pluginRoot)),
+      { expectedScanId, expectedManifestDigest, profile },
+      (validators ??= loadContractValidators()),
     );
 }
 
 async function readSealedContract(
   scanDirectory: string,
-  options: NonNullable<Parameters<typeof loadSealedContract>[1]>,
+  options: ContractOptions,
   comparison?: ReturnType<typeof loadContractValidators>,
 ) {
   const operation =
@@ -430,12 +437,7 @@ async function readSealedContract(
   const format = options.findingsFormat ?? "json";
   const sarif = exporting && format === "sarif";
   const profile = operation === "sdk" ? "sdk" : "tracking";
-  const validators = await (comparison ??
-    loadContractValidators(
-      options.pluginRoot ?? defaultPluginRoot(),
-      options.signal,
-      options.schemaDirectory,
-    ));
+  const validators = await (comparison ?? loadContractValidators(options));
   return withVerifiedScanRoot(
     scanDirectory,
     options.signal,
@@ -674,14 +676,9 @@ export async function validatePreparedDocuments(
   manifest: ScanManifest,
   findings: FindingsDocument,
   coverage: CoverageDocument,
-  pluginRoot?: string,
   schemaDirectory?: string,
 ) {
-  const validators = await loadContractValidators(
-    pluginRoot ?? defaultPluginRoot(),
-    undefined,
-    schemaDirectory,
-  );
+  const validators = await loadContractValidators({ schemaDirectory });
   const documents = {
     "scan-manifest.json": manifest,
     "findings.json": findings,
@@ -809,14 +806,7 @@ function validateCanonicalContract(
     }
     for (const [pathIndex, path] of (deferred.paths ?? []).entries()) {
       const context = `coverage.deferred[${index}].paths[${pathIndex}]`;
-      try {
-        safeRelativePath(path, context, true);
-      } catch (error) {
-        throw new ContractValidationError(
-          `${context}: expected a safe repository-relative POSIX path.`,
-          { cause: error },
-        );
-      }
+      requirePath(path, context, true);
     }
   }
   const resolvedDeferredIds = new Set<string>();
@@ -841,6 +831,17 @@ function validateCanonicalContract(
   validateFindingRows(manifest.scan, findings.findings, profile);
 }
 
+function requirePath(path: string, context: string, allowDot = false) {
+  try {
+    safeRelativePath(path, context, allowDot);
+  } catch (cause) {
+    throw new ContractValidationError(
+      `${context}: expected a safe repository-relative POSIX path.`,
+      { cause },
+    );
+  }
+}
+
 function textValidator(profile: AdmissionProfile) {
   const requireText = (value: string | undefined, context: string) => {
     if (profile === "sdk" && value === undefined) return;
@@ -861,14 +862,7 @@ function validateSourceRange(
   }: { path: string; startLine: number; endLine?: number },
   context: string,
 ) {
-  try {
-    safeRelativePath(path, `${context}.path`);
-  } catch (cause) {
-    throw new ContractValidationError(
-      `${context}.path: expected a safe repository-relative POSIX path.`,
-      { cause },
-    );
-  }
+  requirePath(path, `${context}.path`);
   if (endLine !== undefined && endLine < startLine)
     throw new ContractValidationError(
       `${context}.endLine: expected an integer >= startLine.`,
@@ -1303,12 +1297,16 @@ async function readHeldFile(
   const onChunk = consume ?? ((chunk: Buffer) => chunks.push(chunk));
   const file = openHeldFile(root, relativePath, context, signal);
   try {
-    while (true) {
-      throwIfAborted(signal);
-      const chunk = file.read(scratch ?? Buffer.allocUnsafe(chunkSize));
-      if (chunk.length === 0) break;
+    throwIfAborted(signal);
+    // Pin the same descriptor we hash, without advancing an earlier draft version.
+    if (root.versions) {
+      const name = portableRelativePath(relativePath, context);
+      if (!root.versions.has(name)) root.versions.set(name, file.stat());
+    }
+    for (const chunk of file.chunks(scratch)) {
       onChunk(chunk);
       await setImmediate();
+      throwIfAborted(signal);
     }
     throwIfAborted(signal);
     root.reader.verify();
@@ -1337,8 +1335,10 @@ export async function digestSealedScanFiles(
   scanDirectory: string,
   relativePaths: readonly string[],
   expected: ReadonlyMap<string, string>,
+  versions?: FileVersions,
 ) {
   return withVerifiedScanRoot(scanDirectory, undefined, async (root) => {
+    root.versions = versions;
     const digests = [];
     for (const path of relativePaths) {
       const digest = await sha256ScanFile(root, path, path);
@@ -1411,16 +1411,16 @@ function parseJson(
   validateParsedJson(
     payload,
     path,
-    !trackingFindings && profile !== "model-draft",
+    trackingFindings || profile === "model-draft" ? "numbers" : "document",
   );
   return payload;
 }
 
-async function loadContractValidators(
-  pluginRoot: string,
-  signal?: AbortSignal,
-  schemaDirectory = join(pluginRoot, "schemas"),
-) {
+async function loadContractValidators({
+  pluginRoot,
+  schemaDirectory = join(pluginRoot ?? defaultPluginRoot(), "schemas"),
+  signal,
+}: ContractOptions = {}) {
   // The plugin schemas are the immutable v0 contract. They are valid Draft
   // 2020-12 but intentionally omit redundant local `type` keywords that Ajv's
   // optional strict-schema linter requires.
@@ -1526,14 +1526,4 @@ export function matchesSealedOutput(
     }
   }
   return false;
-}
-
-export function defaultPluginRoot() {
-  return dirname(
-    dirname(
-      import.meta.url.startsWith("file:")
-        ? fileURLToPath(import.meta.url)
-        : import.meta.url,
-    ),
-  );
 }

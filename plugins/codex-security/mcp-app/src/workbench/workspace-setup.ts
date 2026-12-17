@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { ancestors } from "../helpers/inventory-paths";
 import { parseJson, requireFiniteNumbers } from "../helpers/json";
-import { openWorkbenchDatabase } from "./database";
+import { withWorkbenchDatabase } from "./database";
 import { gitGeneration } from "./git-generation";
 import { stableTargetId } from "./repository-migrations";
 import { repositoryOwner } from "./repository-scope";
@@ -388,10 +388,7 @@ export async function workspaceCommand(
   command: WorkspaceCommand,
   args: WorkspaceSetup,
 ) {
-  const database = await openWorkbenchDatabase(path, {
-    deferred: true,
-  });
-  try {
+  return withWorkbenchDatabase(path, { deferred: true }, async (database) => {
     // Run Git probes in a read snapshot, without blocking progress writers.
     // Never write against a different set of checkout or workspace records.
     const version = () =>
@@ -406,9 +403,7 @@ export async function workspaceCommand(
     }
     if (typeof prepared !== "function") {
       if (!("saved" in prepared)) return prepared;
-      const files = await prepared.saved.loadFiles();
-      if (!files) throw new Error("Could not load the saved scan files.");
-      const results = { ...prepared.saved.result, ...files };
+      const { results } = await prepared.saved.load();
       requireFiniteNumbers(results);
       return {
         ...prepared.workspace,
@@ -423,7 +418,5 @@ export async function workspaceCommand(
         );
       return prepared();
     });
-  } finally {
-    database.close();
-  }
+  });
 }

@@ -16,7 +16,7 @@ export function workerAttemptsPath(output: string) {
 export function getWorkerOutputs(
   dir: string,
   worker: Pick<SavedWorker, "artifactDir" | "attempt" | "kind">,
-  readDirectory: ReturnType<typeof openScanReadRoot>["readDirectory"],
+  root: ReturnType<typeof openScanReadRoot>,
 ) {
   const path = relative(dir, worker.artifactDir).split(sep).join("/");
   if (
@@ -27,7 +27,7 @@ export function getWorkerOutputs(
     path.includes("\\")
   )
     return;
-  const saved = workerArchives(path, readDirectory);
+  const saved = workerArchives(path, root);
   if (!saved) return;
   const { archives, latest } = saved;
   const current = { path, attempt: worker.attempt, archived: false };
@@ -40,28 +40,24 @@ export function getWorkerOutputs(
 
 export function workerArchives(
   path: string,
-  readDirectory: ReturnType<typeof openScanReadRoot>["readDirectory"],
+  root: ReturnType<typeof openScanReadRoot>,
 ) {
   const attempts = workerAttemptsPath(path);
   const archives = [];
   const seen = new Set<number>();
   let latest = 0;
-  try {
-    const entries = readDirectory(attempts).sort((a, b) =>
-      a.name.compare(b.name),
-    );
-    for (const entry of entries) {
-      const name = entry.name.toString();
-      if (!name.startsWith("attempt-")) continue;
-      if (!entry.isDirectory() || !/^attempt-[0-9]+$/u.test(name)) return;
-      const attempt = Number(name.slice("attempt-".length));
-      if (!Number.isSafeInteger(attempt) || seen.has(attempt)) return;
-      seen.add(attempt);
-      latest = Math.max(latest, attempt);
-      archives.push({ path: attempts + "/" + name, attempt, archived: true });
-    }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  const entries = root
+    .readOptionalDirectory(attempts)
+    .sort((a, b) => a.name.compare(b.name));
+  for (const entry of entries) {
+    const name = entry.name.toString();
+    if (!name.startsWith("attempt-")) continue;
+    if (!entry.isDirectory() || !/^attempt-[0-9]+$/u.test(name)) return;
+    const attempt = Number(name.slice("attempt-".length));
+    if (!Number.isSafeInteger(attempt) || seen.has(attempt)) return;
+    seen.add(attempt);
+    latest = Math.max(latest, attempt);
+    archives.push({ path: attempts + "/" + name, attempt, archived: true });
   }
   return { archives, latest };
 }

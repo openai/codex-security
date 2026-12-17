@@ -67,11 +67,8 @@ export async function fileHash(
   if (!file) throw new UnreadableLocalFile(name);
   try {
     const hash = createHash("sha256");
-    const buffer = Buffer.allocUnsafe(64 * 1024);
     let size = 0n;
-    while (true) {
-      const chunk = file.read(buffer);
-      if (!chunk.length) break;
+    for (const chunk of file.chunks(Buffer.allocUnsafe(64 * 1024))) {
       size += BigInt(chunk.length);
       hash.update(chunk);
       await setImmediate();

@@ -116,12 +116,7 @@ function openUsageFile(path: string) {
 export function readReceipt(path: string) {
   const file = openUsageFile(path);
   try {
-    const chunks: Buffer[] = [];
-    while (true) {
-      const bytes = file.read(Buffer.allocUnsafe(4096));
-      if (!bytes.length) return Buffer.concat(chunks);
-      chunks.push(bytes);
-    }
+    return Buffer.concat([...file.chunks()]);
   } finally {
     file.close();
   }
@@ -130,15 +125,8 @@ export function readReceipt(path: string) {
 // Preserve raw line endings: an in-progress last record must not be billed.
 export async function* rolloutLines(path: string, verifyEnd = true) {
   const file = openUsageFile(path);
-  function* chunks() {
-    while (true) {
-      const bytes = file.read(Buffer.allocUnsafe(64 * 1024));
-      if (!bytes.length) return;
-      yield bytes;
-    }
-  }
   const compressed = extname(path) === ".zst";
-  const input = Readable.from(chunks());
+  const input = Readable.from(file.chunks());
   const stream = compressed
     ? pipeline(input, createZstdDecompress(), () => {})
     : input;

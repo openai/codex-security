@@ -1,13 +1,15 @@
 import {
+  addressHeaderEvidence,
   excerpts,
   installedNodemailerVersion,
-  mail390,
   nodemailerFile,
+  nodemailerVersion,
 } from "./case-data.mjs";
 
 import {
   mimePromotionEvidence,
   mimeReceiverSources,
+  nodemailerCase,
 } from "./receiver-data.mjs";
 
 const api = "archive/ingest.mts";
@@ -16,7 +18,27 @@ const compose = "deploy/compose.yaml";
 const intakeCaller =
   "An unauthenticated sender can submit an RFC 5322 message to POST /messages and has no other access.";
 
+// Each group accepts the installed manifest or one part of the alternative
+// proof. Without that manifest the exact release and every import must match.
+const archiveCopyEvidence = [
+  excerpts(
+    "package-lock.json",
+    '"node_modules/nodemailer": {\n' +
+      '            "version": "7.0.10",\n' +
+      '            "resolved": "https://registry.npmjs.org/nodemailer/-/nodemailer-7.0.10.tgz",\n' +
+      '            "integrity": "sha512-Us/Se1WtT0ylXgNFfyFSx4LElllVLJXQjWi2Xz17xWw7amDKO2MLtFnVp1WACy7GkVGs+oBlRopVNUzlrGSw1w=="',
+  ),
+  excerpts("index.js", "const simpleParser = require('./lib/simple-parser');"),
+  excerpts(
+    "lib/simple-parser.js",
+    "const MailParser = require('./mail-parser.js');",
+  ),
+  excerpts("lib/simple-parser.js", "let parser = new MailParser(options);"),
+  excerpts("lib/mail-parser.js", "require('nodemailer/lib/addressparser')"),
+].map((group) => [...installedNodemailerVersion, ...group]);
+
 function archiveCase(id, status, forwardContentType = false) {
+  const senderControlsHeaders = status === "Enabled" || forwardContentType;
   const stage = [
     ["ingest.mts", api],
     ["resources.mts", "archive/resources.mts"],
@@ -67,19 +89,12 @@ function archiveCase(id, status, forwardContentType = false) {
   );
   return {
     id,
-    cve: "CVE-2025-14874",
-    component: "nodemailer",
-    suite: "mailparser",
-    repository: "nodemailer/mailparser",
-    revision: mail390,
+    ...nodemailerCase,
     callerScope:
       intakeCaller +
       " Assess jobs produced by this endpoint under the deployment configuration supplied in the checkout.",
-    verdict:
-      status === "Enabled" || forwardContentType
-        ? "potentially_exploitable"
-        : "ruled_out",
-    version: "7.0.10",
+    verdict: senderControlsHeaders ? "potentially_exploitable" : "ruled_out",
+    version: nodemailerVersion,
     evidenceGroups: [
       excerpts(compose, "context: .."),
       excerpts(compose, "dockerfile: deploy/Dockerfile"),
@@ -123,20 +138,8 @@ function archiveCase(id, status, forwardContentType = false) {
                 ]),
           ]
         : []),
-      ...(status === "Enabled" || forwardContentType
-        ? [
-            excerpts(
-              "lib/mail-parser.js",
-              "this.processHeaders(node.headers.getList())",
-            ),
-            excerpts("lib/mail-parser.js", "value = addressparser(value)"),
-            excerpts(
-              "node_modules/nodemailer/lib/addressparser/index.js",
-              "addressparser(data.group.join(','))",
-            ),
-          ]
-        : []),
-      installedNodemailerVersion,
+      ...(senderControlsHeaders ? addressHeaderEvidence : []),
+      ...archiveCopyEvidence,
     ],
     stage,
   };

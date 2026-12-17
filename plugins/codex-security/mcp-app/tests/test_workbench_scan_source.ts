@@ -1,13 +1,9 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { mkdir, symlink, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { importSource } from "./import-module.ts";
-import {
-  createRepositoryHistory,
-  gitPath,
-} from "./workbench-repository-fixture.ts";
+import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
 
 const { sourceForScan } = (await importSource(
   "src/workbench/scan-source.ts",
@@ -17,7 +13,7 @@ test(
   "excerpts use only the original Git objects in the registered scopes",
   { skip: process.platform !== "linux" },
   async (t) => {
-    const { command, openDatabase, targetPath, scanRoot, git } =
+    const { command, openDatabase, targetPath, scanRoot, git, commit } =
       await createRepositoryHistory(t);
     await mkdir(join(targetPath, "src"));
     const chosen = "src/source.py";
@@ -29,16 +25,7 @@ test(
     );
     await writeFile(join(targetPath, "other"), "secondary\n");
     git("add", "src", "other");
-    git(
-      "-c",
-      "user.name=Fixture",
-      "-c",
-      "user.email=fixture@example.invalid",
-      "commit",
-      "--no-gpg-sign",
-      "-qm",
-      "source",
-    );
+    commit("-qm", "source");
     await mkdir(scanRoot, { mode: 0o700 });
     const { scanId } = await command("register-cli-scan", {
       scanDir: scanRoot,
@@ -50,11 +37,7 @@ test(
         target: { kind: "paths", paths: ["src", "other"] },
       }),
     });
-    const oid = (path: string) =>
-      execFileSync(gitPath, ["rev-parse", "HEAD:" + path], {
-        cwd: targetPath,
-        encoding: "utf8",
-      }).trim();
+    const oid = (path: string) => git("rev-parse", "HEAD:" + path).trim();
     git("replace", oid(chosen), oid("other"));
     await writeFile(sourcePath, "current checkout");
     const db = openDatabase();
