@@ -7,8 +7,9 @@ the Codex runtime and security plugin.
 
 ## Install
 
-The package runs on Node.js 22.x (22.13.0 or later), 24.x, or 26.x on macOS,
-Linux, or Windows.
+On macOS, Linux, and Windows, use Node.js 22.x (22.22.2 or later),
+24.x (24.15.0 or later), or 26.x.
+
 The bundled plugin uses Node.js and SQLite for scans, imports, and saved
 results. On Linux, the workbench uses Git and `/usr/bin/stat` to verify repository
 identity. Scan output protection also uses `/usr/bin/flock` and

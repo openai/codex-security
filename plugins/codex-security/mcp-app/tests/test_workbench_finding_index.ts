@@ -1,11 +1,49 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { test } from "node:test";
 import { pipedWorkbench } from "./support/commands.ts";
-import { createLinkedHistory } from "./workbench-repository-fixture.ts";
+import {
+  createLinkedHistory,
+  createRemediationHistory,
+} from "./workbench-repository-fixture.ts";
 
 type Filters = Record<string, string | number>;
+
+for (const other of [false, true])
+  test(
+    `findings stay available when a file blocks a scan path in ${other ? "another" : "the same"} checkout`,
+    { skip: process.platform !== "linux" },
+    async (t) => {
+      const { state, targetPath, git, start, scanId } =
+        await createRemediationHistory(t, "finding", "cause");
+      const root = other ? targetPath + "-other" : targetPath;
+      if (other) git("clone", "--quiet", targetPath, root);
+      const component = join(root, "component");
+      const scanned = other ? join(component, "nested") : component;
+      mkdirSync(scanned, { recursive: true });
+      writeFileSync(join(scanned, "file.ts"), "export {};");
+      await start(scanned, "2026-01-02T00:00:00Z");
+      rmSync(component, { recursive: true });
+      writeFileSync(component, "replacement");
+
+      const env = { ...process.env, CODEX_SECURITY_GIT: undefined };
+      const findings = (repository: string) =>
+        pipedWorkbench(state, "list-global-findings", { repository }, env)
+          .findings;
+      assert.equal(findings(targetPath)[0].scanId, scanId);
+      const { repositories } = pipedWorkbench(
+        state,
+        "list-repositories",
+        { status: "open_findings" },
+        env,
+      );
+      assert.equal(repositories.length, 1);
+      assert.equal(repositories[0].targetPath, targetPath);
+      assert.equal(repositories[0].openFindingsCount, 1);
+      assert.throws(() => findings(scanned), /checkout no longer matches/);
+    },
+  );
 
 test(
   "indexed findings and repository pages stay scoped across checkouts",
@@ -55,7 +93,7 @@ test(
       "UPDATE security_targets SET display_name='Straße' WHERE current_path=?",
     ).run(targetPath);
     const early = "2099-04-01T00:00:00.1234567892Z";
-    const tie = "2099-04-01T01:00:00.1234567891+01:00";
+    const tie = "2099-04-01T01:00:00.1234567892+01:00";
     const late = "2099-04-02T00:00:00Z";
     const add = db.prepare(`INSERT INTO finding_occurrences
       (id,finding_id,scan_id,title,summary,severity,confidence,remediation,created_at)
@@ -100,7 +138,7 @@ test(
     db.exec(`INSERT INTO finding_locations (occurrence_id,relative_path,start_line,end_line,role,sort_order)
       VALUES ('c','sink.py',1,1,NULL,0), ('c','Straße.py',2,3,'root_control',1)`);
 
-    // The microsecond tie selects b's decision. Rediscovery as c reopens
+    // The exact tie selects b's decision. Rediscovery as c reopens
     // the entire component, but the unrelated clone remains separate.
     const page = await compareFindings();
     assert.deepEqual(

@@ -143,15 +143,16 @@ test(
     const unrelated = join(dir, "copy\ufffd");
     writeFileSync(unrelated, "unrelated");
     const output = join(dir, "copy\udcff");
-    if (canReplace) {
-      await snapshotSqlite(source, output);
-      const path = Buffer.concat([
-        Buffer.from(join(dir, "copy")),
-        Buffer.from([0xff]),
-      ]);
-      checkSnapshot(path);
-    } else {
+    const path = Buffer.concat([
+      Buffer.from(join(dir, "copy")),
+      Buffer.from([0xff]),
+    ]);
+    if (process.versions.node.startsWith("22.")) {
       await assert.rejects(snapshotSqlite(source, output), /UTF-8 destination/);
+      assert.equal(statSync(path, { throwIfNoEntry: false }), undefined);
+    } else {
+      await snapshotSqlite(source, output);
+      checkSnapshot(path);
     }
     assert.equal(readFileSync(unrelated, "utf8"), "unrelated");
   },

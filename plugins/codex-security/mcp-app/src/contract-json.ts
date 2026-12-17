@@ -25,15 +25,23 @@ export function isDecimalField(row: object, key: string) {
   return decimals.get(row)?.has(key) ?? false;
 }
 
-export function parseContractJson(bytes: Buffer): unknown {
-  return JSON.parse(
-    new TextDecoder("utf-8", { fatal: true }).decode(bytes),
-    function (key, value, context?: { source?: string }) {
-      if (Number.isInteger(value) && !Number.isSafeInteger(value))
-        throw new TypeError("Unsafe integer-valued JSON number.");
-      return rememberDecimal.call(this, key, value, context);
-    },
+// A reviver makes V8 track source text for every value. Only a decimal,
+// exponent or potentially unsafe integer needs that information. Matching
+// inside a string simply takes the full parser path.
+export function needsNumberReviver(text: string) {
+  return /(?:^|[\s[:,])-?(?:\d{16,}|\d+\.\d+|\d+(?:\.\d+)?[eE][+-]?\d+)(?=$|[\s,}\]])/u.test(
+    text,
   );
+}
+
+export function parseContractJson(bytes: Buffer): unknown {
+  const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  if (!needsNumberReviver(text)) return JSON.parse(text);
+  return JSON.parse(text, function (key, value, context?: { source?: string }) {
+    if (Number.isInteger(value) && !Number.isSafeInteger(value))
+      throw new TypeError("Unsafe integer-valued JSON number.");
+    return rememberDecimal.call(this, key, value, context);
+  });
 }
 
 // Canonical finding coordinates are integers regardless of their JSON spelling.

@@ -1208,6 +1208,14 @@ test.each(["paths", "diff", "cancel"])(
           for (const event of [
             progressEvent,
             reviewProgressEvent,
+            {
+              type: "progress",
+              progress: {
+                phase: "discovery",
+                filesCompleted: 3,
+                filesTotal: 2,
+              },
+            },
             { invalid: true },
           ])
             send({
@@ -1283,7 +1291,11 @@ test.each(["paths", "diff", "cancel"])(
     expect(
       messages
         .filter((message) => message.method === "scan.progress")
-        .some((message) => message.params.event.invalid),
+        .some(
+          ({ params: { event } }) =>
+            event.invalid ||
+            event.progress?.filesCompleted > event.progress?.filesTotal,
+        ),
     ).toBe(false);
     if (cancel) {
       expect(response.result).not.toHaveProperty("severityRubric");
@@ -1355,6 +1367,23 @@ test("empty or root-mixed explicit scopes fail instead of broadening", () => {
     "\uE000",
     "\u{10000}",
   ]);
+});
+
+test("the retained receipt is independent of the executor’s mutable reply", async () => {
+  const input = await fixture();
+  const reply = receipt({ requestId: "pending" });
+  const result = await runHostedScan(input, {
+    executor: {
+      async run(request) {
+        await writeDraft(request);
+        reply.requestId = request.requestId;
+        return reply;
+      },
+    },
+  });
+  expect(result.status).toBe("completed");
+  reply.sessionId = "changed";
+  expect(result.execution?.sessionId).toBe("host-session");
 });
 
 test("standalone SDK forwards progress, isolates observer errors and defaults to full scan", async () => {
@@ -1735,17 +1764,22 @@ test("a late cancel preserves a previously committed hosted failure", async () =
 });
 
 test.each([
-  { status: "completed" as const, sessionId: "known-session" },
-  { status: "failed" as const, sessionId: undefined },
+  { status: "completed" as const, sessionId: "known-session", mutate: false },
+  { status: "failed" as const, sessionId: undefined, mutate: false },
+  { status: "completed" as const, sessionId: "known-session", mutate: true },
 ])(
-  "$status mismatched execution receipts are retained without accounting or retry",
-  async ({ status, sessionId }) => {
+  "$status mismatched execution receipts (mutate request: $mutate) are retained without accounting or retry",
+  async ({ status, sessionId, mutate }) => {
     const input = await fixture();
     const usage = { input_tokens: 9, output_tokens: 1 };
     const executor = {
-      run: mock(async () =>
-        receipt({ requestId: "other-request" }, { status, sessionId, usage }),
-      ),
+      run: mock(async (request: ScanExecutionRequest) => {
+        if (mutate) request.requestId = "other-request";
+        return receipt(
+          { requestId: "other-request" },
+          { status, sessionId, usage },
+        );
+      }),
     };
     const result = await runHostedScan(input, { executor });
     expect(executor.run).toHaveBeenCalledTimes(1);

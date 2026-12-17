@@ -501,6 +501,10 @@ test(
       assert.throws(capture);
       await assert.rejects(recover);
     }
+    // A usable checkpoint should not silence a warning about a torn result.
+    await writeWorkerCheckpoint(second.artifactDir, bytes);
+    await writeFile(second.resultPath, '{"scanId":"');
+    assert.match(capture().warnings.join("\n"), /incomplete worker result/);
     await unlink(second.resultPath);
     await writeFile(first.resultPath, '{"scanId":"');
     assert.throws(capture, SyntaxError);

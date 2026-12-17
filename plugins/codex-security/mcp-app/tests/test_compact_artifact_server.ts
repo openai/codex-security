@@ -6,6 +6,7 @@ import path from "node:path";
 import { withDatabase } from "./support/workbench-database.ts";
 import test from "node:test";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
+import type { Finding } from "../src/models.ts";
 import { gitText } from "../scripts/git.mjs";
 import {
   artifactFixture,
@@ -14,7 +15,7 @@ import {
   type ScanClaim,
 } from "./artifact-server-fixture.ts";
 import { installedPlugin as pluginRoot } from "./support/commands.ts";
-import { finding, workerDraft } from "./scan-draft-fixture.ts";
+import { apiSurface, finding, workerDraft } from "./scan-draft-fixture.ts";
 import { readJson, snapshotScanDraft } from "./support/json.ts";
 
 type WorkspaceResult = {
@@ -589,8 +590,8 @@ test("a diff retains the selected changes and reads sealed artifacts after the c
     mode: "diff",
     diffTarget: { kind: "range", baseRevision, headRevision },
   });
-  const { scanId } = claim;
-  await tools.call(getContext, claim);
+  const scanId = claim.scanId.toUpperCase();
+  await tools.call(getContext, { ...claim, scanId });
   for (const [name, page] of [
     [listItems, { cursor: "-1" }],
     [listCandidates, { cursor: "01" }],
@@ -598,7 +599,7 @@ test("a diff retains the selected changes and reads sealed artifacts after the c
     [listCandidates, { limit: 1001 }],
   ] as const)
     await tools.reject(name, { scanId, ...page }, invalid);
-  const inventory = await tools.call(prepareItems, claim);
+  const inventory = await tools.call(prepareItems, { scanId: claim.scanId });
   assert.equal(inventory.reviewItemsTotal, 2);
   const gone = await tools.call(listItems, { scanId, limit: 1 });
   assert.deepEqual(gone.items, [{ path: "src/guard.py" }]);
@@ -675,12 +676,14 @@ test("a diff retains the selected changes and reads sealed artifacts after the c
     },
   });
   const note = {
-    ...claim,
+    scanId,
     storage: "persistent",
     path: "artifacts/review-note.md",
   };
   const content = "Saved with the scan.\n";
-  await tools.call("save_codex_security_artifact", { ...note, content });
+  const save = "save_codex_security_artifact";
+  await tools.reject(save, { ...note, content }, missingClaim, "other");
+  await tools.call(save, { ...note, content });
   await tools.call(complete, claim);
   const manifest = path.join(scanDir, "scan-manifest.json");
   const sealed = await readFile(manifest);
@@ -1182,3 +1185,62 @@ test("only the live continuation can read and update a deep scan's saved invento
   assert.equal(await readFile(ledger, "utf8"), saved);
   assert.equal(await readFile(inventory, "utf8"), originalInventory);
 });
+
+for (const present of [true, false]) {
+  test(`standard cancellation checks a rejection receipt before dropping the earlier finding (present=${present})`, async (t) => {
+    const { repo, connect, workbench, state } = await artifactFixture(t);
+    const client = await connect();
+    const { scanDir, scanId, handoffClaimToken } = await client.call<ScanClaim>(
+      "start_codex_security_standard_scan",
+      { targetPath: repo },
+    );
+    const save = (id: string, surfaces: unknown[] = []) =>
+      client.call(recordDraft, {
+        scanId,
+        handoffClaimToken,
+        complete: false,
+        findings: [
+          {
+            ...finding(id, "src/fixture.py"),
+            provenance: { source: "local_plugin", candidateId: id },
+          },
+        ],
+        reviewState: { surfaces, deferred: [], explicitExclusions: [] },
+      });
+    await save("first");
+    const ref = "artifacts/review.txt";
+    await mkdir(path.join(scanDir, "artifacts"), { recursive: true });
+    await writeFile(path.join(scanDir, ref), "Checked the review.\n");
+    await save("late", [
+      { ...apiSurface("rejected", [ref]), candidateId: "first" },
+    ]);
+    if (!present) await rm(path.join(scanDir, ref));
+    workbench(["cancel-scan", "--scan-id", scanId, "--thread-id", owner]);
+    const expected = present ? ["late"] : ["first", "late"];
+    const { findings } = await readJson(scanDir, "findings.json");
+    const anchors = findings.map(({ identity }: Finding) => identity.anchor);
+    assert.deepEqual(anchors.sort(), expected);
+    withDatabase(state, (db) => {
+      const rows = db
+        .prepare(
+          "SELECT identity_anchor FROM findings JOIN finding_occurrences o ON findings.id=o.finding_id WHERE o.scan_id=? ORDER BY identity_anchor",
+        )
+        .all(scanId);
+      assert.deepEqual(
+        rows.map((row) => row.identity_anchor),
+        expected,
+      );
+      const scan = db
+        .prepare(
+          "SELECT seal_manifest_digest, completion_warnings_json FROM scans WHERE id=?",
+        )
+        .get(scanId)!;
+      assert.ok(scan.seal_manifest_digest);
+      if (!present)
+        assert.match(
+          String(scan.completion_warnings_json),
+          /missing scan artifact/,
+        );
+    });
+  });
+}

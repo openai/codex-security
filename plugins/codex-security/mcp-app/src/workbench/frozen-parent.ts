@@ -1,3 +1,4 @@
+import { committedBudgetStop } from "./completion-stop";
 import { hash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { contractJson } from "../contract-json";
@@ -14,7 +15,16 @@ import { completionDocument, simpleParent } from "./completion-parent";
 export const publicationWarning =
   "Saved scan evidence remains on disk; result publication needs follow-up:";
 
-export function frozenInputs(sources: unknown, heads: unknown) {
+export type CheckpointSelection = {
+  frozenSourceDigests: Record<string, string>;
+  checkpointHeads: Record<string, string | null>;
+  pendingSnapshots?: ReadonlyMap<string, Buffer>;
+};
+
+export function frozenInputs(
+  sources: unknown,
+  heads: unknown,
+): CheckpointSelection {
   if (
     !isRecord(sources) ||
     !Object.values(sources).every((value) => typeof value === "string")
@@ -184,6 +194,14 @@ export function publishedSelection(scan: CompletionScan) {
   if (!bytes || "sha256:" + hash("sha256", bytes) !== scan.seal_manifest_digest)
     return;
   const body = completionDocument(bytes)?.scan;
+  if (isRecord(body) && body.id === scan.id && committedBudgetStop(scan)) {
+    const retained = retainedEvidence(scan);
+    return {
+      ...body,
+      preservedSources: retained?.frozenSourceDigests,
+      preservedCheckpointHeads: retained?.checkpointHeads,
+    };
+  }
   if (
     !isRecord(body) ||
     body.id !== scan.id ||

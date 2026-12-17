@@ -109,13 +109,6 @@ function read(
   };
 }
 
-export function hasLocationPaths(value: unknown): value is { path: string }[] {
-  return (
-    Array.isArray(value) &&
-    value.every((item) => isRecord(item) && typeof item.path === "string")
-  );
-}
-
 export function selectWorkerCheckpoint(
   scan: CompletionScan,
   root: Root,
@@ -138,10 +131,11 @@ export function selectWorkerCheckpoint(
   // A stopped worker may have only partially written its live result. The
   // checkpoint and its head still have to pass the normal selection checks.
   const result = read(dir, path + "/result.json", (error, data) => {
-    if (files.length && error instanceof SyntaxError) return true;
-    if (!unfinished || !truncatedWorkerResult(data)) return false;
-    warnings.push(`Skipped incomplete worker result at ${path}/result.json.`);
-    return true;
+    if (unfinished && truncatedWorkerResult(data)) {
+      warnings.push(`Skipped incomplete worker result at ${path}/result.json.`);
+      return true;
+    }
+    return files.length > 0 && error instanceof SyntaxError;
   });
   const snapshots = names("checkpoint-heads");
   if (
@@ -163,24 +157,18 @@ export function selectWorkerCheckpoint(
   const projected =
     scope &&
     claim?.projection({
-      includePaths: scope.requiredIncludePaths as string[],
-      excludePaths: scope.requiredExcludePaths as string[],
-      filePaths: scope.filePaths as string[],
+      includePaths: scope.requiredIncludePaths,
+      excludePaths: scope.requiredExcludePaths,
+      filePaths: scope.filePaths,
     });
   function readCheckpoint(file: string) {
     const saved = read(dir, path + "/checkpoints/" + file);
     if (!saved) return;
     const { data, ...entry } = saved;
-    const rows = entry.value.findings;
     if (
       claim &&
       ((claim.name === file && data.toString() === claim.contents) ||
-        (projected &&
-          Array.isArray(rows) &&
-          rows.every(
-            (row) => isRecord(row) && hasLocationPaths(row.locations),
-          ) &&
-          projected(entry.value)))
+        projected?.(entry.value))
     )
       claim = undefined;
     return entry;

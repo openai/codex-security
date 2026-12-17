@@ -500,6 +500,38 @@ async function archiveFixture(
 }
 
 test(
+  "incomplete checkout history permits only fresh output",
+  linux,
+  async (t) => {
+    const { openDatabase, scanRoot, scanDir, register } = await archiveFixture(
+      t,
+      "standard",
+    );
+    await mkdir(scanDir, { recursive: true, mode: 0o700 });
+    const { scanId } = await register();
+    const db = openDatabase();
+    db.prepare("UPDATE scans SET status='failed' WHERE id=?").run(scanId);
+    db.exec("UPDATE security_targets SET git_checkout_root=NULL");
+
+    const fresh = join(scanRoot, "fresh");
+    await mkdir(fresh, { mode: 0o700 });
+    const flags = { scanDir: fresh, archiveExisting: true };
+    const file = join(fresh, "existing");
+    await writeFile(file, "preserve");
+    await assert.rejects(register(flags), /saved checkout boundaries/);
+    assert.equal(await readFile(file, "utf8"), "preserve");
+    await unlink(file);
+    await assert.rejects(
+      register({ archiveExisting: true }),
+      /saved checkout boundaries/,
+    );
+    const result = await register(flags);
+    assert.equal(result.archivedScanDir, undefined);
+    assert.deepEqual((await readdir(scanRoot)).sort(), ["fresh", "output"]);
+  },
+);
+
+test(
   "archive registration moves the artifact index and rolls back failed replacement",
   linux,
   async (t) => {
@@ -796,9 +828,10 @@ test(
     db.exec("DROP TRIGGER interrupt_seal");
     // Recreate the instant before the first manifest was written.
     const manifest = join(scanDir, "scan-manifest.json");
+    const seal = await readFile(manifest);
     await unlink(manifest);
     const resume = () => resumeCliScan(db, scanId, true);
-    assert.ok((await resume()).recipe);
+    assert.equal((await resume()).pendingBudgetStop, true);
     for (const name of ["checkpoint-head.json", "findings.json"]) {
       const path = join(scanDir, name);
       const saved = await readFile(path);
@@ -808,5 +841,34 @@ test(
     }
     await writePrivateFile(manifest, '{"scan":{}}');
     assert.match((await resume()).unavailable, /Cannot resume sealed scan/);
+    await unlink(manifest);
+    assert.equal(
+      (await command("get-cli-scan-resume", { scanId })).pendingBudgetStop,
+      true,
+    );
+    await assert.rejects(
+      command("set-scan-cost-limit", { scanId, maxCostUsd: 3 }),
+      /already stopped/,
+    );
+    await assert.rejects(command("cancel-scan", { scanId }), /already stopped/);
+    const saved = (
+      await command("complete-scan", {
+        scanId,
+        threadId: "owner",
+        turnId: "retry",
+      })
+    ).scan;
+    assert.equal(saved.progress.status, "failed");
+    assert.equal(saved.cost.estimatedUsd, 2);
+    assert.equal(saved.usage.completion, undefined);
+    assert.equal(saved.resultsRecoveryNeeded, false);
+    assert.deepEqual(await readFile(manifest), seal);
+    const report = join(scanDir, "report.md");
+    const original = await readFile(report);
+    await unlink(report);
+    const recovered = (await command("recover-scan-results", { scanId })).scan;
+    assert.equal(recovered.resultsRecoveryNeeded, false);
+    assert.deepEqual(await readFile(report), original);
+    assert.deepEqual(await readFile(manifest), seal);
   },
 );

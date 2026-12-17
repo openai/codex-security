@@ -29,12 +29,14 @@ import type { FindingScope } from "../scan-finalization";
 import { openScanReadRoot } from "../scan-read-root";
 import { readCompletionArtifact } from "./completion-binding";
 import {
+  type ScanDocuments,
   checkpointFiles,
   sourceOrder,
   usesExternalCoverage,
 } from "./completion-parent";
 import { workerAttemptsPath, workerArchives } from "./worker-archives";
 import { truncatedWorkerResult } from "./worker-checkpoint";
+import type { CheckpointSelection } from "./frozen-parent";
 import type { SavedWorker } from "./worker-observation";
 import { archivedPath } from "./deep-manifest";
 import { retainedFinding, reviewRows } from "./worker-retention";
@@ -42,14 +44,12 @@ import { malformedEvidence, selectReducer } from "./reducer-selection";
 import { trustedRoot } from "./finding-artifacts";
 import { recoverUnsealedFindings } from "./retained-findings";
 import { stripScanText } from "./scan-text";
+import { hasFindingLocations } from "../finding-scope";
 
 type Fields = Record<string, unknown>;
-type RecoveryOptions = {
+type RecoveryOptions = Partial<CheckpointSelection> & {
   scanMode?: string;
   findingScope?: FindingScope;
-  frozenSourceDigests?: Record<string, string>;
-  checkpointHeads?: Record<string, string | null>;
-  pendingSnapshots?: ReadonlyMap<string, Buffer>;
   ignoreInvalidParent?: boolean;
 };
 const dispositions = new Set<unknown>(surfaceDispositionSchema.options);
@@ -347,10 +347,7 @@ export function observeDrafts(
     proof?: string;
     unfinished?: boolean;
   }[],
-  previous?: {
-    frozenSourceDigests: Record<string, string>;
-    checkpointHeads: Record<string, string | null>;
-  },
+  previous?: CheckpointSelection,
 ) {
   const files = checkpointFiles();
   const heads: Record<string, string | null> = {};
@@ -369,10 +366,8 @@ export function observeDrafts(
       for (const archive of saved.archives)
         directories.set(archive.path, input);
     }
-    for (const [
-      location,
-      { path: owner, reducer, proof, unfinished },
-    ] of directories) {
+    for (const [location, input] of directories) {
+      const { path: owner, reducer, proof, unfinished } = input;
       const prefix = location ? location + "/" : "";
       const checkpoints = root
         .readOptionalDirectory(prefix + "checkpoints")
@@ -406,24 +401,18 @@ export function observeDrafts(
             malformedEvidence(error)
           )
             continue;
-          if (
-            !reducer &&
-            name === "result.json" &&
-            location === owner &&
-            unfinished &&
-            !previous?.frozenSourceDigests[path] &&
-            truncatedWorkerResult(file.data)
-          ) {
-            interrupted.add(owner);
-            continue;
+          if (!reducer && name === "result.json") {
+            if (
+              location === owner &&
+              unfinished &&
+              !previous?.frozenSourceDigests[path] &&
+              truncatedWorkerResult(file.data)
+            ) {
+              interrupted.add(owner);
+              continue;
+            }
+            if (names.length && error instanceof SyntaxError) continue;
           }
-          if (
-            !reducer &&
-            name === "result.json" &&
-            names.length &&
-            error instanceof SyntaxError
-          )
-            continue;
           throw error;
         }
         if (
@@ -765,9 +754,6 @@ export async function captureSavedResults(
     findingScope && "filePaths" in findingScope
       ? findingScope.filePaths
       : undefined;
-  // An excluded reduction must not absorb a discovery through sourceFindings.
-  const inScope = <Row extends Fields>(rows: Row[]) =>
-    findingsWithinScope(rows, includePaths, filePaths, excludePaths);
   const stopped =
     binding.status === "failed" ||
     binding.status === "canceled" ||
@@ -794,11 +780,13 @@ export async function captureSavedResults(
   function prepareStoppedDraft(draft: ScanDraftInput, pending: boolean) {
     if (pending) {
       const { findings } = draft;
-      draft.findings = inScope(findings);
-      if (draft.findings.length !== findings.length) {
-        const warning = "Skipped out-of-scope finding from a saved checkpoint.";
-        if (!warnings.includes(warning)) warnings.push(warning);
-      }
+      draft.findings = inScope(findings) as typeof findings;
+      const warning = "Skipped out-of-scope finding from a saved checkpoint.";
+      if (
+        draft.findings.length < findings.length &&
+        !warnings.includes(warning)
+      )
+        warnings.push(warning);
     }
     // Don't let an unsupported rejection hide an earlier report. Keep the
     // original receipt references for diagnostics during finalization.
@@ -821,6 +809,13 @@ export async function captureSavedResults(
       root.close();
     }
   }
+  // An excluded reduction must not absorb a discovery through sourceFindings.
+  const inScope = (rows: Fields[]) => {
+    if (includePaths.includes(".") && !excludePaths.length) return rows;
+    if (!rows.every(hasFindingLocations))
+      throw new Error("Invalid saved finding locations.");
+    return findingsWithinScope(rows, { includePaths, filePaths, excludePaths });
+  };
   const inputs = savedInputs(dir, workers, frozenSourceDigests);
   function readFrozen() {
     if (frozenSourceDigests)
@@ -1089,7 +1084,7 @@ export async function captureSavedResults(
     orderBytes = order.bytes;
   }
   deferDiscardedFindings(coverage, discarded);
-  const documents: [Fields, Fields, Fields] = [
+  const documents: ScanDocuments = [
     { scan },
     { findings: buildFindings([...parent, ...findings], scanMode) },
     coverage,
