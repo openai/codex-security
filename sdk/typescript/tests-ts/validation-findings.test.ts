@@ -162,6 +162,24 @@ test("checks a scan export in one read-only run and attaches answers to the orig
   });
 });
 
+test("validate saves an HTML validation report for first-party findings", async () => {
+  const { run, input } = await fixture();
+  await writeJson(input, [finding]);
+  const result = await run(
+    ["validate", input, "--format", "html"],
+    (_, output) => {
+      output!.stdout.write(JSON.stringify({ assessments: [assessment] }));
+      return 0;
+    },
+  );
+  expect(result.status, result.stderr).toBe(0);
+  const path = result.stdout.trim().split("\n").at(-1)!;
+  expect(path).toMatch(/validation_report_\d{8}T\d{9}Z\.html$/u);
+  const html = await readFile(path, "utf8");
+  expect(html).toContain("Validation report</title>");
+  expect(html).toContain("Validation report</span>");
+});
+
 test("the report filter returns assessment text in a committed checkout", async () => {
   const { run } = await fixture();
   const investigate: OnCodex = (_, output) => {
@@ -563,21 +581,20 @@ test("hosted commands leave similar and explicitly literal findings alone", asyn
     output!.stdout.write(JSON.stringify({ assessments: [assessment] }));
     return 0;
   });
-  const enabled = { CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1" };
   for (const args of [
     ["run"],
     ["sessions"],
     ["text:session"],
     ["--", "session"],
   ]) {
-    const result = await run(["validate", "--json", ...args], onCodex, enabled);
+    const result = await run(["validate", "--json", ...args], onCodex);
     expect(result.status, result.stderr + result.stdout).toBe(0);
     expect(JSON.parse(result.stdout).subject.kind).toBe("findings");
   }
   expect(onCodex).toHaveBeenCalledTimes(4);
 });
 
-test("disabled hosted commands never send command arguments as findings", async () => {
+test("incomplete session commands never send command arguments as findings", async () => {
   const { run } = await fixture();
   const onCodex = mock(throwing("Unexpected investigation"));
   for (const args of [
@@ -586,9 +603,7 @@ test("disabled hosted commands never send command arguments as findings", async 
   ]) {
     const result = await run(args, onCodex);
     expect(result.status).toBe(2);
-    expect(result.stdout + result.stderr).toContain(
-      "CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1",
-    );
+    expect(result.stdout + result.stderr).toContain("subject");
   }
   expect(onCodex).not.toHaveBeenCalled();
 });
@@ -671,7 +686,7 @@ test("never publishes incomplete, duplicate, unsupported or uncommitted assessme
   }
 });
 
-test("the deprecated check accepts a .json package without opt-in and warns on stderr", async () => {
+test("the deprecated check accepts a .json package and warns on stderr", async () => {
   const { run } = await fixture();
   const result = await run(
     [
