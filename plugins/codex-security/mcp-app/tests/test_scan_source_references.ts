@@ -60,9 +60,7 @@ test("source checks count actual lines across chunks and ignore unreadable sourc
     codeEvidence: [evidence],
   };
   assert.deepEqual(
-    await sourceReferenceWarnings(repo, [discarded], (path) =>
-      path.startsWith("src/"),
-    ),
+    await sourceReferenceWarnings(repo, [discarded], { includePaths: ["src"] }),
     [],
   );
 });

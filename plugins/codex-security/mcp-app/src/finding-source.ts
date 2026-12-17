@@ -1,9 +1,7 @@
 import { posix } from "node:path";
 import { setImmediate } from "node:timers/promises";
-import {
-  normalizedScanRelativePath,
-  safeRelativePath,
-} from "./contract-values.js";
+import { normalizedScanRelativePath } from "./contract-values.js";
+import { findingPathMatcher, type FindingPathScope } from "./finding-scope.js";
 import { isSourceMetadata } from "./helpers/inventory-paths.js";
 import { bomEncoding } from "./helpers/source-preview.js";
 import type { FindingLocation } from "./models.js";
@@ -13,37 +11,6 @@ import {
   type ScanFile,
 } from "./scan-read-root.js";
 import { isWindowsUnsafePathComponent } from "./windows-path.js";
-
-// Use the same scope for selecting findings and checking each individual citation.
-export function findingPathSelector(
-  includePaths: readonly string[] | ReadonlySet<string>,
-  filePaths: readonly string[] = [],
-  excludePaths: readonly string[] = [],
-) {
-  const normalize = (scope: string) =>
-    posix.normalize(scope).replace(/\/$/u, "");
-  // A frozen diff inventory contains only exact paths, including deleted files.
-  const diff = "has" in includePaths;
-  const included = diff ? includePaths : new Set(includePaths.map(normalize));
-  const exclusions = excludePaths.map(normalize);
-  const all = !diff && included.has(".");
-  if (all && !exclusions.length) return;
-  const files = new Set(filePaths.map(normalize));
-  const directories = diff
-    ? []
-    : [...included].filter((path) => !files.has(path));
-  return (value: string) => {
-    const path = diff
-      ? safeRelativePath(value, "finding location")
-      : posix.normalize(value);
-    const within = (scope: string) =>
-      scope === "." || path === scope || path.startsWith(`${scope}/`);
-    return (
-      (all || included.has(path) || directories.some(within)) &&
-      !exclusions.some(within)
-    );
-  };
-}
 
 // Stop as soon as the last cited line exists. A trailing newline ends the
 // preceding line, including when a CRLF pair straddles two reads.
@@ -85,11 +52,15 @@ type CitedFinding = {
 export async function sourceReferenceWarnings(
   root: string,
   findings: readonly CitedFinding[],
-  selected?: (path: string) => boolean,
+  scope?: FindingPathScope,
 ): Promise<string[]> {
+  const selected = scope && findingPathMatcher(scope);
   const citations = new Map<string, { field: string; line: number }[]>();
   for (const [index, finding] of findings.entries()) {
-    if (selected && !finding.locations.some(({ path }) => selected(path)))
+    if (
+      selected &&
+      !finding.locations.some(({ path }) => selected(posix.normalize(path)))
+    )
       continue;
     for (const key of ["locations", "codeEvidence"] as const) {
       for (const [i, location] of (finding[key] ?? []).entries()) {
