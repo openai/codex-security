@@ -10,7 +10,7 @@ import {
 } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import { type ThreadEvent } from "@openai/codex-sdk";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, mock, test } from "bun:test";
 import {
   OutputDirectoryError,
   ScanInterruptedError,
@@ -314,9 +314,13 @@ describe("CodexSecurity finding validation", () => {
 
   type Settings = Pick<
     ValidationOptions,
-    "safetyIdentifier" | "cyberAccessProgram"
+    "safetyIdentifier" | "cyberAccessProgram" | "model" | "reasoningEffort"
   >;
   const settingsCases: [string, Settings[]][] = [
+    [
+      "model and effort",
+      [{ model: "alternate" }, { reasoningEffort: "low" }, {}],
+    ],
     [
       "access program",
       [
@@ -355,9 +359,12 @@ describe("CodexSecurity finding validation", () => {
         original.root,
       );
       await using client = resumed.client;
+      const observe = mock();
       for (const { options, result } of saved) {
-        expect(await client.validate(options)).toEqual(result);
+        const replay = { ...options, onCost: observe, onMeasurement: observe };
+        expect(await client.validate(replay)).toEqual(result);
       }
+      expect(observe).not.toHaveBeenCalled();
       expect(resumed.model).not.toHaveBeenCalled();
     },
   );

@@ -138,7 +138,6 @@ describe("CodexSecurity finding validation", () => {
           },
           createOperationTelemetry: undefined,
           prepareRuntime,
-          resolvePluginPython: async () => "/managed/python",
           createCodex,
         },
       );
@@ -162,6 +161,43 @@ describe("CodexSecurity finding validation", () => {
       );
     },
   );
+
+  test("prices each validation with its selected model and restores defaults", async () => {
+    const fixture = await validationClient();
+    await using client = fixture.client;
+    client.config.codexOverrides!["model"] = "gpt-5.6-sol";
+    fixture.enableTelemetry();
+    for (const model of ["gpt-6-astra", "unpriced", undefined]) {
+      const onTelemetry = mock();
+      await client.validate({
+        ...fixture.options,
+        outputDir: undefined,
+        model,
+        reasoningEffort: model ? "low" : undefined,
+        onTelemetry,
+      });
+      const selected = model ?? "gpt-5.6-sol";
+      expect(fixture.captured.codex?.config).toMatchObject({
+        model: selected,
+        model_reasoning_effort: model ? "low" : "high",
+      });
+      expect(onTelemetry.mock.calls.at(-1)?.[0].measurement).toMatchObject({
+        coverage: "complete",
+        cost: model === "unpriced" ? null : { model: selected },
+      });
+    }
+  });
+
+  test("rejects blank validation overrides before launching Codex", async () => {
+    const { client: security, options, captured } = await validationClient();
+    await using client = security;
+    for (const override of [{ model: "" }, { reasoningEffort: " " }]) {
+      await expect(
+        client.validate({ ...options, ...override }),
+      ).rejects.toThrow("must be a nonempty string");
+    }
+    expect(captured.thread).toBeUndefined();
+  });
 
   test("validates a literal path without a scan or implicit file reads", async () => {
     const {
@@ -323,7 +359,6 @@ describe("CodexSecurity finding validation", () => {
     expect(workbench).toHaveBeenCalledTimes(2);
     for (const [runtime, args] of workbench.mock.calls) {
       expect(runtime).toMatchObject({
-        python: "/managed/python",
         pluginRoot,
         environment: { CODEX_SECURITY_STATE_DIR: stateDirectory },
       });
@@ -392,6 +427,8 @@ describe("CodexSecurity finding validation", () => {
           profile: "review",
           profiles: {
             review: {
+              model: "profile-model",
+              model_reasoning_effort: "high",
               web_search: "cached",
               approval_policy: "on-request",
               analytics: { enabled: false },
@@ -407,7 +444,6 @@ describe("CodexSecurity finding validation", () => {
       {
         environment,
         prepareRuntime: runtimePreparer(codexHome, () => ({ environment })),
-        resolvePluginPython: async () => "/managed/python",
         createCodex: (options) =>
           new Codex({
             ...options,
@@ -419,10 +455,16 @@ describe("CodexSecurity finding validation", () => {
           }),
       },
     );
-    const result = await client.validate({
+    const request = {
       repositoryPath: repository,
       finding: "Candidate",
-    });
+      model: "override",
+      reasoningEffort: "low",
+    };
+    const pending = client.validate(request);
+    request.model = "too-late";
+    request.reasoningEffort = "medium";
+    const result = await pending;
     const args = JSON.parse(result.report) as string[];
     const overrides = args.flatMap((arg, index) =>
       arg === "--config" ? [args[index + 1]!] : [],
@@ -432,6 +474,8 @@ describe("CodexSecurity finding validation", () => {
       ...overrides.map((override) => parseToml(override)),
     );
     expect(config).toMatchObject({
+      model: "override",
+      model_reasoning_effort: "low",
       web_search: "disabled",
       approval_policy: "never",
       analytics: { enabled: false },
