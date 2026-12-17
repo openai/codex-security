@@ -5,8 +5,13 @@ from __future__ import annotations
 import argparse
 import json
 import sqlite3
+import sys
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from report_projection import finding_summary
 
 # Tag numbers so 10 and 10.0 compare equally without treating true as 1.
 _finding_json = json.JSONDecoder(
@@ -99,7 +104,7 @@ def index_findings(
                 finding["findingId"],
                 scan_id,
                 finding["title"],
-                finding["summary"],
+                finding_summary(finding),
                 severity["level"],
                 confidence["level"],
                 finding["remediation"],
