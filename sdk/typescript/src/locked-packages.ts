@@ -64,21 +64,20 @@ function goRequirements(text: string) {
   const replacements = new Map<string, string>();
   let block: string | undefined;
   for (const line of text.split(/\r?\n/u)) {
-    // A quoted local path can contain both comment and replacement delimiters.
-    const code = line
-      .replace(/"(?:\\.|[^"\\])*"|\/\/.*/gu, (part) =>
-        part.startsWith("//") ? "" : part,
-      )
-      .trim();
-    if (!code) continue;
-    if (code === ")") {
+    // Stop at the first unmatched quote instead of retrying at each escaped quote.
+    const tokens = /\/\/|"((?:\\.|[^"\\])*)"|"|(?:[^\s"/]|\/(?!\/))+/gu;
+    const words: string[] = [];
+    for (const [word, quoted] of line.matchAll(tokens)) {
+      if (word === "//") break;
+      if (word === '"') throw new Error("Unclosed quote in go.mod.");
+      words.push(quoted ?? word);
+    }
+    if (!words.length) continue;
+    if (words.length === 1 && words[0] === ")") {
       if (!block) throw new Error("Unexpected closing parenthesis in go.mod.");
       block = undefined;
       continue;
     }
-    const words = (code.match(/"(?:\\.|[^"\\])*"|\S+/gu) ?? []).map((word) =>
-      word.startsWith('"') && word.endsWith('"') ? word.slice(1, -1) : word,
-    );
     const directive = block ?? words.shift()!;
     const value = words.join(" ");
     if (!block && value === "(") block = directive;

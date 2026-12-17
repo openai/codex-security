@@ -74,10 +74,10 @@ test("keeps go.mod separators inside quoted local replacements", () => {
   const mod = [
     "module example.org/app",
     "require example.org/codec v1.2.3",
-    "require example.org/other v1.0.0",
+    'require "example.org/other" v1.0.0 // ignore unmatched " in comment',
     "require example.org/second v1.0.0",
-    'replace example.org/second => "../copy // mirror"',
-    'replace example.org/codec => "../copy => mirror" // local checkout',
+    'replace example.org/second => "../copy \\" // mirror"// checkout',
+    'replace "example.org/codec" => "C:\\\\copy => mirror" // local checkout',
   ].join("\n");
   expect(lockfileParser("go.mod")!(mod)).toEqual([
     { ecosystem: "Go", name: "example.org/other", version: "v1.0.0" },
@@ -97,6 +97,7 @@ source = {registry = "https://pypi.org/simple"}`,
     ["Cargo.lock", "package = 1"],
     ["go.mod", "require (\nexample.org/lib v1.0.0"],
     ["go.mod", "require example.org/lib latest"],
+    ["go.mod", 'replace example.org/lib => "../copy ' + '\\"'.repeat(1000)],
   ] as const) {
     const parse = lockfileParser(path);
     expect(parse).toBeDefined();
