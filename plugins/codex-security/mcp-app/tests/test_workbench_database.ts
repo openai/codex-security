@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { chmod, mkdir, readFile, stat, symlink } from "node:fs/promises";
-import { join } from "node:path";
+import { join, normalize } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, test, type TestContext } from "node:test";
 import { bundledMcpDefine, importSource } from "./import-module.ts";
@@ -70,7 +70,7 @@ function assertMigrationNames(database: DatabaseSync, ...versions: number[]) {
       database
         .prepare("SELECT name FROM schema_migrations WHERE version = ?")
         .get(version)?.name,
-      workbenchMigrations[version - 1].name,
+      workbenchMigrations.find((item) => item.version === version)!.name,
     );
 }
 
@@ -426,7 +426,7 @@ test("the allowance preview keeps its data and receives canonical usage accounti
       VALUES (63, 'retain native investigation time allowances', 'preview');
   `);
   applyMigrations(database);
-  assertMigrationNames(database, 63);
+  assertMigrationNames(database, 63, 81);
   assert.equal(storedValue(database, "deep_scan_runs", "worker_usage_gap"), 1);
   database.exec("UPDATE deep_scan_runs SET worker_usage_gap = 0");
   database.exec("UPDATE deep_scan_workers SET attempt = 3");
@@ -845,7 +845,7 @@ test("relocates released warning and progress histories while retaining their da
   assertMigrationNames(database, 12, 13, 20, 21, 25, 26);
 });
 
-test("repairs recorded Deep Scan and target migrations and backfills stable identities once", (t) => {
+test("repairs recorded Deep Scan and target migrations and restores missing stable identities on reopen", (t) => {
   const database = memory(t);
   applyMigrations(
     database,
@@ -856,13 +856,27 @@ test("repairs recorded Deep Scan and target migrations and backfills stable iden
   );
   insertScan(database);
   database.exec(
-    "UPDATE workspaces SET thread_id = 'owner'; UPDATE scans SET continuation_thread_id = 'continuation', target_id = 'obsolete-id'",
+    `UPDATE workspaces SET thread_id = 'owner';
+     UPDATE scans SET continuation_thread_id = 'continuation', target_id = 'obsolete-id';
+     INSERT INTO findings (id, fingerprint, rule_id, identity_anchor, created_at, updated_at)
+       VALUES ('finding', 'fingerprint', 'rule', 'anchor', 'created', 'updated');
+     INSERT INTO finding_occurrences
+       (id, finding_id, scan_id, title, summary, severity, confidence, remediation, created_at)
+       VALUES ('occurrence', 'finding', 'scan', 'title', 'summary', 'high', 'high', 'fix', 'created');`,
   );
   applyMigrations(database);
+  assert.deepEqual(
+    database
+      .prepare(
+        "SELECT * FROM finding_repositories WHERE repository_id='obsolete-id'",
+      )
+      .all(),
+    [],
+  );
   const targetId =
     "target_sha256_" +
     createHash("sha256")
-      .update("local-workspace\0/synthetic/repository")
+      .update("local-workspace\0" + normalize("/synthetic/repository"))
       .digest("hex");
   assert.equal(storedValue(database, "workspaces", "target_id"), targetId);
   const scan = database
@@ -875,7 +889,8 @@ test("repairs recorded Deep Scan and target migrations and backfills stable iden
     "UPDATE workspaces SET target_id = NULL; UPDATE scans SET target_id = NULL",
   );
   applyMigrations(database);
-  assert.equal(storedValue(database, "scans", "target_id"), null);
+  assert.equal(storedValue(database, "scans", "target_id"), targetId);
+  assert.equal(storedValue(database, "workspaces", "target_id"), targetId);
 });
 
 test("stable target repairs leave unvalidated setup paths unbound", (t) => {
@@ -1228,7 +1243,122 @@ test("retries a blocked schema upgrade after the active WAL writer commits", asy
   }
 });
 
-test("Node initialization leaves repository migration semantics to the Python consumer", async (t) => {
+test("repairs completion sequences without losing recorded order or fractional precision", (t) => {
+  const database = memory(t, 67);
+  const add = (id: string, completed: string | null) => {
+    insertScan(database, "/synthetic/repository", id, id);
+    database
+      .prepare(
+        "UPDATE scans SET status='complete', completed_at=?, started_at='2026-10-01T00:25:00Z' WHERE id=?",
+      )
+      .run(completed, id);
+  };
+  add("first", "2026-10-01T00:20:00Z");
+  add("second", "2026-10-01T00:10:00Z");
+  add("before", "2026-10-01T01:15:00+01:00");
+  add("fallback", null);
+  add("a", "2026-10-01T00:30:00.0000000002z");
+  add("b", "2026-10-01T02:30:00.0000000001+02:00");
+  database.exec(
+    "UPDATE scans SET completion_sequence=NULL WHERE id NOT IN ('first', 'second'); DROP TRIGGER scans_assign_updated_completion_sequence",
+  );
+  insertScan(database, "/synthetic/repository", "running", "running");
+  database.exec(
+    "UPDATE scans SET completion_sequence=9007199254740993 WHERE id='running'",
+  );
+  applyMigrations(database);
+  add("next", "2026-10-01T00:00:00Z");
+  applyMigrations(database);
+  assert.deepEqual(
+    database
+      .prepare("SELECT id FROM scans ORDER BY completion_sequence")
+      .all()
+      .map((row) => row.id),
+    ["running", "before", "first", "second", "fallback", "b", "a", "next"],
+  );
+  const next = database.prepare(
+    "SELECT completion_sequence FROM scans WHERE id='next'",
+  );
+  next.setReadBigInts(true);
+  assert.equal(next.get()!.completion_sequence, 9007199254741000n);
+});
+
+test("partial target schemas stay repairable when repository discovery is deferred", (t) => {
+  const database = memory(t, 72);
+  database.exec(`
+    INSERT INTO security_targets (id, current_path, display_name, created_at, updated_at)
+      VALUES ('unscanned','/synthetic/repository','repository','created','updated');
+    ALTER TABLE workspaces DROP COLUMN target_id;
+    DROP INDEX scans_by_target;
+    DELETE FROM schema_migrations WHERE version=16;
+  `);
+  applyMigrations(database);
+  assert.equal(
+    database.prepare("SELECT 1 FROM schema_migrations WHERE version=16").get(),
+    undefined,
+  );
+  assert.equal(
+    database
+      .prepare("SELECT 1 FROM sqlite_master WHERE name='scans_by_target'")
+      .get(),
+    undefined,
+  );
+  assert.equal(
+    database
+      .prepare(
+        "SELECT 1 FROM pragma_table_info('workspaces') WHERE name='target_id'",
+      )
+      .get(),
+    undefined,
+  );
+  database.exec("DELETE FROM security_targets");
+  applyMigrations(database);
+  assertMigrationNames(database, 16, 67);
+  assert.ok(
+    database
+      .prepare("SELECT 1 FROM sqlite_master WHERE name='scans_by_target'")
+      .get(),
+  );
+  assert.ok(
+    database
+      .prepare(
+        "SELECT 1 FROM pragma_table_info('workspaces') WHERE name='target_id'",
+      )
+      .get(),
+  );
+});
+
+test("Node installs additive evidence columns without overwriting partially recorded values", (t) => {
+  const database = memory(t, 72);
+  insertScan(database);
+  database.exec(`ALTER TABLE scans ADD COLUMN finalized_review_json TEXT;
+    UPDATE scans SET finalized_review_json = 'saved review';`);
+  applyMigrations(database);
+  assertMigrationNames(database, 81, 82, 83);
+  assert.equal(
+    storedValue(database, "scans", "finalized_review_json"),
+    "saved review",
+  );
+  assert.equal(storedValue(database, "scans", "investigation_policy"), null);
+  assert.equal(
+    storedValue(database, "scans", "completed_scope_file_count"),
+    null,
+  );
+  assert.throws(
+    () => database.exec("UPDATE scans SET completed_scope_file_count=-1"),
+    /CHECK constraint failed/u,
+  );
+  assert.equal(
+    database
+      .prepare(
+        "SELECT dflt_value FROM pragma_table_info('finding_issue_receipts') WHERE name='handoff_only'",
+      )
+      .get()?.dflt_value,
+    "0",
+  );
+});
+
+test("Node and Python upgrade repository previews without losing receipts or history", async (t) => {
   const checks: { path: string; check: () => void }[] = [];
   // Published schema version, followed by the historical identity migration range if installed.
   const fixtures: [string, number, number?, number?][] = [
@@ -1319,7 +1449,23 @@ test("Node initialization leaves repository migration semantics to the Python co
     saved.close();
     await databaseInfo(directory);
     const initialized = new DatabaseSync(databasePath);
-    assertMigrationNames(initialized, 48, 49, 53, 54, 55, 56, 60, 72);
+    assertMigrationNames(
+      initialized,
+      48,
+      49,
+      53,
+      54,
+      55,
+      56,
+      60,
+      69,
+      70,
+      71,
+      72,
+      81,
+      82,
+      83,
+    );
     assert.deepEqual(
       initialized.prepare("SELECT * FROM external_source_reports").all(),
       originalReports,
@@ -1332,7 +1478,7 @@ test("Node initialization leaves repository migration semantics to the Python co
       currentVersion !== undefined
         ? "synthetic-generation"
         : fixture.startsWith("main")
-          ? undefined
+          ? null
           : "unestablished-legacy-identity",
     );
     assert.equal(
@@ -1340,7 +1486,7 @@ test("Node initialization leaves repository migration semantics to the Python co
         .prepare("PRAGMA table_info(scans)")
         .all()
         .some((row) => row.name === "repository_generation"),
-      currentVersion !== undefined,
+      !fixture.startsWith("legacy"),
     );
     initialized.close();
     checks.push({
@@ -1412,7 +1558,7 @@ test("Node repository migration-label collisions roll back without changing stor
       );
       const databasePath = join(directory, "workbench.sqlite3");
       const database = new DatabaseSync(databasePath);
-      applyMigrations(database);
+      applyMigrations(database, migrationsThrough(66));
       database.exec(setup);
       const beforeSchema = schema(database);
       const beforeHistory = database
@@ -1515,8 +1661,10 @@ with sqlite3.connect(sys.argv[1]) as connection:
   assert.equal(
     initialized
       .prepare("SELECT name FROM schema_migrations WHERE version=68")
-      .get(),
-    undefined,
+      .get()?.name,
+    process.platform === "linux"
+      ? undefined
+      : "stabilize Linux repository generations",
   );
   initialized.close();
   runWorkbenchPython(
@@ -1535,4 +1683,24 @@ with sqlite3.connect(sys.argv[1]) as connection:
 `,
     [databasePath, repository, linked],
   );
+  // Once Python has authenticated the checkout and finished the upgrade,
+  // neither reader should relabel the identity or change any receipts.
+  const upgraded = new DatabaseSync(databasePath);
+  try {
+    const binding = () =>
+      upgraded
+        .prepare(
+          "SELECT repository_identity, repository_generation FROM scans JOIN security_targets ON security_targets.id = scans.target_id",
+        )
+        .get()!;
+    const identified = binding();
+    assert.equal(typeof identified.repository_identity, "string");
+    const receipts = migrationHistory(upgraded);
+    applyMigrations(upgraded);
+    pythonMigrations([databasePath]);
+    assert.deepEqual(binding(), identified);
+    assert.deepEqual(migrationHistory(upgraded), receipts);
+  } finally {
+    upgraded.close();
+  }
 });

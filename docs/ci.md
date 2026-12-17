@@ -33,16 +33,26 @@ body leaves source CI running. CI checks that the source result matches the pull
 request, base, head, and test merge, waits if that check is still running, and
 reports the verified source result, including static-check results, through the
 required checks.
+
+In a GitHub stack, the run title names the stack's destination branch. Each PR
+above the bottom one targets the preceding branch, but GitHub builds its test
+merge on the preceding PR's merge preview. CI verifies that preview and its
+branch tip before reusing checks and again at the final gate. Changing the
+target branch always runs the full suite.
+
 If the PR event reports an older base, CI can verify the edit on a newer test
 merge whose first parent is the current tip of that same branch. A stale merge
 or a retarget with different parents needs a fresh PR event after the merge ref
 updates. Reopening the PR or pushing a commit starts one.
-CI can carry forward a green result only from the original source run through an
-uninterrupted sequence of successful edits. A failed source run stays red if all
-later edits for the same target failed or were cancelled. A cancelled source run,
-retry, changed target, missing evidence, or conflicting results require full
-qualification. To retry an edit, use **Re-run all jobs**; a partial retry cannot
-refresh the previous attempt's required checks.
+Only the original source run and an uninterrupted sequence of successful edits
+can carry a green result. When both stacked branches change together, GitHub
+can queue two source runs for the same preview. If the second is queued before
+the first finishes cancelling, CI verifies the replacement as the source.
+A failed source run stays red if all subsequent edits
+failed or were cancelled for that same target. A cancelled source run, a retry,
+a changed target, missing evidence or conflicting results require full
+qualification. Use **Re-run all jobs** to retry an edit. A partial retry cannot
+refresh a previous attempt's required checks.
 
 ## Required gate
 

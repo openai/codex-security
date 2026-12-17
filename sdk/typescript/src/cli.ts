@@ -418,6 +418,7 @@ import {
   resolvePluginPython,
   pluginMetadata,
   runWorkbench,
+  tryBundledScanHistory,
   workbenchEnvironment,
   setCodexSecurityCredentialLogout,
   type CodexCommand,
@@ -1835,6 +1836,23 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
             CODEX_SECURITY_STATE_DIR: codexSecurityStateDirectory(),
           }
         : workbenchEnvironment(process.env);
+    const failureMessage = "Could not read Codex Security scan history";
+    if (
+      (args[0] === "get-scan" ||
+        args[0] === "get-scan-recipe" ||
+        args[0] === "list-scans" ||
+        args[0] === "list-findings" ||
+        args[0] === "list-global-findings") &&
+      input === undefined &&
+      pythonPath === undefined &&
+      pluginPath === undefined
+    ) {
+      const saved = await tryBundledScanHistory(
+        { environment, signal, failureMessage },
+        args,
+      );
+      if (saved !== undefined) return saved;
+    }
     const protectedRoots = await Promise.all(
       (protectedRoot === undefined
         ? []
@@ -1897,13 +1915,15 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
       return await runWorkbench(
         {
           python,
+          // Native history was tried above unless the caller pinned a runtime.
+          skipBundledHistory: true,
           pluginRoot:
             workspace === undefined
               ? await bundledPluginRoot()
               : await resolvePluginPath(pluginPath, workspace, signal),
           environment,
           signal,
-          failureMessage: "Could not read Codex Security scan history",
+          failureMessage,
         },
         args,
         input,

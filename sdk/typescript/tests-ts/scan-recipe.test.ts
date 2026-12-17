@@ -1,10 +1,12 @@
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { Database } from "bun:sqlite";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, onTestFinished, test } from "bun:test";
 import { parse, stringify } from "smol-toml";
 import { main } from "../src/cli.js";
 import { resolveCodexProfile, type JsonObject } from "../src/config.js";
 import { codexSecurityCredentialHome } from "../src/runtime.js";
+import { workbenchArgs } from "../src/workbench-arguments.js";
 import { dependencies } from "./cli-fixtures.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { TestClient, mockWorkbench } from "./support/api-client.js";
@@ -17,6 +19,8 @@ import { createCliTest } from "./support/cli-run.js";
 import { useTestPython } from "./support/python.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { writeSession } from "./support/usage-rollout.js";
+import { nodeCommand, runCommand } from "./support/shell.js";
+import { buildNodeModule } from "./support/test-subprocess.js";
 import { workbenchCommand } from "./support/workbench-command.js";
 
 const python = useTestPython();
@@ -62,6 +66,61 @@ async function directories() {
     privateProfile,
   };
 }
+
+test("Node rerun reads saved recipes and reports unavailable ones without Python", async () => {
+  const { root, repository, scanDir, environment } = await directories();
+  await mkdir(scanDir, { mode: 0o700 });
+  const saved = await workbenchCommand(
+    python()!,
+    () => environment,
+  )(
+    workbenchArgs("register-cli-scan", {
+      repository,
+      scanDir,
+      recipeJson: JSON.stringify({
+        repository,
+        mode: "standard",
+        target: { kind: "repository", paths: [] },
+        config: {},
+        requiresScanPrompt: true,
+      }),
+    }),
+  );
+  const scanId = saved["scanId"] as string;
+  const bundle = await mkdtemp(join(import.meta.dir, "..", ".recipe-reader-"));
+  onTestFinished(() => rm(bundle, { recursive: true, force: true }));
+  const cli = await buildNodeModule(
+    join(import.meta.dir, "../src/cli.ts"),
+    bundle,
+  );
+  const node = nodeCommand().command;
+  const rerun = () =>
+    runCommand(node, [cli, "scans", "rerun", scanId.slice(0, 8), "--json"], {
+      cwd: root,
+      timeout: 30_000,
+      env: { ...environment, PATH: "", PYTHON: join(root, "missing-python") },
+    });
+  const replay = await rerun();
+  expect(replay.status, replay.stderr).toBe(2);
+  expect(replay.stderr).toContain("Supply --scan-prompt-file");
+
+  const db = new Database(
+    join(environment.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
+  );
+  try {
+    db.query("UPDATE scans SET recipe_json = NULL WHERE id = ?").run(scanId);
+  } finally {
+    db.close();
+  }
+  const missing = await rerun();
+  expect(missing.status, missing.stderr).toBe(2);
+  expect(missing.stderr).toContain(
+    "This scan does not have a saved launch recipe.",
+  );
+  expect(missing.stderr).not.toMatch(
+    /ExperimentalWarning|node:sqlite|helpers\.mjs/u,
+  );
+});
 
 test("successful registration retains private clears when the client closes", async () => {
   const {
