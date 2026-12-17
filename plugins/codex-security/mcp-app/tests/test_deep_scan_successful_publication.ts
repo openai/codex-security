@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { importPluginSource } from "./import-module.ts";
@@ -402,6 +402,54 @@ test(
       await f.command("recover-scan-results", { scanId }),
       stopped,
     );
+  },
+);
+
+test(
+  "canceled Deep preservation retries only the pinned inline checkpoint pair",
+  linux,
+  async (t) => {
+    const f = await publication(t, ".", true);
+    const { scanId } = f;
+    await f.complete(true);
+    const findings = await f.read("findings.json");
+    const head = await f.read("checkpoint-head.json");
+    await unlink(f.file("findings.json"));
+    await f.command("cancel-scan", { scanId, threadId: "owner" });
+    const preserve = () => f.command("preserve-scan-results", { scanId });
+    await assert.rejects(preserve());
+    await writeFile(f.file("findings.json"), findings);
+
+    // A legacy review with no explicit selection must not admit a later head.
+    const saved = f.db
+      .prepare("SELECT finalized_review_json FROM scans WHERE id=?")
+      .get(scanId)!;
+    const review = JSON.parse(String(saved.finalized_review_json));
+    const setReview = f.db.prepare(
+      "UPDATE scans SET finalized_review_json=? WHERE id=?",
+    );
+    setReview.run(JSON.stringify({ ...review, checkpoint: undefined }), scanId);
+    await assert.rejects(preserve(), /could not be published/);
+    setReview.run(saved.finalized_review_json, scanId);
+
+    // A valid projection alone is insufficient if its submitted input changed.
+    const { checkpoint } = JSON.parse(head);
+    await writeFile(
+      f.file("checkpoint-head.json"),
+      JSON.stringify({ checkpoint, inputCheckpoint: checkpoint }),
+    );
+    await assert.rejects(preserve(), /could not be published/);
+    await writeFile(f.file("checkpoint-head.json"), head);
+
+    const restored = await preserve();
+    assert.equal(restored.scan.progress.status, "canceled");
+    assert.equal(restored.scan.findings.length, 1);
+    assert.equal(
+      restored.scan.findings[0].findingId,
+      JSON.parse(findings).findings[0].findingId,
+    );
+    assert.deepEqual(await preserve(), restored);
+    assert.equal(await f.read("findings.json"), findings);
   },
 );
 
