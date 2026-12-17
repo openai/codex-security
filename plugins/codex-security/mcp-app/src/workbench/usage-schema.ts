@@ -39,7 +39,6 @@ const shared = {
     .optional(),
   warnings: z
     .array(z.string().regex(/^[a-z][a-z0-9_]{0,63}$/u))
-    .max(32)
     .refine(unique)
     .optional(),
   accountRateLimits: z.array(rateLimit).optional(),
@@ -129,6 +128,11 @@ const stored = z
     (value) => value.costObservedAt === undefined || value.cost !== undefined,
   );
 
+// Limit each incoming receipt. Stored diagnostics can span multiple receipts.
+const incoming = stored.refine(
+  ({ usage }) => (usage.warnings?.length ?? 0) <= 32,
+);
+
 export function parseScanCost(value?: string): {
   cost?: Record<string, unknown>;
   usage?: Record<string, unknown>;
@@ -145,7 +149,7 @@ export function parseScanCost(value?: string): {
   if (isRecord(parsed) && "usage" in parsed) {
     if ("costObservedAt" in parsed)
       throw new Error("Scan cost includes invalid measured token usage.");
-    if (!stored.safeParse(parsed).success) throw new UsageError();
+    if (!incoming.safeParse(parsed).success) throw new UsageError();
     return parsed;
   }
   if (!isRecord(parsed) || !estimate.safeParse(parsed).success)
