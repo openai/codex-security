@@ -147,6 +147,7 @@ const distModules = [
   "command-words",
   "cost",
   "cost-model",
+  "token-prices",
   "bedrock-pricing",
   "bedrock-oss-pricing",
   "vertex-pricing",
