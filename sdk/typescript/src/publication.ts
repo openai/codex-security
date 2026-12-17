@@ -109,8 +109,10 @@ export async function prepareScanPublication(
   const scanId = contract.manifest.scan.id;
   let classification: SeverityClassification | undefined;
   if (options.classification !== undefined) {
-    const { scanId: assessedScanId, ...assessment } =
-      options.classification as ScanSeverityClassification;
+    const {
+      scanId: assessedScanId,
+      ...assessment
+    }: Partial<ScanSeverityClassification> = options.classification;
     if (assessedScanId !== undefined && assessedScanId !== scanId) {
       throw new CodexSecurityError(
         "Severity classification belongs to a different scan.",
