@@ -56,7 +56,7 @@ import { normalizeBlackDuckFindings } from "./blackduck-findings.js";
 import { normalizeContinuumFindings } from "./continuum-findings.js";
 import { readCheckmarxFindings } from "./checkmarx-findings.js";
 import { normalizeInspectorFindings } from "./inspector-findings.js";
-import { isRecord } from "./record.js";
+import { asRecord, isRecord } from "./record.js";
 import { readWizSelection, wizFindingRepository } from "./wiz-findings.js";
 import { normalizeArmorCodeFindings } from "./armorcode-findings.js";
 
@@ -232,27 +232,14 @@ export function semgrepSarifRepositories(
     !isRecord(data?.["result"])
   )
     return [];
-  const context = data["runContext"];
-  const references = isRecord(context)
-    ? context["versionControlProvenance"]
-    : undefined;
-  return Array.isArray(references)
-    ? references.flatMap((reference) =>
-        isRecord(reference) &&
-        typeof reference["repositoryUri"] === "string" &&
-        reference["repositoryUri"].trim()
-          ? [
-              {
-                url: reference["repositoryUri"],
-                ...(!partial &&
-                  typeof reference["branch"] === "string" && {
-                    branch: reference["branch"],
-                  }),
-              },
-            ]
-          : [],
-      )
-    : [];
+  const references = asRecord(data["runContext"])?.["versionControlProvenance"];
+  if (!Array.isArray(references)) return [];
+  return references.flatMap((reference) => {
+    if (!isRecord(reference)) return [];
+    const { repositoryUri: url, branch } = reference;
+    if (typeof url !== "string" || !url.trim()) return [];
+    return [!partial && typeof branch === "string" ? { url, branch } : { url }];
+  });
 }
 
 /** A run may name a repository even when it produces no findings. */
@@ -305,11 +292,6 @@ export async function readExternalFindings(
         : await readCheckmarxFindings(path, url, target);
     return { findings, sourceRepositories: [{ url }] };
   }
-  if (provider === "snyk") {
-    const input = await readScannerJson(path);
-    const findings = await normalizeSnykFile(input, target, references);
-    return { findings, sourceRepositories: snykFileRepositories(input) };
-  }
   if (provider === "semgrep") {
     const input = await readSemgrepReport(path);
     const findings = normalizeSemgrepFindings(
@@ -339,6 +321,10 @@ export async function readExternalFindings(
     };
   }
   const input = await readScannerJson(path);
+  if (provider === "snyk") {
+    const findings = await normalizeSnykFile(input, target, references);
+    return { findings, sourceRepositories: snykFileRepositories(input) };
+  }
   if (provider === "armorcode")
     return {
       findings: normalizeArmorCodeFindings(input, target, sourceRepositoryUrl),

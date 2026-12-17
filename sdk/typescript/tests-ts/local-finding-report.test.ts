@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { expect, test } from "bun:test";
 import {
+  listLocalExternalFindings,
   listLocalExternalImports,
   prepareNormalizedLocalImport,
   selectLocalExternalFindings,
@@ -64,7 +65,8 @@ test("a parser-defined provider stores its reviewed selection and can retrieve i
       { repository, importId: repeat.importId! },
       { environment },
     );
-  expect(await select()).toMatchObject({
+  const saved = await select();
+  expect(saved).toMatchObject({
     read: input.read,
     report: input.report,
     excluded: input.excluded,
@@ -79,6 +81,19 @@ test("a parser-defined provider stores its reviewed selection and can retrieve i
       },
     ],
   });
+  const { id, version } = first.findings[0]!;
+  const listed = await listLocalExternalFindings(
+    { repository, id },
+    { environment },
+  );
+  expect(listed).toEqual(first.findings);
+  expect(listed[0]).not.toHaveProperty("provenance");
+  const pinned = await selectLocalExternalFindings(
+    { repository, findings: [{ id, version }] },
+    { environment },
+  );
+  expect(pinned).toEqual({ read: 1, excluded: [], findings: saved.findings });
+
   input.findings[0]!.evidence.title = "New evidence";
   await (await prepare()).import();
   await expect(select()).rejects.toThrow(/changed/);

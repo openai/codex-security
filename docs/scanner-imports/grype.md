@@ -13,7 +13,13 @@ codex-security publish findings "$report" --provider grype --to local \
 ```
 
 Grype records no Git remote. Omit `--source-repository-url` and use a stable
-key for the project and branch. Replace `--dry-run` with `--yes` to
+key for the project and branch. For images, add the logical image name to
+the key. Use `--source-key example/project/main/api` for the API report and
+`--source-key example/project/main/worker` for the worker report. Sharing a key
+can overwrite another image's findings. Keep versions and digests out of
+the key so upgrades update existing findings.
+
+Replace `--dry-run` with `--yes` to
 [save and verify](README.md#save-or-publish-and-verify). The
 [offline example](../../examples/normalized-import/grype-report.json)
 creates two findings. Repeating it leaves both unchanged.

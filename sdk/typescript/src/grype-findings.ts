@@ -79,22 +79,21 @@ function parseMatch(value: unknown, sourceData: Record<string, unknown>) {
   };
 }
 
-// A resolved filename can itself contain ":" or "!/". Search after that
-// filename when available, but allow a symlink to name a different archive.
+// Syft may resolve an absolute filename but report a scan-relative access
+// path. Match the outer file before interpreting literal ":" or "!/" in it.
 function archivePath(path: string, raw: string, java: boolean) {
-  const outer = raw.replace(/^\.?\//u, "");
   const name = path.replace(/^\.?\//u, "");
-  if (name === outer || raw.endsWith("/" + name))
-    return { file: path, member: "" };
-  const start = name.startsWith(outer)
-    ? path.length - name.length + outer.length
-    : 0;
-  const nested = path.slice(start);
+  let outer = raw;
+  while (outer && !name.startsWith(outer)) {
+    const slash = outer.indexOf("/");
+    outer = slash < 0 ? "" : outer.slice(slash + 1);
+  }
+  const nested = name.slice(outer.length);
   const [file, ...members] = nested.split(
     java && !nested.includes("!/") ? /:(?![\\/])/u : "!/",
   );
   return {
-    file: path.slice(0, start) + file,
+    file: path.slice(0, path.length - nested.length) + file,
     member: members.length ? "!/" + members.join("!/") : "",
   };
 }

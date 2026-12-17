@@ -74,6 +74,41 @@ test("imports every installation of one vulnerable package, updates it in place 
   );
 });
 
+test("separate image keys keep upgrades and replays local to each image", async () => {
+  await using fixture = await localReportFixture("grype.json", source);
+  async function save(image: string, version: string) {
+    const target = { userInput: image, imageID: image + "-" + version };
+    const artifact = {
+      ...first.artifact,
+      version,
+      purl: "pkg:npm/%40example/parser@" + version,
+    };
+    await fixture.writeJson({
+      source: { type: "image", target },
+      matches: [{ ...first, artifact }],
+    });
+    const prepared = await fixture.prepare({
+      sourceKey: source.sourceKey + "/" + image,
+    });
+    return (await prepared.import()).counts;
+  }
+  expect((await save("api", "1.0.0")).created).toBe(1);
+  expect((await save("worker", "1.0.0")).created).toBe(1);
+  expect((await save("worker", "1.0.0")).unchanged).toBe(1);
+  expect((await save("api", "1.1.0")).updated).toBe(1);
+  const rows = (await fixture.read()).map(
+    ({ sourceKey, version, evidence }) => [
+      sourceKey,
+      version,
+      evidence.packages?.[0]?.installed_version,
+    ],
+  );
+  expect(rows.sort()).toEqual([
+    ["example/main/api", 2, "1.1.0"],
+    ["example/main/worker", 1, "1.0.0"],
+  ]);
+});
+
 test("grouped matches keep their original row positions and exclude suppressed results from the input count", async () => {
   await using fixture = await localReportFixture("grype.json", source);
   await fixture.writeJson({
@@ -88,6 +123,13 @@ test("grouped matches keep their original row positions and exclude suppressed r
   expect((await fixture.prepareNormalized(preview)).preview.excluded).toEqual(
     preview.excluded,
   );
+  await expect(
+    fixture.prepareNormalized({
+      ...preview,
+      read: 5,
+      report: { ...preview.report, native_match_count: 5 },
+    }),
+  ).rejects.toThrow("Every source record");
   const custom = structuredClone(preview);
   delete custom.report;
   delete custom.findings[0]!.evidence.source_data?.["format"];
@@ -126,9 +168,12 @@ test("a Grype format tag alone cannot turn unrelated records into grouped matche
   );
 });
 
-test.each(["dist/x:one.jar", "dist!/app.jar"])(
+test.each([
+  ["dist/x:one.jar", "/checkout/dist/x:one.jar"],
+  ["dist!/app.jar", "C:\\checkout\\dist!\\app.jar"],
+] as const)(
   "Syft separators in the outer filename %s stay literal",
-  (path) => {
+  (path, resolved) => {
     const jar = (location: object) =>
       project({ type: "java-archive", locations: [location] });
     const plain = jar({ path });
@@ -136,13 +181,16 @@ test.each(["dist/x:one.jar", "dist!/app.jar"])(
     const literal = jar({ path, accessPath, fullPath: path });
     expect(literal.source_finding_id).toBe(plain.source_finding_id);
     expect(literal.evidence.locations).toEqual([{ path, line: null }]);
-    const member = jar({
-      path,
+    const nested = {
       accessPath: accessPath + "!/lib/a.jar",
       fullPath: path + "!/lib/a.jar",
-    });
+    };
+    const member = jar({ path, ...nested });
     expect(member.source_finding_id).not.toBe(plain.source_finding_id);
     expect(member.evidence.locations).toEqual(plain.evidence.locations);
+    const absolute = jar({ path: resolved, ...nested });
+    expect(absolute.source_finding_id).toBe(member.source_finding_id);
+    expect(absolute.evidence.locations).toEqual(member.evidence.locations);
   },
 );
 

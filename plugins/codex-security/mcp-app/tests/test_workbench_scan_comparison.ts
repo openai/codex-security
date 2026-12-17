@@ -388,7 +388,7 @@ test(
     await rejectCompare({ ...pair, afterScanId: third }, /Only sealed scans/);
     await plan({ force: true });
 
-    // Matching retains the original microsecond order for previous links.
+    // The earlier scan can have a larger ID even within one microsecond.
     const [a, b] = [first, second].sort();
     const setStart = db.prepare("UPDATE scans SET started_at=? WHERE id=?");
     setStart.run("2026-06-01T00:00:00.000000002Z", a);

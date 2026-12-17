@@ -576,7 +576,10 @@ export function openScanReadRoot(
     restorationIds() {
       const { dev, ino } = verify();
       // Node's bigint stats can represent unsigned inode numbers as negative.
-      return [dev, ino].map((id) => String(BigInt.asUintN(64, id)));
+      return [
+        String(BigInt.asUintN(64, dev)),
+        String(BigInt.asUintN(64, ino)),
+      ] as const;
     },
     // Both methods take validated portable relative paths.
     readOptionalDirectory(relativePath: string) {
@@ -945,7 +948,7 @@ export function scanRestorationIdentity(path: string) {
   if (!path.isWellFormed() || resolve(path) !== path) return null;
   const root = openScanReadRoot(path, true);
   try {
-    return [path, ...root.restorationIds()];
+    return [path, ...root.restorationIds()] as const;
   } finally {
     root.close();
   }

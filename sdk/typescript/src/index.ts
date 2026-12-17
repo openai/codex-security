@@ -317,6 +317,7 @@ export type {
 export { ScanResult } from "./result.js";
 export type {
   RepositoryFinding,
+  ScanResultJSON,
   ScanResultOptions,
   TurnResultMetadata,
 } from "./result.js";
