@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { build } from "esbuild";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { mkdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { listRepositoryFindings } from "../src/api.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { seedAliasFindings } from "./support/workbench-command.js";
@@ -54,7 +54,10 @@ test("a severity edit between workbench calls cannot displace a finding from the
     ...ids,
     changed,
   ]);
-  const refreshed = await listRepositoryFindings(read, target);
+  // Streaming reads must apply the same repository filters as single pages.
+  const refreshed = await listRepositoryFindings(read, {
+    repository: relative(process.cwd(), repository),
+  });
   expect(refreshed?.map((row) => row["findingId"])).toEqual([
     changed,
     "canonical",

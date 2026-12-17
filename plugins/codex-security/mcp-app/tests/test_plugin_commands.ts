@@ -45,14 +45,14 @@ test("the finalizer and validator complete the legacy example", async (t) => {
 });
 
 const workspaceId = "00000000-0000-4000-8000-000000000001";
-// Exercise the abbreviated flag as well as the full --user-context-stdin.
 const workspace = { workspaceId, userContextS: true };
 const invalid = Buffer.from([0xff]);
 
 for (const [extra, code, stderr] of [
-  [[], 1, /utf-?8|UnicodeDecodeError/i],
-  [["--user-context="], 2, /not allowed with argument|Choose at most one/],
-  [["--unknown"], 2, /unrecognized arguments|Unknown or ambiguous option/],
+  [[], 1, /utf-?8/i],
+  [["--user-context="], 2, /not allowed with argument/],
+  [["--unknown"], 2, /unrecognized arguments/],
+  [["--user-con"], 2, /unrecognized arguments: --user-con/],
   [["--help"], 0],
 ] as const) {
   test(`create-workspace handles invalid stdin before opening state (${extra[0] ?? "stdin alone"})`, async (t) => {
@@ -73,8 +73,7 @@ for (const [name, field, mode] of [
   test(`${name} preserves stdin line endings and Unicode`, async (t) => {
     const { request, command } = await createWorkbenchFixture(t);
     const context = "first\r\nsecond\rcafé";
-    const stdin = { userContextS: true, userContextStdin: true };
-    const fields = { ...request, mode, ...stdin };
+    const fields = { ...request, mode, userContextStdin: true };
     const result = await command(name, fields, context);
     assert.equal(result[field].userContext, context);
   });
@@ -99,10 +98,14 @@ test("workspace context survives create, save and scan update", async (t) => {
 test("invalid stdin cannot change a joined deep scan", async (t) => {
   const { request, command, openDatabase } = await createWorkbenchFixture(t);
   await command("begin-deep-scan", { ...request, model: "original-model" });
-  const changed = { ...request, model: "changed-model", userContextS: true };
+  const changed = {
+    ...request,
+    model: "changed-model",
+    userContextStdin: true,
+  };
   await assert.rejects(command("begin-deep-scan", changed, invalid), {
     code: 1,
-    stderr: /utf-?8|UnicodeDecodeError/i,
+    stderr: /utf-?8/i,
   });
   const scans = openDatabase().prepare("SELECT model FROM scans").all();
   assert.equal(scans.length, 1);

@@ -3,7 +3,6 @@ import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { dataVersion, transaction } from "./transaction";
 import { parseJson } from "../helpers/json";
-import { SealedContractError } from "../contract-values";
 import { isRecord } from "../record";
 import { prepareScanFinalization } from "../scan-finalization";
 import { manifestIsSealed } from "../sealed-contract";
@@ -91,23 +90,6 @@ async function resumePublication(scan: CompletionScan) {
   )
     return;
   return { sealedProducerVersion: prepared.manifest.scan.producer.version };
-}
-
-// Preserve existing sealed-scan diagnostics when returning an unavailable reason.
-function resumeSealProblem(error: unknown) {
-  if (!(error instanceof SealedContractError))
-    return error instanceof Error
-      ? error.message
-      : "Could not verify the scan manifest.";
-  const { message, rejection } = error;
-  if (rejection?.reason === "artifact_digest_mismatch")
-    return message.replace(/\.$/u, "");
-  if (rejection?.reason === "missing_artifact") return message.split(". ")[0];
-  if (message.startsWith("Coverage receipt is missing from sealed artifacts: "))
-    return message.replace(/^Coverage/u, "coverage");
-  if (message === "manifest.scan.producer: must match the workbench scan")
-    return "manifest.scan.producer: must match the workbench producer";
-  return message;
 }
 
 export async function resumeCliScan(
@@ -217,9 +199,8 @@ export async function resumeCliScan(
     try {
       publication = await resumePublication(scan);
     } catch (error) {
-      return unavailable(
-        "Cannot resume sealed scan: " + resumeSealProblem(error),
-      );
+      const detail = error instanceof Error ? error.message : String(error);
+      return unavailable("Cannot resume sealed scan: " + detail);
     } finally {
       checkSavedScan();
     }

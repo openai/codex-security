@@ -213,7 +213,8 @@ export function captureParent(
     contractJson(read("scan-manifest.json") ?? null) !== contractJson(manifest)
   )
     return;
-  const findings = read("findings.json")?.findings;
+  const document = read("findings.json");
+  const findings = document?.findings;
   if (!Array.isArray(findings)) return;
   const scope = isRecord(body.scope) ? body.scope : {};
   const coverage: Document | undefined = legacy
@@ -224,6 +225,16 @@ export function captureParent(
         scope: { includePaths: [], excludePaths: [], ...scope },
       } as unknown as ScanManifest["scan"]);
   if (!coverage) return;
+  if (
+    scan.mode === "diff" &&
+    scan.status === "failed" &&
+    [
+      body.id,
+      document?.scanId,
+      legacy ? coverage.scanId : asRecord(body.reviewState)?.scanId,
+    ].some((id) => id !== undefined && id !== scan.id)
+  )
+    return;
   // A fresh SDK import has exactly one possible receipt: its retained
   // source. Bind the bytes to the content-addressed registration before
   // admitting that receipt. All competing worker evidence still needs replay.
@@ -248,7 +259,10 @@ export function captureParent(
     inputs.set(importSource, retained);
   }
   // A deadline can retain a reducer that has already passed the full contract checks.
-  if (!validatedReduction && !simpleParent(findings, coverage, importSource))
+  if (
+    !validatedReduction &&
+    !simpleParent(scan, findings, coverage, importSource)
+  )
     return;
   const scanId = String(scan.id),
     observedAtNs = String(modified);
@@ -392,6 +406,7 @@ export function parentReview(coverage: Document) {
 }
 
 export function simpleParent(
+  scan: CompletionScan,
   findings: unknown[],
   coverage: Document,
   importSource?: string,
@@ -410,6 +425,14 @@ export function simpleParent(
         Object.keys(finding.provenance).some((key) => key !== "source"))
     )
       return false;
+    // Stopped diffs validate and scope each row before reconciling authored
+    // identities. Replaying the whole draft here can reject valid siblings.
+    if (
+      scan.status === "failed" &&
+      scan.mode === "diff" &&
+      isRecord(finding.identity)
+    )
+      continue;
     const key = contractJson([
       finding.ruleId ?? null,
       finding.identity ?? finding,

@@ -1,12 +1,13 @@
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import * as z from "zod/v4";
 import { portableRelativePath } from "../contract-values";
+import { normalizePath, resolvedPathText } from "../helpers/helper-files";
 import { parseJson } from "../helpers/json";
 import { decodeUtf8 } from "../helpers/utf8";
 import { openArtifactRoot } from "../scan-read-root";
 import { isScanStart, commands, payloadKey } from "./cli-options";
-import { canonicalScanRoot, statePath } from "./state-path";
+import { absolutePath, canonicalScanRoot, statePath } from "./state-path";
 import { dispatchWorkbench, pollProgress } from "./commands";
 import { listGlobalFindings } from "./finding-index";
 import { databaseInfo, workbenchDatabasePath } from "./database";
@@ -172,16 +173,6 @@ export async function workbenchCli(
     return;
   }
   const payload = fields(command, args);
-  if (
-    command === "list-global-findings" &&
-    request.streamFindingPages &&
-    emitPage
-  )
-    return listGlobalFindings(
-      workbenchDatabasePath(stateDirectory),
-      { ...payload, identifiers: request.findingIdentifiers },
-      emitPage,
-    );
   const base64 = () =>
     request.inputBase64 ??
     (stdin ? stdin() : Buffer.from(request.input ?? "")).toString("base64");
@@ -191,6 +182,20 @@ export async function workbenchCli(
       stdin ? stdin() : Buffer.from(request.inputBase64 ?? "", "base64"),
     );
   if (command === "database-info") return databaseInfo(stateDirectory);
+  if (command === "list-scans" && payload.scanRoot)
+    payload.scanRoot = absolutePath(payload.scanRoot as string);
+  if (payload.repository && command.startsWith("list-")) {
+    // Keep recorded checkout aliases. Matching additionally requires a path
+    // without parent segments, which must be resolved through any links first.
+    const repository = normalizePath(
+      absolutePath(payload.repository as string),
+    );
+    payload.repository =
+      command === "list-unmatched-scan-pairs" &&
+      resolve(repository) !== repository
+        ? resolvedPathText(repository, false)
+        : repository;
+  }
   if (command === "finding-workflow" || command === "finding-issues") {
     const data = parseJson(input());
     const action = (data as { action?: string })?.action;
@@ -270,6 +275,16 @@ export async function workbenchCli(
       workbenchDatabasePath(stateDirectory),
       payload.scanId as string,
       true,
+    );
+  if (
+    command === "list-global-findings" &&
+    request.streamFindingPages &&
+    emitPage
+  )
+    return listGlobalFindings(
+      workbenchDatabasePath(stateDirectory),
+      { ...payload, identifiers: request.findingIdentifiers },
+      emitPage,
     );
   return dispatchWorkbench(command, stateDirectory, payload);
 }

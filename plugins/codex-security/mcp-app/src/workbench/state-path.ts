@@ -4,7 +4,7 @@ import { expandHome } from "../helpers/resolve-security-md";
 
 // MCP runs the workbench in the plugin directory. Preserve the original
 // components until symlinks have been followed, including before "..".
-function absolutePath(path: string, base: string) {
+export function absolutePath(path: string, base = process.cwd()) {
   const expanded = expandHome(path, process.env.HOME);
   return isAbsolute(expanded) ? expanded : base + sep + expanded;
 }
