@@ -295,10 +295,14 @@ test("SARIF levels do not fabricate security severity and malformed siblings rem
   ]);
 });
 
-test("a saved advisory must match its GHSA ID before Unicode case folding", () => {
+test("malformed repository and GHSA aliases exclude only the affected rows", () => {
   const row = importedAdvisory();
   row.advisory.ghsa_id = "GHſA-2345-6789-cfgh";
-  expect(advisories([row]).excluded[0]?.reason).toContain("matching GHSA IDs");
+  const alias = { ...importedAdvisory(), repository: "example/Kit" };
+  const result = advisories([alias, row, importedAdvisory()]);
+  expect(result.findings).toHaveLength(1);
+  expect(result.excluded[0]?.reason).toContain("OWNER/REPO");
+  expect(result.excluded[1]?.reason).toContain("matching GHSA IDs");
 });
 
 test("repository and global disclosures for the same GHSA keep separate provenance", () => {

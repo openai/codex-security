@@ -180,7 +180,7 @@ test("selection rejects duplicate alert numbers and multiple repositories across
     );
 });
 
-test.each(["github.com", "tenant.ghe.com", "git.example.test:443"])(
+test.each(["github.com", "tenant.ghe.com", "git.éxample.test:443"])(
   "identifies %s alerts from native or retained REST links",
   (host) => {
     const alert = githubDependabotAlert(17, "Example/Project", host);
@@ -209,6 +209,11 @@ test("checks partial metadata against the projected URL and structured ID", () =
   const repository = "https://git.example.test:443/example/kit";
   const id = "git.example.test:443/example/kit/dependabot/17";
   expect(retainedRepository(undefined, id, raw.html_url)).toBe(repository);
+  expect(retainedRepository(raw, "opaque", raw.url + "/docs")).toBe(repository);
+  const invalid = githubDependabotAlert(17, "example/Kit", host);
+  expect(() => retainedRepository(invalid)).toThrow("OWNER/REPO");
+  for (const url of [invalid.html_url, invalid.url])
+    expect(() => retainedRepository(raw, "opaque", url)).toThrow("OWNER/REPO");
   for (const wrong of [
     id.replace(":443", ""),
     id.replace("kit", "other"),

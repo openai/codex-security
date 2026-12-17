@@ -39,23 +39,25 @@ function webIdentity(url: string) {
     /^(https?):\/\/([^/?#@\\\s]+)\/([^/?#]+\/[^/?#]+)\/security\/dependabot\/([1-9]\d*)$/iu.exec(
       url,
     );
-  if (!match || !githubRepositoryParts(match[3]!)) return null;
+  if (!match) return null;
   const parsed = URL.parse(url);
-  if (
-    !parsed ||
-    (parsed.protocol === "http:" && isGitHubCloudHost(parsed.hostname))
-  )
-    return null;
+  if (!parsed) return null;
+  const cloud = isGitHubCloudHost(parsed.hostname);
+  if (cloud && parsed.protocol === "http:") return null;
+  // An invalid repository on an alert route is still a source claim.
+  if (!githubRepositoryParts(match[3]!))
+    throw new CodexSecurityError(
+      "Dependabot url and html_url must identify a valid OWNER/REPO.",
+    );
   const host = match[2]!.toLowerCase();
   const repository = match[3]!.toLowerCase();
   const origin = `${parsed.protocol}//${host}`;
   const number = match[4]!;
-  const apiBase = isGitHubCloudHost(parsed.hostname)
-    ? `https://api.${host}`
-    : `${origin}/api/v3`;
+  const apiBase = cloud ? `https://api.${host}` : `${origin}/api/v3`;
   const repositoryUrl = `${origin}/${repository}`;
   const apiRepo = `${apiBase}/repos/${repository}`;
   return {
+    url,
     repository,
     repositoryUrl,
     apiRepo,
@@ -141,11 +143,7 @@ function identity(alert: Record<string, unknown>) {
     );
   requiredText(alert["url"], "Dependabot API url");
   checkNativeClaims(alert, parsed);
-  return {
-    repositoryUrl: parsed.repositoryUrl,
-    sourceId: parsed.sourceId,
-    url,
-  };
+  return parsed;
 }
 
 export function dependabotRepository({
