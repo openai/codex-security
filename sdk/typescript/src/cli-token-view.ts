@@ -1,3 +1,4 @@
+import { encode } from "@toon-format/toon";
 import { Formatter } from "incur";
 import { estimateTokenCount, sliceByTokens } from "tokenx";
 import { asRecord } from "./record.js";
@@ -12,10 +13,9 @@ export function escapeReportOutput(
 ): string {
   if (format === "md") return escapeTerminalText(output, true);
   if (format === "toon") {
-    // Incur writes a selected string verbatim, including any quotes,
-    // delimiters and trailing newlines. Only quote the complete value.
+    // Incur bypasses the TOON encoder for scalar strings.
     if (typeof value === "string") {
-      if (!value.includes("\n") && !controls.test(value)) return value;
+      if (!value.includes("\n") && !controls.test(value)) return encode(value);
       return '"' + escapeTerminalText(value.replace(/["\\]/gu, "\\$&")) + '"';
     }
     if (!controls.test(output)) return output;

@@ -13,6 +13,7 @@ import { join, resolve } from "node:path";
 import { Writable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
+import { decode } from "@toon-format/toon";
 import { parse as parseToml } from "smol-toml";
 import { estimateTokenCount, sliceByTokens } from "tokenx";
 import { parse as parseYaml } from "yaml";
@@ -1470,7 +1471,7 @@ process.stdout.write(JSON.stringify({
     expect(cli.stderr.text()).toContain("Synthetic cleanup failure");
   });
 
-  const reports = ["one\u001btwo\u009fthree\n", "first\nsecond: value\n"];
+  const reports = ["a\u001bb\u009f\n", "a\nb: c", "ok\n", "false", "a: b"];
   test.each(reports)("preserves filtered TOON text %j", async (report) => {
     const cli = createCliTest(main);
     expect(
@@ -1485,7 +1486,7 @@ process.stdout.write(JSON.stringify({
       ),
     ).toBe(0);
     expect(cli.stdout.text()).not.toMatch(/[\u001b\u009f]/u);
-    expect(JSON.parse(cli.stdout.text())).toBe(report);
+    expect(decode(cli.stdout.text())).toBe(report);
   });
 
   test("counts and pages the escaped TOON validation report", async () => {

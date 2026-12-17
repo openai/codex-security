@@ -32,6 +32,9 @@ importers:
       '@openai/codex-sdk':
         specifier: 0.178.0
         version: 0.178.0
+      '@toon-format/toon':
+        specifier: 2.3.1
+        version: 2.3.1
       add-mcp:
         specifier: 2.6.1
         version: 2.6.1
