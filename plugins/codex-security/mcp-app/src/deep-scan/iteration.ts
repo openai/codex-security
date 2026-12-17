@@ -345,7 +345,7 @@ const repairGroupSchema = z.strictObject({
   sources: z.array(z.string()),
   representative: findingSchema.optional(),
 });
-const repairGroupsSchema = z.array(repairGroupSchema).min(1);
+const repairGroupsSchema = z.array(repairGroupSchema);
 type RepairGroup = z.infer<typeof repairGroupSchema>;
 
 function sourceIds(finding: Finding) {
@@ -381,18 +381,24 @@ function withoutSourceHistory(finding: Finding): Finding {
   return { ...finding, provenance };
 }
 
-function restoreLocations(
-  finding: Finding,
-  members: NonNullable<Finding["provenance"]["sourceFindings"]>,
+function restoreRepresentative(
+  [first, ...rest]: NonNullable<Finding["provenance"]["sourceFindings"]>,
+  representative?: Finding,
 ) {
-  for (const member of members.slice(1)) {
+  // A saved representative has already passed repairGroupSchema. Keep its
+  // original citations separate from the merged locations.
+  const finding = representative
+    ? structuredClone(representative)
+    : findingSchema.safeParse(first?.finding).data;
+  if (!finding) return;
+  for (const member of rest) {
     const locations = findingSchema.shape.locations.safeParse(
       member.finding.locations,
     ).data;
-    if (!locations) return false;
+    if (!locations) return;
     addLocations(finding, { locations });
   }
-  return true;
+  return finding;
 }
 
 // The previous reducer could synthesize an accepted finding. Most modern
@@ -401,11 +407,8 @@ function savedRepresentative(finding: Finding) {
   const members = finding.provenance.sourceFindings;
   if (!members?.length) return;
   const accepted = withoutSourceHistory(finding);
-  const primary = findingSchema.safeParse(members[0]!.finding).data;
-  if (!primary) return accepted;
-  if (!restoreLocations(primary, members)) return accepted;
-
-  if (!isDeepStrictEqual(withoutSourceHistory(primary), accepted))
+  const primary = restoreRepresentative(members);
+  if (!primary || !isDeepStrictEqual(withoutSourceHistory(primary), accepted))
     return accepted;
 }
 
@@ -432,14 +435,13 @@ function restoreRepairGroups(findings: Finding[]): RestoredGroup[] {
     const parts = repairGroupsSchema.safeParse(
       visible.provenance.deepScanRepairGroups,
     ).data;
-    if (!parts || parts[0]!.order <= previousTarget) return visibleGroups();
-    const target = parts[0]!.order;
+    if (!parts?.[0] || parts[0].order <= previousTarget) return visibleGroups();
+    const { order: target, sources, representative } = parts[0];
     previousTarget = target;
     if (parts.length === 1) {
       // Singletons already carry the visible report, even if a legacy source
       // has only a title or a reference with no archived finding.
       const ids = sourceIds(visible);
-      const sources = parts[0]!.sources;
       if (
         groups.has(target) ||
         ids.length !== sources.length ||
@@ -450,7 +452,7 @@ function restoreRepairGroups(findings: Finding[]): RestoredGroup[] {
       groups.set(target, {
         finding: visible,
         target,
-        representative: parts[0]!.representative,
+        representative,
       });
       continue;
     }
@@ -467,14 +469,11 @@ function restoreRepairGroups(findings: Finding[]): RestoredGroup[] {
         originals.delete(id);
         members.push(source);
       }
-      const finding = findingSchema.safeParse(
-        representative ?? members[0]!.finding,
-      ).data;
+      const finding = restoreRepresentative(members, representative);
       if (!finding) return visibleGroups();
       delete finding.provenance.deepScanRepairGroups;
       finding.provenance.sourceFindingIds = sources;
       finding.provenance.sourceFindings = members;
-      if (!restoreLocations(finding, members)) return visibleGroups();
 
       groups.set(order, { finding, target, representative });
     }

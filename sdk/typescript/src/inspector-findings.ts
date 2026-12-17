@@ -13,7 +13,7 @@ import {
 } from "./external-import-contract.js";
 import { isGitHubCloudHost } from "./git-remote.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
-import type { Provider } from "./external-import-models.js";
+import type { Locations, Provider } from "./external-import-models.js";
 import { isRecord } from "./record.js";
 import {
   locationLine,
@@ -556,9 +556,7 @@ function evidence(
       fixed_versions: fixed && fixed !== "NotAvailable" ? [fixed] : [],
     };
   });
-  const locations: { path: string; line: number | null }[] = [...paths].map(
-    (path) => ({ path, line: null }),
-  );
+  const locations: Locations = [...paths].map((path) => ({ path, line: null }));
   let endLine: number | null = null;
   if (code) {
     const { fileName, filePath, startLine, endLine: end } = code.filePath;
@@ -566,10 +564,7 @@ function evidence(
     if (path && posix.basename(path) === fileName) {
       const line = locationLine(startLine);
       locations.push({ path, line });
-      if (line !== null) {
-        const last = locationLine(end);
-        if (last !== null && last >= line) endLine = last;
-      }
+      endLine = locationLine(end, line);
     }
   }
   const advisoryIds = pkg ? [pkg.vulnerabilityId] : [];

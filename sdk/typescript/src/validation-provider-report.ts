@@ -1,3 +1,4 @@
+import { canonicalJson } from "./record.js";
 import type { validationHistory } from "./saved-validation-assessments.js";
 import { formatSecurityPolicyText as escapeTerminalText } from "./security-policy.js";
 import type {
@@ -102,7 +103,7 @@ export function validationSummary(
         // Exclude only submission identity. In particular, evidence IDs,
         // freshness, severity, reasons, and status must all agree.
         const { itemId, findingId, findingArn, submittedAt, ...issue } = record;
-        return JSON.stringify(issue);
+        return canonicalJson(issue);
       }
       return index;
     },

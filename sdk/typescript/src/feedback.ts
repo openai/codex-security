@@ -9,7 +9,6 @@ import { isConfigTable } from "./config.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   codexSecurityCredentialHome,
-  appServerRequests,
   executablePathForSpawn,
   openCodexStdio,
   resolveCodexCommand,
@@ -99,11 +98,10 @@ export async function sendFeedback(
         signal: options.signal,
       },
     );
-    const { lines, send, close, errors } = openCodexStdio(
+    const { lines, send, sendRequest, close, errors } = openCodexStdio(
       child,
       options.signal,
     );
-    const sendRequest = appServerRequests(send);
     let pendingId = 1;
     let uploaded = false;
     try {
