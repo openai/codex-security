@@ -8,6 +8,7 @@ import type {
 } from "./external-findings.js";
 import { validateExternalEvidence } from "./external-import-contract.js";
 import {
+  locationLine,
   normalizeScannerFindings,
   array,
   readScannerJson,
@@ -37,12 +38,6 @@ interface Entry {
 
 function joined(...values: (string | null)[]): string | null {
   return values.filter((value) => value !== null).join("\n\n") || null;
-}
-
-function positive(value: unknown): number | null {
-  return typeof value === "number" && Number.isSafeInteger(value) && value > 0
-    ? value
-    : null;
 }
 
 // A git:: scan path without its ?ref= query. When the scanned URL has a user
@@ -85,7 +80,7 @@ function detectionPath(detection: NativeRecord, scan: string | undefined) {
 // is inside the module. FCS states the call line only in module_remediation.
 // FCS writes the file, module source and calling file in one form, so compare them as written.
 function detectionLine(detection: NativeRecord): number | null {
-  const line = positive(detection["line"]);
+  const line = locationLine(detection["line"]);
   const file = text(detection["file"]);
   const source = text(detection["module_source"]);
   if (
@@ -103,7 +98,7 @@ function detectionLine(detection: NativeRecord): number | null {
     start === -1
       ? null
       : /^\d+\b/u.exec(remediation.slice(start + marker.length));
-  return call ? positive(Number(call[0])) : null;
+  return call ? locationLine(Number(call[0])) : null;
 }
 
 /** Check repository claims, and that each finding's file is the scanned version in the selected checkout. */
@@ -285,7 +280,7 @@ export async function readCrowdStrikeFindings(
       stableId("crowdstrike", [
         requiredText(rule["rule_uuid"], "CrowdStrike rule_uuid"),
         detectionPath(detection, scan),
-        positive(detection["line"]),
+        locationLine(detection["line"]),
         detection["resource_type"] ?? null,
         detection["resource_name"] ?? null,
         detection["reason"] ?? null,

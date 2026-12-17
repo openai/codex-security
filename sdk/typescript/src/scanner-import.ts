@@ -282,6 +282,12 @@ export function strings(value: unknown): string[] {
     : [];
 }
 
+/** A scanner may omit a line. An end line also needs a valid start. */
+export function locationLine(value: unknown, start: number | null = 1) {
+  if (typeof value !== "number" || !Number.isSafeInteger(value)) return null;
+  return start !== null && value >= start ? value : null;
+}
+
 /** Paths that cannot be attributed to a repository stay in original evidence. */
 export function relativePath(value: unknown): string | null {
   const path = text(value)?.replaceAll("\\", "/");
