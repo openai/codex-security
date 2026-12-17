@@ -105,9 +105,14 @@ async function findingIssues(
       })),
     }),
   );
+  const destination = result["destination"];
   const receipts = publicationRecordsSchema.safeParse(result["receipts"]);
   if (
-    !matchesPublication(result, publication) ||
+    result["scanId"] !== publication.scanId ||
+    !isRecord(destination) ||
+    destination["type"] !== publication.destination.type ||
+    destination["teamId"] !== publication.destination.teamId ||
+    destination["projectId"] !== publication.destination.projectId ||
     result["findingCount"] !== publication.issues.length ||
     !receipts.success ||
     (issues && receipts.data.length !== issues.length)
@@ -133,8 +138,9 @@ async function findingIssues(
     if (receipt.occurrenceId !== item.occurrenceId)
       throw invalidPublicationRecords();
     if (issues) {
-      const expected = issues[index]!;
+      const expected = issues[index];
       if (
+        !expected ||
         item.receipt ||
         receipt.findingId !== expected.findingId ||
         receipt.occurrenceId !== expected.occurrenceId ||
@@ -153,8 +159,12 @@ async function findingIssues(
   return ordered;
 }
 
-function publishedIssue(issue: StoredIssue): PublishedScanIssue {
-  const { issueIdentifier, url } = issue;
+function publishedIssue({
+  findingId,
+  occurrenceId,
+  issueIdentifier,
+  url,
+}: StoredIssue): PublishedScanIssue {
   if (
     !isLinearIssueIdentifier(issueIdentifier) ||
     (url !== undefined &&
@@ -162,25 +172,11 @@ function publishedIssue(issue: StoredIssue): PublishedScanIssue {
   )
     throw invalidPublicationRecords();
   return {
-    findingId: issue.findingId,
-    occurrenceId: issue.occurrenceId,
-    issueIdentifier: issue.issueIdentifier,
-    ...(issue.url === undefined ? {} : { url: issue.url }),
+    findingId,
+    occurrenceId,
+    issueIdentifier,
+    ...(url === undefined ? {} : { url }),
   };
-}
-
-function matchesPublication(
-  result: Record<string, unknown>,
-  publication: PreparedScanPublication,
-): boolean {
-  const destination = result["destination"];
-  return (
-    result["scanId"] === publication.scanId &&
-    isRecord(destination) &&
-    destination["type"] === publication.destination.type &&
-    destination["teamId"] === publication.destination.teamId &&
-    destination["projectId"] === publication.destination.projectId
-  );
 }
 
 const publicationRecordsSchema = z

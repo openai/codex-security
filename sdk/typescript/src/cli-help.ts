@@ -16,7 +16,7 @@ function groupNames(group: Group) {
 const COMMAND_GROUPS = {
   "Scan and fix": "scan dependency policy validate patch verify-fix",
   "Review results": "scans findings classify-severity dedupe suggest-owners",
-  "Import and share": "import publish export",
+  "Import and share": "import publish export hackerone",
   Automate: "bulk-scan scan-components install-hook",
   "Configure and troubleshoot": "login logout init info feedback update",
 };

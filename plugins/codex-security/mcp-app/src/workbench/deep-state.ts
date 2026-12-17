@@ -272,6 +272,8 @@ export async function deepScanCommand(
           lease,
           state,
         );
+        if (extra.coordinatorDisposition !== "observing")
+          extra.workbenchDatabasePath = workbenchDatabasePath(stateDirectory);
       } else if ("terminalReason" in request)
         plan = finishDeepScan(db, scan.scanDir, request, state, requireRunning);
       else if ("message" in request)

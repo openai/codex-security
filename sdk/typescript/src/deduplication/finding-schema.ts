@@ -35,6 +35,7 @@ export type ImportedFinding = Pick<
 let schema: FindingSchema | undefined;
 let importedValidator: ValidateFunction<ImportedFinding> | undefined;
 let validator: ValidateFunction<Finding> | undefined;
+let serviceValidator: ValidateFunction<Finding> | undefined;
 
 export function findingSchema(): FindingSchema {
   if (schema) return schema;
@@ -51,6 +52,21 @@ export function findingSchema(): FindingSchema {
     ...document.properties.findings.items,
     $defs: document.$defs,
   });
+}
+
+/** Findings services may assign opaque IDs, including URL-encoded path segments. */
+export function isServiceFinding(value: unknown): value is Finding {
+  if (!serviceValidator) {
+    const native = findingSchema();
+    serviceValidator = new Ajv2020({ strict: false }).compile<Finding>({
+      ...native,
+      properties: {
+        ...native.properties,
+        findingId: { type: "string", minLength: 1 },
+      },
+    });
+  }
+  return serviceValidator(value);
 }
 
 export function requireFinding(value: unknown): Finding {

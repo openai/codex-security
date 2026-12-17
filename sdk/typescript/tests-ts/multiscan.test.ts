@@ -1153,6 +1153,12 @@ second,${source.path},${source.revision}
       standard: null,
     });
     await expect(run()).rejects.toThrow("manifest does not match");
+    const unbound = await read();
+    const invalid = JSON.parse(unbound);
+    invalid.knowledgeBaseDigests.standard = 42;
+    await writeFile(manifest, JSON.stringify(invalid));
+    await expect(run(knowledge)).rejects.toThrow("manifest does not match");
+    await writeFile(manifest, unbound);
     expect(scan).not.toHaveBeenCalled();
 
     await writeFile(document, "Architecture");
