@@ -258,7 +258,6 @@ import {
   latestCompletedScanId,
   resolveCompletedScan,
   resolveWorkflowScan,
-  type SavedScan,
   type SavedScanDependencies,
 } from "./saved-scan.js";
 import {
@@ -449,6 +448,7 @@ import {
 import {
   findScanSession,
   readSavedScanLogs,
+  scanLogSource,
   type ScanLogSource,
 } from "./scan-logs.js";
 import { sendFeedback } from "./feedback.js";
@@ -2613,10 +2613,7 @@ async function runCodexSkillProcess(
         requestTermination("SIGTERM");
         await invocationStatus?.catch(() => undefined);
         // The sign-in diagnostic stream is closed; a second diagnostic cannot be delivered.
-        if (
-          output === undefined &&
-          (error as NodeJS.ErrnoException)?.code === "EPIPE"
-        )
+        if (output === undefined && asRecord(error)?.["code"] === "EPIPE")
           return 1;
         throw error;
       } finally {
@@ -3036,75 +3033,56 @@ export async function main(
       ),
     );
   }
-  const history = async (
-    args: readonly string[] | (() => Promise<JsonObject>),
-    select: (value: JsonObject) => JsonObject | Promise<JsonObject> = (value) =>
-      value,
-    protectedRoots?: readonly string[],
-  ): Promise<JsonObject> => {
+  const history = async <T>(read: () => Promise<T>): Promise<T> => {
     try {
-      return await select(
-        await (typeof args === "function"
-          ? args()
-          : dependencies.runWorkbench(args, undefined, undefined, {
-              protectedRoots,
-            })),
-      );
+      return await read();
     } catch (error) {
       failCommand(error);
     }
   };
-  const latestScans = async (
-    count = 1,
-    status: "complete" | "any" = "complete",
-    options: {
-      protectedRoots?: readonly string[];
-      preferWorktree?: boolean;
-    } = {},
-  ): Promise<SavedScan[] | undefined> => {
-    const result = await history(
+  const recentScans = async (
+    { status = "complete", preferWorktree, protectedRoots }: HistoryQuery,
+    limit = 1,
+  ) => {
+    const { scans } = await dependencies.runWorkbench(
       workbenchArgs("list-scans", {
         repository: dependencies.currentDirectory(),
-        preferWorktree: options.preferWorktree,
+        preferWorktree,
         status: status === "complete" ? "complete" : undefined,
         sort: status === "any" ? "started_desc" : undefined,
-        limit: String(count),
+        limit,
       }),
-      (value) => {
-        if ((value["scans"] as SavedScan[]).length < count) {
-          const kind = status === "complete" ? "completed" : "saved";
-          throw new CodexSecurityError(
-            count === 1
-              ? `No ${kind} scans found for the current repository.`
-              : `At least ${count} ${kind} scans are required for the current repository.`,
-          );
-        }
-        return value;
-      },
-      options.protectedRoots,
+      undefined,
+      undefined,
+      { protectedRoots },
     );
-    return result?.["scans"] as SavedScan[] | undefined;
+    return scanList.parse(scans);
   };
-  type WorktreeScan = SavedScan & {
-    targetPath: string;
-    inCurrentWorktree: boolean;
+  const latestScan = async (options: HistoryQuery = {}) => {
+    const [latest] = await recentScans(options);
+    if (!latest) {
+      const kind = options.status === "any" ? "saved" : "completed";
+      throw new CodexSecurityError(
+        `No ${kind} scans found for the current repository.`,
+      );
+    }
+    return latest;
   };
-  const preferredScan = async (repository: string, status?: "complete") => {
-    const result = await dependencies.runWorkbench(
-      workbenchArgs("list-scans", {
-        repository,
-        preferWorktree: true,
-        status,
-        limit: 1,
-      }),
+  const getHistoryScan = async (
+    scanId: string,
+    includeCoverageDetails = false,
+  ) => {
+    const { scan, recipe, parentScanId } = await dependencies.runWorkbench(
+      workbenchArgs("get-scan", { scanId, includeCoverageDetails }),
     );
-    return (result["scans"] as WorktreeScan[])[0];
+    return { scan: scanLogSource.parse(scan), recipe, parentScanId };
   };
   const historySelectionHint =
     "Without an ID, show selects the latest completed scan and logs selects the most recently started scan of any status. Pass the same ID to inspect one run.";
   const resolveHistoryId = async (id: string, status: "complete" | "any") =>
     id === "latest"
-      ? (await latestScans(1, status, { preferWorktree: true }))?.[0]?.scanId
+      ? (await history(() => latestScan({ status, preferWorktree: true })))
+          .scanId
       : id;
   const runMatching = async (
     operation: (options: ScanComparisonOptions) => Promise<JsonObject>,
@@ -3192,7 +3170,7 @@ export async function main(
     }, selection);
   const useInteractiveHistory = (format: string) =>
     useDefaultOutput(format) && output.isTTY === true;
-  const presentHistory = <T extends JsonObject | undefined>(
+  const presentHistory = <T extends Record<string, unknown>>(
     result: T,
     command: HistoryCommand,
     format: string,
@@ -3203,7 +3181,7 @@ export async function main(
       missingRepositoryHistory?: boolean;
     } = {},
   ): T => {
-    if (result === undefined || !useInteractiveHistory(format)) {
+    if (!useInteractiveHistory(format)) {
       return result;
     }
     renderedOutput = renderScanHistory(result, command, {
@@ -3272,16 +3250,18 @@ export async function main(
     }),
     output: z.record(z.string(), z.unknown()).optional(),
     async run({ args, options }) {
-      return await history([
-        "set-finding-triage",
-        "--occurrence-id",
-        args.occurrenceId,
-        "--status",
-        "closed",
-        "--close-reason",
-        "false_positive",
-        `--note=${options.reason}`,
-      ]);
+      return await history(() =>
+        dependencies.runWorkbench([
+          "set-finding-triage",
+          "--occurrence-id",
+          args.occurrenceId,
+          "--status",
+          "closed",
+          "--close-reason",
+          "false_positive",
+          `--note=${options.reason}`,
+        ]),
+      );
     },
   });
   findingFeedback.command("list", {
@@ -3332,7 +3312,7 @@ export async function main(
             }),
           );
           missingRepositoryHistory =
-            (saved["scans"] as SavedScan[]).length === 0;
+            scanList.parse(saved["scans"]).length === 0;
         }
         return presentHistory(
           { repository: requestedRepository, findings },
@@ -3486,11 +3466,13 @@ export async function main(
             ? undefined
             : resolveInputPath(args.repository ?? directory, directory);
         return presentHistory(
-          await history(
-            workbenchArgs("list-scans", {
-              repository,
-              scanRoot,
-            }),
+          await history(() =>
+            dependencies.runWorkbench(
+              workbenchArgs("list-scans", {
+                repository,
+                scanRoot,
+              }),
+            ),
           ),
           "list",
           format,
@@ -3535,20 +3517,18 @@ export async function main(
           }
           throw error;
         }
-        if (scanId === undefined) return;
-        const getScan = ["get-scan", "--scan-id", scanId];
-        if (useInteractiveHistory(format))
-          getScan.push("--include-coverage-details");
         return presentHistory(
-          await history(getScan, async (value) => {
-            const { recipe, parentScanId } = value;
-            const scan = { ...(value["scan"] as JsonObject) };
+          await history(async () => {
+            const { scan, recipe, parentScanId } = await getHistoryScan(
+              scanId,
+              useInteractiveHistory(format),
+            );
             if (fullOutput && scan["findingsTruncated"]) {
               scan["findings"] = await Array.fromAsync(
-                workbenchFindings<JsonObject>(
+                workbenchFindings(
                   workbenchArgs("list-findings", {
-                    scanId: scan["scanId"] as string,
-                    limit: scan["findingCount"] as number,
+                    scanId: scan.scanId,
+                    limit: z.number().optional().parse(scan["findingCount"]),
                   }),
                   dependencies,
                 ),
@@ -3556,7 +3536,7 @@ export async function main(
               scan["findingsTruncated"] = false;
             }
             await showHistoryNavigation(
-              scan as ScanLogSource,
+              scan,
               format,
               requestedId === "latest" ? "latest completed scan" : undefined,
             );
@@ -3590,42 +3570,38 @@ export async function main(
       output: z.record(z.string(), z.unknown()).optional(),
       async run({ args: { scanId: requestedId = "latest" }, format }) {
         const scanId = await resolveHistoryId(requestedId, "any");
-        if (scanId === undefined) return;
-        const result = await history(
-          ["get-scan", "--scan-id", scanId],
-          async (value) => {
-            const scan = value["scan"] as ScanLogSource;
-            await showHistoryNavigation(
-              scan,
-              format,
-              requestedId === "latest"
-                ? "most recently started scan, including failed and active runs"
-                : undefined,
+        const result = await history(async () => {
+          const { scan } = await getHistoryScan(scanId);
+          await showHistoryNavigation(
+            scan,
+            format,
+            requestedId === "latest"
+              ? "most recently started scan, including failed and active runs"
+              : undefined,
+          );
+          const logs = await readSavedScanLogs(
+            scan,
+            [
+              codexSecurityCredentialHome(dependencies.environment),
+              configuredCodexHome(dependencies.environment),
+            ],
+            {
+              allowMissingRoot: Boolean(
+                scan.threadIds?.length || scan.executionThreadIds?.length,
+              ),
+            },
+          );
+          if (logs.sessions.length === 0)
+            throw new CodexSecurityError(
+              `No saved session logs are available for scan ${scanId}.`,
             );
-            const logs = await readSavedScanLogs(
-              scan,
-              [
-                codexSecurityCredentialHome(dependencies.environment),
-                configuredCodexHome(dependencies.environment),
-              ],
-              {
-                allowMissingRoot: Boolean(
-                  scan.threadIds?.length || scan.executionThreadIds?.length,
-                ),
-              },
-            );
-            if (logs.sessions.length === 0)
-              throw new CodexSecurityError(
-                `No saved session logs are available for scan ${scanId}.`,
-              );
-            // Incur owns filtering, envelopes and token controls. Keep those
-            // requests on its formatter; plain JSON needs no aggregate string.
-            if (format === "json" && !frameworkFlags.transformFlag) {
-              streamedLogs = logs;
-            }
-            return logs as unknown as JsonObject;
-          },
-        );
+          // Incur owns filtering, envelopes and token controls. Keep those
+          // requests on its formatter; plain JSON needs no aggregate string.
+          if (format === "json" && !frameworkFlags.transformFlag) {
+            streamedLogs = logs;
+          }
+          return logs;
+        });
         return streamedLogs === undefined ? result : undefined;
       },
     })
@@ -3731,20 +3707,15 @@ export async function main(
             throw new CodexSecurityError(
               "Omit latest to rerun the latest completed scan in this worktree. Use codex-security scans rerun.",
             );
-          let localScan: WorktreeScan | undefined;
+          let localScan: z.infer<typeof worktreeScan> | undefined;
           if (scanId === undefined) {
-            localScan = await preferredScan(
-              dependencies.currentDirectory(),
-              "complete",
+            localScan = worktreeScan.parse(
+              await latestScan({ preferWorktree: true }),
             );
-            if (!localScan)
-              throw new CodexSecurityError(
-                "No completed scans found for the current repository.",
-              );
             scanId = localScan.scanId;
             if (!localScan.inCurrentWorktree)
               throw new CodexSecurityError(
-                `No completed scan in this worktree. Scan ${scanId} used ${localScan.targetPath} (revision ${localScan["targetRevision"] ?? "unknown"}). To rerun there, use codex-security scans rerun ${scanId}.`,
+                `No completed scan in this worktree. Scan ${scanId} used ${localScan.targetPath} (revision ${localScan.targetRevision ?? "unknown"}). To rerun there, use codex-security scans rerun ${scanId}.`,
               );
           }
           const saved = await dependencies.runWorkbench(
@@ -3901,13 +3872,17 @@ export async function main(
         }
         let { beforeId, afterId } = args;
         if (beforeId === undefined) {
-          const scans = await latestScans(2);
-          if (scans === undefined) return;
-          beforeId = scans[1]!.scanId;
-          afterId = scans[0]!.scanId;
-        } else if (afterId === undefined) {
-          afterId = (await latestScans())?.[0]?.scanId;
-          if (afterId === undefined) return;
+          const [latest, previous] = await history(() => recentScans({}, 2));
+          if (!latest || !previous)
+            failCommand(
+              new CodexSecurityError(
+                "At least 2 completed scans are required for the current repository.",
+              ),
+            );
+          beforeId = previous.scanId;
+          afterId = latest.scanId;
+        } else {
+          afterId ??= (await history(latestScan)).scanId;
         }
         return presentHistory(
           await matchScanPair(beforeId, afterId, options),
@@ -7197,11 +7172,14 @@ export async function main(
                     const history = await readHistory(
                       workbenchArgs("list-scans", { scanRoot: scanDir }),
                     );
-                    const scan = (history["scans"] as SavedScan[]).find(
-                      (scan) => resolve(scan.scanDir) === scanDir,
-                    );
+                    const scan = scanList
+                      .parse(history["scans"])
+                      .find(
+                        ({ scanDir: path }) =>
+                          typeof path === "string" && resolve(path) === scanDir,
+                      );
                     if (scan === undefined) return undefined;
-                    const status = (scan["progress"] as JsonObject)["status"];
+                    const status = asRecord(scan["progress"])?.["status"];
                     if (status === "complete") {
                       const contract = await loadContract(scanDir, {
                         pluginRoot:
@@ -7214,9 +7192,7 @@ export async function main(
                         manifest: contract.manifest,
                         review: contract.review,
                         findings: contract.findings,
-                        cost:
-                          (scan["cost"] as unknown as ScanCost | undefined) ??
-                          null,
+                        cost: (scan["cost"] as ScanCost | undefined) ?? null,
                         usage: scan["usage"] as JsonObject | undefined,
                       };
                     }
@@ -7457,12 +7433,8 @@ export async function main(
           } else {
             let scanId = options.scan;
             if (!scanId || scanId === "latest") {
-              const scans = await latestScans(1, "complete", {
-                protectedRoots,
-              });
-              scanId = scans?.[0]?.scanId;
+              scanId = (await latestScan({ protectedRoots })).scanId;
             }
-            if (scanId === undefined) return;
             source = await resolveSavedArtifact(
               scanId,
               options.artifact,
@@ -7614,7 +7586,7 @@ export async function main(
                   "Use --history without --provider or --config. It reads all providers locally.",
                 );
               const { repository, scanId, findings } =
-                await selectSavedFindings(
+                await selectSavedOccurrences(
                   positionals,
                   scan,
                   undefined,
@@ -8728,7 +8700,7 @@ export async function main(
           }
           return { path };
         } catch (error) {
-          const exists = (error as NodeJS.ErrnoException).code === "EEXIST";
+          const exists = asRecord(error)?.["code"] === "EEXIST";
           failCommand(error, 2, exists ? preview : "");
         }
       },
@@ -8755,34 +8727,22 @@ export async function main(
         includedLogs: z.boolean(),
       }),
       async run({ args, options }) {
-        let scanId = args.scanId;
-        if (scanId === undefined) {
-          const value = await history(
-            workbenchArgs("list-scans", {
-              repository: dependencies.currentDirectory(),
-            }),
-          );
-          const scans = value["scans"] as {
-            scanId: string;
-            startedAt: string;
-          }[];
-          let latest: (typeof scans)[number] | undefined;
-          for (const scan of scans) {
-            if (
-              latest === undefined ||
-              compareTimestamps(scan.startedAt, latest.startedAt) > 0
-            ) {
-              latest = scan;
-            }
+        const scan = await history(async () => {
+          let id = args.scanId;
+          if (id === undefined) {
+            const { scans } = await dependencies.runWorkbench(
+              workbenchArgs("list-scans", {
+                repository: dependencies.currentDirectory(),
+              }),
+            );
+            const entries = feedbackScans.parse(scans);
+            if (entries.length)
+              id = entries.reduce((a, b) =>
+                compareTimestamps(a.startedAt, b.startedAt) < 0 ? b : a,
+              ).scanId;
           }
-          scanId = latest?.scanId;
-        }
-        const scan =
-          scanId === undefined
-            ? undefined
-            : ((await history(["get-scan", "--scan-id", scanId]))[
-                "scan"
-              ] as ScanLogSource);
+          return id === undefined ? undefined : (await getHistoryScan(id)).scan;
+        });
         const { signal, removeSignals } = commandSignal(dependencies);
         try {
           return await (dependencies.sendFeedback ?? sendFeedback)({
@@ -10401,16 +10361,43 @@ function resolveRemediationInputs(
   return { savedFindings, linear };
 }
 
-async function* workbenchFindings<T = Finding & { scanId?: string }>(
+const scanRef = scanLogSource.pick({ scanId: true });
+const scanList = z.array(scanRef);
+const worktreeScan = scanRef.extend({
+  targetPath: z.string(),
+  inCurrentWorktree: z.boolean(),
+  targetRevision: z.string().nullish(),
+});
+type HistoryQuery = {
+  status?: "complete" | "any";
+  preferWorktree?: boolean;
+  protectedRoots?: readonly string[];
+};
+const feedbackScans = z.array(scanRef.extend({ startedAt: z.string() }));
+const selectionScan = scanRef.extend({
+  targetPath: z.string(),
+  progress: scanLogSource.shape.progress,
+  sealManifestDigest: z.string().nullish(),
+  findingsTruncated: z.boolean().optional(),
+});
+const savedOccurrences = z.array(
+  z.looseObject({
+    occurrenceId: z.string(),
+    findingId: z.string().optional(),
+    severity: z.object({ level: z.enum(SCAN_SEVERITIES) }).optional(),
+  }),
+);
+
+async function* workbenchFindings(
   arguments_: readonly string[],
   dependencies: CliDependencies,
-): AsyncGenerator<T> {
+) {
   for await (const page of findingPages(
     dependencies.runWorkbench,
     arguments_,
   )) {
     if (!page) throw new CodexSecurityError("Could not read saved findings.");
-    yield* page as T[];
+    yield* page;
   }
 }
 
@@ -10429,13 +10416,13 @@ async function saveAssessments(
     );
 }
 
-async function selectSavedFindings(
+async function selectSavedOccurrences(
   identifiers: readonly string[],
   scanId: string | undefined,
   severity: FailureSeverity | undefined,
   dependencies: CliDependencies,
   purpose?: "validation" | "history",
-): Promise<SelectedFindings> {
+) {
   if (identifiers.some((identifier) => !isFindingIdentifier(identifier))) {
     throw new CodexSecurityError(
       "Saved scan selection accepts only finding identifiers.",
@@ -10450,25 +10437,25 @@ async function selectSavedFindings(
 
   if (scanId === undefined) {
     const remaining = new Set(identifiers);
-    const scanIds = new Set<string | undefined>();
-    for await (const finding of workbenchFindings(
+    const scanIds = new Set<JsonValue | undefined>();
+    for await (const { occurrenceId, findingId, scanId } of workbenchFindings(
       ["list-global-findings", "--status", "open"],
       dependencies,
     )) {
-      for (const identifier of [finding.occurrenceId, finding.findingId]) {
-        if (remaining.delete(identifier)) scanIds.add(finding.scanId);
-      }
-      if (remaining.size === 0) break;
+      for (const id of [occurrenceId, findingId])
+        if (typeof id === "string" && remaining.delete(id)) scanIds.add(scanId);
+      if (!remaining.size) break;
     }
     if (remaining.size > 0) {
       throw new CodexSecurityError("The requested open finding was not found.");
     }
-    scanId = scanIds.values().next().value;
-    if (scanIds.size !== 1 || typeof scanId !== "string") {
+    const [owner] = scanIds;
+    if (scanIds.size !== 1 || typeof owner !== "string") {
       throw new CodexSecurityError(
         "Select findings from one saved scan at a time.",
       );
     }
+    scanId = owner;
   }
 
   const context = await dependencies.runWorkbench([
@@ -10479,25 +10466,11 @@ async function selectSavedFindings(
       ? ["--occurrence-id", identifiers[0]]
       : []),
   ]);
-  const scan = context["scan"] as
-    | {
-        scanId: string;
-        targetPath: string;
-        progress?: { status?: string };
-        sealManifestDigest?: string | null;
-        findings?: Finding[];
-        findingsTruncated?: boolean;
-      }
-    | undefined;
-  if (
-    scan === undefined ||
-    typeof scan.scanId !== "string" ||
-    typeof scan.targetPath !== "string"
-  ) {
+  const { data: scan } = selectionScan.safeParse(context["scan"]);
+  if (!scan)
     throw new CodexSecurityError(
       "Could not read the selected scan and repository.",
     );
-  }
 
   if (
     purpose &&
@@ -10506,11 +10479,11 @@ async function selectSavedFindings(
     throw new CodexSecurityError(
       "External validation requires a completed scan with a recorded seal.",
     );
-  let findings = scan.findings ?? [];
+  let rows = scan["findings"] ?? [];
   if (scan.findingsTruncated) {
     // Triage can move open findings across offsets. Page the fixed scan
     // order and apply the same status filter as for an inline result.
-    findings = await Array.fromAsync(
+    rows = await Array.fromAsync(
       workbenchFindings(
         ["list-findings", "--scan-id", scan.scanId],
         dependencies,
@@ -10524,10 +10497,10 @@ async function selectSavedFindings(
         "--scan-id",
         scan.scanId,
       ]);
-      const current = latest["scan"] as typeof scan | undefined;
+      const current = asRecord(latest["scan"]);
       if (
-        current?.scanId !== scan.scanId ||
-        current.sealManifestDigest !== scan.sealManifestDigest
+        current?.["scanId"] !== scan.scanId ||
+        current["sealManifestDigest"] !== scan.sealManifestDigest
       ) {
         throw new CodexSecurityError(
           "Saved scan results changed while reading findings. Retry the command after recovery finishes.",
@@ -10536,6 +10509,7 @@ async function selectSavedFindings(
     }
   }
 
+  const findings = savedOccurrences.parse(rows);
   const requested = new Set(identifiers);
   const meetsThreshold = severity && atOrAboveSeverity(severity);
   const selected = findings.filter(
@@ -10544,13 +10518,14 @@ async function selectSavedFindings(
         asRecord(finding["triage"])?.["status"] !== "closed") &&
       (!requested.size ||
         requested.has(finding.occurrenceId) ||
-        requested.has(finding.findingId)) &&
-      (!meetsThreshold || meetsThreshold(finding)),
+        (finding.findingId && requested.has(finding.findingId))) &&
+      (!meetsThreshold ||
+        (finding.severity && meetsThreshold({ severity: finding.severity }))),
   );
   for (const finding of purpose === "validation" ? selected : findings) {
     if (!requested.size) break;
     requested.delete(finding.occurrenceId);
-    requested.delete(finding.findingId);
+    if (finding.findingId) requested.delete(finding.findingId);
   }
   if (requested.size)
     throw new CodexSecurityError(
@@ -10558,13 +10533,29 @@ async function selectSavedFindings(
         ? "Choose open findings from the selected scan for validation."
         : "The requested finding does not belong to the selected scan.",
     );
-  const target = {
+  return {
     repository: scan.targetPath,
     scanId: scan.scanId,
     sealManifestDigest: scan.sealManifestDigest ?? undefined,
+    findings: selected,
   };
-  if (purpose === "history" || !selected.length)
-    return { ...target, findings: selected };
+}
+
+async function selectSavedFindings(
+  identifiers: readonly string[],
+  scanId: string | undefined,
+  severity: FailureSeverity | undefined,
+  dependencies: CliDependencies,
+  purpose?: "validation",
+): Promise<SelectedFindings> {
+  const { findings: selected, ...target } = await selectSavedOccurrences(
+    identifiers,
+    scanId,
+    severity,
+    dependencies,
+    purpose,
+  );
+  if (!selected.length) return { ...target, findings: [] };
   const fullFindings = await (
     dependencies.readSavedFindings ?? readSavedFindings
   )(target.scanId, dependencies.runWorkbench, target.sealManifestDigest);
@@ -13860,8 +13851,7 @@ async function executeScan(
             let reportPath = join(scanDirectory, "validation.md");
             const report = await open(reportPath, "wx", 0o600).catch(
               async (error: unknown) => {
-                if ((error as NodeJS.ErrnoException).code !== "EEXIST")
-                  throw error;
+                if (asRecord(error)?.["code"] !== "EEXIST") throw error;
                 reportPath = join(
                   scanDirectory,
                   `validation-${randomUUID()}.md`,
@@ -14734,14 +14724,14 @@ async function readDeepScanStop(
 }
 
 function printScanReference(
-  scan: JsonObject,
+  scan: Record<string, unknown>,
   output: Writable,
   showLogs: boolean,
   selection?: string,
 ): void {
   const scanId = scan["scanId"];
   if (typeof scanId !== "string") return;
-  const progress = scan["progress"] as JsonObject | undefined;
+  const progress = asRecord(scan["progress"]);
   const detail = [
     `Scan ${diagnosticValue(scanId)}`,
     ...(typeof progress?.["status"] === "string"

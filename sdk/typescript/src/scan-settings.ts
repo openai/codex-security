@@ -189,17 +189,19 @@ export type ScanPromptSettings = Pick<
   | "postScanPromptFile"
 >;
 
+const settingKeys: (keyof ScanSettings)[] = [
+  "target",
+  ...ScanSettingsSchema.keyof().options,
+];
+
 /** Pick defined scan settings without copying callbacks or workflow controls. */
 export function pickScanSettings(settings: ScanSettings): ScanSettings {
-  const keys = [
-    "target",
-    ...Object.keys(ScanSettingsSchema.shape),
-  ] as (keyof ScanSettings)[];
-  return Object.fromEntries(
-    keys
-      .filter((key) => settings[key] !== undefined)
-      .map((key) => [key, settings[key]]),
-  ) as ScanSettings;
+  const selected: ScanSettings = {};
+  settingKeys.forEach(<K extends keyof ScanSettings>(key: K) => {
+    const value = settings[key];
+    if (value !== undefined) selected[key] = value;
+  });
+  return selected;
 }
 
 export function atOrAboveSeverity(threshold: SeverityLevel) {

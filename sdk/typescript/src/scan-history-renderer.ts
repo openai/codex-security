@@ -4,7 +4,6 @@ import { cliShellLabel, quoteCliPath } from "./cli-argument.js";
 import { fitCell, graphemes } from "./terminal-columns.js";
 import { z } from "zod";
 import { asRecord } from "./record.js";
-import type { JsonObject } from "./config.js";
 import { formatCoverageScopeParts } from "./coverage-presentation.js";
 
 // Only describe fields the terminal renderer traverses. Older helpers can
@@ -41,7 +40,9 @@ const savedScope = z.object({
     .nullish(),
 });
 const historyViews = {
-  list: z.object({ scans: z.array(z.looseObject({ progress })) }),
+  list: z.object({
+    scans: z.array(z.looseObject({ progress, targetPath: z.string() })),
+  }),
   findings: z.looseObject({ findings: historyFindings }),
   compare: z.looseObject({
     findings: historyFindings,
@@ -56,10 +57,13 @@ const historyViews = {
     findings: historyFindings,
     coverage: savedScope.nullish(),
     severityCounts: record.nullish(),
-    artifacts: record.nullish(),
+    artifacts: z.record(z.string(), z.string()).nullish(),
+    failureMessage: z.string().nullish(),
+    warnings: strings.nullish(),
     recipe: z
       .looseObject({
         config: record.nullish(),
+        leadSources: strings.nullish(),
         knowledgeBasePaths: strings.nullish(),
         scanInputs: z
           .looseObject({
@@ -141,7 +145,7 @@ export function savedScanTimestamps(scan: Record<string, unknown>) {
 }
 
 export function renderScanHistory(
-  reply: JsonObject,
+  reply: unknown,
   command: HistoryCommand,
   options: RendererOptions = {},
 ): string {
@@ -296,9 +300,7 @@ export function renderScanHistory(
     const latest = scans.find((scan) => scan.progress.status === "complete")?.[
       "findingCount"
     ];
-    const repositoryPaths = new Set(
-      scans.map((scan) => String(scan["targetPath"])),
-    );
+    const repositoryPaths = new Set(scans.map((scan) => scan.targetPath));
     const [target] = repositoryPaths;
     const root = options.scanRoot ?? options.repository ?? target ?? "";
     const multipleRepositories = repositoryPaths.size > 1;
@@ -325,7 +327,7 @@ export function renderScanHistory(
       const statusLabel = scanStatusLabel(status);
       const started = clean(scan["startedAt"]).slice(0, 10);
       const findings = clean(scan["findingCount"]);
-      const repositoryPath = String(scan["targetPath"]);
+      const repositoryPath = scan.targetPath;
       const label = repositoryLabel(repositoryPath);
       const ambiguous = (repositoriesByLabel.get(label)?.length ?? 0) > 1;
       if (wide) {
@@ -406,17 +408,10 @@ export function renderScanHistory(
         `  ${strong("SCOPE")}  `,
       );
     }
-    if (result["failureMessage"]) {
-      wrap(String(result["failureMessage"]), 11, `  ${paint("ERROR", 31)}  `);
-    }
-    const warnings = result["warnings"];
-    if (Array.isArray(warnings)) {
-      for (const warning of warnings) {
-        if (typeof warning === "string") {
-          wrap(warning, 11, `  ${paint("WARNING", 33)}  `);
-        }
-      }
-    }
+    if (result.failureMessage)
+      wrap(result.failureMessage, 11, `  ${paint("ERROR", 31)}  `);
+    for (const warning of result.warnings ?? [])
+      wrap(warning, 11, `  ${paint("WARNING", 33)}  `);
     if (result["parentScanId"])
       field("PARENT SCAN", shortId(result["parentScanId"]));
     const { severityCounts, recipe } = result;
@@ -479,7 +474,7 @@ export function renderScanHistory(
       const parts = [];
       if (worklistRows != null)
         parts.push(`${clean(closedRows)} of ${clean(worklistRows)} reviewed`);
-      if (filesTotal != null) parts.push(`${quantity(filesTotal, "file")}`);
+      if (filesTotal != null) parts.push(quantity(filesTotal, "file"));
       if (parts.length) field("REVIEW", parts.join(separator));
     }
     if (recipe?.knowledgeBasePaths?.length)
@@ -487,11 +482,9 @@ export function renderScanHistory(
         "KNOWLEDGE BASE",
         recipe.knowledgeBasePaths.map((path) => dim(clean(path))).join(", "),
       );
-    if (Array.isArray(recipe?.["leadSources"])) {
-      lines.push(
-        `  ${strong("SCAN INPUTS")}  ${dim(recipe["leadSources"].map(clean).join(", "))}`,
-        `    Lead reviewer limit: ${clean(recipe["leadWorkers"])}`,
-      );
+    if (recipe?.leadSources) {
+      field("SCAN INPUTS", dim(recipe.leadSources.map(clean).join(", ")));
+      lines.push(`    Lead reviewer limit: ${clean(recipe["leadWorkers"])}`);
       if (recipe["onLeadResolutionFailure"] !== undefined)
         lines.push(
           `    Missing dependency source: ${clean(recipe["onLeadResolutionFailure"])}`,
@@ -499,33 +492,24 @@ export function renderScanHistory(
       if (recipe["leadsSha256"] !== undefined)
         lines.push(`    sha256:${clean(recipe["leadsSha256"])}`);
     }
-    const inputs = recipe?.["scanInputs"];
+    const inputs = recipe?.scanInputs;
     if (inputs) {
-      lines.push(
-        `  ${strong("SCAN INSTRUCTIONS")}  ${inputs["scanPromptSha256"] ? `sha256:${clean(inputs["scanPromptSha256"])}` : "none"}`,
-      );
-      const knowledge = inputs["knowledgeBase"];
+      const digest = inputs["scanPromptSha256"];
+      field("SCAN INSTRUCTIONS", digest ? `sha256:${clean(digest)}` : "none");
+      const knowledge = inputs.knowledgeBase;
       if (knowledge) {
-        lines.push(
-          `  ${strong("KNOWLEDGE SNAPSHOT")}  sha256:${clean(knowledge["sha256"])}`,
-        );
-        for (const document of knowledge["documents"]) {
-          lines.push(
-            `    ${clean(document["name"])}  sha256:${clean(document["sha256"])}`,
-          );
-        }
+        field("KNOWLEDGE SNAPSHOT", `sha256:${clean(knowledge["sha256"])}`);
+        for (const { name, sha256 } of knowledge.documents)
+          lines.push(`    ${clean(name)}  sha256:${clean(sha256)}`);
       }
     }
-    const artifacts = result.artifacts;
+    const { artifacts, scanDir } = result;
     if (artifacts && Object.keys(artifacts).length > 0) {
       lines.push(`  ${strong("ARTIFACTS")}`);
-      const scanDirectory = result["scanDir"];
-      if (scanDirectory) lines.push(`    ${dim(clean(scanDirectory))}`);
+      if (scanDir) lines.push(`    ${dim(clean(scanDir))}`);
       for (const [kind, path] of Object.entries(artifacts)) {
         const label = kind.replace(/([a-z])([A-Z])/g, "$1 $2").toUpperCase();
-        const artifactPath = scanDirectory
-          ? relative(scanDirectory, String(path))
-          : String(path);
+        const artifactPath = scanDir ? relative(scanDir, path) : path;
         lines.push(
           `    ${strong(clean(label).padEnd(15))}  ${dim(clean(artifactPath))}`,
         );
@@ -559,7 +543,7 @@ export function renderScanHistory(
       `  ${shortId(result["beforeScanId"])} → ${shortId(result["afterScanId"])}`,
     );
     const groups = Map.groupBy(result.findings, (entry) => {
-      const status = String(entry["status"]).toLowerCase();
+      const status = clean(entry["status"]).toLowerCase();
       if (
         status === "unknown" &&
         entry["reason"] ===
@@ -601,7 +585,7 @@ export function renderScanHistory(
         finding(entry, status !== "not_rescanned");
       }
     }
-    const related = result["related"];
+    const related = result.related;
     if (related?.length) {
       lines.push("", `  ${strong("Related findings, kept separate")}`);
       for (const relation of related) {
@@ -615,7 +599,7 @@ export function renderScanHistory(
   } else {
     const result = historyViews[command].parse(reply);
     lines.push(
-      `  ${strong(clean(basename(result["repository"])))}`,
+      `  ${strong(clean(basename(result.repository)))}`,
       "",
       `  ${paint("●", 36)} ${quantity(result["scanCount"], "scan")}    ${paint("↔", 36)} ${quantity(result["matchedPairs"], "comparison")}    ${paint("◆", 32)} ${quantity(result["findingMatches"], "root-cause match", "es")}`,
     );
