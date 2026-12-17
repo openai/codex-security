@@ -419,18 +419,43 @@ test("disabling the only lead source clears its project defaults", async () => {
   expect(options).not.toHaveProperty("onLeadResolutionFailure");
 });
 
+test.each([
+  [{ " approval_policy ": "nevre" }, "Invalid approval_policy"],
+  [
+    { approval_policy: "never", " approval_policy": "on-request" },
+    "Duplicate approval_policy",
+  ],
+  [
+    { " approval_policy": "on-request", approval_policy: "never" },
+    "Duplicate approval_policy",
+  ],
+] as const)(
+  "info and dry-run reject ambiguous or invalid settings %p",
+  async (codex, error) => {
+    const input = await fixture({ codex });
+    const stderr = captureCli(main, "stderr");
+    expect(
+      await stderr.run(["info", "-c", input.config], input.dependencies()),
+    ).toBe(2);
+    expect(stderr.text()).toContain(error);
+    await dryRun(input, [], undefined, error);
+  },
+);
+
 test("info warns on stderr when scans override a selected approval policy", async () => {
   const profile = "review\u009b2J";
   const granular = {
     sandbox_approval: false,
     rules: false,
     mcp_elicitations: false,
+    request_permissions: true,
+    skill_approval: false,
   };
   const input = await fixture({
     codex: {
       approval_policy: "never",
       profile,
-      profiles: { [profile]: { approval_policy: { granular } } },
+      profiles: { [profile]: { "approval_policy ": { granular } } },
     },
   });
   const { runCli, stdout, stderr } = createCliTest(main);

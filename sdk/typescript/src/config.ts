@@ -383,16 +383,12 @@ export function scanApprovalPolicy(
   config: Readonly<JsonObject>,
   onWarning?: (warning: string) => void,
 ): "never" | "on-request" {
-  const configured = selectedSetting(config, "approval_policy") ?? "on-request";
-  if (configured === "never" || configured === "on-request") return configured;
+  const policy = selectedSetting(config, "approval_policy") ?? "on-request";
+  if (policy === "never" || policy === "on-request") return policy;
   const profile = config["profile"];
   const context = profile == null ? "" : ` with profile ${inspect(profile)}`;
-  const setting = `approval_policy=${inspect(configured)}${context}`;
-  // Codex keeps on-failure as a legacy spelling of on-request.
-  if (
-    configured !== "on-failure" &&
-    !granularPolicy.safeParse(configured).success
-  )
+  const setting = `approval_policy=${inspect(policy)}${context}`;
+  if (policy !== "on-failure" && !granularPolicy.safeParse(policy).success)
     throw new ConfigurationError(
       `Invalid ${setting}. Use 'never' to deny permission requests or 'on-request' for automatic review.`,
     );
@@ -435,7 +431,11 @@ function normalizeScanFlags(
   for (const [key, value] of Object.entries(table)) {
     const name = key.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
     if (!names.includes(name)) continue;
-    if (key !== name || table !== target) delete table[key];
+    if (key !== name || table !== target) {
+      if (name === "approval_policy" && Object.hasOwn(target, name))
+        throw new ConfigurationError("Duplicate approval_policy setting.");
+      delete table[key];
+    }
     target[name] = value;
   }
 }
@@ -836,6 +836,8 @@ function prepareOverrides(overrides: JsonObject): void {
       );
     }
     normalizeLegacyWindowsSandboxOverride(table);
+    // Detect duplicates within a single layer before merging scan defaults.
+    normalizeScanFlags(table, ["approval_policy"]);
     normalizeCyberSettings(table);
   }
 }

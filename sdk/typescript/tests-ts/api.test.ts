@@ -461,11 +461,11 @@ describe("CodexSecurity orchestration", () => {
     ["on-request", "never", "never"],
     ["never", "on-request", "on-request"],
     ["nevre", "never", "never"],
-    ["untrusted", undefined, undefined],
+    ["untrusted", undefined, /Invalid approval_policy/],
     ["on-failure", undefined, "on-request"],
-    ["nevre", undefined, undefined],
-    ["never", "nevre", undefined],
-    [Infinity, undefined, undefined],
+    ["nevre", undefined, /Invalid approval_policy/],
+    ["never", "nevre", /Invalid approval_policy=.*profile 'review'/],
+    [Infinity, undefined, /Invalid approval_policy/],
   ] as const)(
     "resolves approvals from root %s and profile %s consistently",
     async (root, selected, expected) => {
@@ -482,11 +482,10 @@ describe("CodexSecurity orchestration", () => {
       };
       await start.client.preflight(dirs.repository, { mock: true, onWarning });
       expect(warnings).toEqual([]);
-      if (!expected) {
-        const error = selected ? /profile 'review'/ : /Invalid approval_policy/;
+      if (expected instanceof RegExp) {
         for (const method of ["preflight", "run"] as const)
           await expect(start.client[method](dirs.repository)).rejects.toThrow(
-            error,
+            expected,
           );
         return;
       }

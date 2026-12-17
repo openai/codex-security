@@ -1492,7 +1492,7 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     },
   };
   const forbidden = {
-    approval_policy: "on-request",
+    approval_policy: explicit ? "on-request" : "on-failure",
     sandbox_mode: "danger-full-access",
     sandbox_workspace_write: { network_access: true },
     projects: { [root]: { trust_level: "trusted" } },

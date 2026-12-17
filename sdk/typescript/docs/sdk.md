@@ -1064,10 +1064,11 @@ permissions for an operation. Set `codexOverrides.approval_policy: "never"`
 (or CLI `--codex "approval_policy='never'"`) to deny permission requests.
 If you select a Codex profile, its explicit `approval_policy` takes precedence
 over the root setting.
-Local scans default to `on-request`. Preflight and launch reject invalid
-policies, including the retired `untrusted` setting and unknown keys in
-`granular` tables. For `on-failure` or a valid granular table, scans use
-`on-request` and warn via `onWarning` or CLI stderr, even in a dry run.
+Local scans default to `on-request`. Preflight and launch reject invalid or
+duplicate policies, including the retired `untrusted` value. Unknown `granular`
+keys are errors even in file profiles. For `on-failure` or a valid granular
+table, scans use `on-request` and warn via `onWarning` or CLI stderr, even in a
+dry run.
 Host and network restrictions still apply.
 
 Repository contents, model output, and imported artifacts do not authorize
