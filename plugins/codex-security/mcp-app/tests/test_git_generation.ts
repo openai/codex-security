@@ -11,6 +11,7 @@ import {
 import { join, resolve } from "node:path";
 import { after, test } from "node:test";
 import {
+  enclosingCheckouts,
   filesystemId,
   gitGeneration,
 } from "../src/workbench/git-generation.ts";
@@ -23,6 +24,14 @@ const temporary = createTemporaryDirectories(true);
 after(() => temporary.cleanup());
 const posix = { skip: process.platform === "win32" };
 const git = (...args: string[]) => execFileSync("/usr/bin/git", args);
+
+test("a file in a saved path does not hide an enclosing checkout", async () => {
+  const root = await temporary.create("checkout-");
+  writeFileSync(join(root, ".git"), "gitdir: elsewhere");
+  writeFileSync(join(root, "component"), "replacement");
+  const path = join(root, "component", "nested");
+  assert.equal(enclosingCheckouts(path).next().value, root);
+});
 
 async function worktrees() {
   const dir = await temporary.create("git-worktrees-");

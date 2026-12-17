@@ -3540,7 +3540,10 @@ export class CodexSecurity {
           );
         } catch (error) {
           result.ownerSuggestionsError = errorMessage(error);
-          warnFailure("generate owner suggestions", result.ownerSuggestionsError);
+          warnFailure(
+            "generate owner suggestions",
+            result.ownerSuggestionsError,
+          );
         }
       };
       const prepareBudgetRecovery = (threadId: string) => {
