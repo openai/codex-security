@@ -32,12 +32,12 @@ export function normalizeTokenUsage(
     !isSafeNonNegativeInteger(output) ||
     !isSafeNonNegativeInteger(reasoning) ||
     cached + cacheWrite > input ||
-    reasoning > output ||
-    // A total past the safe range would be rounded, so it is not a count.
-    !Number.isSafeInteger(input + output)
+    reasoning > output
   ) {
     return null;
   }
+  const total = input + output;
+  if (!Number.isSafeInteger(total)) return null;
   // Some legacy rollouts store zero as a placeholder alongside the write count.
   const hasLegacyCount =
     isSafeNonNegativeInteger(legacyCacheWrite) &&
@@ -60,6 +60,6 @@ export function normalizeTokenUsage(
       : {}),
     output_tokens: output,
     reasoning_output_tokens: reasoning,
-    total_tokens: input + output,
+    total_tokens: total,
   };
 }
