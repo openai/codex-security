@@ -17,7 +17,7 @@ import {
   scanOwner,
 } from "./scan-owner";
 import { optionalText } from "./scan-text";
-import { collectStoppedUsage } from "./scan-usage";
+import { collectTerminalUsage } from "./scan-usage";
 import { transaction } from "./transaction";
 import {
   encodeScanCost,
@@ -112,7 +112,7 @@ async function stoppedCost(
   completedAt: string,
   receipt: ReturnType<typeof parseScanCost>,
 ) {
-  const usage = await collectStoppedUsage(db, state, id, completedAt);
+  const usage = await collectTerminalUsage(db, state, id, completedAt);
   const value = db
     .prepare("SELECT json_quote(cost_json) AS cost FROM scans WHERE id=?")
     .get(id);

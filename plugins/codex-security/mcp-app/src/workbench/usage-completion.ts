@@ -4,8 +4,7 @@ import { withScanCompletionLock } from "./completion-lock";
 import { databaseDecoder, workbenchDatabasePath } from "./database";
 import { getScan } from "./scan-context";
 import { requireUuid } from "./scan-owner";
-import { saveScanSessions, type SessionLinks } from "./scan-thread";
-import { collectScanUsage } from "./scan-usage";
+import { collectTerminalUsage } from "./scan-usage";
 import { encodeScanCost, mergeScanUsageFields } from "./usage-merge";
 import { parseUsageJson, UsageError } from "./usage-values";
 
@@ -62,17 +61,13 @@ export async function finalizeScanUsage(
     const readContext = () => getScan(workbenchDatabasePath(state), { scanId });
     if (completion.finalized) return readContext();
 
-    const sessionLinks: SessionLinks = new Map();
-    const measured = await collectScanUsage(
+    const measured = await collectTerminalUsage(
       db,
       state,
-      { scanId, threadId, sessionLinks },
-      process.env,
-      BigInt(Date.now()) * 1000n,
+      scanId,
       JSON.parse(String(row.ended)),
-      turnId,
+      { threadId, turnId },
     );
-    saveScanSessions(db, scanId, sessionLinks);
     const context = await readContext();
     let usage: Record<string, unknown>;
     if (measured.coverage === "unavailable") {

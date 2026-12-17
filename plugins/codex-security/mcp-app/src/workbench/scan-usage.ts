@@ -91,6 +91,7 @@ export async function collectScanUsage(
 
   const excluded = new Set<string>();
   const accepted = new Set<string>();
+  const children = new Map<string, string[]>();
   const complete = new Set<string>();
   const measured = new Map<string, Tokens>();
   const rates = new Map<string, RateLimit>();
@@ -101,7 +102,7 @@ export async function collectScanUsage(
       updated = at;
   }
   for (const [id, session] of sessions) {
-    const parent = session.parentThreadId;
+    const parent = session.independent ? undefined : session.parentThreadId;
     if (parent !== undefined && excluded.has(parent)) {
       excluded.add(id);
       continue;
@@ -146,11 +147,15 @@ export async function collectScanUsage(
     if (
       recorded &&
       recorded !== id &&
-      sessionLinks?.has(recorded) &&
+      sessionLinks &&
       (sessionLinks.has(id) ||
-        (parent === recorded && !scan.sharedOwners.includes(recorded)))
-    )
-      sessionLinks.set(id, recorded);
+        (session.parentThreadId === recorded &&
+          !scan.sharedOwners.includes(recorded)))
+    ) {
+      const siblings = children.get(recorded) ?? [];
+      siblings.push(id);
+      children.set(recorded, siblings);
+    }
     for (const [key, rate] of usage.rateLimits)
       if (!rates.has(key) || rates.get(key)!.observedAt < rate.observedAt)
         rates.set(key, rate);
@@ -164,6 +169,12 @@ export async function collectScanUsage(
     if (!usage.warnings.size) complete.add(id);
     measure(id, usage.tokens, usage.tokensUpdatedAt);
   }
+
+  // Directory matches may precede their parents. Visit only children
+  // reachable from a registered thread or receipt, including newly added IDs.
+  if (sessionLinks)
+    for (const parent of sessionLinks.keys())
+      for (const id of children.get(parent) ?? []) sessionLinks.set(id, parent);
 
   // A missing or rejected owner rollout never reaches the turn check in
   // readRolloutUsage. Worker receipts alone cannot establish completion.
@@ -253,22 +264,24 @@ export async function collectScanUsage(
   };
 }
 
-export async function collectStoppedUsage(
+export async function collectTerminalUsage(
   db: DatabaseSync,
   state: string,
-  id: string,
+  scanId: string,
   completedAt: string,
+  completion?: { threadId: string; turnId: string },
 ) {
   const sessionLinks: SessionLinks = new Map();
   const usage = await collectScanUsage(
     db,
     state,
-    { scanId: id, threadId: "", sessionLinks },
+    { scanId, threadId: completion?.threadId ?? "", sessionLinks },
     process.env,
     BigInt(Date.now()) * 1000n,
     completedAt,
+    completion?.turnId,
   );
-  saveScanSessions(db, id, sessionLinks);
+  saveScanSessions(db, scanId, sessionLinks);
   return usage;
 }
 

@@ -546,7 +546,10 @@ async function sessionReceipts(
     total: number | null,
     attempt = 1,
   ) {
-    const attemptId = (kind === "discovery" ? "worker-" : "session-") + attempt;
+    const attemptId =
+      (["discovery", "compare", "dedup"].includes(kind)
+        ? "worker-"
+        : "session-") + attempt;
     return writeFile(
       join(receipts, attemptId + ".json"),
       JSON.stringify({
@@ -730,33 +733,46 @@ test("a coordinator failure saves worker descendants but excludes other Desktop 
   const { rollout } = indexedSessions(t, state, index, at);
   await rollout("owner", 10);
   await rollout("unrelated", 15, { parent: "owner" });
-  await rollout("other", 20, {
-    cwd: join(scanDir, "artifacts", "deep_discovery"),
-  });
+  const cwd = join(scanDir, "artifacts", "deep_discovery");
+  await rollout("other", 20, { cwd });
+  // Directory lookup sorts these descendants ahead of their receipt-only root.
+  await rollout("analyst", 2, { parent: "assistant", cwd });
+  await rollout("assistant", 2, { parent: "comparison", cwd });
+  await rollout("comparison", 5, { cwd });
   await rollout("worker", 5, { parent: "owner" });
-  await rollout("verifier", 3, { parent: "worker" });
+  await rollout("verifier", 3, { parent: "worker", cwd });
   db.prepare(
     "INSERT INTO deep_scan_worker_threads(scan_id,worker_id,sdk_thread_id) VALUES(?,?,?)",
   ).run(scanId, "discovery", "worker");
-  const { deepScanCommand } = await importSource("src/workbench/deep-state.ts");
   const fail = () =>
-    deepScanCommand("fail-deep-scan", state, {
+    command("fail-deep-scan", {
       scanId,
       message: "interrupted",
       deepStatus: "interrupted",
     });
-  await fail();
-  // An attempt receipt can become readable only when replaying the stop.
   const { directory, receipt } = await sessionReceipts(state, scanId, at);
-  await receipt("discovery", "unmeasured", null);
-  await fail();
-  await rm(directory, { recursive: true });
-  const { scan } = await command("get-scan", { scanId });
-  assert.deepEqual(scan.rolloutSessions, [
+  await receipt("compare", "comparison", 5);
+  const saved = async () =>
+    (await command("get-scan", { scanId })).scan.rolloutSessions;
+  const initial = [
     { threadId: "owner", parentThreadId: null },
     { threadId: "worker", parentThreadId: "owner" },
-    { threadId: "unmeasured", parentThreadId: null },
+    { threadId: "analyst", parentThreadId: "assistant" },
+    { threadId: "assistant", parentThreadId: "comparison" },
+    { threadId: "comparison", parentThreadId: null },
     { threadId: "verifier", parentThreadId: "worker" },
+  ];
+  await fail();
+  await unlink(join(directory, "worker-1.json"));
+  assert.deepEqual(await saved(), initial);
+  // Replaying the stop preserves expired links and adds late receipts.
+  await unlink(join(state, "verifier.jsonl"));
+  await receipt("discovery", "worker-retry", null, 2);
+  await fail();
+  await rm(directory, { recursive: true });
+  assert.deepEqual(await saved(), [
+    ...initial,
+    { threadId: "worker-retry", parentThreadId: null },
   ]);
 });
 
@@ -783,7 +799,6 @@ test("saved Deep worker receipts never become validator roots on retry", async (
     new Date().toISOString(),
   );
   await receipt("discovery", "worker", 5);
-  await receipt("discovery", "unmeasured", null, 2);
   const stop = () => command("cancel-scan", { scanId, threadId: "owner" });
   await stop();
   await stop();
@@ -791,7 +806,6 @@ test("saved Deep worker receipts never become validator roots on retry", async (
   const { scan } = await command("get-scan", { scanId });
   assert.deepEqual(scan.rolloutSessions, [
     { threadId: "owner", parentThreadId: null },
-    { threadId: "unmeasured", parentThreadId: null },
     { threadId: "worker", parentThreadId: null },
   ]);
   assert.equal(scan.usage.byRole.workers.totalTokens, 5);

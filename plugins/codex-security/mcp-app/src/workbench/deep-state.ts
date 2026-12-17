@@ -37,7 +37,7 @@ import {
   upsertWorker,
   type Worker,
 } from "./deep-workers";
-import { collectStoppedUsage } from "./scan-usage";
+import { collectTerminalUsage } from "./scan-usage";
 import { optionalText } from "./scan-text";
 import { transaction } from "./transaction";
 
@@ -125,7 +125,6 @@ function runState(db: DatabaseSync, scanId: string, decode: TextDecoder) {
     phase: string;
     manifestPath: string | null;
     createdAt: string;
-    completedAt: string | null;
     noNewStreak: number;
     config: { maxDiscoveryRuns: number; stopAfterNoNew: number };
   };
@@ -389,14 +388,17 @@ export async function deepScanCommand(
         ? deferPublication(db, scanId, plan, response)
         : response();
       // A resumed coordinator can fail without a subsequent fail-scan.
-      // The stop plan or the refreshed run supplies the original end on retry.
-      const stoppedAt =
-        plan?.kind === "stopped" ? plan.completedAt : state.completedAt;
-      if (command !== "fail-deep-scan" || !stoppedAt) return result;
+      // Defer collection until commit, before publishing any stopped drafts.
+      if (command !== "fail-deep-scan") return result;
       return async () => {
-        // Run after commit, even if publishing the stopped draft later fails.
         try {
-          await collectStoppedUsage(db, stateDirectory, scanId, stoppedAt);
+          const end = db
+            .prepare(
+              "SELECT completed_at FROM scans WHERE id=? AND status='failed'",
+            )
+            .get(scanId)?.completed_at;
+          if (typeof end === "string")
+            await collectTerminalUsage(db, stateDirectory, scanId, end);
         } catch (error) {
           console.error(
             "Could not collect stopped scan sessions:",
