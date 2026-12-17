@@ -3,7 +3,7 @@ import { isAbsolute, sep } from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { sameFile } from "../helpers/inventory-paths";
 import { decodedRows } from "./sqlite-rows";
-import { repositoryScope } from "./repository-scope";
+import { repositoryScopeReader } from "./repository-scope";
 import { resolvedPathText } from "../helpers/helper-files";
 import { databaseDecoder, readHistory, requireSqliteText } from "./database";
 import { validPage } from "./finding-index";
@@ -34,11 +34,15 @@ function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
   const values: SQLInputValue[] = [];
   const decoder = databaseDecoder(database);
   const scope = request.repository
-    ? repositoryScope(database, request.repository, decoder)
+    ? repositoryScopeReader(database, decoder, "scan-list")(request.repository)
     : undefined;
   if (request.repository && !scope) {
-    // SDK latest selection can still try an independently verified clone.
-    if (request.skipUnverifiedRepository === true)
+    // Explicitly disabling Git excludes Git history. SDK latest selection
+    // can also skip an unverified candidate to try the next checkout.
+    if (
+      request.skipUnverifiedRepository === true ||
+      process.env.CODEX_SECURITY_GIT === ""
+    )
       return page([], 0, limit, request.offset);
     throw new Error(
       "Could not verify the checkout against its saved scan history. Check the repository and CODEX_SECURITY_GIT, or list by --scan-root.",

@@ -499,6 +499,196 @@ test("worker attempts resolve saved receipt directory gaps", async () => {
   assert.deepEqual(recovered.coverageScope, ["worker-attempt:retry"]);
 });
 
+const counts = (total: number) => ({
+  ...tokens,
+  input_tokens: total - tokens.output_tokens,
+  total_tokens: total,
+});
+
+async function sessionUsage(
+  t: import("node:test").TestContext,
+  mode: string,
+  encoding: "UTF-8" | "UTF-16le" | "UTF-16be" = "UTF-8",
+) {
+  const dirs = createTemporaryDirectories(true);
+  const state = await dirs.create("session-usage-");
+  const db = openRaw(t, join(state, "workbench.sqlite3"));
+  db.exec(`PRAGMA encoding = '${encoding}'`);
+  const { applyMigrations } = await import("./workbench-database-fixture.ts");
+  applyMigrations(db);
+  db.exec(
+    "INSERT INTO workspaces (id, created_at, updated_at) VALUES ('w','t','t')",
+  );
+  db.prepare(
+    `
+    INSERT INTO scans(id,workspace_id,mode,status,phase,target_path,target_revision,scope,scan_dir,
+      started_at,created_at,updated_at,continuation_thread_id,recipe_json,completed_at)
+    VALUES (?, 'w', ?, 'complete','reporting','/synthetic','r','.',?,?,'t','t','scan-parent','{}',?)
+  `,
+  ).run(id, mode, join(state, "scan"), begin, end);
+  const receipts = join(state, "codex-home", "worker-usage", id);
+  await mkdir(receipts, { recursive: true });
+  const index = join(state, "state_10.sqlite");
+  const collect = () =>
+    collectScanUsage(
+      db,
+      state,
+      { scanId: id, threadId: "scan-parent" },
+      { CODEX_STATE_DB: index },
+      BigInt(Date.parse(end)) * 1000n,
+    );
+  function receipt(
+    kind: string,
+    threadId: string,
+    total: number | null,
+    attempt = 1,
+  ) {
+    const attemptId = "session-" + attempt;
+    return writeFile(
+      join(receipts, attemptId + ".json"),
+      JSON.stringify({
+        scanId: id,
+        kind,
+        schemaVersion: 1,
+        attemptId,
+        threadId,
+        source: "codex_sdk",
+        usageScope: "thread_cumulative",
+        startedAt: begin,
+        observedAt: end,
+        usage: total === null ? null : counts(total),
+      }),
+    );
+  }
+  return { db, state, index, collect, receipt, cleanup: () => dirs.cleanup() };
+}
+
+test("saved session threads use the SQLite filename encoding", async (t) => {
+  const { scanThreadFields } = await importSource(
+    "src/workbench/scan-thread.ts",
+  );
+  for (const encoding of ["UTF-16le", "UTF-16be"] as const) {
+    const { db, receipt, cleanup } = await sessionUsage(
+      t,
+      "standard",
+      encoding,
+    );
+    t.after(cleanup);
+    await receipt("review", "review", 50);
+    assert.deepEqual(scanThreadFields(db, id).executionThreadIds, [
+      "scan-parent",
+      "review",
+    ]);
+  }
+});
+
+for (const mode of ["standard", "deep"]) {
+  test(`${mode} reconciles cumulative session receipts with indexed turns`, async (t) => {
+    const { scanThreadFields } = await importSource(
+      "src/workbench/scan-thread.ts",
+    );
+    const { db, state, index, collect, receipt, cleanup } = await sessionUsage(
+      t,
+      mode,
+    );
+    const graph = openRaw(t, index);
+    t.after(cleanup);
+    graph.exec(`
+      CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, created_at INTEGER);
+      CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT);
+    `);
+    async function rollout(thread: string, total: number, parent?: string) {
+      const path = join(state, thread + ".jsonl");
+      const event = (type: string, payload: object) =>
+        JSON.stringify({ type, timestamp: begin, payload }) + "\n";
+      await writeFile(
+        path,
+        event("session_meta", {
+          id: thread,
+          parent_thread_id: parent,
+          timestamp: begin,
+        }) +
+          event("event_msg", { type: "task_started", turn_id: "turn" }) +
+          event("event_msg", {
+            type: "token_count",
+            info: { total_token_usage: counts(total) },
+          }) +
+          event("event_msg", { type: "task_complete", turn_id: "turn" }),
+      );
+      graph
+        .prepare("INSERT INTO threads(id, rollout_path) VALUES (?,?)")
+        .run(thread, path);
+      if (parent)
+        graph
+          .prepare("INSERT INTO thread_spawn_edges VALUES (?,?)")
+          .run(parent, thread);
+    }
+    await rollout("scan-parent", 10);
+    await rollout("review", 20);
+    await rollout("child", 5, "review");
+    await receipt("scan", "scan-parent", 100);
+    await receipt("review", "review", 20, 2);
+    await receipt("review", "review", 50, 3);
+    await receipt("validation", "validation", null, 4);
+    const partial = await collect();
+    assert.equal(partial.totalTokens, 155);
+    assert.equal(partial.coverage, "partial");
+    assert.equal(partial.missingThreadCount, 1);
+    await rollout("validation", 30);
+    await receipt("validation", "validation", 25, 4);
+    const complete = await collect();
+    assert.equal(complete.coverage, "complete");
+    assert.equal(complete.totalTokens, 185);
+    assert.equal(complete.byRole.parent.totalTokens, 180);
+    assert.deepEqual(complete.coverageScope, [
+      "thread:child",
+      "thread:review",
+      "thread:scan-parent",
+      "thread:validation",
+    ]);
+    const saved = scanThreadFields(db, id);
+    const expected = new Set(["scan-parent", "review", "validation"]);
+    assert.deepEqual(new Set(saved.threadIds), expected);
+    assert.deepEqual(new Set(saved.executionThreadIds), expected);
+  });
+}
+
+test("receipts without an index only reopen coverage for new usage", async (t) => {
+  const { mergeScanUsageFields } = await importSource(
+    "src/workbench/usage-merge.ts",
+  );
+  const { collect, receipt, cleanup } = await sessionUsage(t, "standard");
+  t.after(cleanup);
+  const saved = {
+    usage: {
+      coverage: "complete",
+      coverageScope: ["thread:scan-parent"],
+      source: "codex_runtime",
+      threadCount: 1,
+      observedAt: begin,
+      inputTokens: 20,
+      outputTokens: 0,
+      cacheWriteInputTokens: 0,
+      cachedInputTokens: 0,
+      reasoningOutputTokens: 0,
+      totalTokens: 20,
+    },
+  };
+  const merged = async () =>
+    mergeScanUsageFields(saved, { usage: await collect() }).usage;
+  await receipt("scan", "scan-parent", 10);
+  assert.equal((await merged()).coverage, "complete");
+  await receipt("scan", "scan-parent", 30);
+  const higher = await merged();
+  assert.equal(higher.coverage, "partial");
+  assert.equal(higher.totalTokens, 30);
+  await receipt("scan", "scan-parent", 10);
+  await receipt("validation", "validation", null, 2);
+  const additional = await merged();
+  assert.equal(additional.coverage, "partial");
+  assert.equal(additional.totalTokens, 20);
+});
+
 test("worker directory matching follows Windows case and separator rules only on Windows", async (t) => {
   const { discoverRollouts } = await importSource(
     "src/workbench/usage-graph.ts",
