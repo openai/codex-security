@@ -93,7 +93,6 @@ export function usageReceipts(
       }
       if (session) sessionIds.add(id);
       if (sessionsOnly) continue;
-      scope.add(`thread:${id}`);
       const tokens = usageCounts(receipt.usage);
       if (!tokens) {
         if (!session) missing.add(`thread:${id}`);
