@@ -14,15 +14,6 @@ function entityKey({ kind, name, scope }: TraceEntity) {
 }
 
 type TraceResponse = ReturnType<typeof traceResponse>;
-type TraceSummary = Omit<TraceResponse, "coverage" | "ruleExecutions"> & {
-  coverage: Omit<TraceResponse["coverage"], "discovery_omissions"> & {
-    discovery_omitted_file_count?: number;
-  };
-  ruleExecutions?: ReturnType<typeof executionSummary>[];
-  trace_omitted?: number;
-  textMatches_omitted?: number;
-  truncated?: true;
-};
 
 // Keep the graph and the CLI candidate registry independent of the model view.
 export function traceSummary({
@@ -31,7 +22,9 @@ export function traceSummary({
   ...result
 }: TraceResponse) {
   const { discovery_omissions, ...summary } = coverage;
-  const view: TraceSummary = {
+  const trace_omitted = result.trace.length - MAX_ITEMS;
+  const textMatches_omitted = result.textMatches.length - MAX_ITEMS;
+  return {
     ...result,
     coverage: {
       ...summary,
@@ -42,18 +35,17 @@ export function traceSummary({
     ...(ruleExecutions && {
       ruleExecutions: ruleExecutions.map(executionSummary),
     }),
+    ...(trace_omitted > 0 && {
+      trace: result.trace.slice(0, MAX_ITEMS),
+      trace_omitted,
+      truncated: true,
+    }),
+    ...(textMatches_omitted > 0 && {
+      textMatches: result.textMatches.slice(0, MAX_ITEMS),
+      textMatches_omitted,
+      truncated: true,
+    }),
   };
-  if (view.trace.length > MAX_ITEMS) {
-    view.trace_omitted = view.trace.length - MAX_ITEMS;
-    view.trace = view.trace.slice(0, MAX_ITEMS);
-    view.truncated = true;
-  }
-  if (view.textMatches.length > MAX_ITEMS) {
-    view.textMatches_omitted = view.textMatches.length - MAX_ITEMS;
-    view.textMatches = view.textMatches.slice(0, MAX_ITEMS);
-    view.truncated = true;
-  }
-  return view;
 }
 
 export function boundTraceResponse(result: TraceResponse) {
@@ -130,22 +122,16 @@ export function traceResponse(result: TraceResult) {
       if (line !== undefined) cited.lines.add(line);
       if (match) cited.matches.set(JSON.stringify(match), match);
     }
-    for (const { source, text, line, ruleExecutionId, nativeRuleId } of hits ??
-      []) {
-      const provenance = {
-        ...(ruleExecutionId === undefined ? {} : { ruleExecutionId }),
-        ...(nativeRuleId === undefined ? {} : { nativeRuleId }),
-      };
+    for (const { line, ...hit } of hits ?? []) {
       const key = JSON.stringify([
-        source,
-        text,
-        ...(ruleExecutionId === undefined
-          ? []
-          : [ruleExecutionId, nativeRuleId]),
+        hit.source,
+        hit.text,
+        hit.ruleExecutionId,
+        hit.nativeRuleId,
       ]);
       let match = textMatches.get(key);
       if (!match) {
-        match = { source, text, lines: new Set(), ...provenance };
+        match = { ...hit, lines: new Set() };
         textMatches.set(key, match);
       }
       if (line !== undefined) match.lines.add(line);
@@ -205,10 +191,7 @@ export const traceHistory =
   "The graph retains earlier trace matches even when files change.";
 
 // Summarize the original trace before applying the model-facing response bound.
-export function traceSearch(
-  response: Partial<ReturnType<typeof traceResponse>>,
-  input: unknown,
-) {
+export function traceSearch(response: Partial<TraceResponse>, input: unknown) {
   const {
     coverage,
     trace = [],
