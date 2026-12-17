@@ -13,7 +13,6 @@ import {
 import {
   codexSecurityCredentialHome,
   codexSecurityStateDirectory,
-  appServerRequests,
   executablePathForSpawn,
   expandHome,
   openCodexStdio,
@@ -321,13 +320,12 @@ export class CodexReviewRunner {
           signal: this.signal,
         },
       );
-      const { lines, send, close, errors } = openCodexStdio(
+      const { lines, send, sendRequest, close, errors } = openCodexStdio(
         child,
         this.signal,
         (message) =>
           emitDiagnostic(onDiagnostic, { event: "review.stderr", message }),
       );
-      const sendRequest = appServerRequests(send);
       const startThread = () =>
         sendRequest(3, "thread/start", {
           model: review.model,

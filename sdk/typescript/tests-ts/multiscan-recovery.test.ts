@@ -16,6 +16,7 @@ import {
 import commonJsFilesystem, * as filesystem from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
+import { BATCH_COST_EXHAUSTED } from "../src/batch-cost.js";
 import { main } from "../src/cli.js";
 import type { JsonObject } from "../src/config.js";
 import { loadContract } from "../src/contract.js";
@@ -681,6 +682,92 @@ describe("multiscan", () => {
     expect(await readFile(occupied, "utf8")).toBe("occupied");
   });
 
+  test("distinguishes denied retries from measured failures after a completed scan", async () => {
+    const { paths } = await repositoryFixture("budget");
+    const { ledger, receipt, configured, run } = await sealed(paths);
+    const denial = {
+      id: "Budget",
+      attempt: 2,
+      status: "failed",
+      operationId: receipt!["operationId"],
+      error: BATCH_COST_EXHAUSTED,
+    };
+    await appendFile(ledger, JSON.stringify(denial) + "\n");
+    expect(await runMultiscan(configured)).toMatchObject({
+      completed: 1,
+      skipped: 1,
+    });
+    expect(run).toHaveBeenCalledTimes(1);
+    await appendFile(
+      ledger,
+      JSON.stringify({
+        ...denial,
+        attempt: 3,
+        measurement: { coverage: "partial" },
+      }) + "\n",
+    );
+    expect(await runMultiscan(configured)).toMatchObject({
+      completed: 1,
+      skipped: 0,
+    });
+    expect((await results(ledger)).at(-1)).toMatchObject({
+      attempt: 4,
+      operationId: denial.operationId,
+    });
+  });
+
+  test.each([
+    [false, [42]],
+    [true, [42]],
+    [true, null],
+  ] as const)(
+    "uses saved path bindings only for scoped scans (scoped=%p, paths=%p)",
+    async (scoped, resolvedPaths) => {
+      const { paths } = await repositoryFixture("bindings");
+      const { ledger, receipt, configured, run } = await sealed(
+        paths,
+        scoped
+          ? {
+              scanOptionsByMode: { standard: { target: ["src"] } },
+            }
+          : {},
+      );
+      await writeFile(
+        ledger,
+        JSON.stringify({ ...receipt, resolvedPaths }) + "\n",
+      );
+      const summary = await runMultiscan(configured);
+      expect(summary.skipped).toBe(scoped ? 0 : 1);
+      expect(run).toHaveBeenCalledTimes(scoped ? 2 : 1);
+    },
+  );
+
+  test("keeps malformed scan bindings out of replay and retry telemetry", async () => {
+    const { paths } = await repositoryFixture("retry");
+    const { ledger, receipt, configured, scanDir } = await sealed(paths);
+    const bytes = await artifactBytes(scanDir);
+    await writeFile(
+      ledger,
+      JSON.stringify({
+        ...receipt,
+        scanId: 7,
+        operationId: { invalid: true },
+      }) + "\n",
+    );
+    const recoverScan = mock(
+      rejecting("Rejected artifacts must not be resumed"),
+    );
+    expect(await runMultiscan({ ...configured, recoverScan })).toMatchObject({
+      completed: 1,
+      skipped: 0,
+    });
+    expect(recoverScan).not.toHaveBeenCalled();
+    expect(await artifactBytes(scanDir)).toEqual(bytes);
+    const retry = (await results(ledger)).at(-1)!;
+    expect(retry["attempt"]).toBe(2);
+    expect(retry["operationId"]).toBeString();
+  });
+
   test("recovers an old attempt-zero denial after a pre-scan failure", async () => {
     const { paths } = await repositoryFixture("denied");
     await mkdir(join(paths.output, "checkouts", "denied"), { recursive: true });
@@ -905,6 +992,11 @@ describe("multiscan", () => {
     await writeFile(
       join(paths.output, "manifest.json"),
       JSON.stringify({ version: 2, tasks }),
+    );
+    // Only an attempt with a representable number can be resumed.
+    await mkdir(
+      join(paths.output, "artifacts", "untouched", "attempt-9007199254740992"),
+      { recursive: true },
     );
     const tail = '{"id":"failed","status":';
     const receipt = { ...tasks[0], status: "failed", attempt: 1 };

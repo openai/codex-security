@@ -1341,14 +1341,15 @@ describe("live scan cost tracking", () => {
   );
 
   test.each([
-    [undefined, undefined, "unavailable"],
-    [0, undefined, "0"],
-    [12, undefined, "12"],
-    [12, 0, "0"],
-    [undefined, 12, "12"],
+    [undefined, undefined, false, "unavailable"],
+    [0, undefined, false, "0"],
+    [12, undefined, false, "12"],
+    [12, 0, true, "0"],
+    [undefined, 12, true, "12"],
+    [undefined, 20, false, "at least 20"],
   ] as const)(
-    "merges cache writes from a session log (%p) and SDK receipt (%p)",
-    async (logged, received, expected) => {
+    "merges cache writes from a session log (%p) and SDK receipt (%p, reported %p)",
+    async (logged, received, reported, expected) => {
       const home = await codexHome();
       const usage = {
         input_tokens: 120,
@@ -1366,13 +1367,13 @@ describe("live scan cost tracking", () => {
       const snapshot = await tracker.stop({
         ...usage,
         cache_write_input_tokens: received ?? 0,
-        cache_write_input_tokens_reported: received !== undefined,
+        cache_write_input_tokens_reported: reported,
       });
       expect(formatTokenUsage(snapshot.usage)).toContain(
         expected + " cache writes",
       );
       expect(snapshot.cost?.cacheWriteInputTokensReported === false).toBe(
-        expected === "unavailable",
+        !reported && logged === undefined,
       );
     },
   );
@@ -3043,7 +3044,7 @@ describe("live scan cost tracking", () => {
         'CODEX_SECURITY_SCAN_PROGRESS {"filesCompleted":}',
       ),
       structuredOutput("Example:", "```text\n" + marker(8) + "\n```"),
-      shellOutput("review", "Batch reviewed.\n" + marker(3)),
+      shellOutput("review", "Checking files\r" + marker(3)),
       structuredOutput("Batch reviewed.", marker(4)),
       customToolOutput(marker(5)),
       progressMessage(9),

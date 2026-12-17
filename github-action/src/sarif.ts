@@ -1,6 +1,4 @@
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
+import { isRecord } from './json.ts';
 
 export function safeSourcePath(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 &&

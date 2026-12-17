@@ -7,8 +7,7 @@ import type { VerifiedUse } from "../repository/claims.js";
 import { firstPinnedCaller } from "./observations.js";
 import {
   selectedFrameIndex,
-  type IndexedObservation,
-  type IndexedStackPacket,
+  type Capture,
   type StackObservation,
   type StackPacket,
 } from "./packet.js";
@@ -17,12 +16,6 @@ import {
   matchesSink,
   type ResolvedSink,
 } from "./sinks.js";
-
-export type Capture = {
-  item: IndexedObservation;
-  receiptId: string;
-  index: IndexedStackPacket;
-};
 
 type CapturedUse = Pick<
   VerifiedUse,

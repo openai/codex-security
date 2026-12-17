@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { parseJson } from "./value.js";
 import { isLinearIssueIdentifier, linearIssuePath } from "./linear.js";
-import { isRecord } from "./record.js";
+import { asRecord, isRecord } from "./record.js";
 import type { PlannedLinearIssue } from "./publication.js";
 
 export const MISSING_PUBLICATION_IDENTIFIER_ERROR =
@@ -54,7 +54,7 @@ export function collectPublicationEvents(
   );
 
   function matchIssue(actual: unknown) {
-    const description = isRecord(actual) ? actual["description"] : undefined;
+    const description = asRecord(actual)?.["description"];
     if (typeof description !== "string") return undefined;
     const exact = (byDescription.get(description) ?? []).filter((issue) =>
       isDeepStrictEqual(actual, issue.arguments),
@@ -172,30 +172,25 @@ function isLinearCreateCall(item: unknown): item is Record<string, unknown> {
 }
 
 function* collectPublicationClaims(value: unknown) {
-  const pending = isRecord(value) ? [value] : [];
+  const pending: unknown[] = [value];
   while (pending.length > 0) {
-    const candidate = pending.pop()!;
+    const candidate = pending.pop();
+    if (!isRecord(candidate)) continue;
     yield* directPublicationClaims(candidate);
 
-    const data = candidate["data"];
     const nested: unknown[] = [
       candidate["structured_content"],
       candidate["structuredContent"],
       candidate["issue"],
-      isRecord(data) ? data["issue"] : undefined,
+      asRecord(candidate["data"])?.["issue"],
     ];
     if (Array.isArray(candidate["content"])) {
       for (const content of candidate["content"]) {
-        if (!isRecord(content) || typeof content["text"] !== "string") {
-          continue;
-        }
-        const parsed = parseJson(() => content["text"] as string);
-        if (isRecord(parsed)) nested.push(parsed);
+        const text = asRecord(content)?.["text"];
+        if (typeof text === "string") nested.push(parseJson(() => text));
       }
     }
-    for (const child of nested.reverse()) {
-      if (isRecord(child)) pending.push(child);
-    }
+    for (const child of nested.reverse()) pending.push(child);
   }
 }
 

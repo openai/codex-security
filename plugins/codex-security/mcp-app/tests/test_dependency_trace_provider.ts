@@ -191,7 +191,7 @@ test("manifest fingerprints and declarations need no external tool", async (t) =
     ["example.py", undefined],
   ] as const) {
     await writeFile(join(root, path), "image_lib\n");
-    const scope = { ...file, path, symbol, rules: undefined };
+    const scope: TraceScope = { ...file, path, symbol, rules: undefined };
     assert.equal(await provider.fingerprint!(scope, signal), undefined);
     const skipped = await provider.run(scope, signal);
     assert.deepEqual(skipped.evidence, []);
