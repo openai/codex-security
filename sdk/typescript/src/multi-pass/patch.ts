@@ -200,7 +200,7 @@ export async function applyMultiPassWinner(
   return { ...result, before, after, submodules };
 }
 
-async function patchHost(
+export async function patchHost(
   repository: string,
   environment: NodeJS.ProcessEnv,
   signal: AbortSignal,

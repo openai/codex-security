@@ -505,6 +505,12 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
   assert.deepEqual(patch.mode.enum, ["standard", "multi-pass"]);
   assert.equal(patch.candidates.default, undefined);
   assert.equal(patch.allowNoPatch.default, false);
+  assert.equal(
+    runLauncher(["patch", "run", "skill"]).trim(),
+    (
+      await readFile(join(packageRoot, "docs/hosted-patch/SKILL.md"), "utf8")
+    ).trim(),
+  );
   const { flow } = await import(
     pathToFileURL(join(installedRoot, "dist/multi-pass/prompts.js")).href
   );
