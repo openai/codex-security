@@ -36,7 +36,7 @@ import {
 } from "./cli-fixtures.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { throwing } from "./support/errors.js";
-import { createCliTest } from "./support/cli-run.js";
+import { createCliTest, failingOutput } from "./support/cli-run.js";
 import { TestClient, mockWorkbench } from "./support/api-client.js";
 import {
   codexFactory,
@@ -464,15 +464,20 @@ describe("scan and patch workflow", () => {
 
   test("stops patch progress on interruption or an agent error", async () => {
     for (const status of [130, "error"] as const) {
-      const result = resultWithFindings(["high", "high"]);
+      const result = resultWithFindings(["high", "high", "high"]);
+      let calls = 0;
       const setInterval = mock(() => ({}) as NodeJS.Timeout);
       const clearInterval = mock();
       const outcome = await runWorkflow(
-        ["patch", "--scan", "scan-1", "--json"],
+        [...savedPatch, "--full-output"],
         {
           result,
           onWorkbench: () => savedScan(result),
-          onCodex: () => {
+          onCodex: (_args, output) => {
+            if (++calls === 1) {
+              completePatch(output);
+              return 0;
+            }
             if (status === "error") throw new Error("Agent failed");
             return status;
           },
@@ -486,15 +491,37 @@ describe("scan and patch workflow", () => {
         },
       );
       expect(outcome.exitCode).toBe(status === "error" ? 2 : status);
+      expect(JSON.parse(outcome.stdout)).toMatchObject({
+        ok: false,
+        data: { patches: [{ status: "verified" }] },
+        error: { code: "PATCH_FAILED" },
+      });
       expect(setInterval.mock.calls.length).toBe(
         clearInterval.mock.calls.length,
       );
       expect(outcome.stderr).toContain("\u001B[?25h");
-      expect(outcome.stderr).not.toContain("Patching 2/2");
+      expect(calls).toBe(2);
       expect(outcome.stderr).toContain(
         status === "error" ? "Agent failed" : "Patch operation was interrupted",
       );
     }
+  });
+
+  test("a closed JSON pipe preserves the patch interrupt status", async () => {
+    const result = resultWithFindings(["high"]);
+    const stdout = failingOutput("async");
+    const status = await main(
+      savedPatch,
+      stdout.stream,
+      capture().stream,
+      dependencies({
+        result,
+        onWorkbench: () => savedScan(result),
+        onCodex: () => 130,
+      }),
+    );
+    await stdout.check();
+    expect(status).toBe(130);
   });
 
   test.each([130, 143])("interrupt %i stops publication", async (status) => {

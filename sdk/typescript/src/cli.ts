@@ -8297,8 +8297,11 @@ export async function main(
               (options.assessPatchRisk
                 ? await snapshotPatchTree(repository, dependencies)
                 : await snapshotPatchState(repository, dependencies));
-            const { patches, interrupted } = await runFindingPatches(
+            const patches: FindingPatch[] = [];
+            patchResult = { scanId, repository, patches };
+            exitCode = await runFindingPatches(
               selected,
+              patches,
               patchConfiguration,
               errorOutput,
               dependencies,
@@ -8310,8 +8313,7 @@ export async function main(
                 publication,
               },
             );
-            exitCode = interrupted ?? patchExitCode(patches);
-            patchResult = { scanId, repository, patches };
+            const interrupted = isInterruptedExit(exitCode);
             const { files, git } = await capturePatchChanges(
               repository,
               patchBase,
@@ -8510,12 +8512,7 @@ export async function main(
               error instanceof PatchCommandError ? error.code : "PATCH_FAILED",
             message,
           };
-          if (
-            jsonOutput &&
-            fullOutput &&
-            "patches" in patchResult &&
-            isInterruptedExit(exitCode)
-          ) {
+          if (jsonOutput && fullOutput && "patches" in patchResult) {
             failedResultOutput = { format, ...failure };
             return patchResult;
           }
@@ -9637,7 +9634,10 @@ export async function main(
     return exitCode;
   } catch (error) {
     writeCommandError(error);
-    return 2;
+    return (command === "patch" || command === "scan") &&
+      isInterruptedExit(exitCode)
+      ? exitCode
+      : 2;
   } finally {
     if (deferredVerificationDiagnostic !== undefined) {
       // Token output can omit the diagnostic. Otherwise a buffered stderr
@@ -10644,11 +10644,6 @@ function patchInventory(files: string[]) {
   return { applied: files.length > 0, filesChanged: files.length, files };
 }
 
-function patchExitCode(patches: readonly FindingPatch[]): number {
-  if (patches.some(({ status }) => status === "failed")) return 2;
-  return patches.some(({ status }) => status === "blocked") ? 1 : 0;
-}
-
 const PATCH_PR_TITLE = "fix: patch verified security findings";
 const PATCH_PR_BODY = "Applies verified security fixes from a completed scan.";
 const PATCH_RISK_SUMMARY_START =
@@ -11406,8 +11401,10 @@ async function resolvePatchValidationPrompt(
 
 const PATCH_INTERRUPTED = "Patch operation was interrupted.";
 
+// Keep completed results available to the caller if a later turn throws.
 async function runFindingPatches(
   selected: SelectedFindings,
+  patches: FindingPatch[],
   configuration: SkillConfiguration,
   stderr: Writable,
   dependencies: CliDependencies,
@@ -11418,17 +11415,16 @@ async function runFindingPatches(
     publication?: PatchPublication;
   } = {},
   interactive = true,
-): Promise<{ patches: FindingPatch[]; interrupted?: 130 | 143 }> {
+): Promise<number> {
   if (selected.findings.length === 0) {
     stderr.write("No matching open findings to patch.\n");
-    return { patches: [] };
+    return 0;
   }
 
   stderr.write(
     `\nPatching ${formatItemCount(selected.findings.length, "confirmed finding")}...\n`,
   );
   const { repository } = selected;
-  const patches: FindingPatch[] = [];
   for (const finding of await remediationFindings(selected, dependencies)) {
     const response = captureOutput();
     const instruction = options.findingInstructions?.[finding.occurrenceId];
@@ -11468,7 +11464,7 @@ async function runFindingPatches(
           onEvent: progress.observe.bind(progress),
         },
       );
-      if (isInterruptedExit(status)) return { patches, interrupted: status };
+      if (isInterruptedExit(status)) return status;
       if (publication && typeof base === "string") {
         changes = {
           before: base,
@@ -11561,7 +11557,8 @@ async function runFindingPatches(
     );
     patches.push(patch);
   }
-  return { patches };
+  if (patches.some(({ status }) => status === "failed")) return 2;
+  return patches.some(({ status }) => status === "blocked") ? 1 : 0;
 }
 
 function captureOutput() {
@@ -14308,7 +14305,8 @@ async function executeScan(
     return { ...finishResult(130, message), patchReviewCanceled: true };
   }
 
-  let patches: FindingPatch[] = [];
+  const patches: FindingPatch[] = [];
+  let patchStatus = 0;
   if (patchThreshold !== undefined) {
     const { service_tier, openai_base_url, chatgpt_base_url } =
       resolvedConfiguration;
@@ -14362,8 +14360,9 @@ async function executeScan(
             ) + "\n",
           ),
         );
-      const batch = await runFindingPatches(
+      patchStatus = await runFindingPatches(
         selected,
+        patches,
         {
           codex: [
             ...(explicitScanModel || implicitDaybreak
@@ -14396,13 +14395,12 @@ async function executeScan(
         },
         progress?.interactive === true,
       );
-      patches = batch.patches;
       scanData = { ...scanData, patchSeverity: patchThreshold, patches };
-      if (batch.interrupted) {
+      if (isInterruptedExit(patchStatus)) {
         errorOutput.write(`codex-security: ${PATCH_INTERRUPTED}\n`);
-        return finishResult(batch.interrupted, PATCH_INTERRUPTED);
+        return finishResult(patchStatus, PATCH_INTERRUPTED);
       }
-      if (publication && patchExitCode(patches) === 0) {
+      if (publication && patchStatus === 0) {
         const pullRequest = await createPatchPullRequest(
           repository,
           selected.scanId,
@@ -14436,8 +14434,7 @@ async function executeScan(
             meetsSeverity(finding, threshold) &&
             !resolved.has(finding.occurrenceId),
         ).length;
-  const exitCode = Math.max(blockingCount > 0 ? 1 : 0, patchExitCode(patches));
-  return finishResult(exitCode);
+  return finishResult(Math.max(blockingCount > 0 ? 1 : 0, patchStatus));
 }
 
 // Filesystem and OS syscall failures cannot originate from the model transport,
