@@ -29,6 +29,7 @@
     "multi-pass/prompt/reviewer/completeness_latest.txt",
     "multi-pass/prompt/reviewer/maintainability_latest.txt",
     "multi-pass/prompt/runtime/evidence.txt",
+    "multi-pass/prompt/runtime/history.txt",
     "multi-pass/prompt/scoring/latest.txt",
     "multi-pass/prompt/solver/latest.txt",
     "references/access-advisory.md",

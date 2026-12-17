@@ -11,12 +11,14 @@ Read the [round settings](../../multi-pass/flows/latest.yaml) and [transitions](
 
 ## Run a round
 
-Start with one solver (`serial`). If the user specifies a candidate count, start that many independent solvers (`parallel`). Keep that policy throughout. Share prior rounds' evidence and feedback only with solvers and the judge.
+Start with one solver (`serial`) or the requested number of independent solvers (`parallel`). Keep that policy throughout. Retain every completed round in `shared_history`, including rejected candidates. Give it and the [history prompt](../../multi-pass/prompt/runtime/history.txt) only to solvers and the judge, even after a restart.
 
-1. **Solve.** Give each solver a separate writable copy. Capture the full diff against the pinned base, including new files, and its PR description, checks and limitations. Assign each candidate a unique four-digit hex ID. Record the Git tree ID and preserve that exact candidate for review.
-2. **Review.** For each candidate, start a fresh read-only agent for each configured reviewer. Give each the same candidate tree, diff and description. Collect their assessments independently.
-3. **Judge.** Give a separate read-only agent the `review_agg` prompt, rubric, candidate trees, diffs and reviews. Require a score and rationale for every ID. Select the highest score at or above `accept_thresh`, breaking ties by lowest ID. Report an existing fix only if no patch qualifies and the judge independently confirms it on the base.
-4. **Continue.** Check the round limit (`max_rounds`) first, then the target score (`iter_stop_thresh`), then selection or rejection. Follow the matching transition. For `refine`, give one solver the selected candidate or the rejected serial candidate. For `restart`, give one solver a fresh base. Repeat all reviews after edits. For `reassess`, have the judge rescore each earlier proposal against the full history before selection.
+1. **Solve.** Give each solver a separate writable copy. For each proposed fix, capture the full diff against the pinned base (including new files), PR description, checks and limitations. If the diff is empty or cannot be exported, give that solver the reason and one chance to correct it in the same workspace. Stop if it still fails.
+2. **Review.** Freeze each patch under a unique four-digit hex ID and record its Git tree ID. For each patch, start a fresh read-only agent per reviewer role. Have them assess the same tree, diff and description independently.
+3. **Judge.** Wait for all solver reports and all configured reviews per patch. Stop and report any missing results. Give one independent read-only judge the `review_agg` prompt, rubric, reports, trees, diffs and reviews. Require exactly one score and rationale per patch ID. Select the highest score at or above `accept_thresh`, breaking ties by lowest ID. Report an existing fix only if no patch qualifies and the judge independently confirms it on the base.
+4. **Continue.** Check the round limit (`max_rounds`), then the target score (`iter_stop_thresh`), then selection or rejection. Follow the matching transition.
+   - For `refine`, start from the selected patch or the rejected serial patch. For `restart` or if there is no patch to refine, start from the pinned base. Use one solver and repeat all reviews.
+   - For `reassess`, go straight to selection after a single round. Otherwise have the judge rescore each earlier proposal separately against the same complete history, replacing its original score.
 
 ## Return the result
 
