@@ -39,11 +39,7 @@ import { isNonEmptyString, notify, parseJson } from "./value.js";
 import { contractHelper } from "./bundled-plugin.js";
 import { compareTimestamps } from "./timestamps.js";
 
-import {
-  execFile as execFileCallback,
-  execFileSync,
-  spawn,
-} from "node:child_process";
+import { execFile as execFileCallback, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { errorMonitor } from "node:events";
 import {
@@ -471,10 +467,9 @@ import {
   type PolicyPrompt,
   type PolicySecurity,
 } from "./security-policy-cli.js";
-import { installManagedHook } from "./cli-hook.js";
+import { installPreCommitHook } from "./cli-hook.js";
 import { cliShellLabel, quoteCliPath } from "./cli-argument.js";
 import { formatSecurityPolicyText as escapeTerminalText } from "./security-policy.js";
-import { commandGitProtectionRoots } from "./local-git-metadata.js";
 import type { PatchSelection } from "./patch-tui.js";
 import {
   scanPhaseLabel as scanPhase,
@@ -491,7 +486,6 @@ import {
   gitMarkerRoot,
   gitOutput,
   normalizeRepository,
-  trustedGitCommand,
   type ScanTarget,
 } from "./targets.js";
 import {
@@ -6285,7 +6279,7 @@ export async function main(
       examples: [
         { args: { repository: "." }, options: { failOnSeverity: "high" } },
       ],
-      hint: "Require a passing scan in CI to enforce a scan before merging.",
+      hint: "Install the CLI and runtime outside all worktrees of this repository. Require a passing scan in CI to enforce a scan before merging.",
       destructive: true,
       args: z.object({
         repository: z
@@ -6307,53 +6301,14 @@ export async function main(
         .optional(),
       async run({ args, options }) {
         try {
-          const cwd = dependencies.currentDirectory();
-          const environment = dependencies.environment;
-          const requested = resolveInputPath(
+          const hook = await installPreCommitHook(
             args.repository ?? ".",
-            cwd,
-            environment,
-          );
-          const repository = await resolveParentTraversal(requested);
-          const git = await trustedGitCommand(
-            repository,
-            true,
-            environment,
-            await commandGitProtectionRoots(
-              repository,
-              environment,
-              undefined,
-              { cwd, requestedPaths: [resolve(requested)] },
-            ),
-          );
-          const hooksDirectory = execFileSync(
-            git.executable,
-            [
-              "-C",
-              repository,
-              "rev-parse",
-              "--path-format=absolute",
-              "--git-path",
-              "hooks",
-            ],
-            { encoding: "utf8", env: git.environment },
-          ).replace(/\r?\n$/u, "");
-          const hook = join(hooksDirectory, "pre-commit");
-          const cli = realpathSync(fileURLToPath(import.meta.url));
-          const command = (entry: string) =>
-            [realpathSync(process.execPath), entry]
-              .map((path) => `'${path.replaceAll("'", `'"'"'`)}'`)
-              .join(" ");
-          await installManagedHook(
-            hook,
-            command(join(dirname(cli), `cli-pre-commit${extname(cli)}`)),
-            command(cli),
             options.failOnSeverity,
+            fileURLToPath(import.meta.url),
+            dependencies.currentDirectory(),
+            dependencies.environment,
           );
-          return {
-            hook,
-            failOnSeverity: options.failOnSeverity,
-          };
+          return { hook, failOnSeverity: options.failOnSeverity };
         } catch (error) {
           failCommand(error);
         }

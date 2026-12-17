@@ -1,5 +1,6 @@
-import { lstat, realpath, stat } from "node:fs/promises";
-import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { isUtf8 } from "node:buffer";
+import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { environmentEntry } from "./auth.js";
 import { throwIfAborted } from "./errors.js";
 import { canonicalConfigPath } from "./runtime.js";
@@ -11,7 +12,9 @@ import {
   nullIfMissingPath,
   pathAncestors,
   readGitPointer,
+  readTrustedGit,
 } from "./targets.js";
+import type { TrustedExecutable } from "./trusted-executable.js";
 
 function readIfPresent<T>(read: () => Promise<T>, signal?: AbortSignal) {
   return abortable(() => read().catch(nullIfMissingPath), signal);
@@ -42,53 +45,82 @@ async function bareMetadataRoots(
   return roots;
 }
 
+// Keep raw POSIX bytes through both the gitdir and commondir lookups.
+// A moved worktree may retain a non-UTF-8 administrative directory even
+// when its current checkout and shared repository have UTF-8 paths.
+type MetadataPath = string | Buffer;
+
+async function metadataRealpath(path: MetadataPath) {
+  if (process.platform === "win32") return realpath(path);
+  return realpath(path, { encoding: "buffer" });
+}
+
+function metadataChild(directory: MetadataPath, name: MetadataPath) {
+  return process.platform === "win32"
+    ? join(directory.toString(), name.toString())
+    : Buffer.concat([
+        Buffer.from(directory),
+        Buffer.from("/"),
+        Buffer.from(name),
+      ]);
+}
+
 async function metadataPointer(
-  path: string,
-  prefix: string,
+  directory: MetadataPath,
+  pointer: ".git" | "commondir",
   context: { directory: string; environment: NodeJS.ProcessEnv },
   signal?: AbortSignal,
-): Promise<string | null> {
-  const text = await readIfPresent(() => readGitPointer(path, signal), signal);
+): Promise<MetadataPath | null> {
+  const path = metadataChild(directory, pointer);
+  const prefix = pointer === ".git" ? "gitdir: " : "";
+  const windows = process.platform === "win32";
+  const text = await readIfPresent(
+    () => readGitPointer(path, signal, windows ? "utf8" : "latin1"),
+    signal,
+  );
   if (!text || !text.startsWith(prefix)) return null;
   const payload = text.slice(prefix.length).replace(/[\r\n]+$/u, "");
   if (prefix !== "" && payload.length === 0) return null;
   // Git checks emptiness before consuming the path as a NUL-terminated string.
   const value = payload.split("\0", 1)[0]!;
   // Preserve filesystem traversal through links before '..'.
-  let target = isAbsolute(value) ? value : `${dirname(path)}${sep}${value}`;
-  if (process.platform === "win32") {
-    const drive = /^[A-Za-z]:(?![\\/])/u.exec(value)?.[0].toUpperCase();
-    if (drive !== undefined) {
-      const directory =
-        context.directory.slice(0, 2).toUpperCase() === drive
-          ? context.directory
-          : environmentEntry(context.environment, `=${drive}`) || `${drive}\\`;
-      target = resolve(directory, value.slice(2));
-    } else if (isAbsolute(value)) target = resolve(context.directory, value);
+  if (!windows) {
+    const bytes = Buffer.from(value, "latin1");
+    const target = isAbsolute(value) ? bytes : metadataChild(directory, bytes);
+    return readIfPresent(() => metadataRealpath(target), signal);
   }
-  return await readIfPresent(() => realpath(target), signal);
+  let target = `${directory}${sep}${value}`;
+  const drive = /^[A-Za-z]:(?![\\/])/u.exec(value)?.[0].toUpperCase();
+  if (drive !== undefined) {
+    const base =
+      context.directory.slice(0, 2).toUpperCase() === drive
+        ? context.directory
+        : environmentEntry(context.environment, `=${drive}`) || `${drive}\\`;
+    target = resolve(base, value.slice(2));
+  } else if (isAbsolute(value)) target = resolve(context.directory, value);
+  return await readIfPresent(() => metadataRealpath(target), signal);
 }
 
 async function metadataStorage(
-  directory: string,
+  directory: MetadataPath,
   context: { directory: string; environment: NodeJS.ProcessEnv },
   signal?: AbortSignal,
-): Promise<string | null> {
+): Promise<MetadataPath | null> {
   const head = await readIfPresent(
-    () => lstat(join(directory, "HEAD")),
+    () => lstat(metadataChild(directory, "HEAD")),
     signal,
   );
   if (!head || (!head.isFile() && !head.isSymbolicLink())) return null;
-  const commonMarker = join(directory, "commondir");
+  const commonMarker = metadataChild(directory, "commondir");
   const hasCommon = await readIfPresent(() => lstat(commonMarker), signal);
   if (hasCommon?.isDirectory()) return null;
   const storage = hasCommon
-    ? await metadataPointer(commonMarker, "", context, signal)
+    ? await metadataPointer(directory, "commondir", context, signal)
     : directory;
   if (storage === null) return null;
   for (const name of ["objects", "refs"]) {
     const metadata = await readIfPresent(
-      () => stat(join(storage, name)),
+      () => stat(metadataChild(storage, name)),
       signal,
     );
     if (!metadata?.isDirectory()) return null;
@@ -96,11 +128,95 @@ async function metadataStorage(
   return storage;
 }
 
+// Opening a named pipe for reading can block both Node and Git.
+async function hasConfig(path: MetadataPath) {
+  const entry = await stat(path).catch(nullIfMissingPath);
+  if (!entry) return false;
+  if (!entry.isFile())
+    throw new Error(`Expected a regular Git configuration file: ${path}`);
+  return true;
+}
+
+/** Find checkouts redirected away from their .git markers, including offline markers. */
+export async function configuredWorktrees(
+  git: TrustedExecutable,
+  repository: string,
+  common: string,
+) {
+  // Git reads these settings directly, without following includes.
+  // An explicit file also prevents GIT_CONFIG from redirecting the lookup.
+  async function getConfig(
+    path: MetadataPath,
+    key: string,
+    fallback = "",
+    ...options: string[]
+  ) {
+    if (!(await hasConfig(path))) return fallback;
+    // Only an admin name that cannot be passed in argv needs stdin.
+    const input =
+      Buffer.isBuffer(path) && !isUtf8(path) ? await readFile(path) : undefined;
+    const file = input ? "-" : path.toString();
+    const source = ["config", "--no-includes", "--file", file];
+    return readTrustedGit(
+      git,
+      repository,
+      [...source, ...options, "--default", fallback, "--get", key],
+      { input },
+    );
+  }
+  const config = join(common, "config");
+  const shared = await getConfig(config, "core.worktree");
+  const separate =
+    (await getConfig(
+      config,
+      "extensions.worktreeConfig",
+      "false",
+      "--bool",
+    )) === "true";
+  const paths: string[] = [];
+  async function add(admin: MetadataPath) {
+    const value = separate
+      ? await getConfig(
+          metadataChild(admin, "config.worktree"),
+          "core.worktree",
+          shared,
+        )
+      : shared;
+    if (!value) return;
+    const path = isAbsolute(value) ? value : metadataChild(admin, value);
+    const root = await realpath(path).catch(nullIfMissingPath);
+    if (root) paths.push(root);
+  }
+  await add(common);
+  if (separate) {
+    const linked = join(common, "worktrees");
+    const names = await readdir(linked, { encoding: "buffer" }).catch(
+      nullIfMissingPath,
+    );
+    for (const name of names ?? []) {
+      const admin = metadataChild(linked, name);
+      // Backups may contain a config without being a usable worktree.
+      const storage = await metadataStorage(admin, {
+        directory: admin.toString(),
+        environment: git.environment,
+      });
+      if (storage && relative(common, storage.toString()) === "")
+        await add(admin);
+    }
+  }
+  return paths;
+}
+
+interface GitSelection {
+  requestedPaths?: readonly string[];
+  checkConfig?: boolean;
+}
+
 export async function localGitProtectionRoots(
   repository: string,
   environment: NodeJS.ProcessEnv,
   signal?: AbortSignal,
-  requestedPaths: readonly string[] = [],
+  { requestedPaths = [], checkConfig }: GitSelection = {},
 ): Promise<string[]> {
   const roots = new Set(
     await abortable(() => gitProtectionRoots(repository, signal), signal),
@@ -108,15 +224,22 @@ export async function localGitProtectionRoots(
   const canonical = (path: string) =>
     abortable(() => canonicalConfigPath(path), signal);
   const context = { directory: await canonical(repository), environment };
-  async function protectStorage(directory: string, root: string) {
+  async function protectStorage(directory: MetadataPath, root: string) {
     const storage = await metadataStorage(directory, context, signal);
     if (storage === null) return;
-    roots.add(directory).add(storage);
+    // Git opens the selected checkout's config on the first rev-parse.
+    if (checkConfig) {
+      await hasConfig(metadataChild(storage, "config"));
+      await hasConfig(metadataChild(directory, "config.worktree"));
+    }
+    // PATH lookup compares decoded realpaths. Keep that spelling protected
+    // even when the native directory name contains invalid UTF-8.
+    roots.add(directory.toString()).add(storage.toString());
     if (process.platform === "win32" && root !== context.directory) {
       // Git rereads commondir after changing to the discovered repository root.
       const config = { directory: await canonical(root), environment };
       const selected = await metadataStorage(directory, config, signal);
-      if (selected !== null) roots.add(selected);
+      if (selected !== null) roots.add(selected.toString());
     }
   }
   const paths = new Set([
@@ -136,8 +259,8 @@ export async function localGitProtectionRoots(
       if (metadata !== null) {
         roots.add(directory);
         const gitDirectory = metadata.isDirectory()
-          ? await abortable(() => realpath(marker), signal)
-          : await metadataPointer(marker, "gitdir: ", context, signal);
+          ? await abortable(() => metadataRealpath(marker), signal)
+          : await metadataPointer(directory, ".git", context, signal);
         if (gitDirectory !== null)
           await protectStorage(gitDirectory, directory);
       }
@@ -152,19 +275,13 @@ export async function commandGitProtectionRoots(
   repository: string,
   environment: NodeJS.ProcessEnv,
   signal?: AbortSignal,
-  {
-    cwd = process.cwd(),
-    requestedPaths,
-  }: {
-    cwd?: string;
-    requestedPaths?: readonly string[];
-  } = {},
+  { cwd = process.cwd(), ...selection }: GitSelection & { cwd?: string } = {},
 ): Promise<string[]> {
   const roots = await localGitProtectionRoots(
     repository,
     environment,
     signal,
-    requestedPaths,
+    selection,
   );
   throwIfAborted(signal);
   if (cwd !== repository)

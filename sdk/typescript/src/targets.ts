@@ -389,11 +389,11 @@ function requireGitPointer(path: string, entry: Stats) {
 
 /** @internal Git pointers may name relocated storage, but must be regular files. */
 export async function readGitPointer(
-  path: string,
+  path: string | Buffer,
   signal?: AbortSignal,
   encoding: "utf8" | "latin1" = "utf8",
 ) {
-  requireGitPointer(path, await lstat(path));
+  requireGitPointer(path.toString(), await lstat(path));
   return readFile(path, {
     encoding,
     flag: constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
@@ -1021,6 +1021,36 @@ export function gitFatalMessage(error: unknown): string {
     : "";
 }
 
+/** Read one path or URL without losing bytes or reselecting Git in another checkout. */
+export async function readTrustedGit(
+  git: TrustedExecutable,
+  repository: string,
+  args: readonly string[],
+  { signal, input }: { signal?: AbortSignal; input?: Buffer } = {},
+): Promise<string> {
+  const command = execFile(
+    git.executable,
+    ["-c", "core.fsmonitor=false", "-C", repository, ...args],
+    {
+      encoding: "buffer",
+      signal,
+      env: isolatedGitEnvironment(true, git.environment),
+      maxBuffer: Infinity,
+    },
+  );
+  if (input) {
+    command.child.stdin?.on("error", () => {}); // Git can exit before reading the entire config.
+    command.child.stdin?.end(input);
+  }
+  const { stdout } = await command;
+  // Lossy decoding can make distinct checkouts appear identical.
+  if (!isUtf8(stdout))
+    throw new InvalidTargetError("Git returned a non-UTF-8 path or URL.");
+  const newline =
+    process.platform === "win32" && args[0] !== "remote" ? /\r?\n$/u : /\n$/u;
+  return stdout.toString().replace(newline, "");
+}
+
 /** Read-only identity for matching saved history with an already selected host Git. */
 export async function gitHistoryIdentity(
   repository: string,
@@ -1031,40 +1061,21 @@ export async function gitHistoryIdentity(
   origin: string | null;
   relativePath: string | null;
 }> {
-  const read = async (
-    args: readonly string[],
-    allowEmpty = false,
-  ): Promise<string | null> => {
-    try {
-      const { stdout } = await execFile(
-        git.executable,
-        ["-c", "core.fsmonitor=false", "-C", repository, ...args],
-        {
-          encoding: "buffer",
-          signal,
-          env: isolatedGitEnvironment(true, git.environment),
-          maxBuffer: Infinity,
-        },
-      );
-      // Lossy decoding can make distinct checkouts appear identical.
-      if (!isUtf8(stdout)) return null;
-      const newline =
-        process.platform === "win32" && args[0] !== "remote"
-          ? /\r?\n$/u
-          : /\n$/u;
-      const value = stdout.toString().replace(newline, "");
-      return value || (allowEmpty ? "" : null);
-    } catch {
+  const read = (args: readonly string[]) =>
+    readTrustedGit(git, repository, args, { signal }).catch(() => {
       throwIfAborted(signal);
       return null;
-    }
-  };
+    });
   const [commonDirectory, origin, relativePath] = await Promise.all([
     read(["rev-parse", "--path-format=absolute", "--git-common-dir"]),
     read(["remote", "get-url", "origin"]),
-    read(["rev-parse", "--show-prefix"], true),
+    read(["rev-parse", "--show-prefix"]),
   ]);
-  return { commonDirectory, origin, relativePath };
+  return {
+    commonDirectory: commonDirectory || null,
+    origin: origin || null,
+    relativePath,
+  };
 }
 
 /** Resolve Git and its sanitized executable search path for a single selected checkout. */
