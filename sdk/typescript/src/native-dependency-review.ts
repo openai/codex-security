@@ -2,7 +2,11 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { installedPackages } from "./installed-packages.js";
-import { matchDependencies, type LeadRequest } from "./dependency-leads.js";
+import {
+  matchDependencies,
+  type InconclusiveComparison,
+  type LeadRequest,
+} from "./dependency-leads.js";
 import { errorMessage } from "./errors.js";
 
 const fullScan = z.object({
@@ -51,10 +55,12 @@ export async function prepareDependencyReview(
       signal,
       warn: (message) => warnings.push(message),
     });
+    const gaps: InconclusiveComparison[] = [];
     const { matches, advisories, inconclusive } = await matchDependencies(
       packages,
       signal,
       request,
+      (gap) => gaps.push(gap),
     );
     const missing = matches.filter((pin) => !pin.locations.length);
     const byPackage = Map.groupBy(advisories, (row) => row.key);
@@ -88,6 +94,8 @@ export async function prepareDependencyReview(
       await saveJsonl(catalog, previews);
       index.push({ key, file, catalog, records: rows.length });
     }
+    const inconclusiveFile = gaps.length ? "inconclusive.jsonl" : undefined;
+    if (inconclusiveFile) await saveJsonl(inconclusiveFile, gaps);
     summary = {
       versions: packages.length,
       matched: matches.length,
@@ -95,6 +103,7 @@ export async function prepareDependencyReview(
       missing,
       warnings,
       inconclusive,
+      inconclusiveFile,
     };
   } catch (error) {
     summary = { error: errorMessage(error), warnings };

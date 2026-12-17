@@ -641,6 +641,10 @@ test("native Standard reviews use the saved checkout, honor exclusions, and reus
         })),
       },
       {
+        id: "GHSA-no-range",
+        affected: [{ package: { ecosystem: "npm", name: "codec" } }],
+      },
+      {
         id: "GHSA-stream",
         aliases: ["CVE-2099-12001"],
         summary: "Buffer overrun in stream decoder",
@@ -669,20 +673,25 @@ test("native Standard reviews use the saved checkout, honor exclusions, and reus
   await prepareDependencyReview(scan, signal, request);
   expect(request).toHaveBeenCalledTimes(1);
   const dir = join(output.path, "dependency-review");
-  const saved = await readJson<{ index: { file: string; catalog: string }[] }>(
-    join(dir, "index.json"),
-  );
+  const saved = await readJson<{
+    index: { file: string; catalog: string }[];
+    inconclusiveFile: string;
+  }>(join(dir, "index.json"));
   expect(saved).toMatchObject({
     versions: 2,
     matched: 2,
     missing: [expect.objectContaining({ name: "missing" })],
     index: [{ key: "npm:codec", records: 2 }],
+    inconclusive: 1,
   });
   const rows = async (file: string) =>
     (await readFile(join(dir, file), "utf8"))
       .trimEnd()
       .split("\n")
       .map((line) => JSON.parse(line));
+  expect(await rows(saved.inconclusiveFile)).toMatchObject([
+    { key: "npm:codec", version: "1.0.0", id: "GHSA-no-range" },
+  ]);
   const { file, catalog } = saved.index[0]!;
   const match = (await rows(catalog)).find((entry) =>
     entry.summary?.includes("stream decoder"),

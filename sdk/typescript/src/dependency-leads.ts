@@ -96,10 +96,19 @@ interface MatchedAdvisory {
   entries: { severity: string; symbols: string[]; pins: InstalledPackage[] }[];
 }
 
+export interface InconclusiveComparison {
+  key: string;
+  version: string;
+  id: string;
+  aliases: string[];
+  affected: Parameters<typeof affectedByOsvEntry>[2];
+}
+
 export async function matchDependencies(
   pins: InstalledPackage[],
   signal: AbortSignal,
   request: LeadRequest = fetch,
+  onInconclusive?: (comparison: InconclusiveComparison) => void,
 ) {
   const releases = Map.groupBy(pins, packageKey);
   const matches = new Set<InstalledPackage>();
@@ -124,6 +133,13 @@ export async function matchDependencies(
             matches.add(pin);
           } else if (match === undefined) {
             inconclusive++;
+            onInconclusive?.({
+              key,
+              version: pin.version,
+              id: record.id,
+              aliases: record.aliases ?? [],
+              affected: { ranges: entry.ranges, versions: entry.versions },
+            });
             inconclusiveExample ??= `${key}@${pin.version} against ${record.id}, ranges ${JSON.stringify(entry.ranges ?? [])}`;
           }
         }

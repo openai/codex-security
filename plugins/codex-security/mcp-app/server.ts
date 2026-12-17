@@ -2046,7 +2046,8 @@ const dependencyReviewGuidance =
   "Before reporting, finish the in-scope source checks for each proposed chain. Merge and deduplicate confirmed findings, preserving linked CVEs in order and how each step enables the next. " +
   `Record the verdict and its code evidence in the notes of a reviewState.surfaces entry with id "${dependencyChainReviewId}". If no pair applies, mark it not_applicable and explain why. ` +
   "If a check is blocked, use the same ID in reviewState.deferred and explain what prevented it. " +
-  "In your final answer, summarize confirmed and deferred chains. Give the linked CVEs in attack order, what the attacker could gain and any step you could not verify. Report inconclusive version comparisons separately.";
+  "In your final answer, summarize confirmed and deferred chains. Give the linked CVEs in attack order, what the attacker could gain and any step you could not verify. " +
+  "Report inconclusive version comparisons separately. If the index names an inconclusiveFile, use it to identify the unresolved versions and advisories.";
 
 const startedScanSchema = z
   .object({
