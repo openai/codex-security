@@ -1,3 +1,4 @@
+import { pendingBudgetStop } from "./completion-stop";
 import { hash } from "node:crypto";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -22,7 +23,7 @@ import { verifiedReviewUpdate } from "./scan-manifest";
 import { resolveScanId } from "./scan-thread";
 import { scanContract } from "./scan-contract";
 import { inspectTarget } from "./setup-inspection";
-import { setupTools } from "./repository-scope";
+import { setupTools, scanCheckoutScope } from "./repository-scope";
 import { checkoutFailure } from "./scan-target";
 import { checkoutSnapshot } from "./registration-target";
 import { validateRecipe } from "./scan-registration";
@@ -40,7 +41,11 @@ const changed =
 async function resumePublication(
   scan: CompletionScan,
 ): Promise<
-  | { sealedProducerVersion?: string; review?: Record<string, unknown> }
+  | {
+      sealedProducerVersion?: string;
+      review?: Record<string, unknown>;
+      pendingBudgetStop?: boolean;
+    }
   | undefined
 > {
   if (
@@ -50,6 +55,8 @@ async function resumePublication(
   )
     return;
   const dir = String(scan.scan_dir);
+  const stop = pendingBudgetStop(scan);
+  if (stop?.documents) return { pendingBudgetStop: true };
   const path = "scan-manifest.json";
   const bytes = readCompletionFile(dir, path);
   const resumeDraft = () => (matchesPendingDraft(scan, bytes) ? {} : undefined);
@@ -69,9 +76,9 @@ async function resumePublication(
     scan.seal_manifest_digest !== expected
   )
     return;
-  let review = verifiedReviewUpdate(scan, expected);
+  let review = stop ? undefined : verifiedReviewUpdate(scan, expected);
   const prepared = await prepareScanFinalization(dir, {
-    completionBinding: binding,
+    completionBinding: stop ? { ...binding, status: "failed" } : binding,
     expectedCoverageMode: binding.coverageMode,
   });
   if (
@@ -96,6 +103,7 @@ async function resumePublication(
   }
   return {
     sealedProducerVersion: prepared.manifest.scan.producer.version,
+    ...(stop && { pendingBudgetStop: true }),
     review,
   };
 }
@@ -154,12 +162,25 @@ export async function resumeCliScan(
   if (!scan.snapshot)
     return unavailable("Scan lifecycle details are unavailable.");
   const path = String(scan.target_path);
+  let volume = scan.target_volume_uuid;
+  if (process.platform === "darwin" && scan.target_revision !== "unversioned") {
+    const scope = scanCheckoutScope(
+      db,
+      path,
+      scan.target_id,
+      scan.repository_generation,
+    );
+    if (!scope || (volume !== null && volume !== scope.volume))
+      return unavailable(replaced);
+    volume = scope.volume ?? null;
+  }
   // Recheck both parts of the original directory identity after each asynchronous read.
   const alive = () =>
     checkoutFailure(
       path,
       scan.target_inode,
       scan.target_device,
+      volume,
       process.platform !== "win32" ||
         scan.windows_resume_target_identity == null,
     ) === null;
@@ -231,6 +252,7 @@ export async function resumeCliScan(
     }
   }
   return {
+    ...(publication?.pendingBudgetStop && { pendingBudgetStop: true }),
     ...(publication?.sealedProducerVersion && {
       sealedProducerVersion: publication.sealedProducerVersion,
     }),

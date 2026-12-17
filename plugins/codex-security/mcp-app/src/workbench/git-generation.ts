@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { macVolumes } from "./mac-volume.ts";
 import { hash } from "node:crypto";
 import {
   readFileSync,
@@ -36,9 +37,15 @@ function canonical(path: string): string {
 // A nested checkout is still inside every outer checkout. Include .git
 // files and symlinks as well as directories when excluding host tools.
 export function* enclosingCheckouts(path: string) {
-  for (const parent of ancestors(path))
-    if (lstatSync(join(parent, ".git"), { throwIfNoEntry: false }))
-      yield parent;
+  for (const parent of ancestors(path)) {
+    try {
+      if (lstatSync(join(parent, ".git"), { throwIfNoEntry: false }))
+        yield parent;
+    } catch (error) {
+      // A saved directory can become a file. Still check its ancestors.
+      if ((error as NodeJS.ErrnoException).code !== "ENOTDIR") throw error;
+    }
+  }
 }
 
 export function* checkoutBoundaries(path: string, strict = true) {
@@ -274,6 +281,7 @@ export function gitGeneration(
   path: string,
   git: string,
   stat: string | undefined,
+  useVolumes = true,
 ) {
   if (
     (process.platform === "linux" &&
@@ -324,16 +332,25 @@ export function gitGeneration(
       return `repository_${version}sha256_` + hash("sha256", material);
     };
     // v3 substitutes a persistent filesystem ID for the native device number.
-    const v3 = directory.fsid !== undefined;
+    const volumes = useVolumes
+      ? macVolumes([...evidence.map((e) => e.path), path])
+      : undefined;
+    const v3 = directory.fsid !== undefined || !!volumes;
     const mac = process.platform === "darwin";
-    const generationDigest = (previous: boolean) =>
+    const generationDigest = (
+      previous: boolean,
+      rounded = previous && mac,
+      device?: bigint,
+    ) =>
       digest(
         v3 && !previous ? "git-generation-v3" : "git-generation-v2",
-        ...evidence.flatMap((e) => [
+        ...evidence.flatMap((e, index) => [
           e.path,
-          previous ? e.dev : (e.fsid ?? e.dev),
+          previous
+            ? (device ?? e.dev)
+            : (volumes?.[index].uuid ?? e.fsid ?? e.dev),
           e.ino,
-          previous && mac ? legacyMacBirth(e.birth) : e.birth,
+          rounded ? legacyMacBirth(e.birth) : e.birth,
         ]),
       );
     const generation = generationDigest(false);
@@ -348,6 +365,21 @@ export function gitGeneration(
     return {
       generation,
       previous: v3 || mac ? generationDigest(true) : generation,
+      volumes: volumes && {
+        target: volumes[2],
+        created: Math.max(volumes[0].created, volumes[1].created),
+        shared: volumes.every((volume) => volume.uuid === volumes[0].uuid),
+        // Keep both v2 birth-time encodings. A saved checkout device can
+        // identify both Git directories only when they shared a volume.
+        prior(device?: bigint) {
+          if (device !== undefined && volumes[0].uuid !== volumes[1].uuid)
+            return [];
+          return [
+            generationDigest(true, false, device),
+            generationDigest(true, true, device),
+          ];
+        },
+      },
       legacy: legacy(directory.birth),
       // The Git store can be replaced while the checkout and HEAD stay put.
       // Check the pinned directories without running Git under a writer lock.

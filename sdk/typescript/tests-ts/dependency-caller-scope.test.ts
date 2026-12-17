@@ -27,8 +27,7 @@ test.each([
         vulnDescription: "A caller must pass untrusted data to parse.",
         scope,
         ...(scope && {
-          sources: [],
-          sinks: [{ function: "parse" }],
+          endpointScope: { sources: [], sinks: ["parse"] },
           excludePaths: ["examples"],
         }),
         directory: repo.path,

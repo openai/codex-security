@@ -1,3 +1,4 @@
+import { legacyFindings } from "./plugin-root.js";
 import * as timers from "node:timers/promises";
 import { expect, spyOn, test } from "bun:test";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
@@ -33,7 +34,7 @@ test(name, async () => {
   const busy = (delay: string) =>
     new Response("busy", { status: 429, headers: { "Retry-After": delay } });
   const neighborhood = {
-    finding: { findingId: "anchor" },
+    finding: (await legacyFindings()).findings[0]!,
     potentialDuplicates: [],
   };
   const responses = [
@@ -50,7 +51,9 @@ test(name, async () => {
     },
   );
   const lookup = () =>
-    client.potentialDuplicates("anchor", { repositoryId: "repo" });
+    client.potentialDuplicates(neighborhood.finding.findingId, {
+      repositoryId: "repo",
+    });
   expect(await lookup()).toMatchObject(neighborhood);
   expect(events.splice(0)).toEqual([
     "request",

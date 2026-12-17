@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { hash } from "node:crypto";
 import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { importSource } from "./import-module.ts";
+import { importPluginSource, importSource } from "./import-module.ts";
 import { finding, scanId } from "./scan-draft-fixture.ts";
+import { readJson } from "./support/json.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 
 const { scanReport } = await importSource("src/scan-report.ts");
@@ -151,6 +153,24 @@ test("reports preserve whitespace in evidence and large finding sections", () =>
   assert.ok(text.endsWith("\n- 129998\n- 129999\n"));
 });
 
+test("reports trim whitespace only at the end of the last section", () => {
+  const findings = [
+    { ...issue, remediation: "First ☃\uFEFF" },
+    { ...issue, occurrenceId: "occ_2", remediation: "Second 😀\uFEFF" },
+  ];
+  const text = scanReport({ scan }, { findings }, coverage).toString("utf8");
+  assert.ok(text.includes('First ☃\uFEFF\n\n<a id="finding-2"></a>'));
+  assert.ok(text.endsWith("Second 😀\n"));
+
+  const withCoverage = scanReport(
+    { scan },
+    { findings },
+    { ...coverage, openQuestions: [{ question: "Who owns this?\uFEFF" }] },
+  ).toString("utf8");
+  assert.ok(withCoverage.includes("Second 😀\uFEFF\n\n## Open Questions"));
+  assert.ok(withCoverage.endsWith("- Who owns this?\n"));
+});
+
 test("only distinct worker threat models link to their saved review record", () => {
   for (const external of [true, false])
     for (const distinct of [false, true]) {
@@ -270,6 +290,66 @@ test("SARIF tracks stable fingerprints and only publishes immutable revisions", 
     ),
     ["Review", "Review", "Late"],
   );
+});
+
+test("SARIF keeps original evidence while only JSON export retains the sealed bytes", async (t) => {
+  const { loadSealedContract } = await importPluginSource(
+    "src/sealed-contract.ts",
+  );
+  const temporary = createTemporaryDirectories(true);
+  t.after(() => temporary.cleanup());
+  const root = await temporary.create("sealed-legacy-");
+  const fixture = join(import.meta.dirname, "../../examples/completed-scan");
+  const manifest = await readJson(fixture, "scan-manifest.json");
+  const findings = await readJson(fixture, "findings.json");
+  const [row] = findings.findings;
+  row.code_evidence = [
+    { id: "legacy", path: "earlier.ts", startLine: 9 },
+    { id: "decimal", path: "decimal.ts", startLine: 10 },
+  ];
+  row.validation = { limitations: "One", method: 7 };
+  row.root_cause = { summary: "", evidence_refs: "unknown" };
+  row.attackPath = { dataflow: { summary: "", transformations: "First" } };
+  // Historical evidence needs an integer token, even if a float has the same value.
+  const bytes = Buffer.from(
+    JSON.stringify(findings).replace('"startLine":10', '"startLine":1e1') +
+      "\n",
+  );
+  const digest = hash("sha256", bytes);
+  manifest.scan.artifacts.find(
+    (item: { path: string }) => item.path === "findings.json",
+  ).sha256 = digest;
+  await writeFile(join(root, "scan-manifest.json"), JSON.stringify(manifest));
+  await writeFile(join(root, "findings.json"), bytes);
+  const read = (findingsFormat: string) =>
+    loadSealedContract(root, { profile: "findings-export", findingsFormat });
+  const sarif = await read("sarif");
+  assert.deepEqual(sarif.contract.findings, findings);
+  assert.equal(sarif.fileDigests.get("findings.json"), digest);
+  assert.equal(sarif.findingsBytes, undefined);
+  const { exportScanArtifact } = await importPluginSource(
+    "src/artifact-export.ts",
+  );
+  const { contents } = await exportScanArtifact({
+    scanDir: root,
+    format: "sarif",
+    output: "-",
+  });
+  const [result] = JSON.parse(contents.toString()).runs[0].results;
+  assert.equal(result.locations.length, 2);
+  assert.equal(
+    result.locations[1].physicalLocation.artifactLocation.uri,
+    "earlier.ts",
+  );
+  const json = await read("json");
+  assert.deepEqual(json.findingsBytes, bytes);
+  const [normalized] = json.contract.findings.findings;
+  assert.deepEqual(normalized.code_evidence, []);
+  assert.deepEqual(normalized.root_cause, { evidence_refs: [] });
+  assert.deepEqual(normalized.validation, { limitations: ["One"] });
+  assert.deepEqual(normalized.attackPath.dataflow, {
+    transformations: ["First"],
+  });
 });
 
 test("SARIF line hashes tolerate invalid UTF-8 and skip missing files, directories and links", async (t) => {

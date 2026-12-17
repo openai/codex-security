@@ -109,13 +109,6 @@ function read(
   };
 }
 
-export function hasLocationPaths(value: unknown): value is { path: string }[] {
-  return (
-    Array.isArray(value) &&
-    value.every((item) => isRecord(item) && typeof item.path === "string")
-  );
-}
-
 export function selectWorkerCheckpoint(
   scan: CompletionScan,
   root: Root,
@@ -164,24 +157,18 @@ export function selectWorkerCheckpoint(
   const projected =
     scope &&
     claim?.projection({
-      includePaths: scope.requiredIncludePaths as string[],
-      excludePaths: scope.requiredExcludePaths as string[],
-      filePaths: scope.filePaths as string[],
+      includePaths: scope.requiredIncludePaths,
+      excludePaths: scope.requiredExcludePaths,
+      filePaths: scope.filePaths,
     });
   function readCheckpoint(file: string) {
     const saved = read(dir, path + "/checkpoints/" + file);
     if (!saved) return;
     const { data, ...entry } = saved;
-    const rows = entry.value.findings;
     if (
       claim &&
       ((claim.name === file && data.toString() === claim.contents) ||
-        (projected &&
-          Array.isArray(rows) &&
-          rows.every(
-            (row) => isRecord(row) && hasLocationPaths(row.locations),
-          ) &&
-          projected(entry.value)))
+        projected?.(entry.value))
     )
       claim = undefined;
     return entry;
