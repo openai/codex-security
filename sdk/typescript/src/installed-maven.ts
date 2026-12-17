@@ -28,10 +28,23 @@ function coordinates(
 
 function properties(bytes: Buffer) {
   const fields = new Map<string, string>();
-  const property =
-    /^[ \t\f]*(groupId|artifactId|version)(?:[ \t\f]*[:=]|[ \t\f])(.*)$/gm;
-  for (const match of bytes.toString("latin1").matchAll(property))
-    fields.set(match[1]!, match[2]!.trim());
+  const property = /^(groupId|artifactId|version)(?:[ \t\f]*[:=]|[ \t\f])(.*)$/;
+  let pending: string | undefined;
+  for (const line of bytes.toString("latin1").split(/\r\n?|\n/u)) {
+    const part = line.replace(/^[ \t\f]+/u, "");
+    if (pending === undefined && /^[#!]/u.test(part)) continue;
+    const value: string = (pending ?? "") + part;
+    // Java properties continue after an odd number of trailing backslashes.
+    let end = part.length;
+    while (part[end - 1] === "\\") end--;
+    if ((part.length - end) % 2 === 1) {
+      pending = value.slice(0, -1);
+      continue;
+    }
+    pending = undefined;
+    const match = property.exec(value);
+    if (match) fields.set(match[1]!, match[2]!.trim());
+  }
   return coordinates(
     fields.get("groupId"),
     fields.get("artifactId"),
