@@ -30,6 +30,7 @@ export const migrations: readonly Migration[] = history.filter(
   ({ version }) =>
     version <= 72 ||
     (version >= 81 && version <= 85) ||
+    (version >= 89 && version <= 90) ||
     version === 87 ||
     version === 91,
 );
@@ -277,6 +278,12 @@ export function applyMigrations(
           (item.version === 84 && process.platform === "darwin"))
       ) {
         upgradeRepositoryGenerations(database);
+      } else if (item.version === 89 || item.version === 90) {
+        // Restore missing columns before the one-time backfill. Older
+        // clients also need the trigger to invalidate superseded evidence.
+        if (item.version === 89 || !applied.has(90))
+          repairSchema(database, item.version);
+        else applyRepairStatement(database, item.statements[1]);
       } else if (item.version === 91) {
         repairSchema(database, item.version);
         if (!applied.has(91) && process.platform === "darwin")

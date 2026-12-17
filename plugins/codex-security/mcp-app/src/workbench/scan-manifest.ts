@@ -134,7 +134,7 @@ export function verifiedReviewUpdate(scan: Row, digest: string) {
   return saved;
 }
 
-function deferredFields(state: unknown, count: unknown) {
+export function deferredFields(state: unknown, count: unknown) {
   const deferred = isRecord(state) && state.deferred;
   if (
     Array.isArray(deferred) &&
