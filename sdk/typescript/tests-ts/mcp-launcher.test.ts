@@ -342,6 +342,71 @@ test.skipIf(process.platform !== "win32")(
   },
 );
 
+test.skipIf(process.platform !== "win32")(
+  "Windows selects managed Node by SQLite capability without probing the checkout PATH",
+  async () => {
+    const root = await temporaryDirectory();
+    const launcher = await installWindowsLauncher(root);
+    const cache = join(root, "cache %RUNTIME% !RUNTIME!");
+    const caches = nodeCaches(cache);
+    for (const executable of Object.values(caches)) {
+      await mkdir(dirname(executable), { recursive: true });
+      await copyFile(node, executable);
+    }
+    const preload = join(root, "sqlite.cjs");
+    const marker = join(root, "path-node-ran");
+    await writeFile(
+      preload,
+      `const sqlite = require("node:sqlite");
+if (process.execPath === ${JSON.stringify(caches.LOCALAPPDATA)}) sqlite.DatabaseSync = undefined;
+if (process.execPath === ${JSON.stringify(caches.XDG_CACHE_HOME)}) sqlite.backup = undefined;
+if (process.execPath === ${JSON.stringify(caches.USERPROFILE)} && !process.env.USERPROFILE)
+  require("node:fs").writeFileSync(${JSON.stringify(marker)}, "used");
+`,
+    );
+    await writeFile(
+      join(root, "mcp", "helpers.mjs"),
+      `import { readFileSync } from "node:fs";
+console.log(JSON.stringify([process.execPath, process.argv.slice(2), readFileSync(0, "utf8")]));
+process.exitCode = 23;
+`,
+    );
+    const env: NodeJS.ProcessEnv = {
+      LOCALAPPDATA: cache,
+      XDG_CACHE_HOME: cache,
+      USERPROFILE: cache,
+      PATH: "",
+      RUNTIME: "expanded",
+      NODE_OPTIONS: `--require=${JSON.stringify(preload)}`,
+    };
+    const launch = (command: string, executable: string) => {
+      const result = runBatch(
+        `"${launcher}" --helper ${command}`,
+        root,
+        env,
+        "helper input",
+      );
+      expect(result.status, result.stderr || result.error?.message).toBe(23);
+      expect(JSON.parse(result.stdout)).toEqual([
+        executable,
+        ["--helper", command],
+        "helper input",
+      ]);
+    };
+    launch("database-info", caches.XDG_CACHE_HOME);
+    launch("snapshot-sqlite", caches.USERPROFILE);
+    env["CODEX_MCP_NODE_PATH"] = caches.XDG_CACHE_HOME;
+    launch("snapshot-sqlite", caches.XDG_CACHE_HOME);
+    delete env["CODEX_MCP_NODE_PATH"];
+    delete env["USERPROFILE"];
+    env["PATH"] = dirname(caches.USERPROFILE);
+    launch("snapshot-sqlite", caches.LOCALAPPDATA);
+    delete env["XDG_CACHE_HOME"];
+    launch("resolve-security-md", caches.LOCALAPPDATA);
+    await expect(readFile(marker)).rejects.toMatchObject({ code: "ENOENT" });
+  },
+);
+
 test.skipIf(process.platform === "win32")(
   "preserves helper argument bytes, stdin, and exit status",
   async () => {

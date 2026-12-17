@@ -25,6 +25,10 @@ node --experimental-strip-types --test --test-concurrency=1 "tests/test_*.ts"
 
 Use the existing injected clocks for retry policy tests. Keep real timers, subprocesses, SQLite files, and isolated temporary directories in the lifecycle, locking, permissions, and stdio tests. Do not share writable fixtures between test files or rebuild the bundled plugin while another test is reading it.
 
+## SQLite runtime selection
+
+The plugin launcher prefers a Node.js runtime with built-in SQLite. For `snapshot-sqlite` it also checks for native backup support. Set `CODEX_MCP_NODE_PATH` to an absolute Node.js executable path to select a runtime explicitly. Commands such as `resolve-security-md` and workbench help work without SQLite.
+
 ## SQLite snapshots
 
 On Node.js 22.x, use a UTF-8 destination path for `snapshot-sqlite`. The SQLite backup API in Node.js 24.x and 26.x also accepts raw POSIX filename bytes.

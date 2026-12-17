@@ -8,7 +8,7 @@ import {
   statSync,
 } from "node:fs";
 import { dirname } from "node:path";
-import * as sqlite from "node:sqlite";
+import { requireSqlite } from "../sqlite";
 import { fsPath, resolvedPathText } from "./helper-files";
 import { encodePosixPath } from "./posix-path";
 import { expandHome } from "./resolve-security-md";
@@ -21,6 +21,7 @@ function filename(path: string) {
 }
 
 export async function snapshotSqlite(source: string, destination: string) {
+  const sqlite = requireSqlite();
   // Resolve links before ".." and give SQLite absolute names, even for a
   // literal file named ":memory:". The output's parents may not exist yet.
   const input = filename(

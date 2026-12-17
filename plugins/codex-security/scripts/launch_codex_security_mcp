@@ -88,21 +88,31 @@ if [ -n "${CODEX_MCP_NODE_PATH:-}" ] && [ -x "$CODEX_MCP_NODE_PATH" ]; then
   launch_node "$CODEX_MCP_NODE_PATH" "$@"
 fi
 
+sqlite_feature=DatabaseSync
+if [ "${1:-}" = --helper ] && [ "${2:-}" = snapshot-sqlite ] && [ "$#" -eq 4 ]; then
+  sqlite_feature=backup
+fi
+
+probe_node() {
+  # Capture output without opening a writable file for read-only callers.
+  _sqlite_probe_output=$("$1" -e '
+    if (process.platform === "linux" || process.platform === "darwin") {
+      let sqlite;
+      try { sqlite = require("node:sqlite"); } catch {}
+      if (!sqlite || typeof sqlite.DatabaseSync !== "function" ||
+          typeof sqlite[process.argv[1]] !== "function")
+        process.exitCode = process.platform === "linux" ? 78 : 1;
+    }
+  ' "$sqlite_feature" </dev/null 2>&1)
+}
+
 first_node=
 select_node() {
   selected_node=$1
   if [ -z "$first_node" ]; then
     first_node=$1
   fi
-  # Database helpers need SQLite.
-  # Capture output without opening a writable file for read-only callers.
-  if _sqlite_probe_output=$("$1" -e '
-    if (process.platform === "linux") {
-      try { require("node:sqlite"); } catch { process.exitCode = 78; }
-    } else if (process.platform === "darwin") {
-      require("node:sqlite");
-    }
-  ' </dev/null 2>&1); then
+  if probe_node "$1"; then
     return 0
   elif [ "$?" -ne 78 ]; then
     return 1
@@ -117,8 +127,7 @@ select_node() {
         *) continue ;;
       esac
     fi
-    if [ -x "$system_candidate" ] &&
-      _sqlite_probe_output=$("$system_candidate" -e 'require("node:sqlite")' </dev/null 2>&1); then
+    if [ -x "$system_candidate" ] && probe_node "$system_candidate"; then
       selected_node=$system_candidate
       break
     fi

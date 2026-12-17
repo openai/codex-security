@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { hash, randomUUID } from "node:crypto";
-import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
@@ -11,10 +18,36 @@ import {
 import { bundledMcpDefine, importSource } from "./import-module.ts";
 import { finding } from "./scan-draft-fixture.ts";
 import { workbenchPath } from "./support/commands.ts";
+import { temporaryDirectory } from "./support/temporary-directories.ts";
 import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
 
 const { workbenchCli } = await importSource("src/workbench/cli.ts", {
   define: bundledMcpDefine("helpers"),
+});
+
+test("workbench commands only require SQLite when using a database", async (t) => {
+  const root = await temporaryDirectory("workbench-no-sqlite-", true);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const state = join(root, "state");
+  const run = (command: string) =>
+    spawnSync(
+      process.execPath,
+      ["--no-experimental-sqlite", workbenchPath, command],
+      {
+        encoding: "utf8",
+        env: { ...process.env, CODEX_SECURITY_STATE_DIR: state },
+      },
+    );
+  const help = run("--help");
+  assert.equal(help.status, 0, help.stderr);
+  assert.match(help.stdout, /usage:/i);
+  const paths = run("resolve-scan-root");
+  assert.equal(paths.status, 0, paths.stderr);
+  assert.equal(JSON.parse(paths.stdout).scanRoot, join(state, "scans"));
+  const info = run("database-info");
+  assert.equal(info.status, 1);
+  assert.match(info.stderr, /node:sqlite/);
+  await assert.rejects(stat(state), { code: "ENOENT" });
 });
 
 test(
