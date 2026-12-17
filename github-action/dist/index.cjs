@@ -54745,11 +54745,6 @@ function runtimeEnvironment(paths, credentials) {
     LC_ALL: "C.UTF-8",
     CODEX_SECURITY_NO_UPDATE_NOTICE: "1",
     NO_UPDATE_NOTIFIER: "1",
-    // The pinned CLI preserves virtualenv launchers when resolving a PATH command.
-    PYTHON: "python3",
-    PYTHONNOUSERSITE: "1",
-    PYTHONSAFEPATH: "1",
-    PYTHONUTF8: "1",
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: "/dev/null",
     GIT_TERMINAL_PROMPT: "0",
@@ -54768,6 +54763,12 @@ function runtimeEnvironment(paths, credentials) {
     env.CODEX_MCP_NODE_PATH = (0, import_node_path4.join)(paths.root, "bin", "node");
   }
   if (paths.runnerLibraryPath !== void 0) env.LD_LIBRARY_PATH = paths.runnerLibraryPath;
+  if (paths.legacyPython) Object.assign(env, {
+    PYTHON: "python3",
+    PYTHONNOUSERSITE: "1",
+    PYTHONSAFEPATH: "1",
+    PYTHONUTF8: "1"
+  });
   if (credentials?.provider === "amazon-bedrock") {
     Object.assign(env, credentials.environment);
   } else if (credentials) {
@@ -54802,22 +54803,17 @@ function captureRunnerPath(value = process.env.PATH ?? "/usr/bin:/bin", cwd = pr
   if (!repository) return directories.join(import_node_path4.delimiter);
   const runner = directories.filter((directory) => {
     if (inCheckout(directory, repository)) return false;
-    return ![directory, (0, import_node_path4.join)(directory, "npm"), (0, import_node_path4.join)(directory, "python3")].some((path6) => import_node_fs.default.existsSync(path6) && inCheckout(import_node_fs.default.realpathSync.native(path6), repository));
+    return ![directory, (0, import_node_path4.join)(directory, "npm"), (0, import_node_path4.join)(directory, "node")].some((path6) => import_node_fs.default.existsSync(path6) && inCheckout(import_node_fs.default.realpathSync.native(path6), repository));
   });
   if (!runner.length) throw new Error("Runner PATH must include tools outside the repository.");
   return runner.join(import_node_path4.delimiter);
 }
-async function resolveTool(name, runnerPath = captureRunnerPath()) {
+async function resolveNpm(runnerPath = captureRunnerPath()) {
   for (const directory of runnerPath.split(import_node_path4.delimiter)) {
-    const executable = await which((0, import_node_path4.join)(directory, name));
+    const executable = await which((0, import_node_path4.join)(directory, "npm"));
     if (executable) return executable;
   }
-  throw new Error(`Unable to locate ${name} on the runner PATH.`);
-}
-async function checkPython(pythonPath, cwd, env) {
-  const result = await runProcess(pythonPath, ["-I", "-c", "import sys, sqlite3, tomllib; assert sys.version_info >= (3, 11)"], { cwd, env, timeoutMs: 1e4 });
-  if (result.exitCode !== 0 || result.timedOut || result.interrupted || result.signal)
-    throw new Error("Python 3.11 or later with sqlite3 and tomllib is required. Use actions/setup-python to select a compatible interpreter.");
+  throw new Error("Unable to locate npm on the runner PATH.");
 }
 var SANDBOX_UNAVAILABLE_EXIT = 75;
 var SandboxUnavailableError = class extends Error {
@@ -54900,12 +54896,29 @@ async function checkSandbox(nodePath, cliPath, options, env) {
     throw new Error(message);
   }
 }
-async function writeRuntimeLauncher(path6, executable, name, value) {
+async function writeLauncher(path6, executable, name, value) {
   const quote = (value2) => "'" + value2.replaceAll("'", "'\\''") + "'";
+  const setting = value === void 0 ? "" : `export ${name}=${quote(value)}
+`;
   await (0, import_promises3.writeFile)(path6, `#!/bin/sh
-export ${name}=${quote(value)}
-exec ${quote(executable)} "$@"
+${setting}exec ${quote(executable)} "$@"
 `, { mode: 448, flag: "wx" });
+}
+function writeNodeLauncher(path6, trackingId) {
+  return writeLauncher(path6, process.execPath, "RUNNER_TRACKING_ID", trackingId);
+}
+async function prepareLegacyCli(cliPackage, repository, paths, env) {
+  if (!import_node_fs.default.existsSync((0, import_node_path4.join)(cliPackage, "_bundled_plugin/scripts/workbench_db.py"))) return false;
+  for (const directory of paths.runnerPath.split(import_node_path4.delimiter)) {
+    const python = await which((0, import_node_path4.join)(directory, "python3"));
+    if (!python || inCheckout(await (0, import_promises3.realpath)(python), repository)) continue;
+    const launcher = (0, import_node_path4.join)(paths.root, "bin", "python3");
+    await writeLauncher(launcher, python, "LD_LIBRARY_PATH", paths.runnerLibraryPath);
+    const result = await runProcess(launcher, ["-I", "-c", "import sqlite3, tomllib"], { cwd: paths.root, env, timeoutMs: 1e4 });
+    if (result.exitCode === 0 && !result.timedOut && !result.interrupted && !result.signal) return true;
+    break;
+  }
+  throw new Error("This pinned CLI needs Python 3.11 or later with sqlite3 and tomllib. Use actions/setup-python to select a compatible interpreter.");
 }
 async function setupRuntime(options) {
   if (process.platform !== "linux" || process.arch !== "x64") throw new Error("Codex Security Action currently supports Linux x64 runners only.");
@@ -54916,8 +54929,7 @@ async function setupRuntime(options) {
   const runnerLibraryPath = process.env.LD_LIBRARY_PATH;
   const tempRoot = await (0, import_promises3.realpath)(options.tempRoot);
   const actionRoot = await (0, import_promises3.realpath)(options.actionRoot);
-  const npmPath = await resolveTool("npm", runnerPath);
-  const pythonPath = await resolveTool("python3", runnerPath);
+  const npmPath = await resolveNpm(runnerPath);
   const nodePath = process.execPath;
   const root = await (0, import_promises3.mkdtemp)((0, import_node_path4.join)(tempRoot, ROOT_PREFIX));
   await (0, import_promises3.chmod)(root, 448);
@@ -54929,10 +54941,8 @@ async function setupRuntime(options) {
   try {
     for (const dir of [home, codexHome, stateDirectory, (0, import_node_path4.join)(root, "tmp"), (0, import_node_path4.join)(root, "bin"), (0, import_node_path4.join)(root, "install")]) await (0, import_promises3.mkdir)(dir, { mode: 448 });
     if (runnerTrackingId === void 0) await (0, import_promises3.symlink)(nodePath, (0, import_node_path4.join)(root, "bin", "node"));
-    else await writeRuntimeLauncher((0, import_node_path4.join)(root, "bin", "node"), nodePath, "RUNNER_TRACKING_ID", runnerTrackingId);
-    if (runnerLibraryPath !== void 0) await writeRuntimeLauncher((0, import_node_path4.join)(root, "bin", "python3"), pythonPath, "LD_LIBRARY_PATH", runnerLibraryPath);
+    else await writeNodeLauncher((0, import_node_path4.join)(root, "bin", "node"), runnerTrackingId);
     const env = runtimeEnvironment(paths);
-    await checkPython(pythonPath, root, env);
     const source = (0, import_node_path4.join)(actionRoot, "runtime");
     const lockPath = await regularFile((0, import_node_path4.join)(source, "package-lock.json"));
     const packagePath = await regularFile((0, import_node_path4.join)(source, "package.json"));
@@ -54968,7 +54978,9 @@ async function setupRuntime(options) {
       throw new Error(`Integrity-locked CLI installation failed (exit ${install.exitCode}${install.timedOut ? ", timed out" : ""}${install.interrupted ? ", interrupted" : ""}).
 ${details}`);
     }
-    const cliPath = await regularFile((0, import_node_path4.join)(destination, "node_modules", "@openai", "codex-security", "bin", "codex-security.mjs"));
+    const cliPackage = (0, import_node_path4.join)(destination, "node_modules", "@openai", "codex-security");
+    const cliPath = await regularFile((0, import_node_path4.join)(cliPackage, "bin", "codex-security.mjs"));
+    const legacyPython = await prepareLegacyCli(cliPackage, options.repository, paths, env);
     if (options.model) {
       await ensureSandbox(
         { cwd: root, env, runnerEnvironment: process.env.RUNNER_ENVIRONMENT, imageOS: process.env.ImageOS, log: options.log },
@@ -54981,7 +54993,7 @@ ${details}`);
     }
     const resultsDirectory = await (0, import_promises3.mkdtemp)((0, import_node_path4.join)(tempRoot, "codex-security-reports-"));
     await (0, import_promises3.chmod)(resultsDirectory, 448);
-    return { ...paths, nodePath, cliPath, resultsDirectory };
+    return { ...paths, nodePath, cliPath, resultsDirectory, legacyPython };
   } catch (error2) {
     await cleanupRuntime(root, tempRoot);
     throw error2;

@@ -1,4 +1,5 @@
-import { decodeUtf8 } from "./utf8";
+import { asciiJson, asciiJsonArray } from "./json.ts";
+import { decodeUtf8 } from "./utf8.ts";
 import {
   lstatSync,
   mkdirSync,
@@ -17,7 +18,7 @@ import {
   decodePosixBytes,
   encodePosixPath,
   resolvePosixPath,
-} from "./posix-path";
+} from "./posix-path.ts";
 
 const windows = process.platform === "win32";
 const encodePath = (path: string) =>
@@ -148,15 +149,10 @@ export function expandHome(
     );
     return namespacedUnc ? win32.toNamespacedPath(expanded) : expanded;
   }
-  if (path === "~" || path.startsWith("~/")) {
-    const home = (posixHome ?? homedir()).replace(/\/+$/u, "");
-    if (home.startsWith("~"))
-      throw new Error("Could not determine home directory.");
-    return home + path.slice(1) || "/";
-  }
   const separator = path.indexOf("/");
   const end = separator === -1 ? path.length : separator;
-  const directory = namedHome(path.slice(1, end));
+  const directory =
+    end === 1 ? (posixHome ?? homedir()) : namedHome(path.slice(1, end));
   if (directory === undefined)
     throw new Error("Could not determine home directory.");
   const home = directory.replace(/\/+$/u, "");
@@ -253,58 +249,24 @@ function fileStat(path: Buffer): Stats | undefined {
   }
 }
 
-function asciiJson(value: string): string {
-  return JSON.stringify(value).replace(
-    /[\u007f-\uffff]/g,
-    (character) =>
-      `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`,
-  );
-}
-
-function directoryEntries(directory: Buffer) {
-  return readdirSync(directory, {
-    encoding: "buffer",
-    withFileTypes: true,
-  }).flatMap((entry) => {
-    // Some Node-compatible runtimes return names without their types.
-    if (!(entry instanceof Uint8Array)) return [entry];
-    const name = Buffer.from(entry);
-    let metadata;
-    try {
-      metadata = lstatSync(appendPath(directory, name));
-    } catch (error) {
-      if (
-        ["ENOENT", "ENOTDIR"].includes(
-          (error as NodeJS.ErrnoException).code ?? "",
-        )
-      )
-        return [];
-      throw error;
-    }
-    return [
-      {
-        name,
-        isDirectory: () => metadata.isDirectory(),
-        isSymbolicLink: () => metadata.isSymbolicLink(),
-      },
-    ];
-  });
-}
-
 function listSecurityMd(repo: string, posixHome: string | undefined): string[] {
   const root = resolveRoot(repo, posixHome);
   const policies: string[] = [];
   function walk(directory: Buffer, prefix: string): void {
-    const entries = directoryEntries(directory);
-    for (const listedEntry of entries) {
-      const bytes = listedEntry.name;
+    const entries = readdirSync(directory, {
+      encoding: "buffer",
+      withFileTypes: true,
+    });
+    for (const listed of entries) {
+      // Bun can return raw names even with withFileTypes enabled.
+      const raw = listed instanceof Uint8Array;
+      const bytes = raw ? Buffer.from(listed) : listed.name;
       const name = decodePath(bytes);
       if (name === ".git") continue;
+      const listedDirectory = !raw && listed.isDirectory();
+      if (!raw && !listedDirectory && name !== "SECURITY.md") continue;
       const path = appendPath(directory, bytes);
       const source = prefix === "" ? name : `${prefix}/${name}`;
-      const listedDirectory =
-        listedEntry.isDirectory() && !listedEntry.isSymbolicLink();
-      if (!listedDirectory && name !== "SECURITY.md") continue;
       let entry;
       try {
         entry = lstatSync(path, { throwIfNoEntry: listedDirectory });
@@ -399,7 +361,7 @@ export function resolveSecurityMd(
     const resolvedPolicy = resolvedPath(policy);
     inside(resolvedPolicy, root, "SECURITY.md");
     const content = readPolicy(resolvedPolicy, policy);
-    // Match Python's whitespace-only guidance without discarding a UTF-8 BOM.
+    // Skip whitespace-only guidance without discarding a UTF-8 BOM.
     if (/^[\p{White_Space}\u001c-\u001f]*$/u.test(content)) continue;
     const source = decodePath(inside(policy, root, "SECURITY.md"))
       .split(sep)
@@ -443,7 +405,7 @@ export function resolveSecurityMdCommand(
     }
     const repo = parsedPath(values.repo);
     const guidance = values.list
-      ? `[${listSecurityMd(repo, posixHome).map(asciiJson).join(", ")}]\n`
+      ? `${asciiJsonArray(listSecurityMd(repo, posixHome))}\n`
       : resolveSecurityMd(repo, parsedPath(values.scope!), posixHome);
     const outputPath = parsedPath(values.out);
     if (outputPath === "-") {
