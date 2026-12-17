@@ -41,26 +41,11 @@ export const deepSettings = z.strictObject({
   maxTimeHours: z.number().positive().max(96),
 });
 
-// Use the stored registration snapshot for the lifetime of a run. In particular,
-// a rejoin must not depend on the current home or project configuration.
-export function beginRegistered(
+export function registeredCheckout(
   db: DatabaseSync,
   decode: TextDecoder,
-  request: z.infer<typeof begin>,
+  scanId: string,
 ) {
-  const { scanId, modelThreadId } = request;
-  if (
-    request.userContext !== undefined ||
-    request.userContextStdin ||
-    (request.scope ?? ".") !== "." ||
-    (request.confirmedConcurrentScanId?.length &&
-      request.coordinatorGeneration === undefined)
-  )
-    throw new Error("scan-id cannot be combined with target setup fields.");
-  const caller = optionalText(request.threadId, 512);
-  if (!caller) throw new Error("thread-id is required.");
-  const scan = scanOwner(db, scanId);
-  const { row, token: claim, continuation: thread } = scan;
   const stored = db
     .prepare(
       `
@@ -86,7 +71,7 @@ export function beginRegistered(
     owner: string | null;
     workspace: string | null;
   };
-  const { path, generation, owner, workspace } = registration;
+  const { path, generation } = registration;
   if (generation) {
     const live = repositoryScope(db, path, decode);
     if (live?.path !== path || live.generation !== generation)
@@ -98,6 +83,31 @@ export function beginRegistered(
     )
       throw new Error(mismatch);
   }
+  return { stored, registration };
+}
+
+// Use the stored registration snapshot for the lifetime of a run. In particular,
+// a rejoin must not depend on the current home or project configuration.
+export function beginRegistered(
+  db: DatabaseSync,
+  decode: TextDecoder,
+  request: z.infer<typeof begin>,
+) {
+  const { scanId, modelThreadId } = request;
+  if (
+    request.userContext !== undefined ||
+    request.userContextStdin ||
+    (request.scope ?? ".") !== "." ||
+    (request.confirmedConcurrentScanId?.length &&
+      request.coordinatorGeneration === undefined)
+  )
+    throw new Error("scan-id cannot be combined with target setup fields.");
+  const caller = optionalText(request.threadId, 512);
+  if (!caller) throw new Error("thread-id is required.");
+  const scan = scanOwner(db, scanId);
+  const { row, token: claim, continuation: thread } = scan;
+  const { stored, registration } = registeredCheckout(db, decode, scanId);
+  const { path, owner, workspace } = registration;
   requireModelOwner(scan, modelThreadId);
   const now = timestamp();
   const adopting =

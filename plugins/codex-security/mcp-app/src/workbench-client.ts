@@ -113,6 +113,7 @@ function workbenchTimeout(command: string, returnsContext: boolean): number {
   const contextHandoff = command === "mark-handoff-delivered" && returnsContext;
   const longRunningCommand = [
     "begin-deep-scan",
+    "claim-deep-scan-coordinator",
     "cancel-scan",
     "fail-scan",
     "record-deep-scan-iteration",

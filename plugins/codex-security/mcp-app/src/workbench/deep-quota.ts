@@ -29,14 +29,13 @@ export async function verifyRecoveryCheckout(db: DatabaseSync, scanId: string) {
   verifyDirectory();
   const inspected = inspectTarget(path, db);
   const checkout = checkoutSnapshot(inspected);
-  // Compare raw bytes last. Clean filters can hide edits or modify other files.
+  // Compare raw bytes after Git's diff. Clean filters can hide edits or modify other files.
   if (
     !checkout ||
     checkout.revision !== scan.target_revision ||
     !scan.target_snapshot_digest ||
     (await checkout.digest(String(scan.target_snapshot_digest))) !==
       scan.target_snapshot_digest ||
-    !checkout.current() ||
     (checkout.root &&
       (!scan.inventory ||
         (await directoryContentDigest(
@@ -44,7 +43,8 @@ export async function verifyRecoveryCheckout(db: DatabaseSync, scanId: string) {
           [],
           "checkout",
           inspected.tools.git,
-        )) !== scan.inventory))
+        )) !== scan.inventory)) ||
+    !checkout.current()
   )
     throw new Error(
       "Cannot resume: the original checkout revision or contents changed. Restore the checkout or cancel the scan.",

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { cp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { importPluginSource } from "./import-module.ts";
@@ -250,6 +250,25 @@ for (const flag of ["assume-unchanged", "skip-worktree"]) {
     },
   );
 }
+
+test(
+  "an observer cannot take over a resumed scan after its Git directory is replaced",
+  gitTest,
+  async (t) => {
+    const f = await createRepositoryHistory(t);
+    const { pause, start, claim, db } = await launch(f);
+    await pause();
+    await start(2);
+    assert.equal((await claim()).coordinatorDisposition, "observing");
+    db.exec("UPDATE deep_scan_runs SET updated_at='2000-01-01T00:00:00Z'");
+    const git = join(f.targetPath, ".git");
+    const original = f.targetPath + "-metadata";
+    await rename(git, original);
+    await cp(original, git, { recursive: true });
+    await assert.rejects(start(), /no longer matches/);
+    await assert.rejects(claim(), /no longer matches/);
+  },
+);
 
 test(
   "a Git launch without a readable inventory cannot offer a quota resume",

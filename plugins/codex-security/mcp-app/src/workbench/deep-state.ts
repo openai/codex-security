@@ -32,7 +32,7 @@ import {
 } from "./deep-manifest";
 import { deadlineReached, finish, finishDeepScan } from "./deep-finish";
 import { launch, launchDeepScan } from "./deep-launch";
-import { begin, beginRegistered } from "./deep-begin";
+import { begin, beginRegistered, registeredCheckout } from "./deep-begin";
 import {
   iteration,
   recordIteration,
@@ -137,6 +137,10 @@ function runState(db: DatabaseSync, scanId: string, decode: TextDecoder) {
     canonicalInventory: row.canonical_inventory_path,
     state: {
       ...state,
+      ...(state.status === "interrupted" &&
+      db.prepare(`SELECT 1 FROM scans WHERE id=? AND ${canPause}`).get(scanId)
+        ? { resumeAvailable: true }
+        : {}),
       config: { ...state.config, maxTimeHours: row.max_time_hours as number },
       cancelRequested: Boolean(row.cancel_requested),
       error: errors.length
@@ -205,7 +209,6 @@ export async function deepScanCommand(
         SELECT CAST(json_object('scanDir', s.scan_dir, 'scope', s.scope, 'targetPath', s.target_path,
           'model',s.model,'reasoningEffort',s.reasoning_effort,'userContext', s.user_context) AS BLOB) AS scan, s.status = 'running' AS running, s.canceled_at, s.phase,
           CAST(s.recipe_json AS BLOB) AS recipe,
-          (SELECT ${canPause} FROM scans WHERE id=s.id) AS resumable,
           json_type(s.source_scopes_json,'$.quotaResumeVerifiedAt') AS resumed,
           s.handoff_status, CAST(s.handoff_claim_token AS BLOB) AS token,
           CAST(coalesce(nullif(s.deep_scan_owner_thread_id,''), w.thread_id) AS BLOB) AS owner, w.id AS workspace
@@ -278,7 +281,7 @@ export async function deepScanCommand(
       if (resume || command === "claim-deep-scan-coordinator") {
         const lease = request as z.infer<typeof claim>;
         if (resume) {
-          if (!row.resumable)
+          if (!state.resumeAvailable)
             throw new Error(
               "Cannot verify the original snapshot. Cancel the paused scan before starting a new one.",
             );
@@ -384,9 +387,6 @@ export async function deepScanCommand(
             ...scan,
             ...state,
             sdkOwnsCompletion: row.recipe !== null,
-            ...(row.resumable && state.status === "interrupted"
-              ? { resumeAvailable: true }
-              : {}),
             ...(resume || row.resumed ? { quotaResumed: true } : {}),
             ...(recipe && "severityRubric" in recipe
               ? { severityRubric: recipe.severityRubric }
@@ -434,6 +434,9 @@ export async function deepScanCommand(
           );
         let result = execute();
         if (result === "verify") {
+          // An observer may have joined before the Git checkout was replaced.
+          if (command === "claim-deep-scan-coordinator")
+            registeredCheckout(db, decode, scanId);
           verifyCheckout = await verifyRecoveryCheckout(db, scanId);
           result = execute();
         }
