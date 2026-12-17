@@ -13,7 +13,6 @@ import {
   inlineToml,
   quoteTomlString,
   modelProviderConfigOverride,
-  readCodexAuthConfig,
   resolveCodexProfile,
   resolveCommandAuthConfig,
   scanPricingContext,
@@ -313,14 +312,16 @@ async function scanSandboxFixture() {
 }
 
 describe("Codex configuration", () => {
-  test("does not substitute malformed UTF-8 in sign-in settings", async () => {
+  test("login reports invalid UTF-8 and scans ignore the unreadable settings", async () => {
     const home = await temporaryDirectory();
     await writeFile(
       join(home, "config.toml"),
-      Buffer.from('forced_chatgpt_workspace_id = "café"', "latin1"),
+      Buffer.from('forced_chatgpt_workspace_id = "example"\n# café', "latin1"),
     );
-    await expect(readCodexAuthConfig(home, true)).rejects.toThrow("UTF-8");
-    expect(await readCodexAuthConfig(home)).toEqual({});
+    await expect(mergedCodexConfig({}, home, "login")).rejects.toThrow("UTF-8");
+    expect(await mergedCodexConfig({}, home)).not.toHaveProperty(
+      "forced_chatgpt_workspace_id",
+    );
   });
 
   test("uses the sign-in settings from the user's Codex config below explicit overrides", async () => {
