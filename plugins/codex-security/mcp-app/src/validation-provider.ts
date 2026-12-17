@@ -10,7 +10,7 @@ import {
   validationProviderFromConfiguration,
   assessPluginFindings,
   continuumAssessmentVersion,
-  savedContinuumAssessments,
+  savedValidationAssessments,
   withPublicationLock,
   type ValidationProviderConfiguration,
 } from "#validation-runtime";
@@ -52,7 +52,11 @@ export async function withAssignedAssessment(
   if (!Array.isArray(scan?.findings)) return context;
   // Only a protected host record can supply this field.
   const findings = scan.findings.map(
-    ({ continuumAssessment: _ignored, ...finding }: JsonObject) => finding,
+    ({
+      continuumAssessment: _legacy,
+      validationAssessments: _ignored,
+      ...finding
+    }: JsonObject) => finding,
   );
   const finding = findings[0];
   const action = asRecord(finding?.remediationState)?.pendingAction;
@@ -63,14 +67,14 @@ export async function withAssignedAssessment(
     typeof scan.targetPath === "string" &&
     typeof finding?.occurrenceId === "string"
   ) {
-    const saved = await savedContinuumAssessments(
+    const saved = await savedValidationAssessments(
       process.env,
       scan.scanId,
       scan.targetPath,
       [finding.occurrenceId],
     );
-    const assessment = saved.get(finding.occurrenceId);
-    if (assessment) finding.continuumAssessment = assessment;
+    const assessments = saved.get(finding.occurrenceId);
+    if (assessments?.length) finding.validationAssessments = assessments;
   }
   return { ...context, scan: { ...scan, findings } };
 }
@@ -269,11 +273,12 @@ async function completedScanValidation(
           const { findings } = contract.findings;
           // Receipt-backed polls do not require a fresh upload or an unchanged checkout.
           const checkSubmissionTarget = async (signal?: AbortSignal) => {
-            const { runWorkbench } = await import("./workbench-client.js");
-            const { scan: current } = await runWorkbench(
-              ["get-scan", "--scan-id", scanId, "--check-target"],
+            const { savedScanCommand } = await import("./workbench-client.js");
+            const { scan: current } = await savedScanCommand(
+              "get-scan",
+              { scanId, checkTarget: true },
               undefined,
-              { signal },
+              signal,
             );
             if (sharingBlocked(configurationPath(scanId)))
               throw new Error(sharingConflict);
