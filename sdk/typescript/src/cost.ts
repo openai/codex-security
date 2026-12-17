@@ -677,11 +677,11 @@ export class ScanCostTracker {
     };
     live.markers.push(marker);
     if (isInventoryProgress(progress)) this.#parentInventory = marker;
-    if (live.position !== null) this.#readyParentMarkers.set(marker, live);
+    if (live.position === null) return true;
+    this.#readyParentMarkers.set(marker, live);
     const current = isInventoryProgress(progress)
       ? this.#retainedInventory()
       : this.#parentFacts.get(progress.filesTotal);
-    if (live.position === null) return true;
     const order = compareMarkers(
       { position: live.position, markerIndex: marker.index },
       this.#parentFrontier,
@@ -803,17 +803,12 @@ export class ScanCostTracker {
     for (const live of this.#liveParentItems) {
       for (const marker of live.markers) {
         if (isInventoryProgress(marker.progress)) continue;
-        const position = live.position ?? marker.projection?.position;
-        if (position === undefined) continue;
-        const candidate = {
-          position,
-          markerIndex:
-            live.position === null
-              ? marker.projection!.markerIndex
-              : marker.index,
-          order: marker.order,
-          live,
-        };
+        const at =
+          live.position === null
+            ? marker.projection
+            : { position: live.position, markerIndex: marker.index };
+        if (at === undefined) continue;
+        const candidate = { ...at, order: marker.order, live };
         if (
           witness === undefined ||
           (compareSourceOrder(candidate, witness) ?? 0) > 0
@@ -832,7 +827,7 @@ export class ScanCostTracker {
 
   #acceptedInventory(): LiveInventory | undefined {
     let accepted: LiveInventory | undefined;
-    let precedingAnchor: StreamedProgressItem | undefined;
+    let precedingAnchor: MarkerPosition | undefined;
     for (const live of this.#liveParentItems) {
       for (const marker of live.markers) {
         if (
@@ -847,10 +842,7 @@ export class ScanCostTracker {
           // That lower bound can exclude it without assigning it a position.
           (live.position === null &&
             precedingAnchor !== undefined &&
-            !this.#inventoryPrecedesReview({
-              position: precedingAnchor.position!,
-              markerIndex: precedingAnchor.markers.length,
-            }))
+            !this.#inventoryPrecedesReview(precedingAnchor))
         )
           continue;
         const candidate = { ...liveProgress(live, marker), marker };
@@ -861,7 +853,11 @@ export class ScanCostTracker {
         )
           accepted = candidate;
       }
-      if (live.position !== null) precedingAnchor = live;
+      if (live.position !== null)
+        precedingAnchor = {
+          position: live.position,
+          markerIndex: live.markers.length,
+        };
     }
     return accepted;
   }
@@ -990,18 +986,17 @@ export class ScanCostTracker {
       }
       return;
     }
+    const boundary = this.#parentInventoryBoundary;
+    const order = boundary
+      ? compareMarkers({ position, markerIndex }, boundary)
+      : 0;
     // Eligible source progress can start review without winning the display.
     // Merely locating a rejected oversized marker cannot fix that cutoff.
     if (
       reviewed &&
       progress.filesTotal > (filesTotal ?? Number.MAX_SAFE_INTEGER)
     ) {
-      const boundary = this.#parentInventoryBoundary;
-      if (
-        boundary?.reviewed === true &&
-        boundary.position === position &&
-        boundary.markerIndex === markerIndex
-      )
+      if (boundary?.reviewed && order === 0)
         // Retire the contradicted cutoff while preserving its source position
         // as an ordering witness for preceding inventory.
         boundary.reviewed = false;
@@ -1011,11 +1006,6 @@ export class ScanCostTracker {
       reviewed = false;
     }
     if (isInventoryProgress(progress)) return;
-    const boundary = this.#parentInventoryBoundary;
-    const order =
-      boundary === null
-        ? 0
-        : position - boundary.position || markerIndex - boundary.markerIndex;
     const orderInLive = projection?.markers[markerIndex]?.order ?? 0;
     // Before review starts, each later phase can establish its preceding
     // inventory. Once coverage starts, preserve the first reviewed boundary.
@@ -1427,13 +1417,14 @@ export class ScanCostTracker {
         )
           continue;
         const visible = latest?.lastCommandProgress;
-        const fullProjection =
+        if (
           bound !== Infinity &&
-          visible !== undefined &&
+          latest &&
+          visible &&
           visible.markerIndex === live.markers.length - 1 &&
-          progressKey(visible.update) === progressKey(progress);
-        if (fullProjection) {
-          latest!.projection = live;
+          progressKey(visible.update) === progressKey(progress)
+        ) {
+          latest.projection = live;
           // A preceding completion ends before this projection's inclusive edge.
           live.after = Math.min(live.after ?? Infinity, visible.position + 1);
           bound = Math.min(bound, visible.position);
