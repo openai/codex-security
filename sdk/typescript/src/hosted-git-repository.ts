@@ -6,9 +6,9 @@ import {
 } from "./external-import-contract.js";
 import { isGitHubCloudHost } from "./git-remote.js";
 import {
-  decodeUnreserved,
   gitPathToHttpPath,
   gitTransportBytes,
+  httpPathSegment,
 } from "./repository-origin.js";
 
 export { gitPathToHttpPath, gitTransportBytes };
@@ -170,13 +170,7 @@ function hostedHttpPath(path: string): string {
     if (segment === "..") {
       segments.pop();
     } else if (segment !== ".") {
-      const spelling = segment.replace(/\P{ASCII}+/gu, (text) =>
-        encodeURIComponent(text.toWellFormed()),
-      );
-      const decoded = decodeUnreserved(spelling);
-      segments.push(
-        decoded === "." || decoded === ".." ? segment.toUpperCase() : decoded,
-      );
+      segments.push(httpPathSegment(segment));
     }
   }
   if (/(?:^|\/)\.{1,2}$/u.test(path)) segments.push("");

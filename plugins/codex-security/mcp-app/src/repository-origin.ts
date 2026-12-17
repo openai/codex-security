@@ -8,12 +8,19 @@ export function gitTransportBytes(raw: string, scpStyle: boolean): string {
       );
 }
 
-/** Decode only URI escapes whose ASCII bytes cannot introduce a delimiter. */
-export function decodeUnreserved(value: string): string {
-  return value.replace(/%([0-9a-f]{2})/giu, (escape, hex: string) => {
-    const byte = String.fromCharCode(parseInt(hex, 16));
-    return /^[a-z0-9._~-]$/iu.test(byte) ? byte : escape.toUpperCase();
-  });
+/** Decode unreserved bytes without introducing separators or dot segments. */
+export function httpPathSegment(segment: string): string {
+  const spelling = segment.replace(/\P{ASCII}+/gu, (text) =>
+    encodeURIComponent(text.toWellFormed()),
+  );
+  const decoded = spelling.replace(
+    /%([0-9a-f]{2})/giu,
+    (escape, hex: string) => {
+      const byte = String.fromCharCode(parseInt(hex, 16));
+      return /^[a-z0-9._~-]$/iu.test(byte) ? byte : escape.toUpperCase();
+    },
+  );
+  return decoded === "." || decoded === ".." ? segment.toUpperCase() : decoded;
 }
 
 /** Represent upload-pack path bytes relative to an HTTP repository origin. */
@@ -59,16 +66,16 @@ export function repositoryOrigin(remote: string | null) {
   // separators, SSH decodes them and SCP passes percent signs literally.
   const rawPath =
     url.protocol === "https:"
-      ? decodeUnreserved(
-          match[2]!.replace(/\P{ASCII}+/gu, (text) =>
-            encodeURIComponent(text.toWellFormed()),
-          ),
-        )
+      ? match[2]!.replace(/[^/]+/gu, httpPathSegment)
       : gitPathToHttpPath(gitTransportBytes(match[2]!, scp));
   let start = 0;
   let end = rawPath.length;
   while (rawPath[start] === "/") start++;
   while (end > start && rawPath[end - 1] === "/") end--;
-  const path = rawPath.slice(start, end).replace(/\.git$/u, "");
+  const trimmed = rawPath.slice(start, end);
+  // Removing a suffix must not turn a repository name into a dot segment.
+  const path = /(?:^|\/)\.{1,2}\.git$/u.test(trimmed)
+    ? trimmed
+    : trimmed.replace(/\.git$/u, "");
   if (path) return JSON.stringify([host.toLowerCase(), path]);
 }

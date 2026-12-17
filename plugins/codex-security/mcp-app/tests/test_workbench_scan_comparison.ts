@@ -513,6 +513,21 @@ test("SSH URLs decode repository paths once and SCP paths stay literal", async (
   );
 });
 
+test("HTTPS origin matching keeps escaped dot segments distinct", async () => {
+  const { repositoryOrigin } = await importSource("src/repository-origin.ts");
+  const origin = (path: string) =>
+    repositoryOrigin("https://example.test/" + path);
+  for (const segment of ["%2e%2e", "%2E.", ".%2e"]) {
+    assert.notEqual(origin(`team/${segment}/repo`), origin("team/../repo"));
+    assert.notEqual(origin(`team/${segment}/repo`), origin("repo"));
+  }
+  assert.notEqual(origin("team/%2e/repo"), origin("team/./repo"));
+  assert.notEqual(origin("team/%2e/repo"), origin("team/repo"));
+  assert.notEqual(origin("team/%2e.git"), origin("team/."));
+  assert.notEqual(origin("team/%2e%2E.git"), origin("team/.."));
+  assert.equal(origin("team/repo%2Ename"), origin("team/repo.name"));
+});
+
 test("remote matching folds only host names and ignores credentials and default ports", async () => {
   const { repositoryOrigin } = await importSource("src/repository-origin.ts");
   const project = repositoryOrigin("git@example.invalid:Org/project");
