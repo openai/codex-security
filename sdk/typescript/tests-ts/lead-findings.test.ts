@@ -9,7 +9,9 @@ import {
 import { join } from "node:path";
 import { deriveFindingIdentity, loadContract } from "../src/contract.js";
 import { appendLeadFindings } from "../src/lead-findings.js";
+import { indexLeadReports, type LeadReport } from "../src/lead-reports.js";
 import type { FindingsDocument } from "../src/models.js";
+import { prepareScanLeads } from "../src/scan-leads.js";
 import { atOrAboveSeverity } from "../src/scan-settings.js";
 import { workbenchArgs } from "../src/workbench-arguments.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
@@ -271,17 +273,33 @@ test("exact and reworded alerts retain their evidence and application ratings on
   const { scanDir, finding, standard, repeated } = review;
   const first = { report: "report.sarif", run: 0, result: 3, ruleId: null };
   const second = { ...first, result: 7, ruleId: "EXAMPLE|[link]" };
+  const lead = {
+    ...first,
+    chain: [second],
+    chainDescription: "An extracted file replaces a startup script.",
+  };
+  const evidence = {
+    remediation: "Move startup scripts outside the writable tree.",
+    attackPath: { impact: "The script runs as the service." },
+    validation: { summary: "The service loads the script at startup." },
+  };
   const exact = {
     ...finding,
-    provenance: { source: "local_plugin", lead: first },
+    ...evidence,
+    provenance: { source: "local_plugin", lead },
   };
-  repeated.provenance = { source: "local_plugin", lead: second };
+  const paraphrase = "An overwritten startup script gives code execution.";
+  repeated.provenance = {
+    ...exact.provenance,
+    lead: { ...lead, chainDescription: paraphrase },
+  };
   repeated.severity = {
     level: "critical",
     rationale: "Additional application impact",
   };
+  await appendLeadFindings(review, [exact]);
   expect(
-    await appendLeadFindings(review, [exact, repeated], async () => match()),
+    await appendLeadFindings(review, [repeated], async () => match()),
   ).toBe(true);
   expect(await appendLeadFindings(review, [exact])).toBe(false);
   const sealed = await review.seal();
@@ -292,9 +310,14 @@ test("exact and reworded alerts retain their evidence and application ratings on
       provenance: {
         originalSeverity: standard.severity,
         corroboratingLeads: [
-          { ...first, severity: exact.severity, locations: exact.locations },
           {
-            ...second,
+            ...lead,
+            ...evidence,
+            severity: exact.severity,
+            locations: exact.locations,
+          },
+          {
+            ...first,
             severity: repeated.severity,
             locations: repeated.locations,
           },
@@ -306,6 +329,10 @@ test("exact and reworded alerts retain their evidence and application ratings on
   expect(report).toContain(`#1 ${standard.title}`);
   expect(report).toContain("runs[0].results[3]");
   expect(report).toContain("EXAMPLE\\|\\[link\\]");
+  expect(report).toContain(lead.chainDescription);
+  expect(report).not.toContain(paraphrase);
+  expect(report).toContain(evidence.remediation);
+  expect(report).toContain(evidence.attackPath.impact);
 });
 
 test("swapping ratings and dropping a sibling preserve the CI decision and issue identity", async () => {
@@ -414,4 +441,30 @@ test("an unsupported match keeps the candidate for custom validation on its own 
   expect(findings[1]!.extensions?.["customValidationSurfaceIds"]).toEqual([
     surfaces[1]!.id,
   ]);
+});
+
+test("a finding reimported from SARIF cannot chain with its own advisory", async () => {
+  await using tmp = await scopedTemporaryDirectory("sarif-reimport-");
+  const review = await standardDraft(tmp.path);
+  const ruleId = "CVE-2099-1234";
+  const lead = { ruleId, report: "osv", run: 0, result: 0 };
+  await appendLeadFindings(review, [
+    { ...review.finding, provenance: { source: "local_plugin", lead } },
+  ]);
+  await review.seal();
+
+  const scan = await prepareScanLeads(
+    { leadSources: [join(review.scanDir, "exports/results.sarif")] },
+    join(tmp.path, "repo"),
+  );
+  const reports = new Map<string, LeadReport>(scan!.supplied);
+  const [report] = reports.keys();
+  reports.set("osv", {
+    hasScores: false,
+    runs: [[{ ruleId, result: 0 }]],
+    matches: [{ ids: [ruleId], copies: [] }],
+  });
+  const inputs = indexLeadReports(reports);
+  const replay = { ...lead, report: report!, ruleId: review.finding.ruleId };
+  expect(() => inputs.resolveChain([lead, replay])).toThrow("same advisory");
 });

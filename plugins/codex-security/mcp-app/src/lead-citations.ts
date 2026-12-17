@@ -1,6 +1,11 @@
 import { isDecimalField } from "./contract-json.js";
 import type { Finding } from "./models.js";
-import { isNonEmptyString, isRecord, stringValues } from "./record.js";
+import {
+  canonicalJson,
+  isNonEmptyString,
+  isRecord,
+  stringValues,
+} from "./record.js";
 
 type Fields = Record<string, unknown>;
 
@@ -32,6 +37,50 @@ export function* leadCitations({ provenance }: Finding): Generator<Fields> {
   yield* steps(provenance["lead"]);
   if (Array.isArray(supporting))
     for (const lead of supporting) yield* steps(lead);
+}
+
+function chainReference(finding: Finding, lead: Fields, chain: Fields[]) {
+  return {
+    citations: [lead, ...chain].map(({ report, run, result, ruleId }) => ({
+      report,
+      run,
+      result,
+      ruleId,
+    })),
+    description: lead["chainDescription"] || lead["summary"] || finding.summary,
+  };
+}
+
+/** A path has one description but may have several independent assessments. */
+export function groupedChains(finding: Finding) {
+  type Group = {
+    key: string;
+    reference: ReturnType<typeof chainReference>;
+    reviews: Fields[];
+  };
+  const groups = new Map<string, Group>();
+  for (const lead of leadCitations(finding)) {
+    const chain = lead["chain"];
+    if (!Array.isArray(chain) || !chain.length) continue;
+    const reference = chainReference(finding, lead, chain.filter(isCitation));
+    // Within this finding the matcher has already identified the control.
+    const path = canonicalJson(reference.citations);
+    const group = groups.get(path);
+    if (group) group.reviews.push(lead);
+    else {
+      // The same assessment may also support other findings.
+      const control = lead["affectedControl"] ?? {
+        ruleId: finding.ruleId,
+        identity: finding.identity,
+      };
+      groups.set(path, {
+        key: canonicalJson([control, path]),
+        reference,
+        reviews: [lead],
+      });
+    }
+  }
+  return [...groups.values()];
 }
 
 const referenceFields = [
@@ -69,6 +118,9 @@ export function findingSummary(finding: Finding) {
         ? id
         : `${lead["report"]} runs[${lead["run"]}].results[${lead["result"]}]`,
     );
+  }
+  for (const { reviews } of groupedChains(finding)) {
+    const lead = reviews[0]!;
     if (lead["chainDescription"]) {
       const ids = stringValues(lead["cveIds"]).join(" → ");
       chains.push(`Linked CVEs  ${ids || "None"}\n${lead["chainDescription"]}`);

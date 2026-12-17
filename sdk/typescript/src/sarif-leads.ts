@@ -75,9 +75,13 @@ export function sarifLeadContext(result: Fields, run: Fields, tool: string) {
     }
   }
 
-  const semgrepRun = /^(?:semgrep|opengrep)(?: oss| pro)?$/iu.test(tool) ? run : undefined;
+  const semgrepRun = /^(?:semgrep|opengrep)(?: oss| pro)?$/iu.test(tool)
+    ? run
+    : undefined;
   // OSV locations describe the package inventory.
-  const locations = /^osv(?:-scanner)?$/iu.test(tool) ? undefined : result["locations"];
+  const locations = /^osv(?:-scanner)?$/iu.test(tool)
+    ? undefined
+    : result["locations"];
   const sites = Array.isArray(locations)
     ? locations.flatMap((location) => sourceSite(location, run, semgrepRun))
     : [];
