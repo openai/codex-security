@@ -61,7 +61,6 @@ legacy Git target without a recorded checkout directory, set `CODEX_SECURITY_GIT
 to an absolute, trusted Git executable. If a saved checkout contains the
 available Git installation, select the scan by its explicit ID.
 
-For older history, use an absolute `PYTHON` path when selecting system Python.
 If Bun cannot locate a trusted Node.js helper, run local deduplication with
 Node.js.
 
@@ -304,7 +303,7 @@ serial `review.run` requests on stdout. The SDK equivalent is
 `deduplicateRecords(input, { reviewRunner, signal })`. These entry points need
 no saved scan or findings service and perform no local model execution or
 persistence. The host supplies original observations and candidate links.
-See the [records protocol and Python example](dedupe-records.md).
+See the [records protocol and Node.js example](dedupe-records.md).
 
 ## Local embeddings and backups
 
@@ -530,8 +529,7 @@ console.log(result.duplicateGroups);
 
 ### Direct storage helpers
 
-Direct callers of the retired Python findings helpers can use the retained Node
-helpers from an installed plugin directory:
+To call the Node.js helpers directly, run commands in the installed plugin directory.
 
 ```bash
 scripts/launch_codex_security_mcp --helper list-stored-findings < request.json
@@ -559,14 +557,9 @@ these `payload` fields:
 | `list-dedupe-groups`        | `findingId`.                                                                                                                                                                                |
 | `local-dedupe`              | `action: "prepare"` with `findings`, `repositoryPath`, `anchorRepositoryId`, optional `repositoryId`, and `space`; or `action: "embed"` with `entries`, `space`, `model`, and `dimensions`. |
 
-Local embedding preparation and cache writes use the bundled Node helper
-instead of `workbench_db.py local-dedupe`. Each embed entry contains `findingId`,
+The bundled Node.js `local-dedupe` helper prepares embeddings and writes the
+cache. Each embed entry contains `findingId`,
 the preparation response's `cacheKey`, and an `embedding` with `model` and
 `vector`. Preparation returns `cacheKeys` and `findingsToEmbed`; embedding returns
-an empty object. These operations use Node even when `PYTHON` is configured.
-Explicitly selected external plugins retain their Python workbench route.
-Saved-scan lookup and export still require Python, so the complete saved-scan
-deduplication workflow continues to need it.
-
-Retained scan commands such as `workbench_db.py list-findings` keep their existing
-interface.
+an empty object. From the installed plugin directory, use
+`node scripts/workbench_db.mjs list-findings --scan-id ID` to read a saved scan.

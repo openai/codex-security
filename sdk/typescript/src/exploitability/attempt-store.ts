@@ -3,7 +3,8 @@ import { closeSync, lstatSync, openSync } from "node:fs";
 import { resolve } from "node:path";
 import { CodexSecurityError } from "../errors.js";
 import { canonicalJson } from "../record.js";
-import { sqliteDatabaseOpener, type RuntimeDatabase } from "../runtime.js";
+import type { DatabaseSync, StatementSync } from "node:sqlite";
+import { openSqliteDatabase } from "../sqlite.js";
 
 const applicationId = 0x43534941; // CSIA (Codex Security Investigation Attempt)
 // Version 2 stores source notes as revisioned claims and final reports as v4.
@@ -41,11 +42,8 @@ function readClaim<T>(row: Row): StoredClaim<T> {
 
 /** Synchronous transactions keep claim revisions and evidence writes atomic across processes. */
 export class DependencyAttemptStore {
-  private readonly db: RuntimeDatabase;
-  private readonly statements = new Map<
-    string,
-    ReturnType<RuntimeDatabase["prepare"]>
-  >();
+  private readonly db: DatabaseSync;
+  private readonly statements = new Map<string, StatementSync>();
   private depth = 0;
 
   constructor(path: string, { create = true }: { create?: boolean } = {}) {
@@ -66,7 +64,7 @@ export class DependencyAttemptStore {
         );
       empty = file.size === 0;
     }
-    this.db = sqliteDatabaseOpener()(path);
+    this.db = openSqliteDatabase(path);
     try {
       this.db.exec("PRAGMA busy_timeout = 5000");
       this.transaction(() => {
@@ -241,7 +239,6 @@ export class DependencyAttemptStore {
   }
 
   close(): void {
-    for (const statement of this.statements.values()) statement.finalize?.();
     this.statements.clear();
     this.db.close();
   }

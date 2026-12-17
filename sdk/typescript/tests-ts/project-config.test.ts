@@ -16,11 +16,9 @@ import {
 } from "../src/project-config-schema.js";
 import { mergedCodexConfig, type JsonValue } from "../src/config.js";
 import { ConfigurationError } from "../src/errors.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } =
-  createApiTestFixtures("project-config-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "project-config-");
 
 test("the explicit time unit overrides both file units", () => {
   const directory = process.cwd();

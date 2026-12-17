@@ -4,7 +4,7 @@ import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
-import { createWorkbenchRunner } from "./deep_scan_coverage_fixture.ts";
+import { createWorkbenchRunner } from "./workbench-command-fixture.ts";
 import type { DeepScanCoordinator } from "../src/deep-scan/coordinator.ts";
 import {
   recordCodexSecurityWorkerScanDraft,
@@ -63,7 +63,7 @@ async function scanAt(
     return point;
   }
   await mkdir(target);
-  await writeFile(join(target, "fixture.py"), "value = 1\n");
+  await writeFile(join(target, "fixture.py"), "const value = 1;\n");
   await mkdir(config, {
     recursive: true,
   });

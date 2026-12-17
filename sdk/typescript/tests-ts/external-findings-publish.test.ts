@@ -33,18 +33,12 @@ import { execFile } from "node:child_process";
 import { hash } from "node:crypto";
 import { runInNewContext } from "node:vm";
 import * as fs from "node:fs/promises";
-import {
-  mkdtemp,
-  mkdir,
-  readFile,
-  readdir,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { promisify } from "node:util";
 import { gzipSync } from "node:zlib";
-import { Database } from "bun:sqlite";
+import { DatabaseSync as Database } from "node:sqlite";
+import { sqliteBusy } from "../src/sqlite.js";
 import { NoPublishableFindingsError } from "../src/index.js";
 import { expect, spyOn, test, mock } from "bun:test";
 import {
@@ -3596,8 +3590,7 @@ async function startWaiting<T>(start: () => Promise<T>) {
     try {
       return exec.apply(this, args);
     } catch (error) {
-      if ((error as { code?: string }).code === "SQLITE_BUSY")
-        blocked.resolve();
+      if (sqliteBusy(error)) blocked.resolve();
       throw error;
     }
   });
@@ -4120,12 +4113,7 @@ test.each(["write", "sync"])(
 
 test("malformed JSON and JSONL keep Node parser diagnostics terminal-safe", async () => {
   const f = await fixture();
-  const bundle = await mkdtemp(join(import.meta.dir, "..", ".import-parser-"));
-  cleanups.push(() => rm(bundle, { recursive: true, force: true }));
-  const invocation = await buildNodeModule(
-    join(import.meta.dir, "../src/cli.ts"),
-    bundle,
-  );
+  const invocation = await buildNodeModule("src/cli.ts");
   for (const prefix of ["", "{}\n"]) {
     await writeFile(f.file, prefix + "\u001b[2Jmalformed");
     const child = Bun.spawn(

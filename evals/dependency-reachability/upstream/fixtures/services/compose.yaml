@@ -15,16 +15,16 @@ x-imports: &imports
 services:
   intake:
     <<: *app
-    command: python3 -m archive.ingest
+    command: node archive/ingest.mts
     environment: *imports
     ports: ["8080:8080"]
   index:
     <<: *app
-    command: python3 -m archive.importer
+    command: node archive/importer.mts
     environment: *imports
   preview:
     <<: *app
-    command: python3 -m preview.consumer
+    command: node preview/consumer.mts
     environment:
       <<: *archive
       QUEUE_NAME: ${STACK_NAME:?}-previews

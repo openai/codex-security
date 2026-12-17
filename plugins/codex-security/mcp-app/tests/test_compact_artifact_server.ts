@@ -10,10 +10,10 @@ import { gitText } from "../scripts/git.mjs";
 import {
   artifactFixture,
   owner,
-  pluginRoot,
   type ArtifactClient,
   type ScanClaim,
 } from "./artifact-server-fixture.ts";
+import { installedPlugin as pluginRoot } from "./support/commands.ts";
 import { finding, workerDraft } from "./scan-draft-fixture.ts";
 import { readJson, snapshotScanDraft } from "./support/json.ts";
 
@@ -61,7 +61,7 @@ const assess = "record_candidate_attack_paths";
 const updateProgress = "update_codex_security_scan_progress";
 const invalid = /Input validation error/;
 const missingClaim = /requires its current continuation claim/;
-const fixtureFile = "src/fixture.py";
+const fixtureFile = "src/fixture.ts";
 
 function workerEnvironment(repo: string, scanId: string, output: string) {
   return {
@@ -361,7 +361,7 @@ test("a restarted worker resolves retained review tasks", async (t) => {
     {
       ...input,
       findings: [
-        { ...finding("fixture", "src/fixture.py"), findingId: "host-owned" },
+        { ...finding("fixture", "src/fixture.ts"), findingId: "host-owned" },
       ],
     },
   ]) {
@@ -525,13 +525,22 @@ test("a diff retains the selected changes and reads sealed artifacts after the c
       { cwd: repoRoot },
     ).trim();
   git("init", "-q");
-  await writeFile(path.join(repoRoot, "src", "guard.py"), "allowed = True\n");
-  await writeFile(path.join(repoRoot, "src", "handler.py"), "value = 1\n");
+  await writeFile(
+    path.join(repoRoot, "src", "guard.py"),
+    "const allowed = true;\n",
+  );
+  await writeFile(
+    path.join(repoRoot, "src", "handler.py"),
+    "const value = 1;\n",
+  );
   git("add", ".");
   git("commit", "-qm", "base");
   const baseRevision = git("rev-parse", "HEAD");
   await rm(path.join(repoRoot, "src", "guard.py"));
-  await writeFile(path.join(repoRoot, "src", "handler.py"), "value = 2\n");
+  await writeFile(
+    path.join(repoRoot, "src", "handler.py"),
+    "const value = 2;\n",
+  );
   git("add", ".");
   git("commit", "-qm", "selected changes");
   const headRevision = git("rev-parse", "HEAD");
@@ -674,7 +683,7 @@ test("standard checkpoints assign and retain task identities through phase chang
   const tools = await connect();
   await writeFile(
     path.join(repo, fixtureFile),
-    "def execute(query):\n    return connection.execute(query)\n",
+    "export const execute = (query: string) => connection.execute(query);\n",
   );
   const { scanDir, scanId, handoffClaimToken } = await tools.call<ScanClaim>(
     "start_codex_security_standard_scan",
@@ -696,7 +705,7 @@ test("standard checkpoints assign and retain task identities through phase chang
 
   const candidateId = "candidate-0123456789abcdef";
   const semanticFinding = {
-    ...finding("query", "src/fixture.py"),
+    ...finding("query", "src/fixture.ts"),
     ruleId: "sql-injection.query-execution",
     title: "Untrusted SQL",
     summary: "Untrusted input reaches execute().",
@@ -707,7 +716,7 @@ test("standard checkpoints assign and retain task identities through phase chang
     provenance: { source: "local_plugin", candidateId },
     extensions: { candidateId },
   };
-  const adapter = { reason: "Check adapter.", paths: ["src/fixture.py"] };
+  const adapter = { reason: "Check adapter.", paths: ["src/fixture.ts"] };
   const pending = { candidateId: "query", reason: "Trace query." };
   const owned = {
     id: "query",
@@ -879,7 +888,7 @@ test("only the live continuation can read and update a deep scan's saved invento
     cwe_ids: ["CWE-89"],
     locations: [
       {
-        path: "src/fixture.py",
+        path: "src/fixture.ts",
         start_line: 1,
         end_line: 1,
         role: "sink",
@@ -894,7 +903,7 @@ test("only the live continuation can read and update a deep scan's saved invento
   const originalLedger = [seededCandidate, second]
     .map((row) => JSON.stringify(row) + "\n")
     .join("");
-  const originalInventory = "./src/fixture.py\n";
+  const originalInventory = "./src/fixture.ts\n";
   await mkdir(discovery, { recursive: true });
   await writeFile(inventory, originalInventory);
   await writeFile(ledger, originalLedger);
@@ -940,7 +949,7 @@ test("only the live continuation can read and update a deep scan's saved invento
     { scanId, candidates: [] },
     /only available for diff scans/,
   );
-  const items = [{ path: "./src/fixture.py" }];
+  const items = [{ path: "./src/fixture.ts" }];
   assert.deepEqual((await tools.call(listItems, { scanId })).items, items);
   assert.deepEqual(
     (await tools.call(listItems, claim, "delegate")).items,

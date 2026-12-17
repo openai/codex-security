@@ -177,27 +177,55 @@ export async function withRegularInputFile<T>(
         )
       : roots,
   );
-  const file = await open(
+  return withCheckedFile(
     canonical,
+    selected,
+    "Input files must remain regular files.",
+    read,
+  );
+}
+
+/** Read the selected file after the caller has checked its directory links. */
+export async function readCheckedFileBytes(
+  path: string,
+  metadata: Pick<BigIntStats, "dev" | "ino">,
+  mismatchMessage: string,
+  signal?: AbortSignal,
+): Promise<Buffer> {
+  return withCheckedFile(
+    path,
+    metadata,
+    mismatchMessage,
+    (file) => file.readFile({ signal }),
+    signal,
+  );
+}
+
+async function withCheckedFile<T>(
+  path: string,
+  metadata: Pick<BigIntStats, "dev" | "ino">,
+  mismatchMessage: string,
+  read: (file: FileHandle) => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  const file = await open(
+    path,
     constants.O_RDONLY |
       (constants.O_NOFOLLOW ?? 0) |
       (constants.O_NONBLOCK ?? 0),
   );
   try {
+    signal?.throwIfAborted();
     const opened = await file.stat({ bigint: true });
-    const current = await lstat(canonical, { bigint: true });
+    const current = await lstat(path, { bigint: true });
     if (
       !opened.isFile() ||
       !current.isFile() ||
-      current.dev !== selected.dev ||
-      current.ino !== selected.ino ||
-      !(await sameCheckedFileDevice(
-        file,
-        { path: canonical, metadata: selected },
-        opened,
-      ))
+      current.dev !== metadata.dev ||
+      current.ino !== metadata.ino ||
+      !(await sameCheckedFileDevice(file, { path, metadata }, opened))
     ) {
-      throw new CodexSecurityError("Input files must remain regular files.");
+      throw new CodexSecurityError(mismatchMessage);
     }
     return await read(file);
   } finally {

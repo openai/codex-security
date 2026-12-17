@@ -1,4 +1,5 @@
-import { importSource } from "./import-module.ts";
+import { mergeSavedResults } from "./support/saved-results.ts";
+import { importSource, syncBuiltinMocks } from "./import-module.ts";
 import {
   finding,
   type FixtureFinding,
@@ -6,12 +7,11 @@ import {
   dateDraftFiles,
 } from "./scan-identity-recovery-fixture.ts";
 import { apiSurface, reviewSurface } from "./scan-draft-fixture.ts";
-import { fixturePython } from "./support/python.ts";
+import { runHelper } from "./support/commands.ts";
 import { readJson, writeJson } from "./support/json.ts";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import { hash } from "node:crypto";
-import { promises as fsPromises } from "node:fs";
+import nativeFs, { promises as fsPromises } from "node:fs";
 import {
   mkdir,
   readFile,
@@ -24,8 +24,7 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
-import { isDeepStrictEqual, promisify } from "node:util";
+import { isDeepStrictEqual } from "node:util";
 import {
   draftApi,
   fixture,
@@ -36,7 +35,6 @@ import {
 
 const { recordCodexSecurityScanDraftViaWorkbench, saveScanDraftCheckpoint } =
   draftApi;
-const execFileAsync = promisify(execFile);
 const generic = { reason: "Review remains.", paths: ["src/example.py"] };
 const close = (id: string, reason = "Review completed.") => ({ id, reason });
 
@@ -65,13 +63,7 @@ async function finalizeParentFindings({
     document.scanId = context.scanId;
     await writeJson(filePath, document);
   }
-  await execFileAsync(fixturePython, [
-    fileURLToPath(
-      new URL("../../scripts/finalize_scan_contract.py", import.meta.url),
-    ),
-    "--scan-dir",
-    root,
-  ]);
+  await runHelper("finalize-scan-contract", "--scan-dir", root);
   return (await readJson(root, "findings.json")).findings;
 }
 
@@ -374,53 +366,43 @@ for (const observation of ["checkpoint head", "worker result"]) {
     await utimes(replacementPath, 300, 300);
 
     let replaced = false;
-    const replaceOnce = async (destination: string) => {
+    const replaceOnce = (destination: string) => {
       if (replaced) return;
       // Windows can move the open result aside, but cannot overwrite its name.
       // Keep its original handle open while the pathname acquires the new mtime.
       if (process.platform === "win32" && destination === resultPath) {
-        await rename(resultPath, path.join(f.root, "previous-result.json"));
+        nativeFs.renameSync(
+          resultPath,
+          path.join(f.root, "previous-result.json"),
+        );
       }
-      await rename(replacementPath, destination);
+      nativeFs.renameSync(replacementPath, destination);
       replaced = true;
     };
     const originalLstat = fsPromises.lstat;
-    const originalReadFile = fsPromises.readFile;
-    const originalOpen = fsPromises.open;
     if (observation === "checkpoint head") {
       t.mock.method(fsPromises, "lstat", (async (
         filename: Parameters<typeof originalLstat>[0],
         ...args: [options?: import("node:fs").StatOptions]
       ) => {
         const metadata = await originalLstat(filename, ...args);
-        if (filename === headPath) await replaceOnce(headPath);
+        if (filename === headPath) replaceOnce(headPath);
         return metadata;
       }) as typeof fsPromises.lstat);
     } else {
-      // Replace after returning the old file's bytes, for both pathname and
-      // descriptor readers. Its observation time must still belong to those bytes.
-      t.mock.method(fsPromises, "readFile", (async (
-        ...args: Parameters<typeof originalReadFile>
-      ) => {
-        const contents = await originalReadFile(...args);
-        if (args[0] === resultPath) await replaceOnce(resultPath);
-        return contents;
-      }) as typeof fsPromises.readFile);
-      t.mock.method(fsPromises, "open", (async (
-        filename: Parameters<typeof originalOpen>[0],
-        ...args: [flags: string | number, mode?: string | number]
-      ) => {
-        const handle = await originalOpen(filename, ...args);
-        if (filename === resultPath) {
-          const read = handle.readFile.bind(handle);
-          handle.readFile = (async (...readArgs: Parameters<typeof read>) => {
-            const contents = await read(...readArgs);
-            await replaceOnce(resultPath);
-            return contents;
-          }) as typeof handle.readFile;
-        }
-        return handle;
-      }) as typeof fsPromises.open);
+      // Move the path between reading the contents and sampling the open file's clock.
+      const { fstatSync } = nativeFs;
+      const original = await stat(resultPath);
+      t.mock.method(
+        nativeFs,
+        "fstatSync",
+        (fd: number, options?: import("node:fs").StatOptions) => {
+          if (!options?.bigint && fstatSync(fd).ino === original.ino)
+            replaceOnce(resultPath);
+          return fstatSync(fd, options);
+        },
+      );
+      syncBuiltinMocks(t);
     }
     const result = await f.writeReviewState({}, true);
     assert.equal(replaced, true);
@@ -464,26 +446,42 @@ for (const headTime of [1, 2, 3]) {
     await utimes(headPath, headTime, headTime);
     await utimes(selectedPath, headTime, headTime);
     const originals = await snapshotFiles(f.root);
-    const { stdout } = await execFileAsync(fixturePython, [
-      "-c",
-      `import json,sys
-from pathlib import Path
-sys.path.insert(0,sys.argv[1])
-from workbench_saved_results import merge_saved_results
-root,output=Path(sys.argv[2]),Path(sys.argv[3])
-worker={"id":"worker","kind":"discovery","artifact_dir":str(output),"result_manifest_path":None,"attempt":1,"status":"failed","merged_output_path":None}
-binding={"status":"interrupted","allowedTargetKinds":["git_revision"],"target":{"kind":"git_revision","repository":"synthetic","revision":"head"},"scope":{"includePaths":["."],"excludePaths":[]},"coverageMode":"repository"}
-first=merge_saved_results(root,sys.argv[4],binding,[worker],[],stopped=True,reason="interrupted")
-replay=merge_saved_results(root,sys.argv[4],binding,[worker],[],stopped=True,reason="interrupted",frozen_source_digests=first[0]["scan"]["preservedSources"])
-print(json.dumps([first[2],replay[2]]))`,
-      path.join(import.meta.dirname, "../../scripts"),
-      path.dirname(f.root),
-      f.root,
-      f.context.scanId!,
-    ]);
-    const [reviewState, replay] = JSON.parse(stdout);
+    const worker = {
+      id: "worker",
+      kind: "discovery",
+      artifactDir: f.root,
+      resultManifestPath: null,
+      attempt: 1,
+      status: "failed",
+    };
+    const binding = {
+      status: "interrupted",
+      allowedTargetKinds: ["git_revision"],
+      target: {
+        kind: "git_revision",
+        repository: "synthetic",
+        revision: "head",
+      },
+      scope: { includePaths: ["."], excludePaths: [] },
+      coverageMode: "repository",
+    };
+    const merge = (frozenSourceDigests?: Record<string, string>) =>
+      mergeSavedResults(
+        path.dirname(f.root),
+        f.context.scanId!,
+        binding,
+        [worker],
+        [],
+        { frozenSourceDigests },
+      );
+    const [manifest, , reviewState] = await merge();
+    const [, , replay] = await merge(manifest.scan.preservedSources);
     assert.deepEqual(replay, reviewState);
-    for (const [field, rows] of Object.entries(added)) {
+    const projected = {
+      ...added,
+      surfaces: [{ ...added.surfaces[0], id: "worker/newly-reviewed" }],
+    };
+    for (const [field, rows] of Object.entries(projected)) {
       assert.equal(
         (reviewState[field] ?? []).some((row: Record<string, unknown>) =>
           Object.entries(rows[0]).every(([key, value]) =>
@@ -495,7 +493,7 @@ print(json.dumps([first[2],replay[2]]))`,
     }
     assert.ok(
       reviewState.surfaces.some(
-        (row: Record<string, unknown>) => row.id === "existing",
+        (row: Record<string, unknown>) => row.id === "worker/existing",
       ),
     );
     for (const [file, bytes] of originals)
@@ -644,6 +642,29 @@ test("moving a task stops blocking its former surface", async (t) => {
   const { reviewState } = await f.writeReviewState({}, true);
   assert.deepEqual(reviewState.deferred, [moved]);
   assert.deepEqual(new Set(reviewState.surfaces), new Set([done, second]));
+});
+
+test("late progress after a terminal draft recovers an unnamed task only once", async (t) => {
+  const f = await fixture(t, "standard");
+  await f.writeReviewState({}, true);
+  await dateDraftFiles(f.root, 100);
+  await f.checkpoint(f.draft({ deferred: [generic] }));
+  const { input } = await draftApi.recoverSavedDraft(f.context, []);
+  assert.deepEqual(input.reviewState.deferred, [
+    { ...generic, id: "deferred-e08d2c674d5bfc89" },
+  ]);
+});
+
+test("recovery assigns the newest candidate task its ID without reopening stale work", async (t) => {
+  const f = await fixture(t, "standard");
+  const task = { candidateId: "C", reason: "review current change" };
+  await f.checkpoint(
+    f.draft({ deferred: [{ ...task, id: "C", reason: "previous" }] }),
+  );
+  await dateDraftFiles(f.root, 100);
+  await f.checkpoint(f.draft({ deferred: [task] }));
+  const { input } = await draftApi.recoverSavedDraft(f.context, []);
+  assert.deepEqual(input.reviewState.deferred, [{ ...task, id: "C" }]);
 });
 
 test("standard: a legacy ID-less checkpoint retains one closable task through host snapshots", async (t) => {

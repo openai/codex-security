@@ -220,7 +220,7 @@ See [owner suggestions](../sdk/typescript/docs/cli.md#scan-options-and-output) f
 supported scan types, cost-limit behavior, and the saved report.
 
 Patching, PR creation, publication, post-scan prompt files, and machine-specific
-plugin or Python selection remain explicit CLI/SDK inputs.
+plugin selection remain explicit CLI/SDK inputs.
 
 ### Validation provider settings
 
@@ -420,7 +420,7 @@ limits:
   max_cost_usd_per_scan: 10
 ```
 
-The deep settings above are the defaults shared with the Python plugin; the $10
+The deep settings above are the defaults shared with the plugin. The $10
 cost limit is an example. Legacy per-user `[deep_scan]` TOML is still supported,
 including `workers = "auto"`. Project-file and CLI values override individual
 settings. The SDK resolves all six effective values before preparing the runtime

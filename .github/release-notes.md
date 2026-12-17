@@ -12,6 +12,21 @@
 - trace attack chains across existing findings ([#3867](https://github.com/openai/codex-security/pull/3867))
 - enforce spending limits with completed session usage ([#3839](https://github.com/openai/codex-security/pull/3839))
 - trace leads through application code and report attack chains ([#3712](https://github.com/openai/codex-security/pull/3712))
+- browse saved scans and preview findings in Node.js ([#3637](https://github.com/openai/codex-security/pull/3637))
+- manage scan budgets and track worker usage in Node.js (#3654) ([9c38977](https://github.com/openai/codex-security/commit/9c389775df5a891a037c95620db0d7a9749f1a62))
+- compare scans, triage findings and request fixes in Node.js (#3658) ([3775a26](https://github.com/openai/codex-security/commit/3775a2676bc5cbbefb8e7f9f590fb1e5a90bd958))
+- start scans in Node.js and hand off stalled Deep Scans (#3660) ([fc7187f](https://github.com/openai/codex-security/commit/fc7187febed6dddf6ef0450843b200daed25f981))
+- render scan reports and export verified results in Node.js (#3018) ([737ef62](https://github.com/openai/codex-security/commit/737ef6296f992f63d15e93c885858dddac2d69e7))
+- finish scans and verify reviewed patches in Node.js (#3667) ([bda05c1](https://github.com/openai/codex-security/commit/bda05c1c68f0202713e3c4a10b0aedc844aa7171))
+- resume scans and recover saved drafts in Node.js (#3670) ([4c4a017](https://github.com/openai/codex-security/commit/4c4a0172b7b14db915a0a85834792f5a26fae9f2))
+- recover worker findings and run fresh Linux scans without Python (#3676) ([0876909](https://github.com/openai/codex-security/commit/087690943365140037e4ee05739bfa9a5c88ed36))
+- use Node.js for Checkmarx, threat model HTML and scan resume (#3047) ([36df3b7](https://github.com/openai/codex-security/commit/36df3b7f916951bbcfc1d142228cf4efee193a90))
+- remove the Python dependency from the bundled CLI, SDK and plugin (#3713) ([87c6382](https://github.com/openai/codex-security/commit/87c6382162d4a840c1bafb20d04ca21c63fc85ed))
+- share scan setup and preserve usage totals on retry (#3724) ([807afb1](https://github.com/openai/codex-security/commit/807afb1c2d0cfb1e044b23f1789ce20fca1f116d))
+- protect saved findings during recovery and concurrent writes (#3728) ([bd920b9](https://github.com/openai/codex-security/commit/bd920b9cd721a40b741df29c4a44b046c61114e3))
+- share Node.js helpers for scan history, packaging and cleanup (#3735) ([c36f37f](https://github.com/openai/codex-security/commit/c36f37fb9fcf51e279114e81995800ec38631b2a))
+- keep concurrent scans from interrupting launch and recovery (#3748) ([18fef13](https://github.com/openai/codex-security/commit/18fef13eda5107cfca51ac637a915dd99b910036))
+- allow retries after canceling an import or bulk scan recovery (#3764) ([8bbb311](https://github.com/openai/codex-security/commit/8bbb311f2f18fb78fa3bd589f81d0353d3d39fdf))
 
 </details>
 

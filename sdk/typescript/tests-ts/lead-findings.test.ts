@@ -14,15 +14,12 @@ import { meetsSeverity } from "../src/scan-settings.js";
 import { workbenchArgs } from "../src/workbench-arguments.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { readJson, writeJson } from "./support/json.js";
-import { useTestPython } from "./support/python.js";
 import { readReviewState } from "./support/review-state.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import {
   scanRegistrationArguments,
   workbenchCommand,
 } from "./support/workbench-command.js";
-
-const python = useTestPython();
 
 function match(before = "standard-0") {
   return JSON.stringify({
@@ -47,7 +44,7 @@ async function standardDraft(
   const scanDir = join(path, "scan");
   await mkdir(repo);
   await mkdir(scanDir, { mode: 0o700 });
-  const workbench = workbenchCommand(python()!, join(path, "state"));
+  const workbench = workbenchCommand(join(path, "state"));
   if (scope) await mkdir(join(repo, scope));
   const registration = await workbench(
     scanRegistrationArguments(repo, scanDir, "standard", scope ? [scope] : []),
