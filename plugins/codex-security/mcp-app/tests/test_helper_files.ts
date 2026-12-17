@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import nodeFs, { promises as fs } from "node:fs";
-import { mkdir, rm, symlink } from "node:fs/promises";
+import { mkdir, symlink } from "node:fs/promises";
 import { join, toNamespacedPath } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { after, test, type TestContext } from "node:test";
+import { replaceFile, resolvedPathText } from "../src/helpers/helper-files.ts";
+import { expandHome } from "../src/helpers/resolve-security-md.ts";
+import { sqliteFilename } from "../src/windows-path.ts";
 import {
   bundledMcpUrl,
   bundledMcpDefine,
@@ -17,18 +20,6 @@ import { registerWorkerExecutableFirstLaunchTests } from "./windows_executable_f
 const define = bundledMcpDefine("helpers");
 const windows = { skip: process.platform !== "win32" };
 const packagedHelper = bundledMcpUrl("helpers");
-const { resolvedPathText } = (await importSource(
-  "src/helpers/helper-files.ts",
-  {
-    define,
-  },
-)) as typeof import("../src/helpers/helper-files.ts");
-const { expandHome } = (await importSource(
-  "src/helpers/resolve-security-md.ts",
-)) as typeof import("../src/helpers/resolve-security-md.ts");
-const { sqliteFilename } = (await importSource(
-  "src/windows-path.ts",
-)) as typeof import("../src/windows-path.ts");
 const directories = createTemporaryDirectories(true);
 after(() => directories.cleanup());
 
@@ -39,6 +30,68 @@ const { replaceArtifactText } = (await importSource(
 const { writeJsonAtomic } = (await importSource(
   "src/deep-scan/artifacts.ts",
 )) as typeof import("../src/deep-scan/artifacts.js");
+
+test("binding scopes leaves a sealed manifest untouched", async () => {
+  const root = await directories.create("sealed-scopes-");
+  const manifest = join(root, "scan-manifest.json");
+  const scopes = join(root, "scopes.json");
+  const original = JSON.stringify({
+    scan: {
+      scope: { includePaths: ["src"] },
+      artifacts: [{ path: "findings.json" }],
+    },
+  });
+  await fs.writeFile(manifest, original);
+  await fs.writeFile(scopes, '["other"]');
+  const result = spawnSync(
+    process.execPath,
+    [
+      fileURLToPath(packagedHelper),
+      "bind-repo-scopes",
+      "--scopes-file",
+      scopes,
+      "--manifest",
+      manifest,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /sealed scan manifest/);
+  assert.equal(await fs.readFile(manifest, "utf8"), original);
+});
+
+test(
+  "atomic replacement stages in the actual parent through link/..",
+  { skip: process.platform === "win32" },
+  async () => {
+    const root = await directories.create("helper-linked-");
+    const parent = join(root, "physical");
+    const child = join(parent, "child");
+    await mkdir(child, { recursive: true });
+    await symlink(child, join(root, "link"));
+    function* chunks() {
+      assert.ok(
+        nodeFs.readdirSync(parent).some((name) => name.endsWith(".tmp")),
+      );
+      yield "new";
+    }
+    replaceFile(root + "/link/../inventory", chunks());
+    assert.equal(await fs.readFile(join(parent, "inventory"), "utf8"), "new");
+  },
+);
+
+test("a partial helper write keeps the old output and removes the temporary file", async () => {
+  const root = await directories.create("helper-output-");
+  const output = join(root, "inventory");
+  await fs.writeFile(output, "old");
+  function* rows() {
+    yield "partial";
+    throw new Error("bad row");
+  }
+  assert.throws(() => replaceFile(output, rows()), /bad row/);
+  assert.deepEqual(await fs.readdir(root), ["inventory"]);
+  assert.equal(await fs.readFile(output, "utf8"), "old");
+});
 
 test("a failed Deep Scan JSON rename preserves the diagnostic and cleans its staging file", async (t) => {
   const directory = await directories.create("deep-scan-json-");
@@ -246,7 +299,7 @@ test(
   },
 );
 
-test("resolved text preserves ordinary paths, aliases, and missing suffixes", async () => {
+test("resolved text preserves ordinary paths, aliases, and missing suffixes", async (t) => {
   const root = await directories.create("helper-path-");
   const target = join(root, "target");
   const alias = join(root, "alias");
@@ -266,11 +319,27 @@ test("resolved text preserves ordinary paths, aliases, and missing suffixes", as
     () => resolvedPathText(join(alias, "missing")),
     /ENOENT|filesystem error/u,
   );
-  if (process.platform !== "win32")
-    assert.throws(
-      () => resolvedPathText(`${root}/missing/../target`, false),
-      /ENOENT/u,
-    );
+  if (process.platform === "win32") return;
+  assert.throws(
+    () => resolvedPathText(`${root}/missing/../target`, false),
+    /ENOENT/u,
+  );
+  const dangling = join(root, "dangling");
+  await symlink(join(root, "absent"), dangling);
+  assert.throws(() => resolvedPathText(dangling, false), /ENOENT/u);
+
+  // A concurrent launch installs a directory alias just after realpath misses.
+  const state = join(root, "state");
+  const { native } = nodeFs.realpathSync;
+  function createAfterLookup() {
+    try {
+      return native(state);
+    } finally {
+      nodeFs.symlinkSync(target, state);
+    }
+  }
+  t.mock.method(nodeFs.realpathSync, "native", createAfterLookup, { times: 1 });
+  assert.equal(resolvedPathText(state, false), target);
 });
 
 const { git, runTool } = await importSource("src/helpers/inventory-git.ts", {
