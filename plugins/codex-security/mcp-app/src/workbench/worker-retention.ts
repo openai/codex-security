@@ -1,3 +1,4 @@
+import type { ScanDocuments } from "./completion-parent";
 import { hash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -17,7 +18,6 @@ import type { WorkerDraft } from "./worker-observation";
 import { stripScanText } from "./scan-text";
 
 type Fields = Record<string, unknown>;
-export type Draft = [Fields, Fields, Fields];
 
 function empty(value: unknown) {
   return value === undefined || (Array.isArray(value) && !value.length);
@@ -26,7 +26,7 @@ function empty(value: unknown) {
 // Success binds the current output to an attempt. Unfinished worker
 // checkpoints retain their local IDs, qualified by their owner on the parent.
 export function reviewRows(
-  draft: WorkerDraft,
+  draft: Omit<WorkerDraft, "findings"> & { findings: Fields[] },
   coverage: Fields,
   mode: "stopped" | "deadline" | "retry" = "stopped",
 ) {
@@ -168,14 +168,14 @@ export function retainedFinding(row: Fields, workerId: string) {
 
 export function projectWorkers(
   scan: CompletionScan,
-  documents: Draft,
+  [, result, coverage]: ScanDocuments,
   workers: WorkerDraft[],
   excludePaths: string[],
   deadline = false,
 ) {
   const scope = requestedFindingScope(scan);
   if ("has" in scope) return false;
-  const findings = documents[1].findings;
+  const findings = result.findings;
   if (!Array.isArray(findings)) return false;
   // Compare authored fields before assigning worker IDs and sibling instances.
   const reportKey = (row: Fields) =>
@@ -187,16 +187,14 @@ export function projectWorkers(
     for (const [index, draft] of attempts.entries()) {
       // Filter before assigning identities: out-of-scope siblings must not
       // force an instance suffix on a retained observation.
-      const scoped = findingsWithinScope(
-        draft.findings,
-        scope.includePaths,
-        scope.filePaths,
+      const scoped = findingsWithinScope(draft.findings, {
+        ...scope,
         excludePaths,
-      );
+      });
       if (
         !reviewRows(
           { ...draft, findings: scoped },
-          documents[2],
+          coverage,
           !deadline ? "stopped" : index ? "retry" : "deadline",
         )
       )
@@ -216,6 +214,6 @@ export function projectWorkers(
   }
   // The same semantic anchor can describe different source locations.
   // Reuse the reducer's collision policy for these independent reviews.
-  documents[1].findings = buildFindings(findings, "deep");
+  result.findings = buildFindings(findings, "deep");
   return true;
 }

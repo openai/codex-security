@@ -24,13 +24,19 @@ describe("TypeScript package skeleton", () => {
   >();
 
   test("advertises the tested Node.js 22, 24, and 26 release lines", () => {
-    for (const version of ["22.13.0", "22.14.0", "24.0.0", "26.0.0"]) {
+    for (const version of ["22.22.2", "24.15.0", "26.0.0"]) {
       expect(
         Bun.semver.satisfies(version, packageJson.engines.node),
         version,
       ).toBe(true);
     }
-    for (const version of ["22.12.0", "23.5.0", "25.0.0", "27.0.0"]) {
+    for (const version of [
+      "22.22.1",
+      "23.5.0",
+      "24.14.0",
+      "25.0.0",
+      "27.0.0",
+    ]) {
       expect(
         Bun.semver.satisfies(version, packageJson.engines.node),
         version,

@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { savedVolume } from "./scan-target";
 import { prepareCheckoutSnapshot } from "./remediation-checkout";
 import type { CompletionScan } from "./completion-binding";
 import { databaseDecoder } from "./database";
@@ -46,6 +47,12 @@ export async function targetWarning(db: DatabaseSync, scan: CompletionScan) {
         decoder: databaseDecoder(db),
         inode: scan.target_inode,
         device: scan.target_device,
+        volume: savedVolume(
+          db,
+          String(scan.target_path),
+          scan.target_volume_uuid,
+          revision,
+        ),
       },
       revision,
       expected,

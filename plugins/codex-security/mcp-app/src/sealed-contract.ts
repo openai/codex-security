@@ -34,6 +34,7 @@ import {
 import { decodePosixBytes, encodePosixPath } from "./helpers/posix-path.js";
 import { escapeControls } from "./helpers/json.js";
 import {
+  type LoadedContract,
   SealedContractError as ContractValidationError,
   SealedContractSchemaError as ContractSchemaError,
   DEFERRED_PATH_LOCATION,
@@ -61,12 +62,7 @@ type ScanRoot = {
   reader: ReturnType<typeof openScanReadRoot>;
   profile: AdmissionProfile;
 };
-export interface LoadedSealedContract {
-  mode: NonNullable<ScanManifest["scan"]["mode"]>;
-  manifest: ScanManifest;
-  findings: FindingsDocument;
-  review: NonNullable<ScanManifest["scan"]["review"]>;
-}
+export type { LoadedContract as LoadedSealedContract } from "./contract-values.js";
 
 export function manifestIsSealed(scan: Record<string, unknown>) {
   return (
@@ -340,7 +336,7 @@ export async function loadSealedContract(
   scanDirectory: string,
   options: ContractOptions = {},
 ): Promise<{
-  contract: LoadedSealedContract;
+  contract: LoadedContract;
   threatModelPath: string | null;
   scanDirectory: string;
   scanIdentity?: { dev: bigint; ino: bigint };

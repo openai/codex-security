@@ -1,3 +1,4 @@
+import { committedBudgetStop } from "./completion-stop";
 import { hash } from "node:crypto";
 import { basename } from "node:path";
 import {
@@ -15,6 +16,7 @@ import {
   type PreparedScanFinalization,
   writePreparedScanFinalization,
 } from "../scan-finalization";
+import { isReportable } from "../scan-report";
 import { manifestIsSealed } from "../sealed-contract";
 import {
   completionScan,
@@ -38,6 +40,7 @@ import {
 } from "./completion-parent";
 import { timestamp } from "./deep-workers";
 import {
+  type CheckpointSelection,
   frozenInputs,
   frozenParent,
   retainedEvidence,
@@ -355,8 +358,7 @@ export async function prepareRetention(
   };
   let parent: Parent | undefined;
   let extension: ReturnType<typeof extendWorkerSelection>;
-  let completionInputs: ReturnType<typeof frozenInputs> | undefined;
-  let completionSnapshots: ReadonlyMap<string, Buffer> | undefined;
+  let completionInputs: CheckpointSelection | undefined;
   let sealedFiles: Map<string, string> | undefined;
   if (hasSeal) {
     if (!isRecord(manifest?.scan) || manifest.scan.status !== outcome) return;
@@ -415,7 +417,6 @@ export async function prepareRetention(
           : deepCompletionInputs(existing, review);
         if (!inputs) return;
         completionInputs = inputs;
-        completionSnapshots = inputs.pendingSnapshots;
       }
     } else if (retained) {
       if (
@@ -449,6 +450,8 @@ export async function prepareRetention(
     )
       return;
     const warnings: string[] = [];
+    const selection: CheckpointSelection | undefined =
+      extension ?? retained ?? completionInputs;
     const result = await captureSavedResults(
       dir,
       id,
@@ -459,7 +462,7 @@ export async function prepareRetention(
         scanMode: String(scan.mode),
         findingScope,
         ignoreInvalidParent: !!missingParent,
-        ...(extension ?? retained ?? completionInputs),
+        ...selection,
         pendingSnapshots: retained?.pendingOrder
           ? pendingSnapshots(
               dir,
@@ -467,7 +470,7 @@ export async function prepareRetention(
               retained.frozenSourceDigests,
               retained.checkpointHeads,
             )
-          : (extension?.pendingSnapshots ?? completionSnapshots),
+          : selection?.pendingSnapshots,
       },
     );
     const selected = result.documents[0].scan;
@@ -525,7 +528,13 @@ export async function prepareRetention(
   }
   if (!canPreviewFindings(db, id, prepared.findings)) return;
   verifyManifestBinding(scan, prepared.manifest);
-  const body = prepared.manifest.scan as unknown as Fields;
+  const body: Fields =
+    !parent && retained && committedBudgetStop(scan)
+      ? {
+          preservedSources: retained.frozenSourceDigests,
+          preservedCheckpointHeads: retained.checkpointHeads,
+        }
+      : (prepared.manifest.scan as unknown as Fields);
   if (
     !isRecord(body.preservedSources) ||
     !isRecord(body.preservedCheckpointHeads)
@@ -620,9 +629,10 @@ export async function prepareRetention(
               throw new Error(
                 "Only a stopped scan can preserve terminal results.",
               );
+            const reportable = prepared.findings.findings.filter(isReportable);
             db.prepare(
               "UPDATE scan_progress SET reportable_findings_count=?,updated_at=? WHERE scan_id=?",
-            ).run(prepared.findings.findings.length, now, id);
+            ).run(reportable.length, now, id);
           }
           db.prepare(
             "UPDATE deep_scan_runs SET publication_error_message=NULL,updated_at=? WHERE scan_id=? AND publication_error_message IS NOT NULL",

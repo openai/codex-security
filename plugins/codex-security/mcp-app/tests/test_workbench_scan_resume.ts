@@ -796,9 +796,10 @@ test(
     db.exec("DROP TRIGGER interrupt_seal");
     // Recreate the instant before the first manifest was written.
     const manifest = join(scanDir, "scan-manifest.json");
+    const seal = await readFile(manifest);
     await unlink(manifest);
     const resume = () => resumeCliScan(db, scanId, true);
-    assert.ok((await resume()).recipe);
+    assert.equal((await resume()).pendingBudgetStop, true);
     for (const name of ["checkpoint-head.json", "findings.json"]) {
       const path = join(scanDir, name);
       const saved = await readFile(path);
@@ -808,5 +809,34 @@ test(
     }
     await writePrivateFile(manifest, '{"scan":{}}');
     assert.match((await resume()).unavailable, /Cannot resume sealed scan/);
+    await unlink(manifest);
+    assert.equal(
+      (await command("get-cli-scan-resume", { scanId })).pendingBudgetStop,
+      true,
+    );
+    await assert.rejects(
+      command("set-scan-cost-limit", { scanId, maxCostUsd: 3 }),
+      /already stopped/,
+    );
+    await assert.rejects(command("cancel-scan", { scanId }), /already stopped/);
+    const saved = (
+      await command("complete-scan", {
+        scanId,
+        threadId: "owner",
+        turnId: "retry",
+      })
+    ).scan;
+    assert.equal(saved.progress.status, "failed");
+    assert.equal(saved.cost.estimatedUsd, 2);
+    assert.equal(saved.usage.completion, undefined);
+    assert.equal(saved.resultsRecoveryNeeded, false);
+    assert.deepEqual(await readFile(manifest), seal);
+    const report = join(scanDir, "report.md");
+    const original = await readFile(report);
+    await unlink(report);
+    const recovered = (await command("recover-scan-results", { scanId })).scan;
+    assert.equal(recovered.resultsRecoveryNeeded, false);
+    assert.deepEqual(await readFile(report), original);
+    assert.deepEqual(await readFile(manifest), seal);
   },
 );

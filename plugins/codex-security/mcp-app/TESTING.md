@@ -27,4 +27,6 @@ Use the existing injected clocks for retry policy tests. Keep real timers, subpr
 
 ## SQLite snapshots
 
+On Node.js 22.x, use a UTF-8 destination path for `snapshot-sqlite`. The SQLite backup API in Node.js 24.x and 26.x also accepts raw POSIX filename bytes.
+
 When running `snapshot-sqlite <source> <destination>` on Node.js 22.13, choose a new destination path for every run. Even a closed snapshot cannot be refreshed in place. Without `sqlite.backup`, the helper uses `VACUUM INTO` and requires a fresh file so an existing write-ahead log cannot change the snapshot.
