@@ -1,7 +1,7 @@
 import { lstat, realpath } from 'node:fs/promises';
 import { resolve, relative, sep, isAbsolute } from 'node:path';
 import { runProcess, safeLogLines, type ProcessResult } from './process.ts';
-import { isRecord } from './sarif.ts';
+import { isRecord } from './json.ts';
 import type { Inputs } from './inputs.ts';
 import { parseGitRemote } from '../../sdk/typescript/src/git-remote.ts';
 
@@ -20,7 +20,6 @@ export interface Target {
   publishable: boolean;
   emptyDiff: boolean;
   diffBase?: string;
-  diffHead?: string;
 }
 const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 export function validateEvent(event: EventContext) {
@@ -122,17 +121,15 @@ export async function resolveTarget(inputs: Inputs, event: EventContext): Promis
 
   for (const path of inputs.paths) await containedPath(repository, path);
   let diffBase: string | undefined;
-  let diffHead: string | undefined;
   let emptyDiff = false;
   if (inputs.scope === 'diff') {
-    diffHead = scannedSha;
     if (inputs.diffBase) diffBase = await commit(repository, inputs.diffBase);
-    else if (pr) diffBase = (await git(repository, ['merge-base', pr.base, diffHead])).trim();
+    else if (pr) diffBase = (await git(repository, ['merge-base', pr.base, scannedSha])).trim();
     else throw new Error('diff-base is required for diff scans outside pull_request events.');
     if (!SHA.test(diffBase)) throw new Error('Could not resolve the diff base. Fetch full history.');
-    emptyDiff = (await gitResult(repository, ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', '--quiet', diffBase, diffHead, '--'], [0, 1])).exitCode === 0;
+    emptyDiff = (await gitResult(repository, ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', '--quiet', diffBase, scannedSha, '--'], [0, 1])).exitCode === 0;
   }
   const analysisRef = pr ? `refs/pull/${pr.number}/head` : event.ref;
   const publishable = /^refs\/(heads|tags|pull)\//.test(analysisRef);
-  return { repository, scannedSha, analysisRef: publishable ? analysisRef : '', publishable, emptyDiff, diffBase, diffHead };
+  return { repository, scannedSha, analysisRef: publishable ? analysisRef : '', publishable, emptyDiff, diffBase };
 }

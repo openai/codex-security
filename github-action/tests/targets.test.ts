@@ -61,7 +61,7 @@ test('PR target resolves merge base and preserves exact upload head identity', a
   const event=f.event(head);
   event.payload.pull_request!.base.sha=updatedBase;
   const target=await resolveTarget(f.inputs(),event);
-  assert.equal(target.diffBase,f.base); assert.equal(target.diffHead,head);
+  assert.equal(target.diffBase,f.base); assert.equal(target.scannedSha,head);
   assert.equal(target.analysisRef,'refs/pull/7/head'); assert.equal(target.publishable,true);
 });
 test('GitHub Cloud matches HTTPS, SSH and SCP origin spellings for each event host', () => {
@@ -118,7 +118,7 @@ test('manual diff scans resolve an explicit base against the checked-out head', 
   f.run('tag','scan-base');
   const head=await f.change();
   const target=await resolveTarget(f.inputs({scope:'diff','diff-base':'scan-base'}),f.event(head,'workflow_dispatch'));
-  assert.equal(target.diffBase,f.base); assert.equal(target.diffHead,head);
+  assert.equal(target.diffBase,f.base);
   assert.equal(target.scannedSha,head); assert.equal(target.emptyDiff,false);
 });
 test('large diffs are nonempty without collecting every changed pathname', async t => {
@@ -136,7 +136,7 @@ test('large diffs are nonempty without collecting every changed pathname', async
   event.payload.pull_request!.base.sha = base;
   const target = await resolveTarget(f.inputs(), event);
   assert.equal(target.diffBase, base);
-  assert.equal(target.diffHead, head);
+  assert.equal(target.scannedSha, head);
   assert.equal(target.emptyDiff, false);
 });
 test('a changed submodule commit is nonempty even when Git ignores the submodule', async t => {
