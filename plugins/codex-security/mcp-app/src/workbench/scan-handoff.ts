@@ -140,7 +140,7 @@ async function transition(
         .prepare(
           `UPDATE scans SET continuation_thread_id=?,updated_at=?
         WHERE id=? AND scan_dir=? AND canceled_at IS NULL
-          AND json_extract(recipe_json, '$._codexSecurityHostedScanId')=id
+          AND mode='standard' AND json_extract(recipe_json, '$._codexSecurityHostedScanId')=id
           AND status='running' AND handoff_status='delivered' AND handoff_claim_token IS NULL
           AND continuation_thread_id IS NULL AND deep_scan_owner_thread_id IS NULL
           AND NOT EXISTS (SELECT 1 FROM workspaces WHERE id=scans.workspace_id AND thread_id IS NOT NULL)`,

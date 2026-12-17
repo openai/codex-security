@@ -2,7 +2,7 @@ import { hash } from "node:crypto";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
-import { findingsWithinScope } from "../artifact-scan-draft";
+import { recordFinalFindingUpdates } from "./finding-updates";
 import { canonicalManifestBytes } from "../contract-json";
 import { SealedContractError } from "../contract-values";
 import { isRecord } from "../record";
@@ -19,6 +19,7 @@ import {
   indexScan,
   publishedManifestDigest,
   readCompletionFile,
+  registeredFindings,
   requestedFindingScope,
   verifyManifestBinding,
   workbenchCompletionBinding,
@@ -60,7 +61,6 @@ import {
 import { failScanLocked } from "./scan-stop";
 import { collectScanUsage } from "./scan-usage";
 import { resolveScanId } from "./scan-thread";
-import { scanContract } from "./scan-contract";
 import { verifiedReviewUpdate } from "./scan-manifest";
 import { scopeCount } from "./scope-count";
 import { transaction } from "./transaction";
@@ -81,14 +81,7 @@ export function checkFindingScope(
       ? locations.filter((location) => typeof location?.path === "string")
       : [],
   }));
-  const scope = requestedFindingScope(scan);
-  const diff = "has" in scope;
-  const included = new Set(
-    findingsWithinScope(findings, {
-      ...(diff ? { includePaths: scope } : scope),
-      excludePaths: scanContract(scan).scope.requiredExcludePaths,
-    }),
-  );
+  const included = new Set(registeredFindings(scan, findings));
   return {
     included: findings.map(
       (row) => row.locations.length > 0 && included.has(row),
@@ -571,6 +564,7 @@ export async function completeLocked(
     } else {
       const when = prepared.manifest.scan.completedAt;
       const total = indexScan(db, id, dir, prepared, when);
+      if (!stop) recordFinalFindingUpdates(db, scan, prepared, warnings);
       db.prepare(
         `UPDATE scan_progress SET reportable_findings_count=?,phase_items_total=?,phase_items_completed=?,
         phase_progress_unit='report_artifacts',scope_file_count=COALESCE(?,scope_file_count),updated_at=? WHERE scan_id=?`,
@@ -598,7 +592,7 @@ export async function completeLocked(
         timestamp(),
         digest,
         cost,
-        encoded,
+        JSON.stringify(warnings),
         review,
         count,
         id,
