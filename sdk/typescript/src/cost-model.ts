@@ -1,4 +1,4 @@
-import { contextPrices, type Prices as ModelPricing } from "./token-prices.js";
+import { contextPrices, type Prices } from "./token-prices.js";
 import { vertexModelPricing } from "./vertex-pricing.js";
 import { bedrockModelPricing } from "./bedrock-pricing.js";
 import { isRecord } from "./record.js";
@@ -42,7 +42,7 @@ type TokenPrices = ReturnType<typeof usdPerMillionTokens>;
 // Direct Standard rates in nanodollars per token. Omit the long-context
 // rate when there is no verified upper estimate for a model.
 function directRate(
-  short: ModelPricing,
+  short: Prices,
   longOutput?: number,
   model?: string,
   asOf = "2026-12-04",
@@ -76,7 +76,7 @@ const directPricing: Readonly<Record<string, ReturnType<typeof directRate>>> = {
   "gpt-6-cyber": directRate([20_000, 2_000, 25_000, 100_000], 150_000),
 };
 
-function usdPerMillionTokens(pricing: ModelPricing, unitsPerUsd: number) {
+function usdPerMillionTokens(pricing: Prices, unitsPerUsd: number) {
   const [input, cacheRead, cacheWrite, output] = pricing;
   const unitsPerMillion = unitsPerUsd / 1_000_000;
   return {
@@ -159,7 +159,7 @@ export function estimateScanCost(
     inputTokens - cachedInputTokens - cacheWriteInputTokens;
 
   function priceInUsd(
-    [input, read, write, output]: ModelPricing,
+    [input, read, write, output]: Prices,
     unknownWrites: boolean,
   ) {
     // Unclassified input may include writes. Account for them only in the upper bound.

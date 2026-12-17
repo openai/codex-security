@@ -754,8 +754,13 @@ export class ScanCostTracker {
       this.#parentFacts.set(total, candidate);
   }
 
-  #parentSourceIsEligible(candidate: OrderedProgress): boolean {
-    const marker = candidate.live?.markers[candidate.markerIndex ?? 0];
+  #parentSourceIsEligible(
+    candidate: OrderedProgress,
+    projection?: StreamedProgressItem,
+  ): boolean {
+    const marker = (candidate.live ?? projection)?.markers[
+      candidate.markerIndex ?? 0
+    ];
     return (
       // Inventory establishes scope; only coverage is bounded by its prefix.
       isInventoryProgress(candidate.progress) ||
@@ -954,18 +959,11 @@ export class ScanCostTracker {
     projection?: StreamedProgressItem,
     admitted = false,
   ): void {
-    const { progress, position, markerIndex = 0, source, live } = candidate;
+    const { progress, position, markerIndex = 0 } = candidate;
     let reviewed = progress.filesCompleted > 0;
-    const filesTotal =
-      source?.scopeFilesTotal ??
-      (live ?? projection)?.markers[markerIndex]?.scopeFilesTotal;
+    const eligible = this.#parentSourceIsEligible(candidate, projection);
     if (position === undefined) {
-      if (
-        reviewed &&
-        admitted &&
-        projection?.after !== undefined &&
-        progress.filesTotal <= (filesTotal ?? Number.MAX_SAFE_INTEGER)
-      ) {
+      if (reviewed && admitted && projection?.after !== undefined && eligible) {
         const marker = projection.markers[markerIndex]!;
         const previous = this.#parentReviewBefore;
         if (
@@ -984,10 +982,7 @@ export class ScanCostTracker {
     }
     // Eligible source progress can start review without winning the display.
     // Merely locating a rejected oversized marker cannot fix that cutoff.
-    if (
-      reviewed &&
-      progress.filesTotal > (filesTotal ?? Number.MAX_SAFE_INTEGER)
-    ) {
+    if (reviewed && !eligible) {
       const boundary = this.#parentInventoryBoundary;
       if (
         boundary?.reviewed === true &&
