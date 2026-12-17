@@ -24,7 +24,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { isDeepStrictEqual } from "node:util";
 import {
   draftApi,
@@ -297,23 +297,28 @@ test("standard task names do not capture independent anchored findings", async (
   );
 });
 
+async function swappedCandidates(t: TestContext) {
+  const old = await fixture(t, "standard");
+  const anchored = [0, 1].map((i) => ({
+    ...findingFor("c" + i),
+    locations: [{ path: "src/example.py", startLine: i + 1 }],
+    identity: { anchor: "site-" + i },
+  }));
+  await old.writeFindings(
+    anchored.map((row, i) => ({
+      ...row,
+      provenance: anchored[1 - i]!.provenance,
+    })),
+  );
+  await dateDraftFiles(old.root, 100);
+  return { old, anchored };
+}
+
 for (const stage of ["raw", "projected", "reanchored"] as const)
   test(`an interrupted Standard correction restores each site's original anchor (${stage})`, async (t) => {
     const normal = await fixture(t, "standard");
-    const old = await fixture(t, "standard");
-    const anchored = [0, 1].map((i) => ({
-      ...findingFor("c" + i),
-      locations: [{ path: "src/example.py", startLine: i + 1 }],
-      identity: { anchor: "site-" + i },
-    }));
+    const { old, anchored } = await swappedCandidates(t);
     await normal.writeFindings(anchored, { complete: true });
-    await old.writeFindings(
-      anchored.map((row, i) => ({
-        ...row,
-        provenance: anchored[1 - i]!.provenance,
-      })),
-    );
-    await dateDraftFiles(old.root, 100);
     const corrected = anchored.map(({ identity, ...row }, i) =>
       stage === "projected" && i === 1
         ? { ...row, identity }
@@ -364,6 +369,30 @@ for (const stage of ["raw", "projected", "reanchored"] as const)
         .sort();
     assert.deepEqual(byLine(result.recovered), byLine(result.normal));
   });
+
+test("Standard accepts a partial retry after an unanchored correction", async (t) => {
+  const { old, anchored } = await swappedCandidates(t);
+  const corrected = anchored.map(({ identity, ...row }) => row);
+  await old.writeFindings(corrected);
+  await dateDraftFiles(old.root, 200, true);
+  await old.writeFindings(
+    [{ ...corrected[0]!, summary: "Updated assessment." }],
+    {
+      complete: true,
+    },
+  );
+  const { normal, recovered } = await recoverAndFinalize(old, old);
+  for (const results of [normal, recovered]) {
+    assert.deepEqual(
+      results.map((row) => [row.candidateId, row.identity.anchor]).sort(),
+      anchored.map((row) => [row.provenance.candidateId, row.identity.anchor]),
+    );
+    assert.equal(
+      results.find((row) => row.identity.anchor === "site-0")?.summary,
+      "Updated assessment.",
+    );
+  }
+});
 
 test("a conflicting checkpoint cannot vouch for its own revised evidence", async (t) => {
   const f = await fixture(t, "standard");
