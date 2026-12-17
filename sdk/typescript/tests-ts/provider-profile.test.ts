@@ -176,6 +176,9 @@ test.each([false, true])(
       if (process.platform !== "win32")
         expect((await stat(profile.path)).mode & 0o777).toBe(0o600);
     }
+    const data = replay ? '{"model":"café"}' : 'model = "café"';
+    await writeFile(profiles[0]!.path, data, "latin1");
+    await expect(restore(0)).rejects.toThrow("UTF-8");
     await profiles[0]!.cleanup();
     expect(await restore(1)).toEqual(restored[1]);
     await expect(
@@ -185,20 +188,6 @@ test.each([false, true])(
         environment,
       ),
     ).rejects.toThrow("invalid provider profile");
-  },
-);
-
-test.each([false, true])(
-  "rejects malformed UTF-8 in saved profiles (replay: %p)",
-  async (replay) => {
-    const home = await temporaryDirectory();
-    const { name, path } = await createProviderProfile(home, {}, { replay });
-    const data = replay ? '{"model":"café"}' : 'model = "café"';
-    await writeFile(path, data, "latin1");
-    const env = { CODEX_HOME: home };
-    await expect(
-      restoreProviderProfile({}, { name, home: "ambient" }, env),
-    ).rejects.toThrow("UTF-8");
   },
 );
 

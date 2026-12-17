@@ -4,7 +4,6 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Codex, CodexOptions } from "@openai/codex-sdk";
 import { parse } from "smol-toml";
-import { decodeUtf8Input } from "./prompt-files.js";
 import { configuredCodexHome, environmentEntry } from "./auth.js";
 import { startXaiAdapter } from "./responses-compat-proxy.js";
 import { CodexSecurityError } from "./errors.js";
@@ -17,7 +16,9 @@ import {
   writePrivateConfig,
   type JsonObject,
 } from "./config.js";
+import { decodeUtf8Input } from "./prompt-files.js";
 import { isRecord } from "./record.js";
+import { nullIfMissingFile } from "./targets.js";
 import { nativeCodexLaunch } from "./codex-sdk-environment.js";
 import {
   bundledPluginRoot,
@@ -233,13 +234,9 @@ export async function restoreProviderProfile(
     const path = join(codexHome, `${profile["name"]}.config.${extension}`);
     return decodeUtf8Input(await readFile(path), path);
   };
-  let saved: unknown;
-  try {
-    saved = JSON.parse(await readProfile("json"));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    saved = parse(await readProfile("toml"));
-  }
+  const json = await readProfile("json").catch(nullIfMissingFile);
+  const saved: unknown =
+    json === null ? parse(await readProfile("toml")) : JSON.parse(json);
   if (
     !isRecord(saved) ||
     (saved["model_providers"] !== undefined &&
