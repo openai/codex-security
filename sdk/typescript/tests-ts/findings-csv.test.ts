@@ -61,6 +61,12 @@ test.each(["repository", "deep_repository", "scoped_path"])(
   "CSV bytes match Python in %s mode",
   (mode) => {
     const base = finding();
+    base.provenance["lead"] = {
+      report: "input.sarif",
+      run: 0,
+      result: 3,
+      ruleId: "CVE-2099-1234",
+    };
     base.locations.push({
       role: "root_control",
       path: "src,control.ts",
@@ -131,6 +137,7 @@ test("AVIT preserves template columns, embedded newlines, code points and Python
   writeFileSync(path, template);
   const first = finding(),
     second = finding();
+  first.provenance["lead"] = { report: "input.sarif", run: 0, result: 3 };
   first.taxonomy.cwe = ["=bad", "CWE-" + "9".repeat(252), "cwe-7"];
   second.taxonomy.cwe = [];
   second.severity.level = "informational";

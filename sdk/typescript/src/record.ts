@@ -20,3 +20,13 @@ export function canonicalJson(value: unknown): string {
     sortedJsonMembers(child),
   );
 }
+
+export function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+export function stringValues(value: unknown): string[] {
+  return (Array.isArray(value) ? value : [value]).filter(
+    (v): v is string => typeof v === "string",
+  );
+}

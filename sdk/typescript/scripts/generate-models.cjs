@@ -97,6 +97,7 @@ generate().then((models) => {
     "contract-json",
     "finding-csv-rows",
     "findings-sarif",
+    "lead-citations",
     "token-usage",
     "windows-path",
   ].map((name) => [

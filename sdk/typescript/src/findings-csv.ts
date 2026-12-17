@@ -10,6 +10,7 @@ import {
   explicitCandidateIds,
 } from "./contract-values.js";
 import { CodexSecurityError } from "./errors.js";
+import { findingSummary } from "./lead-citations.js";
 import type { Finding } from "./models.js";
 
 function hasIdentity(value: unknown): value is string {
@@ -42,7 +43,7 @@ export function renderFindingsCsv(
           finding.findingId,
           ...(deep ? [csvCandidateId(finding)] : []),
           finding.title,
-          finding.summary,
+          findingSummary(finding),
           finding.severity.level,
           finding.confidence.level,
           "open",
@@ -193,7 +194,7 @@ export function renderServiceNowAvit(
   for (const finding of findings) {
     const { path, startLine, endLine = startLine } = primaryLocation(finding);
     const range = endLine === startLine ? startLine : `${startLine}-${endLine}`;
-    const details = `${finding.findingId} | ${path}:${range}\n${finding.title}\n${finding.summary}\n${finding.remediation}`;
+    const details = `${finding.findingId} | ${path}:${range}\n${finding.title}\n${findingSummary(finding)}\n${finding.remediation}`;
     const raw = finding.attackPath?.steps;
     const steps = (Array.isArray(raw) ? raw : [raw]).filter(hasText).join("\n");
     if (!steps) missing++;

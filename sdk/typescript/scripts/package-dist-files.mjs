@@ -196,6 +196,7 @@ const distModules = [
   "installed-packages",
   "import-scan",
   "knowledge-base",
+  "lead-citations",
   "lead-findings",
   "lead-review",
   "lead-team",
