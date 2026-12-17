@@ -1321,14 +1321,15 @@ describe("live scan cost tracking", () => {
   );
 
   test.each([
-    [undefined, undefined, "unavailable"],
-    [0, undefined, "0"],
-    [12, undefined, "12"],
-    [12, 0, "0"],
-    [undefined, 12, "12"],
+    [undefined, undefined, false, "unavailable"],
+    [0, undefined, false, "0"],
+    [12, undefined, false, "12"],
+    [12, 0, true, "0"],
+    [undefined, 12, true, "12"],
+    [undefined, 20, false, "at least 20"],
   ] as const)(
-    "merges cache writes from a session log (%p) and SDK receipt (%p)",
-    async (logged, received, expected) => {
+    "merges cache writes from a session log (%p) and SDK receipt (%p, reported %p)",
+    async (logged, received, reported, expected) => {
       const home = await codexHome();
       const usage = {
         input_tokens: 120,
@@ -1346,13 +1347,13 @@ describe("live scan cost tracking", () => {
       const snapshot = await tracker.stop({
         ...usage,
         cache_write_input_tokens: received ?? 0,
-        cache_write_input_tokens_reported: received !== undefined,
+        cache_write_input_tokens_reported: reported,
       });
       expect(formatTokenUsage(snapshot.usage)).toContain(
         expected + " cache writes",
       );
       expect(snapshot.cost?.cacheWriteInputTokensReported === false).toBe(
-        expected === "unavailable",
+        !reported && logged === undefined,
       );
     },
   );
@@ -1981,6 +1982,45 @@ describe("live scan cost tracking", () => {
       }
     },
   );
+
+  test("counts a Leads receipt and prior review usage before Standard has a thread ID", async () => {
+    const home = await codexHome();
+    const reviewDirectory = join(home, "lead-review-current");
+    await writeSession(home, "prior-review", basicUsage(50, 5), {
+      cwd: reviewDirectory,
+    });
+    await writeSession(home, "unrelated", basicUsage(1_000, 0), {
+      cwd: reviewDirectory + "-other",
+    });
+    const tracker = costTracker(home, {
+      scanDirectory: join(home, "scans", "current"),
+      reviewDirectory,
+    });
+    tracker.recordUsage(null, "inventory");
+    tracker.start();
+    tracker.recordUsage(basicUsage(100, 10), "inventory");
+    expect((await tracker.refresh()).measurement).toMatchObject({
+      coverage: "complete",
+      coverageScope: ["thread:inventory", "thread:prior-review"],
+      usage: basicUsage(150, 15),
+    });
+
+    tracker.start(scanThreadId);
+    expect((await tracker.refresh()).measurement).toMatchObject({
+      coverage: "partial",
+      missingThreadCount: 1,
+      usage: basicUsage(150, 15),
+    });
+    // Review resumes the inventory thread. Comparison runs in a new one.
+    tracker.recordUsage(basicUsage(120, 12), "inventory");
+    tracker.recordUsage(basicUsage(30, 3), "comparison");
+    const final = await tracker.stop(basicUsage(200, 20));
+    expect(final.measurement).toMatchObject({
+      coverage: "complete",
+      threadCount: 4,
+      usage: basicUsage(400, 40),
+    });
+  });
 
   test("includes only current Deep artifact directories and their descendants in cost and logs", async () => {
     const home = await codexHome();
@@ -2984,7 +3024,7 @@ describe("live scan cost tracking", () => {
         'CODEX_SECURITY_SCAN_PROGRESS {"filesCompleted":}',
       ),
       structuredOutput("Example:", "```text\n" + marker(8) + "\n```"),
-      shellOutput("review", "Batch reviewed.\n" + marker(3)),
+      shellOutput("review", "Checking files\r" + marker(3)),
       structuredOutput("Batch reviewed.", marker(4)),
       customToolOutput(marker(5)),
       progressMessage(9),

@@ -7,15 +7,18 @@ const controls = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/u;
 
 export function escapeReportOutput(
   output: string,
-  format: string,
+  format: string | undefined,
   value?: unknown,
 ): string {
   if (format === "md") return escapeTerminalText(output, true);
-  if (format === "toon" && controls.test(output)) {
-    // Incur writes a selected string verbatim, including any quotes,
-    // delimiters and trailing newlines. Only quote the complete value.
-    if (typeof value === "string")
+  if (format === "toon" || format === undefined) {
+    // Incur writes a selected string verbatim. Keep the default Markdown
+    // unless terminal controls require escaping or TOON was requested.
+    if (typeof value === "string") {
+      if (format === undefined && !controls.test(value)) return value;
       return '"' + escapeTerminalText(value.replace(/["\\]/gu, "\\$&")) + '"';
+    }
+    if (!controls.test(output)) return output;
     // TOON only decodes escapes in quoted strings. Skip strings that
     // are already quoted and keep indentation and list markers outside.
     output = output.replace(/"(?:[^"\\]|\\.)*"|[^":,\n]+/gu, (token) => {
@@ -43,7 +46,7 @@ export interface TokenView {
  */
 export function formatOutputView(
   response: string,
-  format: Formatter.Format,
+  format: Formatter.Format | undefined,
   fullOutput: boolean,
   view?: TokenView,
   report = false,

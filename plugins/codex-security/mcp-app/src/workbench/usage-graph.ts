@@ -89,9 +89,10 @@ export function usageScan(
     row.recipe_json.includes('"leadSources"')
   ) {
     const recipe = JSON.parse(row.recipe_json);
-    if (recipe.leadSources?.length) {
+    if (Array.isArray(recipe.leadSources) && recipe.leadSources.length) {
       // Independent review and validation attempts have no spawn edges.
-      directories.set(join(state, "lead-review-" + id), false);
+      if (recipe.leadSources.includes("dependencies"))
+        directories.set(join(state, "lead-review-" + id), false);
       if (recipe.validationMode === "custom")
         directories.set(join(data.scanDir, "artifacts"), false);
     }

@@ -105,3 +105,17 @@ console.log(JSON.stringify({findings: [{id: offset}], nextOffset: offset ? null 
   );
   expect(rows).toEqual([{ id: 0 }, { id: 1 }]);
 });
+
+test("repository snapshots reject a repeated external page offset", async () => {
+  const calls: (readonly string[])[] = [];
+  const result = listRepositoryFindings(async (args) => {
+    calls.push(args);
+    return { findings: [], nextOffset: calls.length <= 2 ? 5 : null };
+  }, "target");
+  await expect(result).rejects.toThrow("invalid page offset");
+  const filters = ["--target-id", "target", "--status", "open"];
+  expect(calls).toEqual([
+    ["list-global-findings", "--all-pages", ...filters],
+    ["list-global-findings", ...filters, "--offset", "5"],
+  ]);
+});

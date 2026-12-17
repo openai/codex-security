@@ -16,6 +16,7 @@ import {
   resolveSink,
   type ResolvedSink,
 } from "./sinks.js";
+import type { EndpointScope } from "../../caller-scope.js";
 import { parseDependencyPackage } from "../../package.js";
 import { evidenceJsonValue } from "../../evidence.js";
 import {
@@ -23,6 +24,7 @@ import {
   type DependencyTarget,
   readDependencyTarget,
 } from "../../source-identity.js";
+import { nullIfMissingFile } from "../../../targets.js";
 import { readRegularInputFileBytes } from "../../../prompt-files.js";
 import { isWithin } from "../../../trusted-executable.js";
 import { dependencyRecordHash } from "../../attempt-store.js";
@@ -129,9 +131,14 @@ export type StackSubject =
 
 export type StackCapture = z.infer<typeof stackCaptureSchema>;
 export type StackObservation = z.infer<typeof stackObservationSchema>;
+// Missing coverage on a query means unknown. Keep raw receipts unchanged.
+export function searchCoverage(query: StackCapture["query"]) {
+  return query === undefined ? undefined : (query.coverage ?? "unknown");
+}
+
 export interface StackPacket {
   target: DependencyTarget;
-  endpointScope?: ReturnType<typeof endpointScope>;
+  endpointScope?: EndpointScope;
   inputDigest: string;
   sources: SourceCatalog;
   sinks: Omit<SinkCatalog, "cve"> & StackSubject;
@@ -173,7 +180,7 @@ export function captureObservations(
 ): IndexedObservation[] {
   const { query } = context;
   const emptyStatus =
-    query?.coverage === "complete" ? "no_match" : "no_coverage";
+    searchCoverage(query) === "complete" ? "no_match" : "no_coverage";
   return captureEntries(stacks, captureIndex).map((entry) => {
     const { id, stack, stackIndex } = entry;
     const sinkMatches: SinkMatch[] = [],
@@ -218,6 +225,12 @@ export function indexStackPacket(packet: StackPacket) {
 }
 export type IndexedStackPacket = ReturnType<typeof indexStackPacket>;
 
+export type Capture = {
+  item: IndexedObservation;
+  receiptId: string;
+  index: IndexedStackPacket;
+};
+
 function uniqueIds(values: readonly { id: string }[], kind: string) {
   const ids = new Set<string>();
   for (const { id } of values) {
@@ -226,13 +239,8 @@ function uniqueIds(values: readonly { id: string }[], kind: string) {
   }
 }
 
-async function optionalFile(path: string) {
-  try {
-    return await lstat(path, { bigint: true });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    return undefined;
-  }
+function optionalFile(path: string) {
+  return lstat(path, { bigint: true }).catch(nullIfMissingFile);
 }
 
 const reservedNames = new Set(["sources.json", "sinks.json"]);
@@ -340,18 +348,6 @@ function checkEndpointScope(
   }
 }
 
-export function endpointScope(options: {
-  sources?: string[];
-  sinks?: string[];
-}) {
-  const names = (values: string[]) => [...new Set(values)].sort();
-  if (!options.sources && !options.sinks) return;
-  return {
-    ...(options.sources && { sources: names(options.sources) }),
-    ...(options.sinks && { sinks: names(options.sinks) }),
-  };
-}
-
 type PacketOptions = StackSubject & {
   repository: string;
   signal?: AbortSignal;
@@ -367,7 +363,11 @@ export async function readStackCaptures(
   input: string,
   repository: string,
   signal?: AbortSignal,
-) {
+): Promise<{
+  directory: string | undefined;
+  captures: StackCapture[];
+  paths: string[];
+}> {
   signal?.throwIfAborted();
   const selected = await optionalFile(input);
   if (selected?.isSymbolicLink())
