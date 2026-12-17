@@ -904,6 +904,7 @@ function replayWorkerInput(value: JsonObject) {
 }
 
 type DraftRecoveryContext = ArtifactContext & {
+  prepareStoppedStandard?: (draft: ScanDraftInput, pending: boolean) => void;
   recoverParentFindings?: (document: JsonObject) => Promise<void>;
 };
 
@@ -1128,6 +1129,18 @@ export async function recoverSavedDraft(
     });
   if (context.layout === "scan" && !useCheckpoint)
     await applyCustomDecisions(context, input, previousInputs);
+  if (context.prepareStoppedStandard) {
+    // A published head already reconciled earlier observations. On a clock
+    // tie, compare its rows with the canonical file before trusting it.
+    const published =
+      !useCheckpoint ||
+      (latest!.head &&
+        latest!.modifiedMs === previous.modifiedMs &&
+        isDeepStrictEqual(input.findings, previous.input?.findings));
+    context.prepareStoppedStandard(input, !published);
+    for (const prior of previousInputs)
+      context.prepareStoppedStandard(prior.input, true);
+  }
   // A published diff already reconciled earlier observations, including
   // collisions and the scope filter. Never re-add discarded candidates.
   if (

@@ -1098,3 +1098,72 @@ test("only the live continuation can read and update a deep scan's saved invento
   assert.equal(await readFile(ledger, "utf8"), saved);
   assert.equal(await readFile(inventory, "utf8"), originalInventory);
 });
+
+for (const present of [true, false]) {
+  test(`standard cancellation checks a rejection receipt before dropping the earlier finding (present=${present})`, async (t) => {
+    const { repo, connect, workbench, state } = await artifactFixture(t);
+    const client = await connect();
+    const { scanDir, scanId, handoffClaimToken } = await client.call<ScanClaim>(
+      "start_codex_security_standard_scan",
+      { targetPath: repo },
+    );
+    const save = (id: string, surfaces: unknown[]) =>
+      client.call(recordDraft, {
+        scanId,
+        handoffClaimToken,
+        complete: false,
+        findings: [
+          {
+            ...finding(id, "src/fixture.py"),
+            provenance: { source: "local_plugin", candidateId: id },
+          },
+        ],
+        reviewState: { surfaces, deferred: [], explicitExclusions: [] },
+      });
+    await save("first", []);
+    const ref = "artifacts/review.txt";
+    await mkdir(path.join(scanDir, "artifacts"), { recursive: true });
+    await writeFile(path.join(scanDir, ref), "Checked the review.\n");
+    await save("late", [
+      {
+        id: "review",
+        label: "Source review",
+        candidateId: "first",
+        disposition: "rejected",
+        receiptRefs: [ref],
+      },
+    ]);
+    if (!present) await rm(path.join(scanDir, ref));
+    workbench(["cancel-scan", "--scan-id", scanId, "--thread-id", owner]);
+    const expected = present ? ["late"] : ["first", "late"];
+    const { findings } = await readJson(scanDir, "findings.json");
+    assert.deepEqual(
+      findings
+        .map((row: { identity: { anchor: string } }) => row.identity.anchor)
+        .sort(),
+      expected,
+    );
+    withDatabase(state, (db) => {
+      const rows = db
+        .prepare(
+          "SELECT identity_anchor FROM findings JOIN finding_occurrences o ON findings.id=o.finding_id WHERE o.scan_id=? ORDER BY identity_anchor",
+        )
+        .all(scanId);
+      assert.deepEqual(
+        rows.map((row) => row.identity_anchor),
+        expected,
+      );
+      const scan = db
+        .prepare(
+          "SELECT seal_manifest_digest, completion_warnings_json FROM scans WHERE id=?",
+        )
+        .get(scanId)!;
+      assert.ok(scan.seal_manifest_digest);
+      if (!present)
+        assert.match(
+          String(scan.completion_warnings_json),
+          /missing scan artifact/,
+        );
+    });
+  });
+}

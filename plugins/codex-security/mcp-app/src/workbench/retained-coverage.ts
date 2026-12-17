@@ -4,7 +4,9 @@ import { isDeepStrictEqual } from "node:util";
 import {
   type FrozenDraft,
   type FrozenDraftFile,
+  type ScanDraftInput,
   buildFindings,
+  closesCandidate,
   findingCandidateId,
   preserveFindingDetails,
   findingsWithinScope,
@@ -730,13 +732,12 @@ export async function captureSavedResults(
     findingScope && "filePaths" in findingScope
       ? findingScope.filePaths
       : undefined;
+  const stopped =
+    binding.status === "failed" ||
+    binding.status === "canceled" ||
+    binding.status === "interrupted";
   const stoppedDiff =
-    scanMode === "diff" &&
-    (binding.status === "failed" ||
-      binding.status === "canceled" ||
-      binding.status === "interrupted") &&
-    findingScope &&
-    "has" in findingScope
+    scanMode === "diff" && stopped && findingScope && "has" in findingScope
       ? findingScope
       : undefined;
   // Check each stopped candidate before reconciliation can hide an
@@ -753,6 +754,34 @@ export async function captureSavedResults(
     );
     document.findings = draft.findings;
     discarded.push(...skipped);
+  }
+  // A pending correction outside the registered paths cannot supersede a
+  // valid observation. Filter working copies only, leaving replay data intact.
+  function prepareStoppedStandard(draft: ScanDraftInput, pending: boolean) {
+    if (pending) {
+      const retained = inScope(draft.findings);
+      if (retained.length !== draft.findings.length)
+        warnings.push("Skipped out-of-scope finding from a saved checkpoint.");
+      draft.findings = retained as ScanDraftInput["findings"];
+    }
+    // Check before merging, when an unsupported rejection could still hide
+    // the previous report. Finalization reports the original receipt errors.
+    const surfaces = draft.reviewState.surfaces;
+    if (!surfaces.some(closesCandidate)) return;
+    const checked = surfaces.map((surface, index) => ({
+      ...surface,
+      id: String(index),
+      receiptRefs: surface.receiptRefs ?? [],
+    }));
+    recoverUnsealedCoverage(
+      { surfaces: checked, explicitExclusions: [], deferred: [] },
+      dir,
+      [],
+      [],
+    );
+    for (const [i, row] of surfaces.entries())
+      if (closesCandidate(row) && !closesCandidate(checked[i]!))
+        row.disposition = "needs_follow_up";
   }
   // An excluded reduction must not absorb a discovery through sourceFindings.
   const inScope = (rows: Fields[]) =>
@@ -858,6 +887,10 @@ export async function captureSavedResults(
     const recovered = await recoverSavedDraft(
       {
         root,
+        prepareStoppedStandard:
+          !id && stopped && scanMode === "standard"
+            ? prepareStoppedStandard
+            : undefined,
         repoRoot: dir,
         scanRoot: dir,
         scanId,

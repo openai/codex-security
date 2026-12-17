@@ -575,3 +575,46 @@ test("a backdated legacy terminal retains both possible publication histories", 
   assert.deepEqual(byTitle(result.recovered), byTitle(result.normal));
   assert.deepEqual(result.warnings, []);
 });
+
+for (const cut of ["input", "head", "findings", "published"] as const) {
+  test(`stopped Standard recovery respects scope after writing the ${cut} draft`, async (t) => {
+    const first = finding("Original", {
+      identity: { anchor: "first" },
+      provenance: { source: "local_plugin", candidateId: "first" },
+    });
+    const { recovered, recover } = await publishedPair(t, "standard", [first], {
+      scoped: true,
+    });
+    const later = [
+      { ...first, locations: [{ path: "outside.py", startLine: 2 }] },
+      finding("Independent", { identity: { anchor: "late" } }),
+    ];
+    const write = () => recovered.writeFindings(later);
+    if (cut === "input") await interruptDraftAfterRaw(write);
+    else if (cut === "head")
+      await interruptDraftWrite(recovered.findingsPath, write);
+    else if (cut === "findings")
+      await interruptDraftWrite(
+        path.join(recovered.root, "coverage.json"),
+        write,
+      );
+    else await write();
+    // A tied timestamp alone cannot distinguish a published head from a
+    // checkpoint whose write stopped before replacing the findings.
+    if (cut === "head" || cut === "published")
+      await dateDraftFiles(recovered.root, 100);
+    const result = await recover();
+    assert.deepEqual(
+      result.recovered.map((row) => row.identity.anchor).sort(),
+      cut === "published" ? ["late"] : ["first", "late"],
+    );
+    if (cut !== "published") {
+      assert.deepEqual(
+        result.recovered.find((row) => row.identity.anchor === "first")
+          ?.locations,
+        first.locations,
+      );
+      assert.match(result.warnings.join("\n"), /out-of-scope/);
+    }
+  });
+}
