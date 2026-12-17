@@ -1,5 +1,9 @@
 // Preserve integral float spellings in retained documents (8.0 versus 8).
 const decimals = new WeakMap<object, Set<string>>();
+export function isDecimalField(row: object, key: string) {
+  return decimals.get(row)?.has(key) ?? false;
+}
+
 export function parseContractJson(bytes: Buffer): unknown {
   return JSON.parse(
     new TextDecoder("utf-8", { fatal: true }).decode(bytes),
