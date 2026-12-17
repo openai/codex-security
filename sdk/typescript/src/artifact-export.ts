@@ -61,6 +61,13 @@ export type ExportArtifactOptions = {
     }
   | {
       artifact?: "findings";
+      format?: Exclude<ExportFormat, "md" | "servicenow-avit">;
+      sourceRoot?: never;
+      avitTemplate?: never;
+    }
+  | {
+      artifact?: "findings";
+      // Preserve the original SDK option shape for existing callers.
       format?: "csv" | "json" | "sarif";
       sourceRoot?: string;
       avitTemplate?: never;
