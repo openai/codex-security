@@ -3,7 +3,7 @@ export interface CoverageSummary {
   mode: string;
   includePaths: readonly string[];
   excludePaths: readonly string[];
-  explicitExclusions?: readonly { pattern: string }[];
+  explicitExclusions?: readonly { pattern: string; reason?: string }[];
 }
 
 export function formatScopePath(path: string): string {

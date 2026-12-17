@@ -118,7 +118,7 @@ function findingSeverity({ severity }: z.infer<typeof findingView>): string {
   ).toUpperCase();
 }
 
-export function savedScanTimestamps(scan: JsonObject) {
+export function savedScanTimestamps(scan: Record<string, unknown>) {
   const { startedAt, finishedAt: finish } = asRecord(scan["lifecycle"]) ?? {};
   const start = typeof startedAt === "string" ? startedAt : scan["startedAt"];
   const updated = scan["updatedAt"];
