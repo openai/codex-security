@@ -53,6 +53,7 @@
 - delete complete graphemes in the budget prompt ([#3855](https://github.com/openai/codex-security/pull/3855))
 - make Marketplace recommend the verified Action tag ([#3602](https://github.com/openai/codex-security/pull/3602))
 - keep Standard scans resumable after a noncanonical manifest ([#3838](https://github.com/openai/codex-security/pull/3838))
+- export selected HackerOne reports to a private local file ([#2169](https://github.com/openai/codex-security/pull/2169))
 
 </details>
 

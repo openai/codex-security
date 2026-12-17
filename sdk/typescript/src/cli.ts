@@ -8950,6 +8950,47 @@ export async function main(
     };
   }
 
+  cli.command(
+    Cli.create("hackerone", {
+      description: "Read explicitly selected HackerOne reports.",
+    }).command("export", {
+      description: "Write a private JSON file with selected report fields.",
+      hint: "Set HACKERONE_API_USERNAME and HACKERONE_API_TOKEN for the selected program. Choose a new file in an existing directory.",
+      mcp: false,
+      destructive: true,
+      options: z.object({
+        programId: optionValue("--program-id").describe(
+          "Expected HackerOne program ID.",
+        ),
+        reportIds: optionValue("--report-ids").describe(
+          "Comma-separated report IDs (1–100).",
+        ),
+        output: optionValue("--output").describe("New private JSON file."),
+        capture: optionalValue("--capture").describe(
+          "UTF-8 file containing one capture ticket for a refresh.",
+        ),
+      }),
+      output: z.object({
+        reports: z.number().int(),
+        output: z.string(),
+        warnings: z.array(z.string()).optional(),
+      }),
+      async run({ options, format }) {
+        setTerminalOutputFormat(format);
+        const { exportHackerOneReports } =
+          await import("./hackerone-reports.js");
+        return runFindingCommand("HackerOne export canceled.", (signal) =>
+          exportHackerOneReports({
+            ...hostedScannerDependencies,
+            ...options,
+            currentDirectory: dependencies.currentDirectory(),
+            signal,
+          }),
+        );
+      },
+    }),
+  );
+
   if (completion.success) {
     await writeCliOutput(
       output,
