@@ -284,6 +284,7 @@ const distModules = [
   "token-usage",
   "trusted-executable",
   "usd",
+  "utf8",
   "value",
   "version",
   "sqlite",
