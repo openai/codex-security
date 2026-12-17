@@ -288,36 +288,30 @@ describe("scan navigation", () => {
     },
   );
 
-  test.each([
-    [
-      'Sample: "\\",\u0008\u000c\u001b\u009f\n',
+  test("quotes a filtered TOON field without changing its value", async () => {
+    const label = 'Sample: "\\",\u0008\u000c\u001b\u009f\n';
+    const deps = dependencies({
+      onWorkbench: () => ({ scan: { ...completed, label } }),
+    });
+    const cli = createCliTest(main, { stdout: true });
+    expect(
+      await cli.runCli(
+        [
+          "scans",
+          "show",
+          completedId,
+          "--format",
+          "toon",
+          "--filter-output",
+          "label",
+        ],
+        deps,
+      ),
+    ).toBe(0);
+    expect(cli.stdout.text()).toBe(
       '"Sample: \\"\\\\\\",\\u0008\\u000c\\u001b\\u009f\\u000a"\n',
-    ],
-    ["first\nsecond: value\n", '"first\\u000asecond: value\\u000a"\n'],
-  ])(
-    "quotes a filtered TOON field without changing its value %j",
-    async (label, expected) => {
-      const deps = dependencies({
-        onWorkbench: () => ({ scan: { ...completed, label } }),
-      });
-      const cli = createCliTest(main, { stdout: true });
-      expect(
-        await cli.runCli(
-          [
-            "scans",
-            "show",
-            completedId,
-            "--format",
-            "toon",
-            "--filter-output",
-            "label",
-          ],
-          deps,
-        ),
-      ).toBe(0);
-      expect(cli.stdout.text()).toBe(expected);
-    },
-  );
+    );
+  });
 
   test("points to saved history when there are no completed scans", async () => {
     const cli = createCliTest(main);

@@ -11,15 +11,14 @@ export function escapeReportOutput(
   value?: unknown,
 ): string {
   if (format === "md") return escapeTerminalText(output, true);
-  if (
-    format === "toon" &&
-    (controls.test(output) ||
-      (typeof value === "string" && value.includes("\n")))
-  ) {
+  if (format === "toon") {
     // Incur writes a selected string verbatim, including any quotes,
     // delimiters and trailing newlines. Only quote the complete value.
-    if (typeof value === "string")
+    if (typeof value === "string") {
+      if (!value.includes("\n") && !controls.test(value)) return value;
       return '"' + escapeTerminalText(value.replace(/["\\]/gu, "\\$&")) + '"';
+    }
+    if (!controls.test(output)) return output;
     // TOON only decodes escapes in quoted strings. Skip strings that
     // are already quoted and keep indentation and list markers outside.
     output = output.replace(/"(?:[^"\\]|\\.)*"|[^":,\n]+/gu, (token) => {

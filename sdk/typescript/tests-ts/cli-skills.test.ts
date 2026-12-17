@@ -1470,9 +1470,9 @@ process.stdout.write(JSON.stringify({
     expect(cli.stderr.text()).toContain("Synthetic cleanup failure");
   });
 
-  test("preserves filtered validation text with terminal controls", async () => {
+  const reports = ["one\u001btwo\u009fthree\n", "first\nsecond: value\n"];
+  test.each(reports)("preserves filtered TOON text %j", async (report) => {
     const cli = createCliTest(main);
-    const report = "one\u001btwo\u009fthree\n";
     expect(
       await cli.runCli(
         ["validate", "issue", "--filter-output", "report"],
