@@ -1,9 +1,9 @@
 ---
-name: dependency-exploitability
+name: validation-session
 description: Investigate a dependency vulnerability in a repository, with optional runtime evidence.
 ---
 
-# Investigate dependency exploitability
+# Validate a dependency vulnerability
 
 Assess what the caller described in `callerScope` can do. If `endpointScope` lists source or sink functions, focus on those calls. When the caller or source is unspecified, trace who can reach the operation and what input they control.
 
@@ -122,7 +122,7 @@ Check each verdict against its claims, pinned source and any original observatio
 
 Check the coverage returned by `record-assessments` or `next`. Address uncovered packages, unassigned files, stale claims and unresolved observations. Keep the reason for any remaining gap.
 
-When `check` supplies the state, stop after recording the assessments. The host requests a draft and independent review. For a correction, use the same assessment ID and the current `expectedRevision`, then return control to the host.
+When `cs validate` supplies the state, stop after recording the assessments. The host requests a draft and independent review. For a correction, use the same assessment ID and the current `expectedRevision`, then return control to the host.
 
 For a standalone investigation, run `draft` to verify coverage and inspect the report while the state is still editable. Correct the evidence and draft again if necessary. Run `finalize` once you are satisfied. It saves the result and closes the investigation.
 

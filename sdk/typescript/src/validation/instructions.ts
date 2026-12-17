@@ -11,7 +11,7 @@ export function investigationSkill(
     | "Verdicts"
     | "Review",
 ) {
-  return readSkill("dependency-exploitability", section);
+  return readSkill("validation-session", section);
 }
 
 export function repositorySkill(
@@ -35,7 +35,6 @@ function readSkill(skill: string, section?: string) {
   const block = markdown
     .split(/^## /mu)
     .find((block) => block.split(/\r?\n/u, 1)[0] === section);
-  if (!block)
-    throw new Error(`Missing exploitability skill section: ${section}`);
+  if (!block) throw new Error(`Missing validation skill section: ${section}`);
   return block.slice(section.length).trim();
 }

@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { DependencyAlert } from "./dependency-leads.js";
-import { cveIdSchema } from "./exploitability/package.js";
+import { cveIdSchema } from "./validation/package.js";
 import { findingGroupRoots } from "./finding-catalogue.js";
 import { isGhsaId } from "./github-identifiers.js";
 import type { SarifLeadContext } from "./sarif-leads.js";

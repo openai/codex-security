@@ -18,17 +18,17 @@ import {
 import type {
   DependencyCoordinatorRecovery,
   DependencyCoordinatorEvents,
-} from "./exploitability/analyzers/repository/coordinator.js";
-import type {
-  DependencyAgentRequest,
-  DependencyCliContext,
-} from "./exploitability/cli.js";
-import { investigationOptions } from "./exploitability/options.js";
+} from "./validation/analyzers/repository/coordinator.js";
 import {
-  cveIdSchema,
-  parseDependencyPackage,
-} from "./exploitability/package.js";
-import { investigationSkill } from "./exploitability/instructions.js";
+  createLegacyCheckCli,
+  createValidationSessionCli,
+  runInvestigation,
+  type DependencyAgentRequest,
+  type DependencyCliContext,
+} from "./validation/cli.js";
+import { investigationOptions } from "./validation/options.js";
+import { cveIdSchema, parseDependencyPackage } from "./validation/package.js";
+import { investigationSkill } from "./validation/instructions.js";
 import {
   preflightConfigOverrides,
   providerPreflightCommand,
@@ -7323,11 +7323,6 @@ export async function main(
       },
     });
 
-  const hostedSessions =
-    environmentEntry(
-      dependencies.environment,
-      "CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY",
-    ) === "1";
   function createValidateCommand() {
     return Cli.create("validate", {
       alias: { config: "c" },
@@ -7338,7 +7333,7 @@ export async function main(
         { suffix: "--scan ID -c FILE [--provider NAME] [FINDING_ID...]" },
         { suffix: "--scan ID --history [FINDING_ID...]" },
         { suffix: "--records" },
-        ...(hostedSessions ? [{ suffix: "session <command> [options]" }] : []),
+        { suffix: "session <command> [options]" },
       ],
       examples: [
         { args: { findings: ["findings.json"] } },
@@ -7554,8 +7549,6 @@ export async function main(
                   "--package accepts at most one nonempty vulnerability description.",
                 );
             }
-            const { runInvestigation } =
-              await import("./exploitability/cli.js");
             return await runInvestigation(
               investigationContext("validate", options.auth),
               {
@@ -7604,8 +7597,6 @@ export async function main(
             !options.outputSchema &&
             (requiresReport || (await hasValidationCommit(cwd)))
           ) {
-            const { runInvestigation } =
-              await import("./exploitability/cli.js");
             const inputs = [];
             for (const value of positionals) {
               const input = await readValidationInput(value, cwd);
@@ -7686,7 +7677,7 @@ export async function main(
   const routeVerbIndex = firstNonGlobal(route, groupIndex + 1);
   const verb = route[routeVerbIndex];
   const helpRequested = argv.includes("--help") || argv.includes("-h");
-  if (legacy && verb === undefined && helpRequested && hostedSessions) {
+  if (legacy && verb === undefined && helpRequested) {
     writeOptionalDiagnostic(
       errorOutput,
       "Warning: cs exploitability is deprecated. Use cs validate.\n",
@@ -7700,38 +7691,29 @@ export async function main(
     );
     if (helpRequested)
       return main(["validate", "--help"], output, errorOutput, dependencies);
-    const { createLegacyCheckCli } = await import("./exploitability/cli.js");
     cli.command(createLegacyCheckCli(investigationContext("exploitability")));
   }
 
-  const validate = createValidateCommand();
-  const legacyRun = legacy && verb === "run";
-  if (legacyRun) {
+  const sessionContext = investigationContext("validate");
+  const validate = createValidateCommand().command(
+    createValidationSessionCli(sessionContext),
+  );
+  if (legacy && verb === "run") {
     writeOptionalDiagnostic(
       errorOutput,
       "Warning: cs exploitability run is deprecated. Use cs validate session.\n",
     );
-    if (inspection || !hostedSessions) {
+    if (inspection) {
       route[groupIndex] = "validate";
       route[routeVerbIndex] = "session";
       if (route !== literalArgs) argv = route;
-    }
-  }
-  const sessionRequested =
-    route[groupIndex] === "validate" && route[routeVerbIndex] === "session";
-  if (hostedSessions) {
-    const { createValidationSessionCli } =
-      await import("./exploitability/cli.js");
-    const context = investigationContext("validate");
-    if (legacyRun && !inspection) {
+    } else {
       // Keep the original command path in existing scripts' --full-output metadata.
       cli.command(
         Cli.create("exploitability").command(
-          createValidationSessionCli(context, "run"),
+          createValidationSessionCli(sessionContext, "run"),
         ),
       );
-    } else {
-      validate.command(createValidationSessionCli(context));
     }
   }
   cli
@@ -8623,6 +8605,7 @@ export async function main(
         return frameworkFlags.filters;
       },
       htmlReportRequested: () => frameworkFlags.htmlReport,
+      reportPrefix: legacy ? "exploitability" : "validation",
       currentDirectory: dependencies.currentDirectory,
       environment: dependencies.environment,
       stderr: errorOutput,
@@ -8802,8 +8785,6 @@ export async function main(
       return "Select a command before --.";
     if (importArgs.error) return importArgs.error;
     if (frameworkFlags.argumentError) return frameworkFlags.argumentError;
-    if (!hostedSessions && sessionRequested)
-      return "Set CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1 to use cs validate session. Use text:session for a literal finding.";
     if (inspection && unknownCommand)
       return `Unknown command ${diagnosticValue(unknownCommand)}.`;
     if (command === undefined) return frameworkFlags.tokenError;
@@ -11193,7 +11174,7 @@ async function runDependencyAgent(
   if (!request.investigationTools)
     return executeDependencyAgent(request, dependencies, stderr, launch);
   const { startInvestigationTools } =
-    await import("./exploitability/investigation-session.js");
+    await import("./validation/investigation-session.js");
   const bridge = await startInvestigationTools(request.investigationTools);
   try {
     return await executeDependencyAgent(
@@ -11339,7 +11320,7 @@ async function executeDependencyAgent(
     deny,
   );
   const evidence = request.onEvidence
-    ? await import("./exploitability/evidence-sources.js")
+    ? await import("./validation/evidence-sources.js")
     : undefined;
   const servers = evidence
     ? evidence.selectDependencyEvidenceServers(
@@ -11354,7 +11335,7 @@ async function executeDependencyAgent(
   const linked =
     request.coordinator && request.onEvidence && Object.keys(servers).length
       ? (
-          await import("./exploitability/linked-resources.js")
+          await import("./validation/linked-resources.js")
         ).createDependencyLinkedResourceCapture({
           servers: { ...servers },
           onEvidence: request.onEvidence,
@@ -11388,7 +11369,7 @@ async function executeDependencyAgent(
           ...(request.abortInvestigation && {
             abort: {
               ...(
-                await import("./exploitability/analyzers/repository/blocked-evidence.js")
+                await import("./validation/analyzers/repository/blocked-evidence.js")
               ).dependencyAbortTool,
               call: request.abortInvestigation,
             },
@@ -11397,7 +11378,7 @@ async function executeDependencyAgent(
       : undefined;
   if (toolsUrl) {
     const { investigationServer } =
-      await import("./exploitability/evidence-sources.js");
+      await import("./validation/evidence-sources.js");
     if (Object.hasOwn(servers, investigationServer))
       throw new ConfigurationError(
         "The project MCP server name conflicts with the built-in investigation tools.",
@@ -11437,10 +11418,7 @@ async function executeDependencyAgent(
     approval_policy: "never",
     web_search: "disabled",
     allow_login_shell: false,
-    shell_environment_policy: {
-      inherit: "core",
-      set: { CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1" },
-    },
+    shell_environment_policy: { inherit: "core" },
     project_doc_max_bytes: 0,
     project_root_markers: [],
     projects: untrustedProject(request.directory),
@@ -11952,7 +11930,7 @@ export async function readSkillCommandOutput(
   const resumeId = recovery?.threadId;
   const coordinator = appServer?.linkedEvidence
     ? (
-        await import("./exploitability/analyzers/repository/coordinator.js")
+        await import("./validation/analyzers/repository/coordinator.js")
       ).createDependencyCoordinatorSession(
         appServer.linkedEvidence,
         send,
@@ -12252,7 +12230,7 @@ export async function readSkillCommandOutput(
           }
           if (resumeId && recovery) {
             const { recoveredDependencyTurn, continueDependencyInvestigation } =
-              await import("./exploitability/analyzers/repository/coordinator.js");
+              await import("./validation/analyzers/repository/coordinator.js");
             const saved = recoveredDependencyTurn(result.thread, recovery);
             if (saved.kind === "completed") {
               completed = true;
