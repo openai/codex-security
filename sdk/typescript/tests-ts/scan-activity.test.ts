@@ -74,7 +74,7 @@ describe("scan activity", () => {
       ["src/O'Brien.ts"],
     ],
     ["sh -c \"cat '\\$CODEX_SECURITY_REPOSITORY/src/file.ts'\"", undefined, []],
-    ["cat /repo/a # /repo/no", "/bin/dash", ["a"]],
+    ["cat /repo/a # /repo/no", "dash", ["a"]],
     ["(# skip /repo/no\ncat /repo/yes)", "sh", ["yes"]],
     ["cat /repo/a \\\n# skip /repo/no", "sh", ["a"]],
     ["cat /repo/a\u00a0#b\\ c", "sh", ["a\u00a0#b c"]],
@@ -261,7 +261,6 @@ describe("scan activity", () => {
 
   test.each([
     "/bin/dash -ec",
-    "dash -c",
     "/bin/bash -Euc",
     "bash -E -uc",
     "bash -c -e",

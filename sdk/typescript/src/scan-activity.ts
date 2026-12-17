@@ -164,7 +164,9 @@ function literalPosixWord(argument: string) {
 }
 
 function posixScriptIndex(argv: string[]) {
-  const zsh = argv[0]!.endsWith("zsh");
+  const executable = argv[0] ?? "";
+  if (!POSIX_SHELL.test(executable)) return -1;
+  const zsh = executable.endsWith("zsh");
   let command = false;
   let i = 1;
   while (/^[-+]/u.test(argv[i] ?? "")) {
@@ -204,7 +206,7 @@ function unwrapCommand(command: string) {
     }
   }
   const match =
-    /^((?:\/(?:usr\/)?bin\/)?(?:zsh|bash|dash|sh)(?:[ \t]+[\w+-]+)+)[ \t]+(["'].*)$/su.exec(
+    /^((?:\/(?:usr\/)?bin\/)?[a-z]+(?:[ \t]+[\w+-]+)+)[ \t]+(["'].*)$/su.exec(
       normalized,
     );
   const argv = match?.[1]?.split(/\s+/u);
@@ -491,12 +493,10 @@ function repositoryPathMatcher(repository: string, literal: boolean) {
 
 function literalRepositoryPaths(argv: string[], repository: string): string[] {
   // The shell's -c argument is source text. Its positional arguments are literal.
-  const executable = argv[0] ?? "";
+  const script = posixScriptIndex(argv);
   let operands = argv;
-  if (POSIX_SHELL.test(executable)) {
-    const script = posixScriptIndex(argv);
-    if (script !== -1) operands = argv.filter((_, index) => index !== script);
-  } else if (POWERSHELL.test(executable)) {
+  if (script !== -1) operands = argv.filter((_, index) => index !== script);
+  else if (POWERSHELL.test(argv[0] ?? "")) {
     let i = 0;
     if (findPowerShellCommand(() => argv[++i])) operands = argv.slice(0, i);
   }
