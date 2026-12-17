@@ -490,6 +490,29 @@ test("review exclusions match character classes, path separators, and literal br
     assert.equal(glob(name, pattern), expected, String(pattern));
 });
 
+test("SSH URLs decode repository paths once and SCP paths stay literal", async () => {
+  const { repositoryOrigin } = await importSource("src/repository-origin.ts");
+  const project = repositoryOrigin("git@example.test:team/repo");
+  const literal = repositoryOrigin("git@example.test:team%2Frepo");
+  assert.ok(project && literal);
+  assert.notEqual(project, literal);
+  assert.equal(repositoryOrigin("ssh://example.test/team%2Frepo"), project);
+  assert.equal(repositoryOrigin("ssh://example.test/team%252Frepo"), literal);
+  assert.equal(repositoryOrigin("https://example.test/team/re%70o"), project);
+  assert.notEqual(
+    repositoryOrigin("https://example.test/team%2Frepo"),
+    project,
+  );
+  assert.notEqual(
+    repositoryOrigin("https://example.test/team%2Frepo"),
+    literal,
+  );
+  assert.equal(
+    repositoryOrigin("ssh://other.test%2F@example.test/team/repo"),
+    undefined,
+  );
+});
+
 test("remote matching folds only host names and ignores credentials and default ports", async () => {
   const { repositoryOrigin } = await importSource("src/repository-origin.ts");
   const project = repositoryOrigin("git@example.invalid:Org/project");
@@ -553,27 +576,4 @@ test("remote matching folds only host names and ignores credentials and default 
     "ssh://example.invalid:/Org/project",
   ])
     assert.equal(repositoryOrigin(remote), undefined);
-});
-
-test("SSH URLs decode repository paths once and SCP paths stay literal", async () => {
-  const { repositoryOrigin } = await importSource("src/repository-origin.ts");
-  const project = repositoryOrigin("git@example.test:team/repo");
-  const literal = repositoryOrigin("git@example.test:team%2Frepo");
-  assert.ok(project && literal);
-  assert.notEqual(project, literal);
-  assert.equal(repositoryOrigin("ssh://example.test/team%2Frepo"), project);
-  assert.equal(repositoryOrigin("ssh://example.test/team%252Frepo"), literal);
-  assert.equal(repositoryOrigin("https://example.test/team/re%70o"), project);
-  assert.notEqual(
-    repositoryOrigin("https://example.test/team%2Frepo"),
-    project,
-  );
-  assert.notEqual(
-    repositoryOrigin("https://example.test/team%2Frepo"),
-    literal,
-  );
-  assert.equal(
-    repositoryOrigin("ssh://other.test%2F@example.test/team/repo"),
-    undefined,
-  );
 });
