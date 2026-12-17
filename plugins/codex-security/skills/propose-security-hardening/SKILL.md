@@ -5,9 +5,9 @@ description: Develop evidence-backed structural security hardening proposals fro
 
 # Propose Security Hardening
 
-If your reader opens one skill at a time, use `$codex-security:security-references` for plugin files outside this skill, including those linked from its guides.
-
 Identify structural changes that address demonstrated security problems, compare meaningful alternatives, and recommend a proportionate next step. A supplied disclosure or source tree is enough to begin; a Codex Security scan is optional.
+
+If your reader opens one skill at a time, use `$codex-security:security-references` for plugin files outside this skill.
 
 ## Evidence and scope
 

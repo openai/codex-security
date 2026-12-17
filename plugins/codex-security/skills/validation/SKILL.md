@@ -5,9 +5,9 @@ description: Use when Codex is already in the validation phase of a security sca
 
 # Security Validation
 
-If your reader opens one skill at a time, use `$codex-security:security-references` for plugin files outside this skill, including those linked from its guides.
-
 Determine whether each supplied candidate is supported by evidence. Follow [references/validation-guidance.md](references/validation-guidance.md) for evidence selection, instance coverage, and confidence. Use the caller's candidate set, reviewer feedback, and result contract. Preserve candidate identities and discovery fields. Before creating or retaining files, read `../../references/artifact-storage.md`.
+
+If your reader opens one skill at a time, use `$codex-security:security-references` for plugin files outside this skill.
 
 ## Assess the candidates
 

@@ -5,9 +5,9 @@ description: Use when Codex is already in the attack-path-analysis phase of a se
 
 # Security Attack Path Analysis
 
-If your reader opens one skill at a time, use `$codex-security:security-references` for plugin files outside this skill, including those linked from its guides.
-
 Determine whether each supplied finding has a supported attacker path, what impact it has, and whether it is reportable. Before creating or retaining files, read `../../references/artifact-storage.md`.
+
+If your reader opens one skill at a time, use `$codex-security:security-references` for plugin files outside this skill.
 
 ## Establish the attack path
 

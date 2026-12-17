@@ -5,11 +5,11 @@ description: Use only when the user explicitly requests verification that a secu
 
 # Verify Fix
 
-If your reader opens one skill at a time, use `$codex-security:security-references` for plugin files outside this skill, including those linked from its guides.
-
 ## When to Use
 
 Invoke this skill only for an explicit request to verify a security fix, including a direct `$verify-fix` invocation. A request to implement a fix or run its tests does not by itself request this skill. For other tasks, follow the user's requested workflow and response format.
+
+If your reader opens one skill at a time, use `$codex-security:security-references` for plugin files outside this skill.
 
 ## Objective
 

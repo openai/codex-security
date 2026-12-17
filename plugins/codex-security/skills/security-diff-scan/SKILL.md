@@ -5,9 +5,9 @@ description: "Review a pull request, commit, branch diff, or working-tree patch 
 
 # Security Diff Scan
 
-If your reader opens one skill at a time, use `$codex-security:security-references` for plugin files outside this skill, including those linked from its guides.
-
 Review every changed text file, including deleted files. Follow changed behavior into supporting code without expanding into an unrelated repository audit.
+
+If your reader opens one skill at a time, use `$codex-security:security-references` for plugin files outside this skill.
 
 ## Setup
 

@@ -5,9 +5,9 @@ description: Track validated Codex Security findings in Linear, Jira, GitHub iss
 
 # Track findings
 
-If your reader opens one skill at a time, use `$codex-security:security-references` for plugin files outside this skill, including those linked from its guides.
-
 Track findings from one sealed scan in one provider and destination. Keep the scan bundle unchanged. Preview the exact payload and get approval before writing.
+
+If your reader opens one skill at a time, use `$codex-security:security-references` for plugin files outside this skill.
 
 Use the native [Linear](app://asdk_app_69a089a326dc8191b32a3f2553f5be2c), [Atlassian](app://asdk_app_6a83901dde988191b3f3cefdcc19acfa), or [GitHub](app://connector_76869538009648d5b282a4bb21c3d157) app. Read `references/jira.md` before Jira work and `references/github-security-advisories.md` before advisory work.
 
