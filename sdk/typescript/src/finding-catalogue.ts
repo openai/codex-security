@@ -76,15 +76,16 @@ export function compactFinding(finding: ComparisonFinding): ComparisonFinding {
     attackPath?.["data_flow"] ??
     attackPath?.["dataflow"];
   const locations = Array.isArray(finding["locations"])
-    ? finding["locations"].filter(isRecord)
+    ? finding["locations"].flatMap((item) => (isRecord(item) ? [item] : []))
     : [];
-  const roots = locations.filter(({ role }) => role === "root_control");
-  const controls = roots.length
-    ? roots
-    : locations.filter(
-        ({ role }) =>
-          role === "expected_control" || role === "concrete_implementation",
-      );
+  let controls = locations.filter(({ role }) => role === "root_control");
+  if (!controls.length) {
+    controls = locations.filter(
+      ({ role }) =>
+        role === "expected_control" || role === "concrete_implementation",
+    );
+  }
+  if (!controls.length) controls = locations.slice(0, 1);
 
   return {
     occurrenceId: finding.occurrenceId,
@@ -99,9 +100,8 @@ export function compactFinding(finding: ComparisonFinding): ComparisonFinding {
           ? rootCause
           : asRecord(rootCause)?.["summary"]) ?? finding["summary"],
       remediation: finding["remediation"],
-      locations: (controls.length ? controls : locations.slice(0, 1)).map(
-        (location) =>
-          present(location, ["path", "startLine", "endLine", "role"]),
+      locations: controls.map((location) =>
+        pick(location, ["path", "startLine", "endLine", "role"]),
       ),
       attackPath: present({
         dataFlow: pick(dataFlow, ["source", "sink"]),
@@ -142,24 +142,21 @@ export function findingGroupRoots(
   groups: Iterable<readonly string[]>,
 ): ReadonlyMap<string, string> {
   const parents = new Map<string, string>();
-  const path: string[] = [];
-  const parent = (id: string) => parents.get(id) ?? id;
-  function root(id: string): string {
-    for (let next = parent(id); next !== id; next = parent(id)) {
-      path.push(id);
-      id = next;
+  const root = (identity: string): string => {
+    if (!parents.has(identity)) parents.set(identity, identity);
+    const path: string[] = [];
+    let current = identity;
+    while (parents.get(current) !== current) {
+      path.push(current);
+      current = parents.get(current)!;
     }
-    for (const member of path) parents.set(member, id);
-    path.length = 0;
-    return id;
-  }
+    for (const item of path) parents.set(item, current);
+    return current;
+  };
   for (const group of groups) {
-    let first: string | undefined;
-    for (const member of group) {
-      const id = root(member);
-      first ??= id;
-      parents.set(id, first);
-    }
+    if (!group.length) continue;
+    const first = root(group[0]!);
+    for (let i = 1; i < group.length; i++) parents.set(root(group[i]!), first);
   }
   for (const id of parents.keys()) root(id);
   return parents;
