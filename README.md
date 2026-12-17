@@ -12,10 +12,8 @@ run scans from a terminal, or build security workflows with the
 
 ## Quick start
 
-Use Node.js 22.13.0+ within 22.x, or Node.js 24.x or 26.x. Install Python
-3.10+ for full feature and platform support. Python 3.10 also requires `tomli`.
-On Linux, the [bundled plugin](sdk/typescript/README.md#install) can start
-fresh scans, import findings and export verified results without Python.
+You need Node.js 22.x (22.13.0 or later), 24.x, or 26.x, plus Python 3.10 or
+later. Python 3.10 also requires `tomli`.
 
 Install the CLI globally and sign in.
 

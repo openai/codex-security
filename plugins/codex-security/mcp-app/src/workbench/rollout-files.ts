@@ -105,8 +105,19 @@ function openUsageFile(path: string) {
   }
 }
 
-export async function readReceipt(path: string) {
-  return openUsageFile(path).readAndClose();
+// Scan context also needs the session IDs while taking its SQLite snapshot.
+export function readReceipt(path: string) {
+  const file = openUsageFile(path);
+  try {
+    const chunks: Buffer[] = [];
+    while (true) {
+      const bytes = file.read(Buffer.allocUnsafe(4096));
+      if (!bytes.length) return Buffer.concat(chunks);
+      chunks.push(bytes);
+    }
+  } finally {
+    file.close();
+  }
 }
 
 // Preserve raw line endings: an in-progress last record must not be billed.
