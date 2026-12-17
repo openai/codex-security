@@ -19,7 +19,9 @@ import { stripScanText } from "./scan-text";
 
 type Fields = Record<string, unknown>;
 
-type ReviewIndexes = Map<unknown[], Map<unknown, Fields>>;
+function empty(value: unknown) {
+  return value === undefined || (Array.isArray(value) && !value.length);
+}
 
 // Success binds the current output to an attempt. Unfinished worker
 // checkpoints retain their local IDs, qualified by their owner on the parent.
@@ -27,12 +29,9 @@ export function reviewRows(
   draft: Omit<WorkerDraft, "findings"> & { findings: Fields[] },
   coverage: Fields,
   mode: "stopped" | "deadline" | "retry" = "stopped",
-  indexes?: ReviewIndexes,
 ) {
   const { review, workerId, attempt, accepted } = draft;
   const reported = new Set<unknown>(draft.findings.map(findingCandidateId));
-  const unreported = (disposition: unknown, id: unknown) =>
-    disposition === "reported" && id && !reported.has(id);
   if (accepted) {
     const result = scanDraftInputSchema.shape.reviewState.safeParse({
       surfaces: [],
@@ -42,7 +41,11 @@ export function reviewRows(
     });
     if (!result.success) return false;
     for (const surface of result.data.surfaces)
-      if (unreported(surface.disposition, surface.candidateId))
+      if (
+        surface.disposition === "reported" &&
+        surface.candidateId &&
+        !reported.has(surface.candidateId)
+      )
         surface.disposition = "needs_follow_up";
     const projected = projectAcceptedReview(
       { id: workerId, attempt },
@@ -52,14 +55,10 @@ export function reviewRows(
       const output = (coverage[key] ??= []);
       if (!Array.isArray(output) || !Array.isArray(rows)) return false;
       output.push(...rows);
-      // An accepted review may reserve IDs between two partial attempts.
-      const existing = indexes?.get(output);
-      if (existing) for (const row of rows) existing.set(row.id, row);
     }
     return true;
   }
-  const { reviews = [] } = review;
-  if (!Array.isArray(reviews) || reviews.length) return false;
+  if (!empty(review.reviews)) return false;
   const retry = mode === "retry";
   const surfaceIds = new Map<string, string>();
   for (const key of [
@@ -73,11 +72,8 @@ export function reviewRows(
       output = (coverage[key] ??= []);
     if (!Array.isArray(items) || !Array.isArray(output)) return false;
     if (!items.length) continue;
-    const byId =
-      indexes?.get(output) ?? new Map(output.map((other) => [other.id, other]));
-    indexes?.set(output, byId);
+    const byId = new Map(output.map((other) => [other.id, other]));
     const declared = new Set(items.map((item) => item?.id));
-    const nextSuffix = new Map<string, number>();
     const reserved = new Set<unknown>();
     if (retry && (key === "deferred" || key === "resolvedDeferred")) {
       const other =
@@ -112,8 +108,13 @@ export function reviewRows(
       if ("candidateId" in item) {
         const candidateId = item.candidateId;
         if (typeof candidateId !== "string" || !candidateId) return false;
-        if (key === "surfaces" && unreported(item.disposition, candidateId))
+        if (
+          key === "surfaces" &&
+          item.disposition === "reported" &&
+          !reported.has(candidateId)
+        ) {
           row.disposition = "needs_follow_up";
+        }
       }
       const sourceId =
         typeof item.id === "string" && item.id
@@ -130,7 +131,7 @@ export function reviewRows(
         key === "resolvedDeferred" ? { id: row.id, reason: row.reason } : row;
       // Compare only after resolving receipts and links. A retry can carry
       // an earlier task unchanged or reuse its local ID for different work.
-      for (let suffix = nextSuffix.get(sourceId) ?? 1; ; suffix++) {
+      for (let suffix = 1; ; suffix++) {
         const local = suffix === 1 ? sourceId : sourceId + "-" + suffix;
         if (suffix > 1 && declared.has(local)) continue;
         const id = workerId + "/" + local;
@@ -143,8 +144,6 @@ export function reviewRows(
           output.push(projected);
           byId.set(id, projected);
         }
-        // Only retries can reuse an earlier ID for identical work.
-        if (!retry) nextSuffix.set(sourceId, suffix + 1);
         if (key === "surfaces" && !surfaceIds.has(sourceId))
           surfaceIds.set(sourceId, id);
         break;
@@ -190,8 +189,6 @@ export function projectWorkers(
       parentCopies.add(reportKey(row));
     }
   }
-  const indexes: ReviewIndexes | undefined =
-    workers.length > 1 ? new Map() : undefined;
   const groups = Map.groupBy(workers, (draft) => draft.workerId);
   for (const attempts of groups.values()) {
     const prior =
@@ -208,7 +205,6 @@ export function projectWorkers(
           { ...draft, findings: scoped },
           coverage,
           !deadline ? "stopped" : index ? "retry" : "deadline",
-          indexes,
         )
       )
         return false;

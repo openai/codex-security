@@ -613,3 +613,32 @@ test("pending worker questions cannot bypass a malformed parent row", async () =
     assert.deepEqual(coverage.openQuestions, [null]);
   }
 });
+
+test("each unfinished review sees current parent surface IDs", async () => {
+  const { projectWorkers } = await importSource(
+    "src/workbench/worker-retention.ts",
+  );
+  const surfaces: { id: string }[] = [
+    {
+      get id() {
+        return surfaces.length === 1 ? "w/initial" : "w/second";
+      },
+    },
+  ];
+  const workers = ["first", "second"].map((id) => ({
+    workerId: "w",
+    attempt: 1,
+    accepted: false,
+    findings: [],
+    review: { surfaces: [{ id }] },
+  }));
+  const scan = { mode: "deep", scope: ".", recipe_json: '{"mock":true}' };
+  assert.equal(
+    projectWorkers(scan, [{}, { findings: [] }, { surfaces }], workers, []),
+    true,
+  );
+  assert.deepEqual(
+    surfaces.map(({ id }) => id),
+    ["w/second", "w/first", "w/second-2"],
+  );
+});

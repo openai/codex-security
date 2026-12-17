@@ -1909,10 +1909,10 @@ function includesWork(ids: Set<string>, row: DraftTask | DraftSurface) {
 function linkedSurfaces(rows: DraftTask[]) {
   // Many tasks can link to the same surfaces. Store each ID only once.
   const ids = new Set<string | undefined>();
-  for (const { id, surfaceIds } of rows) {
+  rows.forEach(({ id, surfaceIds }) => {
     ids.add(id);
     for (const surface of surfaceIds ?? []) ids.add(surface);
-  }
+  });
   return ids;
 }
 
@@ -3805,32 +3805,6 @@ function recoverRowIds<Row extends DraftSurface | DraftTask>(
   });
 }
 
-function draftIds(
-  used: Set<string | undefined>,
-  declared?: ReadonlySet<unknown>,
-  historyIds?: ReadonlySet<unknown>,
-) {
-  const reserved = (id: string) => declared?.has(id) || historyIds?.has(id);
-  const suffixes = new Map<string, number>();
-  return (base: string, explicit = false) => {
-    let id = base;
-    // Authored surface IDs can claim their base, never a reserved suffix.
-    if (used.has(base) || (!explicit && reserved(base))) {
-      // Reuse suffixes only for stable strings with fixed reservations.
-      let suffix = suffixes.get(base) ?? 2;
-      do id = `${base}-${suffix++}`;
-      while (used.has(id) || reserved(id));
-      if (!historyIds && typeof base === "string") suffixes.set(base, suffix);
-    }
-    used.add(id);
-    return id;
-  };
-}
-
-function draftKey(row: JsonObject) {
-  return sha256Text(JSON.stringify(row)).slice(0, 16);
-}
-
 function normalizeSurfaces(
   surfaces: DraftCoverage["surfaces"],
 ): CoverageSurface[] {
@@ -3846,28 +3820,47 @@ export function assignSurfaceIds<T extends JsonObject>(
   historyIds?: ReadonlySet<unknown>,
 ) {
   const declared = new Set(surfaces.flatMap(coverageIds));
-  const assign = draftIds(new Set(), declared, historyIds);
+  const reserved = (id: string) => declared.has(id) || historyIds?.has(id);
+  const surfaceIds = new Set<string>();
   return surfaces.map((surface) => {
     const explicitId = typeof surface.id === "string" ? surface.id : undefined;
-    const base = explicitId ?? `surface-${draftKey(surface)}`;
-    const id = assign(base, base === explicitId);
+    const baseId =
+      explicitId ??
+      `surface-${sha256Text(JSON.stringify(surface)).slice(0, 16)}`;
+    let id = baseId;
+    let suffix = 2;
+    // Only an authored ID can claim a name reserved anywhere in the history.
+    while (surfaceIds.has(id) || (id !== explicitId && reserved(id))) {
+      id = `${baseId}-${suffix}`;
+      suffix += 1;
+    }
+    surfaceIds.add(id);
     return { ...surface, id };
   });
 }
 
 function normalizeDeferred(rows: DraftCoverage["deferred"]) {
-  // Share occupied IDs, but only anonymous tasks must skip future candidate names.
-  const used = new Set(rows.map((item) => item.id));
-  const candidate = draftIds(used);
-  const reserved = new Set(rows.map((row) => row.candidateId));
-  const anonymous = draftIds(used, reserved);
+  // Reserve later owned identities before deriving any earlier missing ones.
+  const ids = new Set(rows.map((item) => item.id));
+  const reservedCandidateIds = new Set(rows.map((item) => item.candidateId));
   return rows.map((item) => {
     if (item.id !== undefined) return { ...item, id: item.id };
-    const { candidateId } = item;
-    const id =
+
+    const candidateId = item.candidateId;
+    const baseId =
       typeof candidateId === "string"
-        ? candidate(candidateId)
-        : anonymous(`deferred-${draftKey(item)}`);
+        ? candidateId
+        : `deferred-${sha256Text(JSON.stringify(item)).slice(0, 16)}`;
+    let id = baseId;
+    let suffix = 2;
+    while (
+      ids.has(id) ||
+      (typeof candidateId !== "string" && reservedCandidateIds.has(id))
+    ) {
+      id = `${baseId}-${suffix}`;
+      suffix += 1;
+    }
+    ids.add(id);
     return { ...item, id };
   });
 }
