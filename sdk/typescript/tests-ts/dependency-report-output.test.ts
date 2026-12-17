@@ -480,6 +480,12 @@ test("the terminal clears a missed MCP source after a successful lookup", async 
       details: ["No lookup."],
     },
     { ...lookup, result: "unknown", completeness: "error" },
+    {
+      ...failed,
+      tool: "MCP inventory",
+      completeness: "skipped",
+      details: ["Skipped after the startup failure."],
+    },
   );
   const batch = repositoryBatch({ ...input, limitations: [gap] });
   const original = structuredClone(input.searches);
@@ -488,6 +494,7 @@ test("the terminal clears a missed MCP source after a successful lookup", async 
   expect(first.split("builds · unavailable at startup")).toHaveLength(2);
   expect(first).not.toContain("Earlier startup failure.");
   expect(first).toContain("Startup failed.");
+  expect(first).not.toContain("Skipped after the startup failure.");
   expect(first).toContain("deployments · skipped · No lookup.");
 
   for (const result of ["returned", "matches", "no_match"] as const) {
@@ -530,5 +537,37 @@ test("the terminal clears a missed MCP source after a successful lookup", async 
     );
     raw.vulnerabilities[0]!.analyses.reverse();
     expect(terminalSummary(raw)).toEqual(blocked);
+  }
+});
+
+test("an unrelated or failed receipt cannot clear an unavailable evidence source", () => {
+  const source = "builds",
+    tool = "lookup";
+  const failure = partialSearch({
+    source,
+    tool: "MCP startup",
+    result: "not_run",
+    completeness: "unavailable",
+  });
+  for (const reply of [
+    { server: "catalog", tool },
+    { server: source, tool: "other" },
+    { server: source, tool, hostStatus: "failed" },
+  ]) {
+    const raw = repositoryReport({
+      ...report([]),
+      claimEvidence: { sources: {}, receipts: { reply } },
+      searches: [
+        failure,
+        partialSearch({
+          source,
+          tool,
+          result: "returned",
+          completeness: "unknown",
+          evidenceReferences: ["reply"],
+        }),
+      ],
+    });
+    expect(terminalSummary(raw)).toContain("builds · unavailable at startup");
   }
 });
