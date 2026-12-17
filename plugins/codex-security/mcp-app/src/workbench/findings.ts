@@ -6,6 +6,7 @@ import {
   requireFiniteNumbers,
   stringifyJson,
 } from "../helpers/json";
+import { findingSummary } from "../lead-citations";
 import type { FindingsDocument } from "../models";
 import { requireSqliteText } from "./database";
 import { transaction } from "./transaction";
@@ -192,7 +193,6 @@ export function indexFindings(
       findingId,
       occurrenceId,
       title,
-      summary,
       severity,
       confidence,
       remediation,
@@ -214,7 +214,7 @@ export function indexFindings(
       findingId,
       scanId,
       title,
-      summary,
+      findingSummary(finding),
       severity.level,
       confidence.level,
       remediation,

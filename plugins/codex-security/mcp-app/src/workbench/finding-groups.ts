@@ -83,11 +83,18 @@ export function findingGroups(database: DatabaseSync, generation?: string) {
     SELECT json_object('id',o.id,'finding',o.finding_id,'severity',o.severity,'generation',s.repository_generation,
       'scanId',s.id,'created',o.created_at,'started',s.started_at,'updated',s.updated_at,
       'completed',s.completed_at,'decided',t.updated_at,'reason',t.close_reason,'status',t.status
-    ) AS history
+    ) AS history,
+    CASE WHEN json_valid(s.recipe_json) THEN
+      CASE WHEN json_array_length(s.recipe_json, '$.leadSources') AND json_valid(o.details_json)
+        THEN json_type(o.details_json, '$.provenance.lead') = 'object'
+      END
+    END AS is_lead
     FROM finding_occurrences o JOIN scans s ON s.id = o.scan_id
     LEFT JOIN finding_triage t ON t.occurrence_id = o.id
     ${generation ? "WHERE s.repository_generation = ?" : ""}`);
   for (const row of iterateRows(rows, generation ? [generation] : [])) {
+    // Python splits reused lead IDs by caller before applying comparisons.
+    if (row.is_lead) return;
     const entry = JSON.parse(String(row.history)) as Occurrence;
     for (const time of [
       entry.created,
