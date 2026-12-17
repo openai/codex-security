@@ -29,7 +29,7 @@ import { FindingsClient, type FindingsRequest } from "../findings-client.js";
 import type { waitForRetry } from "./retry.js";
 import type {
   FindingSearchScope,
-  FindingSourceSnapshot,
+  FindingSourceContext,
 } from "../finding-retrieval.js";
 import {
   FindingWorkflow,
@@ -369,8 +369,8 @@ async function deduplicateResolvedScan(
           options.onDiagnostic,
         )
       : undefined;
-    const sourceRepositories = new Map<Finding, readonly string[]>();
-    const sourceSnapshots = new Map<Finding, FindingSourceSnapshot>();
+    // Two queries can return different observations of the same finding ID.
+    const sources = new Map<Finding, FindingSourceContext>();
     const deduplicator = new FindingDeduplicator(
       {
         potentialDuplicates: async (findingId) => {
@@ -382,28 +382,23 @@ async function deduplicateResolvedScan(
             neighborhood.finding,
             ...neighborhood.potentialDuplicates,
           ]) {
-            const repositories = Object.hasOwn(
-              neighborhood.repositoryIds ?? {},
-              finding.findingId,
-            )
-              ? neighborhood.repositoryIds![finding.findingId]
-              : undefined;
-            if (repositories !== undefined)
-              sourceRepositories.set(finding, repositories);
-            else if (
-              scope.repositoryId !== undefined ||
-              selectedFindingIds.has(finding.findingId)
-            )
-              sourceRepositories.set(finding, [
-                scope.repositoryId ?? contract.manifest.scan.target.targetId,
-              ]);
-            const snapshot = Object.hasOwn(
-              neighborhood.sourceSnapshots ?? {},
-              finding.findingId,
-            )
-              ? neighborhood.sourceSnapshots![finding.findingId]
-              : undefined;
-            if (snapshot !== undefined) sourceSnapshots.set(finding, snapshot);
+            const { repositoryIds, sourceSnapshots } = neighborhood;
+            const id = finding.findingId;
+            const fallback =
+              scope.repositoryId ??
+              (selectedFindingIds.has(id)
+                ? contract.manifest.scan.target.targetId
+                : undefined);
+            sources.set(finding, {
+              repositoryIds:
+                (repositoryIds && Object.hasOwn(repositoryIds, id)
+                  ? repositoryIds[id]
+                  : undefined) ?? (fallback === undefined ? [] : [fallback]),
+              sourceSnapshot:
+                sourceSnapshots && Object.hasOwn(sourceSnapshots, id)
+                  ? sourceSnapshots[id]
+                  : undefined,
+            });
           }
           return neighborhood;
         },
@@ -416,8 +411,7 @@ async function deduplicateResolvedScan(
             savedSourceContext(
               contract.manifest.scan.target.targetId,
               findings,
-              sourceRepositories,
-              sourceSnapshots,
+              sources,
             ),
         ),
       options.signal,

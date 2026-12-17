@@ -10,6 +10,11 @@ export interface FindingSourceSnapshot {
   snapshotDigest: string | null;
 }
 
+export interface FindingSourceContext {
+  repositoryIds: readonly string[];
+  sourceSnapshot?: FindingSourceSnapshot;
+}
+
 export interface FindingNeighborhood<T = Finding> {
   finding: T;
   potentialDuplicates: T[];

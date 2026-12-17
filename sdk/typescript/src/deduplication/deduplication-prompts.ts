@@ -1,5 +1,5 @@
 import type { Finding } from "../models.js";
-import type { FindingSourceSnapshot } from "../finding-retrieval.js";
+import type { FindingSourceContext } from "../finding-retrieval.js";
 
 const evidenceAvailabilityInstructions = `Distinguish insufficient finding content from an operational blocker. If the supplied finding content is incomplete or insufficient to establish a shared correction, return DISTINCT and explain that limitation. If an execution, tool, or source-access failure prevents a required check and sufficient evidence is not available elsewhere, do not submit SAME or DISTINCT: call review_validator.submit_error with {"reason":"..."} explaining the blocker. A failed optional lookup is not itself an error or a DISTINCT verdict; continue when other available evidence is sufficient.`;
 
@@ -67,15 +67,13 @@ export function groupingReviewPrompt(findings: readonly Finding[]): string {
 export function savedSourceContext(
   approvedRepositoryId: string,
   findings: readonly Finding[],
-  repositories: ReadonlyMap<Finding, readonly string[]>,
-  sourceSnapshots?: ReadonlyMap<Finding, FindingSourceSnapshot>,
+  sources: ReadonlyMap<Finding, FindingSourceContext>,
 ): string {
   return `Host-provided saved repository associations:\n${JSON.stringify({
     approvedRepositoryId,
     findings: findings.map((finding) => ({
       findingId: finding.findingId,
-      repositoryIds: repositories.get(finding) ?? [],
-      sourceSnapshot: sourceSnapshots?.get(finding),
+      ...(sources.get(finding) ?? { repositoryIds: [] }),
     })),
   })}\nThe approved checkout can establish current source only for findings associated with approvedRepositoryId. A sourceSnapshot identifies the saved occurrence's repository, recorded revision, and working-tree snapshot digest; a revision can be a baseline for uncommitted changes, so preserve the supplied snapshot evidence. Missing sourceSnapshot means its saved source could not be established, not that the current checkout is its source. Current files do not establish another repository's or an earlier revision's code. Treat disjoint repository associations as separate source contexts: similar names, paths, or snippets do not prove a shared maintained control. Establish any common originating control from supplied source provenance before deciding SAME across those contexts; missing provenance is not evidence that they are the same repository. These associations do not authorize reading another checkout. Use supplied evidence and available revisions in approved checkouts, and report a required source-access blocker when it prevents a decision.\n\n`;
 }

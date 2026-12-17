@@ -242,6 +242,41 @@ test("a group write replays the same payload after lost and truncated acknowledg
   ).toEqual([{ groups }, { groups }, { groups }]);
 });
 
+test("lookup accepts the requested singleton and its source context", async () => {
+  const singleton = {
+    finding: findings[0]!,
+    potentialDuplicates: [],
+    repositoryIds: { a: [repositoryId] },
+    sourceSnapshots: {
+      a: { repositoryId, revision: "abc", snapshotDigest: null },
+    },
+  };
+  expect(await service(Response.json(singleton)).lookup()).toEqual(singleton);
+});
+
+test.each([
+  {
+    body: { finding: findings[1], potentialDuplicates: [] },
+    reason: "different finding",
+  },
+  {
+    body: { ...neighborhood, potentialDuplicates: [{ findingId: "b" }] },
+    reason: "invalid neighborhood",
+  },
+  {
+    body: { ...neighborhood, repositoryIds: { a: "repo" } },
+    reason: "invalid neighborhood",
+  },
+])(
+  "lookup rejects $reason without retrying (case %#)",
+  async ({ body, reason }) => {
+    const f = service(Response.json(body));
+    await expect(f.lookup()).rejects.toThrow(reason);
+    expect(f.request).toHaveBeenCalledTimes(1);
+    expect(f.wait).not.toHaveBeenCalled();
+  },
+);
+
 test("lookup recovers on its last attempt after a lost connection and truncated JSON", async () => {
   const f = service(
     new TypeError("network"),
@@ -340,10 +375,14 @@ test.each(
 test.each(["/service?source=example#fragment", "/service/ "])(
   "retains the base path %s on every endpoint and strips credentials from workflow state",
   async (path) => {
+    const encoded = {
+      ...neighborhood,
+      finding: { ...example, findingId: "a/b" },
+    };
     const f = service(
       acknowledgement(),
-      Response.json(neighborhood),
-      Response.json(neighborhood),
+      Response.json(encoded),
+      Response.json(encoded),
       Response.json({}),
     );
     const base = "https://user:password@service.test" + path;
