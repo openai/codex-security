@@ -43,6 +43,7 @@ import scanManifestDocument from "../../schemas/scan-manifest.schema.json" with 
 import { requireFiniteNumbers } from "./helpers/json.js";
 import { loadSealedContract } from "./sealed-contract.js";
 import {
+  type Checkpoint,
   containsSavedFinding,
   containsSavedValue,
   type FrozenDraft,
@@ -898,16 +899,16 @@ async function replayDraft(
   const { result, head } = frozen;
   const saved = frozen.checkpoints
     .map(({ name, value, modifiedMs }) => {
-      const selected = name === head?.checkpoint;
+      const selected = name === head?.checkpoint ? head : undefined;
       return {
         name,
         input: parent
           ? parseCanonicalCheckpoint(value)
           : parsePersistedCheckpoint(replayWorkerInput(value)),
-        head: selected,
+        head: !!selected,
         snapshot: value,
-        inputCheckpoint: selected ? head?.inputCheckpoint : undefined,
-        modifiedMs: selected ? head!.modifiedMs : modifiedMs,
+        inputCheckpoint: selected?.inputCheckpoint,
+        modifiedMs: selected?.modifiedMs ?? modifiedMs,
       };
     })
     .sort(newestDraftFirst);
@@ -925,15 +926,6 @@ async function replayDraft(
   return { previous: { input, modifiedMs: result?.modifiedMs ?? 0 }, saved };
 }
 
-function deepReplacement(
-  saved: (SavedScanDraft & { name: string; snapshot: JsonObject })[],
-  previous: { input?: ScanDraftInput; modifiedMs: number },
-) {
-  for (const { input } of saved)
-    input.reviewState.surfaces = normalizeSurfaces(input.reviewState.surfaces);
-  return selectDeepReplacement(saved, previous);
-}
-
 // Reuse the writer's reconciliation rules when publication stopped between
 // saving a checkpoint and replacing the canonical result. Recovery must leave
 // the source tree untouched, including archived receipts.
@@ -949,7 +941,11 @@ export async function recoverSavedDraft(
     replay?.previous ??
     (await readPreviousScanDraft(context, warnings, saved.length > 0));
   if (context.layout === "scan" && context.mode === "deep") {
-    const replacement = deepReplacement(saved, previous);
+    for (const { input } of saved)
+      input.reviewState.surfaces = normalizeSurfaces(
+        input.reviewState.surfaces,
+      );
+    const replacement = selectDeepReplacement(saved, previous);
     if (replacement) {
       const { partial, source, modifiedMs } = replacement;
       let input = replacement.input;
@@ -980,29 +976,21 @@ export async function recoverSavedDraft(
     context.layout === "worker"
       ? await readArchivedWorkerCheckpoints(context, frozen?.archives)
       : [],
+    context.layout === "worker" ? workerPaths(context).activePrefix : "",
     terminalParent,
   );
   if (!observation) return;
   ({ saved, previous } = observation);
-  const { archives, head, latest, useCheckpoint, archived, input } =
-    observation;
+  const { archives, head, checkpoint, input, source, modifiedMs } = observation;
   if (input.scanId !== context.scanId)
     throw new Error("Saved draft belongs to a different scan.");
-  const prefix =
-    context.layout === "worker" ? workerPaths(context).activePrefix : "";
   const selected = {
-    source: useCheckpoint
-      ? prefix + "checkpoints/" + latest.name
-      : context.layout === "worker"
-        ? (archived?.source ?? prefix + "result.json")
-        : undefined,
+    source,
+    modifiedMs,
     canonical:
       context.layout === "scan" && previous.input
         ? structuredClone(previous.input)
         : undefined,
-    modifiedMs: useCheckpoint
-      ? latest!.modifiedMs
-      : (archived?.modifiedMs ?? previous.modifiedMs),
   };
   const previousInputs: SavedScanDraft[] = saved.filter(
     (entry) => entry.input !== input,
@@ -1012,7 +1000,7 @@ export async function recoverSavedDraft(
       modifiedMs: previous.modifiedMs,
       input: previous.input,
     });
-  if (context.layout === "scan" && !useCheckpoint)
+  if (context.layout === "scan" && !checkpoint)
     await applyCustomDecisions(context, input, previousInputs);
   // A published diff already reconciled earlier observations, including
   // collisions and the scope filter. Never re-add discarded candidates.
@@ -1020,7 +1008,7 @@ export async function recoverSavedDraft(
     context.layout === "scan" &&
     context.mode === "diff" &&
     head &&
-    latest === head &&
+    saved[0] === head &&
     isDeepStrictEqual(previous.input?.findings, head.input.findings) &&
     input.findings.every((row) => row.identity !== undefined)
   )
@@ -1061,12 +1049,7 @@ export async function recoverSavedDraft(
     await qualifyWorkerReceipts(context, review, (surface) => surface);
     result.reviewState = review.reviewState;
   }
-  const modelSource = selectObservationModel(
-    result,
-    observation,
-    prefix,
-    selected.source,
-  );
+  const modelSource = selectObservationModel(result, observation);
   return { ...selected, input: result, modelSource };
 }
 
@@ -2407,7 +2390,7 @@ async function readSavedCheckpoints(
   context: ArtifactContext,
   kind: "current" | "archived",
   excludedCheckpoint?: string,
-): Promise<Array<SavedScanDraft & { name: string; snapshot: JsonObject }>> {
+): Promise<Checkpoint[]> {
   let checkpointRoot = join(context.root, "checkpoints");
   const checkpointRootMetadata = await inspectOptionalPath(checkpointRoot);
   if (checkpointRootMetadata === undefined && kind === "current") return [];
@@ -2436,9 +2419,7 @@ async function readSavedCheckpoints(
 
   const checkpointHead = head?.checkpoint;
 
-  const checkpoints: Array<
-    SavedScanDraft & { name: string; snapshot: JsonObject }
-  > = [];
+  const checkpoints: Checkpoint[] = [];
   const entries = (
     await fs.readdir(checkpointRoot, { withFileTypes: true })
   ).filter(
@@ -2654,12 +2635,7 @@ async function readArchivedWorkerCheckpoints(
   const attempts = (
     await fs.readdir(canonicalAttemptsRoot, { withFileTypes: true })
   )
-    .filter(
-      (entry) =>
-        entry.isDirectory() &&
-        /^attempt-\d+$/u.test(entry.name) &&
-        (!frozen || frozen.has(entry.name)),
-    )
+    .filter((entry) => entry.isDirectory() && /^attempt-\d+$/u.test(entry.name))
     .sort(
       (left, right) =>
         Number(/^attempt-(\d+)$/.exec(right.name)?.[1] ?? -1) -
@@ -2667,6 +2643,8 @@ async function readArchivedWorkerCheckpoints(
         right.name.localeCompare(left.name),
     );
   for (const attempt of attempts) {
+    const snapshot = frozen?.get(attempt.name);
+    if (frozen && !snapshot) continue;
     const attemptRoot = await fs.realpath(
       join(canonicalAttemptsRoot, attempt.name),
     );
@@ -2677,10 +2655,10 @@ async function readArchivedWorkerCheckpoints(
     }
     const drafts: NamedDraft[] = [];
     const attemptContext = { ...context, root: attemptRoot };
-    if (frozen) {
+    if (snapshot) {
       const { saved, previous } = await replayDraft(
         attemptContext,
-        frozen.get(attempt.name)!,
+        snapshot,
         [],
       );
       drafts.push(...saved);

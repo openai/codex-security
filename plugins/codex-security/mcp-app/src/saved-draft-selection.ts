@@ -4,10 +4,10 @@ import type {
   NamedDraft,
   SavedScanDraft,
 } from "./artifact-scan-draft.js";
-import { isRecord as isObject } from "./record.js";
+import { asRecord, isRecord as isObject } from "./record.js";
 import type { JsonObject } from "./types.js";
 
-type Checkpoint = NamedDraft & { snapshot: JsonObject };
+export type Checkpoint = NamedDraft & { snapshot: JsonObject };
 type Previous = { input?: SavedScanDraft["input"]; modifiedMs: number };
 
 export function newestDraftFirst(left: NamedDraft, right: NamedDraft) {
@@ -117,6 +117,7 @@ export function selectObservation(
   saved: Checkpoint[],
   previous: Previous,
   archives: ArchivedDraft[],
+  prefix: string,
   terminalParent?: { modifiedMs: number; attempt: number },
 ) {
   if (terminalParent) {
@@ -142,26 +143,29 @@ export function selectObservation(
   // previous heads even if an old checkpoint has a later filesystem mtime.
   const head = saved.find((entry) => entry.head);
   const latest = saved[0];
-  const useCheckpoint =
-    !!latest &&
+  const checkpoint =
+    latest &&
     (!previous.input ||
       latest.modifiedMs > previous.modifiedMs ||
-      (latest.head && latest.modifiedMs === previous.modifiedMs));
-  const archived =
-    !saved.length && !previous.input ? archives.shift() : undefined;
-  const input = useCheckpoint
-    ? latest!.input
-    : (previous.input ?? archived?.input);
-  if (!input) return;
+      (latest.head && latest.modifiedMs === previous.modifiedMs))
+      ? latest
+      : undefined;
+  const archived = !latest && !previous.input ? archives.shift() : undefined;
+  const selected = checkpoint ?? archived ?? previous;
+  if (!selected.input) return;
   return {
     saved,
     previous,
     archives,
     head,
-    latest,
-    useCheckpoint,
+    checkpoint,
     archived,
-    input,
+    input: selected.input,
+    modifiedMs: selected.modifiedMs,
+    prefix,
+    source: checkpoint
+      ? prefix + "checkpoints/" + checkpoint.name
+      : (archived?.source ?? (prefix ? prefix + "result.json" : undefined)),
   };
 }
 
@@ -169,10 +173,9 @@ export function selectObservation(
 export function selectObservationModel(
   result: SavedScanDraft["input"],
   observation: NonNullable<ReturnType<typeof selectObservation>>,
-  prefix: string,
-  source: string | undefined,
 ): string | undefined {
-  const { saved, previous, archives, archived, head, input } = observation;
+  const { saved, previous, archives, archived, head, input, prefix, source } =
+    observation;
   // Only fall back to an older attempt when the current one has no
   // selected model. Compare the result and head from the same attempt.
   const hasModel = (row: ArchivedDraft) =>
@@ -226,9 +229,8 @@ export function containsSavedFinding(
   current: JsonObject,
   previous: JsonObject,
 ): boolean {
-  const currentOwner = (current.provenance as JsonObject | undefined)?.workerId;
-  const previousOwner = (previous.provenance as JsonObject | undefined)
-    ?.workerId;
+  const currentOwner = asRecord(current.provenance)?.workerId;
+  const previousOwner = asRecord(previous.provenance)?.workerId;
   if (!isDeepStrictEqual(currentOwner, previousOwner)) return false;
   const original = withoutPreviousFindings(previous);
   if (current.identity === undefined) delete original.identity;
