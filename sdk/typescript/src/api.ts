@@ -261,8 +261,14 @@ import {
   type SecurityPolicyStageResult,
   type SecurityPolicyTarget,
 } from "./security-policy.js";
+import { ActivityObservations } from "./observed-activities.js";
 import { writeMockScanDraft } from "./mock-scan.js";
-import { scanActivitiesFromEvent, type ScanActivity } from "./scan-activity.js";
+import {
+  isWindowsActivityDrive,
+  sameWindowsActivityDirectory,
+  scanActivitiesFromEvent,
+  type ScanActivity,
+} from "./scan-activity.js";
 import {
   matchCompletedScan,
   matchScanFindingsInternal,
@@ -1698,7 +1704,7 @@ export class CodexSecurity {
           throwIfPatchAborted(signal, repository);
           const id = startedThreadId(event);
           if (id !== undefined) tracker?.start(id);
-          reportActivities(options, event, repository);
+          reportActivities(options, scanActivitiesFromEvent(event, repository));
         },
         onReconnect: reconnectObserver(options),
       });
@@ -3067,6 +3073,19 @@ export class CodexSecurity {
           );
         }
       }
+      const verifyDirectory =
+        !hosted && process.platform === "win32"
+          ? sameWindowsActivityDirectory
+          : undefined;
+      const activityObservations =
+        isWindowsActivityDrive(repo) && (verifyDirectory || resumeThreadId)
+          ? new ActivityObservations(
+              runtime.codexHome,
+              scanId,
+              repo,
+              verifyDirectory,
+            )
+          : undefined;
       const resultContext = {
         scanId,
         scanDir,
@@ -3086,6 +3105,7 @@ export class CodexSecurity {
         repository: repo,
         reviewDirectory,
         scanDirectory: scanDir,
+        activityObservations,
         workerReceipts: hosted
           ? undefined
           : {
@@ -3967,6 +3987,8 @@ export class CodexSecurity {
       let result = await runScanEvents({
         ...eventOptions,
         events,
+        // Follow-up commands run on the same thread after the log is sealed.
+        activityObservations,
         authentication,
         modelProvider,
         onTurnUsage: (usage) => tracker.recordUsage(usage),
@@ -6236,6 +6258,7 @@ interface ScanEventRunOptions
       | "onWarning"
       | "onObserverError"
     > {
+  activityObservations?: ActivityObservations;
   thread: Pick<CodexThreadLike, "id">;
   events: AsyncGenerator<ScanEvent>;
   authentication?: ScanAuthentication;
@@ -6266,10 +6289,9 @@ function reconnectObserver(
 
 function reportActivities(
   options: Pick<ScanOptions, "onActivity" | "onObserverError">,
-  event: ScanEvent,
-  repository: string,
+  activities: readonly ScanActivity[],
 ) {
-  for (const activity of scanActivitiesFromEvent(event, repository))
+  for (const activity of activities)
     notifyObserver(options, "onActivity")(activity);
 }
 
@@ -6285,6 +6307,7 @@ export async function runScanEvents(
       details,
     );
   let scanStarted = false;
+  let activityThreadId = options.thread.id;
   let tacStatusReported = false;
   try {
     signal.throwIfAborted();
@@ -6311,7 +6334,10 @@ export async function runScanEvents(
             }
           }
         }
-        reportActivities(options, event, options.expectation.repository);
+        const activities = options.activityObservations?.verifyDirectory
+          ? await options.activityObservations.primary(activityThreadId, event)
+          : scanActivitiesFromEvent(event, options.expectation.repository);
+        reportActivities(options, activities);
         options.onProgressItem?.(event);
         for (const progress of scanProgressUpdatesFromEvent(event)) {
           notifyObserver(
@@ -6328,7 +6354,10 @@ export async function runScanEvents(
         }
         if (event.type === "thread.started") {
           const id = startedThreadId(event);
-          if (id !== undefined) await options.onThreadStarted?.(id);
+          if (id !== undefined) {
+            await options.onThreadStarted?.(id);
+            activityThreadId = id;
+          }
           if (!scanStarted) {
             scanStarted = true;
             notifyObserver(options, "onScanStarted")();
