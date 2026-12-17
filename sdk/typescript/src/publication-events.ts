@@ -187,7 +187,9 @@ function* collectPublicationClaims(value: unknown) {
     if (Array.isArray(candidate["content"])) {
       for (const content of candidate["content"]) {
         const text = asRecord(content)?.["text"];
-        if (typeof text === "string") nested.push(parseJson(() => text));
+        if (typeof text !== "string") continue;
+        const parsed = parseJson(() => text);
+        if (isRecord(parsed)) nested.push(parsed);
       }
     }
     for (const child of nested.reverse()) pending.push(child);
