@@ -716,9 +716,13 @@ describe("multiscan", () => {
     });
   });
 
-  test.each([false, true])(
-    "uses saved path bindings only for scoped scans (scoped=%p)",
-    async (scoped) => {
+  test.each([
+    [false, [42]],
+    [true, [42]],
+    [true, null],
+  ] as const)(
+    "uses saved path bindings only for scoped scans (scoped=%p, paths=%p)",
+    async (scoped, resolvedPaths) => {
       const { paths } = await repositoryFixture("bindings");
       const { ledger, receipt, configured, run } = await sealed(
         paths,
@@ -730,7 +734,7 @@ describe("multiscan", () => {
       );
       await writeFile(
         ledger,
-        JSON.stringify({ ...receipt, resolvedPaths: [42] }) + "\n",
+        JSON.stringify({ ...receipt, resolvedPaths }) + "\n",
       );
       const summary = await runMultiscan(configured);
       expect(summary.skipped).toBe(scoped ? 0 : 1);
@@ -988,6 +992,11 @@ describe("multiscan", () => {
     await writeFile(
       join(paths.output, "manifest.json"),
       JSON.stringify({ version: 2, tasks }),
+    );
+    // Only an attempt with a representable number can be resumed.
+    await mkdir(
+      join(paths.output, "artifacts", "untouched", "attempt-9007199254740992"),
+      { recursive: true },
     );
     const tail = '{"id":"failed","status":';
     const receipt = { ...tasks[0], status: "failed", attempt: 1 };
