@@ -90,6 +90,51 @@ describe("finding catalogue", () => {
     expect(card["locations"]).toEqual([control]);
   });
 
+  test("location fallback is resolved before reading the title", () => {
+    let selected = false;
+    class Locations extends Array<{ path: string }> {
+      override slice(start?: number, end?: number) {
+        selected = true;
+        return super.slice(start, end);
+      }
+    }
+    const locations = new Locations({ path: "fallback" });
+    Object.defineProperty(locations, "filter", {
+      get() {
+        throw new Error("Filtering must use the projected locations.");
+      },
+    });
+    const card = compactFinding({
+      occurrenceId: "old",
+      locations,
+      get title() {
+        return selected ? "selected" : "pending";
+      },
+    });
+    expect(card).toMatchObject({
+      title: "selected",
+      locations: [{ path: "fallback" }],
+    });
+  });
+
+  test("confirmed links use every indexed ID even with a custom iterator", async () => {
+    class Group extends Array<string> {
+      override [Symbol.iterator]() {
+        return this.slice(0, 1).values();
+      }
+    }
+    const observed = conversation(empty);
+    const result = await observed.match({
+      before: [finding("old", { findingId: "a" })],
+      after: [finding("new", { findingId: "b" })],
+      knownFindingGroups: [new Group("a", "b")],
+    });
+    expect(observed.startThread).not.toHaveBeenCalled();
+    expect(result.matches).toMatchObject([
+      { beforeOccurrenceIds: ["old"], afterOccurrenceIds: ["new"] },
+    ]);
+  });
+
   test("blank IDs neither identify a card nor bridge confirmed groups", async () => {
     const blank = { findingId: "  " };
     const before = [
