@@ -1575,6 +1575,7 @@ test("an app handoff reaches the owning thread, tracks progress and completes fo
   const { server, sessionId, target, stateDir } = await appWorkspace(t);
   const { call, read, reject } = server;
   const started = await call(startScan, {
+    ...(includesSdkValidation && { includeDependencies: true }),
     model: "gpt-5.6-sol",
     reasoningEffort: "high",
     sessionId,
@@ -1684,6 +1685,13 @@ test("an app handoff reaches the owning thread, tracks progress and completes fo
     }),
   });
   assert.ok(resumedBudget.content[0].text.includes(policy));
+  if (includesSdkValidation) {
+    for (const { structuredContent, content } of [delivered, resumedBudget]) {
+      const { dependencyReviewGuidance } = structuredContent;
+      assert.match(dependencyReviewGuidance, /dependency-review\/index\.json/);
+      assert.ok(content[0].text.includes(dependencyReviewGuidance));
+    }
+  }
 
   assert.doesNotMatch(
     resumedBudget.content[0].text,
@@ -1761,6 +1769,7 @@ test("an app handoff reaches the owning thread, tracks progress and completes fo
   await writeFile(path.join(target, "src/a.py"), "changed\n");
   const completed = await read(completeScan, claim);
   const historical = await read(getContext, claim);
+  assert.equal(historical.dependencyReviewGuidance, undefined);
   assert.equal(historical.investigationPolicy, undefined);
   assert.deepEqual(completed.scan.warnings, [
     "Directory contents changed while the scan was running; results were saved for the original snapshot.",
@@ -2263,11 +2272,12 @@ test("an unattached handoff requires the claim and canceling an older scan prese
   );
   const claimToken = randomUUID();
   await call(claimDelivery, { scanId, claimToken });
-  const { scan } = await read(
+  const { scan, dependencyReviewGuidance } = await read(
     getContext,
     { scanId, handoffClaimToken: claimToken },
     owner,
   );
+  assert.equal(dependencyReviewGuidance, undefined);
   assert.equal(scan.handoffStatus, "delivered");
   assert.equal(scan.continuationThreadId, null);
   await reject(
