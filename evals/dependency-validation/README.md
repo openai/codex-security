@@ -1,4 +1,4 @@
-# Dependency reachability eval
+# Dependency validation eval
 
 Run `cs validate` against two small Git projects. One supplies measured stack evidence for a synthetic availability bug. The other tests whether the investigator distinguishes two deployments of the same public dependency. The grader stays outside both checkouts.
 
@@ -21,17 +21,25 @@ The mixed-services project uses the published linkify-it CVE-2026-48801, npm dis
 
 ## Run
 
-Use [a Node.js version supported by the CLI](../../sdk/typescript/README.md#install), Git and a built CLI. The offline harness supplies a frozen synthetic advisory and uses the built CLI to initialize, draft and finalize an investigation. Point `CLI` to the JavaScript entry point of the installed package to test packed resources. For a local build use `sdk/typescript/bin/codex-security.mjs`. The runner sets `CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1` only for hosted `cs validate session` commands. Live cases use the CLI's normal model credentials. Repository cases also use OSV and OpenGrep.
+Use [a Node.js version supported by the CLI](../../sdk/typescript/README.md#install), Git and a built CLI. The offline harness supplies a frozen synthetic advisory and uses `cs validate session` to initialize, draft and finalize an investigation. Point `CLI` to the JavaScript entry point of the installed package to test packed resources. For a local build use `sdk/typescript/bin/codex-security.mjs`. Live cases use the CLI's normal model credentials. Repository cases also use OSV and OpenGrep.
 
 From the repository root, capture the expected behavior and run the offline host contracts. Each `--out` path must be new. If you omit it, the runner creates a temporary output directory.
 
 ```sh
-runner=evals/dependency-reachability/run.mjs
+runner=evals/dependency-validation/run.mjs
 CLI=/absolute/path/to/node_modules/@openai/codex-security/bin/codex-security.mjs
 outputs=$(mktemp -d)
 node "$runner" behavior --out "$outputs/observed"
 node "$runner" contracts --cli "$CLI" --packets "$outputs/observed/packets" --out "$outputs/contracts"
-node --test evals/dependency-reachability/test-eval.mjs
+node --test evals/dependency-validation/test-eval.mjs
+```
+
+Current CLI builds enable `cs validate session` by default. If the older build you pass to `--cli` requires an opt-in, set it just for that run. You can reuse the same packets to compare builds.
+
+```sh
+older_cli=/absolute/path/to/older/sdk/typescript/bin/codex-security.mjs
+CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1 \
+  node "$runner" contracts --cli "$older_cli" --packets "$outputs/observed/packets" --out "$outputs/older-contracts"
 ```
 
 The offline contract calls the hosted `cs validate session` commands from a script. It checks a finalized fixed-version report against the package attributed to the observed library frame and verifies that the grader detects altered evidence. The live run measures the model's investigation.
@@ -65,17 +73,17 @@ Fetch the sources once into a local cache (about 226 MiB). This optional step us
 
 ```sh
 cache=$(mktemp -d)
-node evals/dependency-reachability/upstream/assets.mts fetch "$cache"
-node evals/dependency-reachability/upstream.mjs --cache "$cache" --prepare-only
-node evals/dependency-reachability/upstream.mjs --cache "$cache" --suite mailparser --cli "$CLI"
-node evals/dependency-reachability/upstream.mjs --cache "$cache" --case fixed-decode --cli "$CLI"
-node evals/dependency-reachability/upstream.mjs --cache "$cache" --case task-parameter --cli "$CLI"
+node evals/dependency-validation/upstream/assets.mts fetch "$cache"
+node evals/dependency-validation/upstream.mjs --cache "$cache" --prepare-only
+node evals/dependency-validation/upstream.mjs --cache "$cache" --suite mailparser --cli "$CLI"
+node evals/dependency-validation/upstream.mjs --cache "$cache" --case fixed-decode --cli "$CLI"
+node evals/dependency-validation/upstream.mjs --cache "$cache" --case task-parameter --cli "$CLI"
 ```
 
 To run all 23 cases in both modes, use the same CLI and cache for both commands. The hosted runner needs the built SDK and Node.js TypeScript support.
 
 ```sh
-runner=evals/dependency-reachability/upstream.mjs
+runner=evals/dependency-validation/upstream.mjs
 node "$runner" --cache "$cache" --cli "$CLI" --jobs 3 --out results-cli
 node --experimental-strip-types "$runner" --cache "$cache" --cli "$CLI" --hosted --jobs 3 --out results-hosted
 ```
@@ -91,7 +99,7 @@ Use the same cache, model, and case IDs for both CLI builds. Each case has an is
 The runner explicitly requests Daybreak Blue for the CLI investigator, the independent reviewer and the hosted agent. The built-in skill baseline also requests Blue. The selected model and account must have access to that program. A custom adapter controls its own model settings.
 
 ```sh
-runner=evals/dependency-reachability/upstream.mjs
+runner=evals/dependency-validation/upstream.mjs
 node "$runner" --cache "$CACHE" --cli "$OLD_CLI" --model "$MODEL" --jobs 3 --out "$OUT/original"
 node "$runner" --cache "$CACHE" --cli "$NEW_CLI" --model "$MODEL" --jobs 3 --out "$OUT/candidate"
 ```

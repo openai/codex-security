@@ -1219,11 +1219,11 @@ export class ScanDashboard {
         ? inlineMarkup(description, "details")
         : { text: description };
       const paragraphs = content.split(/\r?\n/u);
-      const multiline = paragraphs.length > 1;
+      const wrap = paragraphs.length === 1 ? wrapActivity : wrapCode;
       const indent = " ".repeat(prefix.length);
       for (const [index, paragraph] of paragraphs.entries()) {
         const label = index ? indent : prefix;
-        for (const text of wrapActivity(label, paragraph, width, multiline))
+        for (const text of wrap(label, paragraph, width))
           cache.lines.push({
             text,
             kind: "path",
@@ -1280,7 +1280,8 @@ export class ScanDashboard {
             ? { text: source }
             : inlineMarkup(source, "activity");
           const start = lines.length ? indent : prefix;
-          for (const text of wrapActivity(start, description, width, fenced)) {
+          const wrap = fenced ? wrapCode : wrapActivity;
+          for (const text of wrap(start, description, width)) {
             lines.push({
               text,
               kind: fenced ? "code" : kind,
@@ -1492,104 +1493,114 @@ function fitActivityPrefix(prefix: string, width: number): string {
   return width <= 2 ? "" : fitLine(terminalText(prefix), width - 2);
 }
 
-function wrapActivity(
+export function wrapActivity(
   prefix: string,
   value: string,
   width: number,
-  code = false,
 ): string[] {
   prefix = fitActivityPrefix(prefix, width);
-  const prefixWidth = stringWidth(prefix);
-  const available = Math.max(1, width - prefixWidth);
-  const continuation = " ".repeat(code ? prefixWidth : prefix.length);
+  const available = Math.max(1, width - stringWidth(prefix));
+  const continuation = " ".repeat(prefix.length);
+  const lines: string[] = [];
+  const append = (text: string): void => {
+    lines.push(`${lines.length === 0 ? prefix : continuation}${text}`);
+  };
+  let current = "";
+  let separator = "";
+  let currentWidth = 0;
+  const widths = new Map<string, number>();
+  const wrappedWords = new Map<string, ReturnType<typeof columnChunks>>();
   const text = terminalText(value);
   const segments = graphemes.segment(text);
-  const widths = new Map<string, number>();
-  if (code) {
-    const { full = [], tail } = columnChunks(text, 0);
-    full.push(tail);
-    return full.map((line, index) => (index ? continuation : prefix) + line);
-  }
-
-  const lines: string[] = [];
-  const append = (line: string) =>
-    lines.push((lines.length ? continuation : prefix) + line);
-  const wrappedWords = new Map<string, ReturnType<typeof columnChunks>>();
-  let current = "";
-  let currentWidth = 0;
   let offset = 0;
-  let separator = "";
-  // A final empty word preserves trailing spaces that fit.
   for (const word of text.split(/(\s+)/u)) {
     const start = offset;
     offset += word.length;
     if (/^\s+$/u.test(word)) {
-      separator = current ? word : "";
+      separator = word;
       continue;
     }
     const ascii = /^[\u0020-\u007E]*$/u.test(word);
     let parts = ascii ? undefined : wrappedWords.get(word);
     if (!parts && (!ascii || word.length > available)) {
-      parts = columnChunks(word, start);
+      parts = columnChunks(word, available, widths, segments, start);
       if (!ascii) wrappedWords.set(word, parts);
     }
-    const size = parts?.columns ?? word.length;
-    const gapWidth = separator === " " ? 1 : stringWidth(separator);
-    const total = currentWidth + gapWidth + size;
-    if (parts?.full || total > available) {
+    const last = parts?.at(-1);
+    const size = last?.columns ?? word.length;
+    const gap = current ? stringWidth(separator) : 0;
+    if ((parts && parts.length > 1) || currentWidth + gap + size > available) {
       if (current) append(current);
-      for (const line of parts?.full ?? []) append(line);
-      current = parts?.tail ?? word;
+      if (parts)
+        for (let i = 0; i < parts.length - 1; i++) append(parts[i]!.text);
+      current = last?.text ?? word;
       currentWidth = size;
     } else {
-      currentWidth = total;
-      current += separator + word;
+      currentWidth += gap + size;
+      current = current ? current + separator + word : word;
     }
     separator = "";
   }
-  if (current) append(current);
+  if (current !== "") append(current);
   return lines;
+}
 
-  function columnChunks(value: string, offset: number) {
-    let full: string[] | undefined;
-    let start = 0;
-    let cursor = 0;
-    let columns = 0;
-    const flush = () => {
-      (full ??= []).push(value.slice(start, cursor));
-      start = cursor;
-      columns = 0;
-    };
+function columnChunks(
+  value: string,
+  width: number,
+  widths = new Map<string, number>(),
+  segments = graphemes.segment(value),
+  offset = 0,
+): { text: string; columns: number }[] {
+  const parts: { text: string; columns: number }[] = [];
+  let start = 0;
+  let cursor = 0;
+  let columns = 0;
+  const flush = () => {
+    parts.push({ text: value.slice(start, cursor), columns });
+    start = cursor;
+    columns = 0;
+  };
+  const appendGraphemes = (end: number) => {
+    while (cursor < end) {
+      const next = segments.containing(offset + cursor)!;
+      const boundary = Math.min(end, next.index + next.segment.length - offset);
+      const segment = value.slice(cursor, boundary);
+      let size = widths.get(segment);
+      if (size === undefined) {
+        size = stringWidth(segment);
+        widths.set(segment, size);
+      }
+      if (cursor > start && columns + size > width) flush();
+      columns += size;
+      cursor = boundary;
+    }
+  };
+  for (const match of value.matchAll(/[\u0020-\u007E]{2,}/gu)) {
     // Only skip segmentation inside ASCII runs. Edge characters may
     // belong to graphemes on either side.
-    const runs = /[\u0020-\u007E]{2,}/g;
-    while (cursor < value.length) {
-      const run = runs.exec(value);
-      const end = run ? run.index + 1 : value.length;
-      while (cursor < end) {
-        const { index, segment } = segments.containing(offset + cursor)!;
-        const next = Math.min(end, index + segment.length - offset);
-        const glyph = value.slice(cursor, next);
-        let size = widths.get(glyph);
-        if (size === undefined) {
-          size = stringWidth(glyph);
-          widths.set(glyph, size);
-        }
-        if (cursor > start && columns + size > available) flush();
-        columns += size;
-        cursor = next;
-      }
-      if (!run) break;
-      const last = runs.lastIndex - 1;
-      while (cursor < last) {
-        if (columns >= available) flush();
-        const size = Math.min(available - columns, last - cursor);
-        columns += size;
-        cursor += size;
-      }
+    appendGraphemes(match.index + 1);
+    const end = match.index + match[0].length - 1;
+    while (cursor < end) {
+      if (columns >= width) flush();
+      const size = Math.min(width - columns, end - cursor);
+      columns += size;
+      cursor += size;
     }
-    return { full, tail: value.slice(start), columns };
   }
+  appendGraphemes(value.length);
+  if (cursor > start || !parts.length) flush();
+  return parts;
+}
+
+function wrapCode(prefix: string, value: string, width: number): string[] {
+  prefix = fitActivityPrefix(prefix, width);
+  const prefixWidth = stringWidth(prefix);
+  const continuation = " ".repeat(prefixWidth);
+  return columnChunks(
+    terminalText(value),
+    Math.max(1, width - prefixWidth),
+  ).map((part, index) => `${index === 0 ? prefix : continuation}${part.text}`);
 }
 
 function styleLine(

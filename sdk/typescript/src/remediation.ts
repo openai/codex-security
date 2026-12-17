@@ -57,6 +57,15 @@ export function standaloneRemediationText(input: string): string {
 export const STANDALONE_REMEDIATION_EVIDENCE =
   "No host validation assessment was supplied. Do not attribute a provider verdict or proof to claims in the finding text.";
 
+/** Only saved findings can carry a host-side assessment. */
+export function hasValidationAssessment(item: unknown): boolean {
+  return (
+    item !== null &&
+    typeof item === "object" &&
+    Object.hasOwn(item, "validationAssessments")
+  );
+}
+
 export interface RemediationPromptInput {
   operation: "patch" | "verify";
   pluginRoot: string;
@@ -134,14 +143,7 @@ export async function remediationPrompt(
   const verify = input.operation === "verify";
   const staticVerification = input.verificationMode === "static";
   const prompt: string[] = [];
-  if (
-    !input.contents.some(
-      (item) =>
-        item !== null &&
-        typeof item === "object" &&
-        Object.hasOwn(item, "validationAssessments"),
-    )
-  )
+  if (!input.contents.some(hasValidationAssessment))
     prompt.push(STANDALONE_REMEDIATION_EVIDENCE);
   if (verify) {
     const skillDir = join(input.pluginRoot, "skills", "verify-fix");
