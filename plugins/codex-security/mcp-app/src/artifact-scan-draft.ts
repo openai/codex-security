@@ -55,6 +55,18 @@ import findingsDocument from "../../schemas/findings.schema.json" with { type: "
 import scanManifestDocument from "../../schemas/scan-manifest.schema.json" with { type: "json" };
 import { requireFiniteNumbers } from "./helpers/json.js";
 import { loadSealedContract } from "./sealed-contract.js";
+import {
+  type Checkpoint,
+  containsSavedFinding,
+  containsSavedValue,
+  type FrozenDraft,
+  newestDraftFirst,
+  parentModelSource,
+  selectDeepReplacement,
+  selectObservation,
+  selectObservationModel,
+  withoutPreviousFindings,
+} from "./saved-draft-selection.js";
 import { workerAttemptsPath } from "./workbench/worker-archives.js";
 
 const draftDefinitions = artifactSchemaDocuments["tools/scan-draft"].$defs;
@@ -257,7 +269,7 @@ export interface DeepScanPublication {
   resultPath: string | null;
 }
 
-interface SavedScanDraft {
+export interface SavedScanDraft {
   inputCheckpoint?: string;
   snapshot?: JsonObject;
   input: CanonicalDraft;
@@ -266,17 +278,8 @@ interface SavedScanDraft {
   attempt?: string;
 }
 
-type SavedCheckpoint = SavedScanDraft & { name: string; snapshot: JsonObject };
-type NamedDraft = SavedScanDraft & { name: string; result?: true };
-
-function newestDraftFirst(left: NamedDraft, right: NamedDraft) {
-  return (
-    right.modifiedMs - left.modifiedMs ||
-    Number(right.head ?? false) - Number(left.head ?? false) ||
-    Number(right.result ?? false) - Number(left.result ?? false) ||
-    right.name.localeCompare(left.name)
-  );
-}
+export type NamedDraft = SavedScanDraft & { name: string; result?: true };
+export type ArchivedDraft = NamedDraft & { source: string };
 
 const pendingWorkerDrafts = new AsyncLock<string>();
 const findingIdentitySchema = draftDefinitions.identity;
@@ -892,17 +895,7 @@ async function applyCustomDecisions(
   }
 }
 
-export type FrozenDraftFile = {
-  value: JsonObject;
-  modifiedMs: number;
-  contents: string;
-};
-export type FrozenDraft = {
-  archives?: Map<string, FrozenDraft>;
-  result?: FrozenDraftFile;
-  head?: { checkpoint: string; inputCheckpoint?: string; modifiedMs: number };
-  checkpoints: (FrozenDraftFile & { name: string })[];
-};
+export type { FrozenDraftFile, FrozenDraft } from "./saved-draft-selection.js";
 
 // Older worker results omit empty review arrays. Keep the stored object
 // intact for checkpoint and receipt authentication before filling them in.
@@ -966,92 +959,6 @@ async function replayDraft(
   return { previous: { input, modifiedMs: result?.modifiedMs ?? 0 }, saved };
 }
 
-// A terminal Deep draft is a replacement batch. Follow the parent links
-// before consulting mtimes. A pending successor can predate its predecessor
-// on disk, and an abandoned sibling can have a newer timestamp than both.
-function deepReplacement(
-  saved: SavedCheckpoint[],
-  previous: { input?: CanonicalDraft; modifiedMs: number },
-) {
-  const head = saved.find((entry) => entry.head);
-  const byName = new Map(saved.map((entry) => [entry.name, entry]));
-  const chain = new Set<string>();
-  let ancestor = head?.inputCheckpoint;
-  const projections = new Set<string>();
-  while (ancestor && !chain.has(ancestor)) {
-    chain.add(ancestor);
-    const link = byName.get(ancestor)?.snapshot.publication;
-    if (!isObject(link)) break;
-    if (typeof link.previousCheckpoint === "string")
-      projections.add(link.previousCheckpoint);
-    ancestor =
-      typeof link.previousInputCheckpoint === "string"
-        ? link.previousInputCheckpoint
-        : undefined;
-  }
-  const stale =
-    previous.input &&
-    [...projections].some((name) =>
-      isDeepStrictEqual(
-        byName.get(name)?.input.findings,
-        previous.input?.findings,
-      ),
-    );
-  const committed =
-    head && (!previous.input || head.modifiedMs >= previous.modifiedMs || stale)
-      ? head
-      : previous.input
-        ? {
-            name: undefined,
-            input: previous.input,
-            modifiedMs: previous.modifiedMs,
-          }
-        : undefined;
-  const terminals = saved.filter(
-    (item) =>
-      item.input.complete !== false &&
-      !item.head &&
-      !chain.has(item.name) &&
-      !projections.has(item.name),
-  );
-  const pending = terminals.find(({ snapshot }) => {
-    const link = snapshot.publication;
-    return (
-      isObject(link) &&
-      link.previousCheckpoint === (head?.name ?? null) &&
-      link.previousInputCheckpoint === (head?.inputCheckpoint ?? null)
-    );
-  });
-  const chosen = pending ?? committed;
-  if (!chosen || chosen.input.complete === false) return;
-  const partial = saved.filter(
-    (entry) =>
-      entry.input.complete === false && entry.modifiedMs >= chosen.modifiedMs,
-  );
-  const legacy = terminals.filter(
-    (entry) => !entry.snapshot.publication && !entry.input.scope,
-  );
-  if (!pending && !head && !previous.input) return;
-  const input = structuredClone(chosen.input);
-  input.threatModel ??= previous.input?.threatModel ?? head?.input.threatModel;
-  if (!pending)
-    for (const other of legacy) {
-      // Legacy entries do not establish ancestry. Preserve independently
-      // authored reports when a clock alone cannot order their publications.
-      for (const row of other.input.findings)
-        if (
-          !input.findings.some((current) => containsSavedFinding(current, row))
-        )
-          input.findings.push(row);
-    }
-  return {
-    input,
-    partial,
-    modifiedMs: chosen.modifiedMs,
-    source: chosen.name ? "checkpoints/" + chosen.name : undefined,
-  };
-}
-
 // Reuse the writer's reconciliation rules when publication stopped between
 // saving a checkpoint and replacing the canonical result. Recovery must leave
 // the source tree untouched, including archived receipts.
@@ -1073,7 +980,7 @@ export async function recoverSavedDraft(
       input.reviewState.surfaces = normalizeSurfaces(
         input.reviewState.surfaces,
       );
-    const replacement = deepReplacement(saved, previous);
+    const replacement = selectDeepReplacement(saved, previous);
     if (replacement) {
       const { partial, source, modifiedMs } = replacement;
       let input = replacement.input;
@@ -1084,64 +991,41 @@ export async function recoverSavedDraft(
           ])
         ).input;
       }
-      return { input, source, modifiedMs, canonical: previous.input };
+      return {
+        input,
+        source,
+        modifiedMs,
+        canonical: previous.input,
+        modelSource: parentModelSource(
+          input.threatModel,
+          source,
+          previous.input,
+          saved,
+        ),
+      };
     }
   }
-  let archives =
+  const observation = selectObservation(
+    saved,
+    previous,
     context.layout === "worker"
       ? await readArchivedWorkerCheckpoints(context, frozen?.archives)
-      : [];
-  if (terminalParent) {
-    // A terminal parent replaces prior evidence. On a clock tie retain
-    // the latest attempt observed by then, plus any subsequent attempts.
-    const { modifiedMs, attempt } = terminalParent;
-    const attemptOf = (entry: SavedScanDraft) =>
-      entry.attempt ? Number(entry.attempt.slice("attempt-".length)) : attempt;
-    let latestAttempt = 0;
-    for (const entry of [...archives, ...saved])
-      if (entry.modifiedMs <= modifiedMs)
-        latestAttempt = Math.max(latestAttempt, attemptOf(entry));
-    if (previous.input && previous.modifiedMs <= modifiedMs)
-      latestAttempt = Math.max(latestAttempt, attempt);
-    const keep = (entry: SavedScanDraft) =>
-      entry.modifiedMs >= modifiedMs && attemptOf(entry) >= latestAttempt;
-    saved = saved.filter(keep);
-    archives = archives.filter(keep);
-    if (previous.modifiedMs < modifiedMs || attempt < latestAttempt)
-      previous = { input: undefined, modifiedMs: 0 };
-  }
-  // Raw observations have their own wall clock. A committed head replaces
-  // previous heads even if an old checkpoint has a later filesystem mtime.
-  const head = saved.find((entry) => entry.head);
-  const latest = saved[0];
-  const useCheckpoint =
-    !!latest &&
-    (!previous.input ||
-      latest.modifiedMs > previous.modifiedMs ||
-      (latest.head && latest.modifiedMs === previous.modifiedMs));
-  const archived =
-    !saved.length && !previous.input ? archives.shift() : undefined;
-  const input = useCheckpoint
-    ? latest.input
-    : (previous.input ?? archived?.input);
-  if (!input) return;
+      : [],
+    context.layout === "worker" ? workerPaths(context).activePrefix : "",
+    terminalParent,
+  );
+  if (!observation) return;
+  ({ saved, previous } = observation);
+  const { archives, head, checkpoint, input, source, modifiedMs } = observation;
   if (input.scanId !== context.scanId)
     throw new Error("Saved draft belongs to a different scan.");
-  const prefix =
-    context.layout === "worker" ? workerPaths(context).activePrefix : "";
   const selected = {
-    source: useCheckpoint
-      ? prefix + "checkpoints/" + latest.name
-      : context.layout === "worker"
-        ? (archived?.source ?? prefix + "result.json")
-        : undefined,
+    source,
+    modifiedMs,
     canonical:
       context.layout === "scan" && previous.input
         ? structuredClone(previous.input)
         : undefined,
-    modifiedMs: useCheckpoint
-      ? latest.modifiedMs
-      : (archived?.modifiedMs ?? previous.modifiedMs),
   };
   // A crash may leave the newest raw checkpoint as the selected input. It
   // must be reconciled as saved evidence, never treated as a fresh submission.
@@ -1164,15 +1048,15 @@ export async function recoverSavedDraft(
       modifiedMs: previous.modifiedMs,
       input: previous.input,
     });
-  if (context.layout === "scan" && !useCheckpoint)
+  if (context.layout === "scan" && !checkpoint)
     await applyCustomDecisions(context, input, previousInputs);
   if (context.layout === "scan" && context.prepareStoppedDraft) {
     // A published head already reconciled earlier observations. A clock
     // tie alone cannot prove that the findings were published.
     const published =
-      !useCheckpoint ||
-      (latest?.head &&
-        latest.modifiedMs === previous.modifiedMs &&
+      !checkpoint ||
+      (checkpoint.head &&
+        checkpoint.modifiedMs === previous.modifiedMs &&
         isDeepStrictEqual(input.findings, previous.input?.findings));
     context.prepareStoppedDraft(input, !published);
     for (const { input } of previousInputs)
@@ -1184,11 +1068,11 @@ export async function recoverSavedDraft(
     context.layout === "scan" &&
     context.mode === "diff" &&
     head &&
-    latest === head &&
+    saved[0] === head &&
     isDeepStrictEqual(previous.input?.findings, head.input.findings) &&
     input.findings.every((row) => row.identity !== undefined)
   )
-    return { ...selected, input };
+    return { ...selected, input, modelSource: selected.source };
   previousInputs.sort((a, b) => a.modifiedMs - b.modifiedMs);
   if (context.layout === "worker" && context.prepareStoppedDraft) {
     for (const { input: draft } of [
@@ -1203,13 +1087,8 @@ export async function recoverSavedDraft(
   }
   // If interrupted twice before the host publishes, reproduce the semantic
   // identities it would have allocated at each prior checkpoint.
-  if (
-    context.layout === "scan" &&
-    !previous.input &&
-    !head &&
-    previousInputs.length
-  ) {
-    let prior: SavedScanDraft | undefined;
+  let prior: SavedScanDraft | undefined;
+  if (context.layout === "scan" && !previous.input && !head) {
     for (const entry of previousInputs) {
       const value: CanonicalDraft = prior
         ? (await preserveScanDraft(context, entry.input, [prior])).input
@@ -1222,8 +1101,6 @@ export async function recoverSavedDraft(
         modifiedMs: entry.modifiedMs,
       };
     }
-    const { input: result } = await preserveScanDraft(context, input, [prior!]);
-    return { ...selected, input: result };
   }
   const accepted =
     head && (!previous.input || head.modifiedMs >= previous.modifiedMs)
@@ -1234,18 +1111,20 @@ export async function recoverSavedDraft(
   const { input: result } = await preserveScanDraft(
     context,
     input,
-    previousInputs,
+    prior ? [prior] : previousInputs,
     archives,
   );
+  const modelSource = selectObservationModel(result, observation);
   if (context.layout === "worker" && input.complete !== false) {
     const review = structuredClone(accepted ?? input);
     await qualifyWorkerReceipts(context, review, (surface) => surface);
     return {
       ...selected,
+      modelSource,
       input: { ...result, reviewState: review.reviewState },
     };
   }
-  return { ...selected, input: result };
+  return { ...selected, input: result, modelSource };
 }
 
 // A loose observation may contribute independent findings and revisions,
@@ -2352,7 +2231,7 @@ async function readSavedCheckpoints(
   context: ArtifactContext,
   kind: "current" | "archived",
   excludedCheckpoint?: string,
-): Promise<SavedCheckpoint[]> {
+): Promise<Checkpoint[]> {
   let checkpointRoot = join(context.root, "checkpoints");
   const checkpointRootMetadata = await inspectOptionalPath(checkpointRoot);
   if (checkpointRootMetadata === undefined && kind === "current") return [];
@@ -2381,7 +2260,7 @@ async function readSavedCheckpoints(
 
   const checkpointHead = head?.checkpoint;
 
-  const checkpoints: SavedCheckpoint[] = [];
+  const checkpoints: Checkpoint[] = [];
   const entries = (
     await fs.readdir(checkpointRoot, { withFileTypes: true })
   ).filter(
@@ -2554,7 +2433,7 @@ async function preserveDeepThreatModel(
 async function readArchivedWorkerCheckpoints(
   context: ArtifactContext,
   frozen?: Map<string, FrozenDraft>,
-): Promise<(SavedScanDraft & { source: string })[]> {
+): Promise<ArchivedDraft[]> {
   if (frozen && !frozen.size) return [];
   const { workerRoot, scanRoot, activePrefix, archivePrefix } =
     workerPaths(context);
@@ -2576,16 +2455,11 @@ async function readArchivedWorkerCheckpoints(
     );
   }
 
-  const archived: (SavedScanDraft & { source: string })[] = [];
+  const archived: ArchivedDraft[] = [];
   const attempts = (
     await fs.readdir(canonicalAttemptsRoot, { withFileTypes: true })
   )
-    .filter(
-      (entry) =>
-        entry.isDirectory() &&
-        /^attempt-\d+$/u.test(entry.name) &&
-        (!frozen || frozen.has(entry.name)),
-    )
+    .filter((entry) => entry.isDirectory() && /^attempt-\d+$/u.test(entry.name))
     .sort(
       (left, right) =>
         Number(right.name.slice("attempt-".length)) -
@@ -2593,6 +2467,8 @@ async function readArchivedWorkerCheckpoints(
         right.name.localeCompare(left.name),
     );
   for (const attempt of attempts) {
+    const snapshot = frozen?.get(attempt.name);
+    if (frozen && !snapshot) continue;
     const attemptRoot = await fs.realpath(
       join(canonicalAttemptsRoot, attempt.name),
     );
@@ -2603,10 +2479,10 @@ async function readArchivedWorkerCheckpoints(
     }
     const drafts: NamedDraft[] = [];
     const attemptContext = { ...context, root: attemptRoot };
-    if (frozen) {
+    if (snapshot) {
       const { saved, previous } = await replayDraft(
         attemptContext,
-        frozen.get(attempt.name)!,
+        snapshot,
         [],
       );
       drafts.push(...saved);
@@ -3261,12 +3137,6 @@ function sameSavedRevision(left: CanonicalFinding, right: CanonicalFinding) {
   );
 }
 
-function withoutPreviousFindings(finding: JsonObject): JsonObject {
-  const result = structuredClone(finding);
-  if (isObject(result.provenance)) delete result.provenance.previousFindings;
-  return result;
-}
-
 /** Preserve both original sources and details synthesized after those sources. */
 export function preserveFindingDetails(
   current: JsonObject,
@@ -3316,40 +3186,6 @@ export function preserveFindingDetails(
       [original],
     );
   }
-}
-
-function containsSavedFinding(
-  current: JsonObject,
-  previous: JsonObject,
-): boolean {
-  const currentOwner = asRecord(current.provenance)?.workerId;
-  const previousOwner = asRecord(previous.provenance)?.workerId;
-  if (!isDeepStrictEqual(currentOwner, previousOwner)) return false;
-  const original = withoutPreviousFindings(previous);
-  if (current.identity === undefined) delete original.identity;
-  return containsSavedValue(current, original);
-}
-
-function containsSavedValue(current: unknown, previous: unknown): boolean {
-  if (Array.isArray(previous)) {
-    return (
-      Array.isArray(current) &&
-      previous.every((value) =>
-        current.some((entry) => containsSavedValue(entry, value)),
-      )
-    );
-  }
-  if (isObject(previous)) {
-    return (
-      isObject(current) &&
-      Object.entries(previous).every(
-        ([key, value]) =>
-          Object.hasOwn(current, key) &&
-          containsSavedValue(current[key], value),
-      )
-    );
-  }
-  return current === previous;
 }
 
 function deferredEntryPresent(
