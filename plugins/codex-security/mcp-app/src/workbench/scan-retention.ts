@@ -1,3 +1,4 @@
+import { committedBudgetStop } from "./completion-stop";
 import { hash } from "node:crypto";
 import { contractJson, parseContractJson } from "../contract-json";
 import { canPreviewFindings } from "./finding-page";
@@ -423,7 +424,13 @@ export async function prepareRetention(
     throw new Error("Sealed findings changed after checkpoint selection.");
   if (!canPreviewFindings(db, id, prepared.findings)) return;
   verifyManifestBinding(scan, prepared.manifest);
-  const body = prepared.manifest.scan as unknown as Fields;
+  const body: Fields =
+    !parent && retained && committedBudgetStop(scan)
+      ? {
+          preservedSources: retained.frozenSourceDigests,
+          preservedCheckpointHeads: retained.checkpointHeads,
+        }
+      : (prepared.manifest.scan as unknown as Fields);
   if (
     !isRecord(body.preservedSources) ||
     !isRecord(body.preservedCheckpointHeads)

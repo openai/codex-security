@@ -1,3 +1,4 @@
+import { pendingBudgetStop } from "./completion-stop";
 import { hash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
@@ -39,6 +40,8 @@ async function resumePublication(scan: CompletionScan) {
   )
     return;
   const dir = String(scan.scan_dir);
+  const stop = pendingBudgetStop(scan);
+  if (stop?.documents) return { pendingBudgetStop: true };
   const path = "scan-manifest.json";
   const bytes = readCompletionFile(dir, path);
   function resumeDraft() {
@@ -75,12 +78,13 @@ async function resumePublication(scan: CompletionScan) {
   if (
     (scan.seal_manifest_digest !== null &&
       scan.seal_manifest_digest !== expected) ||
-    (scan.finalized_review_json !== null &&
+    (!stop &&
+      scan.finalized_review_json !== null &&
       !finalizedReview({ ...scan, seal_manifest_digest: expected }))
   )
     return;
   const prepared = await prepareScanFinalization(dir, {
-    completionBinding: binding,
+    completionBinding: stop ? { ...binding, status: "failed" } : binding,
     expectedCoverageMode: binding.coverageMode,
   });
   if (
@@ -89,7 +93,10 @@ async function resumePublication(scan: CompletionScan) {
     !readCompletionFile(dir, path)?.equals(bytes)
   )
     return;
-  return { sealedProducerVersion: prepared.manifest.scan.producer.version };
+  return {
+    ...(stop && { pendingBudgetStop: true }),
+    sealedProducerVersion: prepared.manifest.scan.producer.version,
+  };
 }
 
 export async function resumeCliScan(

@@ -256,6 +256,7 @@ export function budgetDraft(
     coverage as unknown as CoverageDocument,
   );
   delete body.coverageRef;
+  delete body.complete;
   const updated = {
     ...body,
     mode,

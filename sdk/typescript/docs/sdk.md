@@ -578,10 +578,11 @@ Verifying the limit requires complete usage for the scan and its workers.
 If a provider omits usage for a response, `maxCostUsd` can underestimate
 spending even when coverage appears complete.
 
-After successful Deep discovery, an observed subtotal above the limit can
-still yield a completed report.
-If usage is partial, `cost` and `turnResult.usage` are null. Use `onMeasurement`
-for the subtotal and `onWarning` for the cost stop.
+After Deep discovery, an observed subtotal above the limit causes
+`run()` to reject with `ScanCostLimitExceededError`, even when some worker usage
+is missing. Use `onMeasurement` for the subtotal. The workbench can still save
+validated findings and deferred work in the failed scan. Check the report in
+the error’s `scanDir` and the `scan.review.deferredCount` field in `scan-manifest.json`.
 See [progress and cost](cli.md#progress-and-cost) for accounting and budget callbacks.
 
 ### Validate an existing finding

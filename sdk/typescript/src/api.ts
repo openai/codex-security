@@ -52,7 +52,7 @@ import { z } from "zod";
 import { readThreatModelPath } from "./artifact-export.js";
 import { scanSkillConfig } from "./scan-skill-paths.js";
 import { resolveScanCyberAccessProgram } from "./scan-cyber-access.js";
-import { isRecord } from "./record.js";
+import { asRecord, isRecord } from "./record.js";
 import {
   STANDALONE_REMEDIATION_EVIDENCE,
   standaloneRemediationText,
@@ -2358,8 +2358,8 @@ export class CodexSecurity {
     let validationThreadId: string | undefined;
     let nativeTurnFailure: string | undefined;
     let scanTurnStatus: "in_progress" | "completed" | "failed" | null = null;
-    let recoverBudgetResult:
-      ((usage: unknown) => Promise<ScanResult>) | undefined;
+    let finishBudgetRecovery:
+      ((saved: unknown, usage: unknown) => Promise<void>) | undefined;
     let preparedTargetWarnings: unknown;
     let runPostScan: (() => ReturnType<CodexThreadLike["runStreamed"]>) | null =
       null;
@@ -3375,7 +3375,6 @@ export class CodexSecurity {
               },
         onError: reportTrackingError,
       });
-      costTracker = tracker;
       const targetRevision =
         registeredRevision === "unversioned" ? null : registeredRevision;
       const targetBindings = [
@@ -3420,6 +3419,37 @@ export class CodexSecurity {
       if (options.archiveExisting || options.resumeScanId !== undefined) {
         notifyObserver(options, "onOutputDirReady")(scanDir);
       }
+      if (resumeRegistration?.["pendingBudgetStop"] === true) {
+        // The workbench already bound the stop to its original cost. Finish
+        // publication before another turn or a new usage reading can intervene.
+        const completion = await workbench(
+          workbenchOptions,
+          workbenchArgs("complete-scan", { scanId }),
+        );
+        activeScan = null;
+        const stopped = asRecord(completion["scan"]);
+        notifyScanLifecycle(options, stopped);
+        notifyCompletionWarnings(options, completion, undefined);
+        const limit = asRecord(resumeRegistration["recipe"])?.["maxCostUsd"];
+        const cost = stopped?.["cost"] as ScanCost | undefined;
+        if (typeof limit !== "number" || !cost)
+          throw new IncompleteScanError(
+            "The workbench did not return the recorded scan cost and limit.",
+          );
+        const usage = asRecord(stopped?.["usage"]);
+        const warnings = usage?.["warnings"];
+        throw new ScanCostLimitExceededError(
+          limit,
+          cost,
+          scanDir,
+          usage?.["coverage"] === "complete" &&
+            !(
+              Array.isArray(warnings) &&
+              warnings.includes("cost_estimate_covers_earlier_usage")
+            ),
+        );
+      }
+      costTracker = tracker;
       targetPathsFile =
         normalized.kind === "paths"
           ? join(
@@ -3716,7 +3746,10 @@ export class CodexSecurity {
       };
       const prepareBudgetRecovery = (threadId: string) => {
         if (mode !== "deep" || options.maxCostUsd === undefined) return;
-        recoverBudgetResult = async (usage) => {
+        finishBudgetRecovery = async (saved, usage) => {
+          if (!options.ownerSuggestions) return;
+          const progress = asRecord(saved)?.["progress"];
+          if (asRecord(progress)?.["status"] === "failed") return;
           const result = await collectResult(
             {
               status: "completed",
@@ -3728,7 +3761,6 @@ export class CodexSecurity {
             { ...resultContext, signal: callerSignal },
           );
           await finalizeResult(result);
-          return result;
         };
       };
       const threadOptions: ThreadOptions = {
@@ -4544,7 +4576,7 @@ export class CodexSecurity {
       if (artifactRestorationFailure !== null) throw artifactRestorationFailure;
       const terminalTurnStatus = terminalScanTurnStatus();
       const verifiedCost = snapshot?.measurement.cost;
-      if (failure instanceof ScanCostLimitExceededError) {
+      if (failure instanceof ScanCostLimitExceededError && costTracker) {
         // A missing or smaller reading cannot confirm the amount that stopped the scan.
         const finalCost =
           verifiedCost && verifiedCost.estimatedUsd >= failure.cost.estimatedUsd
@@ -4564,7 +4596,7 @@ export class CodexSecurity {
         verifiedCost.estimatedUsd > failure.maxCostUsd &&
         (customValidation.status !== "running" ||
           validationThreadId !== undefined) &&
-        recoverBudgetResult &&
+        finishBudgetRecovery &&
         activeScan !== null &&
         !callerSignal.aborted
       ) {
@@ -4589,17 +4621,18 @@ export class CodexSecurity {
               completion["scan"],
               terminalTurnStatus,
             );
+          // Older workbenches may seal a completed report. Preserve its saved
+          // lifecycle, but the SDK still fails the run for exceeding the limit.
           activeScan = null;
           notifyScanLifecycle(options, completion["scan"]);
           runPostScan = null;
-          const result = await recoverBudgetResult(snapshot.usage);
           notifyCompletionWarnings(
             options,
             completion,
             preparedTargetWarnings,
             failure.message,
           );
-          return result;
+          await finishBudgetRecovery(completion["scan"], snapshot.usage);
         } catch {}
       }
       if (activeScan !== null && scanTurnStatus !== null) {
@@ -4624,6 +4657,8 @@ export class CodexSecurity {
                 completedScan,
                 terminalTurnStatus,
               );
+            if (failure instanceof ScanCostLimitExceededError)
+              await finishBudgetRecovery?.(completedScan, snapshot?.usage);
           }
         } catch (cleanupError) {
           notifyObserver(
