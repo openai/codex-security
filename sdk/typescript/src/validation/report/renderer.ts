@@ -504,8 +504,8 @@ function renderPreparedDependencyReport(report: model.Report): string {
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="${policy}"><meta name="referrer" content="no-referrer">
-<title>${esc(report.title)} · Exploitability report</title><style>${reportStyles}</style></head>
-<body><header class="masthead"><span class="brand">Codex Security</span><span class="product">Exploitability report</span>${checkout(report.target)}</header>
+<title>${esc(report.title)} · Validation report</title><style>${reportStyles}</style></head>
+<body><header class="masthead"><span class="brand">Codex Security</span><span class="product">Validation report</span>${checkout(report.target)}</header>
 <div class="workspace">${rail(groups)}
   <main class="reader"><p data-no-results hidden>No findings match these filters.</p>${pages || empty}</main>
 </div><script>${reportInteractions}</script></body></html>\n`;
