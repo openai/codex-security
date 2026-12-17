@@ -29,7 +29,7 @@ test('Bedrock OIDC example scopes temporary credentials to the native scan step'
   });
   assert.equal(scan.with.model, '${{ vars.BEDROCK_MODEL_ID }}');
   const inputs = parseInputs(name => scan.with[name] ?? '', '/checkout');
-  const args = scanArguments(inputs, {repository:'/checkout'}, '/results');
+  const args = scanArguments(inputs, {repository:'/checkout', scannedSha:'head-sha'}, '/results');
   assert.equal(args[args.indexOf('--provider') + 1], 'amazon-bedrock');
   assert.equal(args[args.indexOf('--auth') + 1], 'auto');
 });

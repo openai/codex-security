@@ -1,3 +1,7 @@
+import {
+  captureCounts,
+  prepareDependencyReport,
+} from "../src/exploitability/report/model.js";
 import { renderDependencyReport } from "../src/exploitability/report/renderer.js";
 import { renderDependencyReportMarkdown } from "../src/exploitability/report/text.js";
 import { hash } from "node:crypto";
@@ -16,6 +20,7 @@ import { exploitabilityReportSchema } from "../src/exploitability/report/schema.
 import { dependencies } from "./cli-fixtures.js";
 import { git } from "./git-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
+import { enabled } from "./support/dependency-cli-fixture.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 const cve = "CVE-2099-0001";
@@ -92,20 +97,24 @@ async function fixture(root: string) {
   git(repo, "add", path);
   git(repo, "-c", "commit.gpgSign=false", "commit", "-qm", "Example callers");
 
-  async function run(args: string[], input?: unknown) {
+  async function invoke(
+    command: "validate" | "exploitability",
+    args: string[],
+    input?: unknown,
+  ) {
     const deps = dependencies({
       currentDirectory: root,
+      environment: enabled,
       onCodex: () => {
         throw new Error("A hosted investigation must not launch Codex.");
       },
     });
-    deps.environment["CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY"] = "1";
     if (input) deps.recordsInput = Readable.from([JSON.stringify(input)]);
     const io = createCliTest(main);
     const code = await io.runCli(
       [
-        "exploitability",
-        "run",
+        command,
+        command === "validate" ? "session" : "run",
         ...args,
         "--state",
         join(root, "run.sqlite"),
@@ -114,9 +123,20 @@ async function fixture(root: string) {
       deps,
     );
     if (code) throw new Error(io.stderr.text());
+    if (command === "exploitability") {
+      expect(io.stderr.text()).toContain("deprecated");
+      expect(io.stderr.text()).toContain("cs validate session");
+    } else {
+      expect(io.stderr.text()).not.toContain("deprecated");
+    }
     return JSON.parse(io.stdout.text());
   }
-  return { repo, run, state: join(root, "run.sqlite") };
+  return {
+    repo,
+    run: (args: string[], input?: unknown) => invoke("validate", args, input),
+    legacyRun: (args: string[]) => invoke("exploitability", args),
+    state: join(root, "run.sqlite"),
+  };
 }
 
 test("trace coverage keeps exact manifest paths and identifies changes in scope", async () => {
@@ -171,8 +191,31 @@ test("trace coverage keeps exact manifest paths and identifies changes in scope"
   );
 });
 
-test("the hosted skill includes self-review but omits repository-only roles", () => {
-  const skill = investigationSkill();
+test.each([
+  ["validate", "session"],
+  ["exploitability", "run"],
+])(
+  "%s %s skill requires the hosted investigation opt-in",
+  async (command, group) => {
+    const io = createCliTest(main);
+    const code = await io.runCli([command, group, "skill"], dependencies());
+    expect(code).not.toBe(0);
+    expect(io.stderr.text()).toContain(
+      "CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1",
+    );
+    expect(io.stdout.text()).not.toContain(investigationSkill("Review"));
+  },
+);
+
+test("validate session skill includes self-review but omits repository-only roles", async () => {
+  const io = createCliTest(main);
+  const code = await io.runCli(
+    ["validate", "session", "skill"],
+    dependencies({ environment: enabled }),
+  );
+  expect(code, io.stderr.text()).toBe(0);
+  const skill = io.stdout.text();
+  expect(skill).toContain("cs validate session");
   expect(skill).toContain(investigationSkill("Review"));
   expect(skill).not.toContain(repositorySkill("Split work"));
   expect(skill).not.toContain(repositorySkill("Repository review"));
@@ -541,6 +584,69 @@ const hypothesis = [
   "Does the decoder consume external bytes?",
 ];
 const window = { start: "2026-01-01T00:00:00Z", end: "2026-01-02T00:00:00Z" };
+
+test("deprecated exploitability run shares state with validate session and warns on stderr", async () => {
+  await using dir = await scopedTemporaryDirectory("hosted-alias-");
+  const { repo, run, legacyRun } = await fixture(dir.path);
+  await legacyRun(["init", ...hypothesis, "--repo", repo]);
+  await run(["record-observations"], document("handler"));
+  const { observations } = await legacyRun(["next"]);
+  expect(observations).toMatchObject([{ id: "captures/0/stacks/0" }]);
+  expect((await run(["next"])).observations).toEqual(observations);
+});
+
+test.each([
+  [undefined, "ruled_out"],
+  [{}, "unknown"],
+  [{ coverage: "unknown" }, "unknown"],
+  [{ coverage: "partial" }, "unknown"],
+  [{ coverage: "complete" }, "ruled_out"],
+] as const)(
+  "capture query %j yields a consistent %s verdict and display",
+  async (query, expected) => {
+    await using dir = await scopedTemporaryDirectory("hosted-coverage-");
+    const { repo, run } = await fixture(dir.path);
+    await run(["init", ...hypothesis, "--repo", repo]);
+    const doc = document("handler");
+    await run(["record-observations"], {
+      ...doc,
+      captures: [{ ...doc.captures[0], query }],
+    });
+    const {
+      observations: [{ id, receiptId }],
+    } = await run(["next"]);
+    const use = {
+      ...handler,
+      verdict: "ruled_out",
+      reason: "The caller supplies a non-vulnerable mode.",
+      remainingQuestions: [],
+      evidence: [{ path, startLine: 1, endLine: 2, supports: ["exclusion"] }],
+      receiptSelections: selectFrames(receiptId),
+      proof: {
+        ...handler.proof,
+        conditions: [
+          {
+            label: "Affected mode",
+            status: "ruled_out",
+            explanation: "The affected mode is disabled.",
+            citations: [handler.proof.sink.callSite],
+          },
+        ],
+      },
+    };
+    await run(["record-assessments"], {
+      items: [{ id: "handler", observationId: id, use }],
+    });
+    const { report } = await run(["draft"]);
+    expect((await run(["finalize"])).report).toEqual(report);
+    const issue = report.vulnerabilities[0];
+    expect(issue.result.verdict).toBe(expected);
+    const limits = expected === "unknown" ? 1 : 0;
+    expect(issue.analyses[0].coverage.limitations).toHaveLength(limits);
+    const [section] = prepareDependencyReport(report).sections;
+    expect(captureCounts(section!.observations).limits).toHaveLength(limits);
+  },
+);
 
 test("captured uses stay within the selected labels, query window and workload", async () => {
   await using dir = await scopedTemporaryDirectory("hosted-scope-");

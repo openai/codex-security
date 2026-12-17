@@ -17,12 +17,12 @@ import {
   summarizeOperationTelemetry,
   type OperationTelemetryEvent,
 } from "../src/operation-telemetry.js";
+import type { WorkflowState } from "../src/finding-workflow.js";
 import { TestClient } from "./support/api-client.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { workflowFixture } from "./support/workflow-fixture.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures("telemetry-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "telemetry-");
 
 type Dependencies = Parameters<typeof TestClient.withDependencies>[0];
 function trackedClient(
@@ -183,8 +183,12 @@ test.each([2, 0, undefined])(
           id: "synthetic-workflow",
           scanId: manifest.scan.id,
           scanDir,
-          stages: { scan: { status: "completed" } },
-        },
+          stages: {
+            scan: { status: "completed", result: null },
+            publish: { status: "pending" },
+            dedupe: { status: "pending" },
+          },
+        } satisfies WorkflowState,
       }),
     });
 
