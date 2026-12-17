@@ -37293,8 +37293,8 @@ var init_xml = __esm({
       },
       {
         id: "xml-comment-close",
-        description: "--> closes a markup comment and HTML also accepts --!>",
-        pattern: /--!?>/
+        description: "--> closes an enclosing XML comment",
+        pattern: /-->/
       },
       {
         id: "xml-pi-close",
