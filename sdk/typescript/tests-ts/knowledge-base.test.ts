@@ -209,6 +209,28 @@ test("stages filenames across byte boundaries and a two-digit document index wit
   expect(await readFile(join(kb.path, "11-scope.md.txt"), "utf8")).toBe("11");
 });
 
+test("snapshot names must identify distinct files on the staging volume", async () => {
+  const root = await temporaryDirectory();
+  await source(root, "guide.txt", "probe");
+  const aliases = await Bun.file(join(root, "Guide.txt")).exists();
+  const snapshot = {
+    sources: [],
+    documents: { "guide.txt": "first", "Guide.txt": "second" },
+  };
+  const prepared = prepareKnowledgeBase(snapshot, undefined, root);
+  if (aliases) {
+    await expect(prepared).rejects.toMatchObject({ cause: { code: "EEXIST" } });
+    expect(await readdir(root)).toEqual(["guide.txt"]);
+  } else {
+    const staged = await prepared;
+    expect((await extractedDocuments(staged.path)).sort()).toEqual([
+      "first",
+      "second",
+    ]);
+    await staged.cleanup();
+  }
+});
+
 test("cancellation during directory traversal stops descent", async () => {
   const root = await temporaryDirectory();
   const child = join(root, "nested");
@@ -499,6 +521,54 @@ test.each([
 ])("extracts visible DOCX text around %s", async (_, body, expected) => {
   const path = await document("guide.docx", docxBody(body));
   expect(await documents(path)).toEqual([expected]);
+});
+
+test("rejects inconsistent DOCX sizes and truncated central directories", async () => {
+  const xml = "<document>visible</document>";
+  for (const level of [0, 8] as const) {
+    const archive = Buffer.from(
+      zipSync({ "word/document.xml": strToU8(xml + " ") }, { level }),
+    );
+    const end = archive.length - 22;
+    const central = archive.readUInt32LE(end + 16);
+    // The prefix alone is valid XML, so a parser would accept truncated output.
+    for (const size of [xml.length, xml.length + 2, 25 * 1024 * 1024 + 1]) {
+      const modified = Buffer.from(archive);
+      modified.writeUInt32LE(size, central + 24);
+      modified.writeUInt32LE(size, 22);
+      const path = await document("size.docx", modified);
+      await expect(documents(path)).rejects.toThrow("Cannot extract text");
+    }
+    archive.writeUInt16LE(2, end + 8);
+    archive.writeUInt16LE(2, end + 10);
+    const path = await document("count.docx", archive);
+    await expect(documents(path)).rejects.toThrow("Cannot extract text");
+  }
+});
+
+test("reads only the DOCX document part and rejects ambiguous or corrupt text", async () => {
+  const archive = Buffer.from(
+    zipSync(
+      {
+        "word/document.xml": strToU8("<document>first</document>"),
+        "word/documen2.xml": strToU8("<document>other</document>"),
+      },
+      { level: 0 },
+    ),
+  );
+  const path = await document("parts.docx", archive);
+  expect(await documents(path)).toEqual(["first"]);
+  const duplicate = Buffer.from(archive);
+  for (const offset of [
+    duplicate.indexOf("word/documen2.xml"),
+    duplicate.lastIndexOf("word/documen2.xml"),
+  ])
+    duplicate.write("word/document.xml", offset);
+  await writeFile(path, duplicate);
+  await expect(documents(path)).rejects.toThrow("Cannot extract text");
+  archive.write("other", archive.indexOf("first"));
+  await writeFile(path, archive);
+  await expect(documents(path)).rejects.toThrow("Cannot extract text");
 });
 
 test.each([
