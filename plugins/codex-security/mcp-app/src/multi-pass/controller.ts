@@ -52,6 +52,7 @@ interface RunInput {
   checkpoint: Checkpoint;
   fingerprint: string;
   candidates?: number;
+  sequential?: boolean;
   allowNoPatch?: boolean;
   maxRounds: number;
   signal: AbortSignal;
@@ -385,12 +386,12 @@ export async function runController(
   input: RunInput,
   backend: Backend,
 ): Promise<MultiPassPatchResult> {
-  // An explicit count, even one, selects the parallel first-round policy.
+  // Candidate count chooses the scoring policy independently of turn scheduling.
   const serial = input.candidates === undefined;
   const { candidates = 1, maxRounds, fingerprint } = input;
   if (input.allowNoPatch && serial)
     throw new CodexSecurityError(
-      "No-patch judgments require a parallel first round.",
+      "No-patch judgments require an explicit candidate count.",
     );
   if (
     !Number.isSafeInteger(candidates) ||
@@ -479,7 +480,18 @@ export async function runController(
 
   const stop = new AbortController();
   const signal = AbortSignal.any([input.signal, stop.signal]);
-  async function parallel(tasks: Promise<void>[]) {
+  async function dispatch<T>(
+    items: readonly T[],
+    turn: (item: T) => Promise<void>,
+  ) {
+    if (input.sequential) {
+      for (const item of items) {
+        signal.throwIfAborted();
+        await turn(item);
+      }
+      return;
+    }
+    const tasks = items.map(turn);
     try {
       const results = await Promise.all(
         tasks.map((task) =>
@@ -536,47 +548,41 @@ export async function runController(
       actions[record.round - 2] === "refine"
         ? (prior?.candidate ?? undefined)
         : undefined;
-    const targets = record.attempts;
-    await parallel(
-      targets.map(async (target) => {
-        if (!target.candidate && !target.already_fixed) {
-          signal.throwIfAborted();
-          const solved = await backend.solve(
-            history,
-            previous,
-            signal,
-            record.round,
-            record.round === 1 && !!input.allowNoPatch,
-            () => progress(record, "retry"),
-            target.slot,
-          );
-          if ("already_fixed" in solved) {
-            if (!input.allowNoPatch || record.round !== 1)
-              throw new CodexSecurityError(
-                "Only the initial solvers with no-patch judgments enabled can report already_fixed.",
-              );
-            target.already_fixed = alreadyFixedSchema.parse(
-              solved.already_fixed,
-            );
-          } else target.candidate = candidateSchema.parse(solved);
-          progress(record);
-          await save();
-        }
-        const candidate = target.candidate;
-        if (!candidate) return;
-        await parallel(
-          reviewers.map(async (role) => {
-            if (target.reviews[role]) return;
-            signal.throwIfAborted();
-            target.reviews[role] = reviewSchema.parse(
-              await backend.review(role, candidate, signal, target.slot),
-            );
-            progress(record);
-            await save();
-          }),
+    await dispatch(record.attempts, async (target) => {
+      if (!target.candidate && !target.already_fixed) {
+        signal.throwIfAborted();
+        if (input.sequential && target.slot > 1) progress(record, "generating");
+        const solved = await backend.solve(
+          history,
+          previous,
+          signal,
+          record.round,
+          record.round === 1 && !!input.allowNoPatch,
+          () => progress(record, "retry"),
+          target.slot,
         );
-      }),
-    );
+        if ("already_fixed" in solved) {
+          if (!input.allowNoPatch || record.round !== 1)
+            throw new CodexSecurityError(
+              "Only the initial solvers with no-patch judgments enabled can report already_fixed.",
+            );
+          target.already_fixed = alreadyFixedSchema.parse(solved.already_fixed);
+        } else target.candidate = candidateSchema.parse(solved);
+        progress(record);
+        await save();
+      }
+      const candidate = target.candidate;
+      if (!candidate) return;
+      await dispatch(reviewers, async (role) => {
+        if (target.reviews[role]) return;
+        signal.throwIfAborted();
+        target.reviews[role] = reviewSchema.parse(
+          await backend.review(role, candidate, signal, target.slot),
+        );
+        progress(record);
+        await save();
+      });
+    });
     assignIds(record, used);
     await save();
     recordDecision(record, await judge(record, history, false));

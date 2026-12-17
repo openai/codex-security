@@ -39,6 +39,7 @@ export interface MultiPassPatchInput {
   onProgress?: (event: MultiPassProgress) => void;
   onCheckpoint?: (path: string) => void;
   candidates?: number;
+  sequential?: boolean;
   allowNoPatch?: boolean;
   maxRounds?: number;
   signal: AbortSignal;
@@ -291,6 +292,7 @@ export async function runMultiPassWorker(
     commit,
     finding,
     candidates,
+    sequential = false,
     allowNoPatch = false,
     maxRounds = flow.maxRounds,
     snapshotObjects,
@@ -304,6 +306,7 @@ export async function runMultiPassWorker(
     finding,
     runtimeDigest,
     candidates,
+    sequential,
     allowNoPatch,
     maxRounds,
     flow,
@@ -333,12 +336,14 @@ export async function runMultiPassWorker(
       git: host.git,
       environment: host.environment,
       signal,
+      sequential,
     };
     return await runController(
       {
         checkpoint,
         fingerprint,
         candidates,
+        sequential,
         allowNoPatch,
         maxRounds,
         signal,

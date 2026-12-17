@@ -504,6 +504,7 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
   ).options.properties;
   assert.deepEqual(patch.mode.enum, ["standard", "multi-pass"]);
   assert.equal(patch.candidates.default, undefined);
+  assert.equal(patch.sequential.default, false);
   assert.equal(patch.allowNoPatch.default, false);
   assert.equal(
     runLauncher(["patch", "run", "skill"]).trim(),

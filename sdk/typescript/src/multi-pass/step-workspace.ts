@@ -80,9 +80,12 @@ export function stepWorkspaces(
     const saved = slots[from];
     let workspace: Prepared | undefined;
     if (saved) {
+      const prior = directory(from, saved.location);
+      const fromSolver = saved.location === "solver";
       const previous = {
-        directory: directory(from, saved.location),
-        metadata: saved.location === "solver" ? metadata(from) : undefined,
+        directory: prior,
+        fromSolver,
+        metadata: fromSolver ? metadata(from) : join(prior, "private", ".git"),
         submodules: source.submodules.fingerprint,
         identity: { dev: BigInt(saved.dev), ino: BigInt(saved.ino) },
         patch: saved.patchDigest === patchDigest ? patch : undefined,
@@ -92,6 +95,7 @@ export function stepWorkspaces(
         workspace = await checkout(source, path, patch, {
           ...options,
           previous,
+          moveMetadata: !solver && prior !== path,
         });
       } catch {
         source.signal.throwIfAborted();

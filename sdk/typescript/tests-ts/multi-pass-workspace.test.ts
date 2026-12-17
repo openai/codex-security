@@ -215,6 +215,45 @@ test("a late solver write cannot enter the shared review checkout", async () => 
   ).rejects.toThrow("Working files differ");
 });
 
+test.each([false, true])(
+  "a stale writer cannot redirect host Git after export (sequential=%s)",
+  async (sequential) => {
+    const source = { ...(await fixture()), cache: {}, sequential };
+    const patch = await withCheckout(
+      source,
+      undefined,
+      async (repo, capture) => {
+        await writeFile(join(repo, "target.txt"), "candidate\n");
+        return capture();
+      },
+      "solver",
+      1,
+    );
+    await expect(
+      withCheckout(
+        source,
+        patch,
+        async (repo, _, __, hostGit) => {
+          const protectedDir = git(repo, "rev-parse", "--absolute-git-dir");
+          expect(protectedDir).not.toStartWith(dirname(repo) + sep);
+          // A surviving writer changes the Git pointer after verification.
+          // Host operations must still use the private index and config.
+          await writeFile(join(repo, ".git"), "gitdir: missing\n");
+          expect(
+            (await hostGit("rev-parse", "--absolute-git-dir")).trim(),
+          ).toBe(protectedDir);
+          await hostGit("reset", "--quiet", "--hard", source.commit);
+          expect(await readFile(join(repo, "target.txt"), "utf8")).toBe(
+            "old\n\nanchor\n",
+          );
+        },
+        "reviewer",
+        1,
+      ),
+    ).rejects.toThrow("Candidate Git metadata was replaced");
+  },
+);
+
 test("a solver cannot redirect index updates into the original checkout", async () => {
   const source = await fixture();
   await writeFile(join(source.repository, "local.txt"), "local\n");
@@ -293,6 +332,39 @@ test("overlapping reviews isolate build output and temporary tracked edits", asy
   });
 });
 
+test("sequential reviewers see the exact candidate without earlier build output", async () => {
+  const source = await fixture();
+  source.sequential = true;
+  source.cache = {};
+  const patch = await withCheckout(
+    source,
+    undefined,
+    async (repo, capturePatch) => {
+      await writeFile(join(repo, ".gitignore"), "*.log\n");
+      await writeFile(join(repo, "target.txt"), "candidate\n");
+      return capturePatch();
+    },
+  );
+  let first = "";
+  await withCheckout(source, patch, async (repo) => {
+    first = repo;
+    await writeFile(join(repo, "build.log"), "temporary");
+  });
+  await withCheckout(source, patch, async (repo) => {
+    expect(repo).toBe(first);
+    expect(existsSync(join(repo, "build.log"))).toBe(false);
+    expect(await readFile(join(repo, "target.txt"), "utf8")).toBe(
+      "candidate\n",
+    );
+  });
+  await writeFile(join(first, "target.txt"), "late edit\n");
+  await expect(
+    withCheckout(source, patch, async () => {
+      throw new Error("Reviewer saw unverified edits");
+    }),
+  ).rejects.toThrow("Working files differ");
+});
+
 test("ignored judge build outputs cannot reach the next round", async () => {
   const source = await fixture();
   await writeFile(join(source.repository, ".gitignore"), "*.log\n");
@@ -333,7 +405,58 @@ test("judge can inspect independent pinned trees without writing the index", asy
       expect(await readFile(entry.patch_path, "utf8")).toBe(patch);
       expect(entry.tree).toBe(git(entry.path, "write-tree"));
       expect(entry.inspection_command).not.toContain(entry.tree);
-      const lock = join(entry.path, ".git", "index.lock");
+      const lock = join(
+        git(entry.path, "rev-parse", "--absolute-git-dir"),
+        "index.lock",
+      );
+      await writeFile(lock, "");
+      const output = git(
+        directory,
+        ...entry.inspection_command.split(" ").slice(1),
+      );
+      await unlink(lock);
+      expect(output.split(/\r?\n/u)).toContain(
+        `MULTI_PASS_PATCH_TREE ${id} ${entry.tree}`,
+      );
+      expect(output).toContain("target.txt");
+    }
+  });
+  expect(await readdir(source.root)).toEqual([]);
+});
+
+test("sequential judge can inspect independent pinned trees without writing the index", async () => {
+  const source = await fixture();
+  source.sequential = true;
+  const [first, second] = await Promise.all([
+    proposal(source, "first"),
+    proposal(source, "second"),
+  ]);
+  const patches = { abcd: first, "1000": second, cafe: first };
+  await withJudge(source, patches, async (directory, entries) => {
+    const repo = join(directory, "repo");
+    expect(git(repo, "status", "--porcelain")).toBe("");
+    expect(await readFile(join(repo, "target.txt"), "utf8")).toBe(
+      "old\n\nanchor\n",
+    );
+    expect(entries["cafe"]!.patch_path).not.toBe(entries["abcd"]!.patch_path);
+    expect(entries["cafe"]!.tree).toBe(entries["abcd"]!.tree);
+    expect(entries["1000"]!.tree).not.toBe(entries["abcd"]!.tree);
+    expect(git(join(directory, "repo"), "rev-parse", "HEAD")).toBe(
+      source.commit,
+    );
+    for (const [id, patch] of Object.entries(patches)) {
+      const entry = entries[id]!;
+      expect(await readFile(entry.patch_path, "utf8")).toBe(patch);
+      expect(entry.tree).toBe(git(repo, "rev-parse", entry.commit + "^{tree}"));
+      expect(git(repo, "rev-parse", entry.commit + "^")).toBe(source.commit);
+      expect(git(repo, "show", entry.commit + ":target.txt")).toBe(
+        (id === "1000" ? "second" : "first") + "\n\nanchor",
+      );
+      expect(entry.inspection_command).not.toContain(entry.tree);
+      const lock = join(
+        git(repo, "rev-parse", "--absolute-git-dir"),
+        "index.lock",
+      );
       await writeFile(lock, "");
       const output = git(
         directory,
@@ -442,6 +565,29 @@ test("reconstructed candidates preserve submodule checks and separate copies of 
       ).toBe("dependency\n");
     }),
   ).rejects.toThrow("Submodule contents changed");
+});
+
+test("identical candidates have independent diff files on the same submodule baseline", async () => {
+  const source = await fixture("sha256", true);
+  source.sequential = true;
+  const dependency = join(source.repository, "dependency");
+  await mkdir(dependency);
+  await writeFile(join(dependency, "source.txt"), "dependency\n");
+  const patch = await proposal(source);
+  await withCheckout(source, patch, async (repo) => {
+    expect(await readFile(join(repo, "dependency", "source.txt"), "utf8")).toBe(
+      "dependency\n",
+    );
+  });
+  await expect(
+    withJudge(source, { abcd: patch, "1000": patch }, async (_, entries) => {
+      const a = entries["abcd"]!;
+      const b = entries["1000"]!;
+      expect(a.tree).toBe(b.tree);
+      await writeFile(a.patch_path, "changed");
+      expect(await readFile(b.patch_path, "utf8")).toBe(patch);
+    }),
+  ).rejects.toThrow("Candidate patch file changed");
 });
 
 test("do not copy a linked submodule from another directory", async () => {

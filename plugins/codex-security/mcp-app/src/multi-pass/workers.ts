@@ -63,7 +63,7 @@ export function createBackend(
   finding: string,
   run: RunPatchTurn,
 ): Backend {
-  // A slot owns a single checkout for this invocation, including refinements.
+  // This cache lives for one finding, including refinements.
   const workspace = { ...source, cache: {} };
   const { dispatch } = source;
   const input = { finding, base_commit: source.commit };
@@ -225,10 +225,11 @@ export function createBackend(
           if (hasReports) inspections.set("base", baseline);
           const context = {
             repository_root: join(directory, "repo"),
-            ...(!hasReports && {
-              baseline_instructions:
-                "The root is a candidate checkout. Inspect the common base with git show HEAD:<path> or compare a candidate to HEAD.",
-            }),
+            ...(!source.sequential &&
+              !hasReports && {
+                baseline_instructions:
+                  "The root is a candidate checkout. Inspect the common base with git show HEAD:<path> or compare a candidate to HEAD.",
+              }),
             already_fixed_reports: alreadyFixed,
             shared_history: await writeHistory(
               directory,
@@ -242,7 +243,9 @@ export function createBackend(
                 return [
                   patch_id,
                   {
-                    repository_root: entry.path,
+                    ...(source.sequential
+                      ? { commit: entry.commit }
+                      : { repository_root: entry.path }),
                     patch_path: entry.patch_path,
                     pr_description: output.pr_desc_md,
                     solver_report: report,

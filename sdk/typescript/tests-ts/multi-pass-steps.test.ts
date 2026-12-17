@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join, sep } from "node:path";
 import { flow } from "../src/multi-pass/prompts.js";
@@ -143,6 +143,15 @@ test("resume a correction and a reassessment without trusting changed workspaces
     const { dev, ino } = await stat(directory, { bigint: true });
     return { dev, ino };
   }
+  function checkReviewGit(repo: string, workspace: string) {
+    // The role can only mount its workspace. Keep the private index outside
+    // the old solver's repo and bind it to the current path after each move.
+    const root = realpathSync(repo);
+    const metadata = realpathSync(git(repo, "rev-parse", "--absolute-git-dir"));
+    expect(metadata).toStartWith(realpathSync(workspace) + sep);
+    expect(metadata).not.toStartWith(root + sep);
+    expect(realpathSync(git(repo, "rev-parse", "--show-toplevel"))).toBe(root);
+  }
   const { cli, next, submit, dispatch, respond, judge } = await fixture({
     maxRounds: 2,
   });
@@ -168,6 +177,7 @@ test("resume a correction and a reassessment without trusting changed workspaces
     expect(await identity(request.directory)).toEqual(original);
   }
   const [review] = requests;
+  checkReviewGit(review.directory, review.workspace);
   const answer = await respond(review);
   const path = join(review.directory, "value");
   const bytes = await readFile(path);
@@ -181,6 +191,7 @@ test("resume a correction and a reassessment without trusting changed workspaces
   const id = Object.keys(context.candidates)[0]!;
   const repo = context.candidates[id].repository_root;
   expect(repo).toStartWith(first.workspace + sep);
+  checkReviewGit(repo, first.workspace);
   expect(await identity(repo)).toEqual(original);
   const response = await respond(first, 8);
   await submit(first, response);
