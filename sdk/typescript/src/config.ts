@@ -427,6 +427,10 @@ export function selectedScanProfile(
 
 // Match native Codex's whitespace handling for the flags we read before
 // launch. Literal keys inside provider definitions and other tables stay intact.
+function scanFlagName(key: string): string {
+  return key.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+}
+
 function normalizeScanFlags(
   table: JsonObject,
   names: readonly string[],
@@ -434,13 +438,35 @@ function normalizeScanFlags(
 ): number {
   let count = 0;
   for (const [key, value] of Object.entries(table)) {
-    const name = key.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+    const name = scanFlagName(key);
     if (!names.includes(name)) continue;
     if (key !== name || table !== target) delete table[key];
     target[name] = value;
     count++;
   }
   return count;
+}
+
+/** @internal The recipe owns the effective policy. Older private snapshots
+ * can repeat it under a whitespace-padded key or retain an explicit clear. */
+export function removeReplayApprovalPolicy(
+  overrides: JsonObject,
+  recipe: JsonObject,
+): void {
+  const key = "approval_policy";
+  if (!Object.hasOwn(recipe, key)) return;
+  const saved: JsonObject = {};
+  const count = normalizeScanFlags(overrides, [key], saved);
+  const policy = saved[key];
+  if (
+    count > 1 ||
+    (policy != null &&
+      (!scanPolicy.safeParse(policy).success ||
+        scanApprovalPolicy(saved) !== recipe[key]))
+  )
+    throw new ConfigurationError(
+      "Conflicting approval_policy settings in the saved scan. Start a new scan with an explicit policy.",
+    );
 }
 
 // TOML emits literal scalar flags before nested tables. Fold these per layer
@@ -481,9 +507,7 @@ function normalizeProviderTables(layer: JsonObject): void {
   const nested = [layer["model_providers"]];
   const providerTables: JsonObject[] = [];
   for (const [key, value] of Object.entries(layer)) {
-    const [table, id, ...fields] = key
-      .replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "")
-      .split(".");
+    const [table, id, ...fields] = scanFlagName(key).split(".");
     if (table !== "model_providers" || key === table) continue;
     if (id === undefined) {
       if (!isObject(value)) nested.length = 0;
@@ -902,7 +926,12 @@ export function nativeOverrideLayer(
   const layer = structuredClone(source);
   function normalize(table: JsonObject, override?: JsonValue) {
     normalizeProviderTables(table);
-    if (isObject(override) && "approval_policy" in override)
+    if (
+      isObject(override) &&
+      Object.keys(override).some(
+        (key) => scanFlagName(key) === "approval_policy",
+      )
+    )
       normalizeScanFlags(table, ["approval_policy"], {});
   }
   normalize(layer, higher);

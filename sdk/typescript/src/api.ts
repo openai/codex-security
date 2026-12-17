@@ -103,6 +103,7 @@ import {
   isExternalModelProvider,
   validateScanCyberAccessProgram,
   mergedCodexConfig,
+  removeReplayApprovalPolicy,
   resolveCodexProfile,
   resolveCommandAuthConfig,
   MODEL_FILE_SETTINGS,
@@ -2777,6 +2778,7 @@ export class CodexSecurity {
         // from the readable recipe in the existing private replay snapshot.
         delete recipeConfig["model_providers"];
         replayOverrides = privateReplayOverrides(overrides, recipeConfig);
+        removeReplayApprovalPolicy(replayOverrides, recipeConfig);
         resolveNestedConfigPaths(replayOverrides, scanDir);
       } else {
         // The readable recipe can contain a provider's defaults in place of its overrides.

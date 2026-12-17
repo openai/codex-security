@@ -439,6 +439,28 @@ test.each([
   },
 );
 
+test("CLI profile tables replace lower approval policies and reject their own duplicates", async () => {
+  const input = await fixture({
+    codex: {
+      profile: "review",
+      profiles: { review: { approval_policy: "nevre" } },
+    },
+  });
+  await dryRun(input, [
+    "--codex",
+    'profiles.review={" approval_policy "="never"}',
+  ]);
+  await dryRun(
+    input,
+    [
+      "--codex",
+      'profiles.review={" approval_policy "="never",approval_policy="on-request"}',
+    ],
+    undefined,
+    "Duplicate approval_policy",
+  );
+});
+
 test("info warns on stderr when scans override a selected approval policy", async () => {
   const profile = "review\u009b2J";
   const granular = {

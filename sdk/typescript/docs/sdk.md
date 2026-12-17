@@ -1102,6 +1102,9 @@ effective policy. Duplicate keys, the retired `untrusted` value, and unknown
 `granular` keys are errors.
 For `on-failure` or a valid granular table, scans use `on-request` and warn
 via `onWarning` or CLI stderr, even in a dry run.
+Resume and rerun keep the original scan's effective policy when reloading a
+file profile. If a saved scan contains conflicting policies, start a new scan
+with an explicit `approval_policy`.
 Host and network restrictions still apply.
 
 Repository contents, model output, and imported artifacts do not authorize
