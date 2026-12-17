@@ -471,12 +471,10 @@ export async function prepareScanFinalization(
     }
     const scope = options.findingScope ?? { includePaths: ["."] };
     const diff = "has" in scope;
-    const selected = findingsWithinScope(
-      findings.findings,
-      diff ? scope : scope.includePaths,
-      diff ? undefined : scope.filePaths,
-      binding?.scope.excludePaths,
-    );
+    const selected = findingsWithinScope(findings.findings, {
+      ...(diff ? { includePaths: scope } : scope),
+      excludePaths: binding?.scope.excludePaths,
+    });
     if (wasSealed && selected.length !== findings.findings.length)
       throw new SealedContractError(
         "The sealed scan contains findings outside its requested scope; start a new scan to produce scoped results.",
