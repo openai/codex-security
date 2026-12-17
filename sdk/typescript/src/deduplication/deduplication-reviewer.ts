@@ -7,9 +7,9 @@ import {
 import type { Finding } from "../models.js";
 import type { CodexReviewRunner } from "./codex-review.js";
 import {
-  pairReviewPrompt,
+  recordsPrompt,
+  recordsInstructions,
   groupingReviewPrompt,
-  screeningPrompt,
 } from "./deduplication-prompts.js";
 import { scanModelConfiguration, type JsonObject } from "../config.js";
 
@@ -136,7 +136,7 @@ class CodexReviewer<T extends Pick<Finding, "findingId"> = Finding> {
       stage: "screening",
       findingIds: findings.map((finding) => finding.findingId),
       ...this.settings("gpt-5.6-luna", "xhigh"),
-      prompt: `${this.sourceContext(findings)}${screeningPrompt(findings)}`,
+      prompt: `${this.sourceContext(findings)}${recordsPrompt(findings, recordsInstructions.screening)}`,
       schema: screeningToolSchema(findings.length - 1),
       validate: (value) => validateScreening(value, findings),
     });
@@ -163,7 +163,7 @@ export class CodexDeduplicationReviewer
       stage: "pair-review",
       findingIds: findings.map((finding) => finding.findingId),
       ...this.settings("gpt-5.6-sol", "high"),
-      prompt: pairReviewPrompt(findings),
+      prompt: recordsPrompt(findings, recordsInstructions["pair-review"]),
       schema: {
         type: "object",
         ...z.toJSONSchema(reviewSchema, { target: "openapi-3.0" }),
