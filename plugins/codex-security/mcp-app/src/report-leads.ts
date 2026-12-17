@@ -10,7 +10,11 @@ import {
 import { blockText, cell } from "./report-format";
 
 export function* leadReviewRows(scan: ScanManifest["scan"]) {
-  const review = asRecord(asRecord(scan.extensions)?.leadReview);
+  const extensions = asRecord(scan.extensions);
+  const chain = asRecord(extensions?.dependencyChainReview);
+  if (scan.status === "completed" && typeof chain?.disposition === "string")
+    yield `| Dependency chain review | ${cell(chain.disposition.replaceAll("_", " "))} — ${cell(chain.reason)} |`;
+  const review = asRecord(extensions?.leadReview);
   if (!review) return;
   yield `| Lead review | ${cell(review.status)} |`;
   if (review.reason) yield `| Review details | ${cell(review.reason)} |`;

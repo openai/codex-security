@@ -632,13 +632,27 @@ test("native Standard reviews use the saved checkout, honor exclusions, and reus
     packages: { "node_modules/missing": { version: "1.0.0" } },
   });
   const request = mock(async () =>
-    osvArchive({
-      id: "GHSA-example",
-      affected: ["codec", "other", "missing"].map((name) => ({
-        package: { ecosystem: "npm", name },
-        versions: ["1.0.0"],
-      })),
-    }),
+    osvArchive(
+      {
+        id: "GHSA-example",
+        affected: ["codec", "other", "missing"].map((name) => ({
+          package: { ecosystem: "npm", name },
+          versions: ["1.0.0"],
+        })),
+      },
+      {
+        id: "GHSA-stream",
+        aliases: ["CVE-2099-12001"],
+        summary: "Buffer overrun in stream decoder",
+        details: "Only affects streams decoded with allowPartial enabled.",
+        affected: [
+          {
+            package: { ecosystem: "npm", name: "codec" },
+            versions: ["1.0.0"],
+          },
+        ],
+      },
+    ),
   );
   const signal = new AbortController().signal;
   for (const patch of [
@@ -655,13 +669,30 @@ test("native Standard reviews use the saved checkout, honor exclusions, and reus
   await prepareDependencyReview(scan, signal, request);
   expect(request).toHaveBeenCalledTimes(1);
   const dir = join(output.path, "dependency-review");
-  expect(await readJson(join(dir, "index.json"))).toMatchObject({
+  const saved = await readJson<{ index: { file: string; catalog: string }[] }>(
+    join(dir, "index.json"),
+  );
+  expect(saved).toMatchObject({
     versions: 2,
     matched: 2,
     missing: [expect.objectContaining({ name: "missing" })],
-    index: [{ key: "npm:codec", file: "1.jsonl", records: 1 }],
+    index: [{ key: "npm:codec", records: 2 }],
   });
-  const row = JSON.parse(await readFile(join(dir, "1.jsonl"), "utf8"));
+  const rows = async (file: string) =>
+    (await readFile(join(dir, file), "utf8"))
+      .trimEnd()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+  const { file, catalog } = saved.index[0]!;
+  const match = (await rows(catalog)).find((entry) =>
+    entry.summary?.includes("stream decoder"),
+  );
+  expect(match.aliases).toContain("CVE-2099-12001");
+  const row = (await rows(file))[match.line - 1];
+  expect(row.record).toMatchObject({
+    id: match.id,
+    details: expect.stringContaining("allowPartial"),
+  });
   expect(row.entries[0].pins[0].locations).toEqual([
     "node_modules/codec/package.json",
   ]);

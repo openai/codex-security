@@ -40,6 +40,8 @@ export async function prepareDependencyReview(
   }
   const save = (name: string, body: string) =>
     writeFile(join(directory, name), body, { flag: "wx", mode: 0o600 });
+  const saveJsonl = (name: string, rows: object[]) =>
+    save(name, rows.map((row) => JSON.stringify(row) + "\n").join(""));
   const warnings: string[] = [];
   let summary;
   try {
@@ -55,26 +57,36 @@ export async function prepareDependencyReview(
       request,
     );
     const missing = matches.filter((pin) => !pin.locations.length);
-    const records = new Map<string, string[]>();
-    for (const { key, entries, record } of advisories) {
-      const installed = entries
-        .map((entry) => ({
-          ...entry,
-          pins: entry.pins.filter((pin) => pin.locations.length),
-        }))
-        .filter((entry) => entry.pins.length);
-      if (!installed.length) continue;
-      const rows = records.get(key) ?? [];
-      rows.push(JSON.stringify({ record, entries: installed }));
-      records.set(key, rows);
-    }
-    const index: { key: string; file: string; records: number }[] = [];
-    for (const [key, rows] of records) {
+    const byPackage = Map.groupBy(advisories, (row) => row.key);
+    const index = [];
+    for (const [key, packageAdvisories] of byPackage) {
       signal.throwIfAborted();
+      const rows = packageAdvisories.flatMap(({ entries, record }) => {
+        const installed = entries
+          .map((entry) => ({
+            ...entry,
+            pins: entry.pins.filter((pin) => pin.locations.length),
+          }))
+          .filter((entry) => entry.pins.length);
+        return installed.length ? [{ record, entries: installed }] : [];
+      });
+      if (!rows.length) continue;
       // Never use external identifiers as paths.
-      const file = String(index.length + 1) + ".jsonl";
-      await save(file, rows.join("\n") + "\n");
-      index.push({ key, file, records: rows.length });
+      const ordinal: number = index.length + 1;
+      const file = `${ordinal}.jsonl`;
+      const catalog = `${ordinal}.catalog.jsonl`;
+      const previews = rows.map(
+        ({ record: { id, aliases, summary }, entries }, i) => ({
+          line: i + 1,
+          id,
+          aliases,
+          summary,
+          symbols: [...new Set(entries.flatMap((entry) => entry.symbols))],
+        }),
+      );
+      await saveJsonl(file, rows);
+      await saveJsonl(catalog, previews);
+      index.push({ key, file, catalog, records: rows.length });
     }
     summary = {
       versions: packages.length,

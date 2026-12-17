@@ -27,6 +27,36 @@ const { completionCommand } = (await importPluginSource(
 )) as typeof import("../src/workbench/scan-completion");
 const linux = { skip: process.platform !== "linux" };
 
+test("resuming a dependency scan requires a chain verdict before sealing and preserves it on retry", async (t) => {
+  const { registerDraft, openDatabase, state } =
+    await createWorkbenchFixture(t);
+  const { manifest, scanDir, scanId } =
+    await registerDraft("dependency-review");
+  const db = openDatabase();
+  db.prepare("UPDATE scans SET include_dependencies=1 WHERE id=?").run(scanId);
+  const finish = () =>
+    completionCommand(db, state, "complete-scan", { scanId });
+  await assert.rejects(finish(), /dependency-chain-review/);
+
+  const draft = await readJson(manifest);
+  const notes = "No installed package version matched an advisory.";
+  draft.scan.reviewState.surfaces.push({
+    id: "dependency-chain-review",
+    label: "Dependency chaining",
+    disposition: "not_applicable",
+    notes,
+    receiptRefs: [],
+  });
+  await writeJson(manifest, draft);
+  await finish();
+  const sealed = await readFile(manifest);
+  const reportPath = join(scanDir, "report.md");
+  await unlink(reportPath);
+  await finish();
+  assert.deepEqual(await readFile(manifest), sealed);
+  assert.ok((await readFile(reportPath, "utf8")).includes(notes));
+});
+
 for (const [replacement, name] of [
   [
     "directory",
