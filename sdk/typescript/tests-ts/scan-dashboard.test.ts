@@ -139,6 +139,22 @@ function fits(frame: string, columns: number, rows: number) {
   ).toBeLessThanOrEqual(columns);
 }
 
+test("a view change during refresh preserves the frame's usage readings", () => {
+  let onTick: (() => void) | undefined;
+  const clock = fakeClock(() => {
+    const callback = onTick;
+    onTick = undefined;
+    callback?.();
+    return STARTED_AT;
+  });
+  using t = terminal({ clock }, 72, 5);
+  t.send("d");
+  expect(t.frame()).toContain("waiting for usage");
+  onTick = () => t.send("d");
+  t.dashboard.setStage("Reviewing");
+  expect(t.frame()).toContain("waiting for usage");
+});
+
 test("partial and unavailable usage supersede complete totals", () => {
   using t = terminal({
     showCost: true,

@@ -709,7 +709,8 @@ export class ScanDashboard {
     const { footer, details } = this.#usageLayout();
     const maximum = Math.max(
       0,
-      this.#activityLines(this.#width(), details).length -
+      this.#activityLines(this.#width()).length +
+        details.length -
         this.#activityRows(footer.length),
     );
     this.#scrollOffset = Math.max(
@@ -755,7 +756,9 @@ export class ScanDashboard {
     const activityRows = Math.max(1, availableRows);
     const divider = `  ${"─".repeat(Math.max(0, width - 4))}`;
     const time = formatElapsed(this.#elapsed(this.#finishedAt));
-    const history = this.#activityLines(width, details);
+    const { groups, length } = this.#activityLines(width);
+    groups.push(details);
+    const history = historyRows(groups, length + details.length);
     const maximumOffset = Math.max(0, history.length - activityRows);
     this.#scrollOffset = Math.min(this.#scrollOffset, maximumOffset);
     const first = maximumOffset - this.#scrollOffset;
@@ -1151,7 +1154,7 @@ export class ScanDashboard {
     );
   }
 
-  #activityLines(width: number, readings: DashboardActivityLine[] = []) {
+  #activityLines(width: number) {
     if (this.#view !== "details")
       return this.#summaryLines(width, this.#activities);
     let cache = this.#detailsCache;
@@ -1231,10 +1234,7 @@ export class ScanDashboard {
           });
       }
     }
-    return historyRows(
-      [cache.lines, readings],
-      cache.lines.length + readings.length,
-    );
+    return { groups: [cache.lines], length: cache.lines.length };
   }
 
   #summaryLines(width: number, activities: readonly TimedScanActivity[]) {
@@ -1302,7 +1302,7 @@ export class ScanDashboard {
       groups.push(lines);
       length += lines.length;
     }
-    return historyRows(groups, length);
+    return { groups, length };
   }
 }
 
