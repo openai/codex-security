@@ -11,16 +11,21 @@ import { afterEach, test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import {
   DIRECT_DEEP_SCAN_CONTROL_USAGE,
+  type DeepScanDiagnostic,
   type DirectDeepScanOptions,
   runDeepScan,
 } from "../src/deep-scan.js";
 import { ScanCostTracker } from "../src/cost.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { writeSession } from "./support/usage-rollout.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures();
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
+const workerStarted = {
+  event: "worker_started",
+  retry: true,
+  resumed: false,
+};
 
 async function fixture() {
   const root = await temporaryDirectory();
@@ -67,7 +72,7 @@ writeFileSync(process.env.SYNTHETIC_RECEIPT, JSON.stringify({
     : readFileSync(join(process.env.CODEX_SECURITY_PLUGIN_ROOT, 'skills', 'security-scan', 'SKILL.md'), 'utf8'),
 }));
 if (request.diagnosticsVersion === 1 && process.env.SYNTHETIC_OLD_ENGINE !== '1') {
-  process.send({ event: 'discovery_worker_replaced', scanId: request.scanId, reason: 'tool error' });
+  process.send(${JSON.stringify(workerStarted)});
 }
 if (process.env.SYNTHETIC_FAIL === '1') {
   process.stderr.write('first detail\\nlast detail');
@@ -198,13 +203,13 @@ test("isolates direct engine credentials and runtime snapshots across concurrent
 
 test("a failing diagnostic sink cannot obscure coordinator completion or child errors", async () => {
   const { env, run } = await fixture();
-  const observed: string[] = [];
+  const observed: DeepScanDiagnostic[] = [];
   const collect = (flags: Record<string, string>) =>
     Array.fromAsync(
       run({
         codexOptions: { env: { ...env, ...flags } },
         async onDiagnostic(fields) {
-          observed.push(String(fields["event"]));
+          observed.push(fields);
           throw Error("unavailable sink");
         },
       }),
@@ -218,10 +223,7 @@ test("a failing diagnostic sink cannot obscure coordinator completion or child e
   await assert.rejects(collect({ SYNTHETIC_FAIL: "1" }), {
     message: "first detail\nlast detail",
   });
-  assert.deepEqual(observed, [
-    "discovery_worker_replaced",
-    "discovery_worker_replaced",
-  ]);
+  assert.deepEqual(observed, [workerStarted, workerStarted]);
 });
 
 test("direct completion retains the discovery worker and reducer usage", async () => {

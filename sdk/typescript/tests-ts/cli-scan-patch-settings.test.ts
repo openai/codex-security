@@ -530,6 +530,16 @@ test("a profile-only external provider retains its defaults with partial overrid
   });
 });
 
+test("inline patches keep preset command auth without adding an API key", async () => {
+  const child = await patchSettings(
+    { "model_providers.fireworks.auth.command": "synthetic-helper" },
+    { flags: ["--provider", "fireworks"] },
+  );
+  const provider = child.config.model_providers.fireworks;
+  expect(provider.auth.command).toBe("synthetic-helper");
+  expect(provider.env_key).toBeNull();
+});
+
 test.each([false, true])(
   "routes the xAI patch child through its adapter (standalone %s)",
   async (standalone) => {
