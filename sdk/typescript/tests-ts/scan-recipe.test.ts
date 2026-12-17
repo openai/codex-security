@@ -636,8 +636,8 @@ async function bannerFixture(repository: string, withSarif: boolean) {
   const ordinary = await exampleLeadFinding();
   const evidence = ordinary.codeEvidence[0]!;
   const caller = { path: "upload.py", startLine: 4 };
-  const callSite = "    codec.extract(name, body)";
-  const write = '    Path("uploads", name).write_text(body)';
+  const callSite = "    codec.extract(entry)";
+  const write = '    Path("uploads", entry.name).write_bytes(entry.data)';
   const renderer = {
     path: "src/example.ts",
     startLine: 3,
@@ -648,9 +648,11 @@ async function bannerFixture(repository: string, withSarif: boolean) {
   };
   initGitFixture(repository, {
     ...codecFiles,
-    [evidence.path]: "\n".repeat(40) + evidence.code + "\n".repeat(4),
-    [caller.path]: `import codec\n\ndef upload(name, body):\n${callSite}`,
-    [codecSource]: `from pathlib import Path\n\ndef extract(name, body):\n${write}`,
+    [evidence.path]:
+      "\n".repeat(39) +
+      `def extract(root, entry):\n    ${evidence.code}\n    destination.write_bytes(entry.data)\n\n\n`,
+    [caller.path]: `import codec\n\ndef import_archive_entry(entry):\n${callSite}`,
+    [codecSource]: `from pathlib import Path\n\ndef extract(entry):\n${write}`,
     [renderer.path]: `import { readFileSync } from "node:fs";\nexport function render() {\n${renderer.code}\n}`,
     "uploads/.keep": "",
     "banner.js": '"Welcome"',
@@ -704,7 +706,7 @@ async function scanBanner({
   chain?: (
     submit: (...findings: object[]) => Promise<boolean>,
     fixture: Awaited<ReturnType<typeof bannerFixture>>,
-  ) => Promise<unknown>;
+  ) => Promise<boolean | void>;
   maxCostUsd?: number;
 } = {}) {
   const { root, repository, home, scanDir, environment } = await directories();
@@ -713,6 +715,7 @@ async function scanBanner({
   if (withSarif) await writeFile(file, mixedSarif().document);
   const fixture = await bannerFixture(repository, withSarif);
   const { ordinary, overwrite } = fixture;
+
   async function finishStandard(scanId: string) {
     const draftPath = join(scanDir, "drafts", scanId + ".json");
     const standard = { ...ordinary, provenance: { source: "local_plugin" } };
@@ -742,7 +745,6 @@ async function scanBanner({
       const call = toolServer(configOverrides!);
       const index = env!["CODEX_SECURITY_LEAD_INDEX"];
       const work = env!["CODEX_SECURITY_SCAN_DIR"]!;
-      const scanId = env!["CODEX_SECURITY_SCAN_ID"]!;
 
       async function finish(
         id: string,
@@ -770,7 +772,7 @@ async function scanBanner({
         return codexWithStream(async (prompt: string) => {
           expect(index).toBeUndefined();
           expect(prompt).toContain(deadline);
-          await finishStandard(scanId);
+          await finishStandard(env!["CODEX_SECURITY_SCAN_ID"]!);
           if (expireBefore === "dependency") clock = expiry;
           return finish("standard");
         });
@@ -833,11 +835,17 @@ async function scanBanner({
       title: overwrite.finding.title,
       provenance: { lead: { ruleId: cve } },
     });
-  return { fixture, result, turns, findings, review };
+  return {
+    turns,
+    findings,
+    review,
+    cost: result.cost,
+    chain: fixture.execution,
+  };
 }
 
 test("a one-worker scan charges for chain review and its duplicate check", async () => {
-  const { result, turns, findings, review, fixture } = await scanBanner({
+  const { cost, turns, findings, review, chain } = await scanBanner({
     maxCostUsd: 1,
     async chain(submit, { overwrite, execution }) {
       await expect(submit(overwrite)).rejects.toThrow("two distinct results");
@@ -851,7 +859,7 @@ test("a one-worker scan charges for chain review and its duplicate check", async
       await submit(execution);
     },
   });
-  const { finding, ...citation } = fixture.execution;
+  const { finding, ...citation } = chain;
   expect(review).toMatchObject({ status: "completed" });
   expect(findings).toHaveLength(3);
   expect(findings[2]).toMatchObject({
@@ -859,33 +867,26 @@ test("a one-worker scan charges for chain review and its duplicate check", async
     provenance: { lead: citation },
   });
   expect(turns).toEqual(["dependency", "chain", "comparison"]);
-  expect(result.cost).toMatchObject({ inputTokens: 50, outputTokens: 15 });
+  expect(cost).toMatchObject({ inputTokens: 50, outputTokens: 15 });
 });
 
+const dependency = ["dependency"];
+const both = [...dependency, "chain"];
+const disconnected = { chain: rejecting("Disconnected") };
 test.each([
+  ["one lead and a Standard finding", { withSarif: false }, dependency, null],
+  ["negative chain review", {}, both, null],
+  ["interrupted chain review", disconnected, both, "Disconnected"],
   [
-    "Standard findings are context only",
-    { withSarif: false },
-    ["dependency"],
-    null,
-  ],
-  ["an empty submission finishes review", {}, ["dependency", "chain"], null],
-  [
-    "a disconnected reviewer leaves the report incomplete",
-    { chain: rejecting("Disconnected") },
-    ["dependency", "chain"],
-    "Disconnected",
-  ],
-  [
-    "expiry prevents inventory resumption",
+    "expired before first review",
     { expireBefore: "dependency" },
     [],
     "expired",
   ],
   [
-    "expiry prevents a new chain thread",
+    "expired before chain review",
     { expireBefore: "chain" },
-    ["dependency"],
+    dependency,
     "expired",
   ],
 ] as const)("%s", async (_, options, expectedTurns, error) => {
@@ -931,7 +932,8 @@ test("mixed leads share an inventory and review session separate from Standard, 
       requests.push(url);
       expect(init.body).toBeUndefined();
       if (url === osvURL) {
-        clock += 120_000;
+        // Leave time to resume after the failed lookups below.
+        clock += 60_000;
         if (osvUnavailable) return new Response(null, { status: 403 });
         return osvArchive(codecAdvisory);
       }
