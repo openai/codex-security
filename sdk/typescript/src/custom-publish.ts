@@ -1,3 +1,4 @@
+import type { PublicationDelivery } from "./publication.js";
 import { loadContractWithScanDirectory } from "./contract.js";
 import { CodexSecurityError } from "./errors.js";
 import { FindingsClient, type FindingsRequest } from "./findings-client.js";
@@ -97,7 +98,9 @@ async function publishScanToCustomAttempt(
   }
   const repositoryId = manifest.scan.target.targetId;
   let invoked = false;
-  const publish = async (): Promise<CustomPublicationResult> => {
+  const publish = async (): Promise<
+    CustomPublicationResult & PublicationDelivery
+  > => {
     invoked = true;
     const client = options.dryRun
       ? null
@@ -124,14 +127,21 @@ async function publishScanToCustomAttempt(
     telemetry.outcome = options.dryRun ? "preview" : "completed";
     telemetry.counts.acknowledged = options.dryRun ? 0 : findingIds.length;
     telemetry.counts.failed = 0;
-    return {
+    const result = {
       scanId: manifest.scan.id,
       repositoryId,
       findingIds,
       findingCount: findingIds.length,
-      ...(options.dryRun ? { dryRun: true, findings: findings.findings } : {}),
-      telemetry: telemetry.snapshot(),
     };
+    const summary = telemetry.snapshot();
+    return options.dryRun
+      ? {
+          ...result,
+          dryRun: true,
+          findings: findings.findings,
+          telemetry: summary,
+        }
+      : { ...result, telemetry: summary };
   };
   if (options.workflowId === undefined || options.dryRun)
     return await publish();

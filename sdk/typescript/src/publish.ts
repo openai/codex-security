@@ -913,9 +913,16 @@ async function publishLinearApiIssues(
   }
 }
 
+type IssueCompletion =
+  | { issueIdentifier: string; error?: never }
+  | { error: string; issueIdentifier?: never };
+
 function reportPublicationProgress(
   observer: PublishScanOptions["onProgress"],
-  event: PublishScanProgress,
+  event:
+    | Exclude<PublishScanProgress, { type: "issue_completed" }>
+    | (Extract<PublishScanProgress, { type: "issue_completed" }> &
+        IssueCompletion),
 ): void {
   if (observer === undefined) return;
   notify(() => observer(event));
