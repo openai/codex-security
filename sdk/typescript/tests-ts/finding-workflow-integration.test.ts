@@ -1,3 +1,4 @@
+import { hash } from "node:crypto";
 import { writePublicationFindings } from "./support/sealed-scan.js";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
@@ -695,15 +696,7 @@ test("the Node workbench stores and resumes typed screening and pair decisions o
     input,
   ) => {
     const payload = input ? JSON.parse(input) : {};
-    const review =
-      payload.action === "get-review" || payload.action === "save-review";
-    const result = await runWorkbench(
-      review
-        ? { ...options, python: join(repository, "unavailable-python") }
-        : options,
-      review ? ["finding-workflow-review"] : args,
-      input,
-    );
+    const result = await runWorkbench(options, args, input);
     if (payload.action === "save-review") checkpoints.push(payload);
     return result;
   };
@@ -827,3 +820,46 @@ test("source snapshots include revisions and ignored content without following d
     expect(await workflow.sourceSnapshot(repository)).toEqual(before);
   }
 });
+
+test("plain source snapshots ignore nested Git metadata and still track nested files", async () => {
+  const { environment, repository } = await fixture();
+  const nested = join(repository, "nested");
+  initGitFixture(nested, { "README.md": "initial\n" });
+  const workflow = new FindingWorkflow("nested-source", environment);
+  const snapshot = () =>
+    workflow.sourceSnapshot(repository, { gitDisabled: true });
+  const before = await snapshot();
+  expect(before["revision"]).toBe("unversioned");
+  expect(before["refsDigest"]).toBe(hash("sha256", ""));
+  await writeFile(join(nested, ".git", "runtime-cache"), "bookkeeping");
+  expect(await snapshot()).toEqual(before);
+  await writeFile(join(nested, "README.md"), "changed\n");
+  expect((await snapshot())["content"]).not.toBe(before["content"]);
+});
+
+test.skipIf(process.platform === "win32")(
+  "source snapshots bind non-UTF-8 packed refs unless Git is disabled",
+  async () => {
+    const { environment, repository } = await fixture();
+    initGitFixture(repository, { "README.md": "initial\n" });
+    const workflow = new FindingWorkflow("packed-refs", environment);
+    const initial = await workflow.sourceSnapshot(repository);
+    expect(initial["revision"]).toBe(git(repository, "rev-parse", "HEAD"));
+    const disabled = await workflow.sourceSnapshot(repository, {
+      gitDisabled: true,
+    });
+    await writeFile(
+      join(repository, ".git", "packed-refs"),
+      Buffer.from(
+        String(initial["revision"]) + " refs/heads/caf\xe9\n",
+        "latin1",
+      ),
+    );
+    const changed = await workflow.sourceSnapshot(repository);
+    expect(changed["revision"]).toBe(initial["revision"]);
+    expect(changed["refsDigest"]).not.toBe(initial["refsDigest"]);
+    expect(
+      await workflow.sourceSnapshot(repository, { gitDisabled: true }),
+    ).toEqual(disabled);
+  },
+);

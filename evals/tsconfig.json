@@ -7,9 +7,11 @@
   "include": [
     "../plugins/codex-security/mcp-app/src/assets.d.ts",
     "dependency-reachability/*.mts",
+    "encryption-pqc-audit/**/*.mts",
     "package-application-mapping/*.mts",
     "secret-discovery/*.mts",
     "standard-time-budget/*.mts",
+    "dependency-reachability/upstream/*.mts",
     "workflow-routing/*.mts",
     "triage-finding/assertions/*.mts",
     "triage-finding/scripts/*.mts",

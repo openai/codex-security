@@ -24,3 +24,9 @@ node --experimental-strip-types --test --test-concurrency=1 "tests/test_*.ts"
 ```
 
 Use the existing injected clocks for retry policy tests. Keep real timers, subprocesses, SQLite files, and isolated temporary directories in the lifecycle, locking, permissions, and stdio tests. Do not share writable fixtures between test files or rebuild the bundled plugin while another test is reading it.
+
+## SQLite snapshots
+
+On Node.js 22.x, use a UTF-8 destination path for `snapshot-sqlite`. The SQLite backup API in Node.js 24.x and 26.x also accepts raw POSIX filename bytes.
+
+When running `snapshot-sqlite <source> <destination>` on Node.js 22.13, choose a new destination path for every run. Even a closed snapshot cannot be refreshed in place. Without `sqlite.backup`, the helper uses `VACUUM INTO` and requires a fresh file so an existing write-ahead log cannot change the snapshot.

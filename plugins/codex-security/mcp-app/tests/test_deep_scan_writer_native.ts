@@ -18,7 +18,7 @@ import {
   createCoordinator,
   temporaryDirectories,
 } from "./deep_scan_coordinator_fixture.ts";
-import { pluginRoot } from "./artifact-server-fixture.ts";
+import { installedPlugin as pluginRoot } from "./support/commands.ts";
 import { importSource } from "./import-module.ts";
 import { scanId } from "./scan-draft-fixture.ts";
 import { trustedParentSandbox } from "./support/fake-codex-fixture.ts";
