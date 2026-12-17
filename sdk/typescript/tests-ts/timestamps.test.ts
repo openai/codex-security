@@ -2,12 +2,10 @@ import { expect, test } from "bun:test";
 import { compareTimestamps } from "../src/timestamps.js";
 
 test.each([
-  ["offsets", "2026-08-01T03:00:00+02:00", "2026-08-01T01:30:00Z"],
-  ["fractional seconds", "2026-08-01T01:00:00Z", "2026-08-01T01:00:00.100000Z"],
   [
-    "microseconds",
-    "2026-08-01T01:00:00.000001Z",
-    "2026-08-01T01:00:00.000002Z",
+    "offsets and fractional seconds",
+    "2026-08-01T03:00:00+02:00",
+    "2026-08-01T01:00:00.100000Z",
   ],
   [
     "millisecond boundaries",

@@ -1,9 +1,16 @@
 import type { AssertionContext } from "../types.ts";
 import {
+  fixHandoffError,
   gradeFailures,
   extractTriageResult,
   parseExpected,
+  rankError,
 } from "./output.mts";
+
+export function binaryVerdict(label: unknown) {
+  if (label === "positive") return "confirmed";
+  if (label === "negative") return "not_actionable";
+}
 
 export default (output: unknown, context: AssertionContext) => {
   const result = extractTriageResult(
@@ -15,26 +22,15 @@ export default (output: unknown, context: AssertionContext) => {
   const expectedVerdicts = parseExpected(context.vars.expected_verdicts);
   const failures = [];
 
-  const binaryLabel = String(context.vars.expected_binary_label || "");
-  if (binaryLabel === "positive" || binaryLabel === "negative") {
-    const expectedVerdict =
-      binaryLabel === "positive" ? "confirmed" : "not_actionable";
-    if (
-      expectedVerdicts.length === 1 &&
-      expectedVerdicts[0] !== expectedVerdict
-    ) {
+  const label = context.vars.expected_binary_label;
+  if (label != null && label !== "") {
+    const verdict = binaryVerdict(label);
+    if (!verdict)
+      failures.push("expected_binary_label must be positive or negative");
+    else if (expectedVerdicts.length !== 1 || expectedVerdicts[0] !== verdict)
       failures.push(
-        `${binaryLabel} scanbench label: expected_verdicts must be ${expectedVerdict}, got ${expectedVerdicts[0]}`,
+        `${label} scanbench label: expected_verdicts must be ${verdict}, got ${expectedVerdicts.join(", ")}`,
       );
-    }
-    if (
-      context.vars.expected_binary_label &&
-      context.vars.expected_binary_label !== binaryLabel
-    ) {
-      failures.push(
-        `${binaryLabel} scanbench label: expected_binary_label must be ${binaryLabel}, got ${context.vars.expected_binary_label}`,
-      );
-    }
   }
 
   if (!Array.isArray(result.findings)) {
@@ -46,10 +42,7 @@ export default (output: unknown, context: AssertionContext) => {
   }
 
   const findings = Array.isArray(result.findings) ? result.findings : [];
-  const ranksByQueue = new Map<
-    string | null | undefined,
-    { label: string; rank: number }[]
-  >();
+  const ranksByQueue = new Map<string, { label: string; rank: number }[]>();
   findings.forEach((finding, index) => {
     const label = expectedIds[index] || `index ${index}`;
 
@@ -65,26 +58,13 @@ export default (output: unknown, context: AssertionContext) => {
       }
     }
 
-    const rank = finding.exploitability_stack_rank?.rank;
-    const rankQueue = finding.exploitability_stack_rank?.rank_queue;
-    if (finding.verdict === "not_actionable") {
-      if (rank !== null || rankQueue !== null) {
-        failures.push(
-          `${label}: not_actionable finding must use null rank and rank_queue`,
-        );
-      }
-    } else if (rankQueue !== finding.verdict) {
-      failures.push(
-        `${label}: rank_queue must match verdict ${finding.verdict}`,
-      );
-    } else if (!Number.isInteger(rank) || rank! < 1) {
-      failures.push(
-        `${label}: actionable or unresolved finding must use a positive integer rank`,
-      );
-    } else {
-      const ranks = ranksByQueue.get(rankQueue) || [];
-      ranks.push({ label, rank: rank! });
-      ranksByQueue.set(rankQueue, ranks);
+    const error = rankError(finding);
+    if (error) {
+      failures.push(`${label}: ${error}`);
+    } else if (finding.verdict !== "not_actionable") {
+      const ranks = ranksByQueue.get(finding.verdict) || [];
+      ranks.push({ label, rank: finding.exploitability_stack_rank!.rank! });
+      ranksByQueue.set(finding.verdict, ranks);
     }
 
     for (const field of [
@@ -99,21 +79,8 @@ export default (output: unknown, context: AssertionContext) => {
       }
     }
 
-    const handoff = finding.fix_finding_handoff;
-    if (finding.verdict === "confirmed") {
-      if (typeof handoff !== "string" || handoff.trim().length === 0) {
-        failures.push(
-          `${label}: confirmed finding must include a non-empty fix_finding_handoff`,
-        );
-      }
-    } else if (
-      handoff !== null &&
-      !(typeof handoff === "string" && handoff.trim().length === 0)
-    ) {
-      failures.push(
-        `${label}: non-confirmed finding must not include a fix_finding_handoff`,
-      );
-    }
+    const handoff = fixHandoffError(finding);
+    if (handoff) failures.push(`${label}: ${handoff}`);
   });
 
   for (const [rankQueue, ranks] of ranksByQueue) {

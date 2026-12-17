@@ -1,17 +1,17 @@
 # triage-finding calibration dataset
 
-This directory contains OSS seed data for calibrating `$codex-security:triage-finding` beyond the synthetic fixture app used by the current eval harness.
+Use these cases to calibrate `$codex-security:triage-finding` against pinned revisions of public repositories, in addition to the synthetic app.
 
 Each case records:
 
 - the repository and pinned commit or commit pair to inspect
-- the supplied finding text shape
+- the format of the supplied finding
 - the expected triage verdict
 - evidence obligations the agent must satisfy, such as reading `SECURITY.md`,
   checking a lockfile version, or comparing vulnerable and fixed commits
 - provenance for the gold label
 
-A public advisory identifies the reported vulnerability. The expected verdict describes whether the pinned repository state is `confirmed`, `not_actionable`, or `needs_review` under the `triage-finding/v0` contract.
+A public advisory identifies the reported vulnerability. Each pair labels the vulnerable commit `positive` (`confirmed`) and the fixed commit `negative` (`not_actionable`) under the `triage-finding/v0` contract.
 
 ## Files
 
@@ -20,13 +20,13 @@ A public advisory identifies the reported vulnerability. The expected verdict de
 - [`generate-calibration-tests.mts`](../scripts/generate-calibration-tests.mts) supplies test objects directly to Promptfoo and can optionally export them as YAML.
 - [`hydrate-calibration-repos.mts`](../scripts/hydrate-calibration-repos.mts) downloads the pinned OSS checkouts under `../artifacts/calibration-repos/` for local eval runs.
 
-## Case Families
+## Case families
 
 - `oss-vuln-fix-pair`: public OSS vulnerabilities with a vulnerable commit and a fix commit. These create paired `confirmed` and `not_actionable` variants for the same advisory.
 
-## Scoring Intent
+## Scoring
 
-Use this dataset to score more than final verdict accuracy:
+Score the verdict and its supporting evidence separately:
 
 - exact verdict match
 - severe error class, especially `confirmed` misclassified as `not_actionable`

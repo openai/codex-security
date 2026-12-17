@@ -1,12 +1,12 @@
 import { environmentEntry } from "../auth.js";
-import { abortable, gitProtectionRoots } from "../targets.js";
+import { abortable } from "../targets.js";
 import type { Finding } from "../models.js";
 import type {
   FindingNeighborhood,
   FindingSearchScope,
-} from "../finding-retrieval.js";
+  FindingStoreCommands,
+} from "../finding-store.js";
 import { CodexSecurityError } from "../errors.js";
-import type { SavedToolDiscovery } from "../saved-scan-bootstrap.js";
 import { workflowDigest } from "../finding-workflow.js";
 import {
   bundledPluginRoot,
@@ -16,13 +16,14 @@ import {
 } from "../runtime.js";
 import {
   OpenAiFindingEmbedder,
-  EMBEDDING_MODEL,
-  EMBEDDING_DIMENSIONS,
+  DEFAULT_EMBEDDING,
   EMBEDDINGS_URL,
+  usesOpenAiTokens,
+  type EmbeddingEndpoint,
   type FindingEmbedder,
   type EmbeddingUsageObserver,
 } from "../server/embeddings.js";
-import { retryDelay, waitForRetry } from "./retry.js";
+import { isRetryableHttpStatus, retryDelay, waitForRetry } from "./retry.js";
 
 // Checkpoint bounded batches so a retry keeps completed work without one process per finding.
 const EMBEDDING_BATCH_SIZE = 64;
@@ -36,9 +37,53 @@ export interface FindingEmbeddingBinding {
   readonly cacheNamespace: string;
 }
 
+function customEmbeddingEndpoint(env: NodeJS.ProcessEnv, url?: string) {
+  const model = environmentEntry(
+    env,
+    "CODEX_SECURITY_EMBEDDINGS_MODEL",
+  )?.trim();
+  const size = environmentEntry(
+    env,
+    "CODEX_SECURITY_EMBEDDINGS_DIMENSIONS",
+  )?.trim();
+  if (model === undefined && size === undefined) return;
+  const dimensions = Number(size);
+  if (!model || !Number.isSafeInteger(dimensions) || dimensions <= 0)
+    throw new CodexSecurityError(
+      "Set CODEX_SECURITY_EMBEDDINGS_MODEL with CODEX_SECURITY_EMBEDDINGS_DIMENSIONS, a positive vector length.",
+    );
+  const endpoint = { model, dimensions, url: url ?? EMBEDDINGS_URL };
+  if (
+    !endpoint.url.trim() ||
+    (url === undefined && !usesOpenAiTokens(endpoint))
+  )
+    throw new CodexSecurityError(
+      "Set CODEX_SECURITY_EMBEDDINGS_URL to the full embeddings URL for this model.",
+    );
+  return endpoint;
+}
+
+function embeddingApiKey(env: NodeJS.ProcessEnv, custom?: EmbeddingEndpoint) {
+  const key = environmentEntry(env, "CODEX_SECURITY_EMBEDDINGS_API_KEY");
+  if (key !== undefined) return key.trim();
+  // Preserve URL-only OpenAI proxies. Custom providers must opt in to bearer auth.
+  if (custom && custom.url !== EMBEDDINGS_URL) return null;
+  return [
+    environmentEntry(env, "OPENAI_API_KEY"),
+    environmentEntry(env, "CODEX_API_KEY"),
+  ].find((value) => value?.trim());
+}
+
+type LocalReplies = {
+  prepare: { cacheKeys: Record<string, string>; findingsToEmbed: Finding[] };
+  embed: Record<string, never>;
+  neighbors: FindingStoreCommands["find-potential-duplicates"]["output"];
+  commit: FindingStoreCommands["store-dedupe-groups"]["output"];
+};
+
 /** Direct workbench adapter. Importing it starts no HTTP or MCP server. */
 export class LocalDeduplication {
-  private options?: Promise<Omit<WorkbenchCommandOptions, "python">>;
+  private options?: Promise<WorkbenchCommandOptions>;
   private cacheKeys: Record<string, string> = {};
   private readonly space: string;
   private readonly embedding: FindingEmbeddingBinding;
@@ -51,22 +96,19 @@ export class LocalDeduplication {
     private readonly workbench: typeof runWorkbench = runWorkbench,
     embedding?: FindingEmbeddingBinding,
     onEmbeddingUsage?: EmbeddingUsageObserver,
-    private readonly nodeDiscovery?: SavedToolDiscovery,
   ) {
-    const endpoint =
-      environmentEntry(environment, "CODEX_SECURITY_EMBEDDINGS_URL") ||
-      EMBEDDINGS_URL;
+    const url = environmentEntry(environment, "CODEX_SECURITY_EMBEDDINGS_URL");
+    const custom = embedding
+      ? undefined
+      : customEmbeddingEndpoint(environment, url);
+    const endpoint = url || EMBEDDINGS_URL;
     this.embedding = embedding ?? {
-      model: EMBEDDING_MODEL,
-      dimensions: EMBEDDING_DIMENSIONS,
+      ...(custom ?? DEFAULT_EMBEDDING),
       cacheNamespace: endpoint,
       embedder: new OpenAiFindingEmbedder(
-        [
-          environmentEntry(environment, "OPENAI_API_KEY"),
-          environmentEntry(environment, "CODEX_API_KEY"),
-        ].find((value) => value?.trim()),
+        embeddingApiKey(environment, custom),
         embeddingRequest,
-        endpoint,
+        custom ?? endpoint,
         signal,
         onEmbeddingUsage,
       ),
@@ -77,6 +119,7 @@ export class LocalDeduplication {
       model: this.embedding.model,
       dimensions: this.embedding.dimensions,
       namespace: this.embedding.cacheNamespace,
+      ...(custom && !usesOpenAiTokens(custom) && { input: "text" }),
     });
   }
 
@@ -88,14 +131,13 @@ export class LocalDeduplication {
     findings: readonly Finding[],
     repositoryId: string,
   ): Promise<void> {
-    const result = await this.command({
+    const { cacheKeys, findingsToEmbed } = await this.command({
       action: "prepare",
       findings,
       anchorRepositoryId: repositoryId,
       repositoryPath: this.repositoryPath,
     });
-    this.cacheKeys = result["cacheKeys"] as Record<string, string>;
-    const findingsToEmbed = result["findingsToEmbed"] as unknown as Finding[];
+    this.cacheKeys = cacheKeys;
     for (
       let offset = 0;
       offset < findingsToEmbed.length;
@@ -117,9 +159,9 @@ export class LocalDeduplication {
         );
       await this.command({
         action: "embed",
-        entries: batch.map((finding, index) => ({
-          findingId: finding.findingId,
-          cacheKey: this.cacheKeys[finding.findingId],
+        entries: batch.map(({ findingId }, index) => ({
+          findingId,
+          cacheKey: cacheKeys[findingId],
           embedding: embeddings[index],
         })),
       });
@@ -127,40 +169,30 @@ export class LocalDeduplication {
   }
 
   async potentialDuplicates(findingId: string): Promise<FindingNeighborhood> {
-    return (await this.command({
+    return this.command({
       action: "neighbors",
       findingId,
       cacheKeys: this.cacheKeys,
-    })) as unknown as FindingNeighborhood;
+    });
   }
 
   async storeDedupeGroups(groups: readonly string[][]): Promise<void> {
     await this.command({ action: "commit", groups, cacheKeys: this.cacheKeys });
   }
 
-  private async command(payload: { action: string; [key: string]: unknown }) {
+  private async command<Action extends keyof LocalReplies>(payload: {
+    action: Action;
+    [key: string]: unknown;
+  }) {
     this.signal?.throwIfAborted();
     this.options ??= (async () => {
-      // Bun finds Node on PATH. Native Node helpers use the running process executable.
-      if (
-        process.versions["bun"] &&
-        this.nodeDiscovery?.allowPathLookup === false
-      )
-        throw new CodexSecurityError(
-          "Could not establish the saved checkout boundary for Node.js discovery. Run local deduplication with Node.js.",
-        );
       const environment = workbenchEnvironment(this.environment);
       return {
         pluginRoot: await bundledPluginRoot(),
         stateDirectory: environment.CODEX_SECURITY_STATE_DIR,
         environment,
         signal: this.signal,
-        protectedRoot: [
-          ...(this.nodeDiscovery?.protectedRoots ?? []),
-          this.repositoryPath,
-          ...(await gitProtectionRoots(this.repositoryPath, this.signal)),
-          ...(await gitProtectionRoots(process.cwd(), this.signal)),
-        ],
+        protectedRoot: this.repositoryPath,
         failureMessage: "Could not access local deduplication state",
       };
     })();
@@ -197,7 +229,7 @@ export class LocalDeduplication {
               : `Local deduplication failed: ${String(code)}.`;
       throw new CodexSecurityError(message);
     }
-    return result;
+    return result as LocalReplies[Action];
   }
 }
 
@@ -207,27 +239,21 @@ async function embeddingRequest(
 ): Promise<Response> {
   for (let attempt = 1; ; attempt++) {
     init.signal?.throwIfAborted();
-    let delay = retryDelay(attempt);
+    let headers: Headers | undefined;
     try {
       const response = await fetch(url, init);
-      if (
-        attempt === 3 ||
-        ![408, 429, 500, 502, 503, 504].includes(response.status)
-      )
+      if (attempt === 3 || !isRetryableHttpStatus(response.status))
         return response;
-      const retryAfter = response.headers.get("Retry-After");
-      if (retryAfter !== null) {
-        const seconds = Number(retryAfter);
-        const retryAt = Number.isFinite(seconds)
-          ? seconds * 1000
-          : Date.parse(retryAfter) - Date.now();
-        if (Number.isFinite(retryAt)) delay = Math.max(delay, retryAt);
-      }
-      await response.body?.cancel().catch(() => undefined);
+      headers = response.headers;
+      void response.body?.cancel().catch(() => undefined);
     } catch (error) {
       init.signal?.throwIfAborted();
       if (attempt === 3 || !(error instanceof TypeError)) throw error;
     }
+    const delay = retryDelay(attempt, Math.random, {
+      retryAfter: headers?.get("Retry-After"),
+      serverDate: headers?.get("Date"),
+    });
     await waitForRetry(delay, init.signal ?? undefined);
   }
 }

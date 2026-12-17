@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 import { realpathSync, statSync } from "node:fs";
 import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { brotliCompressSync, constants as zlibConstants } from "node:zlib";
 import { execFileSync, execSync } from "node:child_process";
 import { build } from "esbuild";
-import { buildNativeWrappers } from "./build_native_wrappers.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 
@@ -45,35 +45,8 @@ async function runAppBuild() {
   });
 }
 
-export async function buildMcpApp({ output, native = "universal" }) {
-  if (native !== "universal" && native !== "host") {
-    throw new Error("Native packaging must be universal or host.");
-  }
-  await buildNativeWrappers();
+export async function buildMcpApp({ output }) {
   const mcpDir = resolve(output);
-  const nativeRoot = join(
-    root,
-    "../native",
-    native === "host" ? "dist" : "prebuilt",
-  );
-  const hostTarget =
-    native === "host"
-      ? (await import("../../native/platform.mjs")).nativeTarget
-      : undefined;
-  const contract = JSON.parse(
-    await readFile(join(root, "../plugin-files.json"), "utf8"),
-  );
-  const nativeFiles = contract.shippedExact.filter(
-    (file) =>
-      file.startsWith("mcp/native/") &&
-      (!hostTarget ||
-        !file.endsWith(".node") ||
-        file.startsWith(`mcp/native/${hostTarget}/`)),
-  );
-  if (hostTarget && !nativeFiles.some((file) => file.endsWith(".node"))) {
-    throw new Error(`Unsupported native target: ${hostTarget}.`);
-  }
-
   await runAppBuild();
   await rm(mcpDir, { recursive: true, force: true });
   await mkdir(mcpDir, { recursive: true });
@@ -90,36 +63,43 @@ export async function buildMcpApp({ output, native = "universal" }) {
     statSync(join(sdk, "node_modules"), {
       throwIfNoEntry: false,
     })?.isDirectory()
-      ? { "#validation-runtime": validation }
+      ? {
+          "#validation-runtime": validation,
+          "#dependency-runtime": join(sdk, "src/native-dependency-review.ts"),
+        }
       : {};
 
   await writeRuntime("server", "main.ts");
-  for (const file of nativeFiles) {
-    const path = file.slice("mcp/native/".length);
-    const destination = join(mcpDir, "native", path);
-    await mkdir(dirname(destination), { recursive: true });
-    try {
-      await copyFile(join(nativeRoot, path), destination);
-    } catch (error) {
-      if (error.code !== "ENOENT") throw error;
-      const preparation =
-        native === "host"
-          ? "Run node plugins/codex-security/mcp-app/scripts/build_native.mjs first."
-          : "Download a source-matched native-universal artifact as described in plugins/codex-security/native/README.md before running SDK tests or universal builds.";
-      throw new Error(
-        `Missing native payload ${path}. ${preparation} ${error.message}`,
-        {
-          cause: error,
-        },
-      );
-    }
-  }
   await writeRuntime("helpers", "helpers-main.ts");
+  await writeRuntime("collect-checkmarx", "src/helpers/checkmarx/collect.ts");
+  // The standalone collector bundles both parsers and their dependencies.
+  // saxes 6.0.0 omits its ISC license from npm, so keep the upstream copy.
+  const require = createRequire(join(root, "package.json"));
+  const licenses = {
+    saxes: join(root, "scripts/SAXES-LICENSE"),
+    xmlchars: createRequire(require.resolve("saxes")).resolve(
+      "xmlchars/LICENSE",
+    ),
+    yauzl: require.resolve("yauzl/LICENSE"),
+    pend: createRequire(require.resolve("yauzl")).resolve("pend/LICENSE"),
+  };
+  const notices = [];
+  for (const [name, file] of Object.entries(licenses))
+    notices.push(`${name}\n\n${await readFile(file, "utf8")}`);
+  await writeFile(
+    join(mcpDir, "collect-checkmarx-LICENSE.txt"),
+    notices.join("\n"),
+  );
   await build({
     bundle: true,
-    entryPoints: [join(root, "src/session-decompression.ts")],
+    entryPoints: [
+      join(root, "src/session-decompression.ts"),
+      join(root, "src/deep-scan/permission-profile-preflight.ts"),
+    ],
+    entryNames: "[name]",
     format: "esm",
-    outfile: join(mcpDir, "session-decompression.mjs"),
+    outdir: mcpDir,
+    outExtension: { ".js": ".mjs" },
     platform: "node",
     target: "node20",
   });
@@ -127,14 +107,6 @@ export async function buildMcpApp({ output, native = "universal" }) {
     join(root, "node_modules/fzstd/LICENSE"),
     join(mcpDir, "fzstd-LICENSE.txt"),
   );
-  await build({
-    bundle: true,
-    entryPoints: [join(root, "src/deep-scan/permission-profile-preflight.ts")],
-    format: "esm",
-    outfile: join(mcpDir, "permission-profile-preflight.mjs"),
-    platform: "node",
-    target: "node20",
-  });
 
   async function writeRuntime(name, entryPoint) {
     const bundle = join(mcpDir, name + ".bundle.cjs");
@@ -145,24 +117,10 @@ export async function buildMcpApp({ output, native = "universal" }) {
       entryPoints: [join(root, entryPoint)],
       external: ["fsevents"],
       format: "cjs",
-      loader: { ".md": "text" },
       logLevel: "info",
       logOverride: { "empty-import-meta": "silent" },
       outfile: bundle,
       platform: "node",
-      plugins: [
-        {
-          name: "native-typescript-source",
-          setup(builder) {
-            builder.onResolve({ filter: /\.mjs$/ }, (args) => {
-              const source = resolve(args.resolveDir, args.path);
-              if (dirname(source) === resolve(root, "../native")) {
-                return { path: source.slice(0, -4) + ".mts" };
-              }
-            });
-          },
-        },
-      ],
       target: "node20",
       write: false,
     });
@@ -197,16 +155,11 @@ function isMain() {
 
 if (isMain()) {
   const args = process.argv.slice(2);
-  if (
-    args[0] !== "--output" ||
-    (args.length !== 2 && !(args.length === 4 && args[2] === "--native"))
-  ) {
-    console.error(
-      "Usage: node scripts/build_mcp_app.mjs --output <directory> [--native universal|host]",
-    );
+  if (args[0] !== "--output" || args.length !== 2) {
+    console.error("Usage: node scripts/build_mcp_app.mjs --output <directory>");
     process.exitCode = 1;
   } else {
-    buildMcpApp({ output: args[1], native: args[3] }).catch((error) => {
+    buildMcpApp({ output: args[1] }).catch((error) => {
       console.error(error instanceof Error ? error.message : error);
       process.exitCode = 1;
     });
@@ -216,14 +169,12 @@ if (isMain()) {
 function loader(payload) {
   return `import { readFile } from "node:fs/promises";
 import { dirname } from "node:path";
-import { createRequire } from "node:module";
+import Module from "node:module";
 import { fileURLToPath } from "node:url";
 import { brotliDecompressSync } from "node:zlib";
 
 const compressedRuntime = await readFile(new URL("./${payload}", import.meta.url));
 const runtimeSource = brotliDecompressSync(compressedRuntime).toString("utf8");
-const require = createRequire(import.meta.url);
-const Module = require("node:module");
 const loaderPath = fileURLToPath(import.meta.url);
 const runtimeModule = new Module(loaderPath);
 runtimeModule.filename = loaderPath;

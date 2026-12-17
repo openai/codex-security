@@ -1,6 +1,8 @@
-import { isolatedGitReportFixture } from "../external-findings-local-helpers.js";
+import type { ExternalSourceRepository } from "../../src/external-findings.js";
+import { localReportFixture } from "../external-findings-local-helpers.js";
 import { canonicalJson } from "../../src/record.js";
 import {
+  collectSnykIssues,
   SNYK_REST_ISSUES_FORMAT,
   type CollectSnykIssuesOptions,
   type SnykIssuesExport,
@@ -16,7 +18,7 @@ export const snykOptions = {
 } satisfies CollectSnykIssuesOptions;
 
 export function snykLocalFixture(checkout?: { remote?: string }) {
-  return isolatedGitReportFixture(
+  return localReportFixture(
     "snyk.json",
     { provider: "snyk", sourceKey: snykOptions.projectId },
     checkout,
@@ -50,7 +52,11 @@ export function snykProject(
   };
 }
 
-export function snykIssue(code: boolean, projectId = snykOptions.projectId) {
+export function snykIssue(
+  product: SnykIssuesProduct = "open-source",
+  projectId = snykOptions.projectId,
+) {
+  const code = product === "code";
   const representation = code
     ? {
         sourceLocation: {
@@ -85,10 +91,22 @@ export function snykIssue(code: boolean, projectId = snykOptions.projectId) {
 
 /** A complete project response and issue page saved by the Snyk collector. */
 export function snykRestFixture(
-  product: SnykIssuesProduct,
-  { sourceRepositoryUrl = snykOptions.sourceRepositoryUrl } = {},
+  product: SnykIssuesProduct = "open-source",
+  {
+    sourceRepositoryUrl = snykOptions.sourceRepositoryUrl,
+    project = snykProject(
+      product === "code" ? "sast" : "npm",
+      sourceRepositoryUrl,
+    ).data,
+    target = null,
+    issues = [snykIssue(product)],
+  }: {
+    sourceRepositoryUrl?: string;
+    project?: object;
+    target?: object | null;
+    issues?: object[];
+  } = {},
 ): SnykIssuesExport {
-  const code = product === "code";
   return {
     ...snykOptions,
     product,
@@ -96,15 +114,39 @@ export function snykRestFixture(
     format: SNYK_REST_ISSUES_FORMAT,
     apiVersion: "2026-03-25",
     complete: true,
-    projectJson: canonicalJson(
-      snykProject(code ? "sast" : "npm", sourceRepositoryUrl).data,
-    ),
-    targetJson: "null",
+    projectJson: canonicalJson(project),
+    targetJson: canonicalJson(target),
     pages: [
       {
         startingAfter: null,
-        responseJson: canonicalJson({ data: [snykIssue(code)] }),
+        responseJson: canonicalJson({ data: issues }),
       },
     ],
   };
+}
+
+export function snykTransport(...responses: unknown[]) {
+  const calls: URL[] = [];
+  const tokens: (string | null)[] = [];
+  const fetch = async (url: URL, init: RequestInit) => {
+    calls.push(url);
+    tokens.push(new Headers(init.headers).get("authorization"));
+    if (init.redirect !== "error")
+      throw new Error("Redirects could forward the token");
+    if (!responses.length) throw new Error("Unexpected Snyk request");
+    const response = responses.shift();
+    return response instanceof Response ? response : Response.json(response);
+  };
+  function collect(
+    selected: CollectSnykIssuesOptions = snykOptions,
+    environment: NodeJS.ProcessEnv = { SNYK_TOKEN: "test-token" },
+    sourceRepositories?: readonly ExternalSourceRepository[],
+  ) {
+    return collectSnykIssues(selected, {
+      environment,
+      sourceRepositories,
+      fetch,
+    });
+  }
+  return { collect, calls, tokens, fetch };
 }

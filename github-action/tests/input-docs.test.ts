@@ -1,14 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { copyFile, mkdir, readFile, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
+import { testDirectory } from './fixtures.ts';
 
 test('input docs preserve escaped table values and reject reversed reference markers', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'action-input-docs-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await testDirectory(t);
   const action = join(root, 'github-action');
   await mkdir(join(action, 'scripts'), { recursive: true });
   await mkdir(join(action, 'examples'));

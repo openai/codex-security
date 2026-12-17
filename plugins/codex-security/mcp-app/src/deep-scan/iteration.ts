@@ -8,48 +8,37 @@ import { asRecord, canonicalJson } from "../record.js";
 import { addScanCoverage, type ScanUnion } from "./artifact-validation.js";
 import type { AcceptedDiscovery } from "./worker-runner.js";
 import { errorMessage, exceedsContext } from "./errors.js";
-import { checkSameFix, sharesSource } from "./same-fix.js";
+import {
+  checkSameFix,
+  sharesSource,
+  comparisonObject,
+  comparisonRows,
+} from "./same-fix.js";
 
+const findingSchema = scanDraftInputSchema.shape.findings.element;
 type Finding = ScanDraftInput["findings"][number];
 export type ComparisonReport = ReturnType<typeof report>;
-export type CompareReports = (
+export type CompareReports = <T>(
   prompt: string,
-  schema: Record<string, unknown>,
-) => Promise<string>;
+  schema: { properties: object },
+  read: (response: string) => T,
+) => Promise<T>;
 
-const duplicateResponseSchema = {
-  type: "object",
-  additionalProperties: false,
-  required: ["defects", "uncertain"],
-  properties: {
+const duplicateResponseSchema = comparisonObject(
+  {
     uncertain: { type: "array", items: { type: "integer" } },
-    defects: {
-      type: "array",
-      items: {
-        type: "object",
-        additionalProperties: false,
-        required: ["operation", "failure", "path", "reports"],
-        properties: {
-          operation: { type: "string" },
-          failure: { type: "string" },
-          path: { type: "string" },
-          reports: {
-            type: "array",
-            items: {
-              type: "object",
-              additionalProperties: false,
-              required: ["id", "evidence"],
-              properties: {
-                id: { type: "integer" },
-                evidence: { type: "integer" },
-              },
-            },
-          },
-        },
-      },
-    },
+    defects: comparisonRows({
+      operation: { type: "string" },
+      failure: { type: "string" },
+      path: { type: "string" },
+      reports: comparisonRows({
+        id: { type: "integer" },
+        evidence: { type: "integer" },
+      }),
+    }),
   },
-} as const;
+  ["defects", "uncertain"],
+);
 
 function report(finding: Finding, retained: boolean) {
   // The union collects every citation. Compare the original report's own locations.
@@ -58,9 +47,7 @@ function report(finding: Finding, retained: boolean) {
     : undefined;
   const locations =
     first?.title === finding.title
-      ? scanDraftInputSchema.shape.findings.element.shape.locations.safeParse(
-          first.locations,
-        ).data
+      ? findingSchema.shape.locations.safeParse(first.locations).data
       : undefined;
   const cause =
     typeof finding.rootCause === "string"
@@ -141,12 +128,10 @@ async function compareRecords(
   compare: CompareReports,
 ) {
   const rows = records.map((record, id) => ({ id, ...record }));
-  return repairKeys(
-    await compare(
-      instructions + "\n" + JSON.stringify(rows),
-      duplicateResponseSchema,
-    ),
-    records,
+  return compare(
+    instructions + "\n" + JSON.stringify(rows),
+    duplicateResponseSchema,
+    (response) => repairKeys(response, records),
   );
 }
 
@@ -254,23 +239,19 @@ function namesInstance(finding: Record<string, unknown>, instance: string) {
     typeof finding.rootCause === "string"
       ? finding.rootCause
       : asRecord(finding.rootCause)?.summary;
-  return [finding.title, finding.summary, cause].some(
-    (text) =>
-      typeof text === "string" &&
-      text
-        .toLowerCase()
-        .match(/[\p{L}\p{N}_]+/gu)
-        ?.includes(instance.toLowerCase()),
-  );
-}
-
-function differentWorkerSites(
-  a: Record<string, unknown>,
-  b: Record<string, unknown>,
-) {
-  const left = asRecord(a.identity)?.anchor;
-  const right = asRecord(b.identity)?.anchor;
-  return Boolean(left && right && left !== right);
+  const slug = instance.toLowerCase();
+  return [finding.title, finding.summary, cause].some((value) => {
+    if (typeof value !== "string") return false;
+    const text = value.toLowerCase();
+    for (const { index } of text.matchAll(/[\p{L}\p{N}_]+/gu)) {
+      if (
+        text.startsWith(slug, index) &&
+        !/^[\p{L}\p{N}_]/u.test(text.slice(index + slug.length))
+      )
+        return true;
+    }
+    return false;
+  });
 }
 
 // A source can identify a second missing control in a different file, such as
@@ -317,7 +298,7 @@ function distinctIdentity(
   const identity = asRecord(member.identity);
   if (!source.identity?.anchor || !identity?.anchor) return false;
   // One Standard scan deliberately assigned different identities. Other scans can name the same bug differently.
-  if (sameScan && differentWorkerSites(source, member)) return true;
+  if (sameScan && source.identity.anchor !== identity.anchor) return true;
   const sourceInstance = source.identity.instance;
   const otherInstance = identity.instance;
   if (
@@ -362,9 +343,9 @@ function addLocations(finding: Finding, source: Pick<Finding, "locations">) {
 const repairGroupSchema = z.strictObject({
   order: z.number().int().nonnegative(),
   sources: z.array(z.string()),
-  representative: scanDraftInputSchema.shape.findings.element.optional(),
+  representative: findingSchema.optional(),
 });
-const repairGroupsSchema = z.array(repairGroupSchema).min(1);
+const repairGroupsSchema = z.array(repairGroupSchema);
 type RepairGroup = z.infer<typeof repairGroupSchema>;
 
 function sourceIds(finding: Finding) {
@@ -386,10 +367,7 @@ function hasCompleteSources(finding: Finding) {
     ids.length === sources.length &&
     known.size === ids.length &&
     ids.every((id) => known.has(id)) &&
-    sources.every(
-      ({ finding }) =>
-        scanDraftInputSchema.shape.findings.element.safeParse(finding).success,
-    )
+    sources.every(({ finding }) => findingSchema.safeParse(finding).success)
   );
 }
 
@@ -398,9 +376,30 @@ function withoutSourceHistory(finding: Finding): Finding {
     sourceFindingIds,
     sourceFindings,
     deepScanRepairGroups,
+    deepScanPublicationIdentity,
     ...provenance
   } = finding.provenance;
   return { ...finding, provenance };
+}
+
+function restoreRepresentative(
+  [first, ...rest]: NonNullable<Finding["provenance"]["sourceFindings"]>,
+  representative?: Finding,
+) {
+  // A saved representative has already passed repairGroupSchema. Keep its
+  // original citations separate from the merged locations.
+  const finding = representative
+    ? structuredClone(representative)
+    : findingSchema.safeParse(first?.finding).data;
+  if (!finding) return;
+  for (const member of rest) {
+    const locations = findingSchema.shape.locations.safeParse(
+      member.finding.locations,
+    ).data;
+    if (!locations) return;
+    addLocations(finding, { locations });
+  }
+  return finding;
 }
 
 // The previous reducer could synthesize an accepted finding. Most modern
@@ -409,17 +408,8 @@ function savedRepresentative(finding: Finding) {
   const members = finding.provenance.sourceFindings;
   if (!members?.length) return;
   const accepted = withoutSourceHistory(finding);
-  const schema = scanDraftInputSchema.shape.findings.element;
-  const primary = schema.safeParse(members[0]!.finding).data;
-  if (!primary) return accepted;
-  for (const member of members.slice(1)) {
-    const locations = schema.shape.locations.safeParse(
-      member.finding.locations,
-    ).data;
-    if (!locations) return accepted;
-    addLocations(primary, { locations });
-  }
-  if (!isDeepStrictEqual(withoutSourceHistory(primary), accepted))
+  const primary = restoreRepresentative(members);
+  if (!primary || !isDeepStrictEqual(withoutSourceHistory(primary), accepted))
     return accepted;
 }
 
@@ -446,14 +436,13 @@ function restoreRepairGroups(findings: Finding[]): RestoredGroup[] {
     const parts = repairGroupsSchema.safeParse(
       visible.provenance.deepScanRepairGroups,
     ).data;
-    if (!parts || parts[0]!.order <= previousTarget) return visibleGroups();
-    const target = parts[0]!.order;
+    if (!parts?.[0] || parts[0].order <= previousTarget) return visibleGroups();
+    const { order: target, sources, representative } = parts[0];
     previousTarget = target;
     if (parts.length === 1) {
       // Singletons already carry the visible report, even if a legacy source
       // has only a title or a reference with no archived finding.
       const ids = sourceIds(visible);
-      const sources = parts[0]!.sources;
       if (
         groups.has(target) ||
         ids.length !== sources.length ||
@@ -464,7 +453,7 @@ function restoreRepairGroups(findings: Finding[]): RestoredGroup[] {
       groups.set(target, {
         finding: visible,
         target,
-        representative: parts[0]!.representative,
+        representative,
       });
       continue;
     }
@@ -481,21 +470,16 @@ function restoreRepairGroups(findings: Finding[]): RestoredGroup[] {
         originals.delete(id);
         members.push(source);
       }
-      const finding = scanDraftInputSchema.shape.findings.element.safeParse(
-        representative ?? members[0]!.finding,
-      ).data;
-      if (!finding) return visibleGroups();
-      delete finding.provenance.deepScanRepairGroups;
+      const original = restoreRepresentative(members, representative);
+      if (!original) return visibleGroups();
+      const finding = withoutSourceHistory(original);
+      // On a split only the original primary group keeps the published ID.
+      if (order === target && visible.provenance.deepScanPublicationIdentity)
+        finding.provenance.deepScanPublicationIdentity =
+          visible.provenance.deepScanPublicationIdentity;
       finding.provenance.sourceFindingIds = sources;
       finding.provenance.sourceFindings = members;
-      for (const member of members.slice(1)) {
-        const locations =
-          scanDraftInputSchema.shape.findings.element.shape.locations.safeParse(
-            member.finding.locations,
-          ).data;
-        if (!locations) return visibleGroups();
-        addLocations(finding, { locations });
-      }
+
       groups.set(order, { finding, target, representative });
     }
     if (originals.size) return visibleGroups();
@@ -556,21 +540,17 @@ export async function mergeBatch(
       records = originals.map((finding, id) => report(finding, id < previous));
       // Exact repeats share an assignment. Keep every original for provenance
       // and counts without sending identical reports to the model again.
-      const unique = new Map<string, number>();
-      const distinct: ComparisonReport[] = [];
-      const assignments = exact.map((key, id) => {
-        const existing = unique.get(key);
-        if (existing !== undefined) return existing;
-        const index = distinct.length;
-        unique.set(key, index);
-        distinct.push(records[id]!);
-        return index;
-      });
+      const groups = [
+        ...Map.groupBy(records.keys(), (id) => exact[id]!).values(),
+      ];
+      const distinct = groups.map((ids) => records[ids[0]!]!);
       const keys = await compareRecords(distinct, compare);
       repairs = new Map();
-      for (const [id, assignment] of assignments.entries()) {
-        if (keys.has(assignment)) repairs.set(id, keys.get(assignment));
+      for (const [index, ids] of groups.entries()) {
+        if (!keys.has(index)) continue;
+        for (const id of ids) repairs.set(id, keys.get(index));
       }
+
       if (repairs.size < records.length)
         limitation = `Deep Scan comparison omitted ${records.length - repairs.size} of ${records.length} reports from its repair assignments.`;
     } catch (error) {
@@ -636,10 +616,7 @@ export async function mergeBatch(
           );
         });
       if (!group) {
-        const finding = structuredClone(source);
-        finding.provenance.sourceFindingIds = [];
-        finding.provenance.sourceFindings = [];
-        delete finding.provenance.deepScanRepairGroups;
+        const finding = structuredClone(withoutSourceHistory(source));
         group = { id, finding, worker: workerIndex, target: id };
         retained.push(group);
       } else {

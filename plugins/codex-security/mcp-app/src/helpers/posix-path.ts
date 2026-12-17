@@ -1,29 +1,24 @@
+import { invalidUtf8Offsets } from "./utf8.ts";
 import { isUtf8 } from "node:buffer";
-import { lstatSync, realpathSync } from "node:fs";
+import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { posix } from "node:path";
 
 export function decodePosixBytes(bytes: Buffer): string {
-  // Node 20's fatal TextDecoder can replace invalid bytes in longer inputs.
   if (isUtf8(bytes)) return bytes.toString("utf8");
-  // Preserve undecodable POSIX bytes as lone low surrogates.
+  // Escape only undecodable bytes, keeping each valid span intact.
   let value = "";
-  for (let offset = 0; offset < bytes.length;) {
-    let decoded = false;
-    for (let size = 1; size <= 4 && offset + size <= bytes.length; size++) {
-      const part = bytes.subarray(offset, offset + size);
-      if (isUtf8(part)) {
-        value += part.toString("utf8");
-        offset += size;
-        decoded = true;
-        break;
-      }
-    }
-    if (!decoded) value += String.fromCharCode(0xdc00 + bytes[offset++]!);
+  let start = 0;
+  for (const index of invalidUtf8Offsets(bytes)) {
+    value +=
+      bytes.toString("utf8", start, index) +
+      String.fromCharCode(0xdc00 + bytes[index]!);
+    start = index + 1;
   }
-  return value;
+  return value + bytes.toString("utf8", start);
 }
 
 export function encodePosixPath(value: string): Buffer {
+  if (value.isWellFormed()) return Buffer.from(value);
   if (/[\ud800-\udc7f\udd00-\udfff]/u.test(value)) {
     throw new Error("UTF-8 cannot encode an unpaired surrogate");
   }
@@ -38,7 +33,28 @@ export function encodePosixPath(value: string): Buffer {
   );
 }
 
-export function resolvePosixPath(value: Buffer, strict = true): Buffer {
+export function normalizePosixPath(path: string): string {
+  const prefix =
+    path.startsWith("//") && !path.startsWith("///")
+      ? "//"
+      : path.startsWith("/")
+        ? "/"
+        : "";
+  // Remove empty/dot components without changing symlink-sensitive "..".
+  return (
+    prefix +
+      path
+        .split("/")
+        .filter((part) => part && part !== ".")
+        .join("/") || "."
+  );
+}
+
+export function resolvePosixPath(
+  value: Buffer,
+  strict = true,
+  storage?: "directory" | "snapshot",
+): Buffer {
   const missing: string[] = [];
   let current = value;
   while (true) {
@@ -50,15 +66,31 @@ export function resolvePosixPath(value: Buffer, strict = true): Buffer {
         "latin1",
       );
     } catch (error) {
-      if (
-        strict ||
-        (error as NodeJS.ErrnoException).code !== "ENOENT" ||
-        lstatSync(current, { throwIfNoEntry: false }) !== undefined
-      )
+      if (strict || (error as NodeJS.ErrnoException).code !== "ENOENT")
         throw error;
-      // Existing dangling links are rejected above; only absent components
-      // may be appended to a canonical existing ancestor.
       const path = current.toString("latin1");
+      const entry = lstatSync(current, { throwIfNoEntry: false });
+      // A configured storage link may predate its target. Keep ".." until
+      // the filesystem has followed earlier links, just like a direct path.
+      if (storage && entry?.isSymbolicLink()) {
+        const link = readlinkSync(current, "latin1");
+        const target = posix.isAbsolute(link)
+          ? link
+          : `${posix.dirname(path)}/${link}`;
+        if (storage === "snapshot") {
+          // Only the final file may be missing through a snapshot link.
+          if (missing.length || link.endsWith("/")) throw error;
+          realpathSync.native(Buffer.from(posix.dirname(target), "latin1"));
+        }
+        current = Buffer.from(normalizePosixPath(target), "latin1");
+        continue;
+      }
+      // Another process may have just created this entry. Resolve it once
+      // in strict mode so a dangling symlink still fails.
+      if (entry) {
+        strict = true;
+        continue;
+      }
       const name = posix.basename(path);
       // Cancelling an unresolved component can expose an unresolved symlink.
       if (name === "..") throw error;

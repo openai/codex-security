@@ -1,8 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
+import { runCommand } from "./support/shell.js";
 import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 
 import {
   verifyInstalledPackage,
@@ -13,8 +12,10 @@ import { createTemporaryDirectories } from "./support/temporary-directories.js";
 const directories = createTemporaryDirectories();
 afterEach(directories.cleanup);
 
-async function installedFixture(cliVersion: string) {
-  const consumer = await directories.create("published smoke ");
+async function installedFixture(cliVersion: string, suffix = "&") {
+  const consumer = await directories.create(
+    `published smoke %SystemRoot% ${suffix} `,
+  );
   const installedRoot = join(
     consumer,
     "node_modules",
@@ -45,40 +46,43 @@ async function installedFixture(cliVersion: string) {
   return { consumer, shim };
 }
 
-test.each([
-  { args: [], version: "latest" },
-  { args: ["99.1.2"], version: "99.1.2" },
-])(
-  "installs the requested published package $version",
-  async ({ args, version }) => {
+test.each([undefined, "99.1.2"])(
+  "reports the failed install and cleanup for version %s",
+  async (version) => {
     const directory = await directories.create("published smoke npm ");
     const npm = join(directory, "npm-cli.js");
-    const capturedArgs = join(directory, "arguments.json");
+    const preload = join(directory, "cleanup-failure.cjs");
     await writeFile(
       npm,
-      `require("node:fs").writeFileSync(process.env.SMOKE_NPM_ARGUMENTS, JSON.stringify(process.argv.slice(2))); process.exit(7);`,
+      "console.log(JSON.stringify(process.argv.slice(2))); process.exit(7);",
     );
-    const result = spawnSync(
-      process.execPath,
-      [
-        fileURLToPath(
-          new URL("../scripts/smoke-published-package.mjs", import.meta.url),
-        ),
-        ...args,
-      ],
-      {
-        env: {
-          ...process.env,
-          npm_execpath: npm,
-          SMOKE_NPM_ARGUMENTS: capturedArgs,
-        },
-        encoding: "utf8",
+    await writeFile(
+      preload,
+      `
+      require("node:fs/promises").rm = async () => { throw new Error("Synthetic cleanup failure"); };
+      require("node:module").syncBuiltinESMExports();
+    `,
+    );
+    const script = join(
+      import.meta.dirname,
+      "../scripts/smoke-published-package.mjs",
+    );
+    const args = ["--require", preload, script];
+    if (version) args.push(version);
+    const result = await runCommand("node", args, {
+      env: {
+        ...process.env,
+        npm_execpath: npm,
+        TMPDIR: directory,
+        TEMP: directory,
       },
+    });
+    expect(JSON.parse(result.stdout)).toContain(
+      "@openai/codex-security@" + (version ?? "latest"),
     );
-    expect(result.status).not.toBe(0);
-    expect(JSON.parse(await readFile(capturedArgs, "utf8"))).toContain(
-      `@openai/codex-security@${version}`,
-    );
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("Command failed:");
+    expect(result.stderr).toContain("Synthetic cleanup failure");
   },
 );
 
@@ -109,10 +113,29 @@ test("fails when the installed CLI cannot start", async () => {
   );
 });
 
+test.skipIf(process.platform !== "win32").each(["&", "^"])(
+  "rejects npm's unquoted Windows shim before launch in a directory containing %s",
+  async (suffix) => {
+    const { consumer, shim } = await installedFixture("99.1.2", suffix);
+    await writeFile(
+      shim,
+      "@echo off\r\necho started > started\r\nSET dp0=%~dp0\r\n",
+    );
+    await expect(verifyInstalledPackage(consumer, process.env)).rejects.toThrow(
+      "Set TEMP to a path without '&' or '^'",
+    );
+    await expect(readFile(join(consumer, "started"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  },
+);
+
 test.each(["node", "./scripts/launch_codex_security_mcp"])(
   "initializes an installed plugin using %s",
   async (command) => {
-    const pluginRoot = await directories.create("published plugin smoke ");
+    const pluginRoot = await directories.create(
+      "published plugin smoke %SystemRoot% & ",
+    );
     await mkdir(join(pluginRoot, "mcp"));
     await mkdir(join(pluginRoot, "scripts"));
     await writeFile(

@@ -1,5 +1,5 @@
 import { isRecord } from "./record.js";
-import { text } from "./scanner-import.js";
+import { requiredText, text } from "./scanner-import.js";
 import type { ValidationItemRecord } from "./validation-provider.js";
 
 export type ContinuumObservation = {
@@ -57,6 +57,22 @@ function readVerdict(value: unknown) {
     return value;
 }
 
+export function issueEvidenceDescriptor(
+  artifact: Record<string, unknown>,
+  artifactId = requiredText(
+    artifact["artifactId"],
+    "Continuum evidence artifact ID",
+  ),
+) {
+  return {
+    artifactId,
+    artifactType: artifact["artifactType"],
+    ...(artifact["createdAt"] != null && { createdAt: artifact["createdAt"] }),
+    ...(artifact["mediaType"] != null && { mediaType: artifact["mediaType"] }),
+    ...(artifact["producer"] != null && { producer: artifact["producer"] }),
+  };
+}
+
 /** Project a bundle to the finding's result or the issue verdict alone. */
 export function selectFindingValidationArtifact(
   artifact: Record<string, unknown>,
@@ -95,15 +111,7 @@ export function selectFindingValidationArtifact(
   return {
     scope: findingVerdict ? "finding" : "issue",
     artifact: {
-      artifactId: artifactId.trim(),
-      artifactType: artifact["artifactType"],
-      ...(artifact["createdAt"] != null && {
-        createdAt: artifact["createdAt"],
-      }),
-      ...(artifact["mediaType"] != null && {
-        mediaType: artifact["mediaType"],
-      }),
-      ...(artifact["producer"] != null && { producer: artifact["producer"] }),
+      ...issueEvidenceDescriptor(artifact, artifactId.trim()),
       body: {
         validationEvidence: {
           ...(typeof validation["terminalStatus"] === "string" && {

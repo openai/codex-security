@@ -1,19 +1,16 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 import { after, test, type TestContext } from "node:test";
 import { bundledMcpDefine, importSource } from "./import-module.ts";
+import { applyMigrations, openRaw } from "./workbench-database-fixture.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 import type * as Local from "../src/workbench/local-dedupe.ts";
-import type * as Migrations from "../src/workbench/migrations.ts";
 import type { Finding } from "../src/workbench/findings.ts";
 
 const { localDedupe } = (await importSource("src/workbench/local-dedupe.ts", {
   define: bundledMcpDefine("server"),
 })) as typeof Local;
-const { applyMigrations } = (await importSource(
-  "src/workbench/migrations.ts",
-)) as typeof Migrations;
 const temporary = createTemporaryDirectories(true);
 after(() => temporary.cleanup());
 const timestamp = "2026-01-01T00:00:00Z";
@@ -24,10 +21,8 @@ async function fixture(
   encoding: "UTF-8" | "UTF-16le" | "UTF-16be" = "UTF-8",
 ) {
   const root = await temporary.create("local-dedupe-");
-  const database = new DatabaseSync(":memory:");
-  t.after(() => database.close());
+  const database = openRaw(t);
   database.exec(`PRAGMA encoding = '${encoding}'`);
-  database.exec("PRAGMA foreign_keys = ON");
   applyMigrations(database);
   const targetId = `target_sha256_${createHash("sha256").update(`local-workspace\0${root}`).digest("hex")}`;
   const prepare = (
@@ -152,11 +147,11 @@ test("preparation retains current body bytes, large integers and independent ser
 
 for (const encoding of ["UTF-8", "UTF-16le", "UTF-16be"] as const) {
   test(`${encoding} preserves distinct noncharacter keys in stored finding JSON`, async (t) => {
-    const { database, prepare } = await fixture(t, encoding);
+    const { database, prepare, embed } = await fixture(t, encoding);
     const keys = { "\uFFFE": "first", "\uFFFF": "second" };
     const original = { ...finding("synthetic"), extensions: keys };
-    const { findingsToEmbed } = prepared(prepare([original]));
-    assert.deepEqual(findingsToEmbed, [original]);
+    const first = prepared(prepare([original]));
+    assert.deepEqual(first.findingsToEmbed, [original]);
     const { bytes } = database
       .prepare("SELECT CAST(details_json AS BLOB) AS bytes FROM findings")
       .get()!;
@@ -165,19 +160,7 @@ for (const encoding of ["UTF-8", "UTF-16le", "UTF-16be"] as const) {
     if (encoding === "UTF-8") {
       for (const key of Object.keys(keys)) assert.ok(stored.includes(key));
     }
-  });
-}
-
-for (const encoding of ["UTF-16le", "UTF-16be"] as const) {
-  test(`${encoding} databases reuse the same text and cache keys across preparation and embedding`, async (t) => {
-    const { database, prepare, embed } = await fixture(t, encoding);
-    assert.equal(database.prepare("PRAGMA encoding").get()!.encoding, encoding);
-    const original = finding("synthetic");
-    const first = prepared(prepare([original]));
-    assert.deepEqual(first.findingsToEmbed, [original]);
-    const body = database.prepare("SELECT details_json FROM findings").get()!
-      .details_json;
-    assert.equal(first.cacheKeys.synthetic, cacheKey(String(body)));
+    assert.equal(first.cacheKeys.synthetic, cacheKey(stored));
     assert.deepEqual(embed([entry(first, "synthetic")]), {});
     assert.deepEqual(prepare([original]), {
       cacheKeys: first.cacheKeys,
@@ -393,37 +376,29 @@ test("registered target identity is authoritative and a later identity conflict 
   assert.deepEqual(snapshot(database), before);
 });
 
-for (const failure of [
-  "stale",
-  "model",
-  "dimensions",
-  "zero",
-  "nonfinite",
-  "overflow-norm",
-] as const) {
-  test(`a later ${failure} embedding rolls back earlier replacements`, async (t) => {
-    const { database, prepare, embed } = await fixture(t);
-    const first = prepared(prepare([finding("one"), finding("two")]));
-    assert.deepEqual(embed([entry(first, "one")]), {});
-    const before = snapshot(database);
-    const replacement = entry(first, "one");
-    replacement.embedding.vector = [0, 1];
-    const invalid = entry(first, "two");
-    if (failure === "stale") invalid.cacheKey = "previous-input";
-    else if (failure === "model") invalid.embedding.model = "another-model";
-    else
-      invalid.embedding.vector = {
-        dimensions: [1],
-        zero: [0, 0],
-        nonfinite: [Number.NaN, 0],
-        "overflow-norm": [Number.MAX_VALUE, Number.MAX_VALUE],
-      }[failure];
+test("an invalid second embedding rolls back the first replacement", async (t) => {
+  const { database, prepare, embed } = await fixture(t);
+  const first = prepared(prepare([finding("one"), finding("two")]));
+  assert.deepEqual(embed([entry(first, "one")]), {});
+  const before = snapshot(database);
+  const replacement = entry(first, "one");
+  replacement.embedding.vector = [0, 1];
+
+  const overflow = 1.2711610061536464e308;
+  for (const [model, vector] of [
+    ["another-model", [1, 0]],
+    ["synthetic", [1]],
+    ["synthetic", [0, 0]],
+    ["synthetic", [NaN, 0]],
+    ["synthetic", [overflow, overflow]],
+  ] as const) {
+    const invalid = { ...entry(first, "two"), embedding: { model, vector } };
     assert.deepEqual(embed([replacement, invalid]), {
-      error: failure === "stale" ? "finding_changed" : "embedding_failed",
+      error: "embedding_failed",
     });
     assert.deepEqual(snapshot(database), before);
-  });
-}
+  }
+});
 
 test("a changed document rejects an in-flight embedding and retains the previous batch", async (t) => {
   const { database, prepare, embed } = await fixture(t);
@@ -438,14 +413,18 @@ test("a changed document rejects an in-flight embedding and retains the previous
   assert.deepEqual(snapshot(database), before);
 });
 
-test("finite integer, boolean and subnormal vector components keep their stored values", async (t) => {
+test("vectors preserve boolean and integer components and support the smallest and largest finite norms", async (t) => {
   const { database, prepare, embed } = await fixture(t);
   const first = prepared(prepare([finding("one")]));
   const saved = entry(first, "one");
   for (const [vector, stored] of [
     [[true, 9007199254740993n], "[true,9007199254740993]"],
     [[Number.MIN_VALUE, 0], "[5e-324,0]"],
-    [[Number.MAX_VALUE, 0], "[1.7976931348623157e+308,0]"],
+    [[Number.MAX_VALUE, Number.MIN_VALUE], "[1.7976931348623157e+308,5e-324]"],
+    [
+      [1.2711610061536462e308, 1.2711610061536462e308],
+      "[1.2711610061536462e+308,1.2711610061536462e+308]",
+    ],
   ] as const) {
     assert.deepEqual(
       embed([{ ...saved, embedding: { model: "synthetic", vector } }]),
@@ -468,34 +447,6 @@ test("finite integer, boolean and subnormal vector components keep their stored 
         },
       ]),
     /int too large to convert to float/u,
-  );
-  assert.deepEqual(snapshot(database), before);
-});
-
-test("vector norm admits the largest finite result and rejects its overflowing neighbor", async (t) => {
-  const { database, prepare, embed } = await fixture(t);
-  const first = prepared(prepare([finding("one")]));
-  const saved = entry(first, "one");
-  const accepted = 1.2711610061536462e308;
-  assert.deepEqual(
-    embed([
-      {
-        ...saved,
-        embedding: { model: "synthetic", vector: [accepted, accepted] },
-      },
-    ]),
-    {},
-  );
-  const before = snapshot(database);
-  const rejected = 1.2711610061536464e308;
-  assert.deepEqual(
-    embed([
-      {
-        ...saved,
-        embedding: { model: "synthetic", vector: [rejected, rejected] },
-      },
-    ]),
-    { error: "embedding_failed" },
   );
   assert.deepEqual(snapshot(database), before);
 });

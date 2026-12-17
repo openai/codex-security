@@ -7,10 +7,6 @@ on:
         description: Run the full SDK shard-layout comparison
         type: boolean
         default: true
-      native-artifacts-ready:
-        description: Use the native artifacts already built by the caller in this run.
-        type: boolean
-        default: false
   workflow_dispatch:
     inputs:
       compare-layouts: *compare-layouts
@@ -29,15 +25,8 @@ env:
   CODEX_SECURITY_ALLOW_MACHINE_POLICY_TEST: "false"
 
 jobs:
-  native:
-    if: ${{ !inputs.native-artifacts-ready }}
-    uses: ./.github/workflows/native-artifacts.yml
-    with:
-      reuse-verified: ${{ !inputs.compare-layouts }}
-
   runner:
-    needs: native
-    if: ${{ !cancelled() && inputs.compare-layouts && (inputs.native-artifacts-ready || needs.native.result == 'success') }}
+    if: ${{ inputs.compare-layouts }}
     name: ${{ matrix.target.os }} / ${{ matrix.target.mode }} / shard-${{ matrix.target.shard }}
     runs-on: ${{ matrix.target.os }}
     timeout-minutes: ${{ matrix.target.os == 'windows-latest' && 90 || 30 }}
@@ -94,14 +83,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Set up Python
-        if: runner.os == 'Windows'
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-      - &download-native
-        name: Prepare native runtime
-        uses: ./.github/actions/download-native
       - &set-up-plugin-tools
         name: Set up TypeScript tools
         uses: ./.github/actions/setup-tools
@@ -137,7 +118,7 @@ jobs:
           TEMP: ${{ steps.windows-temp.outputs.path || runner.temp }}
           TMP: ${{ steps.windows-temp.outputs.path || runner.temp }}
           TMPDIR: ${{ steps.windows-temp.outputs.path || runner.temp }}
-        run: node --experimental-strip-types scripts/run-ci-tests.mts ${{ env.SHARD }} ${{ runner.os == 'Linux' && '--coverage --coverage-reporter=lcov' || '' }} --coverage-dir=reports/coverage-${{ env.REPORT_ID }} --seed=${{ env.CODEX_SECURITY_PROPERTY_SEED }} --reporter-outfile=reports/runner-${{ env.REPORT_ID }}.xml
+        run: ${{ runner.os == 'Windows' && 'node' || 'exec node' }} --experimental-strip-types scripts/run-ci-tests.mts ${{ env.SHARD }} ${{ runner.os == 'Linux' && '--coverage --coverage-reporter=lcov' || '' }} --coverage-dir=reports/coverage-${{ env.REPORT_ID }} --seed=${{ env.CODEX_SECURITY_PROPERTY_SEED }} --reporter-outfile=reports/runner-${{ env.REPORT_ID }}.xml
       - &upload-runner-report
         name: Upload runner report
         if: always()
@@ -150,8 +131,7 @@ jobs:
           retention-days: 14
 
   properties:
-    needs: native
-    if: ${{ !cancelled() && !inputs.compare-layouts && (inputs.native-artifacts-ready || needs.native.result == 'success') }}
+    if: ${{ !inputs.compare-layouts }}
     name: ${{ matrix.os }} / rotating properties
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
@@ -165,7 +145,6 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - *actions-checkout
-      - *download-native
       - *set-up-plugin-tools
       - *set-up-bun
       - *install-plugin-dependencies

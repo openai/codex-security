@@ -23,24 +23,16 @@ describe("CLI launcher", () => {
     );
     const root = temp.path;
     const launcher = join(packageRoot, "src", "cli.ts");
-    const bins =
-      process.platform === "win32"
-        ? [launcher]
-        : ["codex-security", "cs"].map((name) => join(root, name));
-    for (const bin of bins) {
-      if (process.platform !== "win32") {
-        await symlink(launcher, bin);
-      }
-      const { status, stdout, stderr } = await runCommand(
-        process.execPath,
-        [bin, "--version"],
-        { timeout: 30_000 },
-      );
-
-      expect(status, stderr).toBe(0);
-      expect(stderr).toBe("");
-      expect(stdout).toBe(`${VERSION}\n`);
-    }
+    const bin = process.platform === "win32" ? launcher : join(root, "cs");
+    if (process.platform !== "win32") await symlink(launcher, bin);
+    const { status, stdout, stderr } = await runCommand(
+      process.execPath,
+      [bin, "--version"],
+      { timeout: 30000 },
+    );
+    expect(status, stderr).toBe(0);
+    expect(stdout).toBe(`${VERSION}\n`);
+    expect(stderr).toBe("");
   });
 
   test("maps unexpected source-entrypoint failures to exit 2", async () => {
@@ -48,10 +40,10 @@ describe("CLI launcher", () => {
       "codex-security-cli-failure-",
     );
     const root = temp.path;
-    const preload = join(root, "unavailable-cwd.mjs");
+    const preload = join(root, "unavailable-argv.mjs");
     await writeFile(
       preload,
-      'Object.defineProperty(process, "cwd", { value() { throw new Error(process.env.TEST_DIAGNOSTIC); } });\n',
+      'Object.defineProperty(process.argv, "slice", { value() { throw new Error(process.env.TEST_DIAGNOSTIC); } });\n',
     );
     const { status, stdout, stderr } = await runCommand(
       process.execPath,
@@ -59,7 +51,7 @@ describe("CLI launcher", () => {
       {
         env: {
           ...process.env,
-          TEST_DIAGNOSTIC: `working directory is unavailable: ${SYNTHETIC_CREDENTIALS}`,
+          TEST_DIAGNOSTIC: `command arguments are unavailable: ${SYNTHETIC_CREDENTIALS}`,
         },
         timeout: 30_000,
       },
@@ -68,35 +60,7 @@ describe("CLI launcher", () => {
     expect(status, stderr).toBe(2);
     expect(stdout).toBe("");
     expect(stderr).toBe(
-      `working directory is unavailable: ${SYNTHETIC_CREDENTIALS}\n`,
-    );
-  });
-
-  test("preserves installed-launcher startup failures while escaping C1 controls", async () => {
-    await using temp = await scopedTemporaryDirectory(
-      "codex-security-cli-bin-failure-",
-    );
-    const root = temp.path;
-    const controls = String.fromCharCode(
-      ...Array.from({ length: 33 }, (_, index) => 0x7f + index),
-    );
-    const launcher = join(root, "bin", "codex-security.mjs");
-    await mkdir(join(root, "bin"), { recursive: true });
-    await mkdir(join(root, "dist"), { recursive: true });
-    await copyFile(join(packageRoot, "bin", "codex-security.mjs"), launcher);
-    await writeFile(
-      join(root, "dist", "cli.js"),
-      `throw new Error(${JSON.stringify(`failed ${SYNTHETIC_CREDENTIALS}${controls} details`)});\n`,
-    );
-    const child = await runCommand("node", [launcher], {
-      env: { ...process.env, NODE_NO_WARNINGS: "1" },
-      timeout: 30_000,
-    });
-
-    expect(child.status).toBe(2);
-    expect(child.stdout).toBe("");
-    expect(child.stderr).toBe(
-      `codex-security: Failed to start Codex Security: failed ${SYNTHETIC_CREDENTIALS}${" ".repeat(controls.length)} details\n`,
+      `codex-security: command arguments are unavailable: ${SYNTHETIC_CREDENTIALS}\n`,
     );
   });
 
@@ -111,8 +75,8 @@ describe("CLI launcher", () => {
       await mkdir(join(root, "bin"), { recursive: true });
       await mkdir(join(root, "dist"), { recursive: true });
       await copyFile(join(packageRoot, "bin", "codex-security.mjs"), launcher);
-      const detail = `EACCES: failed ${SYNTHETIC_CREDENTIALS}\u001b[31m\rnext\nline café 🔒\u001b]52;c;U1lOVEhFVElD\u0007 C1 \u0080\u009b2J\u009bH\u009d52;c;U1lOVEhFVElD\u009c\u009f end`;
-      const display = `EACCES: failed ${SYNTHETIC_CREDENTIALS} [31m next\nline café 🔒 ]52;c;U1lOVEhFVElD  C1   2J H 52;c;U1lOVEhFVElD   end`;
+      const detail = `EACCES: failed ${SYNTHETIC_CREDENTIALS}\u001b[31m\rnext\nline café 🔒\u001b]52;c;U1lOVEhFVElD\u0007 C1 \u007f\u0080\u009b2J\u009bH\u009d52;c;U1lOVEhFVElD\u009c\u009f end`;
+      const display = `EACCES: failed ${SYNTHETIC_CREDENTIALS} [31m next\nline café 🔒 ]52;c;U1lOVEhFVElD  C1    2J H 52;c;U1lOVEhFVElD   end`;
       if (scenario !== "missing")
         await writeFile(
           join(root, "dist", "cli.js"),

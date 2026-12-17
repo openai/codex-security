@@ -1,32 +1,155 @@
 import { expect, test } from "bun:test";
-import { readFile, readdir, stat } from "node:fs/promises";
+import { readFile, readdir, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   assembleExploitabilityReport,
-  stackAnalyzerBatch,
+  completedVulnerability,
   runPreparedAnalyzers,
   withDependencyCheckOutput,
   writeDependencyReportFile,
-} from "../src/exploitability/check-output.js";
-import { stackInvestigationReportSchema } from "../src/exploitability/analyzers/stacks/assessment.js";
-import { synthesizeVulnerabilityResult } from "../src/exploitability/report/synthesis.js";
-import { renderDependencyReport } from "../src/exploitability/report/renderer.js";
-import { renderDependencyReportMarkdown } from "../src/exploitability/report/text.js";
+} from "../src/validation/check-output.js";
+import { exploitabilityReportSchema } from "../src/validation/report/schema.js";
+import { synthesizeVulnerabilityResult } from "../src/validation/report/synthesis.js";
+import { renderDependencyReport } from "../src/validation/report/renderer.js";
+import {
+  renderDependencyReportMarkdown,
+  summarizeDependencyReport,
+} from "../src/validation/report/text.js";
+import { prepareDependencyReport } from "../src/validation/report/model.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import {
+  partialSearch,
   repositoryReport,
   repositoryBatch,
   reviewed,
   report,
   unresolved,
-  withExcerpts,
 } from "./support/dependency-report-fixtures.js";
-import {
-  stackReport,
-  stacksReport,
-} from "./support/dependency-stack-report-fixture.js";
 
 const signal = new AbortController().signal;
+
+const searchDetail = "Could not inspect src/__init__.py.";
+const startedAt = "2099-02-01T00:30:00Z";
+const search = partialSearch({
+  source: "Checkout trace graph",
+  tool: "trace_codex_security_code",
+  scope: ["searched=lib/__init__.py", "C:\\sample\\trace`copy.ts"],
+  startedAt,
+  details: [searchDetail, " quoted path "],
+  evidenceReferences: ["receipt:lookup", "", "<span>`ref"],
+});
+
+test("batch assembly preserves first-seen order and separates matching advisory IDs and descriptions", () => {
+  const batch = repositoryBatch(report([]));
+  const advisory = batch.vulnerabilities[0]!;
+  const hypothesis = completedVulnerability(
+    { kind: "hypothesis", description: "CVE-2099-44001" },
+    { analyzer: "stacks", status: "complete" },
+    [],
+  );
+  const second = { ...batch, vulnerabilities: [hypothesis, advisory] };
+  batch.vulnerabilities.push(hypothesis);
+  const result = assembleExploitabilityReport("npm:sample", [batch, second]);
+  expect(result.vulnerabilities.map((v) => v.kind)).toEqual([
+    "advisory",
+    "hypothesis",
+  ]);
+  for (const issue of result.vulnerabilities)
+    expect(issue.analyses).toHaveLength(2);
+  expect(advisory.analyses).toHaveLength(1);
+});
+
+test("an unrecognized analyzer entry stays visible to report validation", () => {
+  const batch = repositoryBatch(report([]));
+  const hypothesis = completedVulnerability(
+    { kind: "hypothesis", description: "unknown dependency" },
+    { analyzer: "stacks", status: "complete" },
+    [],
+  );
+  const invalid = structuredClone(hypothesis);
+  Reflect.set(invalid, "kind", "unknown");
+  batch.vulnerabilities = [hypothesis, invalid, invalid];
+  const draft = assembleExploitabilityReport("npm:sample", [batch]);
+  expect(draft.vulnerabilities).toEqual([hypothesis, invalid, invalid]);
+});
+
+test("Markdown retains repository and stack searches separately from report limitations", () => {
+  const limitation = "The optional workspace was outside the review scope.";
+  const input = report([]);
+  input.limitations.push(limitation);
+  input.searches.push(search);
+  const raw = repositoryReport(input);
+  const stackDetail = "No scheduled-job stack was captured.";
+  raw.vulnerabilities[0]!.analyses.push({
+    analyzer: "stacks",
+    status: "complete",
+    coverage: {
+      assumptions: [],
+      dispositions: [],
+      limitations: [],
+      searches: [
+        {
+          ...search,
+          // Both analyzers may use the same source and tool.
+          result: "no_match",
+          completeness: "complete",
+          details: [stackDetail],
+        },
+      ],
+    },
+  });
+  const markdown = renderDependencyReportMarkdown(raw);
+  const sections = markdown.split(/^#{1,6} /mu);
+  const searches = sections.find((s) => s.includes(searchDetail));
+  const stacks = sections.find((s) => s.includes(stackDetail));
+  expect(searches).toMatch(/^[^\n]*\brepository\b/iu);
+  expect(stacks).toMatch(/^[^\n]*\bstacks\b/iu);
+  expect(searches).not.toContain(stackDetail);
+  expect(searches).toContain("`" + searchDetail + "`");
+  expect(searches).toContain("`  quoted path  `");
+  expect(searches).toContain("`trace_codex_security_code`");
+  expect(searches).toContain("`searched=lib/__init__.py`");
+  expect(searches).toContain("``C:\\sample\\trace`copy.ts``");
+  expect(searches).toContain('`receipt:lookup`, `""`, ``<span>`ref``');
+  expect(searches).toContain(startedAt);
+  expect(searches).toContain(search.finishedAt);
+  expect(searches).toContain(search.result);
+  expect(searches).toContain(search.completeness);
+  expect(searches).not.toContain(limitation);
+  expect(markdown).toContain(limitation);
+});
+
+test("failed synthesis retains completed searches and its reason when another analyzer was skipped", async () => {
+  const input = report([]);
+  input.searches.push(search);
+  const batch = repositoryBatch(input);
+  const reason = "Synthesis unavailable";
+  const output = await runPreparedAnalyzers(
+    [{ name: "repository", run: async () => batch }],
+    input.cve,
+    () => {},
+    signal,
+    {
+      skipped: ["stacks"],
+      async synthesize() {
+        throw new Error(reason);
+      },
+    },
+  );
+  const model = prepareDependencyReport(output);
+  expect(summarizeDependencyReport(model)).toContain(
+    "Investigation blocked · " + reason,
+  );
+  await using dir = await scopedTemporaryDirectory("blocked-search-");
+  for (const format of ["md", "json"] as const) {
+    const path = join(dir.path, "report." + format);
+    await writeDependencyReportFile(path, output, signal, format);
+    const saved = await readFile(path, "utf8");
+    expect(saved).toContain(reason);
+    expect(saved).toContain(searchDetail);
+    expect(saved).toContain("receipt:lookup");
+  }
+});
 
 test("a blocked analyzer preserves completed findings without publishing a complete report", async () => {
   await using dir = await scopedTemporaryDirectory("blocked-analyzer-");
@@ -42,7 +165,7 @@ test("a blocked analyzer preserves completed findings without publishing a compl
           {
             name: "repository",
             async run(progress) {
-              progress("discovery", subject);
+              progress("stage", subject, { stage: "investigate" });
               return repositoryBatch(completed);
             },
           },
@@ -93,98 +216,6 @@ test("a blocked analyzer preserves completed findings without publishing a compl
   expect(events.at(-1)).toMatchObject({ type: "finished", outcome: "blocked" });
 });
 
-test("synthesis combines complementary findings only for the same advisory and checkout", async () => {
-  const stack = stackReport();
-  const source = "decode(upload.bytes);\n".repeat(28000);
-  const repo = {
-    ...withExcerpts(
-      report([
-        reviewed(1, {
-          verdict: "potentially_exploitable",
-          version: "1.0",
-          reason:
-            "The upload handler selects the affected mode and passes attacker bytes to decode.",
-        }),
-      ]),
-      [source],
-    ),
-    cve: stack.cve,
-    target: stack.target,
-  };
-  const claim = repo.claims[0]!;
-  claim.payload.fact = source;
-  repo.claims.push({ ...claim, revision: 2 });
-  const combine = (other: typeof stack) =>
-    assembleExploitabilityReport(stack.cve, [
-      repositoryBatch(repo),
-      stackAnalyzerBatch(stackInvestigationReportSchema.parse(other)),
-    ]);
-  expect(() => combine({ ...stack, cve: "CVE-2099-44099" })).toThrow(
-    /advisory/i,
-  );
-  expect(() =>
-    combine({ ...stack, target: { ...stack.target, sha: "d".repeat(40) } }),
-  ).toThrow(/checkout/i);
-  const output = combine(stack);
-  const [combined] = output.vulnerabilities;
-  expect(combined!.findings.map((f) => f.analyzer)).toEqual([
-    "repository",
-    "stacks",
-  ]);
-  const analysis = combined!.analyses.find((a) => a.analyzer === "stacks")!;
-  expect(analysis.coverage?.items).toMatchObject([
-    { status: "no_match", workItemId: "captures/1" },
-  ]);
-  const responses = [
-    {
-      verdict: "exploitable",
-      reason: "The affected upload decoder receives attacker bytes.",
-      questions: [],
-      findingRefs: [0, 1],
-    },
-    {
-      status: "approved",
-      reason: "The upload evidence identifies the same affected copy.",
-    },
-  ];
-  const verdict = await synthesizeVulnerabilityResult(combined!, {
-    directory: ".",
-    signal,
-    async runAgent({ prompt }) {
-      expect(prompt.length).toBeLessThanOrEqual(1_048_576);
-      const data = JSON.parse(
-        prompt.split("\n").find((line) => line.startsWith("{"))!,
-      );
-      expect(data.findings).toEqual(combined!.findings);
-      expect(data.analyses[0].claims).toEqual([
-        {
-          ...repo.uses[0]!.supportingClaims![0],
-          reason: claim.decision.reason,
-        },
-      ]);
-      expect(data.analyses[1].claims[0].receipts[0].originalPayloadSha256).toBe(
-        "b".repeat(64),
-      );
-      return JSON.stringify(responses.shift());
-    },
-  });
-  expect(verdict).toMatchObject({
-    verdict: "exploitable",
-    findingRefs: [0, 1],
-    review: { status: "approved" },
-  });
-  combined!.result = verdict;
-  for (const render of [
-    renderDependencyReport,
-    renderDependencyReportMarkdown,
-  ]) {
-    const text = render(output);
-    expect(text).toContain(verdict.reason);
-    expect(text).toContain("Handler 1");
-    expect(text).toContain("Which decoder mode ran?");
-  }
-});
-
 test("synthesis and independent review can page through oversized coverage", async () => {
   const coverage = Array.from({ length: 4000 }, (_, i) => unresolved(i + 1));
   const native = report([reviewed(1)], coverage);
@@ -227,11 +258,9 @@ test("synthesis and independent review can page through oversized coverage", asy
               },
               limitations: ["Independent coverage gap."],
             });
-            const id = /read_dependency_evidence with id ([0-9a-f]{64})/u.exec(
-              prompt,
-            )![1];
+            const id = /read-evidence with id ([0-9a-f]{64})/u.exec(prompt)![1];
             const { call } = await investigationTools!();
-            const page = (await call("read_dependency_evidence", {
+            const page = (await call("read-evidence", {
               id,
               path: [
                 "analyses",
@@ -276,14 +305,12 @@ test("an oversized proposal is pageable even when the original findings fit", as
           findingRefs: [0],
         });
       }
-      const id = /read_dependency_evidence with id ([0-9a-f]{64})/u.exec(
-        prompt,
-      )![1];
+      const id = /read-evidence with id ([0-9a-f]{64})/u.exec(prompt)![1];
       const { call } = await investigationTools!();
       const value = JSON.stringify(reason.trim());
       const offset = value.length - 100;
       expect(
-        await call("read_dependency_evidence", {
+        await call("read-evidence", {
           id,
           path: ["proposal", "reason"],
           offset,
@@ -298,21 +325,19 @@ test("an oversized proposal is pageable even when the original findings fit", as
   expect(result.review.status).toBe("approved");
 });
 
-test("synthesis cannot discard an exploitable finding or publish a rejected result", async () => {
-  const native = report([reviewed(1, { verdict: "exploitable" })]);
-  const entry = repositoryBatch(native).vulnerabilities[0]!;
-  const proposal = {
-    verdict: "exploitable",
-    reason: "Attacker input reaches decode.",
-    questions: [],
-    findingRefs: [0],
-  };
-  for (const [verdict, reason] of [
-    ["ruled_out", /contradicts/u],
-    ["exploitable", /rejected.*Wrong copy/u],
-  ] as const) {
+test.each([
+  ["exploitable", "ruled_out", /contradicts/u, 1],
+  ["potentially_exploitable", "ruled_out", /contradicts/u, 1],
+  ["potentially_exploitable", "unknown", /contradicts/u, 1],
+  ["potentially_exploitable", "potentially_exploitable", /rejected/u, 0],
+  ["exploitable", "exploitable", /rejected.*Wrong copy/u, 0],
+] as const)(
+  "synthesis checks finding %s against proposal %s",
+  async (finding, verdict, reason, remaining) => {
+    const native = report([reviewed(1, { verdict: finding })]);
+    const entry = repositoryBatch(native).vulnerabilities[0]!;
     const responses = [
-      { ...proposal, verdict },
+      { verdict, reason: "Review the codec.", questions: [], findingRefs: [0] },
       { status: "rejected", reason: "Wrong copy." },
     ];
     await expect(
@@ -326,8 +351,63 @@ test("synthesis cannot discard an exploitable finding or publish a rejected resu
         },
       }),
     ).rejects.toThrow(reason);
-    expect(responses.length).toBe(verdict === "ruled_out" ? 1 : 0);
+    expect(responses).toHaveLength(remaining);
+  },
+);
+
+test("report and progress aliases are rejected before investigation", async () => {
+  await using dir = await scopedTemporaryDirectory("report-progress-");
+  const reportFile = join(dir.path, "output.json");
+  const options = { subject: "npm:sample", reportFile, signal, warn: () => {} };
+  const alias = join(dir.path, "alias");
+  await symlink(
+    dir.path,
+    alias,
+    process.platform === "win32" ? "junction" : "dir",
+  );
+  for (const progressEvents of [reportFile, join(alias, "output.json")]) {
+    await expect(
+      withDependencyCheckOutput({ ...options, progressEvents }, async () => {
+        throw new Error("Unexpected investigation");
+      }),
+    ).rejects.toThrow(/different paths/u);
+    expect(await readdir(dir.path)).toEqual(["alias"]);
   }
+});
+
+test("an unavailable progress log and warning stream do not prevent a retry", async () => {
+  await using dir = await scopedTemporaryDirectory("report-retry-");
+  const progressEvents = join(dir.path, "progress.jsonl");
+  const reportFile = join(dir.path, "output.json");
+  await writeFile(progressEvents, "previous run\n");
+  const data = exploitabilityReportSchema.parse(repositoryReport(report([])));
+  const warnings: string[] = [];
+  const warn = (message: string) => {
+    warnings.push(message);
+    throw new Error("Closed warning stream");
+  };
+  await withDependencyCheckOutput(
+    { subject: "npm:sample", signal, reportFile, progressEvents, warn },
+    async () => data,
+  );
+  expect(warnings).toEqual([
+    expect.stringContaining("Could not write dependency progress"),
+  ]);
+  expect(await readFile(progressEvents, "utf8")).toBe("previous run\n");
+  expect(JSON.parse(await readFile(reportFile, "utf8"))).toEqual(data);
+});
+
+test("canceling a report save before publication leaves the name available", async () => {
+  await using dir = await scopedTemporaryDirectory("report-cancel-");
+  const path = join(dir.path, "output.json");
+  const controller = new AbortController();
+  const data = repositoryReport(report([]));
+  const save = writeDependencyReportFile(path, data, controller.signal);
+  controller.abort(new Error("Save canceled"));
+  await expect(save).rejects.toThrow("Save canceled");
+  expect(await readdir(dir.path)).toEqual([]);
+  await writeDependencyReportFile(path, data, signal);
+  expect(JSON.parse(await readFile(path, "utf8"))).toEqual(data);
 });
 
 test("failed rendering and concurrent saves do not replace another report", async () => {
@@ -338,9 +418,10 @@ test("failed rendering and concurrent saves do not replace another report", asyn
   await expect(save({ wrong: "shape" })).rejects.toThrow();
   expect(await readdir(dir.path)).toEqual([]);
   const results = await Promise.allSettled(
-    [repositoryReport(report([reviewed(1)])), stacksReport(stackReport())].map(
-      save,
-    ),
+    [
+      repositoryReport(report([reviewed(1)])),
+      repositoryReport(report([reviewed(2)])),
+    ].map(save),
   );
   expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
   const published = await readFile(path, "utf8");

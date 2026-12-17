@@ -12,6 +12,7 @@ interface RequestContextOptions {
   attemptId?: string;
   parentAttemptId?: string;
   mode?: ScanMode;
+  patchMode?: "standard" | "multi-pass";
   /** False when this caller leaves provider selection to native config layers. */
   providerResolved?: boolean;
 }
@@ -49,6 +50,9 @@ export function codexSecurityRequestContext(
     ...(context.mode === undefined
       ? {}
       : { codex_security_scan_mode: context.mode }),
+    ...(context.command === "patch"
+      ? { codex_security_patch_mode: context.patchMode ?? "standard" }
+      : {}),
   }) as Readonly<Record<string, string>>;
   return Object.freeze({
     metadata,
@@ -61,9 +65,11 @@ function providerFamily(provider: unknown): string {
   if (typeof provider !== "string")
     return provider === undefined ? "openai" : "custom";
   switch (provider) {
+    case "amazon-bedrock-runtime":
+      return "amazon-bedrock";
     case "openai":
     case "amazon-bedrock":
-    case "cheaperinference":
+    case "gcp":
     case "openrouter":
     case "fireworks":
     case "ollama":

@@ -1,13 +1,12 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
-import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 
+import { runHostCli } from "../tests-ts/support/host-cli.mjs";
 import { packageSmokeTimeouts } from "./package-smoke-timeouts.mjs";
 
 const { commandTimeoutMs } = packageSmokeTimeouts();
@@ -15,7 +14,6 @@ const packageRoot = resolve(process.argv[2] ?? ".");
 const publicSdk = await import(
   pathToFileURL(join(packageRoot, "dist/index.js")).href
 );
-assert.equal(typeof publicSdk.runHostedScan, "function");
 const fixture = JSON.parse(
   await readFile(
     createRequire(join(packageRoot, "package.json")).resolve(
@@ -36,11 +34,12 @@ await assert.rejects(
 
 // Check the packaged entrypoint and protocol without repository preparation.
 // Real scans and executor receipts are covered by hosted-scan.test.ts.
-const result = spawnSync(
-  process.execPath,
-  [join(packageRoot, "bin/codex-security.mjs"), "scan", "--host"],
-  { input: "invalid JSON\n", encoding: "utf8", windowsHide: true },
-);
+const entrypoint = join(packageRoot, "bin/codex-security.mjs");
+const result = spawnSync(process.execPath, [entrypoint, "scan", "--host"], {
+  input: "invalid JSON\n",
+  encoding: "utf8",
+  windowsHide: true,
+});
 assert.equal(result.error, undefined);
 assert.equal(result.status, 2, result.stderr);
 const response = JSON.parse(result.stdout);
@@ -74,93 +73,68 @@ const request = {
 };
 for (const enabled of [false, true]) {
   const args = enabled ? ["--conditions=codex-security-records-logs-v1"] : [];
-  const child = spawn(
+  let reviews = 0;
+  const { messages, code, stderr } = await runHostCli(
     process.execPath,
-    [
-      ...args,
-      join(packageRoot, "bin/codex-security.mjs"),
-      "classify-severity",
-      "--records",
-    ],
+    [...args, entrypoint, "classify-severity", "--records"],
+    request,
+    (frame, send) => {
+      if (frame.method !== "review.run") return;
+      reviews++;
+      if (reviews === 27) {
+        send({
+          id: frame.id,
+          error: { code: -32001, message: "Synthetic review failure" },
+        });
+        return;
+      }
+      send({
+        id: frame.id,
+        result: {
+          findingId: JSON.parse(frame.params.prompt).finding.findingId,
+          decision: "assessed",
+          level: "high",
+          rubricLabel: "High",
+          rationale: "Synthetic rationale",
+          confidence: "high",
+          reviewTrigger: null,
+        },
+      });
+    },
     {
-      stdio: ["pipe", "pipe", "inherit"],
-      windowsHide: true,
+      env: { ...process.env, NODE_OPTIONS: "" },
       timeout: commandTimeoutMs,
       killSignal: "SIGKILL",
-      env: { ...process.env, NODE_OPTIONS: "" },
+      windowsHide: true,
     },
   );
-  const closed = once(child, "close");
-  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
-  const send = (frame) => child.stdin.write(JSON.stringify(frame) + "\n");
-  let reviews = 0;
-  const codes = [];
-  let terminal;
-  try {
-    send(request);
-    for await (const line of lines) {
-      const frame = JSON.parse(line);
-      if (enabled) {
-        assert.equal(frame.cliDiagnostics.dropped, 0);
-        codes.push(
-          ...frame.cliDiagnostics.records.map((record) => JSON.parse(record)),
-        );
-      } else {
-        assert.equal(Object.hasOwn(frame, "cliDiagnostics"), false);
-      }
-      if (frame.method === "review.run") {
-        reviews++;
-        if (reviews === 27)
-          send({
-            jsonrpc: "2.0",
-            id: frame.id,
-            error: { code: -32001, message: "Synthetic review failure" },
-          });
-        else
-          send({
-            jsonrpc: "2.0",
-            id: frame.id,
-            result: {
-              findingId: records[Math.floor((reviews - 1) / 3)].id,
-              decision: "assessed",
-              level: "high",
-              rubricLabel: "High",
-              rationale: "Synthetic rationale",
-              confidence: "high",
-              reviewTrigger: null,
-            },
-          });
-      } else {
-        assert.equal(frame.id, request.id);
-        terminal = frame.result;
-      }
-    }
-    assert.deepEqual(await closed, [1, null]);
-    assert.equal(reviews, 27);
-    assert.equal(terminal?.error?.code, "review_failed");
-    if (enabled) {
-      assert.deepEqual(
-        codes.slice(0, 3).map((record) => record.code),
-        ["invocation_started", "input_validated", "review_requested"],
-      );
-      assert.deepEqual(
-        codes.slice(-2).map(({ code, ordinal }) => [code, ordinal]),
-        [
-          ["review_failed", 3],
-          ["exit_unresolved", undefined],
-        ],
-      );
-      assert.equal(
-        codes.filter((record) => record.code === "review_requested").length,
-        27,
-      );
-    }
-  } finally {
-    lines.close();
-    if (child.exitCode === null && child.signalCode === null) child.kill();
-    await closed;
+  assert.equal(code, 1, stderr);
+  assert.equal(reviews, 27);
+  assert.equal(messages.length, 28);
+  const terminal = messages.at(-1);
+  assert.equal(terminal.id, request.id);
+  assert.equal(terminal.result.error.code, "review_failed");
+  if (!enabled) {
+    for (const frame of messages) assert.equal(frame.cliDiagnostics, undefined);
+    continue;
   }
+  const batches = messages.map(({ cliDiagnostics }) => {
+    assert.equal(cliDiagnostics.dropped, 0);
+    return cliDiagnostics.records.map(JSON.parse);
+  });
+  const codes = (batch) => batch.map((record) => record.code);
+  assert.deepEqual(codes(batches[0]), [
+    "invocation_started",
+    "input_validated",
+    "review_requested",
+  ]);
+  assert.equal(
+    codes(batches.flat()).filter((code) => code === "review_requested").length,
+    27,
+  );
+  assert.deepEqual(codes(batches.at(-1)), ["review_failed", "exit_unresolved"]);
+  assert.equal(batches.at(-1)[0].ordinal, 3);
 }
 console.log(
-  "Validated hosted SDK exports, scans and classifier diagnostics through the installed CLI.",
+  "Validated hosted scans and classifier diagnostics through the installed CLI.",
 );

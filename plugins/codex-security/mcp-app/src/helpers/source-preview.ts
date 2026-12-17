@@ -1,11 +1,10 @@
-import { windowsFiles } from "./resolve-security-md";
-import { decodePosixBytes } from "./posix-path";
-import { readChunks } from "./helper-files";
+import { decodePosixBytes } from "./posix-path.ts";
+import { readChunks } from "./helper-files.ts";
 
 export const PREVIEW_BYTES = 1024;
 export const PREVIEW_READ_BYTES = 64 * 1024;
 
-const bomEncoding = (data: Buffer) =>
+export const bomEncoding = (data: Buffer) =>
   data[0] === 0xff && data[1] === 0xfe
     ? "utf-16le"
     : data[0] === 0xfe && data[1] === 0xff
@@ -14,44 +13,49 @@ const bomEncoding = (data: Buffer) =>
 
 function decodeSource(data: Buffer): string {
   // Preview decoding historically ignores malformed or incomplete source units.
-  if (bomEncoding(data) === "utf-8")
+  const encoding = bomEncoding(data);
+  if (encoding === "utf-8")
     return decodePosixBytes(data)
       .replace(/^[\ufeff]/u, "")
       .replace(/[\udc80-\udcff]/gu, "");
   const units = Buffer.from(data.subarray(2, data.length - (data.length % 2)));
-  if (bomEncoding(data) === "utf-16be") units.swap16();
+  if (encoding === "utf-16be") units.swap16();
   return units.toString("utf16le").replace(/[\ud800-\udfff]/gu, "");
 }
 
-export function isBinarySample(data: Buffer): boolean {
-  return bomEncoding(data) === "utf-8"
-    ? data.includes(0)
-    : decodeSource(data).includes("\0");
+// A UTF-16 NUL is two aligned zero bytes in either byte order.
+// As in decodeSource, ignore an incomplete final code unit.
+function hasUtf16Null(data: Buffer, start = 0): boolean {
+  for (let i = start; i + 1 < data.length; i += 2) {
+    if (data[i] === 0 && data[i + 1] === 0) return true;
+  }
+  return false;
 }
 
 export function truncateUtf8(text: string, budget: number): string {
   if (budget <= 0) return "";
-  const bytes = Buffer.from(text);
-  if (bytes.length <= budget) return text;
-  let end = Math.min(budget, bytes.length);
-  while (end > 0 && (bytes[end]! & 0xc0) === 0x80) end--;
-  return bytes.subarray(0, end).toString("utf8");
+  if (text.length <= budget && Buffer.byteLength(text) <= budget) return text;
+  const bytes = Buffer.allocUnsafe(budget);
+  const written = bytes.write(text);
+  return bytes.toString("utf8", 0, written);
 }
 
-export function previewForBytes(
-  data: Buffer,
-  budget = PREVIEW_BYTES,
-): [string, boolean] {
-  if (isBinarySample(data)) return ["", true];
-  if (budget <= 0) return ["", false];
+export function renderTextPreview(data: Buffer, budget: number): string {
+  if (budget <= 0) return "";
   let lines = decodeSource(data).replace(/\r\n?/gu, "\n").split("\n");
   let first = 0,
     last = lines.length;
   while (first < last && !lines[first]!.trim()) first++;
   while (last > first && !lines[last - 1]!.trim()) last--;
+  if (last - first === 1) {
+    const line = lines[first]!;
+    if (Buffer.byteLength(line) > budget) return truncateUtf8(line, budget);
+    // Joining a single substring can keep the whole decoded sample alive.
+    return lines.length === 1 ? line : Buffer.from(line).toString();
+  }
   lines = lines.slice(first, last);
   const complete = lines.join("\n");
-  if (Buffer.byteLength(complete) <= budget) return [complete, false];
+  if (Buffer.byteLength(complete) <= budget) return complete;
   const nonblank = lines.filter((line) => line.trim());
   const remainder = nonblank.slice(12);
   lines =
@@ -66,9 +70,9 @@ export function previewForBytes(
               remainder[Math.floor((index * (remainder.length - 1)) / 9)]!,
           ),
         ];
-  if (!lines.length) return ["", false];
+  if (!lines.length) return "";
   const sampled = lines.join("\n");
-  if (Buffer.byteLength(sampled) <= budget) return [sampled, false];
+  if (Buffer.byteLength(sampled) <= budget) return sampled;
   const render = (size: number) =>
     lines
       .map((line) => (line === "..." ? line : truncateUtf8(line, size)))
@@ -84,56 +88,52 @@ export function previewForBytes(
       low = middle + 1;
     } else high = middle - 1;
   }
-  return [
-    best.trim() && best.trim() !== "..." ? best : truncateUtf8(sampled, budget),
-    false,
-  ];
+  return best.trim() && best.trim() !== "..."
+    ? best
+    : truncateUtf8(sampled, budget);
 }
 
 /** Share bounded preview and binary classification across file and Git reads. */
-export function createSourceSampler() {
+export function createSourceSampler({ preview = true } = {}) {
+  // Binary checks only need the first two bytes to recognize a UTF-16 BOM.
+  const sampleLimit = preview ? PREVIEW_READ_BYTES : 2;
   let sample = Buffer.alloc(0),
     binary = false,
-    bom = Buffer.alloc(0),
-    unitTail = Buffer.alloc(0);
+    tail: number | undefined;
   return {
     consume(data: Buffer): boolean {
-      if (sample.length < PREVIEW_READ_BYTES)
+      if (!data.length) return !binary;
+      if (sample.length < sampleLimit)
         sample = Buffer.concat([
           sample,
-          data.subarray(0, PREVIEW_READ_BYTES - sample.length),
+          data.subarray(0, sampleLimit - sample.length),
         ]);
-      const classified = Buffer.concat([unitTail, data]);
-      if (!bom.length && sample.length >= 2 && bomEncoding(sample) !== "utf-8")
-        bom = sample.subarray(0, 2);
-      // Hold one byte until encoding can be identified, and preserve UTF-16 unit alignment.
-      const classifyLength =
-        classified.length -
-        (bom.length || sample.length < 2 ? classified.length % 2 : 0);
-      if (classifyLength)
-        binary ||= bom.length
-          ? isBinarySample(
-              Buffer.concat([bom, classified.subarray(0, classifyLength)]),
-            )
-          : classified.subarray(0, classifyLength).includes(0);
-      unitTail = classified.subarray(classifyLength);
+      // Keep the first byte until a split BOM can be identified.
+      if (sample.length === 1) tail = sample[0];
+      else if (bomEncoding(sample) === "utf-8")
+        binary ||= tail === 0 || data.includes(0);
+      else {
+        const start = tail === undefined ? 0 : 1;
+        binary ||= (tail === 0 && data[0] === 0) || hasUtf16Null(data, start);
+        tail = (data.length - start) % 2 ? data[data.length - 1] : undefined;
+      }
       return !binary;
     },
     finish(): [Buffer, boolean] {
-      if (!bom.length && unitTail.length) binary ||= unitTail.includes(0);
+      binary ||= sample.length === 1 && tail === 0;
       return [binary ? Buffer.alloc(0) : sample, binary];
     },
   };
 }
 
 /** Retain a bounded preview while checking every byte for binary content. */
-export function sampleFile(path: string): [Buffer, boolean] {
+export function sampleFile(
+  path: string,
+  { preview = true } = {},
+): [Buffer, boolean] {
   try {
-    const sampler = createSourceSampler();
-    if (process.platform === "win32")
-      windowsFiles().readChunks(Buffer.from(path, "utf16le"), sampler.consume);
-    else
-      for (const chunk of readChunks(path)) if (!sampler.consume(chunk)) break;
+    const sampler = createSourceSampler({ preview });
+    for (const chunk of readChunks(path)) if (!sampler.consume(chunk)) break;
     return sampler.finish();
   } catch {
     return [Buffer.alloc(0), true];

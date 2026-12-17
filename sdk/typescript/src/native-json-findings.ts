@@ -1,9 +1,9 @@
 import { posix } from "node:path";
 import {
   type ExternalImportTarget,
-  validateExternalEvidence,
+  validateExternalEvidenceFields,
+  validateExternalEvidenceJson,
 } from "./external-import-contract.js";
-import type { ExternalFindingEvidence } from "./external-import-models.js";
 import { isRecord } from "./record.js";
 import {
   record,
@@ -128,15 +128,14 @@ export function projectNativeJsonResult(
     origin: string;
     repositoryUrl: string;
     severity: (value: unknown) => string;
-    reportContext: Record<string, unknown>;
+    sourceData: (result: Record<string, unknown>) => Record<string, unknown>;
     target: ExternalImportTarget;
-    scanErrorCount?: number;
-    observations?: Record<string, unknown>[];
+    additionalCloudBytes?: number;
   },
-): ExternalFindingEvidence {
+) {
   const { result, extra, metadata, rule, path, line, endLine } = parsed;
   const lines = extra["lines"];
-  return validateExternalEvidence(
+  const evidence = validateExternalEvidenceFields(
     {
       title: rule,
       description: messageText(extra["message"], options.origin),
@@ -162,16 +161,14 @@ export function projectNativeJsonResult(
               : "open"
             : null,
       },
-      source_data: structuredClone({
-        report: options.reportContext,
-        ...(options.scanErrorCount === undefined
-          ? {}
-          : { scan_error_count: options.scanErrorCount }),
-        ...(options.observations
-          ? { results: options.observations }
-          : { result }),
-      }),
+      source_data: options.sourceData(result),
     },
     options.target,
   );
+  const bytes = validateExternalEvidenceJson(
+    evidence,
+    options.target,
+    options.additionalCloudBytes,
+  );
+  return { evidence, bytes };
 }
