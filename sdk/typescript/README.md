@@ -44,7 +44,8 @@ Some requests require [Trusted Access for Cyber](https://chatgpt.com/cyber).
 
 ## CLI
 
-Run a scan from the repository you want to review.
+Run a scan from the repository you want to review. Add `--include-dependencies`
+to [check installed and locked dependencies](docs/dependency-scans.md).
 
 ```sh
 cs scan .
@@ -96,6 +97,8 @@ credentials they need because subprocesses can inherit your environment.
 ## Documentation and security
 
 - [CLI reference](https://github.com/openai/codex-security/blob/main/sdk/typescript/docs/cli.md) for scan options, authentication, and exports.
+- [Scan for vulnerable dependencies](https://github.com/openai/codex-security/blob/main/sdk/typescript/docs/dependency-scans.md) using OSV advisories.
+- [Scan with leads](https://github.com/openai/codex-security/blob/main/sdk/typescript/docs/lead-scans.md) (advanced).
 - [Validate findings, CVEs and packages](https://github.com/openai/codex-security/blob/main/sdk/typescript/docs/validation.md) against your code and captured stacks.
 - [SDK guide](https://github.com/openai/codex-security/blob/main/sdk/typescript/docs/sdk.md) for configuration, progress events, and the full set of examples.
 - [Security policy](https://github.com/openai/codex-security/blob/main/SECURITY.md) for reporting vulnerabilities in this package privately.

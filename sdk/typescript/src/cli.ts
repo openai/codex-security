@@ -522,9 +522,9 @@ import {
   projectConfigStarter,
   resolveConfigParent,
   type ConfigurationSource,
+  type ProjectConfigSource,
   type ScopeProvenanceKey,
   type ProjectConfigProvenance,
-  type ProjectConfigSource,
 } from "./project-config.js";
 import type { ProjectScope } from "./project-config-schema.js";
 import {
@@ -548,6 +548,8 @@ import { resolveConfigPath, type AbsolutePath } from "./config-path.js";
 import { deepScanOptions, resolveDeepScanConfig } from "./deep-config.js";
 import type { LeadRequest } from "./dependency-leads.js";
 import { SCAN_MODES } from "./scan-modes.js";
+import type { DependencySourceCounts } from "./dependency-tools.js";
+import { leadSourcePreview, resolveLeadSources } from "./scan-leads.js";
 import {
   DEEP_SCAN_SETTINGS,
   DeepScanSettingsSchema,
@@ -632,6 +634,11 @@ const PROJECT_CONFIG_OPTION = optionalValue("--config").describe(
   "Load a trusted YAML/JSON file (default: CODEX_SECURITY_PROJECT_CONFIG, otherwise no file).",
 );
 const VALIDATION_PROMPT_OPTION = optionalValue("--validation-prompt-file");
+const DEPENDENCY_SOURCE_OPTION = optionalRepeatedValue(
+  "--dependency-source",
+).describe(
+  "Let dependency reviewers read installed packages outside the repository. Repeat for each directory, including on resume or rerun.",
+);
 const POST_SCAN_PROMPT_OPTION = optionalValue(
   "--post-scan-prompt-file",
 ).describe(
@@ -1464,6 +1471,10 @@ const scanPreflightOutput = z.looseObject({
   costLimitNote: z.string().optional(),
   timeLimitNote: z.string().optional(),
   knowledgeBasePaths: ScanSettingsSchema.shape.knowledgeBasePaths,
+  leadSources: z.array(leadSourcePreview).optional(),
+  dependencySources: ScanSettingsSchema.shape.dependencySources,
+  leadWorkers: ScanSettingsSchema.shape.leadWorkers,
+  onLeadResolutionFailure: ScanSettingsSchema.shape.onLeadResolutionFailure,
   excludePaths: ScanSettingsSchema.shape.excludePaths,
   scanPromptFile: ScanSettingsSchema.shape.scanPromptFile,
   validationPromptFile: ScanSettingsSchema.shape.validationPromptFile,
@@ -3622,6 +3633,7 @@ export async function main(
         scanId: z.string().min(1).describe("Interrupted scan identifier."),
       }),
       options: z.object({
+        dependencySource: DEPENDENCY_SOURCE_OPTION,
         showCost: SHOW_COST_OPTION,
         verbose: VERBOSE_OPTION,
       }),
@@ -3646,6 +3658,7 @@ export async function main(
             "resume",
             dependencies.currentDirectory(),
             dependencies.environment,
+            options,
           );
           scanArguments.resumeScanId = saved["scanId"];
           scanArguments.outputDir = resolveCliPath(
@@ -3687,6 +3700,7 @@ export async function main(
         ),
       }),
       options: z.object({
+        dependencySource: DEPENDENCY_SOURCE_OPTION,
         showCost: SHOW_COST_OPTION,
         scanPromptFile: optionalValue("--scan-prompt-file").describe(
           "Supply additional scan instructions; required when the saved scan used them.",
@@ -3738,14 +3752,12 @@ export async function main(
             recipe["import"] !== undefined &&
             isJsonObject(recipe["import"])
           ) {
-            if (
-              options.validationPromptFile !== undefined ||
-              options.scanPromptFile !== undefined
-            ) {
-              const option =
-                options.validationPromptFile !== undefined
-                  ? "--validation-prompt-file"
-                  : "--scan-prompt-file";
+            const option = options.dependencySource
+              ? "--dependency-source"
+              : options.validationPromptFile
+                ? "--validation-prompt-file"
+                : options.scanPromptFile && "--scan-prompt-file";
+            if (option) {
               throw new CodexSecurityError(
                 `${option} is not supported when rerunning an imported scan; imports do not perform security analysis.`,
               );
@@ -5970,6 +5982,24 @@ export async function main(
           mode: ScanSettingsSchema.shape.mode.describe(
             "standard runs one scan; deep repeats discovery across workers for repository/path targets (default: standard).",
           ),
+          leads: optionalRepeatedValue("--leads").describe(
+            "Review only the supplied SARIF 2.1.0 results unless dependency review is enabled. Repeat for multiple files. Replaces configured SARIF files.",
+          ),
+          includeDependencies: z
+            .boolean()
+            .optional()
+            .describe(
+              "Run Standard and investigate OSV matches for installed and locked dependencies. Use --include-dependencies=false to keep only supplied SARIF inputs.",
+            ),
+          dependencySource: DEPENDENCY_SOURCE_OPTION,
+          dependencyWorkers: ScanSettingsSchema.shape.leadWorkers.describe(
+            "Shared reviewer limit for --include-dependencies or dependencies in scan.inputs (default 1, including the coordinator).",
+          ),
+          leadWorkers: ScanSettingsSchema.shape.leadWorkers.describe(
+            "Shared reviewer limit for --leads (default 1, including the coordinator). Requires an explicit --leads file.",
+          ),
+          onLeadResolutionFailure:
+            ScanSettingsSchema.shape.onLeadResolutionFailure,
           maxTime: ScanSettingsSchema.shape.maxTimeMinutes,
           ...DEEP_SCAN_OPTION_SCHEMAS,
           ...SCAN_MODEL_OPTIONS,
@@ -6013,6 +6043,23 @@ export async function main(
             "Save synthetic Standard scan findings without calling an LLM.",
           ),
         })
+        .refine(
+          (options) =>
+            options.leadWorkers === undefined || options.leads !== undefined,
+          {
+            message:
+              "--lead-workers requires --leads. For --include-dependencies, use --dependency-workers.",
+          },
+        )
+        .refine(
+          (options) =>
+            options.dependencyWorkers === undefined ||
+            options.leadWorkers === undefined,
+          {
+            message:
+              "Dependency and SARIF reviews share one limit. Use either --dependency-workers or --lead-workers.",
+          },
+        )
         .refine(
           (options) => options.patchSeverity === undefined || options.patch,
           {
@@ -6066,6 +6113,9 @@ export async function main(
             project,
             {
               ...pickScanSettings(options),
+              leadSources: resolveCliLeadSources(project, options, directory),
+              dependencySources: options.dependencySource,
+              leadWorkers: options.dependencyWorkers ?? options.leadWorkers,
               target: scope.target,
               excludePaths: options.excludePath,
               knowledgeBasePaths: options.knowledgeBase,
@@ -6081,6 +6131,13 @@ export async function main(
             directory,
             scope.sources,
           );
+          if (
+            options.dependencyWorkers !== undefined &&
+            !settings.leadSources?.includes("dependencies")
+          )
+            throw new CodexSecurityError(
+              "--dependency-workers requires --include-dependencies or dependencies in scan.inputs.",
+            );
           let validate: ScanArguments["validate"];
           if (options.validate)
             validate =
@@ -9653,7 +9710,10 @@ async function prepareScanArgumentsFromRecipe(
   {
     scanPromptFile,
     validationPromptFile,
-  }: Pick<ScanPromptSettings, "scanPromptFile" | "validationPromptFile"> = {},
+    dependencySource,
+  }: Pick<ScanPromptSettings, "scanPromptFile" | "validationPromptFile"> & {
+    dependencySource?: string[];
+  } = {},
 ): Promise<ScanArguments> {
   if (recipe === undefined || !isJsonObject(recipe)) {
     throw new CodexSecurityError(
@@ -9722,6 +9782,14 @@ async function prepareScanArgumentsFromRecipe(
     invalidRecipe("contains an invalid target");
   }
   const mode = read("mode", "an invalid mode");
+  const leadSources = read("leadSources", "invalid scan inputs");
+  if (
+    recipe["dependencySourcesSha256"] !== undefined &&
+    !dependencySource?.length
+  )
+    throw new CodexSecurityError(
+      `Supply --dependency-source again to ${operation} this scan with external dependencies.`,
+    );
   const config = recipe["config"];
   if (config === undefined || !isJsonObject(config)) {
     invalidRecipe("contains invalid configuration");
@@ -9821,6 +9889,18 @@ async function prepareScanArgumentsFromRecipe(
           : kind === "working_tree"
             ? DiffTarget.workingTree({ base: reference ?? "HEAD" })
             : "repository",
+    leadSources: leadSources && resolveLeadSources(leadSources, directory),
+    dependencySources: dependencySource?.map((path) =>
+      resolveInputPath(path, directory),
+    ),
+    leadWorkers: read(
+      "leadWorkers",
+      "an invalid reviewer count. Start a new scan with a positive integer for --dependency-workers or --lead-workers",
+    ),
+    onLeadResolutionFailure: read(
+      "onLeadResolutionFailure",
+      "an invalid lead resolution failure policy",
+    ),
     knowledgeBasePaths: knowledgeBasePaths.map((path) =>
       resolveInputPath(path, directory),
     ),
@@ -13668,6 +13748,12 @@ async function executeScan(
         }
         refreshProgress(message);
       },
+      onDependencySources: (counts) =>
+        writeAboveProgress(() =>
+          errorOutput.write(
+            `codex-security: ${dependencySourceSummary(counts)}\n`,
+          ),
+        ),
       onWarning: (warning, details) => {
         const message = diagnosticValue(warning);
         if (details?.kind === "target_changed") {
@@ -15053,6 +15139,63 @@ async function selectedProjectConfig(
   return selected === undefined
     ? undefined
     : readProjectConfig(selected, dependencies.currentDirectory());
+}
+
+function dependencySourceSummary({
+  installed,
+  locked,
+  external,
+  matched,
+  resolved,
+  inconclusive,
+  inconclusiveExample,
+}: DependencySourceCounts): string {
+  if (!installed && !locked)
+    return "No installed or locked package versions identified. Provide local dependencies or pass a SARIF report with --leads. No automatic dependency leads to review.";
+
+  const summary = [];
+  if (installed)
+    summary.push(
+      `Found ${formatItemCount(installed, "installed package version")}.`,
+    );
+  if (locked) {
+    const label = installed ? "additional package version" : "package version";
+    summary.push(`Found ${formatItemCount(locked, label)} in lockfiles.`);
+  }
+  if (external) summary.push(`Confirmed ${external} in external directories.`);
+  summary.push(
+    matched
+      ? `Readable local source for ${resolved} of ${formatItemCount(matched, "matched dependency version")}.`
+      : "No confirmed version matches.",
+  );
+  if (inconclusive) {
+    summary.push(
+      `${formatItemCount(inconclusive, "inconclusive version comparison")}.`,
+    );
+    if (inconclusiveExample)
+      summary.push(`One example is ${diagnosticValue(inconclusiveExample)}.`);
+  }
+  if (!resolved) summary.push("No automatic dependency leads to review.");
+  return summary.join(" ");
+}
+
+function resolveCliLeadSources(
+  project: ProjectConfigSource | undefined,
+  {
+    leads,
+    includeDependencies,
+  }: { leads?: string[]; includeDependencies?: boolean },
+  directory: string,
+) {
+  if (leads === undefined && includeDependencies === undefined) return;
+  const inputs = project?.input.scan?.inputs ?? [];
+  // Only the project file treats "dependencies" as a keyword.
+  const files = leads ?? inputs.filter((input) => input !== "dependencies");
+  const base = leads ? directory : (project?.directory ?? directory);
+  const reports = files.map((file) => resolveInputPath(file, base));
+  return (includeDependencies ?? inputs.includes("dependencies"))
+    ? ["dependencies", ...reports]
+    : reports;
 }
 
 function resolveCliScope(

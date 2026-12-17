@@ -35,6 +35,7 @@
 - bump github/codeql-action/upload-sarif from 4.39.5 to 4.39.6 in /github-action/examples ([#3879](https://github.com/openai/codex-security/pull/3879))
 - bump the codex group across 3 directories with 2 updates ([#3849](https://github.com/openai/codex-security/pull/3849))
 - bump semver and @openai/codex-security in /docker/wolfi/payload ([#3863](https://github.com/openai/codex-security/pull/3863))
+- investigate SARIF results or add dependency review to Standard ([#3595](https://github.com/openai/codex-security/pull/3595))
 
 </details>
 

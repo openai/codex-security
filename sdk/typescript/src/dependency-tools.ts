@@ -350,7 +350,12 @@ async function lookupDependencies(
 export async function resolveDependencies(options: DependencyResolution) {
   const { warn } = options;
   const { packages, matches, alerts, inconclusive, inconclusiveExample } =
-    await lookupDependencies(options);
+    await lookupDependencies(options).catch((cause: unknown) => {
+      if (!(cause instanceof ConfigurationError)) throw cause;
+      throw new ConfigurationError(`${cause.message} ${sarifAlternative}`, {
+        cause,
+      });
+    });
   const locked = packages.filter((pin) => !pin.locations.length).length;
   const external = await attachSources(options, matches);
   const available = matches.filter((pin) => pin.locations.length);
