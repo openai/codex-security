@@ -135,11 +135,9 @@ def _indexed_findings(
     if legacy_generations is None:
         legacy_generations = _legacy_generations(connection, identities)
 
-    def repository_group(
-        row: sqlite3.Row, prefix: str = "", *, infer_legacy: bool = True
-    ) -> tuple[str, str]:
-        target_id = row[prefix + "target_id"]
-        generation = row[prefix + "repository_generation"]
+    def repository_group(row: sqlite3.Row, *, infer_legacy: bool = True) -> tuple[str, str]:
+        target_id = row["target_id"]
+        generation = row["repository_generation"]
         if generation is None and infer_legacy:
             generation = legacy_generations.get(target_id)
         return ("repository", generation) if generation is not None else ("target", target_id)
@@ -153,12 +151,7 @@ def _indexed_findings(
     # If either generation is missing, only the same target can share a match.
     matches = connection.execute(
         f"""
-        SELECT before_scans.target_id AS before_target_id,
-            after_scans.target_id AS after_target_id,
-            {before_generation} AS before_repository_generation,
-            {after_generation} AS after_repository_generation,
-            before.finding_id AS before_finding_id,
-            after.finding_id AS after_finding_id
+        SELECT matches.before_occurrence_id, matches.after_occurrence_id
         FROM scan_comparison_matches AS matches
         JOIN finding_occurrences AS before ON before.id = matches.before_occurrence_id
         JOIN scans AS before_scans ON before_scans.id = before.scan_id
@@ -173,13 +166,6 @@ def _indexed_findings(
         (*before_values, *after_values),
     )
 
-    aliases = scan_history._finding_aliases(
-        (
-            (repository_group(match, "before_"), match["before_finding_id"]),
-            (repository_group(match, "after_"), match["after_finding_id"]),
-        )
-        for match in matches
-    )
     completion_column = (
         "scans.completion_sequence" if "completion_sequence" in identities.scan_columns else "NULL"
     )
@@ -224,7 +210,8 @@ def _indexed_findings(
             (SELECT relative_path {PRIMARY_FINDING_LOCATION_SQL}) AS location_path,
     """
     )
-    grouped: dict[tuple[tuple[str, str], str], list[sqlite3.Row]] = {}
+    recipe = "scans.recipe_json" if "recipe_json" in identities.scan_columns else "NULL"
+    rows: dict[str, sqlite3.Row] = {}
     for row in connection.execute(
         f"""
         SELECT
@@ -237,6 +224,12 @@ def _indexed_findings(
             scans.target_id,
             {generation_sql("scans")} AS repository_generation,
             scans.updated_at,
+            CASE WHEN json_valid({recipe}) THEN
+                CASE WHEN json_array_length({recipe}, '$.leadSources')
+                          AND json_valid(occurrences.details_json)
+                    THEN json_type(occurrences.details_json, '$.provenance.lead') = 'object'
+                END
+            END AS is_lead,
             triage.status AS decision_status,
             triage.close_reason,
             triage.updated_at AS decision_updated_at
@@ -248,8 +241,38 @@ def _indexed_findings(
         """,
         target_values,
     ):
-        key = (repository_group(row), row["finding_id"])
-        grouped.setdefault(aliases.get(key, key), []).append(row)
+        rows[row["occurrence_id"]] = row
+
+    # Lead and Standard findings can reuse an ID for different callers. Split
+    # those IDs by site before applying explicit matches. Other IDs can move.
+    identities_by_id = {
+        oid: (repository_group(row), row["finding_id"]) for oid, row in rows.items()
+    }
+    site_sensitive = {identities_by_id[oid] for oid, row in rows.items() if row["is_lead"]}
+    links = matches.fetchall()
+    for before, after in links:
+        if rows[before]["is_lead"] or rows[after]["is_lead"]:
+            site_sensitive.update((identities_by_id[before], identities_by_id[after]))
+    sites = dict(
+        scan_history._rows_for_ids(
+            connection,
+            f"""SELECT occurrences.id, (SELECT json_array(relative_path, start_line)
+                {PRIMARY_FINDING_LOCATION_SQL})
+            FROM finding_occurrences AS occurrences WHERE id IN (SELECT value FROM json_each(?))""",
+            (oid for oid, identity in identities_by_id.items() if identity in site_sensitive),
+        )
+    )
+
+    def finding_key(oid: str):
+        return identities_by_id[oid], sites.get(oid)
+
+    aliases = scan_history._finding_aliases(
+        (finding_key(before), finding_key(after)) for before, after in links
+    )
+    grouped: dict[tuple, list[sqlite3.Row]] = {}
+    for oid, row in rows.items():
+        identity = finding_key(oid)
+        grouped.setdefault(aliases.get(identity, identity), []).append(row)
 
     # When a match group spans current targets, keep decisions within each verified
     # generation or legacy target in that group. Scoped queries already select their history.

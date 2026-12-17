@@ -178,6 +178,66 @@ def test_latest_scan_confirmation_uses_group_membership(
     assert finding["confirmedInLatestScan"] is False
 
 
+@pytest.mark.parametrize("swap_teams", [False, True], ids=["dropped-sibling", "swapped-reviewers"])
+def test_reused_lead_id_does_not_dismiss_a_different_site(
+    workbench_api, workbench_db, tmp_path, swap_teams
+):
+    db = workbench_db
+    target = stable_target_id(tmp_path)
+    for scan in SCAN_IDS[:2]:
+        add_scan(db, scan, tmp_path, target_id=target, completed_at=NOW)
+        db.execute("INSERT INTO scan_progress (scan_id,updated_at) VALUES (?,?)", (scan, NOW))
+    db.execute("""UPDATE scans SET recipe_json = '{"leadSources":["dependencies"]}'""")
+    add_occurrence(db, SCAN_IDS[0], "avatars", finding_id="shared", path="avatars.py")
+    add_occurrence(db, SCAN_IDS[0], "old", finding_id="shared-2", path="invoices.py")
+    add_occurrence(db, SCAN_IDS[1], "new", finding_id="shared", path="invoices.py")
+    if swap_teams:
+        add_occurrence(db, SCAN_IDS[1], "returned", finding_id="site-avatar", path="avatars.py")
+        link(db, "avatars", "returned")
+    db.execute(
+        """UPDATE finding_occurrences SET details_json='{"provenance":{"lead":{"ruleId":"TEST"}}}'
+           WHERE id IN ('old', 'returned')"""
+    )
+    db.execute(
+        "UPDATE finding_occurrences SET created_at='2026-02-01T00:00:00Z' WHERE scan_id=?",
+        (SCAN_IDS[1],),
+    )
+    db.execute(
+        "INSERT INTO finding_triage (occurrence_id,status,close_reason,note,updated_at) "
+        "VALUES ('avatars','closed','false_positive','Public images',?)",
+        (NOW,),
+    )
+    link(db, "old", "new")
+    index = workbench_api["native_indexes"]
+    (finding,) = index.list_global_findings(db, query_args(status="open"))["findings"]
+    assert finding["occurrenceId"] == "new"
+    (closed,) = index.list_global_findings(db, query_args(status="closed"))["findings"]
+    assert closed["occurrenceId"] == ("returned" if swap_teams else "avatars")
+    (repository,) = index.list_repositories(db, query_args(target_id=target))["repositories"]
+    assert repository["openFindingsCount"] == 1
+
+
+def test_standard_dismissal_follows_moved_line_in_scan_with_leads(
+    workbench_api, workbench_db, tmp_path
+):
+    db = workbench_db
+    for i, scan in enumerate(SCAN_IDS[:2]):
+        add_scan(db, scan, tmp_path, target_id=stable_target_id(tmp_path), completed_at=NOW)
+        add_occurrence(db, scan, f"standard-{i}", finding_id="same", path="app.py")
+    db.execute("""UPDATE scans SET recipe_json = '{"leadSources":["dependencies"]}'""")
+    db.execute(
+        "UPDATE finding_locations SET start_line=2, end_line=2 WHERE occurrence_id='standard-1'"
+    )
+    db.execute(
+        "INSERT INTO finding_triage (occurrence_id,status,close_reason,note,updated_at) "
+        "VALUES ('standard-0','closed','false_positive','Reviewed',?)",
+        (NOW,),
+    )
+    (finding,) = workbench_api["native_indexes"].list_global_findings(db, query_args())["findings"]
+    assert finding["status"] == "closed"
+    assert finding["knownScanIds"] == SCAN_IDS[:2]
+
+
 @pytest.mark.parametrize("same_target_match", [(0, 2), (2, 0)], ids=["legacy-root", "current-root"])
 def test_global_findings_split_linked_group(workbench_api, indexed_collections, same_target_match):
     db, targets = indexed_collections
