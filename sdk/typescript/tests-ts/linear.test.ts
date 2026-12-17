@@ -160,14 +160,7 @@ describe("Linear issue intake", () => {
         "Linear request failed: Invalid lin_api_SYNTHETIC_SECRET",
       ],
     ] as const) {
-      const cursors = ["1", "2", response];
-      const page = paginated(["a", "b", "c", "d"], () => {
-        const next = cursors.shift();
-        if (next instanceof Error) throw next;
-        if (next === undefined) throw new Error("Unexpected extra page");
-        return next;
-      });
-      page.pageInfo.startCursor = "0";
+      const page = paginated(["a", "b", "c", "d"], ["1", "2", response]);
       await expect(
         importLinearIssues({
           issues: ["SEC-123"],
