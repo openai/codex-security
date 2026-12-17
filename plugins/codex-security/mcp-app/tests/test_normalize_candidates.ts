@@ -154,3 +154,40 @@ test("reports the candidate field that invalidates the second batch row", async 
     );
   }
 });
+
+test(
+  "POSIX inventories distinguish CRLF from a literal trailing carriage return",
+  {
+    skip: process.platform === "win32",
+  },
+  async (t) => {
+    const repoRoot = await temporaryDirectory("scope-endings-");
+    t.after(() => rm(repoRoot, { recursive: true, force: true }));
+    for (const name of ["file", "file\r", "plain", "literal\r"])
+      await writeFile(join(repoRoot, name), "one\n");
+    const normalize = (inventory: string, path: string, allowMissing = false) =>
+      normalizeCandidateBatch({
+        repoRoot,
+        inventory: Buffer.from(inventory),
+        allowMissing,
+        candidates: [
+          {
+            cwe_ids: ["CWE-20"],
+            locations: [{ path, start_line: 1, role: "entrypoint" }],
+            summary: "Synthetic candidate",
+            evidence: "Synthetic evidence",
+          },
+        ],
+      });
+    const ambiguous = /in-scope file row 1: ambiguous carriage-return paths/;
+    assert.throws(() => normalize("file\r\n", "file"), ambiguous);
+    assert.throws(() => normalize("literal\r\n", "literal\r", true), ambiguous);
+    assert.doesNotThrow(() => normalize("file\r\nplain\r\n", "file"));
+    assert.doesNotThrow(() => normalize("file\r\nliteral\r\n", "file\r"));
+    assert.throws(
+      () => normalize("file\r\nplain\r\nliteral\r\n", "file"),
+      ambiguous,
+    );
+    assert.doesNotThrow(() => normalize("file\r", "file\r"));
+  },
+);

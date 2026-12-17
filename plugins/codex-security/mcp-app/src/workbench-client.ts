@@ -1,4 +1,4 @@
-import type { PayloadCommand } from "./workbench/cli-options.js";
+import { commands, type PayloadCommand } from "./workbench/cli-options.js";
 import { execFile } from "node:child_process";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -116,33 +116,8 @@ function workbenchExitMessage(error: unknown, command: string) {
 
 function workbenchTimeout(command: string, returnsContext: boolean): number {
   const contextHandoff = command === "mark-handoff-delivered" && returnsContext;
-  const longRunningCommand = [
-    "begin-deep-scan",
-    "cancel-scan",
-    "fail-scan",
-    "record-deep-scan-iteration",
-    "complete-scan",
-    "export-findings",
-    "finish-deep-scan",
-    "finding-issues",
-    "get-scan",
-    "get-deep-scan",
-    "get-workspace",
-    "inspect-setup",
-    "list-findings",
-    "prepare-scan-draft",
-    "preserve-scan-results",
-    "recover-scan-results",
-    "request-finding-remediation",
-    "request-finding-remediation-action",
-    "save-workspace",
-    "set-finding-triage",
-    "set-finding-remediation",
-    "start-headless-standard-scan",
-    "start-prompt-only-scan",
-    "start-scan",
-    "upsert-deep-scan-worker",
-  ].includes(command);
+  const longRunningCommand =
+    Object.hasOwn(commands, command) && commands[command].longRunning;
   return contextHandoff || longRunningCommand ? 300_000 : 30_000;
 }
 

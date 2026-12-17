@@ -1,20 +1,6 @@
 import Prism from "prismjs";
 import loadLanguages from "prismjs/components/index.js";
-import {
-  captureCounts,
-  captureFields,
-  searchMetadata,
-  searchSelectors,
-  rangeLabel,
-  containsSource,
-  receiptReferenceKey,
-  tagsFor,
-  type ExploitabilityAnalysis,
-  type Finding,
-  type DependencyReviewReference,
-  type Section,
-  type ReportObservation,
-} from "./model.js";
+import * as model from "./model.js";
 import type { PremiseRef } from "../analyzers/repository/review-queue.js";
 
 // Only these bundled grammars can be loaded. File paths never select a module.
@@ -209,7 +195,7 @@ const audit = (label: string, html: string) =>
   html
     ? `<details class="audit"><summary>${esc(label)}</summary><div class="audit-body">${html}</div></details>`
     : "";
-function list(entries: string[], idPrefix?: string) {
+export function list(entries: string[], idPrefix?: string) {
   if (!entries.length) return "";
   const rows = entries.map((value, i) => {
     const id = idPrefix ? ` id="${idPrefix}-${i + 1}"` : "";
@@ -219,21 +205,23 @@ function list(entries: string[], idPrefix?: string) {
 }
 export const para = (value?: string | null) =>
   value ? `<p>${prose(value)}</p>` : "";
-function serviceRows(finding: Finding) {
+function serviceRows(finding: model.Finding) {
   const services = finding.item.services;
   if (!services?.length) return "";
   let positions: Map<string, number> | undefined;
-  const refLink = (ref: DependencyReviewReference) => {
+  const refLink = (ref: model.DependencyReviewReference) => {
     let at: number;
     if (ref.kind === "source") {
-      at = finding.item.evidence.findIndex((cite) => containsSource(cite, ref));
+      at = finding.item.evidence.findIndex((cite) =>
+        model.containsSource(cite, ref),
+      );
     } else {
       positions ??= new Map(
-        finding.receipts.map((r, i) => [receiptReferenceKey(r), i]),
+        finding.receipts.map((r, i) => [model.receiptReferenceKey(r), i]),
       );
-      at = positions.get(receiptReferenceKey(ref)) ?? -1;
+      at = positions.get(model.receiptReferenceKey(ref)) ?? -1;
     }
-    const label = ref.kind === "source" ? rangeLabel(ref) : ref.receiptId;
+    const label = ref.kind === "source" ? model.rangeLabel(ref) : ref.receiptId;
     return at < 0
       ? code(label)
       : `<a href="#${finding.id}-${ref.kind}-${at + 1}">${code(label)}</a>`;
@@ -245,12 +233,12 @@ function serviceRows(finding: Finding) {
     ),
   );
 }
-function originalEvidence(f: Finding) {
+function originalEvidence(f: model.Finding) {
   const supports = (keys: string[]) =>
     para(keys.map((k) => factLabels[k] ?? k).join(" · "));
   const sources = f.item.evidence.map((cite) => {
     const text = cite.text;
-    return `${code(rangeLabel(cite))}${cite.commit ? " · " + code(cite.commit) : ""}${supports(cite.supports)}${text !== undefined ? `<details><summary>Source excerpt</summary>${renderDependencyCode(text, cite.path, cite.startLine)}</details>` : ""}`;
+    return `${code(model.rangeLabel(cite))}${cite.commit ? " · " + code(cite.commit) : ""}${supports(cite.supports)}${text !== undefined ? `<details><summary>Source excerpt</summary>${renderDependencyCode(text, cite.path, cite.startLine)}</details>` : ""}`;
   });
   const receipts = f.receipts.map((r) => {
     const fields = facts([
@@ -277,7 +265,7 @@ function originalEvidence(f: Finding) {
     group("Observations", observations)
   );
 }
-function target(f: Finding) {
+function target(f: model.Finding) {
   const p = f.item.place;
   const use = f.kind === "coverage" ? undefined : f.item;
   const fields = facts([
@@ -296,7 +284,7 @@ function target(f: Finding) {
     ["Observation window", p?.observationWindow],
     ["Selected copy", p?.dependencySelection],
     ["Patch or backport", p?.patch],
-    ["Tags", tagsFor(f).join(" · ")],
+    ["Tags", model.tagsFor(f).join(" · ")],
   ]);
   return (
     group("Target and dependency", fields) +
@@ -310,7 +298,7 @@ function target(f: Finding) {
     )
   );
 }
-function questions(f: Finding) {
+function questions(f: model.Finding) {
   return group(
     "What would decide this",
     list((f.item.place?.unresolvedQuestions ?? []).map(prose)),
@@ -320,7 +308,7 @@ function questions(f: Finding) {
 function claimLabel(ref: PremiseRef) {
   return `${code(ref.id)} · r${ref.revision} · ${code(ref.hash)}`;
 }
-function checkClaims(f: Finding) {
+function checkClaims(f: model.Finding) {
   const entries = (f.claimDecisions ?? []).map(
     ({ ref, reason }) =>
       (reason === undefined ? "Missing claim: " : "") +
@@ -329,19 +317,22 @@ function checkClaims(f: Finding) {
   );
   return group("Claim decisions", list(entries));
 }
-function captureRecords(a: ReportObservation) {
-  const records = facts(captureFields(a));
+function captureRecords(a: model.ReportObservation) {
+  const records = facts(model.captureFields(a));
   const labels = facts(Object.entries(a.labels ?? {}));
-  const selectors = facts(searchSelectors(a));
-  const scope = `<details><summary>Capture details</summary>
+  const selectors = facts(model.searchSelectors(a));
+  return `<details><summary>Capture details</summary>
     ${records}${group("Labels", labels)}${group("Search selectors", selectors)}
     </details>`;
-  return scope;
 }
 
-function frameRecords(o: ReportObservation) {
+function frameRecords(o: model.ReportObservation) {
   // Captured binaries, offsets, matches and full paths are kept out of the
   // walkthrough, but remain available for reproducing a captured frame.
+  const sinks = Map.groupBy(o.sinkMatches, (m) => m.rawIndex);
+  const leads = Map.groupBy(o.leads, (m) => m.rawIndex);
+  const names = (matches: model.ReportObservation["sinkMatches"] = []) =>
+    matches.map((m) => m.sinkId).join(", ");
   const entries = o.frames
     .toSorted((a, b) => b.rawIndex - a.rawIndex)
     .map(({ rawIndex, frame }) => {
@@ -358,20 +349,8 @@ function frameRecords(o: ReportObservation) {
         ["Build ID", frame.buildId],
         ["Build hash", frame.buildHash],
         ["Offset", frame.offset?.toString()],
-        [
-          "Matched sinks",
-          o.sinkMatches
-            .filter((m) => m.rawIndex === rawIndex)
-            .map((m) => m.sinkId)
-            .join(", "),
-        ],
-        [
-          "Name-only leads",
-          o.leads
-            .filter((m) => m.rawIndex === rawIndex)
-            .map((m) => m.sinkId)
-            .join(", "),
-        ],
+        ["Matched sinks", names(sinks.get(rawIndex))],
+        ["Name-only leads", names(leads.get(rawIndex))],
       ]);
       return `<strong>#${rawIndex} ${esc(frame.name)}</strong>${info}`;
     });
@@ -379,7 +358,7 @@ function frameRecords(o: ReportObservation) {
     ? `<details><summary>Captured frame metadata</summary>${list(entries)}</details>`
     : "";
 }
-export function findingAudit(finding: Finding) {
+export function findingAudit(finding: model.Finding) {
   const { item, capture } = finding;
   const handoff =
     finding.kind === "coverage" ? finding.item.handoff : undefined;
@@ -402,7 +381,10 @@ export function findingAudit(finding: Finding) {
   ];
   return audit("Reasoning and evidence", parts.join(""));
 }
-function limitations(repo: ExploitabilityAnalysis, findings: Finding[]) {
+function limitations(
+  repo: model.ExploitabilityAnalysis,
+  findings: model.Finding[],
+) {
   const grouped = new Map<string, Set<string>>();
   for (const value of repo.coverage?.limitations ?? []) {
     const split = value.indexOf(" Unresolved source locations:");
@@ -411,10 +393,11 @@ function limitations(repo: ExploitabilityAnalysis, findings: Finding[]) {
     if (split !== -1) refs.add(value.slice(split).trim());
     grouped.set(reason, refs);
   }
+  const byReason = Map.groupBy(findings, (f) => f.item.reason);
   const rows = [...grouped].map(([reason, refs]) => {
-    const affected = findings
-      .filter((f) => f.item.reason === reason)
-      .map((f) => `<a href="#${f.id}">${esc(f.item.location ?? f.label)}</a>`);
+    const affected = (byReason.get(reason) ?? []).map(
+      (f) => `<a href="#${f.id}">${esc(f.item.location ?? f.label)}</a>`,
+    );
     return (
       prose(reason) +
       (affected.length ? `<p>Affected: ${affected.join(", ")}</p>` : "") +
@@ -428,13 +411,16 @@ function limitations(repo: ExploitabilityAnalysis, findings: Finding[]) {
     )
   );
 }
-function searchRecords(repo: ExploitabilityAnalysis, dismissed: Finding[]) {
+function searchRecords(
+  repo: model.ExploitabilityAnalysis,
+  dismissed: model.Finding[],
+) {
   const searches = (repo.coverage?.searches ?? []).map(
     (s) =>
       `<strong>${esc(s.source)} / ${esc(s.tool)}</strong>` +
       facts([
         ["Scope", s.scope.join(", ")],
-        ...searchMetadata(s),
+        ...model.searchMetadata(s),
         ["Details", s.details.join("; ")],
         ["References", s.evidenceReferences.join(" · ")],
       ]),
@@ -452,13 +438,17 @@ function searchRecords(repo: ExploitabilityAnalysis, dismissed: Finding[]) {
     group("Dismissed candidates", list(ignored))
   );
 }
-export function sectionAudit({ analyses, observations, prepared }: Section) {
+export function sectionAudit({
+  analyses,
+  observations,
+  prepared,
+}: model.Section) {
   if (!prepared) return "";
   const { findings, dismissed } = prepared;
   let limits = "",
     scope = "";
   if (observations.length) {
-    const capture = captureCounts(observations);
+    const capture = model.captureCounts(observations);
     limits =
       para(
         "Each stack records one call path. An exclusion applies only to the captured frames. Missing stacks cannot rule out execution.",
