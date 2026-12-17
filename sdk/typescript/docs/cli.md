@@ -1725,8 +1725,8 @@ Model requests include Codex Security attribution in `responses_api_metadata`:
 `codex_security_package_version`, and `codex_security_plugin_version` when the
 selected plugin declares a version. The shared context adds
 `codex_security_provider` for the configured provider family when the wrapper
-selects a provider, and
-`codex_security_scan_mode` for scans. Custom provider names use `custom`.
+selects a provider, `codex_security_scan_mode` for scans, and
+`codex_security_patch_mode` for patches. Custom provider names use `custom`.
 Provider attribution reflects the wrapper's selected profile or default;
 native managed configuration may select a different provider before inference.
 The GitHub Action supplies `codex_security_integration=github_action`;
@@ -3608,11 +3608,42 @@ Retry the command after recovery finishes.
 completed scan across linked worktrees. `scans show latest` prefers the current
 worktree. To patch the scan you inspected, pass its ID with `--scan SCAN_ID`.
 
-Patching supports JSON for saved findings, literal text, and files. Each finding
-gets a saved Codex desktop task. See [Choose a patch model](#choose-a-patch-model)
-for defaults and overrides.
-Saved-scan patching and fix verification use the complete sealed finding evidence
-and exclude findings that are currently closed in triage.
+Use `--json` with saved findings, text or files. Standard mode saves a Codex
+desktop task per finding. Saved-scan patching and verification use the sealed
+evidence and skip findings closed in triage. See [model selection](#choose-a-patch-model).
+
+#### Choose a patch mode
+
+`patch` defaults to `--mode standard`. `scan --patch` always uses standard
+mode. For [multi-pass patching](../../../docs/multi-pass.md), run from a Git
+checkout root or select a saved finding targeting one.
+
+```bash
+codex-security patch --scan SCAN_ID --mode multi-pass --candidates 2 --max-rounds 2 --json
+```
+
+These flags customize `--mode multi-pass` (serial by default).
+
+- `--candidates N` selects parallel routing with N initial solvers, even for `1`.
+- `--allow-no-patch` enables judge-confirmed existing fixes. Requires
+  `--candidates` and defaults off.
+- `--max-rounds N` limits rounds per finding (default `3`).
+
+Counts must be positive integers. Larger values increase model usage.
+Validation and sandbox flags require standard mode.
+
+With `--json`, each entry in `patches` reports one outcome.
+
+- `accepted` applies the patch and permits risk assessment and publication.
+- `already_fixed` gives the judge’s explanation and solver checks without a
+  score or edits. If every finding is already fixed, the CLI exits 0 with
+  `applied: false` and skips assessment and publication.
+- `failed` leaves that finding unpatched. The CLI continues and exits nonzero.
+
+Each entry lists that step’s files. The total counts net changes. A failed
+check after application still reports `applied: true`.
+
+#### Standard patch
 
 `--validation-prompt-file PATH` supplies setup, authorized targets, expected
 results, and cleanup for dynamic validation. It works with saved findings,
@@ -3700,12 +3731,15 @@ behavior. With the built-in OpenAI provider, the CLI prefers `gpt-6.2-astra`
 for `patch` and the patch step of `scan --patch` when you haven't chosen a
 model. Discovery and validation keep their usual settings.
 
-Codex must list Astra for your login or API project with support for the
-selected reasoning effort and Cyber access program. If the CLI can't confirm
-compatibility, it keeps the usual model (`gpt-5.6-sol` by default). The CLI
-prints the model, effort and reason for its automatic choice on stderr.
-It uses that choice for all findings in the batch and for `--assess-patch-risk`.
-Cost and latency may differ from the scan.
+Astra requires access for your login or API project, reasoning effort and
+Cyber access program. If compatibility is unclear, the CLI keeps the usual
+model (default `gpt-5.6-sol`).
+
+- Standard mode prints the model, effort and reason on stderr and uses that
+  model for the batch and `--assess-patch-risk`.
+- In multi-pass mode, each solver selects its model independently.
+  Reviewers and the judge use the configured default. An explicit model
+  applies to all roles.
 
 `scan --patch` keeps the scan's [Cyber access program](#select-a-cyber-access-program).
 For example, if bundled Codex automatically selects Daybreak Blue for the
@@ -3765,19 +3799,22 @@ including code, HTML, and math, retain their original text.
 GITLAB_HOST=gitlab.example.com codex-security patch --scan SCAN_ID --create-pr
 ```
 
-Both providers return `pullRequest: { branch, url }`. Saved-finding publication
-includes files changed and verified in the same patch turn. If a selected file
-already had local edits, the CLI keeps the patch in the working tree for review.
-For both supplied issues and saved findings, the risk assessment and commit
-use the same Git tree. If a selected file changes during assessment, the CLI
-stops publication and keeps the edits for review. If staging changed
-during the run and Git cannot update the index, the CLI reports it and keeps
-the existing staging.
-Existing reviews are reused only for the same commit in the same project.
-For supplied issues, `--create-pr` requires a clean working tree and index.
-If publication fails, run the printed
-`patch --resume-pr BRANCH` command in the same repository. It reuses the saved
-commit and refuses changed branches. Retain the GitLab host setting on resume.
+Both providers return `pullRequest: { branch, url }` and reuse existing
+reviews only for the same project and commit. Supplied issues, including
+Linear imports, require a clean working tree and index.
+
+Standard mode publishes saved-finding changes verified in the same turn.
+Multi-pass commits only accepted changes with `git commit-tree`, which skips
+local commit hooks. Run required checks separately before publishing.
+
+Assessment and publication use the same Git tree. If selected files have
+prior edits or change during assessment, the CLI leaves the patch for review.
+If concurrent staging prevents an index update, the CLI preserves that staging
+and reports the conflict.
+
+After cancellation or failure, run the printed `patch --resume-pr BRANCH` in
+the same repository if a receipt was saved. It reuses the commit and rejects
+changed branches. Keep the same GitLab host setting.
 
 ### Patch Linear issues
 

@@ -46,6 +46,7 @@
   "files": [
     "bin",
     "dist",
+    "multi-pass",
     "schemas",
     "_bundled_plugin",
     "LICENSE",
