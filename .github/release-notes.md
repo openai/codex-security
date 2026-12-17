@@ -36,6 +36,8 @@
 - bump the codex group across 3 directories with 2 updates ([#3849](https://github.com/openai/codex-security/pull/3849))
 - bump semver and @openai/codex-security in /docker/wolfi/payload ([#3863](https://github.com/openai/codex-security/pull/3863))
 - investigate SARIF results or add dependency review to Standard ([#3595](https://github.com/openai/codex-security/pull/3595))
+- bump @inquirer/confirm from 6.4.1 to 7.0.0 in /sdk/typescript ([#3852](https://github.com/openai/codex-security/pull/3852))
+- bump undici from 7.30.5 to 8.14.1 in /sdk/typescript ([#3650](https://github.com/openai/codex-security/pull/3650))
 
 </details>
 
