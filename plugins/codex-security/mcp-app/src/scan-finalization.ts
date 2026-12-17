@@ -471,12 +471,10 @@ export async function prepareScanFinalization(
     }
     const scope = options.findingScope ?? { includePaths: ["."] };
     const diff = "has" in scope;
-    const selected = findingsWithinScope(
-      findings.findings,
-      diff ? scope : scope.includePaths,
-      diff ? undefined : scope.filePaths,
-      binding?.scope.excludePaths,
-    );
+    const selected = findingsWithinScope(findings.findings, {
+      ...(diff ? { includePaths: scope } : scope),
+      excludePaths: binding?.scope.excludePaths,
+    });
     if (wasSealed && selected.length !== findings.findings.length)
       throw new SealedContractError(
         "The sealed scan contains findings outside its requested scope; start a new scan to produce scoped results.",
@@ -668,7 +666,10 @@ export async function bindFinalizationInputs(
 }
 
 export async function writePreparedScanFinalization(
-  prepared: PreparedScanFinalization & { beforeSeal?: (bytes: Buffer) => void },
+  prepared: PreparedScanFinalization & {
+    beforeSeal?: (bytes: Buffer) => void;
+    beforeBudgetStop?: (seal: Buffer, checkpoint: string) => void;
+  },
   sourceRoot?: string,
   projectionWarnings?: string[],
   versions: FileVersions = new Map(),
@@ -712,31 +713,33 @@ export async function writePreparedScanFinalization(
           throw new SealedContractError(
             "Prepared scan contents changed before publication.",
           );
-      for (const [path, bytes] of authored) reader.publishFile(path, bytes);
-      if (!scan.coverageRef) {
-        if (
-          !("preservedSources" in scan) &&
-          !available(reader, "checkpoint-head.json")
-        ) {
-          const checkpoint = canonicalManifestBytes({
-            scanId: scan.id,
-            complete: scan.status === "completed",
-            scope: scan.scope,
-            findings: findings.findings,
-            reviewState: checkpointReviewState(coverage),
-            ...(scan.threatModel ? { threatModel: scan.threatModel } : {}),
-          });
-          const name = hash("sha256", checkpoint) + ".json";
-          if (!versions.has("checkpoint-head.json"))
-            versions.set("checkpoint-head.json", undefined);
-          reader.publishFile("checkpoints/" + name, checkpoint);
-          reader.publishFile(
-            "checkpoint-head.json",
-            canonicalManifestBytes({ checkpoint: name }),
-          );
-        }
-        reader.publishFile(coverageFile, null);
+      if (
+        !scan.coverageRef &&
+        (prepared.beforeBudgetStop ||
+          (!("preservedSources" in scan) &&
+            !available(reader, "checkpoint-head.json")))
+      ) {
+        const checkpoint = canonicalManifestBytes({
+          scanId: scan.id,
+          complete: scan.status === "completed",
+          scope: scan.scope,
+          findings: findings.findings,
+          reviewState: checkpointReviewState(coverage),
+          ...(scan.threatModel ? { threatModel: scan.threatModel } : {}),
+        });
+        const name = hash("sha256", checkpoint) + ".json";
+        if (!versions.has("checkpoint-head.json"))
+          versions.set("checkpoint-head.json", undefined);
+        reader.publishFile("checkpoints/" + name, checkpoint);
+        // Bind a cost stop before replacing any of the accepted parent draft.
+        prepared.beforeBudgetStop?.(canonicalManifestBytes(manifest), name);
+        reader.publishFile(
+          "checkpoint-head.json",
+          canonicalManifestBytes({ checkpoint: name }),
+        );
       }
+      for (const [path, bytes] of authored) reader.publishFile(path, bytes);
+      if (!scan.coverageRef) reader.publishFile(coverageFile, null);
     }
     if (!sealedOutput(reader, prepared, "report.md"))
       reader.publishFile("report.md", prepared.reportMarkdownBytes);
