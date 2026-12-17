@@ -1,4 +1,7 @@
-import { cliOutputFormats } from "./cli-integrations.js";
+import {
+  cliOutputFormats,
+  integrationDescriptions,
+} from "./cli-integrations.js";
 import { DEEP_SCAN_SETTINGS, DeepScanSettingsSchema } from "./scan-settings.js";
 
 type Row = { label: string; description: string };
@@ -6,8 +9,8 @@ type Group = readonly [title: string, names: readonly string[]];
 
 const COMMAND_GROUPS: readonly Group[] = [
   [
-    "Scan and remediate",
-    ["scan", "policy", "validate", "patch", "verify-fix", "exploitability"],
+    "Scan and fix",
+    ["scan", "dependency", "policy", "validate", "patch", "verify-fix"],
   ],
   [
     "Review results",
@@ -27,6 +30,17 @@ const SCAN_GROUPS: readonly Group[] = [
     ["path", "diff", "head", "working-tree", "base"],
   ],
   ["Configuration", ["config", "mode", "knowledge-base", "dry-run"]],
+  [
+    "Dependencies and leads (local scans)",
+    [
+      "include-dependencies",
+      "dependency-source",
+      "dependency-workers",
+      "leads",
+      "lead-workers",
+      "on-lead-resolution-failure",
+    ],
+  ],
   ["Model and authentication", ["auth", "model", "effort", "provider"]],
   [
     "Deep Scan (deep mode only)",
@@ -67,7 +81,25 @@ const PUBLISH_GROUPS: readonly Group[] = [
   ["Publishing", ["dry-run", "skip-existing"]],
 ];
 
+const VALIDATE_GROUPS: readonly Group[] = [
+  [
+    "Investigation",
+    ["package", "sources", "sinks", "analyzer-input", "config"],
+  ],
+  ["Finding context", ["context", "context-file", "knowledge-base"]],
+  ["Reports", ["report-file", "progress-events", "output-schema"]],
+  ["Saved scans and integrations", ["scan", "provider", "history", "records"]],
+  [
+    "Model and authentication",
+    ["model", "effort", "auth", "cyber-access-program", "codex"],
+  ],
+];
+
 const VALUE_LABELS: Record<string, string> = {
+  sources: "function",
+  sinks: "function",
+  "analyzer-input": "name=path",
+  "progress-events": "file",
   context: "text",
   "context-file": "file",
   "output-schema": "file",
@@ -75,6 +107,11 @@ const VALUE_LABELS: Record<string, string> = {
   config: "file",
   path: "path",
   "knowledge-base": "path",
+  leads: "file.sarif",
+  "dependency-source": "dir",
+  "dependency-workers": "count",
+  "lead-workers": "count",
+  "on-lead-resolution-failure": "fail|warn",
   "scan-prompt-file": "file",
   "validation-prompt-file": "file",
   "post-scan-prompt-file": "file",
@@ -198,10 +235,12 @@ function optionRow(row: Row, command: string): Row {
     if (choices.length > 1) {
       description += `${description.endsWith(".") ? "" : "."} Choices: ${choices.join(", ")}.`;
     }
+    if (command === "validate" && name === "package") return "<ecosystem:name>";
     return `<${VALUE_LABELS[name] ?? (type === "number" ? "count" : name)}>`;
   });
   if (name === "token-limit")
-    description = "Maximum tokens in the text view (nonnegative integer).";
+    description =
+      "Maximum tokens to show in the text view (nonnegative integer).";
   if (name === "token-offset")
     description = "Start the text view at this token (nonnegative integer).";
   label = label.replace(/^--([\w-]+), (-\w)/u, "$2, --$1");
@@ -224,9 +263,7 @@ function globalRows(
   dependencyReport: boolean,
 ): Row[] {
   const scan = command === "scan" || command === "scan import";
-  const plainOutput = ["validate", "login", "logout", "export"].includes(
-    command,
-  );
+  const plainOutput = ["login", "logout", "export"].includes(command);
   const visible = rows.filter(({ label }) => {
     if (label === "--update") return false;
     if (scan && label.startsWith("--filter-output")) return false;
@@ -311,27 +348,27 @@ export function formatCliHelp(
             [
               {
                 label: "Live provider",
-                description: "Choose a collector below.",
+                description: "Run one of the collectors listed below.",
               },
               {
                 label: "CLI, API, or MCP source",
                 description:
-                  "Ask Codex to import it using the publish-findings skill.",
+                  "Ask Codex to import findings with the publish-findings skill.",
               },
               {
                 label: "Workbench findings",
                 description:
-                  "Ask Codex to publish a stored import or selected finding versions.",
+                  "Ask Codex to publish a stored import or selected versions of its findings.",
               },
               {
                 label: "Saved vendor report",
                 description:
-                  "See codex-security publish findings --help for local storage and publication.",
+                  "Run codex-security publish findings --help for local import and publication options.",
               },
               {
                 label: "Codex Security CSV or JSON",
                 description:
-                  "See codex-security scan import --help to add the export to local scan history.",
+                  "Run codex-security scan import --help to add the export to local scan history.",
               },
             ],
             width,
@@ -363,9 +400,11 @@ export function formatCliHelp(
       sections.push(
         ...(command === "scan"
           ? groupedRows(rows, SCAN_GROUPS, "Advanced", width)
-          : command === "publish scan"
-            ? groupedRows(rows, PUBLISH_GROUPS, "Options", width)
-            : [renderRows("Options", rows, width)]),
+          : command === "validate"
+            ? groupedRows(rows, VALIDATE_GROUPS, "Options", width)
+            : command === "publish scan"
+              ? groupedRows(rows, PUBLISH_GROUPS, "Options", width)
+              : [renderRows("Options", rows, width)]),
       );
       const deprecated = options.filter((row) =>
         row.description.startsWith("[deprecated]"),
@@ -407,6 +446,10 @@ export function formatCliHelp(
     ) {
       const rows = parseRows(lines).map((row) => ({
         ...row,
+        description:
+          title === "Integrations:"
+            ? (integrationDescriptions[row.label] ?? row.description)
+            : row.description,
         label:
           title === "Arguments:"
             ? row.label.replace(/([a-z])([A-Z])/gu, "$1-$2").toLowerCase()

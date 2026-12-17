@@ -1,12 +1,11 @@
 import { environmentEntry } from "../auth.js";
-import { abortable, gitProtectionRoots } from "../targets.js";
+import { abortable } from "../targets.js";
 import type { Finding } from "../models.js";
 import type {
   FindingNeighborhood,
   FindingSearchScope,
 } from "../finding-retrieval.js";
 import { CodexSecurityError } from "../errors.js";
-import type { SavedToolDiscovery } from "../saved-scan-bootstrap.js";
 import { workflowDigest } from "../finding-workflow.js";
 import {
   bundledPluginRoot,
@@ -76,7 +75,7 @@ function embeddingApiKey(env: NodeJS.ProcessEnv, custom?: EmbeddingEndpoint) {
 
 /** Direct workbench adapter. Importing it starts no HTTP or MCP server. */
 export class LocalDeduplication {
-  private options?: Promise<Omit<WorkbenchCommandOptions, "python">>;
+  private options?: Promise<WorkbenchCommandOptions>;
   private cacheKeys: Record<string, string> = {};
   private readonly space: string;
   private readonly embedding: FindingEmbeddingBinding;
@@ -89,7 +88,6 @@ export class LocalDeduplication {
     private readonly workbench: typeof runWorkbench = runWorkbench,
     embedding?: FindingEmbeddingBinding,
     onEmbeddingUsage?: EmbeddingUsageObserver,
-    private readonly nodeDiscovery?: SavedToolDiscovery,
   ) {
     const url = environmentEntry(environment, "CODEX_SECURITY_EMBEDDINGS_URL");
     const custom = embedding
@@ -178,26 +176,13 @@ export class LocalDeduplication {
   private async command(payload: { action: string; [key: string]: unknown }) {
     this.signal?.throwIfAborted();
     this.options ??= (async () => {
-      // Bun finds Node on PATH. Native Node helpers use the running process executable.
-      if (
-        process.versions["bun"] &&
-        this.nodeDiscovery?.allowPathLookup === false
-      )
-        throw new CodexSecurityError(
-          "Could not establish the saved checkout boundary for Node.js discovery. Run local deduplication with Node.js.",
-        );
       const environment = workbenchEnvironment(this.environment);
       return {
         pluginRoot: await bundledPluginRoot(),
         stateDirectory: environment.CODEX_SECURITY_STATE_DIR,
         environment,
         signal: this.signal,
-        protectedRoot: [
-          ...(this.nodeDiscovery?.protectedRoots ?? []),
-          this.repositoryPath,
-          ...(await gitProtectionRoots(this.repositoryPath, this.signal)),
-          ...(await gitProtectionRoots(process.cwd(), this.signal)),
-        ],
+        protectedRoot: this.repositoryPath,
         failureMessage: "Could not access local deduplication state",
       };
     })();
@@ -244,18 +229,21 @@ async function embeddingRequest(
 ): Promise<Response> {
   for (let attempt = 1; ; attempt++) {
     init.signal?.throwIfAborted();
-    let retryAfter: string | null = null;
+    let headers: Headers | undefined;
     try {
       const response = await fetch(url, init);
       if (attempt === 3 || !isRetryableHttpStatus(response.status))
         return response;
-      retryAfter = response.headers.get("Retry-After");
+      headers = response.headers;
       void response.body?.cancel().catch(() => undefined);
     } catch (error) {
       init.signal?.throwIfAborted();
       if (attempt === 3 || !(error instanceof TypeError)) throw error;
     }
-    const delay = retryDelay(attempt, Math.random, retryAfter);
+    const delay = retryDelay(attempt, Math.random, {
+      retryAfter: headers?.get("Retry-After"),
+      serverDate: headers?.get("Date"),
+    });
     await waitForRetry(delay, init.signal ?? undefined);
   }
 }

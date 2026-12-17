@@ -23,11 +23,13 @@ import type { AbsolutePath } from "./config-path.js";
 import { deepScanOptions, type DeepScanSources } from "./deep-config.js";
 import {
   projectConfigJsonSchema,
+  validationConfigConflict,
   type ProjectConfigInput,
   type ProjectScope,
 } from "./project-config-schema.js";
 import { asRecord, isRecord } from "./record.js";
 import { resolveInputPath } from "./runtime.js";
+import { resolveLeadSources } from "./scan-leads.js";
 import {
   DEFAULT_SCAN_AUTH,
   DEFAULT_SCAN_MODE,
@@ -50,6 +52,8 @@ export interface ProjectConfigSource {
 }
 
 export interface ResolvedProjectConfig {
+  validation?: ProjectConfigInput["validation"];
+  /** @deprecated Use validation. Present only for legacy project files. */
   exploitability?: ProjectConfigInput["exploitability"];
   config: { codexOverrides: JsonObject };
   options: ResolvedScanSettings;
@@ -57,8 +61,12 @@ export interface ResolvedProjectConfig {
   projectConfig?: ProjectConfigProvenance;
 }
 
+export function projectValidation(input: ProjectConfigInput | undefined) {
+  return input?.validation ?? input?.exploitability;
+}
+
 export type ConfigurationSource = "default" | "legacy" | "project" | "cli";
-const PROJECT_SETTING_KEYS = {
+const BASE_SETTING_KEYS = {
   auth: "auth",
   mode: "scan.mode",
   maxTimeMinutes: "scan.max_time_minutes",
@@ -73,18 +81,24 @@ const PROJECT_SETTING_KEYS = {
   outputDir: "output.directory",
   failureSeverity: "policy.fail_on_severity",
   maxCostUsd: "limits.max_cost_usd_per_scan",
+} as const;
+const PROJECT_SETTING_KEYS = {
+  ...BASE_SETTING_KEYS,
+  leadSources: "scan.inputs",
+  leadWorkers: "scan.lead_workers",
+  onLeadResolutionFailure: "scan.on_lead_resolution_failure",
 } as const satisfies Partial<Record<keyof ScanSettings, string>>;
-type SettingProvenanceKey =
-  (typeof PROJECT_SETTING_KEYS)[keyof typeof PROJECT_SETTING_KEYS];
+type BaseSettingKey =
+  (typeof BASE_SETTING_KEYS)[keyof typeof BASE_SETTING_KEYS];
 export type ScopeProvenanceKey =
   "scan.scope" | "scan.scope.diff.head" | "scan.scope.working_tree.base";
 export type ProvenanceKey =
-  | SettingProvenanceKey
+  | (typeof PROJECT_SETTING_KEYS)[keyof typeof PROJECT_SETTING_KEYS]
   | ScopeProvenanceKey
   | `scan.deep.${(typeof DEEP_SCAN_SETTINGS)[number][2]}`
   | `codex.${string}`;
 export type ConfigurationSources = Readonly<
-  Record<SettingProvenanceKey, ConfigurationSource> &
+  Record<BaseSettingKey, ConfigurationSource> &
     Partial<Record<ProvenanceKey, ConfigurationSource>>
 >;
 export interface ProjectConfigProvenance {
@@ -99,10 +113,10 @@ export function configurationSources(
 ): ConfigurationSources {
   const sources = {
     ...Object.fromEntries(
-      Object.values(PROJECT_SETTING_KEYS).map((key) => [key, "default"]),
+      Object.values(BASE_SETTING_KEYS).map((key) => [key, "default"]),
     ),
     ...values,
-  } as Record<SettingProvenanceKey, ConfigurationSource> &
+  } as Record<BaseSettingKey, ConfigurationSource> &
     Partial<Record<ProvenanceKey, ConfigurationSource>>;
   for (const [name, , key] of DEEP_SCAN_SETTINGS) {
     const source = deepSources?.[name];
@@ -155,7 +169,10 @@ export async function readProjectConfig(
   let text: string;
   try {
     path = await resolveConfigParent(path);
-    text = await readFile(path, "utf8");
+    const bytes = await readFile(path);
+    if (!isUtf8(bytes))
+      throw new Error("Project configuration must be valid UTF-8.");
+    text = bytes.toString("utf8");
   } catch (error) {
     throw new ConfigurationError(
       `Cannot read project configuration at ${path}: ${errorMessage(error)}`,
@@ -227,6 +244,7 @@ export function projectConfigStarter(
     "#     paths: [src] # Relative to each selected repository.",
     "#   exclude_paths: [examples] # Relative to each selected repository.",
     "#   knowledge_base: [] # Paths relative to this file.",
+    "#   inputs: [dependencies, results.sarif] # Automatic OSV lookup, SARIF file, or both.",
     "#   instructions_file: instructions.md",
     "#   validation_file: validation.md # Standard mode only.",
     "#   max_time_minutes: 15 # Advisory in Standard; enforced discovery limit in Deep.",
@@ -234,6 +252,9 @@ export function projectConfigStarter(
     ...DEEP_SCAN_SETTINGS.filter(([name]) => name !== "maxTimeHours").map(
       ([name, , key]) => `#     ${key}: ${DEFAULT_DEEP_SCAN_SETTINGS[name]}`,
     ),
+    "# validation: # Settings for cs validate.",
+    "#   scope:",
+    "#     instructions: Check callers in production services and workers.",
     "# codex:",
     `#   model: ${DEFAULT_CODEX_CONFIG["model"]}`,
     `#   model_reasoning_effort: ${DEFAULT_CODEX_CONFIG["model_reasoning_effort"]}`,
@@ -254,6 +275,7 @@ function requireProjectConfig(
   if (!validateProjectConfig(value)) {
     const issues = validateProjectConfig
       .errors!.map((issue) => {
+        if (issue.schemaPath === "#/not") return validationConfigConflict;
         const message =
           issue.keyword === "additionalProperties"
             ? `Unknown key ${issue.params["additionalProperty"]}.`
@@ -411,6 +433,11 @@ export function resolveScanSettings(
     pathSetting("knowledgeBasePaths", scan?.knowledge_base, (paths, base) =>
       paths.map((path) => resolveInputPath(path, base)),
     ) ?? [];
+  const leadSources = pathSetting(
+    "leadSources",
+    scan?.inputs,
+    resolveLeadSources,
+  );
   const settings: ResolvedScanSettings = {
     ...pickScanSettings(overrides),
     auth: setting("auth", file?.auth) ?? DEFAULT_SCAN_AUTH,
@@ -420,6 +447,21 @@ export function resolveScanSettings(
     ),
     mode,
     maxTimeMinutes,
+    leadSources: leadSources?.length ? leadSources : undefined,
+    // Only the caller can authorize access outside the checkout.
+    dependencySources: overrides.dependencySources?.map((path) =>
+      resolveInputPath(path, directory),
+    ),
+    leadWorkers: setting(
+      "leadWorkers",
+      overrides.leadSources?.length === 0 ? undefined : scan?.lead_workers,
+    ),
+    onLeadResolutionFailure: setting(
+      "onLeadResolutionFailure",
+      overrides.leadSources && !overrides.leadSources.includes("dependencies")
+        ? undefined
+        : scan?.on_lead_resolution_failure,
+    ),
     target,
     excludePaths: setting("excludePaths", scan?.exclude_paths),
     ownerSuggestions: setting("ownerSuggestions", scan?.owner_suggestions),
@@ -444,14 +486,20 @@ export function resolveScanSettings(
     maxCostUsd: setting("maxCostUsd", file?.limits?.max_cost_usd_per_scan),
     ...deep,
   };
+  if (settings.leadSources?.length)
+    sources[PROJECT_SETTING_KEYS.leadWorkers] ??= "default";
+  if (settings.leadSources?.includes("dependencies"))
+    sources[PROJECT_SETTING_KEYS.onLeadResolutionFailure] ??= "default";
   const resolvedSources = configurationSources({ ...sources, ...scopeSources });
+  const validation = structuredClone(projectValidation(file));
   return {
     config: { codexOverrides },
     options: settings,
     sources: resolvedSources,
+    ...(validation === undefined ? {} : { validation }),
     ...(file?.exploitability === undefined
       ? {}
-      : { exploitability: structuredClone(file.exploitability) }),
+      : { exploitability: validation }),
     ...(project?.path === undefined
       ? {}
       : { projectConfig: { path: project.path, sources: resolvedSources } }),

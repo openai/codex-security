@@ -8,11 +8,12 @@ import { asRecord } from "./record.js";
 import {
   array,
   normalizeRecords,
-  readScannerJson,
+  scannerJsonReader,
   record,
   relativePath,
   reportableScannerSeverity,
   requiredText,
+  scannerPrimaryUrl,
   sarifRunRepositories,
   strings,
   directSarifLocation,
@@ -323,7 +324,7 @@ export function normalizeEndorSarif(
       return validateExternalEvidence(
         {
           title: text(short["text"]) ?? text(rule?.["name"]) ?? ruleId,
-          url: text(properties["finding-url"]),
+          url: scannerPrimaryUrl(properties["finding-url"], "Endor"),
           description: [
             text(message["markdown"]) ?? text(message["text"]),
             text(full["text"]),
@@ -355,9 +356,4 @@ export function normalizeEndorSarif(
   );
 }
 
-export async function readEndorFindings(
-  path: string,
-  target: ExternalImportTarget = "cloud",
-): Promise<ExternalFindings> {
-  return normalizeEndorFindings(await readScannerJson(path), target);
-}
+export const readEndorFindings = scannerJsonReader(normalizeEndorFindings);

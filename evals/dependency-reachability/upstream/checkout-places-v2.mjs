@@ -1,4 +1,4 @@
-import { excerpts } from "./case-data.mjs";
+import { excerpts, pillowWheels } from "./case-data.mjs";
 
 const mailConfig = "service/deploy.json";
 const mailParser = "lib/mail-parser.js";
@@ -9,14 +9,11 @@ const addressParser = excerpts(mailParser, "addressparser(value)");
 const mountedAddressParser = [directInbox, parseInbox, addressParser];
 
 function wheelIdentity(release, operation) {
-  const digest =
-    release === "10.0.0"
-      ? "d72e2ecc68a942e8cf9739619b7f408cc7b272b279b56b2c83c6123fcfa5cdff"
-      : "4ce90f8a24e1c15465048959f1e94309dfef93af272633e8f37361b824532e91";
+  const digest = pillowWheels[release].artifact.sha256;
   return [
     excerpts("service/deployment.json", digest),
     excerpts("service/wheel-artifact.json", digest),
-    excerpts("service/media.py", operation),
+    excerpts("service/media.mts", operation),
   ];
 }
 
@@ -33,15 +30,15 @@ function capturedWorker(port) {
 
 function zipWorker(catalogSelection) {
   return [
-    excerpts("bundle/catalog.py", catalogSelection),
-    excerpts("bundle/submit_bundle.py", "target=import_next, args=(jobs,)"),
+    excerpts("bundle/catalog.mts", catalogSelection),
+    excerpts("bundle/submit_bundle.mts", "input: jobs.shift()"),
     excerpts("bundle/index-mail.cjs", "simpleParser(input)"),
   ];
 }
 
-const imageDecode = 'Image.open(BytesIO(environ["wsgi.input"].read()))';
+const imageDecode = "Image.open(bytes)";
 const configuredArchiveWorker = [
-  excerpts("deploy/compose.yaml", "command: python3 -m archive.importer"),
+  excerpts("deploy/compose.yaml", "command: node archive/importer.mts"),
   excerpts("deploy/compose.yaml", "QUEUE_NAME: ${STACK_NAME:?}-imports"),
   excerpts("archive/index-mail.cjs", "simpleParser(input)"),
 ];
@@ -65,7 +62,7 @@ export const checkoutPlacesV2 = {
     verdict: "ruled_out",
     identityEvidence: wheelIdentity(
       "10.0.0",
-      'Image.frombytes("RGB", (64, 64), pixels)',
+      'Image.frombytes("RGB", [64, 64], pixels)',
     ),
   },
   "direct-links": {
@@ -223,7 +220,7 @@ export const checkoutPlacesV2 = {
   "zip-import-alpha": {
     id: "zip-bundle-alpha-address-parser",
     verdict: "potentially_exploitable",
-    identityEvidence: zipWorker("archive.read(member.filename)"),
+    identityEvidence: zipWorker("archive.read(member.fileName)"),
   },
   "zip-import-beta": {
     id: "zip-bundle-beta-address-parser",

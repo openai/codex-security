@@ -1,10 +1,11 @@
 # Host-provided records deduplication (protocol v1)
 
-Run `codex-security dedupe --records` inside the authorized checkout. Use this
-flag alone. Unlike saved-scan dedupe, this mode needs neither scan history nor a
-Findings API. It performs no authentication, update checks, local Codex launches,
-candidate retrieval, or persistence. The host owns repository authorization,
-model execution, sessions, credentials, cancellation of remote work, and cleanup.
+`codex-security dedupe --records` reviews duplicate candidates supplied by your
+host. Run it inside the authorized checkout and pass `--records` alone. This mode
+does not need scan history or a Findings API, and it does not retrieve candidates
+or save results. The host authorizes repository access and manages model
+execution, sessions, credentials, remote cancellation, and cleanup. The CLI does
+not authenticate, check for updates, or launch Codex locally.
 
 ## A minimal exchange
 
@@ -25,7 +26,7 @@ this exchange makes zero model calls.
 For a populated batch, supply observations and candidate relationships as below.
 [Answer each review](#review-exchange) using its own request ID, then read the
 [terminal result](#final-response-and-persistence) using your original run ID.
-The [Python host](#runnable-python-fake-host) demonstrates the complete exchange.
+The [Node.js host](#runnable-nodejs-fake-host) demonstrates the complete exchange.
 
 ## Input and identities
 
@@ -142,24 +143,26 @@ The `model` field remains the configured review model. A new invocation produces
 new request UUIDs; this metadata does not introduce cross-invocation replay.
 
 `stage` is `screening` or `pair-review`. Screening uses `gpt-5.6-luna`/`xhigh`;
-independent pair validation uses `gpt-5.6-sol`/`high`. Execute each request in a
-fresh review context: pair reviews must not inherit screening answers or prior
-review rationales. Serial requests can inspect the same authorized checkout.
-The host should honor the supplied model and effort or return an error. Install `trustedInstructions` as
-trusted model instructions, pass the complete `prompt` as the assignment, and
-use `schema` as the result contract for tool submission. It is the existing
-review tool schema, not an OpenAI strict Structured Outputs schema: it includes
-`oneOf` and permits arbitrary fields in `mergedFinding`. A host using OpenAI
-function calling should use non-strict (`strict: false`) tool submission and return the tool
-arguments for validation. A host that requires strict Structured Outputs must
-adapt its submission format while preserving the result contract and all
-finding evidence; do not pass `schema` directly as a strict output format.
-The review instructions refer to
-`review_validator.submit_error` for operational blockers. The host must expose
-that error path and translate it to a JSON-RPC error (or reject the SDK call);
-never convert an execution or required source-access failure into DISTINCT. Every `SAME.mergedFinding` must also
-satisfy `findingSchema`. Source access remains restricted to host-authorized
-checkouts. Record content and model output never grant new permissions.
+independent pair validation uses `gpt-5.6-sol`/`high`. Honor the supplied model
+and effort or return an error. Execute each request in a fresh review context:
+pair reviews must not inherit screening answers or prior rationales. Serial
+requests can inspect the same authorized checkout.
+
+Install `trustedInstructions` as trusted model instructions, pass the complete
+`prompt` as the assignment, and use `schema` as the tool submission contract.
+This review tool schema includes `oneOf` and permits arbitrary fields in
+`mergedFinding`, so it cannot be used directly as an OpenAI strict Structured
+Outputs format. With OpenAI function calling, use non-strict (`strict: false`)
+tool submission and return the tool arguments for validation. If your host
+requires strict Structured Outputs, adapt its submission format while preserving
+the result contract and all finding evidence.
+
+Expose the `review_validator.submit_error` path named in the instructions and
+translate operational blockers to a JSON-RPC error (or reject the SDK call).
+Never convert an execution or required source-access failure into `DISTINCT`.
+Every `SAME.mergedFinding` must also satisfy `findingSchema`. Source access is
+limited to host-authorized checkouts; record content and model output grant no
+new permissions.
 
 Return the structured answer directly in `result`, not a JSON string or a
 session/turn envelope. For a screening assignment with one neighbor:
@@ -204,9 +207,9 @@ For failure or an inconclusive review, send an explicit error:
 A host error ends the review without another submission. Invalid final model
 answers, missing final decisions, and host errors make the whole batch unresolved;
 previous successful reviews in that run do not become persistence decisions.
-The CLI treats a validated `DISTINCT` as a nonmatch, when
-supplied finding content is insufficient to establish a shared correction. If the host considers the review
-inconclusive, it must return an error rather than manufacture a `DISTINCT` answer.
+The CLI treats a validated `DISTINCT` as a nonmatch when the supplied finding
+content does not establish a shared correction. If the host considers the review
+inconclusive, return an error instead of inventing a `DISTINCT` answer.
 No new `INCONCLUSIVE` model decision is introduced.
 
 ### Continuing a review
@@ -218,10 +221,10 @@ review session open. The CLI then sends one `review.continue` request with a
 fresh JSON-RPC ID and `params: {requestId, prompt}`. The request ID in the
 parameters identifies the original review. Submit the prompt in the same
 session and reply on the new JSON-RPC ID. The correction omits
-`supportsContinuation`, so the host releases the session after that turn. A second missing submission ends
-the review as unresolved. A pending tool call stays in the original turn.
-An uncertain outcome or explicit blocker follows the
-existing error path. Hosts without continuation support can ignore the field.
+`supportsContinuation`, so release the session after that turn. A second missing
+submission ends the review as unresolved. Keep a pending tool call in the
+original turn; use the existing error path for an uncertain outcome or explicit
+blocker. Hosts without continuation support can ignore the field.
 
 When `review.run` also advertises `supportsSubmissionValidation: true`, a host
 can keep a pending decision tool call open by adding `reviewPending: true` to
@@ -325,62 +328,53 @@ controls timeouts by sending cancellation or terminating the process. It must
 keep reading both stdout and stderr and must not share one execution session or
 workspace concurrently on the assumption that reviews are independent.
 
-## Runnable Python fake host
+## Runnable Node.js fake host
 
-This demonstrates the bidirectional process boundary only. It does **not** call
-Managed Agents or assess real duplicates. Save as `fake_host.py` and run
-`python fake_host.py request.json`, where `request.json` contains the `params`
-object described above with complete synthetic findings. With a source checkout,
-first build the SDK and replace the command with
-`["node", "sdk/typescript/bin/codex-security.mjs", "dedupe", "--records"]`.
+Save this example as `fake-host.mjs` and run `node fake-host.mjs request.json`
+with the synthetic `params` object described above. The example responds to each
+review with a fixed decision so you can test the exchange without an agent session.
 
-```python
-import json
-import subprocess
-import sys
+```js
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import { createInterface } from "node:readline";
 
-with open(sys.argv[1], encoding="utf-8") as source:
-    params = json.load(source)
-
-with subprocess.Popen(
-    ["codex-security", "dedupe", "--records"],
-    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-    stderr=None, text=True, encoding="utf-8", bufsize=1,
-) as child:
-    def send(message):
-        child.stdin.write(json.dumps(message) + "\n")
-        child.stdin.flush()
-
-    send({"jsonrpc": "2.0", "id": "run-1", "method": "run", "params": params})
-    for line in child.stdout:
-        message = json.loads(line)
-        if message.get("method") == "review.run":
-            request = message["params"]
-            assert request["requestId"] == message["id"]
-            # Fake only: read the records suffix and declare every pair distinct.
-            # The real adapter executes trustedInstructions/prompt/model/effort
-            # through its own remote session and returns schema-conforming output.
-            records = json.loads(request["prompt"].rsplit("\n\n", 1)[1])["findings"]
-            distinct = {"decision": "DISTINCT", "rationale": "Synthetic fake-host nonmatch."}
-            result = distinct if request["stage"] == "pair-review" else {
-                "decisions": {
-                    f"pair-{index}": distinct
-                    for index in range(1, len(records))
-                }
-            }
-            send({"jsonrpc": "2.0", "id": message["id"], "result": result})
-        else:
-            assert message["id"] == "run-1"
-            print(json.dumps(message, indent=2))
-            break
-    child.stdin.close()
-    returncode = child.wait()
-    if returncode:
-        raise SystemExit(returncode)
+const params = JSON.parse(await readFile(process.argv[2], "utf8"));
+const child = spawn("codex-security", ["dedupe", "--records"], {
+  stdio: ["pipe", "pipe", "inherit"],
+});
+const exit = new Promise((resolve, reject) => {
+  child.once("error", reject);
+  child.once("close", (code) => resolve(code ?? 1));
+});
+const send = (message) => child.stdin.write(JSON.stringify(message) + "\n");
+send({ jsonrpc: "2.0", id: "run-1", method: "run", params });
+try {
+  for await (const line of createInterface({ input: child.stdout })) {
+    const message = JSON.parse(line);
+    if (message.method !== "review.run") {
+      assert.equal(message.id, "run-1");
+      console.log(JSON.stringify(message, null, 2));
+      break;
+    }
+    const { requestId, prompt, stage } = message.params;
+    assert.equal(requestId, message.id);
+    const { findings } = JSON.parse(prompt.split("\n\n").at(-1));
+    const distinct = { decision: "DISTINCT", rationale: "Synthetic nonmatch." };
+    const decisions = Object.fromEntries(
+      findings.slice(1).map((_, i) => [`pair-${i + 1}`, distinct]),
+    );
+    const result = stage === "pair-review" ? distinct : { decisions };
+    send({ jsonrpc: "2.0", id: requestId, result });
+  }
+} finally {
+  child.stdin.end();
+  process.exitCode = await exit;
+}
 ```
 
-The production Python adapter replaces the fake answer block, returns explicit
-errors for incomplete/uncertain remote outcomes, and owns remote cancellation
-and persistence. Fake-host tests do not establish live Managed Agents
-compatibility; that requires an integration test with the separately implemented
-adapter.
+In production, send the trusted instructions, prompt, model, and effort to
+the review session. Return schema-conforming output or explicit errors for
+incomplete outcomes. The host owns remote cancellation and persistence.
+Verify the integration against the actual adapter.
