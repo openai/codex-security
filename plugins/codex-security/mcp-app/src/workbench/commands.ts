@@ -68,7 +68,11 @@ import {
   type WorkspaceSetup,
 } from "./workspace-setup";
 import { savedExport } from "./saved-exports";
-import { completionCommand, isCompletionCommand } from "./scan-completion";
+import {
+  checkFindingScope,
+  completionCommand,
+  isCompletionCommand,
+} from "./scan-completion";
 import { readScanUsage } from "./scan-usage";
 import { finalizeScanUsage } from "./usage-completion";
 import { stopScan } from "./scan-stop";
@@ -237,6 +241,8 @@ export async function dispatchWorkbench(
       return pollProgress(path, requireScanId());
     case "get-scan-feedback":
       return scanFeedback(path, requireScanId());
+    case "check-finding-scope":
+      return runDeferred(checkFindingScope);
     case "get-cli-scan-resume": {
       const id = requireScanId();
       return run(

@@ -182,6 +182,7 @@ const definitions = {
   "rename-scan": command("scan-id name"),
   "read-scan-usage": command("scan-id thread-id", "validation-thread-id"),
   "get-scan-feedback": command("scan-id"),
+  "check-finding-scope": command("scan-id"),
   ...handoffs,
   "list-scans": command(
     "",
