@@ -2,20 +2,13 @@ import { isDeepStrictEqual } from "node:util";
 import { stringify } from "smol-toml";
 import type { AgentType, McpServerConfig } from "add-mcp";
 import { existsSync } from "node:fs";
-import {
-  lstat,
-  mkdir,
-  readFile,
-  realpath,
-  stat,
-  writeFile,
-} from "node:fs/promises";
+import { lstat, mkdir, realpath, stat, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { splitCommand } from "./command-words.js";
 import { isConfigTable, parseCodexSettings } from "./config.js";
-import { decodeUtf8Input } from "./prompt-files.js";
+import { readUtf8File } from "./utf8.js";
 import { isRecord } from "./record.js";
 import { nullIfMissingFile } from "./targets.js";
 import { isWithin } from "./trusted-executable.js";
@@ -83,9 +76,8 @@ function mcpServerConfig(options: Launcher): McpServerConfig {
     : { command: tokens[0]!, args: tokens.slice(1) };
 }
 
-async function readSettings(path: string) {
-  const bytes = await readFile(path).catch(nullIfMissingFile);
-  return bytes === null ? null : decodeUtf8Input(bytes, path);
+function readSettings(path: string) {
+  return readUtf8File(path).catch(nullIfMissingFile);
 }
 
 async function ampSettings(

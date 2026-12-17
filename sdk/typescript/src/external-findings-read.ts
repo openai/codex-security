@@ -3,10 +3,17 @@ import type {
   ExternalFindings,
   ExternalSourceRepository,
 } from "./external-findings.js";
-import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
+import {
+  declaredScannerRepositoryUrl,
+  localScannerRepository,
+} from "./scanner-repository-url.js";
 import { readScannerJson, sarifRunRepositories } from "./scanner-import.js";
 import type { Provider } from "./external-import-models.js";
 import { CodexSecurityError } from "./errors.js";
+import {
+  modelscanReportFormat,
+  readModelScanFindings,
+} from "./modelscan-findings.js";
 import {
   readTenableFindings,
   tenableReportFormat,
@@ -52,15 +59,28 @@ import { asRecord, isRecord } from "./record.js";
 import { readWizSelection, wizFindingRepository } from "./wiz-findings.js";
 import { normalizeArmorCodeFindings } from "./armorcode-findings.js";
 
+export interface LocalReaderContext {
+  repository: string;
+  references: readonly ExternalSourceRepository[];
+  signal?: AbortSignal;
+}
+
 export const LOCAL_ONLY_PROVIDERS = {
+  modelscan: {
+    name: "ModelScan",
+    format: modelscanReportFormat,
+    read: readModelScanFindings,
+    checkout: (
+      _input: ExternalFindings,
+      url: string | undefined,
+      references: readonly ExternalSourceRepository[],
+    ) => localScannerRepository(url, references, "ModelScan").source,
+  },
   tenable: {
     name: "Tenable",
     format: tenableReportFormat,
-    read: (
-      path: string,
-      url = "",
-      references?: readonly ExternalSourceRepository[],
-    ) => readTenableFindings(path, url, references),
+    read: (path: string, url = "", local?: LocalReaderContext) =>
+      readTenableFindings(path, url, local?.references),
     checkout: tenableSourceRepository,
   },
   crowdstrike: {
@@ -108,6 +128,7 @@ export const EXTERNAL_FINDINGS_PROVIDERS = {
   tenable: "tenable",
   crowdstrike: "crowdstrike",
   tenzai: "tenzai",
+  modelscan: "modelscan",
 } as const satisfies Record<string, LocalFindingProvider>;
 
 export type ExternalFindingsReader = keyof typeof EXTERNAL_FINDINGS_PROVIDERS;
@@ -233,14 +254,15 @@ export async function readExternalFindings(
   path: string,
   options: ExternalFindingsReaderOptions,
   target: ExternalImportTarget = "cloud",
-  references: readonly ExternalSourceRepository[] = [],
+  local?: LocalReaderContext,
 ): Promise<ReadExternalFindings> {
   const { provider, sourceRepositoryUrl } = options;
   if (isLocalOnly(provider)) {
     if (target === "cloud") requireCloudReader(options);
     const { read } = LOCAL_ONLY_PROVIDERS[provider];
-    return { findings: await read(path, sourceRepositoryUrl, references) };
+    return { findings: await read(path, sourceRepositoryUrl, local) };
   }
+  const references = local?.references ?? [];
   const url = sourceRepositoryUrl ?? "";
   if (provider === "sonar") {
     const findings = await readSonarFindings(path, url, target);
@@ -270,7 +292,7 @@ export async function readExternalFindings(
     if (semgrepPlatformReportRepository(findings)) return { findings };
     const sourceRepositories = sarifFileRepositories(input, "Semgrep") ?? [];
     if (!sourceRepositories.length && sourceRepositoryUrl)
-      sourceRepositories.push({ url });
+      sourceRepositories.push({ url: sourceRepositoryUrl });
     return { findings, sourceRepositories };
   }
   if (provider === "github")

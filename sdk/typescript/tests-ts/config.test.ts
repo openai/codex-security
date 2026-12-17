@@ -549,6 +549,13 @@ ca-certificate = "~/certificates/ca.pem"
     const path = join(home, "review.config.toml");
     const load = () =>
       mergedCodexConfig({ codexOverrides: { profile: "review" } }, home);
+    await writeFile(path, 'model = "café"', "latin1");
+    await expect(load()).rejects.toMatchObject({
+      name: "ConfigurationError",
+      message: expect.stringContaining(`UTF-8: ${path}`),
+    });
+    await writeFile(path, '\uFEFFmodel = "café"');
+    expect((await load())["model"]).toBe("café");
     await writeFile(path, "[invalid");
     await expect(load()).rejects.toThrow("Could not read Codex profile review");
     await writeFile(path, 'profile = "another"');
