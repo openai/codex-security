@@ -105,8 +105,11 @@ import {
   preparedRuntime,
   scanRuntimeDependencies,
 } from "./support/api-events.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
-import { runTestInSubprocess } from "./support/test-subprocess.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
+import {
+  buildNodeModule,
+  runTestInSubprocess,
+} from "./support/test-subprocess.js";
 import {
   basicUsage,
   appendRecord,
@@ -130,14 +133,11 @@ import { restoreScanKnowledge } from "../src/scan-inputs.js";
 import { VERSION } from "../src/version.js";
 import { createProviderProfile } from "../src/provider-profile.js";
 import { nodeCommand, gitText } from "./support/shell.js";
-import { useTestPython } from "./support/python.js";
 import {
   scanRegistrationArguments,
   workbenchCommand,
 } from "./support/workbench-command.js";
 import { fail, rejecting, throwing } from "./support/errors.js";
-
-const pythonExecutable = useTestPython();
 
 function workbenchWithFileCount(
   scopeFileCount: number | null,
@@ -193,8 +193,7 @@ function writeWorkerSession(codexHome: string, id = "worker-thread") {
 }
 
 const EXAMPLE = join(PLUGIN_ROOT, "examples", "legacy-completed-scan");
-const { cleanup, temporaryDirectory } = createApiTestFixtures();
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
 function localClient(
   config: ConstructorParameters<typeof TestClient>[0] = {},
@@ -342,7 +341,6 @@ describe("CodexSecurity orchestration", () => {
           CODEX_SECURITY_STATE_DIR: state,
           CODEX_STATE_DB: database,
         },
-        resolvePluginPython: async () => "/managed/python",
         prepareOutputDir: async () => scanDir,
         runWorkbench: async (options, args, input) => {
           if (args[0] === "register-cli-scan") {
@@ -480,7 +478,7 @@ describe("CodexSecurity orchestration", () => {
     },
   );
 
-  test("rejects a missing repository before discovering Python or announcing a scan", async () => {
+  test("rejects a missing repository before announcing a scan", async () => {
     await using client = new CodexSecurity({
       pythonPath: "/definitely/missing/python",
     });
@@ -499,35 +497,21 @@ describe("CodexSecurity orchestration", () => {
     async () => {
       const root = await temporaryDirectory();
       // Bun's realpath collapses parent traversal before resolving symlinks.
-      const source = new URL(
-        "./fixtures/target-paths-node.ts",
-        import.meta.url,
+      const module = await buildNodeModule(
+        "tests-ts/fixtures/target-paths-node.ts",
       );
-      const built = await Bun.build({
-        entrypoints: [fileURLToPath(source)],
-        target: "node",
-        format: "esm",
-        packages: "external",
-        define: {
-          "import.meta.url": JSON.stringify(
-            new URL("../src/api.ts", import.meta.url).href,
-          ),
-        },
-      });
-      expect(built.success).toBe(true);
-      await symlink(
-        fileURLToPath(new URL("../node_modules", import.meta.url)),
-        join(root, "node_modules"),
-        "dir",
-      );
-      const module = join(root, "target-paths.mjs");
-      await writeFile(module, await built.outputs[0]!.text());
       const exportRoot = await temporaryDirectory();
-      execFileSync(nodeCommand().command, [module, root, exportRoot], {
-        cwd: root,
-        encoding: "utf8",
-        env: { ...process.env, HOME: root, USERPROFILE: root },
-      });
+      // Import the fixture so the bundled CLI isn't the Node entrypoint.
+      execFileSync(
+        nodeCommand().command,
+        ["--input-type=module", "-", root, exportRoot],
+        {
+          input: `import ${JSON.stringify(pathToFileURL(module).href)};`,
+          cwd: root,
+          encoding: "utf8",
+          env: { ...process.env, HOME: root, USERPROFILE: root },
+        },
+      );
     },
   );
 
@@ -598,6 +582,23 @@ describe("CodexSecurity orchestration", () => {
     });
   });
 
+  test("omits invalid or conflicting Standard thread settings", async () => {
+    const { repository } = await repositoryDirectories();
+    const key = "max_concurrent_threads_per_session";
+    const invalid: JsonObject[] = [
+      { features: { multi_agent_v2: { [key]: 0 } } },
+      { features: { multi_agent_v2: { "enabled ": false } } },
+      { "features.multi_agent_v2": { [key]: 4 } },
+      { model_providers: { custom: { name: "Custom" } }, "features ": {} },
+    ];
+    for (const codexOverrides of invalid) {
+      await using client = localClient({ codexOverrides }).client;
+      expect(await client.preflight(repository)).not.toHaveProperty(
+        "configuredParentSessionThreadLimit",
+      );
+    }
+  });
+
   test("rejects invalid settings during preflight", async () => {
     const { repository } = await repositoryDirectories();
     const invalid: [JsonObject, ScanOptions, string | RegExp][] = [
@@ -666,7 +667,11 @@ describe("CodexSecurity orchestration", () => {
     await expect(client.preflight(repository, { rubricPath })).rejects.toThrow(
       "Rubric must not be blank",
     );
-    await writeFile(rubricPath, "Require a reachable impact.");
+    await writeFile(rubricPath, Buffer.from("Café", "latin1"));
+    await expect(client.preflight(repository, { rubricPath })).rejects.toThrow(
+      "UTF-8",
+    );
+    await writeFile(rubricPath, "Caf\uFFFD");
     await expect(
       client.preflight(repository, {
         rubricPath,
@@ -752,9 +757,9 @@ describe("CodexSecurity orchestration", () => {
     }
   });
 
-  test("excludes all ambient key spellings from Python and Codex in ChatGPT mode", async () => {
+  test("excludes all ambient key spellings from the workbench and Codex in ChatGPT mode", async () => {
     const f = await scanDirectories();
-    let python;
+    let workbench;
     await using start = captureScanStart(
       f,
       {},
@@ -767,14 +772,14 @@ describe("CodexSecurity orchestration", () => {
             codex_api_key: "inner",
           },
         })),
-        resolvePluginPython: async (options) => {
-          python = options?.environment;
-          return "/managed/python";
+        runWorkbench: async (options, args, input) => {
+          workbench = options.environment;
+          return mockWorkbench(args, input);
         },
       },
     );
     const { codex } = await start.run({ auth: "chatgpt" });
-    for (const environment of [python, codex.env])
+    for (const environment of [workbench, codex.env])
       expect(
         Object.keys(environment!).filter((name) =>
           /^(openai|codex)_api_key$/i.test(name),
@@ -1275,7 +1280,6 @@ describe("CodexSecurity orchestration", () => {
             CODEX_SQLITE_HOME: join(root, "ignored"),
             CODEX_SECURITY_STATE_DIR: state,
           },
-          resolvePluginPython: async () => "/managed/python",
           prepareOutputDir: async () => scanDir,
           repositoryRevision: async () => "deadbeef",
           runWorkbench: async (options, args, input) => {
@@ -1404,7 +1408,6 @@ describe("CodexSecurity orchestration", () => {
     const onScanRegistered = mock();
     await using client = TestClient.withDependencies({
       prepareRuntime: async () => preparedRuntime(codexHome),
-      resolvePluginPython: async () => "/managed/python",
       repositoryRevision: async () => null,
       runWorkbench: async () => {
         throw new Error("Output directory already registered");
@@ -1564,7 +1567,6 @@ describe("CodexSecurity orchestration", () => {
         { pluginPath: PLUGIN_ROOT },
         {
           prepareRuntime: async () => preparedRuntime(codexHome),
-          resolvePluginPython: async () => "/managed/python",
           repositoryRevision: async () => {
             if (failurePoint === "revision")
               throw new Error("fixture revision rejected");
@@ -1611,7 +1613,6 @@ describe("CodexSecurity orchestration", () => {
     async (mode) => {
       const { root, repository, codexHome, scanDir } = await scanDirectories();
       const environment = { CODEX_SECURITY_STATE_DIR: join(root, "state") };
-      const python = pythonExecutable()!;
       const controller = new AbortController();
       let registeredId: string | undefined;
       await using client = new TestClient(
@@ -1621,8 +1622,9 @@ describe("CodexSecurity orchestration", () => {
           prepareRuntime:
             mode === "mock"
               ? rejecting("Mock scan initialized Codex")
-              : async () => preparedRuntime(codexHome),
-          resolvePluginPython: async () => python,
+              : runtimePreparer(codexHome, () => ({
+                  environment: { PATH: process.env["PATH"]! },
+                })),
           repositoryRevision: async () => null,
           runWorkbench: async (options, args, input) => {
             const result = await runWorkbench(options, args, input);
@@ -1644,7 +1646,7 @@ describe("CodexSecurity orchestration", () => {
       ).rejects.toThrow(ScanInterruptedError);
       expect(registeredId).toEqual(expect.any(String));
       const { scan } = await runWorkbench(
-        { environment, python, pluginRoot: PLUGIN_ROOT },
+        { environment, pluginRoot: PLUGIN_ROOT },
         ["get-scan", "--scan-id", registeredId!],
       );
       expect(scan).toMatchObject({
@@ -1668,8 +1670,9 @@ describe("CodexSecurity orchestration", () => {
         {},
         {
           environment: { CODEX_SECURITY_STATE_DIR: join(root, "state") },
-          prepareRuntime: async () => preparedRuntime(codexHome),
-          resolvePluginPython: async () => "/managed/python",
+          prepareRuntime: runtimePreparer(codexHome, () => ({
+            environment: { PATH: process.env["PATH"]! },
+          })),
           repositoryRevision: async () => null,
           resolveScanCyberAccessProgram: async () => "daybreak_blue",
           runWorkbench: async (_options, args, input): Promise<JsonObject> => {
@@ -1682,7 +1685,6 @@ describe("CodexSecurity orchestration", () => {
             const result = await runWorkbench(
               {
                 ..._options,
-                python: pythonExecutable()!,
                 pluginRoot: PLUGIN_ROOT,
               },
               args,
@@ -1708,6 +1710,10 @@ describe("CodexSecurity orchestration", () => {
           outputDir: scanDir,
           archiveExisting: true,
           signal: cancellation.signal,
+          onLifecycle: ({ status }) => {
+            if (status === "running") notifications.push("running");
+          },
+          onScanRegistered: () => notifications.push("registered"),
           onOutputDirReady: () => {
             notifications.push("ready");
           },
@@ -1721,7 +1727,12 @@ describe("CodexSecurity orchestration", () => {
       ).rejects.toThrow(
         cancelRegistration ? "interrupted" : "scan did not start",
       );
-      expect(notifications).toEqual(["archived", "ready"]);
+      expect(notifications).toEqual([
+        "running",
+        "registered",
+        "archived",
+        "ready",
+      ]);
       expect(observerErrors).toEqual([
         ["onOutputArchived", "archive observer exploded"],
       ]);
@@ -1756,7 +1767,6 @@ describe("CodexSecurity orchestration", () => {
     "cancels registration at $boundary via $cancel, mode=$mode",
     async ({ boundary, cancel, mode }) => {
       const { root, repository, codexHome, scanDir } = await scanDirectories();
-      const python = pythonExecutable()!;
       const environment = {
         PATH: process.env["PATH"],
         SystemRoot: process.env["SystemRoot"],
@@ -1764,7 +1774,7 @@ describe("CodexSecurity orchestration", () => {
         TMP: process.env["TMP"],
         CODEX_SECURITY_STATE_DIR: join(root, "state"),
       };
-      const workbench = workbenchCommand(python, () => environment);
+      const workbench = workbenchCommand(environment);
       const guardCreated =
         boundary === "fresh guard" || boundary === "empty archive guard";
       const deep = guardCreated || boundary === "before fresh guard";
@@ -1806,75 +1816,58 @@ describe("CodexSecurity orchestration", () => {
       ]) {
         await cp(join(PLUGIN_ROOT, file), join(pluginRoot, file));
       }
-      await mkdir(join(pluginRoot, "scripts"), { recursive: true });
+      await mkdir(join(pluginRoot, "mcp"), { recursive: true });
       const afterRename = boundary === "commit" || boundary === "rollback";
-      const hook = guardCreated
-        ? "register_windows_resume_output"
-        : afterRename || fresh
-          ? "insert_running_scan"
-          : "capture_source_scopes";
       const framedArgument = "--fixture-message=出力\0literal\nsecond line";
-      const entrypoint = join(pluginRoot, "scripts", "workbench_db.py");
-      const controlledScript = guardCreated
-        ? join(pluginRoot, "scripts", "registration_fixture.py")
-        : entrypoint;
+      // Gate the real SQLite write from a worker so its synchronous
+      // transaction can wait for a cancellation without yielding to the event loop.
+      const gate = `
+        const { workerData } = require("node:worker_threads");
+        const socket = require("node:net").connect(${address.port}, "127.0.0.1", () => socket.write("ready"));
+        socket.on("data", data => {
+          if (data.toString() === "p") return socket.write("alive");
+          Atomics.store(workerData, 0, 1);
+          Atomics.notify(workerData, 0);
+          socket.end();
+        });
+      `;
       await writeFile(
-        controlledScript,
-        `import io, runpy, socket, sys
-from contextlib import contextmanager
-from pathlib import Path
-
-workbench = runpy.run_path(${JSON.stringify(join(PLUGIN_ROOT, "scripts", "workbench_db.py"))})
-namespace = workbench["main"].__globals__
-original = namespace["${hook}"]
-
-def wait_at_boundary():
-    with socket.create_connection(("127.0.0.1", ${address.port})) as connection:
-        connection.sendall(b"ready")
-        if connection.recv(1) == b"p":
-            connection.sendall(b"alive")
-            connection.recv(1)
-
-def paused(*args, **options):
-    if ${JSON.stringify(hook)} == "insert_running_scan":
-        assert args[0].in_transaction
-    wait_at_boundary()
-    if ${JSON.stringify(boundary)} == "rollback":
-        raise RuntimeError("synthetic registration failure after rename")
-    return original(*args, **options)
-
-@contextmanager
-def paused_guard(*args, **options):
-    with original(*args, **options):
-        wait_at_boundary()
-        yield
-
-def main(**kwargs):
-    sys.stdout.reconfigure(newline="\\r\\n")
-    if sys.argv[1:2] == ["register-cli-scan"] and "--help" not in sys.argv:
-        sys.argv.remove(${JSON.stringify(framedArgument)})
-        payload = sys.stdin.buffer.read()
-        Path(${JSON.stringify(join(root, "registration-input.json"))}).write_bytes(payload)
-        sys.stdin = io.TextIOWrapper(io.BytesIO(payload), encoding="utf-8")
-        namespace["${hook}"] = ${guardCreated ? "paused_guard" : "paused"}
-    workbench["main"](**kwargs)
-
-if __name__ == "__main__":
-    main()
+        join(pluginRoot, "mcp", "helpers.mjs"),
+        `import assert from "node:assert/strict";
+import fs from "node:fs";
+import { Worker } from "node:worker_threads";
+import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
+const read = fs.readFileSync;
+const request = JSON.parse(read(0));
+fs.readFileSync = (path, ...args) => path === 0 ? Buffer.from(JSON.stringify(request)) : read(path, ...args);
+function pause() {
+  const workerData = new Int32Array(new SharedArrayBuffer(4));
+  new Worker(${JSON.stringify(gate)}, { eval: true, workerData });
+  assert.notEqual(Atomics.wait(workerData, 0, 0, 15000), "timed-out");
+}
+if (request.args?.[0] === "register-cli-scan") {
+  assert.equal(request.args.pop(), ${JSON.stringify(framedArgument)});
+  fs.writeFileSync(${JSON.stringify(join(root, "registration-input.json"))}, request.input);
+  if (${afterRename || guardCreated || fresh}) {
+    const original = DatabaseSync.prototype.prepare;
+    DatabaseSync.prototype.prepare = function(sql, ...args) {
+      const guardCreated = ${guardCreated};
+      if (guardCreated ? /UPDATE scans SET windows_resume_output_identity/i.test(sql) : /INSERT INTO scans\\b/i.test(sql)) {
+        if (guardCreated) assert.ok(fs.lstatSync(${JSON.stringify(join(scanDir, ".codex-security-resume"))}).isDirectory());
+        // A nested BEGIN must fail even on Node 22.13, before isTransaction.
+        assert.throws(() => this.exec("BEGIN"), /within a transaction/);
+        pause();
+        if (${boundary === "rollback"}) throw Error("synthetic registration failure after rename");
+      }
+      return original.call(this, sql, ...args);
+    };
+  } else pause();
+}
+process.argv[1] = ${JSON.stringify(join(PLUGIN_ROOT, "mcp", "helpers.mjs"))};
+await import(pathToFileURL(process.argv[1]));
 `,
       );
-      if (guardCreated) {
-        // Select a wrapper that starts the delegated workbench as a new __main__.
-        await writeFile(
-          entrypoint,
-          `import runpy
-def main(**kwargs):
-    runpy.run_path(${JSON.stringify(controlledScript)}, run_name="__main__")
-if __name__ == "__main__":
-    main()
-`,
-        );
-      }
       let submitted: string | undefined;
       const registration: typeof runWorkbench = async (
         options,
@@ -1900,9 +1893,9 @@ if __name__ == "__main__":
           prepareRuntime: async () => {
             const runtime = preparedRuntime(codexHome);
             runtime.plugin.pluginRoot = pluginRoot;
+            runtime.environment = { PATH: process.env["PATH"]! };
             return runtime;
           },
-          resolvePluginPython: async () => python,
           repositoryRevision: async () => null,
           runWorkbench: registration,
           createCodex: codexFactory(scanDidNotStart),
@@ -1912,7 +1905,11 @@ if __name__ == "__main__":
       // the paused child closing its socket, without releasing its work gate.
       const guard = new AbortController();
       // Use a refed timer: Bun can suspend AbortSignal.timeout at this gate.
-      const guardTimer = setTimeout(() => guard.abort(), 10_000);
+      // Windows reads native directory IDs before reaching the guard update.
+      const guardTimer = setTimeout(
+        () => guard.abort(),
+        guardCreated ? 45_000 : 10_000,
+      );
       const deadline = guard.signal;
       const connected = once(server, "connection", { signal: deadline });
       const options = {
@@ -1931,7 +1928,6 @@ if __name__ == "__main__":
               },
               {
                 environment,
-                resolvePluginPython: async () => python,
                 runWorkbench: registration,
               },
             )
@@ -2064,7 +2060,6 @@ if __name__ == "__main__":
     await using client = TestClient.withDependencies({
       environment: { OPENAI_API_KEY: "test-key" },
       prepareRuntime: async () => preparedRuntime(codexHome),
-      resolvePluginPython: async () => "/managed/python",
       repositoryRevision: async () => "deadbeef",
       createCodex: (options: CodexOptions) =>
         codexWithStream(async () => {
@@ -2294,7 +2289,6 @@ if __name__ == "__main__":
         process.chdir(elsewhere);
         return preparedRuntime(codexHome);
       },
-      resolvePluginPython: async () => "/managed/python",
       repositoryRevision: async () => null,
       createCodex: () => fail("Codex reached"),
     });
@@ -2401,7 +2395,6 @@ if __name__ == "__main__":
     );
     expect(env).toMatchObject({
       CODEX_HOME: codexHome,
-      PYTHON: "/managed/python",
       CODEX_SECURITY_REPOSITORY: repository,
       CODEX_SECURITY_SCAN_DIR: scanDir,
       CODEX_SECURITY_PLUGIN_ROOT: PLUGIN_ROOT,
@@ -2770,7 +2763,7 @@ if __name__ == "__main__":
     const { repository, codexHome, scanDir } = await scanDirectories();
     const updates: ScanProgress[] = [];
     const savedProgress = Promise.withResolvers<JsonObject>();
-    const client = new TestClient(
+    await using client = new TestClient(
       {
         codexOverrides: {
           model: "gpt-5.6-sol",
@@ -2817,25 +2810,17 @@ if __name__ == "__main__":
         },
       },
     );
-    const python = spyOn(runtime, "resolvePluginPython").mockResolvedValue(
-      "/managed/python",
-    );
-    try {
-      await expect(
-        client.run(repository, {
-          onProgress: (progress) => updates.push(progress),
-        }),
-      ).rejects.toThrow("hosted execution failed");
-      expect(
-        updates.map(({ phase, filesCompleted }) => [phase, filesCompleted]),
-      ).toEqual([
-        ["preflight", 0],
-        ["validation", 8],
-      ]);
-    } finally {
-      python.mockRestore();
-      await client.close();
-    }
+    await expect(
+      client.run(repository, {
+        onProgress: (progress) => updates.push(progress),
+      }),
+    ).rejects.toThrow("hosted execution failed");
+    expect(
+      updates.map(({ phase, filesCompleted }) => [phase, filesCompleted]),
+    ).toEqual([
+      ["preflight", 0],
+      ["validation", 8],
+    ]);
   });
 
   test.each([
@@ -3694,7 +3679,13 @@ if __name__ == "__main__":
     poll: true,
   });
 
-  const anchor = [save("anchor", "done"), live("anchor", "done")] as const;
+  const saveThenLive = (command: string, value: ProgressScenarioValue) =>
+    [save(command, value), live(command, value)] as const;
+  const liveThenSave = (command: string, value: ProgressScenarioValue) =>
+    [live(command, value), save(command, value)] as const;
+  const pollAfter = (...steps: ProgressScenarioStep[]) =>
+    [...steps, "poll"] as const;
+  const anchor = saveThenLive("anchor", "done");
 
   const review = (done: number, total: number) =>
     progress("validation", done, total);
@@ -3702,6 +3693,16 @@ if __name__ == "__main__":
     progress("reporting", done, total);
   const worker = (done: number, total: number) =>
     progress("attack_path", done, total);
+
+  const polledAnchor = pollAfter(...anchor);
+  const saveAndPoll = (...args: Parameters<typeof save>) =>
+    pollAfter(save(...args));
+  const liveAndPoll = (...args: Parameters<typeof live>) =>
+    pollAfter(live(...args));
+  const receiptAndPoll = (value: ProgressScenarioValue) =>
+    pollAfter(receipt(value));
+  const pollWorker = (done: number, total: number) =>
+    pollAfter(fromWorker(worker(done, total)));
 
   function replays(
     name: string,
@@ -3724,17 +3725,12 @@ if __name__ == "__main__":
       "retains an earlier exact match before pending repeated inventory",
       progress("discovery", 5, 9),
       [
-        live("first", inventory(9)),
-        save("first", inventory(9)),
+        ...liveThenSave("first", inventory(9)),
         live("current-display", inventory(9)),
-        save("middle", inventory(8)),
-        "poll",
-        save("current", inventory(9)),
-        "poll",
-        ...anchor,
-        "poll",
-        fromWorker(worker(5, 9)),
-        "poll",
+        ...saveAndPoll("middle", inventory(8)),
+        ...saveAndPoll("current", inventory(9)),
+        ...polledAnchor,
+        ...pollWorker(5, 9),
       ],
     );
     replays(
@@ -3745,10 +3741,8 @@ if __name__ == "__main__":
         live("last changed", inventory(8)),
         live("anchor", "finished"),
         save("first", inventory(8)),
-        save("middle", inventory(5)),
-        "poll",
-        save("last", inventory(8)),
-        "poll",
+        ...saveAndPoll("middle", inventory(5)),
+        ...saveAndPoll("last", inventory(8)),
         save("anchor", "finished"),
       ],
     );
@@ -3760,11 +3754,9 @@ if __name__ == "__main__":
         save("phase", review(0, 5)),
         save("later-phase", report(0, 5)),
         live("phase-display", review(0, 5)),
-        ...anchor,
+        ...polledAnchor,
         "poll",
-        "poll",
-        fromWorker(worker(6, 8)),
-        "poll",
+        ...pollWorker(6, 8),
       ],
     );
     replays(
@@ -3772,14 +3764,11 @@ if __name__ == "__main__":
       phase,
       [
         fromWorker(worker(3, 8)),
-        live("later-phase", phase),
-        "poll",
+        ...liveAndPoll("later-phase", phase),
         live("anchor", "finished"),
         save("inventory", inventory(5)),
-        save("earlier-phase", phase),
-        "poll",
-        save("later-phase", phase),
-        "poll",
+        ...saveAndPoll("earlier-phase", phase),
+        ...saveAndPoll("later-phase", phase),
         save("anchor", "finished"),
       ],
     );
@@ -3789,16 +3778,12 @@ if __name__ == "__main__":
       [
         save("initial", inventory(9)),
         live("initial changed", inventory(9)),
-        fromWorker(worker(3, 9)),
-        "poll",
-        save("final", inventory(5)),
-        "poll",
-        save("phase", phase),
-        "poll",
+        ...pollWorker(3, 9),
+        ...saveAndPoll("final", inventory(5)),
+        ...saveAndPoll("phase", phase),
         live("final changed", inventory(5)),
         live("phase changed", phase),
-        save("anchor", "finished"),
-        "poll",
+        ...saveAndPoll("anchor", "finished"),
         live("anchor", "finished"),
       ],
     );
@@ -3806,13 +3791,10 @@ if __name__ == "__main__":
       "retains deferred live inventory ahead of an older saved row",
       progress("preflight", 2, 5),
       [
-        fromWorker(worker(2, 5)),
-        "poll",
+        ...pollWorker(2, 5),
         live("current-changed", inventory(5)),
-        save("older", inventory(10)),
-        "poll",
-        save("current", inventory(5)),
-        "poll",
+        ...saveAndPoll("older", inventory(10)),
+        ...saveAndPoll("current", inventory(5)),
         ...anchor,
       ],
     );
@@ -3820,29 +3802,23 @@ if __name__ == "__main__":
       "retains inventory between an early zero phase and a later positive review",
       review(5, 5),
       [
-        save("initial-phase", progress("threat_model", 0, 8)),
-        live("initial-phase", progress("threat_model", 0, 8)),
-        "poll",
-        fromWorker(worker(3, 8)),
-        "poll",
+        ...pollAfter(
+          ...saveThenLive("initial-phase", progress("threat_model", 0, 8)),
+        ),
+        ...pollWorker(3, 8),
         save("inventory", inventory(5)),
-        save("review", review(5, 5)),
-        live("review", review(5, 5)),
-        "poll",
+        ...pollAfter(...saveThenLive("review", review(5, 5))),
       ],
     );
     replays(
       "retains a repeated saved inventory beyond the resolved live boundary",
       progress("preflight", 2, 9),
       [
-        fromWorker(worker(2, 5)),
-        "poll",
+        ...pollWorker(2, 5),
         save("first", inventory(9)),
-        live("first-changed", inventory(9)),
-        "poll",
+        ...liveAndPoll("first-changed", inventory(9)),
         save("second", inventory(8)),
-        live("second-changed", inventory(8)),
-        "poll",
+        ...liveAndPoll("second-changed", inventory(8)),
         save("third", inventory(9)),
         ...anchor,
       ],
@@ -3854,44 +3830,32 @@ if __name__ == "__main__":
       "retains duplicate inventory projections as evidence only",
       review(1, 9),
       [
-        saveResponse(inventory(8)),
-        "poll",
+        ...pollAfter(saveResponse(inventory(8))),
         live("inventory changed", inventory(6)),
         save("inventory", inventory(6)),
         save("later inventory", inventory(9)),
         parent(nativeMessage(progressText(inventory(8)))),
-        save("review", review(1, 6)),
-        live("review", review(1, 6)),
-        "poll",
+        ...pollAfter(...saveThenLive("review", review(1, 6))),
       ],
     );
     replays("retains a repeated unbound phase copy", report(2, 8), [
-      live("first", report(2, 8)),
-      save("first", report(2, 8)),
-      "poll",
-      live("last changed", report(2, 8)),
-      "poll",
-      save("middle", review(2, 8)),
-      "poll",
-      save("last", report(2, 8)),
-      "poll",
+      ...pollAfter(...liveThenSave("first", report(2, 8))),
+      ...liveAndPoll("last changed", report(2, 8)),
+      ...saveAndPoll("middle", review(2, 8)),
+      ...saveAndPoll("last", report(2, 8)),
       ...anchor,
     ]);
     replays(
       "retains an accepted inventory after its own saved copy",
       inventory(6),
       [
-        save("first", inventory(9)),
-        "poll",
+        ...saveAndPoll("first", inventory(9)),
         live("phase", review(0, 9)),
         live("last changed", inventory(6)),
-        save("middle", progress("threat_model", 0, 9)),
-        "poll",
+        ...saveAndPoll("middle", progress("threat_model", 0, 9)),
         save("phase", review(0, 9)),
         save("last", inventory(6)),
-        live("anchor", "done"),
-        save("anchor", "done"),
-        "poll",
+        ...pollAfter(...liveThenSave("anchor", "done")),
         fromWorker(worker(5, 9)),
       ],
     );
@@ -3899,18 +3863,14 @@ if __name__ == "__main__":
       "retains inventory before a pending reviewed boundary",
       report(2, 5),
       [
-        live("initial", inventory(5)),
-        save("initial", inventory(5)),
-        save("phase", progress("threat_model", 0, 5)),
-        "poll",
+        ...liveThenSave("initial", inventory(5)),
+        ...saveAndPoll("phase", progress("threat_model", 0, 5)),
         save("growth", inventory(9)),
         live("report", report(2, 5)),
         live("anchor", "done"),
-        save("final", inventory(5)),
-        "poll",
+        ...saveAndPoll("final", inventory(5)),
         save("report", report(2, 5)),
-        save("anchor", "done"),
-        "poll",
+        ...saveAndPoll("anchor", "done"),
         fromWorker(worker(3, 6)),
       ],
     );
@@ -3919,15 +3879,12 @@ if __name__ == "__main__":
       progress("discovery", 1, 9),
       [
         fromWorker(worker(1, 7)),
-        save("smaller", inventory(5)),
-        "poll",
+        ...saveAndPoll("smaller", inventory(5)),
         live("phase", progress("threat_model", 0, 5)),
         live("final", inventory(9)),
         save("oldphase", review(0, 5)),
-        live("anchor", "done"),
-        "poll",
-        save("phase", progress("threat_model", 0, 5)),
-        "poll",
+        ...liveAndPoll("anchor", "done"),
+        ...saveAndPoll("phase", progress("threat_model", 0, 5)),
         save("final", inventory(9)),
         save("anchor", "done"),
       ],
@@ -3937,17 +3894,11 @@ if __name__ == "__main__":
       review(1, 8),
       [
         live("first changed", inventory(9)),
-        save("first", inventory(9)),
-        "poll",
-        save("second", inventory(8)),
-        "poll",
-        save("review", review(1, 8)),
-        "poll",
-        live("anchor", "done"),
-        save("anchor", "done"),
-        "poll",
-        fromWorker(worker(5, 9)),
-        "poll",
+        ...saveAndPoll("first", inventory(9)),
+        ...saveAndPoll("second", inventory(8)),
+        ...saveAndPoll("review", review(1, 8)),
+        ...pollAfter(...liveThenSave("anchor", "done")),
+        ...pollWorker(5, 9),
       ],
     );
     replays(
@@ -3957,21 +3908,16 @@ if __name__ == "__main__":
         live("review", review(1, 5)),
         save("initial", inventory(9)),
         save("zero", progress("threat_model", 0, 9)),
-        save("corrected", inventory(5)),
+        ...saveAndPoll("corrected", inventory(5)),
         "poll",
-        "poll",
-        save("review", review(1, 5)),
-        "poll",
+        ...saveAndPoll("review", review(1, 5)),
       ],
     );
     replays("retains an unbound phase copy", report(2, 8), [
       live("current changed", report(2, 8)),
-      save("earlier", review(2, 8)),
-      "poll",
-      save("current", report(2, 8)),
-      "poll",
-      ...anchor,
-      "poll",
+      ...saveAndPoll("earlier", review(2, 8)),
+      ...saveAndPoll("current", report(2, 8)),
+      ...polledAnchor,
     ]);
     replays(
       "retains a zero phase as scope evidence below worker coverage",
@@ -3979,29 +3925,23 @@ if __name__ == "__main__":
       [
         live("phase changed", progress("threat_model", 0, 5)),
         live("anchor", "done"),
-        fromWorker(worker(3, 5)),
-        "poll",
+        ...pollWorker(3, 5),
         save("inventory", inventory(5)),
-        save("phase", progress("threat_model", 0, 5)),
-        "poll",
-        save("anchor", "done"),
-        "poll",
+        ...saveAndPoll("phase", progress("threat_model", 0, 5)),
+        ...saveAndPoll("anchor", "done"),
       ],
     );
     replays(
       "retains known inventory source bounds",
       progress("discovery", 5, 9),
       [
-        save("initial", inventory(8)),
-        "poll",
+        ...saveAndPoll("initial", inventory(8)),
         save("old-phase", progress("threat_model", 0, 8)),
         save("inventory", inventory(9)),
         save("anchor", "Done"),
         live("changed-inventory", inventory(9)),
-        live("anchor", "Done"),
-        "poll",
-        fromWorker(worker(5, 9)),
-        "poll",
+        ...liveAndPoll("anchor", "Done"),
+        ...pollWorker(5, 9),
       ],
     );
     replays(
@@ -4010,13 +3950,10 @@ if __name__ == "__main__":
       [
         live("changed-inventory", inventory(9)),
         live("review", review(3, 5)),
-        save("old-phase", progress("threat_model", 0, 8)),
-        "poll",
+        ...saveAndPoll("old-phase", progress("threat_model", 0, 8)),
         save("initial-inventory", inventory(9)),
-        save("new-inventory", inventory(5)),
-        "poll",
-        save("review", review(3, 5)),
-        "poll",
+        ...saveAndPoll("new-inventory", inventory(5)),
+        ...saveAndPoll("review", review(3, 5)),
       ],
     );
     replays(
@@ -4026,11 +3963,8 @@ if __name__ == "__main__":
         live("changed-inventory", inventory(8)),
         save("inventory", inventory(8)),
         save("small", inventory(5)),
-        save("review", review(3, 5)),
-        "poll",
-        live("anchor", "Done"),
-        save("anchor", "Done"),
-        "poll",
+        ...saveAndPoll("review", review(3, 5)),
+        ...pollAfter(...liveThenSave("anchor", "Done")),
         fromWorker(worker(5, 8)),
       ],
     );
@@ -4044,11 +3978,7 @@ if __name__ == "__main__":
       ...anchor,
     ];
     const oversized = fromWorker(worker(6, 8));
-    const exact = [
-      live("inventory", markers),
-      save("inventory", markers),
-      ...corrected,
-    ];
+    const exact = [...liveThenSave("inventory", markers), ...corrected];
     replays(
       "admits the smaller scope after a multi-marker command and rejects oversized worker coverage",
       review(1, 5),
@@ -4066,8 +3996,7 @@ if __name__ == "__main__":
         live("inventory", inventory(5)),
         live("report", report(3, 5)),
         save("inventory", inventory(5)),
-        save("validation", review(3, 5)),
-        "poll",
+        ...saveAndPoll("validation", review(3, 5)),
         save("report", report(3, 5)),
         ...anchor,
       ],
@@ -4316,11 +4245,9 @@ if __name__ == "__main__":
           [
             liveMessage(inventory(8)),
             message(inventory(8)),
-            message(inventory(9)),
-            "poll",
+            ...pollAfter(message(inventory(9))),
             liveMessage(review(1, 8)),
-            message(inventory(8)),
-            "poll",
+            ...pollAfter(message(inventory(8))),
             message(review(1, 8)),
             check(review(1, 8)),
             fromWorker(worker(9, 9)),
@@ -4370,8 +4297,7 @@ if __name__ == "__main__":
           live("inventory", inventory(8)),
           legacy(inventory(7)),
           legacy(progress("discovery", 7, 7)),
-          liveMessage(progress("discovery", 7, 7)),
-          "poll",
+          ...pollAfter(liveMessage(progress("discovery", 7, 7))),
           legacy(progress("discovery", 9, 9)),
           liveMessage(progress("discovery", 9, 9)),
         ],
@@ -4385,8 +4311,7 @@ if __name__ == "__main__":
           paginated(inventory(7)),
           check(inventory(7)),
           live("inventory", inventory(8)),
-          paginated(progress("discovery", 7, 7)),
-          "poll",
+          ...pollAfter(paginated(progress("discovery", 7, 7))),
           liveMessage(inventory(7)),
           paginated(review(7, 7)),
           liveMessage(review(7, 7)),
@@ -4399,10 +4324,8 @@ if __name__ == "__main__":
           live("inventory 8", omitted(inventory(8))),
           live("inventory 9", omitted(inventory(9))),
           display(inventory(9)),
-          receipt(inventory(8)),
-          "poll",
-          fromWorker(progress("discovery", 1, 1)),
-          "poll",
+          ...receiptAndPoll(inventory(8)),
+          ...pollAfter(fromWorker(progress("discovery", 1, 1))),
           receipt(progress("discovery", 2, 9)),
         ],
       );
@@ -4413,10 +4336,8 @@ if __name__ == "__main__":
           live("inventory 8", omitted(inventory(8))),
           live("inventory 9", omitted(inventory(9))),
           receipt(inventory(8)),
-          save(["inventory", "9"], persistedCommandOutput),
-          "poll",
-          fromWorker(progress("discovery", 1, 1)),
-          "poll",
+          ...saveAndPoll(["inventory", "9"], persistedCommandOutput),
+          ...pollAfter(fromWorker(progress("discovery", 1, 1))),
           receipt(progress("discovery", 2, 9)),
         ],
       );
@@ -4436,8 +4357,7 @@ if __name__ == "__main__":
         inventory(9),
         [
           legacy(progress("threat_model", 0, 8)),
-          liveMessage(progress("threat_model", 0, 8)),
-          "poll",
+          ...pollAfter(liveMessage(progress("threat_model", 0, 8))),
           legacy(inventory(9)),
           check(inventory(9)),
           liveMessage(inventory(9)),
@@ -4447,8 +4367,7 @@ if __name__ == "__main__":
         "adopts the smaller scope after a pending legacy write closes",
         review(7, 7),
         [
-          fromWorker(progress("discovery", 1, 9)),
-          "poll",
+          ...pollAfter(fromWorker(progress("discovery", 1, 9))),
           receipt(inventory(9)),
           live("initial", inventory(9)),
           check(progress("discovery", 1, 9)),
@@ -4464,14 +4383,12 @@ if __name__ == "__main__":
         "a positive review freezes the inventory before another legacy tool receipt",
         review(7, 9),
         [
-          fromWorker(progress("discovery", 1, 9)),
-          "poll",
+          ...pollAfter(fromWorker(progress("discovery", 1, 9))),
           receipt(inventory(9)),
           live("initial", inventory(9)),
           check(progress("discovery", 1, 9)),
           receipt(review(3, 9)),
-          live("review", review(3, 9)),
-          "poll",
+          ...liveAndPoll("review", review(3, 9)),
           receipt(inventory(7)),
           "pause-close",
           receipt(review(7, 9)),
@@ -4487,26 +4404,21 @@ if __name__ == "__main__":
       const reveal = (total: number) =>
         live("inventory", omitted(inventory(total)));
       const shards = [
-        fromWorker(worker(3, 3)),
-        "poll",
-        secondWorker(worker(1, 8)),
-        "poll",
+        ...pollWorker(3, 3),
+        ...pollAfter(secondWorker(worker(1, 8))),
       ] as const;
 
       replays(
         "retains the eligible parent phase when later oversized receipts arrive after a write retry",
         review(4, 5),
         [
-          fromWorker(worker(4, 4)),
-          "poll",
+          ...pollWorker(4, 4),
           live("eligible", review(4, 5)),
           live("ineligible", worker(4, 7)),
           live("last", review(8, 8)),
           save("inventory", inventory(5)),
-          save("eligible", review(4, 5)),
-          "poll",
-          save("ineligible", worker(4, 7)),
-          "poll",
+          ...saveAndPoll("eligible", review(4, 5)),
+          ...saveAndPoll("ineligible", worker(4, 7)),
           save("last", review(8, 8)),
         ],
       );
@@ -4533,8 +4445,7 @@ if __name__ == "__main__":
           receipt(inventory(6)),
           receipt(review(3, 6)),
           "pause-close",
-          save("last-parent", worker(4, 8)),
-          live("last-parent", worker(4, 8)),
+          ...saveThenLive("last-parent", worker(4, 8)),
           "release-close",
         ],
       );
@@ -4579,10 +4490,8 @@ if __name__ == "__main__":
           state,
           [
             inventoryProof,
-            fromWorker(worker(count, count)),
-            "poll",
-            receipt(review(4, 7)),
-            "poll",
+            ...pollWorker(count, count),
+            ...receiptAndPoll(review(4, 7)),
             reveal(7),
           ],
         );
@@ -4596,12 +4505,10 @@ if __name__ == "__main__":
           `compares a truncated ${count}-file review with subsequent parent coverage`,
           state,
           [
-            fromWorker(worker(8, 8)),
-            "poll",
+            ...pollWorker(8, 8),
             inventoryProof,
             save("review", persistedCommandOutput),
-            save("last", progress("discovery", 8, 8)),
-            "poll",
+            ...saveAndPoll("last", progress("discovery", 8, 8)),
             reveal(9),
             live("review", omitted(review(count, 9))),
             live("last", progress("discovery", 8, 8)),
@@ -4611,17 +4518,12 @@ if __name__ == "__main__":
         const updates = await runProgressScenario({
           expected: review(8, 8),
           steps: [
-            fromWorker(worker(7, 7)),
-            "poll",
-            save("old", inventory(7)),
-            live("old", inventory(7)),
+            ...pollWorker(7, 7),
+            ...saveThenLive("old", inventory(7)),
             inventoryProof,
-            reveal(8),
-            "poll",
-            save("first", progress("discovery", 5, 8)),
-            live("first", progress("discovery", 5, 8)),
-            save("review", review(8, 8)),
-            live("review", review(8, 8)),
+            ...pollAfter(reveal(8)),
+            ...saveThenLive("first", progress("discovery", 5, 8)),
+            ...saveThenLive("review", review(8, 8)),
           ],
         });
         expect(updates.every((update) => update.filesTotal === 8)).toBe(true);
@@ -4632,10 +4534,8 @@ if __name__ == "__main__":
         progress("discovery", 9, 9),
         [
           reveal(9),
-          receipt(inventory(8)),
-          "poll",
-          fromWorker(review(9, 9)),
-          "poll",
+          ...receiptAndPoll(inventory(8)),
+          ...pollAfter(fromWorker(review(9, 9))),
           inventoryProof,
           receipt(progress("discovery", 2, 9)),
         ],
@@ -4645,10 +4545,8 @@ if __name__ == "__main__":
         progress("discovery", 2, 8),
         [
           reveal(8),
-          receipt(inventory(9)),
-          "poll",
-          fromWorker(worker(9, 9)),
-          "poll",
+          ...receiptAndPoll(inventory(9)),
+          ...pollWorker(9, 9),
           inventoryProof,
           check(inventory(8)),
           receipt(progress("discovery", 2, 8)),
@@ -4662,16 +4560,14 @@ if __name__ == "__main__":
           receipt(inventory(9)),
           receipt(review(7, 9)),
           check(review(7, 9)),
-          receipt("still scanning"),
-          "poll",
+          ...receiptAndPoll("still scanning"),
         ],
       );
       replays(
         "recovers a rejected live review when saved inventory grows before its truncated copy",
         review(9, 9),
         [
-          receipt(inventory(8)),
-          "poll",
+          ...receiptAndPoll(inventory(8)),
           live("inspect", omitted(review(9, 9))),
           receipt(inventory(9)),
           save("inspect", persistedCommandOutput),
@@ -4693,8 +4589,7 @@ if __name__ == "__main__":
         review(9, 9),
         [
           reveal(9),
-          receipt(inventory(8)),
-          "poll",
+          ...receiptAndPoll(inventory(8)),
           live("review", omitted(review(9, 9))),
           inventoryProof,
           save("review", persistedCommandOutput),
@@ -4707,11 +4602,9 @@ if __name__ == "__main__":
         [
           inventoryProof,
           save("first", worker(4, 9)),
-          save("last", progress("discovery", 4, 9)),
-          "poll",
+          ...saveAndPoll("last", progress("discovery", 4, 9)),
           reveal(9),
-          live("first", worker(4, 9)),
-          "poll",
+          ...liveAndPoll("first", worker(4, 9)),
           live("last", progress("discovery", 4, 9)),
         ],
       );
@@ -4726,8 +4619,7 @@ if __name__ == "__main__":
           [
             inventoryProof,
             fromWorker(worker(left, 9)),
-            secondWorker(worker(right, 9)),
-            "poll",
+            ...pollAfter(secondWorker(worker(right, 9))),
             receipt(review(7, 8)),
             check(review(7, 8)),
             reveal(9),
@@ -4741,8 +4633,9 @@ if __name__ == "__main__":
           save("expand", persistedCommandOutput),
           save("shrink", persistedCommandOutput),
           receipt(worker(3, 9)),
-          parent(nativeMessage(parts.join("")), responseMessage(parts)),
-          "poll",
+          ...pollAfter(
+            parent(nativeMessage(parts.join("")), responseMessage(parts)),
+          ),
           live("expand", omitted(inventory(9))),
           scope(review(3, 9)),
           live("shrink", omitted(inventory(8))),
@@ -4774,12 +4667,9 @@ if __name__ == "__main__":
         review(3, 7),
         [
           inventoryProof,
-          saveMessage(review(3, 8)),
-          "poll",
-          fromWorker(worker(3, 3)),
-          "poll",
-          fromWorker(report(3, 4)),
-          "poll",
+          ...pollAfter(saveMessage(review(3, 8))),
+          ...pollWorker(3, 3),
+          ...pollAfter(fromWorker(report(3, 4))),
           reveal(7),
           scope(review(3, 7)),
           liveMessage(review(3, 8)),
@@ -4792,14 +4682,10 @@ if __name__ == "__main__":
         [
           inventoryProof,
           ...shards,
-          receipt(review(3, 6)),
-          "poll",
-          receipt(worker(3, 6)),
-          "poll",
-          receipt(review(4, 8)),
-          "poll",
-          receipt("idle"),
-          "poll",
+          ...receiptAndPoll(review(3, 6)),
+          ...receiptAndPoll(worker(3, 6)),
+          ...receiptAndPoll(review(4, 8)),
+          ...receiptAndPoll("idle"),
           reveal(6),
         ],
       );
@@ -4811,14 +4697,11 @@ if __name__ == "__main__":
           save("inventory", persistedCommandOutput),
           save("inventory", persistedCommandOutput),
           ...shards,
-          receipt(review(3, 6)),
-          "poll",
-          receipt(review(4, 8)),
-          "poll",
+          ...receiptAndPoll(review(3, 6)),
+          ...receiptAndPoll(review(4, 8)),
           reveal(6),
           check(review(3, 6)),
-          receipt("idle"),
-          "poll",
+          ...receiptAndPoll("idle"),
           reveal(8),
           check(review(4, 8)),
           reveal(6),
@@ -4832,10 +4715,8 @@ if __name__ == "__main__":
             inventoryProof,
             ...(early ? [reveal(6), check(inventory(6))] : []),
             ...shards,
-            receipt(review(2, 6)),
-            "poll",
-            receipt(review(4, 8)),
-            "poll",
+            ...receiptAndPoll(review(2, 6)),
+            ...receiptAndPoll(review(4, 8)),
             ...(early ? [] : [reveal(6)]),
           ],
         );
@@ -4844,12 +4725,9 @@ if __name__ == "__main__":
         review(9, 10),
         [
           inventoryProof,
-          receipt(review(6, 6)),
-          "poll",
-          fromWorker(worker(4, 4)),
-          "poll",
-          secondWorker(progress("discovery", 5, 5)),
-          "poll",
+          ...receiptAndPoll(review(6, 6)),
+          ...pollWorker(4, 4),
+          ...pollAfter(secondWorker(progress("discovery", 5, 5))),
           reveal(10),
         ],
         6,
@@ -4860,8 +4738,7 @@ if __name__ == "__main__":
           expected: review(8, 8),
           steps: [
             fromWorker(worker(8, 8)),
-            saveMessage(review(8, 8)),
-            "poll",
+            ...pollAfter(saveMessage(review(8, 8))),
             liveMessage(review(8, 8)),
           ],
         });
@@ -4880,10 +4757,8 @@ if __name__ == "__main__":
           expected,
           [
             inventoryProof,
-            receipt(review(count, 9)),
-            "poll",
-            fromWorker(worker(8, 8)),
-            "poll",
+            ...receiptAndPoll(review(count, 9)),
+            ...pollWorker(8, 8),
             reveal(9),
           ],
         );
@@ -4897,10 +4772,10 @@ if __name__ == "__main__":
           expected,
           [
             inventoryProof,
-            receipt(review(count, 9)),
-            "poll",
-            parent(nativeMessage(newer.join("")), responseMessage(newer)),
-            "poll",
+            ...receiptAndPoll(review(count, 9)),
+            ...pollAfter(
+              parent(nativeMessage(newer.join("")), responseMessage(newer)),
+            ),
             reveal(9),
             liveMessage(newer.join("")),
           ],
@@ -4927,8 +4802,7 @@ if __name__ == "__main__":
         const updates = await runProgressScenario({
           expected: final,
           steps: [
-            save("batch", persistedCommandOutput),
-            "poll",
+            ...saveAndPoll("batch", persistedCommandOutput),
             live("batch", omitted(progress)),
           ],
         });
@@ -4943,8 +4817,7 @@ if __name__ == "__main__":
             expected: count,
             steps: [
               save("batch", truncated ? persistedCommandOutput : text),
-              receipt(count),
-              "poll",
+              ...receiptAndPoll(count),
               live("batch", text),
             ],
           });
@@ -4959,10 +4832,8 @@ if __name__ == "__main__":
           steps: [
             save(["phase", "first"], count),
             check(count),
-            fromWorker(phase),
-            "poll",
-            save(["phase", "latest"], phase),
-            "poll",
+            ...pollAfter(fromWorker(phase)),
+            ...saveAndPoll(["phase", "latest"], phase),
             live("phase first", count),
           ],
         });
@@ -4975,8 +4846,7 @@ if __name__ == "__main__":
         const updates = await runProgressScenario({
           expected: final,
           steps: [
-            workerRows(legacyMessage(text)),
-            "poll",
+            ...pollAfter(workerRows(legacyMessage(text))),
             liveMessage(final),
             workerRows(responseMessage(text)),
           ],
@@ -5036,11 +4906,9 @@ if __name__ == "__main__":
           projected(inventory(9)),
           projected(inventory(6)),
           projected(progress("threat_model", 0, 6)),
-          live(redacted, inventory(10)),
-          "poll",
+          ...liveAndPoll(redacted, inventory(10)),
           live(original, inventory(9)),
-          projected(report(6, 6)),
-          "poll",
+          ...pollAfter(projected(report(6, 6))),
           live(redacted, inventory(6)),
           live(original, progress("threat_model", 0, 6)),
           live(original, report(6, 6)),
@@ -5065,8 +4933,7 @@ if __name__ == "__main__":
             steps: [
               saved,
               ...intervening,
-              save("review", review(1, countTotal)),
-              "poll",
+              ...saveAndPoll("review", review(1, countTotal)),
               stream,
               live("review", review(1, countTotal)),
             ],
@@ -5085,8 +4952,7 @@ if __name__ == "__main__":
         "retains a newer inventory across review when its snapshot is still pending",
         review(1, 8),
         [
-          fromWorker(worker(1, 8)),
-          "poll",
+          ...pollWorker(1, 8),
           saved,
           save("newer", inventory(8)),
           save("review", review(1, 6)),
@@ -5101,8 +4967,7 @@ if __name__ == "__main__":
         review(3, 8),
         [
           save(command, progress("discovery", 3, 8)),
-          projected(review(3, 8)),
-          "poll",
+          ...pollAfter(projected(review(3, 8))),
           live(redacted, progress("discovery", 3, 8)),
           live(original, review(3, 8)),
         ],
@@ -5137,8 +5002,7 @@ if __name__ == "__main__":
           live("first displayed", first),
           live("inventory", inventory(5)),
           live("latest", first),
-          fromWorker(worker(1, 5)),
-          "poll",
+          ...pollWorker(1, 5),
           ...saved,
           check(review(1, 5)),
           ...anchor,
@@ -5164,8 +5028,7 @@ if __name__ == "__main__":
         [
           save("initial", inventory(8)),
           save("corrected", inventory(5)),
-          save("review", review(3, 5)),
-          live("review", review(3, 5)),
+          ...saveThenLive("review", review(3, 5)),
         ],
         null,
       );
@@ -5175,8 +5038,7 @@ if __name__ == "__main__":
         "accepts a receipt in the scope revealed by a truncated inventory",
         report(10, 10),
         [
-          save("inventory", persistedCommandOutput),
-          "poll",
+          ...saveAndPoll("inventory", persistedCommandOutput),
           live("inventory displayed", full),
           receipt(report(10, 10)),
         ],
@@ -5189,8 +5051,7 @@ if __name__ == "__main__":
           save("inventory", persistedCommandOutput),
           live("inventory displayed", full),
           save("early", progress("discovery", 1, 8)),
-          save("review", review(6, 10)),
-          live("review", review(6, 10)),
+          ...saveThenLive("review", review(6, 10)),
           check(review(6, 10)),
           ...anchor,
         ],
@@ -5203,8 +5064,7 @@ if __name__ == "__main__":
         [
           live("inventory displayed", inventory(6)),
           save("inventory", inventory(6)),
-          save("phase", earlier),
-          live("phase", earlier),
+          ...saveThenLive("phase", earlier),
           live("latest displayed", omitted(latest)),
           check(latest),
           save("latest", persistedCommandOutput),
@@ -5227,8 +5087,7 @@ if __name__ == "__main__":
       ] as const;
       const receive = [
         save("review", report(1, 8)),
-        live("old displayed", old),
-        "poll",
+        ...liveAndPoll("old displayed", old),
         live("current displayed", full),
         live("review", report(1, 8)),
       ] as const;
@@ -5274,8 +5133,7 @@ if __name__ == "__main__":
           save("batch", markers),
           scope(inventory(9)),
           live("batch displayed", markers),
-          save("report", report(9, 9)),
-          live("report", report(9, 9)),
+          ...saveThenLive("report", report(9, 9)),
           check(report(9, 9)),
           save("batch", markers),
           save("late expansion", inventory(10)),
@@ -5307,8 +5165,7 @@ if __name__ == "__main__":
           live("latest displayed", last),
           ...saved,
           check(report(3, 8)),
-          save("latest", last),
-          live("latest", last),
+          ...saveThenLive("latest", last),
         ],
       );
       replays(
@@ -5339,8 +5196,7 @@ if __name__ == "__main__":
             save("correction", inventory(total)),
             save("review", receipt),
             save("repeated", inventory(10)),
-            ...anchor,
-            "poll",
+            ...polledAnchor,
             save("final-inventory", inventory(5)),
             scope(state),
             fromWorker(worker(6, 12)),
@@ -5359,8 +5215,7 @@ if __name__ == "__main__":
           save("correction", inventory(5)),
           save("review", review(3, 8)),
           save("rejected", rejected),
-          ...anchor,
-          "poll",
+          ...polledAnchor,
           live("rejected displayed", rejected),
           scope(inventory(5)),
           fromWorker(worker(6, 8)),
@@ -5372,14 +5227,12 @@ if __name__ == "__main__":
         "keeps a zero-count reporting phase after excluding an oversized review",
         report(2, 3),
         [
-          live("initial", inventory(8)),
-          save("initial", inventory(8)),
+          ...liveThenSave("initial", inventory(8)),
           live("review", review(6, 8)),
           live("report", report(0, 3)),
           save("correction", inventory(3)),
           save("review", review(6, 8)),
-          save("report", report(0, 3)),
-          "poll",
+          ...saveAndPoll("report", report(0, 3)),
           ...anchor,
           scope(inventory(3)),
           fromWorker(worker(6, 8)),
@@ -5397,13 +5250,9 @@ if __name__ == "__main__":
           [
             live("review displayed", first),
             save("initial", inventory(total)),
-            save("review", first),
-            "poll",
-            live("growth", inventory(10)),
-            save("growth", inventory(10)),
-            "poll",
-            live("valid", later),
-            save("valid", later),
+            ...saveAndPoll("review", first),
+            ...pollAfter(...liveThenSave("growth", inventory(10))),
+            ...liveThenSave("valid", later),
           ],
         );
       }
@@ -5425,8 +5274,7 @@ if __name__ == "__main__":
         "replaces worker fallback with saved review despite a later oversized live receipt",
         review(3, 5),
         [
-          fromWorker(worker(5, 8)),
-          "poll",
+          ...pollWorker(5, 8),
           live("late-inventory", inventory(5)),
           save("initial", inventory(5)),
           live("late-parent", report(6, 8)),
@@ -5444,8 +5292,7 @@ if __name__ == "__main__":
         report(2, 8),
         [
           live("first", review(1, 8)),
-          save("early", "one"),
-          live("early", "one"),
+          ...saveThenLive("early", "one"),
           save("inventory", inventory(9)),
           save("oversized", review(3, 9)),
           live("last", report(2, 8)),
@@ -5462,10 +5309,8 @@ if __name__ == "__main__":
             "inventory displayed",
             omitted([inventory(9), review(3, 9), inventory(5)]),
           ),
-          save("inventory", persistedCommandOutput),
-          "poll",
-          ...anchor,
-          "poll",
+          ...saveAndPoll("inventory", persistedCommandOutput),
+          ...polledAnchor,
           save("report", report(4, 9)),
         ],
       );
@@ -5477,8 +5322,7 @@ if __name__ == "__main__":
           live("review", omitted(review(1, 10))),
           save("inventory", persistedCommandOutput),
           save("review", persistedCommandOutput),
-          ...anchor,
-          "poll",
+          ...polledAnchor,
           save("report", report(3, 10)),
         ],
       );
@@ -5503,16 +5347,12 @@ if __name__ == "__main__":
           `accounts for a bounded inventory after a saved review (${suffix ? "changed" : "exact"})`,
           progress(suffix === "" ? "preflight" : "validation", 7, 8),
           [
-            fromWorker(worker(7, 8)),
-            "poll",
+            ...pollWorker(7, 8),
             save("review", review(2, 5)),
             save("late", inventory(5)),
-            save("final", inventory(8)),
-            "poll",
-            live("review" + suffix, review(2, 5)),
-            "poll",
-            live("late" + suffix, inventory(5)),
-            "poll",
+            ...saveAndPoll("final", inventory(8)),
+            ...liveAndPoll("review" + suffix, review(2, 5)),
+            ...liveAndPoll("late" + suffix, inventory(5)),
             live("final" + suffix, inventory(8)),
             ...anchor,
           ],
@@ -5526,11 +5366,9 @@ if __name__ == "__main__":
           [
             save("old", inventory(8)),
             save("anchor", inventory(8)),
-            save("current", markers),
-            "poll",
+            ...saveAndPoll("current", markers),
             live("old displayed", inventory(8)),
-            live("anchor", inventory(8)),
-            "poll",
+            ...liveAndPoll("anchor", inventory(8)),
             live("current", markers),
           ],
         );
@@ -5540,8 +5378,7 @@ if __name__ == "__main__":
         review(9, 10),
         [
           liveMessage(inventory(10)),
-          ...anchor,
-          "poll",
+          ...polledAnchor,
           save("review", review(9, 10)),
         ],
       );
@@ -5560,11 +5397,8 @@ if __name__ == "__main__":
           state,
           [
             live("inventory displayed", omitted(markers)),
-            save("inventory", persistedCommandOutput),
-            "poll",
-            save("review", review(3, total)),
-            live("review", review(3, total)),
-            "poll",
+            ...saveAndPoll("inventory", persistedCommandOutput),
+            ...pollAfter(...saveThenLive("review", review(3, total))),
             save("report", report(4, 9)),
           ],
         );
@@ -5575,9 +5409,7 @@ if __name__ == "__main__":
         [
           liveMessage(omitted(early)),
           liveMessage(omitted(inventory(9))),
-          save("anchor", review(3, 8)),
-          live("anchor", review(3, 8)),
-          "poll",
+          ...pollAfter(...saveThenLive("anchor", review(3, 8))),
           save("report", report(4, 9)),
         ],
       );
@@ -5588,18 +5420,14 @@ if __name__ == "__main__":
           `judges a ${total}-file review against a restored inventory even if its callback was lost`,
           total === 8 ? first : report(8, 10),
           [
-            save("initial", inventory(8)),
-            live("initial", inventory(8)),
-            save("expanded", inventory(10)),
-            live("expanded", inventory(10)),
+            ...saveThenLive("initial", inventory(8)),
+            ...saveThenLive("expanded", inventory(10)),
             save("restored", inventory(8)),
-            save("review", first),
-            "poll",
+            ...saveAndPoll("review", first),
             live("review", first),
             live("final-inventory", inventory(10)),
             live("final-report", report(8, 10)),
-            save("final-inventory", inventory(10)),
-            "poll",
+            ...saveAndPoll("final-inventory", inventory(10)),
             save("final-report", report(8, 10)),
           ],
         );
@@ -5613,8 +5441,7 @@ if __name__ == "__main__":
           live("old displayed", inventory(5)),
           live("final-inventory", inventory(4)),
           live("final-report", report(4, 4)),
-          save("review", progress("discovery", 3, 7)),
-          "poll",
+          ...saveAndPoll("review", progress("discovery", 3, 7)),
           save("final-inventory", inventory(4)),
           save("final-report", report(4, 4)),
           ...anchor,
@@ -5628,8 +5455,7 @@ if __name__ == "__main__":
             save("old", persistedCommandOutput),
             save("note", "done"),
             live("old displayed", omitted(inventory(5))),
-            save("review", progress("discovery", 3, total)),
-            "poll",
+            ...saveAndPoll("review", progress("discovery", 3, total)),
             live("note", "done"),
             live("final-inventory", inventory(4)),
             live("final-report", report(4, 4)),
@@ -5643,12 +5469,9 @@ if __name__ == "__main__":
         "restores the initial scope when earlier review invalidates a provisional expansion",
         review(3, 8),
         [
-          fromWorker(worker(2, 5)),
-          "poll",
-          live("inventory", inventory(9)),
-          "poll",
-          save("review", review(3, 8)),
-          "poll",
+          ...pollWorker(2, 5),
+          ...liveAndPoll("inventory", inventory(9)),
+          ...saveAndPoll("review", review(3, 8)),
           save("inventory", inventory(9)),
         ],
       );
@@ -5662,10 +5485,8 @@ if __name__ == "__main__":
           [
             receipt(inventory(5)),
             liveMessage(inventory(6)),
-            live("review", progress("discovery", 1, 6)),
-            "poll",
-            copy(inventory(6)),
-            "poll",
+            ...liveAndPoll("review", progress("discovery", 1, 6)),
+            ...pollAfter(copy(inventory(6))),
             receipt(report(2, 6)),
           ],
         );
@@ -5675,12 +5496,9 @@ if __name__ == "__main__":
         "keeps native history in its original scope when a later live inventory expands it",
         progress("threat_model", 5, 8),
         [
-          save("oversized", review(9, 10)),
-          live("oversized", review(9, 10)),
-          "poll",
+          ...pollAfter(...saveThenLive("oversized", review(9, 10))),
           fromWorker(worker(5, 5)),
-          live("batch", batch),
-          "poll",
+          ...liveAndPoll("batch", batch),
           live("current", inventory(8)),
           save("batch", batch),
           live("phase", progress("discovery", 3, 8)),
@@ -5692,13 +5510,10 @@ if __name__ == "__main__":
         "closes admission at an omitted review before a later multi-marker command",
         review(3, 5),
         [
-          save("initial", inventory(5)),
-          live("initial", inventory(5)),
-          "poll",
+          ...pollAfter(...saveThenLive("initial", inventory(5))),
           live("review displayed", omitted(review(3, 5))),
           live("later", [inventory(8), report(3, 8)]),
-          save("review", persistedCommandOutput),
-          "poll",
+          ...saveAndPoll("review", persistedCommandOutput),
           save("later", [inventory(8), report(3, 8)]),
         ],
       );
@@ -5706,12 +5521,9 @@ if __name__ == "__main__":
         "excludes an inventory bounded on both sides after a known review",
         worker(6, 8),
         [
-          save("initial", inventory(8)),
-          live("initial", inventory(8)),
-          "poll",
+          ...pollAfter(...saveThenLive("initial", inventory(8))),
           save("first", worker(6, 8)),
-          save("before", "before"),
-          live("before", "before"),
+          ...saveThenLive("before", "before"),
           save("late", inventory(10)),
           live("late displayed", inventory(10)),
           save("last", worker(6, 8)),
@@ -5723,14 +5535,10 @@ if __name__ == "__main__":
         "restores a larger scope for a saved eligible review ahead of a provisional shrink",
         review(3, 8),
         [
-          save("initial", inventory(8)),
-          "poll",
-          fromWorker(worker(2, 5)),
-          "poll",
-          live("inventory", inventory(6)),
-          "poll",
-          save("review", review(3, 8)),
-          "poll",
+          ...saveAndPoll("initial", inventory(8)),
+          ...pollWorker(2, 5),
+          ...liveAndPoll("inventory", inventory(6)),
+          ...saveAndPoll("review", review(3, 8)),
           save("inventory", inventory(6)),
         ],
       );
@@ -5745,9 +5553,7 @@ if __name__ == "__main__":
           live("newer displayed", inventory(9)),
           save("older", persistedCommandOutput),
           save("newer", inventory(9)),
-          save("anchor", review(2, 9)),
-          live("anchor", review(2, 9)),
-          "poll",
+          ...pollAfter(...saveThenLive("anchor", review(2, 9))),
           save("report", report(3, 9)),
         ],
       );
@@ -5757,11 +5563,9 @@ if __name__ == "__main__":
         [
           save("initial", inventory(8)),
           live("initial displayed", inventory(8)),
-          fromWorker(worker(4, 7)),
-          "poll",
+          ...pollWorker(4, 7),
           save("scope", inventory(5)),
-          save("review", review(1, 5)),
-          "poll",
+          ...saveAndPoll("review", review(1, 5)),
           save("anchor", inventory(9)),
           live("review", review(1, 5)),
           live("anchor", inventory(9)),
@@ -5774,8 +5578,7 @@ if __name__ == "__main__":
           save("initial", persistedCommandOutput),
           save("current", inventory(5)),
           save("anchor", review(1, 5)),
-          live("initial displayed", omitted(inventory(8))),
-          "poll",
+          ...liveAndPoll("initial displayed", omitted(inventory(8))),
           live("current", inventory(5)),
           live("anchor", review(1, 5)),
         ],
@@ -5785,10 +5588,8 @@ if __name__ == "__main__":
         review(2, 5),
         [
           live("initial displayed", omitted(inventory(9))),
-          save("initial", persistedCommandOutput),
-          "poll",
-          save("current", [inventory(5), review(2, 5)]),
-          "poll",
+          ...saveAndPoll("initial", persistedCommandOutput),
+          ...saveAndPoll("current", [inventory(5), review(2, 5)]),
           live("current displayed", [inventory(5), review(2, 5)]),
           ...anchor,
         ],
@@ -5799,13 +5600,10 @@ if __name__ == "__main__":
         [
           fromWorker(worker(2, 5)),
           live("initial displayed", omitted(inventory(5))),
-          save("initial", persistedCommandOutput),
-          "poll",
+          ...saveAndPoll("initial", persistedCommandOutput),
           live("expansion displayed", [inventory(8), review(2, 8)]),
           save("expansion", [inventory(8), review(2, 8)]),
-          save("anchor", report(5, 8)),
-          live("anchor", report(5, 8)),
-          "poll",
+          ...pollAfter(...saveThenLive("anchor", report(5, 8))),
           save("report", report(6, 8)),
         ],
       );
@@ -5813,17 +5611,14 @@ if __name__ == "__main__":
         "recovers a separate truncated report after scope correction",
         report(2, 3),
         [
-          save("initial", inventory(5)),
-          "poll",
+          ...saveAndPoll("initial", inventory(5)),
           fromWorker(worker(4, 5)),
           save("scope", inventory(3)),
           save("review", review(1, 3)),
-          live("initial displayed", inventory(5)),
-          "poll",
+          ...liveAndPoll("initial displayed", inventory(5)),
           save("report", persistedCommandOutput),
           save("anchor", "done"),
-          live("scope displayed", inventory(3)),
-          "poll",
+          ...liveAndPoll("scope displayed", inventory(3)),
           live("review displayed", review(1, 3)),
           live("report displayed", omitted(report(2, 3))),
           live("anchor", "done"),
@@ -5833,11 +5628,8 @@ if __name__ == "__main__":
         "keeps inventory admission closed after review even with late proof",
         review(1, 5),
         [
-          save("initial", inventory(5)),
-          live("initial", inventory(5)),
-          save("review", review(1, 5)),
-          live("review", review(1, 5)),
-          "poll",
+          ...saveThenLive("initial", inventory(5)),
+          ...pollAfter(...saveThenLive("review", review(1, 5))),
           live("late displayed", inventory(9)),
           save("late", inventory(9)),
           ...anchor,
@@ -5847,16 +5639,13 @@ if __name__ == "__main__":
         "keeps later exact progress over an omitted rejected phase",
         review(2, 3),
         [
-          save("initial", inventory(5)),
-          "poll",
-          fromWorker(worker(4, 5)),
-          "poll",
+          ...saveAndPoll("initial", inventory(5)),
+          ...pollWorker(4, 5),
           save("scope", inventory(3)),
           live("scope displayed", inventory(3)),
           live("old-report displayed", omitted(report(2, 3))),
           save("old-report", persistedCommandOutput),
-          save("anchor", review(2, 3)),
-          live("anchor", review(2, 3)),
+          ...saveThenLive("anchor", review(2, 3)),
         ],
       );
       recovers(
@@ -5865,8 +5654,7 @@ if __name__ == "__main__":
         [
           live("inventory displayed", omitted(inventory(10))),
           save("inventory", persistedCommandOutput),
-          ...anchor,
-          "poll",
+          ...polledAnchor,
           save("review", review(9, 10)),
         ],
       );
@@ -5878,8 +5666,7 @@ if __name__ == "__main__":
           save("older", inventory(3)),
           live("newer displayed", inventory(9)),
           save("newer", inventory(9)),
-          save("review", review(1, 3)),
-          live("review", review(1, 3)),
+          ...saveThenLive("review", review(1, 3)),
           check(review(1, 9)),
           save("followup", review(2, 9)),
           check(review(2, 9)),
@@ -5893,10 +5680,8 @@ if __name__ == "__main__":
         "accepts a lower phase with a higher count after exact scope growth",
         review(7, 10),
         [
-          live("first", first),
-          save("first", first),
-          live("next", next),
-          "poll",
+          ...liveThenSave("first", first),
+          ...liveAndPoll("next", next),
           save("next", next),
           check(report(5, 10)),
           ...anchor,
@@ -5911,8 +5696,7 @@ if __name__ == "__main__":
         [
           liveMessage(inventory(8)),
           saveResponse(inventory(8)),
-          saveMessage(inventory(8)),
-          "poll",
+          ...pollAfter(saveMessage(inventory(8))),
           saveResponse(inventory(10)),
           saveResponse(report(3, 10)),
           check(report(3, 10)),
@@ -5965,20 +5749,15 @@ if __name__ == "__main__":
         "consumes each source prefix once when a multi-marker message matches",
         report(2, 8),
         [
-          save("initial", inventory(5)),
-          live("initial", inventory(5)),
-          "poll",
+          ...pollAfter(...saveThenLive("initial", inventory(5))),
           liveMessage(message),
-          saveMessage(message),
-          "poll",
+          ...pollAfter(saveMessage(message)),
           ...anchor,
         ],
       );
       const raw = [progress("threat_model", 0, 5), review(3, 8)];
       replays("uses the preceding scope for a bounded review", review(2, 6), [
-        save("initial", inventory(8)),
-        live("initial", inventory(8)),
-        "poll",
+        ...pollAfter(...saveThenLive("initial", inventory(8))),
         live("original displayed", raw),
         save("preceding", inventory(5)),
         save("original", raw),
@@ -5991,10 +5770,8 @@ if __name__ == "__main__":
         report(4, 8),
         [
           live("displayed", review(3, 8)),
-          receipt(report(4, 8)),
-          "poll",
-          ...anchor,
-          "poll",
+          ...receiptAndPoll(report(4, 8)),
+          ...polledAnchor,
           save("late inventory", inventory(5)),
           save("late review", review(1, 5)),
         ],
@@ -6004,8 +5781,7 @@ if __name__ == "__main__":
         review(3, 10),
         [
           live("older displayed", inventory(8)),
-          save("older", inventory(8)),
-          "poll",
+          ...saveAndPoll("older", inventory(8)),
           live("current", inventory(10)),
           live("review displayed", review(3, 10)),
           save("current", inventory(10)),
@@ -6021,8 +5797,7 @@ if __name__ == "__main__":
           live("review displayed", report(3, 8)),
           save("smaller", inventory(5)),
           save("zero", progress("threat_model", 0, 5)),
-          save("current", inventory(8)),
-          "poll",
+          ...saveAndPoll("current", inventory(8)),
           save("review", report(3, 8)),
           ...anchor,
         ],
@@ -6057,8 +5832,7 @@ if __name__ == "__main__":
           expected,
           [
             save("old-first", first),
-            save("old-last", second),
-            "poll",
+            ...saveAndPoll("old-last", second),
             live("current", first),
             fromWorker(worker(5, 9)),
           ],
@@ -6077,10 +5851,8 @@ if __name__ == "__main__":
             save("current", inventory(5)),
             repeated,
             "poll",
-            live("first displayed", inventory(8)),
-            "poll",
-            live("middle displayed", inventory(9)),
-            "poll",
+            ...liveAndPoll("first displayed", inventory(8)),
+            ...liveAndPoll("middle displayed", inventory(9)),
             live("current", inventory(5)),
             fromWorker(worker(6, 9)),
           ],
@@ -6091,13 +5863,11 @@ if __name__ == "__main__":
         review(1, 8),
         [
           save("first", inventory(9)),
-          live("first displayed", inventory(9)),
-          "poll",
+          ...liveAndPoll("first displayed", inventory(9)),
           fromWorker(worker(5, 9)),
           check(progress("discovery", 5, 9)),
           save("current", inventory(8)),
-          save("review", review(1, 8)),
-          "poll",
+          ...saveAndPoll("review", review(1, 8)),
           live("current displayed", inventory(8)),
           live("review displayed", review(1, 8)),
           fromWorker(worker(6, 9)),
@@ -6108,14 +5878,10 @@ if __name__ == "__main__":
         inventory(8),
         [
           live("first displayed", inventory(8)),
-          save("first", inventory(8)),
-          "poll",
-          live("last displayed", inventory(8)),
-          "poll",
-          save("middle", inventory(9)),
-          "poll",
-          save("last", inventory(8)),
-          "poll",
+          ...saveAndPoll("first", inventory(8)),
+          ...liveAndPoll("last displayed", inventory(8)),
+          ...saveAndPoll("middle", inventory(9)),
+          ...saveAndPoll("last", inventory(8)),
           fromWorker(worker(5, 9)),
         ],
       );
@@ -6130,8 +5896,7 @@ if __name__ == "__main__":
           final,
           [
             save("initial", persistedCommandOutput),
-            save("anchor", "done"),
-            "poll",
+            ...saveAndPoll("anchor", "done"),
             live("initial displayed", commandOutput(progressText(initial))),
             live("anchor", "done"),
             save("final", final),
@@ -6143,8 +5908,7 @@ if __name__ == "__main__":
         inventory(8),
         [
           save("initial", inventory(8)),
-          live("initial displayed", inventory(8)),
-          "poll",
+          ...liveAndPoll("initial displayed", inventory(8)),
           save("larger", inventory(9)),
           save("final", inventory(8)),
           fromWorker(worker(5, 9)),
@@ -6176,8 +5940,7 @@ if __name__ == "__main__":
         progress("discovery", 1, 9),
         [
           save("inventory", persistedCommandOutput),
-          receipt(progress("threat_model", 0, 8)),
-          "poll",
+          ...receiptAndPoll(progress("threat_model", 0, 8)),
           live("inventory", commandOutput("no progress marker")),
           live("inventory", commandOutput(progressText(inventory(9)))),
           save("inventory", persistedCommandOutput),
@@ -6239,8 +6002,7 @@ if __name__ == "__main__":
             display(inventory(9)),
             "release-close",
             "poll",
-            save("review", review(5, 9)),
-            live("review", review(5, 9)),
+            ...saveThenLive("review", review(5, 9)),
             fromWorker(worker(6, 9)),
           ],
         });
@@ -6260,8 +6022,7 @@ if __name__ == "__main__":
           displayed,
           display(inventory(9)),
           "release-close",
-          save("review", review(5, 8)),
-          live("review", review(5, 8)),
+          ...saveThenLive("review", review(5, 8)),
           fromWorker(worker(6, 9)),
         ],
       );
@@ -6272,8 +6033,7 @@ if __name__ == "__main__":
           fromWorker(worker(8, 8)),
           save("old", progress("discovery", 8, 8)),
           "pause-close",
-          save("new", review(8, 8)),
-          live("new", review(8, 8)),
+          ...saveThenLive("new", review(8, 8)),
           "release-close",
         ],
       );
@@ -6281,9 +6041,7 @@ if __name__ == "__main__":
 
     describe("the last eligible marker", () => {
       const initial = [
-        save("initial", inventory(8)),
-        live("initial", inventory(8)),
-        "poll",
+        ...pollAfter(...saveThenLive("initial", inventory(8))),
       ] as const;
       const phase = progress("threat_model", 0, 5);
       const markers = [phase, review(3, 8), inventory(4)];
@@ -6304,11 +6062,9 @@ if __name__ == "__main__":
         report(3, 5),
         [
           live("review", report(3, 5)),
-          save("oversized", review(3, 9)),
-          "poll",
+          ...saveAndPoll("oversized", review(3, 9)),
           save("inventory", inventory(5)),
-          save("review", report(3, 5)),
-          "poll",
+          ...saveAndPoll("review", report(3, 5)),
           fromWorker(worker(6, 8)),
         ],
       );
@@ -6319,10 +6075,8 @@ if __name__ == "__main__":
           ...initial,
           save("oversized", progress("discovery", 1, 10)),
           save("smaller", inventory(5)),
-          live("review", review(1, 5)),
-          "poll",
-          save("review", review(1, 5)),
-          "poll",
+          ...liveAndPoll("review", review(1, 5)),
+          ...saveAndPoll("review", review(1, 5)),
           fromWorker(worker(6, 8)),
         ],
       );
@@ -6330,12 +6084,9 @@ if __name__ == "__main__":
         "ignores an oversized live review even after it matches on disk",
         review(3, 5),
         [
-          live("oversized", review(9, 10)),
-          save("oversized", review(9, 10)),
+          ...liveThenSave("oversized", review(9, 10)),
           save("inventory", inventory(5)),
-          live("review", review(3, 5)),
-          save("review", review(3, 5)),
-          "poll",
+          ...pollAfter(...liveThenSave("review", review(3, 5))),
           fromWorker(worker(7, 8)),
         ],
       );
@@ -6366,10 +6117,8 @@ if __name__ == "__main__":
       ] as const) {
         const markers = [inventory(5), last];
         replays(`uses the last eligible marker when ${when}`, expected, [
-          fromWorker(worker(5, workerTotal)),
-          "poll",
-          live("original displayed", markers),
-          "poll",
+          ...pollWorker(5, workerTotal),
+          ...liveAndPoll("original displayed", markers),
           save("original", markers),
           ...anchor,
         ]);
@@ -7141,8 +6890,11 @@ if __name__ == "__main__":
     const warnings: string[] = [];
     await using client = TestClient.withDependencies({
       ...scanRuntimeDependencies(codexHome, scanDir),
-      resolvePluginPython: async () => join(root, "unavailable-python"),
-      prepareScanArtifactRestorer: runtime.prepareScanArtifactRestorer,
+      prepareScanArtifactRestorer: (_, options) =>
+        runtime.prepareScanArtifactRestorer(
+          join(root, "missing-directory"),
+          options,
+        ),
       createCodex: codexFactory(turn, "thread-1"),
     });
     const result = await client.run(repository, {
@@ -7979,7 +7731,6 @@ if __name__ == "__main__":
     const options = {
       environment,
       pluginRoot: PLUGIN_ROOT,
-      python: pythonExecutable()!,
     };
     // Includes a leading flag, a quoted secret, more than an argv segment,
     // NUL and unpaired UTF-16 surrogates alongside a valid pair.
@@ -7997,7 +7748,6 @@ if __name__ == "__main__":
       environment,
       createCodex,
       prepareRuntime: runtimePreparer(codexHome, () => ({ environment })),
-      resolvePluginPython: async () => options.python,
       runWorkbench: async (...args) => {
         const result = await runWorkbench(...args);
         if (args[1][0] === "fail-scan")
@@ -8031,7 +7781,6 @@ if __name__ == "__main__":
     await using client = TestClient.withDependencies({
       environment: { CODEX_SECURITY_STATE_DIR: stateDirectory },
       prepareRuntime: async () => preparedRuntime(codexHome),
-      resolvePluginPython: async () => "/managed/python",
       repositoryRevision: async () => "deadbeef",
       createCodex: (options: CodexOptions) =>
         codexWithStream(async () => {
@@ -8071,7 +7820,6 @@ if __name__ == "__main__":
       await using client = TestClient.withDependencies({
         environment: { CODEX_SECURITY_STATE_DIR: stateDirectory },
         prepareRuntime: async () => fail("Runtime must not start"),
-        resolvePluginPython: async () => "/managed/python",
         createCodex: codexMustNotStart,
       });
 
@@ -8158,7 +7906,6 @@ if __name__ == "__main__":
             CODEX_SECURITY_STATE_DIR: link,
             OPENAI_API_KEY: "secret-key",
           },
-          resolvePluginPython: async () => "/managed/python",
           prepareOutputDir: async () => scanDir,
           repositoryRevision: async () => "deadbeef",
           probeCodexSandbox: async (command) => {
@@ -8280,8 +8027,7 @@ if __name__ == "__main__":
         : PLUGIN_ROOT;
     if (source === "selected plugin")
       await cp(PLUGIN_ROOT, pluginRoot, { recursive: true });
-    const python = pythonExecutable()!;
-    const workbench = { python, pluginRoot, environment };
+    const workbench = { pluginRoot, environment };
     const dependencies = {
       ...scanRuntimeDependencies(codexHome, scanDir),
       environment,
@@ -8293,7 +8039,6 @@ if __name__ == "__main__":
           installedRoot: pluginRoot,
         },
       })),
-      resolvePluginPython: async () => python,
       runWorkbench,
     };
     // Native shell policy can exclude untracked files unseen by the host SDK.
@@ -8599,7 +8344,6 @@ if __name__ == "__main__":
     const codexHome = join(root, "codex-home");
     const scanDir = join(root, "scan %PATH_LITERAL% !PATH_LITERAL!");
     const captured = join(root, "captured-%PATH_LITERAL%.json");
-    const python = `/managed/python${injected}`;
     const policyDirectory = "$(touch marker)";
     const paths = [
       "src, v2.ts",
@@ -8643,7 +8387,7 @@ if __name__ == "__main__":
           shell_environment_policy: {
             inherit: "none",
             include_only: ["*"],
-            set: { PYTHON: "wrong", CODEX_HOME: "wrong" },
+            set: { CODEX_HOME: "wrong" },
           },
         },
       },
@@ -8653,7 +8397,6 @@ if __name__ == "__main__":
         prepareRuntime: runtimePreparer(codexHome, () => ({
           environment: { PATH: process.env["PATH"] ?? "" },
         })),
-        resolvePluginPython: async () => python,
         runWorkbench: async (_options, args, input) => {
           const result = mockWorkbench(args, input);
           if (args[0] === "register-cli-scan")
@@ -8676,7 +8419,6 @@ if __name__ == "__main__":
     const file = env["CODEX_SECURITY_TARGET_PATHS_FILE"]!;
     expect(env).toMatchObject({
       CODEX_HOME: codexHome,
-      PYTHON: python,
       CODEX_SECURITY_REPOSITORY: repository,
       CODEX_SECURITY_SCAN_DIR: scanDir,
     });
@@ -8759,52 +8501,38 @@ if __name__ == "__main__":
     }
   });
 
-  test("uses an existing Python scope generator from a custom plugin", async () => {
+  test("uses the TypeScript scope helper from a custom plugin", async () => {
     const { root, repository, codexHome, scanDir } = await scanDirectories();
-    const pluginRoot = join(root, "legacy plugin");
-    await mkdir(join(pluginRoot, "skills", "security-scan"), {
-      recursive: true,
-    });
-    await mkdir(join(pluginRoot, "scripts"));
+    const pluginRoot = join(root, "selected plugin");
     await writeFile(join(repository, "source [1].ts"), "export {};\n");
-    await writeFile(
-      join(pluginRoot, "skills", "security-scan", "SKILL.md"),
-      "Review the requested source.\n",
-    );
-    await writeFile(
-      join(pluginRoot, "scripts", "generate_rank_input.py"),
-      [
-        "import argparse, json",
-        "from pathlib import Path",
-        "parser = argparse.ArgumentParser()",
-        "parser.add_argument('command', choices=['make-repo-scope-input'])",
-        "for name in ('repo', 'scopes-file', 'out'): parser.add_argument('--' + name, required=True)",
-        "args = parser.parse_args()",
-        "scopes = json.loads(Path(args.scopes_file).read_text())",
-        "Path(args.out).write_text(''.join(json.dumps({'path': scope}) + '\\n' for scope in scopes))",
-      ].join("\n"),
-    );
+    await cp(PLUGIN_ROOT, pluginRoot, { recursive: true });
+    const manifestPath = join(pluginRoot, ".codex-plugin", "plugin.json");
+    const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+    delete manifest.codexSecurity.standardScanHandoff;
+    await writeFile(manifestPath, JSON.stringify(manifest));
     await using client = new TestClient(
       { pluginPath: pluginRoot },
       {
         ...scanRuntimeDependencies(codexHome, scanDir),
         prepareRuntime: runtimePreparer(codexHome, () => ({
+          environment: { PATH: process.env["PATH"] ?? "" },
           plugin: {
             ...preparedRuntime(codexHome).plugin,
             pluginRoot,
             installedRoot: pluginRoot,
           },
         })),
-        resolvePluginPython: async () => pythonExecutable()!,
         createCodex: (options: CodexOptions) =>
           codexWithStream(async (prompt: string) => {
             const command =
               /Scan target paths:.* using (.+)\. Before finalization/u.exec(
                 prompt,
               )?.[1];
-            expect(command).toContain("/scripts/generate_rank_input.py");
-            expect(command).not.toContain("--helper make-repo-scope-input");
-            runPromptCommand(command!, options.env!);
+            expect(command).toContain("--helper make-repo-scope-input");
+            runPromptCommand(command!, {
+              ...options.env!,
+              CODEX_MCP_NODE_PATH: nodeCommand().command,
+            });
             expect(
               JSON.parse(
                 await readFile(
@@ -8812,14 +8540,14 @@ if __name__ == "__main__":
                   "utf8",
                 ),
               ),
-            ).toEqual({ path: "source [1].ts" });
-            throw new Error("legacy scope prepared");
+            ).toMatchObject({ path: "source [1].ts" });
+            throw new Error("custom scope prepared");
           }),
       },
     );
     await expect(
       client.run(repository, { target: ["source [1].ts"] }),
-    ).rejects.toThrow("legacy scope prepared");
+    ).rejects.toThrow("custom scope prepared");
   });
 
   test("resolves distinct Unicode refs to their commits and scopes finalization to the budget", async () => {
@@ -8953,7 +8681,7 @@ if __name__ == "__main__":
         PATH: tools,
       };
       const createCodex = mock(completedCodex(root));
-      const client = TestClient.withDependencies({
+      await using client = TestClient.withDependencies({
         ...scanRuntimeDependencies(codexHome, scanDir),
         environment,
         prepareRuntime: runtimePreparer(codexHome, () => ({
@@ -8961,27 +8689,23 @@ if __name__ == "__main__":
         })),
         createCodex,
       });
-      try {
-        await withProtectedExecutableRoots([repository], async () => {
-          const refused = `trusted PATH: ${executable}`;
-          const timeout = spyOn(AbortSignal, "timeout");
-          try {
-            await expect(
-              runtime.probeCodexSandbox({ command: executable }, environment),
-            ).rejects.toThrow(refused);
-            expect(timeout).not.toHaveBeenCalled();
-          } finally {
-            timeout.mockRestore();
-          }
-          await expect(client.run(repository)).rejects.toThrow(refused);
-        });
-        expect(existsSync(marker)).toBe(false);
-        expect(createCodex).not.toHaveBeenCalled();
-        await runtime.probeCodexSandbox({ command: executable }, environment);
-        expect(existsSync(marker)).toBe(true);
-      } finally {
-        await client.close();
-      }
+      await withProtectedExecutableRoots([repository], async () => {
+        const refused = `trusted PATH: ${executable}`;
+        const timeout = spyOn(AbortSignal, "timeout");
+        try {
+          await expect(
+            runtime.probeCodexSandbox({ command: executable }, environment),
+          ).rejects.toThrow(refused);
+          expect(timeout).not.toHaveBeenCalled();
+        } finally {
+          timeout.mockRestore();
+        }
+        await expect(client.run(repository)).rejects.toThrow(refused);
+      });
+      expect(existsSync(marker)).toBe(false);
+      expect(createCodex).not.toHaveBeenCalled();
+      await runtime.probeCodexSandbox({ command: executable }, environment);
+      expect(existsSync(marker)).toBe(true);
     },
   );
 
@@ -9114,7 +8838,13 @@ if __name__ == "__main__":
       OPENAI_API_KEY: "selected",
       Codex_Api_Key: "secondary",
     };
-    const python = mock(async (_options?: unknown) => "/managed/python");
+    const workbench = mock(
+      async (
+        _options: runtime.WorkbenchCommandOptions,
+        args: readonly string[],
+        input?: string,
+      ) => mockWorkbench(args, input),
+    );
     await using start = captureScanStart(
       f,
       {},
@@ -9127,7 +8857,7 @@ if __name__ == "__main__":
           CODEX_API_KEY: "forwarded",
           codex_api_key: "lower",
         })),
-        resolvePluginPython: python,
+        runWorkbench: workbench,
         resolveCodexCommand: throwing("Unexpected native login"),
       },
     );
@@ -9144,10 +8874,13 @@ if __name__ == "__main__":
         /^(openai|codex)_api_key$/i.test(key),
       ),
     ).toEqual([]);
-    expect(python.mock.lastCall?.[0]).toMatchObject({
-      environment,
-      protectedRoot: await realpath(f.repository),
-    });
+    expect(workbench.mock.calls.length).toBeGreaterThan(0);
+    for (const [{ environment }] of workbench.mock.calls)
+      expect(
+        Object.keys(environment).filter((key) =>
+          /^(openai|codex)_api_key$/i.test(key),
+        ),
+      ).toEqual([]);
     expect(existsSync(join(f.codexHome, "auth.json"))).toBe(false);
   });
 
@@ -9309,7 +9042,6 @@ if __name__ == "__main__":
     const createCodex = mock(throwing("turn continued after close"));
     const client = TestClient.withDependencies({
       prepareRuntime: async () => preparedRuntime(codexHome),
-      resolvePluginPython: async () => "/managed/python",
       prepareOutputDir: async () => scanDir,
       repositoryRevision: async () => {
         started.resolve();
@@ -9403,6 +9135,9 @@ if __name__ == "__main__":
           },
         },
       );
+      const { configuredParentSessionThreadLimit: limit } =
+        await client.preflight(repository, { mode });
+      expect(limit).toBe(mode === "standard" ? 4 : undefined);
       const postScanPrompt = "Summarize the scan.";
       const result = await client.run(repository, { mode, postScanPrompt });
       expect(result.threadId).toBe(thread);
@@ -9475,7 +9210,7 @@ if __name__ == "__main__":
     const { repository, codexHome, scanDir } = await scanDirectories();
     const prepared = preparedRuntime(codexHome);
     const createCodex = mock(throwing("synthetic scan reached"));
-    const client = new TestClient(
+    await using client = new TestClient(
       {
         codexOverrides: {
           model_provider: "synthetic-provider",
@@ -9498,32 +9233,28 @@ if __name__ == "__main__":
         createCodex,
       },
     );
-    try {
-      await expect(
-        client.run(repository, { mode: "standard" }),
-      ).rejects.toThrow("synthetic scan reached");
-      const previous = prepared.providerProfile!;
-      const cleanup = previous.cleanup;
-      const failure = new Error("synthetic raw profile cleanup failure");
-      let cleanups = 0;
-      previous.cleanup = async () => {
-        if (++cleanups === 1) throw failure;
-        await cleanup();
-      };
-      await expect(client.run(repository, { mode: "standard" })).rejects.toBe(
-        failure,
-      );
-      expect(createCodex).toHaveBeenCalledTimes(1);
-      const profiles = (await readdir(codexHome)).filter((name) =>
-        name.endsWith(".config.toml"),
-      );
-      await client.close();
-      expect(existsSync(previous.path)).toBe(false);
-      expect(cleanups).toBe(2);
-      expect(profiles).toEqual([`${previous.name}.config.toml`]);
-    } finally {
-      await client.close();
-    }
+    await expect(client.run(repository, { mode: "standard" })).rejects.toThrow(
+      "synthetic scan reached",
+    );
+    const previous = prepared.providerProfile!;
+    const cleanup = previous.cleanup;
+    const failure = new Error("synthetic raw profile cleanup failure");
+    let cleanups = 0;
+    previous.cleanup = async () => {
+      if (++cleanups === 1) throw failure;
+      await cleanup();
+    };
+    await expect(client.run(repository, { mode: "standard" })).rejects.toBe(
+      failure,
+    );
+    expect(createCodex).toHaveBeenCalledTimes(1);
+    const profiles = (await readdir(codexHome)).filter((name) =>
+      name.endsWith(".config.toml"),
+    );
+    await client.close();
+    expect(existsSync(previous.path)).toBe(false);
+    expect(cleanups).toBe(2);
+    expect(profiles).toEqual([`${previous.name}.config.toml`]);
   });
 
   test.each(["profile", "all"])(

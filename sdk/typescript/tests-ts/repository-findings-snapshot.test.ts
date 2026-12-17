@@ -5,11 +5,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { listRepositoryFindings } from "../src/api.js";
-import { useTestPython } from "./support/python.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { seedAliasFindings } from "./support/workbench-command.js";
-
-const python = useTestPython();
 
 test("a severity edit between workbench calls cannot displace a finding from the SDK result", async () => {
   await using dir = await scopedTemporaryDirectory("history-pages-");
@@ -18,7 +15,7 @@ test("a severity edit between workbench calls cannot displace a finding from the
   const state = join(dir.path, "state");
   await mkdir(repository);
   await mkdir(other);
-  const read = seedAliasFindings(python()!, state, repository, other);
+  const read = seedAliasFindings(state, repository, other);
   using db = new Database(join(state, "workbench.sqlite3"));
   const ids = Array.from({ length: 40 }, (_, i) => `row-${100 + i}`);
   db.transaction(() => {
@@ -79,22 +76,23 @@ test("external workbenches can page without a bundled plugin", async () => {
   const { runWorkbench } = (await import(
     pathToFileURL(runtime).href
   )) as typeof import("../src/runtime.js");
-  const scripts = join(dir.path, "scripts");
+  const scripts = join(dir.path, "mcp");
   await mkdir(scripts);
   await writeFile(
-    join(scripts, "workbench_db.py"),
-    `import json, sys
-assert sys.stdin.read() == ""
-assert sys.argv[1:5] == ["list-global-findings", "--target-id", "target", "--status"]
-offset = int(sys.argv[-1]) if "--offset" in sys.argv else 0
-print(json.dumps({"findings": [{"id": offset}], "nextOffset": 1 if not offset else None}))
+    join(scripts, "helpers.mjs"),
+    `import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+const {args, streamFindingPages} = JSON.parse(readFileSync(0, "utf8"));
+assert.equal(streamFindingPages, undefined);
+assert.deepEqual(args.slice(0,5), ["list-global-findings", "--target-id", "target", "--status", "open"]);
+const offset = args.includes("--offset") ? Number(args.at(-1)) : 0;
+console.log(JSON.stringify({findings: [{id: offset}], nextOffset: offset ? null : 1}));
 `,
   );
   const rows = await listRepositoryFindings(
     (args) =>
       runWorkbench(
         {
-          python: python()!,
           pluginRoot: dir.path,
           environment: { PATH: process.env["PATH"] },
         },

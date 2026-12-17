@@ -38,8 +38,10 @@ tenzai --output json --no-ui-links finding list \
 ## Preview and save
 
 The local reader accepts either JSON array, a complete single-page `items`
-response or one native `tenzai finding get` result with a Test ID. Cloud
-publication is unsupported. Verify every finding belongs to this checkout.
+response or one native `tenzai finding get` result with a Test ID. It rejects
+incomplete pages, application-level summaries, PDF and DOCX reports.
+
+Cloud publication is unsupported. Verify every finding belongs to this checkout.
 One Test can cover multiple repositories. Set `SOURCE_REPOSITORY_URL` to
 an HTTP(S) clone URL matching a configured Git fetch remote.
 
@@ -62,7 +64,8 @@ New native imports use the lowercase form of the finding `id` UUID within the
 source key. The original spelling stays in the evidence. Missing or malformed
 UUIDs are excluded. If a UUID appears more than once, including with different
 letter cases, the reader excludes every occurrence. Display IDs such as
-`FIND-1` remain in the evidence.
+`FIND-1` remain in the evidence. A malformed `ui_link` excludes that finding.
+The link is optional.
 
 Reuse the same application/Test source key for later exports of that Test.
 A repeat import updates matching evidence. Omitted findings remain stored.

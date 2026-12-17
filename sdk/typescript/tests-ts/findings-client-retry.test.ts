@@ -1,7 +1,4 @@
-import { join } from "node:path";
-import { readJson } from "./support/json.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
-import type { FindingsDocument } from "../src/models.js";
+import { legacyFindings } from "./plugin-root.js";
 import { expect, mock, test } from "bun:test";
 import { workflowDestination } from "../src/finding-workflow.js";
 import {
@@ -9,11 +6,7 @@ import {
   type FindingsRequest,
 } from "../src/findings-client.js";
 
-const example = (
-  await readJson<FindingsDocument>(
-    join(PLUGIN_ROOT, "examples/legacy-completed-scan/findings.json"),
-  )
-).findings[0]!;
+const example = (await legacyFindings()).findings[0]!;
 const findings = ["a", "b"].map((findingId) => ({ ...example, findingId }));
 const repositoryId = "repo+1";
 const groups = [["a", "b"]];
@@ -122,6 +115,14 @@ test("publishing permits 20 redirects and refuses the 21st", async () => {
     "Too many findings service redirects",
   );
   expect(loop.request).toHaveBeenCalledTimes(21);
+});
+
+test("an abort before publication prevents dispatch to a custom transport", async () => {
+  const f = service(acknowledgement());
+  const reason = new Error("canceled");
+  f.controller.abort(reason);
+  await expect(f.publish()).rejects.toBe(reason);
+  expect(f.request).not.toHaveBeenCalled();
 });
 
 test("an abort during redirect cleanup prevents forwarding the request", async () => {
@@ -266,13 +267,20 @@ test("absolute Retry-After uses the service clock on each response", async () =>
   expect(f.delays()).toEqual([12_000, 7_000]);
 });
 
-test("invalid or shorter Retry-After values preserve the jittered backoff", async () => {
-  const busy = (value: string) =>
-    new Response(null, { status: 429, headers: { "Retry-After": value } });
-  const f = service(busy("later"), busy("0.5"), Response.json(neighborhood));
-  expect(await f.lookup()).toEqual(neighborhood);
-  expect(f.delays()).toEqual([1250, 2500]);
-});
+test.each([
+  ["later", "0.5"],
+  ["1e6", "0x100"],
+  ["12.5", "+60"],
+])(
+  "invalid Retry-After values %s and %s preserve the jittered backoff",
+  async (first, second) => {
+    const busy = (value: string) =>
+      new Response(null, { status: 429, headers: { "Retry-After": value } });
+    const f = service(busy(first), busy(second), Response.json(neighborhood));
+    expect(await f.lookup()).toEqual(neighborhood);
+    expect(f.delays()).toEqual([1250, 2500]);
+  },
+);
 
 test.each([
   [401, 1],
