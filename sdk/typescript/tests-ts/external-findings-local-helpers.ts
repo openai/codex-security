@@ -69,7 +69,8 @@ export async function localFindingsFixture(options: Checkout = {}) {
   };
 }
 
-type ImportOverrides = {
+type Overrides = {
+  signal?: AbortSignal;
   repository?: string;
   sourceRepositoryUrl?: string;
   sourceRepositories?: readonly ExternalSourceRepository[];
@@ -93,20 +94,20 @@ export async function localReportFixture(
     file,
     sourceKey: source.sourceKey,
     writeJson: (report: unknown) => writeFile(file, JSON.stringify(report)),
-    prepare: ({ sourceRepositories, ...overrides }: ImportOverrides = {}) =>
+    prepare: ({ sourceRepositories, signal, ...rest }: Overrides = {}) =>
       prepareLocalExternalImport(
         file,
-        { ...options, ...overrides },
-        { ...dependencies, sourceRepositories },
+        { ...options, ...rest },
+        { ...dependencies, sourceRepositories, signal },
       ),
     prepareNormalized: (
       input: ExternalFindings,
-      { sourceRepositories, ...overrides }: ImportOverrides = {},
+      { sourceRepositories, signal, ...rest }: Overrides = {},
     ) =>
       prepareNormalizedLocalImport(
         input,
-        { ...normalizedOptions, ...overrides },
-        { ...dependencies, sourceRepositories },
+        { ...normalizedOptions, ...rest },
+        { ...dependencies, sourceRepositories, signal },
       ),
     read: () => listLocalExternalFindings(options, dependencies),
   };

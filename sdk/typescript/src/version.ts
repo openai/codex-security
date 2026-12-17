@@ -82,7 +82,8 @@ function resolveUpdate(
   }
   if (path.includes("/.install/node_modules/")) {
     return {
-      command: "download and extract the latest Codex Security release",
+      command:
+        "download and extract the latest Codex Security CLI archive (npm-vX.Y.Z)",
     } as const;
   }
 

@@ -16,7 +16,7 @@ import { expandHome, windowsRelativePath } from "./resolve-security-md";
 
 const { discoveryCandidate, rawDiscoveryCandidate, rawDiscoveryLocation } =
   artifactSchemaDocuments["definitions/discovery-candidate"].$defs;
-const roles: readonly string[] = rawDiscoveryLocation.shape.role.options;
+const roles = rawDiscoveryLocation.shape.role.options;
 const fields = new Set(Object.keys(discoveryCandidate.shape));
 const locationFields = new Set(Object.keys(rawDiscoveryLocation.shape));
 const jsonFields = [...fields, ...locationFields].sort();
@@ -179,16 +179,11 @@ function readScope(
   return scope;
 }
 
-function textField(
-  row: Row,
-  field: string,
-  required = true,
-): string | undefined {
+function textField(row: Row, field: string) {
   const value = row[field];
-  if ((value === undefined || value === null) && !required) return undefined;
-  if (typeof value !== "string" || value.trim() === "")
-    throw new Error(`${field}: expected a non-empty string`);
-  return value.trim();
+  const text = typeof value === "string" ? value.trim() : "";
+  if (!text) throw new Error(`${field}: expected a non-empty string`);
+  return text;
 }
 
 function cweIds(row: Row): string[] {
@@ -266,20 +261,22 @@ function normalizeLocations(
     if (end < start)
       throw new Error("end_line: must be greater than or equal to start_line");
     const key = pathKey(source);
-    if (selectedLineCount === undefined && !lineCounts.has(key)) {
-      lineCounts.set(key, sourceLineCount(readFile(source)));
+    let count = selectedLineCount ?? lineCounts.get(key);
+    if (count === undefined) {
+      count = sourceLineCount(readFile(source));
+      lineCounts.set(key, count);
     }
-    const count = selectedLineCount ?? lineCounts.get(key)!;
     // Empty files have a single file-level anchor at line 1.
     if (end > Math.max(1, count))
       throw new Error(`line range ${start}-${end} exceeds ${name}:${count}`);
-    if (typeof item.role !== "string" || !roles.includes(item.role))
+    const role = roles.find((role) => role === item.role);
+    if (role === undefined)
       throw new Error(`role: unsupported value ${String(item.role)}`);
     const location = {
       path: name,
       start_line: start,
       end_line: end,
-      role: item.role as Location["role"],
+      role,
     };
     normalized.set(stableJson(location), location);
   }
@@ -301,12 +298,11 @@ function normalizeCandidate(row: Row, context: SourceContext): Candidate {
   const result: Candidate = {
     cwe_ids: cweIds(row),
     locations,
-    summary: textField(row, "summary")!,
-    evidence: textField(row, "evidence")!,
+    summary: textField(row, "summary"),
+    evidence: textField(row, "evidence"),
   };
   for (const field of ["context", "instance"] as const) {
-    const value = textField(row, field, false);
-    if (value !== undefined) result[field] = value;
+    if (row[field] != null) result[field] = textField(row, field);
   }
   return result;
 }
