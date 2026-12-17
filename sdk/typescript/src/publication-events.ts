@@ -237,7 +237,7 @@ function isCanonicalUuid(value: string): boolean {
   );
 }
 
-function linearIssueReferenceFromUrl(value: string) {
+export function linearIssueReferenceFromUrl(value: string) {
   if (!/^https?:\/\//iu.test(value)) return undefined;
   const url = URL.parse(value);
   if (!url || url.username || url.password) return undefined;

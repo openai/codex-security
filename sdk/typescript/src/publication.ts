@@ -255,21 +255,21 @@ function renderFindingDescription(
     `**Fingerprint:** ${finding.fingerprints.primary}`,
     `**Severity:** ${finding.severity.level.toUpperCase()}`,
     `**Confidence:** ${finding.confidence.level.toUpperCase()}`,
-    ...(finding.taxonomy.cwe.length === 0
-      ? []
-      : [`**CWE:** ${finding.taxonomy.cwe.join(", ")}`]),
+    ...field("CWE", finding.taxonomy.cwe),
     "",
     "## Scanned code",
     "",
     `**Repository:** ${scan.target.displayName}`,
-    ...(scan.target.remote === undefined
-      ? []
-      : [`**Remote:** ${scan.target.remote}`]),
-    ...renderTargetIdentity(scan.target),
+    ...field("Remote", scan.target.remote),
+    ...field(
+      scan.target.kind === "git_revision" ? "Revision" : "Base revision",
+      scan.target.revision,
+    ),
+    ...field("Diff base revision", scan.target.baseRevision),
+    ...field("Diff head revision", scan.target.headRevision),
+    ...field("Snapshot digest", scan.target.snapshotDigest),
     `**Scanned scope:** ${scan.scope.includePaths.join(", ") || "entire repository"}`,
-    ...(scan.scope.excludePaths.length === 0
-      ? []
-      : [`**Excluded scope:** ${scan.scope.excludePaths.join(", ")}`]),
+    ...field("Excluded scope", scan.scope.excludePaths),
     `**Scan mode:** ${scanMode(contract.mode)}`,
     `**Started:** ${scan.startedAt}`,
     `**Completed:** ${scan.completedAt}`,
@@ -284,22 +284,11 @@ function renderFindingDescription(
   return `${lines.join("\n")}\n`;
 }
 
-function renderTargetIdentity(target: ScanTargetRecord): string[] {
-  const lines: string[] = [];
-  if (target.revision !== undefined) {
-    const label = target.kind === "git_revision" ? "Revision" : "Base revision";
-    lines.push(`**${label}:** ${target.revision}`);
-  }
-  if (target.baseRevision !== undefined) {
-    lines.push(`**Diff base revision:** ${target.baseRevision}`);
-  }
-  if (target.headRevision !== undefined) {
-    lines.push(`**Diff head revision:** ${target.headRevision}`);
-  }
-  if (target.snapshotDigest !== undefined) {
-    lines.push(`**Snapshot digest:** ${target.snapshotDigest}`);
-  }
-  return lines;
+function field(label: string, value: string | readonly string[] | undefined) {
+  if (value === undefined || (typeof value !== "string" && !value.length))
+    return [];
+  const text = typeof value === "string" ? value : value.join(", ");
+  return [`**${label}:** ${text}`];
 }
 
 function scanMode(mode: LoadedContract["mode"]): string {
@@ -312,16 +301,26 @@ function renderLocation(
   target: ScanTargetRecord,
   location: FindingLocation,
 ): string {
-  const role =
-    location.role === undefined ? "Location" : humanizeRole(location.role);
-  const label = `${location.path}:${location.startLine}${
-    location.endLine === undefined || location.endLine === location.startLine
-      ? ""
-      : `-${location.endLine}`
-  }`;
-  const sourceUrl = immutableSourceUrl(target, location);
-  const formattedLabel = inlineCode(label);
-  return `- **${role}:** ${sourceUrl === undefined ? formattedLabel : `[${formattedLabel}](${sourceUrl})`}`;
+  const label = `${location.path}:${lineRange(location)}`;
+  return locationBullet(
+    location.role,
+    label,
+    immutableSourceUrl(target, location),
+  );
+}
+
+function lineRange({ startLine, endLine }: FindingLocation, prefix = "") {
+  const start = `${prefix}${startLine}`;
+  return endLine === undefined || endLine === startLine
+    ? start
+    : `${start}-${prefix}${endLine}`;
+}
+
+function locationBullet(role: string | undefined, label: string, url?: string) {
+  const words = (role ?? "Location").replaceAll("_", " ");
+  const title = words.slice(0, 1).toUpperCase() + words.slice(1);
+  const text = inlineCode(label);
+  return `- **${title}:** ${url === undefined ? text : `[${text}](${url})`}`;
 }
 
 function renderCodeEvidence(
@@ -330,20 +329,15 @@ function renderCodeEvidence(
   index: number,
 ): string[] {
   const lines = [`### ${evidence.label ?? `Code evidence ${index + 1}`}`, ""];
-  if (typeof evidence["location"] === "string") {
+  const { path, startLine, role } = evidence;
+  const location = evidence["location"];
+  if (typeof location === "string")
+    lines.push(locationBullet(role, location), "");
+  else if (path !== undefined) {
     lines.push(
-      `- **${evidence.role === undefined ? "Location" : humanizeRole(evidence.role)}:** ${inlineCode(evidence["location"])}`,
-      "",
-    );
-  } else if (evidence.path !== undefined) {
-    lines.push(
-      evidence.startLine === undefined
-        ? `- **${evidence.role === undefined ? "Location" : humanizeRole(evidence.role)}:** ${inlineCode(evidence.path)}`
-        : renderLocation(target, {
-            ...evidence,
-            path: evidence.path,
-            startLine: evidence.startLine,
-          }),
+      startLine === undefined
+        ? locationBullet(role, path)
+        : renderLocation(target, { ...evidence, path, startLine }),
       "",
     );
   }
@@ -454,27 +448,21 @@ function publicationEvidenceEntry(
   return entry;
 }
 
-function humanizeRole(role: string): string {
-  const words = role.replaceAll("_", " ");
-  return `${words.slice(0, 1).toUpperCase()}${words.slice(1)}`;
+function codeFence(text: string, minimum: number) {
+  let length = minimum;
+  for (const [run] of text.matchAll(/`+/g))
+    length = Math.max(length, run.length + 1);
+  return "`".repeat(length);
 }
 
 function inlineCode(label: string): string {
-  let fenceLength = 1;
-  for (const match of label.matchAll(/`+/g)) {
-    fenceLength = Math.max(fenceLength, match[0].length + 1);
-  }
-  const fence = "`".repeat(fenceLength);
+  const fence = codeFence(label, 1);
   const padding = label.startsWith("`") || label.endsWith("`") ? " " : "";
   return `${fence}${padding}${label}${padding}${fence}`;
 }
 
 function fencedCode(code: string, language?: string): string {
-  let fenceLength = 3;
-  for (const match of code.matchAll(/`+/g)) {
-    fenceLength = Math.max(fenceLength, match[0].length + 1);
-  }
-  const fence = "`".repeat(fenceLength);
+  const fence = codeFence(code, 3);
   const tag =
     language !== undefined && /^[A-Za-z0-9_+.-]+$/.test(language)
       ? language
@@ -518,11 +506,7 @@ function immutableSourceUrl(
   if (markdownPath.test(location.path) || segments.at(-1) === "contents.lr") {
     remote.search = "plain=1";
   }
-  remote.hash = `L${location.startLine}${
-    location.endLine === undefined || location.endLine === location.startLine
-      ? ""
-      : `-L${location.endLine}`
-  }`;
+  remote.hash = lineRange(location, "L");
   return remote.toString();
 }
 

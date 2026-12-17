@@ -1068,8 +1068,15 @@ async function preparePublicationInput(
     };
   }
   const { inspectorProjectMap } = options;
-  const progress = (event: ExternalPublicationProgress): void =>
+  function progress(
+    phase: ExternalPublicationProgress["phase"],
+    completed = 0,
+    total?: number,
+  ) {
+    const event: ExternalPublicationProgress = { phase, completed };
+    if (total !== undefined) event.total = total;
     notify(() => dependencies.onProgress?.(event));
+  }
   if (
     !options.sourceKey.trim() ||
     options.sourceKey.includes("\0") ||
@@ -1081,7 +1088,7 @@ async function preparePublicationInput(
   }
   const environment = dependencies.environment ?? process.env;
   dependencies.signal?.throwIfAborted();
-  progress({ phase: "reading", completed: 0 });
+  progress("reading");
   const trivyReportUrls =
     options.provider === "trivy" && typeof supplied !== "function"
       ? trivyBatchSourceUrls(
@@ -1102,7 +1109,7 @@ async function preparePublicationInput(
     if (!parsed.findings.length) throw new NoPublishableFindingsError(parsed);
   }
   if (typeof supplied !== "function") checkSelection(supplied);
-  progress({ phase: "discovering", completed: 0 });
+  progress("discovering");
   const apiBaseUrl = cloudBaseUrl(environment);
   const cloudApiUrl = `${apiBaseUrl}/external`;
   // Validate the configured return destination before authentication or uploads.
@@ -1833,7 +1840,7 @@ async function preparePublicationInput(
             if (savedReceipt) acknowledge(savedReceipt);
             if (!active) await writeAtomicJson(privatePath, checkpoint);
             if (!checkpoint.fileId) {
-              progress({ phase: "uploading", completed: 0 });
+              progress("uploading");
               checkpoint.fileId = await client.upload({
                 requestId: checkpoint.uploadRequestId,
                 contextVersion: binding.contextVersion,
@@ -1842,7 +1849,7 @@ async function preparePublicationInput(
               });
               await writeAtomicJson(privatePath, checkpoint);
             }
-            progress({ phase: "verifying", completed: 0 });
+            progress("verifying");
             const job = await client.job(
               {
                 requestId: checkpoint.jobRequestId,
@@ -1867,8 +1874,7 @@ async function preparePublicationInput(
             return result;
           } catch (error) {
             result.status = "interrupted";
-            result.error =
-              error instanceof Error ? error.message : String(error);
+            result.error = errorMessage(error);
             if (
               sourceCheckpoint &&
               checkpoint.fileId &&
@@ -1909,11 +1915,7 @@ async function preparePublicationInput(
   let requests = saved?.requests;
   if (!requests) {
     let preparedCount = 0;
-    progress({
-      phase: "preparing",
-      completed: 0,
-      total: direct.findings.length,
-    });
+    progress("preparing", 0, direct.findings.length);
     const previousReports = await readInBatches(
       direct.findings,
       async (finding): Promise<SourceReportSummary | undefined> => {
@@ -1942,11 +1944,7 @@ async function preparePublicationInput(
           throw new CodexSecurityError(
             "Cloud returned a different source identity.",
           );
-        progress({
-          phase: "preparing",
-          completed: ++preparedCount,
-          total: direct.findings.length,
-        });
+        progress("preparing", ++preparedCount, direct.findings.length);
         return previous;
       },
     );
@@ -2038,7 +2036,7 @@ async function preparePublicationInput(
   return withReceipts(preview, {
     preview: cloneImportPreview(preview),
     async publish(beforeRetire) {
-      progress({ phase: "waiting", completed: 0 });
+      progress("waiting");
       const result = (
         acknowledged: FindingImportReceipt[],
         verified: number,
@@ -2076,17 +2074,17 @@ async function preparePublicationInput(
           verified,
         };
       };
-      function interruptedPreview(
+      function interrupted(
         message: string,
         cause?: unknown,
         savedSubmission?: string,
+        // Until we acquire the lock and validate receipts, trust only this preview.
+        partial = result(acknowledgedReceipts(submission), 0),
       ) {
-        // The expected file is gone or another publisher owns the lock. Use only
-        // the acknowledgements this caller saw when it prepared the request.
         return new ExternalPublicationError(
           message,
           {
-            ...result(acknowledgedReceipts(submission), 0),
+            ...partial,
             status: "interrupted",
             error: message,
             ...(savedSubmission === undefined ? {} : { savedSubmission }),
@@ -2100,7 +2098,7 @@ async function preparePublicationInput(
         // Re-read under the lock to keep checkpoints from another publisher.
         let pending = await readPending().catch((error: unknown) => {
           if (!submission.receipts?.length) throw error;
-          throw interruptedPreview(errorMessage(error), error);
+          throw interrupted(errorMessage(error), error);
         });
         const current = pending ?? submission;
         const adoptProjectMap =
@@ -2120,7 +2118,7 @@ async function preparePublicationInput(
             const completed = await readCompletedPublication(requests);
             if (completed)
               return result(completed.receipts, completed.verified);
-            throw interruptedPreview(message);
+            throw interrupted(message);
           }
           if (pending) throw new CodexSecurityError(message);
           if ((await readOptionalFile(privatePath)) !== undefined)
@@ -2146,11 +2144,7 @@ async function preparePublicationInput(
             await writeAtomicJson(pendingPath, current);
             pending = current;
           }
-          progress({
-            phase: "uploading",
-            completed: 0,
-            total: direct.findings.length,
-          });
+          progress("uploading", 0, direct.findings.length);
           let acknowledgedCount = 0;
           for (const [batchIndex, batch] of requests.entries()) {
             const receipt = validatePublicationReceipt(
@@ -2160,11 +2154,7 @@ async function preparePublicationInput(
             );
             acknowledged.push(receipt);
             acknowledgedCount += receipt.item_count;
-            progress({
-              phase: "uploading",
-              completed: acknowledgedCount,
-              total: direct.findings.length,
-            });
+            progress("uploading", acknowledgedCount, direct.findings.length);
             if (batchIndex >= cached.length) {
               // Acknowledged batches must not consume another POST quota on retry.
               // Readback can still resume after this checkpoint without replaying writes.
@@ -2179,11 +2169,7 @@ async function preparePublicationInput(
           const readbacks = publicationItems(requests, acknowledged)
             .filter(({ item }) => item.outcome !== "error")
             .toArray();
-          progress({
-            phase: "verifying",
-            completed: 0,
-            total: readbacks.length,
-          });
+          progress("verifying", 0, readbacks.length);
           await readInBatches(readbacks, async ({ item, expected, batch }) => {
             const report = validateSourceReport(
               await request(
@@ -2209,11 +2195,7 @@ async function preparePublicationInput(
               throw new CodexSecurityError(
                 "Cloud readback did not match the saved finding identity.",
               );
-            progress({
-              phase: "verifying",
-              completed: ++verified,
-              total: readbacks.length,
-            });
+            progress("verifying", ++verified, readbacks.length);
           });
           const completed = result(acknowledged, verified);
           await writeAtomicJson(join(state, `${key}.result.json`), {
@@ -2234,16 +2216,17 @@ async function preparePublicationInput(
               error = recordError;
             }
           }
-          const message = `${error instanceof Error ? error.message : String(error)} ${error instanceof CloudImportError && error.status === 409 ? "The old submission was retired. Rediscover and approve a fresh publication." : pending ? `Repeat the same command to resume the saved request. Saved submission: ${pendingPath}` : "No resumable request was saved. Correct the error and review the input before retrying."}`;
-          throw new ExternalPublicationError(
-            message,
-            {
-              ...result(acknowledged, verified),
-              status: "interrupted",
-              error: message,
-              ...(pending ? { savedSubmission: pendingPath } : {}),
-            },
+          const guidance =
+            error instanceof CloudImportError && error.status === 409
+              ? "The old submission was retired. Rediscover and approve a fresh publication."
+              : pending
+                ? `Repeat the same command to resume the saved request. Saved submission: ${pendingPath}`
+                : "No resumable request was saved. Correct the error and review the input before retrying.";
+          throw interrupted(
+            `${errorMessage(error)} ${guidance}`,
             error,
+            pending ? pendingPath : undefined,
+            result(acknowledged, verified),
           );
         }
       }).catch((error: unknown) => {
@@ -2251,11 +2234,7 @@ async function preparePublicationInput(
         const message = saved
           ? `Publication canceled while waiting. Repeat the same command to resume the saved request. Saved submission: ${pendingPath}`
           : "Publication canceled while waiting. No resumable request was saved by this invocation.";
-        throw interruptedPreview(
-          message,
-          error,
-          saved ? pendingPath : undefined,
-        );
+        throw interrupted(message, error, saved ? pendingPath : undefined);
       });
     },
   });
