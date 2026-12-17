@@ -7,7 +7,10 @@ import { afterEach, expect, mock, test } from "bun:test";
 import modelscan from "../../../examples/modelscan/report.json";
 import { main } from "../src/cli.js";
 import { prepareLocalExternalImport } from "../src/external-findings-import.js";
-import { readLocalExternalFindings } from "../src/external-findings-local.js";
+import {
+  prepareNormalizedLocalImport,
+  readLocalExternalFindings,
+} from "../src/external-findings-local.js";
 import { rejecting } from "./support/errors.js";
 import {
   dependencies,
@@ -383,42 +386,46 @@ test("the terminal groups imported packages only when their primary advisory is 
   await f.write(trivyReport());
   await f.json([...f.command, "--trivy-scan-root", ".", "--yes"]);
   const id = "CVE-2099-0001";
-  // Exercise native Trivy readback alongside normalized Grype evidence.
-  f.deps.readLocalExternalFindings = async (...args) => {
-    const result = await readLocalExternalFindings(...args);
-    const trivy = result.findings[0]!;
-    function grype(sourceFindingId: string, ids: string[], primary?: string) {
-      return {
-        ...trivy,
-        provider: "grype",
-        sourceFindingId,
-        evidence: {
-          ...trivy.evidence,
-          advisory_ids: ids,
-          packages: [
-            { name: "example" },
-            { name: "other", fixed_versions: [" "] },
-          ],
-          source_data: primary
-            ? { match: { vulnerability: { id: primary } } }
-            : {},
-        },
-      };
-    }
+  const ghsa = "GHSA-2345-6789-cfgh";
+  function grype(
+    source_finding_id: string,
+    advisory_ids: string[],
+    source_data = {},
+  ) {
     return {
-      ...result,
-      findings: [
-        grype("omitted-primary", ["alias"], id),
-        grype("ambiguous", ["alias", id]),
-        trivy,
-        grype("reordered", ["alias", id], ` ${id} `),
-        grype("single-id", [id]),
-      ],
+      source_finding_id,
+      evidence: {
+        title: "Synthetic dependency",
+        severity: "high" as const,
+        advisory_ids,
+        packages: [
+          { name: "example" },
+          { name: "other", fixed_versions: [" "] },
+        ],
+        source_data,
+      },
     };
-  };
+  }
+  const match = { vulnerability: { id: ` ${id} ` } };
+  const findings = [
+    grype("omitted-primary", [ghsa], { match }),
+    grype("ambiguous", [ghsa, id]),
+    grype("conflict", [ghsa, id], { match, vulnerability: { id: ghsa } }),
+    grype("reordered", [ghsa, id.toLowerCase()], { match }),
+    grype("single-id", [id]),
+    grype("direct", [ghsa, id], { vulnerability: { id: ghsa.toUpperCase() } }),
+    grype("duplicates", [ghsa, ghsa.toUpperCase()]),
+  ];
+  const prepared = await prepareNormalizedLocalImport(
+    { findings, read: findings.length, excluded: [] },
+    { repository: f.repository, provider: "grype", sourceKey: "sample" },
+    { environment: f.deps.environment },
+  );
+  await prepared.import();
   const { stdout } = await f.run(readback, 0, true);
   const [grouped, other] = stdout.split("Other imported findings");
   expect(grouped).toContain(`${id} · 3 package findings`);
+  expect(grouped).toContain(`${ghsa} · 2 package findings`);
   expect(grouped).toContain("Source: trivy");
   expect(grouped).toContain(
     "Source to confirm: package-lock.json\n  Once confirmed: Generate a patch",
@@ -430,7 +437,19 @@ test("the terminal groups imported packages only when their primary advisory is 
   expect(grouped).toContain("Finding ID: single-id");
   expect(other).toContain("Finding ID: omitted-primary");
   expect(other).toContain("Finding ID: ambiguous");
+  expect(other).toContain("Finding ID: conflict");
   expect(other).not.toContain("Once confirmed:");
+  const saved = await f.json(readback);
+  expect(saved.findings).toHaveLength(findings.length + 1);
+  expect(saved.findings).toContainEqual(
+    expect.objectContaining({
+      sourceFindingId: "reordered",
+      evidence: expect.objectContaining({
+        advisory_ids: [ghsa, id.toLowerCase()],
+      }),
+      assessment: { state: "not_assessed" },
+    }),
+  );
 });
 
 test("the terminal summarizes only known package fields while machine output preserves details", async () => {

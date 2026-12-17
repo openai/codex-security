@@ -920,18 +920,30 @@ function importedPackageAdvisory({
     !evidence.packages?.length
   )
     return null;
-  const ids = [
-    ...new Set(evidence.advisory_ids?.map((id) => id.trim()).filter(Boolean)),
-  ];
-  // A normalized import may reorder or omit the scanner's primary ID.
+  // Normalize only standard identifiers. Scanner-specific IDs can be case-sensitive.
+  function advisoryId(value: unknown) {
+    const id = typeof value === "string" ? value.trim() : "";
+    if (GHSA_ID.test(id)) return `GHSA-${id.slice(5).toLowerCase()}`;
+    if (/^CVE-/i.test(id) && cveIdSchema.safeParse(id.toUpperCase()).success)
+      return id.toUpperCase();
+    return id;
+  }
+
+  const ids = new Set(evidence.advisory_ids?.map(advisoryId).filter(Boolean));
+  // Normalized Grype evidence may retain the match directly or in a wrapper.
   const data = evidence.source_data;
-  const match = provider === "grype" ? asRecord(data?.["match"]) : undefined;
-  const vulnerability = asRecord((match ?? data)?.["vulnerability"]);
-  const rawPrimary =
-    vulnerability?.[provider === "grype" ? "id" : "VulnerabilityID"];
-  const primary = typeof rawPrimary === "string" && rawPrimary.trim();
-  if (primary) return ids.includes(primary) ? primary : null;
-  return ids.length === 1 ? ids[0]! : null;
+  const vulnerability = asRecord(data?.["vulnerability"]);
+  const candidates =
+    provider === "grype"
+      ? [
+          vulnerability?.["id"],
+          asRecord(asRecord(data?.["match"])?.["vulnerability"])?.["id"],
+        ]
+      : [vulnerability?.["VulnerabilityID"]];
+  const primary = new Set(candidates.map(advisoryId).filter(Boolean));
+  // Never promote an alias when the retained primary is missing or conflicts.
+  const [id, other] = primary.size ? primary : ids;
+  return id && !other && ids.has(id) ? id : null;
 }
 
 function renderImportedFindings(

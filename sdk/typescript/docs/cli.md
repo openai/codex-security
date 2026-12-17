@@ -2359,9 +2359,11 @@ agree with the selected Cloud repository or the checkout’s comparable Git
 remotes even when the file omits its own repository URL.
 
 In a terminal, `findings imported` groups Trivy and normalized Grype packages
-by their primary advisory. Confirm the consuming repository and build input
-before patching. If the scanner reports no fix, investigate exposure and vendor
-guidance. JSON output preserves each unassessed finding.
+by their primary advisory. CVE and GHSA IDs match regardless of case. When
+the primary ID is ambiguous, the finding stays separate. Confirm the
+consuming repository and build input before patching. If the scanner reports
+no fix, investigate exposure and vendor guidance. JSON output preserves each
+unassessed finding.
 
 Local readback uses `findings imported [PATH]`. The path defaults to the current
 directory. Each imported record starts as `not_assessed`. Unknown revisions and
