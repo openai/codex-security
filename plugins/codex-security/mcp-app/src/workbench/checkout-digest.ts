@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { setImmediate } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import { offlineGitEnvironment } from "../helpers/inventory-git";
 import { ancestors } from "../helpers/inventory-paths";
 import { openScanReadRoot } from "../scan-read-root";
@@ -154,7 +155,7 @@ export function checkoutGit(
   );
 }
 
-function trackedDigest(diff: Buffer, stable: boolean) {
+function trackedHash(diff: Buffer, stable: boolean) {
   // Drop Git's optional function label, never a source line or hunk coordinate.
   // Use a byte-preserving encoding for non-UTF-8 changes.
   if (stable && diff.includes("\n@@ ")) {
@@ -166,11 +167,81 @@ function trackedDigest(diff: Buffer, stable: boolean) {
   const hash = createHash("sha256");
   field(hash, "format", format);
   field(hash, "tracked-diff", diff);
-  return format + ":sha256:" + hash.digest("hex");
+  return hash;
+}
+
+// Linux Git lists names in raw bytes. The snapshot uses byte order even for
+// non-ASCII names, without interpreting quoted filenames or line separators.
+export function untrackedNames(
+  git: string,
+  root: string,
+  paths: string[] = [],
+) {
+  const result = checkoutGit(git, root, [
+    "--no-literal-pathspecs",
+    "ls-files",
+    "--others",
+    "--exclude-standard",
+    "-z",
+    "--",
+    ...paths,
+  ]);
+  if (result.status !== 0 || !isUtf8(result.stdout)) return;
+  const names = result.stdout.toString().split("\0").filter(Boolean);
+  // Nested repositories require their own inventory and ignore rules.
+  if (
+    names.some((name) =>
+      name.split("/").some((part) => !part || part === ".." || part === "."),
+    )
+  )
+    return;
+  return names.sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+}
+
+async function appendUntracked(hash: Hash, root: string, names: string[]) {
+  if (!names.length) return true;
+  const reader = openScanReadRoot(root, true);
+  const versions = [];
+  try {
+    for (const name of names) {
+      const path = join(root, name);
+      const info = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+      if (!info?.isFile()) return false;
+      const { dev, ino, ctimeNs, mtimeNs, size: length } = info;
+      versions.push({ path, dev, ino, ctimeNs, mtimeNs, length });
+      const { size, digest } = await fileHash(reader, name);
+      field(hash, "untracked-path", name);
+      field(hash, "untracked-mode", String(info.mode & 0o7777n));
+      field(hash, "untracked-kind", "file");
+      field(hash, "untracked-size", String(size));
+      field(hash, "untracked-content-sha256", digest);
+    }
+    // Reading a later file can yield while an earlier one changes. Recheck
+    // every path together without keeping the file descriptors open.
+    for (const version of versions) {
+      const current = lstatSync(version.path, {
+        bigint: true,
+        throwIfNoEntry: false,
+      });
+      if (
+        !current ||
+        current.dev !== version.dev ||
+        current.ino !== version.ino ||
+        current.ctimeNs !== version.ctimeNs ||
+        current.mtimeNs !== version.mtimeNs ||
+        current.size !== version.length
+      )
+        return false;
+    }
+    reader.verify();
+    return true;
+  } finally {
+    reader.close();
+  }
 }
 
 /** Git must already have been selected outside every protected checkout. */
-export function worktreeContentDigest(
+export async function worktreeContentDigest(
   git: string,
   root: string,
   pathspec: string,
@@ -195,18 +266,7 @@ export function worktreeContentDigest(
     ":(top,glob,exclude)**/.svn",
     ":(top,glob,exclude)**/.svn/**",
   ];
-  const untracked = run([
-    "--no-literal-pathspecs",
-    "ls-files",
-    "--others",
-    "--exclude-standard",
-    "-z",
-    "--",
-    ...paths,
-  ]);
-  if (untracked.status !== 0 || untracked.stdout.length) return;
-
-  function calculate(stable: boolean) {
+  function trackedDiff(stable: boolean) {
     const config = stable
       ? [
           "-c",
@@ -233,7 +293,7 @@ export function worktreeContentDigest(
           "/dev/null",
         ]
       : [];
-    const diff = run(
+    return run(
       [
         ...config,
         "--no-literal-pathspecs",
@@ -250,12 +310,27 @@ export function worktreeContentDigest(
       ],
       stable ? { GIT_DIFF_OPTS: "" } : undefined,
     );
-    return diff.status === 0 ? trackedDigest(diff.stdout, stable) : undefined;
   }
-  const current = calculate(true);
+  async function calculate(stable: boolean) {
+    const diff = trackedDiff(stable);
+    if (diff.status !== 0) return;
+    const hash = trackedHash(diff.stdout, stable);
+    const names = untrackedNames(git, root, paths);
+    if (!names || !(await appendUntracked(hash, root, names))) return;
+    // HEAD can stay put while reading untracked files yields to other writers.
+    const current = trackedDiff(stable);
+    if (
+      current.status !== 0 ||
+      !current.stdout.equals(diff.stdout) ||
+      !isDeepStrictEqual(untrackedNames(git, root, paths), names)
+    )
+      return;
+    return format + ":sha256:" + hash.digest("hex");
+  }
+  const current = await calculate(true);
   if (current && expected != null && current !== expected) {
     // Older snapshots included display settings and hunk labels.
-    const legacy = calculate(false);
+    const legacy = await calculate(false);
     if (!legacy || legacy === expected) return legacy;
   }
   return current;

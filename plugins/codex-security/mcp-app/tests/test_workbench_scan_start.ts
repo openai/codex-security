@@ -1,0 +1,217 @@
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { readdir, stat, writeFile } from "node:fs/promises";
+import { basename, join } from "node:path";
+import { test } from "node:test";
+import { importSource } from "./import-module.ts";
+import {
+  createWorkbenchFixture,
+  pluginRoot,
+} from "./workbench-command-fixture.ts";
+import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
+
+const { startScan } = await importSource("src/workbench/scan-start.ts");
+const linux = { skip: process.platform !== "linux" };
+
+test(
+  "prompt and headless launches join the same selection as Python",
+  linux,
+  async (t) => {
+    const { state, command, targetPath, scanRoot, openDatabase } =
+      await createRepositoryHistory(t);
+    const dbPath = join(state, "workbench.sqlite3");
+    const prompt = "start-prompt-only-scan",
+      headless = "start-headless-standard-scan";
+    const fields = {
+      threadId: "thread",
+      targetPath,
+      scanRoot,
+      scope: ".",
+      model: "  model  ",
+      userContext: "User context",
+    };
+    for (const [name, settings] of [
+      [prompt, { mode: "standard" }],
+      [headless, {}],
+      [
+        prompt,
+        { mode: "diff", diffTargetKind: "commit", diffHeadRevision: "HEAD" },
+      ],
+      [prompt, { mode: "diff", diffTargetKind: "working_tree" }],
+    ] as const) {
+      if (
+        "diffTargetKind" in settings &&
+        settings.diffTargetKind === "working_tree"
+      )
+        await writeFile(join(targetPath, "new.py"), "changes");
+      const args = { ...fields, ...settings };
+      const start = (joinOnly: boolean) =>
+        startScan(dbPath, name, { ...args, joinOnly }, pluginRoot);
+      assert.deepEqual(await start(true), { newScanTarget: targetPath });
+      const created = await start(false);
+      assert.equal(created.startDisposition, "created");
+      if (
+        "diffTargetKind" in settings &&
+        settings.diffTargetKind === "working_tree"
+      ) {
+        const row = openDatabase()
+          .prepare("SELECT source_scopes_json AS scope FROM scans WHERE id=?")
+          .get(created.scan.scanId);
+        assert.deepEqual(JSON.parse(String(row!.scope)).diffPaths, ["new.py"]);
+      }
+      assert.equal(created.scan.model, "model");
+      assert.equal(Boolean(created.scan.handoffClaimToken), name === headless);
+      assert.equal((await stat(created.scan.scanDir)).mode & 0o777, 0o700);
+      const joined = await start(true);
+      assert.equal(joined.startDisposition, "joined");
+      const python = await command(name, { ...args, joinOnly: true });
+      assert.deepEqual(joined, python);
+      assert.deepEqual(created, { ...python, startDisposition: "created" });
+      assert.deepEqual(
+        await startScan(
+          dbPath,
+          name,
+          { ...args, threadId: "other", joinOnly: true },
+          pluginRoot,
+        ),
+        { newScanTarget: targetPath },
+      );
+    }
+    assert.equal(
+      openDatabase().prepare("SELECT count(*) AS n FROM scans").get()!.n,
+      4,
+    );
+  },
+);
+
+test(
+  "saved workspaces preserve pending handoff and configuration, and failures roll back",
+  linux,
+  async (t) => {
+    const { state, command, targetPath, scanRoot, openDatabase } =
+      await createWorkbenchFixture(t);
+    const fields = {
+      workspaceId: randomUUID(),
+      targetPath,
+      scope: ".",
+      mode: "standard",
+    };
+    const validation = {
+      provider: "continuum",
+      continuum: { environment_id: "test" },
+    };
+    await command("create-workspace", { ...fields, threadId: "thread" });
+    await command("save-workspace", {
+      ...fields,
+      validationProjectJson: JSON.stringify({ validation }),
+    });
+    const args = { workspaceId: fields.workspaceId, scanRoot };
+    const start = () =>
+      startScan(
+        join(state, "workbench.sqlite3"),
+        "start-scan",
+        args,
+        pluginRoot,
+      );
+    const db = openDatabase();
+    db.exec(
+      "CREATE TRIGGER reject_start BEFORE INSERT ON scans BEGIN SELECT RAISE(ABORT, 'stop launch'); END",
+    );
+    await assert.rejects(start(), /stop launch/);
+    assert.deepEqual(await readdir(join(scanRoot, basename(targetPath))), []);
+    db.exec("DROP TRIGGER reject_start");
+    const created = await start();
+    assert.equal(created.results.handoffStatus, "pending");
+    assert.deepEqual(created.validationProviderConfiguration, validation);
+    assert.deepEqual(await start(), created);
+    assert.deepEqual(await command("start-scan", args), created);
+  },
+);
+
+test(
+  "saved working-tree launch rechecks edits made by the previous writer",
+  linux,
+  async (t) => {
+    const { state, command, targetPath, scanRoot, openDatabase } =
+      await createRepositoryHistory(t);
+    const fields = {
+      workspaceId: randomUUID(),
+      targetPath,
+      scope: ".",
+      mode: "diff",
+      diffTargetKind: "working_tree",
+    };
+    const file = join(targetPath, "fixture.py");
+    await writeFile(file, "selected");
+    await command("create-workspace", { ...fields, threadId: "thread" });
+    await command("save-workspace", fields);
+    const db = openDatabase();
+    const { exec } = DatabaseSync.prototype;
+    db.exec("BEGIN IMMEDIATE");
+    let locked = true;
+    // Hand off the writer lock exactly when launch first asks for it.
+    t.mock.method(
+      DatabaseSync.prototype,
+      "exec",
+      function (this: DatabaseSync, sql: string) {
+        if (sql === "BEGIN IMMEDIATE" && locked) {
+          writeFileSync(file, "changed");
+          exec.call(db, "COMMIT");
+          locked = false;
+        }
+        return exec.call(this, sql);
+      },
+    );
+    await assert.rejects(
+      startScan(join(state, "workbench.sqlite3"), "start-scan", {
+        workspaceId: fields.workspaceId,
+        scanRoot,
+      }),
+      /changed/,
+    );
+    assert.equal(db.prepare("SELECT 1 FROM scans").get(), undefined);
+    await assert.rejects(stat(join(scanRoot, basename(targetPath))), {
+      code: "ENOENT",
+    });
+  },
+);
+
+test(
+  "invalid saved Deep Scan counts leave setup editable without launching",
+  linux,
+  async (t) => {
+    const { state, command, targetPath, scanRoot, openDatabase } =
+      await createWorkbenchFixture(t);
+    const fields = {
+      workspaceId: randomUUID(),
+      targetPath,
+      scope: ".",
+      mode: "deep",
+    };
+    await command("create-workspace", { ...fields, threadId: "thread" });
+    await command("save-workspace", fields);
+    const db = openDatabase();
+    const count = db.prepare(
+      "UPDATE workspaces SET deep_scan_config_json=json_set(deep_scan_config_json,'$.settings.maxDiscoveryRuns',?)",
+    );
+    const start = () =>
+      startScan(join(state, "workbench.sqlite3"), "start-scan", {
+        workspaceId: fields.workspaceId,
+        scanRoot,
+      });
+    count.run(9007199254740992n);
+    await assert.rejects(start(), /maxDiscoveryRuns/);
+    assert.equal(db.prepare("SELECT 1 FROM scans").get(), undefined);
+    await assert.rejects(stat(join(scanRoot, basename(targetPath))), {
+      code: "ENOENT",
+    });
+    await command("save-workspace", fields);
+    count.run(9007199254740991n);
+    const created = await start();
+    assert.equal(created.results.handoffStatus, "pending");
+    count.run(9007199254740992n);
+    assert.equal((await start()).results.scanId, created.results.scanId);
+  },
+);

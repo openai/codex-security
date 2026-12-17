@@ -122,7 +122,7 @@ type Entry = { name: string; mode: string; id: string };
 
 // Resolve only exact, unambiguous names in the captured scope. No user
 // paths or revision expressions are passed to Git, only verified object IDs.
-function objectReader(git: string, root: string, scopes: Scope[]) {
+export function gitTreeReader(git: string, root: string) {
   const env = { ...offlineGitEnvironment(), GIT_NO_REPLACE_OBJECTS: "1" };
   function read(...args: string[]) {
     return execFileSync(
@@ -164,6 +164,11 @@ function objectReader(git: string, root: string, scopes: Scope[]) {
     trees.set(id, entries);
     return entries;
   }
+  return { read, tree, folded };
+}
+
+function objectReader(git: string, root: string, scopes: Scope[]) {
+  const { read, tree } = gitTreeReader(git, root);
   function blob(names: string[]): string | null | undefined {
     scopes: for (const { prefix, kind, id } of scopes) {
       if (prefix.length > names.length) continue;

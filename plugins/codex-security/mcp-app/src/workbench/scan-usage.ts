@@ -44,6 +44,7 @@ export async function collectScanUsage(
   env: NodeJS.ProcessEnv,
   observed: bigint,
   completedTurnId?: string,
+  completedAt?: string,
 ) {
   const scan = transaction(db, "BEGIN", () => usageScan(db, request));
   const { warnings } = scan;
@@ -52,9 +53,11 @@ export async function collectScanUsage(
   // Live reads include validation after completion. Finalization admits only
   // the bound completion turn beyond the stored window.
   let ended =
-    completedTurnId === undefined
-      ? observed
-      : (timestamp(scan.completedAt) ?? observed);
+    completedAt !== undefined
+      ? (timestamp(completedAt) ?? observed)
+      : completedTurnId === undefined
+        ? observed
+        : (timestamp(scan.completedAt) ?? observed);
   const runtime = usageReceipts(state, scan, started, ended);
   // Each SDK session can own a separate tree of spawned threads.
   for (const id of runtime.sessionIds) {

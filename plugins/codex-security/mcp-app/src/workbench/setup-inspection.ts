@@ -229,7 +229,7 @@ export async function inspectSetup(args: Setup, database?: DatabaseSync) {
   if (args.diffTargetKind === "working_tree") return;
   const inspected = inspectTarget(args.targetPath, database);
   if (!inspected) return;
-  const { target, tools } = inspected;
+  const { git, target, tools } = inspected;
   const { targetMetadata } = target;
   if (targetMetadata.isGit && !targetMetadata.isWorktree)
     throw new Error(
@@ -251,7 +251,7 @@ export async function inspectSetup(args: Setup, database?: DatabaseSync) {
       ].some((value) => value !== undefined)
     )
       throw new Error("A Git diff target requires Review changes mode.");
-    return { tools, setup: { target, scope, diffTarget: null } };
+    return { tools, git, setup: { target, scope, diffTarget: null } };
   }
   if (scope !== ".")
     throw new Error("Review changes requires the whole target; use scope '.'.");
@@ -265,6 +265,7 @@ export async function inspectSetup(args: Setup, database?: DatabaseSync) {
     );
   return {
     tools,
+    git,
     setup: { target, scope, diffTarget: await diffTarget(args, inspected) },
   };
 }

@@ -100,6 +100,7 @@ export function targetBinding(
   return {
     id,
     generation,
+    original,
     register(timestamp: string) {
       const current = statSync(path, { bigint: true });
       if (

@@ -202,6 +202,64 @@ console.log(JSON.stringify(usage));`;
   };
 }
 
+test.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/flock"))(
+  "SDK failure retains usage, observed scope and the first message without Python",
+  async () => {
+    const scan = await setup("compressed");
+    const scanId = scan.readArgs[2]!;
+    const path = join(scan.root, "compressed.jsonl.zst");
+    indexRollouts(scan.native, [["compressed", path]]);
+    await writeFile(path, firstFrame);
+    const repository = join(scan.root, "repository");
+    using db = new Database(
+      join(scan.env.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
+    );
+    db.query(
+      `UPDATE scans SET continuation_thread_id='compressed',
+      recipe_json=json_set(recipe_json, '$.target',json('{"kind":"paths","paths":["fixture.py"]}')) WHERE id=?`,
+    ).run(scanId);
+    await writeFile(
+      join(scan.root, "scan/scoped-source-input.receipt.json"),
+      JSON.stringify({ scanId, repository, count: 3 }),
+    );
+    const bundled = await nodeReader(scan);
+    const cost = {
+      inputTokens: 10,
+      outputTokens: 2,
+      cachedInputTokens: 0,
+      cacheWriteInputTokens: 0,
+      model: "test",
+      estimatedUsd: 0.25,
+    };
+    const failed = await bundled("bundled", [
+      "fail-scan",
+      "--scan-id",
+      scanId,
+      "--message=-stopped",
+      "--cost-json",
+      JSON.stringify(cost),
+    ]);
+    expect(failed.scan).toMatchObject({
+      scanId,
+      cost,
+      failureMessage: "-stopped",
+      usage: counts(10, 2),
+      progress: { status: "failed", coverage: { filesTotal: 3 } },
+    });
+    const retry = await bundled("bundled", [
+      "fail-scan",
+      "--scan-id",
+      scanId,
+      "--message=retry",
+    ]);
+    expect(retry.scan).toMatchObject({
+      failureMessage: "-stopped",
+      logCompletedAt: failed.scan.logCompletedAt,
+      cost,
+    });
+  },
+);
+
 test("reads complete compressed frames without PATH using the current or configured Node", async () => {
   const scan = await setup("compressed");
   const path = join(scan.root, "compressed.jsonl.zst");
