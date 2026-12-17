@@ -1,9 +1,9 @@
 ---
-name: hosted-patch
-description: Coordinate your own agents with cs patch run and export a reviewed diff across CLI calls.
+name: hosted-multi-pass-patch
+description: Use cs patch run to coordinate a multi-pass patch with your own agents and export a reviewed diff.
 ---
 
-# Run a multi-pass repair
+# Coordinate a multi-pass patch
 
 To resume, skip initialization and call `next` with the same CLI, checkout,
 commit and private state directory.

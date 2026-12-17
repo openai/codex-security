@@ -11,7 +11,7 @@ import { remediationInput } from "./support/hosted-remediation.mjs";
 import { PatchScript, patchContext } from "./support/multi-pass.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
-const fixtures = createApiTestFixtures("repair steps ");
+const fixtures = createApiTestFixtures("patch steps ");
 afterEach(fixtures.cleanup);
 
 async function fixture({
@@ -222,7 +222,7 @@ test("a missing completed workspace is disposable, a pending workspace is requir
   const [review] = await next();
   expect(git(review.directory, "show", ":value")).toBe("fix 1");
   await rm(review.workspace, { recursive: true });
-  await expect(cli("next")).rejects.toThrow("Invalid repair workspace");
+  await expect(cli("next")).rejects.toThrow("Invalid patch workspace");
 });
 
 test("a changed pin blocks both replay and submission", async () => {
@@ -233,7 +233,7 @@ test("a changed pin blocks both replay and submission", async () => {
   await expect(submit(solver, {})).rejects.toThrow(/pinned Git checkout/);
 });
 
-test("a rejected repair exports evidence without a winner", async () => {
+test("a rejected patch exports evidence without a winner", async () => {
   const { cli, judge, submit, repository } = await fixture();
   const { request, decision } = await judge(5);
   expect(await submit(request, decision)).toMatchObject({ status: "ready" });

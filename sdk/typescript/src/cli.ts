@@ -8163,7 +8163,7 @@ export async function main(
         candidates: positiveInteger
           .optional()
           .describe(
-            "Parallel first-round solvers in multi-pass mode, including 1. Omit for serial repair.",
+            "Parallel first-round solvers in multi-pass mode, including 1. Omit for serial patching.",
           ),
         allowNoPatch: optInFlag(
           "Allow the judge to confirm an existing fix in the first round (requires --candidates, default: false).",
@@ -12103,7 +12103,7 @@ async function prepareMultiPassRuntime(
     if (status !== 0)
       throw new CodexSecurityError(
         diagnostic.text().trimEnd() ||
-          "Codex repair turn exited with code " + status,
+          "Codex patch turn exited with code " + status,
       );
     return response.text();
   };

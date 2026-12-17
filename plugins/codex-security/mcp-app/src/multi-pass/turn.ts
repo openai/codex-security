@@ -71,7 +71,7 @@ export async function runPatchTurn(
           if (error && isReviewRefusal(detail, error["codexErrorInfo"]))
             policy.abort(
               new CodexSecurityError(
-                detail || "Codex blocked the repair turn.",
+                detail || "Codex blocked the patch turn.",
               ),
             );
         }

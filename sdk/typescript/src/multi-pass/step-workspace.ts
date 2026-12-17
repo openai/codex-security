@@ -66,7 +66,7 @@ export function stepWorkspaces(
     if (resume) {
       const current = slots[slot];
       if (current?.location !== location)
-        throw new Error("Missing pending repair workspace.");
+        throw new Error("Missing pending patch workspace.");
       return checkout(source, path, patch, {
         ...options,
         resume: { ...current, submodules: source.submodules.fingerprint },
