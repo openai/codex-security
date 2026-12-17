@@ -38,14 +38,13 @@ import {
 import { scanReport } from "./scan-report";
 import {
   digestSealedScanFiles,
-  loadSealedContract,
+  finalizationContract,
   isSealedExport,
   manifestIsSealed,
   readThreatModelExport,
   matchesSealedOutput,
   scanProvenance,
   trackingReviewState,
-  validatePreparedDocuments,
 } from "./sealed-contract";
 import { stripScanText } from "./workbench/scan-text";
 import { renderThreatModel } from "./threat-model-render";
@@ -448,10 +447,10 @@ export async function prepareScanFinalization(
         `coverage.mode: must match selected scan mode ${options.expectedCoverageMode}`,
       );
     if (binding) verifyBinding(scan, coverage, binding);
+    const contract = finalizationContract();
     if (wasSealed) {
-      const result = await loadSealedContract(scanDir, {
+      const result = await contract.read(scanDir, {
         schemaDirectory: options.schemaDirectory,
-        profile: "findings-export",
         expectedManifestDigest: "sha256:" + inputDigests.get(manifestFile),
       });
       for (const [raw, digest] of result.fileDigests) {
@@ -465,7 +464,7 @@ export async function prepareScanFinalization(
       // Render the normalized view while retaining the original sealed bytes.
       findings = result.contract.findings;
     }
-    const validate = await validatePreparedDocuments(
+    const validate = await contract.validate(
       manifest,
       findings,
       coverage,
@@ -544,6 +543,7 @@ export async function prepareScanFinalization(
       identity,
       inputDigests,
       validate,
+      readSealed: contract.read,
       schemaDirectory: options.schemaDirectory,
     };
   } finally {
@@ -603,8 +603,7 @@ async function publishProjections(
         if (!statSync(source).isDirectory())
           throw new Error("source root: expected an existing directory");
       }
-      const sealed = await loadSealedContract(scanDir, {
-        profile: "findings-export",
+      const sealed = await prepared.readSealed(scanDir, {
         findingsFormat: "sarif",
         expectedManifestDigest:
           "sha256:" +
