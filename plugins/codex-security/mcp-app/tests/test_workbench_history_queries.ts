@@ -129,6 +129,21 @@ test("Windows scan root matches the directory and descendants across case and se
   );
 });
 
+test("finding titles stay in one snapshot across streamed pages", async (t) => {
+  const { db, path, findings } = await history(t);
+  type Page = { findings: { title: string }[] };
+  const titles = (page: Page) => page.findings.map((row) => row.title);
+  let emitted = 0;
+  const last = await listGlobalFindings(path, { limit: 2 }, (page: Page) => {
+    emitted++;
+    assert.deepEqual(titles(page), ["title", "title"]);
+    db.exec("UPDATE finding_occurrences SET title='updated'");
+  });
+  assert.equal(emitted, 1);
+  assert.deepEqual(titles(last), ["title"]);
+  assert.deepEqual(titles(await findings()), ["updated", "updated", "updated"]);
+});
+
 test("scan, repository and finding search, status and target filters precede pagination", async (t) => {
   const { scans, findings, repositories, db } = await history(t);
   db.exec(
@@ -377,6 +392,24 @@ test("a standard dismissal follows a moved line in a scan with leads", async (t)
   assert.equal(page.findings.length, 1);
   assert.equal(page.findings[0].status, "closed");
   assert.deepEqual(page.findings[0].knownScanIds, ids.slice(0, 2));
+});
+
+test("filtering by a newer finding ID preserves a matched dismissal and scan history", async (t) => {
+  const { db, findings } = await history(t, true);
+  match(db, 0, 1);
+  db.exec(`INSERT INTO finding_triage(occurrence_id,status,close_reason,note,updated_at)
+    VALUES('occurrence-0','closed','false_positive','Reviewed','2026-01-01T00:00:00Z')`);
+
+  const identifiers = ["finding-1"];
+  assert.deepEqual(
+    (await findings({ identifiers, status: "open" })).findings,
+    [],
+  );
+  const closed = await findings({ identifiers, status: "closed" });
+  assert.equal(closed.findings.length, 1);
+  assert.equal(closed.findings[0].occurrenceId, "occurrence-1");
+  assert.equal(closed.findings[0].status, "closed");
+  assert.deepEqual(closed.findings[0].knownScanIds, ids.slice(0, 2));
 });
 
 test("a comparison cannot link occurrences owned by different scans", async (t) => {
