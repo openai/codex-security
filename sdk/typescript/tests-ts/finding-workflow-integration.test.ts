@@ -627,16 +627,21 @@ test.each([true, false])(
   },
 );
 
-test("replay never sends unrelated or overlapping groups to the findings service", async () => {
+test("replay never sends unrelated, overlapping or malformed groups to the findings service", async () => {
   const f = await groupWrite();
   await f.run();
   const state = (await f.workflow.get())!;
+  const members = f.result.duplicateGroups.flat();
   const overlap = [
     ...f.result.uniqueFindingIds,
     ...f.result.scanRepresentativeFindingIds,
   ];
-  for (const extra of [["outside", "unrelated"], overlap]) {
-    const groups = [...f.result.duplicateGroups, extra];
+  for (const groups of [
+    [members, ["outside", "unrelated"]],
+    [members, overlap],
+    [[...members, ...members]],
+    [[...members, ""]],
+  ]) {
     state.stages.dedupe = {
       status: "failed",
       error: "Interrupted",

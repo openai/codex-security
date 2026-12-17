@@ -288,7 +288,7 @@ async function deduplicateResolvedScan(
       const [canonical] = group;
       if (!canonical || !representative) throw invalid();
       for (const id of group) {
-        if (grouped.has(id)) throw invalid();
+        if (!id || grouped.has(id)) throw invalid();
         grouped.add(id);
         representatives.delete(id);
       }
