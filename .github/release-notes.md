@@ -79,6 +79,7 @@
 - keep legacy findings readable across checkout and database changes ([#3921](https://github.com/openai/codex-security/pull/3921))
 - reuse compiled schemas during report finalization ([#3929](https://github.com/openai/codex-security/pull/3929))
 - keep findings visible when a scanned directory becomes a file ([#3936](https://github.com/openai/codex-security/pull/3936))
+- explain Windows npm custom prefixes ([#3835](https://github.com/openai/codex-security/pull/3835))
 
 </details>
 
