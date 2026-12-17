@@ -75,6 +75,10 @@ To validate and republish retained checkpoints for a failed, non-canceled workbe
 
 Recovery can add only checkpoints that pass the stopped-scan source-integrity checks. It is not available for running, completed, or canceled scans. After cancellation, the owning continuation may retry publication only from the source set frozen at cancellation through `preserve-scan-results`; it cannot admit later checkpoints.
 
+A Deep scan with a separate `coverage.json` can stop after its findings are prepared but before they appear in scan history. Keep the original scan directory and workbench database together. If a required file changed, restore its exact original bytes before retrying publication. A canceled scan can only republish the original selection.
+
+Older workbenches recorded the reviewed surface count without a manifest digest for this layout. For a still-running scan, the workbench records the digest on the first verified resume or when the scan stops. Changes made before that point cannot be distinguished from the original files if all checksums were replaced together. A previously canceled scan with no saved selection cannot acquire one later.
+
 ## Target Snapshots
 
 Choose the target kind based on the reviewed content, not the scan invocation:

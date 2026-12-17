@@ -198,7 +198,8 @@ export function scanReport(
         .join(", ") || "none"
     );
   }
-  const lines = [
+  const chunks: Buffer[] = [];
+  let lines = [
     "# Security Review: " + heading(target.displayName, "Unknown target"),
     "",
     "## Scope",
@@ -302,8 +303,10 @@ export function scanReport(
       "| low | Evidence is incomplete and the item is retained only for explicit follow-up. |",
     );
     for (const [index, finding] of findings.entries()) {
-      lines.push("");
-      appendLines(lines, findingSection(index + 1, finding, links[index]));
+      // Encode completed sections as we go. Keep the last one with any
+      // remaining sections so trimEnd still applies to the end of the report.
+      chunks.push(Buffer.from(lines.join("\n") + "\n\n"));
+      lines = findingSection(index + 1, finding, links[index]);
     }
   }
   if (scan.hardening)
@@ -316,5 +319,6 @@ export function scanReport(
       `[Open the structural hardening portfolio](${scan.hardening.portfolioPath})`,
     );
   appendLines(lines, coverageLines(coverage));
-  return Buffer.from(lines.join("\n").trimEnd() + "\n");
+  chunks.push(Buffer.from(lines.join("\n").trimEnd() + "\n"));
+  return chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks);
 }
