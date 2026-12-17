@@ -1,3 +1,7 @@
+import {
+  captureCounts,
+  prepareDependencyReport,
+} from "../src/validation/report/model.js";
 import { renderDependencyReport } from "../src/validation/report/renderer.js";
 import { renderDependencyReportMarkdown } from "../src/validation/report/text.js";
 import { hash } from "node:crypto";
@@ -573,6 +577,59 @@ test("deprecated exploitability run shares state with validate session and warns
   expect(observations).toMatchObject([{ id: "captures/0/stacks/0" }]);
   expect((await run(["next"])).observations).toEqual(observations);
 });
+
+test.each([
+  [undefined, "ruled_out"],
+  [{}, "unknown"],
+  [{ coverage: "unknown" }, "unknown"],
+  [{ coverage: "partial" }, "unknown"],
+  [{ coverage: "complete" }, "ruled_out"],
+] as const)(
+  "capture query %j yields a consistent %s verdict and display",
+  async (query, expected) => {
+    await using dir = await scopedTemporaryDirectory("hosted-coverage-");
+    const { repo, run } = await fixture(dir.path);
+    await run(["init", ...hypothesis, "--repo", repo]);
+    const doc = document("handler");
+    await run(["record-observations"], {
+      ...doc,
+      captures: [{ ...doc.captures[0], query }],
+    });
+    const {
+      observations: [{ id, receiptId }],
+    } = await run(["next"]);
+    const use = {
+      ...handler,
+      verdict: "ruled_out",
+      reason: "The caller supplies a non-vulnerable mode.",
+      remainingQuestions: [],
+      evidence: [{ path, startLine: 1, endLine: 2, supports: ["exclusion"] }],
+      receiptSelections: selectFrames(receiptId),
+      proof: {
+        ...handler.proof,
+        conditions: [
+          {
+            label: "Affected mode",
+            status: "ruled_out",
+            explanation: "The affected mode is disabled.",
+            citations: [handler.proof.sink.callSite],
+          },
+        ],
+      },
+    };
+    await run(["record-assessments"], {
+      items: [{ id: "handler", observationId: id, use }],
+    });
+    const { report } = await run(["draft"]);
+    expect((await run(["finalize"])).report).toEqual(report);
+    const issue = report.vulnerabilities[0];
+    expect(issue.result.verdict).toBe(expected);
+    const limits = expected === "unknown" ? 1 : 0;
+    expect(issue.analyses[0].coverage.limitations).toHaveLength(limits);
+    const [section] = prepareDependencyReport(report).sections;
+    expect(captureCounts(section!.observations).limits).toHaveLength(limits);
+  },
+);
 
 test("captured uses stay within the selected labels, query window and workload", async () => {
   await using dir = await scopedTemporaryDirectory("hosted-scope-");

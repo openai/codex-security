@@ -231,7 +231,7 @@ test("a rejected correction cannot hide the approved caller from a later disposi
         await expect(dismiss("secondary.js")).rejects.toThrow(
           "same scope and caller",
         );
-        await dismiss("app.js");
+        await dismiss("./app.js");
         return proposalJson();
       },
     },
@@ -372,11 +372,15 @@ test("reviewed trace and service citations keep their revision through publicati
       affectedVersion: true,
     }),
   ).rejects.toThrow(/trace/u);
-  site.path = "app.js";
+  site.path = "../app.js";
+  await expect(
+    validateDraftFinding({ ...context(f.path, scope), use: f.use }),
+  ).rejects.toThrow(/safe scan-relative/i);
+  site.path = "./app.js";
   f.use.proof.sink!.callSite.path = "./app.js";
   f.use.proof.conditions[0]!.citations[0]!.path = "./app.js";
   const evidence = [
-    { kind: "source" as const, path: "app.js", startLine: 2, endLine: 2 },
+    { kind: "source" as const, path: "./app.js", startLine: 2, endLine: 2 },
   ];
   const use = {
     ...f.use,
@@ -401,7 +405,7 @@ test("reviewed trace and service citations keep their revision through publicati
   );
   const saved = firstIssue(result).findings[0]!;
   expect(saved.trace?.[0]).toMatchObject({
-    site: { commit: f.revision },
+    site: { path: "app.js", commit: f.revision },
     argument: "request.body",
   });
   expect(saved.proof?.sink?.callSite).toMatchObject({
@@ -409,7 +413,7 @@ test("reviewed trace and service citations keep their revision through publicati
     commit: f.revision,
   });
   expect(saved.proof?.conditions[0]?.citations[0]?.path).toBe("app.js");
-  const expected = { ...evidence[0]!, commit: f.revision };
+  const expected = { ...evidence[0]!, path: "app.js", commit: f.revision };
   expect(saved.services?.[0]?.evidence[0]).toEqual(expected);
   for (const render of [
     renderDependencyReport,
@@ -776,11 +780,17 @@ test("an empty sink list fails before advisory lookup, while an empty source lis
     throw new Error("Unexpected lookup or model call");
   };
   await expect(
-    f.check({ sinks: [] }, { lookupPackage: unexpected, runAgent: unexpected }),
+    f.check(
+      { endpointScope: { sinks: [] } },
+      { lookupPackage: unexpected, runAgent: unexpected },
+    ),
   ).rejects.toThrow("at least one sink endpoint");
   await expect(
     f.check(
-      { vulnDescription: "Incorrect length validation.", sources: [] },
+      {
+        vulnDescription: "Incorrect length validation.",
+        endpointScope: { sources: [] },
+      },
       { runAgent: async () => proposalJson(f.use) },
     ),
   ).resolves.toMatchObject({
@@ -815,7 +825,10 @@ test("review gets the requested endpoints, resolved alias and opposing verdicts 
   const reason =
     "Reconcile the handler verdicts and exclude the unrelated inspect call.";
   const result = await f.check(
-    { vulnDescription: "Incorrect length validation.", sources, sinks },
+    {
+      vulnDescription: "Incorrect length validation.",
+      endpointScope: { sources: ["handler"], sinks: ["decode"] },
+    },
     {
       runAgent: async ({ prompt }) => {
         const { claims, feedback, ...input } = agentInput(prompt);

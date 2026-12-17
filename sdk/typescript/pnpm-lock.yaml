@@ -9,11 +9,11 @@ importers:
   .:
     dependencies:
       '@inquirer/checkbox':
-        specifier: 5.3.1
-        version: 5.3.1(@types/node@26.6.11)
+        specifier: 6.0.0
+        version: 6.0.0(@types/node@26.6.11)
       '@inquirer/confirm':
-        specifier: 6.4.1
-        version: 6.4.1(@types/node@26.6.11)
+        specifier: 7.0.0
+        version: 7.0.0(@types/node@26.6.11)
       '@inquirer/input':
         specifier: 5.2.1
         version: 5.2.1(@types/node@26.6.11)
@@ -21,17 +21,17 @@ importers:
         specifier: 4.4.1
         version: 4.4.1(@types/node@26.6.11)
       '@linear/sdk':
-        specifier: 104.1.0
-        version: 104.1.0(graphql@17.0.2)
+        specifier: 104.2.0
+        version: 104.2.0(graphql@17.0.2)
       '@octokit/core':
         specifier: 7.0.8
         version: 7.0.8
       '@openai/codex':
-        specifier: 0.177.4
-        version: 0.177.4
+        specifier: 0.178.0
+        version: 0.178.0
       '@openai/codex-sdk':
-        specifier: 0.177.4
-        version: 0.177.4
+        specifier: 0.178.0
+        version: 0.178.0
       add-mcp:
         specifier: 2.6.1
         version: 2.6.1
@@ -78,8 +78,8 @@ importers:
         specifier: 2.3.0
         version: 2.3.0
       undici:
-        specifier: 7.30.5
-        version: 7.30.5
+        specifier: 8.14.1
+        version: 8.14.1
       yaml:
         specifier: 2.9.1
         version: 2.9.1
@@ -323,18 +323,22 @@ packages:
     resolution: {integrity: sha512-WwCc5T9554vU/M3W6mztOJvZK/5RgMwQsGlSZSZpKA/H2IfsTWIPdn1WiS8+HHjhe3H0IsmQCXUlDbvGM6vvuA==}
     engines: {node: '>=23.5.0 || ^22.13.0 || ^20.17.0'}
 
-  '@inquirer/checkbox@5.3.1':
-    resolution: {integrity: sha512-AWb8O1kl/olRQt0fReEIlu8iCn8qaQ0OEIffeFsMrfhIlVSz/ud1EeeBhWnm057xhRqD+kYVD7Fk2X9Bk/oW6w==}
-    engines: {node: '>=23.5.0 || ^22.13.0 || ^20.17.0'}
+  '@inquirer/ansi@3.0.0':
+    resolution: {integrity: sha512-8pNussqb3nGqsQsCVy88QFufzJ6rd+S0oVbyGgAEnADlUgUGK2pmZa+jTKGLKLeaklgybN9e28ADhccrT/TAgQ==}
+    engines: {node: ^22.22.2 || ^24.15.0 || >=26.0.0}
+
+  '@inquirer/checkbox@6.0.0':
+    resolution: {integrity: sha512-D9AkyqcipQsUvdGv5Lt1gGR70fIsF4N97atL93rxZPlfUHTStWgVv/DBmteUprNBYsSRH6j0LYcF5hy9WhFdww==}
+    engines: {node: ^22.22.2 || ^24.15.0 || >=26.0.0}
     peerDependencies:
       '@types/node': '>=18'
     peerDependenciesMeta:
       '@types/node':
         optional: true
 
-  '@inquirer/confirm@6.4.1':
-    resolution: {integrity: sha512-ZLvGnS/+OtditM3RxULWDI3FVl3lR8mvh1ljZ8GCK8XKyfjI6Fq+ni6/2gbbH6n3gj6tinfNbE3QPplZ/xNVtQ==}
-    engines: {node: '>=23.5.0 || ^22.13.0 || ^20.17.0'}
+  '@inquirer/confirm@7.0.0':
+    resolution: {integrity: sha512-tGTIicOClKThpxfQuGZZXSsWlYPUHA6nIXrmsSpzUe3nDTqp+yz4CMR9Yk7/g89aW7iRAIOvCTtsx1XHey4UBQ==}
+    engines: {node: ^22.22.2 || ^24.15.0 || >=26.0.0}
     peerDependencies:
       '@types/node': '>=18'
     peerDependenciesMeta:
@@ -350,9 +354,22 @@ packages:
       '@types/node':
         optional: true
 
+  '@inquirer/core@13.0.0':
+    resolution: {integrity: sha512-4c9wWVTqyCLzwf7reqClSmlnRlAxSny90b+FujztqtpICw+hrU9hDLvuflE20y/vQYuMV6e3N8xIPuQKfKw+dQ==}
+    engines: {node: ^22.22.2 || ^24.15.0 || >=26.0.0}
+    peerDependencies:
+      '@types/node': '>=18'
+    peerDependenciesMeta:
+      '@types/node':
+        optional: true
+
   '@inquirer/figures@2.1.1':
     resolution: {integrity: sha512-63AOoKi9Wlsd1G+X5dKRg15GzN/WIEf0VghxHkcVn9JswideMlwq40qJMAO3II6JyhpDZPmi3CmVKjwOSYBAmA==}
     engines: {node: '>=23.5.0 || ^22.13.0 || ^20.17.0'}
+
+  '@inquirer/figures@3.0.0':
+    resolution: {integrity: sha512-ky0IXEptzTbT/z8OhIbk2L/jl3VMHMsdROXZPgMgsrdZQrMaTumKVA9hydmSt9nJnhBTdDKY3yF5u1/0sBJQ4A==}
+    engines: {node: ^22.22.2 || ^24.15.0 || >=26.0.0}
 
   '@inquirer/input@5.2.1':
     resolution: {integrity: sha512-HvxWvTZ+Yn7Ad0HJ6C4ajlLWL+cEIPMPjwkcqythTxu4nxwvFSNkEpBQJbnhSW3zbEi0JQ84I93CRsCz9P/opw==}
@@ -381,11 +398,20 @@ packages:
       '@types/node':
         optional: true
 
+  '@inquirer/type@5.0.0':
+    resolution: {integrity: sha512-hfKzrHRF+4MP/xhKEIDKw37ZiltPj8HvELkd27ejuu9u0ux7aVuilOt/kh51KgvOyrTDdP/FhpWJWcSO+xUyQw==}
+    engines: {node: ^22.22.2 || ^24.15.0 || >=26.0.0}
+    peerDependencies:
+      '@types/node': '>=18'
+    peerDependenciesMeta:
+      '@types/node':
+        optional: true
+
   '@jsdevtools/ono@7.1.3':
     resolution: {integrity: sha512-4JQNk+3mVzK3xh2rqd6RB4J46qUR19azEHBneZyTZM+c456qOrbbM/5xcR8huNCCcbVt7+UmizG6GuUvPvKUYg==}
 
-  '@linear/sdk@104.1.0':
-    resolution: {integrity: sha512-9xXN9QD2GO86QFo+ABDV/UmtaZZ4/FvLwl9p88no/eCHpL0R7EKkB84JHa1187tmyQqRzIRxP22rjB+DezY3XQ==}
+  '@linear/sdk@104.2.0':
+    resolution: {integrity: sha512-TEg1zvUeVeGb1u98nroJlij5D4pV6tsI3vhDGKcycqScJ4rEQizvXcbTkgKvffkK/5uBaNYToJnxmj77If0E8w==}
     engines: {node: ^20.19.0 || >=22.12.0}
 
   '@modelcontextprotocol/core@2.4.0':
@@ -501,47 +527,47 @@ packages:
   '@octokit/types@18.0.0':
     resolution: {integrity: sha512-l6bAF43PNxkJp6g+W4PjoUSSkxHomXw2nOum5CTftJz1NlV3vu93NImgOYtLf6CbBUb5j+fiuzW0PPQ5JTSvZA==}
 
-  '@openai/codex-sdk@0.177.4':
-    resolution: {integrity: sha512-rnm6oDbXeKD29BrxOW+Di14Zx5ri+KQoz7Cijby7361yO9/H4Qo1ETNNhNpqrqrT/DbSEiQ1dRLFRGTjNTRiIw==}
+  '@openai/codex-sdk@0.178.0':
+    resolution: {integrity: sha512-Yg4XzdJWWokgD0U6r30cKh8aO1oBc+QNfuj3OaHHymctCI8RxpPyD/KwymU5uvEmKvCz4Qor5+Z4MgTThkyzxQ==}
     engines: {node: '>=18'}
 
-  '@openai/codex@0.177.4':
-    resolution: {integrity: sha512-lfogbYX9uDPAxBbIsVx1RbkYqwmi3Ir8EtY5O/yc3C2/lw0wFT91gNxh52Pv3jAymVjG67t5xByWEms3IX7rpw==}
+  '@openai/codex@0.178.0':
+    resolution: {integrity: sha512-DuGFizIjJCu0g9bAfstSBgZDlmAj1IxelDnzWQD0yzRp9AZP/ZSYnf8TcoAUA3znmi+kusmAvqZF+gugeB04AQ==}
     engines: {node: '>=16'}
     hasBin: true
 
-  '@openai/codex@0.177.4-darwin-arm64':
-    resolution: {integrity: sha512-3oTLmYi96o82dAFaxdxj0k1csY1Jw4if54aIrYUB1rE5UWNPv/mLzCQW9R4HjsVkuAOn4PUltYc41IJMDBh/9Q==}
+  '@openai/codex@0.178.0-darwin-arm64':
+    resolution: {integrity: sha512-q28a5045JXJ76XC+YkT/YdBg3Ua9VkycXxhK2YEO41FeTWoFA/Vypsd2xpfp6//+k8oQp9c+Enhkb0IesB0yQg==}
     engines: {node: '>=16'}
     cpu: [arm64]
     os: [darwin]
 
-  '@openai/codex@0.177.4-darwin-x64':
-    resolution: {integrity: sha512-bOV0V5q7fUYrZngA2WTbhifGigA1OR4ihub5oBkiokG8uBtoeBoZm7cg4icYQPhqpcB/tuR2doKMa9xZKSFpuQ==}
+  '@openai/codex@0.178.0-darwin-x64':
+    resolution: {integrity: sha512-mJ/DMpC5UqlqcO44b0x50dNb674Ml4UZA44b5CmqqCm+PFcHUdQLkwprXF/moj+6H0MFapPKN4DX6eF3kE65sA==}
     engines: {node: '>=16'}
     cpu: [x64]
     os: [darwin]
 
-  '@openai/codex@0.177.4-linux-arm64':
-    resolution: {integrity: sha512-vjnkpPe0ZsQRgJSin3gjQ7pxkwXwjNKl6JCVna1aATurelz76ezktRGvjhkZY+T8GK/bGsjFiBgVAtOXt1nM1Q==}
+  '@openai/codex@0.178.0-linux-arm64':
+    resolution: {integrity: sha512-gWK0bE5DGVbjihSwp/gC60ihEdEx+Sdyth1mR8xojzFkLIjG24qP+5wKHPCm18/yYvudQKiey0z9KxC+ZsY5kQ==}
     engines: {node: '>=16'}
     cpu: [arm64]
     os: [linux]
 
-  '@openai/codex@0.177.4-linux-x64':
-    resolution: {integrity: sha512-DRvCCqRt4krDATyxcEYVHHniCshGkSlDOAyZXp0APe1y9F3ZFlDnNKZSnGVtQVUPhjR/h5t4GeT8jCp/kUnfFw==}
+  '@openai/codex@0.178.0-linux-x64':
+    resolution: {integrity: sha512-B/+rnXGqC65TJO29PE38R2W/q+fdUe3l/+EMtStML5l2+0RHWO++8U2nOYMz26CYIeXO4b/m6eQluGbi9Upb+g==}
     engines: {node: '>=16'}
     cpu: [x64]
     os: [linux]
 
-  '@openai/codex@0.177.4-win32-arm64':
-    resolution: {integrity: sha512-c4edkyME8PO+dq1lz5W9KsEqjcnGG3YpOS/lHKqgw0G9N9YMiRkAxHGlXVcA8xpVyl1rO3hYeLrN4vDWHNdAhg==}
+  '@openai/codex@0.178.0-win32-arm64':
+    resolution: {integrity: sha512-Jjm78BUZa0emHO1MzFsmj/8M+rsmyUWcBvBJwILosu0CIqCZ894YyxEAI7Z/8a7Eebd1RgUgLJ8yNPoKOhfxCA==}
     engines: {node: '>=16'}
     cpu: [arm64]
     os: [win32]
 
-  '@openai/codex@0.177.4-win32-x64':
-    resolution: {integrity: sha512-DYswDG//5F6E1/a5g16ymZV5lx5/zdhiY0tIMGqj2mYOD2/LO3/ymubqjP/HFdMfYv3Lx30mYrz8Fx/YscL+dg==}
+  '@openai/codex@0.178.0-win32-x64':
+    resolution: {integrity: sha512-/U9I4O4fMDw6NHxvFhgtWnE0LVnQHIOz/dE8ktVFCH/K6dE/3AeDTa2/02KJ9/Itle7zxIyTjYepypJJmLnzAg==}
     engines: {node: '>=16'}
     cpu: [x64]
     os: [win32]
@@ -922,6 +948,10 @@ packages:
     resolution: {integrity: sha512-dkEJPVvun4FryqBmZ5KhDo0K9iDXAwn08tMLDinNdRBNPcYEDiWYysLcc6k3mjTMlbP9KyylvRpd4wFtwrT9rw==}
     engines: {node: ^20.17.0 || >=22.9.0}
 
+  mute-stream@4.0.0:
+    resolution: {integrity: sha512-gSrprq0fJ3EiOErzjdIZrjysVVmJ4uu1QWfCDss5LypA5OXvrMje5Ym5z6V6RLyJ2eF87lasX7t6a0AnFvZblg==}
+    engines: {node: ^22.22.2 || ^24.15.0 || >=26.0.0}
+
   onetime@5.1.2:
     resolution: {integrity: sha512-kbpaSSGJTWdAY5KPVeMOKXSrPtr8C8C7wodJbcsd51jRnmD+GZu8Y0VoU6Dm5Z4vWr0Ig/1NKuWRKf7j5aaYSg==}
     engines: {node: '>=6'}
@@ -1058,9 +1088,9 @@ packages:
   undici-types@8.9.0:
     resolution: {integrity: sha512-KTDyRTYX8sWmKXAikPHHSyc63CRPETMctyjKFupcC6OBLXT3xsN0e9aF7m+mIXutFWpUXuedtowG7iLOzp0kQg==}
 
-  undici@7.30.5:
-    resolution: {integrity: sha512-i3Q7zyqV+qOwVSWUtILr0mXTQt0oUevFobbyCKiQ2MZKgYufbel4+RtdTcfvFt89g0kIaLkTzuYsNZNrUNnwHA==}
-    engines: {node: '>=20.18.1'}
+  undici@8.14.1:
+    resolution: {integrity: sha512-mZ8eZekRw1Cv94xAigmXNwZJqvLz8VSt4w61TYkf61twqjTMog818vNzOIbnnuUeyWE5VrKQHG3607WVwRHEGQ==}
+    engines: {node: '>=22.19.0'}
 
   universal-user-agent@7.0.3:
     resolution: {integrity: sha512-TmnEAEAsBJVZM/AADELsK76llnwcf9vMKuPz8JflO1frO8Lchitr0fNaN9d+Ap0BjKtqWqd/J17qeDnXh8CL2A==}
@@ -1203,19 +1233,21 @@ snapshots:
 
   '@inquirer/ansi@2.1.1': {}
 
-  '@inquirer/checkbox@5.3.1(@types/node@26.6.11)':
+  '@inquirer/ansi@3.0.0': {}
+
+  '@inquirer/checkbox@6.0.0(@types/node@26.6.11)':
     dependencies:
-      '@inquirer/ansi': 2.1.1
-      '@inquirer/core': 12.1.1(@types/node@26.6.11)
-      '@inquirer/figures': 2.1.1
-      '@inquirer/type': 4.3.1(@types/node@26.6.11)
+      '@inquirer/ansi': 3.0.0
+      '@inquirer/core': 13.0.0(@types/node@26.6.11)
+      '@inquirer/figures': 3.0.0
+      '@inquirer/type': 5.0.0(@types/node@26.6.11)
     optionalDependencies:
       '@types/node': 26.6.11
 
-  '@inquirer/confirm@6.4.1(@types/node@26.6.11)':
+  '@inquirer/confirm@7.0.0(@types/node@26.6.11)':
     dependencies:
-      '@inquirer/core': 12.1.1(@types/node@26.6.11)
-      '@inquirer/type': 4.3.1(@types/node@26.6.11)
+      '@inquirer/core': 13.0.0(@types/node@26.6.11)
+      '@inquirer/type': 5.0.0(@types/node@26.6.11)
     optionalDependencies:
       '@types/node': 26.6.11
 
@@ -1232,7 +1264,22 @@ snapshots:
     optionalDependencies:
       '@types/node': 26.6.11
 
+  '@inquirer/core@13.0.0(@types/node@26.6.11)':
+    dependencies:
+      '@inquirer/ansi': 3.0.0
+      '@inquirer/figures': 3.0.0
+      '@inquirer/type': 5.0.0(@types/node@26.6.11)
+      cli-width: 4.1.0
+      fast-string-width: 3.0.2
+      fast-wrap-ansi: 0.2.2
+      mute-stream: 4.0.0
+      signal-exit: 4.1.0
+    optionalDependencies:
+      '@types/node': 26.6.11
+
   '@inquirer/figures@2.1.1': {}
+
+  '@inquirer/figures@3.0.0': {}
 
   '@inquirer/input@5.2.1(@types/node@26.6.11)':
     dependencies:
@@ -1253,9 +1300,13 @@ snapshots:
     optionalDependencies:
       '@types/node': 26.6.11
 
+  '@inquirer/type@5.0.0(@types/node@26.6.11)':
+    optionalDependencies:
+      '@types/node': 26.6.11
+
   '@jsdevtools/ono@7.1.3': {}
 
-  '@linear/sdk@104.1.0(graphql@17.0.2)':
+  '@linear/sdk@104.2.0(graphql@17.0.2)':
     dependencies:
       '@graphql-typed-document-node/core': 3.2.0(graphql@17.0.2)
     transitivePeerDependencies:
@@ -1360,35 +1411,35 @@ snapshots:
     dependencies:
       '@octokit/openapi-types': 29.0.1
 
-  '@openai/codex-sdk@0.177.4':
+  '@openai/codex-sdk@0.178.0':
     dependencies:
-      '@openai/codex': 0.177.4
+      '@openai/codex': 0.178.0
 
-  '@openai/codex@0.177.4':
+  '@openai/codex@0.178.0':
     optionalDependencies:
-      '@openai/codex-darwin-arm64': '@openai/codex@0.177.4-darwin-arm64'
-      '@openai/codex-darwin-x64': '@openai/codex@0.177.4-darwin-x64'
-      '@openai/codex-linux-arm64': '@openai/codex@0.177.4-linux-arm64'
-      '@openai/codex-linux-x64': '@openai/codex@0.177.4-linux-x64'
-      '@openai/codex-win32-arm64': '@openai/codex@0.177.4-win32-arm64'
-      '@openai/codex-win32-x64': '@openai/codex@0.177.4-win32-x64'
+      '@openai/codex-darwin-arm64': '@openai/codex@0.178.0-darwin-arm64'
+      '@openai/codex-darwin-x64': '@openai/codex@0.178.0-darwin-x64'
+      '@openai/codex-linux-arm64': '@openai/codex@0.178.0-linux-arm64'
+      '@openai/codex-linux-x64': '@openai/codex@0.178.0-linux-x64'
+      '@openai/codex-win32-arm64': '@openai/codex@0.178.0-win32-arm64'
+      '@openai/codex-win32-x64': '@openai/codex@0.178.0-win32-x64'
 
-  '@openai/codex@0.177.4-darwin-arm64':
+  '@openai/codex@0.178.0-darwin-arm64':
     optional: true
 
-  '@openai/codex@0.177.4-darwin-x64':
+  '@openai/codex@0.178.0-darwin-x64':
     optional: true
 
-  '@openai/codex@0.177.4-linux-arm64':
+  '@openai/codex@0.178.0-linux-arm64':
     optional: true
 
-  '@openai/codex@0.177.4-linux-x64':
+  '@openai/codex@0.178.0-linux-x64':
     optional: true
 
-  '@openai/codex@0.177.4-win32-arm64':
+  '@openai/codex@0.178.0-win32-arm64':
     optional: true
 
-  '@openai/codex@0.177.4-win32-x64':
+  '@openai/codex@0.178.0-win32-x64':
     optional: true
 
   '@scalar/openapi-types@0.8.0': {}
@@ -1704,6 +1755,8 @@ snapshots:
 
   mute-stream@3.0.0: {}
 
+  mute-stream@4.0.0: {}
+
   onetime@5.1.2:
     dependencies:
       mimic-fn: 2.1.0
@@ -1825,7 +1878,7 @@ snapshots:
 
   undici-types@8.9.0: {}
 
-  undici@7.30.5: {}
+  undici@8.14.1: {}
 
   universal-user-agent@7.0.3: {}
 

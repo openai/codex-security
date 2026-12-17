@@ -231,7 +231,7 @@ function addDetachedWorktree(repository: string, linked: string) {
   git(repository, "worktree", "add", "--quiet", "--detach", linked);
 }
 
-const origin = "https://example.test/team/components.git";
+const origin = "https://git.bücher.example/team/components.git";
 function cloneWithMatchingOrigin(repository: string, clone: string) {
   git(repository, "remote", "add", "origin", origin);
   git(repository, "clone", "--quiet", repository, clone);
@@ -240,7 +240,7 @@ function cloneWithMatchingOrigin(repository: string, clone: string) {
     "remote",
     "set-url",
     "origin",
-    "git@example.test:team/components.git",
+    "git@GIT.BÜCHER.EXAMPLE:team/components.git",
   );
 }
 async function commitComponents(repository: string, ...dirs: string[]) {
@@ -499,11 +499,15 @@ test("dedupe can resume by uppercase prefix without another review or group writ
   expect(
     await store.listDedupeGroups(first.duplicateGroups[0]![0]!),
   ).toHaveLength(1);
-  expect(
-    await f.select(
-      "urn:uuid:{{" + f.first.replaceAll("-", "").toUpperCase() + "}}",
-    ),
-  ).toBe(f.first);
+  expect(await f.select("urn:uuid:" + f.first.toUpperCase())).toBe(f.first);
+  expect(await f.select("uuid:" + f.first)).toBe(f.first);
+  await expect(f.select("uuid:uuid:" + f.first)).rejects.toThrow(
+    "scan not found",
+  );
+  expect(await f.select(f.first.replaceAll("-", ""))).toBe(f.first);
+  await expect(f.select("urn:uuid:{{" + f.first + "}}")).rejects.toThrow(
+    "scan not found",
+  );
 });
 
 posix(
@@ -1294,6 +1298,22 @@ posix(
     );
   },
 );
+
+test("latest matches a clone with a bracketed SCP-style IPv6 origin", async () => {
+  const f = await workspace(true);
+  const clone = join(f.root, "clone");
+  cloneWithMatchingOrigin(f.repository, clone);
+  for (const repo of [f.repository, clone])
+    git(
+      repo,
+      "remote",
+      "set-url",
+      "origin",
+      "git@[2001:db8::1]:org/project.git",
+    );
+  const id = await f.scan();
+  expect(await f.select("latest", clone)).toBe(id);
+});
 
 test("latest enforces component scope across linked worktrees and same-origin clones", async () => {
   const f = await workspace(true);

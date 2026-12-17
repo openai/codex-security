@@ -11,8 +11,15 @@ import {
   filesystemId,
   gitGeneration,
   repositoryTools,
+  sameDevice,
 } from "./git-generation";
-import { historyPredates } from "./repository-migrations";
+import { macAliases, macOwner } from "./mac-history";
+import {
+  historyPredates,
+  legacyTargetPath,
+  stableTargetId,
+} from "./repository-migrations";
+import { canonicalScanRoot } from "./state-path";
 
 type Target = {
   id: string;
@@ -122,7 +129,8 @@ function historyTools(
   }
   for (const path of paths) {
     if (resolve(path) !== path) return;
-    for (const spelling of new Set([path, resolvedPathText(path, false)])) {
+    // A file may now block a saved path below a checkout root.
+    for (const spelling of new Set([path, canonicalScanRoot(path, true)])) {
       if (!spelling.isWellFormed()) return;
       if (
         !statSync(spelling, { throwIfNoEntry: false })?.isDirectory() &&
@@ -141,20 +149,40 @@ function historyTools(
 export type RepositoryScope = {
   path: string;
   generation?: string;
+  aliases?: Set<string>;
+  volume?: string;
   targetId?: string;
   checkout?: { root: string; git: string; relative: string };
   clause: string;
   values: string[];
 };
 
+export function matchesGeneration(
+  scope: { generation?: string | null; aliases?: Set<string> },
+  generation: unknown,
+) {
+  return (
+    scope.generation === generation ||
+    (typeof generation === "string" && !!scope.aliases?.has(generation))
+  );
+}
+
 // A verified checkout includes older, unversioned scans only for its
 // own target. They never authorize reading another worktree's history.
-export function scanFilter(generation?: string | null, targetId?: string) {
+export function scanFilter(
+  generation?: string | null,
+  targetId?: string,
+  aliases?: Set<string>,
+) {
   const clauses: string[] = [];
   const values: string[] = [];
   if (generation) {
-    clauses.push("scans.repository_generation = ?");
-    values.push(generation);
+    values.push(generation, ...(aliases ?? []));
+    clauses.push(
+      "scans.repository_generation IN (" +
+        values.map(() => "?").join(",") +
+        ")",
+    );
   }
   if (targetId) {
     clauses.push(
@@ -163,6 +191,7 @@ export function scanFilter(generation?: string | null, targetId?: string) {
     values.push(targetId);
   }
   return {
+    ...(generation && aliases?.size ? { generation, aliases } : {}),
     clause: clauses.length ? "(" + clauses.join(" OR ") + ")" : "0",
     values,
   };
@@ -191,7 +220,7 @@ export function scanCheckoutScope(
   if (generation === null) {
     if (!scope.targetId || scope.targetId !== targetId || scope.path !== path)
       return;
-  } else if (!generation || scope.generation !== generation) return;
+  } else if (!generation || !matchesGeneration(scope, generation)) return;
   return scope;
 }
 
@@ -216,12 +245,49 @@ function recordedTargets(database: DatabaseSync, decoder: TextDecoder) {
   return targets;
 }
 
+// A Python draft could retain the submitted path while hashing its pathlib
+// spelling. Only repair that mismatch before the first scan. Never infer a
+// binding from an ID alone or collapse a parent across a symlink.
+function protectDraftTarget(
+  database: DatabaseSync,
+  targets: Target[],
+  requested: string,
+) {
+  const id = stableTargetId(requested);
+  const index = targets.findIndex((entry) => entry.id === id);
+  const target = targets[index];
+  if (!target?.identity || legacyTargetPath(target.path) !== requested) return;
+  const draft = database
+    .prepare(
+      `
+      SELECT 1 FROM workspaces WHERE target_id=$id AND target_path=$stored
+        AND NOT EXISTS (SELECT 1 FROM scans
+          WHERE target_id=$id OR target_path IN ($stored,$requested)
+            OR workspace_id IN (SELECT id FROM workspaces WHERE target_id=$id))
+        AND NOT EXISTS (SELECT 1 FROM workspaces
+          WHERE (target_id=$id OR target_path IN ($stored,$requested))
+            AND (target_id IS NOT $id OR target_path IS NOT $stored OR submitted
+              OR target_path_unvalidated OR active_scan_id IS NOT NULL))
+      LIMIT 1
+    `,
+    )
+    .get({ id, stored: target.path, requested });
+  if (!draft) return;
+  // Protect the canonical directory during Git lookup, but keep the original
+  // binding for the writer's comparison under the registration lock.
+  targets[index] = { ...target, path: requested };
+  return target;
+}
+
 // Standalone inspection has no database. Workspace operations must also
 // exclude checkout boundaries recorded by every earlier scan.
 export function setupTools(requested: string, database?: DatabaseSync) {
   const targets = database
     ? recordedTargets(database, databaseDecoder(database))
     : [];
+  const target =
+    targets.find(({ path }) => path === requested) ??
+    (database && protectDraftTarget(database, targets, requested));
   let tools;
   try {
     tools = historyTools(database, targets, requested);
@@ -232,8 +298,26 @@ export function setupTools(requested: string, database?: DatabaseSync) {
   return {
     git: tools?.git ?? "",
     stat: tools?.stat,
-    target: targets.find(({ path }) => path === requested),
+    target,
   };
+}
+
+/** Inspect a checkout with the complete volume serials in its saved history. */
+export function liveGeneration(
+  database: DatabaseSync,
+  path: string,
+  { git, stat }: { git: string; stat: string | undefined },
+) {
+  let serials: (bigint | string)[] = [];
+  if (process.platform === "win32") {
+    // Serials above SQLite's integer range are text, which sorts after integers.
+    const rows = database.prepare(
+      "SELECT DISTINCT target_device AS serial FROM scans WHERE target_device>0xffffffff",
+    );
+    rows.setReadBigInts(true);
+    serials = rows.all().map((row) => row.serial as bigint | string);
+  }
+  return gitGeneration(path, git, stat, true, serials);
 }
 
 // A target's current checkout and historical rows must agree. Missing owner
@@ -246,6 +330,15 @@ export function repositoryOwner(
   live: ReturnType<typeof gitGeneration>,
   purpose: "history" | "register" | "local-only" = "history",
 ) {
+  if (live?.volumes && purpose !== "local-only")
+    return macOwner(
+      database,
+      targetId,
+      path,
+      stored,
+      live,
+      purpose === "register",
+    );
   const owner = statSync(path, { bigint: true });
   if (!owner.isDirectory()) return;
   const device = filesystemId(owner.dev);
@@ -278,7 +371,7 @@ export function repositoryOwner(
       purpose === "local-only" &&
       (row.target_id !== targetId ||
         row.target_revision !== "unversioned" ||
-        row.target_device !== device ||
+        !sameDevice(row.target_device, device) ||
         row.target_inode !== inode)
     )
       return;
@@ -299,7 +392,7 @@ export function repositoryOwner(
     // generation also allows a component directory to be recreated.
     if (
       row.target_inode !== inode ||
-      (process.platform !== "linux" && row.target_device !== device)
+      (process.platform !== "linux" && !sameDevice(row.target_device, device))
     )
       mismatch = true;
   }
@@ -324,7 +417,7 @@ export function repositoryOwner(
     if (!stored && !generation && !predates) return;
   }
   if (!live) return { historical, generation: null };
-  // A macOS checkout may have been offline during migration. Authenticate
+  // A macOS checkout without a volume UUID may have been offline during migration. Authenticate
   // its old digest only with the same strict owner evidence as migration 84.
   if (
     process.platform === "darwin" &&
@@ -342,6 +435,22 @@ export function repositoryOwner(
     )
     .get(live.previous, live.previous);
   return { historical, generation: previous ? live.previous : live.generation };
+}
+
+function hasComponentHistory(
+  database: DatabaseSync,
+  live: NonNullable<ReturnType<typeof gitGeneration>>,
+) {
+  const scope = scanFilter(
+    live.generation,
+    undefined,
+    live.volumes
+      ? macAliases(database, live.volumes)
+      : new Set([live.previous]),
+  );
+  return database
+    .prepare("SELECT 1 FROM scans WHERE " + scope.clause + " LIMIT 1")
+    .get(...scope.values);
 }
 
 export function repositoryScopeReader(
@@ -442,7 +551,7 @@ export function repositoryScopeReader(
         return { path, targetId: target.id, ...scanFilter(null, target.id) };
       }
       const inspect = (selected: string) =>
-        gitGeneration(selected, tools.git, tools.stat);
+        liveGeneration(database, selected, tools);
       let live = inspect(target?.path ?? path);
       if (!live) return;
       // A component with its own history, even in a sibling worktree, wins
@@ -450,11 +559,7 @@ export function repositoryScopeReader(
       if (
         !target &&
         live.relative !== "." &&
-        !database
-          .prepare(
-            "SELECT 1 FROM scans WHERE repository_generation IN (?, ?) LIMIT 1",
-          )
-          .get(live.generation, live.previous)
+        !hasComponentHistory(database, live)
       ) {
         path = live.root;
         target = targetAt(path);
@@ -471,12 +576,15 @@ export function repositoryScopeReader(
       );
       if (!owner?.generation) return;
       const { generation } = owner;
+      const aliases = "aliases" in owner ? owner.aliases : undefined;
       return {
         path,
         generation,
+        aliases,
+        volume: live.volumes?.target.uuid,
         checkout: { root: live.root, git: tools.git, relative: live.relative },
         targetId: target?.id,
-        ...scanFilter(generation, target?.id),
+        ...scanFilter(generation, target?.id, aliases),
       };
     } catch (error) {
       if (error instanceof Error && "syscall" in error) return;

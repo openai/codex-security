@@ -1,11 +1,17 @@
+import { recordCheckpointUpdates } from "./finding-updates";
+import { budgetStop } from "./completion-stop";
 import { hash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import * as z from "zod/v4";
 import { draftDigest } from "../artifact-scan-draft";
-import { contractJson, parseContractJson } from "../contract-json";
+import {
+  canonicalManifestBytes,
+  contractJson,
+  parseContractJson,
+} from "../contract-json";
 import { portableRelativePath } from "../contract-values";
 import type {
   CoverageDocument,
@@ -14,15 +20,23 @@ import type {
 } from "../models";
 import { asRecord, isRecord } from "../record";
 import {
+  bindFinalizationInputs,
   bindScanDraft,
   checkpointReviewState,
+  prepareScanFinalization,
   publishScanModel,
 } from "../scan-finalization";
 import { manifestIsSealed, trackingReviewState } from "../sealed-contract";
-import { openArtifactRoot, openScanReadRoot } from "../scan-read-root";
+import {
+  openArtifactRoot,
+  openScanReadRoot,
+  type FileVersions,
+} from "../scan-read-root";
 import { isReservedArtifactPath } from "../reserved-artifacts";
 import {
   completionScan,
+  requestedFindingScope,
+  verifyManifestBinding,
   workbenchCompletionBinding,
   type CompletionScan,
 } from "./completion-binding";
@@ -31,7 +45,7 @@ import { withWorkbenchDatabase, workbenchDatabasePath } from "./database";
 import { requireGeneration } from "./deep-coordinator";
 import { timestamp } from "./deep-workers";
 import { trustedRoot } from "./finding-artifacts";
-import { reducerIteration } from "./reducer-selection";
+import { latestResult } from "./reducer-selection";
 import {
   requireClaim,
   requireModelOwner,
@@ -39,6 +53,7 @@ import {
   scanOwner,
 } from "./scan-owner";
 import { phaseSchema } from "./progress-phases";
+import { resumeCliScan } from "./scan-resume";
 import { transaction } from "./transaction";
 
 type Root = ReturnType<typeof openScanReadRoot>;
@@ -92,26 +107,6 @@ function stageName(dir: string, path: string, checkpoint = false) {
       `Scan ${checkpoint ? "checkpoint" : "draft"} must be inside the registered scan drafts directory.`,
     );
   return "drafts/" + name;
-}
-
-function latestResult(db: DatabaseSync, id: string) {
-  let latest = -1n,
-    selected = null;
-  for (const row of db
-    .prepare(
-      `SELECT json_quote(result_manifest_path) AS path FROM deep_scan_workers
-    WHERE scan_id=? AND kind='dedup' AND status='succeeded' AND result_manifest_path!=''
-    ORDER BY coalesce(completed_at,'') DESC,id DESC`,
-    )
-    .all(id)) {
-    const path: string = JSON.parse(String(row.path));
-    const iteration = reducerIteration(dirname(path));
-    if (iteration > latest) {
-      latest = iteration;
-      selected = path;
-    }
-  }
-  return selected;
 }
 
 function deepPublication(
@@ -368,14 +363,13 @@ async function writeDraft(
     if (!original) return { scanId: id, status: "checkpoint_conflict" };
     coverage = { ...original, ...coverage };
   }
-  const projected = encode(
-    bindScanDraft(
-      manifest,
-      findings,
-      coverage,
-      workbenchCompletionBinding(scan, timestamp()),
-    ),
+  const bound = bindScanDraft(
+    manifest,
+    findings,
+    coverage,
+    workbenchCompletionBinding(scan, timestamp()),
   );
+  const projected = encode(bound);
   const projectedName = checkpointName(projected);
   let bytes: Buffer | undefined;
   let input: Document | undefined;
@@ -437,6 +431,7 @@ async function writeDraft(
     [manifestName, Buffer.from(contractJson(manifest, true, false) + "\n")],
   ]);
   // Admission, digest checks and both serializations must precede publication.
+  root.verifyOutputs();
   const inputName = bytes && checkpointName(bytes);
   if (bytes) root.publishFile("checkpoints/" + inputName, bytes);
   if (checkpointOnly && bytes) return status;
@@ -479,6 +474,8 @@ async function writeDraft(
     !findings.findings.length &&
     !coverage.surfaces?.length &&
     !coverage.deferred?.length;
+  if (!modelOnly && (!deep || complete !== false))
+    recordCheckpointUpdates(db, scan, bound);
   if (scan.mode === "standard" && !modelOnly)
     recordProgress(db, id, complete === false ? "discovery" : "reporting");
   return { ...status, ...diagnostic };
@@ -513,6 +510,35 @@ function saveFile(
     "parent",
   );
   return { ...(scanId ? { scanId } : {}), path: join(dir, relative) };
+}
+
+// Only a new typed draft may replace an agent-authored seal. Recheck the
+// saved session and the files because resume can happen long after rejection.
+async function canReplaceDraft(
+  db: DatabaseSync,
+  scan: CompletionScan,
+  bytes: Buffer,
+  versions: FileVersions,
+) {
+  if (scan.mode !== "standard") return false;
+  const manifest = document(bytes);
+  if (bytes.equals(canonicalManifestBytes(manifest))) return false;
+  const resume = await resumeCliScan(db, String(scan.id), true);
+  if (!("scanId" in resume)) return false;
+  const binding = workbenchCompletionBinding(scan, timestamp(), manifest);
+  const prepared = await prepareScanFinalization(String(scan.scan_dir), {
+    completionBinding: binding,
+    expectedCoverageMode: binding.coverageMode,
+    findingScope: requestedFindingScope(scan),
+  });
+  if (
+    !prepared?.wasSealed ||
+    prepared.inputDigests.get(manifestName) !== hash("sha256", bytes)
+  )
+    return false;
+  verifyManifestBinding(scan, prepared.manifest);
+  await bindFinalizationInputs(prepared, versions);
+  return true;
 }
 
 export async function scanWriteCommand(
@@ -556,7 +582,11 @@ export async function scanWriteCommand(
           : "Scan artifacts are owned by another continuation.",
       );
       const scan = completionScan(db, id);
-      if (scan.status !== "running" || scan.seal_manifest_digest !== null)
+      if (
+        scan.status !== "running" ||
+        scan.seal_manifest_digest !== null ||
+        budgetStop(scan)
+      )
         throw new Error(
           command === "write-scan-draft"
             ? "The scan stopped; its saved checkpoint was retained without replacing sealed results."
@@ -565,12 +595,18 @@ export async function scanWriteCommand(
       const dir = String(scan.scan_dir);
       if (!dir.isWellFormed() || resolve(dir) !== dir)
         throw new Error("Expected a canonical UTF-8 scan directory.");
-      const root = openScanReadRoot(dir, true);
+      const versions: FileVersions = new Map();
+      const root = openScanReadRoot(dir, true, versions);
       try {
         if (!trustedRoot(dir, root))
           throw new Error("Expected a trusted scan directory.");
         const current = await read(root, manifestName);
-        if (current && manifestIsSealed(asRecord(document(current).scan) ?? {}))
+        if (
+          current &&
+          manifestIsSealed(asRecord(document(current).scan) ?? {}) &&
+          (!("draftPath" in req) ||
+            !(await canReplaceDraft(db, scan, current, versions)))
+        )
           throw new Error(
             "The scan is sealed; its artifacts cannot be modified.",
           );

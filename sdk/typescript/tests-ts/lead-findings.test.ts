@@ -6,11 +6,13 @@ import {
   utimes,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { deriveFindingIdentity, loadContract } from "../src/contract.js";
 import { appendLeadFindings } from "../src/lead-findings.js";
+import { indexLeadReports, type LeadReport } from "../src/lead-reports.js";
 import type { FindingsDocument } from "../src/models.js";
-import { meetsSeverity } from "../src/scan-settings.js";
+import { prepareScanLeads } from "../src/scan-leads.js";
+import { atOrAboveSeverity } from "../src/scan-settings.js";
 import { workbenchArgs } from "../src/workbench-arguments.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { readJson, writeJson } from "./support/json.js";
@@ -268,20 +270,64 @@ test("a concurrent checkpoint wins over an in-flight comparison", async () => {
 test("exact and reworded alerts retain their evidence and application ratings on one issue", async () => {
   await using tmp = await scopedTemporaryDirectory("codex-security-citations-");
   const review = await standardDraft(tmp.path);
-  const { scanDir, finding, standard, repeated } = review;
+  const { scanDir, finding, standard } = review;
   const first = { report: "report.sarif", run: 0, result: 3, ruleId: null };
   const second = { ...first, result: 7, ruleId: "EXAMPLE|[link]" };
+  const lead = {
+    ...first,
+    chain: [second],
+    chainDescription: "An extracted file replaces a startup script.",
+  };
+  const evidence = {
+    remediation: "Move startup scripts outside the writable tree.",
+    attackPath: { impact: "The script runs as the service." },
+    validation: { summary: "The service loads the script at startup." },
+  };
   const exact = {
     ...finding,
-    provenance: { source: "local_plugin", lead: first },
+    ...evidence,
+    provenance: { source: "local_plugin", lead },
   };
-  repeated.provenance = { source: "local_plugin", lead: second };
+  const paraphrase = "An overwritten startup script gives code execution.";
+  const startup = {
+    id: "startup",
+    path: "startup.py",
+    startLine: 2,
+    label: "Service startup",
+    code: 'run_path("uploads/install.py")',
+    explanation: "The service runs the overwritten script.",
+  };
+  await writeFile(
+    join(tmp.path, "repo", startup.path),
+    "from runpy import run_path\n" + startup.code,
+  );
+  const repeated = {
+    ...review.repeated,
+    codeEvidence: [startup],
+    attackPath: {
+      impact: {
+        level: "critical",
+        why: "The service account can deploy to every tenant.",
+        rationale: "The replacement inherits the deployment credentials.",
+      },
+    },
+    validation: {
+      method: "Restarted the service with an archive fixture.",
+      evidenceRefs: [startup.id],
+      assertions: ["The replacement script ran with deployment credentials."],
+    },
+  };
+  repeated.provenance = {
+    ...exact.provenance,
+    lead: { ...lead, chainDescription: paraphrase },
+  };
   repeated.severity = {
     level: "critical",
     rationale: "Additional application impact",
   };
+  await appendLeadFindings(review, [exact]);
   expect(
-    await appendLeadFindings(review, [exact, repeated], async () => match()),
+    await appendLeadFindings(review, [repeated], async () => match()),
   ).toBe(true);
   expect(await appendLeadFindings(review, [exact])).toBe(false);
   const sealed = await review.seal();
@@ -292,9 +338,14 @@ test("exact and reworded alerts retain their evidence and application ratings on
       provenance: {
         originalSeverity: standard.severity,
         corroboratingLeads: [
-          { ...first, severity: exact.severity, locations: exact.locations },
           {
-            ...second,
+            ...lead,
+            ...evidence,
+            severity: exact.severity,
+            locations: exact.locations,
+          },
+          {
+            ...first,
             severity: repeated.severity,
             locations: repeated.locations,
           },
@@ -306,6 +357,20 @@ test("exact and reworded alerts retain their evidence and application ratings on
   expect(report).toContain(`#1 ${standard.title}`);
   expect(report).toContain("runs[0].results[3]");
   expect(report).toContain("EXAMPLE\\|\\[link\\]");
+  expect(report).toContain(lead.chainDescription);
+  expect(report).not.toContain(paraphrase);
+  const chains = report
+    .split("### Attack chains")[1]
+    ?.split("### Lead evidence")[0];
+  expect(chains).toContain(evidence.remediation);
+  expect(chains).toContain(evidence.attackPath.impact);
+  expect(chains).toContain(evidence.validation.summary);
+  expect(chains).toContain(repeated.attackPath.impact.why);
+  expect(chains).toContain(repeated.attackPath.impact.rationale);
+  expect(chains).toContain(repeated.validation.method);
+  expect(chains).toContain(repeated.validation.assertions[0]);
+  expect(chains).toContain("startup.py:2");
+  expect(chains).not.toContain(startup.code);
 });
 
 test("swapping ratings and dropping a sibling preserve the CI decision and issue identity", async () => {
@@ -332,7 +397,7 @@ test("swapping ratings and dropping a sibling preserve the CI decision and issue
     const { findings } = (await review.seal()).findings;
     const kept = findings.at(-1)!;
     expect(kept.locations).toEqual(invoice.locations);
-    expect(meetsSeverity(kept, "high")).toBe(true);
+    expect(atOrAboveSeverity("high")(kept)).toBe(true);
     expect(kept.provenance["corroboratingLeads"]).toMatchObject([
       { severity: firstScan ? invoice.severity : low.severity },
     ]);
@@ -414,4 +479,67 @@ test("an unsupported match keeps the candidate for custom validation on its own 
   expect(findings[1]!.extensions?.["customValidationSurfaceIds"]).toEqual([
     surfaces[1]!.id,
   ]);
+});
+
+test("reviewing and re-exporting a finding preserves its link to a supplied OSV advisory", async () => {
+  await using tmp = await scopedTemporaryDirectory("sarif-reimport-");
+  const cve = "CVE-2099-1234";
+  const ghsa = "GHSA-2345-6789-2345";
+  const pysec = "PYSEC-2099-1";
+  const original = { ruleId: cve, report: "alerts.sarif", run: 0, result: 0 };
+  const path = join(tmp.path, original.report);
+  function advisory(id: string, alias: string) {
+    return {
+      ruleId: id,
+      message: { text: "Affected release" },
+      properties: { advisories: [{ id, aliases: [alias] }] },
+    };
+  }
+  async function supply(results: unknown[]) {
+    await writeJson(path, {
+      version: "2.1.0",
+      runs: [{ tool: { driver: { name: "OSV" } }, results }],
+    });
+    return readReport(path);
+  }
+  async function readReport(file: string): Promise<[string, LeadReport]> {
+    const scan = await prepareScanLeads({ leadSources: [file] }, tmp.path);
+    const [report] = scan!.supplied.values();
+    return [basename(file), report!];
+  }
+  const alerts = await supply([advisory(cve, pysec), advisory(pysec, ghsa)]);
+  const bare = await supply([{ ruleId: pysec, message: { text: pysec } }]);
+  let [step] = indexLeadReports(new Map([alerts])).resolveChain([original]);
+  for (const [name, source, ruleId] of [
+    ["original", alerts, cve],
+    ["re-export", bare, pysec],
+  ] as const) {
+    const root = join(tmp.path, name);
+    await mkdir(root);
+    const review = await standardDraft(root);
+    await appendLeadFindings(review, [
+      {
+        ...review.finding,
+        provenance: { source: "local_plugin", lead: step!.citation },
+      },
+    ]);
+    await review.seal();
+    const exported = await readReport(
+      join(review.scanDir, "exports/results.sarif"),
+    );
+    const imported = {
+      ...original,
+      report: exported[0],
+      ruleId: review.finding.ruleId,
+    };
+    const combined = indexLeadReports(new Map([source, exported]));
+    const alert = { ...original, ruleId };
+    expect(() => combined.resolveChain([alert, imported])).toThrow(
+      "same advisory",
+    );
+
+    // The next review loses the OSV report that linked the GHSA to this CVE.
+    [step] = indexLeadReports(new Map([exported])).resolveChain([imported]);
+    expect(step!.citation.advisoryIds).toEqual([cve, ghsa, pysec]);
+  }
 });

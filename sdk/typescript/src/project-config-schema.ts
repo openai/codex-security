@@ -92,6 +92,10 @@ const projectConfig = z.strictObject({
   scan: z
     .strictObject({
       mode: ScanSettingsSchema.shape.mode,
+      inputs: ScanSettingsSchema.shape.leadSources,
+      lead_workers: ScanSettingsSchema.shape.leadWorkers,
+      on_lead_resolution_failure:
+        ScanSettingsSchema.shape.onLeadResolutionFailure,
       max_time_minutes: ScanSettingsSchema.shape.maxTimeMinutes,
       cyber_access_program: ScanSettingsSchema.shape.cyberAccessProgram,
       owner_suggestions: ScanSettingsSchema.shape.ownerSuggestions,

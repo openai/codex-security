@@ -18,11 +18,53 @@ import { scanContract, scanRecipe } from "./scan-contract";
 import type { Observations } from "./worker-observation";
 
 type Document = Record<string, unknown>;
+// Preserve the canonical document order expected by scan finalization.
+export type ScanDocuments = [
+  manifest: Document,
+  findings: Document,
+  coverage: Document,
+];
 
 // Preserve decimal tokens in checkpoint digests, including integral floats.
 export function completionDocument(bytes: Buffer): Document | undefined {
   const value = parseContractJson(bytes);
   return isRecord(value) ? value : undefined;
+}
+
+export function matchesPendingDraft(
+  scan: CompletionScan,
+  bytes: Buffer | undefined | null,
+) {
+  if (scan.seal_manifest_digest !== null) return false;
+  if (scan.finalized_review_json === null) return true;
+  // The selection may commit just before the seal write. For budget
+  // recovery the manifest need not exist yet, but both projections must.
+  const review: unknown = JSON.parse(String(scan.finalized_review_json));
+  if (!isRecord(review) || !isRecord(review.pendingDraft)) return false;
+  const pending = review.pendingDraft;
+  if (pending.manifest !== (bytes ? hash("sha256", bytes) : undefined))
+    return false;
+  function matches(name: string, digest: unknown) {
+    const file = readCompletionFile(String(scan.scan_dir), name);
+    return file !== null && hash("sha256", file) === digest;
+  }
+  return (
+    (typeof pending.coverage === "string"
+      ? matches("coverage.json", pending.coverage)
+      : matches("checkpoint-head.json", pending.head)) &&
+    matches("findings.json", pending.findings)
+  );
+}
+
+// Old preparations with separate coverage recorded only the surface count.
+// Check it before a resume or direct completion pins a manifest digest.
+export function verifyLegacySurfaceCount(
+  run: CompletionScan,
+  surfaces: number,
+) {
+  const count = run.terminal_reviewed_surface_count;
+  if (count !== null && Number(count) !== surfaces)
+    throw new Error("Prepared Deep Scan surface count changed.");
 }
 
 // Initial publication, replay and interrupted writes must derive identical
@@ -213,7 +255,8 @@ export function captureParent(
     contractJson(read("scan-manifest.json") ?? null) !== contractJson(manifest)
   )
     return;
-  const findings = read("findings.json")?.findings;
+  const document = read("findings.json");
+  const findings = document?.findings;
   if (!Array.isArray(findings)) return;
   const scope = isRecord(body.scope) ? body.scope : {};
   const coverage: Document | undefined = legacy
@@ -224,6 +267,16 @@ export function captureParent(
         scope: { includePaths: [], excludePaths: [], ...scope },
       } as unknown as ScanManifest["scan"]);
   if (!coverage) return;
+  if (
+    scan.mode === "diff" &&
+    scan.status === "failed" &&
+    [
+      body.id,
+      document?.scanId,
+      legacy ? coverage.scanId : asRecord(body.reviewState)?.scanId,
+    ].some((id) => id !== undefined && id !== scan.id)
+  )
+    return;
   // A fresh SDK import has exactly one possible receipt: its retained
   // source. Bind the bytes to the content-addressed registration before
   // admitting that receipt. All competing worker evidence still needs replay.
@@ -248,7 +301,10 @@ export function captureParent(
     inputs.set(importSource, retained);
   }
   // A deadline can retain a reducer that has already passed the full contract checks.
-  if (!validatedReduction && !simpleParent(findings, coverage, importSource))
+  if (
+    !validatedReduction &&
+    !simpleParent(scan, findings, coverage, importSource)
+  )
     return;
   const scanId = String(scan.id),
     observedAtNs = String(modified);
@@ -338,7 +394,7 @@ export function captureParent(
     };
   for (const key of ["sealedAt", "artifacts", "coverageRef"])
     delete merged[key];
-  const documents: [Document, Document, Document] = [
+  const documents: ScanDocuments = [
     { ...manifest, scan: merged },
     { findings },
     parentReview(coverage),
@@ -392,6 +448,7 @@ export function parentReview(coverage: Document) {
 }
 
 export function simpleParent(
+  scan: CompletionScan,
   findings: unknown[],
   coverage: Document,
   importSource?: string,
@@ -410,6 +467,14 @@ export function simpleParent(
         Object.keys(finding.provenance).some((key) => key !== "source"))
     )
       return false;
+    // Stopped diffs validate and scope each row before reconciling authored
+    // identities. Replaying the whole draft here can reject valid siblings.
+    if (
+      scan.status === "failed" &&
+      scan.mode === "diff" &&
+      isRecord(finding.identity)
+    )
+      continue;
     const key = contractJson([
       finding.ruleId ?? null,
       finding.identity ?? finding,

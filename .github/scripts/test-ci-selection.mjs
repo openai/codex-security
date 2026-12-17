@@ -43,9 +43,9 @@ function resultsFor({ required }) {
 const matrix = (...include) => ({ include });
 const ubuntuNode = (node) => ({ os: "ubuntu-latest", node });
 const ubuntuNode24Install = matrix(ubuntuNode("24"));
-const baselineNode = ["22.13.0", "24.0.0", "24", "26.0.0"].map(ubuntuNode);
-const macNode = { os: "macos-latest", node: "22.13.0" };
-const windowsNode = { os: "windows-latest", node: "22.13.0" };
+const baselineNode = ["22.22.2", "24.15.0", "24", "26.0.0"].map(ubuntuNode);
+const macNode = { os: "macos-latest", node: "22.22.2" };
+const windowsNode = { os: "windows-latest", node: "22.22.2" };
 
 const regularSource = {
   required: required(...sourceJobs, "eval-contracts"),

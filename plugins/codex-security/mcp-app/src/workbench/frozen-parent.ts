@@ -1,3 +1,4 @@
+import { committedBudgetStop } from "./completion-stop";
 import { hash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { contractJson } from "../contract-json";
@@ -14,7 +15,16 @@ import { completionDocument, simpleParent } from "./completion-parent";
 export const publicationWarning =
   "Saved scan evidence remains on disk; result publication needs follow-up:";
 
-export function frozenInputs(sources: unknown, heads: unknown) {
+export type CheckpointSelection = {
+  frozenSourceDigests: Record<string, string>;
+  checkpointHeads: Record<string, string | null>;
+  pendingSnapshots?: ReadonlyMap<string, Buffer>;
+};
+
+export function frozenInputs(
+  sources: unknown,
+  heads: unknown,
+): CheckpointSelection {
   if (
     !isRecord(sources) ||
     !Object.values(sources).every((value) => typeof value === "string")
@@ -56,6 +66,7 @@ export function retainedEvidence(scan: CompletionScan) {
     throw new Error("Missing saved threat model source.");
   return {
     ...frozenInputs(sources, heads),
+    sealedAggregate: state.sealedAggregate === true,
     replayingRecovery: isRecord(selected?.heads),
     modelSource: state.threatModelSource,
     pendingOrder:
@@ -67,7 +78,12 @@ export function retainedEvidence(scan: CompletionScan) {
 // Multi-source selections are replayed by captureSavedResults instead.
 export function frozenParent(scan: CompletionScan) {
   const retained = retainedEvidence(scan);
-  if (!retained || retained.replayingRecovery || retained.pendingOrder) return;
+  if (
+    !retained ||
+    (retained.replayingRecovery && scan.mode !== "diff") ||
+    retained.pendingOrder
+  )
+    return;
   const {
     frozenSourceDigests: sources,
     checkpointHeads: heads,
@@ -147,7 +163,7 @@ export function frozenParent(scan: CompletionScan) {
       scanId !== scan.id ||
       !Array.isArray(findings) ||
       !isRecord(reviewState) ||
-      !simpleParent(findings, reviewState)
+      !simpleParent(scan, findings, reviewState)
     )
       return;
     const live = readCompletionArtifact(dir, "checkpoint-head.json");
@@ -178,6 +194,14 @@ export function publishedSelection(scan: CompletionScan) {
   if (!bytes || "sha256:" + hash("sha256", bytes) !== scan.seal_manifest_digest)
     return;
   const body = completionDocument(bytes)?.scan;
+  if (isRecord(body) && body.id === scan.id && committedBudgetStop(scan)) {
+    const retained = retainedEvidence(scan);
+    return {
+      ...body,
+      preservedSources: retained?.frozenSourceDigests,
+      preservedCheckpointHeads: retained?.checkpointHeads,
+    };
+  }
   if (
     !isRecord(body) ||
     body.id !== scan.id ||

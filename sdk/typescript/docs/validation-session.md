@@ -160,7 +160,7 @@ cs validate session next --state run.sqlite
 
 Both forms append observations without changing existing IDs. The report’s input digest covers the source and sink catalogs and all captures in order, including later additions. Submitting the same document or receipt again returns the same IDs. A query that returned no stacks still needs a disposition explaining what it covered.
 
-Read the original stack and query selectors with the `receiptId` returned in `next.observations`. The report’s capture summary includes the query window, coverage and workload labels when available.
+Read the original stack and query selectors with the `receiptId` returned in `next.observations`. The report’s capture summary includes the query window, coverage and workload labels when available. A query without a `coverage` field has unknown coverage. An incomplete search can establish an observed use but cannot rule out other uses. The analysis records any `--sources` and `--sinks` restrictions in `coverage.assumptions`.
 
 ```sh
 echo '{"id":"<receiptId>"}' | cs validate session read-evidence --state run.sqlite --json-stdin

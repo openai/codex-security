@@ -16,7 +16,9 @@ import {
 } from "./python-version.js";
 import { dependencyRecordHash } from "./attempt-store.js";
 import { evidenceJsonValue } from "./evidence.js";
+import { findingGroupRoots } from "../finding-catalogue.js";
 import { CodexSecurityError, errorMessage } from "../errors.js";
+import { asRecord } from "../record.js";
 
 const goImports = z.object({
   imports: z.array(
@@ -99,24 +101,23 @@ const githubAdvisory = z.object({
 });
 const advisoryLookupError = z.object({ url: z.string(), message: z.string() });
 
+// OSV collections can be absent or explicitly null.
+function osvList<T extends z.ZodType>(item: T) {
+  return z
+    .array(item)
+    .nullish()
+    .transform((values) => values ?? []);
+}
+
 const osvRecord = z.object({
   id: z.string(),
-  aliases: z
-    .array(z.string())
-    .nullish()
-    .transform((ids) => ids ?? []),
+  aliases: osvList(z.string()),
   withdrawn: z.string().optional(),
   modified: z.string().optional(),
   summary: z.string().optional(),
   details: z.string().optional(),
-  references: z
-    .array(advisoryReference)
-    .nullish()
-    .transform((references) => references ?? []),
-  affected: z
-    .array(osvAffected)
-    .nullish()
-    .transform((entries) => entries ?? []),
+  references: osvList(advisoryReference),
+  affected: osvList(osvAffected),
 });
 
 // A publisher can override advisory severity for a particular affected package.
@@ -338,15 +339,13 @@ export async function lookupDependencyAdvisory(
       const response = await requestOsv(url, id, lookupSignal(signal), fetcher);
       if (response.status === 404) {
         if (id === cve) {
-          const missing = await response.json();
+          const { code, message } = asRecord(await response.json()) ?? {};
           if (
-            missing?.code === 5 &&
-            typeof missing.message === "string" &&
-            missing.message.startsWith(aliasHint)
+            code === 5 &&
+            typeof message === "string" &&
+            message.startsWith(aliasHint)
           ) {
-            const aliases = missing.message
-              .slice(aliasHint.length)
-              .split(/\s+/u);
+            const aliases = message.slice(aliasHint.length).split(/\s+/u);
             for (const alias of aliases) ids.add(alias);
           }
         } else if (ghsaPattern.test(id)) {
@@ -424,21 +423,16 @@ const queryPage = z.object({
 export function groupOsvAliases<T extends { id: string; aliases?: string[] }>(
   records: T[],
 ) {
-  const published = new Map<string, T>();
-  const groups = new Map<string, Set<string>>();
-  for (const record of records) {
-    published.set(record.id, record);
-    const ids = [record.id, ...(record.aliases ?? [])];
-    const group = new Set(ids);
-    for (const id of ids)
-      for (const member of groups.get(id) ?? []) group.add(member);
-    for (const member of group) groups.set(member, group);
-  }
-  return Array.from(new Set(groups.values()), (group) => {
-    const ids = [...group].sort();
+  const published = new Map(records.map((record) => [record.id, record]));
+  const roots = findingGroupRoots(
+    records.values().map(({ id, aliases = [] }) => [id, ...aliases]),
+  );
+  const groups = Map.groupBy(roots.keys(), (id) => roots.get(id));
+  return Array.from(groups.values(), (ids) => {
+    ids.sort();
     const advisories = ids
-      .filter((id) => published.has(id))
-      .map((id) => published.get(id)!);
+      .map((id) => published.get(id))
+      .filter((record) => record !== undefined);
     return { ids, advisories };
   });
 }

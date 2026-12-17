@@ -1,11 +1,15 @@
 import type { DependencySearch } from "./reachability.js";
+import {
+  type EndpointScope,
+  endpointFunctions,
+  endpointScope,
+  scopeAssumptions,
+} from "./caller-scope.js";
 import { text, fail } from "./schemas.js";
 import { realpath } from "node:fs/promises";
 import { z } from "zod";
 import { canonicalJson, isRecord } from "../record.js";
 import {
-  affectedByFrozenVersion,
-  anyAffected,
   resolveCveAdvisories,
   sinkCatalogSchema,
   sourceCatalogSchema,
@@ -16,13 +20,12 @@ import {
 } from "./advisory.js";
 import {
   claimInputs,
-  investigationSchema,
+  assessmentItems,
   premiseEvidence,
-  proposedDisposition,
   reportedDisposition,
   reportedUse,
-  validateDraftFinding,
   verifyProposedDisposition,
+  verifyProposedUse,
   type Claim,
   type Scope,
 } from "./analyzers/repository/claims.js";
@@ -39,10 +42,11 @@ import {
   indexStackPacket,
   selectedFrameIndex,
   captureEntries,
-  endpointScope,
+  searchCoverage,
   prepareStackInput,
   stackInputDigest,
   stacksSchema,
+  type Capture,
   type StackSubject,
   type StackPacket,
 } from "./analyzers/stacks/packet.js";
@@ -57,7 +61,6 @@ import {
   readRuntimeStackCaptures,
   runtimeEvidenceInputSchema,
 } from "./analyzers/stacks/runtime-receipts.js";
-import { affectedSinkVersion, matchesSink } from "./analyzers/stacks/sinks.js";
 import {
   DependencyAttemptStore,
   dependencyRecordHash,
@@ -98,7 +101,7 @@ export const hostedInitSchema = z.strictObject({
 });
 type Metadata = Omit<z.infer<typeof hostedInitSchema>, "plan" | "explanation"> &
   StackSubject;
-type Options = {
+type Options = EndpointScope & {
   state: string;
   repo?: string;
   input?: unknown;
@@ -107,8 +110,6 @@ type Options = {
   reviewedDraft?: z.infer<typeof exploitabilityReportSchema>;
   stackInput?: string;
   subject?: StackSubject;
-  sources?: string[];
-  sinks?: string[];
 };
 type Context = {
   repo: string;
@@ -119,23 +120,12 @@ type Context = {
   triggerAnalysis?: TriggerAnalysis;
 };
 
-const identity = {
-  id: text,
-  expectedRevision: z.number().int().nonnegative().optional(),
-  observationId: text.optional(),
-};
 const assessments = z.strictObject({
-  items: z
-    .array(
-      z.union([
-        z.strictObject({
-          ...identity,
-          use: investigationSchema.shape.uses.element,
-        }),
-        z.strictObject({ ...identity, disposition: proposedDisposition }),
-      ]),
-    )
-    .min(1),
+  items: assessmentItems({
+    id: text,
+    expectedRevision: z.number().int().nonnegative().optional(),
+    observationId: text.optional(),
+  }),
 });
 const triggers = z.strictObject({ triggerAnalysis: triggerAnalysisSchema });
 const claimsQuery = z.strictObject({ ids: z.array(text).optional() });
@@ -453,11 +443,8 @@ function finalize(
     if (status === "observed") captured.observed++;
     else if (status === "no_match") captured.noMatch++;
     else captured.noCoverage++;
-    if (
-      status === "no_coverage" ||
-      query?.coverage === "partial" ||
-      query?.coverage === "unknown"
-    )
+    const coverage = searchCoverage(query);
+    if (status === "no_coverage" || (coverage && coverage !== "complete"))
       limitations.push("Incomplete capture coverage for " + id + ".");
   }
   if (!uses.length) limitations.push("No dependency use was established.");
@@ -472,7 +459,10 @@ function finalize(
         searches,
         dispositions,
         limitations,
-        assumptions: metadata.callerScope ? [metadata.callerScope] : [],
+        assumptions: scopeAssumptions(
+          metadata.callerScope,
+          endpointFunctions(packet.endpointScope),
+        ),
         ...(observations.length && { observations: captured }),
       },
       evidence: claimEvidence,
@@ -561,6 +551,7 @@ async function executeHosted(
       .values<DependencyEvidenceRecord>("evidence")
       .map((r) => [r.sha256, r]),
   );
+  const captures = new Map<string, Capture>();
   const observations = indexed.items.map((item) => {
     const source = store.get<{ key: string; receiptId?: string }>(
       "capture-source",
@@ -570,17 +561,15 @@ async function executeHosted(
       source?.key ?? packet.inputDigest,
       item.id,
     ]);
-    records.set(receiptId, captureRecord(item, receiptId, source?.receiptId));
+    const capture = { index: indexed, item, receiptId };
+    captures.set(item.id, capture);
+    records.set(receiptId, captureRecord(capture, source?.receiptId));
     return summarizeObservation(
-      item,
-      receiptId,
+      capture,
       command === "next" ? target.sha : undefined,
     );
   });
-  const captures = captureGraph(
-    indexed.items,
-    (_, i) => observations[i]!.receiptId,
-  );
+  const graph = captureGraph(captures);
   const workspace = createInvestigationWorkspace({
     store,
     repository: repo,
@@ -588,7 +577,7 @@ async function executeHosted(
     signal,
     assertWritable,
     getRecord: (id) => records.get(id),
-    ...(observations.length && { seedGraph: captures.seedGraph }),
+    ...(observations.length && { seedGraph: graph.seedGraph }),
   });
   const pending = metadata.cve &&
     metadata.sinks &&
@@ -609,7 +598,7 @@ async function executeHosted(
       .filter((c) => c.value.kind === "use" || c.value.kind === "disposition");
   }
   function coverage(claims: HostedClaim[]) {
-    const remaining = new Set(observations.map((o) => o.id));
+    const remaining = new Set(captures.keys());
     const scopesLeft = new Set(scopes.map((s) => s.id));
     for (const c of claims) {
       const v = c.value;
@@ -738,9 +727,7 @@ async function executeHosted(
     },
     "read-evidence"() {
       const { id } = readEvidenceInputSchema.parse(input);
-      return (
-        records.get(id) ?? captures.view(id) ?? fail("Unknown receipt " + id)
-      );
+      return records.get(id) ?? graph.view(id) ?? fail("Unknown receipt " + id);
     },
     "query-claims"() {
       const { ids } = claimsQuery.parse(input);
@@ -855,73 +842,30 @@ async function executeHosted(
             scopes.find((s) => s.id === proposed.scope) ??
             fail("Unknown package scope " + proposed.scope);
           const premise = (ref: PremiseRef) => selected([ref]).evidence;
-          const position = observations.findIndex(
-            (o) => o.id === item.observationId,
-          );
-          if (item.observationId && position < 0)
-            fail("Unknown observation " + item.observationId);
           const context = {
             directory: repo,
             scope,
+            indexed,
+            advisoryDetails,
             signal,
             records,
             callerScope: metadata.callerScope,
             decidingPremiseEvidence: premise,
-            capture:
-              position < 0
-                ? undefined
-                : {
-                    index: indexed,
-                    item: indexed.items[position]!,
-                    receiptId: observations[position]!.receiptId,
-                  },
+            capture: item.observationId
+              ? (captures.get(item.observationId) ??
+                fail("Unknown observation " + item.observationId))
+              : undefined,
           };
-          let value: Claim["value"];
-          if ("use" in item) {
-            const { use } = item;
-            const version = use.version;
-            const pkg = { name: scope.component, ecosystem: scope.ecosystem };
-            let affected =
-              version && !use.embeddedComponent
-                ? affectedByFrozenVersion(pkg, version, advisoryDetails)
-                : undefined;
-            if (version && affected === undefined) {
-              const ranges = [...indexed.sinks.values()].filter((s) =>
-                matchesSink(
-                  s,
-                  use.embeddedComponent ?? scope.component,
-                  use.proof.sink?.function,
-                ),
-              );
-              if (ranges.length)
-                affected = anyAffected(
-                  ranges.map((s) =>
-                    affectedSinkVersion(s, version, indexed.packet.sinks),
+          const value: Claim["value"] =
+            "use" in item
+              ? { kind: "use", use: await verifyProposedUse(context, item.use) }
+              : {
+                  kind: "disposition",
+                  disposition: await verifyProposedDisposition(
+                    context,
+                    item.disposition,
                   ),
-                );
-            }
-            if (
-              new Set(use.proof.conditions.map((c) => c.label)).size !==
-              use.proof.conditions.length
-            )
-              fail("Each advisory condition must have one disposition.");
-            value = {
-              kind: "use",
-              use: await validateDraftFinding({
-                ...context,
-                use,
-                affectedVersion: affected,
-              }),
-            };
-          } else {
-            value = {
-              kind: "disposition",
-              disposition: await verifyProposedDisposition({
-                ...context,
-                input: item.disposition,
-              }),
-            };
-          }
+                };
           return { item, value };
         }),
       );
@@ -965,10 +909,7 @@ export async function executeInvestigationRun(
       create: command === "init",
     });
   } catch (error) {
-    if (
-      command !== "init" &&
-      (error as NodeJS.ErrnoException).code === "ENOENT"
-    )
+    if (command !== "init" && isRecord(error) && error["code"] === "ENOENT")
       fail("Run init first to create the investigation.");
     throw error;
   }

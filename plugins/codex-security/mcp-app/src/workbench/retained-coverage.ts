@@ -1,10 +1,13 @@
+import { restorePublicationIdentity } from "../deep-scan/artifact-validation";
 import { hash } from "node:crypto";
 import { basename, isAbsolute, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
+  type CanonicalDraft,
   type FrozenDraft,
   type FrozenDraftFile,
   buildFindings,
+  closesCandidate,
   findingCandidateId,
   preserveFindingDetails,
   findingsWithinScope,
@@ -21,31 +24,35 @@ import {
   coverageReceiptComponents,
   recordReceiptPath,
 } from "../coverage-publication";
+import type { FindingsDocument, ScanManifest } from "../models";
 import { isRecord } from "../record";
 import type { FindingScope } from "../scan-finalization";
 import { openScanReadRoot } from "../scan-read-root";
 import { readCompletionArtifact } from "./completion-binding";
 import {
+  type ScanDocuments,
   checkpointFiles,
   sourceOrder,
   usesExternalCoverage,
 } from "./completion-parent";
 import { workerAttemptsPath, workerArchives } from "./worker-archives";
+import { truncatedWorkerResult } from "./worker-checkpoint";
+import type { CheckpointSelection } from "./frozen-parent";
 import type { SavedWorker } from "./worker-observation";
 import { archivedPath } from "./deep-manifest";
 import { retainedFinding, reviewRows } from "./worker-retention";
 import { malformedEvidence, selectReducer } from "./reducer-selection";
 import { trustedRoot } from "./finding-artifacts";
+import { recoverUnsealedFindings } from "./retained-findings";
 import { stripScanText } from "./scan-text";
+import { hasFindingLocations } from "../finding-scope";
 
 type Fields = Record<string, unknown>;
-type RecoveryOptions = {
+type RecoveryOptions = Partial<CheckpointSelection> & {
   scanMode?: string;
   findingScope?: FindingScope;
-  frozenSourceDigests?: Record<string, string>;
-  checkpointHeads?: Record<string, string | null>;
-  pendingSnapshots?: ReadonlyMap<string, Buffer>;
   ignoreInvalidParent?: boolean;
+  modelSource?: string;
 };
 const dispositions = new Set<unknown>(surfaceDispositionSchema.options);
 
@@ -61,6 +68,32 @@ export function addStoppedReview(
   const item = { id: "scan-stopped", reason };
   if (!deferred.some((row) => isDeepStrictEqual(row, item)))
     review.deferred = [...deferred, item];
+}
+
+function deferDiscardedFindings(coverage: Fields, discarded: string[]) {
+  if (!discarded.length) return;
+  for (const row of coverage.surfaces as Fields[])
+    row.disposition = "needs_follow_up";
+  const deferred = coverage.deferred as Fields[];
+  const ids = new Set(deferred.map((row) => row.id));
+  let index = 1;
+  for (const reason of discarded) {
+    while (ids.has("discarded-finding-" + index)) index++;
+    deferred.push({ id: "discarded-finding-" + index++, reason });
+  }
+}
+
+function receiptChecker(root: ReturnType<typeof openScanReadRoot>) {
+  const paths = new Map<string, string>();
+  return (ref: unknown) => {
+    if (typeof ref !== "string") throw new Error("expected a string");
+    const name = coverageReceiptComponents(ref).join("/");
+    if (!name.startsWith("artifacts/"))
+      throw new Error("expected a file under artifacts/");
+    if (!root.hasFile(name)) throw new Error("missing scan artifact");
+    recordReceiptPath(paths, name);
+    return name;
+  };
 }
 
 // Salvage individual rows independently. A missing receipt can never support
@@ -80,7 +113,7 @@ export function recoverUnsealedCoverage(
   }
   const root = openScanReadRoot(dir);
   try {
-    const paths = new Map<string, string>();
+    const checkedReceipt = receiptChecker(root);
     const ids = new Set<string>();
     for (const [key, label] of [
       ["surfaces", "coverage surface"],
@@ -135,15 +168,7 @@ export function recoverUnsealedCoverage(
           } else
             for (const [j, ref] of row.receiptRefs.entries()) {
               try {
-                if (typeof ref !== "string")
-                  throw new Error("expected a string");
-                const name = coverageReceiptComponents(ref).join("/");
-                if (!name.startsWith("artifacts/"))
-                  throw new Error("expected a file under artifacts/");
-                if (!root.hasFile(name))
-                  throw new Error("missing scan artifact");
-                recordReceiptPath(paths, name);
-                refs.push(name);
+                refs.push(checkedReceipt(ref));
               } catch (error) {
                 warnings.push(
                   `Skipped malformed coverage receipt ${index + 1}.${j + 1}: ${error instanceof Error ? error.message : String(error)}.`,
@@ -152,16 +177,11 @@ export function recoverUnsealedCoverage(
               }
             }
           row.receiptRefs = refs;
-          if (discardedFindings.length) row.disposition = "needs_follow_up";
         }
         saved.push(row);
       }
     }
-    for (const [index, reason] of discardedFindings.entries())
-      (coverage.deferred as Fields[]).push({
-        id: "discarded-finding-" + (index + 1),
-        reason,
-      });
+    deferDiscardedFindings(coverage, discardedFindings);
   } finally {
     root.close();
   }
@@ -304,7 +324,7 @@ export function frozenSelection(
       checkpoints,
     };
   }
-  return (owner: string) => {
+  function draftFor(owner: string) {
     const draft = read(owner);
     if (owner) {
       draft.archives = new Map();
@@ -317,20 +337,32 @@ export function frozenSelection(
       }
     }
     return draft;
+  }
+  return {
+    draftFor,
+    modelAt(source: string) {
+      const draft = files.get(source)?.value;
+      if (draft?.scanId !== scanId || !Array.isArray(draft.findings))
+        throw new Error("Frozen stopped-scan model source is unavailable.");
+      return draft.threatModel;
+    },
   };
 }
 
 export function observeDrafts(
   dir: string,
   scanId: string,
-  inputs: { path: string; reducer: boolean; proof?: string }[],
-  previous?: {
-    frozenSourceDigests: Record<string, string>;
-    checkpointHeads: Record<string, string | null>;
-  },
+  inputs: {
+    path: string;
+    reducer: boolean;
+    proof?: string;
+    unfinished?: boolean;
+  }[],
+  previous?: CheckpointSelection,
 ) {
   const files = checkpointFiles();
   const heads: Record<string, string | null> = {};
+  const interrupted = new Set<string>();
   const canonicalFiles = new Map<string, { data: Buffer; modified: bigint }>();
   const root = openScanReadRoot(dir, true);
   try {
@@ -345,7 +377,8 @@ export function observeDrafts(
       for (const archive of saved.archives)
         directories.set(archive.path, input);
     }
-    for (const [location, { path: owner, reducer, proof }] of directories) {
+    for (const [location, input] of directories) {
+      const { path: owner, reducer, proof, unfinished } = input;
       const prefix = location ? location + "/" : "";
       const checkpoints = root
         .readOptionalDirectory(prefix + "checkpoints")
@@ -379,13 +412,18 @@ export function observeDrafts(
             malformedEvidence(error)
           )
             continue;
-          if (
-            !reducer &&
-            name === "result.json" &&
-            names.length &&
-            error instanceof SyntaxError
-          )
-            continue;
+          if (!reducer && name === "result.json") {
+            if (
+              location === owner &&
+              unfinished &&
+              !previous?.frozenSourceDigests[path] &&
+              truncatedWorkerResult(file.data)
+            ) {
+              interrupted.add(owner);
+              continue;
+            }
+            if (names.length && error instanceof SyntaxError) continue;
+          }
           throw error;
         }
         if (
@@ -454,7 +492,13 @@ export function observeDrafts(
           "Saved worker checkpoint changed without a selected head.",
         );
     }
-    return { ...files, heads, canonicalFiles, identity: root.verify() };
+    return {
+      ...files,
+      heads,
+      interrupted,
+      canonicalFiles,
+      identity: root.verify(),
+    };
   } finally {
     root.close();
   }
@@ -612,6 +656,7 @@ export function savedInputs(
         root,
         attempt: worker.attempt,
         accepted: worker.status === "succeeded" && !!result,
+        unfinished: worker.status !== "succeeded" && !result,
       };
     });
   const reducer = selectReducer(
@@ -720,9 +765,68 @@ export async function captureSavedResults(
     findingScope && "filePaths" in findingScope
       ? findingScope.filePaths
       : undefined;
+  const stopped =
+    binding.status === "failed" ||
+    binding.status === "canceled" ||
+    binding.status === "interrupted";
+  const stoppedDiff =
+    scanMode === "diff" && stopped && findingScope && "has" in findingScope
+      ? findingScope
+      : undefined;
+  // Check each stopped candidate before reconciliation can hide an
+  // out-of-diff duplicate. Keep the raw selection for deterministic retries.
+  const discarded: string[] = [];
+  async function recoverParentFindings(document: Fields) {
+    const draft = { scanId, findings: document.findings } as FindingsDocument;
+    const skipped = await recoverUnsealedFindings(
+      { id: scanId, target: binding.target, scope } as ScanManifest["scan"],
+      draft,
+      dir,
+      warnings,
+      { findingScope: stoppedDiff, beforeReconciliation: true },
+    );
+    document.findings = draft.findings;
+    discarded.push(...skipped);
+  }
+  function prepareStoppedDraft(draft: CanonicalDraft, pending: boolean) {
+    if (pending) {
+      const { findings } = draft;
+      draft.findings = inScope(findings);
+      const warning = "Skipped out-of-scope finding from a saved checkpoint.";
+      if (
+        draft.findings.length < findings.length &&
+        !warnings.includes(warning)
+      )
+        warnings.push(warning);
+    }
+    // Don't let an unsupported rejection hide an earlier report. Keep the
+    // original receipt references for diagnostics during finalization.
+    const { surfaces } = draft.reviewState;
+    if (
+      !surfaces.some((row) => closesCandidate(row) && row.receiptRefs?.length)
+    )
+      return;
+    const root = openScanReadRoot(dir);
+    try {
+      const checkedReceipt = receiptChecker(root);
+      for (const row of surfaces)
+        for (const ref of row.receiptRefs ?? [])
+          try {
+            checkedReceipt(ref);
+          } catch {
+            if (closesCandidate(row)) row.disposition = "needs_follow_up";
+          }
+    } finally {
+      root.close();
+    }
+  }
   // An excluded reduction must not absorb a discovery through sourceFindings.
-  const inScope = (rows: Fields[]) =>
-    findingsWithinScope(rows, includePaths, filePaths, excludePaths);
+  const inScope = <Row extends Fields>(rows: Row[]) => {
+    if (includePaths.includes(".") && !excludePaths.length) return rows;
+    if (!rows.every((row) => hasFindingLocations(row)))
+      throw new Error("Invalid saved finding locations.");
+    return findingsWithinScope(rows, { includePaths, filePaths, excludePaths });
+  };
   const inputs = savedInputs(dir, workers, frozenSourceDigests);
   function readFrozen() {
     if (frozenSourceDigests)
@@ -734,7 +838,8 @@ export async function captureSavedResults(
         pendingSnapshots,
       );
   }
-  const replay = readFrozen();
+  const frozen = readFrozen();
+  const replay = frozen?.draftFor;
   const before = observeDrafts(dir, scanId, replay ? [] : inputs);
   if (replay) {
     Object.assign(before.heads, checkpointHeads);
@@ -785,8 +890,29 @@ export async function captureSavedResults(
     scan.threatModel = model;
     modelSource = source;
   }
+  // An interrupted publication can pin a model from a different source
+  // than the latest findings. Use only the bytes verified during replay.
+  let pinnedOwner: string | undefined;
+  const pinnedSource = options.modelSource;
+  if (frozen && pinnedSource) {
+    const owner = inputs.find(({ path }) =>
+      path
+        ? pinnedSource.startsWith(path + "/") ||
+          pinnedSource.startsWith(workerAttemptsPath(path) + "/")
+        : pinnedSource.startsWith("checkpoints/"),
+    );
+    if (!owner)
+      throw new Error("Frozen stopped-scan model source is unavailable.");
+    // Older writers sometimes pinned a findings-only draft that inherited a
+    // model. Allow replay to recover it from that owner's frozen observations.
+    pinnedOwner = owner.path;
+    const pinned = frozen.modelAt(pinnedSource);
+    if (pinned !== undefined)
+      selectModel(pinned, pinnedSource, !!owner.id && !owner.reducer);
+  }
   const reduced = new Set<Fields>();
   for (const { id, path, root, attempt, accepted, reducer } of inputs) {
+    const canSelectModel = pinnedOwner === undefined || pinnedOwner === path;
     if (reducer) {
       if (terminalParent) continue;
       const source = path + "/result.json";
@@ -801,10 +927,10 @@ export async function captureSavedResults(
       )
         throw new Error("Invalid saved reduction.");
       // Only models salvaged from a discovery attempt have a recovered origin.
-      selectModel(result.threatModel, source);
+      if (canSelectModel) selectModel(result.threatModel, source);
       for (const row of inScope(result.findings.filter(isRecord)))
         if (!parent.some((current) => sameObservation(current, row))) {
-          delete provenance(row).deepScanRepairGroups;
+          restorePublicationIdentity(row);
           reduced.add(row);
           parent.push(row);
         }
@@ -821,14 +947,24 @@ export async function captureSavedResults(
         row.attempt === attempt &&
         row.completeness === "partial",
     );
+    if (before.interrupted.has(path))
+      warnings.push(`Skipped incomplete worker result at ${path}/result.json.`);
     const recovered = await recoverSavedDraft(
       {
         root,
+        prepareStoppedDraft:
+          stopped && (id ? scanMode === "deep" : scanMode === "standard")
+            ? prepareStoppedDraft
+            : undefined,
         repoRoot: dir,
         scanRoot: dir,
         scanId,
         mode: scanMode,
+        status: typeof binding.status === "string" ? binding.status : undefined,
+        recoverParentFindings:
+          !id && stoppedDiff ? recoverParentFindings : undefined,
         layout: id ? "worker" : "scan",
+        skipWorkerResult: before.interrupted.has(path),
         includePaths,
         filePaths,
         excludePaths,
@@ -842,17 +978,29 @@ export async function captureSavedResults(
     if (!recovered) continue;
     const { input } = recovered;
     if (!id) {
-      if (!replay && recovered.canonical)
-        parentContext = recordParent(before, recovered.canonical);
+      if (!replay && recovered.canonical) {
+        // A retry must validate the same rows and reproduce the same warnings.
+        const canonical = recovered.canonical;
+        if (stoppedDiff) {
+          const raw = parseContractJson(
+            before.canonicalFiles.get("findings.json")!.data,
+          );
+          if (!isRecord(raw)) throw new Error("Invalid saved findings.");
+          parentContext = recordParent(before, {
+            ...canonical,
+            findings: raw.findings,
+          });
+        } else parentContext = recordParent(before, canonical);
+      }
       coverageTime = recovered.modifiedMs;
       terminalParent = input.complete !== false;
       if (input.complete !== undefined) scan.complete = input.complete;
       if (input.scope) scan.scope = { ...input.scope, ...scope };
     }
-    if (input.threatModel)
+    if (canSelectModel && input.threatModel)
       selectModel(
         input.threatModel,
-        recovered.source ?? parentContext?.canonical,
+        recovered.modelSource ?? parentContext?.canonical,
         !!id,
       );
     // Compare the published JSON representation, including -0 becoming 0.
@@ -944,8 +1092,13 @@ export async function captureSavedResults(
         const row: Fields =
           typeof record === "string" ? { question: record } : { ...record };
         if (id) {
-          row.workerId = id;
+          // A resolved task carries its owner in the ID and accepts only id and reason.
+          if (key !== "resolvedDeferred") row.workerId = id;
           if (row.id) row.id = id + "/" + row.id;
+          if (key === "deferred" && Array.isArray(row.surfaceIds))
+            row.surfaceIds = row.surfaceIds.map(
+              (surfaceId) => id + "/" + surfaceId,
+            );
         }
         if (key === "surfaces") {
           row.receiptRefs ??= [];
@@ -955,6 +1108,8 @@ export async function captureSavedResults(
       }
     }
   }
+  if (pinnedOwner !== undefined && !scan.threatModel)
+    throw new Error("Frozen stopped-scan model source is unavailable.");
   let orderBytes: Buffer | undefined;
   if (frozenSourceDigests) Object.assign(preservedSources, frozenSourceDigests);
   else {
@@ -963,7 +1118,8 @@ export async function captureSavedResults(
     Object.assign(preservedSources, order.preservedSources);
     orderBytes = order.bytes;
   }
-  const documents: [Fields, Fields, Fields] = [
+  deferDiscardedFindings(coverage, discarded);
+  const documents: ScanDocuments = [
     { scan },
     { findings: buildFindings([...parent, ...findings], scanMode) },
     coverage,

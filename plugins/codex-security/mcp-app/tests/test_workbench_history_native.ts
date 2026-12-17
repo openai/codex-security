@@ -1,17 +1,21 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { hash } from "node:crypto";
 import {
   mkdirSync,
   mkdtempSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
+import { filesystemId } from "../src/workbench/git-generation.ts";
+import { macVolumes } from "../src/workbench/mac-volume.ts";
 import { importModule } from "./import-module.ts";
 
 const {
@@ -22,6 +26,7 @@ const {
   scanLocalRegularFile,
   listUnmatchedScanPairs,
   listScans,
+  checkoutFailure,
 } = await importModule({
   stdin: {
     contents: `
@@ -31,12 +36,13 @@ const {
       export { listRepositories } from "./finding-index";
       export { scanLocalRegularFile } from "./finding-artifacts";
       export { listUnmatchedScanPairs } from "./scan-comparison";
-      export { listScans } from "./scan-list";`,
+      export { listScans } from "./scan-list";
+      export { checkoutFailure } from "./scan-target";`,
     resolveDir: resolve(import.meta.dirname, "../src/workbench"),
   },
 });
 
-test("fresh and linked scans keep feedback bound to the same Git checkout generation", async (t) => {
+function checkout(t: TestContext) {
   const root = realpathSync.native(
     mkdtempSync(join(tmpdir(), "native-history-")),
   );
@@ -86,6 +92,11 @@ test("fresh and linked scans keep feedback bound to the same Git checkout genera
       resolve(import.meta.dirname, "../.."),
     );
   }
+  return { repository, linked, outputs, path, start };
+}
+
+test("fresh and linked scans keep feedback bound to the same Git checkout generation", async (t) => {
+  const { repository, linked, outputs, path, start } = checkout(t);
   const first = await start(repository, "first");
   assert.deepEqual(await scanFeedback(path, first.scanId), {
     scanId: first.scanId,
@@ -95,14 +106,27 @@ test("fresh and linked scans keep feedback bound to the same Git checkout genera
   const db = new DatabaseSync(path);
   try {
     const row = db
-      .prepare("SELECT repository_generation FROM scans WHERE id=?")
+      .prepare(
+        "SELECT repository_generation,target_volume_uuid FROM scans WHERE id=?",
+      )
       .get(first.scanId)!;
     assert.match(
       String(row.repository_generation),
-      process.platform === "linux"
+      process.platform === "linux" || process.platform === "darwin"
         ? /^repository_v3_sha256_/u
         : /^repository_sha256_/u,
     );
+    if (process.platform === "darwin") {
+      const volumes = macVolumes([repository, join(repository, ".git")]);
+      assert.ok(volumes);
+      assert.match(volumes[0].uuid, /^(?!0{32})[0-9a-f]{32}$/u);
+      assert.equal(volumes[0].uuid, volumes[1].uuid);
+      assert.equal(row.target_volume_uuid, volumes[0].uuid);
+      assert.ok(volumes[0].created > 0);
+      assert.ok(volumes[0].created <= statSync(repository).birthtimeMs / 1000);
+    } else {
+      assert.equal(row.target_volume_uuid, null);
+    }
     db.exec(`
       UPDATE scans SET status='complete', completed_at=started_at;
       INSERT INTO findings(id,fingerprint,rule_id,identity_anchor,created_at,updated_at)
@@ -114,6 +138,10 @@ test("fresh and linked scans keep feedback bound to the same Git checkout genera
       INSERT INTO finding_triage(occurrence_id,status,close_reason,note,updated_at)
         SELECT 'occ','closed','false_positive','reviewed',started_at FROM scans;`);
     const current = await start(linked, "current");
+    if (process.platform === "darwin") {
+      // A remount changes the numeric device while preserving the UUID.
+      db.exec("UPDATE scans SET target_device=target_device+1");
+    }
     const feedback = () => scanFeedback(path, current.scanId);
     const { falsePositives } = await feedback();
     assert.equal(falsePositives.length, 1);
@@ -145,6 +173,61 @@ test("fresh and linked scans keep feedback bound to the same Git checkout genera
     db.close();
   }
 });
+
+// The native report gate rejects skipped tests.
+const serials: [type: string, high: bigint][] =
+  process.platform === "win32"
+    ? [
+        ["integer", 1n],
+        ["text", 1n << 31n],
+      ]
+    : [];
+for (const [type, high] of serials)
+  test(`Windows history saved by Python with ${type} volume serials stays available`, async (t) => {
+    const { repository, linked, outputs, path, start } = checkout(t);
+    await start(repository, "python");
+    const db = new DatabaseSync(path);
+    const { dev, ino } = statSync(repository, { bigint: true });
+    // Python 3.12 saved the 64-bit serial. libuv reports its low 32 bits.
+    function save(low: bigint) {
+      const device = filesystemId((high << 32n) | low);
+      const directories = [".git", ".git\\objects"].flatMap((name) => {
+        const directory = join(repository, name);
+        const { ino, birthtimeNs } = statSync(directory, { bigint: true });
+        return [directory, device, filesystemId(ino), birthtimeNs];
+      });
+      const material = ["git-generation-v2", ...directories, "."].join("\0");
+      const generation = "repository_sha256_" + hash("sha256", material);
+      db.prepare("UPDATE security_targets SET repository_identity=?").run(
+        generation,
+      );
+      db.prepare(
+        "UPDATE scans SET target_device=?,repository_generation=?",
+      ).run(device, generation);
+      assert.equal(
+        db.prepare("SELECT typeof(target_device) AS type FROM scans").get()!
+          .type,
+        type,
+      );
+      return checkoutFailure(repository, ino, device);
+    }
+    const list = async (repository: string) =>
+      (await listScans(path, { repository, scanRoot: outputs })).scans.length;
+
+    try {
+      assert.match(save(dev ^ 1n), /replaced/);
+      await assert.rejects(list(repository), /saved scan history/);
+      await assert.rejects(start(repository, "other"), /refusing to reuse/);
+
+      assert.equal(save(dev), null);
+      assert.equal(await list(repository), 1);
+      await start(repository, "node");
+      assert.equal(await list(repository), 2);
+      assert.equal(await list(linked), 2);
+    } finally {
+      db.close();
+    }
+  });
 
 test("completion accepts trusted local files and refuses redirected directories", (t) => {
   const root = realpathSync.native(

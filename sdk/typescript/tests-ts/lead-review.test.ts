@@ -3,6 +3,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { prepareScanLeads } from "../src/scan-leads.js";
 import { reviewLeads } from "../src/lead-review.js";
+import { indexLeadReports } from "../src/lead-reports.js";
 import { writeJson } from "./support/json.js";
 import { exampleLeadFinding, toolServer } from "./support/lead-tools.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
@@ -148,7 +149,8 @@ test("lead reviewer can correct invalid submissions and cite original filtered a
     "Extracting the archive replaces the file read by the next handler.";
   const next = { ...reference, result: 1, ruleId: null };
   const rows = await reviewLeads({
-    reports: new Map([[first.report, report!]]),
+    inputs: indexLeadReports(new Map([[first.report, report!]])),
+    kind: "standalone",
     workers: leads.recipe.leadWorkers,
     repository,
     includePaths: [],
@@ -177,6 +179,7 @@ test("lead reviewer can correct invalid submissions and cite original filtered a
         { validation: { disposition: "deferred" } },
         { identity: undefined },
         { identity: { anchor: "not a slug" } },
+        { identity: { anchor: "valid", extra: "not permitted" } },
         { findingId: "forged" },
         { provenance: { source: "forged" } },
         { ruleId: ruleId.toLowerCase() },
@@ -285,6 +288,7 @@ test.each([false, true])(
     }
     const ruleId = "CVE-2099-1234";
     const report = "report.sarif";
+    const alias = { result: 0, ruleId: "GHSA-example" };
     const chainDescription =
       "An uploaded archive replaces the verification key. The signer then accepts the attacker's package.";
     const alert = {
@@ -316,17 +320,27 @@ test.each([false, true])(
     };
     const warnings: string[] = [];
     const rows = await reviewLeads({
-      reports: new Map([
-        [
-          report,
-          {
-            hasScores: false,
-            runs: [[alert, second]],
-            copies: [[copy], [signerCopy]],
-          },
-        ],
-        ["supplied.sarif", { sha256: "a".repeat(64), runs: [[alert]] }],
-      ]),
+      inputs: indexLeadReports(
+        new Map([
+          [
+            report,
+            {
+              hasScores: false,
+              runs: [[alert, second]],
+              matches: [
+                { copies: [copy], ids: [ruleId, alias.ruleId] },
+                { copies: [signerCopy], ids: [second.ruleId] },
+              ],
+            },
+          ],
+          [
+            "unmatched.sarif",
+            { hasScores: false, runs: [[alert]], matches: [] },
+          ],
+          ["supplied.sarif", { sha256: "a".repeat(64), runs: [[alias]] }],
+        ]),
+      ),
+      kind: "review",
       workers: 1,
       repository,
       dependencySources: external ? [root] : [],
@@ -338,8 +352,9 @@ test.each([false, true])(
       async run(_, overrides) {
         const call = toolServer(overrides)!;
         const first = { report, run: 0, result: 0, ruleId };
+        const supplied = { report: "supplied.sarif", run: 0, ...alias };
         const submit = (path: string, evidence: object[], citation = first) => {
-          const site = { ...caller, path };
+          const site = { ...caller, path: path.replace(/^\.\//, "") };
           const finding = {
             ...example,
             locations: [{ path, startLine: 1 }],
@@ -355,15 +370,19 @@ test.each([false, true])(
         await expect(submit("other.js", [implementation])).rejects.toThrow(
           "caller",
         );
+        await expect(
+          submit(caller.path, [implementation], {
+            ...first,
+            report: "unmatched.sarif",
+          }),
+        ).rejects.toThrow("no matched releases");
         if (external) {
-          await expect(submit(fixed, [implementation])).rejects.toThrow(
-            "locations",
-          );
+          for (const path of [fixed, "./" + fixed])
+            await expect(submit(path, [implementation])).rejects.toThrow(
+              "locations",
+            );
           await expect(
-            submit(caller.path, [implementation], {
-              ...first,
-              report: "supplied.sarif",
-            }),
+            submit(caller.path, [implementation], supplied),
           ).rejects.toThrow("matched dependency");
         }
         await expect(
@@ -382,12 +401,20 @@ test.each([false, true])(
           submit(caller.path, [implementation, signer], chained),
         ).rejects.toThrow("chainDescription");
         const explained = { ...chained, chainDescription };
+        const duplicate = { ...explained, chain: [supplied] };
+        await expect(
+          submit(caller.path, [implementation], duplicate),
+        ).rejects.toThrow("same advisory");
         for (const onlyOne of [implementation, signer])
           await expect(
             submit(caller.path, [onlyOne], explained),
           ).rejects.toThrow("implementation");
         expect(
-          await submit(caller.path, [implementation, signer], explained),
+          await submit(
+            external ? "./" + caller.path : caller.path,
+            [implementation, signer],
+            explained,
+          ),
         ).toBe(true);
         throw new Error("lost connection");
       },

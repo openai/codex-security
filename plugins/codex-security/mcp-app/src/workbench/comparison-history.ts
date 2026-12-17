@@ -1,3 +1,4 @@
+import { repositoryOrigin } from "../repository-origin";
 import { relative } from "node:path";
 import { isUtf8 } from "node:buffer";
 import type { DatabaseSync } from "node:sqlite";
@@ -10,12 +11,13 @@ import { isRecord } from "../record";
 import { iterateRows } from "./sqlite-rows";
 import { checkoutGit } from "./checkout-digest";
 import {
+  matchesGeneration,
   repositoryScopeReader,
   type RepositoryScope,
 } from "./repository-scope";
 import { databaseDecoder } from "./database";
 import { FindingAliases } from "./finding-groups";
-import { completionKey, microsecondKey, scanStartKey } from "./scan-summary";
+import { completionKey, scanStartKey } from "./scan-summary";
 import { resolveScanId } from "./scan-thread";
 
 export type Scan = {
@@ -60,33 +62,6 @@ export function selectedScan(database: DatabaseSync, id: string) {
   return scan;
 }
 
-// Compare repository paths without retaining user names or credentials. Keep
-// project names case-sensitive, including the portion after the host.
-export function repositoryOrigin(remote: string) {
-  let host: string, path: string;
-  if (remote.includes("://")) {
-    const match = /^(https|ssh):\/\/([^/?#]+)(\/[^?#]*)$/iu.exec(remote);
-    if (!match) return;
-    try {
-      const url = new URL(remote);
-      host = url.hostname;
-      if (url.port && url.port !== (url.protocol === "ssh:" ? "22" : "443"))
-        host += ":" + url.port;
-    } catch {
-      return;
-    }
-    path = match[3];
-  } else {
-    const separator = remote.indexOf(":");
-    if (separator < 1) return;
-    host = remote.slice(0, separator).split("@").at(-1)!;
-    path = remote.slice(separator + 1);
-    if (path.includes("#") || path.includes("?")) return;
-  }
-  path = path.replace(/^\/+|\/+$/gu, "").replace(/\.git$/u, "");
-  if (host && path) return JSON.stringify([host.toLowerCase(), path]);
-}
-
 // Explicit comparisons can span clones. Resolve each owner only once within
 // this database snapshot, and never run Git in a missing or replaced target.
 export function repositoryMatcher(database: DatabaseSync) {
@@ -102,7 +77,7 @@ export function repositoryMatcher(database: DatabaseSync) {
     if (
       !scope?.checkout ||
       scope.targetId !== scan.target ||
-      (scan.generation && scope.generation !== scan.generation)
+      (scan.generation && !matchesGeneration(scope, scan.generation))
     )
       return;
     return scope;
@@ -125,8 +100,12 @@ export function repositoryMatcher(database: DatabaseSync) {
   }
   return (a: Scan, b: Scan) => {
     if (a.generation !== null && a.generation === b.generation) return true;
-    if (a.target && a.target === b.target)
-      return a.generation === null || b.generation === null;
+    if (
+      a.target &&
+      a.target === b.target &&
+      (a.generation === null || b.generation === null)
+    )
+      return true;
     const left = live(a),
       right = live(b);
     if (!left || !right) return false;
@@ -166,13 +145,11 @@ export function scanOrder(a: Scan, b: Scan, byCompletion = false) {
         : compareCodePoints(a.id, b.id);
   }
   const key = (scan: Scan) => {
-    // Saved comparison membership follows the original microsecond
-    // timestamps. Completion repair retains every fractional digit.
     if (byCompletion) return completionKey(scan.completed, scan.started);
     const time = scanStartKey(scan.started);
     if (!time)
       throw new Error("Cannot order scans with an invalid start time.");
-    return microsecondKey(time);
+    return time;
   };
   return compareCodePoints(key(a), key(b)) || compareCodePoints(a.id, b.id);
 }

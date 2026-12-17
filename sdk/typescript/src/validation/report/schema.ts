@@ -1,14 +1,6 @@
 import { text } from "../schemas.js";
 import { z } from "zod";
-import {
-  dependencySearchSchema,
-  dependencyApprovedClaimSchema,
-  dependencyClaimEvidenceSchema,
-  dependencyCoverageDispositionSchema,
-  dependencyTokenUsageSchema,
-  dependencyUseSchema,
-  reviewedDependencyUseSchema,
-} from "../reachability.js";
+import * as reachability from "../reachability.js";
 import { dependencyTargetSchema } from "../source-identity.js";
 import { frozenDependencyAdvisorySchema } from "../advisory.js";
 const advisory = z.strictObject({ kind: z.literal("advisory"), id: text });
@@ -32,7 +24,7 @@ const observationCoverage = z.strictObject({
 });
 
 export const exploitabilityResultSchema = z.strictObject({
-  verdict: dependencyUseSchema.shape.verdict,
+  verdict: reachability.dependencyUseSchema.shape.verdict,
   reason: text,
   questions: z.array(z.string()),
   findingRefs: z.array(z.int().nonnegative()),
@@ -43,7 +35,7 @@ export const exploitabilityResultSchema = z.strictObject({
 });
 
 export const exploitabilityFindingSchema =
-  reviewedDependencyUseSchema.safeExtend({ analyzer });
+  reachability.reviewedDependencyUseSchema.safeExtend({ analyzer });
 
 export const exploitabilityAnalysisSchema = z.strictObject({
   analyzer,
@@ -52,18 +44,18 @@ export const exploitabilityAnalysisSchema = z.strictObject({
   coverage: z
     .strictObject({
       observations: observationCoverage.optional(),
-      searches: z.array(dependencySearchSchema),
-      dispositions: z.array(dependencyCoverageDispositionSchema),
+      searches: z.array(reachability.dependencySearchSchema),
+      dispositions: z.array(reachability.dependencyCoverageDispositionSchema),
       assumptions: z.array(z.string()),
       limitations: z.array(z.string()),
     })
     .optional(),
-  claims: z.array(dependencyApprovedClaimSchema).optional(),
-  evidence: dependencyClaimEvidenceSchema.optional(),
+  claims: z.array(reachability.dependencyApprovedClaimSchema).optional(),
+  evidence: reachability.dependencyClaimEvidenceSchema.optional(),
   audit: z
     .strictObject({
       advisoryDetails: z.array(frozenDependencyAdvisorySchema).optional(),
-      usage: dependencyTokenUsageSchema.optional(),
+      usage: reachability.dependencyTokenUsageSchema.optional(),
       inputDigest: z.string().optional(),
       reviews: z
         .array(z.strictObject({ assessmentId: text, reason: text }))
@@ -167,7 +159,7 @@ export const firstPartyReportSchema = z.strictObject({
   subject: z.strictObject({ kind: z.literal("findings") }),
   target: dependencyTargetSchema,
   status: z.literal("complete"),
-  usage: dependencyTokenUsageSchema.optional(),
+  usage: reachability.dependencyTokenUsageSchema.optional(),
   vulnerabilities: z.array(reportedFindingSchema),
 });
 export const checkReportSchema = z.union([
@@ -184,9 +176,10 @@ export type ExploitabilityAnalysis = z.output<
   typeof exploitabilityAnalysisSchema
 >;
 
-export type ExploitabilityVulnerabilityDraft = (
-  z.output<typeof advisory> | z.output<typeof hypothesis>
-) & {
+export type VulnerabilityIdentity = z.output<
+  typeof advisory | typeof hypothesis
+>;
+export type ExploitabilityVulnerabilityDraft = VulnerabilityIdentity & {
   status: "complete" | "blocked" | "pending";
   result: ExploitabilityResult | null;
   analyses: ExploitabilityAnalysis[];

@@ -136,6 +136,52 @@ test(
 );
 
 test(
+  "registration and resume preserve undecodable POSIX filename bytes",
+  linux,
+  async (t) => {
+    const {
+      targetPath: repository,
+      scanRoot,
+      state,
+      openDatabase,
+    } = await createRepositoryHistory(t);
+    const raw = Buffer.concat([
+      Buffer.from(repository + "/a"),
+      Buffer.of(0xff),
+    ]);
+    await writeFile(raw, "x", { mode: 0o600 });
+    const scanDir = join(scanRoot, "raw");
+    await mkdir(scanDir, { recursive: true, mode: 0o700 });
+    const { scanId } = await registerCliScan(join(state, "workbench.sqlite3"), {
+      repository,
+      scanDir,
+      registration: JSON.stringify({
+        recipe: {
+          repository,
+          mode: "standard",
+          config: {},
+          target: { kind: "paths", paths: ["fixture.py"] },
+        },
+      }),
+    });
+    const db = openDatabase();
+    // The v1 digest includes bytes 61 ff, even outside the selected scope.
+    assert.equal(
+      db
+        .prepare("SELECT target_snapshot_digest FROM scans WHERE id=?")
+        .get(scanId)!.target_snapshot_digest,
+      "codex-security-snapshot/v1:sha256:8a6a9efe72cc356bdde230c4803591306e74eeee4d3c73c01e09f8155773a5d2",
+    );
+    db.prepare(
+      "UPDATE scans SET continuation_thread_id='owner' WHERE id=?",
+    ).run(scanId);
+    assert.equal((await resumeCliScan(db, scanId)).threadId, "owner");
+    await rename(raw, join(repository, "a\ufffd"));
+    await assert.rejects(resumeCliScan(db, scanId), /contents changed/);
+  },
+);
+
+test(
   "resume ignores other scans' writes but rejects changed sessions and protected tools",
   { skip: process.platform === "win32" },
   async (t) => {
@@ -264,7 +310,7 @@ for (const inline of [false, true])
       );
       assert.ok(!("sealedProducerVersion" in (await compare())));
       const draft = await readFile(manifest);
-      if (inline) {
+      {
         db.exec(`CREATE TRIGGER interrupt_seal BEFORE UPDATE OF finalized_review_json ON scans
           WHEN OLD.finalized_review_json IS NOT NULL
           BEGIN SELECT RAISE(ABORT, 'interrupted seal'); END;`);
@@ -273,6 +319,7 @@ for (const inline of [false, true])
           /interrupted seal/,
         );
         db.exec("DROP TRIGGER interrupt_seal");
+        const seal = await readFile(manifest);
         // Recreate a stop between recording the selection and publishing the seal.
         await writeFile(manifest, draft);
         const findings = join(scanDir, "findings.json");
@@ -284,6 +331,16 @@ for (const inline of [false, true])
           /Cannot resume sealed scan/,
         );
         await writeFile(findings, savedFindings);
+        if (!inline) {
+          const path = join(scanDir, "coverage.json");
+          const coverage = await readFile(path);
+          await writeFile(path, "{}");
+          assert.match(
+            (await compare()).unavailable,
+            /Cannot resume sealed scan/,
+          );
+          await writeFile(path, coverage);
+        }
         await unlink(manifest);
         assert.match(
           (await compare()).unavailable,
@@ -294,7 +351,16 @@ for (const inline of [false, true])
           (await compare()).unavailable,
           /Cannot resume sealed scan/,
         );
+        // After a successful resume verifies the seal, the old draft must
+        // no longer be eligible even if the last database commit was lost.
+        await writeFile(manifest, seal);
+        assert.ok((await compare()).sealedProducerVersion);
         await writeFile(manifest, draft);
+        assert.match(
+          (await compare()).unavailable,
+          /Cannot resume sealed scan/,
+        );
+        await writeFile(manifest, seal);
       }
       await command("prepare-scan-completion", { scanId });
       const published = await readFile(manifest, "utf8");
@@ -311,16 +377,30 @@ for (const inline of [false, true])
           /Cannot resume sealed scan/,
         );
       }
+      if (!inline) {
+        // The first successful resume of an older scan records the
+        // verified manifest without changing any of its files.
+        db.prepare(
+          "UPDATE scans SET finalized_review_json=NULL WHERE id=?",
+        ).run(scanId);
+        assert.equal(
+          (await compare()).sealedProducerVersion,
+          saved.scan.producer.version,
+        );
+        assert.equal(await readFile(manifest, "utf8"), published);
+      }
       saved.scan.producer.version = "0.0.8";
       await writeFile(manifest, JSON.stringify(saved));
-      if (inline) {
-        // The saved review still describes the exact prepared manifest.
-        assert.match(
-          (await resumeCliScan(db, scanId, true)).unavailable,
-          /Cannot resume sealed scan/,
-        );
-        return;
-      }
+      // Both layouts now pin the exact prepared manifest.
+      assert.match(
+        (await resumeCliScan(db, scanId, true)).unavailable,
+        /Cannot resume sealed scan/,
+      );
+      if (inline) return;
+      // Older external preparations did not persist a digest.
+      db.prepare("UPDATE scans SET finalized_review_json=NULL WHERE id=?").run(
+        scanId,
+      );
       assert.equal((await compare()).sealedProducerVersion, "0.0.8");
       // An interrupted stopped-scan publication needs its own recovery logic.
       const freeze = db.prepare(
@@ -352,10 +432,16 @@ for (const inline of [false, true])
           },
         }),
       );
-      assert.match((await compare()).unavailable, /workbench producer/);
+      assert.match(
+        (await compare()).unavailable,
+        /manifest\.scan\.producer: must match the workbench scan/,
+      );
       await writeFile(manifest, JSON.stringify(saved));
       await writeFile(join(scanDir, receipt), "changed");
-      assert.match((await compare()).unavailable, /sealed artifact changed/);
+      assert.match(
+        (await compare()).unavailable,
+        /sealed artifact changed or is missing\.$/,
+      );
       await assert.rejects(
         resumeCliScan(db, scanId),
         /Cannot resume sealed scan:/,
@@ -368,7 +454,10 @@ for (const inline of [false, true])
         "UPDATE scans SET continuation_thread_id='owner' WHERE id=?",
       ).run(scanId);
       await unlink(join(scanDir, receipt));
-      assert.match((await compare()).unavailable, /expected a file/);
+      assert.match(
+        (await compare()).unavailable,
+        /expected a file inside the scan directory\. .+/,
+      );
       await writeFile(join(scanDir, receipt), "review");
       saved.scan.artifacts = saved.scan.artifacts.filter(
         (entry: { path: string }) => entry.path !== receipt,
@@ -376,7 +465,7 @@ for (const inline of [false, true])
       await writeFile(manifest, JSON.stringify(saved));
       assert.match(
         (await compare()).unavailable,
-        /coverage receipt is missing/,
+        /Coverage receipt is missing from sealed artifacts: artifacts\/review\.md/,
       );
     },
   );
@@ -409,6 +498,38 @@ async function archiveFixture(
       }),
   };
 }
+
+test(
+  "incomplete checkout history permits only fresh output",
+  linux,
+  async (t) => {
+    const { openDatabase, scanRoot, scanDir, register } = await archiveFixture(
+      t,
+      "standard",
+    );
+    await mkdir(scanDir, { recursive: true, mode: 0o700 });
+    const { scanId } = await register();
+    const db = openDatabase();
+    db.prepare("UPDATE scans SET status='failed' WHERE id=?").run(scanId);
+    db.exec("UPDATE security_targets SET git_checkout_root=NULL");
+
+    const fresh = join(scanRoot, "fresh");
+    await mkdir(fresh, { mode: 0o700 });
+    const flags = { scanDir: fresh, archiveExisting: true };
+    const file = join(fresh, "existing");
+    await writeFile(file, "preserve");
+    await assert.rejects(register(flags), /saved checkout boundaries/);
+    assert.equal(await readFile(file, "utf8"), "preserve");
+    await unlink(file);
+    await assert.rejects(
+      register({ archiveExisting: true }),
+      /saved checkout boundaries/,
+    );
+    const result = await register(flags);
+    assert.equal(result.archivedScanDir, undefined);
+    assert.deepEqual((await readdir(scanRoot)).sort(), ["fresh", "output"]);
+  },
+);
 
 test(
   "archive registration moves the artifact index and rolls back failed replacement",
@@ -707,9 +828,10 @@ test(
     db.exec("DROP TRIGGER interrupt_seal");
     // Recreate the instant before the first manifest was written.
     const manifest = join(scanDir, "scan-manifest.json");
+    const seal = await readFile(manifest);
     await unlink(manifest);
     const resume = () => resumeCliScan(db, scanId, true);
-    assert.ok((await resume()).recipe);
+    assert.equal((await resume()).pendingBudgetStop, true);
     for (const name of ["checkpoint-head.json", "findings.json"]) {
       const path = join(scanDir, name);
       const saved = await readFile(path);
@@ -719,5 +841,34 @@ test(
     }
     await writePrivateFile(manifest, '{"scan":{}}');
     assert.match((await resume()).unavailable, /Cannot resume sealed scan/);
+    await unlink(manifest);
+    assert.equal(
+      (await command("get-cli-scan-resume", { scanId })).pendingBudgetStop,
+      true,
+    );
+    await assert.rejects(
+      command("set-scan-cost-limit", { scanId, maxCostUsd: 3 }),
+      /already stopped/,
+    );
+    await assert.rejects(command("cancel-scan", { scanId }), /already stopped/);
+    const saved = (
+      await command("complete-scan", {
+        scanId,
+        threadId: "owner",
+        turnId: "retry",
+      })
+    ).scan;
+    assert.equal(saved.progress.status, "failed");
+    assert.equal(saved.cost.estimatedUsd, 2);
+    assert.equal(saved.usage.completion, undefined);
+    assert.equal(saved.resultsRecoveryNeeded, false);
+    assert.deepEqual(await readFile(manifest), seal);
+    const report = join(scanDir, "report.md");
+    const original = await readFile(report);
+    await unlink(report);
+    const recovered = (await command("recover-scan-results", { scanId })).scan;
+    assert.equal(recovered.resultsRecoveryNeeded, false);
+    assert.deepEqual(await readFile(report), original);
+    assert.deepEqual(await readFile(manifest), seal);
   },
 );

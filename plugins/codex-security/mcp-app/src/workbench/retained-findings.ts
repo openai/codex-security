@@ -3,12 +3,19 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import Ajv2020, { type ValidateFunction } from "ajv/dist/2020.js";
 import {
+  buildFindings,
+  findingsWithinScope,
+  isDuplicateUnidentifiedFinding,
+  validateFindingSemantics,
+} from "../artifact-scan-draft";
+import type { FinalizationOptions } from "../scan-finalization";
+import {
   deriveFindingIdentity,
-  hasRequiredFindingText,
   portableRelativePath,
   safeRelativePath,
   SealedContractError,
 } from "../contract-values";
+import { nonblank, snippets } from "../finding-evidence";
 import { normalizePersistedFindingDetails } from "../finding-normalization";
 import type { Finding, FindingsDocument, ScanManifest } from "../models";
 import { isRecord } from "../record";
@@ -39,8 +46,7 @@ function normalize(row: Fields) {
   ] as const) {
     if (key === "instance" && !(key in owner)) continue;
     const raw = owner[key];
-    if (typeof raw !== "string" || !hasRequiredFindingText(raw))
-      throw new Error(key + ": expected a non-empty string");
+    if (!nonblank(raw)) throw new Error(key + ": expected a non-empty string");
     if (slug.test(raw)) continue;
     const value = raw
       .toLowerCase()
@@ -53,11 +59,7 @@ function normalize(row: Fields) {
   }
   if (isRecord(row.severity)) {
     const changes = row.severity.changeConditions;
-    if (
-      Array.isArray(changes) &&
-      changes.length &&
-      changes.every(hasRequiredFindingText)
-    ) {
+    if (Array.isArray(changes) && changes.length && changes.every(nonblank)) {
       row.severity.changeConditions = changes.map(stripScanText).join(" ");
       changed.push("severity change conditions");
     }
@@ -81,7 +83,7 @@ function salvageEvidence(
         if (
           !isRecord(item) ||
           !valid(item) ||
-          !hasRequiredFindingText(item.code) ||
+          !nonblank(item.code) ||
           typeof item.id !== "string"
         )
           throw new Error("Invalid evidence row");
@@ -96,11 +98,7 @@ function salvageEvidence(
         entries.set(item.id, item);
       } catch (error) {
         warnings.push(
-          "Skipped malformed codeEvidence: row " +
-            (i + 1) +
-            ": " +
-            (error as Error).message +
-            ".",
+          `Skipped malformed codeEvidence: row ${i + 1}: ${(error as Error).message}.`,
         );
       }
     }
@@ -111,31 +109,27 @@ function salvageEvidence(
 }
 
 function evidenceStrength(row: Fields) {
-  const ids = new Set<string>(),
-    codes = new Set<string>();
+  const ids = new Set<string>();
+  const codes = new Set<string>();
   let count = 0;
-  function accept(item: unknown, embedded: boolean) {
-    if (
-      !isRecord(item) ||
-      !hasRequiredFindingText(item.code) ||
-      (embedded && codes.has(item.code))
-    )
-      return;
-    if (hasRequiredFindingText(item.id)) {
-      if (ids.has(item.id)) return;
-      ids.add(item.id);
-    }
-    codes.add(item.code);
-    count++;
-  }
+  // Top-level rows may reuse code under distinct IDs. Inline excerpts only
+  // add strength when they supply previously unseen code.
   for (const section of [row, row.rootCause, row.root_cause]) {
     if (!isRecord(section)) continue;
-    for (const key of ["codeEvidence", "code_evidence"]) {
-      const rows = section[key];
-      if (Array.isArray(rows))
-        for (const item of rows) accept(item, section !== row);
+    for (const item of snippets(section)) {
+      if (section !== row && codes.has(item.code)) continue;
+      if (nonblank(item.id)) {
+        if (ids.has(item.id)) continue;
+        ids.add(item.id);
+      }
+      codes.add(item.code);
+      count++;
     }
-    if (section !== row) accept({ code: section.code }, true);
+    const inline = section !== row && section.code;
+    if (nonblank(inline) && !codes.has(inline)) {
+      codes.add(inline);
+      count++;
+    }
   }
   return count;
 }
@@ -173,7 +167,13 @@ export async function recoverUnsealedFindings(
   findings: FindingsDocument,
   dir: string,
   warnings: string[],
-  schemaDirectory = join(defaultPluginRoot(), "schemas"),
+  {
+    schemaDirectory = join(defaultPluginRoot(), "schemas"),
+    findingScope,
+    beforeReconciliation,
+  }: Pick<FinalizationOptions, "schemaDirectory" | "findingScope"> & {
+    beforeReconciliation?: boolean;
+  } = {},
   onDiscard?: (value: unknown) => void,
 ) {
   if (findings.scanId !== scan.id)
@@ -199,8 +199,11 @@ export async function recoverUnsealedFindings(
   );
   const root = openScanReadRoot(dir, true);
   const discarded: string[] = [];
+  const candidates: Finding[] = [];
+  const seen = new Set<string>();
   const kept = new Map<string, Finding>();
   const owners = new Map<string, string>();
+  const diff = findingScope && "has" in findingScope ? findingScope : undefined;
   try {
     for (const [index, value] of findings.findings.entries()) {
       const n = index + 1;
@@ -208,6 +211,10 @@ export async function recoverUnsealedFindings(
       try {
         if (!isRecord(value)) throw new Error("expected an object");
         const row: Fields = value;
+        // A file-authored draft may omit identity. Validate with a derived
+        // identity, but let the reconciled batch assign sibling instances.
+        const derive = beforeReconciliation && row.identity === undefined;
+        if (derive) row.identity = buildFindings([row])[0].identity;
         salvageEvidence(row, evidence, notes);
         const changed = normalize(row);
         const canonical = deriveFindingIdentity(
@@ -235,61 +242,68 @@ export async function recoverUnsealedFindings(
           } catch (error) {
             delete row[field];
             notes.push(
-              "Skipped malformed " +
-                field +
-                " for finding " +
-                n +
-                ": " +
-                (error as Error).message +
-                ".",
+              `Skipped malformed ${field} for finding ${n}: ${(error as Error).message}.`,
             );
           }
         }
         validateParsedJson(row, "finding");
         if (!valid(row)) throw new Error(ajv.errorsText(valid.errors));
         validateFindingRows(scan, [value], "tracking");
-        const previous = kept.get(canonical.findingId);
-        if (previous) {
-          const replace = stronger(value, previous);
-          retainHistory(replace ? value : previous, replace ? previous : value);
-          if (!replace) {
-            warnings.push(
-              "Skipped malformed finding " + n + ": duplicate logical finding.",
-            );
-            continue;
-          }
-          if (previous.writeup) owners.delete(previous.writeup.reportPath);
-          warnings.push(
-            "Recovered finding " +
-              n +
-              ": retained stronger duplicate logical finding.",
-          );
-        }
-        kept.set(canonical.findingId, value);
-        if (value.writeup)
-          owners.set(value.writeup.reportPath, canonical.findingId);
-        warnings.push(...notes);
+        if (beforeReconciliation) validateFindingSemantics([value]);
+        if (derive) delete row.identity;
         if (changed.length)
-          warnings.push(
-            "Recovered finding " +
-              n +
-              ": normalized " +
-              changed.join(", ") +
-              ".",
+          notes.push(
+            `Recovered finding ${n}: normalized ${changed.join(", ")}.`,
           );
       } catch (error) {
-        const warning =
-          "Skipped malformed finding " +
-          n +
-          ": " +
-          (error as Error).message +
-          ".";
+        const warning = `Skipped malformed finding ${n}: ${(error as Error).message}.`;
         warnings.push(warning);
         discarded.push(warning);
         onDiscard?.(value);
+        continue;
       }
+      // Check each valid row before a duplicate can become retained history.
+      if (
+        diff &&
+        !findingsWithinScope([value], {
+          includePaths: diff,
+          excludePaths: scan.scope.excludePaths,
+        }).length
+      )
+        throw new SealedContractError(
+          "The stopped scan contains findings outside the registered diff.",
+        );
+      if (beforeReconciliation) {
+        if (isDuplicateUnidentifiedFinding(value, seen)) {
+          warnings.push(
+            `Skipped malformed finding ${n}: duplicate logical finding.`,
+          );
+          continue;
+        }
+        candidates.push(value);
+        warnings.push(...notes);
+        continue;
+      }
+      const previous = kept.get(value.findingId);
+      if (previous) {
+        const replace = stronger(value, previous);
+        retainHistory(replace ? value : previous, replace ? previous : value);
+        if (!replace) {
+          warnings.push(
+            `Skipped malformed finding ${n}: duplicate logical finding.`,
+          );
+          continue;
+        }
+        if (previous.writeup) owners.delete(previous.writeup.reportPath);
+        warnings.push(
+          `Recovered finding ${n}: retained stronger duplicate logical finding.`,
+        );
+      }
+      kept.set(value.findingId, value);
+      if (value.writeup) owners.set(value.writeup.reportPath, value.findingId);
+      warnings.push(...notes);
     }
-    findings.findings = [...kept.values()];
+    findings.findings = beforeReconciliation ? candidates : [...kept.values()];
     return discarded;
   } finally {
     root.close();

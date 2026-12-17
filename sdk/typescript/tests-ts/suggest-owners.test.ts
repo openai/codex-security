@@ -423,9 +423,17 @@ test("renamed-file hints require the cited author and original blame commit but 
     restore: (name: string, bytes: Uint8Array) =>
       writeFile(join(result.scanDir, name), bytes),
   };
-  const output = await writeScanOwnerSuggestions(repo.path, result, writer, {
+  const options = {
+    model: "recorded-model",
+    reasoningEffort: "recorded-effort",
     codex,
-  });
+  };
+  const output = await writeScanOwnerSuggestions(
+    repo.path,
+    result,
+    writer,
+    options,
+  );
   const report = JSON.parse(await readFile(output, "utf8"));
   const blame = (line: number) => ({
     kind: "blame",

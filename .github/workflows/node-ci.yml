@@ -260,7 +260,7 @@ jobs:
         shell: bash
         env:
           # A successful main push can be tagged for release. Only PRs sample retries by runtime.
-          PACKAGE_DEEP_RETRY: ${{ github.event_name != 'pull_request' || matrix.node == '22.13.0' || strategy.job-total == 1 }}
+          PACKAGE_DEEP_RETRY: ${{ github.event_name != 'pull_request' || matrix.node == '22.22.2' || strategy.job-total == 1 }}
         run: node scripts/check-package.mjs ../../dist/*.tgz
 
       - name: Check Action against the release candidate
@@ -392,7 +392,7 @@ jobs:
         if: runner.os == 'Windows'
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "22.20.0"
+          node-version: "24.15.0"
       - name: Test Windows resume across Node versions
         if: runner.os == 'Windows'
         env:

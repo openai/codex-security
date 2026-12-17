@@ -14,7 +14,7 @@ const threadLimit = "max_concurrent_threads_per_session";
 type LeadTurn =
   { kind: "inventory" | "review" } | { kind: "compare"; schema: object };
 
-interface LeadSession extends Omit<DependencyResolution, "run"> {
+export interface LeadSession extends Omit<DependencyResolution, "run"> {
   standardScanDir: string;
   context(): string;
   includePaths: readonly string[];
@@ -65,13 +65,13 @@ export async function startLeadTeam(
         "No active leads in the supplied SARIF reports.",
       );
     const reviewer = await prepareLeadReview({
-      reports: staged.reports,
+      inputs: staged,
       workers,
       repository: resolution.repository,
       includePaths,
       excludePaths: resolution.excludePaths,
       signal,
-      standalone: true,
+      kind: "standalone",
       get context() {
         return context();
       },
@@ -142,7 +142,8 @@ export async function startLeadTeam(
     const priority = staged.hasDependencies ? await dependencyContext() : "";
     reviewSignal.throwIfAborted();
     return reviewLeads({
-      reports: staged.reports,
+      kind: "review",
+      inputs: staged,
       workers,
       repository: resolution.repository,
       dependencySources: staged.hasDependencies ? leads.dependencySources : [],

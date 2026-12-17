@@ -1,4 +1,5 @@
 import { text, filePath } from "./schemas.js";
+import { endpointScope } from "./caller-scope.js";
 import { investigationSubject } from "./package.js";
 import { Cli, type Formatter, z } from "incur";
 import type { CyberAccessProgram } from "@openai/codex-sdk";
@@ -322,6 +323,7 @@ export async function runInvestigation(
             runAgent,
           });
         }
+        const endpoints = endpointScope(options);
         const plans: PreparedAnalyzer[] = [];
         const skipped: AnalyzerName[] = [];
         for (const name of enabled) {
@@ -338,12 +340,7 @@ export async function runInvestigation(
                     vulnDescription: description,
                     scope: scope?.instructions,
                     excludePaths: scope?.exclude_paths,
-                    sources: options.sources?.map((name) => ({
-                      function: name,
-                    })),
-                    sinks: options.sinks?.map((name) => ({
-                      function: name,
-                    })),
+                    endpointScope: endpoints,
                     evidenceSources: check?.evidence_sources,
                     onProgress,
                     signal,
@@ -366,8 +363,7 @@ export async function runInvestigation(
             input,
             vulnDescription: description,
             callerScope: scope?.instructions,
-            sources: options.sources,
-            sinks: options.sinks,
+            endpointScope: endpoints,
             repository,
             signal,
             runAgent: (request) => runAgent({ ...request, ...settings }),

@@ -125,6 +125,8 @@ function validatePackagePaths(entries) {
     "package/package.json",
     "package/README.md",
     "package/docs/cli.md",
+    "package/docs/dependency-scans.md",
+    "package/docs/lead-scans.md",
     "package/docs/validation.md",
     "package/docs/validation-session.md",
     "package/docs/validation-session/SKILL.md",

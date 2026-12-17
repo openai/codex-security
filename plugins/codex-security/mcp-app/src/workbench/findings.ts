@@ -8,6 +8,10 @@ import {
 } from "../helpers/json";
 import { findingSummary } from "../lead-citations";
 import type { FindingsDocument } from "../models";
+import type {
+  EmbeddedFinding as Embedded,
+  FindingStoreCommands,
+} from "../finding-store";
 import { requireSqliteText } from "./database";
 import { transaction } from "./transaction";
 
@@ -19,15 +23,13 @@ export interface Finding {
   [key: string]: unknown;
 }
 
-export interface EmbeddedFinding {
-  finding: Finding;
-  embedding: { model: string; vector: number[] };
-}
+export type EmbeddedFinding = Embedded<Finding>;
 
 const insert = `INSERT INTO findings (id, fingerprint, rule_id, identity_anchor, identity_instance,
   details_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`;
 export const findingTable = {
   insert,
+  selectDetails: "SELECT details_json FROM findings WHERE id = ?",
   upsert: `${insert}
   ON CONFLICT(id) DO UPDATE SET details_json = excluded.details_json, updated_at = excluded.updated_at`,
   linkRepository:
@@ -63,10 +65,11 @@ export function writeFindingState<T>(
   }
 }
 
+// Preserve equivalent index bytes for cached embeddings. Occurrences use fresh JSON.
 // The fresh document comes from stringifyJson after the command's finite-number
 // check. Keep this comparison private: it is not equality for arbitrary JSON pairs.
-function storedFindingJsonMatches(previous: string, fresh: string): boolean {
-  if (previous === fresh) return true;
+function indexedDetails(previous: unknown, fresh: string): string {
+  if (typeof previous !== "string" || previous === fresh) return fresh;
   const numberTag = Symbol("finding number");
 
   function numberToken(value: number | string, source: string) {
@@ -91,7 +94,9 @@ function storedFindingJsonMatches(previous: string, fresh: string): boolean {
   return isDeepStrictEqual(
     parseJsonNumbers(previous, numberToken),
     parseJsonNumbers(fresh, numberToken),
-  );
+  )
+    ? previous
+    : fresh;
 }
 
 export function storeFindings(
@@ -114,9 +119,7 @@ export function storeFindings(
         ON CONFLICT(finding_id) DO UPDATE SET model = excluded.model, vector_json = excluded.vector_json`,
     );
     const repository = database.prepare(findingTable.linkRepository);
-    const stored = database.prepare(
-      "SELECT details_json FROM findings WHERE id = ?",
-    );
+    const current = database.prepare(findingTable.selectDetails);
     for (const entry of entries) {
       const finding = entry.finding;
       requireSqliteText([
@@ -125,13 +128,9 @@ export function storeFindings(
         entry.embedding.model,
       ]);
       requireFiniteNumbers([finding, entry.embedding.vector]);
-      let details = stringifyJson(finding, 0);
-      const previous = stored.get(finding.findingId)?.details_json;
-      if (
-        typeof previous === "string" &&
-        storedFindingJsonMatches(previous, details)
-      )
-        details = previous;
+      const fresh = stringifyJson(finding, 0);
+      const stored = current.get(finding.findingId)?.details_json;
+      const details = indexedDetails(stored, fresh);
       const { changes } = upsert.run(
         finding.findingId,
         ...findingTable.identity(finding),
@@ -180,9 +179,7 @@ export function indexFindings(
   const target = database
     .prepare("SELECT target_id FROM scans WHERE id=?")
     .get(scanId)!.target_id;
-  const current = database.prepare(
-    "SELECT details_json FROM findings WHERE id=?",
-  );
+  const current = database.prepare(findingTable.selectDetails);
   const upsert = database.prepare(
     findingTable.upsert +
       `,
@@ -210,9 +207,7 @@ export function indexFindings(
     upsert.run(
       findingId,
       ...findingTable.identity(finding),
-      typeof stored === "string" && storedFindingJsonMatches(stored, details)
-        ? stored
-        : details,
+      indexedDetails(stored, details),
       timestamp,
       timestamp,
     );
@@ -233,22 +228,19 @@ export function indexFindings(
 
 export function listStoredFindings(
   database: DatabaseSync,
-  { limit, offset }: { limit: number; offset: number },
+  { limit, offset }: FindingStoreCommands["list-stored-findings"]["input"],
 ) {
   return transaction(database, "BEGIN", () => {
+    const prepare = database.prepare.bind(database);
     const total = Number(
-      database
-        .prepare(
-          "SELECT COUNT(*) AS total FROM findings WHERE details_json IS NOT NULL",
-        )
-        .get()!.total,
+      prepare(
+        "SELECT COUNT(*) AS total FROM findings WHERE details_json IS NOT NULL",
+      ).get()!.total,
     );
-    const rows = database
-      .prepare(
-        `SELECT details_json FROM findings WHERE details_json IS NOT NULL
+    const rows = prepare(
+      `SELECT details_json FROM findings WHERE details_json IS NOT NULL
         ORDER BY julianday(upper(created_at)), id LIMIT ? OFFSET ?`,
-      )
-      .all(limit, offset);
+    ).all(limit, offset);
     const nextOffset = offset + rows.length;
     return {
       findings: rows.map(
