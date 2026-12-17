@@ -6,14 +6,7 @@ import {
 } from "./support/test-subprocess.js";
 import { existsSync } from "node:fs";
 import { execFileSync, spawnSync } from "node:child_process";
-import {
-  appendFile,
-  mkdir,
-  mkdtemp,
-  rm,
-  symlink,
-  writeFile,
-} from "node:fs/promises";
+import { appendFile, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { delimiter, dirname, join, sep } from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
@@ -870,15 +863,8 @@ describe("local normalized scanner findings", () => {
     setup: string,
     count: number,
   ) {
-    const bundle = await mkdtemp(
-      join(import.meta.dir, "..", ".import-metadata-"),
-    );
-    try {
-      const file = await buildNodeModule(
-        join(import.meta.dir, "..", "src", "external-findings-local.ts"),
-        bundle,
-      );
-      const script = `
+    const file = await buildNodeModule("src/external-findings-local.ts");
+    const script = `
      import assert from "node:assert/strict";
      import { existsSync } from "node:fs";
      import { listLocalExternalFindings,prepareNormalizedLocalImport } from ${JSON.stringify(pathToFileURL(file).href)};
@@ -891,17 +877,14 @@ describe("local normalized scanner findings", () => {
      }
      console.log(targets.length);
    `;
-      expect(
-        execFileSync("node", ["--input-type=module"], {
-          input: script,
-          cwd: root,
-          env: environment,
-          encoding: "utf8",
-        }).trim(),
-      ).toBe(String(count));
-    } finally {
-      await rm(bundle, { recursive: true, force: true });
-    }
+    expect(
+      execFileSync("node", ["--input-type=module"], {
+        input: script,
+        cwd: root,
+        env: environment,
+        encoding: "utf8",
+      }).trim(),
+    ).toBe(String(count));
   }
   test.skipIf(process.platform === "win32")(
     "Node protects associated metadata through POSIX path syntax",

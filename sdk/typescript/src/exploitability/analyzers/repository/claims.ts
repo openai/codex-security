@@ -1,6 +1,13 @@
+import {
+  affectedByFrozenVersion,
+  anyAffected,
+  type FrozenDependencyAdvisory,
+} from "../../advisory.js";
+import type { Capture, IndexedStackPacket } from "../stacks/packet.js";
+import { affectedSinkVersion, matchesSink } from "../stacks/sinks.js";
 import { portableRelativePath } from "../../../contract-values.js";
-import { verifyAttribution, type Capture } from "../stacks/attribution.js";
-import { text, filePath, digest, byteBudget } from "../../schemas.js";
+import { verifyAttribution } from "../stacks/attribution.js";
+import { fail, text, filePath, digest, byteBudget } from "../../schemas.js";
 import { evidencePreviews } from "../../investigation-session.js";
 import { defaultDependencyCallerScope } from "../../caller-scope.js";
 import {
@@ -115,7 +122,7 @@ const proposedUse = z.strictObject({
   proof: repositoryUseProofSchema,
   remainingQuestions: z.array(text),
 });
-export const proposedDisposition = dependencyCoverageDispositionSchema
+const proposedDisposition = dependencyCoverageDispositionSchema
   .omit({
     evidence: true,
     observationId: true,
@@ -138,6 +145,18 @@ export const proposedDisposition = dependencyCoverageDispositionSchema
         "Exact observed caller or dependency selection lines this disposition addresses. An unresolved handoff may have no known location.",
       ),
   });
+// Both command surfaces take the same assessment, with different revision rules.
+export function assessmentItems<T extends z.ZodRawShape>(identity: T) {
+  return z
+    .array(
+      z.union([
+        z.strictObject({ ...identity, use: proposedUse }),
+        z.strictObject({ ...identity, disposition: proposedDisposition }),
+      ]),
+    )
+    .min(1);
+}
+
 type FindingInput =
   z.infer<typeof proposedUse> | z.infer<typeof proposedDisposition>;
 export const investigationSchema = z.strictObject({
@@ -242,10 +261,6 @@ function sourceReference({ path, commit, startLine, endLine }: SourceRange) {
   return { kind: "source" as const, path, commit, startLine, endLine };
 }
 
-function siteReference(path: string, commit: string, line: number) {
-  return sourceReference({ path, commit, startLine: line, endLine: line });
-}
-
 function observationReference(ref: {
   sha256: string;
   originalPayloadSha256: string;
@@ -281,10 +296,8 @@ function coversReference(
 }
 
 async function readFindingSources(
-  directory: string,
-  revision: string,
+  { directory, scope: { revision }, signal }: FindingContext,
   use: FindingInput,
-  signal: AbortSignal,
 ) {
   const evidence = await Promise.all(
     use.evidence.map(async ({ supports, commit, ...range }) => ({
@@ -304,7 +317,7 @@ async function readFindingSources(
         ref.supports.some((fact) => fact !== "context"),
     )
   )
-    throw new CodexSecurityError(
+    fail(
       "Historical citations can explain a change. Cite the selected checkout for facts about its affected copy, use, or exclusion.",
     );
   return evidence;
@@ -416,27 +429,42 @@ function packageVersions(pkg: { name: string; ecosystem?: string }) {
   };
 }
 
-function bindFindingEvidence({
-  use,
-  revision,
-  evidence,
-  records,
-  callerScope,
-  decidingPremiseEvidence,
-}: Pick<
-  FindingContext,
-  "records" | "callerScope" | "decidingPremiseEvidence"
-> & {
-  use: FindingInput;
-  revision: string;
-  evidence: Awaited<ReturnType<typeof readFindingSources>>;
-}) {
+async function bindFindingEvidence<T extends FindingInput>(
+  context: FindingContext,
+  raw: T,
+) {
+  const {
+    scope: { revision },
+    records,
+    callerScope,
+    decidingPremiseEvidence,
+  } = context;
+  const use = structuredClone(raw);
+  const evidence = await readFindingSources(context, use);
+  // Match Git paths on the copy, leaving the claim and receipt selectors intact.
+  function normalize(site: { path: string }) {
+    site.path = portableRelativePath(site.path, "Git source path");
+  }
+  if ("proof" in use) {
+    if (use.proof.sink) normalize(use.proof.sink.callSite);
+    for (const condition of use.proof.conditions)
+      for (const citation of condition.citations) normalize(citation);
+    assertDependencyUseProofCitations(use.proof, evidence, use.location ?? ".");
+  } else if (
+    !evidence.length &&
+    !use.observations.length &&
+    !use.receiptSelections?.length &&
+    !use.premises?.length
+  )
+    fail(
+      "A coverage disposition requires original source, recorded evidence, or a current approved premise.",
+    );
   const observations = use.observations.map((ref) => {
     if (
       ref.server === investigationServer &&
       ref.supports.some((s) => s === "running" || s === "access")
     )
-      throw new CodexSecurityError(
+      fail(
         "Local investigation tool results cannot establish that a deployment ran or accepted an external caller.",
       );
     const record = records.get(ref.sha256);
@@ -446,12 +474,8 @@ function bindFindingEvidence({
       record.tool !== ref.tool ||
       !containsReplyQuote(record, ref.quote)
     )
-      throw new CodexSecurityError(
-        "Cite a quote from the recorded reply for " +
-          ref.server +
-          "/" +
-          ref.tool +
-          ".",
+      fail(
+        `Cite a quote from the recorded reply for ${ref.server}/${ref.tool}.`,
       );
     if (record.tool === "read_mcp_resource")
       assertResourceQuote(record, ref.quote);
@@ -470,66 +494,75 @@ function bindFindingEvidence({
   const name = workload && workload !== "." ? identifier(workload) : undefined;
   for (const quote of running)
     if (!name?.test(quote) || !quote.split(/[^a-zA-Z0-9]+/u).includes(revision))
-      throw new CodexSecurityError(
-        "Quote the running workload and its full source revision together.",
-      );
+      fail("Quote the running workload and its full source revision together.");
   for (const quote of access)
     if (!name?.test(quote) || running.some((build) => build.includes(quote)))
-      throw new CodexSecurityError(
-        "Cite separate evidence of caller access to this workload.",
-      );
+      fail("Cite separate evidence of caller access to this workload.");
   if (use.place?.revision && use.place.revision !== revision)
-    throw new CodexSecurityError(
-      "The reported place revision must agree with the selected checkout.",
-    );
+    fail("The reported place revision must agree with the selected checkout.");
   if (use.place?.deploymentBasis === "observed" && !running.length)
-    throw new CodexSecurityError(
-      "An observed deployment requires a recorded running observation.",
-    );
+    fail("An observed deployment requires a recorded running observation.");
   if (
     use.place?.deploymentBasis === "assumed_not_deployed" &&
     (!use.place.deploymentDetail ||
       !callerScope?.includes(use.place.deploymentDetail) ||
       running.length)
   )
-    throw new CodexSecurityError(
+    fail(
       "An assumption that the use is not deployed must identify the caller-supplied boundary.",
     );
   const selections: DependencyReceiptSelection[] = [
     ...(use.receiptSelections ?? []),
   ];
-  const details: { field: string; ref: DependencyReviewReference }[] = [];
-  function register(
-    field: string,
-    refs: readonly DependencyReviewReference[] | undefined,
-  ) {
-    refs?.forEach((ref, i) =>
-      details.push({ field: field + ".evidence[" + i + "]", ref }),
-    );
+  function siteReference({
+    path,
+    line,
+    commit = revision,
+  }: {
+    path: string;
+    line: number;
+    commit?: string;
+  }) {
+    return sourceReference({ path, commit, startLine: line, endLine: line });
   }
-  function registerSite(
-    field: string,
-    site: { path: string; commit?: string; line: number },
-  ) {
-    details.push({
-      field,
-      ref: siteReference(site.path, site.commit ?? revision, site.line),
-    });
-  }
+  const details: {
+    field: string;
+    ref: DependencyReviewReference;
+    missing?: string;
+  }[] = [];
   use.trace?.forEach((frame, i) => {
-    if (frame.kind !== "gap") registerSite("trace[" + i + "].site", frame.site);
+    if (frame.kind === "gap") return;
+    const { site } = frame;
+    normalize(site);
+    details.push({
+      field: `trace[${i}].site`,
+      ref: siteReference(site),
+    });
   });
-  if (
-    "proof" in use &&
-    use.proof.sink &&
-    (use.trace?.length ||
-      use.proof.sink.argument ||
-      use.proof.sink.callSite.commit)
-  )
-    registerSite("proof.sink.callSite", use.proof.sink.callSite);
-  use.services?.forEach((entry, index) =>
-    register("services[" + index + "]", entry.evidence),
+  if ("proof" in use && use.proof.sink) {
+    const { callSite, argument } = use.proof.sink;
+    if (use.trace?.length || argument || callSite.commit)
+      details.push({
+        field: "proof.sink.callSite",
+        ref: siteReference(callSite),
+      });
+  }
+  use.services?.forEach((entry, i) =>
+    entry.evidence.forEach((ref, j) => {
+      if (ref.kind === "source") normalize(ref);
+      details.push({ field: `services[${i}].evidence[${j}]`, ref });
+    }),
   );
+  if ("locations" in use)
+    for (const site of use.locations) {
+      normalize(site);
+      const field = `candidate ${site.path}:${site.line}`;
+      details.push({
+        field,
+        ref: siteReference(site),
+        missing: `Cite the checked-out source for disposition ${field}.`,
+      });
+    }
   // Existing callers can bind a row from an observation by citing its original response and selector.
   for (const { ref } of details)
     if (
@@ -563,14 +596,15 @@ function bindFindingEvidence({
       if (!rowsByReceipt.has(obs.sha256))
         candidates.push({ key: obs.sha256, ref: observationReference(obs) });
     for (const premise of use.premises ?? [])
-      for (const ref of decidingPremiseEvidence?.(premise) ?? [])
+      for (const ref of decidingPremiseEvidence(premise))
         candidates.push({ key: premiseKey(premise), ref });
   }
-  const findingEvidence = details.map(({ field, ref }) => {
+  const findingEvidence = details.map(({ field, ref, missing }) => {
     const keys = candidates
       .filter((c) => coversReference(c.ref, ref, revision))
       .map((c) => c.key);
     if (!keys.length) {
+      if (missing) fail(missing);
       const ranges = new Set<string>();
       if (ref.kind === "source")
         for (const { ref: bound } of candidates)
@@ -585,7 +619,7 @@ function bindFindingEvidence({
           [...ranges].slice(0, 8).join(", ") +
           (ranges.size > 8 ? " (additional ranges omitted)." : ".")
         : "";
-      throw new CodexSecurityError(
+      fail(
         `Unbound finding evidence at ${field}: ${JSON.stringify(ref)}.${allowed}` +
           " Cite a contained range at its Git revision, the exact selected original receipt and payload hash, or an approved premise that selected that evidence.",
       );
@@ -605,12 +639,14 @@ function bindFindingEvidence({
       })
       .map(selectedReceiptKey);
     if (!evidenceKeys.length)
-      throw new CodexSecurityError(
+      fail(
         "The quoted observation is outside this use's selected receipt rows.",
       );
     return { ...observation, evidenceKeys };
   });
   return {
+    use,
+    evidence,
     observations: linkedObservations,
     boundReceipts,
     findingEvidence,
@@ -619,35 +655,64 @@ function bindFindingEvidence({
   };
 }
 
+type ProposedUse = Proposal["uses"][number];
+
+export function isPositiveUse({ verdict }: ProposedUse) {
+  return verdict === "exploitable" || verdict === "potentially_exploitable";
+}
+
+export type AssessmentContext = FindingContext & {
+  advisoryDetails: FrozenDependencyAdvisory[];
+  // Hosted investigations also verify sink ranges and require unique condition labels.
+  indexed?: IndexedStackPacket;
+};
+
+export function verifyProposedUse(
+  context: AssessmentContext,
+  use: ProposedUse,
+) {
+  const { scope, indexed, advisoryDetails } = context;
+  const {
+    version,
+    proof: { conditions },
+  } = use;
+  const pkg = { name: scope.component, ecosystem: scope.ecosystem };
+  let affected =
+    version && use.embeddedComponent === undefined
+      ? affectedByFrozenVersion(pkg, version, advisoryDetails)
+      : undefined;
+  if (indexed && version && affected === undefined) {
+    const ranges = [...indexed.sinks.values()].filter((s) =>
+      matchesSink(
+        s,
+        use.embeddedComponent ?? scope.component,
+        use.proof.sink?.function,
+      ),
+    );
+    if (ranges.length)
+      affected = anyAffected(
+        ranges.map((s) =>
+          affectedSinkVersion(s, version, indexed.packet.sinks),
+        ),
+      );
+  }
+  if (
+    indexed &&
+    new Set(conditions.map((c) => c.label)).size !== conditions.length
+  )
+    fail("Each advisory condition must have one disposition.");
+
+  return validateDraftFinding({ ...context, use, affectedVersion: affected });
+}
+
 type DispositionInput = z.infer<typeof proposedDisposition>;
 export async function verifyProposedDisposition(
-  options: FindingContext & { input: DispositionInput },
+  options: FindingContext,
+  raw: DispositionInput,
 ) {
-  const {
-    input,
-    directory,
-    signal,
-    scope,
-    callerScope,
-    decidingPremiseEvidence,
-  } = options;
-  const revision = scope.revision;
-  const evidence = await readFindingSources(directory, revision, input, signal);
-  if (
-    !evidence.length &&
-    !input.observations.length &&
-    !input.receiptSelections?.length &&
-    !input.premises?.length
-  )
-    throw new CodexSecurityError(
-      "A coverage disposition requires original source, recorded evidence, or a current approved premise.",
-    );
-  const bound = bindFindingEvidence({
-    ...options,
-    use: input,
-    revision,
-    evidence,
-  });
+  const { scope, callerScope } = options;
+  const bound = await bindFindingEvidence(options, raw);
+  const input = bound.use;
   if (options.capture) verifyAttribution(options.capture, bound.boundReceipts);
   // Every review receives the effective caller scope, including the default production
   // boundary. Only an operator-supplied scope can support a deployment assumption.
@@ -656,36 +721,16 @@ export async function verifyProposedDisposition(
     (input.kind !== "dismissed" ||
       !(callerScope ?? defaultDependencyCallerScope).trim())
   )
-    throw new CodexSecurityError(
+    fail(
       "A test-only dismissal requires a caller scope and an observed caller.",
     );
   if (input.kind === "dismissed" && !input.locations.length)
-    throw new CodexSecurityError(
-      "A dismissal must identify an observed dependency candidate.",
-    );
-  for (const { path, line } of input.locations) {
-    const keys = evidence
-      .filter((ref) => ref.commit === revision && containsLine(ref, path, line))
-      .map(dependencyRecordHash);
-    const site = siteReference(path, revision, line);
-    for (const premise of input.premises ?? [])
-      if (
-        decidingPremiseEvidence(premise).some((ref) =>
-          coversReference(ref, site, revision),
-        )
-      )
-        keys.push(premiseKey(premise));
-    if (!keys.length)
-      throw new CodexSecurityError(
-        `Cite the checked-out source for disposition candidate ${path}:${line}.`,
-      );
-    bound.findingEvidence.push({ field: `candidate ${path}:${line}`, keys });
-  }
+    fail("A dismissal must identify an observed dependency candidate.");
   return {
     ...input,
     location: input.location ?? ".",
-    revision,
-    evidence,
+    revision: scope.revision,
+    evidence: bound.evidence,
     observations: bound.observations,
     boundReceipts: bound.boundReceipts,
     findingEvidence: bound.findingEvidence,
@@ -696,33 +741,31 @@ export type VerifiedDisposition = Awaited<
 >;
 
 export async function validateDraftFinding(
-  input: FindingContext & {
-    use: Proposal["uses"][number];
+  options: FindingContext & {
+    use: ProposedUse;
     affectedVersion?: boolean;
   },
 ) {
-  const proof = structuredClone(input.use.proof);
-  const options = { ...input, use: { ...input.use, proof } };
-  const { directory, scope, use, signal, affectedVersion } = options;
+  const { scope, affectedVersion, capture } = options;
+  const {
+    use,
+    evidence,
+    observations,
+    boundReceipts,
+    findingEvidence,
+    running,
+    access,
+  } = await bindFindingEvidence(options, options.use);
   const revision = scope.revision;
   const component = use.embeddedComponent ?? scope.component;
   const embedded = use.embeddedComponent !== undefined;
   const location = use.location ?? ".";
-  const evidence = await readFindingSources(directory, revision, use, signal);
-  // Match the canonical Git paths returned by readFindingSources.
-  const sites = proof.conditions.flatMap((c) => c.citations);
-  if (proof.sink) sites.push(proof.sink.callSite);
-  for (const site of sites)
-    site.path = portableRelativePath(site.path, "Git source path");
-  assertDependencyUseProofCitations(use.proof, evidence, location);
-  const { observations, boundReceipts, findingEvidence, running, access } =
-    bindFindingEvidence({ ...options, revision, evidence });
   const pkg = {
     name: component,
     ecosystem: embedded ? undefined : scope.ecosystem,
   };
-  if (options.capture)
-    verifyAttribution(options.capture, boundReceipts, {
+  if (capture)
+    verifyAttribution(capture, boundReceipts, {
       ...use,
       pkg,
       revision,
@@ -746,7 +789,7 @@ export async function validateDraftFinding(
         (v) => v === selected || v.replace(/^(?:v|==)(?=\d)/u, "") === selected,
       )
     )
-      throw new CodexSecurityError(
+      fail(
         "Cite the package and selected version in the running build or its affected_copy evidence. Use an exact package@version pin or the complete resolved lockfile entry.",
       );
   }
@@ -755,15 +798,12 @@ export async function validateDraftFinding(
     use.verdict !== "ruled_out" &&
     use.proof.conditions.some((c) => c.status === "ruled_out")
   )
-    throw new CodexSecurityError(
+    fail(
       "A disproved necessary condition requires a ruled-out use. If an alternative remains possible, leave that condition unresolved.",
     );
-  if (
-    use.verdict === "potentially_exploitable" ||
-    use.verdict === "exploitable"
-  ) {
+  if (isPositiveUse(use)) {
     if (!embedded && affectedVersion === false)
-      throw new CodexSecurityError(
+      fail(
         `The frozen advisory excludes version ${use.version} of ${component}.`,
       );
     if (
@@ -775,7 +815,7 @@ export async function validateDraftFinding(
           record.supports.includes("affected_copy"),
         ))
     )
-      throw new CodexSecurityError(
+      fail(
         "Cite the applicable call site and the evidence for any selected version.",
       );
   }
@@ -788,7 +828,7 @@ export async function validateDraftFinding(
       !running.length ||
       !access.length
     )
-      throw new CodexSecurityError(
+      fail(
         "An exploitable use needs cited attacker control, all advisory conditions met, and observations of this running workload and caller access.",
       );
   }
@@ -819,7 +859,7 @@ export async function validateDraftFinding(
       !facts.has("exclusion") ||
       (!(affectedVersion === false && !embedded) && !supported)
     )
-      throw new CodexSecurityError(
+      fail(
         "Ruling out a use needs a verified fixed dependency selection or an exclusion citation for a disproved advisory condition.",
       );
   }
@@ -827,9 +867,7 @@ export async function validateDraftFinding(
     (use.verdict === "unknown" || use.verdict === "potentially_exploitable") &&
     !use.remainingQuestions.length
   )
-    throw new CodexSecurityError(
-      "An unresolved use must identify the missing deciding fact.",
-    );
+    fail("An unresolved use must identify the missing deciding fact.");
   return {
     ...use,
     evidence,
@@ -1019,9 +1057,7 @@ export function approveDependencyClaims(
     for (const decision of decisions) {
       const claim = expected.get(decision.id);
       if (!claim || !sameRevision(claim, decision))
-        throw new CodexSecurityError(
-          "Unexpected or repeated claim revision: " + decision.id,
-        );
+        fail("Unexpected or repeated claim revision: " + decision.id);
       expected.delete(claim.id);
       const current = store.claim<ReviewClaim>(claim.id);
       if (!current || !sameRevision(current, claim)) {
@@ -1043,12 +1079,12 @@ export function approveDependencyClaims(
         decision.evidenceKeys.some((key) => !allowed.has(key)) ||
         (decision.approved && allowed.size > 0 && !decision.evidenceKeys.length)
       )
-        throw new CodexSecurityError(
+        fail(
           "Reviewer must select the deciding evidence from this claim's original evidence or approved premises: " +
             claim.id,
         );
       const problem = findingSelectionProblem(claim, decision);
-      if (problem) throw new CodexSecurityError(problem);
+      if (problem) fail(problem);
       store.set("dependency-review", claim.id, decision);
       if (!decision.approved)
         rejected.set(
@@ -1059,9 +1095,7 @@ export function approveDependencyClaims(
         store.set("approved-use", claim.id, claim.revision);
     }
     if (expected.size)
-      throw new CodexSecurityError(
-        "Missing decisions for " + [...expected.keys()].join(", "),
-      );
+      fail("Missing decisions for " + [...expected.keys()].join(", "));
   });
   if (rejectQueued)
     rejected.forEach((reason, claim) => rejectQueued(claim, reason));
