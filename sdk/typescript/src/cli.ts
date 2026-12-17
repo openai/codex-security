@@ -2926,7 +2926,7 @@ export async function main(
   let failedResultOutput:
     | {
         format: "json" | "jsonl" | "toon" | "yaml";
-        code?: string;
+        code: string;
         message: string;
       }
     | undefined;
@@ -2963,24 +2963,23 @@ export async function main(
     code = "SCAN_FAILED",
   ): Record<string, unknown> | undefined => {
     exitCode = outcome.exitCode;
-    if (outcome.error === undefined || outcome.data !== undefined) {
-      if (outcome.error !== undefined && includeFailureResults(format)) {
-        failedResultOutput = { format, message: outcome.error };
-      }
-      return outcome.data;
+    const { error: message, data } = outcome;
+    if (message === undefined) return data;
+    if (data !== undefined) {
+      if (includeFailureResults(format))
+        failedResultOutput = { format, code, message };
+      return data;
     }
     if (isJsonFormat(format)) {
-      const message = errorMessage(outcome.error);
       if (!fullOutput) {
-        const data = { status: "failed", code, message };
-        if (frameworkFlags.filters.length) unfilteredFailure = data;
-        return data;
+        const failure = { status: "failed", code, message };
+        if (frameworkFlags.filters.length) unfilteredFailure = failure;
+        return failure;
       }
       // Incur would wrap returned data in an ok: true envelope.
       structuredError = true;
-      return incurError({ code, message, exitCode });
     }
-    return incurError({ code, message: outcome.error, exitCode });
+    return incurError(commandFailure(code, message));
   };
   const useDefaultOutput = (format: string) =>
     format === "toon" && !frameworkFlags.explicitOutput;
@@ -5088,11 +5087,12 @@ export async function main(
         if (!fullOutput) return;
         structuredError = true;
       }
-      return fail({
-        code: github ? "GITHUB_IMPORT_FAILED" : "HOSTED_IMPORT_FAILED",
-        message: provider === "GitHub advisory" ? message : errorMessage(error),
-        exitCode,
-      });
+      return fail(
+        commandFailure(
+          github ? "GITHUB_IMPORT_FAILED" : "HOSTED_IMPORT_FAILED",
+          provider === "GitHub advisory" ? message : errorMessage(error),
+        ),
+      );
     } finally {
       removeSignals();
     }
@@ -9312,11 +9312,8 @@ export async function main(
             frameworkOutput ? JSON.parse(frameworkOutput).cta : undefined,
           );
     if (failedResultOutput) {
-      const { format, code, message } = failedResultOutput;
-      const failure = {
-        ok: false,
-        error: { code: code ?? "SCAN_FAILED", message },
-      };
+      const { format, ...error } = failedResultOutput;
+      const failure = { ok: false, error };
       if (format === "toon" || format === "yaml") {
         const withNewline = (text: string) =>
           text.endsWith("\n") ? text : `${text}\n`;

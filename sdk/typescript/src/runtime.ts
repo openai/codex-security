@@ -3165,11 +3165,13 @@ export function openCodexStdio(
   };
   signal?.addEventListener("abort", shutdown, { once: true });
   child.once("exit", shutdown);
+  const send = (message: object) =>
+    child.stdin.write(`${JSON.stringify(message)}\n`);
   return {
     lines,
     errors,
-    send: (message: object) =>
-      child.stdin.write(`${JSON.stringify(message)}\n`),
+    send,
+    sendRequest: appServerRequests(send),
     async close() {
       closing = true;
       child.stdin.end();
