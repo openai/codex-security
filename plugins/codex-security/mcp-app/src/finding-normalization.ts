@@ -18,7 +18,9 @@ const flowFields = ["summary", "source", "sink", "outcome"];
 export function normalizePersistedFindingDetails(
   finding: Fields,
   profile: "sdk" | "tracking" = "sdk",
-): void {
+  copy = false,
+): Fields {
+  if (copy) finding = { ...finding };
   const tracking = profile === "tracking";
   const accepted = tracking ? hasRequiredFindingText : nonempty;
   const evidenceIds = new Set<string>();
@@ -38,9 +40,9 @@ export function normalizePersistedFindingDetails(
   } else if (tracking || finding.code_evidence !== null)
     delete finding.code_evidence;
 
-  const root = finding.rootCause;
+  const root = section(finding, "rootCause");
   if (isRecord(root)) lists(root);
-  const legacy = finding.root_cause;
+  const legacy = section(finding, "root_cause");
   if (isRecord(legacy)) {
     lists(legacy);
     strings(legacy, ["summary", "code", "language"]);
@@ -50,19 +52,19 @@ export function normalizePersistedFindingDetails(
   )
     delete finding.root_cause;
 
-  const validation = finding.validation;
+  const validation = section(finding, "validation");
   if (isRecord(validation)) {
     lists(validation, checks);
     strings(validation, ["method", "summary"]);
     strings(validation, ["status", "disposition", "result"], !tracking);
   }
 
-  const path = finding.attackPath;
-  if (!isRecord(path)) return;
+  const path = section(finding, "attackPath");
+  if (!isRecord(path)) return finding;
   lists(path, attackLists);
   strings(path, ["summary"]);
   for (const key of ["dataFlow", "data_flow", "dataflow", "reachability"]) {
-    const detail = path[key];
+    const detail = section(path, key);
     if (!isRecord(detail)) {
       if (!nonempty(detail)) delete path[key];
       continue;
@@ -78,9 +80,19 @@ export function normalizePersistedFindingDetails(
     );
   }
   for (const key of ["impact", "likelihood"]) {
-    const detail = path[key];
+    const detail = section(path, key);
     if (isRecord(detail)) strings(detail, ["level", "rationale", "why"]);
     else if (detail != null && !nonempty(detail)) delete path[key];
+  }
+
+  return finding;
+
+  // Only these record containers are edited. Lists are replaced, so the
+  // validation view can share the original evidence, strings and locations.
+  function section(parent: Fields, key: string) {
+    const value = parent[key];
+    if (!copy || !isRecord(value)) return value;
+    return (parent[key] = { ...value });
   }
 
   function lists(section: Fields, fields?: string[]) {
