@@ -121,17 +121,20 @@ test(
           "src/workbench/legacy-findings.ts",
         );
         clear();
+        const writer = new DatabaseSync(join(state, "workbench.sqlite3"));
+        t.after(() => writer.close());
+        writer.exec("BEGIN IMMEDIATE");
         const exec = db.exec.bind(db);
-        let attempts = 0;
+        // Release the competing writer only after SQLite has reported contention.
         t.mock.method(db, "exec", (sql: string) => {
-          if (sql === "BEGIN IMMEDIATE" && ++attempts === 1)
-            throw Object.assign(new Error("database is locked"), {
-              errcode: 5,
-            });
-          exec(sql);
+          try {
+            exec(sql);
+          } catch (error) {
+            writer.exec("ROLLBACK");
+            throw error;
+          }
         });
         assert.equal(await backfillLegacyDetails(db, scanId), true);
-        assert.equal(attempts, 2);
         assert.deepEqual(details(), original);
       },
     );

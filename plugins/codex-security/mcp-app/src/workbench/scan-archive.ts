@@ -178,7 +178,7 @@ function protectArchivePaths(
   // Inspection may proceed without Git, but an incomplete checkout history
   // must never authorize moving an existing directory.
   const checkouts = recordedCheckoutRoots(db);
-  if (!checkouts && freshOutput) return;
+  if (!checkouts && freshOutput && !sibling) return;
   if (!checkouts)
     throw new Error(
       "Cannot archive or restore output without verifying the saved checkout boundaries.",
@@ -254,15 +254,10 @@ export function archiveTransaction<T>(
       throw new Error(
         "The scan artifact directory must be empty before the scan starts.",
       );
+    const fresh = !previous && !occupied;
     if (archiveExisting)
-      protectArchivePaths(
-        db,
-        dir,
-        sibling,
-        args.configuredState,
-        !previous && !occupied && !sibling,
-      );
-    if (!previous && !occupied) return sibling;
+      protectArchivePaths(db, dir, sibling, args.configuredState, fresh);
+    if (fresh) return sibling;
     if (!sibling) {
       if (
         previous &&

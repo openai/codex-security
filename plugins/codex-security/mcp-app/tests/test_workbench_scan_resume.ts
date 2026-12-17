@@ -466,7 +466,7 @@ async function archiveFixture(
 }
 
 test(
-  "an empty unregistered output needs no relocation with incomplete checkout history",
+  "incomplete checkout history permits only fresh output",
   linux,
   async (t) => {
     const { openDatabase, scanRoot, scanDir, register } = await archiveFixture(

@@ -1,6 +1,4 @@
-import { setTimeout } from "node:timers/promises";
-import { sqliteBusy } from "../sqlite";
-import { usesScanAdmissions } from "./database";
+import { usesScanAdmissions, waitForBusyDatabase } from "./database";
 import { hash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
@@ -99,15 +97,13 @@ export async function backfillLegacyDetails(
   }
 
   if (!updates.length) return false;
-  // Only retry admission. Once the writer lock is held, recheck the saved
-  // inputs below and never repeat a report write.
+  // Retry only the lock acquisition. Repeating the repair could rewrite reports.
   for (let attempt = 0; ; attempt++) {
     try {
       db.exec("BEGIN IMMEDIATE");
       break;
     } catch (error) {
-      if (attempt === 4 || !sqliteBusy(error, true)) throw error;
-      await setTimeout(50 * 2 ** attempt);
+      await waitForBusyDatabase(error, attempt);
     }
   }
   let committed = false;
