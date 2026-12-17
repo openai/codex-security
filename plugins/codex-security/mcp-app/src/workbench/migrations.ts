@@ -190,6 +190,7 @@ function repairRepositorySchema(
 }
 
 function migrateWorkflowResults(database: DatabaseSync): void {
+  type LegacyStage = { error?: string; result?: unknown };
   const update = database.prepare(
     `UPDATE finding_workflows SET scan_error = ?, publish_error = ?, dedupe_error = ?,
     results_json = ? WHERE rowid = ?`,
@@ -202,12 +203,14 @@ function migrateWorkflowResults(database: DatabaseSync): void {
   update.setReadBigInts(true);
   for (const row of rows.all()) {
     const { stages } = parseJson(String(row.results_json)) as {
-      stages: Record<
-        string,
-        { error?: string; result?: unknown; pendingWrite?: unknown }
-      >;
+      stages: {
+        scan: LegacyStage;
+        publish: LegacyStage;
+        dedupe: LegacyStage & { pendingWrite?: unknown };
+      };
     };
     const results: Record<string, unknown> = Object.create(null);
+    // Migration 38 requires the three named stages. Preserve any extra results too.
     for (const [stage, value] of Object.entries(stages)) {
       if ("result" in value) results[stage] = value.result;
     }
