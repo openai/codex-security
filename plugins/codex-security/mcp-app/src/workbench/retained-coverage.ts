@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import {
   type FrozenDraft,
   type FrozenDraftFile,
-  type ScanDraftInput,
+  type CanonicalDraft,
   buildFindings,
   closesCandidate,
   findingCandidateId,
@@ -777,7 +777,7 @@ export async function captureSavedResults(
     document.findings = draft.findings;
     discarded.push(...skipped);
   }
-  function prepareStoppedDraft(draft: ScanDraftInput, pending: boolean) {
+  function prepareStoppedDraft(draft: CanonicalDraft, pending: boolean) {
     if (pending) {
       const { findings } = draft;
       draft.findings = inScope(findings) as typeof findings;
