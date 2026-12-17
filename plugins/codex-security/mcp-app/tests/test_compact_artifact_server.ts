@@ -6,6 +6,7 @@ import path from "node:path";
 import { withDatabase } from "./support/workbench-database.ts";
 import test from "node:test";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
+import type { Finding } from "../src/models.ts";
 import { gitText } from "../scripts/git.mjs";
 import {
   artifactFixture,
@@ -14,7 +15,7 @@ import {
   type ScanClaim,
 } from "./artifact-server-fixture.ts";
 import { installedPlugin as pluginRoot } from "./support/commands.ts";
-import { finding, workerDraft } from "./scan-draft-fixture.ts";
+import { apiSurface, finding, workerDraft } from "./scan-draft-fixture.ts";
 import { readJson, snapshotScanDraft } from "./support/json.ts";
 
 type WorkspaceResult = {
@@ -1107,7 +1108,7 @@ for (const present of [true, false]) {
       "start_codex_security_standard_scan",
       { targetPath: repo },
     );
-    const save = (id: string, surfaces: unknown[]) =>
+    const save = (id: string, surfaces: unknown[] = []) =>
       client.call(recordDraft, {
         scanId,
         handoffClaimToken,
@@ -1120,29 +1121,19 @@ for (const present of [true, false]) {
         ],
         reviewState: { surfaces, deferred: [], explicitExclusions: [] },
       });
-    await save("first", []);
+    await save("first");
     const ref = "artifacts/review.txt";
     await mkdir(path.join(scanDir, "artifacts"), { recursive: true });
     await writeFile(path.join(scanDir, ref), "Checked the review.\n");
     await save("late", [
-      {
-        id: "review",
-        label: "Source review",
-        candidateId: "first",
-        disposition: "rejected",
-        receiptRefs: [ref],
-      },
+      { ...apiSurface("rejected", [ref]), candidateId: "first" },
     ]);
     if (!present) await rm(path.join(scanDir, ref));
     workbench(["cancel-scan", "--scan-id", scanId, "--thread-id", owner]);
     const expected = present ? ["late"] : ["first", "late"];
     const { findings } = await readJson(scanDir, "findings.json");
-    assert.deepEqual(
-      findings
-        .map((row: { identity: { anchor: string } }) => row.identity.anchor)
-        .sort(),
-      expected,
-    );
+    const anchors = findings.map(({ identity }: Finding) => identity.anchor);
+    assert.deepEqual(anchors.sort(), expected);
     withDatabase(state, (db) => {
       const rows = db
         .prepare(

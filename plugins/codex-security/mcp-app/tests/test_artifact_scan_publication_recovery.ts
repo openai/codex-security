@@ -591,30 +591,24 @@ for (const cut of ["input", "head", "findings", "published"] as const) {
     ];
     const write = () => recovered.writeFindings(later);
     if (cut === "input") await interruptDraftAfterRaw(write);
-    else if (cut === "head")
-      await interruptDraftWrite(recovered.findingsPath, write);
-    else if (cut === "findings")
-      await interruptDraftWrite(
-        path.join(recovered.root, "coverage.json"),
-        write,
-      );
-    else await write();
+    else if (cut === "published") await write();
+    else {
+      const file =
+        cut === "head"
+          ? recovered.findingsPath
+          : path.join(recovered.root, "coverage.json");
+      await interruptDraftWrite(file, write);
+    }
     // A tied timestamp alone cannot distinguish a published head from a
     // checkpoint whose write stopped before replacing the findings.
     if (cut === "head" || cut === "published")
       await dateDraftFiles(recovered.root, 100);
-    const result = await recover();
-    assert.deepEqual(
-      result.recovered.map((row) => row.identity.anchor).sort(),
-      cut === "published" ? ["late"] : ["first", "late"],
-    );
-    if (cut !== "published") {
-      assert.deepEqual(
-        result.recovered.find((row) => row.identity.anchor === "first")
-          ?.locations,
-        first.locations,
-      );
-      assert.match(result.warnings.join("\n"), /out-of-scope/);
-    }
+    const { recovered: rows, warnings } = await recover();
+    const anchors = rows.map((row) => row.identity.anchor).sort();
+    if (cut === "published") return assert.deepEqual(anchors, ["late"]);
+    assert.deepEqual(anchors, ["first", "late"]);
+    const original = rows.find((row) => row.identity.anchor === "first");
+    assert.deepEqual(original?.locations, first.locations);
+    assert.match(String(warnings), /out-of-scope/);
   });
 }
