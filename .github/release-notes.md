@@ -28,6 +28,11 @@
 - keep concurrent scans from interrupting launch and recovery (#3748) ([18fef13](https://github.com/openai/codex-security/commit/18fef13eda5107cfca51ac637a915dd99b910036))
 - allow retries after canceling an import or bulk scan recovery (#3764) ([8bbb311](https://github.com/openai/codex-security/commit/8bbb311f2f18fb78fa3bd589f81d0353d3d39fdf))
 - retain valid stopped diff findings and restore history lookups ([#3768](https://github.com/openai/codex-security/pull/3768))
+- bump @linear/sdk from 104.1.0 to 104.2.0 in /sdk/typescript in the third-party group across 1 directory ([#3850](https://github.com/openai/codex-security/pull/3850))
+- bump node from 26.14-bookworm-slim to 26.15-bookworm-slim ([#3876](https://github.com/openai/codex-security/pull/3876))
+- bump the install-action group across 2 directories with 1 update ([#3877](https://github.com/openai/codex-security/pull/3877))
+- bump github/codeql-action/upload-sarif from 4.39.5 to 4.39.6 in /examples/github-actions ([#3878](https://github.com/openai/codex-security/pull/3878))
+- bump github/codeql-action/upload-sarif from 4.39.5 to 4.39.6 in /github-action/examples ([#3879](https://github.com/openai/codex-security/pull/3879))
 
 </details>
 
