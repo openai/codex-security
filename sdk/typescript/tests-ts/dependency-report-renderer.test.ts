@@ -405,6 +405,9 @@ describe("call site report", () => {
       "call_site",
     ]);
     expect(elements(html, "details.frame[open] [data-follow]")).toHaveLength(1);
+    expect(
+      attributes(html, "details.frame [data-related]", "data-line"),
+    ).toEqual(["2", "1"]);
     const gapped = {
       ...item,
       trace: [

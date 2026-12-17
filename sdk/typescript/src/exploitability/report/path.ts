@@ -1,12 +1,4 @@
-import {
-  type Excerpt,
-  matchTraceFrame,
-  type Finding,
-  type StepKind,
-  type Citation,
-  type Site,
-  type ReportObservation,
-} from "./model.js";
+import * as model from "./model.js";
 
 import {
   frameLocation,
@@ -20,7 +12,7 @@ export type PathFrame = {
   path?: string;
   line?: number;
   argument?: string;
-  code?: { excerpt: Excerpt; lineText: string };
+  code?: { excerpt: model.Excerpt; lineText: string };
   unavailable?: string;
   omittedBefore?: number;
 };
@@ -30,18 +22,18 @@ export type PathInspector = {
   notes: string[];
   initialIndex: number;
   destination?: PathFrame;
-  caller?: { site: Site; cite: Citation; frame?: PathFrame };
+  caller?: { site: model.Site; cite: model.Citation; frame?: PathFrame };
 };
 
-function lineAt(cite: Citation, line: number) {
+function lineAt(cite: model.Citation, line: number) {
   if (cite.text === undefined) return;
   const lineText = cite.text.split("\n")[line - cite.startLine];
   if (lineText !== undefined) return { excerpt: cite, lineText };
 }
 
 function capturedPath(
-  finding: Extract<Finding, { kind: "use" }>,
-  a: ReportObservation,
+  finding: Extract<model.Finding, { kind: "use" }>,
+  a: model.ReportObservation,
   target: Target | undefined,
 ): PathInspector {
   const matches = new Set(a.sinkMatches.map((m) => m.rawIndex));
@@ -126,7 +118,7 @@ function capturedPath(
   const notes: string[] = [];
   let caller: PathInspector["caller"];
   const site = sink?.callSite;
-  const cite = site && matchTraceFrame(finding, "sink", site);
+  const cite = site && model.matchTraceFrame(finding, "sink", site);
   if (site && cite && !("gap" in cite)) {
     const candidates = frames.filter(
       ({ code, line }) =>
@@ -177,17 +169,17 @@ type SourceFrame = PathFrame &
   );
 const gap = (label: string): SourceFrame => ({ role: "gap", label });
 
-export function sourceFrames(finding: Finding): SourceFrame[] {
+export function sourceFrames(finding: model.Finding): SourceFrame[] {
   const trail = finding.item.trace ?? [];
   const sink =
     finding.kind === "coverage" ? undefined : finding.item.proof?.sink;
   function frame(
-    kind: StepKind,
+    kind: model.StepKind,
     label: string,
-    site: Site,
+    site: model.Site,
     argument?: string,
   ): SourceFrame {
-    const cite = matchTraceFrame(finding, kind, site);
+    const cite = model.matchTraceFrame(finding, kind, site);
     if ("gap" in cite) return gap(cite.gap);
     const { path, line } = site;
     const code = lineAt(cite, line);
@@ -214,7 +206,7 @@ export function sourceFrames(finding: Finding): SourceFrame[] {
   return frames;
 }
 
-function sourcePath(finding: Finding): PathInspector {
+function sourcePath(finding: model.Finding): PathInspector {
   const frames = sourceFrames(finding);
   const notes: string[] = [];
   const trail = finding.item.trace ?? [];
@@ -254,7 +246,10 @@ function inspector(
 
 // Project only steps cited for this finding. Service associations, endpoints,
 // location labels and code quotations are not a captured call stack.
-export function inspectPath(finding: Finding, target?: Target): PathInspector {
+export function inspectPath(
+  finding: model.Finding,
+  target?: Target,
+): PathInspector {
   return finding.kind === "use" && finding.capture?.status === "observed"
     ? capturedPath(finding, finding.capture, target)
     : sourcePath(finding);

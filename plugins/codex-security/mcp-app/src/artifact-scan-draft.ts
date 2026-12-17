@@ -238,7 +238,7 @@ export function scanDraftToolResponse(
     surfaces,
     normalizeSurfaces(surfaces),
     reviewState.surfaces,
-    (row) => row.disposition === "needs_follow_up",
+    needsFollowUp,
   );
   const { assigned: assignedDeferred, retained: retainedDeferred } = changes(
     deferred,
@@ -1412,7 +1412,7 @@ async function preserveScanDraft(
     progressSources.push(input);
     const terminalSurfaceIds = new Set(
       result.reviewState.surfaces
-        .filter((row) => row.disposition !== "needs_follow_up")
+        .filter((row) => !needsFollowUp(row))
         .flatMap(coverageIds),
     );
     const terminalWorkIds = new Set([
@@ -1423,24 +1423,22 @@ async function preserveScanDraft(
     ]);
     const retainedHasOutstandingWork =
       result.reviewState.deferred.length > 0 ||
-      result.reviewState.surfaces.some(
-        (row) => row.disposition === "needs_follow_up",
-      );
+      result.reviewState.surfaces.some(needsFollowUp);
     let acceptProgress = retainedHasOutstandingWork;
     for (const observation of progressSources) {
       const progress = structuredClone(observation);
-      const deferred = progress.reviewState.deferred.filter(
+      const review = progress.reviewState;
+      const deferred = review.deferred.filter(
         (row) =>
           keepsGenericWork(row) || !includesWork(terminalOutcomeIds, row),
       );
-      const pending = new Set(deferred);
-      progress.reviewState.surfaces = progress.reviewState.surfaces.filter(
+      const pending = linkedSurfaces(deferred);
+      const linked = linkedSurfaces(review.deferred);
+      review.surfaces = review.surfaces.filter(
         (surface) =>
-          surface.disposition !== "needs_follow_up" ||
-          !progress.reviewState.deferred.some(
-            (row) => !pending.has(row) && linkedToSurface(row, surface.id),
-          ) ||
-          deferred.some((row) => linkedToSurface(row, surface.id)),
+          !needsFollowUp(surface) ||
+          !linked.has(surface.id) ||
+          pending.has(surface.id),
       );
       const reopenedIds = new Set(
         deferred.flatMap((row) =>
@@ -1450,10 +1448,8 @@ async function preserveScanDraft(
         ),
       );
       const newWork = [
-        ...progress.reviewState.deferred,
-        ...progress.reviewState.surfaces.filter(
-          (row) => row.disposition === "needs_follow_up",
-        ),
+        ...review.deferred,
+        ...review.surfaces.filter(needsFollowUp),
       ].some((row) => !includesWork(terminalWorkIds, row));
       if (reopenedIds.size > 0 || newWork) acceptProgress = true;
       if (!acceptProgress) {
@@ -1463,7 +1459,7 @@ async function preserveScanDraft(
           sources.unshift({
             ...progress,
             reviewState: {
-              ...progress.reviewState,
+              ...review,
               surfaces: [],
               deferred: [],
               openQuestions: [],
@@ -1474,7 +1470,7 @@ async function preserveScanDraft(
       }
       result.complete = false;
       const resolved = reconcileDeferredSurfaces(
-        progress.reviewState,
+        review,
         sources,
         reopenedIds,
         new Set(),
@@ -1486,17 +1482,17 @@ async function preserveScanDraft(
         {
           ...result.reviewState,
           deferred,
-          surfaces: progress.reviewState.surfaces.filter(
+          surfaces: review.surfaces.filter(
             (surface) =>
               (keepsGenericWork(surface) ||
                 !coverageIds(surface).some((id) =>
                   terminalOutcomeIds.has(id),
                 )) &&
               (retainedHasOutstandingWork ||
-                surface.disposition !== "needs_follow_up" ||
+                !needsFollowUp(surface) ||
                 !includesWork(terminalSurfaceIds, surface) ||
                 includesWork(reopenedIds, surface) ||
-                deferred.some((row) => linkedToSurface(row, surface.id))),
+                pending.has(surface.id)),
           ),
         },
         result.reviewState,
@@ -1534,23 +1530,9 @@ async function preserveScanDraft(
         (row) =>
           !keepsGenericWork(row) && includesWork(currentCandidateIds, row),
       )
-        ? surfaces.filter((row) => row.disposition === "needs_follow_up")
+        ? surfaces.filter(needsFollowUp)
         : [],
   );
-
-  const preserveDetails = (current: JsonObject, previous: JsonObject) => {
-    const reservedIdentity =
-      current.identity === undefined &&
-      previous.identity !== undefined &&
-      result.findings.some(
-        (finding) =>
-          finding !== current &&
-          finding.identity !== undefined &&
-          sameSavedFinding(finding, previous),
-      );
-    preserveFindingDetails(current, previous);
-    if (reservedIdentity) delete current.identity;
-  };
 
   for (const source of sources) {
     for (const previous of source.reviewState.surfaces) {
@@ -1614,7 +1596,10 @@ async function preserveScanDraft(
     const deferred = result.reviewState.deferred;
     const dispositions =
       result.reviewState.surfaces.filter(candidateDisposition);
-    const candidateRows = [...deferred, ...dispositions];
+    const candidateRows = firstByCandidateId([
+      ...deferred.filter((row) => !keepsGenericWork(row)),
+      ...dispositions,
+    ]);
     for (const pending of source.reviewState.deferred) {
       const candidateId = pending.candidateId ?? pending.id;
       if (typeof candidateId !== "string") continue;
@@ -1622,22 +1607,16 @@ async function preserveScanDraft(
         (item) => findingCandidateId(item) === candidateId,
       );
       if (finding) {
-        const provenance = finding.provenance;
+        const { provenance } = finding;
         if (pending.candidate !== undefined)
           provenance.originalCandidates = exactUnion(
-            Array.isArray(provenance.originalCandidates)
-              ? provenance.originalCandidates
-              : [],
+            asArray(provenance.originalCandidates),
             [pending.candidate],
           );
         if (isObject(pending.finding))
           preserveFindingDetails(finding, pending.finding);
       } else {
-        const candidateRow = candidateRows.find(
-          (item) =>
-            !keepsGenericWork(item) &&
-            (item.candidateId ?? item.id) === candidateId,
-        );
+        const candidateRow = candidateRows.get(candidateId);
         if (candidateRow) {
           for (const field of ["candidate", "finding"] as const) {
             if (pending[field] !== undefined)
@@ -1646,107 +1625,8 @@ async function preserveScanDraft(
         }
       }
     }
-    const uniqueSource = (matches: (row: CanonicalFinding) => boolean) =>
-      source.findings.filter(matches).length === 1;
-    const assignedFindings = new Set<CanonicalFinding>();
-    const unmatchedFindings = new Set(
-      source.findings.filter((previous) => {
-        const matches = result.findings.filter((current) =>
-          sameExplicitFinding(current, previous),
-        );
-        for (const current of matches) assignedFindings.add(current);
-        return !matches.length;
-      }),
-    );
-    for (const finding of source.findings) {
-      const candidateId = findingCandidateId(finding);
-      const disposition =
-        candidateId === undefined
-          ? undefined
-          : dispositions.find((item) => item.candidateId === candidateId);
-      if (disposition) {
-        disposition.finding ??= structuredClone(finding);
-        continue;
-      }
-      const available = result.findings.filter(
-        (current) =>
-          !assignedFindings.has(current) ||
-          sameExplicitFinding(current, finding),
-      );
-      const matches = available.filter((current) =>
-        sameSavedFinding(current, finding),
-      );
-      const containing = matches.filter((current) =>
-        containsSavedFinding(current, finding),
-      );
-      const match = only(matches);
-      const unchanged = only(containing);
-      const revision = only(
-        matches.filter((current) => sameSavedRevision(current, finding)),
-      );
-      let selected: CanonicalFinding | undefined;
-      if (
-        match &&
-        uniqueSource(
-          (current) =>
-            (finding.identity === undefined ||
-              match.identity === undefined ||
-              current.identity !== undefined) &&
-            (current === finding ||
-              unmatchedFindings.has(current) ||
-              sameExplicitFinding(current, finding)) &&
-            sameSavedFinding(current, unchanged ? finding : match),
-        )
-      )
-        selected = match;
-      // An unchanged sibling still owns its previously published identity.
-      else if (
-        unchanged &&
-        uniqueSource((previous) => containsSavedFinding(unchanged, previous))
-      )
-        selected = unchanged;
-      else if (
-        revision &&
-        uniqueSource((current) => sameSavedRevision(current, revision))
-      )
-        selected = revision;
-      if (selected) {
-        preserveDetails(selected, finding);
-        assignedFindings.add(selected);
-      } else if (
-        !available.some((current) => {
-          const history = current.provenance.previousFindings;
-          return (
-            Array.isArray(history) &&
-            history.some((previous) => {
-              if (
-                !isObject(previous) ||
-                !containsSavedFinding(previous, finding) ||
-                !uniqueSource((sibling) =>
-                  containsSavedFinding(previous, sibling),
-                )
-              )
-                return false;
-              preserveFindingDetails(previous, finding);
-              return true;
-            })
-          );
-        }) &&
-        containing.length === 0
-      ) {
-        const retained = structuredClone(finding);
-        result.findings.push(retained);
-        assignedFindings.add(retained);
-      }
-    }
-    const resolvedIds = new Set(
-      [
-        ...result.findings.map(findingCandidateId),
-        ...dispositions
-          .filter((item) => !keepsGenericWork(item))
-          .map((item) => item.candidateId ?? item.id),
-      ].filter((value): value is string => typeof value === "string"),
-    );
+    mergeSavedFindings(result.findings, source.findings, dispositions);
+    const resolvedIds = completedCandidateIds(result);
     const pendingIds = new Set(
       deferred
         .filter((item) => !keepsGenericWork(item))
@@ -1770,15 +1650,14 @@ async function preserveScanDraft(
           (keepsGenericWork(surface) ||
             typeof candidateId !== "string" ||
             (!resolvedIds.has(candidateId) &&
-              (surface.disposition === "needs_follow_up" ||
-                !pendingIds.has(candidateId)))) &&
+              (needsFollowUp(surface) || !pendingIds.has(candidateId)))) &&
           !coverageEntryPresent(
             result.reviewState.surfaces,
             surface,
             ambiguousDeferredIds,
           ) &&
           !(
-            surface.disposition === "needs_follow_up" &&
+            needsFollowUp(surface) &&
             coverageEntryPresent(resolvedFollowUpSurfaces, surface)
           )
         );
@@ -1931,7 +1810,7 @@ async function preserveScanDraft(
             (surface) =>
               surface.id === row.id &&
               surface.disposition === row.disposition &&
-              surface.disposition !== "needs_follow_up",
+              !needsFollowUp(surface),
           );
           const refs = replacement?.receiptRefs;
           if (!refs?.length || refs.includes(ref)) continue;
@@ -2036,8 +1915,8 @@ function includesWork(ids: Set<string>, row: DraftTask | DraftSurface) {
   return typeof id === "string" && ids.has(id);
 }
 
-function linkedToSurface(row: DraftTask, id: string | undefined) {
-  return row.id === id || (id !== undefined && row.surfaceIds?.includes(id));
+function linkedSurfaces(rows: DraftTask[]) {
+  return new Set(rows.flatMap((row) => [row.id, ...(row.surfaceIds ?? [])]));
 }
 
 function carriesCandidate(row: JsonObject) {
@@ -2091,57 +1970,61 @@ function reconcileResolvedDeferred(
   resolvedCandidateIds: Set<string>,
   ambiguousIds: Set<string>,
   retainedFinal?: CanonicalDraft,
-) {
+): { closedDeferredIds: Set<string>; resolvedSurfaces: Set<DraftSurface> } {
   const activeDeferred = result.reviewState.deferred;
   // Legacy aliases cannot identify which independent task was completed.
   // Keep generic work separate from candidate outcomes and ambiguous closures.
-  for (const source of sources) {
-    for (const row of source.reviewState.deferred) {
-      if (
-        ambiguousGenericEntry(row, ambiguousIds) &&
-        !activeDeferred.some((current) => isDeepStrictEqual(current, row))
-      )
-        activeDeferred.push(structuredClone(row));
+  const historical = sources.flatMap((source) => source.reviewState.deferred);
+  const candidates = new Map<string, "resolved" | "pending">();
+  for (const row of historical) {
+    if (
+      ambiguousGenericEntry(row, ambiguousIds) &&
+      !activeDeferred.some((current) => isDeepStrictEqual(current, row))
+    )
+      activeDeferred.push(structuredClone(row));
+    if (genericDeferred(row)) continue;
+    // A shared alias stays open if any of its candidates is unresolved.
+    const status = includesWork(resolvedCandidateIds, row)
+      ? "resolved"
+      : "pending";
+    for (const alias of coverageIds(row)) {
+      if (candidates.get(alias) !== "pending") candidates.set(alias, status);
     }
   }
-  const observedIds = new Set(activeDeferred.flatMap(coverageIds));
   // Equal timestamps cannot prove that a closure followed pending work.
   const pendingByTime = new Map<string, Set<string>>();
   const tiedPending = new Map<CanonicalDraft, Set<string>>();
-  for (const source of savedSources) {
-    const key = JSON.stringify([source.attempt, source.modifiedMs]);
+  for (const { input, attempt, modifiedMs } of savedSources) {
+    const key = JSON.stringify([attempt, modifiedMs]);
     const pending = pendingByTime.get(key) ?? new Set<string>();
-    for (const id of source.input.reviewState.deferred.flatMap(coverageIds))
+    for (const id of input.reviewState.deferred.flatMap(coverageIds))
       pending.add(id);
     pendingByTime.set(key, pending);
-    tiedPending.set(source.input, pending);
+    tiedPending.set(input, pending);
   }
-  const historical = sources.flatMap((source) => source.reviewState.deferred);
-  const candidateRows = historical.filter((row) => !genericDeferred(row));
-  const candidateIds = new Set(candidateRows.flatMap(coverageIds));
-  const closures = new Map<
-    string,
-    NonNullable<DraftCoverage["resolvedDeferred"]>[number]
-  >();
+  const activeIds = new Set(activeDeferred.flatMap(coverageIds));
+  const savedIds = new Set<string>();
+  const closures = new Map<string, (typeof requestedClosures)[number]>();
   const previouslyClosed = new Set<string>();
   const closureSources = new Map<string, CanonicalDraft>();
   for (const source of sources) {
     // Keep the first saved state for each ID so reopened work stays pending.
-    for (const id of source.reviewState.deferred.flatMap(coverageIds))
-      observedIds.add(id);
+    for (const row of source.reviewState.deferred)
+      if (row.id !== undefined) savedIds.add(row.id);
     if (source.complete === false) continue;
     for (const closure of resolvedDeferred(source.reviewState)) {
       const id = closure.id;
-      previouslyClosed.add(id);
       if (
-        !candidateIds.has(id) &&
-        !observedIds.has(id) &&
+        !previouslyClosed.has(id) &&
+        !activeIds.has(id) &&
+        !candidates.has(id) &&
+        !savedIds.has(id) &&
         !tiedPending.get(source)?.has(id)
       ) {
         closures.set(id, closure);
         closureSources.set(id, source);
       }
-      observedIds.add(id);
+      previouslyClosed.add(id);
     }
   }
   const requested = new Set<string>();
@@ -2159,67 +2042,51 @@ function reconcileResolvedDeferred(
       throw new Error(
         `scan draft: reviewState.resolvedDeferred cannot close ambiguous saved deferred work: ${id}.`,
       );
-    if (candidateIds.has(id)) {
-      if (
-        candidateRows
-          .filter((row) => row.id === id || row.candidateId === id)
-          .every((row) => includesWork(resolvedCandidateIds, row))
-      ) {
-        // The ordinary candidate outcome resolves this work; keep closures generic-only.
-        closures.delete(id);
-        continue;
-      }
+    if (candidates.get(id) === "pending")
       throw new Error(
         `scan draft: reviewState.resolvedDeferred cannot close candidate ${id}; record its finding or disposition.`,
       );
+    if (candidates.has(id)) {
+      // The ordinary candidate outcome resolves this work; keep closures generic-only.
+      closures.delete(id);
+      continue;
     }
-    if (
-      !closureSources.has(id) &&
-      !historical.some((row) => row.id === id || row.candidateId === id)
-    )
+    if (!closureSources.has(id) && !savedIds.has(id))
       throw new Error(
         `scan draft: reviewState.resolvedDeferred names no saved generic deferral: ${id}.`,
       );
-    if (activeDeferred.some((row) => row.id === id || row.candidateId === id))
+    if (activeIds.has(id))
       throw new Error(
         `scan draft: resolved deferred work is still active: ${id}.`,
       );
   }
-  if (closures.size > 0) {
-    result.reviewState.resolvedDeferred = structuredClone([
-      ...closures.values(),
-    ]);
-  } else {
-    delete result.reviewState.resolvedDeferred;
-  }
+  if (closures.size)
+    result.reviewState.resolvedDeferred = Array.from(closures.values(), (row) =>
+      structuredClone(row),
+    );
+  else delete result.reviewState.resolvedDeferred;
   const closedDeferredIds = new Set(closures.keys());
-  const reopenedIds = new Set(
-    [...activeDeferred, ...historical]
-      .flatMap(({ id }) => id ?? [])
-      .filter(
-        (id) =>
-          previouslyClosed.has(id) &&
-          !closedDeferredIds.has(id) &&
-          !candidateIds.has(id),
-      ),
+  // Only task IDs, not their candidate aliases, can reopen saved work.
+  const taskIds = new Set(activeDeferred.flatMap(({ id }) => id ?? [])).union(
+    savedIds,
   );
-  const inherited = [
-    ...new Set([
-      ...closureSources.values(),
-      ...sources.filter((source) =>
-        source.reviewState.deferred.some(
-          (row) => row.id !== undefined && reopenedIds.has(row.id),
-        ),
-      ),
-    ]),
-  ];
+  const reopenedIds = previouslyClosed
+    .intersection(taskIds)
+    .difference(closedDeferredIds)
+    .difference(candidates);
+  const inherited = new Set(closureSources.values());
+  for (const source of sources) {
+    const { deferred } = source.reviewState;
+    if (deferred.some((row) => row.id !== undefined && reopenedIds.has(row.id)))
+      inherited.add(source);
+  }
   const resolvedSurfaces = reconcileDeferredSurfaces(
     result.reviewState,
     sources,
     closedDeferredIds,
     resolvedCandidateIds,
     ambiguousIds,
-    inherited,
+    [...inherited],
     savedSources,
     retainedFinal,
     reopenedIds,
@@ -2237,113 +2104,97 @@ function reconcileDeferredSurfaces(
   savedSources: SavedScanDraft[] = [],
   retainedFinal?: CanonicalDraft,
   reopenedIds: Set<string> = new Set(),
-) {
+): Set<DraftSurface> {
   const resolved = new Set<DraftSurface>();
   const workIds = new Set([...closedDeferredIds, ...reopenedIds]);
   if (workIds.size === 0) return resolved;
   const current = reviewState.surfaces;
-  const inheritedSurfaces = inherited.flatMap((source) =>
-    source.reviewState.surfaces.map((surface) => ({
-      surface,
-      source,
-    })),
-  );
   const observations = new Map(
     savedSources.map((source) => [source.input, source]),
   );
-  const latestDeferred: DraftTask[] = [...reviewState.deferred];
-  for (const source of sources) {
-    for (const row of source.reviewState.deferred) {
-      if (!deferredEntryPresent(latestDeferred, row, ambiguousDeferredIds))
-        latestDeferred.push(row);
+  const proposals = current.concat(
+    inherited.flatMap((source) => source.reviewState.surfaces),
+  );
+  type Match = { checkpoint: number; surface: DraftSurface; linked: boolean };
+  const history = new Map<string, Match[]>();
+  for (const { id } of proposals) if (id !== undefined) history.set(id, []);
+  for (const [checkpoint, source] of sources.entries()) {
+    const { surfaces, deferred } = source.reviewState;
+    const links = linkedSurfaces(
+      deferred.filter(({ id }) => id !== undefined && workIds.has(id)),
+    );
+    for (const surface of surfaces) {
+      const { id } = surface;
+      if (id === undefined) continue;
+      const matches = history.get(id);
+      if (!matches) continue;
+      // A duplicate in any checkpoint or a candidate-owned surface disqualifies this ID.
+      if (
+        matches.at(-1)?.checkpoint === checkpoint ||
+        carriesCandidate(surface)
+      )
+        history.delete(id);
+      else matches.push({ checkpoint, surface, linked: links.has(id) });
     }
   }
-  const pending = latestDeferred.filter(
-    (row) =>
-      !(row.id !== undefined && closedDeferredIds.has(row.id)) &&
-      (ambiguousGenericEntry(row, ambiguousDeferredIds) ||
-        !includesWork(resolvedCandidateIds, row)),
+  const latestDeferred = [...reviewState.deferred];
+  appendDeferred(
+    latestDeferred,
+    sources.flatMap(({ reviewState }) => reviewState.deferred),
+    ambiguousDeferredIds,
   );
-  for (const { surface: original, source: inheritedSource } of [
-    ...current.map((surface) => ({
-      surface,
-      source: retainedFinal,
-    })),
-    ...inheritedSurfaces,
-  ]) {
-    const saved = !current.includes(original);
-    let surface = saved ? structuredClone(original) : original;
-    if (typeof surface.id !== "string" || carriesCandidate(surface)) continue;
-    const id = surface.id;
-    const sameSurface = (other: JsonObject) => other.id === id;
-    const currentMatches = current.filter(sameSurface);
-    if (saved ? currentMatches.length > 0 : currentMatches.length !== 1)
-      continue;
-    const matches = sources.map((source) => ({
-      source,
-      surfaces: source.reviewState.surfaces.filter(sameSurface),
-      deferred: source.reviewState.deferred,
-    }));
-    if (
-      matches.some(
-        ({ surfaces }) =>
-          surfaces.length > 1 || surfaces.some(carriesCandidate),
-      )
-    )
-      continue;
-    if (inheritedSource) {
-      const latest = matches.find(({ surfaces }) => surfaces.length > 0)!;
-      const latestObservation = observations.get(latest.source);
-      const pendingAtSameTime =
-        latestObservation &&
-        matches.find(({ source, surfaces }) => {
-          const observation = observations.get(source);
+  const pending = linkedSurfaces(
+    latestDeferred.filter(
+      (row) =>
+        !(row.id !== undefined && closedDeferredIds.has(row.id)) &&
+        (ambiguousGenericEntry(row, ambiguousDeferredIds) ||
+          !includesWork(resolvedCandidateIds, row)),
+    ),
+  );
+  const firstInherited = current.length;
+  const positions = Map.groupBy(current.keys(), (i) => current[i].id);
+  for (const [index, original] of proposals.entries()) {
+    const id = original.id;
+    if (typeof id !== "string" || carriesCandidate(original)) continue;
+    const slots = positions.get(id);
+    const position = slots?.[0] ?? current.length;
+    if (slots && (slots.length > 1 || current[position] !== original)) continue;
+    const matches = history.get(id);
+    if (!matches?.some(({ linked }) => linked)) continue;
+    const previousSurfaces = matches.map(({ surface }) => surface);
+    let surface = original;
+    if (index >= firstInherited || retainedFinal) {
+      // An equally recent follow-up wins over a terminal observation.
+      const latest = observations.get(sources[matches[0].checkpoint]);
+      const tied =
+        latest &&
+        matches.find(({ checkpoint, surface }) => {
+          const observed = observations.get(sources[checkpoint]);
           return (
-            observation?.attempt === latestObservation.attempt &&
-            observation?.modifiedMs === latestObservation.modifiedMs &&
-            surfaces[0]?.disposition === "needs_follow_up"
+            observed?.attempt === latest.attempt &&
+            observed?.modifiedMs === latest.modifiedMs &&
+            needsFollowUp(surface)
           );
         });
-      surface = structuredClone((pendingAtSameTime ?? latest).surfaces[0]);
+      surface = structuredClone((tied ?? matches[0]).surface);
     }
-    const previousSurfaces = matches.flatMap(({ surfaces }) => surfaces);
-    if (
-      surface.disposition !== "needs_follow_up" &&
-      pending.some((row) => linkedToSurface(row, id))
-    ) {
-      const followUp = previousSurfaces.find(
-        (row) => row.disposition === "needs_follow_up",
-      );
+    if (!needsFollowUp(surface) && pending.has(id)) {
+      const followUp = previousSurfaces.find(needsFollowUp);
       if (!followUp) continue;
       surface = {
         ...structuredClone(followUp),
         receiptRefs: surface.receiptRefs,
       };
     }
-    const linked = matches.some(
-      ({ surfaces, deferred }) =>
-        surfaces.length > 0 &&
-        deferred.some(
-          (row) =>
-            row.id !== undefined &&
-            workIds.has(row.id) &&
-            linkedToSurface(row, id),
-        ),
-    );
-    if (!linked) continue;
     surface.receiptRefs = exactUnion(
       surface.receiptRefs ?? [],
       previousSurfaces.flatMap((row) => row.receiptRefs ?? []),
     );
-    if (saved) current.push(surface);
-    else current[current.indexOf(original)] = surface;
-    for (const previous of previousSurfaces) {
-      if (
-        surface.disposition === "needs_follow_up" ||
-        previous.disposition === "needs_follow_up"
-      )
+    current[position] = surface;
+    if (!slots) positions.set(id, [position]);
+    for (const previous of previousSurfaces)
+      if (needsFollowUp(surface) || needsFollowUp(previous))
         resolved.add(previous);
-    }
   }
   return resolved;
 }
@@ -3165,30 +3016,99 @@ function restoreStandardAnchors(
   }
 }
 
-function only(rows: CanonicalFinding[]) {
-  return rows.length === 1 ? rows[0] : undefined;
-}
-
-function sameExplicitFinding(left: CanonicalFinding, right: CanonicalFinding) {
-  return (
-    left.identity !== undefined &&
-    right.identity !== undefined &&
-    sameSavedFinding(left, right)
-  );
+function mergeSavedFindings(
+  findings: CanonicalFinding[],
+  saved: CanonicalFinding[],
+  dispositions: DraftSurface[],
+) {
+  // Match within rules, but preserve the original order across rules for
+  // dispositions and nested history.
+  const byRule = Map.groupBy(saved, (row) => row.ruleId);
+  const byCandidate = firstByCandidateId(dispositions);
+  const identifiedMatch = (a: JsonObject, b: JsonObject) =>
+    a.identity !== undefined &&
+    b.identity !== undefined &&
+    sameSavedFinding(a, b);
+  // Reserve explicit identities before matching siblings without IDs.
+  const assigned = new Set<CanonicalFinding>();
+  const unmatched = new Set(saved);
+  for (const row of findings) {
+    if (row.identity === undefined) continue;
+    for (const sibling of byRule.get(row.ruleId) ?? []) {
+      if (!identifiedMatch(row, sibling)) continue;
+      assigned.add(row);
+      unmatched.delete(sibling);
+    }
+  }
+  for (const finding of saved) {
+    const id = findingCandidateId(finding);
+    const disposition = id === undefined ? undefined : byCandidate.get(id);
+    if (disposition) {
+      disposition.finding ??= structuredClone(finding);
+      continue;
+    }
+    const siblings = byRule.get(finding.ruleId)!;
+    const available = findings.filter(
+      (row) => !assigned.has(row) || identifiedMatch(row, finding),
+    );
+    const matches = available.filter((row) => sameSavedFinding(row, finding));
+    const contains = (row: JsonObject) => containsSavedFinding(row, finding);
+    const containing = matches.filter(contains);
+    const uniqueOwner = (row: JsonObject) =>
+      siblings.filter((other) => containsSavedFinding(row, other)).length === 1;
+    const revisions = matches.filter((row) => sameSavedRevision(row, finding));
+    // A unique match must also be unambiguous in the opposite direction.
+    const [match] = matches;
+    const direct =
+      matches.length === 1 &&
+      siblings.filter(
+        (row) =>
+          (finding.identity === undefined ||
+            match.identity === undefined ||
+            row.identity !== undefined) &&
+          (unmatched.has(row) || identifiedMatch(row, finding)) &&
+          sameSavedFinding(row, containing.length ? finding : match),
+      ).length === 1;
+    let target = direct ? match : undefined;
+    if (!target && containing.length === 1 && uniqueOwner(containing[0]))
+      target = containing[0];
+    if (
+      !target &&
+      revisions.length === 1 &&
+      siblings.filter((s) => sameSavedRevision(s, revisions[0])).length === 1
+    )
+      target = revisions[0];
+    if (target) {
+      // An unchanged sibling still owns its previously published identity.
+      const reserved =
+        target.identity === undefined &&
+        matches.some((row) => identifiedMatch(row, finding));
+      preserveFindingDetails(target, finding);
+      if (reserved) delete target.identity;
+      assigned.add(target);
+      continue;
+    }
+    const previous = available
+      .values()
+      .flatMap((row) => asArray(row.provenance.previousFindings))
+      .filter(isObject)
+      .find((item) => contains(item) && uniqueOwner(item));
+    if (previous) preserveFindingDetails(previous, finding);
+    else if (!containing.length) {
+      const retained = structuredClone(finding);
+      findings.push(retained);
+      assigned.add(retained);
+    }
+  }
 }
 
 function sameSavedFinding(left: JsonObject, right: JsonObject): boolean {
   if (left.ruleId !== right.ruleId) return false;
   if (left.identity && right.identity)
     return scanFindingIdentity(left) === scanFindingIdentity(right);
-  const leftExplicitCandidate = findingIdentityCandidate(left);
-  const rightExplicitCandidate = findingIdentityCandidate(right);
-  if (
-    leftExplicitCandidate &&
-    rightExplicitCandidate &&
-    leftExplicitCandidate !== rightExplicitCandidate
-  )
-    return false;
+  const leftId = findingIdentityCandidate(left);
+  const rightId = findingIdentityCandidate(right);
+  if (leftId && rightId && leftId !== rightId) return false;
   // Report identifiers distinguish siblings that share the same candidate.
   const reportIds = ["reportId", "ledgerRowId"].map((field) =>
     [left, right].map((finding) => {
@@ -3203,11 +3123,10 @@ function sameSavedFinding(left: JsonObject, right: JsonObject): boolean {
       reportIds.some(([left, right]) => left && right && left !== right))
   )
     return false;
-  const leftCandidate = findingCandidateId(left);
-  if (leftCandidate && leftCandidate === findingCandidateId(right)) return true;
+  const candidate = findingCandidateId(left);
   return (
-    scanFindingIdentity({ ...left, identity: undefined }) ===
-    scanFindingIdentity({ ...right, identity: undefined })
+    (candidate && candidate === findingCandidateId(right)) ||
+    locationIdentity(left) === locationIdentity(right)
   );
 }
 
@@ -3247,18 +3166,16 @@ export function preserveFindingDetails(
     "originalCandidates",
   ] as const) {
     const values = exactUnion(
-      Array.isArray(provenance[field]) ? provenance[field] : [],
-      Array.isArray(oldProvenance[field]) ? oldProvenance[field] : [],
+      asArray(provenance[field]),
+      asArray(oldProvenance[field]),
     );
-    const fieldSchema =
-      field === "sourceFindingIds" || field === "sourceFindings"
-        ? findingProvenanceSchema.shape[field]
-        : undefined;
+    if (!values.length) continue;
     if (
-      values.length &&
-      (!fieldSchema || fieldSchema.safeParse(values).success)
+      (field === "sourceFindingIds" || field === "sourceFindings") &&
+      !findingProvenanceSchema.shape[field].safeParse(values).success
     )
-      provenance[field] = values;
+      continue;
+    provenance[field] = values;
   }
   if (!containsSavedFinding(current, previous)) {
     const original = withoutPreviousFindings(previous);
@@ -3271,31 +3188,52 @@ export function preserveFindingDetails(
     )
       delete original.provenance.sourceFindings;
     provenance.previousFindings = exactUnion(
-      Array.isArray(provenance.previousFindings)
-        ? provenance.previousFindings
-        : [],
+      asArray(provenance.previousFindings),
       [original],
     );
   }
 }
 
 function deferredEntryPresent(
-  entries: JsonObject[],
-  previous: JsonObject,
+  entries: DraftTask[],
+  previous: DraftTask,
   ambiguousIds: Set<string>,
 ): boolean {
-  // Recovery can replay a raw checkpoint before the host assigns its IDs.
-  return entries.some(
-    (current) =>
-      isDeepStrictEqual(current, previous) ||
-      (!ambiguousGenericEntry(current, ambiguousIds) &&
-        !ambiguousGenericEntry(previous, ambiguousIds) &&
-        (typeof current.id === "string" && typeof previous.id === "string"
-          ? current.id === previous.id
-          : coverageIds(previous).some(
-              (id) => current.id === id || current.candidateId === id,
-            ))),
-  );
+  return entries.some((current) => {
+    if (isDeepStrictEqual(current, previous)) return true;
+    if (
+      ambiguousGenericEntry(current, ambiguousIds) ||
+      ambiguousGenericEntry(previous, ambiguousIds)
+    )
+      return false;
+    if (typeof current.id === "string" && typeof previous.id === "string")
+      return current.id === previous.id;
+    return coverageIds(previous).some(
+      (id) => current.id === id || current.candidateId === id,
+    );
+  });
+}
+
+function appendDeferred(
+  rows: DraftTask[],
+  previous: DraftTask[],
+  ambiguousIds: Set<string>,
+  copy = (row: DraftTask) => row,
+) {
+  const key = (row: DraftTask) =>
+    typeof row.id === "string" ? row.id : undefined;
+  const byId = Map.groupBy(rows, key);
+  for (const row of previous) {
+    const id = key(row);
+    const group = byId.get(id) ?? [];
+    // Raw checkpoints without assigned IDs can match through a candidate alias.
+    const entries = id === undefined || byId.has(undefined) ? rows : group;
+    if (deferredEntryPresent(entries, row, ambiguousIds)) continue;
+    const added = copy(row);
+    rows.push(added);
+    group.push(added);
+    byId.set(id, group);
+  }
 }
 
 function coverageEntryPresent(
@@ -3342,6 +3280,16 @@ function coverageEntryPresent(
   });
 }
 
+// A task ID identifies the candidate only when no candidate ID was supplied.
+function firstByCandidateId<T extends DraftTask | DraftSurface>(rows: T[]) {
+  const first = new Map<string, T>();
+  for (const row of rows) {
+    const id = row.candidateId ?? row.id;
+    if (typeof id === "string" && !first.has(id)) first.set(id, row);
+  }
+  return first;
+}
+
 function coverageIds(row: JsonObject): string[] {
   return [row.id, row.candidateId].filter((id) => typeof id === "string");
 }
@@ -3353,10 +3301,12 @@ function preserveScanCoverage(
   ambiguousDeferredIds: Set<string>,
 ): DraftCoverage {
   const result = structuredClone(reviewState);
-  for (const row of previous.deferred) {
-    if (!deferredEntryPresent(result.deferred, row, ambiguousDeferredIds))
-      result.deferred.push(structuredClone(row));
-  }
+  appendDeferred(
+    result.deferred,
+    previous.deferred,
+    ambiguousDeferredIds,
+    structuredClone,
+  );
   for (const field of [
     "surfaces",
     "explicitExclusions",
@@ -3370,6 +3320,14 @@ function preserveScanCoverage(
     }
   }
   return result;
+}
+
+function needsFollowUp(surface: DraftSurface) {
+  return surface.disposition === "needs_follow_up";
+}
+
+function asArray(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : [];
 }
 
 function exactUnion<Value>(...groups: Value[][]): Value[] {
@@ -3390,6 +3348,10 @@ export function scanFindingIdentity(finding: JsonObject): string {
       identity.anchor,
       identity.instance ?? null,
     ]);
+  return locationIdentity(finding);
+}
+
+function locationIdentity(finding: JsonObject): string {
   const location = (finding.locations as JsonObject[])[0];
   return JSON.stringify([
     finding.ruleId,
@@ -3727,7 +3689,6 @@ export function buildFindings<Row extends JsonObject>(
   mode?: string,
 ) {
   const counts = new Map<string, number>();
-  const authored = new Set<string>();
   const anchors = findings.map((finding, index) => {
     const fallback = `finding-${index + 1}`;
     const title = finding.title as string;
@@ -3741,7 +3702,6 @@ export function buildFindings<Row extends JsonObject>(
         : supplied.anchor;
     const key = `${finding.ruleId}\0${anchor}`;
     counts.set(key, (counts.get(key) ?? 0) + 1);
-    if (supplied !== undefined) authored.add(scanFindingIdentity(finding));
     return { finding, supplied, key, anchor, title, fallback };
   });
 
@@ -3759,28 +3719,33 @@ export function buildFindings<Row extends JsonObject>(
     },
   );
 
-  // Reserve authored identities even when their generated siblings arrive first.
-  const reserved = new Set(identified.map(scanFindingIdentity));
-  const used = new Set<string>();
-  return identified.map((finding, index) => {
-    const explicit = anchors[index].supplied !== undefined;
-    if (mode !== "deep" && explicit) return finding;
+  // A later authored identity can claim a generated sibling's base.
+  const owners = new Map<string, number>();
+  const authored = (index: number) => anchors[index].supplied !== undefined;
+  const keys = identified.map((finding, index) => {
     const key = scanFindingIdentity(finding);
-    if (!used.has(key) && (explicit || !authored.has(key))) {
-      used.add(key);
+    const first = owners.get(key);
+    if (first === undefined || (authored(index) && !authored(first)))
+      owners.set(key, index);
+    return key;
+  });
+  const suffixes = new Map<string, number>();
+  return identified.map((finding, index) => {
+    if (
+      owners.get(keys[index]) === index ||
+      (mode !== "deep" && authored(index))
+    )
       return finding;
-    }
     const { identity } = finding;
-    const baseInstance = identity.instance ?? "saved";
-    let suffix = 2;
-    const distinct = { ...finding, identity: { ...identity } };
-    let next: string;
-    do {
-      distinct.identity.instance = `${baseInstance}-${suffix++}`;
-      next = scanFindingIdentity(distinct);
-    } while (reserved.has(next) || used.has(next));
-    used.add(next);
-    if (!explicit) return distinct;
+    const base = `${identity.instance ?? "saved"}`;
+    const distinct = { ...finding, identity: { ...identity, instance: base } };
+    // An absent instance and a literal "saved" share the suffix sequence.
+    const prefix = scanFindingIdentity(distinct);
+    let suffix = suffixes.get(prefix) ?? 2;
+    do distinct.identity.instance = `${base}-${suffix++}`;
+    while (owners.has(scanFindingIdentity(distinct)));
+    suffixes.set(prefix, suffix);
+    if (!authored(index)) return distinct;
     const provenance = finding.provenance as JsonObject;
     return {
       ...distinct,
