@@ -730,7 +730,7 @@ export function normalizeRecords<T>(
     ...(options.report === undefined ? {} : { report: options.report }),
   };
   const counts = new Map<string, number>();
-  const identified = Array.from(records, (value) => {
+  const identified = Array.from(records.entries(), ([, value]) => {
     try {
       const id = identify(value);
       if (
