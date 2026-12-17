@@ -273,15 +273,3 @@ export type FrozenDraft = {
   head?: { checkpoint: string; inputCheckpoint?: string; modifiedMs: number };
   checkpoints: (FrozenDraftFile & { name: string })[];
 };
-
-// Older worker results omit empty review arrays. Keep the stored object
-// intact for checkpoint and receipt authentication before filling them in.
-export function replayWorkerInput(value: JsonObject) {
-  const key = "reviewState" in value ? "reviewState" : "coverage";
-  const review = value[key];
-  if (!isObject(review)) return value;
-  return {
-    ...value,
-    [key]: { surfaces: [], explicitExclusions: [], deferred: [], ...review },
-  };
-}

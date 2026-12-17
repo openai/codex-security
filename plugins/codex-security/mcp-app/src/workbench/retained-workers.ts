@@ -7,7 +7,11 @@ import {
   type CompletionScan,
   type workbenchCompletionBinding,
 } from "./completion-binding";
-import { captureParent, sourceOrder } from "./completion-parent";
+import {
+  captureParent,
+  sourceOrder,
+  type ScanDocuments,
+} from "./completion-parent";
 import { trustedRoot } from "./finding-artifacts";
 import {
   retainedEvidence,
@@ -24,7 +28,7 @@ import {
   savedWorkers,
   type SavedWorker,
 } from "./worker-observation";
-import { projectWorkers, type Draft } from "./worker-retention";
+import { projectWorkers } from "./worker-retention";
 
 type Fields = Record<string, unknown>;
 type Binding = ReturnType<typeof workbenchCompletionBinding>;
@@ -187,7 +191,7 @@ export function extendWorkerSelection(
   };
 }
 
-function freshDraft(binding: Binding): Draft {
+function freshDraft(binding: Binding): ScanDocuments {
   const { scope, coverageMode: mode } = binding;
   return [
     { scan: { target: retainedTarget(binding), scope } },
@@ -252,14 +256,15 @@ export function captureWorkers(
   if (!captured && !workerOnly()) return;
   // Keep the parent checkpoint and its embedded review state untouched
   // when adding worker evidence to the materialized documents.
-  const documents: Draft = captured
+  const documents: ScanDocuments = captured
     ? [
         captured.documents[0],
         structuredClone(captured.documents[1]),
         structuredClone(captured.documents[2]),
       ]
     : freshDraft(binding);
-  const body = documents[0].scan as Fields;
+  const [manifestDocument, findingsDocument] = documents;
+  const body = manifestDocument.scan as Fields;
   const model =
     body.threatModel === undefined
       ? observed.drafts.find((draft) => draft.model)?.model
@@ -283,8 +288,8 @@ export function captureWorkers(
     if (existing && !existing.equals(bytes)) return;
     if (!existing) files.set(name, bytes);
   }
-  const workerStart = Array.isArray(documents[1].findings)
-    ? documents[1].findings.length
+  const workerStart = Array.isArray(findingsDocument.findings)
+    ? findingsDocument.findings.length
     : 0;
   if (
     !projectWorkers(
