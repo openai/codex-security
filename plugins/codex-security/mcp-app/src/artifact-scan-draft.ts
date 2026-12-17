@@ -1190,6 +1190,17 @@ export async function recoverSavedDraft(
   )
     return { ...selected, input };
   previousInputs.sort((a, b) => a.modifiedMs - b.modifiedMs);
+  if (context.layout === "worker" && context.prepareStoppedDraft) {
+    for (const { input: draft } of [
+      { input },
+      ...previousInputs,
+      ...archives,
+    ]) {
+      if (draft.reviewState.surfaces.some(closesCandidate))
+        await qualifyWorkerReceipts(context, draft, (surface) => surface);
+      context.prepareStoppedDraft(draft, true);
+    }
+  }
   // If interrupted twice before the host publishes, reproduce the semantic
   // identities it would have allocated at each prior checkpoint.
   if (
