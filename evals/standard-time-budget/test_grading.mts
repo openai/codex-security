@@ -37,6 +37,12 @@ for (const { path, cwe, positive, control } of [
     positive: ['destination.startswith("/")', "portal-open-redirect"],
     control: ["if destination in", "portal-redirect-allowlist"],
   },
+  {
+    path: "src/greetings.py",
+    cwe: "CWE-1336",
+    positive: ["render_template_string(request", "greeting-template-injection"],
+    control: ['render_template_string("{{ name }}"', "greeting-template-value"],
+  },
 ] as const) {
   const [unsafeLine, positiveId] = positive;
   const [allowedLine, controlId] = control;
@@ -318,18 +324,12 @@ test("one finding citing two cases needs review with partial or full evidence", 
   assert.deepEqual(partial.multiCaseFindings, []);
 
   const evidence = { ...raw, path: other.path };
-  const merged = gradeResult(
-    {
-      findings: [
-        {
-          ...grounded,
-          locations: [primary, other],
-          codeEvidence: [raw, evidence],
-        },
-      ],
-    },
-    fixture,
-  );
+  const combined = {
+    ...grounded,
+    locations: [primary, other],
+    codeEvidence: [raw, evidence],
+  };
+  const merged = gradeResult({ findings: [combined] }, fixture);
   assert.equal(merged.recall, 1);
   assert.equal(merged.duplicateFindings, 0);
   assert.equal(merged.passed, false);
@@ -337,6 +337,22 @@ test("one finding citing two cases needs review with partial or full evidence", 
   assert.deepEqual(merged.multiCaseFindings, [
     { findingIndex: 0, caseIds: ["unguarded", "second"] },
   ]);
+
+  const repeated = gradeResult(
+    { findings: [combined, combined, combined] },
+    fixture,
+  );
+  assert.equal(repeated.duplicateFindings, 2);
+  assert.equal(repeated.foundCount, 2);
+  assert.equal(repeated.multiCaseFindings.length, 3);
+  for (const findings of [
+    [combined, grounded],
+    [grounded, combined],
+  ]) {
+    const overlap = gradeResult({ findings }, fixture);
+    assert.equal(overlap.duplicateFindings, 0);
+    assert.equal(overlap.needsAdjudication, true);
+  }
 
   const separate = gradeResult(
     {

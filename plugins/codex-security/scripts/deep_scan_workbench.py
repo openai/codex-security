@@ -9,14 +9,15 @@ import re
 import sqlite3
 import sys
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import finalize_scan_contract as finalizer
 import workbench_saved_results as saved_results
 from deep_scan_config import MAX_TIME_HOURS, resolve_deep_scan_setup
-from finalize_scan_contract import ContractError, open_scan_local_file_descriptor
 from workbench.handoff import require_current_continuation, require_tokenless_scan_owner
 from workbench.storage import (
     archived_deep_path,
@@ -27,12 +28,7 @@ from workbench.storage import (
 from workbench_constants import PHASES
 from workbench_source_scopes import capture_source_scopes
 from workbench_target_state import require_scan_checkout_owner
-from workbench_validation import (
-    optional_text,
-    reject_non_finite_json,
-    require_uuid,
-    user_context_argument,
-)
+from workbench_validation import optional_text, require_uuid, user_context_argument
 
 DEEP_SCAN_COORDINATOR_LEASE_SECONDS = 30
 DEEP_SCAN_LEGACY_COORDINATOR_GRACE_SECONDS = 120
@@ -231,7 +227,7 @@ def deep_scan_output_path(scan: sqlite3.Row, value: str, label: str) -> str:
     supplied = Path(value).expanduser()
     if not supplied.is_absolute():
         raise SystemExit(f"{label} must be an absolute path inside the scan directory.")
-    if supplied.exists():
+    if os.path.lexists(supplied):
         return deep_scan_path(scan, str(supplied), label, kind="file")
     parent = Path(deep_scan_path(scan, str(supplied.parent), label, kind="directory"))
     output = parent / supplied.name
@@ -282,14 +278,11 @@ def publication_matches_snapshot(publication: Path, snapshot: Path) -> bool:
         if publication.stat().st_size != snapshot.stat().st_size:
             return False
         with publication.open("rb") as published, snapshot.open("rb") as source:
-            while True:
-                published_chunk = published.read(1024 * 1024)
-                source_chunk = source.read(1024 * 1024)
-                if published_chunk != source_chunk:
+            while chunk := published.read(1024 * 1024):
+                if chunk != source.read(len(chunk)):
                     return False
-                if not published_chunk:
-                    return True
-    except OSError:
+            return not source.read(1)
+    except FileNotFoundError:
         return False
 
 
@@ -306,30 +299,30 @@ def canonical_discovery_artifacts(scan: sqlite3.Row) -> dict[str, str]:
 
 def budget_exhausted_candidates(scan: sqlite3.Row, scan_dir: Path) -> list[dict[str, Any]]:
     artifacts = canonical_discovery_artifacts(scan)
-    ledger = Path(artifacts["candidateLedgerPath"])
-    try:
-        inventory = Path(artifacts["inScopeFilesPath"])
-        inventory_descriptor = open_scan_local_file_descriptor(
-            scan_dir,
-            inventory.relative_to(scan_dir).as_posix(),
-            "Canonical Deep Scan in-scope inventory",
-        )
-        with os.fdopen(inventory_descriptor, "rb") as source:
-            lines = re.split(r"\r?\n", source.read().decode("utf-8"))
-            in_scope = {re.sub(r"^(?:\./)+", "", line) for line in lines if line}
-        descriptor = open_scan_local_file_descriptor(
-            scan_dir,
-            ledger.relative_to(scan_dir).as_posix(),
-            "Canonical Deep Scan candidate ledger",
-        )
-        with os.fdopen(descriptor, "r", encoding="utf-8") as source:
-            candidates = [
-                json.loads(line, parse_constant=reject_non_finite_json)
-                for line in source
-                if line.strip()
-            ]
-    except (ContractError, OSError, UnicodeError, ValueError) as exc:
-        raise SystemExit(f"Canonical Deep Scan candidate ledger is invalid: {exc}") from exc
+
+    @contextmanager
+    def open_input(key: str, name: str):
+        try:
+            relative = Path(artifacts[key]).relative_to(scan_dir).as_posix()
+            fd = finalizer.open_scan_local_file_descriptor(scan_dir, relative, relative)
+            with os.fdopen(fd, encoding="utf-8", newline="") as source:
+                yield source
+        except (OSError, ValueError, RecursionError) as exc:
+            reason = exc.__cause__ if isinstance(exc.__cause__, PermissionError) else exc
+            raise SystemExit(f"Canonical Deep Scan {name} is invalid: {reason}") from exc
+
+    with open_input("inScopeFilesPath", "in-scope inventory") as source:
+        lines = re.split(r"\r?\n", source.read())
+        in_scope = {re.sub(r"^(?:\./)+", "", line) for line in lines if line}
+
+    candidates = []
+    with open_input("candidateLedgerPath", "candidate ledger") as source:
+        for number, line in enumerate(source, 1):
+            try:
+                if line.strip():
+                    candidates.append(finalizer._loads_json(line.rstrip("\r\n")))
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"{exc.msg}: line {number} column {exc.colno}") from exc
 
     candidate_ids: set[str] = set()
     for candidate in candidates:
@@ -549,15 +542,6 @@ def deep_scan_result(
     return result
 
 
-def effective_deep_scan_config(
-    args: argparse.Namespace, workspace: sqlite3.Row | None = None
-) -> dict[str, Any]:
-    """Use persisted workspace settings when available, otherwise resolve the current launch configuration."""
-    if workspace is not None and workspace["deep_scan_config_json"] is not None:
-        return json.loads(workspace["deep_scan_config_json"])
-    return resolve_deep_scan_setup(project_json=args.deep_scan_project_json)
-
-
 def ensure_deep_scan_run(
     connection: sqlite3.Connection,
     scan: sqlite3.Row,
@@ -764,7 +748,7 @@ def begin_deep_scan_for_scan(
     if args.join_only and existing is None and workspace["deep_scan_config_json"] is None:
         return {"newScanTarget": scan["target_path"]}
     model = optional_text(args.model, maximum=200)
-    reasoning_effort = optional_text(args.reasoning_effort, maximum=32)
+    reasoning_effort = args.reasoning_effort
     if model is not None or reasoning_effort is not None:
         connection.execute(
             """
@@ -778,7 +762,9 @@ def begin_deep_scan_for_scan(
     if existing is not None:
         return deep_scan_result(connection, scan_id, start_disposition="joined")
     workspace = dependencies().require_workspace(connection, scan["workspace_id"])
-    configuration = effective_deep_scan_config(args, workspace)
+    configuration = resolve_deep_scan_setup(
+        project_json=args.deep_scan_project_json, snapshot=workspace["deep_scan_config_json"]
+    )
     config = configuration["settings"]
     workflow_version = optional_text(args.workflow_version, maximum=256)
     if workflow_version is None:
@@ -897,7 +883,7 @@ def begin_deep_scan_for_target(
             (revision, target_snapshot_digest, target_device, target_inode),
             [scope],
         )
-        configuration = effective_deep_scan_config(args)
+        configuration = resolve_deep_scan_setup(project_json=args.deep_scan_project_json)
         config = configuration["settings"]
         workflow_version = optional_text(args.workflow_version, maximum=256)
         if workflow_version is None:
@@ -905,7 +891,7 @@ def begin_deep_scan_for_target(
         target_root = dependencies().scan_target_root(args.scan_root, target)
         create_private_directory(target_root, scan_output=True)
         model = optional_text(args.model, maximum=200)
-        reasoning_effort = optional_text(args.reasoning_effort, maximum=32)
+        reasoning_effort = args.reasoning_effort
         workspace_id = str(uuid.uuid4())
         scan_id = str(uuid.uuid4())
         timestamp = dependencies().now()
@@ -1014,7 +1000,8 @@ def coordinator_lease_is_live(
     timestamp: str,
 ) -> bool:
     """Check coordinator freshness using the lease generation and its applicable activity timestamps."""
-    if run["coordinator_generation"] == 1:
+    generation = run["coordinator_generation"]
+    if generation == 1:
         active_worker = connection.execute(
             """
             SELECT 1 FROM deep_scan_workers
@@ -1029,15 +1016,12 @@ def coordinator_lease_is_live(
             seconds=DEEP_SCAN_LEGACY_COORDINATOR_GRACE_SECONDS
         )
     heartbeat_time = _parse_timestamp(str(run["updated_at"]))
-    heartbeat_path = (
-        Path(scan["scan_dir"])
-        / "artifacts"
-        / "deep_discovery"
-        / f"coordinator-heartbeat-{run['coordinator_generation']}.json"
-    )
+    heartbeat_path = f"artifacts/deep_discovery/coordinator-heartbeat-{generation}.json"
     try:
-        heartbeat = json.loads(heartbeat_path.read_text(encoding="utf-8"))
-        if heartbeat["coordinatorGeneration"] == run["coordinator_generation"]:
+        heartbeat = finalizer._read_scan_local_json(
+            Path(scan["scan_dir"]), heartbeat_path, "Coordinator heartbeat"
+        )
+        if heartbeat["coordinatorGeneration"] == generation:
             heartbeat_time = max(heartbeat_time, _parse_timestamp(heartbeat["updatedAt"]))
     except (OSError, KeyError, TypeError, ValueError):
         # Missing or invalid heartbeat files leave the persisted lease timestamp in effect.
@@ -1187,17 +1171,32 @@ def recover_expired_coordinator(
     )
 
 
+def publication_file_exists(scan: sqlite3.Row, path: Path, label: str) -> bool:
+    """Allow a missing publication file only under a canonical scan-local directory."""
+    for entry in (path, *path.parents):
+        try:
+            entry.lstat()
+        except FileNotFoundError:
+            continue
+        kind = "file" if entry == path else "directory"
+        deep_scan_path(scan, str(entry), label, kind=kind)
+        return entry == path
+    return False
+
+
 def recover_candidate_ledger_publication(connection: sqlite3.Connection, scan_id: str) -> None:
     """Reconcile ledger backups with reducer snapshots after an interrupted publication."""
     scan = dependencies().require_scan(connection, scan_id)
     ledger = Path(scan["scan_dir"]) / "artifacts" / "02_discovery" / "candidate_ledger.jsonl"
-    backups = sorted(
-        ledger.parent.glob(f".{ledger.name}.*.backup"),
-        key=lambda backup: backup.stat().st_mtime_ns,
-        reverse=True,
-    )
-    if not ledger.exists() and not backups:
+    installed = publication_file_exists(scan, ledger, "Candidate ledger")
+    if not ledger.parent.exists():
         return
+    backups = [path for path in ledger.parent.iterdir() if path.match(f".{ledger.name}.*.backup")]
+    if not installed and not backups:
+        return
+    for backup in backups:
+        deep_scan_path(scan, str(backup), "Candidate ledger backup", kind="file")
+    backups.sort(key=lambda backup: backup.stat().st_mtime_ns, reverse=True)
     reducers = connection.execute(
         """
         SELECT status, artifact_dir
@@ -1210,11 +1209,12 @@ def recover_candidate_ledger_publication(connection: sqlite3.Connection, scan_id
     )
     for reducer in reducers:
         snapshot = Path(reducer["artifact_dir"]) / "canonical" / ledger.name
-        if not snapshot.exists():
+        if not publication_file_exists(scan, snapshot, "Candidate ledger snapshot"):
             continue
-        published = publication_matches_snapshot(ledger, snapshot)
         interrupted = reducer["status"] != "succeeded"
-        if not published and not (interrupted and backups and not ledger.exists()):
+        if installed and not publication_matches_snapshot(ledger, snapshot):
+            continue
+        if not installed and not interrupted:
             continue
         if interrupted:
             if backups:

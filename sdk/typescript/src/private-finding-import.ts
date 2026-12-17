@@ -1,5 +1,5 @@
 import { hash } from "node:crypto";
-import { setTimeout as delay } from "node:timers/promises";
+import { retryAfterDelay, waitForRetry } from "./deduplication/retry.js";
 import { z } from "zod";
 import { CodexSecurityError } from "./errors.js";
 import { normalizeEndorObjects } from "./endor-findings.js";
@@ -479,15 +479,13 @@ export function privateImportClient(
           id = job.id;
           await accepted(id);
         }
-        const retry = response.headers.get("Retry-After");
-        const seconds = retry === null ? 0 : Number(retry);
-        await delay(
-          Math.max(
-            Number.isFinite(seconds) ? seconds : 0,
-            job.poll_after_seconds ?? 1,
-          ) * 1000,
-          undefined,
-          { signal },
+        const retry = retryAfterDelay(
+          response.headers.get("Retry-After"),
+          response.headers.get("Date"),
+        );
+        await waitForRetry(
+          Math.max(retry ?? 0, (job.poll_after_seconds ?? 1) * 1000),
+          signal,
         );
         response = await request(`${jobs}/${id}`);
       }

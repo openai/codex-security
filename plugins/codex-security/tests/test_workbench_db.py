@@ -339,6 +339,15 @@ def test_budget_completion_requires_finished_discovery_and_safe_ledger_before_pu
     assert get_scan(state, scan_id)["scan"]["progress"]["status"] == "running"
     mark_deep_coordinator_succeeded(state, scan_id, scan)
     valid = ledger.read_text()
+    inventory = ledger.with_name("in_scope_files.txt")
+    saved_inventory = inventory.read_bytes()
+    inventory.write_bytes(b"\xff")
+    reject("in-scope inventory is invalid", finish)
+    inventory.write_bytes(saved_inventory)
+    ledger.write_text(valid.rstrip() + '\n\n{"id":\n')
+    reject("line 3 column 7", finish)
+    ledger.write_bytes(b"[" * 50_000)
+    reject("candidate ledger is invalid", finish)
     unsafe = "candidate location must be repository-relative"
     for candidate, error in [
         ({"candidate_id": "incomplete"}, "invalid candidate"),
@@ -388,6 +397,9 @@ def test_completion_warns_and_preserves_scanned_snapshot_after_directory_changes
         target.rename(tmp_path / "moved")
     else:
         source.write_text("version = 2\n")
+        prepared = scan_command(state, "prepare-scan-completion", scan_id)
+        assert prepared["targetWarnings"] == [DIRECTORY_CHANGED_WARNING]
+        source.write_text("version = 1\n")
 
     completed = scan_command(state, "complete-scan", scan_id)
     result = completed["scan"]
@@ -395,6 +407,7 @@ def test_completion_warns_and_preserves_scanned_snapshot_after_directory_changes
     assert (
         result["warnings"]
         == completed["targetWarnings"]
+        == scan_command(state, "complete-scan", scan_id)["targetWarnings"]
         == get_scan(state, scan_id)["scan"]["warnings"]
     )
     [warning] = result["warnings"]
@@ -413,13 +426,14 @@ def test_completion_warns_and_preserves_scanned_snapshot_after_directory_changes
 def test_running_scan_tracks_its_model_and_monotonic_progress(tmp_path):
     state, target = empty_target_paths(tmp_path)
     workspace = create_saved_workspace(state, target)
+    effort = "future_reasoning_effort_exampleAB"
     started = start_delivered_scan(
-        state, workspace["id"], "--model", "gpt-5.6-sol", "--reasoning-effort", "high"
+        state, workspace["id"], "--model", "gpt-5.6-sol", "--reasoning-effort", effort
     )
     scan_id = started["scanId"]
     [listed] = run_workbench(state, "list-scans")["scans"]
     for row in (started, listed):
-        assert (row["model"], row["reasoningEffort"]) == ("gpt-5.6-sol", "high")
+        assert (row["model"], row["reasoningEffort"]) == ("gpt-5.6-sol", effort)
     update = partial(update_progress, state, scan_id)
     changed = update(
         "--phase",
@@ -431,7 +445,7 @@ def test_running_scan_tracks_its_model_and_monotonic_progress(tmp_path):
         "--model",
         "gpt-5.6-terra",
         "--reasoning-effort",
-        "low",
+        effort + "-updated",
     )["scan"]
     assert changed["progress"]["updatedAt"] > started["progress"]["updatedAt"]
     preserved = update("--phase", "validation")["scan"]
@@ -440,7 +454,7 @@ def test_running_scan_tracks_its_model_and_monotonic_progress(tmp_path):
     reject("cannot exceed", update, "--review-items-completed", "11")
     reject("Only Deep Scan", update, "--deep-review-pass", "1")
     for row in (changed, preserved, get_scan(state, scan_id)["scan"]):
-        assert (row["model"], row["reasoningEffort"]) == ("gpt-5.6-terra", "low")
+        assert (row["model"], row["reasoningEffort"]) == ("gpt-5.6-terra", effort + "-updated")
         assert row["progress"]["phase"] == "validation"
         assert row["progress"]["coverage"] == {
             "closedRows": 6,
@@ -1658,7 +1672,9 @@ def test_removing_git_metadata_keeps_original_revision_and_warns(tmp_path):
     assert manifest["scan"]["target"]["revision"] == rev
 
 
-def test_writeup_and_poc_projection_keeps_safe_artifacts_and_omits_escaped_source(tmp_path):
+def test_writeup_and_poc_projection_keeps_safe_artifacts_and_omits_escaped_source(
+    tmp_path, monkeypatch, workbench_api
+):
     state, target = empty_target_paths(tmp_path)
     outside = tmp_path / "outside"
     outside.mkdir()
@@ -1700,6 +1716,11 @@ def test_writeup_and_poc_projection_keeps_safe_artifacts_and_omits_escaped_sourc
         # A supplemental file with a non-UTF-8 name cannot be served through JSON.
         (poc / os.fsdecode(b"caf\xe9.txt")).write_text("Supplemental fixture.\n")
         assert get_scan(state, scan_id)["scan"]["findings"][0]["artifactPaths"] == expected
+
+    moved = report.parent.rename(outside / "review")
+    report.parent.symlink_to(moved, target_is_directory=True)
+    monkeypatch.setattr(os, "walk", lambda root: pytest.fail(f"Unexpected directory walk: {root}"))
+    assert workbench_api["finding_artifact_paths"](scan_dir, findings["findings"][0]) == []
 
 
 # The 2048-byte display limit cuts through the first multibyte character,
@@ -1795,12 +1816,14 @@ def commit_source_fixture(target: Path, source: bytes) -> str:
         ),
         ("first\r\r\n", "1  first\n2  ", 2),
         ("\r\n", "1  ", 1),
+        ("\ufeffone\r\n二😀".encode("utf-16-le"), "1  one\n2  二😀", 2),
+        ("\ufeffone\r\n二😀".encode("utf-16-be"), "1  one\n2  二😀", 2),
         pytest.param("é" * 8_000 + "\nnearby\ncited", "2  nearby\n3  cited", 3, id="large-context"),
     ],
 )
 def test_source_excerpt_at_last_source_line(tmp_path, workbench_api, source, expected, last):
     target = tmp_path / "target"
-    revision = commit_source_fixture(target, source.encode())
+    revision = commit_source_fixture(target, source.encode() if isinstance(source, str) else source)
     scan = {"target_revision": revision, "target_snapshot_digest": None, "diff_target_kind": None}
     excerpt = partial(workbench_api["finding_source_excerpt"], scan, target, scopes=["."])
     assert excerpt([{"path": "README.md", "startLine": last}]) == expected
@@ -1852,6 +1875,26 @@ def test_completion_regenerates_report_and_reopen_tracks_availability(tmp_path):
     reopened = get_scan(state, scan_id)["scan"]
     assert not reopened["reportAvailable"]
     assert "markdownReport" not in reopened["artifacts"]
+
+
+def test_completion_checks_existing_seal_before_writing_reports(tmp_path):
+    state, target, scan_id, directory = empty_target_scan(tmp_path)
+    write_completed_contract(directory, scan_id, target)
+    scan_command(state, "prepare-scan-completion", scan_id)
+    path = directory / "scan-manifest.json"
+    canonical = path.read_bytes()
+    path.write_bytes(canonical.rstrip())
+    report = directory / "report.md"
+    report.unlink()
+
+    result = scan_command(state, "complete-scan", scan_id, check=False)
+    assert result["returncode"] != 0
+    assert not report.exists()
+    assert "canonical manifest" in result["stderr"]
+    assert get_scan(state, scan_id)["scan"]["progress"]["status"] == "running"
+    path.write_bytes(canonical)
+    assert scan_command(state, "complete-scan", scan_id)["scan"]["progress"]["status"] == "complete"
+    assert report.is_file()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="changes permissions on an open patch")
@@ -1922,3 +1965,20 @@ def test_large_patch_preview_preserves_digest_checks(
     captured = capfd.readouterr()
     assert captured.out.removeprefix("\ufeff").strip(" \t\r\n") == ""
     assert captured.err.removeprefix("\ufeff") == ""
+
+
+@pytest.mark.cross_platform
+def test_saved_patch_stats_count_header_like_source_lines(tmp_path, workbench_api):
+    patch = (
+        b"From " + b"0" * 40 + b" Mon Sep 17 00:00:00 2001\nSubject: [PATCH] Increment\n\n"
+        b"diff --git a/tool b/tool\nrename this file\nFiles which differ\n-old\n+new\n\n---\n 3 files changed\n\n"
+        b"diff --git a/tool b/tool\n--- a/tool\n+++ b/tool\nold mode 100644\nnew mode 100755\n\n"
+        b"diff --git a/first b/first\nindex 2df..4ad 100644\n@@ -1 +1 @@\n-old\n+new\n"
+        b"--- a/counter.c\n+++ b/counter.c\n@@ -1,2 +1,2 @@\n int count;\n"
+        b"--- count;\n\\ No newline at end of file\n+++ count;\n-- \n"
+    )
+    workbench_api["remediation_state"].require_valid_patch(tmp_path, patch)
+    (tmp_path / "remediation.patch").write_bytes(patch)
+    digest = f"sha256:{hashlib.sha256(patch).hexdigest()}"
+    _, stats = workbench_api["patch_artifact_preview"](tmp_path, "remediation.patch", digest)
+    assert stats == {"additions": 2, "deletions": 2, "fileCount": 3, "previewTruncated": False}

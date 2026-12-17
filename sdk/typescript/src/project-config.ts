@@ -23,6 +23,7 @@ import type { AbsolutePath } from "./config-path.js";
 import { deepScanOptions, type DeepScanSources } from "./deep-config.js";
 import {
   projectConfigJsonSchema,
+  validationConfigConflict,
   type ProjectConfigInput,
   type ProjectScope,
 } from "./project-config-schema.js";
@@ -50,11 +51,17 @@ export interface ProjectConfigSource {
 }
 
 export interface ResolvedProjectConfig {
+  validation?: ProjectConfigInput["validation"];
+  /** @deprecated Use validation. Present only for legacy project files. */
   exploitability?: ProjectConfigInput["exploitability"];
   config: { codexOverrides: JsonObject };
   options: ResolvedScanSettings;
   sources: ConfigurationSources;
   projectConfig?: ProjectConfigProvenance;
+}
+
+export function projectValidation(input: ProjectConfigInput | undefined) {
+  return input?.validation ?? input?.exploitability;
 }
 
 export type ConfigurationSource = "default" | "legacy" | "project" | "cli";
@@ -155,7 +162,10 @@ export async function readProjectConfig(
   let text: string;
   try {
     path = await resolveConfigParent(path);
-    text = await readFile(path, "utf8");
+    const bytes = await readFile(path);
+    if (!isUtf8(bytes))
+      throw new Error("Project configuration must be valid UTF-8.");
+    text = bytes.toString("utf8");
   } catch (error) {
     throw new ConfigurationError(
       `Cannot read project configuration at ${path}: ${errorMessage(error)}`,
@@ -234,6 +244,9 @@ export function projectConfigStarter(
     ...DEEP_SCAN_SETTINGS.filter(([name]) => name !== "maxTimeHours").map(
       ([name, , key]) => `#     ${key}: ${DEFAULT_DEEP_SCAN_SETTINGS[name]}`,
     ),
+    "# validation: # Settings for cs validate.",
+    "#   scope:",
+    "#     instructions: Check callers in production services and workers.",
     "# codex:",
     `#   model: ${DEFAULT_CODEX_CONFIG["model"]}`,
     `#   model_reasoning_effort: ${DEFAULT_CODEX_CONFIG["model_reasoning_effort"]}`,
@@ -254,6 +267,7 @@ function requireProjectConfig(
   if (!validateProjectConfig(value)) {
     const issues = validateProjectConfig
       .errors!.map((issue) => {
+        if (issue.schemaPath === "#/not") return validationConfigConflict;
         const message =
           issue.keyword === "additionalProperties"
             ? `Unknown key ${issue.params["additionalProperty"]}.`
@@ -445,13 +459,15 @@ export function resolveScanSettings(
     ...deep,
   };
   const resolvedSources = configurationSources({ ...sources, ...scopeSources });
+  const validation = structuredClone(projectValidation(file));
   return {
     config: { codexOverrides },
     options: settings,
     sources: resolvedSources,
+    ...(validation === undefined ? {} : { validation }),
     ...(file?.exploitability === undefined
       ? {}
-      : { exploitability: structuredClone(file.exploitability) }),
+      : { exploitability: validation }),
     ...(project?.path === undefined
       ? {}
       : { projectConfig: { path: project.path, sources: resolvedSources } }),

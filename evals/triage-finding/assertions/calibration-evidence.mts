@@ -1,5 +1,5 @@
 import type { AssertionContext } from "../types.ts";
-import { outputText, parseExpected } from "./output.mts";
+import { extractTriageResult, outputText, parseExpected } from "./output.mts";
 
 function citesPath(text: string, path: string) {
   const literal = path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -11,6 +11,12 @@ function citesPath(text: string, path: string) {
     String.raw`(?:^|[\s\x60'"(\[{</\\*:])${literal}${line}?\*{0,2}[.:]?(?:$|${delimiter})`,
     "iu",
   ).test(text);
+}
+
+function stringValues(value: unknown): string[] {
+  if (typeof value === "string") return [value];
+  if (!value || typeof value !== "object") return [];
+  return Object.values(value).flatMap(stringValues);
 }
 
 export default (output: unknown, context: AssertionContext) => {
@@ -27,7 +33,18 @@ export default (output: unknown, context: AssertionContext) => {
   }
 
   const text = outputText(output);
-  const missingTerms = expectedTerms.filter((term) => !citesPath(text, term));
+  // A path may end at a quote or newline escaped inside the JSON result.
+  // Keep checking the prose too, including answers without a JSON block.
+  let result;
+  try {
+    result = extractTriageResult(text);
+  } catch {
+    // The triage I/O assertion handles missing or invalid results.
+  }
+  const citations = [text, ...stringValues(result)].join("\n");
+  const missingTerms = expectedTerms.filter(
+    (term) => !citesPath(citations, term),
+  );
 
   return {
     pass: missingTerms.length === 0,

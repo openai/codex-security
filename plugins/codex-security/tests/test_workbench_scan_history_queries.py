@@ -384,7 +384,13 @@ def test_cached_group_status_follows_coverage_uncertainty_and_confirmed_links(
     payload["uncertain"] = []
     cache_comparison(db, "scan-before", "scan-after", payload)
     assert counts(compare()) == {"new": 1, "unknown": 1}
+    # Exclude paths are literal even when the same text would match as a pattern.
+    coverage["excludePaths"] = ["src/exclude[d].py"]
+    assert counts(compare()) == {"new": 1, "not_observed": 1}
     coverage["excludePaths"] = []
+    coverage["explicitExclusions"] = [{"pattern": "src/exclude[d].py"}]
+    assert counts(compare()) == {"new": 1, "unknown": 1}
+    coverage["explicitExclusions"] = []
     unlinked = compare()
     assert counts(unlinked) == {"new": 1, "not_observed": 1}
 

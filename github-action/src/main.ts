@@ -94,7 +94,8 @@ export async function runAction(actionRoot: string, overrides: Partial<Dependenc
       const preparationStarted = performance.now();
       let timer = heartbeat('CLI preparation', preparationStarted);
       try {
-        runtime = await deps.setupRuntime({actionRoot, tempRoot, repository: target.repository, provider: inputs.provider, model: inputs.model, log: inputs.verbose ? core.info : undefined});
+        runtime = await deps.setupRuntime({actionRoot, tempRoot, repository: target.repository, provider: inputs.provider,
+          model: inputs.model, useRunnerNpmConfig: inputs.useRunnerNpmConfig, log: inputs.verbose ? core.info : undefined});
       }
       finally { clearInterval(timer); }
       core.info(`CLI preparation completed in ${elapsed(preparationStarted)}.`);
@@ -139,7 +140,7 @@ export async function runAction(actionRoot: string, overrides: Partial<Dependenc
           catch { checkoutError = 'The source checkout changed during scanning. Results cannot establish a completed scan of the requested revision.'; }
         }
         const result = await analyzeResults({stdout: execution.stdout, resultsDirectory: runtime.resultsDirectory, scannedSha: target.scannedSha,
-          exitCode: execution.exitCode, executionFailed: interrupted || !!checkoutError, publishable: target.publishable});
+          diffBase: target.diffBase, exitCode: execution.exitCode, executionFailed: interrupted || !!checkoutError, publishable: target.publishable});
         if (result.paths.jsonPath && !result.paths.sarifPath)
           core.warning('SARIF report is unavailable; scan results and other reports are still available.');
         if (checkoutError) result.errors.unshift(checkoutError);
@@ -179,8 +180,13 @@ export async function runAction(actionRoot: string, overrides: Partial<Dependenc
       }
     }
   } catch (error) {
-    const message = plain(error instanceof Error ? error.message : 'Unexpected action failure.');
+    const diagnostic = plain(error instanceof Error ? error.message : 'Unexpected action failure.');
+    const message = plain(diagnostic, 4000);
     finalSummary = `<pre>${message.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/@/g, '&#64;')}</pre>`;
+    if (message !== diagnostic) {
+      safeLogLines(diagnostic).forEach(core.info);
+      finalSummary += '\n\nSee the action logs for the full diagnostic.';
+    }
     core.setOutput('sarif-upload-ready', 'false');
     core.error(message);
   } finally {

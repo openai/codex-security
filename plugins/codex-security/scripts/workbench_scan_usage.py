@@ -13,11 +13,12 @@ import sys
 import tempfile
 import uuid
 from collections import deque
+from collections.abc import Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from snapshot_sqlite import readonly_sqlite_uri
@@ -42,7 +43,8 @@ from workbench.receipt_snapshots import (
     _with_receipt_details,
     _worker_receipt,
 )
-from workbench.storage import archive_source_directory, worker_usage_directory
+from workbench.storage import archive_source_directory, state_dir, worker_usage_directory
+from workbench_target_state import _timestamp_ns
 
 TOKEN_FIELDS = {
     "input_tokens": "inputTokens",
@@ -75,7 +77,17 @@ class RolloutUsage:
     rate_limits: dict[str, dict[str, Any]]
 
 
-def stored_scan_cost_fields(value: str | None) -> dict[str, Any]:
+@dataclass
+class UsageReceipts:
+    """Independent SDK sessions are scan roots. Deep workers also identify attempts."""
+
+    by_thread: dict[str, RolloutUsage] = field(default_factory=dict)
+    session_ids: set[str] = field(default_factory=set)
+    attempts: set[str] = field(default_factory=set)
+    missing: set[str] = field(default_factory=set)
+
+
+def stored_scan_cost_fields(value: str | None, *, for_merge: bool = False) -> dict[str, Any]:
     """Project measured usage without changing the existing legacy cost contract."""
 
     if value is None:
@@ -85,10 +97,18 @@ def stored_scan_cost_fields(value: str | None) -> dict[str, Any]:
         return {}
     if "usage" not in stored:
         return {"cost": stored}
-    return {
-        "usage": stored["usage"],
-        **({"cost": stored["cost"]} if isinstance(stored.get("cost"), dict) else {}),
-    }
+    usage = stored["usage"]
+    scope = usage.get("coverageScope") if isinstance(usage, dict) else None
+    # Older measurements also reported the receipt directory as a missing thread.
+    if isinstance(scope, list) and "worker-receipts" in scope and "thread:worker-receipts" in scope:
+        scope.remove("thread:worker-receipts")
+    fields = {"usage": usage}
+    if isinstance(stored.get("cost"), dict):
+        fields["cost"] = stored["cost"]
+        if for_merge:
+            # Older records lack a price timestamp. Their usage can be newer than the price.
+            fields["costObservedAt"] = stored.get("costObservedAt")
+    return fields
 
 
 def reconcile_completed_scan_cost(
@@ -98,7 +118,7 @@ def reconcile_completed_scan_cost(
 ) -> None:
     """Persist authoritative SDK cost without discarding measured worker usage."""
 
-    stored = stored_scan_cost_fields(scan["cost_json"])
+    stored = stored_scan_cost_fields(scan["cost_json"], for_merge=True)
     completion = stored.get("usage", {}).get("completion")
     native = collect_scan_usage_safely(
         connection,
@@ -131,7 +151,9 @@ def _retain_rate_limit(limits: dict[str, dict[str, Any]], snapshot: dict[str, An
     if not snapshot or not (snapshot.get("primary") or snapshot.get("secondary")):
         return
     key = snapshot["limitId"]
-    if key not in limits or snapshot["observedAt"] >= limits[key]["observedAt"]:
+    if key not in limits or _timestamp_ns(snapshot["observedAt"]) >= _timestamp_ns(
+        limits[key]["observedAt"]
+    ):
         limits[key] = snapshot
 
 
@@ -144,29 +166,33 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     estimates = []
     readings = []
     for observation in observations:
-        if isinstance(observation.get("cost"), dict):
-            estimates.append(observation["cost"])
         usage = observation.get("usage")
+        if isinstance(observation.get("cost"), dict):
+            # Only a fresh receipt derives the price time from its own usage.
+            observed = usage.get("observedAt") if isinstance(usage, dict) else None
+            estimates.append((observation["cost"], observation.get("costObservedAt", observed)))
         if not isinstance(usage, dict):
             continue
         for snapshot in usage.get("accountRateLimits", []):
             _retain_rate_limit(rate_limits, snapshot)
-        readings.append(usage)
+        # Rank the token counts by their own observation time, separately from coverage.
+        readings.append(
+            {**usage, "observedAt": usage["tokensObservedAt"]}
+            if "tokensObservedAt" in usage
+            else usage
+        )
         if usage.get("coverage") not in ("complete", "partial"):
             continue
         latest_coverage = (
             usage if latest_coverage is None else _merge_usage_coverage(latest_coverage, usage)
         )
     usage = _best_usage(readings) if readings else None
-    if usage is not None:
-        merged["usage"] = usage
-    # Prefer the fullest estimate, then the one matching the retained token breakdown.
-    # Read newest first so an equally applicable price correction wins the tie.
-    cost = max(reversed(estimates), key=lambda item: _cost_quality(item, usage), default=None)
-    if cost is not None:
-        merged["cost"] = cost
     if usage is not None and latest_coverage is not None and latest_coverage is not usage:
+        # A later coverage check can measure fewer tokens.
+        token_time = usage.get("observedAt")
         usage = {**usage}
+        if token_time is not None and token_time != latest_coverage.get("observedAt"):
+            usage["tokensObservedAt"] = token_time
         for field in (
             "coverage",
             "coverageScope",
@@ -187,7 +213,30 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
             usage.get(field) != latest_coverage.get(field) for field in TOKEN_FIELDS.values()
         ):
             usage.pop("byRole")
+    if usage is not None:
         merged["usage"] = usage
+    # Match complete usage first. For partial readings keep the fullest estimate.
+    # Compare equally applicable prices by observation time. For legacy
+    # corrections missing a timestamp, prefer the last receipt.
+    cost = None
+    quality = None
+    cost_time = None
+    cost_observed_at = None
+    for estimate, timestamp in reversed(estimates):
+        candidate = _cost_quality(estimate, usage)
+        observed = _timestamp_ns(timestamp)
+        if quality is not None and candidate < quality:
+            continue
+        if candidate == quality and (
+            observed is None or cost_time is None or observed <= cost_time
+        ):
+            continue
+        cost, quality, cost_time = estimate, candidate, observed
+        cost_observed_at = timestamp
+    if cost is not None:
+        merged["cost"] = cost
+        if cost_time is not None:
+            merged["costObservedAt"] = cost_observed_at
     cost_warning = "cost_estimate_covers_earlier_usage"
     if (
         cost is not None
@@ -197,11 +246,7 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
     ):
         warnings = set(usage.get("warnings", []))
         warnings.discard(cost_warning)
-        priced_tokens = cost["inputTokens"] + cost["outputTokens"]
-        # A late cache breakdown can change the price without adding tokens.
-        if usage["totalTokens"] > priced_tokens or (
-            usage["totalTokens"] == priced_tokens and not _cost_matches_usage(cost, usage)
-        ):
+        if not _cost_matches_usage(cost, usage):
             warnings.add(cost_warning)
         if warnings != set(usage.get("warnings", [])):
             updated = {**usage}
@@ -224,6 +269,9 @@ def merge_scan_usage_fields(*observations: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _cost_matches_usage(cost: Mapping[str, Any], usage: Mapping[str, Any]) -> bool:
+    if usage.get("totalTokens") != cost["inputTokens"] + cost["outputTokens"]:
+        return False
+    # A late cache breakdown can change the price without adding tokens.
     fields = ["inputTokens", "outputTokens", "cachedInputTokens"]
     if usage.get("cacheWriteInputTokensReported") is not False:
         fields.append("cacheWriteInputTokens")
@@ -235,19 +283,31 @@ def _cost_matches_usage(cost: Mapping[str, Any], usage: Mapping[str, Any]) -> bo
 def _merge_usage_coverage(previous: dict[str, Any], observed: dict[str, Any]) -> dict[str, Any]:
     if previous == observed:
         return observed
-    previous_at = _timestamp(previous.get("observedAt"))
-    observed_at = _timestamp(observed.get("observedAt"))
+    previous_at = _timestamp_ns(previous.get("observedAt"))
+    observed_at = _timestamp_ns(observed.get("observedAt"))
     if previous_at is not None and observed_at is not None and previous_at > observed_at:
         previous, observed = observed, previous
     previous_scope = previous.get("coverageScope")
     observed_scope = observed.get("coverageScope")
-    covers_previous = (
-        previous_scope is not None
-        and observed_scope is not None
-        and set(previous_scope).issubset(observed_scope)
-    )
-    scope_gap = previous_scope is not None and observed_scope is not None and not covers_previous
-    unresolved_previous = (previous["coverage"] == "partial" and not covers_previous) or scope_gap
+    both_scoped = previous_scope is not None and observed_scope is not None
+    # Without an index, the workbench can only replay SDK receipts. A replay
+    # adds no coverage evidence to a full SDK read of the same session logs.
+    if (
+        previous["coverage"] == "complete"
+        and both_scoped
+        and previous_scope == observed_scope
+        and observed["totalTokens"] <= previous["totalTokens"]
+        and set(observed.get("warnings", ()))
+        == {"codex_state_unavailable", "session_rollout_usage_incomplete"}
+    ):
+        return previous
+    scope_gap = set(previous_scope).difference(observed_scope) if both_scoped else set()
+    # A discovered worker attempt replaces the gap left by a failed directory listing.
+    if "worker-receipts" in scope_gap and any(
+        label.startswith("worker-attempt:") for label in observed_scope
+    ):
+        scope_gap.remove("worker-receipts")
+    unresolved_previous = bool(scope_gap) or (not both_scoped and previous["coverage"] == "partial")
     merged = {**observed}
     if unresolved_previous:
         merged["coverage"] = "partial"
@@ -263,8 +323,8 @@ def _merge_usage_coverage(previous: dict[str, Any], observed: dict[str, Any]) ->
             merged["warnings"] = sorted(warnings)
         if previous.get("completion", {}).get("finalized") is False:
             merged["completion"] = previous["completion"]
-    if previous_scope is not None and observed_scope is not None:
-        merged["coverageScope"] = sorted(set(previous_scope) | set(observed_scope))
+    if both_scoped:
+        merged["coverageScope"] = sorted(scope_gap.union(observed_scope))
     elif previous_scope is not None and observed["coverage"] == "complete":
         merged["coverageScope"] = previous_scope
     elif unresolved_previous:
@@ -274,9 +334,12 @@ def _merge_usage_coverage(previous: dict[str, Any], observed: dict[str, Any]) ->
     return merged
 
 
-def _cost_quality(cost: Mapping[str, Any], usage: Mapping[str, Any] | None) -> tuple[int, bool]:
+def _cost_quality(
+    cost: Mapping[str, Any], usage: Mapping[str, Any] | None
+) -> tuple[bool, int, bool]:
     matches = usage is not None and _cost_matches_usage(cost, usage)
-    return cost["inputTokens"] + cost["outputTokens"], matches
+    complete = usage is not None and usage.get("coverage") == "complete"
+    return complete and matches, cost["inputTokens"] + cost["outputTokens"], matches
 
 
 def _token_quality(usage: Mapping[str, Any]) -> tuple[int, bool]:
@@ -287,24 +350,24 @@ def _best_usage(readings: list[dict[str, Any]]) -> dict[str, Any]:
     quality = max(map(_token_quality, readings))
     tied = [item for item in reversed(readings) if _token_quality(item) == quality]
     # A fresh read of an old rollout can undo a newer token correction.
-    # Compare event times only when all contenders have them. Runtime reports
-    # can carry just the observation time, which also breaks event-time ties.
-    updates = [_timestamp(item.get("tokensUpdatedAt")) for item in tied]
-    if None not in updates:
-        latest = max(updates)
-        tied = [item for item, update in zip(tied, updates, strict=True) if update == latest]
-    return max(tied, key=_usage_quality)
+    # Eliminate stale events before comparing observation times. Runtime
+    # readings without event timestamps still compete by observation time.
+    updates = [_timestamp_ns(item.get("tokensUpdatedAt")) for item in tied]
+    latest = max((update for update in updates if update is not None), default=None)
+    tied = [item for item, update in zip(tied, updates, strict=True) if update in (None, latest)]
+
+    # Persisted receipts can distinguish instants within the same microsecond.
+    def observation_order(reading):
+        observed = _timestamp_ns(reading.get("observedAt"))
+        return observed is not None, observed
+
+    return max(tied, key=observation_order)
 
 
 def _usage_quality(
-    usage: Mapping[str, Any], *, observed_at: datetime | None = None
+    usage: Mapping[str, Any], *, observed_at: datetime | None
 ) -> tuple[int, bool, datetime]:
-    return (
-        *_token_quality(usage),
-        observed_at
-        or _timestamp(usage.get("observedAt"))
-        or datetime.min.replace(tzinfo=timezone.utc),
-    )
+    return (*_token_quality(usage), observed_at or datetime.min.replace(tzinfo=timezone.utc))
 
 
 def collect_scan_usage_safely(
@@ -326,7 +389,7 @@ def collect_scan_usage(
     scan: sqlite3.Row,
     *,
     thread_id: str | None = None,
-    validation_thread_id: str | None = None,
+    additional_thread_ids: Sequence[str] = (),
     completed_at: str | None = None,
     completed_turn_id: str | None = None,
 ) -> dict[str, Any]:
@@ -338,12 +401,11 @@ def collect_scan_usage(
     """
 
     owners, workers = _scan_threads(connection, scan)
-    parents = _thread_ids(thread_id, *owners)
+    # Require every observed independent session, even if its cwd has not
+    # appeared in the native index yet.
+    parents = _thread_ids(thread_id, *owners, *additional_thread_ids)
     roots = _thread_ids(*parents, *workers)
     parent_ids = set(parents)
-    if validation_thread_id:
-        roots.append(validation_thread_id)
-        parent_ids.add(validation_thread_id)
     warnings: set[str] = set()
     worker_directories = _scan_worker_directories(connection, scan, warnings)
     started_at = _timestamp(scan["started_at"])
@@ -352,14 +414,14 @@ def collect_scan_usage(
     if started_at is None:
         return _unavailable_usage("scan_window_unavailable")
 
-    receipts, missing_receipts, receipt_scope = _worker_usage_receipts(
-        scan, started_at, stopped_at, warnings
-    )
+    receipts = _usage_receipts(scan, started_at, stopped_at, warnings)
+    roots = _thread_ids(*roots, *sorted(receipts.session_ids))
+    parent_ids.update(receipts.session_ids)
     state_database = _codex_state_database()
     sessions: list[RolloutSession] = []
     missing_thread_ids: set[str] = set()
     if state_database is None:
-        if not receipts:
+        if not receipts.by_thread:
             return _unavailable_usage("codex_state_unavailable", warnings=warnings)
         warnings.add("codex_state_unavailable")
         missing_thread_ids.update(roots)
@@ -375,12 +437,12 @@ def collect_scan_usage(
                 completed_at=stopped_at,
             )
         except (OSError, sqlite3.Error, ValueError):
-            if not receipts:
+            if not receipts.by_thread:
                 return _unavailable_usage("codex_state_unavailable", warnings=warnings)
             warnings.add("codex_state_unavailable")
             missing_thread_ids.update(roots)
 
-    if not sessions and not receipts:
+    if not sessions and not receipts.by_thread:
         return _unavailable_usage("scan_thread_unavailable", warnings=warnings)
 
     rate_limits: dict[str, dict[str, Any]] = {}
@@ -446,14 +508,20 @@ def collect_scan_usage(
             )
 
     runtime_receipts_used = False
-    for receipt_thread_id, receipt in receipts.items():
+    for receipt_thread_id, receipt in receipts.by_thread.items():
         native = measured_threads.get(receipt_thread_id)
         extends_native = native is None or receipt.tokens["totalTokens"] > native["totalTokens"]
         if native is None or _token_quality(receipt.tokens) > _token_quality(native):
             measured_threads[receipt_thread_id] = receipt.tokens
             accepted_thread_ids.add(receipt_thread_id)
             runtime_receipts_used = True
-            if extends_native:
+            # A direct session's completion can be ahead of its indexed rollout.
+            # Still require native evidence of that session and its descendants.
+            if receipt_thread_id in receipts.session_ids:
+                if native is None:
+                    missing_thread_ids.add(receipt_thread_id)
+                    warnings.add("session_rollout_usage_incomplete")
+            elif extends_native:
                 complete_native_thread_ids.discard(receipt_thread_id)
                 # Numeric SDK subtotals cannot establish that descendants and
                 # compaction requests are present when their rollouts are absent.
@@ -463,9 +531,8 @@ def collect_scan_usage(
                 tokens_updated_at = max(
                     tokens_updated_at or receipt.tokens_updated_at, receipt.tokens_updated_at
                 )
-    unresolved_receipts = missing_receipts - complete_native_thread_ids
-    if unresolved_receipts:
-        missing_thread_ids.update(unresolved_receipts)
+    missing = receipts.missing - _thread_scope(complete_native_thread_ids)
+    if missing:
         warnings.add("worker_usage_unavailable")
     if not accepted_thread_ids:
         return _unavailable_usage("scan_thread_unavailable", warnings=warnings)
@@ -493,19 +560,13 @@ def collect_scan_usage(
 
     if (completed_turn_id is not None or runtime_receipts_used) and tokens_updated_at is not None:
         stopped_at = max(stopped_at, tokens_updated_at)
+    missing.update(_thread_scope(missing_thread_ids))
     result: dict[str, Any] = {
-        "coverage": "partial" if missing_thread_ids or warnings else "complete",
+        "coverage": "partial" if missing or warnings else "complete",
         "source": "codex_runtime" if runtime_receipts_used else "codex_rollout",
         **_empty_token_usage(),
         "threadCount": len(measured_threads),
-        "coverageScope": sorted(
-            receipt_scope
-            | {f"thread:{identity}" for identity in measured_threads}
-            | {
-                identity if identity.startswith("worker-attempt:") else f"thread:{identity}"
-                for identity in missing_thread_ids
-            }
-        ),
+        "coverageScope": sorted(receipts.attempts | missing | _thread_scope(measured_threads)),
         "byRole": by_role,
         "window": {"startedAt": started_at.isoformat(), "endedAt": stopped_at.isoformat()},
         "observedAt": observed_at.isoformat(),
@@ -515,35 +576,45 @@ def collect_scan_usage(
         _add_token_usage(result, role)
     if tokens_updated_at is not None:
         result["tokensUpdatedAt"] = tokens_updated_at.isoformat()
-    if missing_thread_ids:
-        result["missingThreadCount"] = len(missing_thread_ids)
+    if missing:
+        result["missingThreadCount"] = len(missing)
     if warnings:
         result["warnings"] = sorted(warnings)
     return result
 
 
-def _worker_usage_receipts(
+def _thread_scope(threads: Iterable[str]) -> set[str]:
+    return {f"thread:{identity}" for identity in threads}
+
+
+def _usage_receipts(
     scan: Mapping[str, Any],
     started_at: datetime,
     completed_at: datetime,
     warnings: set[str],
-) -> tuple[dict[str, RolloutUsage], set[str], set[str]]:
-    if scan["mode"] != "deep":
-        return {}, set(), set()
+    *,
+    sessions_only: bool = False,
+) -> UsageReceipts:
+    receipts = UsageReceipts()
     directory = worker_usage_directory(scan["id"])
+    pattern = "session-*.json" if sessions_only or scan["mode"] != "deep" else "*.json"
     try:
-        if directory.resolve(strict=True) != directory:
+        if directory.resolve() != directory:
             raise ValueError("Worker usage directory is not a canonical protected directory.")
+        paths = sorted(path for path in directory.iterdir() if path.match(pattern))
     except FileNotFoundError:
-        return {}, set(), set()
+        return receipts
     except (OSError, RuntimeError, ValueError):
-        warnings.add("worker_usage_receipt_unavailable")
-        return {}, {"worker-receipts"}, {"worker-receipts"}
-    receipts: dict[str, RolloutUsage] = {}
-    missing: set[str] = set()
-    attempts: set[str] = set()
-    scope: set[str] = set()
-    for path in sorted(directory.glob("*.json")):
+        if scan["mode"] == "deep":
+            warnings.add("worker_usage_receipt_unavailable")
+            receipts.missing.add("worker-receipts")
+        else:
+            warnings.add("session_usage_receipt_unavailable")
+        return receipts
+    for path in paths:
+        session = path.stem.startswith("session-")
+        kinds = ("scan", "validation", "review") if session else ("discovery", "dedup", "compare")
+        attempt = f"worker-attempt:{path.stem}"
         try:
             if _rollout_path(str(path)) is None:
                 raise ValueError("Worker usage receipt path is unavailable.")
@@ -554,43 +625,48 @@ def _worker_usage_receipts(
                 or receipt.get("source") != "codex_sdk"
                 or receipt.get("usageScope") != "thread_cumulative"
                 or receipt.get("scanId") != scan["id"]
-                or receipt.get("kind") not in ("discovery", "dedup", "compare")
+                or receipt.get("kind") not in kinds
                 or receipt.get("attemptId") != path.stem
             ):
                 raise ValueError("Worker usage receipt identity is invalid.")
-            attempt_id = receipt["attemptId"]
             begin = _timestamp(receipt.get("startedAt"))
             observed = _timestamp(receipt.get("observedAt"))
             if begin is None or observed is None:
                 raise ValueError("Worker usage receipt timestamps are invalid.")
-            if begin < started_at or begin > completed_at or attempt_id in attempts:
+            if begin < started_at or begin > completed_at:
                 continue
-            attempts.add(attempt_id)
-            scope.add(f"worker-attempt:{attempt_id}")
+            if not session:
+                receipts.attempts.add(attempt)
             thread_id = receipt.get("threadId")
             if not isinstance(thread_id, str) or not thread_id:
-                missing.add(f"worker-attempt:{attempt_id}")
+                if session:
+                    raise ValueError("Session receipt has no thread ID.")
+                receipts.missing.add(attempt)
                 continue
-            scope.add(f"thread:{thread_id}")
+            if session:
+                receipts.session_ids.add(thread_id)
             tokens = _usage_counts(receipt.get("usage"))
             if tokens is None:
-                missing.add(thread_id)
+                if not session:
+                    receipts.missing.add(f"thread:{thread_id}")
                 continue
-            previous = receipts.get(thread_id)
+            previous = receipts.by_thread.get(thread_id)
             if previous is None or _usage_quality(tokens, observed_at=observed) > _usage_quality(
                 previous.tokens, observed_at=previous.tokens_updated_at
             ):
-                receipts[thread_id] = RolloutUsage(tokens, set(), observed, {})
-        except (OSError, UnicodeError, ValueError) as exc:
-            warnings.add("worker_usage_receipt_unavailable")
-            missing.add(f"worker-attempt:{path.stem}")
-            scope.add(f"worker-attempt:{path.stem}")
+                receipts.by_thread[thread_id] = RolloutUsage(tokens, set(), observed, {})
+        except (OSError, ValueError, RecursionError) as exc:
+            if session:
+                warnings.add("session_usage_receipt_unavailable")
+            else:
+                warnings.add("worker_usage_receipt_unavailable")
+                receipts.missing.add(attempt)
             try:
-                print(f"Could not read worker token usage: {exc}", file=sys.stderr)
+                print(f"Could not read token usage: {exc}", file=sys.stderr)
             except OSError:
                 # The receipt warning and missing-attempt scope are already retained.
                 pass
-    return receipts, missing, scope
+    return receipts
 
 
 def _thread_ids(*ids: str | None) -> list[str]:
@@ -626,6 +702,13 @@ def _scan_threads(
 
 def scan_thread_fields(connection: sqlite3.Connection, scan: sqlite3.Row) -> dict[str, list[str]]:
     owners, workers = _scan_threads(connection, scan)
+    started_at = _timestamp(scan["started_at"])
+    if started_at:
+        end = _timestamp(scan["log_completed_at"] or scan["completed_at"]) or datetime.now(
+            timezone.utc
+        )
+        sessions = _usage_receipts(scan, started_at, end, set(), sessions_only=True)
+        workers.extend(sorted(sessions.session_ids))
     # CLI recipes identify dedicated executions; Desktop continuations can be shared.
     execution = scan["continuation_thread_id"] if scan["recipe_json"] is not None else None
     return {
@@ -638,7 +721,17 @@ def _scan_worker_directories(
     connection: sqlite3.Connection, scan: sqlite3.Row, warnings: set[str]
 ) -> dict[str, bool]:
     if scan["mode"] != "deep":
-        return {}
+        saved = scan["recipe_json"] if "recipe_json" in scan.keys() else None
+        if not saved or '"leadSources"' not in saved:
+            return {}
+        recipe = json.loads(saved)
+        if not recipe.get("leadSources"):
+            return {}
+        # Independent turns have no spawn edge. Their cwd also identifies earlier attempts.
+        directories = {str(state_dir() / f"lead-review-{scan['id']}"): False}
+        if recipe.get("validationMode") == "custom":
+            directories[str(Path(scan["scan_dir"]) / "artifacts")] = False
+        return directories
     if connection.execute(
         "SELECT 1 FROM deep_scan_runs WHERE scan_id = ? AND worker_usage_gap = 1", (scan["id"],)
     ).fetchone():
@@ -1005,6 +1098,7 @@ def _read_rollout_usage(
     prefix_missing_cache: set[str] = set()
     ambiguous_legacy_cache = False
     boundary_reached = False
+    first_replay_counter = True
     legacy_usage = _empty_token_usage()
     completed_legacy_usage = _empty_token_usage()
     response_usage: dict[str, int] | None = None
@@ -1365,9 +1459,18 @@ def _read_rollout_usage(
                         warnings.add("thread_outside_scan_window")
                         return result
                     boundary_reached = True
+                elif event.get("type") == "session_meta":
+                    first_replay_counter = True
                 elif event.get("type") == "event_msg" and payload.get("type") == "token_count":
                     inherited_usage = _token_snapshot(payload)
                     if inherited_usage is not None:
+                        # Copied snapshots may arrive out of order. A different
+                        # replay can start from a smaller parent total.
+                        if first_replay_counter:
+                            previous = _empty_token_usage()
+                            first_replay_counter = False
+                        elif inherited_usage["totalTokens"] < previous["totalTokens"]:
+                            continue
                         missing_cache = _missing_cache_fields(payload)
                         baseline = _retain_cache_baseline(previous, inherited_usage, missing_cache)
                         if baseline is None:
@@ -2435,7 +2538,7 @@ def _usage_counts(usage: object) -> dict[str, int] | None:
     ):
         result["cacheWriteInputTokens"] = legacy_writes
     result["totalTokens"] = result["inputTokens"] + result["outputTokens"]
-    if (
+    if result["inputTokens"] != result["cachedInputTokens"] and (
         usage.get("cache_write_input_tokens_reported") is False
         or usage.get("cache_write_input_tokens") is None
         and usage.get("cache_write_tokens") is None

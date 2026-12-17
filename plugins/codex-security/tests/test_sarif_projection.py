@@ -68,6 +68,34 @@ class SarifProjectionTest(TestCase):
             )
 
     @pytest.mark.cross_platform
+    def test_sarif_uses_the_same_evidence_coordinates_as_markdown(self) -> None:
+        span = {"path": "proof.py", "startLine": 17, "endLine": 19}
+        line = {"path": "proof.py", "startLine": 24}
+        self.finding["rootCause"] = {
+            "summary": "Read before checking the input.",
+            "codeEvidence": [
+                {"path": "proof.py", "location": span, "code": "read()"},
+                {"path": "other.py", "startLine": 39, "location": line, "code": "check()"},
+                {"path": "proof.py", "startLine": 32, "location": {}, "code": "close()"},
+            ],
+        }
+        coverage = json.loads((EXAMPLE_DIR / "coverage.json").read_text())
+        markdown = FINALIZER.report_projection.build_report_markdown(
+            self.manifest, self.findings, coverage
+        )
+        self.assertIn("proof.py:17-19", markdown)
+        self.assertIn("proof.py:24", markdown)
+        self.assertIn("proof.py:32", markdown)
+
+        run = FINALIZER.build_sarif(self.manifest, self.findings)["runs"][0]
+        locations = run["results"][0]["locations"][1:]
+        expected = [(17, 19), (24, 24), (32, 32)]
+        for location, (start, end) in zip(locations, expected, strict=True):
+            physical = location["physicalLocation"]
+            self.assertEqual(physical["artifactLocation"]["uri"], "proof.py")
+            self.assertEqual(physical["region"], {"startLine": start, "endLine": end})
+
+    @pytest.mark.cross_platform
     def test_sarif_merges_shared_rule_metadata_without_mixing_results(self) -> None:
         first = copy.deepcopy(self.finding)
         first["severity"] = {"level": "low"}
@@ -215,6 +243,10 @@ def test_sarif_execution_status_and_warnings(sealed_scan, status, warnings, succ
     path = sealed_scan / "scan-manifest.json"
     manifest = json.loads(path.read_bytes())
     manifest["scan"].update(status=status, warnings=warnings)
+    limitation = "Discovery stopped before src/upload/."
+    limits = [] if status == "canceled" else [limitation]
+    manifest["scan"]["scope"]["limitations"] = warnings + limits
+    expected = warnings if status == "completed" else warnings + limits
     path.write_text(json.dumps(manifest))
     before = {file: file.read_bytes() for file in sealed_scan.iterdir()}
 
@@ -226,7 +258,7 @@ def test_sarif_execution_status_and_warnings(sealed_scan, status, warnings, succ
         (invocation,) = run["invocations"]
         assert invocation["executionSuccessful"] is success
         assert invocation["toolExecutionNotifications"] == [
-            {"level": "warning", "message": {"text": warning}} for warning in warnings
+            {"level": "warning", "message": {"text": warning}} for warning in expected
         ]
     FINALIZER.write_sarif_projection(sealed_scan)
     assert (sealed_scan / "exports/results.sarif").read_bytes() == contents

@@ -487,7 +487,8 @@ def test_archived_deep_scan_keeps_its_discovery_and_checkpoint_paths(
     assert checkpoint.relative_to(archived).as_posix() in saved["scan"]["preservedSources"]
 
 
-def test_heartbeat_protects_only_its_generation_from_competing_coordinators(tmp_path):
+@pytest.mark.parametrize("invalid", ["linked", "wrong-generation"])
+def test_heartbeat_protects_only_its_generation_from_competing_coordinators(tmp_path, invalid):
     deep = start_target_scan(tmp_path)
     claimed = deep.claim()["deepScan"]
     assert (claimed["phase"], claimed["coordinatorGeneration"]) == ("setup", 2)
@@ -501,7 +502,11 @@ def test_heartbeat_protects_only_its_generation_from_competing_coordinators(tmp_
     now = datetime.now(timezone.utc).isoformat()
     heartbeat.write_text(json.dumps({"coordinatorGeneration": 2, "updatedAt": now}))
     assert deep.claim()["coordinatorDisposition"] == "observing"
-    heartbeat.write_text(json.dumps({"coordinatorGeneration": 3, "updatedAt": now}))
+    if invalid == "linked":
+        saved = heartbeat.rename(tmp_path / "saved-heartbeat.json")
+        heartbeat.symlink_to(saved)
+    else:
+        heartbeat.write_text(json.dumps({"coordinatorGeneration": 3, "updatedAt": now}))
     with ThreadPoolExecutor(max_workers=2) as executor:
         results = list(executor.map(lambda _: deep.claim(), range(2)))
     assert sorted(r["coordinatorDisposition"] for r in results) == ["adopted", "observing"]
@@ -621,6 +626,22 @@ def test_paused_discovery_resumes_after_restart_with_original_handoff_claim(tmp_
     assert parent["failureMessage"] is None
 
 
+def seed_interrupted_publication(tmp_path):
+    deep = start_target_scan(tmp_path)
+    deep.claim()
+    source = deep.dispatch_discovery_worker("accepted", coordinator_generation=2)
+    reducer = new_worker(deep.directory, "crashed-reducer")
+    deep.seed_legacy_reducer(reducer, [source.id])
+    deep.upsert_worker(reducer, kind="dedup", coordinator_generation=2)
+    ledger = deep.directory / "artifacts/02_discovery/candidate_ledger.jsonl"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    snapshot = reducer.artifacts / "canonical" / ledger.name
+    snapshot.parent.mkdir()
+    snapshot.write_bytes(b"draft")
+    backup_path = ledger.with_name(f".{ledger.name}.old.backup")
+    return deep, source, reducer, ledger, snapshot, backup_path
+
+
 @pytest.mark.parametrize(
     "installed, backup, committed, expected",
     [
@@ -644,18 +665,7 @@ def test_paused_discovery_resumes_after_restart_with_original_handoff_claim(tmp_
 def test_adoption_recovers_the_ledger_selected_before_a_reducer_crash(
     tmp_path, installed, backup, committed, expected
 ):
-    deep = start_target_scan(tmp_path)
-    deep.claim()
-    source = deep.dispatch_discovery_worker("accepted", coordinator_generation=2)
-    reducer = new_worker(deep.directory, "crashed-reducer")
-    deep.seed_legacy_reducer(reducer, [source.id])
-    deep.upsert_worker(reducer, kind="dedup", coordinator_generation=2)
-    ledger = deep.directory / "artifacts/02_discovery/candidate_ledger.jsonl"
-    ledger.parent.mkdir(parents=True, exist_ok=True)
-    snapshot = reducer.artifacts / "canonical" / ledger.name
-    snapshot.parent.mkdir()
-    snapshot.write_bytes(b"draft")
-    backup_path = ledger.with_name(f".{ledger.name}.old.backup")
+    deep, source, reducer, ledger, snapshot, backup_path = seed_interrupted_publication(tmp_path)
     if backup is not None:
         backup_path.write_bytes(backup)
     if installed == "hardlink":
@@ -675,6 +685,27 @@ def test_adoption_recovers_the_ledger_selected_before_a_reducer_crash(
     else:
         assert ledger.read_bytes() == expected
     assert not backup_path.exists()
+
+
+def test_adoption_preserves_the_interrupted_publication_until_its_files_are_restored(tmp_path):
+    deep, _, _, ledger, snapshot, backup = seed_interrupted_publication(tmp_path)
+    ledger.write_bytes(b"draft")
+    backup.write_bytes(b"previous")
+    deep.expire()
+
+    for entry in (ledger.parent, ledger, backup, snapshot.parent, snapshot):
+        saved = entry.rename(tmp_path / "saved")
+        entry.symlink_to(saved, target_is_directory=saved.is_dir())
+        assert "inside the scan directory" in deep.claim(check=False)["stderr"], entry
+        saved = saved.rename(tmp_path / "moved")
+        assert "inside the scan directory" in deep.claim(check=False)["stderr"], entry
+        entry.unlink()
+        saved.rename(entry)
+        assert ledger.read_bytes() == snapshot.read_bytes() == b"draft"
+        assert backup.read_bytes() == b"previous"
+
+    assert deep.claim()["coordinatorDisposition"] == "adopted"
+    assert ledger.read_bytes() == b"previous"
 
 
 @pytest.mark.parametrize(
@@ -890,19 +921,67 @@ def test_default_deep_config_with_limited_parallelism(tmp_path):
     }
 
 
+@pytest.mark.cross_platform
+@pytest.mark.parametrize("delivered", [False, True])
+def test_unsafe_saved_count_fails_before_registration(tmp_path: Path, delivered: bool) -> None:
+    state, target = empty_target_paths(tmp_path)
+    workspace = save_app_workspace(state, target, "owner")
+    args = (state, workspace, "--scan-root", str(tmp_path / "scans"))
+    if delivered:
+        scan = start_delivered_scan(*args)
+        start = partial(resume_deep_scan, state, scan["scanId"], "owner")
+    else:
+        start = partial(start_scan_command, *args)
+    with workbench_transaction(state) as db:
+        db.execute(
+            "UPDATE workspaces SET deep_scan_config_json = "
+            "json_set(deep_scan_config_json, '$.settings.maxDiscoveryRuns', ?)",
+            (2**53,),
+        )
+    reject(f"deep_scan.max_discovery_runs must be no greater than {2**53 - 1}", start)
+    with workbench_transaction(state) as db:
+        assert db.execute("SELECT count(*) FROM scans").fetchone()[0] == int(delivered)
+        assert not db.execute("SELECT 1 FROM deep_scan_runs").fetchone()
+
+
+@pytest.mark.cross_platform
+def test_v53_workspace_remains_editable_after_unsafe_count(tmp_path: Path) -> None:
+    state, target = empty_target_paths(tmp_path)
+    workspace = save_app_workspace(state, target, "owner")
+    restore_v53_schema(state)
+    write_deep_config(tmp_path, f"[deep_scan]\nmax_discovery_runs = {2**53}\n")
+    env = deep_environment(tmp_path)
+    launch = (state, workspace, "--scan-root", str(tmp_path / "scans"))
+    reject("deep_scan.max_discovery_runs", start_scan_command, *launch, environment=env)
+    with workbench_transaction(state) as db:
+        assert not db.execute("SELECT 1 FROM scans").fetchone()
+    project = {"path": str(target / "security.yaml"), "settings": {"maxDiscoveryRuns": 5}}
+    selection = ("--deep-scan-project-json", json.dumps(project))
+    save_workspace(state, workspace, str(target), ".", "deep", *selection, environment=env)
+    scan = start_delivered_scan(*launch, environment=env)
+    retry = resume_deep_scan(state, scan["scanId"], "owner", environment=env)
+    assert retry["deepScan"]["config"]["maxDiscoveryRuns"] == 5
+
+
+@pytest.mark.cross_platform
 def test_explicit_config_allows_retry_after_invalid_home_config(tmp_path, monkeypatch):
     begin = target_request(tmp_path)
-    write_deep_config(tmp_path / "codex-home", "[deep_scan]\nsubagents = -1\n")
+    home = write_deep_config(tmp_path / "codex-home", "[deep_scan]\nsubagents = -1\n")
     reject("deep_scan.subagents must be a non-negative integer", begin)
+    home.write_text("[deep_scan]\nmax_discovery_runs = 1e30\n")
+    reject(f"deep_scan.max_discovery_runs must be no greater than {2**53 - 1}", begin)
     with workbench_transaction(tmp_path / "state") as db:
         assert not db.execute("SELECT 1 FROM scans").fetchone()
 
     config = tmp_path / "explicit.toml"
-    config.write_text("[deep_scan]\nworkers = 7\nstop_after_consecutive_errors = 2\n")
+    config.write_text(
+        f"[deep_scan]\nworkers = 7\nstop_after_consecutive_errors = 2\nmax_discovery_runs = {2**53 - 1}.0\n"
+    )
     monkeypatch.setenv("CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH", str(config))
     retry = begin("--available-parallelism", "1")
     assert retry["startDisposition"] == "created"
     assert retry["deepScan"]["config"]["workers"] == 7
+    assert retry["deepScan"]["config"]["maxDiscoveryRuns"] == 2**53 - 1
     assert retry["deepScan"]["config"]["stopAfterConsecutiveErrors"] == 2
     assert retry["deepScan"]["consecutiveErrors"] == 0
 
@@ -1347,6 +1426,9 @@ def test_idle_preflight_stops_requiring_consent_and_can_still_be_rejoined(tmp_pa
     assert_warns_about_first()
 
     heartbeat.unlink()
+    if hasattr(os, "mkfifo"):
+        # A damaged heartbeat must not block another scan waiting for a writer.
+        os.mkfifo(heartbeat)
     result = launch()
     assert not result.get("confirmationRequired")
     assert result["startDisposition"] == "created"

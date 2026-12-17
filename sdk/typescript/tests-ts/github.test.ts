@@ -17,6 +17,7 @@ import {
 import {
   githubClient,
   importedAlert,
+  secondaryRateLimit,
 } from "./support/github-import-fixtures.js";
 import { nodeCommand } from "./support/shell.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
@@ -109,6 +110,29 @@ test.each([
   expect(requests[0]!.searchParams.has("ref")).toBe(false);
 });
 
+test("an exact alert must match the returned detail", async () => {
+  await expect(
+    collect(() => Response.json(alert(9)), { alertNumbers: [7] }),
+  ).rejects.toThrow("alert number");
+});
+
+test("a selected ref requires a matching listed instance and accepts short branch names", async () => {
+  const list = (ref: string, instance?: { ref: string }) =>
+    collect(
+      (url) =>
+        url.pathname === path
+          ? Response.json([{ number: 7, most_recent_instance: instance }])
+          : Response.json(alert(7)),
+      { ref, alertNumbers: [7] },
+    );
+  await expect(list(review, { ref: "refs/heads/main" })).rejects.toThrow(
+    "requested reference",
+  );
+  await expect(list(review)).rejects.toThrow("requested reference");
+  const rows = await list("review", { ref: review });
+  expect(rows[0]!.alert.most_recent_instance?.ref).toBe(review);
+});
+
 test("a selected number missing on the requested ref cannot fall back to the default branch", async () => {
   await expect(
     collect(() => Response.json([]), { alertNumbers: [7], ref: "missing" }),
@@ -116,20 +140,29 @@ test("a selected number missing on the requested ref cannot fall back to the def
 });
 
 test.each([
-  [401, "authentication failed"],
-  [403, "denied code scanning access"],
-  [404, "not found or is not accessible"],
-  [429, "rate limited"],
+  [401, "authentication failed", {}],
+  [403, "denied code scanning access", {}],
+  [403, "denied code scanning access", { "retry-after": "nonsense" }],
+  [403, "rate limited", { "retry-after": "0" }],
+  [403, "rate limited", { "x-ratelimit-remaining": "0" }],
+  [404, "not found or is not accessible", {}],
+  [429, "rate limited", {}],
 ] as const)(
-  "replaces HTTP %i response details with guidance",
-  async (status, message) => {
+  "replaces HTTP %i response details with %s",
+  async (status, message, headers) => {
     const request = collect(() =>
-      Response.json({ message: "SYNTHETIC_GITHUB_TOKEN" }, { status }),
+      Response.json({ message: "SYNTHETIC_GITHUB_TOKEN" }, { status, headers }),
     );
     await expect(request).rejects.toThrow(message);
     await expect(request).rejects.not.toThrow("SYNTHETIC_GITHUB_TOKEN");
   },
 );
+
+test("recognizes secondary rate limits with primary requests remaining", async () => {
+  await expect(
+    collect(() => secondaryRateLimit({ "x-ratelimit-remaining": "42" })),
+  ).rejects.toThrow("rate limited");
+});
 
 test("preserves unclassified HTTP and transport error messages", async () => {
   const message = "Connection failed: token=SYNTHETIC_DIAGNOSTIC_VALUE";
@@ -263,7 +296,9 @@ test("CLI exports the requested numbers on the selected ref for later file valid
           return Response.json(
             [7, 8, 12].map((number) => ({
               number,
-              most_recent_instance: { ref: review },
+              most_recent_instance: {
+                ref: number === 8 ? "refs/heads/main" : review,
+              },
             })),
           );
         }
@@ -361,4 +396,25 @@ test("returns cancellation and removes signal handlers", async () => {
   expect(stderr.text()).toContain("canceled");
   expect(signals.listeners.get("SIGINT")?.size).toBe(0);
   expect(signals.listeners.get("SIGTERM")?.size).toBe(0);
+});
+
+test("rejects malformed successful alert lists before requesting details", async () => {
+  for (const body of [
+    "bad data",
+    [null],
+    [{}],
+    [{ number: "2" }],
+    [{ number: 0 }],
+  ]) {
+    let calls = 0;
+    await expect(
+      collect(() => {
+        calls++;
+        return typeof body === "string"
+          ? new Response(body)
+          : Response.json(body);
+      }),
+    ).rejects.toThrow("invalid code scanning alert");
+    expect(calls).toBe(1);
+  }
 });

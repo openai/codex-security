@@ -17,6 +17,7 @@ import type { FindingsDocument } from "../../sdk/typescript/src/models.js";
 import { runComparison, type Variant } from "./experiment.mts";
 import { prepareStandardEval, type Fixture } from "./fixtures.mts";
 import { createStandardRunner } from "./production.mts";
+import { summarizeRuns } from "./summary.mts";
 
 const { CodexSecurity } =
   sdk as unknown as typeof import("../../sdk/typescript/src/api.js");
@@ -352,10 +353,14 @@ async function runPair(t: TestContext, attempts: Record<Variant, Attempt>) {
       const terminal = await readCheckpoint(scanDir);
       assert.equal(terminal.complete === false, incomplete);
       assert.deepEqual(terminal.reviewState.deferred, input.deferred);
-      if (incomplete) return;
+      if (incomplete) {
+        assert.equal(record.report, undefined);
+        assert.equal(result, undefined);
+        return;
+      }
       const reportPath = join(scanDir, "report.md");
       await assertReport(reportPath, input);
-      if (record.status === "failed") return;
+      assert.ok(record.report);
 
       const archived: FindingsDocument = await readJson(
         scanDir,
@@ -419,4 +424,9 @@ test("keeps aggregate usage and the archive after failed completion or cleanup",
   assert.match(baseline.error, /synthetic cleanup failure/);
   assert.equal(treatment.status, "failed");
   assert.equal(treatment.error, "synthetic cleanup failure");
+  const { arms, paired } = summarizeRuns([baseline, treatment]);
+  assert.equal(paired.completedPairs, 0);
+  assert.equal(arms.baseline.delivery.foundCount, 0);
+  assert.equal(arms["time-aware"].meanRecall, null);
+  assert.equal(arms["time-aware"].delivery.recall, 1);
 });

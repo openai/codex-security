@@ -1,8 +1,10 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs/promises";
 import { readCrowdStrikeFindings } from "../src/crowdstrike-findings.js";
 import { prepareNormalizedLocalImport } from "../src/external-findings-local.js";
 import {
   createAndReplayFinding,
+  expectLookupCancellation,
   localReportFixture,
   updateStoredFinding,
 } from "./external-findings-local-helpers.js";
@@ -305,6 +307,27 @@ test("a plain directory imports without Git or a repository URL", async () => {
   );
 });
 
+test.each(["stat", "readFile"] as const)(
+  "cancels checkout verification during %s without checking the next file",
+  async (method) => {
+    await using fixture = await checkout();
+    const findings = await read(report);
+    const controller = new AbortController();
+    const path = join(fixture.repository, detection.file);
+    const nextPath = join(fixture.repository, secret.detections[0]!.file);
+    using next = spyOn(fs, method === "stat" ? "readFile" : "stat");
+    await expectLookupCancellation(method, path, controller, () =>
+      prepareNormalizedLocalImport(
+        findings,
+        { ...source, repository: fixture.repository },
+        { environment: fixture.environment, signal: controller.signal },
+      ),
+    );
+    const unexpected = method === "stat" ? path : nextPath;
+    expect(next.mock.calls.map(([file]) => file)).not.toContain(unexpected);
+  },
+);
+
 test("native and normalized imports require the scanned file contents, including symlink targets", async () => {
   await using fixture = await checkout();
   await fixture.writeJson(single);
@@ -314,7 +337,7 @@ test("native and normalized imports require the scanned file contents, including
   await expect(fixture.prepare()).rejects.toThrow(
     /"infra\/net\/main\.tf" is not in .*run the FCS CLI from its root/u,
   );
-  const target = join(fixture.root, "shared.tf");
+  const target = join(fixture.repository, "shared.tf");
   await writeFile(target, "");
   await symlink(target, file);
   await fixture.prepare();
@@ -322,6 +345,26 @@ test("native and normalized imports require the scanned file contents, including
   await expect(fixture.prepareNormalized(preview)).rejects.toThrow(
     /"infra\/net\/main\.tf" changed after the FCS scan/u,
   );
+  await rm(file);
+  const external = join(fixture.root, "external.tf");
+  await writeFile(external, "");
+  await symlink(external, file);
+  await expect(fixture.prepare()).rejects.toThrow(/outside the checkout/u);
+  await expect(fixture.prepareNormalized(preview)).rejects.toThrow(
+    /outside the checkout/u,
+  );
+});
+
+test("CrowdStrike checks directory links on the way to a scanned file", async () => {
+  await using fixture = await checkout();
+  const shared = join(fixture.root, "shared");
+  await mkdir(shared);
+  await writeFile(join(shared, "main.tf"), "");
+  await symlink(shared, join(fixture.repository, "linked"), "junction");
+  await fixture.writeJson(
+    withDetections({ ...detection, file: "linked/main.tf" }),
+  );
+  await expect(fixture.prepare()).rejects.toThrow(/outside the checkout/u);
 });
 
 test("binds native report and finding claims to the checkout, even with no detections", async () => {
@@ -373,4 +416,19 @@ test("replayed findings keep the location of their native detection", async () =
       /locations must match the native detection/u,
     );
   }
+});
+
+test("CrowdStrike keeps distinct Git paths on an unknown host", async () => {
+  await using fixture = await checkout();
+  const url = "https://git.example.test/team/repo";
+  fixture.git("remote", "set-url", "origin", url);
+  await fixture.writeJson({ ...report, path: "git::" + url + ".git" });
+  await expect(fixture.prepare({ sourceRepositoryUrl: url })).rejects.toThrow(
+    /different repository/u,
+  );
+  await fixture.writeJson({ ...report, path: "git::" + url });
+  expect(
+    (await fixture.prepare({ sourceRepositoryUrl: url }))
+      .matchesRepositoryRemote,
+  ).toBe(true);
 });

@@ -14,6 +14,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import partial
+from itertools import permutations
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -144,8 +145,12 @@ class ScanFixture:
     def receipts(self):
         return self.state_dir / "codex-home" / "worker-usage" / self.scan_id
 
-    def receipt(self, thread, tokens, *, attempt=1, delay=0, directory=None, scan_id=None):
+    def receipt(
+        self, thread, tokens, *, attempt=1, delay=0, directory=None, scan_id=None, kind="discovery"
+    ):
         attempt_id = str(uuid.UUID(int=attempt))
+        if kind != "discovery":
+            attempt_id = f"session-{attempt_id}"
         path = (directory or self.receipts) / f"{attempt_id}.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
@@ -155,7 +160,7 @@ class ScanFixture:
                     "source": "codex_sdk",
                     "usageScope": "thread_cumulative",
                     "scanId": scan_id or self.scan_id,
-                    "kind": "discovery",
+                    "kind": kind,
                     "attemptId": attempt_id,
                     "threadId": thread,
                     "startedAt": self.started_at.isoformat(),
@@ -168,7 +173,9 @@ class ScanFixture:
         return path
 
 
-def _start_scan(tmp_path: Path, *, mode="standard", registered=False) -> ScanFixture:
+def _start_scan(
+    tmp_path: Path, *, mode="standard", registered=False, recipe_options=None
+) -> ScanFixture:
     state = tmp_path / "workbench-state"
     target = tmp_path / "target"
     env = {
@@ -188,7 +195,8 @@ def _start_scan(tmp_path: Path, *, mode="standard", registered=False) -> ScanFix
     if registered:
         scan_dir = tmp_path / "scan"
         scan_dir.mkdir(mode=0o700)
-        scan_id = register_scan(state, target, scan_dir, environment=env)["scanId"]
+        recipe = {**repository_recipe(target), **(recipe_options or {})}
+        scan_id = register_scan(state, target, scan_dir, recipe=recipe, environment=env)["scanId"]
     else:
         call = partial(call_workbench, state, environment=env)
         call("create-workspace", *args, "--thread-id", "scan-parent")
@@ -570,6 +578,28 @@ def test_native_usage_respects_scan_window_and_preserves_cache_details(
     assert usage.warnings == set()
 
 
+@pytest.mark.parametrize(("new_replay", "worker_tokens"), [(False, 110), (True, 660)])
+def test_worker_excludes_largest_parent_counter_within_one_replay(scan, new_replay, worker_tokens):
+    at = scan.started_at
+    parent = _token_event(at, 1_000, 100)
+    scan.write_parent_rollout([parent])
+    copied = [_event(at, "session_meta", {"id": "scan-parent"}), parent]
+    if new_replay:
+        copied.append(_event(at, "session_meta", {"id": "other"}))
+    copied.append(_token_event(at, 500, 50))
+    scan.write_rollout(
+        "worker",
+        [_token_event(at, 1_100, 110)],
+        parent="scan-parent",
+        copied_events=copied,
+    )
+
+    usage = scan.read_usage()
+    assert usage["coverage"] == "complete"
+    assert usage["byRole"]["workers"]["totalTokens"] == worker_tokens
+    assert usage["totalTokens"] == 1_100 + worker_tokens
+
+
 def test_native_worker_usage_excludes_inherited_totals_and_survives_resume(
     scan_usage, tmp_path: Path
 ) -> None:
@@ -770,6 +800,18 @@ def test_scan_usage_timestamp_handles_utc_boundaries(
     )
 
 
+def test_price_observation_is_private_to_storage(workbench_api):
+    receipt = {
+        "usage": {"coverage": "unavailable", "source": "codex_rollout", "threadCount": 0},
+        "cost": scan_cost("model", input_tokens=12, output_tokens=3, usd=0.01),
+        "costObservedAt": START.isoformat(),
+    }
+    stored = workbench_api["encode_scan_cost"](receipt)
+    assert json.loads(stored) == receipt
+    with pytest.raises(SystemExit, match="invalid measured token usage"):
+        workbench_api["parse_scan_cost"](stored)
+
+
 def test_scan_cost_preserves_diagnostics_for_overflowing_amount(workbench_api):
     parse = workbench_api["parse_scan_cost"]
     cost = scan_cost("model", input_tokens=12, output_tokens=3, usd=10**400)
@@ -819,17 +861,18 @@ def test_only_price_warning_can_accompany_complete_token_coverage(workbench_api,
             workbench_api["parse_scan_cost"](json.dumps(value))
 
 
-@pytest.mark.parametrize("writes", [None, 0, 12])
-def test_completion_distinguishes_missing_cache_writes_from_zero(scan, writes):
+@pytest.mark.parametrize(("cached", "writes"), [(30, None), (30, 0), (30, 12), (120, None)])
+def test_completion_distinguishes_missing_cache_writes_from_zero(scan, cached, writes):
     scan.write_parent_rollout(
-        [_token_event(scan.started_at, 120, 15, cached_input_tokens=30, writes=writes)]
+        [_token_event(scan.started_at, 120, 15, cached_input_tokens=cached, writes=writes)]
     )
-    assert scan.read_usage()["cacheWriteInputTokensReported"] is (writes is not None)
+    known = writes is not None or cached == 120
+    assert scan.read_usage()["cacheWriteInputTokensReported"] is known
     usage = scan.complete()["scan"]["usage"]
     assert usage["coverage"] == "complete"
-    assert usage["cachedInputTokens"] == 30
+    assert usage["cachedInputTokens"] == cached
     assert usage["cacheWriteInputTokens"] == (writes or 0)
-    if writes is None:
+    if not known:
         assert usage["cacheWriteInputTokensReported"] is False
         assert usage["byRole"]["parent"]["cacheWriteInputTokensReported"] is False
     else:
@@ -1465,6 +1508,73 @@ def test_budget_counts_compressed_comparison_or_reports_partial_usage(
     assert usage["totalTokens"] == (110 if truncated else 125)
 
 
+@pytest.mark.cross_platform
+@pytest.mark.parametrize("mode", ["standard", "deep"])
+def test_budget_reconciles_cumulative_session_receipts_with_indexed_turns(tmp_path, mode):
+    scan = _start_scan(tmp_path, mode=mode, registered=mode == "standard")
+    if mode == "standard":
+        scan.command("set-scan-thread", "--thread-id", "scan-parent")
+    at = scan.started_at
+    scan.write_parent_rollout([_token_event(at, 10)])
+    scan.write_rollout("review", [_token_event(at, 20)])
+    scan.write_rollout("child", [_token_event(at, 5)], parent="review")
+    scan.receipt("scan-parent", _tokens(100), kind="scan")
+    scan.receipt("review", _tokens(20), kind="review", attempt=2)
+    scan.receipt("review", _tokens(50), kind="review", attempt=3)
+    scan.receipt("validation", None, kind="validation", attempt=4)
+
+    partial = scan.read_usage()
+    assert partial["totalTokens"] == 155
+    assert partial["coverage"] == "partial"
+    assert partial["missingThreadCount"] == 1
+    scan.write_rollout("validation", [_token_event(at, 30)])
+    scan.receipt("validation", _tokens(25), kind="validation", attempt=4)
+    live = scan.read_usage()
+    scan.complete()
+    saved = scan.saved()
+    for usage in (live, saved["usage"]):
+        assert usage["coverage"] == "complete"
+        assert usage["totalTokens"] == 185
+        assert usage["byRole"]["parent"]["totalTokens"] == 180
+        assert usage["coverageScope"] == [
+            "thread:child",
+            "thread:review",
+            "thread:scan-parent",
+            "thread:validation",
+        ]
+    assert (
+        set(saved["threadIds"])
+        == set(saved["executionThreadIds"])
+        == {
+            "scan-parent",
+            "review",
+            "validation",
+        }
+    )
+
+
+@pytest.mark.parametrize("new_thread", [False, True])
+def test_receipts_without_an_index_only_reopen_coverage_for_new_usage(scan, new_thread):
+    scan.receipt("scan-parent", _tokens(10), kind="scan")
+    runtime = {
+        "coverage": "complete",
+        "coverageScope": ["thread:scan-parent"],
+        "source": "codex_runtime",
+        "threadCount": 1,
+        "observedAt": scan.started_at.isoformat(),
+        **_counts(20, 0, 0),
+    }
+    saved = scan.fail("--cost-json", json.dumps({"usage": runtime}))["scan"]["usage"]
+    assert saved["coverage"] == "complete"
+    if new_thread:
+        scan.receipt("validation", None, kind="validation", attempt=2)
+    else:
+        scan.receipt("scan-parent", _tokens(30), kind="scan")
+    updated = scan.fail()["scan"]["usage"]
+    assert updated["coverage"] == "partial"
+    assert updated["totalTokens"] == (20 if new_thread else 30)
+
+
 @pytest.mark.parametrize("missing_child", [False, True])
 def test_budget_usage_includes_final_receipts_and_validation_after_completion(
     scan, tmp_path: Path, missing_child: bool
@@ -1482,6 +1592,39 @@ def test_budget_usage_includes_final_receipts_and_validation_after_completion(
     assert usage["totalTokens"] == (60 if missing_child else 85)
     assert usage["byRole"]["parent"]["threadCount"] == 2
     assert scan.saved()["usage"] == stored
+
+
+@pytest.mark.cross_platform
+@pytest.mark.parametrize("leads", [False, True])
+def test_lead_budget_and_completion_include_prior_attempts_and_validation(tmp_path, leads):
+    options = {"leadSources": ["dependencies"], "validationMode": "custom"} if leads else {}
+    scan = _start_scan(tmp_path, registered=True, recipe_options=options)
+    scan.command("set-scan-thread", "--thread-id", "scan-parent")
+    at = scan.started_at
+    scan.write_parent_rollout([_token_event(at, 10)])
+    cwd = scan.state_dir / f"lead-review-{scan.scan_id}"
+    for thread, directory, tokens in [
+        ("first", cwd, 20),
+        ("current", cwd, 30),
+        ("validation", scan.scan_dir / "artifacts", 40),
+        ("other-scan", scan.state_dir / "lead-review-other", 100),
+    ]:
+        scan.write_rollout(thread, [_token_event(at, tokens)], session_started_at=at)
+        scan.locate_threads({thread: (directory, at)})
+    scan.write_rollout("child", [_token_event(at, 5)], parent="first")
+
+    if leads:
+        # A newer turn does not supersede an unindexed reviewer's usage.
+        partial = scan.read_usage(
+            "--validation-thread-id", "unindexed", "--validation-thread-id", "current"
+        )
+        assert partial["coverage"] == "partial"
+        assert "thread:unindexed" in partial["coverageScope"]
+    live = scan.read_usage("--validation-thread-id", "current") if leads else scan.read_usage()
+    scan.complete("--cost-json", json.dumps({"usage": live}))
+    for usage in [live, scan.saved()["usage"]]:
+        assert usage["coverage"] == "complete"
+        assert (usage["totalTokens"], usage["threadCount"]) == ((105, 5) if leads else (10, 1))
 
 
 @pytest.mark.parametrize("input_tokens", [15, 40])
@@ -1706,9 +1849,11 @@ def test_stopped_scan_retains_measured_usage(scan, outcome: str) -> None:
     assert "cost" not in stopped
 
 
-@pytest.mark.parametrize(("cached", "writes"), [(10, 0), (0, 10)])
-def test_corrected_cache_counts_invalidate_a_saved_price(scan, cached, writes) -> None:
-    cost = scan_cost("fixture-model", input_tokens=40, output_tokens=5, usd=0.01)
+@pytest.mark.parametrize(
+    ("inputs", "outputs", "cached", "writes"), [(40, 5, 10, 0), (40, 5, 0, 10), (80, 10, 0, 0)]
+)
+def test_corrected_token_counts_invalidate_a_saved_price(scan, inputs, outputs, cached, writes):
+    cost = scan_cost("fixture-model", input_tokens=inputs, output_tokens=outputs, usd=0.02)
     scan.fail("--cost-json", json.dumps(cost))
     scan.write_parent_rollout(
         [_token_event(scan.started_at, 40, 5, cached_input_tokens=cached, writes=writes)]
@@ -1719,15 +1864,20 @@ def test_corrected_cache_counts_invalidate_a_saved_price(scan, cached, writes) -
     assert reconciled["usage"]["warnings"] == ["cost_estimate_covers_earlier_usage"]
     assert reconciled["cost"] == cost
 
-    refreshed = {
-        **cost,
-        "cachedInputTokens": cached,
-        "cacheWriteInputTokens": writes,
-        "estimatedUsd": 0.02,
-    }
+    refreshed = scan_cost(
+        "fixture-model",
+        input_tokens=40,
+        output_tokens=5,
+        cached=cached,
+        cache_write=writes,
+        usd=0.03 if writes else 0.01,
+    )
     updated = scan.fail("--cost-json", json.dumps(refreshed))["scan"]
     assert updated["cost"] == refreshed
+    assert updated["usage"]["totalTokens"] == 45
+    assert updated["usage"]["coverage"] == "complete"
     assert "cost_estimate_covers_earlier_usage" not in updated["usage"].get("warnings", [])
+    assert scan.fail("--cost-json", json.dumps(cost))["scan"]["cost"] == refreshed
 
 
 @pytest.mark.parametrize("writes", [None, 0])
@@ -1804,25 +1954,151 @@ def test_failed_scan_reconciles_runtime_subtotals_without_double_counting(scan) 
     assert scan.fail("--cost-json", json.dumps(corrected))["scan"]["cost"] == corrected
 
 
-def test_replayed_estimate_keeps_the_price_for_the_corrected_cache_breakdown(scan) -> None:
-    def receipt(second: int, cached: int, usd: float) -> str:
+def test_retry_keeps_newer_rollout_even_with_a_delayed_runtime_receipt(scan):
+    current = scan.started_at + timedelta(microseconds=1)
+    scan.write_parent_rollout([_token_event(current, 150, writes=3)])
+    corrected = scan_cost(
+        "fixture-model", input_tokens=150, cache_write=3, output_tokens=0, usd=0.012
+    )
+    scan.fail("--cost-json", json.dumps(corrected))
+    _rollout(scan.target.parent, "scan-parent", [_token_event(scan.started_at, 150, writes=12)])
+    delayed = {
+        "usage": {
+            "coverage": "complete",
+            "source": "codex_runtime",
+            "threadCount": 1,
+            "observedAt": scan.started_at.isoformat(),
+            **_counts(150, 0, 0, cache_write_input_tokens=12),
+        },
+        "cost": {**corrected, "cacheWriteInputTokens": 12, "estimatedUsd": 0.019},
+    }
+    retry = scan.fail("--cost-json", json.dumps(delayed))["scan"]
+    assert retry["usage"]["tokensUpdatedAt"] == current.isoformat()
+    assert retry["usage"]["cacheWriteInputTokens"] == 3
+    assert retry["cost"] == corrected
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_replayed_receipt_keeps_newer_price_for_identical_counts(scan, native):
+    if native:
+        scan.write_parent_rollout([_token_event(scan.started_at, 40, 5)])
+
+    def receipt(second, price):
         usage = {
             "coverage": "complete",
             "source": "codex_runtime",
             "threadCount": 1,
             "observedAt": (START + timedelta(seconds=second)).isoformat(),
-            **_counts(40, cached, 5),
+            **_counts(40, 0, 5),
         }
-        cost = scan_cost("fixture-model", input_tokens=40, cached=cached, output_tokens=5, usd=usd)
+        cost = scan_cost("fixture-model", input_tokens=40, output_tokens=5, usd=price)
         return json.dumps({"usage": usage, "cost": cost})
 
-    original = receipt(1, 0, 0.01)
+    original = receipt(1, 0.01)
     scan.fail("--cost-json", original)
-    scan.fail("--cost-json", receipt(2, 12, 0.009))
-    replay = scan.fail("--cost-json", original)["scan"]
+    corrected = scan.fail("--cost-json", receipt(2, 0.009))["scan"]
+    assert corrected["cost"]["estimatedUsd"] == 0.009
+    assert "costObservedAt" not in corrected
+    if native:
+        # A newer observation of the same rollout must not age the price correction.
+        assert datetime.fromisoformat(corrected["usage"]["observedAt"]) > START + timedelta(
+            seconds=2
+        )
+    assert scan.fail("--cost-json", original)["scan"]["cost"]["estimatedUsd"] == 0.009
+
+
+def test_allowance_recency_compares_instants_across_timestamp_formats(scan_usage):
+    def receipt(observed_at, percent):
+        snapshot = {
+            "limitId": "codex",
+            "primary": {"usedPercent": percent, "windowMinutes": 60, "resetsAt": None},
+            "secondary": None,
+            "observedAt": observed_at,
+        }
+        return {"usage": {"accountRateLimits": [snapshot], "coverage": "unavailable"}}
+
+    before = receipt("2026-01-01T10:00:00Z", 10)
+    after = receipt("2026-01-01T10:00:00.500Z", 90)
+    for pair in ((before, after), (after, before)):
+        usage = scan_usage.merge_scan_usage_fields(*pair)["usage"]
+        assert usage["accountRateLimits"] == after["usage"]["accountRateLimits"]
+
+
+@pytest.mark.parametrize("cached", [0, 12])
+def test_receipt_replay_preserves_submicrosecond_corrections(scan_usage, cached):
+    def receipt(timestamp, cached_tokens, price, percent):
+        snapshot = {
+            "limitId": "codex",
+            "primary": {"usedPercent": percent, "windowMinutes": 60, "resetsAt": None},
+            "secondary": None,
+            "observedAt": timestamp,
+        }
+        return {
+            "usage": {
+                "coverage": "complete",
+                "source": "codex_runtime",
+                "threadCount": 1,
+                "observedAt": timestamp,
+                "tokensUpdatedAt": timestamp,
+                "accountRateLimits": [snapshot],
+                **_counts(40, cached_tokens, 5),
+            },
+            "cost": scan_cost(
+                "fixture-model", input_tokens=40, cached=cached_tokens, output_tokens=5, usd=price
+            ),
+        }
+
+    earlier = receipt("2026-01-01T11:00:00.123456001+01:00", 0, 0.01, 10)
+    later = receipt("2026-01-01T10:00:00.123456999Z", cached, 0.009, 20)
+    merge = scan_usage.merge_scan_usage_fields
+    corrected = merge(earlier, later, earlier)
+    assert corrected == {**later, "costObservedAt": later["usage"]["observedAt"]}
+    # A later coverage observation does not change the time of the stored price.
+    coverage = {"usage": {**later["usage"], "observedAt": "2026-01-01T10:00:01Z"}}
+    stored = scan_usage.stored_scan_cost_fields(
+        json.dumps(merge(earlier, coverage)), for_merge=True
+    )
+    assert stored["costObservedAt"] == earlier["usage"]["observedAt"]
+    repriced = merge(stored, later)
+    assert repriced["cost"] == later["cost"]
+    assert repriced["costObservedAt"] == later["usage"]["observedAt"]
+    assert merge(repriced, earlier) == repriced
+    # A new observation of the earlier event cannot undo a newer cache breakdown.
+    earlier["usage"]["observedAt"] = "2026-01-01T10:00:01Z"
+    assert merge(later, earlier)["usage"]["cachedInputTokens"] == cached
+
+
+def test_replayed_estimate_keeps_the_price_for_the_corrected_cache_breakdown(scan) -> None:
+    _check_cache_correction(scan, (0, 1, 0))
+
+
+@pytest.mark.parametrize("order", list(permutations(range(3))))
+def test_lower_subtotal_does_not_mask_a_delayed_cache_correction(scan, order) -> None:
+    replay = _check_cache_correction(scan, order)
+    assert replay["usage"]["observedAt"] == (START + timedelta(seconds=3)).isoformat()
+    assert replay["usage"]["tokensObservedAt"] == (START + timedelta(seconds=2)).isoformat()
+
+
+def _check_cache_correction(scan, order):
+    readings = [(40, 0, 0.01), (40, 12, 0.009), (20, 0, 0.006)]
+    for index in order:
+        inputs, cached, price = readings[index]
+        usage = {
+            "coverage": "complete",
+            "source": "codex_runtime",
+            "threadCount": 1,
+            "observedAt": (START + timedelta(seconds=index + 1)).isoformat(),
+            **_counts(inputs, cached, 5),
+        }
+        cost = scan_cost(
+            "fixture-model", input_tokens=inputs, cached=cached, output_tokens=5, usd=price
+        )
+        replay = scan.fail("--cost-json", json.dumps({"usage": usage, "cost": cost}))["scan"]
+
     assert replay["usage"]["cachedInputTokens"] == 12
     assert replay["cost"]["cachedInputTokens"] == 12
     assert replay["cost"]["estimatedUsd"] == 0.009
+    return replay
 
 
 @pytest.mark.parametrize("writes", [None, 0])
@@ -1849,6 +2125,33 @@ def test_replayed_price_cannot_undercut_observed_worker_writes(scan, priced_writ
     assert replay["usage"]["cacheWriteInputTokens"] == 10
     assert replay["usage"]["cacheWriteInputTokensReported"] is False
     assert replay["cost"] == corrected
+
+
+@pytest.mark.parametrize(
+    ("missing", "total", "expect_larger"), [(True, 45, True), (False, 45, False), (False, 90, True)]
+)
+def test_price_selection_uses_reconciled_worker_coverage(scan_usage, missing, total, expect_larger):
+    larger = scan_cost("fixture-model", input_tokens=80, output_tokens=10, usd=0.02)
+    matching = scan_cost("fixture-model", input_tokens=40, output_tokens=5, usd=0.01)
+
+    def reading(tokens, gap):
+        return {
+            "coverage": "partial" if gap else "complete",
+            "coverageScope": ["thread:parent", "thread:worker"],
+            "missingThreadCount": int(gap),
+            **_counts(tokens, 0, 5),
+        }
+
+    # A runtime receipt can report a total beyond the priced input/output breakdown.
+    stored = {**reading(40, not missing), "totalTokens": total}
+    merged = scan_usage.merge_scan_usage_fields(
+        {"usage": stored, "cost": larger}, {"cost": matching}, {"usage": reading(24, missing)}
+    )
+    assert merged["usage"]["totalTokens"] == total
+    assert merged["usage"]["coverage"] == ("partial" if missing else "complete")
+    assert merged["cost"] == (larger if expect_larger else matching)
+    stale = "cost_estimate_covers_earlier_usage" in merged["usage"].get("warnings", [])
+    assert stale is expect_larger
 
 
 def test_price_refresh_sees_cache_updates_in_the_same_retry(scan) -> None:
@@ -2160,6 +2463,39 @@ def test_only_protected_receipts_for_this_scan_can_change_accounting(tmp_path, m
     assert foreign["totalTokens"] == 12
     assert "thread:unrelated" not in foreign["coverageScope"]
     assert ("worker_usage_receipt_unavailable" in foreign.get("warnings", [])) == (mode == "deep")
+
+
+@pytest.mark.parametrize("blocker", ["dangling-parent", "file"])
+def test_saved_worker_usage_recovers_after_receipt_directory_failure(deep, blocker):
+    path = deep.receipts.parent if blocker == "dangling-parent" else deep.receipts
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if blocker == "file":
+        path.touch()
+    else:
+        path.symlink_to(path.parent / "missing", target_is_directory=True)
+    deep.write_parent_rollout([_token_event(deep.started_at, 12)])
+    usage = deep.fail()["scan"]["usage"]
+    assert usage["coverage"] == "partial"
+    assert usage["totalTokens"] == 12
+    assert usage["missingThreadCount"] == 1
+    assert usage["coverageScope"] == ["thread:scan-parent", "worker-receipts"]
+
+    usage["coverageScope"].insert(1, "thread:worker-receipts")  # Legacy saved label.
+    path.unlink()
+    retry = deep.fail("--cost-json", json.dumps({"usage": usage}))["scan"]["usage"]
+    assert retry["coverage"] == "partial"
+
+    receipt = deep.receipt("worker", _tokens(100))
+    receipt.write_text("[" * 10_000 + "]" * 10_000)
+    unreadable = deep.fail()["scan"]["usage"]
+    assert unreadable["coverage"] == "partial"
+    assert unreadable["coverageScope"] == ["thread:scan-parent", f"worker-attempt:{receipt.stem}"]
+
+    deep.receipt("worker", _tokens(100))
+    deep.write_rollout("worker", [_token_event(deep.started_at, 100)], parent="scan-parent")
+    recovered = deep.fail()["scan"]["usage"]
+    assert recovered["coverage"] == "complete"
+    assert recovered["totalTokens"] == 112
 
 
 def test_cumulative_worker_receipts_count_once_without_native_database(deep):

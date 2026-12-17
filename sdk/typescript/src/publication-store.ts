@@ -3,6 +3,7 @@ import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import { isRecord } from "./record.js";
 import { CodexSecurityError } from "./errors.js";
+import { isLinearIssueIdentifier, linearIssueReference } from "./linear.js";
 import type { PreparedScanPublication } from "./publication.js";
 import type { PublishedScanIssue } from "./publish.js";
 import {
@@ -11,29 +12,30 @@ import {
   runWorkbench,
 } from "./runtime.js";
 
-type StoredIssue = PublishedScanIssue & { scanId: string };
+type StoredIssue = PublishedScanIssue & {
+  scanId: string;
+  handoffOnly?: boolean;
+};
 
 export async function inspectPublicationStore(
   publication: PreparedScanPublication,
   environment: NodeJS.ProcessEnv,
   signal?: AbortSignal,
+  handoffKeys?: Set<string>,
 ): Promise<PublishedScanIssue[]> {
-  const receipts = await findingIssues(
-    "inspect",
-    publication,
-    environment,
-    [],
+  const receipts = await findingIssues("inspect", publication, environment, {
     signal,
-  );
-  return publication.issues.flatMap(({ findingId, occurrenceId }) => {
-    // Tracking can reuse an issue across scans. CLI skipping remains specific to
-    // the selected occurrence, irrespective of which workflow recorded it.
-    const receipt = receipts.find(
-      (issue) =>
-        issue.scanId === publication.scanId &&
-        issue.findingId === findingId &&
-        issue.occurrenceId === occurrenceId,
-    );
+  });
+  // Tracking also returns other scans. Keep the first receipt for each
+  // selected occurrence, in publication order.
+  const first = new Map<string, StoredIssue>();
+  for (const receipt of receipts) {
+    if (receipt.scanId === publication.scanId && !first.has(receipt.findingId))
+      first.set(receipt.findingId, receipt);
+  }
+  return publication.issues.flatMap(({ findingId }) => {
+    const receipt = first.get(findingId);
+    if (receipt?.handoffOnly) handoffKeys?.add(receipt.issueIdentifier);
     return receipt === undefined ? [] : [publishedIssue(receipt)];
   });
 }
@@ -49,13 +51,12 @@ export async function recordPublishedIssues(
   publication: PreparedScanPublication,
   issues: readonly PublishedScanIssue[],
   environment: NodeJS.ProcessEnv,
+  handoffKeys?: ReadonlySet<string>,
 ): Promise<PublishedScanIssue[]> {
-  const receipts = await findingIssues(
-    "record",
-    publication,
-    environment,
+  const receipts = await findingIssues("record", publication, environment, {
     issues,
-  );
+    handoffKeys,
+  });
   if (receipts.length !== issues.length) {
     throw invalidPublicationRecords();
   }
@@ -86,8 +87,15 @@ async function findingIssues(
   action: "inspect" | "prepare" | "record",
   publication: PreparedScanPublication,
   environment: NodeJS.ProcessEnv,
-  issues: readonly PublishedScanIssue[] = [],
-  signal?: AbortSignal,
+  {
+    signal,
+    issues,
+    handoffKeys,
+  }: {
+    signal?: AbortSignal;
+    issues?: readonly PublishedScanIssue[];
+    handoffKeys?: ReadonlySet<string>;
+  } = {},
 ): Promise<StoredIssue[]> {
   signal?.throwIfAborted();
   const stateDirectory = codexSecurityStateDirectory(environment);
@@ -129,14 +137,11 @@ async function findingIssues(
       destination: publication.destination,
       findingIds: publication.issues.map(({ findingId }) => findingId),
       requireHistory: true,
-      ...(action === "record"
-        ? {
-            receipts: issues.map((issue) => ({
-              ...issue,
-              operation: "create",
-            })),
-          }
-        : {}),
+      receipts: issues?.map((issue) => ({
+        ...issue,
+        operation: "create",
+        handoffOnly: handoffKeys?.has(issue.issueIdentifier),
+      })),
     }),
   );
   const receipts = publicationRecordsSchema.safeParse(result["receipts"]);
@@ -165,7 +170,24 @@ async function findingIssues(
   return receipts.data;
 }
 
+function validIssueIdentity({ issueIdentifier, url }: StoredIssue): boolean {
+  if (!isLinearIssueIdentifier(issueIdentifier)) return false;
+  if (url === undefined) return true;
+  const link = URL.parse(url);
+  if (!link || link.username || link.password || !/^https?:\/\//iu.test(url))
+    return false;
+  // The CLI accepts app subdomains. Parse the issue path with the same
+  // rules as a direct Linear link without changing the stored URL.
+  if (link.hostname.endsWith(".linear.app")) link.hostname = "linear.app";
+  try {
+    return linearIssueReference(link.href).id === issueIdentifier;
+  } catch {
+    return false;
+  }
+}
+
 function publishedIssue(issue: StoredIssue): PublishedScanIssue {
+  if (!validIssueIdentity(issue)) throw invalidPublicationRecords();
   return {
     findingId: issue.findingId,
     occurrenceId: issue.occurrenceId,
@@ -191,6 +213,7 @@ function matchesPublication(
 const publicationRecordsSchema = z
   .object({
     scanId: z.string(),
+    handoffOnly: z.boolean().optional(),
     findingId: z.string(),
     occurrenceId: z.string(),
     issueIdentifier: z.string().refine((value) => Boolean(value.trim())),

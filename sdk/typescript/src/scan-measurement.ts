@@ -8,6 +8,7 @@ import {
   type ScanTokenUsage,
 } from "./cost-model.js";
 import { compareTimestamps } from "./timestamps.js";
+import { unitsToUsd, usdUnits } from "./usd.js";
 
 export function measurementFromUsage(
   value: unknown,
@@ -37,7 +38,9 @@ export function addScanCosts(
     cacheWriteInputTokens:
       previous.cacheWriteInputTokens + current.cacheWriteInputTokens,
     outputTokens: previous.outputTokens + current.outputTokens,
-    estimatedUsd: previous.estimatedUsd + current.estimatedUsd,
+    estimatedUsd: unitsToUsd(
+      usdUnits(previous.estimatedUsd) + usdUnits(current.estimatedUsd),
+    ),
     ...(previous.cacheWriteInputTokensReported === false
       ? { cacheWriteInputTokensReported: false }
       : {}),

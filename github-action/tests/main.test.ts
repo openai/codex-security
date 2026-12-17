@@ -101,6 +101,7 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
     if (configuration.missingSarif) await rm(sarifPath);
     const value = {...fixture, sarifPath: configuration.missingSarif ? null : sarifPath, cost: {estimatedUsd: 0.125}};
     configuration.scanResult?.(value);
+    await writeFile(join(runtime.resultsDirectory, 'findings.json'), JSON.stringify(value.findings));
     await writeFile(join(runtime.resultsDirectory, 'coverage.json'), JSON.stringify(coverage));
     await writeFile(join(runtime.resultsDirectory, 'scan-manifest.json'), JSON.stringify(manifest));
     if (configuration.missingReport) await rm(join(runtime.resultsDirectory, configuration.missingReport));
@@ -221,6 +222,22 @@ test('a failed runtime setup leaves the installed CLI version empty', async (t) 
   assert.equal(result.outputs['cli-version'], '');
 });
 
+test('long setup diagnostics survive escaping and disabled summaries', async (t) => {
+  const app = await harness(t);
+  const message = 'Setup failed: ' + '&'.repeat(220_000) + '\n::warning::end';
+  app.configure({prepare: () => { throw new Error(message); }});
+  for (const enabled of ['false', 'true']) {
+    app.setInput('summary', enabled);
+    const result = await app.run();
+    assert.equal(result.exitCode, 1);
+    assert.match(result.logs, /\[codex-security\] ::warning::end/);
+    assert.ok(Buffer.byteLength(result.summary) < 58_000);
+    assert.doesNotMatch(result.logs, /^::error::.{4001}/m);
+    if (enabled === 'true') assert.match(result.summary, /<pre>Setup failed: &amp;.*<\/pre>.*full diagnostic/s);
+    else assert.equal(result.summary, '');
+  }
+});
+
 test('scheduled complete report-only scan succeeds', async (t) => {
   const app = await harness(t);
   process.env.INPUT_FOO = 'unrelated workflow value';
@@ -245,21 +262,23 @@ test('scheduled complete report-only scan succeeds', async (t) => {
   assert.match(result.logs, /Estimated cost: \$0.1250/);
   assert.equal(result.outputs['estimated-cost'], '0.125');
   assert.ok(result.summary.includes('1,200 input (0 cached) · 50 output'));
-  assert.match(result.logs, /Scan completed\. Findings are reported without failing the job\./);
-  assert.match(result.summary, /\*\*Scan completed\. Findings are reported without failing the job\.\*\*/);
+  assert.match(result.logs, /Scan completed\. Findings are report-only\./);
+  assert.match(result.summary, /\*\*Scan completed\. Findings are report-only\.\*\*/);
 });
 
 for (const [max, expected] of [
   [0.125001, '$0.1250'],
+  [undefined, '$0.1250'],
   [0.25, '$0.1250–$0.2500'],
   [null, '$0.1250 (upper estimate unavailable)'],
 ] as const) {
-  test(`scan log and summary agree on estimated cost: ${expected}`, async (t) => {
+  test(`scan log and summary agree on estimated cost with max ${max}`, async (t) => {
     const app = await harness(t);
     app.configure({scanResult: value => {
       value.cost.estimatedUsdRange = {min: 0.125, max};
     }});
     const result = await app.run();
+    assert.equal(result.exitCode, 0);
     assert.ok(result.summary.includes(`**Estimated cost:** ${expected}`));
     assert.ok(result.logs.includes(`Estimated cost: ${expected}.`));
     assert.equal(result.outputs['estimated-cost'], '0.125');
@@ -464,6 +483,20 @@ for (const missingReport of ['scan-manifest.json', 'findings.json', 'coverage.js
   });
 }
 
+for (const kind of ['git_revision', 'git_diff']) {
+  test(`PR scans reject a mismatched ${kind} target even with a matching head`, async (t) => {
+    const app = await harness(t, 'pr');
+    app.configure({scanResult: value => {
+      value.manifest.scan.target = {kind, revision: app.sha, headRevision: app.sha, baseRevision: app.sha};
+    }});
+    const result = await app.run();
+    assert.equal(result.exitCode, 1);
+    assert.equal(result.outputs['scan-status'], 'failed');
+    assert.equal(result.outputs['json-path'], '');
+    assert.equal(result.outputs['sarif-upload-ready'], 'false');
+  });
+}
+
 test('wrong checkout fails before setup or scanner execution', async (t) => {
   const app = await harness(t); process.env.GITHUB_SHA = '0'.repeat(40); const result = await app.run();
   assert.equal(result.exitCode, 1); assert.equal(result.setups, 0); assert.equal(result.processes, 0);
@@ -651,7 +684,7 @@ test('missing optional CLI SARIF preserves a successful scan and uploads the rem
   assert.match(result.logs, /::warning::SARIF report is unavailable; scan results and other reports are still available\./);
   assert.match(result.logs, /^::warning .*file=src\/extract\.py/m);
   assert.doesNotMatch(result.logs, /::error::/);
-  assert.match(result.summary, /\*\*Scan completed\. Findings are reported without failing the job\.\*\*/);
+  assert.match(result.summary, /\*\*Scan completed\. Findings are report-only\.\*\*/);
   assert.match(result.summary, /SARIF report is unavailable/);
 });
 

@@ -13,6 +13,10 @@ const { readDeepScanProjectConfig } = (await importSource(
   "src/deep-scan/project-config.ts",
 )) as { readDeepScanProjectConfig: typeof Reader };
 
+const tenzai = {
+  application_id: "30000000-0000-4000-8000-000000000001",
+  target_url: "https://staging.example.test/",
+};
 const validation = {
   provider: "continuum",
   continuum: { environment_id: "synthetic-environment" },
@@ -30,7 +34,7 @@ test("explicit BOM-prefixed JSON retains zero subagents, equivalent time limits 
           mode: "deep",
           max_time_minutes: 30,
           deep: { max_time_hours: 0.5, subagents_per_worker: 0 },
-          validation,
+          validation: { ...validation, tenzai },
         },
       }),
   );
@@ -59,6 +63,10 @@ await test("unsupported settings and contradictory time aliases fail before laun
       ],
       [{ scan: { max_time_minutes: 5761 } }, /no greater than 5760/],
       [{ scan: { mode: "standard" } }, /scan.mode: deep/],
+      [
+        { validation: { scope: { instructions: "Check workers." } } },
+        /Unsupported native Deep Scan project settings: validation/,
+      ],
       [
         {
           codex: { model: "fixture" },
@@ -258,6 +266,15 @@ await test("built MCP setup previews and saves the selected project before scan 
       standard,
       /scan.max_time_minutes/,
     );
+    // Manual providers alone never authorize automatic submission.
+    await writeFile(
+      validationPath,
+      JSON.stringify({
+        scan: { validation: { continuum: validation.continuum, tenzai } },
+      }),
+    );
+    const manual = await call("inspect_codex_security_setup", standard);
+    assert.equal(manual.setup.validationProvider, undefined);
     await writeSelection();
     const setup = (await call("inspect_codex_security_setup", standard)).setup;
     assert.equal(setup.validationProvider, validation.provider);

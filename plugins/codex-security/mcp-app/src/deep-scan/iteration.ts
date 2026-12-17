@@ -12,10 +12,11 @@ import { checkSameFix, sharesSource } from "./same-fix.js";
 
 type Finding = ScanDraftInput["findings"][number];
 export type ComparisonReport = ReturnType<typeof report>;
-export type CompareReports = (
+export type CompareReports = <T>(
   prompt: string,
-  schema: Record<string, unknown>,
-) => Promise<string>;
+  schema: { properties: object },
+  read: (response: string) => T,
+) => Promise<T>;
 
 const duplicateResponseSchema = {
   type: "object",
@@ -141,12 +142,10 @@ async function compareRecords(
   compare: CompareReports,
 ) {
   const rows = records.map((record, id) => ({ id, ...record }));
-  return repairKeys(
-    await compare(
-      instructions + "\n" + JSON.stringify(rows),
-      duplicateResponseSchema,
-    ),
-    records,
+  return compare(
+    instructions + "\n" + JSON.stringify(rows),
+    duplicateResponseSchema,
+    (response) => repairKeys(response, records),
   );
 }
 
@@ -254,14 +253,19 @@ function namesInstance(finding: Record<string, unknown>, instance: string) {
     typeof finding.rootCause === "string"
       ? finding.rootCause
       : asRecord(finding.rootCause)?.summary;
-  return [finding.title, finding.summary, cause].some(
-    (text) =>
-      typeof text === "string" &&
-      text
-        .toLowerCase()
-        .match(/[\p{L}\p{N}_]+/gu)
-        ?.includes(instance.toLowerCase()),
-  );
+  const slug = instance.toLowerCase();
+  return [finding.title, finding.summary, cause].some((value) => {
+    if (typeof value !== "string") return false;
+    const text = value.toLowerCase();
+    for (const { index } of text.matchAll(/[\p{L}\p{N}_]+/gu)) {
+      if (
+        text.startsWith(slug, index) &&
+        !/^[\p{L}\p{N}_]/u.test(text.slice(index + slug.length))
+      )
+        return true;
+    }
+    return false;
+  });
 }
 
 function differentWorkerSites(

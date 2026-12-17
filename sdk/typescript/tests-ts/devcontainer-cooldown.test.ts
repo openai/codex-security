@@ -1,6 +1,7 @@
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test } from "bun:test";
+import JSON5 from "json5";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { workflow } from "./support/workflow.js";
 import {
@@ -10,6 +11,19 @@ import {
   featuresToCheck,
   publicationTime,
 } from "../scripts/check-devcontainer-cooldown.mts";
+
+test("Ona uses the default devcontainer image, features, and lockfile", async () => {
+  async function toolchain(directory: string) {
+    const root = new URL(`../../../${directory}/`, import.meta.url);
+    const { image, features } = JSON5.parse(
+      await Bun.file(new URL("devcontainer.json", root)).text(),
+    );
+    const lock = await Bun.file(new URL("devcontainer-lock.json", root)).json();
+    return { image, features, lock };
+  }
+
+  expect(await toolchain(".ona")).toEqual(await toolchain(".devcontainer"));
+});
 
 const digest = `sha256:${"a".repeat(64)}`;
 const oldDigest = `sha256:${"b".repeat(64)}`;
@@ -30,6 +44,21 @@ const previous = {
 };
 const current = { features: { [name]: feature } };
 const published = new Date("2026-01-01T12:00:00.000Z");
+test.each([
+  ["devcontainer.json", "{"],
+  ["devcontainer.json", '{"features":null}'],
+  ["devcontainer-lock.json", "[]"],
+  ["devcontainer-lock.json", "{features:{}}"],
+])("identifies %s containing %s", async (file, source) => {
+  await using root = await scopedTemporaryDirectory("cooldown-");
+  await mkdir(join(root.path, ".ona"));
+  const path = `.ona/${file}`;
+  await writeFile(join(root.path, path), source);
+  await expect(
+    configuredFeatureChanges(root.path, 7, () => previous, []),
+  ).rejects.toThrow(path);
+});
+
 test("selects a changed Ona pin against its own previous lock and enforces the cooldown boundary", async () => {
   await using root = await scopedTemporaryDirectory("cooldown-");
   for (const dir of [".devcontainer", ".ona"]) {
@@ -47,12 +76,16 @@ test("selects a changed Ona pin against its own previous lock and enforces the c
       JSON.stringify(current),
     );
   }
-  const changes = await configuredFeatureChanges(
-    root.path,
-    7,
-    (path) => (path === ".ona/devcontainer-lock.json" ? previous : current),
-    [".ona/devcontainer-lock.json"],
-  );
+  const lock = ".ona/devcontainer-lock.json";
+  const changesSince = (source: string) =>
+    configuredFeatureChanges(
+      root.path,
+      7,
+      (path) => (path === lock ? JSON.parse(source) : current),
+      [lock],
+    );
+  const changes = await changesSince(JSON.stringify(previous));
+  expect(await changesSince("{")).toEqual(changes);
   const pins: [string, typeof feature][] = [[name, feature]];
   expect(changes).toEqual([
     { manifestPath: ".ona/devcontainer.json", features: pins },
@@ -119,9 +152,12 @@ test("uses the configured devcontainer cooldown rather than another ecosystem or
 });
 
 test("checks new and changed digests, including rollback pins, and skips unchanged or deleted entries", () => {
-  expect(featuresToCheck({ features: {} }, current, [name], [])).toEqual([
-    [name, feature],
-  ]);
+  const repaired = { [name]: { ...feature, resolved: "other" } };
+  for (const features of [{}, repaired]) {
+    expect(featuresToCheck({ features }, current, [name], [])).toEqual([
+      [name, feature],
+    ]);
+  }
   expect(featuresToCheck(current, previous, [name], [])).toEqual([
     [name, previous.features[name]],
   ]);

@@ -12,6 +12,7 @@ from itertools import chain
 from typing import Any
 
 from review_state import deferred_review_count
+from scan_schema_values import ECMASCRIPT_WHITESPACE
 
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "informational": 4}
 CONFIDENCE_ORDER = {"high": 0, "medium": 1, "low": 2}
@@ -33,7 +34,22 @@ DISPOSITION_LABELS = {
 WRITEUP_REPORT_PATH_RE = re.compile(r"^findings/([a-z0-9][a-z0-9._-]*)/\1\.md$")
 INLINE_CODE_RE = r"(?<!`)`[^`\n]+`(?!`)"
 ENTITY_AMP_RE = r"&(?=(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*);)"
-WWW_LINK_RE = r"(?<![^\s*_~(])(?i:www)\.[^\s<>]+"
+# Whole tokens with // or a dotted host and /, ? or #. A bare www link can also
+# start just inside Markdown punctuation.
+URL_TOKEN_RE = re.compile(
+    r"(?<![^\s<>])(?:[^\s<>]*//|[^./\s<>]*\.[^\s<>]*[/?#])[^\s<>]*"
+    r"|(?<![^\s*_~(])(?i:www)\.[^\s<>]+"
+)
+# GFM keeps backslashes in bare web links. For ambiguous tokens such as
+# relative file paths, use ASCII word boundaries so escaping does not depend
+# on the Unicode versions shipped by Python and Node.
+URL_LITERAL_RE = re.compile(
+    r"(?<![a-z0-9])(?:https?://[^./?#\s<>]+\.|www\.)[^\s<>]+"
+    r"|(?<=[a-z0-9])_+(?=[a-z0-9])|&",
+    re.ASCII | re.IGNORECASE,
+)
+MARKDOWN_ESCAPE_RE = re.compile(rf"[\\`*_\[\]<>]|{ENTITY_AMP_RE}")
+MARKDOWN_SPAN_RE = re.compile(f"{INLINE_CODE_RE}|{MARKDOWN_ESCAPE_RE.pattern}")
 
 
 class ReportProjectionError(ValueError):
@@ -41,53 +57,58 @@ class ReportProjectionError(ValueError):
 
 
 def _has_identity_text(value: Any) -> bool:
-    # Match JavaScript String.trim when selecting optional identity metadata.
-    return isinstance(value, str) and bool(
-        value.strip(
-            "\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680"
-            "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
-            "\u2028\u2029\u202f\u205f\u3000\ufeff"
-        )
-    )
+    return isinstance(value, str) and bool(value.strip(ECMASCRIPT_WHITESPACE))
 
 
 def markdown_threat_model_content(model: dict[str, Any]) -> str | None:
     """Return nonblank authored content for a Markdown model, otherwise None."""
     content = model.get("content")
-    if model.get("format") == "markdown" and isinstance(content, str) and content.strip():
+    if (
+        model.get("format") == "markdown"
+        and isinstance(content, str)
+        and content.strip(ECMASCRIPT_WHITESPACE)
+    ):
         return content
     return None
 
 
-def _escape_markdown(value: str) -> str:
-    # Locate whole URLs before matching code spans: a URL can contain backticks.
-    urls = [match.span() for match in re.finditer(WWW_LINK_RE, value)]
-    # Preserve protocol-relative and fuzzy links without a domain/TLD table.
-    for match in re.finditer(r"[^\s<>]+", value):
-        token = match[0]
-        dot = token.split("/", 1)[0].find(".")
-        if "//" in token or (dot >= 0 and re.search(r"[/?#]", token[dot + 1 :])):
-            urls.append(match.span())
-    punctuation = r"[\\`*_\[\]<>]|" + ENTITY_AMP_RE
-    pattern = f"(?P<code>{INLINE_CODE_RE})|{punctuation}"
+def _escape_markdown(value: str, *, url_pattern: re.Pattern[str] = URL_LITERAL_RE) -> str:
+    if MARKDOWN_ESCAPE_RE.search(value) is None:
+        return value
+    literal = bytearray(len(value))
+    for url in URL_TOKEN_RE.finditer(value):
+        for match in url_pattern.finditer(value, *url.span()):
+            literal[match.start() : match.end()] = b"\x01" * len(match[0])
 
     def escape(match: re.Match[str]) -> str:
-        if match.lastgroup == "code":
+        if len(match[0]) > 1 or (match[0] in "_&" and literal[match.start()]):
             return match[0]
-        # GFM autolinks retain backslashes literally, including in query strings.
-        if match[0] == "&" and any(start <= match.start() < end for start, end in urls):
-            return "&"
         return "\\" + match[0]
 
-    return re.sub(pattern, escape, value)
+    return MARKDOWN_SPAN_RE.sub(escape, value)
 
 
-def _text(value: Any, fallback: str) -> str:
+def _text(value: Any, fallback: str, *, url_pattern: re.Pattern[str] = URL_LITERAL_RE) -> str:
     candidate = value if isinstance(value, str) and value.strip() else fallback
     normalized = " ".join(candidate.split())
     if re.match(r"^(?:#{1,6}\s|[-*+]\s|>\s|```|~~~|\d+[.)]\s|\|)", normalized):
         normalized = f"Text: {normalized}"
-    return _escape_markdown(normalized)
+    return _escape_markdown(normalized, url_pattern=url_pattern)
+
+
+def _escape_block_marker(text: str) -> str:
+    marker = r"#{1,6}|\+|>|-(?: ?-)*|\*(?: ?\*)*|_(?: ?_){2,}|~{3,}|`{3,}|[0-9]{1,9}[.)]"
+    if re.fullmatch(marker, text.strip(" \t\r\n")):
+        return re.sub(r"[^0-9 \t\r\n]", r"\\\g<0>", text, count=1)
+    return text
+
+
+def _block_text(value: Any, fallback: str) -> str:
+    return _escape_block_marker(_text(value, fallback))
+
+
+def _heading(value: Any, fallback: str) -> str:
+    return re.sub(r"(?<!\S)(#*)#$", r"\1\\#", _text(value, fallback))
 
 
 def _string_values(value: Any) -> Iterator[str]:
@@ -273,7 +294,7 @@ def _hardening_portfolio_path(scan: dict[str, Any]) -> str | None:
 
 
 def _bullet_section(heading: str, items: list[str]) -> list[str]:
-    return ["", heading, *(f"- {item}" for item in items)] if items else []
+    return ["", heading, *(f"- {_escape_block_marker(item)}" for item in items)] if items else []
 
 
 def code_evidence_rows(*catalogs: Any) -> Iterator[dict[str, Any]]:
@@ -287,6 +308,12 @@ def code_evidence_rows(*catalogs: Any) -> Iterator[dict[str, Any]]:
                 and isinstance(item.get("code"), str)
                 and item["code"].strip()
             )
+
+
+def code_evidence_coordinates(item: dict[str, Any]) -> dict[str, Any]:
+    """Prefer a nested location with its own path. Never mix fields from two sources."""
+    nested = item.get("location")
+    return nested if isinstance(nested, dict) and nested.get("path") else item
 
 
 def embedded_code_evidence(section: dict[str, Any]) -> Iterator[dict[str, Any]]:
@@ -435,11 +462,9 @@ def _root_cause_code_evidence(
 
 
 def _code_evidence_location(item: dict[str, Any]) -> str:
-    location = item.get("location")
-    if isinstance(location, str):
+    if isinstance(location := item.get("location"), str):
         return " ".join(location.split())
-    if isinstance(location, dict):
-        item = location
+    item = code_evidence_coordinates(item)
     path = item.get("path")
     start = item.get("startLine")
     end = item.get("endLine")
@@ -475,7 +500,7 @@ def _code_evidence_lines(evidence: list[dict[str, Any]]) -> list[str]:
             heading += f" — {marker}{padding}{location}{padding}{marker}"
         lines.extend(["", heading])
         if explanation:
-            lines.extend(["", explanation])
+            lines.extend(["", _escape_block_marker(explanation)])
         lines.extend(["", f"{fence}{language}", code, fence])
     return lines
 
@@ -501,6 +526,163 @@ def _finding_sort_key(finding: dict[str, Any]) -> tuple[int, str, str]:
         finding.get("occurrenceId", ""),
         finding["title"],
     )
+
+
+def _lead_review_rows(scan: dict[str, Any]) -> Iterator[str]:
+    extensions = scan.get("extensions")
+    review = extensions.get("leadReview") if isinstance(extensions, dict) else None
+    if not isinstance(review, dict):
+        return
+    yield f"| Lead review | {_cell(review.get('status'))} |"
+    if review.get("reason"):
+        yield f"| Review details | {_cell(review['reason'])} |"
+    counts = review.get("dependencies")
+    if not isinstance(counts, dict):
+        return
+    if all(isinstance(counts.get(k), int) for k in ("installed", "matched", "resolved")):
+        inventory = f"{counts['installed']} installed"
+        locked = counts.get("locked")
+        if isinstance(locked, int) and locked:
+            inventory += f", {locked} from lockfiles only"
+            external = counts.get("external")
+            if isinstance(external, int) and external:
+                inventory += f" ({external} with matching external metadata)"
+        yield (
+            f"| Dependency versions | {inventory}, "
+            f"{counts['matched']} matched, {counts['resolved']} with local source |"
+        )
+        if not counts["installed"] and not locked:
+            yield (
+                "| Coverage | No dependency versions identified. "
+                "Check installed packages and supported lockfiles. |"
+            )
+    inconclusive = counts.get("inconclusive")
+    if isinstance(inconclusive, int) and inconclusive:
+        example = counts.get("inconclusiveExample")
+        detail = f" ({_cell(example)})" if example else ""
+        yield f"| Inconclusive version comparisons | {inconclusive}{detail} |"
+
+
+def lead_citations(finding: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    provenance = finding.get("provenance")
+    if not isinstance(provenance, dict):
+        return
+    supporting = provenance.get("corroboratingLeads")
+    if not isinstance(supporting, list):
+        supporting = []
+
+    def steps():
+        for primary in chain([provenance.get("lead")], supporting):
+            yield primary
+            if isinstance(primary, dict) and isinstance(primary.get("chain"), list):
+                for link in primary["chain"]:
+                    if isinstance(link, dict) and "severity" in primary:
+                        yield {**link, "severity": primary["severity"]}
+                    else:
+                        yield link
+
+    for lead in steps():
+        if (
+            isinstance(lead, dict)
+            and isinstance(lead.get("report"), str)
+            and isinstance(lead.get("run"), int)
+            and isinstance(lead.get("result"), int)
+        ):
+            yield lead
+
+
+def sarif_leads(finding: dict[str, Any]) -> list[dict[str, Any]]:
+    """Export alert references without copying source excerpts into SARIF."""
+    fields = (
+        "report",
+        "run",
+        "result",
+        "ruleId",
+        "package",
+        "versions",
+        "sha256",
+        "cveIds",
+        "chainDescription",
+    )
+    return [{key: lead[key] for key in fields if key in lead} for lead in lead_citations(finding)]
+
+
+def finding_summary(finding: dict[str, Any]) -> str:
+    """Index and export exact alert IDs independently of the authored summary."""
+    labels = dict.fromkeys(
+        lead["ruleId"]
+        if _has_identity_text(lead.get("ruleId"))
+        else f"{lead['report']} runs[{lead['run']}].results[{lead['result']}]"
+        for lead in lead_citations(finding)
+    )
+    summary = finding["summary"]
+    if not labels:
+        return summary
+    summary += "\n\nLead alerts: " + ", ".join(labels)
+    for lead in lead_citations(finding):
+        if description := lead.get("chainDescription"):
+            ids = " → ".join(_string_values(lead.get("cveIds")))
+            summary += f"\n\nLinked CVEs  {ids or 'None'}\n{description}"
+    return summary
+
+
+def _attack_chains(finding: dict[str, Any]) -> Iterator[tuple[str, str, str]]:
+    for lead in lead_citations(finding):
+        links = lead.get("chain")
+        if not isinstance(links, list) or not links:
+            continue
+        steps = [lead, *(link for link in links if isinstance(link, dict))]
+        path = " → ".join(_cell(step.get("ruleId")) for step in steps)
+        # Older reviews stored only ordered citations and the review summary.
+        ids = lead.get("cveIds")
+        if ids is None:
+            rules = (str(step.get("ruleId")).upper() for step in steps)
+            ids = list(
+                dict.fromkeys(rule for rule in rules if re.fullmatch(r"CVE-\d{4}-\d{4,}", rule))
+            )
+        cves = " → ".join(_cell(value) for value in _string_values(ids))
+        description = lead.get("chainDescription") or lead.get("summary") or finding["summary"]
+        yield path, cves, _block_text(description, "")
+
+
+def _lead_evidence(findings: list[dict[str, Any]]) -> list[str]:
+    rows = []
+    chains: dict[tuple[str, str, str], set[int]] = {}
+    for number, finding in enumerate(findings, 1):
+        # One chain can corroborate several ordinary findings.
+        for attack in _attack_chains(finding):
+            chains.setdefault(attack, set()).add(number)
+        for lead in lead_citations(finding):
+            original = finding["provenance"].get("originalSeverity", finding["severity"])
+            rating = lead.get("severity", original)
+            level = rating.get("level") if isinstance(rating, dict) else None
+            initial = original.get("level") if isinstance(original, dict) else None
+            comparison = f" (initial review: {_cell(initial)})" if level != initial else ""
+            rows.append(
+                f"| [#{number} {_cell(finding['title'])}](#finding-{number}) "
+                f"| {_cell(lead.get('ruleId'))} | {_cell(level)}{comparison} "
+                f"| {_cell(lead['report'])} `runs[{lead['run']}].results[{lead['result']}]` |"
+            )
+    if not rows:
+        return []
+    lines = []
+    if chains:
+        lines.extend(["", "### Attack chains"])
+        for (path, cves, description), numbers in chains.items():
+            refs = ", ".join(f"[#{n}](#finding-{n})" for n in sorted(numbers))
+            lines.extend(["", f"Linked CVEs  **{cves or 'None'}** ({refs})"])
+            if path != cves:
+                lines.extend(["", f"Lead order  {path}"])
+            lines.extend(["", description])
+    return [
+        *lines,
+        "",
+        "### Lead evidence",
+        "",
+        "| Finding | Rule ID | Reviewer severity | SARIF result |",
+        "| --- | --- | --- | --- |",
+        *rows,
+    ]
 
 
 def _target_scope_lines(target: dict[str, Any]) -> list[str]:
@@ -536,7 +718,7 @@ def _surface_notes(surface: dict[str, Any]) -> str:
 
 def _remediation_section(finding: dict[str, Any]) -> list[str]:
     remediation = _text(finding.get("remediation"), "No canonical remediation was recorded.")
-    lines = ["", "#### Remediation", "", remediation]
+    lines = ["", "#### Remediation", "", _escape_block_marker(remediation)]
     seen = {remediation}
     originals: list[tuple[str, dict[str, Any]]] = []
     pending = [("finding", finding)]
@@ -582,7 +764,7 @@ def _remediation_section(finding: dict[str, Any]) -> list[str]:
 
 def _finding_header(number: int, finding: dict[str, Any]) -> list[str]:
     cwes = ", ".join(finding["taxonomy"]["cwe"]) or "none"
-    title = _text(finding["title"], "Untitled finding")
+    title = _heading(finding["title"], "Untitled finding")
     return [
         f'<a id="finding-{number}"></a>',
         "",
@@ -595,6 +777,10 @@ def _finding_header(number: int, finding: dict[str, Any]) -> list[str]:
         f"| Confidence rationale | {_cell(finding['confidence']['rationale'])} |",
         f"| Category | {_cell(finding['taxonomy']['category'])} |",
         f"| CWE | {_cell(cwes)} |",
+        *(
+            f"| Linked CVEs | {cves or 'None'} · [How they link](#attack-chains) |"
+            for _, cves, _ in _attack_chains(finding)
+        ),
         "| Affected lines | " + _locations(finding).replace("|", "\\|") + " |",
     ]
 
@@ -675,14 +861,14 @@ def _finding_section(number: int, finding: dict[str, Any]) -> list[str]:
         "",
         "#### Summary",
         "",
-        _text(finding["summary"], "No canonical finding summary was recorded."),
+        _block_text(finding["summary"], "No canonical finding summary was recorded."),
     ]
     if root_cause_summary or root_cause_code_evidence:
         lines.extend(["", "#### Root Cause", ""])
         if root_cause_summary:
-            lines.append(root_cause_summary)
+            lines.append(_escape_block_marker(root_cause_summary))
         lines.extend(_code_evidence_lines(root_cause_code_evidence))
-    lines.extend(["", "#### Validation", "", validation_summary])
+    lines.extend(["", "#### Validation", "", _escape_block_marker(validation_summary)])
     if validation.get("method"):
         lines.extend(["", f"Validation method: {_text(validation['method'], 'not recorded')}"])
     if validation_outcomes:
@@ -695,7 +881,7 @@ def _finding_section(number: int, finding: dict[str, Any]) -> list[str]:
         ("Limitations", "limitations"),
     ):
         lines.extend(_bullet_section(f"{label}:", _strings(validation.get(key))))
-    lines.extend(["", "#### Dataflow", "", dataflow_summary])
+    lines.extend(["", "#### Dataflow", "", _escape_block_marker(dataflow_summary)])
     lines.extend(_bullet_section("Attack steps:", _strings(attack_path.get("steps"))))
     for label, key in (("Source", "source"), ("Sink", "sink"), ("Outcome", "outcome")):
         if dataflow.get(key):
@@ -704,7 +890,7 @@ def _finding_section(number: int, finding: dict[str, Any]) -> list[str]:
         _bullet_section("Transformations:", [_text(value, "") for value in transformations])
     )
     lines.extend(_code_evidence_lines(dataflow_code_evidence))
-    lines.extend(["", "#### Reachability", "", reachability_summary])
+    lines.extend(["", "#### Reachability", "", _escape_block_marker(reachability_summary)])
     for label, key in (
         ("Attacker", "attacker"),
         ("Entry point", "entrypoint"),
@@ -735,7 +921,7 @@ def _finding_section(number: int, finding: dict[str, Any]) -> list[str]:
             "",
             f"**{severity['level'].capitalize()}** — {severity_rationale}",
             "",
-            severity_change,
+            _escape_block_marker(severity_change),
         ]
     )
     for label, key in (("Impact", "impact"), ("Likelihood", "likelihood")):
@@ -790,7 +976,7 @@ def _deferred_note(item: dict[str, Any]) -> str:
         prompt += f" Paths: {_path_list(paths)}."
     if surfaces := item.get("surfaceIds"):
         prompt += f" Surfaces: {', '.join(_strings(surfaces))}."
-    return f"{reason}\n  - Follow-up prompt: {prompt}"
+    return f"{_escape_block_marker(reason)}\n  - Follow-up prompt: {prompt}"
 
 
 def _has_distinct_model(reviews: object, canonical: dict[str, Any]) -> bool:
@@ -803,10 +989,13 @@ def _has_distinct_model(reviews: object, canonical: dict[str, Any]) -> bool:
 
 
 def deferred_review_note(
-    scan: dict[str, Any], coverage: dict[str, Any] | None = None
+    scan: dict[str, Any],
+    coverage: dict[str, Any] | None = None,
+    *,
+    saved_count: int | None = None,
 ) -> str | None:
     """Pass coverage only for exports that do not list individual legacy items."""
-    count = deferred_review_count(scan, coverage or {})
+    count = deferred_review_count(scan, coverage or {}, saved_count)
     return f"Deferred review items: {count}" if count else None
 
 
@@ -862,11 +1051,11 @@ def build_report_markdown(
     include_paths = coverage.get("includePaths", scope.get("includePaths", []))
     exclude_paths = coverage.get("excludePaths", scope.get("excludePaths", []))
     lines = [
-        f"# Security Review: {_text(target['displayName'], 'Unknown target')}",
+        f"# Security Review: {_heading(target['displayName'], 'Unknown target')}",
         "",
         "## Scope",
         "",
-        _text(
+        _block_text(
             scope.get("summary"),
             "The scan was configured for the include paths and exclusions listed below.",
         ),
@@ -914,6 +1103,7 @@ def build_report_markdown(
             "| Field | Value |",
             "| --- | --- |",
             f"| Scan outcome | {scan.get('status', 'completed')} |",
+            *_lead_review_rows(scan),
             *summary_count_lines,
             f"| Validation mode | {_cell(scope.get('validationMode', 'not recorded'))} |",
             "",
@@ -928,15 +1118,13 @@ def build_report_markdown(
         lines.append(content)
     else:
         lines.append(
-            _text(
+            _block_text(
                 threat_model.get("summary"),
                 "No explicit canonical threat-model summary was recorded.",
             )
         )
         for heading, key in THREAT_MODEL_SECTIONS:
-            values = _strings(threat_model.get(key))
-            if values:
-                lines.extend(["", f"### {heading}", "", *(f"- {value}" for value in values)])
+            lines.extend(_bullet_section(f"### {heading}\n", _strings(threat_model.get(key))))
     reviews = scan.get("reviewState", {}).get("reviews")
     source = None
     if _has_distinct_model(reviews, threat_model):
@@ -987,6 +1175,7 @@ def build_report_markdown(
                     f"| {finding_link} | {finding['severity']['level']} "
                     f"| {finding['confidence']['level']} | {writeup_link} |"
                 )
+        lines.extend(_lead_evidence(findings))
         lines.extend(
             [
                 "",
@@ -1065,7 +1254,7 @@ def build_report_markdown(
         for question in open_questions:
             if not isinstance(question, dict):
                 continue
-            lines.append(f"- {_text(question.get('question'), 'Unspecified open question.')}")
+            lines.append(f"- {_block_text(question.get('question'), 'Unspecified open question.')}")
             prompt = _text(question.get("followUpPrompt"), "")
             if prompt:
                 lines.append(f"  - Follow-up prompt: {prompt}")

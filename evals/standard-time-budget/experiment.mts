@@ -36,7 +36,12 @@ interface RunMetadata {
 }
 type RunOutcome =
   | { status: "completed"; report: RunReport; error?: never }
-  | { status: "failed"; expectedCount: number; error: string; report?: never };
+  | {
+      status: "failed";
+      expectedCount: number;
+      error: string;
+      report?: RunReport;
+    };
 export type RunRecord = RunMetadata & RunOutcome;
 export type CompletedRunRecord = Extract<RunRecord, { status: "completed" }>;
 interface ComparisonOptions {
@@ -52,6 +57,19 @@ interface ComparisonOptions {
     records: RunRecord[],
     prompt: string | undefined,
   ) => Promise<unknown>;
+}
+
+export function isValidAttempt(
+  { pair, variant, status }: Pick<RunRecord, "pair" | "variant" | "status">,
+  pairs?: number,
+) {
+  return (
+    Number.isSafeInteger(pair) &&
+    pair >= 1 &&
+    (pairs === undefined || pair <= pairs) &&
+    (variant === "baseline" || variant === "time-aware") &&
+    (status === "completed" || status === "failed")
+  );
 }
 
 export function validateExperiment(config: ExperimentConfig) {
@@ -168,8 +186,10 @@ export async function runComparison({
         semanticResult = result.semanticResult;
       } catch (error) {
         if (error instanceof StateCleanupError) cleanupFailure = error;
+        semanticResult = observation.archived?.semanticResult;
         outcome = {
           status: "failed",
+          ...(observation.archived && { report: observation.archived.report }),
           expectedCount: prepared.fixture.positives.length,
           error: error instanceof Error ? error.message : String(error),
         };

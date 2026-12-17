@@ -214,9 +214,10 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
     add_command("rename-scan", "--scan-id", "--name")
 
     read_scan_usage = add_command("read-scan-usage", "--scan-id", "--thread-id")
-    read_scan_usage.add_argument("--validation-thread-id")
+    read_scan_usage.add_argument("--validation-thread-id", action="append", default=[])
 
     add_command("get-scan-feedback", "--scan-id")
+    add_command("check-finding-scope", "--scan-id")
 
     update_scan_context = add_command("update-scan-context", "--scan-id")
     add_user_context(update_scan_context)
@@ -288,7 +289,10 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
 
     save_scan_comparison = subparsers.add_parser(
         "save-scan-comparison",
-        description="Comparison payload supports related findings.",
+        description=(
+            "Save a comparison of two completed scans from the same repository. "
+            "The JSON payload requires matches and uncertain arrays; related is optional."
+        ),
     )
     save_scan_comparison.add_argument("--before-scan-id", required=True)
     save_scan_comparison.add_argument("--after-scan-id", required=True)
@@ -386,7 +390,7 @@ def parse_args(description: str, *, inspection_only: bool = False) -> argparse.N
     recover_scan = subparsers.add_parser(
         "recover-scan-results", help=recovery_help, description=recovery_help
     )
-    recover_scan.add_argument("--scan-id", required=True, help="ID of the stopped scan to recover.")
+    recover_scan.add_argument("--scan-id", required=True, help="ID of the failed scan to recover.")
 
     add_command("prepare-scan-draft", "--scan-id", "--model-thread-id")
 

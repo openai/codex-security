@@ -143,6 +143,8 @@ try {
   });
 
   await test("Deep worker diagnostics", async (t) => {
+    await check(t, testWorkerWriterPreflight);
+    await check(t, testDraftCallTracking);
     await check(t, testFailedWorkerItems);
     await check(t, testCodeModeFrameDiagnosticBoundaries);
     if (process.platform !== "win32") {
@@ -1163,6 +1165,9 @@ env_key = "CODEX_API_KEY"
         ? [undefined, "fixture-resume"]
         : [undefined]) {
         if (resumeThreadId) {
+          runtimeEnvironment.PATH +=
+            path.delimiter + path.join(fixture.root, "resumed");
+          process.env.PATH = runtimeEnvironment.PATH;
           runtimeEnvironment.RUNNER_TRACKING_ID = "synthetic-resumed-job";
           process.env.RUNNER_TRACKING_ID =
             runtimeEnvironment.RUNNER_TRACKING_ID;
@@ -1320,7 +1325,9 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
   const libs = path.join(dir, "libraries");
   const version = explicit ? "9.9.1" : "9.9.0";
   const model = explicit ? 'scan-"future"\\模型' : undefined;
-  const reasoningEffort = explicit ? 'future-"effort"\\強度\u007f' : undefined;
+  const reasoningEffort = explicit
+    ? 'future-provider-specific-"effort"\\強度\u007f'
+    : undefined;
   const workerUsageDirectory = path.join(
     explicit ? dir : home,
     "worker-usage",
@@ -1726,9 +1733,19 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
       );
     assertConfigOverrides(worker.argv, { "agents.max_threads": 3 });
     assertConfigOverrides(preflight.argv, { "agents.max_threads": 3 });
-    const { model_providers, ...before } = overrides(preflight.argv);
+    const {
+      model_providers,
+      mcp_servers: checked,
+      ...before
+    } = overrides(preflight.argv);
     const { mcp_servers, ...runtime } = overrides(worker.argv);
     assert.deepEqual(before, runtime);
+    assert.deepEqual(checked, { cs_artifacts: mcp_servers.cs_artifacts });
+    assert.deepEqual(preflight.requests.at(-1), {
+      method: "mcpServerStatus/list",
+      serverName: "cs_artifacts",
+      detail: "toolsAndAuthOnly",
+    });
     if (explicit) {
       assert.deepEqual(model_providers, {
         [provider]: {
@@ -2101,7 +2118,7 @@ async function testExternalProviderCredentialsReachWorker() {
         const executor = new CodexSdkWorkerExecutor({
           parentSandbox: trustedParentSandbox,
         });
-        for (const turn of ["fresh", "compare"]) {
+        for (const turn of ["fresh", "resumed", "compare"]) {
           process.env[key] = "changed-ambient-key";
           process.env[headerKey] = "changed-ambient-header";
           if (turn === "compare") {
@@ -2112,7 +2129,11 @@ async function testExternalProviderCredentialsReachWorker() {
               { type: "object" },
             );
           } else {
-            await executor.run(workerRequest(promptPath, workingDirectory));
+            await executor.run(
+              workerRequest(promptPath, workingDirectory, {
+                resumeThreadId: turn === "resumed" ? "prior" : undefined,
+              }),
+            );
           }
           const invocation = await readJson(fixture.markerPath);
           assert.equal(
@@ -2207,6 +2228,88 @@ async function testLargeScopeTransport() {
     assert.doesNotMatch(argv.join(" "), /background jobs\/café-/);
     assert.ok(path.isAbsolute(scopeInput.file));
     await assert.rejects(readFile(scopeInput.file), { code: "ENOENT" });
+  });
+}
+
+function writerFixture(root: string, prompt: string, output: string) {
+  const executor = new CodexSdkWorkerExecutor({
+    parentSandbox: trustedParentSandbox,
+    artifactContext: { pluginRoot: root, repoRoot: root, scanId: randomUUID() },
+  });
+  return (resumeThreadId?: string, continuationPrompt?: string) =>
+    executor.run(
+      workerRequest(prompt, output, {
+        artifactContext: { root: output, layout: "worker" },
+        resumeThreadId,
+        continuationPrompt,
+      }),
+    );
+}
+
+async function testWorkerWriterPreflight() {
+  await withWorkerFixture(async (fixture, prompt, output) => {
+    const run = writerFixture(fixture.root, prompt, output);
+    await writeFile(prompt, "synthetic worker");
+    const writer = { name: "cs_artifacts", tools: {}, toolsError: null };
+    const unrelated = {
+      name: "other",
+      tools: { record_codex_security_scan_draft: {} },
+    };
+    for (const [catalog, resumeThreadId, transient] of [
+      [[], undefined, false],
+      [[unrelated, { ...writer, tools: { other_tool: {} } }], "resumed", false],
+      [[{ ...writer, toolsError: "connection timed out" }], "resumed", true],
+    ] as const) {
+      const restore = replaceEnvironment({
+        FAKE_CODEX_WRITER_CATALOG: JSON.stringify(catalog),
+      });
+      try {
+        await assert.rejects(run(resumeThreadId), (error: Error) => {
+          assert.equal(
+            error.name,
+            transient ? "Error" : "DeepScanNonRetryableError",
+          );
+          assert.match(
+            error.message,
+            transient
+              ? /cs_artifacts.*connection timed out/
+              : /cs_artifacts\.record_codex_security_scan_draft/,
+          );
+          assert.doesNotMatch(error.message, /Codex disabled/);
+          return true;
+        });
+        await assert.rejects(readFile(fixture.markerPath), { code: "ENOENT" });
+      } finally {
+        restore();
+      }
+    }
+  });
+}
+
+async function testDraftCallTracking() {
+  await withWorkerFixture(async (fixture, prompt, output) => {
+    const run = writerFixture(fixture.root, prompt, output);
+    const call = (status: string, server = "cs_artifacts") => ({
+      type: status === "in_progress" ? "item.started" : "item.completed",
+      item: {
+        id: "draft",
+        type: "mcp_tool_call",
+        server,
+        tool: "record_codex_security_scan_draft",
+        status,
+      },
+    });
+    for (const [events, expected] of [
+      [[call("failed")], "failed"],
+      [[call("completed", "foreign")], "unobserved"],
+      [[call("in_progress")], "in_progress"],
+      [[call("failed"), call("completed")], "completed"],
+    ] as const) {
+      const input = "STREAM_EVENTS\n" + JSON.stringify(events);
+      await writeFile(prompt, input);
+      const result = await run("resumed", input);
+      assert.equal(result.draftCall, expected);
+    }
   });
 }
 
@@ -2578,7 +2681,7 @@ async function testWorkerTerminalEvents() {
       result: null,
       error: { message: server + " disconnected" },
     });
-  await withWorkerFixture(async (_fixture, prompt, output) => {
+  await withWorkerFixture(async (fixture, prompt, output) => {
     const events = [
       { type: "error", message: retry },
       { type: "error", message: quota },
@@ -2618,17 +2721,48 @@ async function testWorkerTerminalEvents() {
         message: ipcFrameError.replace("76008279", "76008280"),
       },
     ]);
-    for (const [message, permanent, resumeThreadId] of [
+    const response = "Synthetic provider response";
+    const outcome = (codexErrorInfo: unknown, message = response) => ({
+      error: { message, codexErrorInfo },
+    });
+    const cyber = outcome("cyberPolicy");
+    for (const [message, permanent, resumeThreadId, turn] of [
       [policy, true, undefined],
+      [policy + " ", true, undefined],
+      ["Error running remote compact task: " + refusal + "\r\n", true, "prior"],
+      ["Command failed: " + refusal + "\n", false, "prior"],
       ["Error running remote compact task: " + refusal, true, "prior"],
       ["Error running remote compact task: " + quota, true, "prior"],
       ["429 Too Many Requests: " + policy, false, "prior"],
+      [response, true, undefined, cyber],
+      [response, true, "prior", { ...outcome("bioPolicy"), id: "current" }],
+      [response, true, "prior", outcome("misalignmentPolicyViolation")],
+      [response, true, "prior", outcome("inferenceHookDenied")],
+      [response, true, "prior", outcome("unauthorized")],
+      [
+        response,
+        false,
+        "prior",
+        outcome({ httpConnectionFailed: { httpStatusCode: 401 } }),
+      ],
+      [response, false, "prior", { ...cyber, id: "earlier" }],
+      [response, false, "prior", { ...cyber, startedAt: 1 }],
+      [response, false, "prior", outcome("cyberPolicy", "Other")],
+      [response, false, undefined, outcome("other")],
     ] as const) {
-      await writeFile(
-        prompt,
-        "STREAM_EVENTS\n" +
-          JSON.stringify([{ type: "turn.failed", error: { message } }]),
-      );
+      const stream = [];
+      if (turn) {
+        await writeFile(
+          fixture.preflightMarkerPath + ".turn",
+          JSON.stringify({ status: "failed", ...turn }),
+        );
+        stream.push({
+          type: "turn.started",
+          ...("id" in turn && { turn_id: "current" }),
+        });
+      }
+      stream.push({ type: "turn.failed", error: { message } });
+      await writeFile(prompt, "STREAM_EVENTS\n" + JSON.stringify(stream));
       onNonRetryableError.mock.resetCalls();
       await assert.rejects(
         runWorker(prompt, output, { onNonRetryableError, resumeThreadId }),

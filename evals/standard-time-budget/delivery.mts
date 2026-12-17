@@ -1,5 +1,7 @@
+import { summarizeCosts, type AttemptCost } from "./hourly-spend.mts";
+
 interface Arm {
-  costsUsd: (number | null)[];
+  costsUsd: AttemptCost[];
   completedMs: number | null;
   reviews: {
     issueId: string;
@@ -103,9 +105,6 @@ function summarizeArm(
   let completed = 0;
   let firstWaitMs = 0;
   let completionWaitMs = 0;
-  let knownCostUsd = 0;
-  let attempts = 0;
-  let missingCosts = 0;
   for (const score of scores) {
     const result = score[key];
     delivered += result.delivered.size;
@@ -122,13 +121,12 @@ function summarizeArm(
       completionMs += measurement(arm.completedMs);
       completed++;
     }
-    if (!arm.costsUsd.length) throw new Error("Missing attempt costs");
-    for (const cost of arm.costsUsd) {
-      attempts++;
-      if (cost === null) missingCosts++;
-      else knownCostUsd += measurement(cost);
-    }
   }
+  const {
+    attempts,
+    knownUsd: knownCostUsd,
+    missingCosts,
+  } = summarizeCosts(scores.map(({ pair }) => pair[key]));
   function recall(severity?: "critical" | "high") {
     let expected = 0;
     let found = 0;
@@ -186,6 +184,7 @@ function equalRevisionCost(
     revision: string;
     pairs: number;
     costs: Costs;
+    confirmed: Record<keyof Costs, number>;
   }[],
 ) {
   // Sum both sides of each omission so one unknown price only affects
@@ -197,17 +196,30 @@ function equalRevisionCost(
     suffix[i] = total;
     total = addCosts(revisions[i].costs, total);
   }
+  function perConfirmed(arm: keyof Costs) {
+    const spend = total[arm];
+    if (spend === null) return null;
+    // Match the sum of revision means used for spend, including empty scans.
+    const confirmed = revisions.reduce(
+      (sum, revision) => sum + revision.confirmed[arm] / revision.pairs,
+      0,
+    );
+    return ratio(spend, confirmed);
+  }
+
   let prefix: Costs = zero;
   return {
     baselineMeanUsd:
       total.baseline === null ? null : total.baseline / revisions.length,
     candidateMeanUsd:
       total.candidate === null ? null : total.candidate / revisions.length,
+    baselinePerConfirmedUsd: perConfirmed("baseline"),
+    candidatePerConfirmedUsd: perConfirmed("candidate"),
     changeFraction: change(total),
-    omissions: revisions.map(({ costs, ...revision }, i) => {
+    omissions: revisions.map(({ costs, repository, revision, pairs }, i) => {
       const changeWithoutRevision = change(addCosts(prefix, suffix[i]));
       prefix = addCosts(prefix, costs);
-      return { ...revision, changeWithoutRevision };
+      return { repository, revision, pairs, changeWithoutRevision };
     }),
   };
 }
@@ -257,6 +269,10 @@ export function summarizeDelivery(pairs: DeliveryPair[], deadlineMs: number) {
       repository,
       revision,
       pairs,
+      confirmed: {
+        baseline: baseline.confirmed,
+        candidate: candidate.confirmed,
+      },
       costs: {
         baseline: baseline.missingCosts ? null : baseline.knownCostUsd / pairs,
         candidate: candidate.missingCosts

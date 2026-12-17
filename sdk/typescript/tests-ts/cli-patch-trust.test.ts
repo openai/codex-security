@@ -92,6 +92,8 @@ test.each(["openai", undefined])(
   "app-server preserves explicit and native providers during ephemeral API-key login (%p)",
   async (modelProvider) => {
     await using temp = await scopedTemporaryDirectory("key-login-");
+    const repository = join(temp.path, "repository");
+    await mkdir(repository);
     const environment = {
       ...nativeSkillEnvironment(temp.path),
       OPENAI_API_KEY: "SYNTHETIC_SESSION_KEY",
@@ -116,7 +118,7 @@ test.each(["openai", undefined])(
     await writeFile(auth, stored, { mode: 0o600 });
     const result = await runNativeSkill(
       "patch",
-      temp.path,
+      repository,
       environment,
       {},
       { modelProvider, auth: "api-key" },

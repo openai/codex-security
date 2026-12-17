@@ -22,13 +22,16 @@ from finalize_scan_contract import (
     ScanLocalIOError,
     _populate_unsealed_artifact_envelope,
     _populate_unsealed_manifest_envelope,
+    _prepare_derived_writeups,
     _prepare_scan_finalization,
     _read_saved_threat_model,
     _read_scan_local_json,
     _read_scan_local_json_bytes,
+    _read_sealed_scan,
     _recover_unsealed_coverage,
     _recover_unsealed_findings,
     _remove_scan_local_file_if_exists,
+    _require_hardening_portfolio_file,
     _validate_completion_binding,
     _write_prepared_scan_finalization,
     finalize_scan,
@@ -136,7 +139,7 @@ def refresh_completed_scan(
                 "UPDATE scans SET completion_warnings_json = ? WHERE id = ?",
                 (json.dumps(warnings), scan["id"]),
             )
-    return db.scan_context(connection, scan["id"])
+    return db.completion_context(connection, scan["id"])
 
 
 def _saved_results_changed(db: Any, connection: Any, scan: Any) -> bool:
@@ -182,6 +185,26 @@ def _saved_results_changed(db: Any, connection: Any, scan: Any) -> bool:
         _, pending_recovery = _retained_checkpoint_state(scan)
         if pending_recovery:
             return True
+        try:
+            (scan_dir / db.ARTIFACTS["markdownReport"]).lstat()
+        except FileNotFoundError:
+            # A missing report can be rebuilt without new checkpoints. Recovery
+            # still requires every frozen input, even if a newer draft exists.
+            db.require_recorded_manifest_digest(scan, scan_dir)
+            sealed, findings, coverage, _ = _read_sealed_scan(scan_dir, None, "report recovery")
+            db.verify_manifest_binding(scan, sealed)
+            if coverage["mode"] != db.expected_coverage_mode(scan):
+                return False
+            _require_hardening_portfolio_file(scan_dir, sealed["scan"])
+            _prepare_derived_writeups(scan_dir, findings)
+            retained = _retained_source_state(frozen_sources).get("sources")
+            if published_sources and retained not in (None, published_sources):
+                return False
+            return all(
+                _read_saved_result(scan_dir, path, scan["id"], kind=paths.get(path))[1] == digest
+                for path, digest in (published_sources or retained or {}).items()
+            )
+
         published_heads = manifest_scan.get("preservedCheckpointHeads")
         if published_heads is None:
             published_heads = _frozen_checkpoint_heads(
@@ -224,7 +247,7 @@ def _saved_results_changed(db: Any, connection: Any, scan: Any) -> bool:
             except (ContractError, OSError, ValueError):
                 _restore_checkpoint_head(checkpoint_heads, published_heads, published_sources, path)
         return current_sources != published_sources or checkpoint_heads != published_heads
-    except (ContractError, OSError, SystemExit, ValueError):
+    except (OSError, RecursionError, SystemExit, ValueError):
         return False
 
 
@@ -733,7 +756,7 @@ def preserve_scan_results_locked(
             completion_binding=binding,
             recover_unsealed=True,
             draft_documents=documents,
-            finding_scope=db.requested_finding_scope(scan) if scan["mode"] == "deep" else None,
+            finding_scope=db.requested_finding_scope(scan),
         )
 
     def selection_values(encoded_sources: str, heads: dict[str, Any]) -> tuple[str, str, str]:
@@ -760,7 +783,7 @@ def preserve_scan_results_locked(
             warnings,
             stopped=True,
             scan_mode=scan["mode"],
-            finding_scope=db.requested_finding_scope(scan) if scan["mode"] == "deep" else None,
+            finding_scope=db.requested_finding_scope(scan),
             reason=(
                 f"Scan {outcome}; saved findings and pending review were preserved. "
                 f"{scan['failure_message'] or ''}"
@@ -960,6 +983,34 @@ def save_scan_artifact(db: Any, connection: Any, args: Any) -> dict[str, Any]:
     return {"scanId": scan_id, "path": str(scan_dir / output)}
 
 
+def _matching_checkpoint_coverage(scan_dir: Path, scan_id: str) -> dict[str, Any] | None:
+    """Return coverage only when appending findings would preserve all saved work."""
+    manifest, current = _read_saved_parent_result(scan_dir, scan_id)
+    scan = manifest["scan"]
+    if scan.get("preservedSources"):
+        return None
+    # A writer can stop after saving a checkpoint but before publishing it.
+    files = ["findings.json", "scan-manifest.json"]
+    if uses_legacy_review(scan):
+        files.append("coverage.json")
+    published = min((scan_dir / name).lstat().st_mtime_ns for name in files)
+    for relative, _ in _saved_result_paths(scan_dir, []):
+        if relative == "checkpoint-head.json":
+            continue
+        _, _, observed = _read_saved_result(scan_dir, relative, scan_id)
+        if observed > published:
+            return None
+    if not os.path.lexists(scan_dir / "checkpoint-head.json"):
+        return current["reviewState"]
+    head, _, _ = _read_saved_result(scan_dir, "checkpoint-head.json", scan_id)
+    saved, _, _ = _read_saved_result(scan_dir, f"checkpoints/{head['checkpoint']}", scan_id)
+    # The inline review omits recovery metadata such as the inventory strategy.
+    original = {**current["reviewState"], **saved["reviewState"]}
+    for draft in (current, saved):
+        draft["reviewState"] = checkpoint_review_state(draft["reviewState"])
+    return original if saved == current else None
+
+
 def write_scan_draft(db: Any, connection: Any, args: Any) -> dict[str, Any]:
     """Publish a staged draft for the current continuation of a running, unsealed scan.
 
@@ -997,6 +1048,11 @@ def write_scan_draft(db: Any, connection: Any, args: Any) -> dict[str, Any]:
             draft["findings"],
             draft.get("reviewState", draft.get("coverage")),
         )
+        if draft.get("requireMatchingCheckpoint"):
+            original = _matching_checkpoint_coverage(scan_dir, scan_id)
+            if original is None:
+                return {"scanId": scan_id, "status": "checkpoint_conflict"}
+            coverage = {**original, **coverage}
         manifest["scan"]["reviewState"] = checkpoint_review_state(coverage)
         manifest["scan"].pop("coverageRef", None)
         binding = db.workbench_completion_binding(scan, db.now())
@@ -1345,12 +1401,12 @@ def record_stopped_scan_usage(
     try:
         scan = db.require_scan(connection, scan_id)
         fields = db.scan_usage.merge_scan_usage_fields(
-            db.scan_usage.stored_scan_cost_fields(scan["cost_json"]),
+            db.scan_usage.stored_scan_cost_fields(scan["cost_json"], for_merge=True),
             db.scan_usage.stored_scan_cost_fields(cost_json),
             {"usage": db.scan_usage.collect_scan_usage_safely(connection, scan)},
         )
         if fields:
-            encoded = db.parse_scan_cost(json.dumps(fields))
+            encoded = db.encode_scan_cost(fields)
             with connection:
                 connection.execute(
                     "UPDATE scans SET cost_json = ? WHERE id = ? AND status = 'failed'",

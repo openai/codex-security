@@ -9,6 +9,7 @@ import { createCliTest } from "./support/cli-run.js";
 import {
   importedAdvisory,
   githubClient,
+  secondaryRateLimit,
 } from "./support/github-import-fixtures.js";
 
 const repository = "example/project";
@@ -27,16 +28,23 @@ function collect(
 }
 
 test.each([
-  [403, "GitHub denied security advisory access"],
-  [404, "GitHub repository or security advisory was not found"],
+  [403, "GitHub denied security advisory access", {}],
+  [403, "rate limited", { "retry-after": "60" }],
+  [404, "GitHub repository or security advisory was not found", {}],
 ] as const)(
-  "reports advisory guidance for HTTP %i",
-  async (status, message) => {
-    await expect(collect(() => Response.json({}, { status }))).rejects.toThrow(
-      message,
-    );
+  "reports advisory guidance for HTTP %i (%s)",
+  async (status, message, headers) => {
+    await expect(
+      collect(() => Response.json({}, { status, headers })),
+    ).rejects.toThrow(message);
   },
 );
+
+test("distinguishes a secondary rate limit from an advisory permission error", async () => {
+  await expect(collect(() => secondaryRateLimit())).rejects.toThrow(
+    "rate limited",
+  );
+});
 
 test("carries only the next cursor onto the authenticated repository route", async () => {
   const second = {
@@ -65,6 +73,19 @@ test("carries only the next cursor onto the authenticated repository route", asy
     "rate limited",
   );
 });
+
+test.each(["repository", "global"] as const)(
+  "an exact %s advisory must match the returned GHSA ID",
+  async (source) => {
+    const other = {
+      ...defaultAdvisory.advisory,
+      ghsa_id: "GHSA-2222-3333-4444",
+    };
+    await expect(
+      collect(() => Response.json(other), { source, advisoryIds: [id] }),
+    ).rejects.toThrow("advisory ID");
+  },
+);
 
 test("an explicit repository ID can retrieve a private draft", async () => {
   const draft = { ...defaultAdvisory.advisory, state: "draft" as const };
@@ -171,3 +192,12 @@ test.each([
     expect(signals.listeners.get("SIGTERM")?.size).toBe(0);
   },
 );
+
+test("rejects malformed successful advisory lists", async () => {
+  for (const body of ["bad data", [null], [{}], [{ ghsa_id: "invalid" }]])
+    await expect(
+      collect(() =>
+        typeof body === "string" ? new Response(body) : Response.json(body),
+      ),
+    ).rejects.toThrow("invalid advisory");
+});

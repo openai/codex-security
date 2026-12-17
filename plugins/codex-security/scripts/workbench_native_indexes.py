@@ -118,6 +118,7 @@ def _indexed_findings(
     identities: RepositoryIdentityCache | None = None,
     scan_scope: RepositoryScanScope | None = None,
     legacy_generations: dict[str, str] | None = None,
+    status_only: bool = False,
 ) -> Iterator[dict[str, Any]]:
     identities = identities or RepositoryIdentityCache(connection)
 
@@ -134,11 +135,9 @@ def _indexed_findings(
     if legacy_generations is None:
         legacy_generations = _legacy_generations(connection, identities)
 
-    def repository_group(
-        row: sqlite3.Row, prefix: str = "", *, infer_legacy: bool = True
-    ) -> tuple[str, str]:
-        target_id = row[prefix + "target_id"]
-        generation = row[prefix + "repository_generation"]
+    def repository_group(row: sqlite3.Row, *, infer_legacy: bool = True) -> tuple[str, str]:
+        target_id = row["target_id"]
+        generation = row["repository_generation"]
         if generation is None and infer_legacy:
             generation = legacy_generations.get(target_id)
         return ("repository", generation) if generation is not None else ("target", target_id)
@@ -152,12 +151,7 @@ def _indexed_findings(
     # If either generation is missing, only the same target can share a match.
     matches = connection.execute(
         f"""
-        SELECT before_scans.target_id AS before_target_id,
-            after_scans.target_id AS after_target_id,
-            {before_generation} AS before_repository_generation,
-            {after_generation} AS after_repository_generation,
-            before.finding_id AS before_finding_id,
-            after.finding_id AS after_finding_id
+        SELECT matches.before_occurrence_id, matches.after_occurrence_id
         FROM scan_comparison_matches AS matches
         JOIN finding_occurrences AS before ON before.id = matches.before_occurrence_id
         JOIN scans AS before_scans ON before_scans.id = before.scan_id
@@ -172,22 +166,18 @@ def _indexed_findings(
         (*before_values, *after_values),
     )
 
-    aliases = scan_history._finding_aliases(
-        (
-            (repository_group(match, "before_"), match["before_finding_id"]),
-            (repository_group(match, "after_"), match["after_finding_id"]),
-        )
-        for match in matches
-    )
     completion_column = (
         "scans.completion_sequence" if "completion_sequence" in identities.scan_columns else "NULL"
     )
     completed_at_column = (
         "scans.completed_at" if "completed_at" in identities.scan_columns else "NULL"
     )
-    completed_scans = sorted(
-        connection.execute(
-            f"""
+    completed_scans = (
+        []
+        if status_only
+        else sorted(
+            connection.execute(
+                f"""
             SELECT scans.target_id, scans.id, scans.started_at,
                 {generation_sql("scans")} AS repository_generation,
                 {completed_at_column} AS completed_at,
@@ -196,34 +186,53 @@ def _indexed_findings(
             JOIN security_targets AS targets ON targets.id = scans.target_id
             WHERE scans.status = 'complete' AND {target_filter}
             """,
-            target_values,
-        ),
-        key=scan_history._scan_completion_order,
+                target_values,
+            ),
+            key=scan_history._scan_completion_order,
+        )
     )
-    latest_scan_by_repository = {repository_group(row): row for row in completed_scans}
+    # Keep the sorted position so linked findings can compare repositories
+    # without parsing the same completion timestamps for each finding.
+    latest_scan_by_repository = {
+        repository_group(row): rank for rank, row in enumerate(completed_scans)
+    }
     selected_latest_scan_id = completed_scans[-1]["id"] if completed_scans else None
 
-    grouped: dict[tuple[tuple[str, str], str], list[sqlite3.Row]] = {}
+    details = (
+        ""
+        if status_only
+        else f"""
+            occurrences.title,
+            occurrences.summary,
+            occurrences.severity,
+            targets.current_path AS target_path,
+            scans.scope,
+            (SELECT relative_path {PRIMARY_FINDING_LOCATION_SQL}) AS location_path,
+    """
+    )
+    recipe = "scans.recipe_json" if "recipe_json" in identities.scan_columns else "NULL"
+    rows: dict[str, sqlite3.Row] = {}
     for row in connection.execute(
         f"""
         SELECT
             occurrences.id AS occurrence_id,
             occurrences.finding_id,
-            occurrences.severity,
+            {details}
             occurrences.created_at,
             scans.id AS scan_id,
             scans.started_at AS scan_started_at,
             scans.target_id,
             {generation_sql("scans")} AS repository_generation,
-            targets.current_path AS target_path,
-            scans.scope,
             scans.updated_at,
+            CASE WHEN json_valid({recipe}) THEN
+                CASE WHEN json_array_length({recipe}, '$.leadSources')
+                          AND json_valid(occurrences.details_json)
+                    THEN json_type(occurrences.details_json, '$.provenance.lead') = 'object'
+                END
+            END AS is_lead,
             triage.status AS decision_status,
             triage.close_reason,
-            triage.updated_at AS decision_updated_at,
-            occurrences.title,
-            occurrences.summary,
-            (SELECT relative_path {PRIMARY_FINDING_LOCATION_SQL}) AS location_path
+            triage.updated_at AS decision_updated_at
         FROM finding_occurrences AS occurrences
         JOIN scans ON scans.id = occurrences.scan_id
         JOIN security_targets AS targets ON targets.id = scans.target_id
@@ -232,8 +241,38 @@ def _indexed_findings(
         """,
         target_values,
     ):
-        key = (repository_group(row), row["finding_id"])
-        grouped.setdefault(aliases.get(key, key), []).append(row)
+        rows[row["occurrence_id"]] = row
+
+    # Lead and Standard findings can reuse an ID for different callers. Split
+    # those IDs by site before applying explicit matches. Other IDs can move.
+    identities_by_id = {
+        oid: (repository_group(row), row["finding_id"]) for oid, row in rows.items()
+    }
+    site_sensitive = {identities_by_id[oid] for oid, row in rows.items() if row["is_lead"]}
+    links = matches.fetchall()
+    for before, after in links:
+        if rows[before]["is_lead"] or rows[after]["is_lead"]:
+            site_sensitive.update((identities_by_id[before], identities_by_id[after]))
+    sites = dict(
+        scan_history._rows_for_ids(
+            connection,
+            f"""SELECT occurrences.id, (SELECT json_array(relative_path, start_line)
+                {PRIMARY_FINDING_LOCATION_SQL})
+            FROM finding_occurrences AS occurrences WHERE id IN (SELECT value FROM json_each(?))""",
+            (oid for oid, identity in identities_by_id.items() if identity in site_sensitive),
+        )
+    )
+
+    def finding_key(oid: str):
+        return identities_by_id[oid], sites.get(oid)
+
+    aliases = scan_history._finding_aliases(
+        (finding_key(before), finding_key(after)) for before, after in links
+    )
+    grouped: dict[tuple, list[sqlite3.Row]] = {}
+    for oid, row in rows.items():
+        identity = finding_key(oid)
+        grouped.setdefault(aliases.get(identity, identity), []).append(row)
 
     # When a match group spans current targets, keep decisions within each verified
     # generation or legacy target in that group. Scoped queries already select their history.
@@ -250,44 +289,49 @@ def _indexed_findings(
             partitions.setdefault(repository_group(row, infer_legacy=False), []).append(row)
         finding_groups.extend(partitions.values())
 
+    # Findings from a scan share timestamps. Limit reuse to this query.
+    parse_time = cache(timestamp_key)
     findings = []
     for occurrences in finding_groups:
         latest = max(
             occurrences,
-            key=lambda row: (timestamp_key(row["created_at"]), row["occurrence_id"]),
+            key=lambda row: (parse_time(row["created_at"]), row["occurrence_id"]),
         )
         decision = max(
             (row for row in occurrences if row["decision_status"] is not None),
-            key=lambda row: (timestamp_key(row["decision_updated_at"]), row["occurrence_id"]),
+            key=lambda row: (parse_time(row["decision_updated_at"]), row["occurrence_id"]),
             default=None,
         )
         status = decision["decision_status"] if decision is not None else "open"
         if (
             status == "closed"
             and decision["close_reason"] == "already_fixed"
-            and timestamp_key(latest["created_at"]) > timestamp_key(decision["decision_updated_at"])
+            and parse_time(latest["created_at"]) > parse_time(decision["decision_updated_at"])
         ):
             status = "open"
+        if status_only:
+            # Keep timestamp validation even when the repository only needs a count.
+            for row in occurrences:
+                timestamp_key(row["scan_started_at"])
+            if decision is not None:
+                timestamp_key(latest["updated_at"])
+            yield {"status": status}
+            continue
         scans = sorted(
             {(row["scan_started_at"], row["scan_id"]) for row in occurrences},
-            key=lambda scan: (timestamp_key(scan[0]), scan[1]),
+            key=lambda scan: (parse_time(scan[0]), scan[1]),
         )
-        component_latest_scan = max(
-            (
-                latest_scan_by_repository[repository]
-                for repository in {repository_group(row) for row in occurrences}
-                if repository in latest_scan_by_repository
-            ),
-            key=scan_history._scan_completion_order,
-            default=None,
-        )
-        latest_scan_id = (
-            selected_latest_scan_id
-            if scan_scope is not None
-            else component_latest_scan["id"]
-            if component_latest_scan is not None
-            else None
-        )
+        latest_scan_id = selected_latest_scan_id
+        if scan_scope is None:
+            latest_rank = max(
+                (
+                    latest_scan_by_repository[repository]
+                    for repository in {repository_group(row) for row in occurrences}
+                    if repository in latest_scan_by_repository
+                ),
+                default=None,
+            )
+            latest_scan_id = completed_scans[latest_rank]["id"] if latest_rank is not None else None
         findings.append(
             {
                 **dict(latest),
@@ -305,7 +349,7 @@ def _indexed_findings(
                     max(
                         latest["updated_at"],
                         decision["decision_updated_at"],
-                        key=lambda value: (timestamp_key(value), value),
+                        key=lambda value: (parse_time(value), value),
                     )
                     if decision is not None
                     else latest["updated_at"]
@@ -318,7 +362,7 @@ def _indexed_findings(
         key=lambda finding: (
             finding["status"] == "open",
             -scan_history.SEVERITY_ORDER.get(finding["severity"], 5),
-            timestamp_key(finding["created_at"]),
+            parse_time(finding["created_at"]),
         ),
         reverse=True,
     )
@@ -330,8 +374,19 @@ def list_repositories(
     args: argparse.Namespace | None = None,
 ) -> dict[str, Any]:
     """Return tracked targets with scan summaries, finding counts, and current checkout availability."""
+    # Keep scan summaries and all per-repository counts on the same snapshot.
+    with scan_history.read_snapshot(connection):
+        return _repository_page(connection, args)
+
+
+def _repository_page(
+    connection: sqlite3.Connection, args: argparse.Namespace | None
+) -> dict[str, Any]:
     by_target: dict[str, dict[str, Any]] = {}
     latest_rows: dict[str, sqlite3.Row] = {}
+    sort = getattr(args, "sort", None)
+    activity = {}
+    connection.create_collation("repository_start", scan_history.scan_start_order())
     for row in connection.execute(
         f"""
         SELECT targets.id AS repository_id, targets.display_name, targets.current_path,
@@ -342,7 +397,7 @@ def list_repositories(
             AND scans.id IN (SELECT scan_id FROM scan_progress)
         LEFT JOIN scan_progress AS progress ON progress.scan_id = scans.id
         LEFT JOIN scan_lifecycles AS lifecycle ON lifecycle.scan_id = scans.id
-        ORDER BY julianday(upper(scans.started_at)) DESC, scans.id DESC, targets.id
+        ORDER BY scans.started_at COLLATE repository_start NULLS LAST, scans.id DESC, targets.id
         """
     ):
         target_id = row["repository_id"]
@@ -359,6 +414,13 @@ def list_repositories(
             continue
         repository = by_target[target_id]
         repository["scanCount"] += 1
+        if sort in ("updated_asc", "updated_desc"):
+            # A scan that started earlier can still have the newest progress.
+            activity[target_id] = max(
+                activity.get(target_id, (False, None)),
+                scan_history.activity_timestamp_key(row["updated_at"])[:2],
+                scan_history.activity_timestamp_key(row["progress_updated_at"])[:2],
+            )
         previous = latest_rows.get(target_id)
         if previous is None or (
             previous["status"] == row["status"] == "complete"
@@ -388,6 +450,7 @@ def list_repositories(
                 identities=identities,
                 scan_scope=scope,
                 legacy_generations=legacy_generations,
+                status_only=True,
             )
         )
 
@@ -408,14 +471,9 @@ def list_repositories(
             )
             and (args.status != "open_findings" or open_findings_count(repository["targetId"]) > 0)
         ]
-        sort = getattr(args, "sort", None)
         if sort:
             # Detect identical checkout labels across page boundaries and searches.
-            names = Counter(
-                os.path.basename(row["targetPath"])
-                for row in by_target.values()
-                if row["scanCount"]
-            )
+            names = Counter(os.path.basename(row["targetPath"]) for row in by_target.values())
             for row in repositories:
                 row["duplicateName"] = names[os.path.basename(row["targetPath"])] > 1
             # Ignore timestamp spelling so equal instants keep the target ID tie-breaker.
@@ -424,9 +482,7 @@ def list_repositories(
                 key=lambda row: (
                     os.path.basename(row["targetPath"]).casefold()
                     if sort.startswith("name_")
-                    else scan_history.activity_timestamp_key(
-                        (row["latestScan"] or {}).get("updatedAt", "")
-                    )[:2]
+                    else activity.get(row["targetId"], (False, None))
                 ),
                 reverse=sort.endswith("_desc"),
             )

@@ -5,6 +5,7 @@ import { expect, spyOn, test } from "bun:test";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Readable } from "node:stream";
+import { prepareStackInput } from "../src/exploitability/analyzers/stacks/packet.js";
 import { DependencyAttemptStore } from "../src/exploitability/attempt-store.js";
 import {
   investigationSkill,
@@ -15,6 +16,7 @@ import { exploitabilityReportSchema } from "../src/exploitability/report/schema.
 import { dependencies } from "./cli-fixtures.js";
 import { git } from "./git-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
+import { enabled } from "./support/dependency-cli-fixture.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 const cve = "CVE-2099-0001";
@@ -52,6 +54,22 @@ const handler = {
   remainingQuestions: ["Can an external caller reach the handler?"],
 };
 
+const decodeSink = {
+  id: "decode",
+  function: "decode",
+  package: "sample-codec",
+  versionScheme: "semver",
+  affectedVersions: ["<2.0.0"],
+  preconditions: [],
+};
+
+function document(name: string) {
+  return {
+    format: "codex-security.stacks/v2",
+    captures: [{ stacks: [{ frames: [{ name: "decode" }, { name }] }] }],
+  };
+}
+
 function selectFrames(receiptId: string, indices = [0]) {
   return indices.map((index) => ({
     receiptId,
@@ -75,20 +93,24 @@ async function fixture(root: string) {
   git(repo, "add", path);
   git(repo, "-c", "commit.gpgSign=false", "commit", "-qm", "Example callers");
 
-  async function run(args: string[], input?: unknown) {
+  async function invoke(
+    command: "validate" | "exploitability",
+    args: string[],
+    input?: unknown,
+  ) {
     const deps = dependencies({
       currentDirectory: root,
+      environment: enabled,
       onCodex: () => {
         throw new Error("A hosted investigation must not launch Codex.");
       },
     });
-    deps.environment["CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY"] = "1";
     if (input) deps.recordsInput = Readable.from([JSON.stringify(input)]);
     const io = createCliTest(main);
     const code = await io.runCli(
       [
-        "exploitability",
-        "run",
+        command,
+        command === "validate" ? "session" : "run",
         ...args,
         "--state",
         join(root, "run.sqlite"),
@@ -97,13 +119,99 @@ async function fixture(root: string) {
       deps,
     );
     if (code) throw new Error(io.stderr.text());
+    if (command === "exploitability") {
+      expect(io.stderr.text()).toContain("deprecated");
+      expect(io.stderr.text()).toContain("cs validate session");
+    } else {
+      expect(io.stderr.text()).not.toContain("deprecated");
+    }
     return JSON.parse(io.stdout.text());
   }
-  return { repo, run, state: join(root, "run.sqlite") };
+  return {
+    repo,
+    run: (args: string[], input?: unknown) => invoke("validate", args, input),
+    legacyRun: (args: string[]) => invoke("exploitability", args),
+    state: join(root, "run.sqlite"),
+  };
 }
 
-test("the hosted skill includes self-review but omits repository-only roles", () => {
-  const skill = investigationSkill();
+test("trace coverage keeps exact manifest paths and identifies changes in scope", async () => {
+  await using dir = await scopedTemporaryDirectory("hosted-trace-");
+  const { run, repo } = await fixture(dir.path);
+  const manifest = (name: string) =>
+    JSON.stringify({ dependencies: { [name]: "1.0.0" } });
+  for (const name of [" app", "app", "worker"]) {
+    await mkdir(join(repo, name));
+    await writeFile(
+      join(repo, name, "package.json"),
+      manifest(name === "app" ? "other" : "sample-codec"),
+    );
+  }
+  git(repo, "add", ".");
+  git(repo, "-c", "commit.gpgSign=false", "commit", "-qm", "Add manifests");
+  await run(["init", ...hypothesis, "--repo", repo]);
+  await writeFile(join(repo, "worker", "package.json"), manifest("other"));
+  const trace = (file: string) =>
+    run(["trace-code"], {
+      package: "sample-codec",
+      files: [file],
+      source_only: true,
+      max_hops: 0,
+      time_budget_ms: 30000,
+    });
+  expect(await trace(" app/package.json")).toMatchObject({
+    trace: [{ from: { name: " app/package.json" } }],
+    coverage: { complete: true },
+  });
+  expect(await trace("app/package.json")).toMatchObject({
+    trace: [],
+    coverage: { complete: true },
+  });
+  expect(await trace("worker/package.json")).toMatchObject({
+    trace: [],
+    coverage: {
+      complete: false,
+      limits: [expect.stringContaining("pinned revision")],
+    },
+  });
+  await run(["record-assessments"], {
+    items: [{ id: "request", use: handler }],
+  });
+  const { report } = await run(["draft"]);
+  expect(report.vulnerabilities[0].analyses[0].coverage.searches).toMatchObject(
+    [
+      { result: "matches", completeness: "complete" },
+      { result: "no_match", completeness: "complete" },
+      { result: "unknown", completeness: "partial" },
+    ],
+  );
+});
+
+test.each([
+  ["validate", "session"],
+  ["exploitability", "run"],
+])(
+  "%s %s skill requires the hosted investigation opt-in",
+  async (command, group) => {
+    const io = createCliTest(main);
+    const code = await io.runCli([command, group, "skill"], dependencies());
+    expect(code).not.toBe(0);
+    expect(io.stderr.text()).toContain(
+      "CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1",
+    );
+    expect(io.stdout.text()).not.toContain(investigationSkill("Review"));
+  },
+);
+
+test("validate session skill includes self-review but omits repository-only roles", async () => {
+  const io = createCliTest(main);
+  const code = await io.runCli(
+    ["validate", "session", "skill"],
+    dependencies({ environment: enabled }),
+  );
+  expect(code, io.stderr.text()).toBe(0);
+  const skill = io.stdout.text();
+  expect(skill).toContain("cs validate session");
   expect(skill).toContain(investigationSkill("Review"));
   expect(skill).not.toContain(repositorySkill("Split work"));
   expect(skill).not.toContain(repositorySkill("Repository review"));
@@ -165,11 +273,7 @@ test("hosted init freezes raw captures, catalog selectors and scope for resume",
   await mkdir(raw);
   const write = (name: string, data: unknown) =>
     writeFile(join(raw, name + ".json"), JSON.stringify(data));
-  const capture = (name: string) =>
-    write("stacks", {
-      format: "codex-security.stacks/v2",
-      captures: [{ stacks: [{ frames: [{ name: "decode" }, { name }] }] }],
-    });
+  const capture = (name: string) => write("stacks", document(name));
   await capture("handler");
   await write("sources", {
     format: "codex-security.sources/v2",
@@ -181,16 +285,7 @@ test("hosted init freezes raw captures, catalog selectors and scope for resume",
   await write("sinks", {
     format: "codex-security.sinks/v2",
     cve,
-    sinks: [
-      {
-        id: "decoder",
-        function: "decode",
-        package: "sample-codec",
-        versionScheme: "semver",
-        affectedVersions: ["1.0.0"],
-        preconditions: [],
-      },
-    ],
+    sinks: [{ ...decodeSink, id: "decoder", affectedVersions: ["1.0.0"] }],
   });
   using lookup = spyOn(globalThis, "fetch").mockResolvedValue(
     Response.json(advisory),
@@ -273,7 +368,9 @@ test("hosted assessments cite their own observations even when submitted in reve
     labels: { caller: name },
     frames: [
       { name: "decode" },
-      { name, location: path, line: i + 2, sourceRevision },
+      i === 0
+        ? { name, location: "./" + path, line: 2, sourceRevision }
+        : { name, location: path + ":3", sourceRevision },
     ],
   }));
   await writeFile(
@@ -333,7 +430,7 @@ test("hosted assessments cite their own observations even when submitted in reve
     location: "job",
     version: null,
     verdict: "unknown",
-    reason: "The injected plugin chooses the decoder and the input.",
+    reason: handler.reason,
     evidence: [{ path, startLine: 3, endLine: 3, supports: ["context"] }],
     proof: { conditions: [] },
     observations: [],
@@ -380,7 +477,10 @@ test("hosted assessments cite their own observations even when submitted in reve
   await expect(submit([assess(handler, [1])])).rejects.toThrow(
     /Frame 1: .*proof\.sink\.function.*handler/i,
   );
-  await submit([assess(handler, [1, 0])]);
+  const dotted = structuredClone(handler);
+  dotted.evidence[0]!.path = "./" + path;
+  dotted.proof.sink.callSite.path = "./" + path;
+  await submit([assess(dotted, [1, 0])]);
   const { report } = await run(["finalize", "--json"]);
   const detail = await run(["query-graph"], {
     witness: sample.id,
@@ -398,6 +498,7 @@ test("hosted assessments cite their own observations even when submitted in reve
     noMatch: 0,
     noCoverage: 0,
   });
+  expect(issue!.result!.reason.split(handler.reason)).toHaveLength(2);
   for (const use of [handler, job]) {
     const finding = issue!.findings.find(
       (f) => f.observationId === observed(use.location).id,
@@ -478,12 +579,72 @@ const hypothesis = [
   "--vuln-description",
   "Does the decoder consume external bytes?",
 ];
-function document(name: string) {
-  return {
+const window = { start: "2026-01-01T00:00:00Z", end: "2026-01-02T00:00:00Z" };
+
+test("deprecated exploitability run shares state with validate session and warns on stderr", async () => {
+  await using dir = await scopedTemporaryDirectory("hosted-alias-");
+  const { repo, run, legacyRun } = await fixture(dir.path);
+  await legacyRun(["init", ...hypothesis, "--repo", repo]);
+  await run(["record-observations"], document("handler"));
+  const { observations } = await legacyRun(["next"]);
+  expect(observations).toMatchObject([{ id: "captures/0/stacks/0" }]);
+  expect((await run(["next"])).observations).toEqual(observations);
+});
+
+test("captured uses stay within the selected labels, query window and workload", async () => {
+  await using dir = await scopedTemporaryDirectory("hosted-scope-");
+  const { repo, run } = await fixture(dir.path);
+  await run(["init", ...hypothesis, "--repo", repo], {
+    sinks: [{ ...decodeSink, affectedVersions: ["2.0.0"] }],
+  });
+  const labels = { service: "api" };
+  const staging = { ...labels, environment: "staging" };
+  const api = { workload: staging.service, environment: staging.environment };
+  const query = { selectors: { labels }, window };
+  const frames = [{ name: "decode" }, { name: "handler" }];
+  const sample = { frames, labels: staging, observedAt: window.start };
+  const stacks = [
+    { ...sample, labels: { ...staging, service: "worker" } },
+    { ...sample, observedAt: "2026-01-02T00:00:00.000001Z" },
+    { ...sample, observedAt: window.end },
+    { ...sample, labels: api },
+  ];
+  await run(["record-observations"], {
     format: "codex-security.stacks/v2",
-    captures: [{ stacks: [{ frames: [{ name: "decode" }, { name }] }] }],
-  };
-}
+    captures: [{ query, stacks }, { stacks: [{ frames }, { frames, labels }] }],
+  });
+  const { observations } = await run(["next"]);
+  const worker = { ...api, workload: "worker" };
+  function submit(i: number, place = api, verdict = "ruled_out") {
+    const { id, receiptId } = observations[i];
+    const use = {
+      ...handler,
+      verdict,
+      place,
+      evidence: [{ path, startLine: 1, endLine: 2, supports: ["exclusion"] }],
+      receiptSelections: selectFrames(receiptId),
+    };
+    return run(["record-assessments"], {
+      items: [{ id: "call-" + i, observationId: id, use }],
+    });
+  }
+  await expect(submit(0, worker)).rejects.toThrow(/label service/i);
+  await expect(submit(1)).rejects.toThrow(/query window/i);
+  await expect(submit(2, worker)).rejects.toThrow(/workload/i);
+  await expect(
+    submit(2, { ...api, environment: "production" }),
+  ).rejects.toThrow(/environment/i);
+  await expect(submit(3)).rejects.toThrow(/label service/i);
+  await expect(submit(4)).rejects.toThrow(/workload/i);
+  await expect(submit(5)).rejects.toThrow(/environment/i);
+  await expect(submit(0, api, "unknown")).rejects.toThrow(/workload/i);
+  await submit(0, worker, "unknown");
+  for (const index of [1, 3, 4, 5]) await submit(index, api, "unknown");
+  await submit(2);
+  expect(
+    (await run(["finalize"])).report.vulnerabilities[0].result.verdict,
+  ).toBe("unknown");
+});
 
 test("init requires exactly one subject and accepts an initial capture for a package hypothesis", async () => {
   await using dir = await scopedTemporaryDirectory("hosted-hypothesis-");
@@ -546,6 +707,9 @@ test("pasted documents and stored receipts append once, preserving existing IDs 
   };
   const { receiptId } = await run(["record-evidence"], request);
   expect(await run(["record-evidence"], request)).toMatchObject({ receiptId });
+  expect(
+    await run(["record-evidence"], { ...request, kind: "runtime" }),
+  ).toMatchObject({ receiptId });
   const saved = await append({ receiptId });
   expect(saved).toEqual({ observationIds: ["captures/1/stacks/0"] });
   expect(await append({ receiptId })).toEqual(saved);
@@ -579,11 +743,35 @@ test("pasted documents and stored receipts append once, preserving existing IDs 
   await expect(run(["draft"])).rejects.toThrow(/missing observations/i);
 });
 
+test("a finalized investigation from another report version gives recovery instructions", async () => {
+  await using dir = await scopedTemporaryDirectory("hosted-version-");
+  const { repo, run, state } = await fixture(dir.path);
+  await run(["init", ...hypothesis, "--repo", repo]);
+  const prior = { report: { schemaVersion: 3, status: "complete" } };
+  const store = new DependencyAttemptStore(state, { create: false });
+  try {
+    store.set("investigation", "final", prior);
+    for (const args of [
+      ["next"],
+      ["finalize", "--json"],
+      ["finalize", "--format", "md", "--report-file", "review.md"],
+      ["finalize", "--format", "html", "--report-file", "review.html"],
+    ])
+      await expect(run(args)).rejects.toThrow(
+        /schema version 3.*original.*new --state/u,
+      );
+    expect(store.get("investigation", "final")).toEqual(prior);
+  } finally {
+    store.close();
+  }
+});
+
 test("draft exports stay editable and finalization seals the reviewed revision", async () => {
   await using dir = await scopedTemporaryDirectory("hosted-draft-");
   const { repo, run, state } = await fixture(dir.path);
-  await run(["init", ...hypothesis, "--repo", repo]);
-  await run(["record-observations"], document("handler"));
+  const initial = await run(["init", ...hypothesis, "--repo", repo]);
+  const capture = document("handler");
+  await run(["record-observations"], capture);
   const [sample] = (await run(["next"])).observations;
   const use = { ...handler, receiptSelections: selectFrames(sample.receiptId) };
   const submit = (reason: string, expectedRevision: number) =>
@@ -603,6 +791,15 @@ test("draft exports stay editable and finalization seals the reviewed revision",
   const draft = await run(["draft", "--json", "--report-file", filename]);
   expect(JSON.parse(await readFile(reportPath, "utf8"))).toEqual(draft.report);
   const issue = draft.report.vulnerabilities[0];
+  // Importing the same capture at initialization must give the same digest.
+  const input = join(dir.path, "capture.json");
+  await writeFile(input, JSON.stringify(capture));
+  const upfront = await prepareStackInput({
+    repository: repo,
+    hypothesis: initial.hypothesis,
+    input,
+  });
+  expect(issue.analyses[0].audit.inputDigest).toBe(upfront.inputDigest);
   expect(issue.findings[0]).toMatchObject({
     observationId: sample.id,
     conclusionClaim: { id: "one" },
@@ -646,16 +843,7 @@ test("draft exports stay editable and finalization seals the reviewed revision",
 test("profiler receipts preserve page coverage and convert root-first frames once", async () => {
   await using dir = await scopedTemporaryDirectory("hosted-profiler-");
   const { repo, run } = await fixture(dir.path);
-  const window = { start: "2026-01-01T00:00:00Z", end: "2026-01-02T00:00:00Z" };
-  const sink = {
-    id: "decode",
-    function: "decode",
-    package: "sample-codec",
-    versionScheme: "semver",
-    affectedVersions: ["<2.0.0"],
-    preconditions: [],
-  };
-  await run(["init", ...hypothesis, "--repo", repo], { sinks: [sink] });
+  await run(["init", ...hypothesis, "--repo", repo], { sinks: [decodeSink] });
   const recordQuery = (result: unknown) =>
     run(["record-evidence"], {
       server: "profiler",
@@ -671,10 +859,10 @@ test("profiler receipts preserve page coverage and convert root-first frames onc
       clickhouse_query_id: "query-id",
       scope: {
         service: "sample",
-        start: window.start,
-        end: window.end,
+        ...window,
         query: {
           kind: "pair",
+          requestTag: "profiler-request-tag",
           sources: [{ name: "request" }],
           sinks: [{ name: "decode" }],
         },
@@ -712,6 +900,25 @@ test("profiler receipts preserve page coverage and convert root-first frames onc
   expect(evidence.result.structuredContent.stack.labels).toEqual({
     service: "sample",
   });
+  expect(evidence.result.structuredContent.query.selectors.query).toEqual(
+    graph.metadata.scope.query,
+  );
+  const use = {
+    ...handler,
+    verdict: "unknown",
+    receiptSelections: selectFrames(sample.receiptId),
+  };
+  await run(["record-assessments"], {
+    items: [{ id: "sample", observationId: sample.id, use }],
+  });
+  const { report } = await run(["draft"]);
+  const receipts = report.vulnerabilities[0].analyses[0].evidence.receipts;
+  expect(receipts[sample.receiptId].query).toEqual({
+    coverage: "partial",
+    window,
+    selectors: { labels: { service: "sample" } },
+  });
+  expect(JSON.stringify(report)).not.toContain("profiler-request-tag");
   const empty = {
     ...graph,
     metadata: {
@@ -838,6 +1045,9 @@ test("a file receipt must match the supplied digest and cannot impersonate a hos
     resource: { path, sha256: hash("sha256", bytes) },
   };
   const { receiptId } = await run(["record-evidence"], request);
+  expect(
+    await run(["record-evidence"], { ...request, kind: "runtime" }),
+  ).toMatchObject({ receiptId });
   await run(["record-observations"], { receiptId });
   expect((await run(["next"])).observations).toHaveLength(1);
   await writeFile(path, "changed");

@@ -47,6 +47,9 @@ ${jsonLineInputSource(`      if (message.method === 'initialized') return;
       let result;
       if (message.method === 'initialize') {
         result = { userAgent: 'fixture', codexHome: '/fixture', platformFamily: 'unix', platformOs: 'macos' };
+      } else if (message.method === 'thread/turns/list' && existsSync(preflightMarkerPath + '.turn')) {
+        const turn = JSON.parse(readFileSync(preflightMarkerPath + '.turn', 'utf8'));
+        result = { data: [{ startedAt: Math.floor(Date.now() / 1000), ...turn }] };
       } else if (message.method === 'thread/read') {
         preflight.requests.push({ method: message.method, threadId: message.params.threadId });
         writeFileSync(preflightMarkerPath, JSON.stringify(preflight));
@@ -61,6 +64,11 @@ ${jsonLineInputSource(`      if (message.method === 'initialized') return;
         result = { config: { default_permissions: 'codex_security_deep_scan_worker', permissions: { codex_security_deep_scan_worker: preflightProfile }, mcp_servers: { 'fixture.catalog': { command: 'node' }, 'codex-security': { url: 'https://fixture.invalid/mcp' } } }, origins: {}, layers: null };
       } else if (message.method === 'permissionProfile/list') {
         result = { data: [{ id: 'codex_security_deep_scan_worker', description: null, allowed: preflightAllowed }], nextCursor: null };
+      } else if (message.method === 'mcpServerStatus/list') {
+        preflight.requests.push({ method: message.method, ...message.params });
+        writeFileSync(preflightMarkerPath, JSON.stringify(preflight));
+        result = { data: env.FAKE_CODEX_WRITER_CATALOG ? JSON.parse(env.FAKE_CODEX_WRITER_CATALOG) :
+          [{ name: 'cs_artifacts', tools: { record_codex_security_scan_draft: {} }, toolsError: null }] };
       } else if (message.method === 'account/read') {
         result = accountResult;
       } else if (message.method === 'configRequirements/read') {

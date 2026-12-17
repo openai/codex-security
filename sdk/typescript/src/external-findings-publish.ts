@@ -24,11 +24,8 @@ import {
 } from "./private-finding-import.js";
 import { readCloudCredentials } from "./cloud-publish.js";
 import type { LocalExternalImportOptions } from "./external-findings-import.js";
-import { armorCodeRepositoryUrl } from "./armorcode-findings.js";
+import { armorCodeRepositoryUrls } from "./armorcode-findings.js";
 import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
-import { tenableReportFormat } from "./tenable-findings.js";
-import { crowdstrikeReportFormat } from "./crowdstrike-findings.js";
-import { tenzaiReportFormat } from "./tenzai-findings.js";
 import {
   guardianFindingId,
   guardianFindingRepository,
@@ -42,8 +39,10 @@ import {
 } from "./runtime.js";
 import {
   EXTERNAL_FINDINGS_PROVIDERS,
+  fileSourceDeclaration,
   readExternalFindings,
   requireCloudReader,
+  localOnlyReaders,
   semgrepSarifRepositories,
   snykFileRepositories,
   type CloudFindingsReader,
@@ -573,12 +572,8 @@ function checkFindingProvider(
   provider: Provider,
 ): void {
   function checkFormat(format: unknown) {
-    if (format === tenableReportFormat)
-      requireCloudReader({ provider: "tenable" });
-    if (format === crowdstrikeReportFormat)
-      requireCloudReader({ provider: "crowdstrike" });
-    if (format === tenzaiReportFormat)
-      requireCloudReader({ provider: "tenzai" });
+    for (const reader of localOnlyReaders)
+      if (format === reader.format) requireCloudReader(reader);
     if (format === guardianSelectionFormat && provider !== "semgrep")
       throw new CodexSecurityError(
         "Use the semgrep provider for Guardian findings.",
@@ -1007,6 +1002,11 @@ async function preparePublicationInput(
   declaredUrl?: string,
   fileRepositories?: () => readonly ExternalSourceRepository[],
 ): Promise<PreparedExternalPublication> {
+  const fileSource = fileSourceDeclaration(
+    options.provider,
+    declaredUrl,
+    "cloud",
+  );
   const record = workbench !== "preview" && workbench?.record;
   function withReceipts(
     scope: ExternalPublicationPreview,
@@ -1554,11 +1554,7 @@ async function preparePublicationInput(
     }
     if (provider === "armorcode")
       requireDestination("ArmorCode source", declaredUrl);
-    if (report?.["format"] === guardianSelectionFormat)
-      requireDestination(
-        "Guardian source",
-        declaredScannerRepositoryUrl(report["repositoryUrl"], "Guardian"),
-      );
+    requireDestination("Declared source", fileSource);
     // An immutable retry may refer to an earlier repository name. Additional
     // file declarations outside its saved findings authorize no new writes.
     if (!historical)
@@ -1627,11 +1623,6 @@ async function preparePublicationInput(
       // Resume only the exact bytes already approved under an older reader.
       if (provider === "continuum" && !historical)
         checkRetainedContinuumPatches(evidence.source_data);
-      const guardian = guardianFindingRepository(finding, "cloud");
-      if (guardian) {
-        requireDestination(id, guardian);
-        requireDestination(id, evidence.details?.repository?.url);
-      }
       checkRetainedTrivyProvider(provider, finding);
       if (trivyReportUrls) {
         const remote = trivyRepositoryUrl(
@@ -1652,7 +1643,7 @@ async function preparePublicationInput(
         evidence.details?.repository?.url,
       ];
       if (provider === "armorcode") {
-        urls.push(armorCodeRepositoryUrl(evidence.source_data, "cloud"));
+        urls.push(...armorCodeRepositoryUrls(evidence.source_data, "cloud"));
       } else if (provider === "wiz") {
         const native =
           hasProjection ||

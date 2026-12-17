@@ -101,6 +101,8 @@ export interface CodexWorkerResult {
   turnId?: string;
   usage?: WorkerTokenUsage | null;
   diagnostics?: CodexWorkerDiagnostic[];
+  /** Last observed draft tool event for this attempt. The saved file remains authoritative. */
+  draftCall?: "unobserved" | "in_progress" | "failed" | "completed";
 }
 
 /** SDK failure diagnostics retained alongside artifact-validation failures. */
@@ -116,6 +118,7 @@ export interface CodexWorkerDiagnostic {
 export interface CodexWorkerExecutor {
   run(request: CodexWorkerRequest): Promise<CodexWorkerResult>;
   watchParentTurn?(threadId: string): void;
+  prepareParentTurn?(cwd: string, signal: AbortSignal): Promise<void>;
   readParentRefusal?(): Promise<string | undefined>;
   compareFindings?(
     prompt: string,

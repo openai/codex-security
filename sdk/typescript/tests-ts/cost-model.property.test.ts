@@ -5,7 +5,9 @@ import {
   formatScanCost,
   formatScanCosts,
   formatScanCostTokens,
+  formatTokenUsage,
   formatUsd,
+  sumScanCostRanges,
   tokenUsage,
 } from "../src/cost-model.js";
 import { propertyOptions } from "./support/property.js";
@@ -68,6 +70,8 @@ test.each([
   "returns the published standard rates for %s",
   (model, short, long) => {
     const pricing = estimateScanCost(model, mixedUsage)?.pricing;
+    expect(pricing?.source).toStartWith("https://");
+    expect(pricing?.asOf).toMatch(/^\d{4}-\d{2}-\d{2}$/u);
     expect(pricing?.usdPerMillionTokens).toEqual(rates(short));
     expect(pricing?.longContextUsdPerMillionTokens).toEqual(
       long ? rates(long) : undefined,
@@ -191,6 +195,7 @@ test("rejects incomplete or inconsistent token accounting", () => {
     { ...usage, reasoning_output_tokens: 21 },
   ]) {
     expect(tokenUsage(invalid)).toBeNull();
+    expect(formatTokenUsage(invalid)).toBeNull();
   }
   expect(estimateScanCost("gpt-5.6-sol", {})).toBeNull();
 });
@@ -244,10 +249,14 @@ test("charges known writes and widens the upper estimate for unreported writes",
     min: 4.1,
     max: 8.2,
   });
-  expect(withWrites(300_000, false)).toMatchObject({
+  const partial = withWrites(300_000, false);
+  expect(partial).toMatchObject({
     cacheWriteInputTokens: 300_000,
     estimatedUsdRange: { min: 4.475, max: 10.2 },
   });
+  expect(formatScanCostTokens(partial)).toContain(
+    "at least 300,000 cache writes",
+  );
 });
 
 test("component totals carry uncertainty from any scan, including legacy charges", () => {
@@ -278,6 +287,11 @@ test("component totals carry uncertainty from any scan, including legacy charges
   );
   const { estimatedUsdRange: _range, pricing: _pricing, ...legacy } = heavy;
   legacy.estimatedUsd = 3;
+  expect(sumScanCostRanges([legacy, heavy])).toEqual({
+    min: 173.625,
+    max: null,
+    context: "unknown",
+  });
   expect(formatScanCosts([heavy, legacy, cyber])).toBe(
     "$186.125 (includes legacy estimate, upper estimate unavailable)",
   );

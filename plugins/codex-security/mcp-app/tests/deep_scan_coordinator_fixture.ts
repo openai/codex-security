@@ -1,6 +1,7 @@
 import type { ScanDraftInput } from "../src/artifact-scan-draft.js";
 import { writeJson } from "./support/json.ts";
 import type { CoordinatorOptions } from "../src/deep-scan/coordinator.js";
+import type { CompareReports } from "../src/deep-scan/iteration.js";
 import type {
   DeepScanConfig,
   DeepScanRunState,
@@ -22,6 +23,7 @@ import { importModule } from "./import-module.ts";
 
 export const {
   DeepScanCoordinator,
+  CodexSdkWorkerExecutor: WorkerExecutor,
   DeepScanCoordinatorRegistry,
   WorkbenchDeepScanStore,
   DeepScanNonRetryableError,
@@ -33,6 +35,7 @@ export const {
   stdin: {
     contents: `
       export * from "./registry.ts";
+      export { CodexSdkWorkerExecutor } from "./executor.ts";
       export { WorkbenchDeepScanStore } from "./store.ts";
       export { codexWorkerTurnError } from "./errors.ts";
       export { recordCodexSecurityWorkerScanDraft } from "../artifact-scan-draft.ts";
@@ -40,6 +43,9 @@ export const {
     resolveDir: path.join(import.meta.dirname, "../src/deep-scan/"),
   },
 });
+// The worker and coordinator must share the non-retryable error class.
+export const CodexSdkWorkerExecutor: typeof import("../src/deep-scan/executor.js").CodexSdkWorkerExecutor =
+  WorkerExecutor;
 export const iterationInputs = (claim: StoreInput<"recordIteration">) =>
   claim.workerIds.map((discoveryWorkerId, inputOrder) => ({
     dedupWorkerId: claim.id,
@@ -477,4 +483,10 @@ export function captureDrafts() {
       drafts.push(draft);
     },
   };
+}
+
+export function fakeComparison(
+  reply: (prompt: string, schema: { properties: object }) => Promise<string>,
+): CompareReports {
+  return async (prompt, schema, read) => read(await reply(prompt, schema));
 }

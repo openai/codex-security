@@ -49,6 +49,7 @@ from workbench_test_support import (
 
 sys.path.insert(0, str(SCRIPT.parent))
 import workbench_saved_results as results
+from finalize_scan_contract import write_sarif_projection
 
 
 def call_scan(state, scan_id, command, *args):
@@ -75,6 +76,39 @@ def export_csv(state_dir, scan_id):
     exported = scan_command(state_dir, "export-findings", scan_id, "--format", "csv")["export"]
     with Path(exported["path"]).open(encoding="utf-8", newline="") as stream:
         return list(csv.DictReader(stream))
+
+
+@pytest.mark.cross_platform
+def test_lead_citations_survive_publication_and_search(tmp_path):
+    state, target, scan_id, directory = empty_target_scan(tmp_path)
+    documents = write_completed_contract(directory, scan_id, target)
+    finding = documents["findings"]["findings"][0]
+    primary = {"report": "report.sarif", "run": 0, "result": 3, "ruleId": "CVE-2099-1234"}
+    supporting = {**primary, "result": 5, "ruleId": "CVE-2099-5678"}
+    finding["summary"] = "The reviewer also mentioned CVE-2099-12345."
+    finding["provenance"].update(
+        lead=primary, corroboratingLeads=[{**supporting, "severity": {"level": "low"}}]
+    )
+    (directory / "findings.json").write_text(json.dumps(documents["findings"]))
+    scan_command(state, "complete-scan", scan_id)
+
+    report = (directory / "report.md").read_text(encoding="utf-8")
+    (saved,) = json.loads((directory / "findings.json").read_text(encoding="utf-8"))["findings"]
+    assert saved["summary"] == finding["summary"]
+    assert saved["provenance"] == finding["provenance"]
+    (row,) = export_csv(state, scan_id)
+    sarif = json.loads((directory / "exports/results.sarif").read_text(encoding="utf-8"))
+    (result,) = sarif["runs"][0]["results"]
+    assert result["properties"]["leads"] == [primary, supporting]
+    for citation in (primary, supporting):
+        rule = citation["ruleId"]
+        assert rule in report.split()
+        assert rule in row["summary"].replace(",", "").split()
+        assert rule in result["message"]["text"].replace(",", "").split()
+        scoped = call_scan(state, scan_id, "list-findings", "--query", rule.lower())
+        assert scoped["findingsPage"]["total"] == 1
+        (match,) = call_workbench(state, "list-global-findings", "--query", rule)["findings"]
+        assert match["scanId"] == scan_id
 
 
 def test_export_counts_deferred_items_from_separate_coverage(tmp_path: Path, workbench_api) -> None:
@@ -600,6 +634,10 @@ def test_completed_findings_export_inside_scan_directory(tmp_path: Path) -> None
     assert sarif_exported["export"] == {"format": "sarif", "path": str(sarif_path)}
     assert sarif_path.read_bytes() == sealed_sarif
 
+    write_sarif_projection(scan_dir, source_root=target)
+    source_sarif = sarif_path.read_bytes()
+    assert b'"primaryLocationLineHash"' in source_sarif
+
     exported = scan_command(state_dir, "export-findings", scan_id, "--format", "csv")
     csv_path = scan_dir / "exports" / "findings.csv"
     assert exported["export"] == {"format": "csv", "path": str(csv_path)}
@@ -610,6 +648,8 @@ def test_completed_findings_export_inside_scan_directory(tmp_path: Path) -> None
         "format": "json",
         "path": str(scan_dir / "findings.json"),
     }
+
+    assert sarif_path.read_bytes() == source_sarif
 
     def reject_export(error):
         rejected = scan_command(
@@ -622,7 +662,7 @@ def test_completed_findings_export_inside_scan_directory(tmp_path: Path) -> None
         assert not retained["threatModelAvailable"]
         assert "threatModel" not in retained
         assert "threatModel" not in retained["artifacts"]
-        assert sarif_path.read_bytes() == sealed_sarif
+        assert sarif_path.read_bytes() == source_sarif
 
     sealed_manifest_bytes = manifest_path.read_bytes()
     mutated_manifest = json.loads(sealed_manifest_bytes)
@@ -631,7 +671,7 @@ def test_completed_findings_export_inside_scan_directory(tmp_path: Path) -> None
     manifest_path.write_text(json.dumps(mutated_manifest))
     repeated_completion = scan_command(state_dir, "complete-scan", scan_id, check=False)
     assert "sealed scan manifest changed after completion" in str(repeated_completion["stderr"])
-    assert sarif_path.read_bytes() == sealed_sarif
+    assert sarif_path.read_bytes() == source_sarif
     reject_export("sealed scan manifest changed after completion")
     manifest_path.write_bytes(sealed_manifest_bytes)
     findings_path = scan_dir / "findings.json"
@@ -672,6 +712,7 @@ def test_deep_csv_uses_candidate_ids_from_the_validated_document(
     cases = (
         ("candidate", {"candidateId": "DSS-145", "reportId": "DSS-999"}, "DSS-145"),
         ("ledger", {"ledgerRowId": "DSS-148"}, "DSS-148"),
+        ("literal", {"candidateId": "\ufeff"}, "\ufeff"),
     )
     findings_document["findings"] = [
         {
@@ -710,7 +751,7 @@ def test_deep_csv_uses_candidate_ids_from_the_validated_document(
             SimpleNamespace(scan_id=scan_id, format="csv"),
         )["export"]
     assert "DSS-replaced" in findings_path.read_text()
-    with Path(exported["path"]).open(newline="") as source:
+    with Path(exported["path"]).open(encoding="utf-8", newline="") as source:
         reader = csv.DictReader(source)
         assert list(reader) == rows
     assert reader.fieldnames == [
@@ -825,6 +866,12 @@ def test_completed_findings_are_returned_in_bounded_pages(tmp_path: Path) -> Non
     digest = hashlib.sha256(patch_path.read_bytes()).hexdigest()
     assert remediation["patchDigest"] == f"sha256:{digest}"
     assert generated["workspace"]["results"]["findings"] == completed["findings"]
+
+    occurrence_id = last["findings"][-1]["occurrenceId"]
+    dismissed = close_finding(state_dir, occurrence_id, "false_positive", "Already mitigated")
+    triage = {row["occurrenceId"]: row["triage"] for row in dismissed["scan"]["findings"]}
+    assert triage[occurrence_id]["note"] == "Already mitigated"
+    assert dismissed["workspace"]["results"]["findings"] == completed["findings"]
 
 
 def test_embedded_and_paged_findings_bound_large_stored_fields(tmp_path: Path) -> None:

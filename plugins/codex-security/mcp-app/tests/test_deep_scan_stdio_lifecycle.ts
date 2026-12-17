@@ -59,6 +59,8 @@ const serverBundle =
       ).outputFiles![0].contents;
 const exec = promisify(execFile);
 const threadId = "stdio-owner";
+// One lifecycle step can include several Python helpers and native subprocesses.
+const lifecycleTimeoutMs = 60_000;
 const startTool = "start_codex_security_deep_scan";
 const cancelTool = "cancel_codex_security_scan";
 const turnMetadata = "x-codex-turn-metadata";
@@ -118,39 +120,45 @@ async function expireCoordinator(fixture: Fixture, scanId: string) {
   );
 }
 
+const refusal = "The input was rejected by the content policy.";
+function refusalEvent(turnId: string) {
+  return {
+    type: "event_msg",
+    payload: {
+      type: "task_complete",
+      turn_id: turnId,
+      error: { message: refusal, codex_error_info: "invalid_prompt" },
+    },
+  };
+}
+
+async function interruptDiscovery(fixture: Fixture) {
+  const first = await fixture.connect();
+  const { scanId } = await first.start({ targetPath: fixture.targetPath });
+  await fixture.workers(1);
+  await first.rpc.stop();
+  await expireCoordinator(fixture, scanId);
+  return scanId;
+}
+
 for (const restart of [false, true])
   lifecycle(
     `a terminal refusal in the ${restart ? "resuming" : "initiating"} native turn stops the pending worker`,
     async (fixture) => {
       const rollout = path.join(fixture.codexHome, threadId + ".jsonl");
-      const refusal = "The input was rejected by the content policy.";
-      const completed = (turnId: string) => ({
-        type: "event_msg",
-        payload: {
-          type: "task_complete",
-          turn_id: turnId,
-          error: { message: refusal, codex_error_info: "invalid_prompt" },
-        },
-      });
-      const terminal = jsonLines([completed("active")]);
+      const terminal = jsonLines([refusalEvent("active")]);
       // The native writer can append a terminal record across multiple reads.
       await writeFile(
         rollout,
         jsonLines([
           { type: "turn_context", payload: { turn_id: "active" } },
-          completed("older"),
+          refusalEvent("older"),
         ]) + terminal.slice(0, 32),
       );
       await fixture.workerMode("wait");
-      let request: Record<string, unknown> = { targetPath: fixture.targetPath };
-      if (restart) {
-        const first = await fixture.connect();
-        const { scanId } = await first.start(request);
-        await fixture.workers(1);
-        await first.rpc.stop();
-        await expireCoordinator(fixture, scanId);
-        request = { scanId };
-      }
+      const request = restart
+        ? { scanId: await interruptDiscovery(fixture) }
+        : { targetPath: fixture.targetPath };
       const server = await fixture.connect();
       const { id, scanId } = await server.start(request, {
         [turnMetadata]: { thread_id: threadId, turn_id: "active" },
@@ -159,8 +167,10 @@ for (const restart of [false, true])
       await appendFile(rollout, terminal.slice(32));
       const answer = await server.rpc.waitForResponse(id);
       assert.ok(toolError(answer).includes(refusal));
+      assert.ok(toolError(answer).includes(scanId));
       const joined = await server.call(startTool, { scanId });
       assert.ok(toolError(joined).includes(refusal));
+      assert.ok(toolError(joined).includes(scanId));
       const state = await fixture.deep(scanId);
       assert.equal(state.status, "failed");
       assert.equal(state.error, refusal);
@@ -173,6 +183,37 @@ for (const restart of [false, true])
       assert.throws(() => process.kill(worker.pid, 0), { code: "ESRCH" });
     },
   );
+
+lifecycle(
+  "a resuming native turn is checked when the deadline prevents another worker",
+  async (fixture) => {
+    await fixture.workerMode("wait");
+    const scanId = await interruptDiscovery(fixture);
+    fixture.query(
+      "UPDATE deep_scan_runs SET created_at='2000-01-01T00:00:00Z' WHERE scan_id=?",
+      scanId,
+    );
+
+    await writeFile(
+      path.join(fixture.codexHome, threadId + ".jsonl"),
+      jsonLines([
+        { type: "turn_context", payload: { turn_id: "resume" } },
+        refusalEvent("resume"),
+      ]),
+    );
+    const next = await fixture.connect();
+    const answer = await next.call(
+      startTool,
+      { scanId },
+      { [turnMetadata]: { thread_id: threadId, turn_id: "resume" } },
+    );
+    assert.ok(toolError(answer).includes(refusal));
+    const state = await fixture.deep(scanId);
+    assert.equal(state.status, "failed");
+    assert.equal(state.error, refusal);
+    assert.equal((await fixture.starts()).length, 1);
+  },
+);
 
 lifecycle(
   "an expired deadline produces a report before discovery starts",
@@ -397,8 +438,9 @@ lifecycle(
     assert.match(toolError(failed), /injected cancel-scan failure/);
     for (const waiter of waiters) {
       const response = await server.rpc.waitForResponse(waiter);
-      assert.equal(response.result?.structuredContent, undefined);
+      assert.equal(response.result.structuredContent.scanId, scanId);
       assert.match(toolError(response), /injected cancel-scan failure/);
+      assert.ok(toolError(response).includes(scanId));
     }
     assert.equal((await fixture.scan(scanId)).progress.status, "running");
     assert.equal((await fixture.deep(scanId)).cancelRequested, false);
@@ -521,6 +563,7 @@ lifecycle(
     await first.success("submit_codex_security_setup", { sessionId, ...setup });
     const started = await first.success("start_codex_security_scan", {
       sessionId,
+      reasoningEffort: "future_reasoning_effort_exampleAB",
     });
     const { scanId, scanDir } = started.workspace.results;
     assert.ok(scanDir.startsWith(fixture.scanRoot + path.sep));
@@ -534,7 +577,10 @@ lifecycle(
     });
     const resume = { scanId, handoffClaimToken };
     const before = { model: "gpt-5.6-sol", reasoning_effort: "high" };
-    const after = { model: "gpt-6.1-sol", reasoning_effort: "max" };
+    const after = {
+      model: "gpt-6.1-sol",
+      reasoning_effort: "future_reasoning_effort_exampleAB-resumed",
+    };
     await fixture.workerMode("complete-first");
     await first.start(resume, {
       [turnMetadata]: before,
@@ -696,26 +742,85 @@ lifecycle(
 );
 
 lifecycle(
+  "an early receipt lets the owning thread rejoin by ID without repeating discovery",
+  async (fixture) => {
+    const { targetPath, projectConfigPath } = fixture;
+    await writeFile(
+      projectConfigPath,
+      "scan: {deep: {max_discovery_runs: 1, stop_after_no_new: 1}}\n",
+    );
+    const server = await fixture.connect();
+    const receipt = await server.call(startTool, {
+      targetPath,
+      projectConfigPath,
+      returnScanIdEarly: true,
+    });
+    assertNoError(receipt);
+    const { scanId, instructions, completion } =
+      receipt.result.structuredContent;
+    assert.ok(scanId);
+    assert.ok(receipt.result.content[0].text.includes(scanId));
+    assert.match(
+      instructions,
+      /start_codex_security_deep_scan with only scanId/,
+    );
+    assert.equal(completion, undefined);
+
+    const invalid = await server.call(startTool, {
+      scanId,
+      returnScanIdEarly: true,
+    });
+    assert.match(toolError(invalid), /omit .*returnScanIdEarly/);
+    const wrong = await server.call(
+      startTool,
+      { scanId },
+      { "openai/threadId": "another-thread" },
+    );
+    assert.match(
+      toolError(wrong),
+      /owned by another continuation|owning Codex thread/,
+    );
+    assert.equal(wrong.result.structuredContent, undefined);
+    await waitFor(
+      "publication without a waiter",
+      async () => (await fixture.scan(scanId)).reportAvailable,
+    );
+    assert.ok(
+      !(await fixture.helpers()).some(
+        (call) => call.command === "acknowledge-deep-scan-result",
+      ),
+    );
+    const result = await server.success(startTool, { scanId });
+    assert.equal(result.scanId, scanId);
+    assert.equal(result.completion.scan.reportAvailable, true);
+    assert.equal((await fixture.starts()).length, 1);
+  },
+);
+
+lifecycle(
   "detached validation replays once and a later failed completion retries by ID",
   async (fixture) => {
     const { targetPath, projectConfigPath } = fixture;
-    // Empty reviews reach provider validation without contacting AWS.
+    // One empty discovery run reaches validation without contacting AWS.
     await writeFile(
       projectConfigPath,
-      "scan: {validation: {provider: continuum, continuum: {environment_id: synthetic}}}\n",
+      "scan:\n  deep: {max_discovery_runs: 1, stop_after_no_new: 1}\n  validation: {provider: continuum, continuum: {environment_id: synthetic}}\n",
     );
     const request = { targetPath, projectConfigPath };
     const first = await fixture.connect();
     const { id, scanId } = await first.start(request);
     first.detach(id);
     const { scanDir } = await fixture.deep(scanId);
+    await waitFor("detached discovery", () =>
+      first.events("coordinator_terminal").find((e) => e.scanId === scanId),
+    );
     await waitFor("detached validation", () =>
       existsSync(path.join(scanDir, "validation.json")),
     );
     assert.equal((await fixture.scan(scanId)).progress.status, "complete");
     assert.equal(first.rpc.response(id)?.result?.structuredContent, undefined);
     const report = await readFile(path.join(scanDir, "report.md"), "utf8");
-    const count = (await fixture.starts()).length;
+    assert.equal((await fixture.starts()).length, 1);
     await first.rpc.stop();
     const next = await fixture.connect();
     const replay = await next.success(startTool, request);
@@ -724,13 +829,18 @@ lifecycle(
     assert.equal(replay.scanDir, scanDir);
     assert.equal(replay.completion.scan.reportAvailable, true);
     assert.equal(await readFile(replay.reportPath, "utf8"), report);
-    assert.equal((await fixture.starts()).length, count);
+    assert.equal((await fixture.starts()).length, 1);
 
     await fixture.failNext("complete-scan");
-    const failed = await next.call(startTool, request);
+    const failedId = next.send(startTool, request);
+    const fresh = await waitFor("fresh discovery", () =>
+      next.events("coordinator_terminal").find((e) => e.scanId !== scanId),
+    );
+    const failed = await next.rpc.waitForResponse(failedId);
     assert.match(toolError(failed), /injected complete-scan failure/);
     const retryId = failed.result.structuredContent.scanId;
     assert.ok(retryId);
+    assert.equal(retryId, fresh.scanId);
     assert.notEqual(
       retryId,
       scanId,
@@ -763,6 +873,26 @@ const severityRubric = {
 };
 const userContext =
   "  Review café authentication.\r\nPreserve exact context.\t";
+
+lifecycle(
+  "a managed writer denial stops discovery before the first worker turn",
+  async (fixture) => {
+    const { scanId, launch } = await registerCli(fixture);
+    const engine = launch(true, { FAKE_WRITER_DISABLED: "1" });
+    const { code, stderr } = await engine.result;
+    assert.notEqual(code, 0);
+    assert.match(stderr, /cs_artifacts\.record_codex_security_scan_draft/);
+    assert.match(stderr, /requirements \(fixture\)/);
+    assert.match(stderr, /--artifact-writer/);
+    assert.doesNotMatch(stderr, /CODEX_SECURITY_ARTIFACT_ROOT/);
+    assert.deepEqual(await fixture.starts(), []);
+    assert.ok(!engine.events.includes("worker_retry_scheduled"));
+    const saved = await fixture.deep(scanId);
+    assert.equal(saved.status, "failed");
+    assert.equal(saved.workers.length, 1);
+    assert.equal(saved.workers[0].attempt, 1);
+  },
+);
 
 lifecycle(
   "CLI discovery sends diagnostics and leaves its scoped draft for the SDK to seal",
@@ -949,7 +1079,7 @@ async function createFixture(t: TestContext) {
         cwd: pluginRoot,
         env,
       },
-      { component: "codex_security_deep_scan", timeoutMs: 15_000 },
+      { component: "codex_security_deep_scan", timeoutMs: lifecycleTimeoutMs },
     );
     servers.push(rpc);
     return initializeServer(rpc, sandbox);
@@ -1133,7 +1263,7 @@ async function registerCli(fixture: Fixture, paths: string[] = []) {
       [fixture.serverPath, "--deep-scan-engine"],
       {
         env: { ...fixture.env, ...environment },
-        timeout: 30_000,
+        timeout: lifecycleTimeoutMs,
         stdio: diagnostics ? ["pipe", "pipe", "pipe", "ipc"] : "pipe",
       },
     );
@@ -1232,7 +1362,7 @@ async function waitFor<T>(
   label: string,
   check: () => T | Promise<T>,
 ): Promise<NonNullable<T>> {
-  const deadline = Date.now() + 15_000;
+  const deadline = Date.now() + lifecycleTimeoutMs;
   while (Date.now() < deadline) {
     const result = await check();
     if (result) return result;
@@ -1260,7 +1390,11 @@ async function writeFakeCodex(executablePath: string) {
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
-if (process.argv.includes('app-server')) {
+if (process.argv.includes('mcp') && process.argv.includes('get')) {
+  const writer = process.argv.find(arg => arg.startsWith('mcp_servers='));
+  if (!writer?.includes('cs_artifacts') || !writer.includes('--artifact-writer')) process.exit(2);
+  console.log(JSON.stringify({ enabled: false, disabled_reason: 'requirements (fixture)' }));
+} else if (process.argv.includes('app-server')) {
 const profileOverride = process.argv.find(arg => arg.startsWith('permissions.codex_security_deep_scan_worker='));
 const workerProfile = (await import(${JSON.stringify(import.meta.resolve("smol-toml"))})).parse(profileOverride ?? '').permissions?.codex_security_deep_scan_worker;
 ${jsonLineInputSource(`      if (message.method === 'initialized') return;
@@ -1273,6 +1407,9 @@ ${jsonLineInputSource(`      if (message.method === 'initialized') return;
         result = { config: { default_permissions: 'codex_security_deep_scan_worker', permissions: { codex_security_deep_scan_worker: workerProfile } }, origins: {}, layers: null };
       } else if (message.method === 'permissionProfile/list') {
         result = { data: [{ id: 'codex_security_deep_scan_worker', description: null, allowed: true }], nextCursor: null };
+      } else if (message.method === 'mcpServerStatus/list') {
+        const tools = process.env.FAKE_WRITER_DISABLED ? {} : { record_codex_security_scan_draft: {} };
+        result = { data: [{ name: 'cs_artifacts', tools, toolsError: null }] };
       } else if (message.method === 'account/read') {
         result = { account: null, requiresOpenaiAuth: true };
       } else {
