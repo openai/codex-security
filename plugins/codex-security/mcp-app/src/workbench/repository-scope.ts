@@ -334,6 +334,7 @@ export function repositoryOwner(
 export function repositoryScopeReader(
   database: DatabaseSync,
   decoder: TextDecoder,
+  purpose: "history" | "scan-list" = "history",
 ) {
   const targets = recordedTargets(database, decoder);
   const byPath = new Map(targets.map((target) => [target.path, target]));
@@ -349,6 +350,12 @@ export function repositoryScopeReader(
   // within this snapshot, and only for exact recorded paths.
   let recordedTools: ReturnType<typeof historyTools>;
   return (requested: string): RepositoryScope | undefined => {
+    // A nonexistent path or a stale unversioned alias has no matching scans.
+    // Other history operations must still reject these as invalid targets.
+    const noMatch = () =>
+      purpose === "scan-list"
+        ? { path: requested, ...scanFilter() }
+        : undefined;
     try {
       if (process.platform !== "win32") {
         const parts = requested.split("/");
@@ -359,7 +366,7 @@ export function repositoryScopeReader(
             throwIfNoEntry: false,
           })?.isDirectory()
         )
-          return;
+          return noMatch();
       }
       let path = requested;
       let target = targetAt(path);
@@ -421,7 +428,7 @@ export function repositoryScopeReader(
             hasGit ? "local-only" : "history",
           )
         )
-          return;
+          return hasGit ? undefined : noMatch();
         return { path, targetId: target.id, ...scanFilter(null, target.id) };
       }
       const inspect = (selected: string) =>
