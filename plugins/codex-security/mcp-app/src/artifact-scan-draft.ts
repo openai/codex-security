@@ -911,9 +911,9 @@ function replayWorkerInput(value: JsonObject) {
 }
 
 type DraftRecoveryContext = ArtifactContext & {
+  prepareStoppedDraft?: (draft: ScanDraftInput, pending: boolean) => void;
   recoverParentFindings?: (document: JsonObject) => Promise<void>;
   skipWorkerResult?: boolean;
-  prepareStoppedWorker?: (draft: ScanDraftInput) => void;
 };
 
 async function replayDraft(
@@ -1164,16 +1164,15 @@ export async function recoverSavedDraft(
   )
     return { ...selected, input };
   previousInputs.sort((a, b) => a.modifiedMs - b.modifiedMs);
-  if (context.prepareStoppedWorker) {
-    // Validate working copies before merging.
-    for (const draft of [
-      input,
-      ...previousInputs.map((item) => item.input),
-      ...archives.map((item) => item.input),
+  if (context.layout === "worker" && context.prepareStoppedDraft) {
+    for (const { input: draft } of [
+      { input },
+      ...previousInputs,
+      ...archives,
     ]) {
       if (draft.reviewState.surfaces.some(closesCandidate))
         await qualifyWorkerReceipts(context, draft, (surface) => surface);
-      context.prepareStoppedWorker(draft);
+      context.prepareStoppedDraft(draft, true);
     }
   }
   // If interrupted twice before the host publishes, reproduce the semantic

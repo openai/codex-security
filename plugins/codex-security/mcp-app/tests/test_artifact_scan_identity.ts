@@ -4,6 +4,7 @@ import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { readJson, writeJson } from "./support/json.ts";
+import { reviewSurface } from "./scan-draft-fixture.ts";
 import {
   draftApi,
   draftFixture,
@@ -1431,8 +1432,14 @@ const rejection = {
   receiptRefs: [],
 };
 
+// Unlike a loose checkpoint, a selected checkpoint advances the worker head.
+function selectedCheckpoint(w: DraftFixture) {
+  return (input: ReturnType<typeof w.findingsDraft>) =>
+    draftApi.saveScanDraftCheckpoint(w.context, input);
+}
+
 for (const moved of [false, true])
-  test(`a partial worker revision only replaces an in-scope finding when the revision is in scope, moved=${moved}`, async (t) => {
+  test(`a partial worker revision respects the selected paths, moved=${moved}`, async (t) => {
     const { normal, recovered, recover } = await recoveryPair(t, "deep");
     // Older workers received "." when the host selected multiple files.
     (
@@ -1448,15 +1455,12 @@ for (const moved of [false, true])
       ],
     };
     const extra = candidate("Independent", "other");
-    await draftApi.saveScanDraftCheckpoint(w.context, w.findingsDraft([first]));
+    const save = selectedCheckpoint(w);
+    await save(w.findingsDraft([first]));
     await dateDraftFiles(w.root, 100);
-    await draftApi.saveScanDraftCheckpoint(
-      w.context,
-      w.findingsDraft([revision, extra]),
-    );
-    await normal.writeFindings([moved ? first : revision, extra], {
-      complete: true,
-    });
+    await save(w.findingsDraft([revision, extra]));
+    const expected = moved ? first : revision;
+    await normal.writeFindings([expected, extra], { complete: true });
     const result = await recover({ workers: [savedWorker(w.root)] });
     assert.deepEqual(result.recovered.map((row) => row.title).sort(), [
       "Independent",
@@ -1464,31 +1468,25 @@ for (const moved of [false, true])
     ]);
     const selected = result.recovered.find(
       (row) => row.candidateId === "shared",
-    )!;
-    assert.equal(selected.summary, moved ? "First" : "Revised");
-    assert.deepEqual(
-      selected.locations,
-      moved ? first.locations : revision.locations,
     );
+    assert.equal(selected?.summary, expected.summary);
+    assert.deepEqual(selected?.locations, expected.locations);
+    if (moved) assert.match(String(result.warnings), /out-of-scope/);
+    else assert.deepEqual(result.warnings, []);
   });
 
 for (const receipt of ["missing", "local", "shared", "deleted", "generic"])
-  test(`a selected rejection needs its worker or scan receipt before suppressing a report, receipt=${receipt}`, async (t) => {
+  test(`a selected rejection needs its referenced receipt, receipt=${receipt}`, async (t) => {
     const { normal, recovered, recover } = await recoveryPair(t, "deep");
     const w = await worker(
       recovered,
       "artifacts/deep_discovery/reviewer/output",
     );
     w.context.scanRoot = recovered.root;
-    const report = candidate("Reported");
     const extra = candidate("Independent", "other");
     const succeeded = receipt === "deleted";
-    if (succeeded) await w.writeFindings([report]);
-    else
-      await draftApi.saveScanDraftCheckpoint(
-        w.context,
-        w.findingsDraft([report]),
-      );
+    const save = succeeded ? w.write : selectedCheckpoint(w);
+    await save(w.findingsDraft([candidate("Reported")]));
     await dateDraftFiles(w.root, 100);
     const ref = "artifacts/review.txt";
     const dir = receipt === "shared" ? recovered.root : w.root;
@@ -1497,26 +1495,19 @@ for (const receipt of ["missing", "local", "shared", "deleted", "generic"])
       await writeFile(path.join(dir, ref), "Verified rejection.");
     }
     // A surface ID alone cannot reject the candidate with that ID.
-    const surfaces = [
+    const surface =
       receipt === "generic"
-        ? {
-            id: "shared",
-            label: "General review",
-            disposition: "rejected",
-            receiptRefs: [ref],
-          }
-        : { ...rejection, receiptRefs: [ref] },
-    ];
-    const terminal = { ...w.draft({ surfaces }, true), findings: [extra] };
-    if (succeeded) {
-      await w.write(terminal);
-      await rm(path.join(dir, ref));
-    } else await draftApi.saveScanDraftCheckpoint(w.context, terminal);
+        ? reviewSurface("shared", "General review", "rejected", [ref])
+        : { ...rejection, receiptRefs: [ref] };
+    await save({
+      ...w.draft({ surfaces: [surface] }, true),
+      findings: [extra],
+    });
+    if (succeeded) await rm(path.join(dir, ref));
     await normal.writeFindings([extra], { complete: true });
+    const status = succeeded ? "succeeded" : "canceled";
     const result = await recover({
-      workers: [
-        savedWorker(w.root, "reviewer", succeeded ? "succeeded" : "canceled"),
-      ],
+      workers: [savedWorker(w.root, "reviewer", status)],
     });
     const unavailable = receipt === "missing" || receipt === "deleted";
     assert.deepEqual(
