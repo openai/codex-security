@@ -4072,7 +4072,6 @@ export class CodexSecurity {
       const eventOptions = {
         ...resultContext,
         thread,
-        activityObservations,
         model,
         pricingContext,
         onReconnect: options.onReconnect,
@@ -4081,6 +4080,8 @@ export class CodexSecurity {
       let result = await runScanEvents({
         ...eventOptions,
         events,
+        // Follow-up commands run on the same thread after the log is sealed.
+        activityObservations,
         authentication,
         modelProvider,
         onTurnUsage: (usage) => tracker.recordUsage(usage),
@@ -6456,11 +6457,6 @@ export async function runScanEvents(
             }
           }
         }
-        if (
-          event.type === "thread.started" &&
-          typeof event["thread_id"] === "string"
-        )
-          activityThreadId = event["thread_id"];
         const activities = options.activityObservations?.verifyDirectory
           ? await options.activityObservations.primary(activityThreadId, event)
           : scanActivitiesFromEvent(event, options.expectation.repository);
@@ -6485,6 +6481,7 @@ export async function runScanEvents(
           const startedThreadId = event["thread_id"];
           if (typeof startedThreadId === "string") {
             await options.onThreadStarted?.(startedThreadId);
+            activityThreadId = startedThreadId;
           }
           if (!scanStarted) {
             scanStarted = true;

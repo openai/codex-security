@@ -84,7 +84,7 @@ describe("source-host Windows activity", () => {
       [repository, "c:/Work/repo"],
     ]);
 
-    const cmd = 'type "c:/WORK/REPO/Src/App.ts"';
+    const cmd = 'type "c:/WORK/REPO//Src/App.ts"';
     const item = { type: "command_execution", command: cmd };
     const saved = {
       type: "response_item",
@@ -440,7 +440,7 @@ describe("scan activity", () => {
 
   test("POSIX variables remain case-sensitive for Windows repositories", () => {
     const script =
-      'cat "$CODEX_SECURITY_REPOSITORY/Src/App.ts" "${CODEX_SECURITY_REPOSITORY}/Src/Other.ts" "$codex_security_repository/bad.ts" "${Codex_Security_Repository}/bad.ts"';
+      'cat "$CODEX_SECURITY_REPOSITORY//Src/App.ts" "${CODEX_SECURITY_REPOSITORY}/Src/Other.ts" "$codex_security_repository/bad.ts" "${Codex_Security_Repository}/bad.ts"';
     expect(command(script, undefined, "C:\\repo")?.paths).toEqual([
       "Src/App.ts",
       "Src/Other.ts",
@@ -459,6 +459,7 @@ describe("scan activity", () => {
       ],
     ],
     ["C:/", "c:", ["D:"]],
+    ["C:/", "C:/", ["D:/"]],
     ["C:Repo", "C:Repo", ["c:Repo"]],
     ["//?/C:/Repo", "//?/c:/Repo", []],
     [

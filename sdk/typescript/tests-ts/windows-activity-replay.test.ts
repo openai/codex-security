@@ -1,25 +1,26 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmdirSync } from "node:fs";
-import { appendFile, mkdir, rm, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterAll, afterEach, expect, mock, test } from "bun:test";
-import { runScanEvents } from "../src/api.js";
+import type { ThreadEvent } from "@openai/codex-sdk";
+import { afterAll, expect, mock, test } from "bun:test";
 import { ScanCostTracker } from "../src/cost.js";
 import { ActivityObservations } from "../src/observed-activities.js";
 import { sameWindowsActivityDirectory } from "../src/scan-activity.js";
 import { readScanLogs } from "../src/scan-logs.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
-import { writeSession } from "./support/usage-rollout.js";
+import { failedEvents, runEvents } from "./support/api-events.js";
+import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
+import {
+  appendRecord,
+  completedCommand,
+  writeSessionEvents,
+} from "./support/usage-rollout.js";
 
-const { temporaryDirectory, cleanup } =
-  createApiTestFixtures("activity-replay-");
-afterEach(cleanup);
+const directories = createTemporaryDirectoriesSync(true);
+afterAll(directories.cleanup);
 
 function caseSensitiveParent() {
   if (process.platform !== "win32") return;
-  const parent = mkdtempSync(join(tmpdir(), "case-sensitive-"));
+  const parent = directories.create("case-sensitive-");
   const fsutil = join(
     process.env["SystemRoot"] ?? "C:\\Windows",
     "System32",
@@ -35,18 +36,12 @@ function caseSensitiveParent() {
   console.warn(
     "Skipping the distinct NTFS sibling fixture because fsutil could not enable directory case sensitivity.",
   );
-  rmdirSync(parent);
 }
 const distinctParent = caseSensitiveParent();
-afterAll(async () => {
-  if (distinctParent)
-    await rm(distinctParent, { recursive: true, force: true });
-});
 
-async function checkActivityReplay(checkouts: string, distinct: boolean) {
-  const home = await temporaryDirectory();
-  const repository = join(checkouts, "Repo");
-  const candidate = join(checkouts, "repo");
+async function checkDriveReplay(parent: string, distinct: boolean) {
+  const repository = join(parent, "Repo");
+  const candidate = join(parent, "repo");
   await mkdir(repository);
   if (distinct) await mkdir(candidate);
   const selected = await stat(repository, { bigint: true });
@@ -57,46 +52,47 @@ async function checkActivityReplay(checkouts: string, distinct: boolean) {
   );
 
   await mkdir(join(candidate, "Src"));
-  const path = join(candidate, "Src", "App.ts");
-  await writeFile(path, "");
+  await writeFile(join(candidate, "Src", "App.ts"), "");
+  await checkActivityReplay(
+    repository,
+    candidate,
+    sameWindowsActivityDirectory,
+    distinct,
+    () => rm(parent, { recursive: true }),
+  );
+}
+
+async function checkActivityReplay(
+  repository: string,
+  selected: string,
+  verify: typeof sameWindowsActivityDirectory,
+  distinct = false,
+  removeCheckout?: () => Promise<void>,
+) {
+  const home = directories.create("activity-replay-");
+  const path = selected + "\\Src\\App.ts";
   const expected = distinct ? [] : ["Src/App.ts"];
   const scanId = "scan-activity";
   const threadId = "parent";
   const workerId = "worker";
-  const observe = (verify?: typeof sameWindowsActivityDirectory) =>
-    new ActivityObservations(home, scanId, repository, verify);
-  const options = {
-    codexHome: home,
-    model: "gpt-5.6-sol",
+  const check = mock(verify);
+  const activityObservations = new ActivityObservations(
+    home,
+    scanId,
     repository,
-    activityObservations: observe(),
-  };
+    check,
+  );
+  const options = { codexHome: home, model: "gpt-5.6-sol", repository };
   const workerPaths: string[][] = [];
-  const verifyWorker = mock(sameWindowsActivityDirectory);
   const tracker = new ScanCostTracker({
     ...options,
-    activityObservations: observe(verifyWorker),
+    activityObservations,
     onActivity: (activity) => workerPaths.push(activity.paths),
   });
   tracker.beginParentTurn();
   const timestamp = new Date().toISOString();
-  const usage = { input_tokens: 1, output_tokens: 1 };
-  const parent = await writeSession(home, threadId, usage, { timestamp });
-  const worker = await writeSession(home, workerId, usage, {
-    timestamp,
-    parent: threadId,
-  });
-  const parentRead = {
-    type: "response_item",
-    timestamp,
-    payload: {
-      type: "function_call",
-      name: "read_file",
-      call_id: "read",
-      arguments: JSON.stringify({ path }),
-    },
-  };
-  const workerCommand = {
+  const parent = await writeSessionEvents(home, threadId, [], { timestamp });
+  const command = {
     type: "response_item",
     timestamp,
     payload: {
@@ -105,42 +101,21 @@ async function checkActivityReplay(checkouts: string, distinct: boolean) {
       action: { type: "exec", command: ["type", path] },
     },
   };
-  await appendFile(worker, JSON.stringify(workerCommand) + "\n");
+  await writeSessionEvents(home, workerId, [command], {
+    timestamp,
+    parent: threadId,
+  });
 
-  async function* liveEvents() {
+  async function* liveEvents(): AsyncGenerator<ThreadEvent> {
     yield { type: "thread.started", thread_id: threadId };
-    yield {
-      type: "item.started",
-      item: {
-        type: "mcp_tool_call",
-        id: "sdk-read",
-        tool: "read_file",
-        arguments: { path },
-        status: "in_progress",
-      },
-    };
-    yield {
-      type: "turn.failed",
-      error: { message: "end of activity fixture" },
-    };
+    yield completedCommand(`type "${path}"`, "", "sdk-read");
+    yield* failedEvents("end of activity fixture");
   }
   const livePaths: string[][] = [];
   await expect(
-    runScanEvents({
+    runEvents(home, liveEvents(), {
       scanId,
-      thread: { id: null },
-      events: liveEvents(),
-      signal: new AbortController().signal,
-      scanDir: home,
-      pluginRoot: PLUGIN_ROOT,
-      expectation: {
-        repository,
-        repositoryRevision: null,
-        target: { kind: "repository", paths: [] },
-        mode: "standard",
-        pluginVersion: "0.1.0",
-      },
-      activityObservations: observe(sameWindowsActivityDirectory),
+      activityObservations,
       onActivity: (activity) => livePaths.push(activity.paths),
     }),
   ).rejects.toThrow("end of activity fixture");
@@ -150,39 +125,36 @@ async function checkActivityReplay(checkouts: string, distinct: boolean) {
   try {
     await tracker.refresh();
     expect(workerPaths).toEqual([expected]);
-    await rm(repository, { recursive: true });
-    if (distinct) await rm(candidate, { recursive: true });
-    // The raw parent projection may reach disk after its SDK observer ran.
-    await appendFile(parent, JSON.stringify(parentRead) + "\n");
+    await removeCheckout?.();
+    // An identical native row in the parent must not inherit the worker's paths.
+    await appendRecord(parent, command);
   } finally {
     await tracker.stop();
   }
-  expect(verifyWorker).toHaveBeenCalledTimes(1);
+  expect(check).toHaveBeenCalledTimes(2);
 
   const logs = await readScanLogs({ codexHome: home, threadId, scanId });
   const session = logs.sessions.find((row) => row.threadId === threadId);
+  const observation = {
+    id: "sdk-read",
+    kind: "command",
+    status: "completed",
+    paths: expected,
+  } as const;
   expect(session?.observedActivities ?? []).toEqual(
-    distinct
-      ? []
-      : [
-          {
-            id: "sdk-read",
-            kind: "tool",
-            status: "running",
-            paths: expected,
-          },
-        ],
+    distinct ? [] : [observation],
   );
-  expect(logs.events).toContainEqual({ threadId, event: parentRead });
+  expect(logs.events).toContainEqual({ threadId, event: command });
   const recorded = distinct ? {} : { paths: expected };
   expect(logs.events).toContainEqual({
     threadId: workerId,
-    event: workerCommand,
+    event: command,
     ...recorded,
   });
   const replayPaths: string[][] = [];
   const resumed = new ScanCostTracker({
     ...options,
+    activityObservations: new ActivityObservations(home, scanId, repository),
     onActivity: (activity) => replayPaths.push(activity.paths),
   });
   resumed.start(threadId);
@@ -193,12 +165,20 @@ async function checkActivityReplay(checkouts: string, distinct: boolean) {
 test.skipIf(process.platform !== "win32")(
   "replays an observed Windows drive directory alias after checkout removal",
   async () => {
-    await checkActivityReplay(await temporaryDirectory(), false);
+    await checkDriveReplay(directories.create("checkout-"), false);
   },
 );
 test.skipIf(!distinctParent)(
   "excludes a distinct NTFS sibling from live and replayed activity (requires directory case sensitivity)",
   async () => {
-    await checkActivityReplay(distinctParent!, true);
+    await checkDriveReplay(distinctParent!, true);
   },
 );
+
+test("replays drive activity without consulting the original checkout", async () => {
+  await checkActivityReplay(
+    "C:/Work/Repo",
+    "C:/WORK/REPO",
+    (_root, candidate) => candidate === "C:/WORK/REPO",
+  );
+});
