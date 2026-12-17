@@ -46,8 +46,7 @@ export function completionKey(completed: unknown, started: unknown) {
   );
 }
 
-// The index compares datetime values at microsecond precision. Feedback
-// source ranking uses the original timestamps, including finer fractions.
+// Coordinator leases have microsecond resolution. Scan history retains all digits.
 export function microsecondKey(key: string) {
   const [seconds, fraction] = key.split(".");
   return seconds + fraction.slice(0, 6).padEnd(6, "0");

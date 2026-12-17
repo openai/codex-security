@@ -1071,6 +1071,15 @@ function mergeConfigTables(
   ]);
 }
 
+function isStringEnvironment(value: unknown): value is Record<string, string> {
+  return (
+    isRecord(value) &&
+    !Array.isArray(value) &&
+    !(value instanceof Date) &&
+    Object.values(value).every((item) => typeof item === "string")
+  );
+}
+
 export async function workerRuntimeSettings(
   environment: Record<string, string>,
 ): Promise<CodexSdkWorkerRuntimeSettings> {
@@ -1115,8 +1124,12 @@ export async function workerRuntimeSettings(
     model_providers: legacyProviders,
     ...workerConfig
   } = isRecord(snapshot) ? snapshot : {};
-  if (isRecord(workerEnvironment)) {
-    settings.environment = workerEnvironment as Record<string, string>;
+  if (workerEnvironment !== undefined) {
+    if (!isStringEnvironment(workerEnvironment))
+      throw new DeepScanNonRetryableError(
+        "worker_runtime.environment must contain only string values.",
+      );
+    settings.environment = workerEnvironment;
   }
   if (typeof nativeProfile === "string") {
     // Match Codex's plain profile-v2 names before constructing a private file path.

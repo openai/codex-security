@@ -1,7 +1,12 @@
 import { normalizePosixPath } from "../helpers/posix-path";
 import type { DatabaseSync } from "node:sqlite";
-import { isRecord } from "../record";
-import { compareCodePoints, parseJson } from "../helpers/json";
+import { findingPathMatcher } from "../finding-scope";
+import {
+  registeredDiffPaths,
+  registeredPathSelection,
+  registeredScope,
+} from "./scan-contract";
+import { compareCodePoints } from "../helpers/json";
 import { sharedReason } from "./finding-relations";
 import { severityOrder } from "./finding-index";
 import {
@@ -76,22 +81,32 @@ export function glob(name: string, pattern: string) {
   return tokens.slice(j).every((token) => token === "*");
 }
 
-function registeredDiffPaths(database: DatabaseSync, scan: Scan) {
-  if (scan.mode !== "diff") return;
-  const saved = database
-    .prepare("SELECT source_scopes_json FROM scans WHERE id=?")
-    .get(scan.id)?.source_scopes_json;
-  if (!saved) return;
-  const scopes = parseJson(String(saved));
-  // Older scans without an inventory retain their original scope semantics.
-  if (!isRecord(scopes) || !("diffPaths" in scopes)) return;
-  return new Set(Array.isArray(scopes.diffPaths) ? scopes.diffPaths : []);
+function registeredSelection(database: DatabaseSync, scan: Scan) {
+  const row = database
+    .prepare(
+      "SELECT mode,scope,source_scopes_json,recipe_json FROM scans WHERE id=?",
+    )
+    .get(scan.id)!;
+  const scope = registeredScope(row);
+  const excludePaths = scope.requiredExcludePaths;
+  if (scan.mode === "diff") {
+    const inventory = registeredDiffPaths(row.source_scopes_json);
+    if (inventory !== undefined)
+      return findingPathMatcher({
+        includePaths: inventory ?? new Set<string>(),
+        excludePaths,
+      });
+  }
+  return findingPathMatcher({
+    ...registeredPathSelection(scope),
+    excludePaths,
+  });
 }
 
 function covers(
   scope: Scope,
   path: string | null,
-  diffPaths?: ReadonlySet<string>,
+  selected?: (path: string) => boolean,
 ) {
   if (!path) return false;
   const name = normalizePosixPath(path);
@@ -100,7 +115,7 @@ function covers(
     return parent === "." || name === parent || name.startsWith(parent + "/");
   }
   return (
-    (!diffPaths || diffPaths.has(name)) &&
+    (!selected || selected(name)) &&
     scope.includePaths.some(within) &&
     !scope.excludePaths.some(within) &&
     !scope.patterns.some(
@@ -126,7 +141,7 @@ export function comparisonResult(
   cached: Comparison | undefined,
   scope: Scope,
 ) {
-  const diffPaths = registeredDiffPaths(database, after);
+  const registered = registeredSelection(database, after);
   const aliases = confirmedAliases(database, [
     ...previous.keys(),
     ...current.keys(),
@@ -192,7 +207,7 @@ export function comparisonResult(
       status = "unknown";
       item.reason = uncertain.get(ambiguous.id);
     } else if (after.length) status = "new";
-    else if (!before.every((row) => covers(scope, row.path, diffPaths))) {
+    else if (!before.every((row) => covers(scope, row.path, registered))) {
       status = "unknown";
       item.reason =
         "The affected path was excluded or outside the later scope.";
