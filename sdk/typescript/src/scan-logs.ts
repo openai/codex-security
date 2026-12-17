@@ -24,6 +24,7 @@ interface ScanLogOptions {
   threadId?: string;
   threadIds?: readonly string[];
   executionThreadIds?: readonly string[];
+  rolloutSessions?: ScanSession[];
   codexHome: string | readonly string[];
   scanDirectory?: string;
   startedAt?: string;
@@ -32,11 +33,18 @@ interface ScanLogOptions {
   allowMissingRoot?: boolean;
 }
 
+const scanSession = z.object({
+  threadId: z.string(),
+  parentThreadId: z.string().nullable(),
+});
+export type ScanSession = z.infer<typeof scanSession>;
+
 export const scanLogSource = z.looseObject({
   scanId: z.string(),
   continuationThreadId: z.string().nullish(),
   threadIds: z.array(z.string()).optional(),
   executionThreadIds: z.array(z.string()).optional(),
+  rolloutSessions: z.array(scanSession).optional(),
   mode: z.string().optional(),
   scanDir: z.string().optional(),
   logCompletedAt: z.string().nullish(),
@@ -75,7 +83,7 @@ export function savedScanLogBoundaries(scan: ScanLogSource) {
 export function readSavedScanLogs(
   scan: ScanLogSource,
   codexHome: string | readonly string[],
-  options: { allowMissingRoot?: boolean } = {},
+  options: Pick<ScanLogOptions, "allowMissingRoot" | "rolloutSessions"> = {},
 ) {
   const threadId = scan.continuationThreadId;
   if (!threadId && !options.allowMissingRoot) {
@@ -89,7 +97,7 @@ export function readSavedScanLogs(
     threadIds: scan.threadIds,
     executionThreadIds: scan.executionThreadIds ?? [],
     codexHome,
-    allowMissingRoot: options.allowMissingRoot,
+    ...options,
     scanDirectory: scan.mode === "deep" ? scan.scanDir : undefined,
     startedAt: scan.lifecycle?.startedAt,
     ...savedScanLogBoundaries(scan),
@@ -230,9 +238,12 @@ export async function readScanLogs(options: ScanLogOptions) {
         directories.push(original);
     }
     for (const session of children.get(null) ?? []) {
+      const cwd = session.workingDirectory;
       if (
         session !== root &&
-        belongsToScan(session, directories, startedAt, options)
+        cwd !== null &&
+        withinScanWindow(session, startedAt, options) &&
+        directories.some((root) => isScanArtifactDirectory(root, cwd))
       ) {
         included.add(session.threadId);
         traversed.add(session.threadId);
@@ -245,6 +256,16 @@ export async function readScanLogs(options: ScanLogOptions) {
       included.add(session.threadId);
       traversed.add(session.threadId);
     }
+  }
+  // A worker can outlive its parent's file. Include saved IDs without
+  // widening traversal to other tasks in those threads.
+  for (const link of options.rolloutSessions ?? []) {
+    const session = logs.get(link.threadId)?.[0];
+    if (
+      session?.parentThreadId === link.parentThreadId &&
+      withinScanWindow(session, startedAt, options)
+    )
+      included.add(link.threadId);
   }
   // A damaged header might belong to a missing owner or registered worker.
   if (damage.error && (!included.size || !included.isSubsetOf(logs)))
@@ -348,29 +369,19 @@ export async function readScanLogs(options: ScanLogOptions) {
   };
 }
 
-function belongsToScan(
+function withinScanWindow(
   session: SessionLog,
-  directories: string[],
-  startedAt: string,
+  startedAt: string | null | undefined,
   options: ScanLogOptions,
 ): boolean {
-  const { workingDirectory: cwd, timestamp } = session;
-  if (
-    cwd === null ||
-    timestamp === null ||
-    session.startedAt === null ||
-    compareTimestamps(timestamp, startedAt) < 0
-  ) {
-    return false;
-  }
-  const beforeCompletion =
-    typeof options.logCompletedAt === "string"
-      ? compareTimestamps(timestamp, options.logCompletedAt) < 0
-      : options.completedAt == null ||
-        compareTimestamps(timestamp, options.completedAt) < 0;
+  const { timestamp } = session;
+  const end = options.logCompletedAt ?? options.completedAt;
   return (
-    beforeCompletion &&
-    directories.some((root) => isScanArtifactDirectory(root, cwd))
+    timestamp !== null &&
+    session.startedAt !== null &&
+    typeof startedAt === "string" &&
+    compareTimestamps(timestamp, startedAt) >= 0 &&
+    (end == null || compareTimestamps(timestamp, end) < 0)
   );
 }
 

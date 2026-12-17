@@ -39,6 +39,7 @@ import {
 import {
   ContractValidationError,
   DiffTarget,
+  readScanSessions,
   type CoverageDocument,
   type FindingsDocument,
   type ScanManifest,
@@ -633,12 +634,12 @@ describe("custom validation", () => {
     const root = await temporaryDirectory();
     const repository = join(root, "repository");
     const scanDir = join(root, "scan");
-    const codexHome = join(root, "codex-home");
     const stateDir = join(root, "state");
+    const codexHome = join(stateDir, "codex-home");
     await mkdir(join(repository, "src"), { recursive: true });
     await writeFile(join(repository, "src/extract.py"), "# source fixture\n");
     await mkdir(scanDir, { mode: 0o700 });
-    await mkdir(codexHome);
+    await mkdir(codexHome, { recursive: true });
     if (diff) {
       git(repository, "init", "-q");
       git(repository, "config", "--local", "core.autocrlf", "false");
@@ -658,18 +659,12 @@ describe("custom validation", () => {
       validate: async (): Promise<AsyncGenerator<ThreadEvent>> =>
         responseEvents(result("reportable")),
     };
+    const environment = {
+      PATH: process.env["PATH"],
+      CODEX_SECURITY_STATE_DIR: stateDir,
+    };
     const workbench = (args: readonly string[], input?: string) =>
-      runWorkbench(
-        {
-          pluginRoot: PLUGIN_ROOT,
-          environment: {
-            PATH: process.env["PATH"],
-            CODEX_SECURITY_STATE_DIR: stateDir,
-          },
-        },
-        args,
-        input,
-      );
+      runWorkbench({ pluginRoot: PLUGIN_ROOT, environment }, args, input);
     const client = new TestClient(
       {
         codexOverrides: {
@@ -758,6 +753,7 @@ describe("custom validation", () => {
           ...(diff ? { target: DiffTarget.workingTree({}) } : {}),
           ...options,
         }),
+      sessions: () => readScanSessions(scanId, { environment }),
       report: () => readFile(join(scanDir, "report.md"), "utf8"),
       receipt: () => json<CustomValidationResult>(join(scanDir, resultName)),
       finishCommands: () =>
@@ -1023,6 +1019,13 @@ describe("custom validation", () => {
           f.run({ onMeasurement: (value) => measurements.push(value) }),
         ).rejects.toThrow("Validation interrupted");
         expect(f.finishCommands()).toEqual(["fail-scan"]);
+        await rm(join(f.codexHome, "worker-usage"), { recursive: true });
+        expect(await f.sessions()).toEqual(
+          ["thread-1", "validation-thread"].map((threadId) => ({
+            threadId,
+            parentThreadId: null,
+          })),
+        );
         expect(measurements.at(-1)).toMatchObject({
           coverage: measured ? "complete" : "partial",
           missingThreadCount: measured ? 0 : 1,

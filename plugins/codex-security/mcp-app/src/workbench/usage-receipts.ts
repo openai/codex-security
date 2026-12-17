@@ -4,6 +4,7 @@ import { basename, join } from "node:path";
 import { compareCodePoints } from "../helpers/json";
 import { isRecord } from "../record";
 import { readReceipt, rolloutPath } from "./rollout-files";
+import type { SessionLinks } from "./scan-thread";
 import { compareTokenQuality } from "./usage-merge";
 import { usageCounts } from "./rollout-snapshots";
 import {
@@ -20,7 +21,10 @@ export function usageReceipts(
   scan: { id: string; mode: string; warnings: Set<string> },
   begin: bigint,
   end: bigint,
-  sessionsOnly = false,
+  {
+    sessionsOnly,
+    sessionLinks,
+  }: { sessionsOnly?: boolean; sessionLinks?: SessionLinks } = {},
 ) {
   const receipts = new Map<string, Receipt>();
   const missing = new Set<string>();
@@ -93,6 +97,7 @@ export function usageReceipts(
       }
       if (session) sessionIds.add(id);
       if (sessionsOnly) continue;
+      sessionLinks?.set(id, null);
       const tokens = usageCounts(receipt.usage);
       if (!tokens) {
         if (!session) missing.add(`thread:${id}`);

@@ -2,6 +2,7 @@ import type { RateLimit } from "./usage-schema";
 import type { DatabaseSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
 import { rolloutLines, stateDatabase } from "./rollout-files";
+import { saveScanSessions, type SessionLinks } from "./scan-thread";
 import { usageReceipts } from "./usage-receipts";
 import { readRolloutUsage } from "./rollout-usage";
 import { transaction } from "./transaction";
@@ -53,7 +54,8 @@ export async function collectScanUsage(
   // Live usage includes later validation. For a retry, bound rollout events
   // by the saved end time except for the identified completion turn.
   let ended = timestamp(completedAt) ?? observed;
-  const runtime = usageReceipts(state, scan, started, ended);
+  const { sessionLinks } = request;
+  const runtime = usageReceipts(state, scan, started, ended, { sessionLinks });
   // Each SDK session can own a separate tree of spawned threads.
   for (const id of runtime.sessionIds) {
     scan.roots.add(id);
@@ -89,6 +91,7 @@ export async function collectScanUsage(
 
   const excluded = new Set<string>();
   const accepted = new Set<string>();
+  const children = new Map<string, string[]>();
   const complete = new Set<string>();
   const measured = new Map<string, Tokens>();
   const rates = new Map<string, RateLimit>();
@@ -99,7 +102,7 @@ export async function collectScanUsage(
       updated = at;
   }
   for (const [id, session] of sessions) {
-    const parent = session.parentThreadId;
+    const parent = session.independent ? undefined : session.parentThreadId;
     if (parent !== undefined && excluded.has(parent)) {
       excluded.add(id);
       continue;
@@ -138,6 +141,21 @@ export async function collectScanUsage(
       continue;
     }
     accepted.add(id);
+    // Traverse only a scan's own sessions. A shared Desktop conversation
+    // can spawn unrelated tasks even within the scan window.
+    const recorded = usage.parentThreadId;
+    if (
+      recorded &&
+      recorded !== id &&
+      sessionLinks &&
+      (sessionLinks.has(id) ||
+        (session.parentThreadId === recorded &&
+          !scan.sharedOwners.includes(recorded)))
+    ) {
+      const siblings = children.get(recorded) ?? [];
+      siblings.push(id);
+      children.set(recorded, siblings);
+    }
     for (const [key, rate] of usage.rateLimits)
       if (!rates.has(key) || rates.get(key)!.observedAt < rate.observedAt)
         rates.set(key, rate);
@@ -151,6 +169,12 @@ export async function collectScanUsage(
     if (!usage.warnings.size) complete.add(id);
     measure(id, usage.tokens, usage.tokensUpdatedAt);
   }
+
+  // Directory matches may precede their parents. Visit only children
+  // reachable from a registered thread or receipt, including newly added IDs.
+  if (sessionLinks)
+    for (const parent of sessionLinks.keys())
+      for (const id of children.get(parent) ?? []) sessionLinks.set(id, parent);
 
   // A missing or rejected owner rollout never reaches the turn check in
   // readRolloutUsage. Worker receipts alone cannot establish completion.
@@ -238,6 +262,27 @@ export async function collectScanUsage(
     ...(missingThreadCount ? { missingThreadCount } : {}),
     ...(warnings.size ? { warnings: [...warnings].sort() } : {}),
   };
+}
+
+export async function collectTerminalUsage(
+  db: DatabaseSync,
+  state: string,
+  scanId: string,
+  completedAt: string,
+  completion?: { threadId: string; turnId: string },
+) {
+  const sessionLinks: SessionLinks = new Map();
+  const usage = await collectScanUsage(
+    db,
+    state,
+    { scanId, threadId: completion?.threadId ?? "", sessionLinks },
+    process.env,
+    BigInt(Date.now()) * 1000n,
+    completedAt,
+    completion?.turnId,
+  );
+  saveScanSessions(db, scanId, sessionLinks);
+  return usage;
 }
 
 export async function readScanUsage(

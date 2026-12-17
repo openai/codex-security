@@ -60,7 +60,11 @@ import {
 } from "./scan-owner";
 import { failScanLocked } from "./scan-stop";
 import { collectScanUsage } from "./scan-usage";
-import { resolveScanId } from "./scan-thread";
+import {
+  resolveScanId,
+  saveScanSessions,
+  type SessionLinks,
+} from "./scan-thread";
 import { verifiedReviewUpdate } from "./scan-manifest";
 import { scopeCount } from "./scope-count";
 import { transaction } from "./transaction";
@@ -152,6 +156,7 @@ async function measuredCost(
   req: Request,
   receipt: ReturnType<typeof parseScanCost>,
   time: string,
+  sessionLinks: SessionLinks,
 ) {
   const completed = scan.status === "complete";
   const value =
@@ -174,7 +179,7 @@ async function measuredCost(
   const measured = await collectScanUsage(
     db,
     state,
-    { scanId: req.scanId, threadId },
+    { scanId: req.scanId, threadId, sessionLinks },
     process.env,
     BigInt(Date.parse(time)) * 1000n,
     completed ? String(scan.completed_at) : undefined,
@@ -251,6 +256,7 @@ export async function completeLocked(
     if (message && !warnings.includes(message)) warnings.push(message);
   };
   let cost: string | null = null;
+  const sessionLinks: SessionLinks = new Map();
   const receipt = parseScanCost(req.costJson);
   const budget =
     exhausted && !pending
@@ -411,7 +417,15 @@ export async function completeLocked(
     !prepare &&
     (!completed || (scan.recipe_json !== null && req.costJson !== undefined))
   ) {
-    cost = await measuredCost(db, state, scan, req, receipt, time);
+    cost = await measuredCost(
+      db,
+      state,
+      scan,
+      req,
+      receipt,
+      time,
+      sessionLinks,
+    );
   }
   const current = () => {
     authorize(db, req);
@@ -505,6 +519,8 @@ export async function completeLocked(
             id,
           );
         });
+        // A retry reuses this cost receipt without measuring the sessions again.
+        saveScanSessions(db, id, sessionLinks);
         checkpoint = name;
       }
     : undefined;
@@ -600,6 +616,7 @@ export async function completeLocked(
     }
     draft.verify();
   });
+  if (!stop) saveScanSessions(db, id, sessionLinks);
   return completionContext(db, id, warnings);
 }
 

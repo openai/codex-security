@@ -13,6 +13,7 @@ import {
   threads,
   textColumn,
   scanTextReader,
+  type SessionLinks,
 } from "./scan-thread";
 import { previousSibling } from "./scan-archive";
 import { parseUsageJson, timestamp } from "./usage-values";
@@ -20,6 +21,7 @@ import { parseUsageJson, timestamp } from "./usage-values";
 export type UsageScan = ReturnType<typeof usageScan>;
 
 export interface Session {
+  independent?: boolean;
   parentThreadId?: string;
   path: string;
 }
@@ -29,7 +31,9 @@ export const usageRequest = z.object({
   threadId: z.string(),
   validationThreadId: z.union([z.string(), z.array(z.string())]).optional(),
 });
-export type UsageRequest = z.infer<typeof usageRequest>;
+export type UsageRequest = z.infer<typeof usageRequest> & {
+  sessionLinks?: SessionLinks;
+};
 
 export function usageScan(
   db: DatabaseSync,
@@ -52,6 +56,10 @@ export function usageScan(
   const scanDir = read(row.scanDir);
   const { owners, workers, dedicated } = scanThreads(db, id, read);
   const [continuation, owner] = owners;
+  // A live usage request can include threads outside the saved scan.
+  if (request.sessionLinks)
+    for (const thread of threads([...owners, ...workers]))
+      request.sessionLinks.set(thread, null);
   // Explicit sessions are required even before their cwd is indexed.
   const additional = request.validationThreadId ?? [];
   const parents = threads([
@@ -114,6 +122,7 @@ export function usageScan(
     owner,
     continuation,
     dedicated,
+    sharedOwners: owners.filter((id) => !dedicated || id !== continuation),
     parents,
     roots,
     directories,
@@ -305,7 +314,9 @@ export async function discoverRollouts(
       }
       if (cwd !== undefined)
         for (const source of sources.get(cwd) ?? []) unmatched.delete(source);
-      sessions.set(id, { path });
+      // A directory match is independently measurable. Preserve the spawn
+      // edge for history whichever lookup encounters this session first.
+      sessions.set(id, { ...sessions.get(id), path, independent: true });
       for (const row of iterateRows(children, [id])) {
         const parent = read(row.parentId);
         const child = read(row.childId);
@@ -313,8 +324,10 @@ export async function discoverRollouts(
           warnings.add("thread_lineage_incomplete");
           continue;
         }
+        const known = sessions.get(child);
         if (row.cycle) unavailable(child, "thread_lineage_cycle");
-        else if (!sessions.has(child)) {
+        else if (known) known.parentThreadId ??= parent;
+        else {
           const path = rolloutPath(read(row.path));
           if (!path) unavailable(child, "rollout_unavailable");
           else sessions.set(child, { parentThreadId: parent, path });

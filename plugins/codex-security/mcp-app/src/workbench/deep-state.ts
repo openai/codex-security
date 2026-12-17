@@ -37,6 +37,7 @@ import {
   upsertWorker,
   type Worker,
 } from "./deep-workers";
+import { collectTerminalUsage } from "./scan-usage";
 import { optionalText } from "./scan-text";
 import { transaction } from "./transaction";
 
@@ -383,7 +384,29 @@ export async function deepScanCommand(
           },
         };
       };
-      return plan ? deferPublication(db, scanId, plan, response) : response();
+      const result = plan
+        ? deferPublication(db, scanId, plan, response)
+        : response();
+      // A resumed coordinator can fail without a subsequent fail-scan.
+      // Defer collection until commit, before publishing any stopped drafts.
+      if (command !== "fail-deep-scan") return result;
+      return async () => {
+        try {
+          const end = db
+            .prepare(
+              "SELECT completed_at FROM scans WHERE id=? AND status='failed'",
+            )
+            .get(scanId)?.completed_at;
+          if (typeof end === "string")
+            await collectTerminalUsage(db, stateDirectory, scanId, end);
+        } catch (error) {
+          console.error(
+            "Could not collect stopped scan sessions:",
+            (error as Error).message,
+          );
+        }
+        return typeof result === "function" ? result() : result;
+      };
     };
     if ("targetPath" in request)
       return await launchDeepScan(db, decode, request, (scanId, extra) =>

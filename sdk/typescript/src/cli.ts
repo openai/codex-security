@@ -3205,6 +3205,12 @@ export async function main(
     });
     return result;
   };
+  const hasIndexedSessions = (scan: ScanLogSource) =>
+    Boolean(
+      scan.rolloutSessions?.length ||
+      scan.threadIds?.length ||
+      scan.executionThreadIds?.length,
+    );
   const showHistoryNavigation = async (
     scan: ScanLogSource,
     format: string,
@@ -3216,11 +3222,7 @@ export async function main(
         printScanReference(
           scan,
           errorOutput,
-          Boolean(
-            scan.continuationThreadId ||
-            scan.threadIds?.length ||
-            scan.executionThreadIds?.length,
-          ),
+          Boolean(scan.continuationThreadId) || hasIndexedSessions(scan),
           selection,
         );
       } catch {
@@ -3579,9 +3581,8 @@ export async function main(
               configuredCodexHome(dependencies.environment),
             ],
             {
-              allowMissingRoot: Boolean(
-                scan.threadIds?.length || scan.executionThreadIds?.length,
-              ),
+              rolloutSessions: scan.rolloutSessions,
+              allowMissingRoot: hasIndexedSessions(scan),
             },
           );
           if (logs.sessions.length === 0)
