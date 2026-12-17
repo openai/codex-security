@@ -7,16 +7,13 @@ import { readScanFile } from "./contract.js";
 import type { DependencySourceCounts } from "./dependency-tools.js";
 import { IncompleteScanError, errorMessage } from "./errors.js";
 import type { Finding } from "./models.js";
+import type { ParsedFinding } from "./contract-helpers.js";
 import { asRecord, canonicalJson } from "./record.js";
-import { meetsSeverity } from "./scan-settings.js";
+import { atOrAboveSeverity } from "./scan-settings.js";
 import { matchScanFindingsInternal } from "./scan-comparison.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 
-export type DraftFinding = Partial<Finding> &
-  Pick<
-    Finding,
-    "ruleId" | "identity" | "title" | "locations" | "severity" | "provenance"
-  >;
+export type DraftFinding = ParsedFinding & Pick<Finding, "identity">;
 
 function duplicateKey({
   ruleId,
@@ -97,7 +94,7 @@ function corroborate(kept: DraftFinding, reviews: DraftFinding[]) {
     provenance["originalSeverity"] ??= kept.severity;
     if (
       row.severity.level !== kept.severity.level &&
-      meetsSeverity(row, kept.severity.level)
+      atOrAboveSeverity(kept.severity.level)(row)
     )
       kept.severity = row.severity;
   }
