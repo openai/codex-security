@@ -27,6 +27,8 @@ Retention is an explicit consumer decision. Producing a sealed bundle must not s
 
 ## Validation receipts
 
+The standalone `finalize-scan-contract` helper exits with code 0 on success. A scan contract violation or malformed JSON exits with code 2 and writes a diagnostic to stderr. For example, a finding whose `endLine` precedes `startLine` needs a corrected range before you retry.
+
 From the installed plugin directory, run `scripts/launch_codex_security_mcp --helper validate-scan-contract --scan-dir <scan-dir> --json-errors` to get one JSON receipt on stdout. On Windows use `scripts\launch_codex_security_mcp.cmd` with the same arguments. Build the plugin first when running from a source checkout. A valid bundle exits with code 0 and returns the usual success receipt. A missing completion timestamp produces this receipt.
 
 ```json
@@ -61,8 +63,11 @@ Producers should use UTC ISO 8601 timestamps in the native SDK or plugin format.
 | `interrupted` | The scan stopped before normal completion because execution was interrupted; retained artifacts may be partial. |
 
 Only `completed` supports a completed-scan conclusion. For every stopped outcome, consumers must preserve retained findings and review state while treating absence of findings as inconclusive.
+Reaching a configured scan cost limit is a stopped outcome, including when Deep Scan discovery finished before the limit was observed. The sealed bundle uses `failed` and retains validated findings. The local review checkpoint retains deferred candidates.
 
 Optional `scan.warnings` records run-level diagnostics available when the bundle is first sealed. SARIF exports include these messages alongside deferred-task reasons in `toolExecutionNotifications`; warnings do not change `executionSuccessful`, which follows `scan.status`. Missing or empty warnings add no notifications. Existing sealed bundles remain unchanged, and export or publication warnings discovered afterward remain separate operation diagnostics.
+
+Standard and Deep scans can warn when an in-scope finding location or code evidence path is missing, or when a line range extends past the end of a source file. The workbench checks the selected findings before sealing when it can verify the original checkout. The findings stay in the report. Review the cited file and range before acting on a warning. An absence of warnings does not verify quoted text or establish that a finding is valid.
 
 ### Stopped Result Recovery
 

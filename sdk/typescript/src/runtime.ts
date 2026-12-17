@@ -1214,6 +1214,14 @@ export async function runWorkbench(
       });
     }
     signal?.throwIfAborted();
+    const child = localToolEnvironment({
+      ...node.environment,
+      ...(args[0] === "list-unmatched-scan-pairs"
+        ? { CODEX_SECURITY_MATCHING_PLAN_FORMAT: "compact" }
+        : {}),
+    });
+    if (Object.values(child).some((value) => value.includes("\ufffd")))
+      (await contractHelper()).preserveProfilePaths(child);
     const result = await runCodexCommand(
       { command: node.executable },
       [
@@ -1221,12 +1229,7 @@ export async function runWorkbench(
         join(options.pluginRoot, "mcp", "helpers.mjs"),
         command,
       ],
-      localToolEnvironment({
-        ...node.environment,
-        ...(args[0] === "list-unmatched-scan-pairs"
-          ? { CODEX_SECURITY_MATCHING_PLAN_FORMAT: "compact" }
-          : {}),
-      }),
+      child,
       request,
       signal && args[0] === "register-cli-scan" && options.onRegistrationStart
         ? () => {
