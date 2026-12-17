@@ -374,6 +374,22 @@ for (const [provider, report, expected] of [
   });
 }
 
+test("Dependabot checks projected repository paths before case folding", async () => {
+  const f = await hostedFixture(
+    "github",
+    [githubDependabotAlert(17, "example/kit")],
+    "https://github.com/example/kit",
+  );
+  const rows = await readGitHubFindings(f.file);
+  const repository = { url: "https://github.com/example/Kit" };
+  rows.findings[0]!.evidence.details = { kind: "sast", repository };
+  await expect(f.prepareNormalized(rows)).rejects.toThrow(
+    "does not match the selected Cloud repository",
+  );
+  repository.url = "https://github.com/Example/Kit";
+  expect((await f.prepareNormalized(rows)).preview.requests).toHaveLength(1);
+});
+
 test("Dependabot authenticates the alert ID and URL when projecting evidence", async () => {
   const f = await hostedFixture("github", [dependabot], otherRepository);
   const alert = (await readGitHubFindings(f.file)).findings[0]!;

@@ -48,20 +48,23 @@ test("two Dependabot occurrences for one GHSA retain independent histories throu
 });
 
 test("normalized Dependabot occurrences bind native and projected rows to the same checkout", async () => {
-  await using f = await checkout();
-  const first = normalize(alert(), "local");
+  await using f = await checkout("git@github.com:example/kit.git");
+  const first = normalize(alert(1, "example/kit"), "local");
   const other = normalize(alert(1, "example/other"), "local").findings[0]!;
   const row = first.findings[0]!;
   const replay = () => f.prepareNormalized(first);
-  row.evidence.details = {
-    kind: "sast",
-    repository: { url: "https://github.com/example/other" },
-  };
+  const repository = { url: "https://github.com/example/other" };
+  row.evidence.details = { kind: "sast", repository };
   await expect(replay()).rejects.toThrow("original Dependabot alert");
+  f.git("remote", "remove", "origin");
+  repository.url = "https://github.com/example/Kit";
+  await expect(replay()).rejects.toThrow("original Dependabot alert");
+  repository.url = "https://github.com/Example/Kit.git/";
+  expect((await replay()).preview.findings).toHaveLength(1);
   delete row.evidence.details;
   row.evidence.url = other.evidence.url + "#summary";
   await expect(replay()).rejects.toThrow("alert URL");
-  row.evidence.url = alert().html_url.replace("project", "%70roject");
+  row.evidence.url = alert(1, "example/%6bit").html_url;
   expect((await replay()).preview.findings).toHaveLength(1);
   delete row.evidence.source_data;
   await expect(
