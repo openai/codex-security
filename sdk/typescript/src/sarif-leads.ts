@@ -1,0 +1,115 @@
+import {
+  normalizedScanRelativePath,
+  portableRelativePath,
+} from "./contract-values.js";
+import type { FindingLocation } from "./models.js";
+import { position } from "./native-json-findings.js";
+import { asRecord } from "./record.js";
+import {
+  directSarifArtifactPath,
+  physicalSarifLocation,
+  record,
+  strings,
+} from "./scanner-import.js";
+
+type Fields = Record<string, unknown>;
+export interface SourceSite {
+  path: string;
+  startLine?: number;
+  endLine?: number;
+}
+
+function localPath({ uri, uriBaseId }: Fields, semgrepRun?: Fields) {
+  if (uriBaseId === undefined && typeof uri === "string" && /[?#]/u.test(uri))
+    return;
+  const path = directSarifArtifactPath({ uri, uriBaseId }, semgrepRun);
+  return path && portableRelativePath(path, "SARIF location");
+}
+
+function sourcePath(ref: Fields, run: Fields, semgrepRun?: Fields) {
+  const { index = -1 } = ref;
+  if (index === -1) return localPath(ref, semgrepRun);
+  if (typeof index !== "number" || !Array.isArray(run["artifacts"])) return;
+  const artifact = asRecord(run["artifacts"][index]);
+  const location = asRecord(artifact?.["location"]);
+  if (!location || (artifact?.["parentIndex"] ?? -1) !== -1) return;
+  const target = location["index"] ?? -1;
+  if (target !== -1 && target !== index) return;
+  const path = localPath(location, semgrepRun);
+  if ("uriBaseId" in ref && ref["uriBaseId"] !== location["uriBaseId"]) return;
+  if ("uri" in ref && localPath(ref, semgrepRun) !== path) return;
+  return path;
+}
+
+function sourceSite(
+  location: unknown,
+  run: Fields,
+  semgrepRun?: Fields,
+): SourceSite[] {
+  try {
+    const { artifact, physical } = physicalSarifLocation(location, "Location");
+    const path = sourcePath(artifact, run, semgrepRun);
+    if (!path) return [];
+    const { startLine: first, endLine: last = first } = record(
+      physical["region"] ?? {},
+      "SARIF region",
+    );
+    if (last === undefined) return [{ path }];
+    const startLine = position(first, "Start line");
+    const endLine = position(last, "End line");
+    return startLine <= endLine ? [{ path, startLine, endLine }] : [];
+  } catch {
+    // Keep unresolved locations in the staged SARIF for the investigator.
+    return [];
+  }
+}
+
+export function sarifLeadContext(result: Fields, run: Fields, tool: string) {
+  const leads = asRecord(result["properties"])?.["leads"];
+  const ids = new Set<string>();
+  if (tool === "Codex Security" && Array.isArray(leads)) {
+    for (const lead of leads) {
+      const { ruleId, cveIds } = asRecord(lead) ?? {};
+      if (typeof ruleId === "string") ids.add(ruleId);
+      for (const id of strings(cveIds)) ids.add(id);
+    }
+  }
+
+  const semgrepRun = /^(?:semgrep|opengrep)(?: oss| pro)?$/iu.test(tool) ? run : undefined;
+  // OSV locations describe the package inventory.
+  const locations = /^osv(?:-scanner)?$/iu.test(tool) ? undefined : result["locations"];
+  const sites = Array.isArray(locations)
+    ? locations.flatMap((location) => sourceSite(location, run, semgrepRun))
+    : [];
+  return {
+    ...(ids.size > 0 && { linkedIds: [...ids] }),
+    ...(sites.length > 0 && { sites }),
+  };
+}
+
+function overlaps(site: SourceSite, row: FindingLocation) {
+  if (site.path !== normalizedScanRelativePath(row.path)) return false;
+  if (site.startLine === undefined) return true;
+  return (
+    site.startLine <= (row.endLine ?? row.startLine) &&
+    row.startLine <= (site.endLine ?? site.startLine)
+  );
+}
+
+export function checkLeadEvidence(
+  sites: readonly SourceSite[] = [],
+  codeEvidence: readonly FindingLocation[] = [],
+) {
+  const [first] = sites;
+  if (
+    !first ||
+    sites.some((site) => codeEvidence.some((row) => overlaps(site, row)))
+  )
+    return;
+  const example = first.startLine
+    ? `${first.path}:${first.startLine}`
+    : first.path;
+  throw new Error(
+    `Include codeEvidence at a source location of the cited SARIF result, such as ${example}.`,
+  );
+}
