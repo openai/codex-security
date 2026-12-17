@@ -307,6 +307,7 @@ export class ScanCostTracker {
   #indexedParentItems = 0;
   readonly #parentCompletionKeys: ProgressOccurrenceQueues = new Map();
   readonly #parentItemKeys: ProgressOccurrenceQueues = new Map();
+  readonly #pendingParentMatches = new Set<number>();
   #parentSession: SessionUsage | null = null;
   #parentTurnStartKnown = true;
   #parentFrontier = { position: 0, markerIndex: -1 };
@@ -386,6 +387,7 @@ export class ScanCostTracker {
     this.#indexedParentItems = 0;
     this.#parentCompletionKeys.clear();
     this.#parentItemKeys.clear();
+    this.#pendingParentMatches.clear();
     this.#liveParentProgress.clear();
   }
 
@@ -1191,25 +1193,26 @@ export class ScanCostTracker {
     // Match ordered signatures, not list indexes. Identical output signatures
     // remain ambiguous; use the earliest compatible occurrence after our anchor.
     const items = this.#liveParentItems;
+    // Keep unmatched candidates across polls if a partial replay fails.
+    const pending = this.#pendingParentMatches;
     const recorded = this.#parentCompletionKeys;
     const streamed = this.#parentItemKeys;
-    // Each pass consumes every signature present on both sides. Track signatures
-    // independently so skipping a truncated copy leaves its full copy available.
-    const pending = new Set<string>();
+    function refresh(key: string) {
+      const queue = streamed.get(key);
+      if (!queue) return;
+      const index = queue.indexes[queue.next]!;
+      if (recorded.has(key)) pending.add(index);
+      else if (pending.has(index)) {
+        // A skipped signature may leave the full or truncated copy available.
+        const keys = progressItemKeys(items[index]!.item!);
+        if (!keys.some((other) => recorded.has(other))) pending.delete(index);
+      }
+    }
     function add(index: number, key: string, queues: ProgressOccurrenceQueues) {
       const queue = queues.get(key);
       if (queue) queue.indexes.push(index);
-      else {
-        queues.set(key, { indexes: [index], next: 0 });
-        if (recorded.has(key) && streamed.has(key)) pending.add(key);
-      }
-    }
-    function remove(key: string, queues: ProgressOccurrenceQueues) {
-      const queue = queues.get(key)!;
-      if (++queue.next === queue.indexes.length) {
-        queues.delete(key);
-        pending.delete(key);
-      }
+      else queues.set(key, { indexes: [index], next: 0 });
+      refresh(key);
     }
     while (this.#indexedParentCompletions < completions.length) {
       const index = this.#indexedParentCompletions++;
@@ -1222,9 +1225,11 @@ export class ScanCostTracker {
       if (item !== null)
         for (const key of progressItemKeys(item)) add(index, key, streamed);
     }
+    // Each pending index is the earliest live occurrence of a saved key.
     // A match consumes every preceding item, so none are scanned twice.
     const first = this.#matchedParentItems;
     for (let index = first; pending.size && index < items.length; index++) {
+      if (!pending.delete(index)) continue;
       const live = items[index]!;
       if (live.item === null) continue;
       let matched = Infinity;
@@ -1243,6 +1248,12 @@ export class ScanCostTracker {
         index + 1,
         this.#parentCompletionCursor,
       );
+      const changed = new Set<string>();
+      const remove = (key: string, queues: ProgressOccurrenceQueues) => {
+        const queue = queues.get(key)!;
+        if (++queue.next === queue.indexes.length) queues.delete(key);
+        changed.add(key);
+      };
       // A compatible later anchor lets both prefixes advance. Without an
       // anchor, retain compact unmatched signatures: reads can precede writes
       // or native persistence can fail and later retry. Neither blocks other
@@ -1262,6 +1273,7 @@ export class ScanCostTracker {
         remove(progressItemKey(saved.item), recorded);
         if (saved.position === live.position) saved.item = null;
       }
+      for (const key of changed) refresh(key);
     }
   }
 
