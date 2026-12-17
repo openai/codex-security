@@ -259,6 +259,7 @@ export interface DeepScanPublication {
 
 interface SavedScanDraft {
   inputCheckpoint?: string;
+  snapshot?: JsonObject;
   input: CanonicalDraft;
   modifiedMs: number;
   head?: boolean;
@@ -1133,6 +1134,19 @@ export async function recoverSavedDraft(
       ? latest.modifiedMs
       : (archived?.modifiedMs ?? previous.modifiedMs),
   };
+  // A crash may leave the newest raw checkpoint as the selected input. It
+  // must be reconciled as saved evidence, never treated as a fresh submission.
+  if (context.layout === "scan" && context.mode === "standard") {
+    const drafts: SavedScanDraft[] = [...saved];
+    if (previous.input)
+      drafts.push({ input: previous.input, modifiedMs: previous.modifiedMs });
+    reconcileStandardCandidates(drafts, undefined, {
+      warnings,
+      stopped: ["failed", "canceled", "interrupted"].includes(
+        context.status ?? "",
+      ),
+    });
+  }
   const previousInputs: SavedScanDraft[] = saved.filter(
     (entry) => entry.input !== input,
   );
@@ -1383,6 +1397,8 @@ async function preserveScanDraft(
   const savedSurfaces = sources.flatMap(
     (source) => source.reviewState.surfaces,
   );
+  if (!recovering && context.layout === "scan" && context.mode === "standard")
+    reconcileStandardCandidates(savedSources, result);
   const ambiguousSurfaceIds = new Set<string>();
   for (const draft of [result, ...sources]) {
     const seen = new Set<string>();
@@ -2837,6 +2853,396 @@ function workbenchScanDraftConflict(error: unknown): boolean {
   const stderr =
     "stderr" in error && typeof error.stderr === "string" ? error.stderr : "";
   return `${error.message}\n${stderr}`.includes("scan_draft_conflict");
+}
+
+function candidateOrigin({ provenance, extensions }: CanonicalFinding) {
+  return [provenance.workerId, extensions?.reportId, extensions?.ledgerRowId];
+}
+
+function candidateSite(row: CanonicalFinding) {
+  return JSON.stringify([
+    row.ruleId,
+    row.locations
+      .map(({ path, startLine, endLine }) =>
+        JSON.stringify([path, startLine, endLine ?? startLine]),
+      )
+      .sort(),
+    ...candidateOrigin(row),
+  ]);
+}
+
+function candidateEvidence(row: CanonicalFinding) {
+  const { identity, provenance, extensions, ...content } = row;
+  const { candidateId, ...tracking } = extensions ?? {};
+  const {
+    candidateId: owner,
+    originalCandidates,
+    previousFindings,
+    ...source
+  } = provenance;
+  return { content, tracking, source };
+}
+
+function sameEvidence(left: CanonicalFinding, right: CanonicalFinding) {
+  return isDeepStrictEqual(candidateEvidence(left), candidateEvidence(right));
+}
+
+// Multiple candidates can share an entire source range. An explicit instance
+// distinguishes siblings even if their titles coincide or change on retry.
+function matchCandidates(
+  row: CanonicalFinding,
+  site: Map<string, CanonicalFinding>,
+) {
+  if (row.identity) {
+    const match = site.get(scanFindingIdentity(row));
+    return match ? [match] : [];
+  }
+  const rows = [...site.values()];
+  if (rows.length < 2) return rows;
+  const same = rows.filter((other) => sameEvidence(row, other));
+  if (same.length) return same;
+  const titled = rows.filter((other) => row.title === other.title);
+  if (titled.length === 1) return titled;
+  const id = findingIdentityCandidate(row);
+  const unchanged = rows.filter(
+    (other) => findingIdentityCandidate(other) === id,
+  );
+  return unchanged.length ? unchanged : rows;
+}
+
+// Candidate IDs survive validation. Deferred task IDs only identify work.
+function reconcileStandardCandidates(
+  saved: SavedScanDraft[],
+  submitted?: CanonicalDraft,
+  replay?: { warnings: string[]; stopped: boolean },
+): void {
+  const tasks = new Map<string, Set<string>>();
+  const candidates = new Set<string>();
+  const boundRows = new Map<CanonicalFinding, CanonicalDraft>();
+  // Only authored checkpoints establish identity. Workbench projections
+  // carry a coverage mode and may already have host-generated anchors.
+  const authored: CanonicalDraft[] = [];
+  const projections = new Set<CanonicalDraft>();
+  for (const { input, snapshot } of saved) {
+    if (snapshot && !asRecord(snapshot.reviewState ?? snapshot.coverage)?.mode)
+      authored.push(input);
+    else projections.add(input);
+  }
+  authored.reverse();
+  const drafts = saved.map(({ input }) => input);
+  if (submitted) drafts.unshift(submitted);
+  function idsOf({ provenance, extensions }: CanonicalFinding) {
+    const candidate = provenance.candidateId;
+    const tracking = extensions?.candidateId;
+    return candidate === tracking && isNonEmptyString(candidate)
+      ? [candidate]
+      : [candidate, tracking].filter(isNonEmptyString);
+  }
+  function ambiguous(): false {
+    const advice =
+      "Preserve the checkpoints and start a fresh scan of the same revision.";
+    if (!replay)
+      throw new Error(
+        "scan draft: ambiguous saved candidate identity. " + advice,
+      );
+    const message = "Ambiguous saved candidate identity. " + advice;
+    if (!replay.stopped) throw new Error(message);
+    const warning =
+      "Withheld conflicting evidence from publication. " + message;
+    if (!replay.warnings.includes(warning)) replay.warnings.push(warning);
+    return false;
+  }
+  for (const draft of drafts) {
+    for (const row of draft.reviewState.deferred) {
+      // Nested payloads are opaque. Promote only IDs we can read back.
+      const nested = artifactSchemaDocuments[
+        "definitions/artifact-common"
+      ].$defs.candidateId.safeParse(asRecord(row.candidate)?.candidateId).data;
+      if (nested) {
+        if (row.candidateId && row.candidateId !== nested) {
+          if (draft === submitted)
+            throw new Error(
+              `scan draft: deferred candidateId must match candidate.candidateId (${nested}).`,
+            );
+          ambiguous();
+          delete row.candidateId;
+          continue;
+        }
+        row.candidateId = nested;
+      }
+      if (!isNonEmptyString(row.candidateId)) continue;
+      candidates.add(row.candidateId);
+      if (!isNonEmptyString(row.id) || row.id === row.candidateId) continue;
+      const owners = tasks.get(row.id) ?? new Set<string>();
+      owners.add(row.candidateId);
+      tasks.set(row.id, owners);
+    }
+  }
+  const observations = Map.groupBy(
+    candidates.size ? authored.flatMap((input) => input.findings) : [],
+    candidateSite,
+  );
+  const independent = new Set<string>();
+  const explicitKey = (row: CanonicalFinding) =>
+    JSON.stringify([
+      findingIdentityCandidate(row),
+      scanFindingIdentity(row),
+      ...candidateOrigin(row),
+    ]);
+  const seenTasks = new Set<string>();
+  const seenCandidates = new Set<string>();
+  if (submitted) authored.push(submitted);
+  for (const input of authored) {
+    for (const row of input.reviewState.deferred) {
+      if (isNonEmptyString(row.id)) seenTasks.add(row.id);
+      if (isNonEmptyString(row.candidateId))
+        seenCandidates.add(row.candidateId);
+    }
+    for (const row of input.findings) {
+      const id = findingIdentityCandidate(row);
+      if (!id) continue;
+      if (
+        input !== submitted &&
+        seenCandidates.has(id) &&
+        idsOf(row).length === 1
+      )
+        boundRows.set(row, input);
+      const owners = tasks.get(id);
+      if (!row.identity || !owners) continue;
+      // The identity must predate the task or appear alongside its owner.
+      if (
+        !seenTasks.has(id) ||
+        input.findings.some(
+          (other) =>
+            owners.has(findingIdentityCandidate(other) ?? "") &&
+            scanFindingIdentity(other) !== scanFindingIdentity(row) &&
+            !sameEvidence(row, other),
+        )
+      )
+        independent.add(explicitKey(row));
+    }
+  }
+  for (const draft of drafts) {
+    draft.findings = draft.findings.filter((row) => {
+      const ids = idsOf(row);
+      if (
+        ids.length < 2 &&
+        !ids.some((id) => candidates.has(id) || tasks.has(id))
+      )
+        return true;
+      // A report or ledger can have its own tracking identifier alongside
+      // the original candidate. Neither identifier may be a deferred task.
+      const { extensions } = row;
+      if (
+        ids.length > 1 &&
+        [extensions?.reportId, extensions?.ledgerRowId].some(
+          isNonEmptyString,
+        ) &&
+        !ids.some((id) => tasks.has(id)) &&
+        !ids.every((id) => candidates.has(id))
+      )
+        return true;
+      const key = candidateSite(row);
+      // A sibling can share the source range and title. A prior binding
+      // constrains it only when the identity or the actual evidence matches.
+      const prior = observations.get(key) ?? [];
+      // Only the first matching raw checkpoint can establish ownership.
+      // A later swap must not vouch for itself during recovery.
+      const bound = new Set<string>();
+      let first: CanonicalDraft | undefined;
+      for (const other of prior) {
+        const input = boundRows.get(other);
+        if (!input) continue;
+        if (first && input !== first) break;
+        const matches =
+          row.identity && other.identity
+            ? scanFindingIdentity(row) === scanFindingIdentity(other)
+            : sameEvidence(row, other);
+        if (!matches) continue;
+        first = input;
+        bound.add(findingIdentityCandidate(other)!);
+      }
+      const task = ids.find(
+        (id) =>
+          tasks.has(id) &&
+          !bound.has(id) &&
+          (!candidates.has(id) || bound.size === 1),
+      );
+      const conflict =
+        bound.size === 1 &&
+        ids.some((id) => candidates.has(id) && !bound.has(id));
+      if (ids.length === 1 && !task && !conflict) return true;
+      const owners = task ? tasks.get(task) : undefined;
+      const expected =
+        bound.size === 1
+          ? [...bound][0]
+          : owners
+            ? [...owners].join(", ")
+            : ids[0];
+      if (
+        task &&
+        ids.length === 1 &&
+        (row.identity
+          ? independent.has(explicitKey(row))
+          : prior.some(
+              (other) =>
+                other.identity &&
+                findingIdentityCandidate(other) === task &&
+                independent.has(explicitKey(other)) &&
+                sameEvidence(row, other),
+            ))
+      )
+        return true;
+      if (draft === submitted)
+        throw new Error(
+          `scan draft: use deferral.candidate.candidateId (${expected}) for provenance.candidateId and extensions.candidateId. Correct the draft and retry.`,
+        );
+      // Only raw checkpoint evidence can prove a task alias or exchanged ID.
+      const wrong = task ?? (conflict && ids.length === 1 ? ids[0] : undefined);
+      if (
+        !wrong ||
+        !expected ||
+        bound.size !== 1 ||
+        (owners && (owners.size !== 1 || !owners.has(expected))) ||
+        !ids.every((id) => id === wrong || id === expected)
+      )
+        return ambiguous();
+      const same = prior.filter((other) => sameEvidence(row, other));
+      const originals = same.filter(
+        (other) =>
+          boundRows.get(other) === first &&
+          findingIdentityCandidate(other) === expected,
+      );
+      const anchors = new Set(
+        originals.filter((other) => other.identity).map(scanFindingIdentity),
+      );
+      const unanchored = same.some(
+        (other) =>
+          !other.identity &&
+          isDeepStrictEqual(new Set(ids), new Set(idsOf(other))),
+      );
+      const generated =
+        projections.has(draft) &&
+        isDeepStrictEqual(row.identity, {
+          anchor: semanticIdentifier(wrong, wrong),
+        });
+      if (
+        !unanchored ||
+        !originals.length ||
+        anchors.size > 1 ||
+        (row.identity && !generated)
+      )
+        return ambiguous();
+      const warning =
+        "Recovered a conflicting ID from the original candidate checkpoint.";
+      if (replay && !replay.warnings.includes(warning))
+        replay.warnings.push(warning);
+      return false;
+    });
+  }
+  restoreStandardAnchors(authored, projections, submitted, ambiguous);
+}
+
+function restoreStandardAnchors(
+  authored: CanonicalDraft[],
+  projections: Set<CanonicalDraft>,
+  submitted: CanonicalDraft | undefined,
+  ambiguous: () => false,
+) {
+  // An omitted identity must not follow a candidate ID to another site.
+  // Match each correction to earlier authored anchors, including when a
+  // crash left just the raw checkpoint and no new projection.
+  const anchored = new Map<string, Map<string, CanonicalFinding>>();
+  const previousIds = new Set<string>();
+  const repairs = new Map<string, CanonicalFinding[]>();
+  for (const draft of authored) {
+    const changes = new Map<string, string>();
+    const restore = new Map<CanonicalFinding, CanonicalFinding["identity"]>();
+    let ambiguousExchange = false;
+    for (const row of draft.findings) {
+      const id = findingIdentityCandidate(row);
+      if (!id || !previousIds.has(id)) continue;
+      const site = anchored.get(candidateSite(row));
+      if (!site) continue;
+      const matches = matchCandidates(row, site);
+      // Multiple reports of one candidate still use ordinary sibling matching.
+      if (matches.every((prior) => findingIdentityCandidate(prior) === id))
+        continue;
+      if (matches.length !== 1) {
+        if (!row.identity) {
+          if (draft === submitted)
+            throw new Error(
+              "scan draft: ambiguous candidate identity. Supply the original identity.anchor and instance for each sibling.",
+            );
+          ambiguousExchange = true;
+          restore.set(row, undefined);
+        }
+        continue;
+      }
+      const prior = matches[0]!;
+      const old = findingIdentityCandidate(prior)!;
+      if (changes.has(id)) ambiguousExchange = true;
+      changes.set(id, old);
+      if (!row.identity) restore.set(row, prior.identity);
+    }
+    // Count rows which kept their anchors in the exchange as well.
+    if (restore.size) {
+      const exchanged =
+        !ambiguousExchange &&
+        isDeepStrictEqual(new Set(changes.keys()), new Set(changes.values()));
+      if (!exchanged) {
+        if (draft === submitted)
+          throw new Error(
+            "scan draft: candidate IDs moved between findings. Retry with the original identity.anchor and instance for each finding.",
+          );
+        ambiguous();
+        draft.findings = draft.findings.filter((row) => !restore.has(row));
+      }
+      for (const [row, identity] of restore) {
+        if (exchanged) row.identity = structuredClone(identity);
+        if (draft === submitted) continue;
+        const key = candidateSite(row);
+        const rows = repairs.get(key) ?? [];
+        rows.push(row);
+        repairs.set(key, rows);
+      }
+    }
+    // A verified correction also establishes the binding for a later retry
+    // that may repeat only one side of the exchange.
+    for (const row of draft.findings) {
+      if (!row.identity) continue;
+      const id = findingIdentityCandidate(row);
+      if (!id) continue;
+      previousIds.add(id);
+      const key = candidateSite(row);
+      const entries = anchored.get(key) ?? new Map<string, CanonicalFinding>();
+      entries.set(scanFindingIdentity(row), row);
+      anchored.set(key, entries);
+    }
+  }
+  // Older projections may already carry an anchor assigned by candidate
+  // ID. Repair them only from the matching unanchored observation above.
+  if (!repairs.size) return;
+  for (const draft of projections) {
+    draft.findings = draft.findings.filter((row) => {
+      const key = candidateSite(row);
+      const matchesRow = (other: CanonicalFinding) =>
+        findingIdentityCandidate(other) === findingIdentityCandidate(row) &&
+        sameEvidence(other, row);
+      const matches = repairs.get(key)?.filter(matchesRow);
+      if (!matches?.length) return true;
+      // An explicit anchor on a separate observation still owns its evidence.
+      const original =
+        row.identity && anchored.get(key)?.get(scanFindingIdentity(row));
+      if (original && matchesRow(original)) return true;
+      const identity = matches[0]!.identity;
+      if (matches.some((other) => !isDeepStrictEqual(other.identity, identity)))
+        return ambiguous();
+      if (!identity) return false;
+      row.identity = structuredClone(identity);
+      return true;
+    });
+  }
 }
 
 function only(rows: CanonicalFinding[]) {
