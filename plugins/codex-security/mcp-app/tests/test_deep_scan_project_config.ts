@@ -6,7 +6,12 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { applicationRoot, buildServer } from "./build-server.ts";
 import { test } from "node:test";
 import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
-import { installedPlugin, pipedWorkbench } from "./support/commands.ts";
+import { startRpcServer } from "./support/rpc-server.ts";
+import {
+  installedPlugin,
+  pipedWorkbench,
+  serverPath,
+} from "./support/commands.ts";
 import { importSource } from "./import-module.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 import type { readDeepScanProjectConfig as Reader } from "../src/deep-scan/project-config.js";
@@ -112,6 +117,44 @@ test(
     const overrides = preview(explicit);
     assert.equal(overrides.workers, 2);
     assert.equal(overrides.maxTimeHours, 1);
+  },
+);
+
+test(
+  "MCP keeps undecodable paths distinct from a literal replacement character",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { targetPath, state } = await createWorkbenchFixture(t);
+    const prefix = join(state, "../config-");
+    await writeFile(prefix + "\ufffd", "[deep_scan]\nworkers=3\n");
+    for (const raw of [true, false]) {
+      const client = startRpcServer({
+        command: "/bin/sh",
+        args: [
+          "-c",
+          'export CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH="$1$(printf %b "$2")"; exec "$3" "$4" --stdio',
+          "profile",
+          prefix,
+          raw ? "\\0377" : "\ufffd",
+          process.execPath,
+          serverPath,
+        ],
+        env: { ...process.env, CODEX_SECURITY_STATE_DIR: state },
+      });
+      t.after(() => client.stop());
+      await client.initialize("profile");
+      const { result } = await client.callTool(2, {
+        name: "inspect_codex_security_setup",
+        arguments: { targetPath, mode: "deep", scope: "." },
+        _meta: { "openai/threadId": "owner" },
+      });
+      if (raw) assert.match(result.content[0].text, /Unicode path/);
+      else
+        assert.equal(
+          result.structuredContent.setup.deepScanConfig.settings.workers,
+          3,
+        );
+    }
   },
 );
 
