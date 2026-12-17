@@ -8,6 +8,7 @@ import {
   unsupportedWorkbenchResponse,
   type WorkbenchFields,
 } from "./workbench-arguments.js";
+import { preserveProfilePaths } from "./helpers/helper-files.js";
 import { workbenchRequest } from "./workbench-request.js";
 import { usesLoadedWorkbench } from "./workbench/loaded-plugin.js";
 import { canonicalScanRoot, statePath } from "./workbench/state-path.js";
@@ -127,6 +128,11 @@ async function executeWorkbench(
     command,
     native || request.includes("--return-context"),
   );
+  const env = {
+    ...process.env,
+    CODEX_MCP_NODE_PATH: process.env.CODEX_MCP_NODE_PATH || process.execPath,
+  };
+  preserveProfilePaths(env);
   const execution = execFileAsync(
     process.execPath,
     [
@@ -137,11 +143,7 @@ async function executeWorkbench(
     {
       cwd: PLUGIN_ROOT,
       windowsHide: true,
-      env: {
-        ...process.env,
-        CODEX_MCP_NODE_PATH:
-          process.env.CODEX_MCP_NODE_PATH || process.execPath,
-      },
+      env,
       encoding: "utf8" as const,
       maxBuffer: Infinity,
       timeout,
