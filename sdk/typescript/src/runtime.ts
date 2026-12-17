@@ -1192,6 +1192,14 @@ export async function runWorkbench(
       });
     }
     signal?.throwIfAborted();
+    const child = localToolEnvironment({
+      ...node.environment,
+      ...(args[0] === "list-unmatched-scan-pairs"
+        ? { CODEX_SECURITY_MATCHING_PLAN_FORMAT: "compact" }
+        : {}),
+    });
+    if (Object.values(child).some((value) => value.includes("\ufffd")))
+      (await contractHelper()).preserveProfilePaths(child);
     const result = await runCodexCommand(
       { command: node.executable },
       [
@@ -1199,12 +1207,7 @@ export async function runWorkbench(
         join(options.pluginRoot, "mcp", "helpers.mjs"),
         command,
       ],
-      localToolEnvironment({
-        ...node.environment,
-        ...(args[0] === "list-unmatched-scan-pairs"
-          ? { CODEX_SECURITY_MATCHING_PLAN_FORMAT: "compact" }
-          : {}),
-      }),
+      child,
       request,
       signal && args[0] === "register-cli-scan" && options.onRegistrationStart
         ? () => {
@@ -3097,7 +3100,7 @@ export async function resolvePluginPython(
 export function pluginExecutionEnvironment(
   environmentOrLegacyPath: ProcessEnvironment | string = process.env,
   legacyEnvironment: ProcessEnvironment = process.env,
-): ProcessEnvironment {
+): ProcessEnvironment & { CODEX_CLI_PATH: string } {
   const environment =
     typeof environmentOrLegacyPath === "string"
       ? legacyEnvironment

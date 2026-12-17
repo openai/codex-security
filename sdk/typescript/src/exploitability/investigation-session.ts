@@ -50,7 +50,7 @@ type Bridge = {
   url: string;
   close(): Promise<void>;
 };
-interface Helpers {
+export interface InvestigationHelpers {
   createDependencyGraphSession(
     repository: string,
     catalog: boolean,
@@ -71,14 +71,13 @@ interface Helpers {
   ): Promise<Bridge>;
 }
 
-const helpers: () => Promise<Helpers> = contractHelper;
-
 export async function openInvestigationGraph(
   { repository, revision }: { repository: string; revision: string },
   catalog: boolean,
-  options: Parameters<Helpers["createDependencyGraphSession"]>[2],
+  options: Parameters<InvestigationHelpers["createDependencyGraphSession"]>[2],
 ) {
-  return (await helpers()).createDependencyGraphSession(repository, catalog, {
+  const helper = await contractHelper();
+  return helper.createDependencyGraphSession(repository, catalog, {
     ...options,
     traceScopeChanged: (paths, signal) =>
       dependencyScopeChanged(repository, revision, paths, signal),
@@ -126,7 +125,7 @@ export type InvestigationToolFactory = () => Promise<InvestigationTools>;
 export async function startInvestigationTools(
   factory: InvestigationToolFactory,
 ) {
-  const [bundle, tools] = await Promise.all([helpers(), factory()]);
+  const [bundle, tools] = await Promise.all([contractHelper(), factory()]);
   return bundle.startDependencyToolServer(tools.definitions, tools.call);
 }
 

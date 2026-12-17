@@ -6,14 +6,10 @@ import type { JsonObject } from "./config.js";
 import { CodexSecurityError } from "./errors.js";
 import { isRecord as isJsonObject } from "./record.js";
 import { bundledPluginRoot, expandHome } from "./runtime.js";
+import { scanLogSource, type ScanSession } from "./scan-logs.js";
 import { savedScanWorkbench } from "./saved-scan-bootstrap.js";
 
 export type SavedScan = JsonObject & { scanId: string; scanDir: string };
-
-export type ScanSession = {
-  threadId: string;
-  parentThreadId: string | null;
-};
 
 /** Read the saved thread associations for a scan ID reported by onLifecycle. */
 export async function readScanSessions(
@@ -27,7 +23,7 @@ export async function readScanSessions(
     signal: options.signal,
   });
   const { scan } = await workbench(workbenchArgs("get-scan", { scanId }));
-  return (scan as { rolloutSessions: ScanSession[] }).rolloutSessions;
+  return scanLogSource.parse(scan).rolloutSessions ?? [];
 }
 
 export interface SavedScanDependencies {

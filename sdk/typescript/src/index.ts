@@ -90,7 +90,8 @@ export type {
   ComponentPlan,
   ComponentPlanningOptions,
 } from "./component-plan.js";
-export { readScanSessions, type ScanSession } from "./saved-scan.js";
+export { readScanSessions } from "./saved-scan.js";
+export type { ScanSession } from "./scan-logs.js";
 export { estimateScanCost } from "./cost.js";
 export type {
   ScanAccountRateLimit,
@@ -318,6 +319,7 @@ export type {
 export { ScanResult } from "./result.js";
 export type {
   RepositoryFinding,
+  ScanResultJSON,
   ScanResultOptions,
   TurnResultMetadata,
 } from "./result.js";

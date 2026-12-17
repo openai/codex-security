@@ -1303,12 +1303,15 @@ test("Node installs additive evidence columns without overwriting partially reco
 });
 
 test("upgrading an existing scan retains session links until the scan is removed", (t) => {
-  const db = memory(t, 85);
+  const db = memory(t, 91);
   insertScan(db);
   applyMigrations(db);
-  assertMigrationNames(db, 84, 85, 86);
+  assertMigrationNames(db, 91, 92);
   db.exec("INSERT INTO scan_session_links VALUES ('scan', 'worker', 'owner')");
+  // The unpublished preview used version 86 for the same table.
+  db.exec("UPDATE schema_migrations SET version=86 WHERE version=92");
   applyMigrations(db);
+  assertMigrationNames(db, 91, 92);
   assert.equal(
     storedValue(db, "scan_session_links", "parent_thread_id"),
     "owner",

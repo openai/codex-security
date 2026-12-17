@@ -3,14 +3,19 @@ import { afterEach, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { buildNodeModule } from "./support/test-subprocess.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
-import { appendRecords, legacyUsageRecord } from "./support/usage-rollout.js";
+import { readSavedScanLogs, scanLogSource } from "../src/scan-logs.js";
+import {
+  appendRecords,
+  legacyUsageRecord,
+  writeSessionEvents,
+} from "./support/usage-rollout.js";
 import {
   completeFixtureScans,
   copyRegisteredDraft,
@@ -159,6 +164,73 @@ function indexRollouts(
   const link = db.query("INSERT INTO thread_spawn_edges VALUES (?,?)");
   for (const [parent, child] of edges) link.run(parent, child);
 }
+
+test("saved scan logs recover verified descendants after the parent files expire", async () => {
+  const { command, env, native, scanId } = await setup("owner");
+  const home = env.CODEX_HOME;
+  const args = ["--scan-id", scanId];
+  await command(["set-scan-thread", ...args, "--thread-id", "owner"]);
+  const timestamp = "2026-01-01T00:00:02Z";
+  const write = (id: string, parent?: string, at = timestamp) =>
+    writeSessionEvents(
+      home,
+      id,
+      [
+        {
+          type: "event_msg",
+          timestamp: at,
+          payload: { type: "task_started", turn_id: "turn" },
+        },
+        token(10, 2),
+      ],
+      { parent, timestamp: at },
+    );
+  const owner = await write("owner");
+  const worker = await write("worker", "owner");
+  const verifier = await write("verifier", "worker");
+  const unrelated = await write("unrelated", "someone-else");
+  indexRollouts(
+    native,
+    [
+      ["owner", owner],
+      ["worker", worker],
+      ["verifier", verifier],
+      ["unrelated", unrelated],
+    ],
+    [
+      ["owner", "worker"],
+      ["worker", "verifier"],
+      ["owner", "unrelated"],
+    ],
+  );
+
+  await command(["fail-scan", ...args, "--message", "interrupted"]);
+  await unlink(owner);
+  const saved = scanLogSource.parse(
+    (await command(["get-scan", ...args]))["scan"],
+  );
+  expect(saved.rolloutSessions).toEqual([
+    { threadId: "owner", parentThreadId: null },
+    { threadId: "verifier", parentThreadId: "worker" },
+    { threadId: "worker", parentThreadId: "owner" },
+  ]);
+  const read = async () =>
+    (
+      await readSavedScanLogs(saved, home, {
+        rolloutSessions: saved.rolloutSessions,
+        allowMissingRoot: true,
+      })
+    ).sessions
+      .map(({ threadId }) => threadId)
+      .sort();
+  expect(await read()).toEqual(["verifier", "worker"]);
+  await unlink(worker);
+  expect(await read()).toEqual(["verifier"]);
+  await write("verifier", "other");
+  expect(await read()).toEqual([]);
+  await write("verifier", "worker", "2025-01-01T00:00:00Z");
+  expect(await read()).toEqual([]);
+});
 
 async function nodeReader({
   root,

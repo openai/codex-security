@@ -1,3 +1,6 @@
+import { budgetStop, committedBudgetStop } from "./completion-stop";
+import { completionScan } from "./completion-binding";
+import { completeLocked } from "./scan-completion";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
 import { isRecord } from "../record";
@@ -11,8 +14,7 @@ import {
   scanOwner,
 } from "./scan-owner";
 import { optionalText } from "./scan-text";
-import { saveScanSessions, type SessionLinks } from "./scan-thread";
-import { collectScanUsage } from "./scan-usage";
+import { collectStoppedUsage } from "./scan-usage";
 import { transaction } from "./transaction";
 import {
   encodeScanCost,
@@ -107,22 +109,13 @@ async function stoppedCost(
   completedAt: string,
   receipt: ReturnType<typeof parseScanCost>,
 ) {
+  const usage = await collectStoppedUsage(db, state, id, completedAt);
   const value = db
     .prepare("SELECT json_quote(cost_json) AS cost FROM scans WHERE id=?")
     .get(id);
   const cost = JSON.parse(String(value!.cost)) as string | null;
   const raw = cost === null ? undefined : parseUsageJson(cost, true);
   const previous = !isRecord(raw) ? {} : "usage" in raw ? raw : { cost: raw };
-  const sessionLinks: SessionLinks = new Map();
-  const usage = await collectScanUsage(
-    db,
-    state,
-    { scanId: id, threadId: "", sessionLinks },
-    process.env,
-    BigInt(Date.now()) * 1000n,
-    completedAt,
-  );
-  saveScanSessions(db, id, sessionLinks);
   return encodeScanCost(mergeScanUsageFields(previous, { usage }, receipt));
 }
 
@@ -135,6 +128,13 @@ async function stopLocked(db: DatabaseSync, state: string, request: Stop) {
 
   const receipt = parseScanCost(request.costJson);
   const owner = authorize(db, request);
+  const saved = completionScan(db, scanId);
+  if (budgetStop(saved)) {
+    if (!failure)
+      throw new Error("This scan already stopped at its cost limit.");
+    return completeLocked(db, state, "complete-scan", request);
+  }
+  if (failure && committedBudgetStop(saved)) return stoppedContext(db, scanId);
   const { dir } = db
     .prepare("SELECT json_quote(scan_dir) AS dir FROM scans WHERE id=?")
     .get(scanId)!;

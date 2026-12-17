@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import { preloadIntegrationClients } from "./integration-clients.js";
 import { DEFAULT_REVIEW_RUNS, reviewRunsOption } from "./severity-review.js";
-import { severityRubricSchema } from "./severity-rubric.js";
+import { resolvedTargetSchema } from "./target-schema.js";
+import { prepareScanArgumentsFromRecipe } from "./scan-recipe.js";
 import { explicitlyCanceled } from "./scan-executor.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import {
@@ -31,7 +32,6 @@ import { investigationSkill } from "./exploitability/instructions.js";
 import {
   preflightConfigOverrides,
   providerPreflightCommand,
-  restoreProviderProfile,
   withCodexPreflightLock,
 } from "./provider-profile.js";
 import { startXaiAdapter } from "./responses-compat-proxy.js";
@@ -143,6 +143,7 @@ import {
   formatEnvironmentVariableRemovalGuidance,
   initialCredentialsAvailable,
   scanCodexHome,
+  findingPages,
   listRepositoryFindings,
   SCAN_AUTH_MODES,
   scanAuthentication,
@@ -257,7 +258,6 @@ import {
   latestCompletedScanId,
   resolveCompletedScan,
   resolveWorkflowScan,
-  type SavedScan,
   type SavedScanDependencies,
 } from "./saved-scan.js";
 import {
@@ -278,6 +278,7 @@ import {
   deepMerge,
   EXTERNAL_CODEX_PROVIDERS,
   isBedrockProvider,
+  isConfigTable,
   isExternalModelProvider,
   mergeCodexOverrides,
   inlineToml,
@@ -327,6 +328,7 @@ import {
 } from "./knowledge-base.js";
 import { restoreScanKnowledge, scanInputIdentity } from "./scan-inputs.js";
 import { workflowDigest } from "./finding-workflow.js";
+import { DeduplicateScanResultSchema } from "./workflow-receipts.js";
 import {
   CodexSecurityError,
   AuthenticationRequiredError,
@@ -386,7 +388,11 @@ import {
   type PublishScanProgress,
   type PublishScanResult,
 } from "./publish.js";
-import { deferredReviewCount, type ScanResult } from "./result.js";
+import {
+  deferredReviewCount,
+  type ScanResult,
+  type ScanResultJSON,
+} from "./result.js";
 import { importScan, type ImportScanOptions } from "./import-scan.js";
 import {
   bundledPluginRoot,
@@ -444,6 +450,7 @@ import {
 import {
   findScanSession,
   readSavedScanLogs,
+  scanLogSource,
   type ScanLogSource,
 } from "./scan-logs.js";
 import { sendFeedback } from "./feedback.js";
@@ -516,6 +523,8 @@ import {
 import {
   readProjectConfig,
   projectValidation,
+  resolveNativeConfig,
+  resolveScanOptions,
   resolveScanSettings,
   projectScopeTarget,
   configurationSources,
@@ -549,7 +558,7 @@ import { deepScanOptions, resolveDeepScanConfig } from "./deep-config.js";
 import type { LeadRequest } from "./dependency-leads.js";
 import { SCAN_MODES } from "./scan-modes.js";
 import type { DependencySourceCounts } from "./dependency-tools.js";
-import { leadSourcePreview, resolveLeadSources } from "./scan-leads.js";
+import { leadSourcePreview } from "./scan-leads.js";
 import {
   DEEP_SCAN_SETTINGS,
   DeepScanSettingsSchema,
@@ -559,10 +568,9 @@ import {
   SCAN_SEVERITIES,
   ScanSettingsSchema,
   pickScanSettings,
-  meetsSeverity,
+  atOrAboveSeverity,
   type FailureSeverity,
   type ResolvedScanSettings,
-  type ScanPromptSettings,
 } from "./scan-settings.js";
 
 const PROGRESS_REFRESH_MILLISECONDS = 1_000;
@@ -1446,14 +1454,7 @@ const scanPreflightOutput = z.looseObject({
   ...DeepScanSettingsSchema.shape,
   dryRun: z.literal(true),
   repository: z.string(),
-  target: z.object({
-    kind: z.enum(["repository", "paths", "refs", "working_tree"]),
-    paths: z.array(z.string()),
-    base: z.string().optional(),
-    head: z.string().optional(),
-    baseRef: z.string().optional(),
-    headRef: z.string().optional(),
-  }),
+  target: resolvedTargetSchema,
   mode: ScanSettingsSchema.shape.mode.unwrap(),
   model: z.string(),
   reasoningEffort: z.string(),
@@ -2611,10 +2612,7 @@ async function runCodexSkillProcess(
         requestTermination("SIGTERM");
         await invocationStatus?.catch(() => undefined);
         // The sign-in diagnostic stream is closed; a second diagnostic cannot be delivered.
-        if (
-          output === undefined &&
-          (error as NodeJS.ErrnoException)?.code === "EPIPE"
-        )
+        if (output === undefined && asRecord(error)?.["code"] === "EPIPE")
           return 1;
         throw error;
       } finally {
@@ -3034,75 +3032,56 @@ export async function main(
       ),
     );
   }
-  const history = async (
-    args: readonly string[] | (() => Promise<JsonObject>),
-    select: (value: JsonObject) => JsonObject | Promise<JsonObject> = (value) =>
-      value,
-    protectedRoots?: readonly string[],
-  ): Promise<JsonObject> => {
+  const history = async <T>(read: () => Promise<T>): Promise<T> => {
     try {
-      return await select(
-        await (typeof args === "function"
-          ? args()
-          : dependencies.runWorkbench(args, undefined, undefined, {
-              protectedRoots,
-            })),
-      );
+      return await read();
     } catch (error) {
       failCommand(error);
     }
   };
-  const latestScans = async (
-    count = 1,
-    status: "complete" | "any" = "complete",
-    options: {
-      protectedRoots?: readonly string[];
-      preferWorktree?: boolean;
-    } = {},
-  ): Promise<SavedScan[] | undefined> => {
-    const result = await history(
+  const recentScans = async (
+    { status = "complete", preferWorktree, protectedRoots }: HistoryQuery,
+    limit = 1,
+  ) => {
+    const { scans } = await dependencies.runWorkbench(
       workbenchArgs("list-scans", {
         repository: dependencies.currentDirectory(),
-        preferWorktree: options.preferWorktree,
+        preferWorktree,
         status: status === "complete" ? "complete" : undefined,
         sort: status === "any" ? "started_desc" : undefined,
-        limit: String(count),
+        limit,
       }),
-      (value) => {
-        if ((value["scans"] as SavedScan[]).length < count) {
-          const kind = status === "complete" ? "completed" : "saved";
-          throw new CodexSecurityError(
-            count === 1
-              ? `No ${kind} scans found for the current repository.`
-              : `At least ${count} ${kind} scans are required for the current repository.`,
-          );
-        }
-        return value;
-      },
-      options.protectedRoots,
+      undefined,
+      undefined,
+      { protectedRoots },
     );
-    return result?.["scans"] as SavedScan[] | undefined;
+    return scanList.parse(scans);
   };
-  type WorktreeScan = SavedScan & {
-    targetPath: string;
-    inCurrentWorktree: boolean;
+  const latestScan = async (options: HistoryQuery = {}) => {
+    const [latest] = await recentScans(options);
+    if (!latest) {
+      const kind = options.status === "any" ? "saved" : "completed";
+      throw new CodexSecurityError(
+        `No ${kind} scans found for the current repository.`,
+      );
+    }
+    return latest;
   };
-  const preferredScan = async (repository: string, status?: "complete") => {
-    const result = await dependencies.runWorkbench(
-      workbenchArgs("list-scans", {
-        repository,
-        preferWorktree: true,
-        status,
-        limit: 1,
-      }),
+  const getHistoryScan = async (
+    scanId: string,
+    includeCoverageDetails = false,
+  ) => {
+    const { scan, recipe, parentScanId } = await dependencies.runWorkbench(
+      workbenchArgs("get-scan", { scanId, includeCoverageDetails }),
     );
-    return (result["scans"] as WorktreeScan[])[0];
+    return { scan: scanLogSource.parse(scan), recipe, parentScanId };
   };
   const historySelectionHint =
     "Without an ID, show selects the latest completed scan and logs selects the most recently started scan of any status. Pass the same ID to inspect one run.";
   const resolveHistoryId = async (id: string, status: "complete" | "any") =>
     id === "latest"
-      ? (await latestScans(1, status, { preferWorktree: true }))?.[0]?.scanId
+      ? (await history(() => latestScan({ status, preferWorktree: true })))
+          .scanId
       : id;
   const runMatching = async (
     operation: (options: ScanComparisonOptions) => Promise<JsonObject>,
@@ -3190,7 +3169,7 @@ export async function main(
     }, selection);
   const useInteractiveHistory = (format: string) =>
     useDefaultOutput(format) && output.isTTY === true;
-  const presentHistory = <T extends JsonObject | undefined>(
+  const presentHistory = <T extends Record<string, unknown>>(
     result: T,
     command: HistoryCommand,
     format: string,
@@ -3201,7 +3180,7 @@ export async function main(
       missingRepositoryHistory?: boolean;
     } = {},
   ): T => {
-    if (result === undefined || !useInteractiveHistory(format)) {
+    if (!useInteractiveHistory(format)) {
       return result;
     }
     renderedOutput = renderScanHistory(result, command, {
@@ -3272,16 +3251,18 @@ export async function main(
     }),
     output: z.record(z.string(), z.unknown()).optional(),
     async run({ args, options }) {
-      return await history([
-        "set-finding-triage",
-        "--occurrence-id",
-        args.occurrenceId,
-        "--status",
-        "closed",
-        "--close-reason",
-        "false_positive",
-        `--note=${options.reason}`,
-      ]);
+      return await history(() =>
+        dependencies.runWorkbench([
+          "set-finding-triage",
+          "--occurrence-id",
+          args.occurrenceId,
+          "--status",
+          "closed",
+          "--close-reason",
+          "false_positive",
+          `--note=${options.reason}`,
+        ]),
+      );
     },
   });
   findingFeedback.command("list", {
@@ -3332,7 +3313,7 @@ export async function main(
             }),
           );
           missingRepositoryHistory =
-            (saved["scans"] as SavedScan[]).length === 0;
+            scanList.parse(saved["scans"]).length === 0;
         }
         return presentHistory(
           { repository: requestedRepository, findings },
@@ -3486,11 +3467,13 @@ export async function main(
             ? undefined
             : resolveInputPath(args.repository ?? directory, directory);
         return presentHistory(
-          await history(
-            workbenchArgs("list-scans", {
-              repository,
-              scanRoot,
-            }),
+          await history(() =>
+            dependencies.runWorkbench(
+              workbenchArgs("list-scans", {
+                repository,
+                scanRoot,
+              }),
+            ),
           ),
           "list",
           format,
@@ -3535,20 +3518,18 @@ export async function main(
           }
           throw error;
         }
-        if (scanId === undefined) return;
-        const getScan = ["get-scan", "--scan-id", scanId];
-        if (useInteractiveHistory(format))
-          getScan.push("--include-coverage-details");
         return presentHistory(
-          await history(getScan, async (value) => {
-            const { recipe, parentScanId } = value;
-            const scan = { ...(value["scan"] as JsonObject) };
+          await history(async () => {
+            const { scan, recipe, parentScanId } = await getHistoryScan(
+              scanId,
+              useInteractiveHistory(format),
+            );
             if (fullOutput && scan["findingsTruncated"]) {
               scan["findings"] = await Array.fromAsync(
-                workbenchFindings<JsonObject>(
+                workbenchFindings(
                   workbenchArgs("list-findings", {
-                    scanId: scan["scanId"] as string,
-                    limit: scan["findingCount"] as number,
+                    scanId: scan.scanId,
+                    limit: z.number().optional().parse(scan["findingCount"]),
                   }),
                   dependencies,
                 ),
@@ -3556,7 +3537,7 @@ export async function main(
               scan["findingsTruncated"] = false;
             }
             await showHistoryNavigation(
-              scan as ScanLogSource,
+              scan,
               format,
               requestedId === "latest" ? "latest completed scan" : undefined,
             );
@@ -3590,41 +3571,37 @@ export async function main(
       output: z.record(z.string(), z.unknown()).optional(),
       async run({ args: { scanId: requestedId = "latest" }, format }) {
         const scanId = await resolveHistoryId(requestedId, "any");
-        if (scanId === undefined) return;
-        const result = await history(
-          ["get-scan", "--scan-id", scanId],
-          async (value) => {
-            const scan = value["scan"] as ScanLogSource;
-            await showHistoryNavigation(
-              scan,
-              format,
-              requestedId === "latest"
-                ? "most recently started scan, including failed and active runs"
-                : undefined,
+        const result = await history(async () => {
+          const { scan } = await getHistoryScan(scanId);
+          await showHistoryNavigation(
+            scan,
+            format,
+            requestedId === "latest"
+              ? "most recently started scan, including failed and active runs"
+              : undefined,
+          );
+          const logs = await readSavedScanLogs(
+            scan,
+            [
+              codexSecurityCredentialHome(dependencies.environment),
+              configuredCodexHome(dependencies.environment),
+            ],
+            {
+              rolloutSessions: scan.rolloutSessions,
+              allowMissingRoot: hasIndexedSessions(scan),
+            },
+          );
+          if (logs.sessions.length === 0)
+            throw new CodexSecurityError(
+              `No saved session logs are available for scan ${scanId}.`,
             );
-            const logs = await readSavedScanLogs(
-              scan,
-              [
-                codexSecurityCredentialHome(dependencies.environment),
-                configuredCodexHome(dependencies.environment),
-              ],
-              {
-                rolloutSessions: scan.rolloutSessions,
-                allowMissingRoot: hasIndexedSessions(scan),
-              },
-            );
-            if (logs.sessions.length === 0)
-              throw new CodexSecurityError(
-                `No saved session logs are available for scan ${scanId}.`,
-              );
-            // Incur owns filtering, envelopes and token controls. Keep those
-            // requests on its formatter; plain JSON needs no aggregate string.
-            if (format === "json" && !frameworkFlags.transformFlag) {
-              streamedLogs = logs;
-            }
-            return logs as unknown as JsonObject;
-          },
-        );
+          // Incur owns filtering, envelopes and token controls. Keep those
+          // requests on its formatter; plain JSON needs no aggregate string.
+          if (format === "json" && !frameworkFlags.transformFlag) {
+            streamedLogs = logs;
+          }
+          return logs;
+        });
         return streamedLogs === undefined ? result : undefined;
       },
     })
@@ -3657,27 +3634,30 @@ export async function main(
               "The workbench returned invalid scan resume context.",
             );
           }
-          scanArguments = await prepareScanArgumentsFromRecipe(
-            saved,
-            "resume",
-            dependencies.currentDirectory(),
-            dependencies.environment,
-            options,
-          );
-          scanArguments.resumeScanId = saved["scanId"];
-          scanArguments.outputDir = resolveCliPath(
-            dependencies.currentDirectory(),
-            saved["scanDir"],
-          );
-          if (scanArguments.knowledgeBasePaths.length > 0) {
-            scanArguments.knowledgeBaseSnapshot = await restoreScanKnowledge(
-              scanArguments.outputDir,
-              scanArguments.repository!,
-              (saved["recipe"] as JsonObject)["scanInputs"],
+          const directory = dependencies.currentDirectory();
+          const { scanInputs, ...replay } =
+            await prepareScanArgumentsFromRecipe(
+              saved,
+              "resume",
+              directory,
+              dependencies.environment,
+              options,
             );
-          }
-          scanArguments.verbose = options.verbose;
-          scanArguments.showCost = options.showCost;
+          const outputDir = resolveCliPath(directory, saved["scanDir"]);
+          scanArguments = {
+            ...replay,
+            resumeScanId: saved["scanId"],
+            outputDir,
+            knowledgeBaseSnapshot: replay.knowledgeBasePaths.length
+              ? await restoreScanKnowledge(
+                  outputDir,
+                  replay.repository,
+                  scanInputs,
+                )
+              : undefined,
+            verbose: options.verbose,
+            showCost: options.showCost,
+          };
         } catch (error) {
           const message = errorMessage(error);
           errorOutput.write(`codex-security: ${diagnosticLines(message)}\n`);
@@ -3730,27 +3710,25 @@ export async function main(
             throw new CodexSecurityError(
               "Omit latest to rerun the latest completed scan in this worktree. Use codex-security scans rerun.",
             );
-          let localScan: WorktreeScan | undefined;
+          let localScan: z.infer<typeof worktreeScan> | undefined;
           if (scanId === undefined) {
-            localScan = await preferredScan(
-              dependencies.currentDirectory(),
-              "complete",
+            localScan = worktreeScan.parse(
+              await latestScan({ preferWorktree: true }),
             );
-            if (!localScan)
-              throw new CodexSecurityError(
-                "No completed scans found for the current repository.",
-              );
             scanId = localScan.scanId;
             if (!localScan.inCurrentWorktree)
               throw new CodexSecurityError(
-                `No completed scan in this worktree. Scan ${scanId} used ${localScan.targetPath} (revision ${localScan["targetRevision"] ?? "unknown"}). To rerun there, use codex-security scans rerun ${scanId}.`,
+                `No completed scan in this worktree. Scan ${scanId} used ${localScan.targetPath} (revision ${localScan.targetRevision ?? "unknown"}). To rerun there, use codex-security scans rerun ${scanId}.`,
               );
           }
           const saved = await dependencies.runWorkbench(
             workbenchArgs("get-scan-recipe", { scanId }),
           );
-          const recipe = saved["recipe"];
-          const parentScanId = saved["scanId"] as string;
+          const { recipe, scanId: parentScanId } = saved;
+          if (parentScanId !== undefined && !isNonEmptyString(parentScanId))
+            throw new CodexSecurityError(
+              "The workbench returned invalid scan rerun context.",
+            );
           if (
             isJsonObject(recipe) &&
             recipe["import"] !== undefined &&
@@ -3799,16 +3777,21 @@ export async function main(
                   },
                 }
               : saved;
-          scanArguments = await prepareScanArgumentsFromRecipe(
-            replay,
-            "rerun",
-            dependencies.currentDirectory(),
-            dependencies.environment,
-            options,
-          );
-          scanArguments.verbose = options.verbose;
-          scanArguments.showCost = options.showCost;
-          scanArguments.parentScanId = parentScanId;
+          const { scanInputs, ...prepared } =
+            await prepareScanArgumentsFromRecipe(
+              replay,
+              "rerun",
+              dependencies.currentDirectory(),
+              dependencies.environment,
+              options,
+            );
+          scanArguments = {
+            ...prepared,
+            rerunInputIdentity: scanInputs ?? null,
+            verbose: options.verbose,
+            showCost: options.showCost,
+            parentScanId,
+          };
         } catch (error) {
           const message = errorMessage(error);
           errorOutput.write(`codex-security: ${diagnosticLines(message)}\n`);
@@ -3900,13 +3883,17 @@ export async function main(
         }
         let { beforeId, afterId } = args;
         if (beforeId === undefined) {
-          const scans = await latestScans(2);
-          if (scans === undefined) return;
-          beforeId = scans[1]!.scanId;
-          afterId = scans[0]!.scanId;
-        } else if (afterId === undefined) {
-          afterId = (await latestScans())?.[0]?.scanId;
-          if (afterId === undefined) return;
+          const [latest, previous] = await history(() => recentScans({}, 2));
+          if (!latest || !previous)
+            failCommand(
+              new CodexSecurityError(
+                "At least 2 completed scans are required for the current repository.",
+              ),
+            );
+          beforeId = previous.scanId;
+          afterId = latest.scanId;
+        } else {
+          afterId ??= (await history(latestScan)).scanId;
         }
         return presentHistory(
           await matchScanPair(beforeId, afterId, options),
@@ -6554,26 +6541,7 @@ export async function main(
           .optional()
           .describe("Findings API base URL for service-backed deduplication."),
       }),
-      output: z
-        .object({
-          scanId: z.string(),
-          uniqueFindingIds: z.array(z.string()),
-          scanRepresentativeFindingIds: z.array(z.string()),
-          duplicateGroups: z.array(z.array(z.string())),
-          deduplicationStatus: z.enum(["completed", "completed_with_refusals"]),
-          refusals: z
-            .array(
-              z.object({
-                decision: z.literal("NO_DECISION"),
-                stage: z.enum(["screening", "pair-review"]),
-                model: z.string(),
-                findingIds: z.array(z.string()),
-                reason: z.string(),
-              }),
-            )
-            .optional(),
-        })
-        .optional(),
+      output: DeduplicateScanResultSchema.optional(),
       async run({ options }) {
         return await withTerminalErrorsHandled(errorOutput, async () => {
           if (options.records)
@@ -7116,12 +7084,11 @@ export async function main(
             knowledgeBasePaths: options.knowledgeBase,
             maxCostUsd: options.maxCost,
           };
-          const resolved = resolveScanSettings(
+          const { options: settings } = resolveScanOptions(
             project,
             overrides,
             currentDirectory,
           );
-          const settings = resolved.options;
           let inputPath: string;
           let outputDir: string;
           let githubHost: string | undefined;
@@ -7155,11 +7122,13 @@ export async function main(
               : Object.fromEntries(
                   SCAN_MODES.map((mode) => [
                     mode,
-                    resolveScanSettings(
-                      project,
-                      { ...overrides, mode },
-                      currentDirectory,
-                    ).options,
+                    mode === settings.mode
+                      ? settings
+                      : resolveScanOptions(
+                          project,
+                          { ...overrides, mode },
+                          currentDirectory,
+                        ).options,
                   ]),
                 );
           let matchingNoticePending = options.maxTotalCost !== undefined;
@@ -7180,14 +7149,14 @@ export async function main(
             validationPromptFile: settings.validationPromptFile,
             postScanPromptFile: settings.postScanPromptFile,
             config: {
-              codexOverrides: mergeCodexOverrides(
-                resolved.config.codexOverrides,
+              codexOverrides: resolveNativeConfig(
+                project?.input.codex,
                 await parseScanCodexOverrides(
                   options,
                   dependencies.environment,
                   project?.input.codex,
                 ),
-              ),
+              ).codexOverrides,
               pluginPath: options.pluginPath,
               // Only needed to verify manifests written before the migration.
               pythonPath: options.python,
@@ -7203,11 +7172,14 @@ export async function main(
                     const history = await readHistory(
                       workbenchArgs("list-scans", { scanRoot: scanDir }),
                     );
-                    const scan = (history["scans"] as SavedScan[]).find(
-                      (scan) => resolve(scan.scanDir) === scanDir,
-                    );
+                    const scan = scanList
+                      .parse(history["scans"])
+                      .find(
+                        ({ scanDir: path }) =>
+                          typeof path === "string" && resolve(path) === scanDir,
+                      );
                     if (scan === undefined) return undefined;
-                    const status = (scan["progress"] as JsonObject)["status"];
+                    const status = asRecord(scan["progress"])?.["status"];
                     if (status === "complete") {
                       const contract = await loadContract(scanDir, {
                         pluginRoot:
@@ -7220,9 +7192,7 @@ export async function main(
                         manifest: contract.manifest,
                         review: contract.review,
                         findings: contract.findings,
-                        cost:
-                          (scan["cost"] as unknown as ScanCost | undefined) ??
-                          null,
+                        cost: (scan["cost"] as ScanCost | undefined) ?? null,
                         usage: scan["usage"] as JsonObject | undefined,
                       };
                     }
@@ -7267,7 +7237,7 @@ export async function main(
                       codexOverrides: recipe.codexOverrides,
                     });
                     try {
-                      return await security.run(recipe.repository!, {
+                      return await security.run(recipe.repository, {
                         ...pickScanSettings(recipe),
                         ...budget,
                         knowledgeBaseSnapshot: prompts.knowledgeBaseSnapshot,
@@ -7463,12 +7433,8 @@ export async function main(
           } else {
             let scanId = options.scan;
             if (!scanId || scanId === "latest") {
-              const scans = await latestScans(1, "complete", {
-                protectedRoots,
-              });
-              scanId = scans?.[0]?.scanId;
+              scanId = (await latestScan({ protectedRoots })).scanId;
             }
-            if (scanId === undefined) return;
             source = await resolveSavedArtifact(
               scanId,
               options.artifact,
@@ -7620,7 +7586,7 @@ export async function main(
                   "Use --history without --provider or --config. It reads all providers locally.",
                 );
               const { repository, scanId, findings } =
-                await selectSavedFindings(
+                await selectSavedOccurrences(
                   positionals,
                   scan,
                   undefined,
@@ -8724,7 +8690,7 @@ export async function main(
           }
           return { path };
         } catch (error) {
-          const exists = (error as NodeJS.ErrnoException).code === "EEXIST";
+          const exists = asRecord(error)?.["code"] === "EEXIST";
           failCommand(error, 2, exists ? preview : "");
         }
       },
@@ -8751,34 +8717,22 @@ export async function main(
         includedLogs: z.boolean(),
       }),
       async run({ args, options }) {
-        let scanId = args.scanId;
-        if (scanId === undefined) {
-          const value = await history(
-            workbenchArgs("list-scans", {
-              repository: dependencies.currentDirectory(),
-            }),
-          );
-          const scans = value["scans"] as {
-            scanId: string;
-            startedAt: string;
-          }[];
-          let latest: (typeof scans)[number] | undefined;
-          for (const scan of scans) {
-            if (
-              latest === undefined ||
-              compareTimestamps(scan.startedAt, latest.startedAt) > 0
-            ) {
-              latest = scan;
-            }
+        const scan = await history(async () => {
+          let id = args.scanId;
+          if (id === undefined) {
+            const { scans } = await dependencies.runWorkbench(
+              workbenchArgs("list-scans", {
+                repository: dependencies.currentDirectory(),
+              }),
+            );
+            const entries = feedbackScans.parse(scans);
+            if (entries.length)
+              id = entries.reduce((a, b) =>
+                compareTimestamps(a.startedAt, b.startedAt) < 0 ? b : a,
+              ).scanId;
           }
-          scanId = latest?.scanId;
-        }
-        const scan =
-          scanId === undefined
-            ? undefined
-            : ((await history(["get-scan", "--scan-id", scanId]))[
-                "scan"
-              ] as ScanLogSource);
+          return id === undefined ? undefined : (await getHistoryScan(id)).scan;
+        });
         const { signal, removeSignals } = commandSignal(dependencies);
         try {
           return await (dependencies.sendFeedback ?? sendFeedback)({
@@ -8842,11 +8796,7 @@ export async function main(
           resolved.options.mode === "deep"
             ? await resolveDeepScanConfig(
                 resolved.options,
-                join(
-                  scanCodexHome(dependencies.environment),
-                  "codex-security",
-                  "config.toml",
-                ),
+                join(home, "codex-security", "config.toml"),
               )
             : undefined;
         const model = scanModelConfiguration(codex);
@@ -9304,6 +9254,7 @@ export async function main(
         "findings list",
         "findings imported",
         "findings false-positive",
+        "publish scan",
       ].includes(commandPath),
   });
   const frameworkArgv = frameworkFlags.args;
@@ -9741,233 +9692,6 @@ async function runScanImport(
   } finally {
     removeSignals();
   }
-}
-
-async function prepareScanArgumentsFromRecipe(
-  { recipe, userContext }: JsonObject,
-  operation: "resume" | "rerun",
-  directory: string,
-  environment: CliDependencies["environment"],
-  {
-    scanPromptFile,
-    validationPromptFile,
-    dependencySource,
-  }: Pick<ScanPromptSettings, "scanPromptFile" | "validationPromptFile"> & {
-    dependencySource?: string[];
-  } = {},
-): Promise<ScanArguments> {
-  if (recipe === undefined || !isJsonObject(recipe)) {
-    throw new CodexSecurityError(
-      "This scan does not have a saved launch recipe.",
-    );
-  }
-  const requiresRerunPrompt =
-    operation === "rerun" && recipe["requiresScanPrompt"] === true;
-  if (requiresRerunPrompt && scanPromptFile === undefined) {
-    throw new CodexSecurityError(
-      "This scan used additional instructions. Supply --scan-prompt-file to rerun it.",
-    );
-  }
-  if (
-    recipe["validationMode"] === "custom" &&
-    validationPromptFile === undefined
-  ) {
-    throw new CodexSecurityError(
-      "This scan used custom validation. Supply --validation-prompt-file to rerun it.",
-    );
-  }
-  const replayFields = {
-    ...ScanSettingsSchema.shape,
-    failOnSeverity: ScanSettingsSchema.shape.failureSeverity,
-    mode: ScanSettingsSchema.shape.mode.unwrap(),
-  };
-
-  function invalidRecipe(detail: string): never {
-    throw new CodexSecurityError(`The saved scan recipe ${detail}.`);
-  }
-  const read = <Key extends keyof typeof replayFields>(
-    key: Key,
-    detail: string,
-  ) => {
-    const schema = replayFields[key];
-    const result = schema.safeParse(recipe[key]);
-    if (!result.success) invalidRecipe(`contains ${detail}`);
-    return result.data as z.infer<typeof schema>;
-  };
-  const repository = recipe["repository"];
-  if (!isNonEmptyString(repository)) {
-    invalidRecipe("does not contain a repository");
-  }
-  const target = recipe["target"];
-  if (target === undefined || !isJsonObject(target)) {
-    invalidRecipe("contains no target");
-  }
-  const paths = target["paths"];
-  if (!Array.isArray(paths) || !paths.every(isNonEmptyString)) {
-    invalidRecipe("contains invalid paths");
-  }
-  const knowledgeBasePaths = recipe["knowledgeBasePaths"] ?? [];
-  if (
-    !Array.isArray(knowledgeBasePaths) ||
-    !knowledgeBasePaths.every(isNonEmptyString)
-  ) {
-    invalidRecipe("contains invalid knowledge base paths");
-  }
-  const kind = target["kind"];
-  if (
-    kind !== "repository" &&
-    kind !== "paths" &&
-    kind !== "refs" &&
-    kind !== "working_tree"
-  ) {
-    invalidRecipe("contains an invalid target");
-  }
-  const mode = read("mode", "an invalid mode");
-  const leadSources = read("leadSources", "invalid scan inputs");
-  if (
-    recipe["dependencySourcesSha256"] !== undefined &&
-    !dependencySource?.length
-  )
-    throw new CodexSecurityError(
-      `Supply --dependency-source again to ${operation} this scan with external dependencies.`,
-    );
-  const config = recipe["config"];
-  if (config === undefined || !isJsonObject(config)) {
-    invalidRecipe("contains invalid configuration");
-  }
-  const reference = target["baseRef"] ?? target["base"];
-  if (
-    (reference !== undefined && typeof reference !== "string") ||
-    (kind === "refs" && !reference)
-  ) {
-    invalidRecipe("has an invalid Git base");
-  }
-  const head = target["headRef"];
-  if (head !== undefined && !isNonEmptyString(head)) {
-    invalidRecipe("has an invalid Git head");
-  }
-  const failureSeverity = read("failOnSeverity", "an invalid severity policy");
-  const maxCostUsd = read("maxCostUsd", "an invalid cost limit");
-  const maxTimeMinutes = read(
-    "maxTimeMinutes",
-    "an invalid investigation time limit",
-  );
-  const excludePaths = read("excludePaths", "an invalid excluded paths");
-  const deepScan = DeepScanSettingsSchema.optional().safeParse(
-    recipe["deepScan"],
-  );
-  if (!deepScan.success) invalidRecipe("contains invalid deep scan settings");
-  if (
-    recipe["deepScanResolved"] === true &&
-    DEEP_SCAN_SETTINGS.some(([name]) => deepScan.data?.[name] === undefined)
-  ) {
-    invalidRecipe("is missing resolved deep scan settings");
-  }
-  const ownerSuggestions = read(
-    "ownerSuggestions",
-    "an invalid owner suggestions setting",
-  );
-  const cyberAccessProgram = read(
-    "cyberAccessProgram",
-    "an invalid Cyber access program",
-  );
-  const auth = read("auth", "an invalid authentication choice");
-  if (
-    mode !== "deep" &&
-    deepScan.data !== undefined &&
-    Object.keys(deepScan.data).length > 0
-  ) {
-    invalidRecipe("contains deep scan settings for a standard scan");
-  }
-  const safetyIdentifier = recipe["safetyIdentifier"];
-  const postScanPrompt = recipe["postScanPrompt"];
-  const severityRubric =
-    operation === "rerun"
-      ? severityRubricSchema.optional().parse(recipe["severityRubric"])
-      : undefined;
-  if (
-    (safetyIdentifier !== undefined && typeof safetyIdentifier !== "string") ||
-    (postScanPrompt !== undefined && typeof postScanPrompt !== "string")
-  ) {
-    invalidRecipe("contains invalid launch settings");
-  }
-  const scanPrompt =
-    operation === "resume" && typeof userContext === "string"
-      ? userContext
-      : undefined;
-  const prompts = await resolveScanPrompts(
-    { scanPrompt, scanPromptFile, validationPromptFile },
-    repository,
-    directory,
-  );
-  if (requiresRerunPrompt && !prompts.scanPrompt?.trim()) {
-    throw new CodexSecurityError(
-      "This scan used additional instructions. The --scan-prompt-file must not be empty.",
-    );
-  }
-  const replayConfig = await restoreProviderProfile(
-    config,
-    recipe["providerProfile"],
-    environment,
-  );
-  return {
-    repository,
-    auth: auth ?? DEFAULT_SCAN_AUTH,
-    cyberAccessProgram,
-    ownerSuggestions,
-    excludePaths,
-    ...(severityRubric === undefined ? {} : { severityRubric }),
-    // Saved scopes contain literal repository names, not home-relative inputs.
-    target:
-      paths.length > 0
-        ? paths.map((path) =>
-            path === "~" || path.startsWith("~/") || path.startsWith("~\\")
-              ? `./${path}`
-              : path,
-          )
-        : kind === "refs"
-          ? DiffTarget.refs({ base: reference!, head: head ?? "HEAD" })
-          : kind === "working_tree"
-            ? DiffTarget.workingTree({ base: reference ?? "HEAD" })
-            : "repository",
-    leadSources: leadSources && resolveLeadSources(leadSources, directory),
-    dependencySources: dependencySource?.map((path) =>
-      resolveInputPath(path, directory),
-    ),
-    leadWorkers: read(
-      "leadWorkers",
-      "an invalid reviewer count. Start a new scan with a positive integer for --dependency-workers or --lead-workers",
-    ),
-    onLeadResolutionFailure: read(
-      "onLeadResolutionFailure",
-      "an invalid lead resolution failure policy",
-    ),
-    knowledgeBasePaths: knowledgeBasePaths.map((path) =>
-      resolveInputPath(path, directory),
-    ),
-    ...prompts,
-    safetyIdentifier,
-    postScanPrompt,
-    mode,
-    ...deepScan.data,
-    archiveExisting: false,
-    codexOverrides: Object.hasOwn(replayConfig, "approval_policy")
-      ? replayConfig
-      : { ...replayConfig, approval_policy: "never" },
-    failureSeverity,
-    maxCostUsd,
-    maxTimeMinutes,
-    dryRun: false,
-    ...(recipe["mock"] === true ? { mock: true } : {}),
-    ...(operation === "rerun"
-      ? { rerunInputIdentity: recipe["scanInputs"] ?? null }
-      : {}),
-    // Resumes use the installed engine with the saved checkpoints.
-    expectedPluginVersion:
-      operation === "rerun" && typeof recipe["pluginVersion"] === "string"
-        ? recipe["pluginVersion"]
-        : undefined,
-  };
 }
 
 /** Translate historical input flags only within their original command. */
@@ -10437,26 +10161,50 @@ function resolveRemediationInputs(
   return { savedFindings, linear };
 }
 
-async function* workbenchFindings<T = Finding & { scanId?: string }>(
+const scanRef = scanLogSource.pick({ scanId: true });
+const scanList = z.array(scanRef);
+const worktreeScan = scanRef.extend({
+  targetPath: z.string(),
+  inCurrentWorktree: z.boolean(),
+  targetRevision: z.string().nullish(),
+});
+type HistoryQuery = {
+  status?: "complete" | "any";
+  preferWorktree?: boolean;
+  protectedRoots?: readonly string[];
+};
+const feedbackScans = z.array(scanRef.extend({ startedAt: z.string() }));
+const selectionScan = scanRef.extend({
+  targetPath: z.string(),
+  progress: scanLogSource.shape.progress,
+  sealManifestDigest: z.string().nullish(),
+  findingsTruncated: z.boolean().optional(),
+});
+const savedOccurrences = z.array(
+  z.looseObject({
+    occurrenceId: z.string(),
+    findingId: z.string().optional(),
+  }),
+);
+const scoredOccurrence = z
+  .object({ severity: z.object({ level: z.enum(SCAN_SEVERITIES) }) })
+  .catch(() => {
+    throw new CodexSecurityError(
+      "Cannot apply --severity to a saved finding without a valid severity level.",
+    );
+  });
+
+async function* workbenchFindings(
   arguments_: readonly string[],
   dependencies: CliDependencies,
-): AsyncGenerator<T> {
-  let offset: number | undefined;
-  do {
-    const response = await dependencies.runWorkbench([
-      ...arguments_,
-      ...(offset === undefined ? [] : ["--offset", String(offset)]),
-    ]);
-    const page = (response["findingsPage"] ?? response) as {
-      findings?: T[];
-      nextOffset?: unknown;
-    };
-    if (!Array.isArray(page.findings)) {
-      throw new CodexSecurityError("Could not read saved findings.");
-    }
-    yield* page.findings;
-    offset = typeof page.nextOffset === "number" ? page.nextOffset : undefined;
-  } while (offset !== undefined);
+) {
+  for await (const page of findingPages(
+    dependencies.runWorkbench,
+    arguments_,
+  )) {
+    if (!page) throw new CodexSecurityError("Could not read saved findings.");
+    yield* page;
+  }
 }
 
 async function saveAssessments(
@@ -10474,13 +10222,13 @@ async function saveAssessments(
     );
 }
 
-async function selectSavedFindings(
+async function selectSavedOccurrences(
   identifiers: readonly string[],
   scanId: string | undefined,
   severity: FailureSeverity | undefined,
   dependencies: CliDependencies,
   purpose?: "validation" | "history",
-): Promise<SelectedFindings> {
+) {
   if (identifiers.some((identifier) => !isFindingIdentifier(identifier))) {
     throw new CodexSecurityError(
       "Saved scan selection accepts only finding identifiers.",
@@ -10495,25 +10243,25 @@ async function selectSavedFindings(
 
   if (scanId === undefined) {
     const remaining = new Set(identifiers);
-    const scanIds = new Set<string | undefined>();
-    for await (const finding of workbenchFindings(
+    const scanIds = new Set<JsonValue | undefined>();
+    for await (const { occurrenceId, findingId, scanId } of workbenchFindings(
       ["list-global-findings", "--status", "open"],
       dependencies,
     )) {
-      for (const identifier of [finding.occurrenceId, finding.findingId]) {
-        if (remaining.delete(identifier)) scanIds.add(finding.scanId);
-      }
-      if (remaining.size === 0) break;
+      for (const id of [occurrenceId, findingId])
+        if (typeof id === "string" && remaining.delete(id)) scanIds.add(scanId);
+      if (!remaining.size) break;
     }
     if (remaining.size > 0) {
       throw new CodexSecurityError("The requested open finding was not found.");
     }
-    scanId = scanIds.values().next().value;
-    if (scanIds.size !== 1 || typeof scanId !== "string") {
+    const [owner] = scanIds;
+    if (scanIds.size !== 1 || typeof owner !== "string") {
       throw new CodexSecurityError(
         "Select findings from one saved scan at a time.",
       );
     }
+    scanId = owner;
   }
 
   const context = await dependencies.runWorkbench([
@@ -10524,25 +10272,11 @@ async function selectSavedFindings(
       ? ["--occurrence-id", identifiers[0]]
       : []),
   ]);
-  const scan = context["scan"] as
-    | {
-        scanId: string;
-        targetPath: string;
-        progress?: { status?: string };
-        sealManifestDigest?: string | null;
-        findings?: Finding[];
-        findingsTruncated?: boolean;
-      }
-    | undefined;
-  if (
-    scan === undefined ||
-    typeof scan.scanId !== "string" ||
-    typeof scan.targetPath !== "string"
-  ) {
+  const { data: scan } = selectionScan.safeParse(context["scan"]);
+  if (!scan)
     throw new CodexSecurityError(
       "Could not read the selected scan and repository.",
     );
-  }
 
   if (
     purpose &&
@@ -10551,17 +10285,16 @@ async function selectSavedFindings(
     throw new CodexSecurityError(
       "External validation requires a completed scan with a recorded seal.",
     );
-  let findings = scan.findings ?? [];
+  let rows = scan["findings"] ?? [];
   if (scan.findingsTruncated) {
-    findings = [];
     // Triage can move open findings across offsets. Page the fixed scan
     // order and apply the same status filter as for an inline result.
-    for await (const finding of workbenchFindings(
-      ["list-findings", "--scan-id", scan.scanId],
-      dependencies,
-    )) {
-      findings.push(finding);
-    }
+    rows = await Array.fromAsync(
+      workbenchFindings(
+        ["list-findings", "--scan-id", scan.scanId],
+        dependencies,
+      ),
+    );
     // Recovery can replace a failed scan between pages. An empty selection
     // skips the artifact digest check below, so verify the seal before filtering.
     if (scan.progress?.status === "failed") {
@@ -10570,10 +10303,10 @@ async function selectSavedFindings(
         "--scan-id",
         scan.scanId,
       ]);
-      const current = latest["scan"] as typeof scan | undefined;
+      const current = asRecord(latest["scan"]);
       if (
-        current?.scanId !== scan.scanId ||
-        current.sealManifestDigest !== scan.sealManifestDigest
+        current?.["scanId"] !== scan.scanId ||
+        current["sealManifestDigest"] !== scan.sealManifestDigest
       ) {
         throw new CodexSecurityError(
           "Saved scan results changed while reading findings. Retry the command after recovery finishes.",
@@ -10582,20 +10315,22 @@ async function selectSavedFindings(
     }
   }
 
+  const findings = savedOccurrences.parse(rows);
   const requested = new Set(identifiers);
+  const meetsThreshold = severity && atOrAboveSeverity(severity);
   const selected = findings.filter(
     (finding) =>
       (purpose === "history" ||
         asRecord(finding["triage"])?.["status"] !== "closed") &&
       (!requested.size ||
         requested.has(finding.occurrenceId) ||
-        requested.has(finding.findingId)) &&
-      (severity === undefined || meetsSeverity(finding, severity)),
+        (finding.findingId && requested.has(finding.findingId))) &&
+      (!meetsThreshold || meetsThreshold(scoredOccurrence.parse(finding))),
   );
   for (const finding of purpose === "validation" ? selected : findings) {
     if (!requested.size) break;
     requested.delete(finding.occurrenceId);
-    requested.delete(finding.findingId);
+    if (finding.findingId) requested.delete(finding.findingId);
   }
   if (requested.size)
     throw new CodexSecurityError(
@@ -10603,13 +10338,29 @@ async function selectSavedFindings(
         ? "Choose open findings from the selected scan for validation."
         : "The requested finding does not belong to the selected scan.",
     );
-  const target = {
+  return {
     repository: scan.targetPath,
     scanId: scan.scanId,
     sealManifestDigest: scan.sealManifestDigest ?? undefined,
+    findings: selected,
   };
-  if (purpose === "history" || !selected.length)
-    return { ...target, findings: selected };
+}
+
+async function selectSavedFindings(
+  identifiers: readonly string[],
+  scanId: string | undefined,
+  severity: FailureSeverity | undefined,
+  dependencies: CliDependencies,
+  purpose?: "validation",
+): Promise<SelectedFindings> {
+  const { findings: selected, ...target } = await selectSavedOccurrences(
+    identifiers,
+    scanId,
+    severity,
+    dependencies,
+    purpose,
+  );
+  if (!selected.length) return { ...target, findings: [] };
   const fullFindings = await (
     dependencies.readSavedFindings ?? readSavedFindings
   )(target.scanId, dependencies.runWorkbench, target.sealManifestDigest);
@@ -13314,7 +13065,10 @@ async function executeScan(
       providerOptions = {
         provider,
         providerConfiguration: isExternalModelProvider(provider)
-          ? { ...EXTERNAL_CODEX_PROVIDERS[provider], ...providerConfiguration }
+          ? {
+              ...missingProviderDefaults(provider, providerConfiguration),
+              ...providerConfiguration,
+            }
           : providerConfiguration,
       };
     }
@@ -13839,7 +13593,7 @@ async function executeScan(
         options.knowledgeBaseSnapshot,
       );
       const changes = isJsonObject(previousInputs)
-        ? ["scanPromptSha256", "knowledgeBase"]
+        ? (["scanPromptSha256", "knowledgeBase"] as const)
             .filter(
               (key) =>
                 workflowDigest(previousInputs[key] ?? null) !==
@@ -13906,8 +13660,7 @@ async function executeScan(
             let reportPath = join(scanDirectory, "validation.md");
             const report = await open(reportPath, "wx", 0o600).catch(
               async (error: unknown) => {
-                if ((error as NodeJS.ErrnoException).code !== "EEXIST")
-                  throw error;
+                if (asRecord(error)?.["code"] !== "EEXIST") throw error;
                 reportPath = join(
                   scanDirectory,
                   `validation-${randomUUID()}.md`,
@@ -14192,7 +13945,7 @@ async function executeScan(
           costLimitNote:
             "The limit uses reported token usage at short-context API prices. In-flight requests can push the estimate above the limit. Actual charges and ChatGPT allowance depend on your account." +
             (effectivePreflight.mode === "deep"
-              ? " Even a completed Deep Scan can defer validation. Check scan.review.deferredCount in scan-manifest.json. If there is no manifest, run codex-security scans show SCAN_ID."
+              ? " A Deep Scan stopped by this limit fails and can retain deferred work. Check scan.review.deferredCount in scan-manifest.json. If there is no manifest, run codex-security scans show SCAN_ID."
               : ""),
         }),
         ...(effectivePreflight.maxTimeMinutes !== undefined && {
@@ -14230,14 +13983,16 @@ async function executeScan(
   }
   const threshold = arguments_.failureSeverity;
   const findings = result.findings.findings;
-  const actionableFindings = findings.filter((finding) =>
-    meetsSeverity(finding, "low"),
-  );
-  let scanData =
-    targetWarnings.length === 0
-      ? result.toJSON()
-      : { ...result.toJSON(), warnings: targetWarnings };
-  if (validation !== undefined) scanData = { ...scanData, validation };
+  const actionableFindings = findings.filter(atOrAboveSeverity("low"));
+  const scanData: ScanResultJSON & {
+    warnings?: string[];
+    validation?: typeof validation;
+    patchSeverity?: FailureSeverity;
+    patches?: FindingPatch[];
+    pullRequest?: Awaited<ReturnType<typeof createPatchPullRequest>>;
+  } = result.toJSON();
+  if (targetWarnings.length) scanData.warnings = targetWarnings;
+  if (validation !== undefined) scanData.validation = validation;
   let deepScanStop: DeepScanStop | undefined;
   if (arguments_.mode === "deep") {
     deepScanStop = (await readDeepScanStop(
@@ -14376,12 +14131,13 @@ async function executeScan(
     const patchDaybreakFeatures = Object.fromEntries(
       DAYBREAK_FEATURES.map((key) => [key, featureSettings[key] ?? true]),
     );
+    const patchable = atOrAboveSeverity(patchThreshold);
     const selected: SelectedFindings = {
       repository,
       scanId: result.manifest.scan.id,
       findings: findings.filter(
         (finding) =>
-          meetsSeverity(finding, patchThreshold) &&
+          patchable(finding) &&
           (patchSelection === null ||
             patchSelection.occurrenceIds.includes(finding.occurrenceId)),
       ),
@@ -14444,7 +14200,8 @@ async function executeScan(
         },
         progress?.interactive === true,
       );
-      scanData = { ...scanData, patchSeverity: patchThreshold, patches };
+      scanData.patchSeverity = patchThreshold;
+      scanData.patches = patches;
       if (isInterruptedExit(patchStatus)) {
         errorOutput.write(`codex-security: ${PATCH_INTERRUPTED}\n`);
         return finishResult(patchStatus, PATCH_INTERRUPTED);
@@ -14458,12 +14215,12 @@ async function executeScan(
           dependencies,
         );
         if (pullRequest !== undefined) {
-          scanData = { ...scanData, pullRequest };
+          scanData.pullRequest = pullRequest;
         }
       }
     } catch (error) {
       errorOutput.write(`codex-security: ${diagnosticValue(error)}\n`);
-      scanData = { ...scanData, patches };
+      scanData.patches = patches;
       return finishResult(2, errorMessage(error));
     } finally {
       await snapshots.close();
@@ -14475,15 +14232,13 @@ async function executeScan(
       .filter(({ status }) => status === "verified" || status === "no_change")
       .map(({ occurrenceId }) => occurrenceId),
   );
-  const blockingCount =
-    threshold === undefined
-      ? 0
-      : findings.filter(
-          (finding) =>
-            meetsSeverity(finding, threshold) &&
-            !resolved.has(finding.occurrenceId),
-        ).length;
-  return finishResult(Math.max(blockingCount > 0 ? 1 : 0, patchStatus));
+  const blocks = threshold && atOrAboveSeverity(threshold);
+  const blocked =
+    blocks &&
+    findings.some(
+      (finding) => blocks(finding) && !resolved.has(finding.occurrenceId),
+    );
+  return finishResult(Math.max(blocked ? 1 : 0, patchStatus));
 }
 
 // Filesystem and OS syscall failures cannot originate from the model transport,
@@ -14780,14 +14535,14 @@ async function readDeepScanStop(
 }
 
 function printScanReference(
-  scan: JsonObject,
+  scan: Record<string, unknown>,
   output: Writable,
   showLogs: boolean,
   selection?: string,
 ): void {
   const scanId = scan["scanId"];
   if (typeof scanId !== "string") return;
-  const progress = scan["progress"] as JsonObject | undefined;
+  const progress = asRecord(scan["progress"]);
   const detail = [
     `Scan ${diagnosticValue(scanId)}`,
     ...(typeof progress?.["status"] === "string"
@@ -15306,51 +15061,33 @@ async function parseScanCodexOverrides(
   defaults?: JsonObject,
 ): Promise<JsonObject> {
   const { codex: values, model, effort, provider } = options;
-  const profileHome = scanCodexHome(environment);
-  const explicit = parseCodexOverrideValues(values, model, effort);
+  const explicit = parseCodexOverrideValues(
+    values,
+    model,
+    effort,
+    provider,
+    defaults,
+  );
   const overrides = defaults
-    ? mergeCodexOverrides(defaults, explicit)
+    ? resolveNativeConfig(defaults, explicit).codexOverrides
     : explicit;
-  const selectedProvider = provider ?? scanModelProvider(overrides);
+  const selectedProvider = scanModelProvider(overrides);
   // A provider selected only in a native profile file can inherit the scan
   // model default. Validate providers selected by CLI or project settings.
   if (
     !isExternalModelProvider(selectedProvider) &&
     !isBedrockProvider(selectedProvider)
-  ) {
-    return parseCodexOverrides(values, model, effort, provider, defaults);
-  }
-  const profile = await readCodexFileProfile(overrides, profileHome);
-  const result = parseCodexOverrides(
-    values,
-    model,
-    effort,
-    provider,
-    mergeCodexOverrides(profile, defaults ?? {}),
+  )
+    return explicit;
+  const profile = await readCodexFileProfile(
+    overrides,
+    scanCodexHome(environment),
   );
-  const providers = profile["model_providers"];
-  if (
-    isExternalModelProvider(provider) &&
-    isJsonObject(providers) &&
-    isJsonObject(providers[provider])
-  ) {
-    // Fill missing defaults without replacing file settings or combining
-    // native command auth with the generated env-key definition.
-    const generated: JsonObject = { ...EXTERNAL_CODEX_PROVIDERS[provider] };
-    for (const key of Object.keys(providers[provider])) delete generated[key];
-    if (providers[provider]["auth"] !== undefined) delete generated["env_key"];
-    delete result["model_providers"];
-    if (Object.keys(generated).length > 0) {
-      result["model_providers"] = { [provider]: generated };
-    }
-    if (explicit["model_providers"] !== undefined) {
-      result["model_providers"] = mergeCodexOverrides(
-        (result["model_providers"] as JsonObject | undefined) ?? {},
-        explicit["model_providers"] as JsonObject,
-      );
-    }
-  }
-  return result;
+  return completeProviderOverrides(
+    explicit,
+    provider,
+    mergeCodexOverrides(profile, overrides),
+  );
 }
 
 export function parseCodexOverrides(
@@ -15367,9 +15104,41 @@ export function parseCodexOverrides(
     provider,
     defaults,
   );
-  const effective = defaults ? mergeCodexOverrides(defaults, result) : result;
+  const effective = defaults
+    ? resolveNativeConfig(defaults, result).codexOverrides
+    : result;
+  return completeProviderOverrides(result, provider, effective);
+}
+
+function completeProviderOverrides(
+  explicit: JsonObject,
+  provider: z.infer<typeof PROVIDER_OPTION>,
+  effective: JsonObject,
+): JsonObject {
   requireExternalProviderModel(effective, scanModelProvider(effective));
-  return result;
+  if (!isExternalModelProvider(provider)) return explicit;
+  const providers = resolveCodexProfile(effective)["model_providers"] ?? {};
+  if (!isConfigTable(providers)) return explicit;
+  const configured = providers[provider] ?? {};
+  if (!isConfigTable(configured)) return explicit;
+  const missing = missingProviderDefaults(provider, configured);
+  return Object.keys(missing).length
+    ? mergeCodexOverrides(
+        { model_providers: { [provider]: missing } },
+        explicit,
+      )
+    : explicit;
+}
+
+// Scans and their patches must not introduce an API key alongside command auth.
+function missingProviderDefaults(
+  provider: ExternalModelProvider,
+  configured: JsonObject = {},
+): JsonObject {
+  const missing: JsonObject = { ...EXTERNAL_CODEX_PROVIDERS[provider] };
+  for (const key of Object.keys(configured)) delete missing[key];
+  if (configured["auth"] !== undefined) delete missing["env_key"];
+  return missing;
 }
 
 function parseCodexOverrideValues(
@@ -15382,14 +15151,7 @@ function parseCodexOverrideValues(
   const result = Object.create(null) as JsonObject;
   if (model !== undefined) result["model"] = model;
   if (effort !== undefined) result["model_reasoning_effort"] = effort;
-  if (isExternalModelProvider(provider)) {
-    result["model_provider"] = provider;
-    result["model_providers"] = {
-      [provider]: { ...EXTERNAL_CODEX_PROVIDERS[provider] },
-    };
-  } else if (provider !== undefined) {
-    result["model_provider"] = provider;
-  }
+  if (provider !== undefined) result["model_provider"] = provider;
   for (const value of values) {
     const separator = value.indexOf("=");
     const key = separator < 0 ? "" : value.slice(0, separator).trim();

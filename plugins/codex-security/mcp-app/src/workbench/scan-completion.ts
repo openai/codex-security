@@ -25,6 +25,12 @@ import {
   type CompletionScan,
 } from "./completion-binding";
 import { budgetDraft } from "./completion-budget";
+import {
+  budgetStopRecord,
+  budgetStopSources,
+  pendingBudgetStop,
+  committedBudgetStop,
+} from "./completion-stop";
 import { withScanCompletionLock } from "./completion-lock";
 import { captureSavedResults } from "./retained-coverage";
 import { savedWorkers } from "./worker-observation";
@@ -75,12 +81,10 @@ export function checkFindingScope(
   const scope = requestedFindingScope(scan);
   const diff = "has" in scope;
   const included = new Set(
-    findingsWithinScope(
-      findings,
-      diff ? scope : scope.includePaths,
-      diff ? undefined : scope.filePaths,
-      scanContract(scan).scope.requiredExcludePaths as string[],
-    ),
+    findingsWithinScope(findings, {
+      ...(diff ? { includePaths: scope } : scope),
+      excludePaths: scanContract(scan).scope.requiredExcludePaths,
+    }),
   );
   return {
     included: findings.map(
@@ -197,7 +201,7 @@ async function measuredCost(
   return encodeScanCost(fields);
 }
 
-async function completeLocked(
+export async function completeLocked(
   db: DatabaseSync,
   state: string,
   command: CompletionCommand,
@@ -208,11 +212,26 @@ async function completeLocked(
     exhausted = command === "complete-budget-exhausted-scan";
   const scan = completionScan(db, id),
     dir = String(scan.scan_dir);
+  if (exhausted && committedBudgetStop(scan)) {
+    requireClaim(
+      scanOwner(db, id),
+      req.claimToken,
+      "Scan completion is owned by another continuation.",
+    );
+    return completionContext(
+      db,
+      id,
+      JSON.parse(String(scan.completion_warnings_json)),
+    );
+  }
   authorize(db, req);
   const completed = scan.status === "complete";
   const run = completed ? undefined : requireDiscovery(db, scan);
   const time = timestamp();
   const draft = readCompletionDraft(scan);
+  const pending = pendingBudgetStop(scan);
+  if (prepare && pending)
+    throw new Error("This scan already stopped at its cost limit.");
   const { bytes, manifest, versions } = draft;
   if (bytes && !manifest)
     throw new SealedContractError("scan-manifest.json: expected an object.");
@@ -236,12 +255,14 @@ async function completeLocked(
   let cost: string | null = null;
   const sessionLinks: SessionLinks = new Map();
   const receipt = parseScanCost(req.costJson);
-  const budget = exhausted
-    ? budgetDraft(scan, run, receipt.cost, req.message, manifest)
-    : undefined;
-  if (budget) warn(budget.warning);
+  const budget =
+    exhausted && !pending
+      ? budgetDraft(scan, run, receipt.cost, req.message, manifest)
+      : undefined;
+  const stop = pending?.warning ?? budget?.warning;
+  if (stop) warn(stop);
   if (!completed) warn(await targetWarning(db, scan));
-  if (!budget && !completed && scan.recipe_json !== null) {
+  if (!stop && !completed && scan.recipe_json !== null) {
     const missing = [];
     if (!bytes) missing.push("scan-manifest.json");
     if (!versions.get("findings.json")) missing.push("findings.json");
@@ -252,11 +273,14 @@ async function completeLocked(
           ". Check that the scan agent can run shell commands and write to the scan directory before retrying.",
       );
   }
-  if (!manifest && !budget)
+  if (!manifest && !stop)
     throw new SealedContractError(
       "scan-manifest.json: expected a file inside the scan directory.",
     );
-  const binding = workbenchCompletionBinding(scan, time, manifest);
+  const binding = {
+    ...workbenchCompletionBinding(scan, time, pending?.manifest ?? manifest),
+    ...(stop && { status: "failed" }),
+  };
   const findingScope = completed ? undefined : requestedFindingScope(scan);
   const fresh = !!manifest && !completed && !sealed && scan.mode !== "deep";
   const workers = fresh ? savedWorkers(db, id) : [];
@@ -276,7 +300,8 @@ async function completeLocked(
       scanMode: String(scan.mode),
       findingScope,
     });
-  const draftDocuments = budget?.documents ?? captured?.documents;
+  const draftDocuments =
+    pending?.documents ?? budget?.documents ?? captured?.documents;
   const selected = draftDocuments?.[0].scan ?? body;
   if (!completed && isRecord(selected) && selected.complete === false)
     throw new RecoverableContractError(
@@ -309,6 +334,7 @@ async function completeLocked(
     // A repairable finding error leaves discovery available for correction.
     if (
       !sealed &&
+      !pending &&
       scan.mode === "deep" &&
       error instanceof SealedContractError &&
       !(error instanceof RecoverableContractError)
@@ -361,7 +387,8 @@ async function completeLocked(
     throw new Error(
       "Could not validate the saved scan context before completion.",
     );
-  if (
+  if (pending) cost = pending.cost;
+  else if (
     !prepare &&
     (!completed || (scan.recipe_json !== null && req.costJson !== undefined))
   ) {
@@ -418,7 +445,7 @@ async function completeLocked(
   )?.sha256;
   let selection: Record<string, unknown> | undefined;
   function beforeSeal(bytes: Buffer) {
-    if (!inlineDeep) return;
+    if (!inlineDeep || stop) return;
     const head = readCompletionFile(dir, "checkpoint-head.json");
     const chosen = head && completionDocument(head);
     selection = {
@@ -443,22 +470,66 @@ async function completeLocked(
       );
     });
   }
+  let checkpoint = pending?.checkpoint;
+  const beforeBudgetStop = stop
+    ? (bytes: Buffer, name: string) => {
+        if (pending) {
+          if (pending.seal !== bytes.toString() || pending.checkpoint !== name)
+            throw new Error(
+              "The pending cost-stop manifest changed after preparation.",
+            );
+          return;
+        }
+        const record = budgetStopRecord(
+          dir,
+          bytes,
+          name,
+          prepared.findings,
+          cost!,
+          stop,
+        );
+        transaction(db, "BEGIN IMMEDIATE", () => {
+          current();
+          draft.verify();
+          db.prepare("UPDATE scans SET finalized_review_json=? WHERE id=?").run(
+            JSON.stringify({ budgetStop: record }),
+            id,
+          );
+        });
+        // A retry reuses this cost receipt without measuring the sessions again.
+        saveScanSessions(db, id, sessionLinks);
+        checkpoint = name;
+      }
+    : undefined;
   try {
     await writePreparedScanFinalization(
-      { ...prepared, beforeSeal },
+      { ...prepared, beforeSeal, beforeBudgetStop },
       undefined,
       warnings,
       versions,
     );
   } catch (error) {
-    if (!completed && run?.manifest_path !== join(dir, "scan-manifest.json"))
+    if (
+      !stop &&
+      !completed &&
+      run?.manifest_path !== join(dir, "scan-manifest.json")
+    )
       await fail(error);
     throw error;
   }
   const digest = publishedManifestDigest(dir, prepared.manifest);
   const count = scopeCount(db, id, dir);
-  const review =
-    !prepared.wasSealed && !prepared.manifest.scan.coverageRef
+  const retained = checkpoint
+    ? budgetStopSources(dir, id, checkpoint, versions)
+    : undefined;
+  const review = checkpoint
+    ? JSON.stringify({
+        manifestDigest: digest,
+        deferred: pending?.review.deferred ?? deferred,
+        checkpoint,
+        costStopCheckpoint: checkpoint,
+      })
+    : !prepared.wasSealed && !prepared.manifest.scan.coverageRef
       ? JSON.stringify({
           manifestDigest: digest,
           deferred,
@@ -501,15 +572,39 @@ async function completeLocked(
         when,
         id,
       );
+      if (retained)
+        db.prepare(
+          "UPDATE scans SET retained_source_digests_json=?,retained_checkpoint_heads_json=? WHERE id=?",
+        ).run(retained.sources, retained.heads, id);
       db.prepare(
-        `UPDATE scans SET status='complete',phase='reporting',completed_at=?,updated_at=?,log_completed_at=?,
+        `UPDATE scans SET status=?,failure_message=?,phase='reporting',completed_at=?,updated_at=?,log_completed_at=?,
         seal_manifest_digest=?,cost_json=?,completion_warnings_json=?,finalized_review_json=COALESCE(?,finalized_review_json),
         completed_scope_file_count=? WHERE id=?`,
-      ).run(when, when, timestamp(), digest, cost, encoded, review, count, id);
+      ).run(
+        stop ? "failed" : "complete",
+        stop ?? null,
+        when,
+        when,
+        timestamp(),
+        digest,
+        cost,
+        encoded,
+        review,
+        count,
+        id,
+      );
     }
     draft.verify();
   });
-  saveScanSessions(db, id, sessionLinks);
+  if (!stop) saveScanSessions(db, id, sessionLinks);
+  return completionContext(db, id, warnings);
+}
+
+async function completionContext(
+  db: DatabaseSync,
+  id: string,
+  warnings: string[],
+) {
   const read = transaction(db, "BEGIN", () => scanContext(db, id));
   const result = await read?.();
   if (!result)

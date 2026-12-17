@@ -2,6 +2,7 @@ import type { RateLimit } from "./usage-schema";
 import type { DatabaseSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
 import { rolloutLines, stateDatabase } from "./rollout-files";
+import { saveScanSessions, type SessionLinks } from "./scan-thread";
 import { usageReceipts } from "./usage-receipts";
 import { readRolloutUsage } from "./rollout-usage";
 import { transaction } from "./transaction";
@@ -139,12 +140,15 @@ export async function collectScanUsage(
       continue;
     }
     accepted.add(id);
+    // Traverse only a scan's own sessions. A shared Desktop conversation
+    // can spawn unrelated tasks even within the scan window.
     const recorded = usage.parentThreadId;
     if (
       recorded &&
       recorded !== id &&
-      sessionLinks?.has(id) &&
-      sessionLinks.has(recorded)
+      sessionLinks?.has(recorded) &&
+      (sessionLinks.has(id) ||
+        (parent === recorded && !scan.sharedOwners.includes(recorded)))
     )
       sessionLinks.set(id, recorded);
     for (const [key, rate] of usage.rateLimits)
@@ -247,6 +251,25 @@ export async function collectScanUsage(
     ...(missingThreadCount ? { missingThreadCount } : {}),
     ...(warnings.size ? { warnings: [...warnings].sort() } : {}),
   };
+}
+
+export async function collectStoppedUsage(
+  db: DatabaseSync,
+  state: string,
+  id: string,
+  completedAt: string,
+) {
+  const sessionLinks: SessionLinks = new Map();
+  const usage = await collectScanUsage(
+    db,
+    state,
+    { scanId: id, threadId: "", sessionLinks },
+    process.env,
+    BigInt(Date.now()) * 1000n,
+    completedAt,
+  );
+  saveScanSessions(db, id, sessionLinks);
+  return usage;
 }
 
 export async function readScanUsage(
