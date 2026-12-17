@@ -3199,18 +3199,13 @@ export class CodexSecurity {
         pricingContext,
         repository: repo,
         scanDirectory: scanDir,
-        ...(mode === "deep"
-          ? {
-              workerReceipts: {
-                directory: join(
-                  await canonicalConfigPath(join(stateDirectory, "codex-home")),
-                  "worker-usage",
-                  scanId,
-                ),
-                scanId,
-              },
-            }
-          : {}),
+        workerReceipts: hosted
+          ? undefined
+          : {
+              directory: join(runtimeHome, "worker-usage", scanId),
+              scanId,
+              includeWorkers: mode === "deep",
+            },
         onObservationError: warnTrackingError,
         readBudgetUsage:
           options.maxCostUsd === undefined
@@ -3894,7 +3889,11 @@ export class CodexSecurity {
           }
           if (budgetRecovery !== null) budgetRecovery.threadId = threadId;
           if (directDeepScan)
-            tracker.recordUsage(DIRECT_DEEP_SCAN_CONTROL_USAGE, threadId);
+            tracker.recordUsage(
+              DIRECT_DEEP_SCAN_CONTROL_USAGE,
+              threadId,
+              "scan",
+            );
           tracker.start(threadId);
           try {
             await setScanThread(workbench, workbenchOptions, {
@@ -3944,7 +3943,7 @@ export class CodexSecurity {
                 });
                 validationThreadId = validationThread.id ?? undefined;
                 if (validationThreadId !== undefined)
-                  tracker.recordUsage(null, validationThreadId);
+                  tracker.recordUsage(null, validationThreadId, "validation");
                 const turn = await readCodexTurn({
                   thread: validationThread,
                   events: (
@@ -3957,6 +3956,7 @@ export class CodexSecurity {
                     tracker.recordUsage(
                       usage,
                       validationThreadId ?? validationThread.id,
+                      "validation",
                     ),
                   onEvent: (event) => {
                     if (
@@ -3965,7 +3965,11 @@ export class CodexSecurity {
                     ) {
                       validationThreadId = event["thread_id"];
                       // Keep validation in scope even if its stream ends before turn.completed.
-                      tracker.recordUsage(null, validationThreadId);
+                      tracker.recordUsage(
+                        null,
+                        validationThreadId,
+                        "validation",
+                      );
                     }
                   },
                   onReconnect: (message, attempts) =>
