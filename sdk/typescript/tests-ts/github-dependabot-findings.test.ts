@@ -99,8 +99,10 @@ test("requires advisory coverage of the package, ecosystem, range and GHSA", () 
     expect(() => normalize(alert)).toThrow("advisory does not cover");
   }
   advisory.vulnerabilities = [match];
-  advisory.identifiers = [{ type: "GHSA", value: "GHSA-2222-3333-4444" }];
-  expect(() => normalize(alert)).toThrow("disagree on the GHSA");
+  for (const value of ["GHSA-2222-3333-4444", "GHſA-2345-6789-cfgh"]) {
+    advisory.identifiers = [{ type: "GHSA", value }];
+    expect(() => normalize(alert)).toThrow("disagree on the GHSA");
+  }
 });
 
 test("matches equivalent Python distribution names and retains the reported spellings", () => {
@@ -203,13 +205,13 @@ test.each(["github.com", "tenant.ghe.com", "git.example.test:443"])(
 
 test("checks partial metadata against the projected URL and structured ID", () => {
   const host = "git.example.test:443";
-  const raw = githubDependabotAlert(17, "example/project", host);
-  const repository = "https://git.example.test:443/example/project";
-  const id = "git.example.test:443/example/project/dependabot/17";
+  const raw = githubDependabotAlert(17, "example/kit", host);
+  const repository = "https://git.example.test:443/example/kit";
+  const id = "git.example.test:443/example/kit/dependabot/17";
   expect(retainedRepository(undefined, id, raw.html_url)).toBe(repository);
   for (const wrong of [
     id.replace(":443", ""),
-    id.replace("project", "other"),
+    id.replace("kit", "other"),
     id.replace("dependabot", "code-scanning"),
     id.replace("17", "18"),
     "",
@@ -224,9 +226,11 @@ test("checks partial metadata against the projected URL and structured ID", () =
       raw.url,
     ),
   ).toThrow("alert number must match");
-  const declared = { full_name: "example/project" };
+  const declared = { full_name: "example/kit" };
   for (const change of [
     { full_name: "example/other" },
+    { full_name: "example/Kit" },
+    { html_url: repository.replace("kit", "Kit") },
     { html_url: repository + "/other" },
     { url: repository },
   ])

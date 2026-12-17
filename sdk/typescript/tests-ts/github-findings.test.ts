@@ -295,6 +295,12 @@ test("SARIF levels do not fabricate security severity and malformed siblings rem
   ]);
 });
 
+test("a saved advisory must match its GHSA ID before Unicode case folding", () => {
+  const row = importedAdvisory();
+  row.advisory.ghsa_id = "GHſA-2345-6789-cfgh";
+  expect(advisories([row]).excluded[0]?.reason).toContain("matching GHSA IDs");
+});
+
 test("repository and global disclosures for the same GHSA keep separate provenance", () => {
   const repo = importedAdvisory(),
     global = importedAdvisory("global");

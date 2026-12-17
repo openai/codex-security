@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { GHSA_ID, githubRepositoryParts } from "./github-identifiers.js";
+import { githubRepositoryParts, isGhsaId } from "./github-identifiers.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   type ExternalImportTarget,
@@ -101,11 +101,15 @@ function checkNativeClaims(
     throw new Error(
       "Dependabot alert number must match the repository alert URL.",
     );
+  // The server hostname may be internationalized. Repository paths are ASCII.
+  function claim(value: unknown) {
+    const raw = text(value);
+    if (raw && /^\p{ASCII}+$/u.test(raw.replace(/^https?:\/\/[^/]+/iu, "")))
+      return raw.toLowerCase();
+  }
   if (
-    ("url" in alert &&
-      text(alert["url"])?.toLowerCase() !== occurrence.apiUrl) ||
-    ("html_url" in alert &&
-      text(alert["html_url"])?.toLowerCase() !== occurrence.htmlUrl)
+    ("url" in alert && claim(alert["url"]) !== occurrence.apiUrl) ||
+    ("html_url" in alert && claim(alert["html_url"]) !== occurrence.htmlUrl)
   )
     throw new Error(
       "Dependabot API url and html_url must identify the same host, repository and alert number.",
@@ -113,12 +117,10 @@ function checkNativeClaims(
   if ("repository" in alert) {
     const declared = record(alert["repository"], "Dependabot repository");
     if (
-      text(declared["full_name"])?.toLowerCase() !== occurrence.repository ||
+      claim(declared["full_name"]) !== occurrence.repository ||
       ("html_url" in declared &&
-        text(declared["html_url"])?.toLowerCase() !==
-          occurrence.repositoryUrl) ||
-      ("url" in declared &&
-        text(declared["url"])?.toLowerCase() !== occurrence.apiRepo)
+        claim(declared["html_url"]) !== occurrence.repositoryUrl) ||
+      ("url" in declared && claim(declared["url"]) !== occurrence.apiRepo)
     )
       throw new Error(
         "Dependabot repository metadata conflicts with its alert URLs.",
@@ -256,7 +258,7 @@ function evidence(alert: Record<string, unknown>, url: string) {
       );
   }
   const ghsa = requiredText(advisory["ghsa_id"], "Dependabot GHSA ID");
-  if (!GHSA_ID.test(ghsa))
+  if (!isGhsaId(ghsa))
     throw new Error("Dependabot security_advisory must identify a GHSA.");
   const affected = advisory["vulnerabilities"];
   if (
@@ -295,7 +297,7 @@ function evidence(alert: Record<string, unknown>, url: string) {
       if (!value) continue;
       if (
         (item["type"] === "GHSA" || /^GHSA-/iu.test(value)) &&
-        value.toUpperCase() !== ghsa.toUpperCase()
+        !isGhsaId(value, ghsa)
       )
         throw new Error(
           "Dependabot advisory identifiers disagree on the GHSA.",
