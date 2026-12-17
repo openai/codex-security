@@ -16,7 +16,7 @@ export function evidenceRefs(section: Fields) {
   return refKeys.flatMap((key) => stringValues(section[key]));
 }
 
-export function codeCatalogs(section: Fields): unknown[][] {
+function codeCatalogs(section: Fields): unknown[][] {
   return codeKeys.map((key) => section[key]).filter(Array.isArray);
 }
 
@@ -29,9 +29,10 @@ export function* evidenceRows(section: Fields) {
     for (const row of rows) if (isRecord(row)) yield row;
 }
 
-export function* snippets(section: Fields) {
-  for (const row of evidenceRows(section))
-    if (nonblank(row.code)) yield row as Evidence;
+export function snippets(section: Fields) {
+  return evidenceRows(section).filter((row): row is Evidence =>
+    nonblank(row.code),
+  );
 }
 
 export function mergeCauses(value: Fields) {
