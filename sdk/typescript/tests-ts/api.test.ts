@@ -79,6 +79,10 @@ import * as ownerArtifacts from "../src/scan-owner-suggestions.js";
 import * as providerProfiles from "../src/provider-profile.js";
 import { matchScanFindingsInternal } from "../src/scan-comparison.js";
 import * as targets from "../src/targets.js";
+import {
+  hasWindowsLoopbackShare,
+  windowsLoopbackPath,
+} from "./windows-helper-location.js";
 import { withProtectedExecutableRoots } from "../src/trusted-executable.js";
 import {
   copyCompletedScan,
@@ -2411,13 +2415,19 @@ await import(pathToFileURL(process.argv[1]));
     }
   });
 
-  test.skipIf(process.platform === "win32").each([false, true])(
+  test
+    .skipIf(process.platform === "win32" && !hasWindowsLoopbackShare)
+    .each([false, true])(
     "keeps the selected UNC spelling for tool activity at scan startup (pre-resolved: %p)",
     async (preResolved) => {
       const { root, repository, codexHome, scanDir } = await scanDirectories();
-      // A double slash still names the local fixture on Linux. Never open a network share.
-      const resolved = "/" + repository;
+      // Exercise a local share on Windows. A double slash names the same fixture on Linux.
+      const resolved = hasWindowsLoopbackShare
+        ? windowsLoopbackPath(repository)
+        : "/" + repository;
       const selected = resolved.replace(/repository$/, "Repository");
+      if (hasWindowsLoopbackShare)
+        expect((await stat(selected)).isDirectory()).toBe(true);
       const input = preResolved ? resolved : selected;
       using _resolve = spyOn(
         targets,
