@@ -1,4 +1,4 @@
-<!-- release-version: 0.14.2 -->
+<!-- release-version: 0.15.0 -->
 
 <!-- release-section: highlights:start -->
 
@@ -45,6 +45,8 @@
 
 ## Upgrade notes
 
-No additional migration steps are documented for this release.
+<!-- Replace each candidate with the affected users and the action they need to take. -->
+
+- raise Node.js minimums for @inquirer/checkbox 6 ([#3851](https://github.com/openai/codex-security/pull/3851))
 
 <!-- release-section: upgrades:end -->
