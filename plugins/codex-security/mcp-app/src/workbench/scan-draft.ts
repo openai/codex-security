@@ -1,7 +1,8 @@
+import { recordCheckpointUpdates } from "./finding-updates";
 import { budgetStop } from "./completion-stop";
 import { hash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import * as z from "zod/v4";
@@ -44,7 +45,7 @@ import { withWorkbenchDatabase, workbenchDatabasePath } from "./database";
 import { requireGeneration } from "./deep-coordinator";
 import { timestamp } from "./deep-workers";
 import { trustedRoot } from "./finding-artifacts";
-import { reducerIteration } from "./reducer-selection";
+import { latestResult } from "./reducer-selection";
 import {
   requireClaim,
   requireModelOwner,
@@ -106,26 +107,6 @@ function stageName(dir: string, path: string, checkpoint = false) {
       `Scan ${checkpoint ? "checkpoint" : "draft"} must be inside the registered scan drafts directory.`,
     );
   return "drafts/" + name;
-}
-
-function latestResult(db: DatabaseSync, id: string) {
-  let latest = -1n,
-    selected = null;
-  for (const row of db
-    .prepare(
-      `SELECT json_quote(result_manifest_path) AS path FROM deep_scan_workers
-    WHERE scan_id=? AND kind='dedup' AND status='succeeded' AND result_manifest_path!=''
-    ORDER BY coalesce(completed_at,'') DESC,id DESC`,
-    )
-    .all(id)) {
-    const path: string = JSON.parse(String(row.path));
-    const iteration = reducerIteration(dirname(path));
-    if (iteration > latest) {
-      latest = iteration;
-      selected = path;
-    }
-  }
-  return selected;
 }
 
 function deepPublication(
@@ -382,14 +363,13 @@ async function writeDraft(
     if (!original) return { scanId: id, status: "checkpoint_conflict" };
     coverage = { ...original, ...coverage };
   }
-  const projected = encode(
-    bindScanDraft(
-      manifest,
-      findings,
-      coverage,
-      workbenchCompletionBinding(scan, timestamp()),
-    ),
+  const bound = bindScanDraft(
+    manifest,
+    findings,
+    coverage,
+    workbenchCompletionBinding(scan, timestamp()),
   );
+  const projected = encode(bound);
   const projectedName = checkpointName(projected);
   let bytes: Buffer | undefined;
   let input: Document | undefined;
@@ -494,6 +474,8 @@ async function writeDraft(
     !findings.findings.length &&
     !coverage.surfaces?.length &&
     !coverage.deferred?.length;
+  if (!modelOnly && (!deep || complete !== false))
+    recordCheckpointUpdates(db, scan, bound);
   if (scan.mode === "standard" && !modelOnly)
     recordProgress(db, id, complete === false ? "discovery" : "reporting");
   return { ...status, ...diagnostic };

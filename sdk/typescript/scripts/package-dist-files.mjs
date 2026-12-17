@@ -182,6 +182,7 @@ const distModules = [
   "finding-catalogue",
   "finding-store",
   "finding-prompt",
+  "finding-updates",
   "findings-import",
   "finding-csv-rows",
   "git-remote",

@@ -282,7 +282,10 @@ function register(
       ? { scanId, repository, original: binding.original }
       : undefined;
   const hosted = registration.hosted === true;
-  if (standard && hosted) recipe._codexSecurityHostedScanId = scanId;
+  // Older hosted and local refs scans have indistinguishable recipes.
+  // Persist an explicit local origin for new refs scans only.
+  if (kind === "scan" && (hosted || identity.diff?.kind === "range"))
+    recipe._codexSecurityHostedScanId = hosted ? scanId : null;
   const parent =
     args.parentScanId === undefined
       ? null
