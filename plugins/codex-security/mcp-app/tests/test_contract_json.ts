@@ -10,6 +10,12 @@ const {
   parseContractJson,
 } = await importSource("src/contract-json.ts");
 
+test("canonical JSON preserves array positions and rejects missing root values", () => {
+  const value = { rows: [1, undefined, 3], omitted: undefined };
+  assert.equal(contractJson(value), '{"rows":[1,null,3]}');
+  assert.throws(() => canonicalManifestDigest(undefined), TypeError);
+});
+
 test("large documents keep identical canonical bytes and seal digests", () => {
   const row = parseContractJson(
     Buffer.from('{"2":"🌐","10":[8.0,null,{},[]],"1":"café"}'),

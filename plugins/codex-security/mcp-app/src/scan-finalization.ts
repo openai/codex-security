@@ -256,6 +256,10 @@ function populateFindingIdentities(scan: Scan, findings: FindingsDocument) {
   try {
     const seen = new Set<string>();
     for (const [index, finding] of findings.findings.entries()) {
+      if (!isRecord(finding))
+        throw new SealedContractError(
+          `findings[${index}]: expected an object.`,
+        );
       if (scan.status === "completed") {
         const { findingId, occurrenceId, fingerprints, ...authored } = finding;
         parseCurrentFindings([authored], index);
@@ -271,7 +275,7 @@ function populateFindingIdentities(scan: Scan, findings: FindingsDocument) {
       );
       if (seen.has(finding.occurrenceId))
         throw new SealedContractError(
-          "Duplicate occurrence identity; use identity.instance to split siblings.",
+          `findings[${index}]: Duplicate occurrence identity; use identity.instance to split siblings.`,
         );
       seen.add(finding.occurrenceId);
       normalizeFindingLines(finding);
@@ -608,7 +612,7 @@ async function publishProjections(
           "sha256:" +
           (prepared.wasSealed
             ? prepared.inputDigests.get(manifestFile)
-            : hash("sha256", canonicalManifestBytes(manifest))),
+            : canonicalManifestDigest(manifest)),
         schemaDirectory: prepared.schemaDirectory,
       });
       const contents = await findingsSarif(sealed, undefined, source);
