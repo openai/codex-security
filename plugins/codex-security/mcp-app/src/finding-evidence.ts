@@ -1,5 +1,5 @@
 import { hasRequiredFindingText as nonblank } from "./contract-values";
-import { isRecord } from "./record";
+import { isRecord, stringValues } from "./record";
 
 type Fields = Record<string, unknown>;
 
@@ -11,12 +11,6 @@ const specialKeys = new Set([...refKeys, ...codeKeys, "language"]);
 const textKeys = new Set(
   "cause code description detail explanation rationale summary why".split(" "),
 );
-
-export function stringValues(value: unknown): string[] {
-  return (Array.isArray(value) ? value : [value]).filter(
-    (v): v is string => typeof v === "string",
-  );
-}
 
 export function evidenceRefs(section: Fields) {
   return refKeys.flatMap((key) => stringValues(section[key]));

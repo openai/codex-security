@@ -274,6 +274,74 @@ for (const matched of [false, true])
     },
   );
 
+for (const swapped of [false, true])
+  test(
+    "a reused lead ID keeps the other caller open " +
+      (swapped ? "when reviewers swap sites" : "when a sibling drops out"),
+    async (t) => {
+      const { db, findings, repositories, occurrence, path } = await history(
+        t,
+        true,
+      );
+      db.exec(`DELETE FROM finding_occurrences;
+        UPDATE scans SET recipe_json='{"leadSources":["dependencies"]}'`);
+      occurrence(ids[0], "avatars", "shared");
+      occurrence(ids[0], "old", "shared-2");
+      occurrence(ids[1], "new", "shared");
+      db.prepare("INSERT INTO scan_comparisons VALUES (?,?,'{}',?,?)").run(
+        ids[0],
+        ids[1],
+        now,
+        now,
+      );
+      const link = db.prepare(
+        "INSERT INTO scan_comparison_matches VALUES (?,?,?,?,'verified')",
+      );
+      link.run(ids[0], ids[1], "old", "new");
+      if (swapped) {
+        occurrence(ids[1], "returned", "site-avatar");
+        link.run(ids[0], ids[1], "avatars", "returned");
+      }
+      db.exec(`UPDATE finding_locations SET relative_path='avatars.ts'
+          WHERE occurrence_id IN ('avatars','returned');
+        UPDATE finding_occurrences SET details_json='{"provenance":{"lead":{"ruleId":"TEST"}}}'
+          WHERE id IN ('old','returned');
+        UPDATE finding_occurrences SET created_at='2026-02-01T00:00:00Z'
+          WHERE id IN ('new','returned');
+        INSERT INTO finding_triage(occurrence_id,status,close_reason,note,updated_at)
+          VALUES('avatars','closed','false_positive','Public images','2026-01-01T00:00:00Z')`);
+      const open = await findings({ status: "open" });
+      assert.equal(open.findings.length, 1);
+      assert.equal(open.findings[0].occurrenceId, "new");
+      const closed = await findings({ status: "closed" });
+      assert.equal(closed.findings.length, 1);
+      assert.equal(
+        closed.findings[0].occurrenceId,
+        swapped ? "returned" : "avatars",
+      );
+      const [repository] = (await repositories({ targetId: "target0" }))
+        .repositories;
+      assert.equal(repository.openFindingsCount, 1);
+      assert.equal(
+        (await scanFeedback(path, ids[1])).falsePositives[0].reason,
+        "Public images",
+      );
+    },
+  );
+
+test("a standard dismissal follows a moved line in a scan with leads", async (t) => {
+  const { db, findings } = await history(t, true);
+  db.exec(`UPDATE scans SET recipe_json='{"leadSources":["dependencies"]}';
+    UPDATE finding_occurrences SET finding_id='finding-0' WHERE id='occurrence-1';
+    UPDATE finding_locations SET start_line=3 WHERE occurrence_id='occurrence-1';
+    INSERT INTO finding_triage(occurrence_id,status,close_reason,note,updated_at)
+      VALUES('occurrence-0','closed','false_positive','Reviewed','2026-01-01T00:00:00Z')`);
+  const page = await findings({ targetId: "target0" });
+  assert.equal(page.findings.length, 1);
+  assert.equal(page.findings[0].status, "closed");
+  assert.deepEqual(page.findings[0].knownScanIds, ids.slice(0, 2));
+});
+
 test("a comparison cannot link occurrences owned by different scans", async (t) => {
   const { db, findings } = await history(t, "all");
   const { confirmedAliases } = await importSource(

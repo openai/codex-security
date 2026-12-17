@@ -18,7 +18,7 @@ const dismissal =
 // occurrence can displace an older dismissal of the same finding.
 const sources = (scope: ScanFilter) => `
   ${indexedScans(scope)}, ranked AS (
-    SELECT s.group_key,o.id, o.finding_id, s.id AS scan_id, l.id AS location_id,
+    SELECT o.id, o.finding_id, s.id AS scan_id, l.id AS location_id,
       feedback_time(COALESCE(t.updated_at, s.completed_at)) AS updated,
       feedback_time(s.completed_at) AS completed,
       ROW_NUMBER() OVER (
@@ -36,7 +36,7 @@ const sources = (scope: ScanFilter) => `
     )
     WHERE s.id != ? AND s.status = 'complete'
   )
-  SELECT json_object('generation',r.group_key,
+  SELECT json_object('occurrenceId',r.id,
     'findingId', f.id, 'fingerprint', f.fingerprint, 'ruleId', f.rule_id,
     'anchor', f.identity_anchor, 'instance', f.identity_instance,
     'title', o.title, 'summary', o.summary, 'reason', t.note,
@@ -52,7 +52,7 @@ const sources = (scope: ScanFilter) => `
   ORDER BY r.updated DESC, r.completed DESC, r.scan_id DESC, r.finding_id DESC`;
 
 type Preview = {
-  generation: string;
+  occurrenceId: string;
   findingId: string;
   fingerprint: string;
   ruleId: string;
@@ -95,7 +95,7 @@ export function reviewedFeedback(
   ])) {
     // SQLite JSON quoting preserves text after embedded NULs on Node 22.
     const {
-      generation,
+      occurrenceId,
       anchor,
       instance,
       title,
@@ -106,7 +106,7 @@ export function reviewedFeedback(
       endLine,
       ...source
     } = parseJson(String(row.preview)) as Preview;
-    const group = root(generation, source.findingId);
+    const group = root(occurrenceId);
     const decision = groups.get(group)?.decision;
     if (decision?.status !== "closed" || decision.reason !== "false_positive")
       continue;

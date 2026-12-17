@@ -2,7 +2,7 @@ import { hash } from "node:crypto";
 import assert from "node:assert/strict";
 import { mkdir, symlink, unlink, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { importSource } from "./import-module.ts";
 import { expectedResult } from "./support/expected.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
@@ -265,6 +265,15 @@ test("state discovery selects numeric versions and literal explicit paths", asyn
   );
 });
 
+function useStateIndex(t: TestContext, path: string) {
+  const previous = process.env.CODEX_STATE_DB;
+  process.env.CODEX_STATE_DB = path;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CODEX_STATE_DB;
+    else process.env.CODEX_STATE_DB = previous;
+  });
+}
+
 test("completion usage is tied to its turn, retryable when missing, and immutable after collection", async (t) => {
   const { state, request, command, openDatabase } =
     await createWorkbenchFixture(t);
@@ -286,12 +295,7 @@ test("completion usage is tied to its turn, retryable when missing, and immutabl
     "src/workbench/usage-completion.ts",
   );
   const path = join(state, "state.sqlite");
-  const previous = process.env.CODEX_STATE_DB;
-  process.env.CODEX_STATE_DB = path;
-  t.after(() => {
-    if (previous === undefined) delete process.env.CODEX_STATE_DB;
-    else process.env.CODEX_STATE_DB = previous;
-  });
+  useStateIndex(t, path);
   const finalize = (changes = {}) =>
     finalizeScanUsage(db, state, { ...turn, scanId, ...changes });
   const saved = () =>
@@ -372,7 +376,7 @@ const counts = (total: number) => ({
 });
 
 async function sessionUsage(
-  t: import("node:test").TestContext,
+  t: TestContext,
   mode: string,
   encoding: "UTF-8" | "UTF-16le" | "UTF-16be" = "UTF-8",
 ) {
@@ -448,6 +452,131 @@ test("saved session threads use the SQLite filename encoding", async (t) => {
   }
 });
 
+function indexedSessions(
+  t: TestContext,
+  state: string,
+  index: string,
+  at = begin,
+) {
+  const graph = openRaw(t, index);
+  graph.exec(`
+    CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, created_at INTEGER);
+    CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT);
+  `);
+  return async function rollout(
+    thread: string,
+    total: number,
+    parent?: string,
+    cwd?: string,
+  ) {
+    const path = join(state, thread + ".jsonl");
+    const event = (type: string, payload: object) =>
+      JSON.stringify({ type, timestamp: at, payload }) + "\n";
+    await writeFile(
+      path,
+      event("session_meta", {
+        id: thread,
+        parent_thread_id: parent,
+        timestamp: at,
+      }) +
+        event("event_msg", { type: "task_started", turn_id: "turn" }) +
+        event("event_msg", {
+          type: "token_count",
+          info: { total_token_usage: counts(total) },
+        }) +
+        event("event_msg", { type: "task_complete", turn_id: "turn" }),
+    );
+    graph
+      .prepare("INSERT INTO threads VALUES (?,?,?,?)")
+      .run(thread, path, cwd ?? null, Math.floor(Date.parse(at) / 1000));
+    if (parent)
+      graph
+        .prepare("INSERT INTO thread_spawn_edges VALUES (?,?)")
+        .run(parent, thread);
+  };
+}
+
+for (const leads of [true, false]) {
+  test(`${leads ? "Lead" : "Standard"} scan budget and completion account for independent review attempts`, async (t) => {
+    const {
+      state,
+      targetPath: repository,
+      scanRoot,
+      command,
+    } = await createWorkbenchFixture(t);
+    const scanDir = join(scanRoot, "standard");
+    await mkdir(scanDir, { recursive: true, mode: 0o700 });
+    const { scanId, contract } = await command("register-cli-scan", {
+      repository,
+      scanDir,
+      recipeJson: JSON.stringify({
+        repository,
+        config: {},
+        mode: "standard",
+        target: { kind: "paths", paths: ["fixture.py"] },
+        ...(leads
+          ? { leadSources: ["dependencies"], validationMode: "custom" }
+          : {}),
+      }),
+    });
+    const owner = { scanId, threadId: "scan-parent" };
+    await command("set-scan-thread", owner);
+    const dirs = createTemporaryDirectories(true);
+    const index = join(await dirs.create("lead-usage-"), "state.sqlite");
+    useStateIndex(t, index);
+    const rollout = indexedSessions(t, state, index, new Date().toISOString());
+    t.after(() => dirs.cleanup());
+    const review = join(state, "lead-review-" + scanId);
+    await rollout("scan-parent", 10);
+    await rollout("first", 20, undefined, review);
+    await rollout("current", 30, undefined, review);
+    await rollout("validation", 40, undefined, join(scanDir, "artifacts"));
+    await rollout(
+      "other-scan",
+      100,
+      undefined,
+      join(state, "lead-review-other"),
+    );
+    await rollout("child", 5, "first");
+    if (leads) {
+      const partial = await command("read-scan-usage", {
+        ...owner,
+        validationThreadId: ["unindexed", "current"],
+      });
+      assert.equal(partial.coverage, "partial");
+      assert.ok(partial.coverageScope.includes("thread:unindexed"));
+    }
+    const live = await command("read-scan-usage", {
+      ...owner,
+      validationThreadId: leads ? "current" : undefined,
+    });
+    await writeFile(
+      join(scanDir, "findings.json"),
+      JSON.stringify({ findings: [] }),
+    );
+    await writeFile(
+      join(scanDir, "scan-manifest.json"),
+      JSON.stringify({
+        scan: {
+          target: { kind: contract.target.allowedKinds[0] },
+          mode: "scoped_path",
+          scope: { includePaths: ["fixture.py"], excludePaths: [] },
+          reviewState: { surfaces: [], deferred: [] },
+        },
+      }),
+    );
+    const { scan } = await command("complete-scan", {
+      scanId,
+      costJson: JSON.stringify({ usage: live }),
+    });
+    for (const usage of [live, scan.usage]) {
+      assert.equal(usage.coverage, "complete");
+      assert.equal(usage.totalTokens, leads ? 105 : 10);
+      assert.equal(usage.threadCount, leads ? 5 : 1);
+    }
+  });
+}
+
 for (const mode of ["standard", "deep"]) {
   test(`${mode} reconciles cumulative session receipts with indexed turns`, async (t) => {
     const { scanThreadFields } = await importSource(
@@ -457,38 +586,8 @@ for (const mode of ["standard", "deep"]) {
       t,
       mode,
     );
-    const graph = openRaw(t, index);
+    const rollout = indexedSessions(t, state, index);
     t.after(cleanup);
-    graph.exec(`
-      CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, created_at INTEGER);
-      CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT);
-    `);
-    async function rollout(thread: string, total: number, parent?: string) {
-      const path = join(state, thread + ".jsonl");
-      const event = (type: string, payload: object) =>
-        JSON.stringify({ type, timestamp: begin, payload }) + "\n";
-      await writeFile(
-        path,
-        event("session_meta", {
-          id: thread,
-          parent_thread_id: parent,
-          timestamp: begin,
-        }) +
-          event("event_msg", { type: "task_started", turn_id: "turn" }) +
-          event("event_msg", {
-            type: "token_count",
-            info: { total_token_usage: counts(total) },
-          }) +
-          event("event_msg", { type: "task_complete", turn_id: "turn" }),
-      );
-      graph
-        .prepare("INSERT INTO threads(id, rollout_path) VALUES (?,?)")
-        .run(thread, path);
-      if (parent)
-        graph
-          .prepare("INSERT INTO thread_spawn_edges VALUES (?,?)")
-          .run(parent, thread);
-    }
     await rollout("scan-parent", 10);
     await rollout("review", 20);
     await rollout("child", 5, "review");
