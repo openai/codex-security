@@ -492,12 +492,16 @@ model before starting a scan.
 
 ### Hugging Face compatibility
 
-In compatibility testing, Codex 0.166.0 sent its scan-completion tool inside a
-`namespace` and could request `web_search`. Hugging Face's published Responses
-implementation accepts `function` and remote `mcp` tool declarations. A named
-Hugging Face scan provider is deferred until the scanner and router can exchange
-the tools a complete scan requires. [Hugging Face's implementation notes](https://huggingface.co/docs/inference-providers/en/guides/gpt-oss#responses-api)
-and [request schema](https://github.com/huggingface/responses.js/blob/0e3e84c469a9f59ad16e2eb3a0d6f1c4de637a7b/src/schemas.ts#L219-L232).
+For a direct [Responses profile](#runtime-configuration-and-worker-limits), use
+`base_url = "https://router.huggingface.co/v1"` and `env_key = "HF_TOKEN"` from
+[Hugging Face's Codex guide](https://huggingface.co/docs/inference-providers/integrations/codex).
+If you use a gateway, set its URL and `env_key = "GATEWAY_API_KEY"` instead. Keep the
+Hub token on the gateway.
+
+Hugging Face's [published schema](https://github.com/huggingface/responses.js/blob/0e3e84c469a9f59ad16e2eb3a0d6f1c4de637a7b/src/schemas.ts#L219-L232)
+omits `namespace`, which Codex uses for its scan-completion tool. Support can
+vary by route. A dry run checks configuration only. Verify a full Standard scan
+with code you can share with Hugging Face and the selected inference provider.
 
 ### Amazon Bedrock
 
