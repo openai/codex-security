@@ -462,16 +462,14 @@ async function readSealedContract(
         filename,
         options.signal,
       );
-      if (exporting && filename === "findings.json") findingsBytes = bytes;
+      const isFindingsExport = exporting && filename === "findings.json";
+      if (isFindingsExport) findingsBytes = bytes;
       fileDigests.set(filename, hash("sha256", bytes));
       const path =
         profile === "tracking" ? filename : join(scanRoot.path, filename);
-      return parseJson(
-        path,
-        bytes,
-        profile,
-        sarif && filename === "findings.json",
-      );
+      // Projected lead citations distinguish integer tokens from 1.0 or 1e0.
+      const projected = isFindingsExport && format !== "json";
+      return parseJson(path, bytes, profile, projected);
     }
     const rawManifest = await readScanJson(manifestFile);
     if (options.profile === "validation") validateReceiptFields(rawManifest);
@@ -1356,7 +1354,7 @@ function parseJson(
   path: string,
   bytes: Uint8Array,
   profile: AdmissionProfile | "model-draft" = "sdk",
-  sarif = false,
+  preserveDecimals = false,
 ): Record<string, unknown> {
   let text: string;
   try {
@@ -1370,7 +1368,7 @@ function parseJson(
   }
   let payload: unknown;
   try {
-    payload = JSON.parse(text, sarif ? rememberDecimal : undefined);
+    payload = JSON.parse(text, preserveDecimals ? rememberDecimal : undefined);
   } catch (error) {
     const message = `${path}: invalid JSON: ${String(error)}`;
     throw new ContractValidationError(
