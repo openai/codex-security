@@ -7,18 +7,22 @@ import {
   realpathSync,
   statSync,
 } from "node:fs";
-import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join } from "node:path";
 import { pipeline, Readable } from "node:stream";
-import { normalizePath } from "../helpers/helper-files";
+import {
+  append,
+  environmentValue,
+  normalizePath,
+} from "../helpers/helper-files";
 import { openScanReadRoot } from "../scan-read-root";
 import { createZstdDecompress } from "../session-decompression";
 import { stripScanText } from "./scan-text";
 import { expandHome } from "../helpers/resolve-security-md";
 
 function expand(path: string) {
-  if (!path.isWellFormed()) throw new Error("Invalid rollout path.");
-  return normalizePath(expandHome(path, homedir()));
+  const expanded = expandHome(path, environmentValue("HOME"));
+  if (!expanded.isWellFormed()) throw new Error("Invalid rollout path.");
+  return normalizePath(expanded);
 }
 
 function canonical(path: string): string {
@@ -39,22 +43,25 @@ function readable(path: string) {
 /** The first configured home with a readable state DB wins. */
 export function stateDatabase(env: NodeJS.ProcessEnv): string | undefined {
   const setting = (name: string) => {
-    const value = env[name];
-    if (!value || !stripScanText(value)) return;
-    return expand(value);
+    const value = env === process.env ? environmentValue(name) : env[name];
+    return value && stripScanText(value) ? value : undefined;
   };
   const explicit = setting("CODEX_STATE_DB");
-  if (explicit) return readable(explicit) ? canonical(explicit) : undefined;
-  const home = setting("CODEX_HOME") ?? join(homedir(), ".codex");
+  if (explicit) {
+    const path = expand(explicit);
+    return readable(path) ? canonical(path) : undefined;
+  }
+  const home = setting("CODEX_HOME") ?? "~/.codex";
   for (const root of [
     setting("CODEX_SQLITE_HOME"),
     home,
-    join(home, "sqlite"),
+    append(home, "sqlite"),
   ]) {
     if (!root) continue;
     let best: { path: string; version: bigint } | undefined;
     try {
-      const resolvedRoot = canonical(root);
+      // An unavailable optional root must not hide another usable index.
+      const resolvedRoot = canonical(expand(root));
       for (const name of readdirSync(resolvedRoot)) {
         const match = /^state_(\p{Nd}+)\.sqlite$/u.exec(name);
         if (!match) continue;
