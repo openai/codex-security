@@ -2,11 +2,7 @@ import { workbenchArgs } from "./workbench-arguments.js";
 import { AsyncLock } from "./async-lock.js";
 import type { JsonObject } from "./types.js";
 import { contractJson } from "./contract-json.js";
-import {
-  normalizedScanRelativePath,
-  safeRelativePath,
-  sha256Text,
-} from "./contract-values.js";
+import { normalizedScanRelativePath, sha256Text } from "./contract-values.js";
 import {
   coverageReceiptComponents,
   validateRetainedCoverage,
@@ -33,6 +29,10 @@ import {
   replaceArtifactText,
 } from "./artifact-io.js";
 import { readScanFile } from "./scan-read-root.js";
+import {
+  findingPathSelector,
+  sourceReferenceWarnings,
+} from "./finding-source.js";
 import { artifactSchemaDocuments } from "./artifact-contracts.js";
 import { projectArtifactToolSchema } from "./artifact-schema-loader.js";
 import { saveThreatModelDocument } from "./threat-model-document.js";
@@ -437,9 +437,22 @@ export async function recordCodexSecurityScanDraftViaWorkbench(
           .catch(() => {}),
       ]);
     }
+    const references =
+      context.mode === "standard"
+        ? await sourceReferenceWarnings(
+            context.repoRoot,
+            parsed.findings,
+            findingPathSelector(
+              scope.includePaths as string[],
+              trustedScope.filePaths as string[] | undefined,
+              scope.excludePaths as string[],
+            ),
+          )
+        : [];
     const warnings = [
       ...(preserved.warnings ?? []),
       ...(documentWarnings ?? []),
+      ...references,
     ];
     return {
       scanId: reconciled.scanId,
@@ -502,6 +515,15 @@ export async function recordCodexSecurityWorkerScanDraft(
   const warnings = [
     ...(preservedWarnings ?? []),
     ...(documentWarning === undefined ? [] : [documentWarning]),
+    ...(await sourceReferenceWarnings(
+      context.repoRoot,
+      parsed.findings,
+      findingPathSelector(
+        context.includePaths ?? [context.scope || "."],
+        context.filePaths,
+        context.excludePaths,
+      ),
+    )),
   ];
   return {
     scanId: parsed.scanId,
@@ -521,30 +543,12 @@ export function findingsWithinScope<Finding extends JsonObject>(
   filePaths: readonly string[] = [],
   excludePaths: readonly string[] = [],
 ): Finding[] {
-  const normalize = (scope: string) =>
-    posix.normalize(scope).replace(/\/$/u, "");
-  // A frozen diff inventory contains only exact paths, including deleted files.
-  const diff = "has" in includePaths;
-  const included = diff ? includePaths : new Set(includePaths.map(normalize));
-  const exclusions = excludePaths.map(normalize);
-  const all = !diff && included.has(".");
-  if (all && !exclusions.length) return findings;
-  const files = new Set(filePaths.map(normalize));
-  const directories = diff
-    ? []
-    : [...included].filter((path) => !files.has(path));
+  const selected = findingPathSelector(includePaths, filePaths, excludePaths);
+  if (!selected) return findings;
   return findings.filter((finding) =>
-    (finding.locations as JsonObject[]).some((location) => {
-      const path = diff
-        ? safeRelativePath(location.path as string, "finding location")
-        : posix.normalize(location.path as string);
-      const within = (scope: string) =>
-        scope === "." || path === scope || path.startsWith(`${scope}/`);
-      return (
-        (all || included.has(path) || directories.some(within)) &&
-        !exclusions.some(within)
-      );
-    }),
+    (finding.locations as JsonObject[]).some((location) =>
+      selected(location.path as string),
+    ),
   );
 }
 

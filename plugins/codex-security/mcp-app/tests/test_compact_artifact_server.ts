@@ -721,7 +721,7 @@ test("standard checkpoints assign and retain task identities through phase chang
   const tools = await connect();
   await writeFile(
     path.join(repo, fixtureFile),
-    "export const execute = (query: string) => connection.execute(query);\n",
+    "export const execute = (query: string) =>\n  connection.execute(query);\n",
   );
   const { scanDir, scanId, handoffClaimToken } = await tools.call<ScanClaim>(
     "start_codex_security_standard_scan",
