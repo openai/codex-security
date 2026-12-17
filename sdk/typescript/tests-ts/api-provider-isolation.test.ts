@@ -29,7 +29,7 @@ import { copyCredentialTestPlugin, PLUGIN_ROOT } from "./plugin-root.js";
 import { profileConfigOverrides } from "../../../plugins/codex-security/scripts/codex_profile.mjs";
 import { TestClient, mockWorkbench } from "./support/api-client.js";
 import { chatGptTokens } from "./support/chatgpt-credentials.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
 const workerExecutorUrl = new URL(
   "../../../plugins/codex-security/mcp-app/src/deep-scan/executor.ts",
@@ -43,8 +43,7 @@ const { workerRuntimeSettings } = (await import(workerExecutorUrl)) as {
   }>;
 };
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures();
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
 async function readProviderProfile(home: string, name: string) {
   return parseToml(await readFile(join(home, `${name}.config.toml`), "utf8"));
@@ -127,7 +126,6 @@ test("native patch overrides disable repository MCP while preserving host MCP", 
     {},
     {
       prepareRuntime: async () => preparedRuntime(home),
-      resolvePluginPython: async () => "/managed/python",
       createCodex: async (options) => {
         // Exercise CLI parsing: parsing these arguments as a TOML document
         // incorrectly treats quoted path components as literal keys.
@@ -361,7 +359,6 @@ test.each([
             [key]: fileProfile ? selectedKey : ` ${selectedKey} `,
             SYNTHETIC_UNUSED_KEY: "synthetic-unused-key",
           },
-          resolvePluginPython: async () => "/managed/python",
           prepareOutputDir: async () => scan,
           repositoryRevision: async () => "deadbeef",
           createCodex: (options) =>
@@ -604,7 +601,6 @@ for (const [mode, providerId, key, scenario, header] of providerCases)
           CODEX_SECURITY_STATE_DIR: join(root, "state"),
           ...environment,
         },
-        resolvePluginPython: async () => "/managed/python",
         repositoryRevision: async () => "deadbeef",
         runWorkbench: async (options, args, input) => {
           if (args[0] === "register-cli-scan")
@@ -910,7 +906,7 @@ test.each([
     const runWorkbench = mock(async () => {
       throw new Error("Scan registration or resume must not begin.");
     });
-    const client = TestClient.withDependencies({
+    await using client = TestClient.withDependencies({
       prepareRuntime: async () => ({
         ...runtime,
         deepScanConfigPath: isolated ? runtime.deepScanConfigPath : undefined,
@@ -923,19 +919,15 @@ test.each([
       createCodex,
       runWorkbench,
     });
-    try {
-      await expect(
-        client.run(repository, {
-          mode: "deep",
-          outputDir: scan,
-          ...(resume ? { resumeScanId: "saved-scan" } : {}),
-        }),
-      ).rejects.toThrow("Update the custom plugin or use the bundled plugin");
-      expect(createCodex).not.toHaveBeenCalled();
-      expect(runWorkbench).not.toHaveBeenCalled();
-    } finally {
-      await client.close();
-    }
+    await expect(
+      client.run(repository, {
+        mode: "deep",
+        outputDir: scan,
+        ...(resume ? { resumeScanId: "saved-scan" } : {}),
+      }),
+    ).rejects.toThrow("Update the custom plugin or use the bundled plugin");
+    expect(createCodex).not.toHaveBeenCalled();
+    expect(runWorkbench).not.toHaveBeenCalled();
   },
 );
 
@@ -951,24 +943,19 @@ test("standard scans do not require Deep Scan plugin capabilities", async () => 
   delete manifest.codexSecurity;
   await writeFile(manifestPath, JSON.stringify(manifest));
   const runtime = preparedRuntime(home);
-  const client = TestClient.withDependencies({
+  await using client = TestClient.withDependencies({
     prepareRuntime: async () => ({
       ...runtime,
       deepScanConfigPath: undefined,
       plugin: { ...runtime.plugin, pluginRoot: plugin, installedRoot: plugin },
     }),
-    resolvePluginPython: async () => "/managed/python",
     createCodex: codexFactory(async () => {
       throw new Error("standard scan started");
     }),
   });
-  try {
-    await expect(
-      client.run(repository, { outputDir: join(root, "scan") }),
-    ).rejects.toThrow("standard scan started");
-  } finally {
-    await client.close();
-  }
+  await expect(
+    client.run(repository, { outputDir: join(root, "scan") }),
+  ).rejects.toThrow("standard scan started");
 });
 
 test("fresh and resumed discovery use native provider headers without OpenAI account auth", async () => {
@@ -1058,7 +1045,6 @@ test("fresh and resumed discovery use native provider headers without OpenAI acc
         OPENAI_API_KEY: "synthetic-openai",
         CODEX_API_KEY: "synthetic-codex",
       },
-      resolvePluginPython: async () => "/managed/python",
       repositoryRevision: async () => "deadbeef",
       createCodex: async (options) => {
         expect(options.apiKey).toBeUndefined();
@@ -1149,6 +1135,8 @@ async function xaiDiscoveryProbe(
     // The child must take the bypass and key from this scan's worker snapshot.
     Object.assign(process.env, environment, {
       CODEX_CLI_PATH: resolveCodexCommand({}).command,
+      // A background marketplace fetch can outlive Codex and lock the fixture.
+      GIT_ALLOW_PROTOCOL: "file",
       NO_PROXY: "coordinator.invalid",
       no_proxy: "coordinator.invalid",
       HTTP_PROXY: "http://127.0.0.1:1",
@@ -1278,6 +1266,8 @@ test.each([
       OpenAI_Api_Key: "synthetic-openai-key",
       CODEX_SECURITY_EMBEDDINGS_API_KEY: "synthetic-embedding-key",
       Codex_Security_Embeddings_Api_Key: "mixed-case-key",
+      TENZAI_SERVICE_ACCOUNT_TOKEN: "synthetic-tenzai-token",
+      Tenzai_Service_Account_Token: "mixed-case-token",
       OPENROUTER_API_KEY: "synthetic-openrouter-key",
       XAI_API_KEY: "synthetic-xai-key",
       NO_PROXY: "example.invalid",
@@ -1307,7 +1297,6 @@ test.each([
               };
             return reply;
           },
-          resolvePluginPython: async () => "/managed/python",
           repositoryRevision: async () => "deadbeef",
           createCodex: async (options) => {
             const worker = await workerRuntimeSettings(options.env!);
@@ -1318,9 +1307,11 @@ test.each([
                 auth === "api-key" ? "synthetic-openai-key" : undefined,
               );
             }
-            expect(keys.map((key) => key.toUpperCase())).not.toContain(
+            const inherited = keys.map((key) => key.toUpperCase());
+            expect(inherited).not.toContain(
               "CODEX_SECURITY_EMBEDDINGS_API_KEY",
             );
+            expect(inherited).not.toContain("TENZAI_SERVICE_ACCOUNT_TOKEN");
             const profile = worker.nativeProfile
               ? await readProviderProfile(
                   options.env!["CODEX_HOME"]!,
@@ -1406,6 +1397,9 @@ test.each([
     expect(status, stderr.text()).toBe(2);
     expect(JSON.parse(stdout.text()).message).toContain(
       "worker snapshot ready",
+    );
+    expect(environment.TENZAI_SERVICE_ACCOUNT_TOKEN).toBe(
+      "synthetic-tenzai-token",
     );
     expect(environment.CODEX_SECURITY_EMBEDDINGS_API_KEY).toBe(
       "synthetic-embedding-key",

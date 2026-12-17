@@ -1,10 +1,11 @@
 import { hash, randomUUID } from "node:crypto";
 import { lstat, mkdir } from "node:fs/promises";
 import { join, sep } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { canonicalJson } from "./record.js";
-import { sqliteDatabaseOpener, type RuntimeDatabase } from "./runtime.js";
+import { openSqliteDatabase } from "./sqlite.js";
 import {
   scanActivitiesFromEvent,
   scanActivityFromSessionEvent,
@@ -124,7 +125,7 @@ export function observedEventKey(
 async function activityDatabase(
   codexHome: string,
   write: boolean,
-  operation: (db: RuntimeDatabase) => void,
+  operation: (db: DatabaseSync) => void,
 ): Promise<void> {
   try {
     const directory = join(codexHome, "activity-paths");
@@ -141,9 +142,7 @@ async function activityDatabase(
       if (!metadata && !suffix && !write) return;
       if (metadata && (!metadata.isFile() || metadata.nlink !== 1)) return;
     }
-    const db = sqliteDatabaseOpener(write ? "read-write" : "read-existing")(
-      path,
-    );
+    const db = openSqliteDatabase(path, { readOnly: !write });
     try {
       if (write) {
         // Other local scans can add independent observations to the same database.
@@ -168,14 +167,9 @@ async function activityDatabase(
   }
 }
 
-function rows(db: RuntimeDatabase, sql: string, ...parameters: string[]) {
+function rows(db: DatabaseSync, sql: string, ...parameters: string[]) {
   try {
-    const statement = db.prepare(sql);
-    try {
-      return statement.all(...parameters);
-    } finally {
-      statement.finalize?.();
-    }
+    return db.prepare(sql).all(...parameters);
   } catch {
     // A saved database may contain just one type of observation.
     return [];

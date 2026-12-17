@@ -1,4 +1,4 @@
-# Stage once using payload/stage.py; pass that directory as melange --source-dir.
+# Stage once using payload/stage.mts; pass that directory as melange --source-dir.
 # build.sh supplies the signed local repository prepared from builder.lock.json.
 package:
   name: codex-security
@@ -22,7 +22,6 @@ package:
       - glibc
       - libgcc
       - openssh-client
-      - python3
 
 environment:
   contents:

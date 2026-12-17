@@ -1,4 +1,4 @@
-import { fixturePython as python } from "./support/python.ts";
+import { workbenchPath } from "./support/commands.ts";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import {
@@ -18,7 +18,7 @@ import {
   applicationRoot as mcpAppRoot,
   buildTemporaryServer,
 } from "./build-server.ts";
-import { importModule } from "./import-module.ts";
+import { importDeepScanHost } from "./import-deep-scan-host.ts";
 import { readJson } from "./support/json.ts";
 import { withDatabase } from "./support/workbench-database.ts";
 import { readOnlyParentSandboxState } from "./sandbox-state.ts";
@@ -30,42 +30,25 @@ import type {
 } from "../src/deep-scan/types.ts";
 import type { ScanDraftInput } from "../src/artifact-scan-draft.ts";
 
-type HostModule = typeof import("../src/deep-scan/store.ts") &
-  typeof import("../src/deep-scan/coordinator.ts") &
-  typeof import("../src/artifact-context.ts") &
-  typeof import("../src/artifact-scan-draft.ts");
 type Client = Awaited<ReturnType<typeof startMcpClient>>;
 type ToolResult = Awaited<ReturnType<Client["request"]>>;
 type PublicationFixture = Awaited<ReturnType<typeof createFixture>>;
 
 const execFileAsync = promisify(execFile);
-const testsRoot = import.meta.dirname;
 const { pluginRoot, serverPath } = await buildTemporaryServer();
-const workbenchPath = path.join(pluginRoot, "scripts", "workbench_db.py");
 const owner = "publication-test-owner";
 const reviewState: ScanDraftInput["reviewState"] = {
   surfaces: [],
   explicitExclusions: [],
   deferred: [],
 };
-const host = (await importModule({
-  stdin: {
-    contents: [
-      'export { WorkbenchDeepScanStore } from "./src/deep-scan/store.ts";',
-      'export { DeepScanCoordinator } from "./src/deep-scan/coordinator.ts";',
-      'export { createScanArtifactContext } from "./src/artifact-context.ts";',
-      'export { recordCodexSecurityScanDraftViaWorkbench, recordCodexSecurityWorkerScanDraft } from "./src/artifact-scan-draft.ts";',
-    ].join("\n"),
-    resolveDir: mcpAppRoot,
-  },
-})) as HostModule;
 const {
   WorkbenchDeepScanStore,
   DeepScanCoordinator,
   createScanArtifactContext,
   recordCodexSecurityScanDraftViaWorkbench,
   recordCodexSecurityWorkerScanDraft,
-} = host;
+} = await importDeepScanHost();
 
 test("three Standard scans publish two distinct findings with their original evidence", async (t) => {
   const { run, store, completeScan, runWorkbench } = await createFixture(t, {
@@ -132,8 +115,8 @@ test("three Standard scans publish two distinct findings with their original evi
     },
   });
   coordinator.start();
-  const terminal = await coordinator.wait(undefined, 30_000);
-  assert.equal(terminal?.status, "succeeded");
+  const terminal = await coordinator.settled();
+  assert.equal(terminal.status, "succeeded", terminal.error);
   assert.equal(terminal.dispatchedCount, 3);
   assertSuccess(await completeScan());
   const { findings } = await readJson(run.scanDir, "findings.json");
@@ -227,8 +210,8 @@ test("recovery selects the exact numeric reducer despite misleading names, UUIDs
   ]);
   const persisted = await store.get(run.scanId, owner);
   assert.deepEqual(
-    persisted
-      .persistedWorkers!.filter((worker) => worker.kind === "dedup")
+    persisted.workers
+      .filter((worker) => worker.kind === "dedup")
       .map((worker) => worker.resultManifestPath),
     [reducers[1], reducers[2], reducers[3], reducers[0]],
   );
@@ -296,8 +279,8 @@ test("recovery selects the exact numeric reducer despite misleading names, UUIDs
   assert.deepEqual(await snapshot(run), sealed);
   assert.deepEqual(await sources(), bytes);
   const final = await store.get(run.scanId, owner);
-  assert.deepEqual(final.persistedWorkers, persisted.persistedWorkers);
-  assert.deepEqual(final.persistedDedupInputs, persisted.persistedDedupInputs);
+  assert.deepEqual(final.workers, persisted.workers);
+  assert.deepEqual(final.dedupInputs, persisted.dedupInputs);
   await assertClean(run);
 });
 
@@ -416,13 +399,13 @@ for (const claimed of [false, true]) {
       },
     });
     coordinator.start();
-    const terminal = await coordinator.wait(undefined, 30_000);
+    const terminal = await coordinator.settled();
     assert.equal(
-      terminal?.status,
+      terminal.status,
       "succeeded",
-      terminal?.error ?? "Coordinator did not succeed",
+      terminal.error ?? "Coordinator did not succeed",
     );
-    assert.equal(terminal?.terminalReason, "capped");
+    assert.equal(terminal.terminalReason, "capped");
 
     const report = path.join(run.scanDir, "report.html");
     await mkdir(report);
@@ -553,8 +536,13 @@ async function createFixture(t: TestContext, { cap = 1, streak = 1 } = {}) {
   let now = instant;
   const runWorkbench: RunArtifactWorkbench = async (args, input) => {
     const child = execFileAsync(
-      python,
-      [path.join(testsRoot, "clock_workbench.py"), workbenchPath, ...args],
+      process.execPath,
+      [
+        "--import",
+        new URL("./support/workbench-hooks.mjs", import.meta.url).href,
+        workbenchPath,
+        ...args,
+      ],
       {
         cwd: pluginRoot,
         env: { ...environment, TEST_WORKBENCH_NOW: now },

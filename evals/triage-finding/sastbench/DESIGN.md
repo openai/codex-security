@@ -44,6 +44,6 @@ The sample intentionally changes the class ratio to measure positive safety with
 
 ## Limitations
 
-SastBench's false-positive class is produced by its benchmark methodology and is not a fully human-adjudicated corpus. Results therefore measure agreement with SastBench labels, not absolute vulnerability truth.
+SastBench's false-positive class comes from its benchmark methodology rather than full human adjudication. Results measure agreement with SastBench labels, not absolute vulnerability truth.
 
 The evaluation measures classification of supplied findings. It does not measure whether an LLM or deterministic scanner discovers vulnerabilities that were never provided as input.

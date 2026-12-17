@@ -6,12 +6,12 @@ import { codexSecurityRequestContext } from "../src/request-metadata.js";
 import { VERSION } from "../src/version.js";
 import { resolveCodexCommand } from "../src/runtime.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "codex-security-request-metadata-",
 );
-afterEach(cleanup);
 
 test.each([
   [undefined, "openai"],
