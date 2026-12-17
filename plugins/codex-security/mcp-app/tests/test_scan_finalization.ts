@@ -563,6 +563,10 @@ test("packaged exports validate the seal, respect custom schemas and preserve ex
   assert.equal(json.stdout, sealed.get("findings.json"));
   const csv = await run("--export-format", "csv");
   assert.match(csv.stdout, /src\/app\.js/);
+  const html = await run("--export-format", "html");
+  assert.match(html.stdout, /Deferred review items: 1/);
+  assert.match(html.stderr, /Deferred review items: 1/);
+  assert.match(html.stdout, /omits details of deferred review/);
   const sarif = await run("--sarif-only");
   assert.equal(JSON.parse(sarif.stdout).runs[0].results.length, 2);
   const output = join(root, "external.sarif");
