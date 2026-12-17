@@ -29,6 +29,7 @@ import {
   normalizeScannerFindings,
   acceptedSarifSuppression,
   array,
+  directSarifArtifactPath,
   normalizeRecords,
   optionalArray,
   readScannerJson,
@@ -104,26 +105,6 @@ function jsonIdentity(value: unknown): string {
   );
 }
 
-function sarifArtifactUri(
-  artifact: Record<string, unknown>,
-  runContext: Record<string, unknown>,
-): string | null {
-  const base = artifact["uriBaseId"];
-  // Native Semgrep uses %SRCROOT% without defining a base. Keep other references raw.
-  if (
-    artifact["index"] !== undefined ||
-    (base !== undefined &&
-      (base !== "%SRCROOT%" ||
-        record(runContext["originalUriBaseIds"] ?? {}, "SARIF URI bases")[
-          base
-        ] !== undefined))
-  )
-    return null;
-  const uri = requiredText(artifact["uri"], "Semgrep artifact URI");
-  // Semgrep's native formatter copies filesystem paths without URI encoding.
-  return base === "%SRCROOT%" ? uri : decodeURIComponent(uri);
-}
-
 function primarySarifLocation(result: Record<string, unknown>) {
   const locations = array(result["locations"] ?? [], "Semgrep locations");
   if (locations.length !== 1)
@@ -146,7 +127,7 @@ function sarifIdentity(
   );
   if (supplied) return stableId("semgrep", [supplied]);
   const { physical, artifact } = primarySarifLocation(result);
-  const uri = sarifArtifactUri(artifact, runContext);
+  const uri = directSarifArtifactPath(artifact, runContext);
   if (uri === null)
     throw new Error(
       "Cannot derive a Semgrep CE identity from an indexed or unresolved base-relative artifact URI.",
@@ -284,7 +265,7 @@ export function normalizeSemgrepSarif(
         );
       const { ruleId, rule, sourceData } = resolveSarifResult(context, result);
       const { physical, artifact } = primarySarifLocation(result);
-      const rawPath = sarifArtifactUri(artifact, context.runContext);
+      const rawPath = directSarifArtifactPath(artifact, context.runContext);
       const region = record(physical["region"], "Semgrep region");
       const line = position(region["startLine"], "Start line");
       const column = position(region["startColumn"] ?? 1, "Start column");
