@@ -271,6 +271,7 @@ test(
     const { scan } = invoke("fail-scan", { message: "stopped" });
     assert.ok(scan.sealManifestDigest, JSON.stringify(scan.warnings));
     assert.equal(scan.findings.length, 2);
+    assert.equal(scan.progress.candidates.reportable, 2);
     assert.match(
       scan.warnings.join("\n"),
       /finding 2: duplicate logical finding/,
@@ -346,7 +347,7 @@ test(
       const data = JSON.stringify({
         scanId,
         complete: false,
-        findings: [row],
+        findings: [{ ...row, severity: { level: "informational" } }],
         threatModel: {
           summary,
           scope: { includePaths: ["fixture.py"] },
@@ -364,6 +365,7 @@ test(
     assert.ok(results.sealManifestDigest, JSON.stringify(results.warnings));
     assert.equal(results.findings.length, 1);
     assert.equal(results.findings[0].title, row.title);
+    assert.equal(results.progress.candidates.reportable, 0);
     const { scan } = JSON.parse(
       await readFile(join(scanDir, "scan-manifest.json"), "utf8"),
     );
