@@ -381,33 +381,34 @@ export function inlineToml(value: JsonValue): string {
 
 export function scanApprovalPolicy(
   config: Readonly<JsonObject>,
-  report?: "validate" | ((warning: string) => void),
+  onWarning?: (warning: string) => void,
 ): "never" | "on-request" {
   const policy = selectedSetting(config, "approval_policy") ?? "on-request";
   if (policy === "never" || policy === "on-request") return policy;
-  // Other operations reuse the runtime config but enforce their own policy.
-  if (!report) return "on-request";
-  const profile = config["profile"];
-  const context = profile == null ? "" : ` with profile ${inspect(profile)}`;
-  const setting = `approval_policy=${inspect(policy)}${context}`;
-  if (typeof report === "function")
-    report(`Ignoring ${setting}. Local scans will use on-request.`);
-  else if (policy !== "on-failure" && !granularPolicy.safeParse(policy).success)
-    throw new ConfigurationError(
-      `Invalid ${setting}. Use 'never' to deny permission requests or 'on-request' for automatic review.`,
-    );
+  onWarning?.(
+    `Ignoring ${approvalSetting(config, policy)}. Local scans will use on-request.`,
+  );
   return "on-request";
 }
 
-const granularPolicy = z.strictObject({
-  granular: z.strictObject({
-    sandbox_approval: z.boolean(),
-    rules: z.boolean(),
-    mcp_elicitations: z.boolean(),
-    request_permissions: z.boolean().optional(),
-    skill_approval: z.boolean().optional(),
+function approvalSetting(config: Readonly<JsonObject>, policy: JsonValue) {
+  const profile = config["profile"];
+  const context = profile == null ? "" : ` with profile ${inspect(profile)}`;
+  return `approval_policy=${inspect(policy)}${context}`;
+}
+
+const scanPolicy = z.union([
+  z.enum(["never", "on-request", "on-failure"]),
+  z.strictObject({
+    granular: z.strictObject({
+      sandbox_approval: z.boolean(),
+      rules: z.boolean(),
+      mcp_elicitations: z.boolean(),
+      request_permissions: z.boolean().optional(),
+      skill_approval: z.boolean().optional(),
+    }),
   }),
-});
+]);
 
 /** @internal */
 export function selectedScanProfile(
@@ -683,19 +684,22 @@ export async function loadCodexConfig(
   const overrides = structuredClone(config.codexOverrides ?? {});
   prepareOverrides(overrides);
   const nativeProfile = await readCodexFileProfile(overrides, profileHome);
-  // Normalize each source before merging. An inline profile takes precedence
-  // over root overrides, which in turn replace settings from the profile file.
-  const selected = selectedScanProfile(overrides);
-  const selectedCount =
-    selected && normalizeScanFlags(selected, ["approval_policy"]);
-  const rootCount = normalizeScanFlags(overrides, ["approval_policy"]);
-  const fileCount = normalizeScanFlags(nativeProfile, ["approval_policy"]);
-  if (
-    purpose === "scan" &&
-    ((selectedCount ?? 0) > 1 ||
-      (selected?.["approval_policy"] == null && (rootCount || fileCount) > 1))
-  )
-    throw new ConfigurationError("Duplicate approval_policy setting.");
+  if (purpose === "scan") {
+    // Resolve the whole policy before merging other settings, including tables.
+    const key = "approval_policy";
+    const selected = selectedScanProfile(overrides) ?? {};
+    const profile = normalizeScanFlags(selected, [key]);
+    const root = normalizeScanFlags(overrides, [key]);
+    const file = normalizeScanFlags(nativeProfile, [key]);
+    if (profile > 1 || (selected[key] == null && (root || file) > 1))
+      throw new ConfigurationError("Duplicate approval_policy setting.");
+    if (root) delete nativeProfile[key];
+    const policy = selected[key] ?? overrides[key] ?? nativeProfile[key];
+    if (policy != null && !scanPolicy.safeParse(policy).success)
+      throw new ConfigurationError(
+        `Invalid ${approvalSetting(overrides, policy)}. Use 'never' to deny permission requests or 'on-request' for automatic review.`,
+      );
+  }
   const defaults: JsonObject = structuredClone(DEFAULT_CODEX_CONFIG);
   // Native login keeps the credential home's existing store unless one was requested.
   if (purpose === "login") delete defaults["cli_auth_credentials_store"];
@@ -705,7 +709,6 @@ export async function loadCodexConfig(
       await readCodexAuthConfig(profileHome, purpose === "login"),
     );
   const effectiveOverrides = deepMerge(nativeProfile, overrides);
-  if (purpose === "scan") scanApprovalPolicy(effectiveOverrides, "validate");
   validateNativeMultiAgentV2Overrides(effectiveOverrides);
   if (isBedrockProvider(scanModelProvider(effectiveOverrides))) {
     // Bedrock models can reject reasoning.summary before the scan starts.
@@ -890,16 +893,26 @@ function validateNativeMultiAgentV2Overrides(overrides: JsonObject): void {
   }
 }
 
-// Resolve provider tables within one configuration source.
-export function providerOverrideLayer(source: JsonObject = {}): JsonObject {
+// Resolve providers within a source and discard policies replaced by the CLI.
+export function nativeOverrideLayer(
+  source: JsonObject = {},
+  higher: JsonObject = {},
+): JsonObject {
   validateOverrideKeys(source);
   const layer = structuredClone(source);
-  normalizeProviderTables(layer);
+  function normalize(table: JsonObject, override?: JsonValue) {
+    normalizeProviderTables(table);
+    if (isObject(override) && "approval_policy" in override)
+      normalizeScanFlags(table, ["approval_policy"], {});
+  }
+  normalize(layer, higher);
   // Higher layers can replace a scalar profile. Validate the merged profiles later.
   const profiles = layer["profiles"];
   if (isObject(profiles)) {
-    for (const profile of Object.values(profiles))
-      if (isObject(profile)) normalizeProviderTables(profile);
+    const overrides = higher["profiles"];
+    for (const [name, profile] of Object.entries(profiles))
+      if (isObject(profile))
+        normalize(profile, isObject(overrides) ? overrides[name] : undefined);
   }
   return layer;
 }

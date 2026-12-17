@@ -18,67 +18,53 @@ async function policy(codexOverrides: JsonObject, home?: string) {
   return scanApprovalPolicy(config);
 }
 
-test("only a selected profile with a policy overrides the root", async () => {
-  const profiles = { unused: { approval_policy: "typo" } };
-  expect(await policy({ profiles })).toBe("on-request");
-  for (const review of [{}, { approval_policy: null }] as JsonObject[]) {
-    const config = {
-      approval_policy: "never",
-      profile: "review",
-      profiles: { ...profiles, review },
-    };
-    expect(await policy(config)).toBe("never");
-  }
-});
-
-test("duplicates only matter in the effective scan policy", async () => {
+test("only the effective policy must be unambiguous", async () => {
   const duplicate = {
     approval_policy: "never",
     " approval_policy": "on-request",
   };
-  const config = {
-    ...duplicate,
-    profile: "review",
-    profiles: { unused: duplicate, review: { approval_policy: "never" } },
-  };
-  expect(await policy(config)).toBe("never");
-  await expect(
-    policy({ profile: "review", profiles: { review: duplicate } }),
-  ).rejects.toThrow(/Duplicate approval_policy/);
-  await expect(
-    policy({ ...config, profiles: { review: { approval_policy: null } } }),
-  ).rejects.toThrow(/Duplicate approval_policy/);
+  const profiles = { unused: duplicate, review: { approval_policy: "never" } };
+  const config = { ...duplicate, profiles };
+  expect(await policy({ profiles })).toBe("on-request");
+  expect(await policy({ ...config, profile: "review" })).toBe("never");
+  await expect(policy({ profile: "unused", profiles })).rejects.toThrow(
+    /Duplicate approval_policy/,
+  );
+  for (const review of [{}, { approval_policy: null }] as JsonObject[]) {
+    const active = { profile: "review", profiles: { review } };
+    expect(await policy({ ...active, approval_policy: "never" })).toBe("never");
+    await expect(policy({ ...active, ...duplicate })).rejects.toThrow(
+      /Duplicate approval_policy/,
+    );
+  }
 });
+
+const granular = {
+  sandbox_approval: false,
+  rules: true,
+  mcp_elicitations: false,
+};
 
 test("file profile policies yield to explicit root overrides", async () => {
   const home = await temporaryDirectory();
   const path = join(home, "review.config.toml");
-  const profile = "review";
+  const read = (overrides: JsonObject = {}) =>
+    policy({ profile: "review", ...overrides }, home);
   await writeFile(path, '" approval_policy " = "never"');
-  expect(await policy({ profile }, home)).toBe("never");
+  expect(await read()).toBe("never");
+  await writeFile(path, "[approval_policy.granular]\nunknown=true");
+  expect(await read({ approval_policy: { granular } })).toBe("on-request");
   await writeFile(path, 'approval_policy = "nevre"');
-  await expect(policy({ profile }, home)).rejects.toThrow(
-    /Invalid approval_policy/,
-  );
+  await expect(read()).rejects.toThrow(/Invalid approval_policy/);
   await writeFile(
     path,
     '" approval_policy " = "never"\napproval_policy = "on-request"',
   );
-  await expect(policy({ profile }, home)).rejects.toThrow(
-    /Duplicate approval_policy/,
-  );
-  expect(await policy({ profile, approval_policy: "never" }, home)).toBe(
-    "never",
-  );
+  await expect(read()).rejects.toThrow(/Duplicate approval_policy/);
+  expect(await read({ approval_policy: "never" })).toBe("never");
 });
 
 test("a granular policy needs the three required flags and only known booleans", async () => {
-  const granular = {
-    sandbox_approval: false,
-    rules: true,
-    mcp_elicitations: false,
-  };
-  expect(await policy({ approval_policy: { granular } })).toBe("on-request");
   const invalid: JsonObject[] = [
     { bad: true },
     { granular: {} },

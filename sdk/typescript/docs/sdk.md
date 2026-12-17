@@ -1075,9 +1075,10 @@ roots. Execution approvals are reviewed automatically and may grant extra
 permissions for an operation. Set `codexOverrides.approval_policy: "never"`
 (or CLI `--codex "approval_policy='never'"`) to deny permission requests.
 A selected inline profile's `approval_policy` overrides the root setting.
-Explicit root settings override a Codex profile file. Local scans default to
-`on-request`. Preflight and launch check only the effective policy. Duplicate
-keys, the retired `untrusted` value, and unknown `granular` keys are errors.
+Root overrides replace the whole file profile policy, including granular flags.
+Local scans default to `on-request`. Preflight and launch check only the
+effective policy. Duplicate keys, the retired `untrusted` value, and unknown
+`granular` keys are errors.
 For `on-failure` or a valid granular table, scans use `on-request` and warn
 via `onWarning` or CLI stderr, even in a dry run.
 Host and network restrictions still apply.

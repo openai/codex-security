@@ -421,25 +421,21 @@ test("disabling the only lead source clears its project defaults", async () => {
 });
 
 test.each([
-  [{ " approval_policy ": "nevre" }, "Invalid approval_policy"],
-  [
-    { approval_policy: "never", " approval_policy": "on-request" },
-    "Duplicate approval_policy",
-  ],
-  [
-    { " approval_policy": "on-request", approval_policy: "never" },
-    "Duplicate approval_policy",
-  ],
+  [{ " approval_policy ": "nevre" }, "Invalid"],
+  [{ approval_policy: "never", " approval_policy": "on-request" }, "Duplicate"],
+  [{ " approval_policy": "on-request", approval_policy: "never" }, "Duplicate"],
 ] as const)(
-  "info and dry-run reject ambiguous or invalid settings %p",
-  async (codex, error) => {
+  "a CLI policy can replace invalid project settings %p",
+  async (codex, reason) => {
     const input = await fixture({ codex });
+    const error = reason + " approval_policy";
     const stderr = captureCli(main, "stderr");
     expect(
       await stderr.run(["info", "-c", input.config], input.dependencies()),
     ).toBe(2);
     expect(stderr.text()).toContain(error);
     await dryRun(input, [], undefined, error);
+    await dryRun(input, ["--codex", "approval_policy='never'"]);
   },
 );
 
