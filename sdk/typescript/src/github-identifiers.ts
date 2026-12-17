@@ -1,6 +1,5 @@
-export const CANONICAL_GHSA_ID = /^GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}$/u;
-// File imports and CLI arguments also accept the original mixed-case spelling.
-export const GHSA_ID = new RegExp(CANONICAL_GHSA_ID, "i");
+// Keep /i without /u so ASCII ranges exclude Unicode aliases such as K and ſ.
+export const GHSA_ID = /^GHSA(?:-[a-z0-9]{4}){3}$/i;
 
 export function githubRepositoryParts(
   value: string,
