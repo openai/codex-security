@@ -387,6 +387,23 @@ test(
   },
 );
 
+test("an anonymous surface cannot overwrite an explicit ID in another checkpoint", async () => {
+  const { deadlineHistory } = await importSource(
+    "src/workbench/deep-worker-history.ts",
+  );
+  const { id, ...surface } = apiSurface("needs_follow_up", []);
+  const draft = (row: object) => ({
+    path: "checkpoint",
+    value: { scanId, reviewState: { surfaces: [row] } },
+  });
+  const first = draft(surface);
+  const generated = deadlineHistory([first], [])[0].updates[0].id;
+  const named = draft({ ...surface, id: generated, label: "Named" });
+  const [a, b] = deadlineHistory([first, named], []);
+  assert.equal(a.updates[0].id, generated + "-2");
+  assert.equal(b.updates[0].id, generated);
+});
+
 test("a generated or later surface cannot claim a missing task link", async () => {
   const { deadlineHistory, readWorkerDraft } = await importSource(
     "src/workbench/deep-worker-history.ts",

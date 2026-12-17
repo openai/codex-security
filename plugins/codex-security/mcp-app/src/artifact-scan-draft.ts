@@ -4090,24 +4090,20 @@ export function assignSurfaceIds<T extends JsonObject>(
   surfaces: T[],
   historyIds?: ReadonlySet<unknown>,
 ) {
-  const reservedSurfaceIds = new Set(surfaces.flatMap(coverageIds));
+  const declared = new Set(surfaces.flatMap(coverageIds));
+  const reserved = (id: string) => declared.has(id) || historyIds?.has(id);
   const surfaceIds = new Set<string>();
   return surfaces.map((surface) => {
-    const explicitId = typeof surface.id === "string";
-    const baseId = explicitId
-      ? (surface.id as string)
-      : `surface-${sha256Text(JSON.stringify(surface)).slice(0, 16)}`;
+    const explicitId = typeof surface.id === "string" ? surface.id : undefined;
+    const baseId =
+      explicitId ??
+      `surface-${sha256Text(JSON.stringify(surface)).slice(0, 16)}`;
     let id = baseId;
-    if (surfaceIds.has(id) || (!explicitId && reservedSurfaceIds.has(id))) {
-      let suffix = 2;
-      do {
-        id = `${baseId}-${suffix}`;
-        suffix += 1;
-      } while (
-        surfaceIds.has(id) ||
-        reservedSurfaceIds.has(id) ||
-        historyIds?.has(id)
-      );
+    let suffix = 2;
+    // Only an authored ID can claim a name reserved anywhere in the history.
+    while (surfaceIds.has(id) || (id !== explicitId && reserved(id))) {
+      id = `${baseId}-${suffix}`;
+      suffix += 1;
     }
     surfaceIds.add(id);
     return { ...surface, id };
