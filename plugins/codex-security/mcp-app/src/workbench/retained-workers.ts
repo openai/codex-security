@@ -78,7 +78,7 @@ export function unchangedSelection(
     // Older batches on disk are not new work to recover.
     if (scan.mode === "deep" && heads["."] && scan.finalized_review_json) {
       const review = JSON.parse(String(scan.finalized_review_json));
-      const head = frozen("").head;
+      const head = frozen.draftFor("").head;
       if (
         head &&
         review.checkpoint === head.checkpoint &&
