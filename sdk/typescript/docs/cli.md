@@ -1,9 +1,10 @@
 # CLI and workflows
 
 The global installation includes `codex-security` and its short alias `cs`.
-Both accept the same arguments and options. The examples below use
-`codex-security`; you can also use `cs` or, without a global installation,
-`npx @openai/codex-security`. See the [installation guide](../README.md#install).
+Both accept the same arguments and options. If `cs` runs another program, use
+`codex-security`. To skip the global install or if npm reports an `EEXIST`
+conflict, use `npx @openai/codex-security` in place of either command for
+login and scanning. See the [installation guide](../README.md#install).
 
 ```bash
 codex-security --help
@@ -23,10 +24,14 @@ including file names that begin with a dash.
 
 ## Find a workflow
 
-- [Sign in or configure a provider](#authentication).
+- [Sign in or configure a provider](#authentication) or
+  [check how scans select Daybreak](#select-a-cyber-access-program).
 - [Scan a repository or selected paths](#scan-options-and-output),
+  [set an investigation time budget](#set-investigation-time),
   [configure a Deep Scan](#configure-deep-scans), or
   [save project settings](#project-files).
+- [Scan for vulnerable dependencies](dependency-scans.md).
+- [Export dependency alerts](#export-dependency-alerts) as SARIF.
 - [Review one system across repositories](#review-one-system-across-repositories)
   or [run independent bulk scans](#bulk-scans).
 - [Choose an import command](#import-vendor-findings-locally) to save a scan,
@@ -34,12 +39,14 @@ including file names that begin with a dash.
 - [Inspect saved scans and rerun them](#scan-history-and-reruns),
   [classify severity](#classify-finding-severity), or
   [suggest owners](#suggest-finding-owners).
-- [Validate and patch findings](#validate-and-patch-findings) or
+- [Validate findings, CVEs and packages](validation.md),
+  [patch a finding](#patch-existing-findings) or
   [verify an existing fix](#verify-fixes).
 - [Publish to Cloud](#publish-findings-to-cloud) or
   [Linear](#publish-completed-scans-to-linear), or [export results](#exports-and-ci).
-- [Investigate a dependency vulnerability](dependency-exploitability.md).
-- [Draft a security policy](#generate-a-security-policy).
+- [Scan with leads](lead-scans.md) (advanced).
+- [Draft a security policy](#generate-a-security-policy) or
+  [export a saved threat model](#export-a-threat-model).
 - [Use a hosted executor](#hosted-standard-scan) or
   [run bulk scans in containers](#containerized-bulk-scans).
 
@@ -297,7 +304,8 @@ a private catalog URL, the scan warns and requests Standard. This can override
 an API default of Blue. Supply a local `model_catalog_json` or choose a program
 explicitly to avoid that fallback.
 
-For `scan` and `scan-components`, pass `--cyber-access-program` with `standard`,
+For `scan`, `scan-components` and local `validate` investigations,
+pass `--cyber-access-program` with `standard`,
 `daybreak_blue`, or `daybreak_red`. An explicit CLI or SDK choice overrides
 `scan.cyber_access_program` in the project file. For `bulk-scan`, set
 `scan.cyber_access_program` in the project file. The bulk command does
@@ -344,9 +352,8 @@ args = ["read", "op://Private/OrcaRouter/credential"]
 
 This profile was tested up to the outgoing Responses request using a local service.
 
-Use a service authorized to receive your code that supports streaming and namespaced tools.
-Adapt the [API Route profile](#runtime-configuration-and-worker-limits). Set `model` and `base_url`.
-Match `model_provider` to the table ID so the scan uses the key you export for `env_key`.
+For a custom endpoint, use the [Responses API profile](#runtime-configuration-and-worker-limits).
+Only send code to a service authorized to receive it.
 
 For the built-in presets, set the provider key and choose a supported model.
 
@@ -685,16 +692,12 @@ try {
 `preflightPolicy()` checks local inputs. `previewPolicy()` previews the supplied
 in-memory draft and escapes terminal controls; editing its saved file does not
 change that object. `securityPolicyDiff()` returns a raw diff for files and other
-non-terminal uses. Both preview methods compute the diff in Node without
-discovering or launching Python; `pythonPath` and `PYTHON` do not affect previews.
+non-terminal uses. Both preview methods compute the diff in Node.
 
-The optional second argument to `securityPolicyDiff(draft, python, signal)` is
-deprecated. Interpreter paths, including paths returned by a resolver callback,
-no longer select an executable or get validated. For compatibility, an explicitly
-supplied resolver is still awaited when the draft changes, and any error it throws
-propagates. Omit that argument for new code, or pass `undefined` when supplying a
-cancellation signal. Source freshness is checked before and after computing the
-diff.
+Use `securityPolicyDiff(draft)` or `securityPolicyDiff(draft, undefined, signal)`
+for a cancellable preview. The SDK checks the source before and after computing
+the diff. Changed drafts await a legacy resolver if supplied and propagate its
+errors. Node ignores interpreter paths.
 
 `generatePolicy()` accepts `auth`, `path`, `knowledgeBasePaths`, `outputDir`,
 `maxCostUsd`, `signal`, and progress/cost callbacks. `answerQuestions` receives
@@ -822,6 +825,8 @@ suffix, such as `results.previous-ab12cd34` for an output directory named
 the archive uses a short sibling name starting with `.previous-` and a hash of the
 original filename. Both the configured output directory and `--output-dir` support this option. Use `--dry-run` to preview the move. The summary shows the saved directory. Use `scans` to list saved runs and `findings` to list their findings.
 
+After `--archive-existing`, you can export the previous scan by its original ID.
+
 Scans also attempt to write SARIF to `<scan-dir>/exports/results.sarif`. If that
 optional export fails, the scan can still complete. Use the
 [export command](#export-findings) to write or retry SARIF from the saved results.
@@ -925,6 +930,9 @@ including sealed results recovered after an interruption.
 See [Exports and CI](#exports-and-ci) for exit codes and CI examples.
 
 ### Follow-up finding validation
+
+To investigate a file of findings together or check a dependency at the current
+commit, use [`cs validate`](validation.md).
 
 Scans already assess local source. With no [`scan.validation` section](#host-side-validation-providers),
 `scan --validate` sends each reported finding to the configured model provider
@@ -1092,8 +1100,13 @@ codex-security scan . -c codex-security.yaml --dry-run --json
 Select a YAML or JSON file with `-c`, or set `CODEX_SECURITY_PROJECT_CONFIG`.
 Keep `-c` on both `info` and the scan preview to inspect the same target and
 limits. Explicit `-c` wins. Without either, no file is discovered. `scan`, `bulk-scan`,
-`scan-components`, and `info` accept project files. SDK calls and saved reruns
-do not load them automatically.
+`scan-components`, `validate`, and `info` accept project files. SDK calls and
+saved reruns do not load them automatically.
+
+Use [`validation`](validation.md#set-the-scope-and-evidence-sources) to configure
+investigations of findings, CVEs and packages. Use
+[`scan.validation`](#host-side-validation-providers) to configure providers for
+saved findings.
 
 JSON project files and component plans (`--components-file`) accept UTF-8 with
 or without a leading byte-order mark.
@@ -1359,6 +1372,152 @@ do not reset it. [Resumed Standard scans](#resuming-an-interrupted-scan) keep th
 component scans, the project setting applies separately to each scan attempt,
 not to planning, result matching, or the total campaign.
 
+### Scan for vulnerable dependencies
+
+Add `--include-dependencies` to a local Standard scan to
+[check installed and locked dependencies](dependency-scans.md). Use `--dependency-workers`
+to set the [reviewer limit](#size-the-leads-team). A dry run leaves
+dependency checks pending.
+
+```sh
+cs scan . --include-dependencies
+```
+
+#### Match dependency advisories
+
+To inspect version matches before spending model time,
+[export them as SARIF](#export-dependency-alerts) with `cs dependency alerts`.
+
+`--include-dependencies` checks each distinct package version once. It reads
+installed and vendored packages and exact versions from the files below.
+It searches hidden and Git-ignored directories, skips excluded paths and
+ignores directory symlinks.
+
+| Ecosystem | Installed or vendored metadata                                                                                                                              | Additional versions                                                         |
+| --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
+| npm       | `package.json` in `node_modules` or `vendor`, including scoped and nested packages                                                                          | `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`                |
+| PyPI      | `METADATA` in `*.dist-info` or `*.egg-info`, or `PKG-INFO` in `*.egg-info`                                                                                  | PyPI releases in `uv.lock`                                                  |
+| Go        | Vendored packages in `vendor/modules.txt`                                                                                                                   | `go.mod` requirements, accounting for exclusions and versioned replacements |
+| crates.io | `Cargo.toml` in vendored crates or a local `registry/src` tree                                                                                              | crates.io releases in `Cargo.lock`                                          |
+| Maven     | Under `vendor` or `.m2/repository`, a `pom.xml` or a versioned `.pom` beside its matching JAR. Also `META-INF/maven/**/pom.properties` on disk or in a JAR. | None                                                                        |
+
+A lockfile can include versions for other platforms or development tools.
+A Go build can select a higher version than a `go.mod` requirement. The
+reviewer checks how the application uses the affected code before reporting a finding.
+
+Codex downloads ecosystem archives from `osv-vulnerabilities.storage.googleapis.com`
+and matches versions locally. It sends no package names or versions to OSV
+and never installs or downloads packages. It checks active advisories at
+every severity, including unrated entries, and skips malware records
+(`MAL-*`). If an archive is unavailable, setup stops. To use a saved report
+instead, disable automatic matching with `--include-dependencies=false`
+and [pass the report as leads](lead-scans.md#use-a-sarif-report).
+
+#### Prepare local source
+
+If dependencies are installed outside the checkout, pass one
+`--dependency-source <dir>` per directory. A project that uses Python and
+JavaScript can point to both installations.
+
+```sh
+cs scan . --include-dependencies --dependency-source ../.venv --dependency-source ../web/node_modules
+```
+
+You can also point to a Cargo registry source directory or a Go module cache.
+The reviewer can read these directories to check exact versions pinned
+in the checkout’s lockfiles. Other packages in those directories cannot
+generate leads. Choose directories outside the checkout that do not contain
+it. Relative paths start at the current working directory. Project files
+cannot grant this access.
+
+In citations, `__dependency_sources__/1/` refers to the first directory,
+`__dependency_sources__/2/` to the second, and so on.
+
+Before Standard discovery, the CLI reports installed versions, additional
+versions from lockfiles, advisory matches and matches with verified source.
+These counts go to stderr even with `--json` and appear in the saved report.
+Finding package metadata in an external directory does not prove that the
+implementation is available.
+
+By default, `--on-lead-resolution-failure=warn` skips malformed lockfiles
+and groups matches without readable source in one warning. Use
+`--on-lead-resolution-failure=fail` to stop before Standard starts in either
+case. Both policies allow a scan with no identified versions or inconclusive
+version comparisons.
+
+#### How Codex prioritizes dependencies
+
+The reviewer uses Standard's first saved threat model to prioritize packages
+on security-critical paths. If Standard finishes without a readable model,
+the reviewer proceeds with a warning.
+
+For CVEs, the scanner downloads the previous UTC day's
+[FIRST EPSS scores](https://github.com/empiricalsec/epss_scores) from
+`raw.githubusercontent.com` and matches them locally.
+[EPSS](https://www.first.org/epss/data) estimates the chance of exploitation
+in the wild over 30 days. It breaks ties between similarly exposed paths.
+Missing or low scores never exclude a lead.
+
+### Lead review options (advanced)
+
+See [Scan with leads](lead-scans.md) for the SARIF workflow and an example
+of [custom scan instructions](lead-scans.md#add-scan-instructions).
+
+#### SARIF inputs
+
+`--leads FILE` accepts a self-contained SARIF 2.1.0 report from a
+[previous scan](#export-findings) or another scanner. A SARIF-only scan skips
+Standard discovery, threat modeling and OSV and EPSS downloads. It stops
+before model work if no active results remain. Codex accepts active `fail` (default) and `review`
+results at any severity. It ignores absent results and accepted suppressions.
+Unreadable reports, malformed JSON and unsupported versions stop setup.
+
+If a project sets
+[`scan.inputs`](https://github.com/openai/codex-security/blob/main/docs/project-configuration.md#settings),
+`--leads` replaces only the SARIF list. Use `--include-dependencies` or
+`--include-dependencies=false` to toggle dependency review independently.
+A dry run previews SARIF paths, hashes and active result counts offline.
+
+#### Size the Leads team
+
+Use `--dependency-workers` when dependency review is enabled. Use
+`--lead-workers` only when passing `--leads`. Both flags set the same
+limit across all inputs, so choose one. The default of `1` lets the
+coordinator review leads alone. A limit of `2` allows one more reviewer.
+Use a positive integer. A lower session limit still applies. Start a new
+scan if a previous run used a percentage.
+
+When dependency review is enabled, Standard keeps its own team. The lead
+reviewer uses the selected scope and exclusions without plugins, apps, web
+search or workbench access. All phases share `--max-cost`. The
+[investigation allowance](#set-investigation-time) starts after setup.
+
+#### Trace findings to their source
+
+The [combined report](lead-scans.md#read-the-combined-report) shows whether
+review completed, was skipped for lack of usable leads or ended without
+a submission. A completed review can return zero findings. A lead without
+a finding remains inconclusive. To inspect a saved scan, run
+
+```sh
+jq '.scan.extensions.leadReview' scan-manifest.json
+jq '.findings[] | select(.provenance.lead or .provenance.corroboratingLeads)' findings.json
+```
+
+A SARIF citation includes the file's `sha256`, zero-based `run` and `result`
+indexes and `ruleId` if present. Dependency citations identify the package,
+advisory, versions and implementation files.
+
+If a lead and a Standard finding share a file, a [read-only matcher](#matching-saved-scans)
+checks whether the same fix addresses both. If matching fails, Codex warns
+and keeps them separate. A match retains the higher application severity
+until [validation](#custom-validation) revises it. The advisory's rating
+alone cannot fail CI.
+
+If an interruption leaves the saved checkpoint and draft out of sync,
+Codex warns and skips the merge to preserve Standard's work. Custom
+validation stops before it can run against a stale draft.
+
 ### Configure deep scans
 
 ```bash
@@ -1456,7 +1615,7 @@ Repeat `--codex KEY=VALUE` for supported native settings. For example,
 Command Prompt, and PowerShell. Repeated or conflicting keys are rejected,
 including a `--model` or `--effort` flag plus its native equivalent.
 
-To select a Codex file profile, put its settings in
+To select a Codex file profile, save its settings as UTF-8 in
 `$CODEX_HOME/review.config.toml` (or `~/.codex/review.config.toml` when
 `CODEX_HOME` is unset), then run:
 
@@ -1474,28 +1633,32 @@ Relative file paths, including `model_instructions_file`, resolve from the
 profile directory. Saved launches retain the profile name and reload its settings.
 Include custom provider definitions for the isolated Codex home. Inline `profiles` tables still work.
 
-For API Route, set `API_ROUTE_API_KEY` in the scan environment and put the
-following settings in `review.config.toml`. Replace `<model-id>` with a model
-available to your key. Its route must support streaming Responses and
-namespaced tools, plus web search if enabled. See the
-[API Route specification](https://www.api-route.com/openapi.json).
+Replace the URL and model in this `review.config.toml` example and export
+`GATEWAY_API_KEY`. The endpoint must support streaming Responses and namespaced
+tools. If you rename `gateway`, change it in both `model_provider` and the table header.
 
 ```toml
 model = "<model-id>"
-model_provider = "api-route"
+model_provider = "gateway"
+# Uncomment if the endpoint does not support hosted web search.
+# web_search = "disabled"
 
-[model_providers.api-route]
-name = "API Route"
-base_url = "https://global.api-route.com/v1"
+[model_providers.gateway]
+name = "Gateway"
+base_url = "https://gateway.invalid/v1"
 wire_api = "responses"
-env_key = "API_ROUTE_API_KEY"
+env_key = "GATEWAY_API_KEY"
 ```
 
-Verification covered a request to a local Responses endpoint. Scan completion
-through the hosted gateway remains unverified.
+Add `--auth api-key` to the preview above to require a nonblank key.
+A dry run can pass with the placeholder URL because it never contacts the endpoint.
 
-Choose plugins with `--plugin-path`; native plugin and marketplace overrides are
-rejected. New and resumed Deep Scans require the current plugin's direct engine,
+Choose plugins with `--plugin-path`. Native plugin and marketplace overrides are
+rejected. Scans, imports and recovery require the selected plugin's Node.js
+[`workbench-cli` protocol](sdk.md#custom-plugins). The deprecated `--python`
+option cannot enable older plugins. When resuming a workflow or bulk scan
+originally created with `--python`, pass the same value to verify its saved
+configuration. New and resumed Deep Scans require the current plugin's direct engine,
 worker provider snapshot, and isolated worker configuration capabilities. Update
 older custom plugins or omit `--plugin-path` to use the bundled plugin. The SDK
 no longer adapts direct `node ./mcp/server.mjs` entrypoints; use the current shell
@@ -1587,7 +1750,6 @@ For filesystem and approval behavior, see the
 | `CODEX_HOME`                                                                | Ambient Codex home; default `~/.codex`.                                                                              |
 | `CODEX_CLI_PATH`                                                            | Codex executable for login, setup, scans, and workers.                                                               |
 | `CODEX_MCP_NODE_PATH`                                                       | Node executable for the MCP plugin launcher. See [helper Node runtime](#helper-node-runtime).                        |
-| `PYTHON`                                                                    | Python interpreter unless an explicit option overrides it.                                                           |
 | `CODEX_SECURITY_LOG_LEVEL`                                                  | CLI diagnostics; `debug` enables verbose output.                                                                     |
 | `LOG_LEVEL`                                                                 | Fallback if `CODEX_SECURITY_LOG_LEVEL` is unset or blank.                                                            |
 | `CODEX_SECURITY_LINEAR_TEAM`, `CODEX_SECURITY_LINEAR_PROJECT`               | Default publication destination.                                                                                     |
@@ -1607,11 +1769,10 @@ Custom Codex executables need thread source attribution for `exec` and
 `app-server` (Codex 0.149.1+). On Windows, use a native `.exe` or `.com`;
 command shims such as `codex.cmd` fall back to the bundled executable.
 
-Python lookup: `--python` on commands that expose interpreter selection or SDK
-`pythonPath`, then
-`PYTHON`, the managed runtime, and `python3` or `python` on `PATH` (`py` also
-works on Windows). `CODEX_SECURITY_STATE_DIR` overrides `CODEX_HOME` for storage.
-On POSIX, `CODEX_CLI_PATH` and `PYTHON` preserve trailing whitespace in an
+The bundled plugin uses Node.js. Existing invocations can still supply
+`--python` or SDK `pythonPath`. These options no longer select a runtime.
+`CODEX_SECURITY_STATE_DIR` overrides `CODEX_HOME` for storage.
+On POSIX, `CODEX_CLI_PATH` preserves trailing whitespace in an
 explicit path that selects an executable. Use an absolute path or a `./`
 prefix for filenames beginning or ending in whitespace. Bare command names
 are trimmed before lookup.
@@ -1760,9 +1921,7 @@ work is needed, the scan is preserved and you can run `scans match --all`.
 The SDK normally needs complete token usage for the scan, worker, and
 custom validation sessions to verify a cost limit. Missing or unreadable
 usage fails verification, with one exception for Deep Scan.
-The workbench reads compressed `.jsonl.zst` sessions with `compression.zstd`
-(Python 3.14+) or `backports.zstd` when available. Otherwise it uses the
-Node.js decoder bundled with the plugin.
+The workbench uses its bundled Node.js decoder for compressed `.jsonl.zst` sessions.
 Without a limit, usage reporting remains best effort.
 
 If the limit stops Deep Scan before discovery finishes, the workbench can
@@ -1792,6 +1951,23 @@ SDK callers can use `onBudgetApproaching({ maxCostUsd, cost, signal })`, returni
 a larger total or `undefined`. It runs once per limit without blocking the scan.
 Late responses after cancellation/completion are ignored; invalid increases or
 save failures keep the existing limit. `onCost(cost, maxCostUsd)` reports changes.
+
+## Export dependency alerts
+
+Use `cs dependency alerts [repository]` to compare installed package metadata
+and lockfiles with OSV advisories. The repository defaults to the current
+directory. The command downloads advisory archives by ecosystem and compares
+versions locally, without sending package names or versions to OSV or running
+a model.
+
+```bash
+cs dependency --help
+cs dependency alerts ./project > alerts.sarif
+```
+
+The command writes SARIF 2.1.0 to standard output and warnings to standard
+error. Each result points to the files that establish the affected version.
+Review the match to determine whether the vulnerable code is reachable.
 
 ## Review one system across repositories
 
@@ -1910,7 +2086,7 @@ be checked. Use an absolute interpreter path for campaign scripts, including
 contains an ineligible executable, its other tools remain available through a
 temporary PATH. Scripts using the system `/bin/sh` or `/usr/bin/env` run from
 their installed location when the packaged dispatcher can start. Keep other
-prefix-sensitive tools, including Python virtual environments, in directories
+prefix-sensitive tools in directories
 where every entry can be used. On Windows, the campaign omits a tool directory
 from the child PATH if its Git, ripgrep, or Node executable link passes through a
 selected source.
@@ -1947,7 +2123,7 @@ alongside any other run warnings. The result still counts as completed.
 Missing or invalid plugin schemas stop resume without starting another scan.
 
 Changes to project configuration, extracted knowledge-base text, staged document
-filenames, direct Codex overrides, or explicit `--plugin-path`/`--python` selections
+filenames, direct Codex overrides, or explicit `--plugin-path` selections
 require a new output directory. Version 1 manifests also require a new directory
 because their original knowledge inputs and direct overrides cannot be verified.
 Worker and retry counts can change when resuming.
@@ -1984,7 +2160,7 @@ attempt. A failed attempt still counts as `failed` if its retry cannot start.
 Recovery reports never-started rows as `unstarted` within `skipped`. Run again
 without `--recover` to include them.
 
-Recovery uses the campaign’s `--python` and `--plugin-path` selections when
+Recovery uses the campaign’s `--plugin-path` selection when
 looking up saved scans and retrieving Deep Scan sessions. The selected plugin
 also validates sealed scans whose receipts have yet to be recorded.
 
@@ -1992,7 +2168,10 @@ Recovery requires a matching campaign manifest. It skips completed results
 (including saved results with legacy coverage notes) and repositories never started. For each latest
 failed or interrupted attempt:
 
-- A sealed scan is recorded in `results.jsonl` without scanning again.
+- A sealed scan is recorded in `results.jsonl` without scanning again. If
+  the workbench reports completion but the scan lacks a regular `report.md`
+  file, recovery reports a failure for that attempt. Restore the report and
+  retry recovery, or run without `--recover` to start a new attempt.
 - An eligible running Deep Scan resumes its original session, keeping its ID,
   workers, artifacts, settings, and accumulated cost. The start message shows
   the effective limit after applying both the saved limit and the new budget share.
@@ -2030,6 +2209,9 @@ New attempts use `recovery-checkouts/<id>/attempt-<n>`. Recovery defaults to fou
 workers and one recovery/new attempt per repository. A resume connection failure
 stops only that repository for this invocation. Failed recovery checkouts remain;
 fresh completed checkouts are removed after recording their result.
+If recovery cannot inspect the directory of a failed or interrupted attempt,
+it reports the error and leaves the receipt intact. Use `--max-attempts 2` to
+allow a fresh attempt in the same run.
 
 Warnings from resumed scans appear in progress output and in each attempt's
 `results.jsonl` entry. The final summary includes warnings from completed
@@ -2130,6 +2312,7 @@ These providers import locally only:
 
 - **Tenable One Code Repository.** Use `--provider tenable --to local` and set `--source-repository-url` to the checkout’s verified HTTPS remote. See the [Tenable export and import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/tenable.md).
 - **Tenzai Test.** Run `codex-security import tenzai TEST_ID --format json` with `TENZAI_SERVICE_ACCOUNT_TOKEN` to collect all findings from a Test. Save the array outside the checkout. Verify each finding belongs to this repository before importing with `--provider tenzai --to local` and a `--source-repository-url` matching a Git fetch remote. The import retains native code references and runtime evidence without guessing checkout locations. See the [Tenzai export and import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/tenzai.md).
+- **ModelScan.** Import a saved JSON report with a checkout-relative input path. Use `--provider modelscan --to local` and set `--source-repository-url` to a Git fetch remote of the checkout containing the models. See the [ModelScan import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/modelscan.md).
 - **CrowdStrike FCS CLI 4.x IaC.** Use `--provider crowdstrike --to local` and select the directory where FCS ran with `--repository`. It does not need to be a Git checkout, but each scanned file must be unchanged since the scan. Add `--source-repository-url` to record the repository; it must match a fetch remote when the directory is a Git checkout. A `git::https://` report names its repository, and a different `--source-repository-url` stops the import. See the [CrowdStrike import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/crowdstrike.md).
 
 For Endor and Snyk file imports, an explicit `--source-repository-url` must
@@ -2817,6 +3000,10 @@ history. Inspect its saved status before choosing resume or rerun, and supply
 the original custom prompt files for reruns. Structured history and log output
 and command selection defaults are unchanged.
 
+Use `scans list --scan-root DIR` to list scans under an output root. On Linux
+the workbench uses Git and `/usr/bin/stat` to verify repository identity.
+A fresh profile returns an empty list without creating a history database.
+
 With `scans rerun` and `scans resume`, use `--json --filter-output findings`
 or `--json --filter-output=findings` to print only the findings.
 
@@ -2825,6 +3012,8 @@ in the current worktree. Omit the word `latest` for this command.
 If only a related checkout has a completed scan, rerun shows its ID, path, and
 revision. Pass that ID to run the saved recipe using the files currently at its
 saved checkout and context paths. Reruns do not reload project files.
+The bundled CLI can read a saved recipe by scan ID.
+
 The readable scan recipe records your authentication choice. A separate private
 replay profile stores explicit `openai_base_url`, `chatgpt_base_url`, and custom
 `model_providers` settings, including any credentials written directly in
@@ -2848,8 +3037,8 @@ Saved path scopes remain relative to the repository. Names such as `~` and
 `~/source.ts` are replayed literally; they do not select the home directory.
 
 A rerun creates a new scan. When the original has saved input identities, the
-rerun reports changes to the scan instructions or knowledge base. `scans show`
-includes the saved scope, runtime and Deep Scan settings, instruction digest,
+rerun reports changes to the scan instructions or knowledge base.
+`scans show` includes the saved scope, runtime and Deep Scan settings, instruction digest,
 and knowledge snapshot/document digests. JSON includes these identities under
 `recipe.scanInputs`. The instruction digest covers the exact UTF-8 prompt text;
 document digests cover the extracted text workers receive. These identities
@@ -2868,8 +3057,7 @@ The workbench records the outer checkout directory when it registers a target.
 A later nested checkout cannot make tools from that directory eligible for
 automatic discovery. When an older saved target lacks a recorded checkout
 directory, set `CODEX_SECURITY_GIT` to the absolute path of a trusted Git
-executable outside the checkouts. If you use a system Python instead of the
-Codex managed runtime, set `PYTHON` to the absolute path of your interpreter.
+executable outside the checkouts.
 
 Running scans omit turns that ended before registration. After completion,
 saved logs keep the full launching and finishing turns, including the final
@@ -2904,9 +3092,7 @@ checkpoint. If an older scan stopped with an empty output, start a new scan with
 
 New Windows Standard and Deep Scans also record the checkout's native volume and file ID
 when the filesystem supplies them. Validation and remediation verify the same
-checkout identity. An older scan can resume across Python
-versions when its saved checkout identity can be verified. If the workbench
-cannot verify it, resume with the Python runtime that started the scan or use
+checkout identity. If the workbench cannot verify an older scan, use
 `codex-security scans rerun SCAN_ID` to start a new scan.
 
 Resume keeps the scan ID, saved settings and instructions, completed workers, artifacts,
@@ -2916,6 +3102,13 @@ can run it at a time. If the connection fails after the session is saved, the CL
 prints the resume command. Work since the last checkpoint may need to be repeated.
 Use `scans rerun` for canceled or failed scans, including authentication failures.
 For custom validation, rerun with the original validation instructions.
+Resume uses the saved alert sources and reviewer limit. For `--leads`,
+resume checks the hashes of supplied SARIF files. With
+`--include-dependencies`, Codex [resolves dependencies](#match-dependency-advisories)
+again if needed. If you used `--dependency-source`, pass it again on
+`scans resume` or `scans rerun`. Resume requires the same directories in
+the same order. Use `scans rerun` after editing local package files because
+resume does not check them for changes.
 
 Knowledge-bearing scans save their extracted documents in
 the private `.scan-knowledge.json` continuation file beside the scan artifacts.
@@ -3050,6 +3243,19 @@ An existing default output file is preserved. Pass `--output FILE` to choose
 a filename or explicitly replace it. Use `--output -` to pipe the complete
 artifact. Response filters, token controls, and `--full-output` require a
 command that returns a formatted response.
+
+Supply a sealed scan directory to verify and pipe its original `findings.json`
+bytes to stdout. On Linux, file verification uses `/proc/self/fd`.
+
+```bash
+codex-security export /path/to/scan-results --export-format json --output -
+```
+
+You can also pipe CSV, ServiceNow AVIT CSV, or SARIF from the scan directory.
+For ServiceNow AVIT, supply `--avit-template FILE`. For SARIF, use
+`--source-root` to resolve source files. Exports by ID require verified saved
+artifacts. Selecting the latest scan also requires a repository lookup.
+
 To select a saved scan by its ID and export JSON, run:
 
 ```bash
@@ -3133,6 +3339,15 @@ even if the workflow has not completed or later failed. Missing models return
 an error rather than generating or substituting one. Historical models in sealed
 scans need a matching manifest digest.
 
+The CLI and SDK can print threat models from results directories.
+This includes policy drafts and
+historical Markdown. For sealed scans, they verify the indexed artifacts and
+render the manifest model even if `threatmodel.md` is missing or stale.
+
+```bash
+codex-security export /path/to/scan-results --artifact threat-model --output -
+```
+
 To print a policy workflow's saved threat model, pass its results directory and
 `--output -`:
 
@@ -3162,8 +3377,7 @@ console.log(exported.path, exported.provenance);
 Use `artifact: "findings"` with `format: "csv" | "json" | "sarif"` for findings.
 For ServiceNow, use `format: "servicenow-avit"` and set `avitTemplate` to the
 path of the application's populated CSV template.
-`output: "-"` streams stdout and returns null path/provenance. `pythonPath`
-selects an interpreter; `signal` cancels.
+`output: "-"` streams stdout and returns null path/provenance. `signal` cancels the export.
 
 `ScanResult.threatModel` and `threatModelPath` expose the retained model and
 document, or null. Export still works if the document could not be written.
@@ -3204,8 +3418,9 @@ exits with `0` or `1`, use these steps:
 3. If the scan exited with `1`, keep the CI job failed so the severity threshold
    remains enforced.
 
-JSON scans have no interactive controls. `validate`, `login`, and `logout` reject
-`--json`. Use `validate --output-schema FILE` for a schema-checked JSON assessment.
+JSON scans have no interactive controls. `login` and `logout` reject `--json`.
+Use `validate --format json` for a [validation report](validation.md#automate-checks)
+or `validate --output-schema FILE` for a [custom JSON assessment](validation.md#use-a-custom-output-schema).
 For GitHub Actions setup, see the
 [Action guide](https://github.com/openai/codex-security/blob/main/github-action/README.md)
 or the [Bedrock workflow](https://github.com/openai/codex-security/blob/main/examples/github-actions/README.md).
@@ -3249,34 +3464,63 @@ could not execute it. The installer checks that the resulting hook is executable
 The installer uses host Git for the selected repository and respects
 `core.hooksPath`.
 
-## Validate and patch findings
+<a id="validate-and-patch-findings"></a>
 
-Hosts that manage their own model execution can use `codex-security validate --records`.
-This mode exchanges a review over JSON-RPC and checks the returned answer against a caller-provided schema.
-See [host-provided standalone validation](validate-records.md) for the protocol and execution requirements.
+## Validate findings, CVEs and packages
 
-To compare external evidence for a saved scan, use
-[`validate --scan`](#host-side-validation-providers). For standalone validation,
-`validate` sends a file or text to the configured model provider. Its review
-tools can read the checkout, with network access and web search disabled.
-The assessment uses source evidence and skips builds, tests, PoCs and application
-execution. Both `validate` and `patch` accept files or literal text in the
-current directory. Patching by saved finding or occurrence ID selects the
-original repository.
+Use [`cs validate`](validation.md) in a Git checkout to check a claim against
+the current commit. Pass text or a file for your own code, an exact CVE ID
+for one advisory, or `--package` for a dependency.
 
-For standalone validation, `--token-count`, `--token-limit`, `--token-offset`,
-`--full-output` and `--filter-output` apply to a result with the model text
-in `report`. If validation stops after producing a partial report, full
-output retains that text and reports `ok: false`. Token counts and excerpts
-use the escaped text in the requested format.
+```sh
+cs validate findings.json --format md
+cs validate CVE-2019-10744
+cs validate --package npm:lodash
+```
 
-Basic patching also works in ordinary directories and Git worktrees before their
-first commit. Directory change tracking excludes `.git` and `.svn` metadata.
+The [validation guide](validation.md#quickstart) covers supplied package
+descriptions, [scope and evidence](validation.md#set-the-scope-and-evidence-sources),
+[captured stacks](validation.md#captured-stacks) and [reports](validation.md#read-a-report).
+
+<a id="structured-validation-example"></a>
+
+For a caller-defined JSON response, see the
+[output schema example](validation.md#use-a-custom-output-schema).
+For saved occurrences, use [`validate --scan`](#host-side-validation-providers).
+If you run your own agent, use [`validate --records`](validate-records.md)
+for first-party findings or [`validate session`](#experimental-dependency-validation-sessions)
+for dependencies.
+
+<a id="experimental-hosted-dependency-investigations"></a>
+
+### Experimental dependency validation sessions
+
+Use `cs validate session` to let your agent investigate a dependency one
+step at a time. The CLI saves progress in a SQLite file. Enable sessions
+in your agent’s environment and give it the bundled instructions.
+Replace `checkout` with your repository path.
+
+```sh
+export CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1
+cs validate session skill > SKILL.md
+cs validate session init CVE-2019-10744 --repo checkout --state run.sqlite
+cs validate session next --state run.sqlite
+```
+
+To resume a session, use `next` with the same state file.
+The [session guide](dependency-exploitability.md)
+shows how to record evidence and export a report. Only the `session`
+subcommands require this environment setting.
+
+## Patch existing findings
+
+Both `patch` and `verify-fix` accept [a file or literal text](validation.md#pass-text-or-files)
+in the current directory. Patching by saved finding or occurrence ID selects
+the original repository. Basic patching also works in ordinary directories
+and Git worktrees before their first commit. Directory change tracking
+excludes `.git` and `.svn` metadata.
 
 ```bash
-codex-security validate "Possible SQL injection" --effort high
-codex-security validate findings.json --knowledge-base ./context --context "Check the tenant boundary."
-codex-security validate findings.json --context-file context.md --output-schema result.schema.json > assessment.json
 codex-security patch OCCURRENCE_ID
 codex-security patch --scan SCAN_ID --severity high --json
 codex-security patch --scan SCAN_ID --assess-patch-risk --create-pr
@@ -3285,129 +3529,6 @@ codex-security patch --scan SCAN_ID --assess-patch-risk --create-pr
 If recovery updates a failed scan while `patch` or `verify-fix` reads its
 finding pages, the command stops before acting on a mixed set of findings.
 Retry the command after recovery finishes.
-
-For `validate`, `patch`, and `verify-fix`, an explicit local file URL such as
-`file:///home/reviewer/finding.md` (Windows: `file:///C:/reviews/finding.md`)
-requires the file to exist. A missing file stops the command before the model
-runs. Use `pathToFileURL(absolutePath).href` in Node to encode spaces and
-special characters correctly. Absolute paths and paths starting with `~/`, `./`, or `../`
-also require an existing file. Use `text:/path is exposed` to pass path-shaped
-prose verbatim, or `text:text:example` for a finding that starts with `text:`.
-
-Context inputs are optional and can be combined:
-
-- `--context TEXT` adds inline security context or reviewer feedback.
-- `--context-file PATH` reads a single UTF-8 file.
-- Repeat `--knowledge-base PATH` to add files or directories. It uses the scan
-  document loader: UTF-8 text (including JSON and YAML), PDF, and DOCX. Directories
-  are searched recursively; binary files, symlinks, and Git metadata are skipped.
-  When validating from a Git checkout, select external documents directly.
-
-Inline and file context are included in the prompt. Knowledge-base documents are
-prepared in a temporary directory for Codex to read during the assessment, then
-removed. Context is separate from findings and checked against source evidence;
-feedback alone does not dismiss a finding.
-
-By default, `validate` prints a readable assessment without JSON-schema checking.
-`--output-schema PATH` supplies the schema to Codex **before generation** using
-native structured output. The CLI also checks the completed JSON before writing
-stdout; it does not convert a prose assessment into JSON afterward. Invalid JSON
-or a schema mismatch fails with exit code 2 and no assessment on stdout.
-
-Save the output schema as UTF-8 without a byte-order mark so both the CLI and
-Codex can read it. Invalid UTF-8 in the context file or output schema stops
-validation with exit code 2 before Codex starts.
-
-Use a self-contained schema in the subset supported by the selected Codex model
-and provider. The local checker uses JSON Schema 2020-12, but accepting a schema
-locally does not guarantee provider support. Keep the schema small and use it only
-when the caller needs structured results. It checks the result's shape, not whether
-the security conclusion is correct. Relative paths resolve from the current directory.
-
-Save the assessment by redirecting stdout:
-`codex-security validate findings.json > assessment.md`. For runtime proof, run a
-separate reproduction step. Missing facts are reported as proof gaps; a finding
-supported by source evidence does not require runtime reproduction.
-
-### Structured validation example
-
-Save two synthetic candidates as `findings.json`:
-
-```json
-[
-  {
-    "id": "candidate-1",
-    "title": "Missing tenant filter",
-    "location": "src/invoices.ts:24"
-  },
-  {
-    "id": "candidate-2",
-    "title": "Anonymous access",
-    "location": "src/routes.ts:18"
-  }
-]
-```
-
-Save this minimal schema as `result.schema.json`. Each `report` contains the
-assessment's source evidence, counterevidence, confidence, context used, and proof
-gaps; callers can instead define separate fields for those details.
-
-```json
-{
-  "type": "object",
-  "additionalProperties": false,
-  "required": ["assessments"],
-  "properties": {
-    "assessments": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["id", "disposition", "report"],
-        "properties": {
-          "id": { "type": "string" },
-          "disposition": {
-            "type": "string",
-            "enum": ["reportable", "suppressed", "not_applicable", "deferred"]
-          },
-          "report": { "type": "string" }
-        }
-      }
-    }
-  }
-}
-```
-
-Run from the repository directory:
-
-```bash
-codex-security validate findings.json --output-schema result.schema.json > assessment.json
-```
-
-An illustrative result is below. Actual decisions depend on the repository;
-this example assumes a tenant filter exists but deployment routing is unavailable.
-Before updating finding records, [check that each input ID appears exactly
-once](validate-records.md#check-the-returned-ids), including unresolved
-candidates.
-
-```json
-{
-  "assessments": [
-    {
-      "id": "candidate-1",
-      "disposition": "suppressed",
-      "report": "Missing tenant filter: src/invoices.ts:24 filters by the authenticated tenant, defeating the claimed cross-tenant read. Static confidence: high. No material proof gap for this claim. No additional context supplied; no runtime checks performed."
-    },
-    {
-      "id": "candidate-2",
-      "disposition": "deferred",
-      "report": "Anonymous access: src/routes.ts:18 has no local authentication guard. An upstream gateway may provide one, but its routing configuration was not supplied. Proof gap: whether unauthenticated traffic can reach this route. Static confidence: low. No additional context supplied; no runtime checks performed."
-    }
-  ]
-}
-```
-
-### Patch existing findings
 
 `patch --scan latest` and `verify-fix --scan latest` use the repository's latest
 completed scan across linked worktrees. `scans show latest` prefers the current
@@ -3463,6 +3584,11 @@ Patching first checks that its sandbox can start. Failure reports
 `SANDBOX_UNAVAILABLE`; no file changes from the task reports `NO_PATCH_APPLIED`.
 Results list `applied`, `filesChanged`, and `files`, excluding preexisting edits.
 File changes alone do not prove a fix. Saved findings require a verified result.
+If a saved-finding patch fails or is interrupted, `patch --scan --json` keeps
+completed patches. With `--full-output`, JSON and JSONL keep these results
+under `data` alongside `ok: false` and `error`. The final comparison includes
+unfinished edits in `files`. If the comparison cannot finish, the result omits
+`applied`, `filesChanged`, and `files`. Inspect the working tree before retrying.
 For supplied issues, output controls such as `--token-count`, `--full-output`
 and `--filter-output` apply to a single result with the model text in `report`.
 
@@ -3797,21 +3923,6 @@ capabilities, no-new-privileges, and seccomp policy. Hosts that permit nested us
 namespaces do not need it. The legacy Landlock fallback is unsupported.
 See the [Docker guide](https://github.com/openai/codex-security/blob/main/docker/README.md)
 for deployment and source-build instructions.
-
-## Experimental dependency investigations
-
-Use `cs exploitability check` to investigate whether a CVE or suspected vulnerability applies to a dependency used by your checkout. Enable the experimental command with `CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1`.
-
-```sh
-export CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1
-cs exploitability check CVE-2019-10744 --format md --report-file review.md
-```
-
-To trace a particular path, add `--sources handle --sinks defaultsDeep`. Repeat either flag for more functions. Omit a flag to discover that end of the path.
-
-If your platform already runs an agent, give it the Markdown from `cs exploitability run skill`. The agent can drive the investigation with `cs exploitability run` without starting another model.
-
-The [dependency exploitability guide](dependency-exploitability.md) covers [source and sink selection](dependency-exploitability.md#trace-an-input-to-a-vulnerable-function), captured stacks, report verdicts and hosted agent integration.
 
 ## Experimental container migration
 

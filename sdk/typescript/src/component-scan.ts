@@ -355,8 +355,6 @@ export async function runComponentScans(
             receipt.error = errorMessage(error);
             if (!receipt.notStarted && !options.signal?.aborted) {
               const path = await readThreatModelPath(receipt.outputDir, {
-                pythonPath: options.config?.pythonPath,
-                protectedRoot,
                 signal: options.signal,
               });
               if (path !== null) receipt.threatModelPath = path;
