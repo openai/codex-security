@@ -407,6 +407,7 @@ import {
   codexSecurityHasStoredFileCredentials,
   codexSecurityStateDirectory,
   logoutCredentialHome,
+  appServerRequests,
   executablePathForSpawn,
   environmentWithGit,
   expandHome,
@@ -1548,6 +1549,18 @@ type SkillThreadSource = Extract<
   | typeof CODEX_SECURITY_THREAD_SOURCES.validation
 >;
 
+interface SkillAppServer {
+  readonly prompt: string;
+  readonly threadSource: SkillThreadSource;
+  readonly onAutomaticPatchModel?: (model: string, reason: string) => void;
+  readonly linkedEvidence?: DependencyCoordinatorEvents;
+  readonly onCoordinatorAnswer?: DependencyAgentRequest["onCoordinatorAnswer"];
+  readonly sandbox?: "read-only" | "workspace-write";
+  readonly externalSandbox?: boolean;
+  readonly cyberAccessProgram?: ScanOptions["cyberAccessProgram"];
+  readonly onEvent?: (event: Readonly<Record<string, unknown>>) => void;
+}
+
 interface SkillCommandOutput {
   readonly signal?: AbortSignal;
   readonly responseSchema?: ValidateFunction;
@@ -1564,18 +1577,7 @@ interface SkillCommandOutput {
   readonly requestMetadata?: Readonly<Record<string, string>>;
   readonly stdout: Writable;
   readonly stderr: Writable;
-  readonly appServer?: {
-    readonly directory: string;
-    readonly prompt: string;
-    readonly threadSource: SkillThreadSource;
-    readonly onAutomaticPatchModel?: (model: string, reason: string) => void;
-    readonly linkedEvidence?: DependencyCoordinatorEvents;
-    readonly onCoordinatorAnswer?: DependencyAgentRequest["onCoordinatorAnswer"];
-    readonly sandbox?: "read-only" | "workspace-write";
-    readonly externalSandbox?: boolean;
-    readonly cyberAccessProgram?: ScanOptions["cyberAccessProgram"];
-    readonly onEvent?: (event: Readonly<Record<string, unknown>>) => void;
-  };
+  readonly appServer?: SkillAppServer & { readonly directory: string };
 }
 
 class PatchCommandError extends CodexSecurityError {
@@ -2942,14 +2944,22 @@ export async function main(
         message: `Validation exited with status ${exitCode}.`,
       };
   }
+  function commandFailure(code: string, message: string, status = exitCode) {
+    return { code, message, exitCode: status };
+  }
+  function invalidImportFormat(source: "Finding" | "Sonar") {
+    structuredError = true;
+    exitCode = 2;
+    return commandFailure(
+      "INVALID_ARGUMENTS",
+      `${source} imports support --full-output with --format json or --format jsonl. Choose one of those formats or omit --full-output.`,
+    );
+  }
+  type ReportError = (error: ReturnType<typeof commandFailure>) => never;
   const finishScan = (
     outcome: ScanOutcome,
     format: string,
-    incurError: (error: {
-      code: string;
-      message: string;
-      exitCode: number;
-    }) => never,
+    incurError: ReportError,
     code = "SCAN_FAILED",
   ): Record<string, unknown> | undefined => {
     exitCode = outcome.exitCode;
@@ -3375,11 +3385,9 @@ export async function main(
           exitCode = signal.reason === "SIGINT" ? 130 : 143;
           if (fullOutput && isJsonFormat(format)) {
             structuredError = true;
-            return incurError({
-              code: "FINDINGS_READ_FAILED",
-              message: diagnosticValue(error),
-              exitCode,
-            });
+            return incurError(
+              commandFailure("FINDINGS_READ_FAILED", diagnosticValue(error)),
+            );
           }
           return;
         }
@@ -4652,14 +4660,7 @@ export async function main(
           const machineFormat = isJsonFormat(format);
           escapeFrameworkOutput = !machineFormat;
           if (fullOutput && !machineFormat) {
-            structuredError = true;
-            exitCode = 2;
-            return incurError({
-              code: "INVALID_ARGUMENTS",
-              message:
-                "Finding imports support --full-output with --format json or --format jsonl. Choose one of those formats or omit --full-output.",
-              exitCode,
-            });
+            return incurError(invalidImportFormat("Finding"));
           }
           if (options.sourceRepositoryUrl !== undefined)
             writeDiagnostic(
@@ -5065,7 +5066,7 @@ export async function main(
       | "Semgrep"
       | "Snyk"
       | "Tenzai",
-    fail: (error: { code: string; message: string; exitCode: number }) => never,
+    fail: ReportError,
     run: (signal: AbortSignal) => Promise<T>,
   ) {
     const { signal, removeSignals } = commandSignal(dependencies);
@@ -5471,14 +5472,7 @@ export async function main(
           };
           try {
             if (fullOutput && !isJsonFormat(format)) {
-              structuredError = true;
-              exitCode = 2;
-              return incurError({
-                code: "INVALID_ARGUMENTS",
-                message:
-                  "Sonar imports support --full-output with --format json or --format jsonl. Choose one of those formats or omit --full-output.",
-                exitCode,
-              });
+              return incurError(invalidImportFormat("Sonar"));
             }
             const prepared = await prepareSonarImport(
               {
@@ -5614,11 +5608,9 @@ export async function main(
           } catch (error) {
             reportPublicationError(error, signal.reason);
             if (fullOutput) structuredError = true;
-            return incurError({
-              code: "SONAR_IMPORT_FAILED",
-              message: diagnosticValue(error),
-              exitCode,
-            });
+            return incurError(
+              commandFailure("SONAR_IMPORT_FAILED", diagnosticValue(error)),
+            );
           } finally {
             removeSignals();
           }
@@ -5681,11 +5673,7 @@ export async function main(
         try {
           await installUpdate(dependencies.environment);
         } catch (cause) {
-          return error({
-            code: "UPDATE_FAILED",
-            message: errorMessage(cause),
-            exitCode: 2,
-          });
+          return error(commandFailure("UPDATE_FAILED", errorMessage(cause), 2));
         }
         const name = "@openai/codex-security";
         if (output.isTTY && useDefaultOutput(format))
@@ -5732,11 +5720,7 @@ export async function main(
         const { explicitOutput, transformFlag, filters } = frameworkFlags;
         const fail = (message: string, failureExitCode: number) => {
           exitCode = failureExitCode;
-          return incurError({
-            code: "POLICY_FAILED",
-            message,
-            exitCode: failureExitCode,
-          });
+          return incurError(commandFailure("POLICY_FAILED", message));
         };
         try {
           if (argumentError !== undefined) return fail(argumentError, 2);
@@ -6143,11 +6127,7 @@ export async function main(
           const message =
             "Cannot infer input format. Use --input-format csv or --input-format json.";
           errorOutput.write(`codex-security: ${message}\n`);
-          return incurError({
-            code: "INVALID_INPUT_FORMAT",
-            message,
-            exitCode,
-          });
+          return incurError(commandFailure("INVALID_INPUT_FORMAT", message));
         }
         const outcome = await runImport({
           sourcePath: resolveCliPath(directory, args.file),
@@ -6161,11 +6141,9 @@ export async function main(
         });
         exitCode = outcome.exitCode;
         if (outcome.error !== undefined) {
-          return incurError({
-            code: "SCAN_IMPORT_FAILED",
-            message: outcome.error,
-            exitCode,
-          });
+          return incurError(
+            commandFailure("SCAN_IMPORT_FAILED", outcome.error),
+          );
         }
         if (!options.dryRun && useDefaultOutput(format)) {
           return;
@@ -9333,42 +9311,34 @@ export async function main(
             streamedLogs,
             frameworkOutput ? JSON.parse(frameworkOutput).cta : undefined,
           );
-    if (
-      failedResultOutput?.format === "toon" ||
-      failedResultOutput?.format === "yaml"
-    ) {
-      const success = Formatter.format({ ok: true }, failedResultOutput.format);
-      const prefix = success.endsWith("\n") ? success : `${success}\n`;
-      // Keep Incur's rendered data, metadata, and output controls intact.
-      if (frameworkOutput.startsWith(prefix)) {
-        const failure = Formatter.format(
-          {
-            ok: false,
-            error: {
-              code: failedResultOutput.code ?? "SCAN_FAILED",
-              message: failedResultOutput.message,
+    if (failedResultOutput) {
+      const { format, code, message } = failedResultOutput;
+      const failure = {
+        ok: false,
+        error: { code: code ?? "SCAN_FAILED", message },
+      };
+      if (format === "toon" || format === "yaml") {
+        const withNewline = (text: string) =>
+          text.endsWith("\n") ? text : `${text}\n`;
+        const prefix = withNewline(Formatter.format({ ok: true }, format));
+        // Keep Incur's rendered data, metadata, and output controls intact.
+        if (frameworkOutput.startsWith(prefix)) {
+          const header = withNewline(Formatter.format(failure, format));
+          frameworkOutput = header + frameworkOutput.slice(prefix.length);
+        }
+      } else {
+        const envelope: JsonValue = JSON.parse(frameworkOutput);
+        if (isJsonObject(envelope) && envelope["ok"] === true) {
+          frameworkOutput = `${JSON.stringify(
+            {
+              ...envelope,
+              ...(unfilteredFailure && { data: unfilteredFailure }),
+              ...failure,
             },
-          },
-          failedResultOutput.format,
-        );
-        frameworkOutput = `${failure}${failure.endsWith("\n") ? "" : "\n"}${frameworkOutput.slice(prefix.length)}`;
-      }
-    } else if (failedResultOutput !== undefined) {
-      const envelope: JsonValue = JSON.parse(frameworkOutput);
-      if (isJsonObject(envelope) && envelope["ok"] === true) {
-        frameworkOutput = `${JSON.stringify(
-          {
-            ...envelope,
-            ...(unfilteredFailure && { data: unfilteredFailure }),
-            ok: false,
-            error: {
-              code: failedResultOutput.code ?? "SCAN_FAILED",
-              message: failedResultOutput.message,
-            },
-          },
-          null,
-          failedResultOutput.format === "json" ? 2 : undefined,
-        )}\n`;
+            null,
+            format === "json" ? 2 : undefined,
+          )}\n`;
+        }
       }
     }
     const help = formatCliHelp(
@@ -12110,24 +12080,45 @@ function trustedPatchCatalog(config: JsonObject, origins: unknown): boolean {
   });
 }
 
+function repositoryMcpOverrides(layers: unknown[]) {
+  // The config reader can also return arrays. Preserve their indexed keys.
+  const isObject = (value: unknown): value is Record<string, unknown> =>
+    typeof value === "object" && value !== null;
+  const disabled = new Set<string>();
+  const configured = new Set<string>();
+  for (const layer of layers) {
+    if (!isObject(layer)) continue;
+    const { name, config } = layer;
+    if (!isObject(name) || !isObject(config)) continue;
+    const servers = config["mcp_servers"];
+    if (!isObject(servers)) continue;
+    const project = name["type"] === "project";
+    if (project && layer["disabledReason"] !== undefined) continue;
+    for (const server of Object.keys(servers)) {
+      if (project) disabled.add(server);
+      else configured.add(server);
+    }
+  }
+  const conflict = disabled.values().find((server) => configured.has(server));
+  const entries = disabled
+    .values()
+    .map((name) => [name, { enabled: false }] as const);
+  const overrides =
+    conflict === undefined && disabled.size
+      ? { mcp_servers: Object.fromEntries(entries) }
+      : undefined;
+  return { conflict, overrides };
+}
+
 export async function readSkillCommandOutput(
   stream: AsyncIterable<Buffer | string>,
-  appServer?: {
+  appServer?: SkillAppServer & {
     readonly apiKey?: string;
     readonly modelProvider?: string;
     readonly onThreadStarted?: () => Promise<void>;
     readonly directory?: string;
-    readonly prompt: string;
-    readonly threadSource: SkillThreadSource;
-    readonly onAutomaticPatchModel?: (model: string, reason: string) => void;
-    readonly linkedEvidence?: DependencyCoordinatorEvents;
-    readonly onCoordinatorAnswer?: DependencyAgentRequest["onCoordinatorAnswer"];
     readonly recovery?: DependencyCoordinatorRecovery;
     readonly input: NodeJS.WritableStream;
-    readonly sandbox?: "read-only" | "workspace-write";
-    readonly externalSandbox?: boolean;
-    readonly cyberAccessProgram?: ScanOptions["cyberAccessProgram"];
-    readonly onEvent?: (event: Readonly<Record<string, unknown>>) => void;
   },
   onExecEvent?: (event: Readonly<Record<string, unknown>>) => void,
 ): Promise<{
@@ -12159,13 +12150,13 @@ export async function readSkillCommandOutput(
   const send = (request: JsonObject): void => {
     appServer?.input.write(`${JSON.stringify(request)}\n`);
   };
+  const sendRequest = appServerRequests<JsonObject>(send);
   const patch =
     appServer?.threadSource === CODEX_SECURITY_THREAD_SOURCES.remediation;
   const login = (apiKey: string) =>
-    send({
-      id: patch ? "patch-login" : "login",
-      method: "account/login/start",
-      params: { type: "apiKey", apiKey },
+    sendRequest(patch ? "patch-login" : "login", "account/login/start", {
+      type: "apiKey",
+      apiKey,
     });
   const recovery = appServer?.recovery;
   const resumeId = recovery?.threadId;
@@ -12185,7 +12176,7 @@ export async function readSkillCommandOutput(
     new Promise<JsonObject>((resolve, reject) => {
       const id = `daybreak-${daybreakRequestId++}`;
       daybreakRequest = { id, resolve, reject };
-      send({ id, method, params });
+      sendRequest(id, method, params);
     });
   const selected = appServer?.cyberAccessProgram;
   const explicitProgram =
@@ -12214,15 +12205,11 @@ export async function readSkillCommandOutput(
         if (patchChoice)
           appServer?.onAutomaticPatchModel?.(model, patchChoice.reason);
         if (recovery) recovery.sent = true;
-        send({
-          id: 3,
-          method: "turn/start",
-          params: {
-            threadId: threadId!,
-            ...(cyberAccessProgram === undefined ? {} : { cyberAccessProgram }),
-            ...(externalSandbox ? { sandboxPolicy: externalSandbox } : {}),
-            input: [{ type: "text", text: prompt, text_elements: [] }],
-          },
+        sendRequest(3, "turn/start", {
+          threadId: threadId!,
+          ...(cyberAccessProgram === undefined ? {} : { cyberAccessProgram }),
+          ...(externalSandbox ? { sandboxPolicy: externalSandbox } : {}),
+          input: [{ type: "text", text: prompt, text_elements: [] }],
         });
       },
       (failure: unknown) => {
@@ -12269,47 +12256,39 @@ export async function readSkillCommandOutput(
   };
   const startThread = (threadConfig?: JsonObject): void => {
     if (appServer === undefined) return;
-    send({
-      id: 2,
-      method: resumeId ? "thread/resume" : "thread/start",
-      // An explicit cwd makes Codex persist trust for a new project.
-      // Inherit the child process cwd and preserve the user's decision.
-      params: {
-        ...(resumeId
-          ? { threadId: resumeId, excludeTurns: false }
-          : { threadSource: appServer.threadSource }),
-        ...(patchChoice?.entry ? { model: PREFERRED_PATCH_MODEL } : {}),
-        ...(appServer.modelProvider === undefined
-          ? {}
-          : { modelProvider: appServer.modelProvider }),
-        approvalPolicy:
-          appServer?.sandbox === "read-only" ? "on-request" : "never",
-        ...(coordinator
-          ? {
-              permissions: "dependency_investigation",
-              ...(!resumeId &&
-                coordinator.abortTool && {
-                  dynamicTools: [coordinator.abortTool as JsonObject],
-                }),
-              ...(resumeId ? {} : { ephemeral: false }),
-              cwd: appServer.directory!,
-            }
-          : { sandbox: appServer?.sandbox ?? "workspace-write" }),
-        ...(!resumeId && config["daybreak"] === true
-          ? { daybreakEnabled: true }
-          : {}),
-        ...(threadConfig === undefined ? {} : { config: threadConfig }),
-      },
+    // An explicit cwd makes Codex persist trust for a new project.
+    // Inherit the child process cwd and preserve the user's decision.
+    sendRequest(2, resumeId ? "thread/resume" : "thread/start", {
+      ...(resumeId
+        ? { threadId: resumeId, excludeTurns: false }
+        : { threadSource: appServer.threadSource }),
+      ...(patchChoice?.entry ? { model: PREFERRED_PATCH_MODEL } : {}),
+      ...(appServer.modelProvider === undefined
+        ? {}
+        : { modelProvider: appServer.modelProvider }),
+      approvalPolicy:
+        appServer?.sandbox === "read-only" ? "on-request" : "never",
+      ...(coordinator
+        ? {
+            permissions: "dependency_investigation",
+            ...(!resumeId &&
+              coordinator.abortTool && {
+                dynamicTools: [coordinator.abortTool as JsonObject],
+              }),
+            ...(resumeId ? {} : { ephemeral: false }),
+            cwd: appServer.directory!,
+          }
+        : { sandbox: appServer?.sandbox ?? "workspace-write" }),
+      ...(!resumeId && config["daybreak"] === true
+        ? { daybreakEnabled: true }
+        : {}),
+      ...(threadConfig === undefined ? {} : { config: threadConfig }),
     });
   };
   if (appServer !== undefined) {
-    send({
-      id: 1,
-      method: "initialize",
-      params: {
-        clientInfo: { name: "codex-security", version: VERSION },
-        capabilities: { experimentalApi: true },
-      },
+    sendRequest(1, "initialize", {
+      clientInfo: { name: "codex-security", version: VERSION },
+      capabilities: { experimentalApi: true },
     });
   }
 
@@ -12378,16 +12357,12 @@ export async function readSkillCommandOutput(
             appServer.input.end();
             continue;
           }
-          send({
-            id: 4,
-            method: "config/read",
-            params: {
-              ...(appServer.directory === undefined
-                ? {}
-                : { cwd: appServer.directory }),
-              includeLayers:
-                Boolean(coordinator) || appServer.sandbox === "read-only",
-            },
+          sendRequest(4, "config/read", {
+            ...(appServer.directory === undefined
+              ? {}
+              : { cwd: appServer.directory }),
+            includeLayers:
+              Boolean(coordinator) || appServer.sandbox === "read-only",
           });
         } else if (value["id"] === 4 || value["id"] === "patch-login") {
           const result = asRecord(value["result"]);
@@ -12443,36 +12418,7 @@ export async function readSkillCommandOutput(
             appServer.input.end();
             continue;
           }
-          const repositoryServers = new Set<string>();
-          const configuredServers = new Set<string>();
-          for (const layer of layers) {
-            if (typeof layer !== "object" || layer === null) continue;
-            const name = layer["name"];
-            const configuration = layer["config"];
-            if (
-              typeof name !== "object" ||
-              name === null ||
-              typeof configuration !== "object" ||
-              configuration === null
-            ) {
-              continue;
-            }
-            const servers = configuration["mcp_servers"];
-            if (typeof servers !== "object" || servers === null) continue;
-            if (name["type"] === "project") {
-              if (layer["disabledReason"] !== undefined) continue;
-              for (const server of Object.keys(servers)) {
-                repositoryServers.add(server);
-              }
-            } else {
-              for (const server of Object.keys(servers)) {
-                configuredServers.add(server);
-              }
-            }
-          }
-          const conflict = [...repositoryServers].find((server) =>
-            configuredServers.has(server),
-          );
+          const { conflict, overrides } = repositoryMcpOverrides(layers);
           if (conflict !== undefined) {
             error = coordinator
               ? `Repository-local MCP server ${JSON.stringify(conflict)} conflicts with a selected investigation source.`
@@ -12480,18 +12426,7 @@ export async function readSkillCommandOutput(
             appServer.input.end();
             continue;
           }
-          startThread(
-            repositoryServers.size === 0
-              ? undefined
-              : {
-                  mcp_servers: Object.fromEntries(
-                    [...repositoryServers].map((server) => [
-                      server,
-                      { enabled: false },
-                    ]),
-                  ),
-                },
-          );
+          startThread(overrides);
         } else if (value["id"] === 2) {
           await appServer.onThreadStarted?.();
           const result = value["result"] as {
@@ -12528,14 +12463,10 @@ export async function readSkillCommandOutput(
             continue;
           }
           if (patch) {
-            send({
-              id: 5,
-              method: "command/exec",
-              params: {
-                command: [process.execPath, "-e", ""],
-                cwd: appServer.directory!,
-                sandboxPolicy: externalSandbox ?? result.sandbox,
-              },
+            sendRequest(5, "command/exec", {
+              command: [process.execPath, "-e", ""],
+              cwd: appServer.directory!,
+              sandboxPolicy: externalSandbox ?? result.sandbox,
             });
             continue;
           }
