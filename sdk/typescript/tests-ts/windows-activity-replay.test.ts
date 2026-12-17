@@ -6,6 +6,7 @@ import { afterAll, expect, mock, test } from "bun:test";
 import { ScanCostTracker } from "../src/cost.js";
 import { ActivityObservations } from "../src/observed-activities.js";
 import {
+  type SameDirectory,
   sameWindowsActivityDirectory,
   windowsActivityVerifier,
 } from "../src/scan-activity.js";
@@ -68,7 +69,7 @@ async function checkDriveReplay(parent: string, distinct: boolean) {
 async function checkActivityReplay(
   repository: string,
   selected: string,
-  verify: typeof sameWindowsActivityDirectory,
+  verify: SameDirectory,
   distinct = false,
   removeCheckout?: () => Promise<void>,
 ) {
@@ -190,9 +191,7 @@ test("replays a UNC checkout spelling without accessing the share", async () => 
   const repo = win32.resolve("//files.invalid/Docs");
   const selected = win32.resolve("//FILES.invalid/docs");
   expect(windowsActivityVerifier(selected, repo, true)).toBeUndefined();
-  await checkActivityReplay(
-    repo,
-    selected,
-    windowsActivityVerifier(selected, repo)!,
-  );
+  const verify = windowsActivityVerifier(selected, repo);
+  if (!verify) throw new Error("Expected a verifier for the selected share.");
+  await checkActivityReplay(repo, selected, verify);
 });

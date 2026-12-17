@@ -11,7 +11,7 @@ import {
   scanActivityFromEvent,
   scanActivityFromSessionEvent,
   type ScanActivity,
-  type sameWindowsActivityDirectory,
+  type SameDirectory,
 } from "./scan-activity.js";
 import { sessionStartedAt } from "./scan-sessions.js";
 import { nullIfMissingFile } from "./targets.js";
@@ -27,7 +27,7 @@ export class ActivityObservations {
     readonly codexHome: string,
     readonly scanId: string,
     readonly repository: string,
-    readonly verifyDirectory?: typeof sameWindowsActivityDirectory,
+    readonly verifyDirectory?: SameDirectory,
   ) {}
 
   beginParentTurn(): void {

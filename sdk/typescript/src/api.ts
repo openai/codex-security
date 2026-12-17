@@ -3103,11 +3103,9 @@ export class CodexSecurity {
       savedProviderProfile = undefined;
       const registeredScanId = registration["scanId"];
       let timeBudgetStartedAt: string | undefined;
-      const resumeThreadId =
-        options.resumeScanId === undefined
-          ? undefined
-          : registration["threadId"];
-      if (options.resumeScanId !== undefined) {
+      const resuming = options.resumeScanId !== undefined;
+      const resumeThreadId = resuming ? registration["threadId"] : undefined;
+      if (resuming) {
         const savedRecipe = registration["recipe"];
         if (
           registeredScanId !== options.resumeScanId ||
@@ -3223,13 +3221,9 @@ export class CodexSecurity {
       const scanId = registeredScanId;
       const verifyDirectory = hosted
         ? undefined
-        : windowsActivityVerifier(
-            inputs.activityRepository,
-            repo,
-            !!resumeThreadId,
-          );
+        : windowsActivityVerifier(inputs.activityRepository, repo, resuming);
       const activityObservations =
-        verifyDirectory || (resumeThreadId && windowsActivityRoot(repo))
+        verifyDirectory || (resuming && windowsActivityRoot(repo))
           ? new ActivityObservations(
               runtime.codexHome,
               scanId,

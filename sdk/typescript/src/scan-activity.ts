@@ -13,7 +13,7 @@ const POWERSHELL = /(?:^|[\\/])(?:pwsh|powershell)(?:\.exe)?$/iu;
 const POWERSHELL_VALUE_OPTION =
   /^-(?:executionpolicy|ep|ex|inputformat|inp|if|outputformat|o|of|windowstyle|w|workingdirectory|wd|version|v|configurationname|config|configurationfile|settingsfile)$/iu;
 
-type SameDirectory = (repository: string, candidate: string) => boolean;
+export type SameDirectory = (repository: string, candidate: string) => boolean;
 
 export type ScanActivityStatus = "running" | "completed" | "failed";
 
