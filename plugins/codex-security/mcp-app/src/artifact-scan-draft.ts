@@ -2951,33 +2951,35 @@ function workbenchScanDraftConflict(error: unknown): boolean {
 
 type DraftFinding = ScanDraftInput["findings"][number];
 
-function candidateSite(row: JsonObject) {
+function candidateOrigin({ provenance, extensions }: DraftFinding) {
+  return [provenance.workerId, extensions?.reportId, extensions?.ledgerRowId];
+}
+
+function candidateSite(row: DraftFinding) {
   return JSON.stringify([
     row.ruleId,
-    (row.locations as JsonObject[])
+    row.locations
       .map(({ path, startLine, endLine }) =>
         JSON.stringify([path, startLine, endLine ?? startLine]),
       )
       .sort(),
-    asRecord(row.provenance)?.workerId,
-    asRecord(row.extensions)?.reportId,
-    asRecord(row.extensions)?.ledgerRowId,
+    ...candidateOrigin(row),
   ]);
 }
 
-function candidateEvidence(row: JsonObject) {
+function candidateEvidence(row: DraftFinding) {
   const { identity, provenance, extensions, ...content } = row;
-  const { candidateId, ...tracking } = asRecord(extensions) ?? {};
+  const { candidateId, ...tracking } = extensions ?? {};
   const {
     candidateId: owner,
     originalCandidates,
     previousFindings,
     ...source
-  } = asRecord(provenance) ?? {};
+  } = provenance;
   return { content, tracking, source };
 }
 
-function sameEvidence(left: JsonObject, right: JsonObject) {
+function sameEvidence(left: DraftFinding, right: DraftFinding) {
   return isDeepStrictEqual(candidateEvidence(left), candidateEvidence(right));
 }
 
@@ -3022,9 +3024,9 @@ function reconcileStandardCandidates(
   authored.reverse();
   const drafts = saved.map(({ input }) => input);
   if (submitted) drafts.unshift(submitted);
-  function idsOf(row: JsonObject) {
-    const candidate = asRecord(row.provenance)?.candidateId;
-    const tracking = asRecord(row.extensions)?.candidateId;
+  function idsOf({ provenance, extensions }: DraftFinding) {
+    const candidate = provenance.candidateId;
+    const tracking = extensions?.candidateId;
     return candidate === tracking && isNonEmptyString(candidate)
       ? [candidate]
       : [candidate, tracking].filter(isNonEmptyString);
@@ -3074,13 +3076,11 @@ function reconcileStandardCandidates(
     candidateSite,
   );
   const independent = new Set<string>();
-  const explicitKey = (row: JsonObject) =>
+  const explicitKey = (row: DraftFinding) =>
     JSON.stringify([
       findingIdentityCandidate(row),
       scanFindingIdentity(row),
-      asRecord(row.provenance)?.workerId,
-      asRecord(row.extensions)?.reportId,
-      asRecord(row.extensions)?.ledgerRowId,
+      ...candidateOrigin(row),
     ]);
   const seenTasks = new Set<string>();
   const seenCandidates = new Set<string>();
@@ -3125,7 +3125,7 @@ function reconcileStandardCandidates(
         return true;
       // A report or ledger can have its own tracking identifier alongside
       // the original candidate. Neither identifier may be a deferred task.
-      const extensions = asRecord(row.extensions);
+      const { extensions } = row;
       if (
         ids.length > 1 &&
         [extensions?.reportId, extensions?.ledgerRowId].some(
