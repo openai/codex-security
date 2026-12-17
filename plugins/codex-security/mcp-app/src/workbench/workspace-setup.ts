@@ -151,6 +151,8 @@ export function targetBinding(
     id,
     generation,
     original,
+    aliases: "aliases" in prepared ? prepared.aliases : undefined,
+    volume: live?.volumes?.target.uuid ?? null,
     device: filesystemId(original.dev),
     inode: filesystemId(original.ino),
     current,
@@ -188,8 +190,10 @@ export function targetBinding(
       // Only targets without history may be rebound to a generation.
       const { path: stored, identity: previous } = saved;
       const identity = owner.historical ? previous : generation;
-      if (stored === path && wider === saved.root && identity === previous)
+      if (stored === path && wider === saved.root && identity === previous) {
+        if ("upgrade" in owner) owner.upgrade?.();
         return;
+      }
       const result = database
         .prepare(
           `UPDATE security_targets SET current_path=$path,git_checkout_root=$wider,repository_identity=$identity,updated_at=$timestamp
@@ -205,6 +209,7 @@ export function targetBinding(
             "UPDATE workspaces SET target_path=? WHERE target_id=? AND target_path=?",
           )
           .run(path, id, stored);
+      if ("upgrade" in owner) owner.upgrade?.();
     },
   };
 }

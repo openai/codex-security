@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { setupTools } from "./repository-scope";
+import { matchesGeneration, setupTools } from "./repository-scope";
 import { optionalText } from "./scan-text";
 import { deepSettings } from "./deep-begin";
 import { randomUUID } from "node:crypto";
@@ -128,6 +128,7 @@ function sameTarget(first: Selection, second: Selection) {
   return (
     first.binding.id === second.binding.id &&
     first.binding.generation === second.binding.generation &&
+    first.binding.volume === second.binding.volume &&
     first.binding.original.dev === second.binding.original.dev &&
     first.binding.original.ino === second.binding.original.ino &&
     first.scope === second.scope &&
@@ -170,7 +171,9 @@ function joinedScan(
          AND w.diff_target_kind IS $diff AND w.diff_base_revision IS $base
          AND w.diff_head_revision IS $head AND w.diff_content_digest IS $digest
          AND s.target_revision=$revision AND s.target_snapshot_digest IS $snapshot
-         AND s.target_device=$device AND s.target_inode=$inode AND s.status='running'
+         AND (s.target_volume_uuid=$volume OR (s.target_volume_uuid IS NULL AND
+            (s.target_device=$device OR ($volume IS NOT NULL AND s.target_path=$path))))
+         AND s.target_inode=$inode AND s.status='running'
          AND s.handoff_status='delivered'
          AND (s.handoff_claim_token IS NOT NULL)=$headless
          AND (s.handoff_claim_token IS NULL OR s.continuation_thread_id=w.thread_id)
@@ -180,7 +183,7 @@ function joinedScan(
   if (!row) return;
   if (
     row.target_id !== binding.id ||
-    row.repository_generation !== binding.generation
+    !matchesGeneration(binding, row.repository_generation)
   )
     throw new Error(targetChanged);
   requireModelOwner(scanOwner(db, String(row.id)), thread);
@@ -296,7 +299,7 @@ async function start(
       const binding = targetBinding(db, inspected.target, inspected.tools);
       if (
         existing.target_id !== binding.id ||
-        existing.repository_generation !== binding.generation
+        !matchesGeneration(binding, existing.repository_generation)
       )
         throw new Error(targetChanged);
       return context(db, String(existing.id), true, "joined");

@@ -1,3 +1,4 @@
+import { macOwner } from "./mac-history.ts";
 import { hash } from "node:crypto";
 import { parse, sep, resolve } from "node:path";
 import { statSync } from "node:fs";
@@ -97,7 +98,7 @@ function repositoryEvidence(database: DatabaseSync, preview: boolean) {
     if (!tools) return;
     const metadata = statSync(path, { bigint: true, throwIfNoEntry: false });
     if (!metadata?.isDirectory()) return;
-    const identity = gitGeneration(path, tools.git, tools.stat);
+    const identity = gitGeneration(path, tools.git, tools.stat, false);
     if (!identity) return;
     const rows = scans.all(id, path);
     const strict = rows.every(
@@ -234,6 +235,31 @@ export function upgradeRepositoryGenerations(database: DatabaseSync) {
         "UPDATE scans SET repository_generation=? WHERE repository_generation=?",
       )
       .run(identity.generation, identity.previous);
+  }
+}
+
+export function upgradeMacVolumes(database: DatabaseSync) {
+  const targets = database
+    .prepare(
+      `SELECT id,current_path,repository_identity FROM security_targets
+       WHERE repository_identity GLOB 'repository_sha256_*' OR EXISTS (
+         SELECT 1 FROM scans WHERE target_id=security_targets.id AND repository_generation GLOB 'repository_sha256_*')`,
+    )
+    .all();
+  if (!targets.length) return;
+  const tools = migrationTools(database);
+  if (!tools) return;
+  for (const target of targets) {
+    const path = String(target.current_path);
+    const live = gitGeneration(path, tools.git, tools.stat);
+    if (live?.volumes)
+      macOwner(
+        database,
+        String(target.id),
+        path,
+        target.repository_identity as string | null,
+        live,
+      )?.upgrade?.();
   }
 }
 

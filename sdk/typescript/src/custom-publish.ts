@@ -1,6 +1,11 @@
+import type { PublicationDelivery } from "./publication.js";
 import { loadContractWithScanDirectory } from "./contract.js";
 import { CodexSecurityError } from "./errors.js";
-import { FindingsClient, type FindingsRequest } from "./findings-client.js";
+import {
+  FindingsClient,
+  matchesPublishedFindings,
+  type FindingsRequest,
+} from "./findings-client.js";
 import type { Finding } from "./models.js";
 import { bundledPluginRoot, type runWorkbench } from "./runtime.js";
 import {
@@ -9,7 +14,8 @@ import {
   workflowDestination,
 } from "./finding-workflow.js";
 import {
-  PublicationTelemetryRecorder,
+  recordPublication,
+  type PublicationTelemetryRecorder,
   type PublicationTelemetry,
   type PublicationTelemetryObserver,
 } from "./publication-telemetry.js";
@@ -57,23 +63,9 @@ export async function publishScanToCustomInternal(
   options: PublishScanToCustomOptions,
   dependencies: CustomPublicationDependencies = {},
 ): Promise<CustomPublicationResult> {
-  const telemetry = new PublicationTelemetryRecorder(
-    "custom",
-    options.onTelemetry,
+  return recordPublication("custom", options, (telemetry) =>
+    publishScanToCustomAttempt(scanDirectory, options, dependencies, telemetry),
   );
-  try {
-    const result = await publishScanToCustomAttempt(
-      scanDirectory,
-      options,
-      dependencies,
-      telemetry,
-    );
-    telemetry.notify(result.telemetry!);
-    return result;
-  } catch (error) {
-    telemetry.notifyFailure(options);
-    throw error;
-  }
 }
 
 async function publishScanToCustomAttempt(
@@ -88,53 +80,52 @@ async function publishScanToCustomAttempt(
       signal: options.signal,
       expectedScanId: options.expectedScanId,
     });
-  const { manifest, findings } = contract;
-  telemetry.counts.selected = findings.findings.length;
-  if (findings.findings.length === 0 && options.workflowId === undefined) {
+
+  const { scan } = contract.manifest;
+  const findings = contract.findings.findings;
+  const repositoryId = scan.target.targetId;
+  const findingCount = findings.length;
+  telemetry.counts.selected = findingCount;
+  if (!findingCount && options.workflowId === undefined)
     throw new CodexSecurityError(
       "The completed scan has no findings to publish.",
     );
-  }
-  const repositoryId = manifest.scan.target.targetId;
-  let invoked = false;
-  const publish = async (): Promise<CustomPublicationResult> => {
-    invoked = true;
-    const client = options.dryRun
-      ? null
-      : new FindingsClient(
-          options.findingsUrl,
-          options.signal,
-          dependencies.fetch,
-        );
-    if (client !== null) {
-      options.signal?.throwIfAborted();
-      telemetry.attempted = true;
-      telemetry.counts.submitted = findings.findings.length;
-      // The bulk API acknowledges IDs; it does not distinguish inserts from upserts.
-      telemetry.counts.created = null;
-      telemetry.counts.reused = null;
-      telemetry.counts.acknowledged = null;
-      telemetry.counts.failed = null;
-      telemetry.outcome = "indeterminate";
-    }
-    const findingIds =
-      client === null
-        ? findings.findings.map((finding) => finding.findingId)
-        : await client.publish(findings.findings, repositoryId);
-    telemetry.outcome = options.dryRun ? "preview" : "completed";
-    telemetry.counts.acknowledged = options.dryRun ? 0 : findingIds.length;
+  const summary = { scanId: scan.id, repositoryId, findingCount };
+  if (options.dryRun)
+    return {
+      ...summary,
+      findingIds: findings.map(({ findingId }) => findingId),
+      dryRun: true,
+      findings,
+      telemetry: telemetry.snapshot("preview"),
+    } satisfies CustomPublicationResult & PublicationDelivery;
+
+  const publish = async () => {
+    const client = new FindingsClient(
+      options.findingsUrl,
+      options.signal,
+      dependencies.fetch,
+    );
+    options.signal?.throwIfAborted();
+    telemetry.attempted = true;
+    telemetry.counts.submitted = findingCount;
+    // The bulk API acknowledges IDs; it does not distinguish inserts from upserts.
+    telemetry.counts.created = null;
+    telemetry.counts.reused = null;
+    telemetry.counts.acknowledged = null;
+    telemetry.counts.failed = null;
+    telemetry.outcome = "indeterminate";
+    const findingIds = await client.publish(findings, repositoryId);
+    telemetry.outcome = "completed";
+    telemetry.counts.acknowledged = findingIds.length;
     telemetry.counts.failed = 0;
     return {
-      scanId: manifest.scan.id,
-      repositoryId,
+      ...summary,
       findingIds,
-      findingCount: findingIds.length,
-      ...(options.dryRun ? { dryRun: true, findings: findings.findings } : {}),
       telemetry: telemetry.snapshot(),
-    };
+    } satisfies CustomPublicationResult & PublicationDelivery;
   };
-  if (options.workflowId === undefined || options.dryRun)
-    return await publish();
+  if (options.workflowId === undefined) return await publish();
   const workflow = new FindingWorkflow(
     options.workflowId,
     dependencies.environment,
@@ -143,14 +134,23 @@ async function publishScanToCustomAttempt(
   );
   await workflow.protectArtifacts(canonicalDirectory);
   await workflow.bind({
-    scanId: manifest.scan.id,
+    scanId: scan.id,
     scanDir: canonicalDirectory,
     artifactDigest: scanArtifactDigest(contract),
     destination: workflowDestination(options.findingsUrl),
   });
   await workflow.complete("scan", null);
   const result = await workflow.run("publish", publish);
-  if (invoked) return result;
-  telemetry.counts.reused = result.findingCount;
+  if (telemetry.attempted) return result;
+  if (
+    result?.scanId !== scan.id ||
+    result.repositoryId !== repositoryId ||
+    result.findingCount !== findingCount ||
+    !matchesPublishedFindings(findings, result.findingIds)
+  )
+    throw new CodexSecurityError(
+      "The saved publication receipt does not match the sealed scan.",
+    );
+  telemetry.counts.reused = findingCount;
   return { ...result, telemetry: telemetry.snapshot("completed") };
 }

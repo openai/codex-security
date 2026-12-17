@@ -84,6 +84,7 @@ test.each([
   ["lost reply", "available", true, lostReply],
   ["lost reply", "empty", true, lostReply],
   ["lost reply", "unavailable", true, lostReply],
+  ["lost reply", "malformed", true, lostReply],
   ["canceled after commit", "available", true, "interrupted"],
   ["canceled after commit", "unavailable", true, "interrupted"],
   ["model failure", "available", true, stopped],
@@ -144,6 +145,8 @@ test.each([
         runWorkbench: async (options, args, input) => {
           if (args[0] === "list-scans") {
             if (receiptLookup === "empty") return { scans: [] };
+            if (receiptLookup === "malformed")
+              return { scans: [{ scanId: 42, recipeAvailable: false }] };
             if (receiptLookup === "unavailable")
               throw new Error("Synthetic unavailable registration receipt");
           }
@@ -164,7 +167,7 @@ test.each([
             ];
           if (boundary === "canceled before launch") controller.abort();
           // Older workbenches assign their own IDs and require a history lookup.
-          if (receiptLookup === "unavailable")
+          if (receiptLookup === "unavailable" || receiptLookup === "malformed")
             input = JSON.stringify({
               ...JSON.parse(input!),
               scanId: undefined,
