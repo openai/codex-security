@@ -282,11 +282,10 @@ export function strings(value: unknown): string[] {
     : [];
 }
 
-/** Keep the file location when a scanner omits or misreports its line number. */
-export function locationLine(value: unknown): number | null {
-  return typeof value === "number" && Number.isSafeInteger(value) && value > 0
-    ? value
-    : null;
+/** A scanner may omit a line. An end line also needs a valid start. */
+export function locationLine(value: unknown, start: number | null = 1) {
+  if (typeof value !== "number" || !Number.isSafeInteger(value)) return null;
+  return start !== null && value >= start ? value : null;
 }
 
 /** Paths that cannot be attributed to a repository stay in original evidence. */
