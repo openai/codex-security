@@ -765,6 +765,9 @@ export async function captureSavedResults(
     findingScope && "filePaths" in findingScope
       ? findingScope.filePaths
       : undefined;
+  // An excluded reduction must not absorb a discovery through sourceFindings.
+  const inScope = <Row extends Fields>(rows: Row[]) =>
+    findingsWithinScope(rows, includePaths, filePaths, excludePaths);
   const stopped =
     binding.status === "failed" ||
     binding.status === "canceled" ||
@@ -791,13 +794,11 @@ export async function captureSavedResults(
   function prepareStoppedDraft(draft: ScanDraftInput, pending: boolean) {
     if (pending) {
       const { findings } = draft;
-      draft.findings = inScope(findings) as typeof findings;
-      const warning = "Skipped out-of-scope finding from a saved checkpoint.";
-      if (
-        draft.findings.length < findings.length &&
-        !warnings.includes(warning)
-      )
-        warnings.push(warning);
+      draft.findings = inScope(findings);
+      if (draft.findings.length !== findings.length) {
+        const warning = "Skipped out-of-scope finding from a saved checkpoint.";
+        if (!warnings.includes(warning)) warnings.push(warning);
+      }
     }
     // Don't let an unsupported rejection hide an earlier report. Keep the
     // original receipt references for diagnostics during finalization.
@@ -820,9 +821,6 @@ export async function captureSavedResults(
       root.close();
     }
   }
-  // An excluded reduction must not absorb a discovery through sourceFindings.
-  const inScope = (rows: Fields[]) =>
-    findingsWithinScope(rows, includePaths, filePaths, excludePaths);
   const inputs = savedInputs(dir, workers, frozenSourceDigests);
   function readFrozen() {
     if (frozenSourceDigests)
