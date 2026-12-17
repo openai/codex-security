@@ -3192,6 +3192,14 @@ export async function main(
     writeCommandError(error, hint);
     throw error;
   }
+  async function withSignal<T>(run: (signal: AbortSignal) => Promise<T>) {
+    const { signal, removeSignals } = commandSignal(dependencies);
+    try {
+      return await run(signal);
+    } finally {
+      removeSignals();
+    }
+  }
   async function runFindingCommand<T>(
     canceled: string,
     run: (signal: AbortSignal) => Promise<T>,
@@ -8516,7 +8524,7 @@ export async function main(
       patchRunCommands(
         dependencies.currentDirectory,
         dependencies.environment,
-        (controller) => listenForAbort(dependencies, controller),
+        withSignal,
       ),
     );
   }
@@ -8893,14 +8901,7 @@ export async function main(
         recordValidationFailure(format);
       },
       recordsInput: dependencies.recordsInput ?? process.stdin,
-      async withSignal(run) {
-        const { signal, removeSignals } = commandSignal(dependencies);
-        try {
-          return await run(signal);
-        } finally {
-          removeSignals();
-        }
-      },
+      withSignal,
       async createAgent(project, checkoutOwned) {
         if (project?.input.exploitability !== undefined)
           writeOptionalDiagnostic(

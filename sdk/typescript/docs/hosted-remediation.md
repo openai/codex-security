@@ -122,68 +122,17 @@ resubmitting execution.
 
 ## Resumable repairs
 
-Use `cs patch run` to dispatch multi-pass repairs from an agent or job queue.
-The CLI coordinates the roles across separate invocations. It starts no
-models and leaves the original checkout untouched. The host supplies the
-agents, enforces their sandboxes and owns the private state directory.
+Run `cs patch run skill` for the [input and dispatch loop](hosted-patch/SKILL.md)
+when your host runs the [multi-pass roles](../../../docs/multi-pass.md) across
+separate CLI calls. The host provides the agents and enforces their sandboxes.
+Protect the state directory because it contains source, responses and reviews.
 
-Start with a clean checkout at a full Git commit. Save the
-[example input](hosted-patch/SKILL.md#prepare-once) as `input.json` and
-substitute the checkout root, commit, finding, model and identity. Use
-`operation: "patch"` and `mode: "multi-pass"`. Set `STATE` to a new or empty
-private directory outside the repository. Keep it private throughout the run
-because it contains source, role responses and reviews.
-
-```sh
-cs patch run skill
-cs patch run init --input input.json --state "$STATE"
-cs patch run next --state "$STATE"
-cs patch run submit --state "$STATE" --result result.json
-# Repeat next and submit until the status is ready.
-cs patch run finalize --state "$STATE" > decision.json
-```
-
-The default is one proposal and up to three rounds. The optional positive
-integers `candidates` and `maxRounds` follow the
-[multi-pass routing rules](../../../docs/multi-pass.md). Pass repository
-guidance in `instructions` and requested checks in `validationInstructions`.
-The file protocol supports patch proposals only. It has no authenticated
-command stream for confirming an existing fix.
-
-### Dispatch and resume
-
-`next` returns `model`, `reasoningEffort` and the outstanding `requests`.
-Start a fresh session for each request in its `directory` using the supplied
-`prompt`, `outputSchema`, `workspace` and `sandbox`. The agent needs the same
-paths and read access to the borrowed Git objects. Only a solver may write in
-its assigned workspace. Reviewers share a read-only candidate checkout.
-
-Stop each role and release its mount before submitting its answer. Workspaces
-can move after submission. Save the exact JSON response as a string in
-`finalResponse`. An optional `sessionId` identifies the caller's session.
-For example, a review submission in `result.json` could contain
-
-```json
-{
-  "requestId": "00000000-0000-4000-8000-000000000001",
-  "finalResponse": "{\"assessment_md\":\"The query still filters orders by tenant.\"}"
-}
-```
-
-Submit one result at a time in any order. If interrupted, repeat `next` with
-the same CLI, checkout and state. Reconcile the returned IDs with running
-agents before dispatching them again. Stale IDs are rejected. Keep pending
-workspaces intact. The CLI can rebuild completed checkouts from captured diffs.
-
-### Collect the decision
-
-When the status is `ready`, `finalize` returns the same decision on every
-call. Inspect `status`, `evidence`, `executions` and `trees`. For `accepted`,
-read the patch and PR description from `candidate.output` and the corresponding
-Git tree from `trees[candidate.patch_id]`. For `failed`, check `reason` and the
-individual ratings. The CLI measures tree checks separately from role reports.
-Those checks cannot establish which agent ran a command or verify that the host
-enforced isolation. Verify the exported patch before closing a finding.
+`next` returns outstanding requests with stable IDs. Preserve pending workspaces
+until submission. The CLI can rebuild completed checkouts from captured diffs.
+`finalize` returns the same decision on each call and leaves the original
+checkout untouched. Inspect `executions`, `evidence` and `trees` before using a
+patch. File submissions lack the authenticated command history needed to
+confirm an existing fix.
 
 ## JSON-RPC launcher
 

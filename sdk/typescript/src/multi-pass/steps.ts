@@ -27,15 +27,17 @@ import {
 } from "./finding.js";
 import { patchHost } from "./patch.js";
 import { flow } from "./prompts.js";
-import { stepWorkspaces, type SavedCheckout } from "./step-workspace.js";
+import {
+  stepWorkspaces,
+  type SavedCheckout,
+  type StepSource,
+} from "./step-workspace.js";
 import type { PatchRole } from "./turn.js";
 import { createBackend } from "./workers.js";
 import {
   localGit,
   snapshotSubmodules,
   type JudgeWorkspace,
-  type WorkspaceSource,
-  type SubmoduleSnapshot,
 } from "./workspace.js";
 
 const inputSchema = HostedRemediationInputSchema.omit({
@@ -83,11 +85,7 @@ async function json(path: string) {
   return JSON.parse(await readRegularInputFile(path, null));
 }
 
-async function advance(
-  run: Run,
-  source: WorkspaceSource & { submodules: SubmoduleSnapshot },
-  step: PatchStep,
-) {
+async function advance(run: Run, source: StepSource, step: PatchStep) {
   const { input } = run;
   const { candidates, maxRounds } = input;
   const result =
@@ -128,7 +126,6 @@ async function advance(
       throw new PendingPatchTurn();
     const dispatch = {
       ...work,
-      resume: !!result,
       entries: run.entries,
       correction: pending?.correction,
     };

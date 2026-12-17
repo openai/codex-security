@@ -15,10 +15,11 @@ export interface SavedCheckout {
   patchDigest?: string;
 }
 
+export type StepSource = WorkspaceSource & { submodules: SubmoduleSnapshot };
 type Prepared = Awaited<ReturnType<typeof checkout>>;
 type StepWorkspaces = Pick<
   NonNullable<WorkspaceSource["dispatch"]>,
-  "prepare" | "judgeDirectory"
+  "prepare" | "judgeDirectory" | "resume"
 > & {
   retainSolver(slot: number): Promise<void>;
   cleanup(): Promise<void>;
@@ -28,7 +29,7 @@ const discard = (path: string) => rm(path, { recursive: true, force: true });
 // Only a finished checkout is disposable. Resume a pending role in place,
 // including its original index, scratch files and directory identity.
 export function stepWorkspaces(
-  source: WorkspaceSource & { submodules: SubmoduleSnapshot },
+  source: StepSource,
   slots: Record<number, SavedCheckout>,
   resume: boolean,
 ): StepWorkspaces {
@@ -46,15 +47,11 @@ export function stepWorkspaces(
     throw new Error("Invalid saved checkout location.");
   }
 
-  async function open(
-    slot: number,
-    patch?: string,
-    {
-      solver = false,
-      selectedSlot,
-      judgePath,
-    }: { solver?: boolean; selectedSlot?: number; judgePath?: string } = {},
-  ) {
+  const open: StepWorkspaces["prepare"] = async (
+    slot,
+    patch,
+    { solver = false, selectedSlot, judgePath },
+  ) => {
     const location = judgePath
       ? basename(judgePath)
       : solver
@@ -119,7 +116,7 @@ export function stepWorkspaces(
       ino: String(workspace.identity.ino),
     };
     return workspace;
-  }
+  };
 
   // Parallel reviews share one read-only checkout. Only the first opens it.
   function prepare(...args: Parameters<typeof open>) {
@@ -147,5 +144,5 @@ export function stepWorkspaces(
     }
   }
 
-  return { prepare, judgeDirectory, retainSolver, cleanup };
+  return { prepare, judgeDirectory, resume, retainSolver, cleanup };
 }
