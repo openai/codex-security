@@ -41,7 +41,7 @@ test("an imported finding cites two advisories without making them aliases", () 
       context: sarifLeadContext(
         {
           properties: {
-            leads: [{ ruleId, cveIds: [cve], advisoryIds: [ghsa] }],
+            leads: [{ ruleId: ghsa, cveIds: [cve] }],
           },
         },
         {},

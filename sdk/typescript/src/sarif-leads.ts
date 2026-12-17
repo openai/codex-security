@@ -23,7 +23,6 @@ export type SarifLeadContext = {
   sites?: SourceSite[];
   aliasGroups?: string[][];
   citedRules?: string[];
-  advisoryIds?: string[];
 };
 
 function localPath({ uri, uriBaseId }: Fields, semgrepRun?: Fields) {
@@ -99,12 +98,14 @@ export function sarifLeadContext(
   const context = sites.length ? { sites } : {};
   if (tool !== "Codex Security" || !Array.isArray(leads)) return context;
   const rows = leads.map(asRecord);
+  const ids = rows.flatMap((row) =>
+    strings(row?.["cveIds"]).concat(strings(row?.["advisoryIds"])),
+  );
   return {
     ...context,
     citedRules: strings(rows.map((row) => row?.["ruleId"])),
-    advisoryIds: rows.flatMap((row) =>
-      strings(row?.["cveIds"]).concat(strings(row?.["advisoryIds"])),
-    ),
+    // A finding can cite multiple independent advisories.
+    aliasGroups: Array.from(new Set(ids), (id) => [id]),
   };
 }
 

@@ -495,23 +495,25 @@ test("reviewing and re-exporting a finding preserves its link to a supplied OSV 
       properties: { advisories: [{ id, aliases: [alias] }] },
     };
   }
-  await writeJson(path, {
-    version: "2.1.0",
-    runs: [
-      {
-        tool: { driver: { name: "OSV" } },
-        results: [advisory(cve, pysec), advisory(pysec, ghsa)],
-      },
-    ],
-  });
+  async function supply(results: unknown[]) {
+    await writeJson(path, {
+      version: "2.1.0",
+      runs: [{ tool: { driver: { name: "OSV" } }, results }],
+    });
+    return readReport(path);
+  }
   async function readReport(file: string): Promise<[string, LeadReport]> {
     const scan = await prepareScanLeads({ leadSources: [file] }, tmp.path);
     const [report] = scan!.supplied.values();
     return [basename(file), report!];
   }
-  const alerts = await readReport(path);
+  const alerts = await supply([advisory(cve, pysec), advisory(pysec, ghsa)]);
+  const bare = await supply([{ ruleId: pysec, message: { text: pysec } }]);
   let [step] = indexLeadReports(new Map([alerts])).resolveChain([original]);
-  for (const name of ["original", "re-export"]) {
+  for (const [name, source, ruleId] of [
+    ["original", alerts, cve],
+    ["re-export", bare, pysec],
+  ] as const) {
     const root = join(tmp.path, name);
     await mkdir(root);
     const review = await standardDraft(root);
@@ -530,8 +532,9 @@ test("reviewing and re-exporting a finding preserves its link to a supplied OSV 
       report: exported[0],
       ruleId: review.finding.ruleId,
     };
-    const combined = indexLeadReports(new Map([alerts, exported]));
-    expect(() => combined.resolveChain([original, imported])).toThrow(
+    const combined = indexLeadReports(new Map([source, exported]));
+    const alert = { ...original, ruleId };
+    expect(() => combined.resolveChain([alert, imported])).toThrow(
       "same advisory",
     );
 

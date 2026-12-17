@@ -48,16 +48,17 @@ export function indexLeadReports(reports: Map<string, LeadReport>) {
   const roots = findingGroupRoots(groups.map((group) => group.map(normalize)));
   const aliases = Map.groupBy(roots.keys(), (id) => roots.get(id)!);
 
-  // An imported finding may cite several defects. That doesn't make them aliases.
   function issues({ ruleId, context = {} }: LeadResult) {
-    const { advisoryIds = [], aliasGroups = [], citedRules = [] } = context;
-    const ids = advisoryIds.concat(aliasGroups.flat()).map(normalize);
-    for (const rule of [ruleId, ...citedRules]) {
-      if (!rule) continue;
-      const id = normalize(rule);
-      if (roots.has(id) || isAdvisoryId(id)) ids.push(id);
+    const { aliasGroups = [], citedRules = [] } = context;
+    const found = new Set<string>();
+    for (const name of [ruleId, ...citedRules, ...aliasGroups.flat()]) {
+      if (!name) continue;
+      const id = normalize(name);
+      const root = roots.get(id);
+      if (root) found.add(root);
+      else if (isAdvisoryId(id)) found.add(id);
     }
-    return new Set(ids.map((id) => roots.get(id) ?? id));
+    return found;
   }
 
   function resolve({ report, run, result, ruleId }: Reference) {
