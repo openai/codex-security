@@ -5185,7 +5185,7 @@ export class CodexSecurity {
                 const request = {
                   version: 2 as const,
                   requestId: randomUUID(),
-                  ...hosted.context,
+                  ...structuredClone(hosted.context),
                   scanId: runtimePaths["CODEX_SECURITY_SCAN_ID"]!,
                   prompt:
                     severityRubric === undefined
@@ -5210,7 +5210,7 @@ export class CodexSecurity {
                 let result;
                 try {
                   const execution = hosted.executor.run(
-                    structuredClone(request),
+                    { ...request, runtime: structuredClone(request.runtime) },
                     {
                       signal: signal ?? new AbortController().signal,
                       onEvent: hosted.onEvent,
