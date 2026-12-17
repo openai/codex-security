@@ -298,10 +298,9 @@ export function normalizeSnykSarif(
         record(rule?.["shortDescription"], "Rule shortDescription")["text"],
         "Rule title",
       );
-      const severity =
-        /^(Critical|High|Medium|Low) severity - /u
-          .exec(title)?.[1]
-          ?.toLowerCase() ?? "unknown";
+      const severity = reportableScannerSeverity(
+        /^(Critical|High|Medium|Low) severity - /u.exec(title)?.[1],
+      );
       const message = requiredText(
         record(result["message"], "Result message")["text"],
         "Result message text",
