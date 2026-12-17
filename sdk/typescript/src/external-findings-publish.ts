@@ -47,7 +47,7 @@ import {
   snykFileRepositories,
   type CloudFindingsReader,
 } from "./external-findings-read.js";
-import { canonicalJson, isRecord } from "./record.js";
+import { asRecord, canonicalJson, isRecord } from "./record.js";
 import { notify } from "./value.js";
 import { wizCsvRepositoryUrl } from "./wiz-csv.js";
 import { isWizPackageFinding, wizFindingRepository } from "./wiz-findings.js";
@@ -516,7 +516,9 @@ function matchPublicationReceipt(
   )
     throw new CodexSecurityError(mismatch);
   const actual = { created: 0, updated: 0, unchanged: 0, error: 0 };
-  const items = receipt.results.map((result) => {
+  const saved = [];
+  const failures: ExternalPublicationResult["failures"] = [];
+  for (const result of receipt.results) {
     const expected = remaining.get(result.client_id);
     if (!expected) throw new CodexSecurityError(mismatch);
     remaining.delete(result.client_id);
@@ -540,7 +542,11 @@ function matchPublicationReceipt(
         throw new CodexSecurityError(
           "Cloud returned inconsistent item error fields.",
         );
-      return { expected, outcome, error } as const;
+      failures.push({
+        source_finding_id: expected.source_finding_id,
+        ...error,
+      });
+      continue;
     }
     if (
       error !== null ||
@@ -552,27 +558,28 @@ function matchPublicationReceipt(
       throw new CodexSecurityError(
         "Cloud returned an incomplete saved finding.",
       );
-    return {
+    saved.push({
       expected,
       outcome,
       source_report_id,
       observation_id,
       canonical_finding_id,
       version,
-    } as const;
-  });
+      environmentId: batch.repository.environment_id,
+    });
+  }
   if (canonicalJson(receipt.counts) !== canonicalJson(actual))
     throw new CodexSecurityError(
       "Cloud returned inconsistent publication counts.",
     );
-  return { receipt, batch, items };
+  return { receipt, saved, failures };
 }
 
 type AcknowledgedBatch = ReturnType<typeof matchPublicationReceipt>;
 
 function acknowledgedReceipts(
   requests: FindingImportRequest[],
-  receipts: FindingImportReceipt[] = [],
+  receipts: unknown[] = [],
 ) {
   if (receipts.length > requests.length)
     throw new CodexSecurityError(
@@ -883,9 +890,9 @@ interface PublicationSelection {
   sourcePositions?: ReadonlyMap<string, readonly number[]>;
 }
 
-function ownData(value: unknown, key: string) {
+function ownData(value: unknown, key: string): unknown {
   return isRecord(value) && !isProxy(value)
-    ? (Object.getOwnPropertyDescriptor(value, key)?.value as unknown)
+    ? Object.getOwnPropertyDescriptor(value, key)?.value
     : undefined;
 }
 
@@ -1092,37 +1099,33 @@ function withReceipts(
 
 async function preparePublicationInput(
   supplied: PreparePublicationInput,
-  options: NormalizedExternalPublicationOptions,
+  {
+    provider,
+    sourceKey,
+    repository,
+    inspectorProjectMap,
+  }: NormalizedExternalPublicationOptions,
   dependencies: ExternalPublicationDependencies,
   readerSources: readonly ExternalSourceRepository[],
   workbench?: WorkbenchPublication | "preview",
   declaredUrl?: string,
   fileRepositories?: () => readonly ExternalSourceRepository[],
 ): Promise<PreparedExternalPublication> {
-  const fileSource = fileSourceDeclaration(
-    options.provider,
-    declaredUrl,
-    "cloud",
-  );
+  const fileSource = fileSourceDeclaration(provider, declaredUrl, "cloud");
   const record = workbench === "preview" ? undefined : workbench?.record;
-  const { inspectorProjectMap } = options;
   function progress(
     phase: ExternalPublicationProgress["phase"],
     completed = 0,
     total?: number,
   ) {
-    notify(() =>
-      dependencies.onProgress?.(
-        total === undefined
-          ? { phase, completed }
-          : { phase, completed, total },
-      ),
-    );
+    const event: ExternalPublicationProgress = { phase, completed };
+    if (total !== undefined) event.total = total;
+    notify(() => dependencies.onProgress?.(event));
   }
   if (
-    !options.sourceKey.trim() ||
-    options.sourceKey.includes("\0") ||
-    Buffer.byteLength(options.sourceKey) > 512
+    !sourceKey.trim() ||
+    sourceKey.includes("\0") ||
+    Buffer.byteLength(sourceKey) > 512
   ) {
     throw new CodexSecurityError(
       "The source key must contain 1–512 UTF-8 bytes and no NUL characters. Use a stable scanner organization/project/branch namespace across imports.",
@@ -1132,22 +1135,22 @@ async function preparePublicationInput(
   dependencies.signal?.throwIfAborted();
   progress("reading");
   const trivyReportUrls =
-    options.provider === "trivy" && typeof supplied !== "function"
+    provider === "trivy" && typeof supplied !== "function"
       ? trivyBatchSourceUrls(
           supplied.current,
           supplied.current.findings.length > 0,
         )
       : undefined;
-  if (trivyReportUrls) validateTrivyRepositoryUrl(options.repository);
+  if (trivyReportUrls) validateTrivyRepositoryUrl(repository);
   const catalogKey = trivyReportUrls
     ? (url: string) => cloudSourceKey(url, "github")
     : cloudRepositoryUrlKey;
   const state = externalPublicationStateDirectory(environment);
   function checkSelection(input: PublicationSelection) {
     const parsed = input.current;
-    checkTrivyReportProvider(options.provider, parsed.report);
+    checkTrivyReportProvider(provider, parsed.report);
     for (const finding of parsed.findings)
-      checkRetainedTrivyProvider(options.provider, finding);
+      checkRetainedTrivyProvider(provider, finding);
     if (!parsed.findings.length) throw new NoPublishableFindingsError(parsed);
   }
   if (typeof supplied !== "function") checkSelection(supplied);
@@ -1155,7 +1158,7 @@ async function preparePublicationInput(
   const apiBaseUrl = cloudBaseUrl(environment);
   const cloudApiUrl = `${apiBaseUrl}/external`;
   // Validate the configured return destination before authentication or uploads.
-  cloudFindingsUrl(environment, options.repository);
+  cloudFindingsUrl(environment, repository);
   const credentials = await (
     dependencies.credentials ??
     (() => readCloudCredentials(environment, dependencies.signal))
@@ -1163,7 +1166,7 @@ async function preparePublicationInput(
   let canStartJob = false;
   let repositorySeverities: string[] | undefined;
   const jobVersionHeader = "Codex-Security-Private-Import-Job-Version";
-  const providerJobVersion = privateJobVersions[options.provider];
+  const providerJobVersion = privateJobVersions[provider];
   // Older services recognize an exact v2 request for AWS. Only ask for v3
   // when publishing a provider introduced by that contract.
   const requestedJobVersion = String(providerJobVersion ?? 2);
@@ -1197,13 +1200,12 @@ async function preparePublicationInput(
       },
     );
     if (!response.ok) {
-      const payload = (await response.json().catch(() => null)) as {
-        error?: { message?: string };
-      } | null;
+      const payload = asRecord(await response.json().catch(() => undefined));
       const retryAfter = response.headers.get("Retry-After");
-      const detail = payload?.error?.message ?? response.statusText;
+      const detail = asRecord(payload?.["error"])?.["message"];
+      const reason = typeof detail === "string" ? detail : response.statusText;
       let message = `Cloud import failed (HTTP ${response.status}).`;
-      if (detail) message += ` ${detail}`;
+      if (reason) message += ` ${reason}`;
       if (repositoryCatalog && response.status === 404) {
         if (!/[.!?]$/u.test(message)) message += ".";
         message +=
@@ -1223,7 +1225,7 @@ async function preparePublicationInput(
       );
       canStartJob =
         advertised("Codex-Security-Private-Import-Providers")?.includes(
-          options.provider,
+          provider,
         ) ?? false;
       jobApiVersion =
         response.headers.get(jobVersionHeader) === requestedJobVersion
@@ -1239,14 +1241,14 @@ async function preparePublicationInput(
     do {
       const result = validateRepositories(
         await request(
-          `/repositories?limit=20&repository=${encodeURIComponent(options.repository)}${page ? `&page=${encodeURIComponent(page)}` : ""}`,
+          `/repositories?limit=20&repository=${encodeURIComponent(repository)}${page ? `&page=${encodeURIComponent(page)}` : ""}`,
         ),
       );
       destinations.push(
         ...result.data.filter(
           (item) =>
-            item.id === options.repository ||
-            catalogKey(item.url) === catalogKey(options.repository),
+            item.id === repository ||
+            catalogKey(item.url) === catalogKey(repository),
         ),
       );
       page = result.next;
@@ -1259,13 +1261,13 @@ async function preparePublicationInput(
         );
       if (page !== null) seenPages.add(page);
     } while (page !== null);
-    if (destinations.length !== 1)
+    const [destination] = destinations;
+    if (!destination || destinations.length !== 1)
       throw new CodexSecurityError(
         destinations.length
           ? "The repository matches multiple connectors. Select an unambiguous Cloud repository."
           : "The destination repository is not available to this Cloud account. Copy its repository URL or ID from Codex Security Cloud and check that you are signed into the intended account.",
       );
-    const destination = destinations[0]!;
     if (trivyReportUrls) validateTrivyRepositoryUrl(destination.url);
     return destination;
   }
@@ -1275,13 +1277,13 @@ async function preparePublicationInput(
   if (deferred) checkSelection(resolved);
   const report: ExternalFindings & Partial<SnykIssuesFindings> =
     resolved.current;
-  const source = { provider: options.provider, source_key: options.sourceKey };
-  const importPrefix = source.provider === "sonar" ? "/v2" : "";
+  const source = { provider, source_key: sourceKey };
+  const importPrefix = provider === "sonar" ? "/v2" : "";
   const sourceReportsPath = importPrefix + sourcePath(destination);
-  const hosted = options.provider === "snyk" || options.provider === "semgrep";
+  const hosted = provider === "snyk" || provider === "semgrep";
   const parsed = hostedPublicationFindings(
     report,
-    options.provider,
+    provider,
     destination,
     readerSources,
   );
@@ -1294,7 +1296,7 @@ async function preparePublicationInput(
       destination.id,
       destination.repo_connector_id,
       source,
-      publicationIdentity(parsed, options.provider),
+      publicationIdentity(parsed, provider),
       ...(workbench === "preview"
         ? ["preview"]
         : workbench
@@ -1313,7 +1315,7 @@ async function preparePublicationInput(
     dependencies.signal,
   );
   const scopedSemgrepReport =
-    options.provider === "semgrep" &&
+    provider === "semgrep" &&
     "sourceFormat" in parsed &&
     isSemgrepPlatformFormat(parsed.sourceFormat);
   function wasReset(content: SavedSubmission) {
@@ -1335,7 +1337,7 @@ async function preparePublicationInput(
       );
   }
   function suppliedSemgrepScopeDigest() {
-    const scope = semgrepPlatformReportScope(report, options.provider);
+    const scope = semgrepPlatformReportScope(report, provider);
     return hash(
       "sha256",
       canonicalJson(
@@ -1362,8 +1364,7 @@ async function preparePublicationInput(
       throw new Error("Saved import account or requests do not match.");
     content.requests = content.requests.map(validateImportRequest);
     const actual = submissionFindings(content.requests);
-    for (const finding of actual)
-      checkRetainedTrivyProvider(options.provider, finding);
+    for (const finding of actual) checkRetainedTrivyProvider(provider, finding);
     if (
       content.requests.some(
         (batch) =>
@@ -1374,7 +1375,7 @@ async function preparePublicationInput(
       )
     )
       throw new Error("Saved import destination does not match.");
-    checkFindingProvider({ ...parsed, findings: actual }, options.provider);
+    checkFindingProvider({ ...parsed, findings: actual }, provider);
     const expected = repositoryFindings(parsed, content.repositorySeverities);
     if (canonicalJson(actual) !== canonicalJson(expected.map(wireFinding)))
       throw new CodexSecurityError(
@@ -1398,16 +1399,24 @@ async function preparePublicationInput(
   async function readCompletedPublication(requests: FindingImportRequest[]) {
     const bytes = await readOptionalFile(join(state, key + ".result.json"));
     if (bytes === undefined) return;
-    const result = JSON.parse(bytes) as ExternalPublicationResult;
+    const result = asRecord(JSON.parse(bytes));
+    const receipts = result?.["receipts"];
     if (
-      (result.status === "complete" || result.status === "partial") &&
-      result.receipts.length === requests.length &&
-      result.receipts.every((r, i) => r.id === requests[i]!.request_id)
+      (result?.["status"] !== "complete" && result?.["status"] !== "partial") ||
+      !Array.isArray(receipts) ||
+      receipts.length !== requests.length ||
+      !requests.every(
+        ({ request_id }, i) => asRecord(receipts[i])?.["id"] === request_id,
+      )
     )
-      return {
-        receipts: acknowledgedReceipts(requests, result.receipts),
-        verified: result.verified,
-      };
+      return;
+    const acknowledged = acknowledgedReceipts(requests, receipts);
+    // Completed submissions verified every saved item. Never replay an arbitrary count.
+    const verified = acknowledged.reduce(
+      (n, batch) => n + batch.saved.length,
+      0,
+    );
+    if (result["verified"] === verified) return { acknowledged, verified };
   }
   await validatePreparedOutputDir(state, undefined, true).catch(
     nullIfMissingFile,
@@ -1449,16 +1458,16 @@ async function preparePublicationInput(
   const privateSaved = await readPrivate();
   const usePrivateImport =
     !saved && (canStartJob || privateSaved !== undefined);
-  const scopedSource = source.provider === "continuum" ? source : undefined;
+  const scopedSource = provider === "continuum" ? source : undefined;
   async function preparePrivateAttempt() {
-    if (source.source_key.trim() !== source.source_key)
+    if (sourceKey.trim() !== sourceKey)
       throw new CodexSecurityError(
         "A private source key cannot have leading or trailing whitespace.",
       );
     const context = await privateClient.context(scopedSource);
     const report = selectPrivateReport(
       parsed.findings,
-      source.provider,
+      provider,
       context,
       privateSaved?.contextVersion === context.context_version
         ? privateSaved.format
@@ -1522,7 +1531,7 @@ async function preparePublicationInput(
   const sourceFor = (url: string, platform?: "other") =>
     hostedRepositoryMatcher(
       platform ? { ...report, sourceRepositoryPlatform: platform } : report,
-      options.provider,
+      provider,
       declaredUrl,
       { url },
       readerSources,
@@ -1577,7 +1586,6 @@ async function preparePublicationInput(
     { findings, report }: Pick<ExternalFindings, "findings" | "report">,
     historical = Boolean(saved),
   ) {
-    const { provider } = options;
     checkTrivyReportProvider(provider, report);
     // A catalog casing or spelling change keeps the original source comparison target.
     const approved = hosted ? saved?.approvedRepositoryUrl : undefined;
@@ -1735,13 +1743,13 @@ async function preparePublicationInput(
   if (!saved) {
     for (const finding of parsed.findings) {
       if (
-        options.provider !== "semgrep" &&
-        isSemgrepPlatformEvidence(finding, options.provider)
+        provider !== "semgrep" &&
+        isSemgrepPlatformEvidence(finding, provider)
       )
         throw new CodexSecurityError(
           "Semgrep Platform evidence requires the semgrep provider.",
         );
-      if (options.provider !== "snyk" && isSnykRestFinding(finding))
+      if (provider !== "snyk" && isSnykRestFinding(finding))
         throw new CodexSecurityError(
           "Snyk REST evidence requires the snyk provider.",
         );
@@ -1968,8 +1976,7 @@ async function preparePublicationInput(
       progress("preparing", 0, ready);
       const rows = await readInBatches(direct.findings, async (finding) => {
         const query = new URLSearchParams({
-          provider: source.provider,
-          source_key: source.source_key,
+          ...source,
           source_finding_id: finding.source_finding_id,
           limit: "2",
         });
@@ -1984,8 +1991,8 @@ async function preparePublicationInput(
         if (
           previous &&
           (previous.source_finding_id !== finding.source_finding_id ||
-            previous.source.provider !== source.provider ||
-            previous.source.source_key !== source.source_key ||
+            previous.source.provider !== provider ||
+            previous.source.source_key !== sourceKey ||
             previous.repo_id !== destination.id ||
             previous.repo_connector_id !== destination.repo_connector_id)
         )
@@ -2046,7 +2053,7 @@ async function preparePublicationInput(
     const requests = saved?.requests ?? (await prepareRequests());
     const bindSemgrepScope =
       !saved &&
-      options.provider === "semgrep" &&
+      provider === "semgrep" &&
       report.findings.some(
         (finding) =>
           !isSemgrepPlatformEvidence(finding, "semgrep") &&
@@ -2089,19 +2096,18 @@ async function preparePublicationInput(
         acknowledged: AcknowledgedBatch[],
         verified: number,
       ): ExternalPublicationResult => {
-        const counts = { created: 0, updated: 0, unchanged: 0, error: 0 };
-        const failures: ExternalPublicationResult["failures"] = [];
+        const failures = acknowledged.flatMap((batch) => batch.failures);
+        const counts = {
+          created: 0,
+          updated: 0,
+          unchanged: 0,
+          error: failures.length,
+        };
         let unacknowledged = ready;
-        for (const { items } of acknowledged)
-          for (const item of items) {
-            counts[item.outcome]++;
-            unacknowledged--;
-            if (item.outcome === "error")
-              failures.push({
-                source_finding_id: item.expected.source_finding_id,
-                ...item.error,
-              });
-          }
+        for (const { receipt, saved } of acknowledged) {
+          unacknowledged -= receipt.item_count;
+          for (const { outcome } of saved) counts[outcome]++;
+        }
         return {
           cloudApiUrl,
           cloudUrl: preview.cloudUrl,
@@ -2163,7 +2169,7 @@ async function preparePublicationInput(
           if (saved) {
             const completed = await readCompletedPublication(requests);
             if (completed)
-              return result(completed.receipts, completed.verified);
+              return result(completed.acknowledged, completed.verified);
             throw interruptedPreview(message);
           }
           if (pending) throw new CodexSecurityError(message);
@@ -2215,13 +2221,9 @@ async function preparePublicationInput(
           }
           // Verify readable source records without mistaking a newer concurrent
           // observation for failure of the original, immutable import receipt.
-          const readbacks = acknowledged.flatMap(({ batch, items }) =>
-            items
-              .filter((item) => item.outcome !== "error")
-              .map((item) => ({ item, batch })),
-          );
+          const readbacks = acknowledged.flatMap((batch) => batch.saved);
           progress("verifying", 0, readbacks.length);
-          await readInBatches(readbacks, async ({ item, batch }) => {
+          await readInBatches(readbacks, async (item) => {
             const { expected } = item;
             const report = validateSourceReport(
               await request(
@@ -2241,7 +2243,7 @@ async function preparePublicationInput(
               report.source_finding_id !== expected.source_finding_id ||
               report.repo_id !== destination.id ||
               report.repo_connector_id !== destination.repo_connector_id ||
-              report.environment_id !== batch.repository.environment_id ||
+              report.environment_id !== item.environmentId ||
               canonicalJson(report.source) !== canonicalJson(source)
             )
               throw new CodexSecurityError(

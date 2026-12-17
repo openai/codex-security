@@ -104,6 +104,16 @@ test.each([
   },
 );
 
+test("bulk acknowledgements match each occurrence even when IDs repeat", async () => {
+  const submitted = [...findings, findings[0]!];
+  const publish = (receipt: string[]) =>
+    new FindingsClient(origin, undefined, async () =>
+      Response.json(receipt),
+    ).publish(submitted, repositoryId);
+  expect(await publish(["b", "a", "a"])).toEqual(["b", "a", "a"]);
+  await expect(publish(["b", "b", "a"])).rejects.toThrow("did not acknowledge");
+});
+
 test("publishing permits 20 redirects and refuses the 21st", async () => {
   const chain = Array.from({ length: 20 }, () => redirect(308, "/next"));
   expect(await service(...chain, acknowledgement()).publish()).toEqual([

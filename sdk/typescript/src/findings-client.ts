@@ -16,6 +16,7 @@ import type {
   FindingSearchScope,
 } from "./finding-retrieval.js";
 
+const publishedIds = z.array(z.string());
 const serviceFinding = z.custom<Finding>(isServiceFinding);
 const neighborhoodSchema = z.object({
   finding: serviceFinding,
@@ -159,22 +160,22 @@ export class FindingsClient {
     repositoryId: string,
   ): Promise<string[]> {
     this.signal?.throwIfAborted();
-    const receipt = await this.post("v1/bulk/findings", {
+    const response = await this.post("v1/bulk/findings", {
       findings,
       repositoryId,
     });
-    const expected = new Set(findings.map((finding) => finding.findingId));
+    const receipt = publishedIds.safeParse(response).data;
+    // IDs may repeat across occurrences and the acknowledgement may be reordered.
+    const pending = Map.groupBy(findings, ({ findingId }) => findingId);
     if (
-      !Array.isArray(receipt) ||
+      !receipt ||
       receipt.length !== findings.length ||
-      new Set(receipt).size !== expected.size ||
-      receipt.some((id) => !expected.has(id))
-    ) {
+      receipt.some((id) => !pending.get(id)?.pop())
+    )
       throw new CodexSecurityError(
         "The findings API did not acknowledge all published finding IDs. Check the service before retrying.",
       );
-    }
-    return receipt as string[];
+    return receipt;
   }
 
   async storeDedupeGroups(groups: readonly string[][]): Promise<void> {

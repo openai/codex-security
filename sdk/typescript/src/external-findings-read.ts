@@ -48,7 +48,7 @@ import { normalizeBlackDuckFindings } from "./blackduck-findings.js";
 import { normalizeContinuumFindings } from "./continuum-findings.js";
 import { readCheckmarxFindings } from "./checkmarx-findings.js";
 import { normalizeInspectorFindings } from "./inspector-findings.js";
-import { isRecord } from "./record.js";
+import { asRecord, isRecord } from "./record.js";
 import { readWizSelection, wizFindingRepository } from "./wiz-findings.js";
 import { normalizeArmorCodeFindings } from "./armorcode-findings.js";
 
@@ -198,27 +198,14 @@ export function semgrepSarifRepositories(
     !isRecord(data?.["result"])
   )
     return [];
-  const context = data["runContext"];
-  const references = isRecord(context)
-    ? context["versionControlProvenance"]
-    : undefined;
-  return Array.isArray(references)
-    ? references.flatMap((reference) =>
-        isRecord(reference) &&
-        typeof reference["repositoryUri"] === "string" &&
-        reference["repositoryUri"].trim()
-          ? [
-              {
-                url: reference["repositoryUri"],
-                ...(!partial &&
-                  typeof reference["branch"] === "string" && {
-                    branch: reference["branch"],
-                  }),
-              },
-            ]
-          : [],
-      )
-    : [];
+  const references = asRecord(data["runContext"])?.["versionControlProvenance"];
+  if (!Array.isArray(references)) return [];
+  return references.flatMap((reference) => {
+    if (!isRecord(reference)) return [];
+    const { repositoryUri: url, branch } = reference;
+    if (typeof url !== "string" || !url.trim()) return [];
+    return [!partial && typeof branch === "string" ? { url, branch } : { url }];
+  });
 }
 
 /** A run may name a repository even when it produces no findings. */
@@ -248,15 +235,13 @@ export async function readExternalFindings(
   target: ExternalImportTarget = "cloud",
   references: readonly ExternalSourceRepository[] = [],
 ): Promise<ReadExternalFindings> {
-  const { provider } = options;
+  const { provider, sourceRepositoryUrl } = options;
   if (isLocalOnly(provider)) {
     if (target === "cloud") requireCloudReader(options);
     const { read } = LOCAL_ONLY_PROVIDERS[provider];
-    return {
-      findings: await read(path, options.sourceRepositoryUrl, references),
-    };
+    return { findings: await read(path, sourceRepositoryUrl, references) };
   }
-  const url = options.sourceRepositoryUrl ?? "";
+  const url = sourceRepositoryUrl ?? "";
   if (provider === "sonar") {
     const findings = await readSonarFindings(path, url, target);
     const binding = findings.report?.["repositoryUrl"];
@@ -272,36 +257,21 @@ export async function readExternalFindings(
         : await readCheckmarxFindings(path, url, target);
     return { findings, sourceRepositories: [{ url }] };
   }
-  if (provider === "snyk") {
-    const input = await readScannerJson(path);
-    const findings = await normalizeSnykFile(input, target, references);
-    return { findings, sourceRepositories: snykFileRepositories(input) };
-  }
   if (provider === "semgrep") {
     const input = await readSemgrepReport(path);
     const findings = normalizeSemgrepFindings(
       input,
       {
-        sourceRepositoryUrl: options.sourceRepositoryUrl,
+        sourceRepositoryUrl,
         sourceRepositories: references,
       },
       target,
     );
     if (semgrepPlatformReportRepository(findings)) return { findings };
     const sourceRepositories = sarifFileRepositories(input, "Semgrep") ?? [];
-    if (!sourceRepositories.length && options.sourceRepositoryUrl)
-      sourceRepositories.push({ url: options.sourceRepositoryUrl });
+    if (!sourceRepositories.length && sourceRepositoryUrl)
+      sourceRepositories.push({ url });
     return { findings, sourceRepositories };
-  }
-  if (provider === "armorcode") {
-    const input = await readScannerJson(path);
-    return {
-      findings: normalizeArmorCodeFindings(
-        input,
-        target,
-        options.sourceRepositoryUrl,
-      ),
-    };
   }
   if (provider === "github")
     return { findings: await readGitHubFindings(path, target) };
@@ -316,6 +286,14 @@ export async function readExternalFindings(
     };
   }
   const input = await readScannerJson(path);
+  if (provider === "snyk") {
+    const findings = await normalizeSnykFile(input, target, references);
+    return { findings, sourceRepositories: snykFileRepositories(input) };
+  }
+  if (provider === "armorcode")
+    return {
+      findings: normalizeArmorCodeFindings(input, target, sourceRepositoryUrl),
+    };
   if (provider === "trivy")
     return {
       findings: normalizeTrivyFindings(input, target, options.trivyScanRoot),

@@ -4081,6 +4081,14 @@ test("a held retry returns its completed result until it is replaced or removed,
   await expect(submit(0)).rejects.toThrow("Slow down");
   const path = await f.pendingPath();
   const staged = await readFile(path, "utf8");
+  const completedPath = path.replace(/\.pending\.json$/, ".result.json");
+  const savedResult = await readFile(completedPath, "utf8");
+  await writeFile(
+    completedPath,
+    JSON.stringify({ ...completed, verified: "101" }),
+  );
+  expect((await publicationFailure(held)).result.status).toBe("interrupted");
+  await writeFile(completedPath, savedResult);
   expect(await held.publish()).toEqual(completed);
   expect(await readFile(path, "utf8")).toBe(staged);
   expect(f.posts).toHaveLength(4);
