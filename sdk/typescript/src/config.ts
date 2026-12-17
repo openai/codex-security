@@ -6,7 +6,12 @@ import { inspect } from "node:util";
 import type { CyberAccessProgram } from "@openai/codex-sdk";
 import { parse, stringify, TomlError } from "smol-toml";
 import { z } from "zod";
-import { ConfigurationError, errorMessage } from "./errors.js";
+import {
+  CodexSecurityError,
+  ConfigurationError,
+  errorMessage,
+} from "./errors.js";
+import { readUtf8File } from "./utf8.js";
 
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonValue[] | JsonObject;
@@ -17,6 +22,7 @@ export interface JsonObject {
 export interface CodexSecurityConfig {
   pluginPath?: string;
   codexOverrides?: JsonObject;
+  /** @deprecated Ignored by the Node.js runtime. */
   pythonPath?: string;
 }
 
@@ -575,13 +581,14 @@ export async function readCodexFileProfile(
   }
   let nativeProfile: JsonObject;
   try {
-    nativeProfile = parse(
-      await readFile(join(profileHome, `${profileName}.config.toml`), "utf8"),
-    ) as JsonObject;
+    const path = join(profileHome, `${profileName}.config.toml`);
+    nativeProfile = parse(await readUtf8File(path)) as JsonObject;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
     throw new ConfigurationError(
-      `Could not read Codex profile ${profileName}.`,
+      error instanceof CodexSecurityError
+        ? error.message
+        : `Could not read Codex profile ${profileName}.`,
       { cause: error },
     );
   }

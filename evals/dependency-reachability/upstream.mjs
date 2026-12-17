@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { materialize } from "./upstream/assets.mts";
 import {
   mkdir,
   mkdtemp,
@@ -19,7 +19,7 @@ import { gradeSnapshot, validateSnapshot } from "./upstream/grade.mjs";
 const usage = `Usage: node upstream.mjs --cache DIR [--suite mailparser|pillow|backstage] [--case ID]
        (--prepare-only | --cli PATH [--hosted] | --skill-baseline | --grade-existing RESULTS_DIR [--hosted]) [--jobs N] [--model MODEL] [--out NEW_DIR]
        For --skill-baseline, append -- COMMAND [ARG...] to evaluate a local adapter.
-Fetch verified public inputs using: python3 upstream/assets.py fetch CACHE`;
+Fetch verified public inputs using: node upstream/assets.mts fetch CACHE`;
 const separator = process.argv.indexOf("--", 2);
 const adapter = separator < 0 ? [] : process.argv.slice(separator + 1);
 const { values } = parseArgs({
@@ -91,23 +91,7 @@ async function runCase(scenario, runSkill) {
     upstreamRevision: scenario.revision,
   };
   try {
-    const repo = execFileSync(
-      "python3",
-      [
-        join(import.meta.dirname, "upstream/assets.py"),
-        "materialize",
-        cache,
-        join(scratch, "tree"),
-      ],
-      {
-        input: JSON.stringify({
-          repository: scenario.repository,
-          revision: scenario.revision,
-          stage: scenario.stage,
-        }),
-        encoding: "utf8",
-      },
-    ).trimEnd();
+    const repo = await materialize(cache, join(scratch, "tree"), scenario);
     const sha = commitFixture(repo);
     result.sourceSha = sha;
     result.evidence = validateSnapshot(scenario, repo, sha);
@@ -169,11 +153,11 @@ async function runCase(scenario, runSkill) {
     } else if (cli) {
       const config = join(scratch, "scope.json");
       await jsonFile(config, {
-        exploitability: { scope: { instructions: scenario.callerScope } },
+        validation: { scope: { instructions: scenario.callerScope } },
       });
       const reportFile = join(scratch, "answer.json");
       const args = [
-        "check",
+        "validate",
         scenario.cve,
         "--config",
         config,
@@ -181,7 +165,8 @@ async function runCase(scenario, runSkill) {
         "daybreak_blue",
         "--report-file",
         reportFile,
-        "--json",
+        "--format",
+        "json",
       ];
       if (values.model) args.push("--model", values.model);
       const start = performance.now();

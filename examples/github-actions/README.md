@@ -54,6 +54,9 @@ The workflow uses standard mode with high reasoning effort. See
 [scan options](../../sdk/typescript/docs/cli.md#scan-options-and-output) and
 [Bedrock configuration](../../docs/bedrock.md#select-aws-credentials-and-a-model) for details.
 
+The workflow sets up Python only for older CLI releases that include the
+Python database helper.
+
 To upgrade, change `CODEX_SECURITY_VERSION` to a reviewed CLI release and keep
 the action dependencies pinned to full commit SHAs. Repeat the sandbox check,
 manual baseline, and test PR on the workflow’s runner. Verify that the diff

@@ -1,4 +1,4 @@
-import { isRecord as isObject } from "./record.js";
+import { isRecord } from "./record.js";
 import { hasRequiredFindingText } from "./contract-values.js";
 
 type JsonObject = Record<string, unknown>;
@@ -8,28 +8,24 @@ export function normalizePersistedFindingDetails(
   finding: JsonObject,
   profile: "sdk" | "tracking" = "sdk",
 ): void {
+  const accepted = profile === "tracking" ? hasRequiredFindingText : nonempty;
   const evidenceIds = new Set<string>();
   if (profile === "tracking" && Array.isArray(finding["codeEvidence"])) {
     for (const evidence of finding["codeEvidence"]) {
-      if (isObject(evidence) && isNonEmptyString(evidence["id"]))
+      if (isRecord(evidence) && nonempty(evidence["id"]))
         evidenceIds.add(evidence["id"]);
     }
   }
   if (Array.isArray(finding["code_evidence"])) {
     finding["code_evidence"] = finding["code_evidence"].filter((evidence) => {
       if (
-        !isObject(evidence) ||
-        !isNonEmptyString(evidence["id"]) ||
-        !isNonEmptyString(evidence["code"])
+        !isRecord(evidence) ||
+        !accepted(evidence["id"]) ||
+        !accepted(evidence["code"])
       )
         return false;
       if (profile === "sdk") return true;
-      if (
-        !hasRequiredFindingText(evidence["id"]) ||
-        !hasRequiredFindingText(evidence["code"]) ||
-        evidenceIds.has(evidence["id"])
-      )
-        return false;
+      if (evidenceIds.has(evidence["id"])) return false;
       evidenceIds.add(evidence["id"]);
       return true;
     });
@@ -37,46 +33,12 @@ export function normalizePersistedFindingDetails(
     delete finding["code_evidence"];
   }
 
-  for (const [sectionName, listFields] of [
-    ["rootCause", ["evidenceRefs", "evidence_refs"]],
-    ["root_cause", ["evidenceRefs", "evidence_refs"]],
-    [
-      "validation",
-      [
-        "assertions",
-        "counterEvidence",
-        "evidence",
-        "evidenceRefs",
-        "evidence_refs",
-        "limitations",
-      ],
-    ],
-    [
-      "attackPath",
-      [
-        "assumptions",
-        "blindspots",
-        "controls",
-        "evidenceRefs",
-        "evidence_refs",
-        "limitations",
-        "preconditions",
-        "steps",
-      ],
-    ],
-  ] satisfies Array<[string, string[]]>) {
-    const section = finding[sectionName];
-    if (!isObject(section)) continue;
-    normalizePersistedStringLists(section, listFields);
-  }
-
+  const rootCause = finding["rootCause"];
+  if (isRecord(rootCause)) normalizeLists(rootCause);
   const legacyRootCause = finding["root_cause"];
-  if (isObject(legacyRootCause)) {
-    removeUnsupportedPersistedStrings(legacyRootCause, [
-      "summary",
-      "code",
-      "language",
-    ]);
+  if (isRecord(legacyRootCause)) {
+    normalizeLists(legacyRootCause);
+    normalizeStrings(legacyRootCause, ["summary", "code", "language"]);
   } else if (
     legacyRootCause !== null &&
     (typeof legacyRootCause !== "string" ||
@@ -86,93 +48,89 @@ export function normalizePersistedFindingDetails(
   }
 
   const validation = finding["validation"];
-  if (isObject(validation)) {
-    removeUnsupportedPersistedStrings(
+  if (isRecord(validation)) {
+    normalizeLists(
       validation,
-      ["method", "status", "summary", "disposition", "result"].filter(
-        (field) =>
-          profile === "tracking" ||
-          !["status", "disposition", "result"].includes(field) ||
-          validation[field] !== null,
-      ),
+      "assertions",
+      "counterEvidence",
+      "evidence",
+      "limitations",
     );
+    normalizeStrings(validation, ["method", "summary"]);
+    for (const field of ["status", "disposition", "result"]) {
+      const value = validation[field];
+      if (profile === "sdk" && value === null) continue;
+      if (!nonempty(value)) delete validation[field];
+    }
   }
 
   const attackPath = finding["attackPath"];
-  if (!isObject(attackPath)) return;
-  removeUnsupportedPersistedStrings(attackPath, ["summary"]);
+  if (!isRecord(attackPath)) return;
+  normalizeLists(
+    attackPath,
+    "assumptions",
+    "blindspots",
+    "controls",
+    "limitations",
+    "preconditions",
+    "steps",
+  );
+  normalizeStrings(attackPath, ["summary"]);
   for (const field of ["dataFlow", "data_flow", "dataflow", "reachability"]) {
     const detail = attackPath[field];
-    if (!isObject(detail)) {
-      if (!isNonEmptyString(detail)) delete attackPath[field];
+    if (!isRecord(detail)) {
+      if (!nonempty(detail)) delete attackPath[field];
       continue;
     }
-    removeUnsupportedPersistedStrings(detail, [
+    normalizeStrings(detail, [
       "summary",
       "source",
       "sink",
       "outcome",
       ...(field === "reachability" ? ["attacker", "entrypoint"] : []),
     ]);
-    normalizePersistedStringLists(detail, [
-      "evidenceRefs",
-      "evidence_refs",
+    normalizeLists(
+      detail,
       "transformations",
       ...(field === "reachability" ? ["preconditions"] : []),
-    ]);
+    );
   }
   for (const field of ["impact", "likelihood"]) {
     const detail = attackPath[field];
-    if (isObject(detail)) {
-      removeUnsupportedPersistedStrings(detail, ["level", "rationale", "why"]);
-    } else if (
-      detail !== undefined &&
-      detail !== null &&
-      !isNonEmptyString(detail)
-    ) {
+    if (isRecord(detail)) {
+      normalizeStrings(detail, ["level", "rationale", "why"]);
+    } else if (detail !== undefined && detail !== null && !nonempty(detail)) {
       delete attackPath[field];
     }
   }
 
-  function normalizePersistedStringLists(
-    section: JsonObject,
-    fields: string[],
-  ): void {
-    for (const field of fields) {
+  function normalizeLists(section: JsonObject, ...fields: string[]): void {
+    for (const field of ["evidenceRefs", "evidence_refs", ...fields]) {
       const value = section[field];
-      const accepted = (value: unknown): value is string =>
-        isNonEmptyString(value) &&
-        (profile === "sdk" || hasRequiredFindingText(value));
+      let items: string[] | undefined;
       if (accepted(value)) {
-        if (profile === "tracking" || field !== "evidence")
-          section[field] = [value];
-      } else if (Array.isArray(value)) {
-        const items = value.filter(accepted);
-        if (profile === "tracking" && items.length === 0) delete section[field];
-        else section[field] = items;
-      } else delete section[field];
-      if (
+        if (field === "evidence" && profile === "sdk") continue;
+        items = [value];
+      } else if (Array.isArray(value)) items = value.filter(accepted);
+      // Tracking drops empty lists but keeps [] when only unknown references remain.
+      if (!items || (profile === "tracking" && !items.length))
+        delete section[field];
+      else if (
         profile === "tracking" &&
-        (field === "evidenceRefs" || field === "evidence_refs") &&
-        Array.isArray(section[field])
-      ) {
-        section[field] = section[field].filter(
-          (ref) => typeof ref === "string" && evidenceIds.has(ref),
-        );
-      }
+        (field === "evidenceRefs" || field === "evidence_refs")
+      )
+        section[field] = items.filter((ref) => evidenceIds.has(ref));
+      else section[field] = items;
     }
   }
 
-  function removeUnsupportedPersistedStrings(
-    section: JsonObject,
-    fields: string[],
-  ): void {
+  function normalizeStrings(section: JsonObject, fields: string[]): void {
     for (const field of fields) {
-      if (!isNonEmptyString(section[field])) delete section[field];
+      if (!nonempty(section[field])) delete section[field];
     }
   }
 
-  function isNonEmptyString(value: unknown): value is string {
+  function nonempty(value: unknown): value is string {
     return typeof value === "string" && value.length > 0;
   }
 }

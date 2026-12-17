@@ -12,6 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { after, before, test } from "node:test";
+import { hostedCommand, invokeCli } from "./cli.mjs";
 import {
   commitFixture,
   evidenceHash,
@@ -81,12 +82,32 @@ after(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
+test("the hosted runner enables validate session for the child CLI", async () => {
+  const cli = join(root, "hosted.mjs");
+  await writeFile(
+    cli,
+    `console.log(JSON.stringify({
+      args: process.argv.slice(2),
+      enabled: process.env.CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY
+    }));`,
+  );
+  const { code, stdout, stderr } = await invokeCli(cli, root, [
+    ...hostedCommand,
+    "skill",
+  ]);
+  assert.equal(code, 0, stderr);
+  assert.deepEqual(JSON.parse(stdout.toString("utf8")), {
+    args: ["validate", "session", "skill"],
+    enabled: "1",
+  });
+});
+
 test("a failed investigation keeps its stdout diagnostic in the case directory", async () => {
-  const cli = join(root, "failed-check.mjs");
+  const cli = join(root, "failed-validate.mjs");
   const diagnostic = '{\n  "error": "fixture investigation stopped"\n}\n';
   await writeFile(
     cli,
-    `if (process.env.CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY !== "1") process.exit(2);
+    `if (process.argv[2] !== "validate" || process.env.CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY) process.exit(2);
 process.stdout.write(${JSON.stringify(diagnostic)});
 process.exitCode = 7;\n`,
   );
@@ -103,7 +124,13 @@ process.exitCode = 7;\n`,
       "--out",
       out,
     ],
-    { encoding: "utf8" },
+    {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1",
+      },
+    },
   );
   assert.ifError(run.error);
   assert.equal(run.status, 1, run.stderr);
