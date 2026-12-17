@@ -8,7 +8,8 @@ import type { ZodType } from "zod/v4";
 import type { JsonObject as JsonRecord } from "../types.js";
 import {
   createScanArtifactContext,
-  type ArtifactContext,
+  type ParentArtifactContext,
+  type WorkerArtifactContext,
   type RunArtifactWorkbench,
 } from "../artifact-context.js";
 import {
@@ -84,7 +85,7 @@ export function registerCompactArtifactTools(
     Input extends { scanId: string; handoffClaimToken?: string },
   >(
     operation: (
-      context: ArtifactContext,
+      context: ParentArtifactContext,
       input: NoInfer<Input>,
     ) => Promise<object>,
     requiredMode?: "diff",
@@ -244,7 +245,7 @@ async function supplementalContext(
   options: CompactArtifactToolOptions,
   write: boolean,
   requestContext: unknown,
-): Promise<ArtifactContext> {
+) {
   if ((input.scanId === undefined) === (input.targetPath === undefined)) {
     throw new Error("Provide exactly one scanId or standalone targetPath.");
   }
@@ -270,8 +271,7 @@ async function supplementalContext(
 /** Expose only the operations appropriate to the inherited worker phase. */
 export function registerCompactWorkerArtifactTools(
   server: McpServer,
-  context: ArtifactContext,
-  attempt?: string,
+  context: WorkerArtifactContext,
 ): void {
   const board = context.discoveryBoard;
   if (board) {
@@ -305,7 +305,7 @@ export function registerCompactWorkerArtifactTools(
     readOnly: false,
     handler: async (input) =>
       scanDraftToolResponse(
-        await recordCodexSecurityWorkerScanDraft(context, input, attempt),
+        await recordCodexSecurityWorkerScanDraft(context, input),
         input,
       ),
   });
@@ -364,7 +364,7 @@ async function scanContext(
   options: CompactArtifactToolOptions,
   access: "read" | "write" | "draft",
   requestContext?: unknown,
-): Promise<ArtifactContext> {
+) {
   // A subagent can write an assigned scan, but cannot claim its parent's scan.
   const canBind = access === "draft" && !options.isSubagent(requestContext);
   return createScanArtifactContext(input.scanId, options.runWorkbench, {

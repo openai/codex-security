@@ -21,7 +21,7 @@ export const REPORTABLE_SEVERITIES = [
 export const SCAN_SEVERITIES = [
   ...REPORTABLE_SEVERITIES,
   "informational",
-] as const;
+] as const satisfies readonly SeverityLevel[];
 export const FailureSeveritySchema = z.enum(REPORTABLE_SEVERITIES);
 export type FailureSeverity = z.infer<typeof FailureSeveritySchema>;
 
@@ -190,34 +190,29 @@ export type ScanPromptSettings = Pick<
   | "postScanPromptFile"
 >;
 
+const settingKeys: (keyof ScanSettings)[] = [
+  "target",
+  ...ScanSettingsSchema.keyof().options,
+];
+
 /** Pick defined scan settings without copying callbacks or workflow controls. */
 export function pickScanSettings(settings: ScanSettings): ScanSettings {
-  const keys = [
-    "target",
-    ...Object.keys(ScanSettingsSchema.shape),
-  ] as (keyof ScanSettings)[];
-  return Object.fromEntries(
-    keys
-      .filter((key) => settings[key] !== undefined)
-      .map((key) => [key, settings[key]]),
-  ) as ScanSettings;
+  const selected: ScanSettings = {};
+  settingKeys.forEach(<K extends keyof ScanSettings>(key: K) => {
+    const value = settings[key];
+    if (value !== undefined) selected[key] = value;
+  });
+  return selected;
 }
 
-export function meetsSeverity(
-  finding: Pick<Finding, "severity">,
-  threshold: SeverityLevel,
-): boolean {
-  const thresholdRank = severityThresholdRank(threshold);
-  const severity = SCAN_SEVERITIES.indexOf(finding.severity.level);
-  return severity >= 0 && severity <= thresholdRank;
-}
-
-export function severityThresholdRank(threshold: SeverityLevel): number {
+export function atOrAboveSeverity(threshold: SeverityLevel) {
   const rank = SCAN_SEVERITIES.indexOf(threshold);
-  if (rank < 0) {
+  if (rank < 0)
     throw new ConfigurationError(
       `Unknown severity threshold: ${String(threshold)}.`,
     );
-  }
-  return rank;
+  return ({ severity }: Pick<Finding, "severity">) => {
+    const current = SCAN_SEVERITIES.indexOf(severity.level);
+    return current >= 0 && current <= rank;
+  };
 }

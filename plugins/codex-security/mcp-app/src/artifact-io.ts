@@ -14,14 +14,12 @@ export interface DiscoveryBoardContext {
 /**
  * Host-bound artifact state. Never construct this object from model tool input.
  */
-export interface ArtifactContext {
+interface ArtifactContextBase {
   root: string;
   /** The owning scan directory when recovering a saved worker layout. */
   scanRoot?: string;
   repoRoot: string;
-  layout: "scan" | "worker";
   discoveryBoard?: DiscoveryBoardContext;
-  scanId?: string;
   scope?: string;
   includePaths?: readonly string[];
   excludePaths?: readonly string[];
@@ -34,6 +32,24 @@ export interface ArtifactContext {
   status?: string;
   mode?: string;
 }
+
+export type StandaloneArtifactContext = ArtifactContextBase & {
+  layout: "scan";
+  scanId?: never;
+};
+export type ParentArtifactContext = ArtifactContextBase & {
+  layout: "scan";
+  scanId: string;
+};
+export type WorkerArtifactContext = ArtifactContextBase & {
+  layout: "worker";
+  /** Coordinator-owned marker for this worker's active draft attempt. */
+  draftAttempt?: string;
+  // Receipt and checkpoint readers can open a worker before a scan is bound.
+  scanId?: string;
+};
+export type ArtifactContext =
+  StandaloneArtifactContext | ParentArtifactContext | WorkerArtifactContext;
 
 export interface ArtifactPage {
   cursor?: string;

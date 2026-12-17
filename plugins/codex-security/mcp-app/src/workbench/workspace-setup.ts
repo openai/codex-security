@@ -140,6 +140,8 @@ export function targetBinding(
     id,
     generation,
     original,
+    aliases: "aliases" in prepared ? prepared.aliases : undefined,
+    volume: live?.volumes?.target.uuid ?? null,
     device: filesystemId(original.dev),
     inode: filesystemId(original.ino),
     current,
@@ -173,7 +175,10 @@ export function targetBinding(
       // Only targets without history may be rebound to a generation.
       const previous = saved.identity;
       const identity = owner.historical ? previous : generation;
-      if (wider === saved.root && identity === previous) return;
+      if (wider === saved.root && identity === previous) {
+        if ("upgrade" in owner) owner.upgrade?.();
+        return;
+      }
       const result = database
         .prepare(
           `UPDATE security_targets SET git_checkout_root=$wider,repository_identity=$identity,updated_at=$timestamp
@@ -183,6 +188,7 @@ export function targetBinding(
         )
         .run({ id, path, wider, previous, identity, timestamp });
       if (!result.changes) throw new Error(changed);
+      if ("upgrade" in owner) owner.upgrade?.();
     },
   };
 }

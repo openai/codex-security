@@ -148,14 +148,23 @@ test("ending an attempt drains a pending result and rejects later writes from it
   const draft = first.draft("first");
   try {
     await blocked.promise;
-    const closing = finishWorkerDrafts(token, t.signal);
-    const result = closing.then(() => first.findings());
+    const queued = first.draft("queued");
+    const result = finishWorkerDrafts(token).then(() => first.findings());
     // The attempt marker is revoked even while the active write is blocked.
     await t.waitFor(() => !existsSync(token));
     release.resolve();
     assert.deepEqual(await result, ["first"]);
+    assert.equal((await queued).isError, true);
+    const retry = path.join(root, "retry.toml");
+    await fs.writeFile(retry, "");
+    const next = await worker(t, root, "discovery-0001", retry);
+    assert.equal((await next.draft("second")).isError, undefined);
     assert.equal((await first.draft("late")).isError, true);
-    assert.deepEqual(await first.findings(), ["first"]);
+    await finishWorkerDrafts(retry);
+    assert.deepEqual(await next.findings(), ["first", "second"]);
+    for (const marker of [token, retry]) {
+      assert.equal(existsSync(marker + ".sqlite"), false);
+    }
   } finally {
     release.resolve();
     await draft;

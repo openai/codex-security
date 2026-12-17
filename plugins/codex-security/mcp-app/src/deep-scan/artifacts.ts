@@ -1,7 +1,10 @@
 import { existsSync, promises as fs } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { relativeWithin } from "../trusted-executable.js";
-import { replaceArtifactJson } from "../artifact-io.js";
+import {
+  replaceArtifactJson,
+  type WorkerArtifactContext,
+} from "../artifact-io.js";
 import { isRecord } from "../record.js";
 import { AsyncLock } from "../async-lock.js";
 import { withSqliteLock } from "../sqlite.js";
@@ -50,8 +53,7 @@ const pendingWorkerDrafts = new AsyncLock<string>();
 // Codex and its MCP writer are separate processes. The private limits file
 // exists only for this attempt. Check it under the lock that covers publication.
 export function writeWorkerDraft<T>(
-  root: string,
-  attempt: string | undefined,
+  { root, draftAttempt: attempt }: WorkerArtifactContext,
   write: () => Promise<T>,
 ) {
   return pendingWorkerDrafts.run(async () => {
@@ -64,12 +66,13 @@ export function writeWorkerDraft<T>(
   }, root);
 }
 
-export async function finishWorkerDrafts(attempt: string, signal: AbortSignal) {
-  // Revoke queued writes first, then wait for a writer already past the check.
+export async function finishWorkerDrafts(attempt: string) {
+  // Revoke queued writes first. Even on cancellation, drain a writer already
+  // past the check before another attempt can reuse its output directory.
   await fs.rm(attempt, { force: true });
   const lock = attempt + ".sqlite";
   if (existsSync(lock)) {
-    await withSqliteLock(lock, () => {}, signal);
+    await withSqliteLock(lock, () => {});
     await fs.rm(lock, { force: true });
   }
 }
