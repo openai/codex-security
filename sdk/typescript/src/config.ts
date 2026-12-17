@@ -381,18 +381,21 @@ export function inlineToml(value: JsonValue): string {
 
 export function scanApprovalPolicy(
   config: Readonly<JsonObject>,
-  onWarning?: (warning: string) => void,
+  report?: "validate" | ((warning: string) => void),
 ): "never" | "on-request" {
   const policy = selectedSetting(config, "approval_policy") ?? "on-request";
   if (policy === "never" || policy === "on-request") return policy;
+  // Other operations reuse the runtime config but enforce their own policy.
+  if (!report) return "on-request";
   const profile = config["profile"];
   const context = profile == null ? "" : ` with profile ${inspect(profile)}`;
   const setting = `approval_policy=${inspect(policy)}${context}`;
-  if (policy !== "on-failure" && !granularPolicy.safeParse(policy).success)
+  if (typeof report === "function")
+    report(`Ignoring ${setting}. Local scans will use on-request.`);
+  else if (policy !== "on-failure" && !granularPolicy.safeParse(policy).success)
     throw new ConfigurationError(
       `Invalid ${setting}. Use 'never' to deny permission requests or 'on-request' for automatic review.`,
     );
-  onWarning?.(`Ignoring ${setting}. Local scans will use on-request.`);
   return "on-request";
 }
 
@@ -427,17 +430,16 @@ function normalizeScanFlags(
   table: JsonObject,
   names: readonly string[],
   target = table,
-): void {
+): number {
+  let count = 0;
   for (const [key, value] of Object.entries(table)) {
     const name = key.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
     if (!names.includes(name)) continue;
-    if (key !== name || table !== target) {
-      if (name === "approval_policy" && Object.hasOwn(target, name))
-        throw new ConfigurationError("Duplicate approval_policy setting.");
-      delete table[key];
-    }
+    if (key !== name || table !== target) delete table[key];
     target[name] = value;
+    count++;
   }
+  return count;
 }
 
 // TOML emits literal scalar flags before nested tables. Fold these per layer
@@ -468,6 +470,10 @@ function normalizeCyberSettings(layer: JsonObject): void {
     layer["features"] = features;
     delete layer[key];
   }
+  normalizeProviderTables(layer);
+}
+
+function normalizeProviderTables(layer: JsonObject): void {
   // Literal SDK overrides and nested provider tables must share the same
   // private profile. Merge provider tables last so they win over sibling fields.
   const providerFields: JsonObject = {};
@@ -486,9 +492,9 @@ function normalizeCyberSettings(layer: JsonObject): void {
       const field = { [id]: { [fields.join(".")]: value } };
       validateOverrideKeys(field);
       deepMerge(providerFields, field);
-    } else if (isObject(value)) {
+    } else {
       providerTables.push({ [id]: value });
-    } else continue;
+    }
     delete layer[key];
   }
   // Expand each source first so a dotted override can replace a nested value.
@@ -659,7 +665,7 @@ export function resolveNestedConfigPaths(
 export async function mergedCodexConfig(
   config: CodexSecurityConfig,
   profileHome?: string,
-  purpose: "scan" | "login" = "scan",
+  purpose?: "scan" | "login",
 ): Promise<JsonObject> {
   return (await loadCodexConfig(config, profileHome, purpose)).config;
 }
@@ -668,7 +674,7 @@ export async function mergedCodexConfig(
 export async function loadCodexConfig(
   config: CodexSecurityConfig,
   profileHome?: string,
-  purpose: "scan" | "login" = "scan",
+  purpose?: "scan" | "login",
 ) {
   if (config.codexOverrides !== undefined && !isObject(config.codexOverrides)) {
     throw new ConfigurationError("codexOverrides must be an object.");
@@ -677,6 +683,19 @@ export async function loadCodexConfig(
   const overrides = structuredClone(config.codexOverrides ?? {});
   prepareOverrides(overrides);
   const nativeProfile = await readCodexFileProfile(overrides, profileHome);
+  // Normalize each source before merging. An inline profile takes precedence
+  // over root overrides, which in turn replace settings from the profile file.
+  const selected = selectedScanProfile(overrides);
+  const selectedCount =
+    selected && normalizeScanFlags(selected, ["approval_policy"]);
+  const rootCount = normalizeScanFlags(overrides, ["approval_policy"]);
+  const fileCount = normalizeScanFlags(nativeProfile, ["approval_policy"]);
+  if (
+    purpose === "scan" &&
+    ((selectedCount ?? 0) > 1 ||
+      (selected?.["approval_policy"] == null && (rootCount || fileCount) > 1))
+  )
+    throw new ConfigurationError("Duplicate approval_policy setting.");
   const defaults: JsonObject = structuredClone(DEFAULT_CODEX_CONFIG);
   // Native login keeps the credential home's existing store unless one was requested.
   if (purpose === "login") delete defaults["cli_auth_credentials_store"];
@@ -686,6 +705,7 @@ export async function loadCodexConfig(
       await readCodexAuthConfig(profileHome, purpose === "login"),
     );
   const effectiveOverrides = deepMerge(nativeProfile, overrides);
+  if (purpose === "scan") scanApprovalPolicy(effectiveOverrides, "validate");
   validateNativeMultiAgentV2Overrides(effectiveOverrides);
   if (isBedrockProvider(scanModelProvider(effectiveOverrides))) {
     // Bedrock models can reject reasoning.summary before the scan starts.
@@ -836,8 +856,6 @@ function prepareOverrides(overrides: JsonObject): void {
       );
     }
     normalizeLegacyWindowsSandboxOverride(table);
-    // Detect duplicates within a single layer before merging scan defaults.
-    normalizeScanFlags(table, ["approval_policy"]);
     normalizeCyberSettings(table);
   }
 }
@@ -870,6 +888,20 @@ function validateNativeMultiAgentV2Overrides(overrides: JsonObject): void {
           : "features.multi_agent_v2 must remain a table with enabled = true.";
     throw new ConfigurationError(required + message);
   }
+}
+
+// Resolve provider tables within one configuration source.
+export function providerOverrideLayer(source: JsonObject = {}): JsonObject {
+  validateOverrideKeys(source);
+  const layer = structuredClone(source);
+  normalizeProviderTables(layer);
+  // Higher layers can replace a scalar profile. Validate the merged profiles later.
+  const profiles = layer["profiles"];
+  if (isObject(profiles)) {
+    for (const profile of Object.values(profiles))
+      if (isObject(profile)) normalizeProviderTables(profile);
+  }
+  return layer;
 }
 
 export function mergeCodexOverrides(

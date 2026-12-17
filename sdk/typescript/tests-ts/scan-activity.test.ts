@@ -481,9 +481,9 @@ describe("scan activity", () => {
   test("preserves code and strips internal markers inside fenced assistant and worker prose", () => {
     const text =
       "**Review**   `server  source.ts`\n\n" +
-      '```ts\nCODEX_SECURITY_SCAN_PROGRESS {"phase":"discovery"}\n  check();\n```\n\nThen   continue.';
+      '```ts\nCODEX_SECURITY_WORKER_STATUS\nCODEX_SECURITY_SCAN_PROGRESS {"phase":"discovery"}\n  check();\n```\n\nThen   continue.';
     const description =
-      "Review `server  source.ts`\n```ts\n  check();\n```\nThen continue.";
+      "Review `server  source.ts`\n```ts\nCODEX_SECURITY_WORKER_STATUS\n  check();\n```\nThen continue.";
     expect(live({ type: "agent_message", text })).toMatchObject({
       kind: "message",
       description,
@@ -599,7 +599,8 @@ describe("scan activity", () => {
   });
 
   test("omits marker-only events and keeps user-visible prose on mixed lines", () => {
-    const status = 'CODEX_SECURITY_WORKER_STATUS {"phase":"ranking"}';
+    const status =
+      'CODEX_SECURITY_WORKER_STATUS {"phase":"ranking","planned":2,"started":1}';
     expect(live({ type: "agent_message", text: status })).toBeNull();
     expect(
       session({
@@ -608,10 +609,9 @@ describe("scan activity", () => {
         content: [{ type: "output_text", text: status }],
       }),
     ).toBeNull();
-    expect(
-      message({ type: "agent_message", message: "Reviewed login.\n" + status }),
-    ).toMatchObject({
-      description: "Reviewed login.",
+    const text = `Reviewed login.\r${status}\rChecking logout.`;
+    expect(message({ type: "agent_message", message: text })).toMatchObject({
+      description: "Reviewed login. Checking logout.",
       kind: "message",
       status: "completed",
     });

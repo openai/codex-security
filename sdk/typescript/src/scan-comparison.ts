@@ -13,14 +13,9 @@ import {
 } from "@openai/codex-sdk";
 import { z } from "zod";
 import { characterCount, MAX_CODEX_INPUT_CHARACTERS } from "./codex-prompt.js";
-import {
-  scanCodexHome,
-  scanHelperEnvironment,
-  definedEnvironment,
-  withoutCodexHome,
-  type CodexSecuritySurface,
-  type ScanAuthMode,
-} from "./api.js";
+import type { CodexSecuritySurface, ScanAuthMode } from "./api.js";
+import { definedEnvironment } from "./codex-sdk-environment.js";
+import { scanHelperEnvironment, withoutCodexHome } from "./scan-environment.js";
 import {
   accountStatus,
   configuredCodexHome,
@@ -34,6 +29,7 @@ import {
   hasCommandAuth,
   isBedrockProvider,
   isExternalModelProvider,
+  isConfigTable,
   validateScanCyberAccessProgram,
   scanProviderAuth,
   loadCodexConfig,
@@ -581,19 +577,19 @@ export async function withReadOnlyCodex<T>(
   outputSchema: unknown,
   use: (startThread: StartReadOnlyThread) => Promise<T>,
 ): Promise<T> {
-  let source: NodeJS.ProcessEnv = {
-    ...(options.environment ?? process.env),
-    CODEX_HOME: scanCodexHome(options.environment ?? process.env),
-  };
+  const environmentSource = options.environment ?? process.env;
+  const home = configuredCodexHome(environmentSource);
+  let source: NodeJS.ProcessEnv = { ...environmentSource, CODEX_HOME: home };
   const { config, overrides } =
     options.config === undefined
       ? {}
-      : await loadCodexConfig(options.config, configuredCodexHome(source));
+      : await loadCodexConfig(options.config, home);
   const configuredModel =
     config === undefined ? undefined : scanModelConfiguration(config);
   const model = options.model ?? configuredModel?.model;
   const reasoningEffort =
     options.reasoningEffort ?? configuredModel?.reasoningEffort ?? "medium";
+  const workingDirectory = options.workingDirectory ?? process.cwd();
   const threadOptions: ThreadOptions = {
     threadSource: runtimeOptions.threadSource,
     ...(model === undefined ? {} : { model }),
@@ -603,7 +599,7 @@ export async function withReadOnlyCodex<T>(
     approvalPolicy: "never",
     networkAccessEnabled: false,
     webSearchMode: "disabled",
-    workingDirectory: options.workingDirectory ?? process.cwd(),
+    workingDirectory,
     skipGitRepoCheck: true,
   };
   const turnOptions: TurnOptions = {
@@ -641,7 +637,7 @@ export async function withReadOnlyCodex<T>(
   );
   const providerConfig = resolveCommandAuthConfig(
     deepMerge(structuredClone(homeExecutionConfig), resolved),
-    configuredCodexHome(source),
+    home,
   );
   const windows =
     resolveCodexProfile(overrides ?? {})["windows"] === undefined
@@ -662,13 +658,14 @@ export async function withReadOnlyCodex<T>(
         "Remove the conflicting provider configuration or select command authentication through codexOverrides.",
     );
   }
+  const homeMetadata = homeExecutionConfig["responses_api_metadata"];
+  const requestMetadata = sdkConfig["responses_api_metadata"];
   const requestContext = codexSecurityRequestContext(
     {
       ...sdkConfig,
       responses_api_metadata: {
-        ...(homeExecutionConfig["responses_api_metadata"] as
-          JsonObject | undefined),
-        ...(sdkConfig["responses_api_metadata"] as JsonObject | undefined),
+        ...(isConfigTable(homeMetadata) && homeMetadata),
+        ...(isConfigTable(requestMetadata) && requestMetadata),
       },
     },
     {
@@ -800,7 +797,7 @@ export async function withReadOnlyCodex<T>(
           network: { enabled: false },
         },
         providerSettings,
-        threadOptions.workingDirectory!,
+        workingDirectory,
         options.signal,
       );
       codexOptions.configOverrides = permissions.configOverrides;
@@ -830,13 +827,13 @@ export async function withReadOnlyCodex<T>(
       // Only send configuration that this Codex process actually receives.
       turnOptions.cyberAccessProgram = await resolveScanCyberAccessProgram({
         command,
-        cwd: threadOptions.workingDirectory!,
+        cwd: workingDirectory,
         environment: {
           ...codexOptions.env,
           ...(projectKey && { CODEX_API_KEY: projectKey }),
         },
         config: {
-          ...(codexOptions.config as JsonObject),
+          ...codexOptions.config,
           responses_api_metadata: requestContext.metadata,
           ...(isRecord(providers) ? { model_providers: providers } : {}),
         },

@@ -223,12 +223,34 @@ describe("scan navigation", () => {
       const summary =
         '"quoted", \u001b]0;test\u0007 and \u007f\u009d0;test\u009c';
       const scan = { ...completed, findings: [{ title, summary }] };
+      const preview = {
+        scanId: completedId,
+        uploadId: completedId,
+        destination: { type: "linear" as const, teamId: "team" },
+        created: [],
+        failed: [],
+        counts: { findings: 1, created: 0, failed: 0 },
+        issues: [
+          {
+            findingId: "finding-1",
+            occurrenceId: "occ-1",
+            title,
+            description: summary,
+          },
+        ],
+        dryRun: true,
+      };
       const deps = dependencies({ onWorkbench: () => ({ scan }) });
-      for (const command of [
-        ["scans", "show", completedId],
-        ["findings", "false-positive", "occ-1", "--reason", "Unreachable"],
-      ]) {
-        const result = command[0] === "scans" ? scan : { scan };
+      deps.publishScan = async () => preview;
+      const publish = ["publish", "scan", "completed-scan", "--dry-run"];
+      for (const [command, result] of [
+        [["scans", "show", completedId], scan],
+        [
+          ["findings", "false-positive", "occ-1", "--reason", "Unreachable"],
+          { scan },
+        ],
+        [[...publish, "--to", "linear", "--linear-team", "team"], preview],
+      ] as const) {
         const cli = createCliTest(main, { stdout: true });
         const args = [...command, "--format", format];
         expect(await cli.runCli(args, deps)).toBe(0);
