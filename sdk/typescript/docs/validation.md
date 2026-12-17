@@ -94,7 +94,7 @@ The investigator identifies the copy each caller uses and checks the conditions 
 
 The default summary gives a verdict for each issue. Use Markdown to read the full report in your terminal, HTML to filter results in a browser, or JSON for scripts.
 
-Use `--format md --filter-output report` for Markdown text. By default, `--filter-output report` returns a TOON string, with quotes and escapes for multiline text. Use `--json --filter-output status` to select the status as JSON.
+Use `--filter-output report` to select the assessment as Markdown text. To encode the text as a single TOON string, use `--format toon --filter-output report`. Use `--json --filter-output status` to select the status as JSON.
 
 ```sh
 cs validate findings.json --format md

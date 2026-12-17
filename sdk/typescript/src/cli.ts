@@ -9618,13 +9618,13 @@ export async function main(
     }
     if (jsonFormat && unfilteredFailure && !failedResultOutput)
       response = Formatter.format(unfilteredFailure, jsonFormat) + "\n";
-    const { reportFormat, transformFlag, tokenView } = frameworkFlags;
+    const { formats, reportFormat, transformFlag, tokenView } = frameworkFlags;
     if (reportFormat && !jsonFormat && transformFlag) {
       // The internal envelope must not turn a diagnostic into raw JSON.
       if (structuredError && !fullOutput) return exitCode;
       response = formatOutputView(
         frameworkOutput,
-        reportFormat,
+        formats.includes(reportFormat) ? reportFormat : undefined,
         fullOutput,
         tokenView,
         true,
