@@ -151,12 +151,13 @@ test("paged relations follow recurring identities and confirmed links in both di
   db.exec(
     "UPDATE scans SET repository_generation='g', updated_at=started_at; UPDATE finding_occurrences SET created_at='2026-01-01T00:00:00Z'",
   );
-  const { findingGroups } = await importSource(
+  const { findingGroups } = (await importSource(
     "src/workbench/finding-groups.ts",
-  );
+  )) as typeof import("../src/workbench/finding-groups.ts");
   const { root } = findingGroups(db);
-  assert.equal(root("g", "a"), root("g", "b"));
-  assert.notEqual(root("g", "a"), root("g", "x"));
+  assert.equal(root("a"), root("b"));
+  assert.equal(root("a"), root("d"));
+  assert.notEqual(root("a"), root("x"));
   db.exec("DELETE FROM scan_comparison_matches WHERE before_scan_id='d'");
 
   db.exec("UPDATE scans SET started_at='20260101T000000Z' WHERE id='b'");
