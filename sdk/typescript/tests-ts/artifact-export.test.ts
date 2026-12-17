@@ -572,15 +572,16 @@ describe("offline artifact export", () => {
       expect(printed).toBe(expected);
       const controller = new AbortController();
       let finishWrite!: (error?: Error) => void;
+      const reason = new Error("cancelled model export");
       const blocked = new Writable({
         write(_chunk, _encoding, callback) {
           finishWrite = callback;
-          controller.abort(new Error("cancelled model export"));
+          controller.abort(reason);
         },
       });
       await expect(
         runArtifactExport({ ...args, signal: controller.signal }, blocked),
-      ).rejects.toThrow("cancelled model export");
+      ).rejects.toBe(reason);
       // The caller's stream can still report a write error after cancellation.
       const closed = new Promise<void>((resolve) =>
         blocked.once("close", resolve),
