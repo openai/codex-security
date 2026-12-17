@@ -39,7 +39,11 @@ import {
   completionDocument,
   readCompletionDraft,
 } from "./completion-parent";
-import { targetWarning, targetWarnings } from "./completion-target";
+import {
+  findingSourceWarnings,
+  targetWarning,
+  targetWarnings,
+} from "./completion-target";
 import { requireDeepScanWorkersFinished } from "./deep-finish";
 import { timestamp } from "./deep-workers";
 import { canPreviewFindings } from "./finding-page";
@@ -369,7 +373,13 @@ export async function completeLocked(
     throw error;
   }
   for (const message of prepared.warnings) warn(message);
+  // Attribute missing source to a citation only if both target checks agree.
+  const references = targetWarnings(warnings).length
+    ? []
+    : await findingSourceWarnings(scan, findingScope, prepared);
   if (!completed) warn(await targetWarning(db, scan));
+  if (!targetWarnings(warnings).length)
+    for (const message of references) warn(message);
   if (
     !scanContext(db, id) ||
     (!prepare &&
