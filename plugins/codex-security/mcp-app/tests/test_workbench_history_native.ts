@@ -4,6 +4,7 @@ import { hash } from "node:crypto";
 import {
   mkdirSync,
   mkdtempSync,
+  readlinkSync,
   realpathSync,
   rmSync,
   statSync,
@@ -27,6 +28,8 @@ const {
   listUnmatchedScanPairs,
   listScans,
   checkoutFailure,
+  directoryContentDigest,
+  worktreeContentDigest,
 } = await importModule({
   stdin: {
     contents: `
@@ -37,7 +40,8 @@ const {
       export { scanLocalRegularFile } from "./finding-artifacts";
       export { listUnmatchedScanPairs } from "./scan-comparison";
       export { listScans } from "./scan-list";
-      export { checkoutFailure } from "./scan-target";`,
+      export { checkoutFailure } from "./scan-target";
+      export { directoryContentDigest, worktreeContentDigest } from "./checkout-digest";`,
     resolveDir: resolve(import.meta.dirname, "../src/workbench"),
   },
 });
@@ -227,6 +231,92 @@ for (const [type, high] of serials)
     } finally {
       db.close();
     }
+  });
+
+if (process.platform === "win32")
+  test("Windows snapshots match the ones saved by the Python workbench", async (t) => {
+    const { repository } = checkout(t);
+    const root = join(repository, "nested");
+    mkdirSync(join(root, "src"), { recursive: true });
+    for (const name of ["package.json", "README.md", "src/run.cmd", "src2.js"])
+      writeFileSync(join(root, name), "x");
+    const link = join(root, "link");
+    symlinkSync(join(root, "src"), link, "junction");
+
+    type Field = [label: string, value: string | Buffer];
+    function digest(fields: Field[]) {
+      const bytes = fields.flatMap(([label, value]) => {
+        const header = Buffer.alloc(12 + label.length);
+        header.writeUInt32BE(label.length);
+        header.write(label, 4);
+        header.writeBigUInt64BE(
+          BigInt(Buffer.byteLength(value)),
+          4 + label.length,
+        );
+        return [header, Buffer.from(value)];
+      });
+      return (
+        "codex-security-snapshot/v1:sha256:" +
+        hash("sha256", Buffer.concat(bytes))
+      );
+    }
+    const entry = (path: string, mode: number, ...fields: Field[]): Field[] => [
+      ["path", path],
+      ["mode", String(mode)],
+      ...fields,
+    ];
+    const file = (path: string, mode = 0o666) =>
+      entry(
+        path,
+        mode,
+        ["kind", "file"],
+        ["size", "1"],
+        ["content-sha256", hash("sha256", "x", "buffer")],
+      );
+    const script = file("src/run.cmd", 0o777);
+    assert.equal(
+      await directoryContentDigest(root),
+      digest([
+        ["format", "codex-security-directory/v1"],
+        ...entry(
+          "link",
+          0o777,
+          ["kind", "symlink"],
+          ["content", "\\\\?\\" + readlinkSync(link)],
+        ),
+        ...file("package.json"),
+        ...file("README.md"),
+        ...entry("src", 0o777, ["kind", "directory"]),
+        ...script,
+        ...file("src2.js"),
+      ]),
+    );
+
+    // Git inventories sorted the complete native path instead.
+    rmSync(link);
+    const git = process.env.CODEX_SECURITY_GIT!;
+    execFileSync(git, ["init", "--quiet", root]);
+    const saved = digest([
+      ["format", "codex-security-snapshot/v1"],
+      ["tracked-diff", ""],
+      ["untracked-path", "nested/"],
+      ["untracked-mode", String(0o777)],
+      ["untracked-kind", "directory"],
+      [
+        "untracked-content",
+        digest([
+          ["format", "codex-security-directory/v1"],
+          ...file("README.md"),
+          ...file("package.json"),
+          ...file("src2.js"),
+          ...script,
+        ]),
+      ],
+    ]);
+    assert.equal(
+      await worktreeContentDigest(git, repository, ".", saved),
+      saved,
+    );
   });
 
 test("completion accepts trusted local files and refuses redirected directories", (t) => {

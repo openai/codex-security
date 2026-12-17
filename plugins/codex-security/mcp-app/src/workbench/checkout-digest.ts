@@ -29,6 +29,7 @@ import { compareCodePoints } from "../helpers/json";
 import { openScanReadRoot } from "../scan-read-root";
 
 const format = "codex-security-snapshot/v1";
+const windows = process.platform === "win32";
 const directoryFlags =
   constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 
@@ -218,16 +219,36 @@ type DirectoryOptions = {
 
 // Private directories remain writable for cleanup. Git patches can change
 // file type and executable bits, but cannot describe other permissions.
-function snapshotMode(mode: number, original = mode) {
+function snapshotMode(path: string, mode: number, original = mode) {
   const changed = original ^ mode;
-  const mask =
-    constants.S_IFMT |
-    ((mode & constants.S_IFMT) === constants.S_IFREG ? 0o100 : 0);
-  return String((changed & mask ? mode : original) & 0o7777);
+  const type = mode & constants.S_IFMT;
+  const mask = constants.S_IFMT | (type === constants.S_IFREG ? 0o100 : 0);
+  const permissions = (changed & mask ? mode : original) & 0o7777;
+  // Node.js reports no execute bits on Windows. Snapshots saved by the Python
+  // workbench have them for directories and names Windows runs directly.
+  const executable =
+    windows &&
+    (type === constants.S_IFDIR || /\.(?:bat|cmd|com|exe)$/iu.test(path));
+  return String(executable ? permissions | 0o111 : permissions);
 }
 
+// The Python workbench also ordered Windows names without regard to case.
+function compareNames(a: string, b: string) {
+  return (
+    (windows && compareCodePoints(a.toLowerCase(), b.toLowerCase())) ||
+    compareCodePoints(a, b)
+  );
+}
+
+// Node.js removes this prefix from junctions and other absolute Windows links.
+// Saved snapshots include it.
+const linkPrefix = Buffer.from("\\\\?\\");
+
 function linkBytes(path: string) {
-  return readlinkSync(fsPath(path), { encoding: "buffer" });
+  const target = readlinkSync(fsPath(path), { encoding: "buffer" });
+  return windows && /^[a-z]:\\/iu.test(String(target))
+    ? Buffer.concat([linkPrefix, target])
+    : target;
 }
 
 export async function directoryContentDigest(
@@ -304,7 +325,7 @@ export async function directoryContentDigest(
       const entries = readdirSync(fsPath(parent), { encoding: "buffer" });
       if (process.platform === "win32" && entries.some((name) => !isUtf8(name)))
         return false;
-      for (const name of entries.map(decodeGitPath).sort(compareCodePoints)) {
+      for (const name of entries.map(decodeGitPath).sort(compareNames)) {
         const relative = prefix ? prefix + "/" + name : name;
         const local = relative.slice(base.length);
         if (selection && !selection.includes(local)) continue;
@@ -331,15 +352,25 @@ export async function directoryContentDigest(
           continue;
         }
         const hash = order === "path" ? [] : directory;
+        const link = info.isSymbolicLink() ? linkBytes(child) : undefined;
+        // Junctions are directories, although Node.js reports them as links.
+        const junction = windows && link?.indexOf(linkPrefix) === 0;
+        const fileMode = junction
+          ? constants.S_IFDIR | (info.mode & 0o777)
+          : info.mode;
         field(hash, "path", encodeGitPath(relative));
         field(
           hash,
           "mode",
-          snapshotMode(info.mode, replay?.modes.get(join(target, relative))),
+          snapshotMode(
+            name,
+            fileMode,
+            replay?.modes.get(join(target, relative)),
+          ),
         );
-        if (info.isSymbolicLink()) {
+        if (link) {
           field(hash, "kind", "symlink");
-          field(hash, "content", linkBytes(child));
+          field(hash, "content", link);
         } else if (info.isDirectory()) {
           field(hash, "kind", "directory");
           const nested = join(target, relative);
@@ -354,7 +385,8 @@ export async function directoryContentDigest(
           field(hash, "size", String(size));
           field(hash, "content-sha256", digest);
         } else throw new Error("Unsupported local file type: " + relative);
-        if (Array.isArray(hash)) records.push([relative, Buffer.concat(hash)]);
+        if (Array.isArray(hash))
+          records.push([relative.replaceAll("/", sep), Buffer.concat(hash)]);
       }
       return true;
     } finally {
@@ -485,7 +517,7 @@ async function appendUntracked(
       field(
         hash,
         "untracked-mode",
-        snapshotMode(Number(info.mode), replay?.modes.get(path)),
+        snapshotMode(path, Number(info.mode), replay?.modes.get(path)),
       );
       if (info.isSymbolicLink()) {
         field(hash, "untracked-kind", "symlink");
