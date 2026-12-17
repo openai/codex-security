@@ -43,6 +43,8 @@ export interface DeepScanPermissionProfilePreflightOptions {
   readonly allowOpenAiApiKeyFallback?: boolean;
   /** The injected profile before app-server expands omitted options to null. */
   readonly expectedProfile: Readonly<Record<string, unknown>>;
+  /** Only the Deep Scan executor can apply managed approval settings to exec. */
+  readonly workerApprovals?: { model?: string };
   /** Only discovery workers with a coordinator-bound result directory need this tool. */
   readonly artifactWriter?: {
     registration: JsonRecord;
@@ -389,6 +391,7 @@ export async function preflightDeepScanWorkerPermissionProfile(
   useOpenAiApiKey: boolean;
   mcpServerNames: string[];
   writerUnavailable?: WriterUnavailable;
+  approvalOverrides?: JsonRecord;
 }> {
   const writer = options.artifactWriter;
   const probe = writer ? withWriter(options, writer.registration) : options;
@@ -405,30 +408,89 @@ export async function preflightDeepScanWorkerPermissionProfile(
         : managedPolicyRejectedError(options.context);
     }
     const config = verifiedWorkerConfig(options, configResponse);
-    const mcpServerNames = Object.keys(record(config.mcp_servers) ?? {});
+    const settings = {
+      mcpServerNames: Object.keys(record(config.mcp_servers) ?? {}),
+      ...(options.workerApprovals && {
+        approvalOverrides: workerApprovalOverrides(
+          await client.request("configRequirements/read"),
+          config,
+          options.workerApprovals.model,
+        ),
+      }),
+    };
     const writerUnavailable = await checkWorkerWriter(
       client,
       options,
       configResponse,
     );
     if (writerUnavailable)
-      return { useOpenAiApiKey: false, mcpServerNames, writerUnavailable };
+      return { useOpenAiApiKey: false, ...settings, writerUnavailable };
     if (
       !options.allowOpenAiApiKeyFallback ||
       config.forced_login_method === "chatgpt"
     )
-      return { useOpenAiApiKey: false, mcpServerNames };
+      return { useOpenAiApiKey: false, ...settings };
     // Reuse Codex's selected credential store, including keyring, instead of
     // interpreting auth.json here. Custom provider auth is loaded privately by exec.
     const account = await client.request("account/read", {
       refreshToken: false,
     });
     return {
-      mcpServerNames,
+      ...settings,
       useOpenAiApiKey:
         account.requiresOpenaiAuth === true && account.account === null,
     };
   });
+}
+
+function workerApprovalOverrides(
+  response: JsonRecord,
+  config: JsonRecord,
+  model: string | undefined,
+): JsonRecord | undefined {
+  // config/read alone can echo the requested values before Codex applies
+  // requirements. A rejected value can silently select the first allowed one.
+  const requirements = record(response.requirements);
+  if (!requirements && response.requirements !== null)
+    throw malformedPreflightError();
+  const policies = requirements?.allowedApprovalPolicies;
+  const reviewers = requirements?.allowedApprovalsReviewers;
+  const requiredModels = record(requirements?.autoReview)?.requiredOnModels;
+  if (
+    (policies != null && !Array.isArray(policies)) ||
+    (reviewers != null && !Array.isArray(reviewers)) ||
+    (requiredModels != null && !Array.isArray(requiredModels))
+  )
+    throw malformedPreflightError();
+  if (policies == null || policies.includes("never")) {
+    if (reviewers?.length && !reviewers.includes(config.approvals_reviewer))
+      return { approvals_reviewer: reviewers[0] };
+    return;
+  }
+
+  // Non-interactive exec rejects human approval requests. Pin the reviewer
+  // even on resume so the saved thread cannot route requests to auto review.
+  // A model-specific requirement overrides the general reviewer allowlist.
+  // The native check also matches provider-prefixed model names.
+  const modelAllowsUser =
+    !requiredModels?.length ||
+    (model && !requiredModels.includes(model.replace(/^[\w-]+\//u, "")));
+  if (
+    policies.includes("on-request") &&
+    (reviewers == null || reviewers.includes("user")) &&
+    modelAllowsUser
+  )
+    return { approval_policy: "on-request", approvals_reviewer: "user" };
+  throw new DeepScanNonRetryableError(
+    "Deep Scan cannot start a read-only worker under the managed approval settings. " +
+      'Workers need approval_policy="never" or "on-request" with approvals_reviewer="user" so execution cannot approve extra permissions. ' +
+      `Allowed policies: ${JSON.stringify(policies)}. ` +
+      (reviewers ? `Allowed reviewers: ${JSON.stringify(reviewers)}. ` : "") +
+      (modelAllowsUser
+        ? ""
+        : "Could not confirm that the model permits user review. ") +
+      "Ask your Codex administrator to review these settings or use a Standard scan.",
+  );
 }
 
 function withWriter(
@@ -987,6 +1049,30 @@ function codexExecutableFailureMessage(
   if (context === "parent-config" || context === "scan-catalog")
     return `${failedOperation(context)}. Codex executable ${JSON.stringify(codexPath)} ${detail}.`;
   return `${executableFailurePrefix(options)} ${detail}. Check that the named executable runs with --version, and check CODEX_CLI_PATH/PATH, then retry. ${subject(context)} did not run.`;
+}
+
+/** Requirements can change after preflight. Reject a less restrictive
+ * fallback before accepting any worker output. */
+export function workerApprovalFallbackError(
+  message: string,
+  onRequest: boolean,
+): DeepScanNonRetryableError | undefined {
+  const fallback =
+    /^Configured value for `(approval_policy|approvals_reviewer)` is disallowed by requirements; falling back to required value (.+?)\. Details: /u.exec(
+      message,
+    );
+  if (!fallback) return;
+  const [, field, value] = fallback;
+  if (
+    field === "approval_policy"
+      ? value === "Never"
+      : !onRequest || value === "User"
+  )
+    return;
+  return new DeepScanNonRetryableError(
+    "Deep Scan stopped a worker and discarded its results because managed approval settings changed after preflight. Check the approval policy and reviewer with your Codex administrator.\n" +
+      message,
+  );
 }
 
 /**

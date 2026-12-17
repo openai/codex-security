@@ -55,6 +55,7 @@ import {
   deepScanPermissionProfileFallbackError,
   preflightDeepScanWorkerPermissionProfile,
   readDeepScanParentTurn,
+  workerApprovalFallbackError,
   workerTurnWasRefused,
   type DeepScanParentTurn,
 } from "./permission-profile-preflight.js";
@@ -474,20 +475,25 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         verifyBoundCodexExecutable(executable, request.signal);
       const artifactServer =
         discovery && this.compactArtifactServer(discovery, includePathsFile);
-      const { useOpenAiApiKey, mcpServerNames, writerUnavailable } =
-        await preflightDeepScanWorkerPermissionProfile({
-          ...preflightOptions,
-          artifactWriter: artifactServer && {
-            registration: artifactServer.cs_artifacts,
-            profileSettings: runtimeSettings.profileWriterSettings,
-            model: this.modelSettings.model,
-            verifyExecutable,
-          },
-          expectedProfile: workerProfile,
-          allowOpenAiApiKeyFallback: Boolean(
-            openAiApiKey && !codexApiKey && !runtimeSettings.hasProviderEnvKey,
-          ),
-        });
+      const {
+        useOpenAiApiKey,
+        mcpServerNames,
+        writerUnavailable,
+        approvalOverrides,
+      } = await preflightDeepScanWorkerPermissionProfile({
+        ...preflightOptions,
+        workerApprovals: { model: this.modelSettings.model },
+        artifactWriter: artifactServer && {
+          registration: artifactServer.cs_artifacts,
+          profileSettings: runtimeSettings.profileWriterSettings,
+          model: this.modelSettings.model,
+          verifyExecutable,
+        },
+        expectedProfile: workerProfile,
+        allowOpenAiApiKeyFallback: Boolean(
+          openAiApiKey && !codexApiKey && !runtimeSettings.hasProviderEnvKey,
+        ),
+      });
       const inheritedServers = new Set([
         ...mcpServerNames,
         ...(runtimeSettings.profileMcpServerNames ?? []),
@@ -527,7 +533,15 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         // Keep native credentials unless the worker has no configured account.
         ...(useOpenAiApiKey ? { apiKey: openAiApiKey } : {}),
         // Raw overrides preserve literal filesystem and MCP keys.
-        configOverrides,
+        configOverrides: approvalOverrides
+          ? [
+              ...configOverrides.filter(
+                (flag) =>
+                  !Object.hasOwn(approvalOverrides, flag.split("=", 1)[0]),
+              ),
+              ...profileConfigOverrides(approvalOverrides),
+            ]
+          : configOverrides,
       };
       const codex =
         runtimeSettings.nativeProfile === undefined
@@ -615,9 +629,12 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
             }
             const item = event.type === "item.completed" ? event.item : event;
             if (item.type === "error") {
-              const fallbackError = deepScanPermissionProfileFallbackError(
-                item.message,
-              );
+              const fallbackError =
+                deepScanPermissionProfileFallbackError(item.message) ??
+                workerApprovalFallbackError(
+                  item.message,
+                  approvalOverrides?.approval_policy === "on-request",
+                );
               if (fallbackError) {
                 controller.abort(fallbackError);
                 throw fallbackError;
@@ -1221,7 +1238,6 @@ export async function workerRuntimeSettings(
     "permissions",
     "sandbox_mode",
     "sandbox_workspace_write",
-    "approvals_reviewer",
   ]) {
     delete settings.config[key];
   }
