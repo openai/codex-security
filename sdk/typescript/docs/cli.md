@@ -1048,11 +1048,17 @@ codex-security scans show SCAN_ID --json
 codex-security scans logs SCAN_ID
 ```
 
-Replace `SCAN_ID` with the ID from the completion or failure summary. A scan can
-fail after registration but before writing its artifacts; investigate those
-failures through its history record and any available logs. When artifacts were
-retained, use the saved results directory returned by `scans show` to inspect
-the saved files:
+Replace `SCAN_ID` with the ID from the completion or failure summary. A scan
+can fail after registration and leave the results directory empty. Check
+the scan history and any available logs to see where it stopped.
+
+If the provider refuses the first request in a Standard scan before the
+model responds or uses a tool, the CLI may already have listed the files
+in scope. File review hasn't started, so there's no review checkpoint or
+report to recover. A scan marked `failed` can't resume.
+
+If the scan saved results, look for these files in the directory returned
+by `scans show`.
 
 | File                 | What to check                                                                                                                                                                                            |
 | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -1854,6 +1860,25 @@ and does not migrate existing credentials or reports.
 
 Sandbox startup errors include the native diagnostic followed by a command to
 reproduce it. Linux namespace and AppArmor guidance appears only on Linux.
+
+On Linux or WSL2, if `bwrap: execvp` reports `Permission denied` for
+`codex-linux-sandbox` under `codex-home/tmp/arg0-linux/`, check whether
+`bwrap --help` lists `--argv0`. Without that option, Codex can try to start
+the helper through a link inside the protected credential directory.
+
+Keep the `CODEX_HOME` deny rule in place. If the system copy lacks `--argv0`
+and your host permits it, try the copy bundled with Codex. Look for
+`codex-resources` alongside the native Codex `bin` directory and use its
+absolute path in this check.
+
+```bash
+/path/to/codex-resources/bwrap --help | grep -F -- '--argv0'
+```
+
+If the option appears, prefix the diagnostic command with
+`PATH="/path/to/codex-resources:$PATH"`. If it succeeds, use the same
+prefix on your scan command. This selects Bubblewrap for that invocation
+without changing your shell's default.
 
 On Windows, the CLI creates `codex-home` inside its state directory using
 normal filesystem permissions. Staged plugin files inherit permissions from

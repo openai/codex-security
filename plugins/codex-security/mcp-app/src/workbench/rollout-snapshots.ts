@@ -24,7 +24,6 @@ export function usageCounts(usage: unknown): Tokens | undefined {
   if (!isSafeNonNegativeInteger(reasoning)) return;
   const counts = normalizeTokenUsage({ ...usage, reasoning_output_tokens: 0 });
   if (!counts) return;
-  if (!Number.isSafeInteger(counts.total_tokens)) return;
   return {
     inputTokens: counts.input_tokens,
     cachedInputTokens: counts.cached_input_tokens,
