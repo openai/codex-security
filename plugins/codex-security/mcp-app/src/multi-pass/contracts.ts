@@ -67,6 +67,7 @@ export const candidateSchema = z
 export type Candidate = z.infer<typeof candidateSchema>;
 
 export const reviewedAttempt = z.object({
+  slot: count,
   candidate: candidateSchema.required({ patch_id: true }),
   reviews: z.record(reviewerRole, reviewSchema),
 });
@@ -140,11 +141,13 @@ export interface Backend {
     round: number,
     allowNoPatch: boolean,
     onRetry?: () => void,
+    slot?: number,
   ): Promise<Candidate | { already_fixed: AlreadyFixed }>;
   review(
     role: ReviewerRole,
     candidate: Candidate,
     signal: AbortSignal,
+    slot: number,
   ): Promise<unknown>;
   rank(
     attempts: Attempt[],

@@ -40,8 +40,14 @@ tree check resumes at the judge, reusing completed reviews. Submodule edits
 start a new checkpoint. Keep checkpoints private because they contain source
 and reviews.
 
-Each role gets an isolated workspace. Snapshots and application bypass
-checkout filters. If a later patch touches an earlier fix, the CLI rechecks
+For each finding, the CLI creates at most one checkout per initial candidate
+across all rounds. It exports the diff directly from each solver's checkout
+using a private Git index. Three independent read-only reviewer sessions
+share that candidate's verified files. The judge uses the same checkouts.
+Later rounds reuse a checkout and retain earlier proposals as diffs.
+
+Snapshots and application bypass checkout filters. If a later patch touches
+an earlier fix, the CLI rechecks
 it on the final tree with `verify-fix`. An inconclusive or failed check
 leaves the edits for review and stops publication.
 

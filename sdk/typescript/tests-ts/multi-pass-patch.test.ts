@@ -834,16 +834,20 @@ test("a policy stop during the second judgment cannot apply the provisional firs
   ).toContain("+fix 1");
 });
 
-test("reviewers and judges reconstruct candidates and reuse only the read-only baseline across rounds", async () => {
+test("three checkouts cover five rounds, including refinement, rejection and judging", async () => {
   const f = await fixture();
   await writeFile(join(f.repository, ".gitignore"), "scratch.tmp\n");
   git(f.repository, "add", ".gitignore");
   git(f.repository, "commit", "-qm", "Ignore solver scratch files");
-  f.script.scores = [8, 9];
+  f.script.scores = [8, 6, 7, 6, 6];
   const solved = new Map<string, string>();
   const reviewed: string[] = [];
   const judged: string[] = [];
-  const bases: string[] = [];
+  const physical = new Map<string, string>();
+  const reviewSessions = new Set<unknown>();
+  const starts: string[] = [];
+  const selected: string[] = [];
+  let rounds = 0;
   async function identity(repo: string) {
     const { dev, ino } = await stat(repo, { bigint: true });
     return `${dev}:${ino}`;
@@ -853,24 +857,33 @@ test("reviewers and judges reconstruct candidates and reuse only the read-only b
     expect(git(repo, "show", ":value")).toBe(value.trim());
     expect(existsSync(join(repo, "scratch.tmp"))).toBe(false);
     expect(existsSync(join(repo, ".git", "solver-only"))).toBe(false);
+    expect(await identity(repo)).toBe(physical.get(value)!);
     return value;
   }
   const { exitCode, stderr } = await f.cli(
-    [finding, "--candidates", "2", "--max-rounds", "2"],
+    [finding, "--candidates", "3", "--max-rounds", "5"],
     {
       async runCodex(args, output) {
         const { directory, patchSchema, prompt } = output!.appServer!;
         const role = patchSchema!["title"];
         if (role === "SolverReport") {
+          if (rounds) {
+            const before = await readFile(join(directory, "value"), "utf8");
+            starts.push(before);
+            if (before !== "base\n")
+              expect(await identity(directory)).toBe(physical.get(before)!);
+          }
           const status = await f.codex(args, output);
           const value = await readFile(join(directory, "value"), "utf8");
           solved.set(value, directory);
+          physical.set(value, await identity(directory));
           await writeFile(join(directory, "scratch.tmp"), "ignored");
           await writeFile(join(directory, ".git", "solver-only"), "private");
           await writeFile(join(dirname(directory), "notes"), "solver only");
           return status;
         }
         if (role === "ReviewResult") {
+          reviewSessions.add(output!.appServer!);
           for (const file of ["notes", "round_1.json"])
             expect(existsSync(join(dirname(directory), file))).toBe(false);
           const value = await candidate(directory);
@@ -880,15 +893,25 @@ test("reviewers and judges reconstruct candidates and reuse only the read-only b
           const context = JSON.parse(
             prompt.split("Execution context (data):\n").at(-1)!,
           );
-          if (!bases.length) expect(new Set(solved.values()).size).toBe(2);
+          if (!rounds) expect(new Set(physical.values()).size).toBe(3);
+          expect(
+            new Set(physical.values()).has(
+              await identity(context.repository_root),
+            ),
+          ).toBe(true);
           for (const path of solved.values())
             expect(existsSync(dirname(path))).toBe(false);
-          bases.push(await identity(context.repository_root));
-          expect(
-            await readFile(join(context.repository_root, "value"), "utf8"),
-          ).toBe("base\n");
+          expect(git(context.repository_root, "show", "HEAD:value")).toBe(
+            "base",
+          );
           const ids = Object.keys(context.candidates);
-          expect(ids).toHaveLength(bases.length === 1 ? 2 : 1);
+          expect(ids).toHaveLength(rounds++ === 0 ? 3 : 1);
+          selected.push(
+            await readFile(
+              join(context.candidates[ids.at(-1)!].repository_root, "value"),
+              "utf8",
+            ),
+          );
           for (const id of ids) {
             const repo = context.candidates[id].repository_root;
             expect(repo).toStartWith(directory + sep);
@@ -903,11 +926,16 @@ test("reviewers and judges reconstruct candidates and reuse only the read-only b
   );
   expect(exitCode, stderr).toBe(0);
   const values = [...solved.keys()].sort();
-  expect(values).toHaveLength(3);
+  expect(values).toHaveLength(7);
   expect(reviewed.sort()).toEqual(values.flatMap((v) => [v, v, v]));
   expect(judged.sort()).toEqual(values);
-  expect(bases).toHaveLength(2);
-  expect(bases[1]).toBe(bases[0]);
+  expect(rounds).toBe(5);
+  expect(new Set(physical.values()).size).toBe(3);
+  expect(reviewSessions.size).toBe(21);
+  expect(starts).toEqual([selected[0]!, "base\n", selected[2]!, "base\n"]);
+  expect(await readFile(join(f.repository, "value"), "utf8")).toBe(
+    selected[0]!,
+  );
   await f.state();
 });
 
@@ -942,7 +970,9 @@ test("one writer owns the checkpoint and cancellation drains both sets of review
   expect(exitCode).toBe(130);
   expect(result.applied).toBe(false);
   expect(paths).toHaveLength(6);
-  expect(new Set(paths).size).toBe(6);
+  expect(new Set(paths).size).toBe(2);
+  for (const repo of new Set(paths))
+    expect(paths.filter((p) => p === repo)).toHaveLength(3);
   for (const path of paths) expect(existsSync(path)).toBe(false);
   expect((await f.state()).status).toBe("running");
 });

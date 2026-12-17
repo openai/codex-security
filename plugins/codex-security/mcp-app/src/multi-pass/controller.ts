@@ -534,6 +534,7 @@ export async function runController(
             record.round,
             record.round === 1 && !!input.allowNoPatch,
             () => progress(record, "retry"),
+            target.slot,
           );
           if ("already_fixed" in solved) {
             if (!input.allowNoPatch || record.round !== 1)
@@ -554,7 +555,7 @@ export async function runController(
             if (target.reviews[role]) return;
             signal.throwIfAborted();
             target.reviews[role] = reviewSchema.parse(
-              await backend.review(role, candidate, signal),
+              await backend.review(role, candidate, signal, target.slot),
             );
             progress(record);
             await save();
