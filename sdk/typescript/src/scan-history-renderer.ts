@@ -61,7 +61,7 @@ function clean(value: unknown): string {
 function findingSeverity(finding: JsonObject): string {
   const severity = finding["severity"];
   return clean(
-    typeof severity === "string" ? severity : (severity as JsonObject)["level"],
+    typeof severity === "string" ? severity : asRecord(severity)?.["level"],
   ).toUpperCase();
 }
 
@@ -213,7 +213,7 @@ export function renderScanHistory(
   if (command === "list") {
     const scans = result["scans"] as JsonObject[];
     const latest = scans.find(
-      (scan) => (scan["progress"] as JsonObject)["status"] === "complete",
+      (scan) => asRecord(scan["progress"])?.["status"] === "complete",
     )?.["findingCount"];
     const repositoryPaths = new Set(
       scans.map((scan) => String(scan["targetPath"])),
@@ -240,7 +240,7 @@ export function renderScanHistory(
       );
     }
     for (const scan of scans) {
-      const status = clean((scan["progress"] as JsonObject)["status"]);
+      const status = clean(asRecord(scan["progress"])?.["status"]);
       const statusLabel = statusBadge(status);
       const started = clean(scan["startedAt"]).slice(0, 10);
       const findings = clean(scan["findingCount"]);
@@ -308,8 +308,8 @@ export function renderScanHistory(
         );
     }
   } else if (command === "show") {
-    const progress = result["progress"] as JsonObject;
-    const status = clean(progress["status"]);
+    const progress = asRecord(result["progress"]);
+    const status = clean(progress?.["status"]);
     const field = (label: string, value: string) => {
       lines.push(`  ${strong(label)}  ${value}`);
     };
@@ -337,7 +337,7 @@ export function renderScanHistory(
     }
     if (result["parentScanId"])
       field("PARENT SCAN", shortId(result["parentScanId"]));
-    const summary = result["severityCounts"] as JsonObject | undefined;
+    const summary = asRecord(result["severityCounts"]);
     if (summary) {
       const counts = Object.entries(summary)
         .filter(([, count]) => count)
@@ -351,12 +351,11 @@ export function renderScanHistory(
         });
       lines.push(`  ${counts.join(separator)}`);
     }
-    const recipe = result["recipe"] as JsonObject | undefined;
-    if (recipe?.["target"])
-      field("SAVED SCOPE", clean(JSON.stringify(recipe["target"])));
-    if (recipe?.["deepScan"])
-      field("DEEP SCAN", clean(JSON.stringify(recipe["deepScan"])));
-    const config = recipe?.["config"] as JsonObject | undefined;
+    const recipe = asRecord(result["recipe"]) ?? {};
+    const { target, deepScan, knowledgeBasePaths, leadSources } = recipe;
+    if (target) field("SAVED SCOPE", clean(JSON.stringify(target)));
+    if (deepScan) field("DEEP SCAN", clean(JSON.stringify(deepScan)));
+    const config = asRecord(recipe["config"]);
     if (config && Object.keys(config).length > 0) {
       const settings = Object.entries(config).map(
         ([key, value]) =>
@@ -365,7 +364,7 @@ export function renderScanHistory(
       field("CONFIGURATION", settings.join(separator));
     }
     const { filesTotal, closedRows, worklistRows } =
-      (progress["coverage"] as JsonObject | undefined) ?? {};
+      asRecord(progress?.["coverage"]) ?? {};
     if (status === "complete") {
       if (filesTotal != null) {
         const estimate =
@@ -407,25 +406,24 @@ export function renderScanHistory(
         parts.push(`${clean(filesTotal)} file${filesTotal === 1 ? "" : "s"}`);
       if (parts.length) field("REVIEW", parts.join(separator));
     }
-    const knowledgeBase = recipe?.["knowledgeBasePaths"] as
-      string[] | undefined;
-    if (knowledgeBase?.length) {
+    if (Array.isArray(knowledgeBasePaths) && knowledgeBasePaths.length) {
       field(
         "KNOWLEDGE BASE",
-        knowledgeBase.map((path) => dim(clean(path))).join(", "),
+        knowledgeBasePaths.map((path) => dim(clean(path))).join(", "),
       );
     }
-    if (Array.isArray(recipe?.["leadSources"])) {
-      field("SCAN INPUTS", dim(recipe["leadSources"].map(clean).join(", ")));
-      lines.push(`    Lead reviewer limit: ${clean(recipe["leadWorkers"])}`);
-      if (recipe["onLeadResolutionFailure"] !== undefined)
+    if (Array.isArray(leadSources)) {
+      const { leadWorkers, onLeadResolutionFailure, leadsSha256 } = recipe;
+      field("SCAN INPUTS", dim(leadSources.map(clean).join(", ")));
+      lines.push(`    Lead reviewer limit: ${clean(leadWorkers)}`);
+      if (onLeadResolutionFailure !== undefined)
         lines.push(
-          `    Missing dependency source: ${clean(recipe["onLeadResolutionFailure"])}`,
+          `    Missing dependency source: ${clean(onLeadResolutionFailure)}`,
         );
-      if (recipe["leadsSha256"] !== undefined)
-        lines.push(`    sha256:${clean(recipe["leadsSha256"])}`);
+      if (leadsSha256 !== undefined)
+        lines.push(`    sha256:${clean(leadsSha256)}`);
     }
-    const inputs = recipe?.["scanInputs"] as JsonObject | undefined;
+    const inputs = asRecord(recipe["scanInputs"]);
     if (inputs) {
       const hash = inputs["scanPromptSha256"];
       field("SCAN INSTRUCTIONS", hash ? `sha256:${clean(hash)}` : "none");
@@ -439,10 +437,11 @@ export function renderScanHistory(
         }
       }
     }
-    const artifacts = result["artifacts"] as JsonObject | undefined;
+    const artifacts = asRecord(result["artifacts"]);
     if (artifacts && Object.keys(artifacts).length > 0) {
       lines.push(`  ${strong("ARTIFACTS")}`);
-      const scanDirectory = result["scanDir"] as string | undefined;
+      const scanDirectory =
+        typeof result["scanDir"] === "string" ? result["scanDir"] : undefined;
       if (scanDirectory) lines.push(`    ${dim(clean(scanDirectory))}`);
       for (const [kind, path] of Object.entries(artifacts)) {
         const label = kind.replace(/([a-z])([A-Z])/g, "$1 $2").toUpperCase();
