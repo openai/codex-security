@@ -705,6 +705,11 @@ test("semantic validation rejects inconsistent scores, reversed ranges and dangl
 
 test("parent publication builds the bound target and retains semantic finding, evidence and review fields", async (t) => {
   const f = await fixture(t, "standard");
+  await mkdir(path.join(f.root, "src"));
+  await writeFile(
+    path.join(f.root, evidence.path),
+    "\n".repeat(40) + evidence.code + "\n".repeat(4),
+  );
   const refs = { evidenceRefs: [evidence.id] };
   const semantic = {
     ...finding,
@@ -1166,7 +1171,8 @@ for (const [kind, mode, digest] of [
         ...(kind === "working_tree" ? { contentDigest: snapshotDigest } : {}),
       },
     };
-    await f.write(input);
+    // A diff can reference a file deleted from the working tree.
+    assert.equal((await f.write(input)).warnings, undefined);
     assert.deepEqual(
       (await readJson(f.root, "scan-manifest.json")).scan.target,
       {
