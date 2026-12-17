@@ -371,6 +371,26 @@ test.each([
   },
 );
 
+test.each([true, false])(
+  "keeps a later command match after skipping its other signature (full first=%s)",
+  async (fullFirst) => {
+    const { parent, tracker, updates, accept, poll } = await parentReplay();
+    const current = scanProgress("validation", 1, 8);
+    const later = scanProgress("reporting", 1, 8);
+    const full = commandOutput(progressText(current));
+    tracker.recordParentItem(completedMessage("anchor", "Ready"));
+    accept("inspect", current, full);
+    await poll(
+      parent,
+      nativeCommand("inspect", fullFirst ? full : persistedCommandOutput),
+      nativeMessage("Ready"),
+      nativeCommand("inspect", fullFirst ? persistedCommandOutput : full),
+      nativeCommand("report", progressText(later)),
+    );
+    expect(updates).toEqual([later]);
+  },
+);
+
 test("does not multiply pending inventory work across idle refreshes", async () => {
   const { home, parent, worker } = await workerSessionFixture();
   await appendRecord(worker, progressMessage(3));

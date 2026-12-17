@@ -547,7 +547,6 @@ export class ScanCostTracker {
   #indexedParentItems = 0;
   readonly #parentCompletionKeys: ProgressOccurrenceQueues = new Map();
   readonly #parentItemKeys: ProgressOccurrenceQueues = new Map();
-  readonly #parentMatches: number[] = [];
   readonly #pendingParentMatches = new Set<number>();
   #parentSession: SessionUsage | null = null;
   #parentTurnStartKnown = true;
@@ -624,7 +623,6 @@ export class ScanCostTracker {
     this.#indexedParentItems = 0;
     this.#parentCompletionKeys.clear();
     this.#parentItemKeys.clear();
-    this.#parentMatches.length = 0;
     this.#pendingParentMatches.clear();
     this.#liveParentProgress.clear();
   }
@@ -1487,49 +1485,51 @@ export class ScanCostTracker {
     // Ordinary live completions can be dropped by native queue backpressure.
     // Match ordered signatures, not list indexes. Identical output signatures
     // remain ambiguous; use the earliest compatible occurrence after our anchor.
-    const add = (
-      index: number,
-      key: string,
-      queues: ProgressOccurrenceQueues,
-    ) => {
-      let queue = queues.get(key);
-      if (queue === undefined) {
-        queue = { indexes: [], next: 0 };
-        queues.set(key, queue);
+    const items = this.#liveParentItems;
+    const pending = this.#pendingParentMatches;
+    const recorded = this.#parentCompletionKeys;
+    const streamed = this.#parentItemKeys;
+    function refresh(key: string) {
+      const queue = streamed.get(key);
+      if (!queue) return;
+      const index = queue.indexes[queue.next]!;
+      if (recorded.has(key)) pending.add(index);
+      else if (pending.has(index)) {
+        // A skipped signature may leave the full or truncated copy available.
+        const keys = progressItemKeys(items[index]!.item!);
+        if (!keys.some((other) => recorded.has(other))) pending.delete(index);
       }
-      queue.indexes.push(index);
-      this.#queueParentMatch(key);
-    };
+    }
+    function add(index: number, key: string, queues: ProgressOccurrenceQueues) {
+      const queue = queues.get(key);
+      if (queue) queue.indexes.push(index);
+      else queues.set(key, { indexes: [index], next: 0 });
+      refresh(key);
+    }
     while (this.#indexedParentCompletions < completions.length) {
       const index = this.#indexedParentCompletions++;
       const item = completions[index]!.item;
-      if (item !== null)
-        add(index, progressItemKey(item), this.#parentCompletionKeys);
+      if (item !== null) add(index, progressItemKey(item), recorded);
     }
-    while (this.#indexedParentItems < this.#liveParentItems.length) {
+    while (this.#indexedParentItems < items.length) {
       const index = this.#indexedParentItems++;
-      const item = this.#liveParentItems[index]!.item;
+      const item = items[index]!.item;
       if (item !== null)
-        for (const key of progressItemKeys(item))
-          add(index, key, this.#parentItemKeys);
+        for (const key of progressItemKeys(item)) add(index, key, streamed);
     }
-    while (this.#parentMatches.length > 0) {
-      const index = takeFirstIndex(this.#parentMatches);
-      this.#pendingParentMatches.delete(index);
-      if (index < this.#matchedParentItems) continue;
-      const live = this.#liveParentItems[index]!;
+    // Each pending index is the earliest live occurrence of a saved key.
+    // A match consumes every preceding item, so none are scanned twice.
+    const first = this.#matchedParentItems;
+    for (let index = first; pending.size && index < items.length; index++) {
+      if (!pending.delete(index)) continue;
+      const live = items[index]!;
       if (live.item === null) continue;
-      let matched: number | undefined;
+      let matched = Infinity;
       for (const key of progressItemKeys(live.item)) {
-        const queue = this.#parentCompletionKeys.get(key);
-        const savedIndex = queue?.indexes[queue.next];
-        if (
-          savedIndex !== undefined &&
-          (matched === undefined || savedIndex < matched)
-        )
-          matched = savedIndex;
+        const queue = recorded.get(key);
+        if (queue) matched = Math.min(matched, queue.indexes[queue.next]!);
       }
-      if (matched === undefined) continue;
+      if (matched === Infinity) continue;
       live.position = completions[matched]!.position;
       completions[matched]!.projection = live;
       for (const marker of live.markers)
@@ -1551,41 +1551,22 @@ export class ScanCostTracker {
       // or native persistence can fail and later retry. Neither blocks other
       // compatible signatures, and each occurrence is indexed/consumed once.
       while (this.#matchedParentItems <= index) {
-        const previous = this.#liveParentItems[this.#matchedParentItems++]!;
-        if (previous.position === null) {
-          if (previous.item?.kind !== "command") {
-            previous.after = Math.min(
-              previous.after ?? Infinity,
-              live.position,
-            );
-          }
-        }
-        if (previous.item !== null) {
-          for (const key of progressItemKeys(previous.item))
-            remove(key, this.#parentItemKeys);
-          if (previous.position !== null) previous.item = null;
-        }
+        const previous = items[this.#matchedParentItems++]!;
+        if (previous.position === null && previous.item?.kind !== "command")
+          previous.after = Math.min(previous.after ?? Infinity, live.position);
+        if (previous.item === null) continue;
+        for (const key of progressItemKeys(previous.item))
+          remove(key, streamed);
+        if (previous.position !== null) previous.item = null;
       }
       while (this.#parentCompletionCursor <= matched) {
         const saved = completions[this.#parentCompletionCursor++]!;
-        if (saved.item !== null) {
-          remove(progressItemKey(saved.item), this.#parentCompletionKeys);
-          if (saved.position === live.position) {
-            saved.item = null;
-          }
-        }
+        if (saved.item === null) continue;
+        remove(progressItemKey(saved.item), recorded);
+        if (saved.position === live.position) saved.item = null;
       }
-      for (const key of changed) this.#queueParentMatch(key);
+      for (const key of changed) refresh(key);
     }
-  }
-
-  #queueParentMatch(key: string): void {
-    if (!this.#parentCompletionKeys.has(key)) return;
-    const queue = this.#parentItemKeys.get(key);
-    const index = queue?.indexes[queue.next];
-    if (index === undefined || this.#pendingParentMatches.has(index)) return;
-    this.#pendingParentMatches.add(index);
-    insertIndex(this.#parentMatches, index);
   }
 
   #corroboratedInventory(
@@ -3873,36 +3854,6 @@ function progressItemKeys(item: ProgressItem): string[] {
   if (item.outputDigest !== item.persistedOutputDigest)
     keys.push(progressItemKey(item, true));
   return keys;
-}
-
-// Min-heap keeps compatible live occurrences ordered without rescanning the
-// unmatched prefix or sorting every completion batch.
-function insertIndex(heap: number[], index: number): void {
-  let child = heap.length;
-  heap.push(index);
-  while (child > 0) {
-    const parent = (child - 1) >>> 1;
-    if (heap[parent]! <= index) break;
-    heap[child] = heap[parent]!;
-    child = parent;
-  }
-  heap[child] = index;
-}
-
-function takeFirstIndex(heap: number[]): number {
-  const first = heap[0]!;
-  const last = heap.pop()!;
-  if (heap.length === 0) return first;
-  let parent = 0;
-  while (parent * 2 + 1 < heap.length) {
-    let child = parent * 2 + 1;
-    if (child + 1 < heap.length && heap[child + 1]! < heap[child]!) child++;
-    if (last <= heap[child]!) break;
-    heap[parent] = heap[child]!;
-    parent = child;
-  }
-  heap[parent] = last;
-  return first;
 }
 
 function appendSessionProgress(
