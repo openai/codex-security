@@ -34,29 +34,32 @@ export interface WorkspaceSource {
   root: string;
   snapshotObjects?: string;
   submodules?: SubmoduleSnapshot;
-  cache?: { alternates?: Promise<string>; baseline?: JudgeBaseline };
+  cache?: {
+    alternates?: Promise<string>;
+    slots?: Map<number, Promise<Workspace>>;
+  };
   git: string;
   environment: NodeJS.ProcessEnv;
   signal: AbortSignal;
 }
 
-interface JudgeBaseline {
+interface Reusable {
   directory: string;
-  tree: string;
+  patch?: string;
   submodules: string;
+  identity: { dev: bigint; ino: bigint };
+  metadata?: string;
 }
+
+type Workspace = Awaited<ReturnType<typeof checkout>>;
 
 export class CandidateExportError extends CodexSecurityError {}
 
 const execFile = promisify(execFileCallback);
 
 // Keep the caller's index, hooks, filters and Git configuration out of role checkouts.
-export function localGit(
-  source: Pick<WorkspaceSource, "git" | "environment" | "signal">,
-  cwd: string,
-  metadata?: string,
-) {
-  const env = localToolEnvironment(source.environment);
+function gitEnvironment(environment: NodeJS.ProcessEnv) {
+  const env = localToolEnvironment(environment);
   for (const name of Object.keys(env))
     if (name.toUpperCase().startsWith("GIT_")) delete env[name];
   Object.assign(env, {
@@ -66,6 +69,15 @@ export function localGit(
     GIT_NO_LAZY_FETCH: "1",
     GIT_ALLOW_PROTOCOL: "",
   });
+  return env;
+}
+
+export function localGit(
+  source: Pick<WorkspaceSource, "git" | "environment" | "signal">,
+  cwd: string,
+  metadata?: string,
+) {
+  const env = gitEnvironment(source.environment);
   return async (...args: string[]) => {
     source.signal.throwIfAborted();
     const { stdout } = await execFile(
@@ -117,7 +129,7 @@ export interface SubmoduleSnapshot {
   fingerprint: string;
 }
 
-async function diff(git: Git, commit: string) {
+async function diff(git: Git, commit: string, cached = false) {
   // Canonicalize both new and tracked files independently of solver preferences.
   return git(
     "-c",
@@ -125,6 +137,7 @@ async function diff(git: Git, commit: string) {
     "-c",
     "diff.suppressBlankEmpty=false",
     "diff",
+    ...(cached ? ["--cached"] : []),
     "--binary",
     "--full-index",
     "--no-ext-diff",
@@ -260,15 +273,15 @@ async function prepareSubmodules(
           filter: (path) => basename(path).toLowerCase() !== ".git",
         });
     }
-  const fingerprint = (directory = repo) =>
-    fingerprintSubmodules(directory, paths, {
+  const fingerprint = () =>
+    fingerprintSubmodules(repo, paths, {
       signal: source.signal,
       omitGit: false,
     });
   const original =
     saved ?? source.submodules?.fingerprint ?? (await fingerprint());
-  async function verify(directory = repo) {
-    if ((await fingerprint(directory)) !== original)
+  async function verify() {
+    if ((await fingerprint()) !== original)
       throw new CandidateExportError(
         "Submodule contents changed. Only edits tracked by the parent repository can be exported.",
       );
@@ -290,28 +303,15 @@ async function checkDirectories(directory: string) {
       );
 }
 
-// Only completed judge baselines are reusable. Rebuild a missing or changed
-// checkout from the pinned source, including on checkpoint resume.
-async function judgeBaseline(source: WorkspaceSource, directory: string) {
-  const { cache } = source;
-  if (cache?.baseline) {
-    const previous = cache.baseline;
-    delete cache.baseline;
-    try {
-      return await checkout(source, directory, undefined, { previous });
-    } catch {
-      source.signal.throwIfAborted();
-      await rm(directory, { recursive: true, force: true });
-    }
-  }
-  return checkout(source, directory);
-}
-
 async function checkout(
   source: WorkspaceSource,
   directory: string,
   patch?: string,
-  { previous, solver }: { previous?: JudgeBaseline; solver?: boolean } = {},
+  {
+    previous,
+    solver,
+    keep,
+  }: { previous?: Reusable; solver?: boolean; keep?: boolean } = {},
 ) {
   const { commit } = source;
   if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(commit))
@@ -322,10 +322,8 @@ async function checkout(
   const index = join(repo, ".git/index");
   let baseIndex: { bytes: Buffer; mtime: Date } | undefined;
 
-  async function initializeGit(
-    worktree = repo,
-    metadata = join(worktree, ".git"),
-  ) {
+  async function initializeGit(worktree = repo) {
+    const metadata = join(worktree, ".git");
     const command = localGit(source, worktree, metadata);
     const cache = source.cache ?? {};
     const alternates = await (cache.alternates ??= gitAlternates(source));
@@ -339,22 +337,61 @@ async function checkout(
     await writeFile(join(metadata, "objects/info/alternates"), alternates);
   }
 
+  const reusePatch = previous && !solver && patch === previous.patch;
   if (previous) {
     await checkDirectories(previous.directory);
     await mkdir(directory, { recursive: true });
+    // Move the same checkout out of the old role's writable parent. Neither
+    // solver notes nor the solver's Git configuration can enter review.
     await rename(join(previous.directory, "repo"), repo);
     await checkDirectories(directory);
+    const moved = await lstat(repo, { bigint: true });
+    if (
+      moved.dev !== previous.identity.dev ||
+      moved.ino !== previous.identity.ino
+    )
+      throw new CandidateExportError(
+        "Candidate checkout directory was replaced.",
+      );
+    if (previous.metadata) {
+      // Reusing the solver's files skips the fresh submodule copy that used
+      // to detect changes in the caller's checkout before review.
+      if (
+        source.submodules?.paths.length &&
+        (await fingerprintSubmodules(
+          source.repository,
+          source.submodules.paths,
+          {
+            signal: source.signal,
+          },
+        )) !== source.submodules.fingerprint
+      )
+        throw new CandidateExportError(
+          "Submodule contents changed before review.",
+        );
+      await rm(join(repo, ".git"), { recursive: true, force: true });
+      await rename(previous.metadata, join(repo, ".git"));
+    }
+    if (!reusePatch)
+      await git(
+        "reset",
+        "--quiet",
+        "--hard",
+        "--no-recurse-submodules",
+        commit,
+      );
+    await git("clean", "-fdX", "--", ".");
   } else {
     await mkdir(repo, { recursive: true });
     await initializeGit();
     await git("checkout", "--quiet", "--detach", commit);
-    if (solver) {
-      // Preserve the baseline stat cache for large checkouts, even on retries.
-      baseIndex = {
-        bytes: await readFile(index),
-        mtime: (await lstat(index)).mtime,
-      };
-    }
+  }
+  if (solver) {
+    // Save the trusted stat cache before the solver can modify its own index.
+    baseIndex = {
+      bytes: await readFile(index),
+      mtime: (await lstat(index)).mtime,
+    };
   }
   const submodules = await prepareSubmodules(
     source,
@@ -366,21 +403,23 @@ async function checkout(
   if (patch !== undefined) {
     validatePatch(patch);
     await writeFile(patchPath, patch);
-    await git(
-      "apply",
-      "--binary",
-      "--index",
-      "--whitespace=nowarn",
-      "--",
-      patchPath,
-    );
+    if (!reusePatch)
+      await git(
+        "apply",
+        "--binary",
+        "--index",
+        "--whitespace=nowarn",
+        "--",
+        patchPath,
+      );
   }
-  const tree = previous?.tree ?? (await git("write-tree")).trim();
+  const tree = (await git("write-tree")).trim();
   async function verify(phase: "before" | "after") {
     await checkDirectories(directory);
     if ((await git("rev-parse", "HEAD")).trim() !== commit)
       throw new CodexSecurityError("Candidate base commit changed.");
-    if ((await git("write-tree")).trim() !== tree)
+    // A cached diff is read-only, so concurrent reviewers cannot contend for index.lock.
+    if ((await diff(git, commit, true)) !== (patch ?? ""))
       throw new CodexSecurityError("Staged candidate tree changed.");
     if (
       patch !== undefined &&
@@ -402,29 +441,40 @@ async function checkout(
   }
   if (patch !== undefined || previous) await verify("before");
   const identity = await lstat(repo, { bigint: true });
+  let exported: Reusable | undefined;
   async function capturePatch() {
     await checkDirectories(directory);
     if (!baseIndex) throw new CodexSecurityError("Missing base index.");
-    // Surviving solver processes can still replace directories or files. Read
-    // through checked handles into a private copy before running any host Git.
-    const captureDirectory = await mkdtemp(join(source.root, "capture-"));
-    const captureRepo = join(captureDirectory, "repo");
-    const metadata = join(captureDirectory, "git");
-    const capture = localGit(source, captureRepo, metadata);
+    // Only Git metadata lives outside the solver's workspace. Each retry
+    // starts at the original checkout, regardless of the solver's own index.
+    if (exported?.metadata)
+      await rm(exported.metadata, { recursive: true, force: true });
+    exported = undefined;
+    const staging = await mkdtemp(join(source.root, "export-git-"));
+    const metadata = join(staging, ".git");
+    const capture = localGit(source, repo, metadata);
     const captureIndex = join(metadata, "index");
     try {
+      await submodules.verify();
+      await initializeGit(staging);
+      await writeFile(captureIndex, baseIndex.bytes);
+      // Preserve Git's racy-file detection for same-size edits in the same tick.
+      await utimes(captureIndex, baseIndex.mtime, baseIndex.mtime);
+      await capture("update-ref", "--no-deref", "HEAD", commit);
       await execFile(
         process.execPath,
         [
           snapshotPath,
           repo,
-          captureRepo,
+          metadata,
           String(identity.dev),
           String(identity.ino),
+          executablePathForSpawn(source.git),
+          String(commit.length),
         ],
         {
-          cwd: captureDirectory,
-          env: localToolEnvironment(source.environment),
+          cwd: metadata,
+          env: gitEnvironment(source.environment),
           signal: source.signal,
           windowsHide: true,
         },
@@ -432,21 +482,31 @@ async function checkout(
         source.signal.throwIfAborted();
         throw new CandidateExportError(error.message, { cause: error });
       });
-      await submodules.verify(captureRepo);
-      await initializeGit(captureRepo, metadata);
-      await writeFile(captureIndex, baseIndex.bytes);
-      // Preserve Git's racy-file detection for same-size edits in the same tick.
-      await utimes(captureIndex, baseIndex.mtime, baseIndex.mtime);
-      await capture("update-ref", "--no-deref", "HEAD", commit);
-      await capture("add", "--all", "--", ".");
-      const result = await diff(capture, commit);
+      await checkDirectories(directory);
+      await submodules.verify();
+      // Later writes must never enter the diff after the checked reads.
+      const result = await diff(capture, commit, true);
       validatePatch(result);
+      if (keep)
+        exported = {
+          directory,
+          patch: result || undefined,
+          metadata,
+          identity,
+          submodules: submodules.original,
+        };
       return result;
     } finally {
-      await rm(captureDirectory, { recursive: true, force: true });
+      if (!exported) await rm(staging, { recursive: true, force: true });
     }
   }
   return {
+    directory,
+    identity,
+    patch,
+    get exported() {
+      return exported;
+    },
     repo,
     git,
     tree,
@@ -466,8 +526,7 @@ async function temporary<T>(
   try {
     return await run(path);
   } finally {
-    if (path !== source.cache?.baseline?.directory)
-      await rm(path, { recursive: true, force: true });
+    await rm(path, { recursive: true, force: true });
   }
 }
 
@@ -480,17 +539,62 @@ export async function withCheckout<T>(
     tree: string,
   ) => Promise<T>,
   role: "solver" | "reviewer" = patch === undefined ? "solver" : "reviewer",
+  slot?: number,
+  selectedSlot?: number,
 ) {
+  const cache = source.cache;
+  const slots =
+    cache && (cache.slots ??= new Map<number, Promise<Workspace>>());
+  if (slots && slot !== undefined && role === "reviewer") {
+    // On resume, the first reviewer restores the checkpointed patch. All
+    // three await that same preparation, then run separate read-only turns.
+    if (!slots.has(slot))
+      slots.set(
+        slot,
+        mkdtemp(join(source.root, "review-")).then((dir) =>
+          checkout(source, dir, patch),
+        ),
+      );
+    const prepared = await slots.get(slot)!;
+    if (prepared.patch !== patch)
+      throw new CodexSecurityError(
+        "Candidate patch does not match its checkout.",
+      );
+    const result = await run(
+      prepared.repo,
+      prepared.capturePatch,
+      prepared.tree,
+    );
+    await prepared.verify("after");
+    return result;
+  }
   return temporary(source, async (dir) => {
+    const keep = slots !== undefined && slot !== undefined;
+    const from = selectedSlot ?? slot;
+    const previous =
+      keep && from !== undefined ? await slots.get(from) : undefined;
+
     const workspace = await checkout(source, dir, patch, {
       solver: role === "solver",
+      previous,
+      keep,
     });
     const result = await run(
       workspace.repo,
       workspace.capturePatch,
       workspace.tree,
     );
-    if (role === "reviewer") await workspace.verify("after");
+    if (keep) {
+      const exported = workspace.exported;
+      if (!exported)
+        throw new CodexSecurityError("Missing exported candidate.");
+      const directory = await mkdtemp(join(source.root, "review-"));
+      const ready = await checkout(source, directory, exported.patch, {
+        previous: exported,
+      });
+      if (from !== undefined && from !== slot) slots.delete(from);
+      slots.set(slot, Promise.resolve(ready));
+    } else if (role === "reviewer") await workspace.verify("after");
     return result;
   });
 }
@@ -510,22 +614,45 @@ export async function withJudge<T>(
     entries: Record<string, JudgeWorkspace>,
     baseline: Pick<JudgeWorkspace, "tree" | "inspection_command">,
   ) => Promise<T>,
+  slotNumbers: Record<string, number> = Object.fromEntries(
+    Object.keys(patches).map((id, i) => [id, i + 1]),
+  ),
+  needsBase = !Object.keys(patches).length,
 ) {
   const ids = Object.keys(patches);
   if (ids.some((id) => !/^[0-9a-f]{4}$/u.test(id)))
     throw new CodexSecurityError(
       "Expected candidates with four-hex patch IDs.",
     );
-  return temporary(source, async (directory) => {
-    const base = await judgeBaseline(source, directory);
-    const checks = [base.verify];
+  const directory = await mkdtemp(join(source.root, "judge-"));
+  const cache = source.cache;
+  const slots =
+    cache && (cache.slots ??= new Map<number, Promise<Workspace>>());
+  try {
+    const checks: Workspace["verify"][] = [];
     const entries: Record<string, JudgeWorkspace> = {};
-    for (const [id, patch] of Object.entries(patches)) {
-      const name = `patch-${id}`;
-      // Reconstruct candidates from their exported patch. A solver's writable
-      // checkout must never become a judge's trusted Git repository.
-      const workspace = await checkout(source, join(directory, name), patch);
-      checks.push(workspace.verify);
+    async function prepare(slot: number, dir: string, patch?: string) {
+      const previous = await slots?.get(slot);
+      const current = await checkout(source, dir, patch, { previous });
+      slots?.set(slot, Promise.resolve(current));
+      checks.push(current.verify);
+      return current;
+    }
+    // A no-patch report already owns an unchanged slot. Otherwise the first
+    // candidate exposes the pinned base through HEAD without a fourth checkout.
+    let baseSlot = 1;
+    const occupied = new Set(Object.values(slotNumbers));
+    while (occupied.has(baseSlot)) baseSlot++;
+    const base = needsBase ? await prepare(baseSlot, directory) : undefined;
+    for (const id of ids) {
+      const patch = patches[id]!;
+      const first = !base && id === ids[0];
+      const name = first ? "repo" : "patch-" + id + "/repo";
+      const workspace = await prepare(
+        slotNumbers[id]!,
+        first ? directory : join(directory, "patch-" + id),
+        patch,
+      );
       // A read-only judge can inspect a commit but cannot lock the index for write-tree.
       const ref = (
         await workspace.git(
@@ -545,27 +672,24 @@ export async function withJudge<T>(
         path: workspace.repo,
         patch_path: workspace.patchPath,
         tree: workspace.tree,
-        inspection_command: `git --no-pager --no-replace-objects -C ${name}/repo show --no-ext-diff --no-textconv --no-color --stat=100,50,12 --format=MULTI_PASS_PATCH_TREE%x20${id}%x20%T ${ref} --`,
+        inspection_command: `git --no-pager --no-replace-objects -C ${name} show --no-ext-diff --no-textconv --no-color --stat=100,50,12 --format=MULTI_PASS_PATCH_TREE%x20${id}%x20%T ${ref} --`,
       };
     }
     const result = await run(directory, entries, {
-      tree: base.tree,
+      tree:
+        base?.tree ??
+        (
+          await localGit(source, join(directory, "repo"))(
+            "rev-parse",
+            "HEAD^{tree}",
+          )
+        ).trim(),
       inspection_command:
         "git --no-pager --no-replace-objects -C repo show --no-ext-diff --no-textconv --no-color --no-patch --format=MULTI_PASS_PATCH_TREE%x20base%x20%T HEAD --",
     });
     for (const check of checks) await check("after");
-    if (source.cache) {
-      for (const id of ids)
-        await rm(join(directory, "patch-" + id), {
-          recursive: true,
-          force: true,
-        });
-      source.cache.baseline = {
-        directory,
-        tree: base.tree,
-        submodules: base.submodules,
-      };
-    }
     return result;
-  });
+  } finally {
+    if (!slots) await rm(directory, { recursive: true, force: true });
+  }
 }
