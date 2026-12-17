@@ -107,6 +107,35 @@ describe("offline artifact export", () => {
     };
   }
 
+  test.each(formats)("%s requires integer lead indices", async (format) => {
+    const dir = await fixtures.temporaryDirectory();
+    await copyCompletedScanFixture(dir, "completed-scan");
+    const path = join(dir, "findings.json");
+    const doc = JSON.parse(await readFile(path, "utf8"));
+    const lead = {
+      report: "alerts.sarif",
+      run: 0,
+      result: 1,
+      ruleId: "retained",
+    };
+    doc.findings[0].provenance.lead = {
+      ...lead,
+      chain: [
+        { ...lead, run: 2, ruleId: "decimal-run" },
+        { ...lead, result: 3, ruleId: "decimal-result" },
+      ],
+    };
+    const findings = JSON.stringify(doc)
+      .replace('"run":2,', '"run":2.0,')
+      .replace('"result":3,', '"result":3e0,');
+    await writeFile(path, findings);
+    await reseal(dir);
+
+    const output = await runArtifactExport(projection(dir, format));
+    expect(output).toContain("Lead alerts: retained");
+    expect(output).not.toContain("decimal-");
+  });
+
   test.each(formats)(
     "directory %s streamed output preserves bytes and diagnostics",
     async (format) => {

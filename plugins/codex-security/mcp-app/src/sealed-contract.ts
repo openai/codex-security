@@ -466,17 +466,14 @@ async function readSealedContract(
         filename,
         options.signal,
       );
-      if (exporting && filename === "findings.json") findingsBytes = bytes;
+      const isFindingsExport = exporting && filename === "findings.json";
+      if (isFindingsExport) findingsBytes = bytes;
       fileDigests.set(filename, hash("sha256", bytes));
       const path =
         profile === "tracking" ? filename : join(scanRoot.path, filename);
-      return parseJson(
-        path,
-        bytes,
-        profile,
-        // All projected summaries require integer tokens for lead citations.
-        exporting && format !== "json" && filename === "findings.json",
-      );
+      // Projected lead citations distinguish integer tokens from 1.0 or 1e0.
+      const projected = isFindingsExport && format !== "json";
+      return parseJson(path, bytes, profile, projected);
     }
     const rawManifest = await readScanJson(manifestFile);
     if (options.profile === "validation") validateReceiptFields(rawManifest);
