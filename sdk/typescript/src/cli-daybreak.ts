@@ -13,17 +13,14 @@ async function* listEntries(
   method: string,
   params: JsonObject,
 ) {
-  let cursor: string | undefined;
-  do {
-    const { data, nextCursor } = await request(
-      method,
-      cursor === undefined ? params : { ...params, cursor },
-    );
+  while (true) {
+    const { data, nextCursor } = await request(method, params);
     if (Array.isArray(data)) {
       for (const row of data) if (isRecord(row)) yield row;
     }
-    cursor = typeof nextCursor === "string" ? nextCursor : undefined;
-  } while (cursor !== undefined);
+    if (typeof nextCursor !== "string") return;
+    params = { ...params, cursor: nextCursor };
+  }
 }
 
 export async function daybreakFeatures(
@@ -54,12 +51,10 @@ async function findModel(
   model: string,
   includeHidden: boolean,
 ) {
-  for await (const entry of listEntries(request, "model/list", {
-    includeHidden,
-  })) {
+  const models = listEntries(request, "model/list", { includeHidden });
+  for await (const entry of models) {
     if (entry["model"] === model) return entry;
   }
-  return undefined;
 }
 
 export async function modelCyberAccessPrograms(

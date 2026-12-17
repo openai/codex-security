@@ -47,22 +47,29 @@ function catalog(
   };
 }
 
-test("prefers Blue for the selected hidden model on a later catalog page", async () => {
+test("stops at the selected hidden model and prefers Blue on a later page", async () => {
+  const requests: JsonObject[] = [];
+  const pages = [
+    { ...catalog(["daybreakRed"], "other-model"), nextCursor: "next-page" },
+    {
+      ...catalog(["standard", "daybreakRed", "daybreakBlue"]),
+      nextCursor: "unused",
+    },
+  ];
   const program = await select(
     withFeatures(async (method, params): Promise<JsonObject> => {
       if (method === "account/read" && params["refreshToken"] === false)
         return { account: { type: "apiKey" } };
-      if (method !== "model/list" || !params["includeHidden"])
-        return { data: [] };
-      if (params["cursor"] === "next-page")
-        return catalog(["standard", "daybreakRed", "daybreakBlue"]);
-      return {
-        ...catalog(["daybreakRed"], "other-model"),
-        nextCursor: "next-page",
-      };
+      if (method !== "model/list") return { data: [] };
+      requests.push(params);
+      return pages.shift() ?? { data: [] };
     }),
     { daybreak: true, features: { cli_daybreak: false } },
   );
+  expect(requests).toEqual([
+    { includeHidden: true },
+    { includeHidden: true, cursor: "next-page" },
+  ]);
   expect(program).toBe("daybreakBlue");
 });
 
