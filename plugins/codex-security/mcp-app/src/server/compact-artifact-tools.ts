@@ -8,7 +8,8 @@ import type { ZodType } from "zod/v4";
 import type { JsonObject as JsonRecord } from "../types.js";
 import {
   createScanArtifactContext,
-  type ArtifactContext,
+  type ParentArtifactContext,
+  type WorkerArtifactContext,
   type RunArtifactWorkbench,
 } from "../artifact-context.js";
 import {
@@ -53,15 +54,17 @@ import {
   type ArtifactLocation,
 } from "../artifact-storage.js";
 
+type ToolExtra = Parameters<ToolCallback>[0];
+
 export interface CompactArtifactToolOptions {
-  threadIdFromExtra: (extra: unknown) => string | undefined;
-  isSubagent: (extra: unknown) => boolean;
+  threadIdFromExtra: (extra: ToolExtra) => string | undefined;
+  isSubagent: (extra: ToolExtra) => boolean;
   runWorkbench: RunArtifactWorkbench;
   pluginRoot: string;
   resolveScanRoot: () => Promise<string>;
   resolveHandoffClaimToken?: (
     scanId: string,
-    extra: unknown,
+    extra: ToolExtra,
   ) => string | undefined;
 }
 
@@ -87,7 +90,7 @@ export function registerCompactArtifactTools(
     Input extends { scanId: string; handoffClaimToken?: string },
   >(
     operation: (
-      context: ArtifactContext,
+      context: ParentArtifactContext,
       input: NoInfer<Input>,
     ) => Promise<object>,
     requiredMode?: "diff",
@@ -233,37 +236,35 @@ export function registerCompactArtifactTools(
 }
 
 async function supplementalContext(
-  input: ArtifactLocation,
+  { scanId, targetPath, handoffClaimToken, storage }: ArtifactLocation,
   options: CompactArtifactToolOptions,
   write: boolean,
-  extra: unknown,
-): Promise<ArtifactContext> {
-  if ((input.scanId === undefined) === (input.targetPath === undefined)) {
-    throw new Error("Provide exactly one scanId or standalone targetPath.");
-  }
-  if (input.scanId !== undefined)
+  extra: ToolExtra,
+) {
+  if (scanId !== undefined && targetPath === undefined)
     return scanContext(
-      { ...input, scanId: input.scanId },
+      { scanId, handoffClaimToken },
       options,
       write ? "write" : "read",
       extra,
     );
-  if (input.handoffClaimToken !== undefined)
+  if (scanId !== undefined || targetPath === undefined)
+    throw new Error("Provide exactly one scanId or standalone targetPath.");
+  if (handoffClaimToken !== undefined)
     throw new Error("A handoff claim requires a scanId.");
-  const root = await options.resolveScanRoot();
   return standaloneArtifactContext(
-    input.targetPath!,
+    targetPath,
     options.runWorkbench,
     write,
-    root,
-    input.storage,
+    await options.resolveScanRoot(),
+    storage,
   );
 }
 
 /** Expose only the operations appropriate to the inherited worker phase. */
 export function registerCompactWorkerArtifactTools(
   server: McpServer,
-  context: ArtifactContext,
+  context: WorkerArtifactContext,
 ): void {
   const board = context.discoveryBoard;
   if (board) {
@@ -306,10 +307,7 @@ interface CompactToolRegistration<Input> {
   description: string;
   inputSchema: ZodType<Input>;
   annotations: typeof readingAnnotations;
-  handler: (
-    value: Input,
-    extra: Parameters<ToolCallback<ZodType<Input>>>[1],
-  ) => Promise<object>;
+  handler: (value: Input, extra: ToolExtra) => Promise<object>;
 }
 
 function registerCompactTool<Input>(
@@ -344,8 +342,8 @@ async function scanContext(
   input: { scanId: string; handoffClaimToken?: string },
   options: CompactArtifactToolOptions,
   access: "read" | "write" | "draft",
-  extra?: unknown,
-): Promise<ArtifactContext> {
+  extra: ToolExtra,
+) {
   // A subagent can write an assigned scan, but cannot claim its parent's scan.
   const canBind = access === "draft" && !options.isSubagent(extra);
   return createScanArtifactContext(input.scanId, options.runWorkbench, {

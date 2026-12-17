@@ -7,11 +7,8 @@ import { writeFindingState } from "./findings";
 import { transaction } from "./transaction";
 import { requireSqliteText } from "./database";
 
-export interface DedupeGroup {
-  groupId: string;
-  findingIds: string[];
-  createdAt: string;
-}
+import type { FindingDedupeGroup as DedupeGroup } from "../finding-store";
+export type { DedupeGroup };
 
 function normalizedVector(vector: number[]): number[] {
   const maximum = vector.reduce(
