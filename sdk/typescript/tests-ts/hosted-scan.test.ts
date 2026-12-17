@@ -1369,6 +1369,23 @@ test("empty or root-mixed explicit scopes fail instead of broadening", () => {
   ]);
 });
 
+test("the retained receipt is independent of the executor’s mutable reply", async () => {
+  const input = await fixture();
+  const reply = receipt({ requestId: "pending" });
+  const result = await runHostedScan(input, {
+    executor: {
+      async run(request) {
+        await writeDraft(request);
+        reply.requestId = request.requestId;
+        return reply;
+      },
+    },
+  });
+  expect(result.status).toBe("completed");
+  reply.sessionId = "changed";
+  expect(result.execution?.sessionId).toBe("host-session");
+});
+
 test("standalone SDK forwards progress, isolates observer errors and defaults to full scan", async () => {
   const input = await fixture();
   delete input.scope;

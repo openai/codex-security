@@ -12,23 +12,18 @@ const textSchema = z
   .string()
   .min(1)
   .refine((value) => value.trim().length > 0);
-export const severityDecisionSchema = z
-  .object({
-    findingId: textSchema,
-    decision: z.enum(["assessed", "excluded"]),
-    level: levelSchema.nullable(),
-    rubricLabel: textSchema.nullable(),
-    rationale: textSchema,
-    confidence: z.enum(["high", "medium", "low"]).nullable(),
-    reviewTrigger: textSchema.nullable(),
-  })
-  .strict();
+export const severityDecisionSchema = z.strictObject({
+  findingId: textSchema,
+  decision: z.enum(["assessed", "excluded"]),
+  level: levelSchema.nullable(),
+  rubricLabel: textSchema.nullable(),
+  rationale: textSchema,
+  confidence: z.enum(["high", "medium", "low"]).nullable(),
+  reviewTrigger: textSchema.nullable(),
+});
 
 type DecisionInput = z.infer<typeof severityDecisionSchema>;
-export type RubricAssessment = Omit<
-  DecisionInput,
-  "findingId" | "decision" | "level" | "rubricLabel"
-> &
+export type RubricAssessment = Omit<DecisionInput, "findingId"> &
   (
     | {
         decision: "assessed";

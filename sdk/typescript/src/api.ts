@@ -7,7 +7,6 @@ import {
   explicitlyCanceled,
   hostedScanFailureStatus,
   ScanExecutionError,
-  ScanExecutionResultSchema,
   type ScanExecutor,
   type ScanExecutionEvent,
   type ScanExecutionRequest,
@@ -662,12 +661,9 @@ function patchOutcomeFromResponse(
   switch (status) {
     case "verified":
     case "no_change": {
-      const validFiles =
-        status === "verified"
-          ? changedFiles.length > 0
-          : changedFiles.length === 0;
+      const changed = changedFiles.length > 0;
       if (
-        !validFiles ||
+        changed !== (status === "verified") ||
         !hasPatchEvidence(verificationReport) ||
         reason !== null
       )
@@ -5229,9 +5225,7 @@ export class CodexSecurity {
                       modelUpdate: true,
                     }),
                   ).catch(() => {});
-                  result = ScanExecutionResultSchema.parse(
-                    await execution.finally(() => dispatched),
-                  );
+                  result = await execution.finally(() => dispatched);
                 } catch (error) {
                   // Transport failure does not prove non-acceptance. Never resubmit.
                   throw new ScanExecutionError({

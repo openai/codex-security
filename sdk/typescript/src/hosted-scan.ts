@@ -6,11 +6,13 @@ import {
 } from "./contract.js";
 import { isRecord } from "./record.js";
 import { VERSION } from "./version.js";
+import { notify } from "./value.js";
 import {
   hostedExecutionSchema,
   hostedScanFailureStatus,
   ScanExecutionError,
-  type ScanExecutor,
+  type ScanExecutionOptions,
+  ScanExecutionResultSchema,
   type ScanExecutionRequest,
   type ScanExecutionResult,
   type ScanExecutionEvent,
@@ -229,8 +231,7 @@ function hostedScanEnvironment(stateDirectory: string): Record<string, string> {
   return environment;
 }
 
-export interface HostedScanOptions {
-  executor: ScanExecutor;
+export interface HostedScanOptions extends ScanExecutionOptions {
   /** @deprecated Automatic owner reports validate scan hints without additional inference. */
   ownerCodex?: {
     startThread(options: { model?: string; modelReasoningEffort?: string }): {
@@ -240,8 +241,6 @@ export interface HostedScanOptions {
       ): Promise<{ finalResponse: string }>;
     };
   };
-  signal?: AbortSignal;
-  onEvent?: (event: ScanExecutionEvent) => void;
 }
 
 /** Run one hosted Standard scan. The host manages retries and reconciles its execution records. */
@@ -256,7 +255,7 @@ export function runHostedScan(
 export async function runHostedScanInternal(
   surface: CodexSecuritySurface,
   value: unknown,
-  options: HostedScanOptions & { diff?: string },
+  options: ScanExecutionOptions<unknown> & { diff?: string },
 ) {
   const input = HostedScanInputSchema.parse(value);
   const baseRef = options.diff ?? input.baseRevision;
@@ -331,11 +330,8 @@ export async function runHostedScanInternal(
     }
     throw error;
   }
-  const onEvent = (event: ScanExecutionEvent): void => {
-    void Promise.resolve()
-      .then(() => options.onEvent?.(event))
-      .catch(() => {});
-  };
+  const onEvent = (event: ScanExecutionEvent) =>
+    queueMicrotask(() => notify(() => options.onEvent?.(event)));
   const client = new CodexSecurity(
     {
       codexOverrides: {
@@ -350,7 +346,9 @@ export async function runHostedScanInternal(
         executor: {
           async run(value, runOptions) {
             pluginVersion = value.runtime.pluginVersion;
-            execution = await options.executor.run(value, runOptions);
+            execution = ScanExecutionResultSchema.parse(
+              await options.executor.run(value, runOptions),
+            );
             return execution;
           },
         },

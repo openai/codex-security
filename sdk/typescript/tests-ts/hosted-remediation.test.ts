@@ -285,6 +285,14 @@ test.each(["non-object", "missing session"])(
       error: { code: "INVALID_RESULT" },
       rawExecution,
     });
+    if (scenario === "missing session")
+      expect(result).toMatchObject({
+        error: {
+          message: expect.stringContaining(
+            "Completed execution requires a sessionId.",
+          ),
+        },
+      });
     expect(result).not.toHaveProperty("execution");
     expect(result).not.toHaveProperty("verification");
   },

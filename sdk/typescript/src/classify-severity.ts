@@ -75,10 +75,6 @@ export interface SeverityClassificationCheckpoint {
   ): Promise<void>;
 }
 
-const textSchema = z
-  .string()
-  .min(1)
-  .refine((value) => value.trim().length > 0);
 const digestSchema = z.string().regex(/^[a-f0-9]{64}$/u);
 export const severityClassificationSchema = z.strictObject({
   schemaVersion: z.literal(1),
@@ -92,7 +88,7 @@ export const severityClassificationSchema = z.strictObject({
   knowledgeBaseSha256: digestSchema.nullable(),
   assessments: z.array(
     decisionSchema.extend({
-      occurrenceId: textSchema.nullable(),
+      occurrenceId: decisionSchema.shape.findingId.nullable(),
       inputSha256: digestSchema,
       source: z.enum(["existing-severity", "rubric"]),
     }),

@@ -16,9 +16,11 @@ import {
 import {
   hostedExecutionSchema,
   ScanExecutionResultSchema,
+  type HostedExecutionOptions,
   type ScanExecutionResult,
 } from "./scan-executor.js";
 import { VERSION } from "./version.js";
+import { notify } from "./value.js";
 
 export const HostedRemediationInputSchema = hostedExecutionSchema.extend({
   version: z.literal(1),
@@ -57,22 +59,14 @@ export type RemediationExecutionRequest = RemediationTarget & {
 export type RemediationExecutionResult = ScanExecutionResult;
 export type RemediationExecutionEvent = Readonly<Record<string, unknown>>;
 
-export interface RemediationExecutor {
-  /** Submit once and settle cancellation with the host's recorded receipt. */
-  run(
-    request: RemediationExecutionRequest,
-    options: {
-      signal: AbortSignal;
-      onEvent?: (event: RemediationExecutionEvent) => void;
-    },
-  ): Promise<RemediationExecutionResult>;
-}
-
-export interface HostedRemediationOptions {
-  executor: RemediationExecutor;
-  signal?: AbortSignal;
-  onEvent?: (event: RemediationExecutionEvent) => void;
-}
+type RemediationOptions<Receipt = RemediationExecutionResult> =
+  HostedExecutionOptions<
+    RemediationExecutionRequest,
+    RemediationExecutionEvent,
+    Receipt
+  >;
+export type HostedRemediationOptions = RemediationOptions;
+export type RemediationExecutor = HostedRemediationOptions["executor"];
 
 export type HostedRemediationResult = RemediationTarget & {
   provenance: { cliVersion: string; pluginVersion: string; buildId: string };
@@ -129,11 +123,7 @@ export function runHostedRemediation(
 /** @internal The JSON-RPC transport supplies an unparsed execution reply. */
 export async function runHostedRemediationInternal(
   value: unknown,
-  options: Omit<HostedRemediationOptions, "executor"> & {
-    executor: {
-      run(...args: Parameters<RemediationExecutor["run"]>): Promise<unknown>;
-    };
-  },
+  options: RemediationOptions<unknown>,
 ): Promise<HostedRemediationResult> {
   const input = HostedRemediationInputSchema.parse(value);
   const signal = options.signal ?? new AbortController().signal;
@@ -195,11 +185,8 @@ export async function runHostedRemediationInternal(
     },
   };
   let execution: RemediationExecutionResult | undefined;
-  const onEvent = (event: RemediationExecutionEvent) => {
-    void Promise.resolve()
-      .then(() => options.onEvent?.(event))
-      .catch(() => {});
-  };
+  const onEvent = (event: RemediationExecutionEvent) =>
+    queueMicrotask(() => notify(() => options.onEvent?.(event)));
   try {
     if (request.sandbox === "workspace-write")
       await preloadIntegrationClients();

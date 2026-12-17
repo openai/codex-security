@@ -59,7 +59,14 @@ const executionReceipt = z.strictObject({
     })
     .optional(),
 });
-const sessionId = z.string().min(1);
+const sessionId = z
+  .string({
+    error: (issue) =>
+      issue.input === undefined
+        ? "Completed execution requires a sessionId."
+        : undefined,
+  })
+  .min(1);
 export const ScanExecutionResultSchema = z.discriminatedUnion("status", [
   executionReceipt.extend({ status: z.literal("completed"), sessionId }),
   executionReceipt.extend({
@@ -88,16 +95,21 @@ export const ScanExecutionEventSchema = z.discriminatedUnion("type", [
   }),
 ]);
 
-export interface ScanExecutor {
-  /** Submit once. On abort, settle with the host's recorded outcome and usage. */
-  run(
-    request: ScanExecutionRequest,
-    options: {
-      signal: AbortSignal;
-      onEvent?: (event: ScanExecutionEvent) => void;
-    },
-  ): Promise<ScanExecutionResult>;
+export interface HostedExecutionOptions<Request, Event, Receipt> {
+  executor: {
+    /** Submit once. On abort, settle with the host's recorded outcome and usage. */
+    run(
+      request: Request,
+      options: { signal: AbortSignal; onEvent?: (event: Event) => void },
+    ): Promise<Receipt>;
+  };
+  signal?: AbortSignal;
+  onEvent?: (event: Event) => void;
 }
+
+export type ScanExecutionOptions<Receipt = ScanExecutionResult> =
+  HostedExecutionOptions<ScanExecutionRequest, ScanExecutionEvent, Receipt>;
+export type ScanExecutor = ScanExecutionOptions["executor"];
 
 /** Carries the exact execution outcome even when finalization cannot complete. */
 export class ScanExecutionError extends CodexSecurityError {
