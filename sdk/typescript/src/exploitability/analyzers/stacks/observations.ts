@@ -3,7 +3,11 @@ import {
   dependencyGraphEvidenceFormat,
   type DependencyEvidenceGraph,
 } from "../../graph-evidence.js";
-import type { IndexedObservation, StackObservation } from "./packet.js";
+import type {
+  Capture,
+  IndexedObservation,
+  StackObservation,
+} from "./packet.js";
 
 export function stackRepositoryPath(path: string) {
   // Only map the main Bazel runfiles tree. A dependency or an unrelated checkout
@@ -41,8 +45,7 @@ export function firstPinnedCaller(
 }
 
 export function summarizeObservation(
-  item: IndexedObservation,
-  receiptId: string,
+  { item, receiptId }: Capture,
   revision?: string,
 ) {
   const { stack } = item;
@@ -70,8 +73,7 @@ export function summarizeObservation(
 }
 
 export function captureRecord(
-  item: IndexedObservation,
-  receiptId: string,
+  { item, receiptId }: Capture,
   sourceReceiptId?: string,
 ) {
   return {
@@ -83,16 +85,12 @@ export function captureRecord(
   };
 }
 
-export function captureGraph(
-  items: readonly IndexedObservation[],
-  getId: (item: IndexedObservation, index: number) => string,
-) {
+export function captureGraph(captures: ReadonlyMap<string, Capture>) {
   // Keep the original leaf-first receipt and its hash intact. Graph selectors
   // address a read-only root-first view, never an assessment's evidence.
   function* graphViews(selected?: string) {
-    for (const [i, item] of items.entries()) {
+    for (const { item, receiptId } of captures.values()) {
       if (!item.stack) continue;
-      const receiptId = getId(item, i);
       const sha256 = dependencyRecordHash([
         receiptId,
         dependencyGraphEvidenceFormat,

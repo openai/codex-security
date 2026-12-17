@@ -560,6 +560,21 @@ describe("CodexSecurity headless patching", () => {
         true,
         "invalid result",
       ],
+      [
+        { ...verifiedResponse, verificationReport: "\x1b[0m" },
+        true,
+        "invalid result",
+      ],
+      [
+        {
+          status: "failed",
+          changedFiles: [],
+          verificationReport: null,
+          reason: "\x1b[31m\x1b[0m",
+        },
+        true,
+        "invalid result",
+      ],
       [verifiedResponse, false, "did not complete"],
     ] as const) {
       const { client, options } = await patchClient(() =>
