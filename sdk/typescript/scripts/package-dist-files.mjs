@@ -145,6 +145,7 @@ const distModules = [
   "config",
   "config-path",
   "contract",
+  "contract-helpers",
   "command-words",
   "cost",
   "cost-model",
