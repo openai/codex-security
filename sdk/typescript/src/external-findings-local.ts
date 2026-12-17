@@ -27,6 +27,8 @@ import {
 import { CodexSecurityError } from "./errors.js";
 import {
   externalImportDisposition,
+  requireIdentity,
+  validateSourceRecords,
   NoPublishableFindingsError,
   cloneImportPreview,
   reportForJson,
@@ -223,18 +225,6 @@ export interface PreparedLocalExternalImport {
   matchesRepositoryRemote: boolean;
   preview: LocalExternalImportPreview;
   import(): Promise<LocalExternalImportResult>;
-}
-
-function requireIdentity(
-  value: unknown,
-  field: string,
-): asserts value is string {
-  if (typeof value !== "string" || !value.trim() || value.includes("\0"))
-    throw new CodexSecurityError(
-      `${field} must be nonempty and contain no NUL characters.`,
-    );
-  if (!value.isWellFormed())
-    throw new CodexSecurityError(`${field} must contain valid Unicode.`);
 }
 
 function validateLocalFindings(current: ExternalFindings, selected: string) {
@@ -805,39 +795,6 @@ async function localContext(
       failureMessage: "Could not access imported local findings",
     },
   };
-}
-
-function validateSourceRecords(
-  { read, findings, excluded }: ExternalFindings,
-  mode: "reader" | "custom",
-) {
-  // A reader can group traces or return a subset of the records it read.
-  const selected = findings.length + excluded.length;
-  if (
-    !Number.isSafeInteger(read) ||
-    (mode === "reader" ? read < selected : read !== selected)
-  )
-    throw new CodexSecurityError(
-      "Every source record must be accounted for by a finding or exclusion.",
-    );
-  const positions = new Set<number>();
-  for (const { position, source_finding_id, reason } of excluded) {
-    if (
-      !Number.isSafeInteger(position) ||
-      position < 1 ||
-      position > read ||
-      positions.has(position)
-    )
-      throw new CodexSecurityError(
-        "An excluded position must be unique and within the reported record count.",
-      );
-    positions.add(position);
-    if (mode === "custom") {
-      requireIdentity(reason, "Exclusion reason");
-      if (source_finding_id !== null)
-        requireIdentity(source_finding_id, "Excluded source finding id");
-    }
-  }
 }
 
 /** Prepare scanner evidence without writing state or performing a security assessment. */

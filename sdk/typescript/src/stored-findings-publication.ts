@@ -14,7 +14,6 @@ import {
 import {
   cloudReviewDigest,
   prepareNormalizedPublication,
-  publicationItems,
   type WorkbenchPublication,
   type ExternalPublicationDependencies,
   type ExternalPublicationPreview,
@@ -123,7 +122,7 @@ function receiptRecorder(
     ]),
   );
   return async (
-    { accountId, cloudApiUrl, destination, requests, findings },
+    { accountId, cloudApiUrl, destination, findings },
     receipts,
     privateJobId,
   ) => {
@@ -136,18 +135,15 @@ function receiptRecorder(
           outcome: "private_job",
         });
     }
-    for (const { receipt, item, expected } of publicationItems(
-      requests,
-      receipts,
-    )) {
-      if (item.outcome !== "error")
-        entries.push({
-          ...pins.get(expected.source_finding_id)!,
-          receiptId: receipt.id,
-          outcome: item.outcome,
-          cloudFindingId: item.canonical_finding_id ?? undefined,
-        });
-    }
+    for (const { receipt, items } of receipts)
+      for (const item of items)
+        if (item.outcome !== "error")
+          entries.push({
+            ...pins.get(item.expected.source_finding_id)!,
+            receiptId: receipt.id,
+            outcome: item.outcome,
+            cloudFindingId: item.canonical_finding_id,
+          });
     if (entries.length)
       await recordExternalFindingPublications(
         {

@@ -873,6 +873,35 @@ test("an entirely excluded report fails with all positions intact and a short di
   expect(f.posts).toHaveLength(0);
 });
 
+test("normalized imports reject inconsistent counts and exclusion positions before destination access", async () => {
+  const deps = rejectCloudAccess();
+  const exclusion = {
+    position: 1,
+    source_finding_id: null,
+    reason: "Excluded row",
+  };
+  const valid = selectedRows(localFinding());
+  for (const [selection, error] of [
+    [{ ...valid, read: 0 }, "Every source record"],
+    [
+      { ...valid, read: 3, excluded: [exclusion, exclusion] },
+      "excluded position",
+    ],
+    [
+      { ...valid, read: 2, excluded: [{ ...exclusion, position: 3 }] },
+      "excluded position",
+    ],
+  ] satisfies [ExternalFindings, string][]) {
+    await expect(
+      prepareNormalizedLocalImport(selection, options, deps),
+    ).rejects.toThrow(error);
+    await expect(
+      prepareNormalizedExternalPublication(selection, options, deps),
+    ).rejects.toThrow(error);
+  }
+  expect(deps.credentials).not.toHaveBeenCalled();
+});
+
 test("normalized SDK callers can distinguish an empty report from exclusions without authenticating", async () => {
   for (const selection of [
     { read: 0, findings: [], excluded: [] },
