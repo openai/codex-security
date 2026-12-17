@@ -16,7 +16,6 @@ import { exploitabilityReportSchema } from "../src/exploitability/report/schema.
 import { dependencies } from "./cli-fixtures.js";
 import { git } from "./git-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
-import { enabled } from "./support/dependency-cli-fixture.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 const cve = "CVE-2099-0001";
@@ -100,10 +99,6 @@ async function fixture(root: string) {
   ) {
     const deps = dependencies({
       currentDirectory: root,
-      environment:
-        command === "validate"
-          ? enabled
-          : { CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1" },
       onCodex: () => {
         throw new Error("A hosted investigation must not launch Codex.");
       },
@@ -190,27 +185,11 @@ test("trace coverage keeps exact manifest paths and identifies changes in scope"
   );
 });
 
-test.each([
-  ["validate", "session"],
-  ["exploitability", "run"],
-])(
-  "%s %s skill requires the hosted investigation opt-in",
-  async (command, group) => {
-    const io = createCliTest(main);
-    const code = await io.runCli([command, group, "skill"], dependencies());
-    expect(code).not.toBe(0);
-    expect(io.stderr.text()).toContain(
-      "CODEX_SECURITY_ENABLE_VALIDATION_SESSION=1",
-    );
-    expect(io.stdout.text()).not.toContain(investigationSkill("Review"));
-  },
-);
-
 test("validate session skill includes self-review but omits repository-only roles", async () => {
   const io = createCliTest(main);
   const code = await io.runCli(
     ["validate", "session", "skill"],
-    dependencies({ environment: enabled }),
+    dependencies(),
   );
   expect(code, io.stderr.text()).toBe(0);
   const skill = io.stdout.text();

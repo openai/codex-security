@@ -23,7 +23,7 @@ The CLI prints a summary. Add `--format md` to see the evidence and open questio
 - To review findings as a scan finishes, use [`cs scan . --validate`](cli.md#follow-up-finding-validation). Without a configured validation provider, the scan reviews each finding separately.
 - To send saved occurrences to a [validation provider](cli.md#host-side-validation-providers), use `cs validate --scan SCAN_ID` with a trusted project file. Review the exported findings first. Providers can receive sensitive data and Tenzai tests incur charges. To read assessments locally without contacting a provider, use `cs validate --scan SCAN_ID --history`.
 - For a custom JSON response to a finding, [supply an output schema](#use-a-custom-output-schema).
-- If your application runs the model, use [`cs validate --records`](validate-records.md) for first-party findings. For dependencies, enable [`cs validate session`](validation-session.md) with `CODEX_SECURITY_ENABLE_VALIDATION_SESSION=1` so your agent can save progress, resume an investigation and export a report.
+- If your application runs the model, use [`cs validate --records`](validate-records.md) for first-party findings. For dependencies, use [`cs validate session`](validation-session.md) so your agent can save progress, resume an investigation and export a report.
 
 ## Check first-party findings
 

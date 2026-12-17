@@ -141,7 +141,6 @@ export async function runHostedAgent(
           "permissions.dependency_investigation=" + inlineToml(permissions),
           "allow_login_shell=false",
           'shell_environment_policy.inherit="core"',
-          'shell_environment_policy.set.CODEX_SECURITY_ENABLE_VALIDATION_SESSION="1"',
           "features.api_key_cyber_access_programs=true",
           "features.plugins=false",
           "features.apps=false",

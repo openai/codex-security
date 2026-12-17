@@ -86,14 +86,9 @@ export async function smokeStackRun({
     }),
   );
   const state = join(root, "attempt.sqlite");
-  const env = {
-    ...process.env,
-    CODEX_SECURITY_ENABLE_VALIDATION_SESSION: "1",
-  };
   const hosted = [launcher, "validate", "session"];
   const skill = run(process.execPath, [...hosted, "skill"], {
     cwd: repository,
-    env,
     capture: true,
   });
   assert.match(skill, /record-observations/u);
@@ -109,7 +104,7 @@ export async function smokeStackRun({
         ...args,
         ...(input === undefined ? [] : ["--json-stdin"]),
       ],
-      { cwd: root, env, capture: true, input: JSON.stringify(input) },
+      { cwd: root, capture: true, input: JSON.stringify(input) },
     );
   }
   const command = (verb, input, args = []) =>

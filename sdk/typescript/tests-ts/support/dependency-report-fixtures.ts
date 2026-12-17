@@ -352,9 +352,7 @@ export async function checkReportSchema(report: unknown) {
   expect(
     await runCli(
       ["exploitability", "check", "--schema", "--json"],
-      dependencies({
-        environment: { CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1" },
-      }),
+      dependencies(),
     ),
     stderr.text(),
   ).toBe(0);

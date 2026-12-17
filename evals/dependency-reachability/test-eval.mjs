@@ -82,24 +82,19 @@ after(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
-test("the hosted runner enables validate session for the child CLI", async () => {
+test("the hosted runner invokes validate session on the child CLI", async () => {
   const cli = join(root, "hosted.mjs");
-  await writeFile(
-    cli,
-    `console.log(JSON.stringify({
-      args: process.argv.slice(2),
-      enabled: process.env.CODEX_SECURITY_ENABLE_VALIDATION_SESSION
-    }));`,
-  );
+  await writeFile(cli, "console.log(JSON.stringify(process.argv.slice(2)));");
   const { code, stdout, stderr } = await invokeCli(cli, root, [
     ...hostedCommand,
     "skill",
   ]);
   assert.equal(code, 0, stderr);
-  assert.deepEqual(JSON.parse(stdout.toString("utf8")), {
-    args: ["validate", "session", "skill"],
-    enabled: "1",
-  });
+  assert.deepEqual(JSON.parse(stdout.toString("utf8")), [
+    "validate",
+    "session",
+    "skill",
+  ]);
 });
 
 test("a failed investigation keeps its stdout diagnostic in the case directory", async () => {
@@ -107,7 +102,7 @@ test("a failed investigation keeps its stdout diagnostic in the case directory",
   const diagnostic = '{\n  "error": "fixture investigation stopped"\n}\n';
   await writeFile(
     cli,
-    `if (process.argv[2] !== "validate" || process.env.CODEX_SECURITY_ENABLE_VALIDATION_SESSION || process.env.CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY) process.exit(2);
+    `if (process.argv[2] !== "validate") process.exit(2);
 process.stdout.write(${JSON.stringify(diagnostic)});
 process.exitCode = 7;\n`,
   );
@@ -124,14 +119,7 @@ process.exitCode = 7;\n`,
       "--out",
       out,
     ],
-    {
-      encoding: "utf8",
-      env: {
-        ...process.env,
-        CODEX_SECURITY_ENABLE_VALIDATION_SESSION: "1",
-        CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1",
-      },
-    },
+    { encoding: "utf8" },
   );
   assert.ifError(run.error);
   assert.equal(run.status, 1, run.stderr);

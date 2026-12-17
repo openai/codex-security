@@ -5,16 +5,8 @@ import { join } from "node:path";
 export const hostedCommand = ["validate", "session"];
 
 export async function invokeCli(cli, repo, args, { input, signal } = {}) {
-  const env = { ...process.env };
-  delete env.CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY;
-  if (hostedCommand.every((word, index) => args[index] === word)) {
-    env.CODEX_SECURITY_ENABLE_VALIDATION_SESSION = "1";
-  } else {
-    delete env.CODEX_SECURITY_ENABLE_VALIDATION_SESSION;
-  }
   const child = spawn(process.execPath, [cli, ...args], {
     cwd: repo,
-    env,
     signal,
     stdio: ["pipe", "pipe", "pipe"],
   });

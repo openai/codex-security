@@ -309,7 +309,6 @@ test("invalid captures and catalogs fail before either analyzer starts", async (
       return 1;
     },
   });
-  d.environment["CODEX_SECURITY_ENABLE_VALIDATION_SESSION"] = "1";
   for (const [pattern, message] of [
     ["no-such-*.json", /no stack capture files/i],
     ["batch-*.json", /batch-broken.json/],
@@ -443,8 +442,6 @@ test("a glob preserves identical captures from separate files in lexical order",
   ]);
 });
 
-const gate = "CODEX_SECURITY_ENABLE_VALIDATION_SESSION";
-
 for (const mode of [
   "correct",
   "duplicate",
@@ -526,7 +523,6 @@ for (const mode of [
         expect(argv).toContain("--ignore-user-config");
         expect(argv).toContain("mcp_servers={}");
         expect(out?.investigationServers).toEqual({});
-        expect(argv.some((arg) => arg.includes(gate))).toBe(true);
         const session = JSON.parse(message.split("\n").at(-1)!);
         const { state, command } = session;
         expect(command.slice(-2)).toEqual(["validate", "session"]);
@@ -572,7 +568,6 @@ for (const mode of [
         async function child(verb: string, input?: unknown) {
           const io = createCliTest(main);
           const deps = dependencies({ currentDirectory: repo });
-          deps.environment[gate] = "1";
           if (input !== undefined)
             deps.recordsInput = Readable.from([JSON.stringify(input)]);
           const code = await io.runCli(
@@ -656,7 +651,6 @@ for (const mode of [
         return 0;
       },
     });
-    deps.environment[gate] = "1";
     const io = createCliTest(main);
     const check = [
       "exploitability",

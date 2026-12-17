@@ -18,9 +18,12 @@ import type {
   DependencyCoordinatorRecovery,
   DependencyCoordinatorEvents,
 } from "./exploitability/analyzers/repository/coordinator.js";
-import type {
-  DependencyAgentRequest,
-  DependencyCliContext,
+import {
+  createLegacyCheckCli,
+  createValidationSessionCli,
+  runInvestigation,
+  type DependencyAgentRequest,
+  type DependencyCliContext,
 } from "./exploitability/cli.js";
 import { investigationOptions } from "./exploitability/options.js";
 import {
@@ -7527,15 +7530,6 @@ export async function main(
       },
     });
 
-  const hostedSessions =
-    (environmentEntry(
-      dependencies.environment,
-      "CODEX_SECURITY_ENABLE_VALIDATION_SESSION",
-    ) ??
-      environmentEntry(
-        dependencies.environment,
-        "CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY",
-      )) === "1";
   function createValidateCommand() {
     return Cli.create("validate", {
       alias: { config: "c" },
@@ -7546,7 +7540,7 @@ export async function main(
         { suffix: "--scan ID -c FILE [--provider NAME] [FINDING_ID...]" },
         { suffix: "--scan ID --history [FINDING_ID...]" },
         { suffix: "--records" },
-        ...(hostedSessions ? [{ suffix: "session <command> [options]" }] : []),
+        { suffix: "session <command> [options]" },
       ],
       examples: [
         { args: { findings: ["findings.json"] } },
@@ -7782,8 +7776,6 @@ export async function main(
                   "--package accepts at most one nonempty vulnerability description.",
                 );
             }
-            const { runInvestigation } =
-              await import("./exploitability/cli.js");
             return await runInvestigation(
               investigationContext("validate", options.auth),
               {
@@ -7832,8 +7824,6 @@ export async function main(
             !options.outputSchema &&
             (requiresReport || (await hasValidationCommit(cwd)))
           ) {
-            const { runInvestigation } =
-              await import("./exploitability/cli.js");
             const inputs = [];
             for (const value of positionals) {
               const input = await readValidationInput(value, cwd);
@@ -7914,7 +7904,7 @@ export async function main(
   const routeVerbIndex = firstNonGlobal(route, groupIndex + 1);
   const verb = route[routeVerbIndex];
   const helpRequested = argv.includes("--help") || argv.includes("-h");
-  if (legacy && verb === undefined && helpRequested && hostedSessions) {
+  if (legacy && verb === undefined && helpRequested) {
     writeOptionalDiagnostic(
       errorOutput,
       "Warning: cs exploitability is deprecated. Use cs validate.\n",
@@ -7928,38 +7918,29 @@ export async function main(
     );
     if (helpRequested)
       return main(["validate", "--help"], output, errorOutput, dependencies);
-    const { createLegacyCheckCli } = await import("./exploitability/cli.js");
     cli.command(createLegacyCheckCli(investigationContext("exploitability")));
   }
 
-  const validate = createValidateCommand();
-  const legacyRun = legacy && verb === "run";
-  if (legacyRun) {
+  const sessionContext = investigationContext("validate");
+  const validate = createValidateCommand().command(
+    createValidationSessionCli(sessionContext),
+  );
+  if (legacy && verb === "run") {
     writeOptionalDiagnostic(
       errorOutput,
       "Warning: cs exploitability run is deprecated. Use cs validate session.\n",
     );
-    if (inspection || !hostedSessions) {
+    if (inspection) {
       route[groupIndex] = "validate";
       route[routeVerbIndex] = "session";
       if (route !== literalArgs) argv = route;
-    }
-  }
-  const sessionRequested =
-    route[groupIndex] === "validate" && route[routeVerbIndex] === "session";
-  if (hostedSessions) {
-    const { createValidationSessionCli } =
-      await import("./exploitability/cli.js");
-    const context = investigationContext("validate");
-    if (legacyRun && !inspection) {
+    } else {
       // Keep the original command path in existing scripts' --full-output metadata.
       cli.command(
         Cli.create("exploitability").command(
-          createValidationSessionCli(context, "run"),
+          createValidationSessionCli(sessionContext, "run"),
         ),
       );
-    } else {
-      validate.command(createValidationSessionCli(context));
     }
   }
   cli
@@ -9100,8 +9081,6 @@ export async function main(
       return "Select a command before --.";
     if (importArgs.error) return importArgs.error;
     if (frameworkFlags.argumentError) return frameworkFlags.argumentError;
-    if (!hostedSessions && sessionRequested)
-      return "Set CODEX_SECURITY_ENABLE_VALIDATION_SESSION=1 to use cs validate session. Use text:session for a literal finding.";
     if (inspection && unknownCommand)
       return `Unknown command ${diagnosticValue(unknownCommand)}.`;
     if (command === undefined) return frameworkFlags.tokenError;
@@ -11928,10 +11907,7 @@ async function executeDependencyAgent(
     approval_policy: "never",
     web_search: "disabled",
     allow_login_shell: false,
-    shell_environment_policy: {
-      inherit: "core",
-      set: { CODEX_SECURITY_ENABLE_VALIDATION_SESSION: "1" },
-    },
+    shell_environment_policy: { inherit: "core" },
     project_doc_max_bytes: 0,
     project_root_markers: [],
     projects: untrustedProject(request.directory),

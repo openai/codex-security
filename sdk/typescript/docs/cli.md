@@ -3284,12 +3284,11 @@ for dependencies.
 ### Experimental dependency validation sessions
 
 Use `cs validate session` to let your agent investigate a dependency one
-step at a time. The CLI saves progress in a SQLite file. Enable sessions
-in your agent’s environment and give it the bundled instructions.
+step at a time. The CLI saves progress in a SQLite file. Give your agent
+the bundled instructions with `cs validate session skill`.
 Replace `checkout` with your repository path.
 
 ```sh
-export CODEX_SECURITY_ENABLE_VALIDATION_SESSION=1
 cs validate session skill > SKILL.md
 cs validate session init CVE-2019-10744 --repo checkout --state run.sqlite
 cs validate session next --state run.sqlite
@@ -3297,8 +3296,7 @@ cs validate session next --state run.sqlite
 
 To resume a session, use `next` with the same state file.
 The [session guide](validation-session.md)
-shows how to record evidence and export a report. Only the `session`
-subcommands require this environment setting.
+shows how to record evidence and export a report.
 
 ## Patch existing findings
 

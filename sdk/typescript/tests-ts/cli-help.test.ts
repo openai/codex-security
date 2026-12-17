@@ -40,87 +40,38 @@ function option(helpText: string, flag: string): string {
 }
 
 describe("CLI help", () => {
-  test.each([undefined, "true", "1"])(
-    "hides deprecated spellings and gates validate session (%j)",
-    async (value) => {
-      const deps = dependencies({
-        environment: { CODEX_SECURITY_ENABLE_VALIDATION_SESSION: value },
-      });
-      const enabled = value === "1";
-      const root = await expectCliExit(0, ["--help"], deps);
-      expect(root.stdout).toMatch(/^  validate\s/mu);
-      expect(root.stdout).not.toMatch(/^  exploitability\s/mu);
-      const validate = await expectCliExit(0, ["validate", "--help"], deps);
-      expect(validate.stdout).toContain("--package");
-      expect(/^  session\s/mu.test(validate.stdout)).toBe(enabled);
-      expect(validate.stdout).not.toMatch(/^  run\s/mu);
-      expect(validate.stdout.includes("validate session <command>")).toBe(
-        enabled,
-      );
-      const hosted = await expectCliExit(
-        enabled ? 0 : 2,
-        ["validate", "session", "--help"],
-        deps,
-      );
-      if (enabled) {
-        expect(hosted.stdout).toMatch(/^  init\s/mu);
-        const alias = await expectCliExit(
-          0,
-          ["exploitability", "run", "--help"],
-          deps,
-        );
-        expect(alias.stdout).toBe(hosted.stdout);
-        expect(alias.stderr).toContain("deprecated. Use cs validate session");
-      } else
-        expect(hosted.stderr).toContain(
-          "CODEX_SECURITY_ENABLE_VALIDATION_SESSION=1",
-        );
-      const group = await expectCliExit(
-        enabled ? 0 : 2,
-        ["exploitability", "--help"],
-        deps,
-      );
-      if (enabled) {
-        expect(group.stdout).toBe(validate.stdout);
-        expect(group.stderr).toContain("deprecated");
-      } else expect(group.stderr).toContain("Unknown command exploitability");
-      const legacy = await expectCliExit(
-        0,
-        ["exploitability", "check", "--help"],
-        deps,
-      );
-      expect(legacy.stdout).toContain("codex-security validate");
-      expect(legacy.stdout).toContain("--package");
-      expect(legacy.stdout).not.toContain("--vuln-description");
+  test("shows validate session by default and hides deprecated spellings", async () => {
+    const deps = dependencies();
+    const root = await expectCliExit(0, ["--help"], deps);
+    expect(root.stdout).toMatch(/^  validate\s/mu);
+    expect(root.stdout).not.toMatch(/^  exploitability\s/mu);
+    const validate = await expectCliExit(0, ["validate", "--help"], deps);
+    expect(validate.stdout).toContain("--package");
+    expect(validate.stdout).toMatch(/^  session\s/mu);
+    expect(validate.stdout).toContain("validate session <command>");
+    expect(validate.stdout).not.toMatch(/^  run\s/mu);
+    const hosted = await expectCliExit(
+      0,
+      ["validate", "session", "--help"],
+      deps,
+    );
+    expect(hosted.stdout).toMatch(/^  init\s/mu);
+    const alias = await expectCliExit(
+      0,
+      ["exploitability", "run", "--help"],
+      deps,
+    );
+    expect(alias.stdout).toBe(hosted.stdout);
+    expect(alias.stderr).toContain("deprecated. Use cs validate session");
+    for (const args of [["exploitability"], ["exploitability", "check"]]) {
+      const legacy = await expectCliExit(0, [...args, "--help"], deps);
+      expect(legacy.stdout).toBe(validate.stdout);
       expect(legacy.stderr).toContain("deprecated");
-    },
-  );
-
-  test("the legacy session opt-in only applies when the current setting is absent", async () => {
-    const environment = {
-      CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1",
-    };
-    const args = ["validate", "session", "--help"];
-    await expectCliExit(0, args, dependencies({ environment }));
-    const disabled = await expectCliExit(
-      2,
-      args,
-      dependencies({
-        environment: {
-          ...environment,
-          CODEX_SECURITY_ENABLE_VALIDATION_SESSION: "0",
-        },
-      }),
-    );
-    expect(disabled.stderr).toContain(
-      "CODEX_SECURITY_ENABLE_VALIDATION_SESSION=1",
-    );
+    }
   });
 
   test("hosted schema discovery keeps the validation and init inputs distinct", async () => {
-    const deps = dependencies({
-      environment: { CODEX_SECURITY_ENABLE_VALIDATION_SESSION: "1" },
-    });
+    const deps = dependencies();
     const schema = async (...path: string[]) => {
       const { stdout } = await expectCliExit(
         0,
@@ -700,9 +651,7 @@ describe("CLI help", () => {
 });
 
 test("HTML is a file format only on commands that produce a validation report", async () => {
-  const deps = dependencies({
-    environment: { CODEX_SECURITY_ENABLE_VALIDATION_SESSION: "1" },
-  });
+  const deps = dependencies();
   const invoke = (code: number, args: string[]) =>
     expectCliExit(code, args, deps);
   for (const path of [
