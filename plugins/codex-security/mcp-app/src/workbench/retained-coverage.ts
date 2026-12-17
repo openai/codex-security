@@ -21,6 +21,7 @@ import {
   coverageReceiptComponents,
   recordReceiptPath,
 } from "../coverage-publication";
+import type { FindingsDocument, ScanManifest } from "../models";
 import { isRecord } from "../record";
 import type { FindingScope } from "../scan-finalization";
 import { openScanReadRoot } from "../scan-read-root";
@@ -36,6 +37,7 @@ import { archivedPath } from "./deep-manifest";
 import { retainedFinding, reviewRows } from "./worker-retention";
 import { malformedEvidence, selectReducer } from "./reducer-selection";
 import { trustedRoot } from "./finding-artifacts";
+import { recoverUnsealedFindings } from "./retained-findings";
 import { stripScanText } from "./scan-text";
 
 type Fields = Record<string, unknown>;
@@ -61,6 +63,19 @@ export function addStoppedReview(
   const item = { id: "scan-stopped", reason };
   if (!deferred.some((row) => isDeepStrictEqual(row, item)))
     review.deferred = [...deferred, item];
+}
+
+function deferDiscardedFindings(coverage: Fields, discarded: string[]) {
+  if (!discarded.length) return;
+  for (const row of coverage.surfaces as Fields[])
+    row.disposition = "needs_follow_up";
+  const deferred = coverage.deferred as Fields[];
+  const ids = new Set(deferred.map((row) => row.id));
+  let index = 1;
+  for (const reason of discarded) {
+    while (ids.has("discarded-finding-" + index)) index++;
+    deferred.push({ id: "discarded-finding-" + index++, reason });
+  }
 }
 
 // Salvage individual rows independently. A missing receipt can never support
@@ -152,16 +167,11 @@ export function recoverUnsealedCoverage(
               }
             }
           row.receiptRefs = refs;
-          if (discardedFindings.length) row.disposition = "needs_follow_up";
         }
         saved.push(row);
       }
     }
-    for (const [index, reason] of discardedFindings.entries())
-      (coverage.deferred as Fields[]).push({
-        id: "discarded-finding-" + (index + 1),
-        reason,
-      });
+    deferDiscardedFindings(coverage, discardedFindings);
   } finally {
     root.close();
   }
@@ -720,6 +730,30 @@ export async function captureSavedResults(
     findingScope && "filePaths" in findingScope
       ? findingScope.filePaths
       : undefined;
+  const stoppedDiff =
+    scanMode === "diff" &&
+    (binding.status === "failed" ||
+      binding.status === "canceled" ||
+      binding.status === "interrupted") &&
+    findingScope &&
+    "has" in findingScope
+      ? findingScope
+      : undefined;
+  // Check each stopped candidate before reconciliation can hide an
+  // out-of-diff duplicate. Keep the raw selection for deterministic retries.
+  const discarded: string[] = [];
+  async function recoverParentFindings(document: Fields) {
+    const draft = { scanId, findings: document.findings } as FindingsDocument;
+    const skipped = await recoverUnsealedFindings(
+      { id: scanId, target: binding.target, scope } as ScanManifest["scan"],
+      draft,
+      dir,
+      warnings,
+      { findingScope: stoppedDiff, beforeReconciliation: true },
+    );
+    document.findings = draft.findings;
+    discarded.push(...skipped);
+  }
   // An excluded reduction must not absorb a discovery through sourceFindings.
   const inScope = (rows: Fields[]) =>
     findingsWithinScope(rows, includePaths, filePaths, excludePaths);
@@ -828,6 +862,8 @@ export async function captureSavedResults(
         scanRoot: dir,
         scanId,
         mode: scanMode,
+        recoverParentFindings:
+          !id && stoppedDiff ? recoverParentFindings : undefined,
         layout: id ? "worker" : "scan",
         includePaths,
         filePaths,
@@ -842,8 +878,20 @@ export async function captureSavedResults(
     if (!recovered) continue;
     const { input } = recovered;
     if (!id) {
-      if (!replay && recovered.canonical)
-        parentContext = recordParent(before, recovered.canonical);
+      if (!replay && recovered.canonical) {
+        // A retry must validate the same rows and reproduce the same warnings.
+        const canonical = recovered.canonical;
+        if (stoppedDiff) {
+          const raw = parseContractJson(
+            before.canonicalFiles.get("findings.json")!.data,
+          );
+          if (!isRecord(raw)) throw new Error("Invalid saved findings.");
+          parentContext = recordParent(before, {
+            ...canonical,
+            findings: raw.findings,
+          });
+        } else parentContext = recordParent(before, canonical);
+      }
       coverageTime = recovered.modifiedMs;
       terminalParent = input.complete !== false;
       if (input.complete !== undefined) scan.complete = input.complete;
@@ -963,6 +1011,7 @@ export async function captureSavedResults(
     Object.assign(preservedSources, order.preservedSources);
     orderBytes = order.bytes;
   }
+  deferDiscardedFindings(coverage, discarded);
   const documents: [Fields, Fields, Fields] = [
     { scan },
     { findings: buildFindings([...parent, ...findings], scanMode) },

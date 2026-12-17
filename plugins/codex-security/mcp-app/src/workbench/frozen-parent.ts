@@ -67,7 +67,12 @@ export function retainedEvidence(scan: CompletionScan) {
 // Multi-source selections are replayed by captureSavedResults instead.
 export function frozenParent(scan: CompletionScan) {
   const retained = retainedEvidence(scan);
-  if (!retained || retained.replayingRecovery || retained.pendingOrder) return;
+  if (
+    !retained ||
+    (retained.replayingRecovery && scan.mode !== "diff") ||
+    retained.pendingOrder
+  )
+    return;
   const {
     frozenSourceDigests: sources,
     checkpointHeads: heads,
@@ -147,7 +152,7 @@ export function frozenParent(scan: CompletionScan) {
       scanId !== scan.id ||
       !Array.isArray(findings) ||
       !isRecord(reviewState) ||
-      !simpleParent(findings, reviewState)
+      !simpleParent(scan, findings, reviewState)
     )
       return;
     const live = readCompletionArtifact(dir, "checkpoint-head.json");

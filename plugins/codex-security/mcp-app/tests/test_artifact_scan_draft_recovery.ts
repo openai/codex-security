@@ -4,6 +4,7 @@ import {
   finding,
   type FixtureFinding,
   recoverAndFinalize,
+  savedWorker,
   dateDraftFiles,
 } from "./scan-identity-recovery-fixture.ts";
 import { apiSurface, reviewSurface } from "./scan-draft-fixture.ts";
@@ -36,6 +37,7 @@ import {
 const { recordCodexSecurityScanDraftViaWorkbench, saveScanDraftCheckpoint } =
   draftApi;
 const generic = { reason: "Review remains.", paths: ["src/example.py"] };
+const hasId = (id: unknown) => (row: Record<string, unknown>) => row.id === id;
 const close = (id: string, reason = "Review completed.") => ({ id, reason });
 
 const findingFor = (candidateId: string) =>
@@ -150,7 +152,7 @@ test("diff: distinct candidates at one location survive merging and sealing", as
   const f = await fixture(t, "diff");
   for (const id of ["first", "second", "third"])
     await f.writeFindings([findingFor(id)]);
-  await f.writeReviewState({}, true);
+  await f.finishReview();
   const rows: FixtureFinding[] = await finalizeParentFindings(f);
   assert.deepEqual(rows.map((r) => r.provenance.candidateId).sort(), [
     "first",
@@ -216,7 +218,7 @@ test("empty parent retries retain newer file-authored spelling and source eviden
   coverage.surfaces[0].id = "HTTP API";
   await writeJson(f.findingsPath, saved);
   await writeJson(path.join(f.root, "coverage.json"), coverage);
-  await utimes(path.join(f.root, "checkpoint-head.json"), 1, 1);
+  await utimes(f.headPath, 1, 1);
   for (let attempt = 0; attempt < 2; attempt++) {
     await f.writeReviewState();
     const retained = (await readJson(f.findingsPath)).findings[0];
@@ -330,7 +332,7 @@ test("parent: resume provisional deferred paths until the task is closed", async
   assert.deepEqual((await f.writeReviewState()).reviewState.deferred, [
     pending,
   ]);
-  await f.writeReviewState({ resolvedDeferred: [close(pending.id)] }, true);
+  await f.finishReview({ resolvedDeferred: [close(pending.id)] });
   assert.deepEqual((await f.read()).deferred, []);
 });
 
@@ -338,13 +340,13 @@ for (const observation of ["checkpoint head", "worker result"]) {
   test(`worker: reopening survives replacement of the ${observation} during a read`, async (t) => {
     const f = await fixture(t, "worker");
     const task = { id: "review", ...generic };
-    const headPath = path.join(f.root, "checkpoint-head.json");
+    const { headPath } = f;
     const resultPath = path.join(f.root, "result.json");
     await f.writeReviewState({ deferred: [task] });
     const reopenedHead = await readJson(headPath);
-    await f.writeReviewState({ resolvedDeferred: [close(task.id)] }, true);
+    await f.finishReview({ resolvedDeferred: [close(task.id)] });
     assert.deepEqual((await f.read()).deferred, []);
-    const checkpoints = path.join(f.root, "checkpoints");
+    const { checkpoints } = f;
     for (const name of await readdir(checkpoints)) {
       const checkpointPath = path.join(checkpoints, name);
       const checkpoint = await readJson(checkpointPath);
@@ -404,7 +406,7 @@ for (const observation of ["checkpoint head", "worker result"]) {
       );
       syncBuiltinMocks(t);
     }
-    const result = await f.writeReviewState({}, true);
+    const result = await f.finishReview();
     assert.equal(replaced, true);
     for (const reviewState of [result.reviewState, await f.read()]) {
       assert.deepEqual(reviewState.deferred, [task]);
@@ -417,7 +419,7 @@ for (const headTime of [1, 2, 3]) {
   test(`worker: stopped recovery retains accepted reviewState with head time ${headTime}`, async (t) => {
     const f = await fixture(t, "worker");
     const surface = (id: string) => reviewSurface(id, id, "no_issue_found");
-    await f.writeReviewState({ surfaces: [surface("existing")] }, true);
+    await f.finishReview({ surfaces: [surface("existing")] });
     const added = {
       surfaces: [surface("newly-reviewed")],
       explicitExclusions: [
@@ -429,12 +431,12 @@ for (const headTime of [1, 2, 3]) {
     };
     const resultPath = path.join(f.root, "result.json");
     await interruptDraftWrite(resultPath, () =>
-      f.writeReviewState(
-        { ...added, surfaces: [surface("existing"), ...added.surfaces] },
-        true,
-      ),
+      f.finishReview({
+        ...added,
+        surfaces: [surface("existing"), ...added.surfaces],
+      }),
     );
-    const headPath = path.join(f.root, "checkpoint-head.json");
+    const { headPath } = f;
     const head = await readJson(headPath);
     const selectedPath = path.join(f.root, "checkpoints", head.checkpoint);
     const selected = await readJson(selectedPath);
@@ -446,14 +448,7 @@ for (const headTime of [1, 2, 3]) {
     await utimes(headPath, headTime, headTime);
     await utimes(selectedPath, headTime, headTime);
     const originals = await snapshotFiles(f.root);
-    const worker = {
-      id: "worker",
-      kind: "discovery",
-      artifactDir: f.root,
-      resultManifestPath: null,
-      attempt: 1,
-      status: "failed",
-    };
+    const worker = { ...savedWorker(f.root, "worker"), status: "failed" };
     const binding = {
       status: "interrupted",
       allowedTargetKinds: ["git_revision"],
@@ -491,11 +486,7 @@ for (const headTime of [1, 2, 3]) {
         headTime >= 2,
       );
     }
-    assert.ok(
-      reviewState.surfaces.some(
-        (row: Record<string, unknown>) => row.id === "worker/existing",
-      ),
-    );
+    assert.ok(reviewState.surfaces.some(hasId("worker/existing")));
     for (const [file, bytes] of originals)
       assert.deepEqual(await readFile(file), bytes);
   });
@@ -513,10 +504,9 @@ test("worker: progress can reopen one task while another stays closed and new fi
     deferred: [reopened, closed],
     surfaces: [config],
   });
-  await f.writeReviewState(
-    { resolvedDeferred: [close(reopened.id), close(closed.id)] },
-    true,
-  );
+  await f.finishReview({
+    resolvedDeferred: [close(reopened.id), close(closed.id)],
+  });
   const independent = { id: "independent", ...generic };
   const updated = {
     ...reopened,
@@ -635,18 +625,15 @@ test("moving a task stops blocking its former surface", async (t) => {
   const moved = { ...a, surfaceIds: [second.id] };
   await f.writeReviewState({ deferred: [moved] });
   const done = { ...first, disposition: "no_issue_found" };
-  await f.writeReviewState(
-    { surfaces: [done], resolvedDeferred: [close(b.id)] },
-    true,
-  );
-  const { reviewState } = await f.writeReviewState({}, true);
+  await f.finishReview({ surfaces: [done], resolvedDeferred: [close(b.id)] });
+  const { reviewState } = await f.finishReview();
   assert.deepEqual(reviewState.deferred, [moved]);
   assert.deepEqual(new Set(reviewState.surfaces), new Set([done, second]));
 });
 
 test("late progress after a terminal draft recovers an unnamed task only once", async (t) => {
   const f = await fixture(t, "standard");
-  await f.writeReviewState({}, true);
+  await f.finishReview();
   await dateDraftFiles(f.root, 100);
   await f.checkpoint(f.draft({ deferred: [generic] }));
   const { input } = await draftApi.recoverSavedDraft(f.context, []);
@@ -677,7 +664,7 @@ test("standard: a legacy ID-less checkpoint retains one closable task through ho
         f.write({ ...f.draft({}, true), canonicalParent }),
         /canonicalParent/,
       );
-      const headPath = path.join(f.root, "checkpoint-head.json");
+      const { headPath } = f;
       const head = await readJson(headPath);
       const snapshot = {
         ...(await readJson(f.root, "checkpoints", head.checkpoint)),
@@ -689,13 +676,13 @@ test("standard: a legacy ID-less checkpoint retains one closable task through ho
       await writeFile(path.join(f.root, "checkpoints", checkpoint), contents);
       await writeJson(headPath, { checkpoint });
     }
-    const result = await f.writeReviewState({}, true);
+    const result = await f.finishReview();
     assert.equal(result.reviewState.deferred.length, 1);
     id ??= result.reviewState.deferred[0].id;
     assert.equal(result.reviewState.deferred[0].id, id);
   }
-  await f.writeReviewState({ resolvedDeferred: [close(id)] }, true);
-  const retried = await f.writeReviewState({}, true);
+  await f.finishReview({ resolvedDeferred: [close(id)] });
+  const retried = await f.finishReview();
   assert.deepEqual(retried.reviewState.deferred, []);
   assert.deepEqual(retried.reviewState.resolvedDeferred, [close(id)]);
 });
@@ -710,7 +697,7 @@ for (const hasPublishedId of [false, true]) {
       });
     }
     await f.checkpoint(f.draft({ surfaces: [surface], deferred: [generic] }));
-    const restored = await f.writeReviewState({}, true);
+    const restored = await f.finishReview();
     assert.equal(restored.reviewState.surfaces.length, 1);
     const restoredSurface = restored.reviewState.surfaces[0];
     if (hasPublishedId) assert.equal(restoredSurface.id, "surface_uploads");
@@ -750,7 +737,7 @@ test("standard: inheriting a candidate outcome keeps newer follow-up work", asyn
     ...f.draft({ surfaces: [surface] }),
     findings: [findingFor("candidate-review")],
   });
-  const result = await f.writeReviewState({}, true);
+  const result = await f.finishReview();
   assert.equal(result.findingCount, 1);
 
   assert.deepEqual(result.reviewState.surfaces.map(surfaceDisposition), [
@@ -812,11 +799,11 @@ test("standard: duplicate task IDs cannot close independent deferred work", asyn
   const before = await snapshotFiles(f.root);
   const repeated = [close(first.id), close(first.id, "Checked both callers.")];
   await assert.rejects(
-    f.writeReviewState({ resolvedDeferred: repeated }, true),
+    f.finishReview({ resolvedDeferred: repeated }),
     /reviewState.resolvedDeferred repeats review/,
   );
   assert.deepEqual(await snapshotFiles(f.root), before);
-  await f.writeReviewState({ resolvedDeferred: [close(first.id)] }, true);
+  await f.finishReview({ resolvedDeferred: [close(first.id)] });
   assert.deepEqual((await f.read()).deferred, [second]);
 });
 
@@ -832,8 +819,8 @@ for (const layout of ["standard", "worker"] as const) {
         await f.checkpoint(f.draft({ deferred: tasks }));
       } else {
         await f.writeReviewState({ deferred: [tasks[0]] });
-        await rm(path.join(f.root, "checkpoint-head.json"), { force: true });
-        await rm(path.join(f.root, "checkpoints"), { recursive: true });
+        await rm(f.headPath, { force: true });
+        await rm(f.checkpoints, { recursive: true });
         const filename = path.join(
           f.root,
           layout === "worker" ? "result.json" : "coverage.json",
@@ -845,18 +832,18 @@ for (const layout of ["standard", "worker"] as const) {
       const snapshot = () => snapshotFiles(f.root);
       const original = await snapshot();
       await assert.rejects(
-        f.writeReviewState({ resolvedDeferred: [close("review")] }, true),
+        f.finishReview({ resolvedDeferred: [close("review")] }),
         /cannot close ambiguous saved deferred work: review/,
       );
       assert.deepEqual(await snapshot(), original);
       for (let attempt = 0; attempt < 2; attempt += 1) {
-        const recovered = await f.writeReviewState({}, true);
+        const recovered = await f.finishReview();
 
         assert.deepEqual(recovered.reviewState.deferred, tasks);
         assert.deepEqual(recovered.reviewState.resolvedDeferred ?? [], []);
         const beforeClosure = await snapshot();
         await assert.rejects(
-          f.writeReviewState({ resolvedDeferred: [close("review")] }, true),
+          f.finishReview({ resolvedDeferred: [close("review")] }),
           /cannot close ambiguous saved deferred work: review/,
         );
         assert.deepEqual(await snapshot(), beforeClosure);
@@ -886,22 +873,17 @@ test("generic closure preserves independent candidate and finding evidence until
     deferred: [pending, { id: "other", ...generic }],
   });
   const closure = close("other");
-  await f.writeReviewState({ resolvedDeferred: [closure] }, true);
-  assert.deepEqual((await f.writeReviewState({}, true)).reviewState.deferred, [
-    pending,
-  ]);
-  await f.writeReviewState(
-    {
-      surfaces: [
-        {
-          ...reviewSurface("outcome", "Caller", "rejected"),
-          candidateId: pending.candidateId,
-        },
-      ],
-    },
-    true,
-  );
-  const { reviewState } = await f.writeReviewState({}, true);
+  await f.finishReview({ resolvedDeferred: [closure] });
+  assert.deepEqual((await f.finishReview()).reviewState.deferred, [pending]);
+  await f.finishReview({
+    surfaces: [
+      {
+        ...reviewSurface("outcome", "Caller", "rejected"),
+        candidateId: pending.candidateId,
+      },
+    ],
+  });
+  const { reviewState } = await f.finishReview();
   assert.deepEqual(reviewState.deferred, []);
   assert.deepEqual(reviewState.resolvedDeferred, [closure]);
   assert.deepEqual(reviewState.surfaces[0].candidate, pending.candidate);
@@ -928,15 +910,10 @@ for (const payload of ["generic", "finding"] as const) {
     await interruptDraftWrite(path.join(f.root, "coverage.json"), () =>
       f.writeReviewState({ deferred: [raw] }),
     );
-    await f.writeReviewState({}, true);
+    await f.finishReview();
     const saved = await f.read();
 
-    assert.deepEqual(
-      saved.deferred.find(
-        (row: Record<string, unknown>) => row.id === named.id,
-      ),
-      named,
-    );
+    assert.deepEqual(saved.deferred.find(hasId(named.id)), named);
     const independent = saved.deferred.find(
       (row: Record<string, unknown>) => row.id !== named.id,
     );
@@ -954,8 +931,8 @@ for (const payload of ["generic", "finding"] as const) {
               },
             ],
           };
-    await f.writeReviewState(outcome, true);
-    await f.writeReviewState({}, true);
+    await f.finishReview(outcome);
+    await f.finishReview();
     assert.deepEqual((await f.read()).deferred, [independent]);
   });
 }
@@ -973,33 +950,23 @@ for (const submittedId of [undefined, "api", "other-api"]) {
       surfaces: [surface, other],
       deferred: [{ id: "api-review", ...generic, surfaceIds: [surface.id] }],
     });
-    await f.writeReviewState(
-      {
-        resolvedDeferred: [close("api-review")],
-        surfaces: [
-          {
-            ...(submittedId ? { id: submittedId } : {}),
-            label: surface.label,
-            disposition: "no_issue_found",
-          },
-        ],
-      },
-      true,
-    );
-    await f.writeReviewState({}, true);
+    await f.finishReview({
+      resolvedDeferred: [close("api-review")],
+      surfaces: [
+        {
+          ...(submittedId ? { id: submittedId } : {}),
+          label: surface.label,
+          disposition: "no_issue_found",
+        },
+      ],
+    });
+    await f.finishReview();
     const saved = await f.read();
     assert.deepEqual(saved.deferred, []);
-    assert.deepEqual(
-      saved.surfaces.find(
-        (row: Record<string, unknown>) => row.id === other.id,
-      ),
-      other,
-    );
+    assert.deepEqual(saved.surfaces.find(hasId(other.id)), other);
 
     assert.deepEqual(
-      saved.surfaces.find(
-        (row: Record<string, unknown>) => row.id === surface.id,
-      ),
+      saved.surfaces.find(hasId(surface.id)),
       submittedId === surface.id
         ? { ...surface, disposition: "no_issue_found" }
         : surface,
@@ -1035,7 +1002,7 @@ test("closing one of two tasks on a shared surface retains the other task and bo
     ],
   };
   for (const next of [terminal, terminal, {}]) {
-    await f.writeReviewState(next, true);
+    await f.finishReview(next);
     const saved = await f.read();
     assert.deepEqual(saved.deferred, [remaining]);
     assert.deepEqual(saved.resolvedDeferred, [closure]);
@@ -1067,7 +1034,7 @@ for (const [layout, observation] of [
       true,
     );
     await f.write(closed);
-    const checkpoints = path.join(f.root, "checkpoints");
+    const { checkpoints } = f;
     for (const name of await readdir(checkpoints)) {
       const file = path.join(checkpoints, name);
       const row = await readJson(file);
@@ -1154,10 +1121,10 @@ for (const layout of ["standard", "worker"] as const) {
       await dateDraftFiles(f.root, 1);
 
       await fail(closing);
-      await f.writeReviewState({}, true);
+      await f.finishReview();
       assert.deepEqual((await f.read()).deferred, []);
       assert.deepEqual((await f.read()).resolvedDeferred, [close(pending.id)]);
-      const checkpointRoot = path.join(f.root, "checkpoints");
+      const checkpointRoot = f.checkpoints;
       const originalClosures: [string, number, Buffer, boolean][] = [];
       for (const name of await readdir(checkpointRoot)) {
         const file = path.join(checkpointRoot, name);
@@ -1177,7 +1144,7 @@ for (const layout of ["standard", "worker"] as const) {
         reason: "A newly inspected caller needs review.",
       };
       await fail(f.draft({ deferred: [reopened] }, true));
-      await f.writeReviewState({}, true);
+      await f.finishReview();
       const saved = await f.read();
 
       assert.deepEqual(saved.deferred, [reopened]);
@@ -1187,11 +1154,11 @@ for (const layout of ["standard", "worker"] as const) {
         assert.deepEqual(await readFile(file), bytes);
         if (fixedTime) assert.equal((await stat(file)).mtimeMs, modified);
       }
-      await f.writeReviewState({}, true);
+      await f.finishReview();
       const accepted = layout !== "worker" || destination === "result.json";
       assert.deepEqual((await f.read()).deferred, accepted ? [] : [reopened]);
       await f.write(closing);
-      await f.writeReviewState({}, true);
+      await f.finishReview();
       assert.deepEqual((await f.read()).deferred, []);
       assert.deepEqual((await f.read()).resolvedDeferred, [close(pending.id)]);
     });
@@ -1209,7 +1176,7 @@ test("worker: inherited closures cannot erase ambiguous legacy tasks", async (t)
     f.context,
     f.draft({ resolvedDeferred: [close("review")] }, true),
   );
-  const checkpoints = path.join(f.root, "checkpoints");
+  const { checkpoints } = f;
   for (const name of await readdir(checkpoints)) {
     const filename = path.join(checkpoints, name);
     const saved = await readJson(filename);
@@ -1217,7 +1184,7 @@ test("worker: inherited closures cannot erase ambiguous legacy tasks", async (t)
     await utimes(filename, timestamp, timestamp);
   }
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    const recovered = await f.writeReviewState({}, true);
+    const recovered = await f.finishReview();
 
     assert.deepEqual(recovered.reviewState.deferred, tasks);
     assert.deepEqual(recovered.reviewState.resolvedDeferred ?? [], []);
@@ -1233,18 +1200,15 @@ test("an upgraded checkpoint can close identical tasks by their distinct histori
     ...(await f.read()),
     deferred: [first, second],
   });
-  await rm(path.join(f.root, "checkpoint-head.json"));
-  await rm(path.join(f.root, "checkpoints"), { recursive: true });
+  await rm(f.headPath);
+  await rm(f.checkpoints, { recursive: true });
   await f.checkpoint(f.draft({ deferred: [generic, generic] }));
-  const restored = await f.writeReviewState({}, true);
+  const restored = await f.finishReview();
   assert.deepEqual(restored.reviewState.deferred, [first, second]);
-  const partial = await f.writeReviewState(
-    { resolvedDeferred: [close(first.id)] },
-    true,
-  );
+  const partial = await f.finishReview({ resolvedDeferred: [close(first.id)] });
   assert.deepEqual(partial.reviewState.deferred, [second]);
-  await f.writeReviewState({ resolvedDeferred: [close(second.id)] }, true);
-  const { reviewState } = await f.writeReviewState({}, true);
+  await f.finishReview({ resolvedDeferred: [close(second.id)] });
+  const { reviewState } = await f.finishReview();
   assert.deepEqual(reviewState.deferred, []);
   assert.deepEqual(
     new Set(reviewState.resolvedDeferred),
@@ -1288,7 +1252,7 @@ test("standard: a staged explicit surface closeout survives omitted and repeated
     /interrupted draft write/,
   );
   for (const reviewState of [{}, { resolvedDeferred }, {}]) {
-    await f.writeReviewState(reviewState, true);
+    await f.finishReview(reviewState);
     const saved = await f.read();
 
     assert.deepEqual(saved.deferred, []);
@@ -1340,7 +1304,7 @@ for (const layout of ["standard", "worker"] as const) {
     assert.deepEqual(input, original);
     assert.equal(typeof task.id, "string");
     assert.equal(typeof surface.id, "string");
-    const checkpoints = await snapshotFiles(path.join(f.root, "checkpoints"));
+    const checkpoints = await snapshotFiles(f.checkpoints);
     assert.ok(checkpoints.length);
     for (const [, bytes] of checkpoints) {
       const saved = JSON.parse(bytes.toString());
@@ -1357,21 +1321,21 @@ for (const layout of ["standard", "worker"] as const) {
       [linked],
     );
     const done = { ...surface, disposition: "no_issue_found" };
-    await f.writeReviewState(
-      { surfaces: [done], resolvedDeferred: [close(task.id)] },
-      true,
-    );
+    await f.finishReview({
+      surfaces: [done],
+      resolvedDeferred: [close(task.id)],
+    });
     const updated = close(task.id, "Confirmed by second reviewer.");
-    await f.writeReviewState({ resolvedDeferred: [updated] }, true);
-    const retried = await f.writeReviewState({}, true);
+    await f.finishReview({ resolvedDeferred: [updated] });
+    const retried = await f.finishReview();
     assert.deepEqual(retried.reviewState.surfaces, [done]);
     assert.deepEqual(retried.reviewState.deferred, []);
     assert.deepEqual(retried.reviewState.resolvedDeferred, [updated]);
     const reopened = { ...linked, reason: "A new caller needs review." };
-    await f.writeReviewState({ deferred: [reopened] }, true);
+    await f.finishReview({ deferred: [reopened] });
     await f.writeReviewState({}, false);
     assert.equal(await f.readComplete(), false);
-    await f.writeReviewState({}, true);
+    await f.finishReview();
     const saved = await f.read();
     assert.deepEqual(saved.deferred, [reopened]);
     assert.deepEqual(saved.resolvedDeferred ?? [], []);
@@ -1425,11 +1389,8 @@ test("worker: surface IDs remain valid independently of candidate names", async 
   const [surface] = initial.reviewState.surfaces;
   assert.match(surface.id, /^[a-z0-9][a-z0-9._/-]*$/u);
   assert.equal(surface.candidateId, candidate.candidateId);
-  await f.writeReviewState(
-    { surfaces: [{ ...surface, disposition: "rejected" }] },
-    true,
-  );
-  const retried = await f.writeReviewState({}, true);
+  await f.finishReview({ surfaces: [{ ...surface, disposition: "rejected" }] });
+  const retried = await f.finishReview();
   assert.deepEqual(retried.reviewState.surfaces, [
     { ...surface, disposition: "rejected" },
   ]);
@@ -1492,15 +1453,15 @@ test("worker: archived closures cannot discard a later explicitly reopened task"
   const f = await fixture(t, "worker");
   const pending = { id: "review", ...generic };
   await f.writeReviewState({ deferred: [pending] });
-  await f.writeReviewState({ resolvedDeferred: [close(pending.id)] }, true);
+  await f.finishReview({ resolvedDeferred: [close(pending.id)] });
   const attempts = path.join(path.dirname(f.root), "attempts");
   await mkdir(attempts);
   await rename(f.root, path.join(attempts, "attempt-01"));
   await mkdir(f.root);
-  await f.writeReviewState({ deferred: [pending] }, true);
+  await f.finishReview({ deferred: [pending] });
   await rename(f.root, path.join(attempts, "attempt-02"));
   await mkdir(f.root);
-  await f.writeReviewState({}, true);
+  await f.finishReview();
   assert.deepEqual((await f.read()).deferred, [pending]);
   assert.deepEqual((await f.read()).resolvedDeferred ?? [], []);
 });
@@ -1517,7 +1478,7 @@ for (const selectedTime of [150, 200, 300]) {
     await f.write(closed);
     await f.writeReviewState({ deferred: [pending] });
     let selected;
-    for (const name of await readdir(path.join(f.root, "checkpoints"))) {
+    for (const name of await readdir(f.checkpoints)) {
       const file = path.join(f.root, "checkpoints", name);
       const value = await readJson(file);
       const time = value.reviewState.resolvedDeferred?.length ? 100 : 200;
@@ -1528,10 +1489,10 @@ for (const selectedTime of [150, 200, 300]) {
     assert.ok(selected);
     for (const name of ["scan-manifest.json", "findings.json", "coverage.json"])
       await utimes(path.join(f.root, name), 200, 200);
-    const head = path.join(f.root, "checkpoint-head.json");
+    const head = f.headPath;
     await writeJson(head, { checkpoint: selected });
     await utimes(head, selectedTime, selectedTime);
-    await f.writeReviewState({}, true);
+    await f.finishReview();
     const saved = await f.read();
     if (selectedTime > 200) {
       assert.deepEqual(saved.deferred, []);
@@ -1575,8 +1536,8 @@ for (const payload of ["generic", "candidate"] as const) {
               },
             ],
           };
-    await f.writeReviewState(outcome, true);
-    await f.writeReviewState({}, true);
+    await f.finishReview(outcome);
+    await f.finishReview();
     const saved = await f.read();
 
     assert.ok(saved.deferred.length > 0);
@@ -1597,14 +1558,14 @@ for (const complete of [false, true]) {
       complete,
     );
     await assert.rejects(f.write(submitted), /stored JSON is malformed/);
-    const files = await readdir(path.join(f.root, "checkpoints"));
+    const files = await readdir(f.checkpoints);
     assert.equal(files.length, 1);
     assert.deepEqual(
       await readJson(f.root, "checkpoints", files[0]),
       submitted,
     );
     await rm(destination);
-    await f.writeReviewState({}, true);
+    await f.finishReview();
     assert.deepEqual((await f.read()).deferred, submitted.reviewState.deferred);
   });
 }
@@ -1614,12 +1575,9 @@ for (const malformed of [false, true]) {
     const f = await fixture(t, "worker");
     if (malformed) await writeFile(path.join(f.root, "result.json"), "{broken");
     await assert.rejects(
-      f.writeReviewState(
-        {
-          resolvedDeferred: [{ id: "unknown", reason: "Unsupported closure." }],
-        },
-        true,
-      ),
+      f.finishReview({
+        resolvedDeferred: [{ id: "unknown", reason: "Unsupported closure." }],
+      }),
       malformed
         ? /stored JSON is malformed/
         : /names no saved generic deferral/,
@@ -1633,9 +1591,9 @@ for (const layout of ["standard", "worker"] as const) {
     test(`${layout}: accepted progress remains incomplete after a terminal draft, reopened=${reopened}`, async (t) => {
       const f = await fixture(t, layout);
       const task = { id: "review", ...generic };
-      await f.writeReviewState({ deferred: [task] }, true);
+      await f.finishReview({ deferred: [task] });
       if (reopened)
-        await f.writeReviewState({ resolvedDeferred: [close(task.id)] }, true);
+        await f.finishReview({ resolvedDeferred: [close(task.id)] });
       for (const input of [f.draft({ deferred: [task] }), f.draft()]) {
         await f.write(input);
         assert.equal(await f.readComplete(), false);
@@ -1650,7 +1608,7 @@ for (const layout of ["standard", "worker"] as const) {
           assert.deepEqual(checkpoint.reviewState.deferred, [task]);
         }
       }
-      await f.writeReviewState({ resolvedDeferred: [close(task.id)] }, true);
+      await f.finishReview({ resolvedDeferred: [close(task.id)] });
       assert.notEqual(await f.readComplete(), false);
     });
   }
@@ -1665,10 +1623,7 @@ test("worker: unfinished surfaces retain later notes and receipts", async (t) =>
     notes: "Initial evidence",
     receiptRefs: ["artifacts/initial.md"],
   };
-  await f.writeReviewState(
-    { completeness: "partial", surfaces: [initial] },
-    true,
-  );
+  await f.finishReview({ completeness: "partial", surfaces: [initial] });
   const updated = {
     ...initial,
     notes: "Updated evidence",
@@ -1681,7 +1636,7 @@ test("worker: unfinished surfaces retain later notes and receipts", async (t) =>
     ),
     updated,
   );
-  await f.writeReviewState({}, true);
+  await f.finishReview();
   assert.deepEqual(
     (await f.read()).surfaces.find(
       (row: { id: string }) => row.id === initial.id,
@@ -1703,10 +1658,10 @@ for (const pendingBefore of [false, true]) {
       };
       const prior = { id: "prior-review", ...generic };
       const later = { id: "later-review", ...generic };
-      await f.writeReviewState(
-        { surfaces: [reviewed], deferred: pendingBefore ? [prior] : [] },
-        true,
-      );
+      await f.finishReview({
+        surfaces: [reviewed],
+        deferred: pendingBefore ? [prior] : [],
+      });
       const followUp = {
         ...reviewed,
         disposition: "needs_follow_up",
@@ -1730,16 +1685,13 @@ for (const pendingBefore of [false, true]) {
         if (pendingBefore || pendingAfter) assert.equal(complete, false);
         else assert.notEqual(complete, false);
       }
-      await f.writeReviewState(
-        {
-          surfaces: [reviewed],
-          resolvedDeferred: [
-            ...(pendingBefore ? [close(prior.id)] : []),
-            ...(pendingAfter ? [close(later.id)] : []),
-          ],
-        },
-        true,
-      );
+      await f.finishReview({
+        surfaces: [reviewed],
+        resolvedDeferred: [
+          ...(pendingBefore ? [close(prior.id)] : []),
+          ...(pendingAfter ? [close(later.id)] : []),
+        ],
+      });
       const finished = await f.read();
       assert.deepEqual(finished.deferred, []);
       assert.equal(finished.surfaces[0].disposition, "no_issue_found");
@@ -1750,12 +1702,12 @@ for (const pendingBefore of [false, true]) {
 
 test("standard: late progress survives an identical terminal retry", async (t) => {
   const f = await fixture(t, "standard");
-  await f.writeReviewState({}, true);
+  await f.finishReview();
   await f.writeReviewState({ deferred: [{ id: "late", ...generic }] });
   assert.equal(await f.readComplete(), false);
   const pending = (await f.read()).deferred;
   assert.deepEqual(pending, [{ id: "late", ...generic }]);
-  await f.writeReviewState({}, true);
+  await f.finishReview();
   assert.deepEqual((await f.read()).deferred, pending);
 });
 
@@ -1775,19 +1727,16 @@ for (const reverse of [false, true]) {
     await f.writeReviewState({
       deferred: [{ id: "candidate-a", candidateId: "candidate-a", ...generic }],
     });
-    await f.writeReviewState(
-      {
-        surfaces: [
-          {
-            id: "outcome",
-            candidateId: "candidate-a",
-            label: "Candidate",
-            disposition: "rejected",
-          },
-        ],
-      },
-      true,
-    );
+    await f.finishReview({
+      surfaces: [
+        {
+          id: "outcome",
+          candidateId: "candidate-a",
+          label: "Candidate",
+          disposition: "rejected",
+        },
+      ],
+    });
     assert.deepEqual((await f.read()).deferred, []);
   });
 }
@@ -1877,7 +1826,7 @@ for (const [alias, outcome] of [
         );
     }
     await assert.rejects(
-      f.writeReviewState({ resolvedDeferred: [close(task.id)] }, true),
+      f.finishReview({ resolvedDeferred: [close(task.id)] }),
       /ambiguous saved deferred work/,
     );
   });
@@ -1888,7 +1837,7 @@ test("new tasks can reopen reviewed surfaces through either an explicit link or 
   const surfaces = ["linked", "same-id", "unrelated"].map((id) =>
     reviewSurface(id, id, "no_issue_found"),
   );
-  await f.writeReviewState({ surfaces }, true);
+  await f.finishReview({ surfaces });
   const followUp = surfaces.map((row) => ({
     ...row,
     disposition: "needs_follow_up",

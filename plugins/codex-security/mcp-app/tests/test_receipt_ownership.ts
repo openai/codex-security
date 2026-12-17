@@ -3,13 +3,12 @@ import {
   mergeSavedResults,
   recoverUnsealedCoverage,
 } from "./support/saved-results.ts";
-import { readJson } from "./support/json.ts";
+import { readJson, writeJson } from "./support/json.ts";
 import assert from "node:assert/strict";
 import {
   mkdir,
   readFile,
   readdir,
-  rename,
   rm,
   utimes,
   writeFile,
@@ -24,12 +23,7 @@ import {
   fixtureRun,
   runCoordinator,
 } from "./deep_scan_coordinator_fixture.ts";
-import {
-  finding,
-  reviewSurface,
-  scanId,
-  workerDraft,
-} from "./scan-draft-fixture.ts";
+import { finding, scanId, workerDraft } from "./scan-draft-fixture.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 
 const { scanCoverage } = await importSource(
@@ -47,6 +41,7 @@ test.afterEach(() => directories.cleanup());
 
 const { archiveDirectory } = await importSource("src/deep-scan/artifacts.ts");
 
+const ref = "artifacts/evidence.txt";
 async function fixture() {
   const root = await directories.create("receipt-ownership-");
   const prefix = "artifacts/deep_discovery/workers/discovery-0001/output";
@@ -63,6 +58,16 @@ async function fixture() {
     prefix,
     workerRoot,
     worker,
+    resultPath: source.resultPath,
+    async archive(attempt = 1) {
+      const dir = path.join(
+        path.dirname(workerRoot),
+        "attempts",
+        "attempt-0" + attempt,
+      );
+      await archiveDirectory(workerRoot, dir);
+      return dir;
+    },
     write: (input: unknown) =>
       recordCodexSecurityWorkerScanDraft(worker, input),
     // Project an archived worker exactly as the loop does after admission.
@@ -113,9 +118,7 @@ async function recoverCoverage(
     kind: "discovery",
     status: complete ? "succeeded" : "running",
     artifactDir: f.workerRoot,
-    resultManifestPath: complete
-      ? path.join(f.workerRoot, "result.json")
-      : null,
+    resultManifestPath: complete ? f.resultPath : null,
     attempt,
   };
   const binding = {
@@ -151,7 +154,6 @@ for (const layout of ["flat", "output"]) {
     const worker = path.posix.dirname(prefix);
     const attempt = `${worker}/attempts/attempt-01`;
     const sibling = `${path.posix.dirname(worker)}/attempts/attempt-01/result.json`;
-    const ref = "artifacts/evidence.txt";
     await receipt(root, `${attempt}/${ref}`, "Archived evidence");
     await receipt(
       root,
@@ -213,12 +215,11 @@ for (const layout of ["flat", "output"]) {
 
 test("a forged owner cannot override a local receipt at admission or after recovery was frozen", async () => {
   const f = await fixture();
-  const ref = "artifacts/evidence.txt";
   await receipt(f.workerRoot, ref, "Local evidence\n");
   await receipt(f.root, ref, "Unrelated shared evidence\n");
   const value = draft([ref], { provenance: { scanReceiptRefs: [ref] } });
   const contents = JSON.stringify(value);
-  await writeFile(path.join(f.workerRoot, "result.json"), contents);
+  await writeFile(f.resultPath, contents);
   const coverage = await f.readCoverage();
   const [projected] = coverage.surfaces;
   assert.deepEqual(projected.receiptRefs, [`${f.prefix}/${ref}`]);
@@ -241,23 +242,22 @@ test("a forged owner cannot override a local receipt at admission or after recov
 for (const changed of ["result provenance", "checkpoint contents"] as const) {
   test(`saved ownership requires the exact checkpoint payload after changed ${changed}`, async () => {
     const f = await fixture();
-    const ref = "artifacts/evidence.txt";
     await receipt(f.root, ref, "Shared evidence\n");
     await f.write(draft([ref]));
     await receipt(f.workerRoot, ref, "Local evidence\n");
-    const resultPath = path.join(f.workerRoot, "result.json");
+    const { resultPath } = f;
     if (changed === "result provenance") {
       const saved = await readJson(resultPath);
       saved.reviewState.surfaces[0].provenance.extra =
         "Directly authored extension";
-      await writeFile(resultPath, JSON.stringify(saved));
+      await writeJson(resultPath, saved);
     } else {
       const checkpointRoot = path.join(f.workerRoot, "checkpoints");
       for (const name of await readdir(checkpointRoot)) {
         const checkpoint = path.join(checkpointRoot, name);
         const saved = await readJson(checkpoint);
         saved.reviewState.surfaces[0].provenance.extra = "Changed checkpoint";
-        await writeFile(checkpoint, JSON.stringify(saved));
+        await writeJson(checkpoint, saved);
       }
     }
     const coverage = await f.readCoverage();
@@ -267,7 +267,6 @@ for (const changed of ["result provenance", "checkpoint contents"] as const) {
 
 test("applying a file scope to inherited findings checkpoints the same trusted evidence it publishes", async () => {
   const f = await fixture();
-  const ref = "artifacts/evidence.txt";
   await receipt(f.root, ref, "Shared");
   const inScope = finding("route", "src/route.ts");
   await f.write({
@@ -305,28 +304,14 @@ test("applying a file scope to inherited findings checkpoints the same trusted e
 
 // The legacy writer saved both findings before applying the final scope filter.
 function legacyReceipts(ref: string, id = scanId, outside = "other/route.ts") {
-  function observation() {
-    return {
-      scanId: id,
-      findings: [finding("retained", "src/route.ts")],
-      coverage: {
-        completeness: "complete",
-        surfaces: [
-          {
-            ...reviewSurface(
-              "reviewed-route",
-              "Reviewed route",
-              "no_issue_found",
-              [ref],
-            ),
-            provenance: { scanReceiptRefs: [ref] },
-          },
-        ],
-        explicitExclusions: [],
-        deferred: [],
-      },
-    };
-  }
+  const observation = () => ({
+    scanId: id,
+    findings: [finding("retained", "src/route.ts")],
+    coverage: {
+      ...draft([ref], { provenance: { scanReceiptRefs: [ref] } }).reviewState,
+      completeness: "complete",
+    },
+  });
   const checkpoint = observation();
   checkpoint.findings.push(finding("outside", outside));
   return { checkpoint, result: observation() };
@@ -341,7 +326,6 @@ for (const [scenario, resultIsNewer] of [
 ] as const) {
   test(`legacy worker receipt ownership: ${scenario} (${resultIsNewer ? "newer result" : "tied observations"})`, async () => {
     const f = await fixture();
-    const ref = "artifacts/evidence.txt";
     const { checkpoint, result } = legacyReceipts(ref);
     await receipt(f.root, ref, "Shared evidence\n");
     await receipt(f.workerRoot, ref, "Unrelated local evidence\n");
@@ -350,21 +334,14 @@ for (const [scenario, resultIsNewer] of [
       result.findings[0].title = "Changed finding";
     if (scenario === "changed coverage")
       Object.assign(result.coverage.surfaces[0], { notes: "Changed review" });
-    await writeFile(
-      path.join(f.workerRoot, "result.json"),
-      JSON.stringify(result),
-    );
+    await writeJson(f.resultPath, result);
     const head = await readJson(f.workerRoot, "checkpoint-head.json");
     // Filesystems can give sequential writes equal mtimes. Bind the intended
     // observation order explicitly instead of depending on clock resolution.
     await Promise.all([
       utimes(path.join(f.workerRoot, "checkpoints", head.checkpoint), 1, 1),
       utimes(path.join(f.workerRoot, "checkpoint-head.json"), 1, 1),
-      utimes(
-        path.join(f.workerRoot, "result.json"),
-        resultIsNewer ? 2 : 1,
-        resultIsNewer ? 2 : 1,
-      ),
+      utimes(f.resultPath, resultIsNewer ? 2 : 1, resultIsNewer ? 2 : 1),
     ]);
     const includePaths = scenario === "wrong scope" ? ["other"] : ["src"];
     const coverage = await f.readCoverage(includePaths);
@@ -394,7 +371,6 @@ for (const [fileScope, localReceipt] of [
     const store = new FakeStore(fixture.run);
     const executor = new FakeExecutor();
     const run = executor.run.bind(executor);
-    const ref = "artifacts/evidence.txt";
     executor.run = async (request) => {
       const result = await run(request);
       if (request.kind === "discovery") {
@@ -418,9 +394,9 @@ for (const [fileScope, localReceipt] of [
           },
           legacy.checkpoint,
         );
-        await writeFile(
+        await writeJson(
           path.join(request.workingDirectory, "result.json"),
-          JSON.stringify(legacy.result),
+          legacy.result,
         );
       }
       return result;
@@ -487,17 +463,16 @@ test("a retained surface keeps only retained shared references and resolves new 
 
 test("ambiguous saved surface IDs do not transfer shared ownership to an edited observation", async () => {
   const f = await fixture();
-  const ref = "artifacts/evidence.txt";
   await receipt(f.root, ref, "Shared evidence\n");
   await f.write(draft([ref]));
-  const resultPath = path.join(f.workerRoot, "result.json");
+  const { resultPath } = f;
   const previous = await readJson(resultPath);
   previous.reviewState.surfaces.push({
     ...previous.reviewState.surfaces[0],
     label: "Separate review with a reused ID",
   });
   await saveScanDraftCheckpoint(f.worker, previous);
-  await writeFile(resultPath, JSON.stringify(previous));
+  await writeJson(resultPath, previous);
   await receipt(f.workerRoot, ref, "Local evidence\n");
   await f.write(draft([ref], { notes: "Updated review." }));
   const coverage = await f.readCoverage();
@@ -510,22 +485,15 @@ test("ambiguous saved surface IDs do not transfer shared ownership to an edited 
 for (const archived of [false, true]) {
   test(`an unrecorded ${archived ? "archived" : "current"} result cannot transfer shared ownership through a later draft`, async () => {
     const f = await fixture();
-    const ref = "artifacts/evidence.txt";
     await receipt(f.root, ref, "Unrelated shared evidence\n");
     await receipt(f.workerRoot, ref, "Local evidence\n");
-    await writeFile(
-      path.join(f.workerRoot, "result.json"),
-      JSON.stringify(draft([ref], { provenance: { scanReceiptRefs: [ref] } })),
+    await writeJson(
+      f.resultPath,
+      draft([ref], { provenance: { scanReceiptRefs: [ref] } }),
     );
     let prefix = f.prefix;
     if (archived) {
-      const archive = path.join(
-        path.dirname(f.workerRoot),
-        "attempts/attempt-01",
-      );
-      await mkdir(path.dirname(archive), { recursive: true });
-      await rename(f.workerRoot, archive);
-      await mkdir(f.workerRoot);
+      await f.archive();
       prefix = `${f.prefix}/artifacts/archived-receipts/attempt-01`;
     }
     await f.write(
@@ -567,14 +535,12 @@ function assertMissingReceipt(
 for (const ownership of ["artifacts/evidence.txt", null])
   test(`malformed archived ownership (${ownership}) cannot adopt shared evidence on replay`, async () => {
     const f = await fixture();
-    const ref = "artifacts/evidence.txt";
     await receipt(f.root, ref, "Unrelated");
     await saveScanDraftCheckpoint(
       f.worker,
       draft([ref], { provenance: { scanReceiptRefs: ownership } }),
     );
-    const archive = path.resolve(f.workerRoot, "../attempts/attempt-01");
-    await archiveDirectory(f.workerRoot, archive);
+    const archive = await f.archive();
     const recovered = await recoverCoverage(f, false, 2);
     assertMissingReceipt(recovered, [
       path.relative(f.root, archive).split(path.sep).join("/") + "/" + ref,
@@ -584,7 +550,6 @@ for (const ownership of ["artifacts/evidence.txt", null])
 
 test("losing a local receipt cannot silently approve a review using unrelated shared evidence", async () => {
   const f = await fixture();
-  const ref = "artifacts/evidence.txt";
   await receipt(f.workerRoot, ref, "Local");
   await receipt(f.root, ref, "Unrelated");
   await f.write(draft([ref]));
@@ -597,10 +562,9 @@ test("losing a local receipt cannot silently approve a review using unrelated sh
 
 test("a draft preserved after a malformed result keeps its local receipt after loss", async () => {
   const f = await fixture();
-  const ref = "artifacts/evidence.txt";
   await receipt(f.workerRoot, ref, "Local evidence\n");
   await receipt(f.root, ref, "Unrelated shared evidence\n");
-  const resultPath = path.join(f.workerRoot, "result.json");
+  const { resultPath } = f;
   await writeFile(resultPath, "{broken");
   await assert.rejects(f.write(draft([ref])), /stored JSON is malformed/);
   await rm(resultPath);
@@ -622,13 +586,8 @@ test("an edited review inherits archived bytes across two retries unless fresh l
   const saved = await f.write(draft([original, qualified, fresh]));
   const returned = saved.reviewState.surfaces[0].receiptRefs[1];
   for (const attempt of [1, 2]) {
-    const archive = path.join(
-      path.dirname(f.workerRoot),
-      "attempts",
-      "attempt-0" + attempt,
-    );
-    const prior = await readFile(path.join(f.workerRoot, "result.json"));
-    await archiveDirectory(f.workerRoot, archive);
+    const prior = await readFile(f.resultPath);
+    const archive = await f.archive(attempt);
     await receipt(f.workerRoot, fresh, "New " + attempt);
     await f.write(
       draft([original, returned, fresh], { notes: "Recheck " + attempt }),
@@ -648,7 +607,6 @@ test("an edited review inherits archived bytes across two retries unless fresh l
 
 test("fresh observations cannot inherit archived local receipts from a different ID or disposition", async () => {
   const f = await fixture();
-  const ref = "artifacts/evidence.txt";
   await receipt(f.root, ref, "Shared");
   await receipt(f.workerRoot, ref, "Local");
   const ordinaryRef = "artifacts/ordinary.txt";
@@ -660,12 +618,7 @@ test("fresh observations cannot inherit archived local receipts from a different
   );
   const first = await f.write(previous);
   const returned = first.reviewState.surfaces[0].receiptRefs[0];
-  const archive = path.join(
-    path.dirname(f.workerRoot),
-    "attempts",
-    "attempt-01",
-  );
-  await archiveDirectory(f.workerRoot, archive);
+  await f.archive();
   const next = draft([ref], { disposition: "rejected" });
   next.reviewState.surfaces.push(
     ...draft([ref, returned], { id: "different" }).reviewState.surfaces,
@@ -687,15 +640,10 @@ test("fresh observations cannot inherit archived local receipts from a different
 for (const spelling of ["original", "returned"] as const) {
   test(`resubmitted ${spelling} receipt cannot fall back to shared evidence after archived evidence is lost`, async () => {
     const f = await fixture();
-    const ref = "artifacts/evidence.txt";
     await receipt(f.workerRoot, ref, "Original local evidence\n");
     await receipt(f.root, ref, "Unrelated shared evidence\n");
     const first = await f.write(draft([ref]));
-    const archive = path.join(
-      path.dirname(f.workerRoot),
-      "attempts/attempt-01",
-    );
-    await archiveDirectory(f.workerRoot, archive);
+    const archive = await f.archive();
     await rm(path.join(archive, ref));
     await f.write(
       draft([
@@ -718,51 +666,36 @@ for (const [disposition, archived] of [
 ] as const) {
   test(`a ${disposition} decision cycle resolves fresh receipts (archived=${archived})`, async () => {
     const f = await fixture();
-    const ref = "artifacts/evidence.txt";
     const candidateId = "candidate-1";
     await receipt(f.root, ref, "Old shared evidence\n");
     await f.write(draft([ref], { disposition, candidateId }));
     for (const [index, next] of ["needs_follow_up", disposition].entries()) {
-      if (archived)
-        await archiveDirectory(
-          f.workerRoot,
-          path.join(
-            path.dirname(f.workerRoot),
-            "attempts",
-            `attempt-0${index + 1}`,
-          ),
-        );
+      if (archived) await f.archive(index + 1);
       await receipt(
         f.workerRoot,
         ref,
         index ? "New final local evidence\n" : "Reopened local evidence\n",
       );
       const input = draft([ref], { disposition: next, candidateId });
-      const result = await f.write({
-        ...input,
-        reviewState: {
-          ...input.reviewState,
-          ...(next === "needs_follow_up"
-            ? {
-                completeness: "partial",
-                deferred: [
-                  {
-                    id: candidateId,
-                    candidateId,
-                    reason: "Revalidate the candidate.",
-                  },
-                ],
-              }
-            : {}),
-        },
-      });
+      if (next === "needs_follow_up") {
+        const task = {
+          id: candidateId,
+          candidateId,
+          reason: "Revalidate the candidate.",
+        };
+        Object.assign(input.reviewState, {
+          completeness: "partial",
+          deferred: [task],
+        });
+      }
+      const result = await f.write(input);
       assert.deepEqual(result.reviewState.surfaces[0].receiptRefs, [
         `${f.prefix}/${ref}`,
       ]);
     }
     for (const reconstructed of [false, true]) {
       if (reconstructed) {
-        await rm(path.join(f.workerRoot, "result.json"));
+        await rm(f.resultPath);
         await f.write(workerDraft([]));
       }
       const coverage = await f.readCoverage();
