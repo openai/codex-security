@@ -61,8 +61,15 @@ In JSON, the first citation holds the remaining references in `chain`,
 the ordered CVE IDs in `cveIds` and the explanation in `chainDescription`.
 SARIF lists the citations in order in `properties.leads`. The first citation
 of each chain carries `cveIds` and `chainDescription`.
-Only cited CVE rule IDs count. A chain of other rules has an empty `cveIds`
-list and still shows the rules in order.
+
+Suppose you reuse a Codex Security finding for a missing role check
+that lets a caller reach a vulnerable decoder. If the role check has
+no cited CVE, only the decoder’s CVE appears in the sequence. An
+exported finding contributes a CVE only when all its citations
+identify that same single CVE.
+
+For other scanners, a cited CVE rule ID counts directly. IDs mentioned only
+in prose never count.
 
 To display the attack sequence, use `cveIds`. To recognize an advisory
 you've seen before, use `advisoryIds` on the citation. This set includes
