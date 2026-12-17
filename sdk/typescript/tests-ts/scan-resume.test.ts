@@ -349,6 +349,7 @@ async function finishDiscovery(f: Scan, keepFinding = false) {
   using db = new Database(
     join(f.environment.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
   );
+  db.exec("PRAGMA busy_timeout = 5000");
   db.query(
     "UPDATE deep_scan_runs SET created_at='2000-01-01T00:00:00+00:00' WHERE scan_id=?",
   ).run(f.scanId);
