@@ -2,7 +2,7 @@ import type { ExternalImportTarget } from "./external-import-contract.js";
 import { hash } from "node:crypto";
 import { isProxy } from "node:util/types";
 import validSemver from "semver/functions/valid.js";
-import { GHSA_ID, githubRepositoryParts } from "./github-identifiers.js";
+import { githubRepositoryParts, isGhsaId } from "./github-identifiers.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import {
   cloudRepositoryUrlKey,
@@ -168,14 +168,9 @@ function advisorySourceId(
 function advisorySource(record: Record<string, unknown>) {
   const name = repositoryName(record["repository"]);
   const advisory = asRecord(record["advisory"]);
-  const id = text(record["ghsaId"]);
+  const id = record["ghsaId"];
   const selection = record["selection"];
-  if (
-    !advisory ||
-    !id ||
-    !GHSA_ID.test(id) ||
-    text(advisory["ghsa_id"])?.toUpperCase() !== id.toUpperCase()
-  )
+  if (!advisory || !isGhsaId(id) || !isGhsaId(advisory["ghsa_id"], id))
     throw new Error(
       "Expected a GitHub advisory import with matching GHSA IDs.",
     );

@@ -14,7 +14,7 @@ import {
   trackingReviewState,
 } from "../sealed-contract";
 import { scanLocalRegularFile } from "./finding-artifacts";
-import { scanContract } from "./scan-contract";
+import { isPathList, registeredPathParts, scanContract } from "./scan-contract";
 
 type Row = Record<string, SQLOutputValue>;
 type ObjectValue = Record<string, unknown>;
@@ -28,12 +28,6 @@ async function readDocument(reader: Reader, name: string) {
     new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes),
   );
   if (isRecord(value)) return { value, digest: hash("sha256", bytes) };
-}
-
-function paths(value: unknown): value is string[] {
-  return (
-    Array.isArray(value) && value.every((path) => typeof path === "string")
-  );
 }
 
 export function manifestBound(scan: Row, saved: ObjectValue) {
@@ -81,16 +75,14 @@ export function manifestBound(scan: Row, saved: ObjectValue) {
       scope.excludePaths,
       expected.scope.requiredExcludePaths,
     ) ||
-    !paths(scope.includePaths)
+    !isPathList(scope.includePaths)
   )
     return false;
-  const parts = (path: string) =>
-    path.split("/").filter((part) => part && part !== ".");
-  const prefix = parts(String(scan.scope));
+  const prefix = registeredPathParts(String(scan.scope));
   return (
     !String(scan.scope).startsWith("/") &&
     scope.includePaths.every((path) => {
-      const names = parts(path);
+      const names = registeredPathParts(path);
       return (
         !path.startsWith("/") &&
         !names.includes("..") &&
@@ -138,7 +130,7 @@ function deferredFields(state: unknown, count: unknown) {
       (entry) =>
         isRecord(entry) &&
         typeof entry.reason === "string" &&
-        (entry.paths === undefined || paths(entry.paths)),
+        (entry.paths === undefined || isPathList(entry.paths)),
     )
   )
     return {
@@ -205,8 +197,8 @@ async function coverageFields(
   const { mode, includePaths, excludePaths, explicitExclusions } = coverage;
   if (
     typeof mode !== "string" ||
-    !paths(includePaths) ||
-    !paths(excludePaths) ||
+    !isPathList(includePaths) ||
+    !isPathList(excludePaths) ||
     !Array.isArray(explicitExclusions)
   )
     return;
