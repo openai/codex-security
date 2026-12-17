@@ -3765,6 +3765,7 @@ export class CodexSecurity {
         };
 
         leadTeam = await startLeadTeam(leads, reports, {
+          pluginRoot: shellPluginRoot,
           standardScanDir: scanDir,
           repository: repo,
           scanDir: work,

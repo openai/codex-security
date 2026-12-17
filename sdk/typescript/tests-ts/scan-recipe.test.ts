@@ -803,6 +803,14 @@ async function scanBanner({
         }),
         ...codexWithStream(async (prompt: string) => {
           turns.push("chain");
+          const skill = await readFile(
+            join(
+              env!["CODEX_SECURITY_PLUGIN_ROOT"]!,
+              "skills/chain-findings/SKILL.md",
+            ),
+            "utf8",
+          );
+          expect(prompt).toContain(skill);
           expect(prompt).toContain(deadline);
           expect(configOverrides).toContain(
             "features.multi_agent_v2.max_concurrent_threads_per_session=1",

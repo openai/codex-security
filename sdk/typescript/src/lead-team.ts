@@ -1,4 +1,4 @@
-import { writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { readScanFile } from "./contract.js";
@@ -23,6 +23,7 @@ type LeadTurn =
   | { kind: "compare"; schema: object };
 
 export interface LeadSession extends Omit<DependencyResolution, "run"> {
+  pluginRoot: string;
   standardScanDir: string;
   context(): string;
   includePaths: readonly string[];
@@ -42,6 +43,7 @@ export async function startLeadTeam(
     features,
     warn,
     standardScanDir,
+    pluginRoot,
     ...resolution
   }: LeadSession,
 ) {
@@ -149,6 +151,7 @@ export async function startLeadTeam(
       outcome.reason = "No active alerts with available evidence.";
       return [];
     }
+    let guidance = "";
     if (prior) {
       const findings = await summarizePriorFindings(prior);
       await writeFile(
@@ -160,9 +163,13 @@ export async function startLeadTeam(
           signal: reviewSignal,
         },
       );
+      guidance = await readFile(
+        join(pluginRoot, "skills", "chain-findings", "SKILL.md"),
+        "utf8",
+      );
+    } else if (staged.hasDependencies) {
+      guidance = await dependencyContext();
     }
-    const priority =
-      !prior && staged.hasDependencies ? await dependencyContext() : "";
     const kind = prior ? "chain" : "review";
     const limit = prior ? 1 : workers;
     reviewSignal.throwIfAborted();
@@ -175,7 +182,7 @@ export async function startLeadTeam(
       includePaths,
       excludePaths: resolution.excludePaths,
       warn,
-      context: [context(), priority].filter(Boolean).join("\n"),
+      context: [context(), guidance].filter(Boolean).join("\n"),
       run: (prompt, overrides, signal) =>
         run({ kind }, prompt, [...overrides, cap(limit)], signal),
       signal: reviewSignal,

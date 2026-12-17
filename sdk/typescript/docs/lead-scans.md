@@ -45,8 +45,10 @@ distinct leads, including a dependency match with readable source. A CVE
 and its OSV aliases count as one issue, even across releases or in a
 reimported Codex Security report.
 
-The reviewer checks what each step enables and how fixing it would break
-the attack. Earlier findings provide context. Each step still needs its
+The reviewer uses the same `$chain-findings` skill you can invoke directly.
+It traces what the application checks and whether another issue lets the
+attacker satisfy that check. It explains how fixing each step breaks the
+attack. Earlier findings provide context. Each step still needs its
 own SARIF citation. For example, one matched CVE plus a Standard finding
 doesn't start this review unless another SARIF result is available.
 
