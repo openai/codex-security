@@ -1,0 +1,70 @@
+# Scan with leads
+
+A lead gives Codex Security a starting point for an investigation. If a rule
+flags a SQL query, the reviewer checks whether user input can change the
+structure of that query.
+
+With `--leads` alone, Codex Security investigates the supplied results. It
+skips the general code review and threat model. Add
+[`--include-dependencies`](dependency-scans.md) to run Standard alongside the
+reviewer and include advisories for local dependencies.
+
+## Use a SARIF report
+
+Pass a SARIF 2.1.0 report from the same commit. Keep it outside the checkout.
+This example runs OpenGrep and passes its matches to Codex Security.
+
+```sh
+opengrep scan --config ./rules.yml --sarif-output ../results.sarif .
+cs scan . --leads ../results.sarif
+```
+
+Repeat `--leads` to include reports from other tools. You can combine it with
+`--include-dependencies` in the same scan. Review any embedded source before
+sharing the file with your model provider.
+
+## Add scan instructions
+
+The lead reviewer receives the instructions you pass with `--scan-prompt-file`.
+If Standard runs too, it receives the same instructions. For example, save
+this in `../instructions.md`.
+
+> When a SQL query uses a tenant ID from the request, check whether changing
+> that ID lets a user read another tenant’s data.
+
+```sh
+cs scan . --leads ../results.sarif --scan-prompt-file ../instructions.md
+```
+
+## Check for chains
+
+The reviewer checks whether one issue supplies a missing prerequisite for
+another. You can also ask Codex to check a list of existing findings directly.
+
+> Use $chain-findings with ../findings.json and this checkout. Show how each
+> step enables the next and which fixes would break the path.
+
+## Read the combined report
+
+Check `report.md` for the review status. In `findings.json`, new findings
+from this review cite their source in `provenance.lead`. If Standard found the
+same bug, look for the evidence in `provenance.corroboratingLeads`.
+In **Attack chains**, each entry lists the linked CVEs in attack order and
+explains how one bug makes the next possible. For example, a file upload
+might let an attacker replace the key a second component uses to verify
+signed packages.
+
+In JSON, the first citation holds the remaining references in `chain`,
+the ordered CVE IDs in `cveIds` and the explanation in `chainDescription`.
+SARIF lists the citations in order in `properties.leads`. The first citation
+of each chain carries `cveIds` and `chainDescription`.
+Only cited CVE rule IDs count. A chain of other rules has an empty `cveIds`
+list and still shows the rules in order.
+
+Standard can finish even if the lead review was skipped or interrupted.
+To require a completed lead review in CI, run this check in the saved scan
+directory.
+
+```sh
+jq -e '.scan.extensions.leadReview.status == "completed"' scan-manifest.json
+```
