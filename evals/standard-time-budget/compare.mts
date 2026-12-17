@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
+import { hash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { hashText, isValidAttempt, validateExperiment } from "./experiment.mts";
+import { isValidAttempt, validateExperiment } from "./experiment.mts";
 import type { RunRecord, Variant } from "./experiment.mts";
 import type { Fixture, SourceCase } from "./fixtures.mts";
 import { gradeResult } from "./grade.mts";
@@ -16,7 +17,10 @@ function load(directory: string) {
   const { source, evaluator, reasoningEffort } = saved;
   const fixture: Fixture = read("fixture.json");
   const files = new Map(
-    Object.entries(fixture.files).map(([path, text]) => [path, hashText(text)]),
+    Object.entries(fixture.files).map(([path, text]) => [
+      path,
+      hash("sha256", text),
+    ]),
   );
   assert.deepEqual(Object.fromEntries(files), source, "Fixture hashes changed");
 
@@ -135,7 +139,10 @@ function compare(variant: Variant) {
   };
 }
 const report = {
-  graderSha256: hashText(readFileSync(new URL("./grade.mts", import.meta.url))),
+  graderSha256: hash(
+    "sha256",
+    readFileSync(new URL("./grade.mts", import.meta.url)),
+  ),
   reference: reference.settings,
   candidate: candidate.settings,
   corpus: {

@@ -13,10 +13,10 @@ change affects another process, stored state, or package.
 | Plugin instructions                             | [Skills](plugins/codex-security/skills/) and shared [references](plugins/codex-security/references/)                                                                                                                                   | [Portable plugin source checks](AGENTS.md#keep-it-simple)                                                                                                                                                                                               |
 | Artifact contracts and generated SDK models     | [Contract definitions](plugins/codex-security/mcp-app/src/artifact-contracts.ts), [canonical exports](plugins/codex-security/mcp-app/scripts/canonical-schemas.mts), and [model generator](sdk/typescript/scripts/generate-models.cjs) | [Canonical contract tests](plugins/codex-security/mcp-app/tests/test_canonical_artifact_contracts.ts), [MCP wire tests](plugins/codex-security/mcp-app/tests/test_compact_artifact_wire.ts), and [schema generation checks](#how-this-repository-works) |
 | Deep Scan scheduling and workers                | Shared [engine, coordinator, and executor](plugins/codex-security/mcp-app/src/deep-scan/), used by the MCP server and SDK launcher                                                                                                     | [MCP tests](plugins/codex-security/mcp-app/tests/) and [direct SDK integration](sdk/typescript/tests-ts/direct-deep-scan.test.ts)                                                                                                                       |
-| Durable scan state, checkpoints, and completion | [Python workbench](plugins/codex-security/scripts/workbench_db.py) and [Deep Scan persistence](plugins/codex-security/scripts/deep_scan_workbench.py)                                                                                  | [Python tests](plugins/codex-security/tests/) and [SDK workbench integration](sdk/typescript/tests-ts/deep-scan-workbench.test.ts)                                                                                                                      |
+| Durable scan state, checkpoints, and completion | [Workbench](plugins/codex-security/mcp-app/src/workbench/) and [Deep Scan persistence](plugins/codex-security/mcp-app/src/workbench/deep-state.ts)                                                                                     | [MCP tests](plugins/codex-security/mcp-app/tests/) and [SDK workbench integration](sdk/typescript/tests-ts/deep-scan-workbench.test.ts)                                                                                                                 |
 | Helper routing and stored-finding operations    | SDK [runtime routing](sdk/typescript/src/runtime.ts), plugin [helper entrypoint](plugins/codex-security/mcp-app/helpers-main.ts), and [Node workbench commands](plugins/codex-security/mcp-app/src/workbench/commands.ts)              | [SDK runtime tests](sdk/typescript/tests-ts/runtime.test.ts) and [MCP workbench tests](plugins/codex-security/mcp-app/tests/)                                                                                                                           |
 | Public CLI and SDK behavior                     | [CLI adapter](sdk/typescript/src/cli.ts), [SDK API](sdk/typescript/src/api.ts), and adjacent modules                                                                                                                                   | [SDK tests](sdk/typescript/tests-ts/) and the [installed-package checks](sdk/typescript/TESTING.md)                                                                                                                                                     |
-| Markdown report rendering                       | [Scan report projection](plugins/codex-security/scripts/report_projection.py) and [threat-model projection](plugins/codex-security/scripts/threat_model_projection.py)                                                                 | [Report tests](plugins/codex-security/tests/test_report_projection.py) and [threat-model tests](plugins/codex-security/tests/test_threat_model_projection.py)                                                                                           |
+| Markdown report rendering                       | [Scan report projection](plugins/codex-security/mcp-app/src/scan-report.ts) and [threat-model projection](plugins/codex-security/mcp-app/src/threat-model-render.ts)                                                                   | [Report tests](plugins/codex-security/mcp-app/tests/test_report_findings.ts) and [threat-model tests](plugins/codex-security/mcp-app/tests/test_threat_model_render.ts)                                                                                 |
 | Packaged plugin contents                        | [Plugin manifest](plugins/codex-security/plugin-files.json) and [SDK plugin builder](sdk/typescript/scripts/build-plugin.mjs)                                                                                                          | [Package inspection and installed consumers](sdk/typescript/TESTING.md)                                                                                                                                                                                 |
 
 For skill changes, keep evidence criteria, scope, and user choices in the skill.
@@ -29,11 +29,9 @@ level-two heading for each topic; text before the first heading applies to every
 topic in the catalog. Exercise the command on its supported platforms. For scan
 workflow changes, check SDK custom validation against the installed skill.
 
-The SDK routes some stored-finding and classification commands to the Node
-helper. Scan lifecycle commands use the Python workbench. Trace the command you
-are changing before editing either implementation. Put shared Deep Scan behavior
-in the plugin engine; change the MCP or SDK adapter when an entrypoint needs
-different behavior.
+The SDK and plugin share the TypeScript workbench for scan lifecycle and
+storage commands. Put shared Deep Scan behavior in the plugin engine.
+Change the MCP or SDK adapter when an entrypoint needs different behavior.
 
 ## How this repository works
 
@@ -50,8 +48,8 @@ After changing a contract, run `node plugins/codex-security/mcp-app/scripts/gene
 
 `pnpm --dir sdk/typescript run generate:models` also copies workbench argument
 encoding and executable path handling from the plugin source into the SDK. Edit the
-plugin helper, then regenerate its SDK copy. Historical finding normalization is
-maintained in the SDK.
+plugin helper, then regenerate its SDK copy. The plugin normalizes historical
+findings in `mcp-app/src/finding-normalization.ts`.
 `pnpm --dir sdk/typescript run types` checks freshness.
 
 The SDK build reads Deep Scan setting names from
@@ -86,10 +84,26 @@ Use synthetic examples that contributors can reproduce and share publicly.
 
 ## Writing documentation
 
-Start with what the reader wants to do or what they can expect to happen. Use
-concrete verbs and direct instructions; show a working example before covering
-edge cases when that helps. Keep commands, defaults, and necessary caveats exact.
+When you change how someone uses Codex Security, update the relevant guide and
+[examples](examples/README.md) in the same pull request.
+
+- Document commands, flags, and defaults in the [CLI reference](sdk/typescript/docs/cli.md).
+- Explain API options and results in the [TypeScript SDK guide](sdk/typescript/docs/sdk.md).
+- Describe how to use the plugin in [Security workflows in Codex](docs/agent-workflows.md).
+- Update the [project configuration guide](docs/project-configuration.md) for
+  settings and the [Action guide](github-action/README.md) for workflow inputs.
+
+Start with the reader’s task. Use concrete verbs and direct instructions.
+Show a working example and the result to expect before covering edge cases.
+Run the example from the stated directory and check the defaults and caveats.
 Cut hype, filler, and strings of adjectives that do not add useful information.
+
+The [root README](README.md) is for human editors. Keep it focused on what
+Codex Security does, how to get started, and where to learn more. As the human
+author or reviewer, check that the overview is accurate and the quick start
+still works. Write any necessary changes yourself and link to the detailed
+guide. A new optional flag belongs in the CLI reference. A change to the first
+scan command also needs a README update.
 
 ## Report a security issue
 

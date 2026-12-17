@@ -53,7 +53,7 @@ try {
     for (const path of [bin, join(runtime, 'tmp'), paths.codexHome, paths.stateDirectory]) {
       await mkdir(path, {recursive: true, mode: 0o700});
     }
-    const probe = join(bin, 'python3');
+    const probe = join(bin, 'probe.mjs');
     await writeFile(probe, probeSource, {mode: 0o700});
     await symlink(node, join(bin, 'node'));
     const output = join(runtime, 'reports');
