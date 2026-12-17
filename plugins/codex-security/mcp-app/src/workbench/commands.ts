@@ -15,11 +15,8 @@ import {
   workbenchDatabasePath,
 } from "./database";
 import { localDedupe } from "./local-dedupe";
-import {
-  listStoredFindings,
-  storeFindings,
-  type EmbeddedFinding,
-} from "./findings";
+import { listStoredFindings, storeFindings } from "./findings";
+import type { FindingStoreCommands } from "../finding-store";
 import {
   findPotentialDuplicates,
   listDedupeGroups,
@@ -266,35 +263,30 @@ export async function dispatchWorkbench(
     case "severity-classification":
       return runTimestamped(severityCheckpoint);
     case "store-findings": {
-      const { entries, repositoryId } = payload as {
-        entries: EmbeddedFinding[];
-        repositoryId?: string;
-      };
+      const { entries, repositoryId } =
+        payload as FindingStoreCommands["store-findings"]["input"];
       return run((db) =>
         storeFindings(db, entries, new Date().toISOString(), repositoryId),
       );
     }
     case "store-dedupe-groups": {
-      const { groups, cacheKeys } = payload as {
-        groups: string[][];
-        cacheKeys?: Record<string, string>;
-      };
+      const { groups, cacheKeys } =
+        payload as FindingStoreCommands["store-dedupe-groups"]["input"];
       return run((db) =>
         storeDedupeGroups(db, groups, new Date().toISOString(), cacheKeys),
       );
     }
     case "list-dedupe-groups":
     case "find-potential-duplicates": {
-      const selection = payload as {
-        findingId: string;
-        cacheKeys?: Record<string, string>;
-        scope?: { repositoryId?: string; allRepositories?: true };
-      };
+      const selection =
+        payload as FindingStoreCommands[typeof command]["input"];
       if (typeof selection?.findingId !== "string")
         throw new Error("findingId must be a string.");
-      const { findingId, scope, cacheKeys } = selection;
+      const { findingId } = selection;
       if (command === "list-dedupe-groups")
         return run((db) => listDedupeGroups(db, findingId), deferred);
+      const { scope, cacheKeys } =
+        payload as FindingStoreCommands[typeof command]["input"];
       if (
         !(
           typeof scope?.repositoryId === "string" &&
@@ -312,7 +304,7 @@ export async function dispatchWorkbench(
       );
     }
     case "list-stored-findings": {
-      const page = payload as { limit: number; offset: number };
+      const page = payload as FindingStoreCommands[typeof command]["input"];
       if (
         !Number.isSafeInteger(page?.limit) ||
         page.limit <= 0 ||

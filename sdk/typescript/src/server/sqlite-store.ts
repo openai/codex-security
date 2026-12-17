@@ -7,16 +7,15 @@ import {
   type WorkbenchCommandOptions,
 } from "../runtime.js";
 import { FindingsError } from "./errors.js";
-import type { FindingDedupeGroup } from "../finding-dedupe-groups.js";
-import type {
-  FindingNeighborhood,
-  FindingSearchScope,
-} from "../finding-retrieval.js";
 import type {
   EmbeddedFinding,
+  FindingDedupeGroup,
+  FindingNeighborhood,
+  FindingSearchScope,
+  FindingStoreCommands,
   FindingsPage,
-  FindingsStore,
-} from "./storage.js";
+} from "../finding-store.js";
+import type { FindingsStore } from "./storage.js";
 
 export class SqliteFindingsStore implements FindingsStore {
   private options?: Promise<WorkbenchCommandOptions>;
@@ -24,14 +23,14 @@ export class SqliteFindingsStore implements FindingsStore {
   constructor(private readonly environment: NodeJS.ProcessEnv = process.env) {}
 
   async initialize(): Promise<void> {
-    await this.run("database-info");
+    await this.run("database-info", undefined);
   }
 
   async insert(
     entries: readonly EmbeddedFinding[],
     repositoryId?: string,
   ): Promise<string[]> {
-    const result = await this.run<{ findingIds: string[] }>("store-findings", {
+    const result = await this.run("store-findings", {
       entries,
       repositoryId,
     });
@@ -52,22 +51,19 @@ export class SqliteFindingsStore implements FindingsStore {
   async storeDedupeGroups(
     groups: readonly string[][],
   ): Promise<FindingDedupeGroup[]> {
-    const result = await this.run<{ groups: FindingDedupeGroup[] }>(
-      "store-dedupe-groups",
-      { groups },
-    );
+    const result = await this.run("store-dedupe-groups", { groups });
     return result.groups;
   }
 
   async listDedupeGroups(findingId: string): Promise<FindingDedupeGroup[]> {
-    const result = await this.run<{ groups: FindingDedupeGroup[] }>(
-      "list-dedupe-groups",
-      { findingId },
-    );
+    const result = await this.run("list-dedupe-groups", { findingId });
     return result.groups;
   }
 
-  private async run<T>(command: string, payload?: unknown): Promise<T> {
+  private async run<K extends keyof FindingStoreCommands>(
+    command: K,
+    payload: FindingStoreCommands[K]["input"],
+  ): Promise<FindingStoreCommands[K]["output"]> {
     const input = JSON.stringify(
       payload,
       command === "store-findings"
@@ -98,9 +94,21 @@ export class SqliteFindingsStore implements FindingsStore {
       embedding_failed:
         "A stored embedding cannot be compared. Reimport the finding.",
     };
-    const error = result["error"] as keyof typeof messages | undefined;
-    if (error) throw new FindingsError(error, messages[error]);
-    return result as T;
+    const error = result["error"];
+    if (
+      error === "finding_conflict" ||
+      error === "finding_not_indexed" ||
+      error === "embedding_failed"
+    )
+      throw new FindingsError(error, messages[error]);
+    if (error !== undefined)
+      throw new FindingsError(
+        "internal_error",
+        typeof result["message"] === "string"
+          ? result["message"]
+          : "Unexpected findings database error.",
+      );
+    return result as FindingStoreCommands[K]["output"];
   }
 
   private async resolveOptions(): Promise<WorkbenchCommandOptions> {
