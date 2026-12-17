@@ -237,43 +237,44 @@ for (const cut of ["raw input", "committed head"] as const) {
   });
 }
 
-test("a later worker attempt survives the terminal parent's clock tie", async (t) => {
-  const { normal, recovered, recover } = await recoveryPair(t, "deep");
-  const workerRoot = path.join(recovered.root, "reviewer");
-  const archiveRoot = path.join(workerRoot, "attempts", "attempt-1");
-  await mkdir(archiveRoot, { recursive: true });
-  const archived = draftFixture(archiveRoot, "worker");
-  await archived.writeFindings([finding("Archived worker review")], {
-    complete: true,
+for (const archiveTime of [99, 100])
+  test(`a later worker attempt survives the terminal parent's clock tie (archive time ${archiveTime})`, async (t) => {
+    const { normal, recovered, recover } = await recoveryPair(t, "deep");
+    const workerRoot = path.join(recovered.root, "reviewer");
+    const archiveRoot = path.join(workerRoot, "attempts", "attempt-1");
+    await mkdir(archiveRoot, { recursive: true });
+    const archived = draftFixture(archiveRoot, "worker");
+    await archived.writeFindings([finding("Archived worker review")], {
+      complete: true,
+    });
+    const terminal = finding("Terminal review");
+    for (const f of [normal, recovered])
+      await f.writeFindings([terminal], { complete: true });
+    const worker = draftFixture(workerRoot, "worker");
+    const later = finding("Later worker review", {
+      locations: [{ path: "src/later.py", startLine: 2 }],
+    });
+    await worker.writeFindings([later]);
+    await dateDraftFiles(recovered.root, 100);
+    await dateDraftFiles(archiveRoot, archiveTime);
+    await normal.writeFindings(
+      [
+        terminal,
+        { ...later, provenance: { ...later.provenance, workerId: "reviewer" } },
+      ],
+      { complete: true },
+    );
+    const result = await recover({
+      workers: [
+        { ...savedWorker(workerRoot, "reviewer", "succeeded"), attempt: 2 },
+      ],
+    });
+    assert.equal(result.normal.length, 2);
+    const byId = (rows: RecoveredFinding[]) =>
+      new Map(rows.map((row) => [row.findingId, row]));
+    assert.deepEqual(byId(result.recovered), byId(result.normal));
+    assert.deepEqual(result.warnings, []);
   });
-  const terminal = finding("Terminal review");
-  for (const f of [normal, recovered])
-    await f.writeFindings([terminal], { complete: true });
-  const worker = draftFixture(workerRoot, "worker");
-  const later = finding("Later worker review", {
-    locations: [{ path: "src/later.py", startLine: 2 }],
-  });
-  await worker.writeFindings([later]);
-  await dateDraftFiles(recovered.root, 100);
-  await dateDraftFiles(archiveRoot, 99);
-  await normal.writeFindings(
-    [
-      terminal,
-      { ...later, provenance: { ...later.provenance, workerId: "reviewer" } },
-    ],
-    { complete: true },
-  );
-  const result = await recover({
-    workers: [
-      { ...savedWorker(workerRoot, "reviewer", "succeeded"), attempt: 2 },
-    ],
-  });
-  assert.equal(result.normal.length, 2);
-  const byId = (rows: RecoveredFinding[]) =>
-    new Map(rows.map((row) => [row.findingId, row]));
-  assert.deepEqual(byId(result.recovered), byId(result.normal));
-  assert.deepEqual(result.warnings, []);
-});
 
 test("tied legacy surface observations retain distinct rows and frozen IDs", async (t) => {
   const { normal, recovered, recover } = await recoveryPair(t, "deep");
@@ -340,7 +341,7 @@ test("a reducer and unconsumed worker survive absent and partial parents until a
     await dateDraftFiles(root, 101 + index);
     workers.push({
       ...savedWorker(root, id, "succeeded"),
-      completed_at: `2026-10-11T20:00:0${index}Z`,
+      completedAt: `2026-10-11T20:00:0${index}Z`,
     });
   }
   const root = path.join(
@@ -365,7 +366,7 @@ test("a reducer and unconsumed worker survive absent and partial parents until a
   workers.push({
     ...savedWorker(root, "reducer-1", "succeeded"),
     kind: "dedup",
-    completed_at: "2026-10-11T20:00:02Z",
+    completedAt: "2026-10-11T20:00:02Z",
   });
   const unconsumed = {
     ...rows[1],

@@ -33,18 +33,12 @@ import { execFile } from "node:child_process";
 import { hash } from "node:crypto";
 import { runInNewContext } from "node:vm";
 import * as fs from "node:fs/promises";
-import {
-  mkdtemp,
-  mkdir,
-  readFile,
-  readdir,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { promisify } from "node:util";
 import { gzipSync } from "node:zlib";
-import { Database } from "bun:sqlite";
+import { DatabaseSync as Database } from "node:sqlite";
+import { sqliteBusy } from "../src/sqlite.js";
 import { NoPublishableFindingsError } from "../src/index.js";
 import { expect, spyOn, test, mock } from "bun:test";
 import {
@@ -380,6 +374,22 @@ for (const [provider, report, expected] of [
   });
 }
 
+test("Dependabot checks projected repository paths before case folding", async () => {
+  const f = await hostedFixture(
+    "github",
+    [githubDependabotAlert(17, "example/kit")],
+    "https://github.com/example/kit",
+  );
+  const rows = await readGitHubFindings(f.file);
+  const repository = { url: "https://github.com/example/Kit" };
+  rows.findings[0]!.evidence.details = { kind: "sast", repository };
+  await expect(f.prepareNormalized(rows)).rejects.toThrow(
+    "does not match the selected Cloud repository",
+  );
+  repository.url = "https://github.com/Example/Kit";
+  expect((await f.prepareNormalized(rows)).preview.requests).toHaveLength(1);
+});
+
 test("Dependabot authenticates the alert ID and URL when projecting evidence", async () => {
   const f = await hostedFixture("github", [dependabot], otherRepository);
   const alert = (await readGitHubFindings(f.file)).findings[0]!;
@@ -391,18 +401,22 @@ test("Dependabot authenticates the alert ID and URL when projecting evidence", a
   alert.source_finding_id = id;
   alert.evidence.url = githubDependabotAlert(2).html_url;
   await expect(select()).rejects.toThrow(/alert URL/i);
-  alert.evidence.url = dependabot.html_url;
-
   delete alert.evidence.source_data;
+  alert.evidence.url = dependabot.url.replace("project", "%70roject");
   await expect(select()).rejects.toThrow(/does not match/i);
   f.state.repositoryUrl = exampleRepository;
   expect((await select()).preview.requests).toHaveLength(1);
+
+  alert.source_finding_id = "alert-1";
+  f.state.repositoryUrl = otherRepository;
+  alert.evidence.url = dependabot.url + "/?page=1";
+  await expect(select()).rejects.toThrow(/does not match/i);
+  alert.evidence.url = dependabot.url.replace("https:", "http:");
+  await expect(select()).rejects.toThrow("HTTPS");
   alert.evidence.url = dependabot.url;
   alert.evidence.source_data = {
     security_vulnerability: dependabot.security_vulnerability,
   };
-  alert.source_finding_id = "alert-1";
-  f.state.repositoryUrl = otherRepository;
   await expect(select()).rejects.toThrow(/does not match/i);
   expect(f.posts).toHaveLength(0);
   f.state.repositoryUrl = exampleRepository;
@@ -3596,8 +3610,7 @@ async function startWaiting<T>(start: () => Promise<T>) {
     try {
       return exec.apply(this, args);
     } catch (error) {
-      if ((error as { code?: string }).code === "SQLITE_BUSY")
-        blocked.resolve();
+      if (sqliteBusy(error)) blocked.resolve();
       throw error;
     }
   });
@@ -4120,12 +4133,7 @@ test.each(["write", "sync"])(
 
 test("malformed JSON and JSONL keep Node parser diagnostics terminal-safe", async () => {
   const f = await fixture();
-  const bundle = await mkdtemp(join(import.meta.dir, "..", ".import-parser-"));
-  cleanups.push(() => rm(bundle, { recursive: true, force: true }));
-  const invocation = await buildNodeModule(
-    join(import.meta.dir, "../src/cli.ts"),
-    bundle,
-  );
+  const invocation = await buildNodeModule("src/cli.ts");
   for (const prefix of ["", "{}\n"]) {
     await writeFile(f.file, prefix + "\u001b[2Jmalformed");
     const child = Bun.spawn(

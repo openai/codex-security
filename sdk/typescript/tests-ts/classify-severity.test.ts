@@ -10,13 +10,13 @@ import {
   validateSeverityClassification,
   type SeverityClassificationFinding,
 } from "../src/classify-severity.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "severity-policy-",
   false,
 );
-afterEach(cleanup);
 
 async function document(contents: string): Promise<string> {
   const directory = await temporaryDirectory();

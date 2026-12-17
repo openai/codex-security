@@ -7,9 +7,15 @@ the Codex runtime and security plugin.
 
 ## Install
 
-The package runs on Node.js 22.x (22.13.0 or later), 24.x, or 26.x on macOS,
-Linux, or Windows.
-Scans also require Python 3.10 or later. On Python 3.10, install `tomli`.
+On macOS, Linux, and Windows, use Node.js 22.x (22.22.2 or later),
+24.x (24.15.0 or later), or 26.x.
+
+The bundled plugin uses Node.js and SQLite for scans, imports, and saved
+results. On Linux, the workbench uses Git and `/usr/bin/stat` to verify repository
+identity. Scan output protection also uses `/usr/bin/flock` and
+`/proc/self/fd`. On Windows, scan registration and resume use Windows
+PowerShell to verify native directory IDs across Node.js upgrades. External
+plugins keep their own requirements.
 
 ### Install the CLI
 
@@ -39,7 +45,8 @@ Some requests require [Trusted Access for Cyber](https://chatgpt.com/cyber).
 
 ## CLI
 
-Run a scan from the repository you want to review.
+Run a scan from the repository you want to review. Add `--include-dependencies`
+to [check installed and locked dependencies](docs/dependency-scans.md).
 
 ```sh
 cs scan .
@@ -49,6 +56,15 @@ To scan only committed changes from `origin/main` to `HEAD`, run
 `cs scan . --diff origin/main`. A completed scan exits with code `0` by default,
 even when it finds vulnerabilities. Add `--fail-on-severity high` to exit with
 code `1` for high or critical findings.
+
+In a Git checkout, use `cs validate` to investigate a finding, an exact CVE
+or a package. Use `--format md` for a Markdown report.
+
+```sh
+cs validate findings.json --format md
+cs validate CVE-2019-10744
+cs validate --package npm:lodash
+```
 
 ## Run a scan from TypeScript
 
@@ -82,6 +98,8 @@ credentials they need because subprocesses can inherit your environment.
 ## Documentation and security
 
 - [CLI reference](https://github.com/openai/codex-security/blob/main/sdk/typescript/docs/cli.md) for scan options, authentication, and exports.
-- [Dependency exploitability](https://github.com/openai/codex-security/blob/main/sdk/typescript/docs/dependency-exploitability.md) for checking a CVE or package against your code and captured stacks.
+- [Scan for vulnerable dependencies](https://github.com/openai/codex-security/blob/main/sdk/typescript/docs/dependency-scans.md) using OSV advisories.
+- [Scan with leads](https://github.com/openai/codex-security/blob/main/sdk/typescript/docs/lead-scans.md) (advanced).
+- [Validate findings, CVEs and packages](https://github.com/openai/codex-security/blob/main/sdk/typescript/docs/validation.md) against your code and captured stacks.
 - [SDK guide](https://github.com/openai/codex-security/blob/main/sdk/typescript/docs/sdk.md) for configuration, progress events, and the full set of examples.
 - [Security policy](https://github.com/openai/codex-security/blob/main/SECURITY.md) for reporting vulnerabilities in this package privately.

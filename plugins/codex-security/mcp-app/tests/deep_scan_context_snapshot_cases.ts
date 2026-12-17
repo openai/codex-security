@@ -3,16 +3,18 @@ import { createHash } from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { parse as parseToml } from "smol-toml";
-import { createWorkbenchRunner } from "./deep_scan_coverage_fixture.ts";
+import {
+  createWorkbenchRunner,
+  pluginRoot,
+} from "./workbench-command-fixture.ts";
 import {
   assertWorkerPermissionProfile,
   fakeCodexFixture,
 } from "./deep_scan_executor_fixture.ts";
-import { importModule } from "./import-module.ts";
+import { engineDefine, importDeepScanHost } from "./import-deep-scan-host.ts";
 import { trustedParentSandbox as parentSandbox } from "./support/fake-codex-fixture.ts";
 import { restoreEnv } from "./support/fake-codex-source.ts";
 import { readJson, writeJson } from "./support/json.ts";
-import { fixturePython } from "./support/python.ts";
 
 // Let the runner retry after a missing result. Capture both actual SDK turns
 // beside their result in the directory chosen by the engine.
@@ -39,19 +41,11 @@ if (args.includes('app-server')) {
 `;
 
 export async function testDeepScanContextSnapshots() {
-  const pluginRoot = path.resolve(import.meta.dirname, "../..");
   const {
     WorkbenchDeepScanStore,
     DeepScanCoordinatorRegistry,
     startDeepScanEngine,
-  } = await importModule({
-    stdin: {
-      contents: `export { WorkbenchDeepScanStore } from "./store.ts";
-        export { DeepScanCoordinatorRegistry } from "./registry.ts";
-        export { startDeepScanEngine } from "./engine.ts";`,
-      resolveDir: path.resolve(import.meta.dirname, "../src/deep-scan"),
-    },
-  });
+  } = await importDeepScanHost(engineDefine);
   const previousPath = process.env.CODEX_CLI_PATH;
   const previousConfig = process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH;
   const { root } = await fakeCodexFixture(null);
@@ -64,7 +58,7 @@ export async function testDeepScanContextSnapshots() {
   const targetPath = path.join(root, "target");
   for (const directory of [repo, targetPath]) {
     await mkdir(directory);
-    await writeFile(path.join(directory, "fixture.py"), "value = 1\n");
+    await writeFile(path.join(directory, "fixture.py"), "const value = 1;\n");
   }
   await writeFile(executable, child, { mode: 0o755 });
   await writeFile(
@@ -141,8 +135,7 @@ export async function testDeepScanContextSnapshots() {
     await rm(projectConfigPath);
     const registry = new DeepScanCoordinatorRegistry();
     const start = registry.start.bind(registry);
-    registry.start = (options: object) =>
-      start({ ...options, retryDelaysMs: [0] });
+    registry.start = (options) => start({ ...options, retryDelaysMs: [0] });
     const checks = await Promise.allSettled(
       scans.map(async (initial, index) => {
         const { scanId, createdAt, workerUsageDirectory } = initial;
@@ -157,18 +150,16 @@ export async function testDeepScanContextSnapshots() {
           registry,
           runWorkbench,
           pluginRoot,
-          pythonCommand: fixturePython,
           parentSandbox,
           threadId: owner,
         });
+        assert.ok("settled" in coordinator);
         const result = await coordinator.settled();
         assert.equal(result.status, "succeeded", result.error);
         const persisted = await store.get(scanId, owner);
-        const output = path.dirname(
-          persisted.persistedWorkers.find(
-            (w: { kind: string }) => w.kind === "discovery",
-          ).artifactDir,
-        );
+        const discovery = persisted.workers.find((w) => w.kind === "discovery");
+        assert.ok(discovery);
+        const output = path.dirname(discovery.artifactDir);
         const fresh = await readJson(output, "fresh.json");
         const resumed = await readJson(output, "resumed.json");
         const context = JSON.parse(
