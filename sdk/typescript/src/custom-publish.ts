@@ -1,7 +1,11 @@
 import type { PublicationDelivery } from "./publication.js";
 import { loadContractWithScanDirectory } from "./contract.js";
 import { CodexSecurityError } from "./errors.js";
-import { FindingsClient, type FindingsRequest } from "./findings-client.js";
+import {
+  FindingsClient,
+  matchesPublishedFindings,
+  type FindingsRequest,
+} from "./findings-client.js";
 import type { Finding } from "./models.js";
 import { bundledPluginRoot, type runWorkbench } from "./runtime.js";
 import {
@@ -153,6 +157,15 @@ async function publishScanToCustomAttempt(
   await workflow.complete("scan", null);
   const result = await workflow.run("publish", publish);
   if (telemetry.attempted) return result;
-  telemetry.counts.reused = result.findingCount;
+  if (
+    result?.scanId !== scan.id ||
+    result.repositoryId !== repositoryId ||
+    result.findingCount !== findingCount ||
+    !matchesPublishedFindings(findings, result.findingIds)
+  )
+    throw new CodexSecurityError(
+      "The saved publication receipt does not match the sealed scan.",
+    );
+  telemetry.counts.reused = findingCount;
   return { ...result, telemetry: telemetry.snapshot("completed") };
 }

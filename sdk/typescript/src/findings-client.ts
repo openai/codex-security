@@ -16,7 +16,18 @@ import type {
   FindingSearchScope,
 } from "./finding-retrieval.js";
 
-const publishedIds = z.array(z.string());
+// The service may reorder acknowledgements, but must return every occurrence.
+export function matchesPublishedFindings(
+  findings: readonly Finding[],
+  ids: unknown,
+): ids is string[] {
+  if (!Array.isArray(ids) || ids.length !== findings.length) return false;
+  const pending = Map.groupBy(findings, ({ findingId }) => findingId);
+  for (const id of ids)
+    if (typeof id !== "string" || !pending.get(id)?.pop()) return false;
+  return true;
+}
+
 const serviceFinding = z.custom<Finding>(isServiceFinding);
 const neighborhoodSchema = z.object({
   finding: serviceFinding,
@@ -160,18 +171,11 @@ export class FindingsClient {
     repositoryId: string,
   ): Promise<string[]> {
     this.signal?.throwIfAborted();
-    const response = await this.post("v1/bulk/findings", {
+    const receipt = await this.post("v1/bulk/findings", {
       findings,
       repositoryId,
     });
-    const receipt = publishedIds.safeParse(response).data;
-    // IDs may repeat across occurrences and the acknowledgement may be reordered.
-    const pending = Map.groupBy(findings, ({ findingId }) => findingId);
-    if (
-      !receipt ||
-      receipt.length !== findings.length ||
-      receipt.some((id) => !pending.get(id)?.pop())
-    )
+    if (!matchesPublishedFindings(findings, receipt))
       throw new CodexSecurityError(
         "The findings API did not acknowledge all published finding IDs. Check the service before retrying.",
       );

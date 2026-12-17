@@ -268,6 +268,18 @@ test("a preview preserves a failed publication and a successful retry is reused"
     },
   });
   expect(reused.telemetry!.attemptId).not.toBe(receipt.telemetry!.attemptId);
+  using db = openWorkflowStore(environment);
+  for (const change of [
+    { findingIds: ids.map(() => "another-finding") },
+    { repositoryId: "another-repository" },
+  ]) {
+    db.query(
+      "UPDATE finding_workflows SET results_json = json_set(results_json, '$.publish', json(?)) WHERE id = ?",
+    ).run(JSON.stringify({ ...receipt, ...change }), options.workflowId);
+    await expect(
+      publishScanToCustomInternal(scanDir, options, dependencies),
+    ).rejects.toThrow("does not match the sealed scan");
+  }
   expect(posts).toBe(2);
 });
 
