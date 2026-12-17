@@ -145,8 +145,12 @@ class ScanFixture:
     def receipts(self):
         return self.state_dir / "codex-home" / "worker-usage" / self.scan_id
 
-    def receipt(self, thread, tokens, *, attempt=1, delay=0, directory=None, scan_id=None):
+    def receipt(
+        self, thread, tokens, *, attempt=1, delay=0, directory=None, scan_id=None, kind="discovery"
+    ):
         attempt_id = str(uuid.UUID(int=attempt))
+        if kind != "discovery":
+            attempt_id = f"session-{attempt_id}"
         path = (directory or self.receipts) / f"{attempt_id}.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
@@ -156,7 +160,7 @@ class ScanFixture:
                     "source": "codex_sdk",
                     "usageScope": "thread_cumulative",
                     "scanId": scan_id or self.scan_id,
-                    "kind": "discovery",
+                    "kind": kind,
                     "attemptId": attempt_id,
                     "threadId": thread,
                     "startedAt": self.started_at.isoformat(),
@@ -1497,6 +1501,73 @@ def test_budget_counts_compressed_comparison_or_reports_partial_usage(
     usage = deep.read_usage()
     assert usage["coverage"] == ("partial" if truncated else "complete")
     assert usage["totalTokens"] == (110 if truncated else 125)
+
+
+@pytest.mark.cross_platform
+@pytest.mark.parametrize("mode", ["standard", "deep"])
+def test_budget_reconciles_cumulative_session_receipts_with_indexed_turns(tmp_path, mode):
+    scan = _start_scan(tmp_path, mode=mode, registered=mode == "standard")
+    if mode == "standard":
+        scan.command("set-scan-thread", "--thread-id", "scan-parent")
+    at = scan.started_at
+    scan.write_parent_rollout([_token_event(at, 10)])
+    scan.write_rollout("review", [_token_event(at, 20)])
+    scan.write_rollout("child", [_token_event(at, 5)], parent="review")
+    scan.receipt("scan-parent", _tokens(100), kind="scan")
+    scan.receipt("review", _tokens(20), kind="review", attempt=2)
+    scan.receipt("review", _tokens(50), kind="review", attempt=3)
+    scan.receipt("validation", None, kind="validation", attempt=4)
+
+    partial = scan.read_usage()
+    assert partial["totalTokens"] == 155
+    assert partial["coverage"] == "partial"
+    assert partial["missingThreadCount"] == 1
+    scan.write_rollout("validation", [_token_event(at, 30)])
+    scan.receipt("validation", _tokens(25), kind="validation", attempt=4)
+    live = scan.read_usage()
+    scan.complete()
+    saved = scan.saved()
+    for usage in (live, saved["usage"]):
+        assert usage["coverage"] == "complete"
+        assert usage["totalTokens"] == 185
+        assert usage["byRole"]["parent"]["totalTokens"] == 180
+        assert usage["coverageScope"] == [
+            "thread:child",
+            "thread:review",
+            "thread:scan-parent",
+            "thread:validation",
+        ]
+    assert (
+        set(saved["threadIds"])
+        == set(saved["executionThreadIds"])
+        == {
+            "scan-parent",
+            "review",
+            "validation",
+        }
+    )
+
+
+@pytest.mark.parametrize("new_thread", [False, True])
+def test_receipts_without_an_index_only_reopen_coverage_for_new_usage(scan, new_thread):
+    scan.receipt("scan-parent", _tokens(10), kind="scan")
+    runtime = {
+        "coverage": "complete",
+        "coverageScope": ["thread:scan-parent"],
+        "source": "codex_runtime",
+        "threadCount": 1,
+        "observedAt": scan.started_at.isoformat(),
+        **_counts(20, 0, 0),
+    }
+    saved = scan.fail("--cost-json", json.dumps({"usage": runtime}))["scan"]["usage"]
+    assert saved["coverage"] == "complete"
+    if new_thread:
+        scan.receipt("validation", None, kind="validation", attempt=2)
+    else:
+        scan.receipt("scan-parent", _tokens(30), kind="scan")
+    updated = scan.fail()["scan"]["usage"]
+    assert updated["coverage"] == "partial"
+    assert updated["totalTokens"] == (20 if new_thread else 30)
 
 
 @pytest.mark.parametrize("missing_child", [False, True])
