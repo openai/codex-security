@@ -86,6 +86,13 @@
 - normalize ArmorCode location paths and CVE entries ([#2728](https://github.com/openai/codex-security/pull/2728))
 - warn about missing source files and out-of-range citations ([#3926](https://github.com/openai/codex-security/pull/3926))
 - export a self-contained HTML findings report ([#2647](https://github.com/openai/codex-security/pull/2647))
+- select Node by SQLite capability ([#3889](https://github.com/openai/codex-security/pull/3889))
+- resolve linked storage paths before creating state (#3925) ([650f97f](https://github.com/openai/codex-security/commit/650f97ff0e565e55f4ec25bb01b2178d8d29a18b))
+- keep legacy scan setup editable after upgrade ([#3919](https://github.com/openai/codex-security/pull/3919))
+- preserve Deep findings and Standard triage across recovery ([#3880](https://github.com/openai/codex-security/pull/3880))
+- recover Deep Scan retries and preserve scoped inventory and draft validation (#3881) ([648bb86](https://github.com/openai/codex-security/commit/648bb86a18efc5ac74aecea3606d13d41f616498))
+- retain Deep findings across interrupted writes, cancellations and deadlines (#3883) ([b2c1caa](https://github.com/openai/codex-security/commit/b2c1caa373579316a418a9478d5900da2b40169b))
+- keep Deep findings when a worker revision cannot replace them (#3927) ([c4078ff](https://github.com/openai/codex-security/commit/c4078ffc9903deaae297a84956dcdac9b85424e4))
 
 </details>
 
@@ -98,5 +105,6 @@
 <!-- Replace each candidate with the affected users and the action they need to take. -->
 
 - raise Node.js minimums for @inquirer/checkbox 6 ([#3851](https://github.com/openai/codex-security/pull/3851))
+- require native SQLite backup for snapshots (#3882) ([c67769e](https://github.com/openai/codex-security/commit/c67769e2f8077000e1ffb3e8d8a3dfd7228729c8))
 
 <!-- release-section: upgrades:end -->
