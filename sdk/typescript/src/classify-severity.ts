@@ -80,7 +80,6 @@ const textSchema = z
   .min(1)
   .refine((value) => value.trim().length > 0);
 const digestSchema = z.string().regex(/^[a-f0-9]{64}$/u);
-/** @internal */
 export const severityClassificationSchema = z.strictObject({
   schemaVersion: z.literal(1),
   assessedAt: z.string().datetime(),
