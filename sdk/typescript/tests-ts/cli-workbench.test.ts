@@ -592,7 +592,7 @@ describe("CLI workbench", () => {
       const files = ["~/source.ts", "~name", "nested/~", "with space"];
       for (const file of files)
         await writeFile(join(repository, file), "synthetic source\n");
-      const paths = ["~", ...files, "."];
+      const paths: [string, ...string[]] = ["~", ...files, "."];
       const target = await normalizeTarget(
         repository,
         paths.map((path) => `./${path}`),
@@ -705,6 +705,26 @@ describe("CLI workbench", () => {
       ...deepScan,
     });
   });
+  const inconsistentTargets: JsonObject[] = [
+    { kind: "paths", paths: [] },
+    { kind: "repository", paths: ["src"] },
+    { kind: "refs", paths: ["src"], base: "HEAD~" },
+    { kind: "working_tree", paths: ["src"] },
+  ];
+  test.each(inconsistentTargets)(
+    "rejects inconsistent saved scopes before rerunning %j",
+    async (target) => {
+      const saved = savedRecipe({}, target);
+      const onRun = mock();
+      const error = await historyError(["scans", "rerun", saved.scanId], {
+        onRun,
+        onWorkbench: () => saved,
+      });
+      expect(error).toContain("invalid target");
+      expect(onRun).not.toHaveBeenCalled();
+    },
+  );
+
   test("reruns legacy targets with original names, refs before SHAs, and no approvals", async () => {
     const cases: Array<[JsonObject, ScanOptions["target"]]> = [
       [{ kind: "paths", paths: ["~\\source.ts"] }, ["./~\\source.ts"]],

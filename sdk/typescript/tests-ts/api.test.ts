@@ -7060,7 +7060,8 @@ await import(pathToFileURL(process.argv[1]));
               targetRevision: "deadbeef",
               recipe: {
                 repository,
-                target: { kind: "repository", paths: [] },
+                // The workbench can serialize a target's members in a different order.
+                target: { paths: [], kind: "repository" },
                 ...leads,
               },
               contract: { target: { allowedKinds: ["git_revision"] } },

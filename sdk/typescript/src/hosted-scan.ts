@@ -428,8 +428,6 @@ export async function runHostedScanInternal(
     if (baseRevision)
       await validateCommittedDiffCheckout(context.repository, {
         kind: "refs",
-        paths: [],
-        base: baseRevision,
         head: revision,
       });
     if (

@@ -55,6 +55,39 @@ async function fixture(workbench: typeof runWorkbench = runWorkbench) {
   return { root, repository, client, environment };
 }
 
+test("mock workflows register the prompt already read for the workflow binding", async () => {
+  let originalFile = "";
+  let userContext: unknown;
+  const { repository, root, client } = await fixture(
+    async (options, args, input) => {
+      if (
+        args[0] === "finding-workflow" &&
+        input &&
+        JSON.parse(input).action === "bind"
+      )
+        await rm(originalFile);
+      if (args[0] === "register-cli-scan" && input)
+        userContext = JSON.parse(input).userContext;
+      return runWorkbench(options, args, input);
+    },
+  );
+  try {
+    originalFile = join(root, "prompt.md");
+    await writeFile(originalFile, "Original instructions");
+    await client.run(repository, {
+      mock: true,
+      workflowId: "mock-prompt",
+      scanPromptFile: originalFile,
+    });
+    expect(userContext).toBe("Original instructions");
+    await expect(readFile(originalFile)).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  } finally {
+    await client.close();
+  }
+});
+
 test("mock scans seal real artifacts and index shared and unique findings without Codex", async () => {
   const { repository, client, environment } = await fixture();
   const callbacks: string[] = [];

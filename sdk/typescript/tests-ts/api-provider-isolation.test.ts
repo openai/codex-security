@@ -49,6 +49,34 @@ async function readProviderProfile(home: string, name: string) {
   return parseToml(await readFile(join(home, `${name}.config.toml`), "utf8"));
 }
 
+test("worker snapshots keep string environment values separate and reject other TOML types", async () => {
+  const root = await temporaryDirectory();
+  const config = join(root, "config.toml");
+  const snapshot = join(root, "deep.toml");
+  const environment = {
+    CODEX_SECURITY_CONFIG_PATH: config,
+    CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: snapshot,
+  };
+  await writeFile(config, 'model = "custom"');
+  const strings = { EMPTY: "", FEATURE: "false", PORT: "123" };
+  await writeFile(
+    snapshot,
+    stringifyToml({ worker_runtime: { environment: strings } }),
+  );
+  const settings = await workerRuntimeSettings(environment);
+  expect(settings.environment).toEqual(strings);
+  expect(settings.config).not.toHaveProperty("environment");
+  for (const invalid of [false, ["str"], { FEATURE: false }, { PORT: 123 }]) {
+    await writeFile(
+      snapshot,
+      stringifyToml({ worker_runtime: { environment: invalid } }),
+    );
+    await expect(workerRuntimeSettings(environment)).rejects.toThrow(
+      "worker_runtime.environment",
+    );
+  }
+});
+
 test("native worker override tables retain inherited features and MCP servers", async () => {
   const root = await temporaryDirectory();
   const home = join(root, "home");

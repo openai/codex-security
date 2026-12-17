@@ -146,10 +146,16 @@ export async function resolveDeepScanConfig(
   };
 }
 
+export interface WorkerRuntime {
+  config: JsonObject;
+  environment?: Record<string, string>;
+  nativeProfile?: string;
+}
+
 export async function writeDeepScanConfig(
   destination: string,
   resolved: ResolvedDeepScanConfig,
-  workerRuntime?: JsonObject,
+  workerRuntime?: WorkerRuntime,
 ): Promise<void> {
   const [source, target] = await Promise.all([
     canonicalConfigPath(resolved.source),
@@ -166,7 +172,17 @@ export async function writeDeepScanConfig(
   // A complete snapshot replaces the Deep table. Partial ambient writes preserve other keys.
   await writeCodexConfig(destination, {
     ...document,
-    ...(workerRuntime === undefined ? {} : { worker_runtime: workerRuntime }),
+    ...(workerRuntime && {
+      worker_runtime: {
+        ...workerRuntime.config,
+        ...(workerRuntime.environment && {
+          environment: workerRuntime.environment,
+        }),
+        ...(workerRuntime.nativeProfile && {
+          native_profile: workerRuntime.nativeProfile,
+        }),
+      },
+    }),
     deep_scan: {
       ...(fields.length < DEEP_SCAN_SETTINGS.length
         ? (document["deep_scan"] as TomlTable | undefined)
