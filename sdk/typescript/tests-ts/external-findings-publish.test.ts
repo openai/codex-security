@@ -374,6 +374,22 @@ for (const [provider, report, expected] of [
   });
 }
 
+test("Dependabot checks projected repository paths before case folding", async () => {
+  const f = await hostedFixture(
+    "github",
+    [githubDependabotAlert(17, "example/kit")],
+    "https://github.com/example/kit",
+  );
+  const rows = await readGitHubFindings(f.file);
+  const repository = { url: "https://github.com/example/Kit" };
+  rows.findings[0]!.evidence.details = { kind: "sast", repository };
+  await expect(f.prepareNormalized(rows)).rejects.toThrow(
+    "does not match the selected Cloud repository",
+  );
+  repository.url = "https://github.com/Example/Kit";
+  expect((await f.prepareNormalized(rows)).preview.requests).toHaveLength(1);
+});
+
 test("Dependabot authenticates the alert ID and URL when projecting evidence", async () => {
   const f = await hostedFixture("github", [dependabot], otherRepository);
   const alert = (await readGitHubFindings(f.file)).findings[0]!;
@@ -385,18 +401,22 @@ test("Dependabot authenticates the alert ID and URL when projecting evidence", a
   alert.source_finding_id = id;
   alert.evidence.url = githubDependabotAlert(2).html_url;
   await expect(select()).rejects.toThrow(/alert URL/i);
-  alert.evidence.url = dependabot.html_url;
-
   delete alert.evidence.source_data;
+  alert.evidence.url = dependabot.url.replace("project", "%70roject");
   await expect(select()).rejects.toThrow(/does not match/i);
   f.state.repositoryUrl = exampleRepository;
   expect((await select()).preview.requests).toHaveLength(1);
+
+  alert.source_finding_id = "alert-1";
+  f.state.repositoryUrl = otherRepository;
+  alert.evidence.url = dependabot.url + "/?page=1";
+  await expect(select()).rejects.toThrow(/does not match/i);
+  alert.evidence.url = dependabot.url.replace("https:", "http:");
+  await expect(select()).rejects.toThrow("HTTPS");
   alert.evidence.url = dependabot.url;
   alert.evidence.source_data = {
     security_vulnerability: dependabot.security_vulnerability,
   };
-  alert.source_finding_id = "alert-1";
-  f.state.repositoryUrl = otherRepository;
   await expect(select()).rejects.toThrow(/does not match/i);
   expect(f.posts).toHaveLength(0);
   f.state.repositoryUrl = exampleRepository;
