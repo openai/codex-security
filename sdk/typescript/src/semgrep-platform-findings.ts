@@ -1,6 +1,7 @@
 import {
   DEFAULT_CLOUD_STRING_BYTES,
   canonicalNumber,
+  validateExternalEvidence,
   type ExternalImportTarget,
 } from "./external-import-contract.js";
 import type {
@@ -18,8 +19,8 @@ import {
 import { isGitHubCloudHost, qualifiedBranch } from "./git-remote.js";
 import { position, weaknessIds } from "./native-json-findings.js";
 import {
-  normalizeScannerFindings,
   array,
+  normalizeRecords,
   record,
   relativePath,
   repositoryFilePath,
@@ -1298,7 +1299,7 @@ function normalizePlatformRows(
   target: ExternalImportTarget,
   projectNames?: Pick<ReadonlySet<string>, "has">,
 ) {
-  return normalizeScannerFindings(
+  return normalizeRecords(
     rows,
     ({ finding, selectable }) => {
       const rule = responseRecord(finding["rule"] ?? {}, "Semgrep rule");
@@ -1371,29 +1372,35 @@ function normalizePlatformRows(
           });
         }
         const advisory = text(finding["vulnerability_identifier"]);
-        return {
-          ...common,
-          title: requiredText(
-            name ?? advisory ?? packages[0]?.name ?? messageTitle,
-            "Semgrep finding title",
-          ),
-          advisory_ids: advisory ? [advisory] : [],
-          packages,
-        };
+        return validateExternalEvidence(
+          {
+            ...common,
+            title: requiredText(
+              name ?? advisory ?? packages[0]?.name ?? messageTitle,
+              "Semgrep finding title",
+            ),
+            advisory_ids: advisory ? [advisory] : [],
+            packages,
+          } satisfies ExternalFinding["evidence"],
+          target,
+        );
       }
-      return {
-        ...common,
-        title: requiredText(name ?? messageTitle, "Semgrep finding title"),
-        details: {
-          kind: "sast",
-          repository: { url: scope.project.url },
-          scanner_origin: "Semgrep",
-          rule: name ? { id: name } : null,
-          source_status: text(finding["status"]),
-          weakness_ids: weaknessIds(rule["cwe_names"]),
-          code: { end_line: endLine },
-        },
-      };
+      return validateExternalEvidence(
+        {
+          ...common,
+          title: requiredText(name ?? messageTitle, "Semgrep finding title"),
+          details: {
+            kind: "sast",
+            repository: { url: scope.project.url },
+            scanner_origin: "Semgrep",
+            rule: name ? { id: name } : null,
+            source_status: text(finding["status"]),
+            weakness_ids: weaknessIds(rule["cwe_names"]),
+            code: { end_line: endLine },
+          },
+        } satisfies ExternalFinding["evidence"],
+        target,
+      );
     },
     ({ finding }) => sourceId(scope, finding),
     target,
