@@ -1,7 +1,8 @@
 export { usesDeepPresentation } from "./contract-values";
 import { explicitCandidateId } from "./contract-values";
 import {
-  codeCatalogs,
+  snippets,
+  type Evidence,
   evidenceRefs,
   mergeCauses,
   nonblank,
@@ -24,7 +25,6 @@ import {
 } from "./report-format";
 
 type Fields = Record<string, unknown>;
-type Evidence = Fields & { code: string };
 
 export function writeupReportPath(finding: Finding) {
   if (finding.writeup == null) return;
@@ -140,16 +140,9 @@ export function deepFindingRows(findings: Finding[]) {
   return Array.from(Map.groupBy(rows, candidateKey).values(), groupRow);
 }
 
-function* evidence(section: Fields) {
-  for (const rows of codeCatalogs(section)) {
-    for (const row of rows)
-      if (isRecord(row) && nonblank(row.code)) yield row as Evidence;
-  }
-}
-
 function evidenceCatalog(f: Finding) {
   const catalog = new Map<string, Evidence>();
-  for (const item of evidence(f))
+  for (const item of snippets(f))
     if (typeof item.id === "string" && !catalog.has(item.id))
       catalog.set(item.id, item);
   return (...sections: Fields[]) => {
@@ -161,7 +154,7 @@ function evidenceCatalog(f: Finding) {
     }
     for (const section of sections) {
       for (const ref of evidenceRefs(section)) add(catalog.get(ref));
-      for (const item of evidence(section)) add(item);
+      for (const item of snippets(section)) add(item);
     }
     return [...rows.values()];
   };

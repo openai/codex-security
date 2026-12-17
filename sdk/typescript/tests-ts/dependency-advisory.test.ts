@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import {
   affectedByFrozenVersion,
   affectedByOsvEntry,
+  groupOsvAliases,
   sinkCatalogSchema,
   frozenDependencyAdvisorySchema,
   lookupDependencyAdvisory,
@@ -46,6 +47,18 @@ const record = {
     },
   ],
 };
+
+test("late OSV bridges preserve group order and the latest record per ID", () => {
+  const first = { id: "Z", aliases: ["Y"] };
+  const other = { id: "M" };
+  const second = { id: "A", aliases: ["B"] };
+  const bridge = { id: "C", aliases: ["B", "Y", "B"] };
+  const revised = { id: "Z", summary: "Revision" };
+  expect(groupOsvAliases([first, other, second, bridge, revised])).toEqual([
+    { ids: ["A", "B", "C", "Y", "Z"], advisories: [second, bridge, revised] },
+    { ids: ["M"], advisories: [other] },
+  ]);
+});
 
 test("CVE aliases freeze the original advisory text and disjoint version events", async () => {
   const fetcher = async (url: string) =>
