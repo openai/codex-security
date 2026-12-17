@@ -2008,7 +2008,9 @@ export class ScanCostTracker {
     if (this.#threadId === null && !this.#receipts.size) return;
     const observeUsage = this.#options.onUsageObservation !== undefined;
     const collectionErrors: unknown[] = [];
+    // Give every read its own settings so inherited values cannot bound a full read.
     const observers = {
+      limit: undefined,
       repository:
         this.#options.onActivity === undefined
           ? undefined
@@ -2037,7 +2039,10 @@ export class ScanCostTracker {
             this.#sessions.set(path, session);
           }
           try {
-            await readSessionUsage(path, session, observers, "archive-header");
+            await readSessionUsage(path, session, {
+              ...observers,
+              limit: "archive-header",
+            });
           } catch (error) {
             if (session.threadId !== null) unreadable.set(session, error);
             else if (isRecord(error) && typeof error["syscall"] === "string") {
@@ -2158,16 +2163,18 @@ export class ScanCostTracker {
         try {
           // Replay raw events only through the tracked snapshot. Keep its progress,
           // usage and decoder so a failed read cannot replace authoritative state.
-          await readSessionUsage(
-            path,
-            replay,
-            { repository: undefined, progressThread: undefined },
-            session.offset,
-          );
+          await readSessionUsage(path, replay, {
+            repository: undefined,
+            progressThread: undefined,
+            limit: session.offset,
+          });
           if (replay.offset === session.offset) {
             session.events = replay.events;
             if (this.#timer === null)
-              await readSessionUsage(path, session, observers, "file-size");
+              await readSessionUsage(path, session, {
+                ...observers,
+                limit: "file-size",
+              });
           }
         } catch (error) {
           collectionErrors.push(error);
@@ -2744,7 +2751,7 @@ async function readWorkerReceipts(
     usages,
     unknownAttempts: 0,
     attemptIds: attempts,
-    errors: [] as unknown[],
+    errors: new Array<unknown>(),
   };
   if (store === undefined) return result;
   const { directory, scanId } = store;
@@ -2831,16 +2838,18 @@ export async function* sessionFiles(directory: string): AsyncGenerator<string> {
 async function readSessionUsage(
   path: string,
   session: SessionUsage,
-  observers: SessionObservers,
-  limit?: "archive-header" | "file-size" | number,
+  options: SessionObservers & {
+    limit?: "archive-header" | "file-size" | number;
+  },
 ): Promise<void> {
   if (session.unreadable) return;
+  const { limit } = options;
   if (path.endsWith(".zst")) {
     if (session.compressedRead) return;
     if (limit === "archive-header" && session.threadId !== null) return;
     try {
       for await (const line of sessionLines(path)) {
-        readSessionEvent(line, session, observers);
+        readSessionEvent(line, session, options);
         if (limit === "archive-header" && session.threadId !== null) return;
       }
     } catch (error) {
@@ -2879,7 +2888,7 @@ async function readSessionUsage(
           .split("\n");
         session.pendingLine.push(lines[0]!);
         for (const line of lines.slice(1)) {
-          readSessionEvent(session.pendingLine.join(""), session, observers);
+          readSessionEvent(session.pendingLine.join(""), session, options);
           session.pendingLine = [line];
         }
       } catch (error) {
