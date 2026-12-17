@@ -16,6 +16,51 @@ const show = (fields: JsonObject) =>
   renderScanHistory({ ...scan, ...fields }, "show", plain);
 
 describe("scan history renderer", () => {
+  test("rejects the wrong history reply before rendering an empty page", () => {
+    expect(() => renderScanHistory({ scans: [] }, "compare", plain)).toThrow(
+      "findings",
+    );
+  });
+
+  test("incomplete historical evidence still shows the finding", () => {
+    const matches: JsonObject[] = [
+      { title: "Earlier" },
+      { scanId: "historic" },
+    ];
+    const entry = {
+      title: "Earlier finding",
+      severity: "low",
+      matches,
+      knownSince: "unknown",
+      locations: [],
+    };
+    const text = show({ findings: [entry] });
+    expect(text).toContain(entry.title);
+    expect(text).not.toContain("undefined");
+    expect(text).not.toContain("Known since");
+    const expanded = renderScanHistory({ ...scan, findings: [entry] }, "show", {
+      ...plain,
+      showLinkedFindings: true,
+    });
+    expect(expanded).toContain("↳ Earlier");
+    expect(expanded).toContain("historic");
+    expect(expanded).not.toContain("undefined");
+    const progress = { status: "running", coverage: { worklistRows: 10 } };
+    expect(show({ progress })).not.toContain("undefined");
+  });
+
+  test("unrecognized comparison outcomes do not hide findings", () => {
+    const entry = {
+      title: "Needs review",
+      severity: "low",
+      status: "future",
+      path: "a.ts",
+    };
+    const text = renderScanHistory({ findings: [entry] }, "compare", plain);
+    expect(text).toContain(entry.title);
+    expect(text).not.toContain("undefine");
+  });
+
   test("distinguishes recorded coverage from the saved recipe", () => {
     const recipe = {
       target: { kind: "paths", paths: ["src"] },

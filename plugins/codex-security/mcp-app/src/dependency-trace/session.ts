@@ -13,6 +13,7 @@ import {
   traceHistory,
   traceResponse,
   traceSearch,
+  traceSummary,
 } from "./response.js";
 import {
   graphQuerySchema,
@@ -172,8 +173,10 @@ export async function createDependencyGraphSession(
             trace: [result, catalogConfigured && !request.source_only],
             files,
           });
-          const response = reply(traceResponse(result));
-          return fullTraceReply ? response : boundTraceResponse(response);
+          const response = traceResponse(result);
+          return fullTraceReply
+            ? reply(response)
+            : boundGraphResponse(reply(traceSummary(response)));
         }
         case "resolve-services": {
           const { paths, project } = catalogInput(args);

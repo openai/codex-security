@@ -20,7 +20,7 @@ type Row = Record<string, SQLOutputValue>;
 
 const scanColumns = selectRow(`
   id workspace_id parent_scan_id target_path target_id target_revision target_summary target_snapshot_digest
-  target_device target_inode repository_generation mode scope diff_target_kind diff_base_revision
+  target_device target_inode target_volume_uuid repository_generation mode scope diff_target_kind diff_base_revision
   diff_head_revision diff_content_digest scan_dir status updated_at started_at completed_at
   canceled_at log_completed_at cost_json continuation_thread_id failure_message seal_manifest_digest
   handoff_claimed_at handoff_claim_token handoff_status model name reasoning_effort user_context
