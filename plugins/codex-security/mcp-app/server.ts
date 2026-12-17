@@ -1,22 +1,17 @@
 import type { WorkbenchFields } from "./src/workbench-arguments.js";
 import type {
   PayloadCommand,
+  HandoffCommand,
   ScanStartName,
 } from "./src/workbench/cli-options.js";
 import { CodexSecurityStdioTransport } from "./src/stdio-transport.js";
-import {
-  readingAnnotations,
-  writingAnnotations,
-} from "./src/server/tool-annotations.js";
+import { readingAnnotations, toolsFor } from "./src/server/tool-annotations.js";
 import type { JsonObject } from "./src/types.js";
 import { asRecord, isNonEmptyString, isRecord } from "./src/record.js";
 import { randomUUID } from "node:crypto";
 import { realpath, stat } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
-import {
-  McpServer,
-  type ToolCallback,
-} from "@modelcontextprotocol/sdk/server/mcp.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import * as z from "zod/v4";
 import { scanSchema } from "./src/artifact-contracts.js";
@@ -551,49 +546,18 @@ export function createCodexSecurityServer(): McpServer {
     deepScanHost.abort();
     deepScanCoordinators.shutdown("mcp_transport_closed");
   };
-  const appMeta = { ui: { visibility: ["app"] as const } };
   const modelActionMeta = { ui: { visibility: ["model"] as const } };
-  function toolsFor(_meta: Record<string, unknown>) {
-    function register(annotations: typeof readingAnnotations) {
-      return <S extends z.ZodRawShape>(
-        name: string,
-        inputSchema: S,
-        title: string,
-        description: string,
-        handler: ToolCallback<S>,
-      ) =>
-        server.registerTool(
-          name,
-          { title, description, inputSchema, annotations, _meta },
-          handler,
-        );
-    }
-    return {
-      read: register(readingAnnotations),
-      write: register(writingAnnotations),
-      destructive: register({ ...writingAnnotations, destructiveHint: true }),
-      nonIdempotentWrite: register({
-        ...writingAnnotations,
-        idempotentHint: false,
-      }),
-    };
-  }
-  const appTools = toolsFor(appMeta);
-  const modelTools = toolsFor(modelActionMeta);
+  const appTools = toolsFor(server, "app");
+  const modelTools = toolsFor(server, "model");
 
-  server.registerTool(
+  modelTools.read(
     "get_codex_security_skill_instructions",
-    {
-      title: "Read Codex Security workflow instructions",
-      description:
-        "Read the installed instructions for a workflow on this host. For scan setup, pass desktop only when the client identifies itself as the Codex desktop app.",
-      inputSchema: z.strictObject({
-        topic: z.enum(skillRuntimeTopics),
-        clientSurface: z.enum(["desktop", "headless"]).optional(),
-      }),
-      annotations: readingAnnotations,
-      _meta: modelActionMeta,
-    },
+    z.strictObject({
+      topic: z.enum(skillRuntimeTopics),
+      clientSurface: z.enum(["desktop", "headless"]).optional(),
+    }),
+    "Read Codex Security workflow instructions",
+    "Read the installed instructions for a workflow on this host. For scan setup, pass desktop only when the client identifies itself as the Codex desktop app.",
     async ({ topic, clientSurface }) => {
       const text = await readSkillRuntimeInstructions(PLUGIN_ROOT, topic, {
         clientSurface,
@@ -1339,7 +1303,9 @@ export function createCodexSecurityServer(): McpServer {
     ),
   );
 
-  registerScanHandoffTools(server, { appMeta, workbench, workspaceResult });
+  const handoff = (command: HandoffCommand) => async (input: WorkbenchFields) =>
+    workspaceResult((await workbench(command, input)) as WorkspaceState);
+  registerScanHandoffTools(server, handoff);
 
   appTools.write(
     "get_codex_security_scan",

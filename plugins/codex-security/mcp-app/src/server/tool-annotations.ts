@@ -1,3 +1,9 @@
+import type {
+  McpServer,
+  ToolCallback,
+} from "@modelcontextprotocol/sdk/server/mcp.js";
+import type * as z from "zod/v4";
+
 export const readingAnnotations = {
   readOnlyHint: true,
   destructiveHint: false,
@@ -5,7 +11,34 @@ export const readingAnnotations = {
   openWorldHint: false,
 };
 
-export const writingAnnotations = {
+const writingAnnotations = {
   ...readingAnnotations,
   readOnlyHint: false,
 };
+
+export function toolsFor(server: McpServer, audience: "model" | "app") {
+  const _meta = { ui: { visibility: [audience] } };
+  function register(annotations: typeof readingAnnotations) {
+    return <S extends z.ZodRawShape | z.ZodType>(
+      name: string,
+      inputSchema: S,
+      title: string,
+      description: string,
+      handler: ToolCallback<S>,
+    ) =>
+      server.registerTool(
+        name,
+        { title, description, inputSchema, annotations, _meta },
+        handler,
+      );
+  }
+  return {
+    read: register(readingAnnotations),
+    write: register(writingAnnotations),
+    destructive: register({ ...writingAnnotations, destructiveHint: true }),
+    nonIdempotentWrite: register({
+      ...writingAnnotations,
+      idempotentHint: false,
+    }),
+  };
+}
