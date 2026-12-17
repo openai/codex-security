@@ -14,19 +14,14 @@ import {
 } from "./support/github-import-fixtures.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
-function retainedRepository(
-  source_data: unknown,
+function replay(
+  source_data: Record<string, unknown> | undefined,
   source_finding_id = "opaque",
   url?: string | null,
 ) {
   return dependabotRepository({
     source_finding_id,
-    evidence: {
-      title: "Example",
-      severity: "unknown",
-      url,
-      source_data: source_data as Record<string, unknown> | undefined,
-    },
+    evidence: { title: "Example", severity: "unknown", url, source_data },
   });
 }
 
@@ -181,7 +176,7 @@ test("selection rejects duplicate alert numbers and multiple repositories across
 });
 
 test.each(["github.com", "tenant.ghe.com", "git.éxample.test:443"])(
-  "identifies %s alerts from native or retained REST links",
+  "identifies %s alerts from native, web and REST links",
   (host) => {
     const alert = githubDependabotAlert(17, "Example/Project", host);
     const repository = "https://" + host + "/example/project";
@@ -196,24 +191,34 @@ test.each(["github.com", "tenant.ghe.com", "git.éxample.test:443"])(
     expect(normalize(row).findings[0]?.source_finding_id).toBe(
       host + "/example/project/dependabot/17",
     );
-    expect(retainedRepository(row, "alert-17")).toBe(repository);
-    expect(retainedRepository(undefined, "alert-17", alert.url)).toBe(
-      repository,
-    );
+    expect(replay(row, "alert-17")).toBe(repository);
+    for (const link of [alert.url, alert.html_url]) {
+      const url = link.replace("Example/Project", "%45xample/%50roject");
+      expect(replay(undefined, "alert-17", url + "/?q#ref")).toBe(repository);
+    }
   },
 );
 
 test("checks partial metadata against the projected URL and structured ID", () => {
   const host = "git.example.test:443";
   const raw = githubDependabotAlert(17, "example/kit", host);
-  const repository = "https://git.example.test:443/example/kit";
-  const id = "git.example.test:443/example/kit/dependabot/17";
-  expect(retainedRepository(undefined, id, raw.html_url)).toBe(repository);
-  expect(retainedRepository(raw, "opaque", raw.url + "/docs")).toBe(repository);
-  const invalid = githubDependabotAlert(17, "example/Kit", host);
-  expect(() => retainedRepository(invalid)).toThrow("OWNER/REPO");
-  for (const url of [invalid.html_url, invalid.url])
-    expect(() => retainedRepository(raw, "opaque", url)).toThrow("OWNER/REPO");
+  const repository = `https://${host}/example/kit`;
+  const id = `${host}/example/kit/dependabot/17`;
+  expect(replay(undefined, id, raw.html_url)).toBe(repository);
+  expect(replay(raw, "opaque", raw.url + "/docs")).toBe(repository);
+  const alias = githubDependabotAlert(17, "example/Kit", host);
+  expect(() => replay(alias)).toThrow("OWNER/REPO");
+  const invalid = ["Kit", "%E2%84%AAit", "%2f", "%", "%2e%2e", "%5c", "%252f"];
+  for (const link of [raw.html_url, raw.url]) {
+    for (const slug of invalid) {
+      const url = link.replace("kit", slug);
+      expect(() => replay(raw, id, url)).toThrow("OWNER/REPO");
+    }
+    const other = link.replace("example/kit", "tmp/%2e%2e/example/other");
+    expect(() => replay(raw, id, other)).toThrow("alert URL");
+  }
+  const partial = { html_url: raw.html_url.replace("/17", "/017") };
+  expect(() => replay(partial, id, raw.url)).toThrow("alert URL");
   for (const wrong of [
     id.replace(":443", ""),
     id.replace("kit", "other"),
@@ -221,16 +226,9 @@ test("checks partial metadata against the projected URL and structured ID", () =
     id.replace("17", "18"),
     "",
   ])
-    expect(() => retainedRepository(raw, wrong)).toThrow(
-      "source finding ID does not match",
-    );
-  expect(() =>
-    retainedRepository(
-      { security_vulnerability: {}, number: 18 },
-      "opaque",
-      raw.url,
-    ),
-  ).toThrow("alert number must match");
+    expect(() => replay(raw, wrong)).toThrow("source finding ID");
+  const mismatch = { security_vulnerability: {}, number: 18 };
+  expect(() => replay(mismatch, id, raw.url)).toThrow("alert number");
   const declared = { full_name: "example/kit" };
   for (const change of [
     { full_name: "example/other" },
@@ -240,47 +238,37 @@ test("checks partial metadata against the projected URL and structured ID", () =
     { url: repository },
   ])
     expect(() =>
-      retainedRepository({ ...raw, repository: { ...declared, ...change } }),
+      replay({ ...raw, repository: { ...declared, ...change } }),
     ).toThrow("metadata conflicts");
 });
 
-test.each([importedAlert(), importedAdvisory()])(
+test.each([{ ...importedAlert() }, { ...importedAdvisory() }])(
   "rejects Dependabot claims on a $source record",
   (other) => {
-    const raw = githubDependabotAlert();
+    const raw = { ...githubDependabotAlert(), source: other.source };
     const id = "github.com/example/project/dependabot/1";
-    expect(() => normalize({ ...raw, source: other.source })).toThrow(
-      "source family",
-    );
-    expect(() => retainedRepository(other, id, raw.url)).toThrow(
-      "source family",
-    );
-    expect(() => retainedRepository(other, id)).toThrow(
-      "needs the original alert",
-    );
-    expect(retainedRepository(other)).toBeUndefined();
+    expect(() => normalize(raw)).toThrow("source family");
+    expect(() => replay(other, id, raw.url)).toThrow("source family");
+    expect(() => replay(other, id)).toThrow("needs the original alert");
+    expect(replay(other)).toBeUndefined();
   },
 );
 
 test("native API and web links must name the same unambiguous repository alert", () => {
-  const alert = githubDependabotAlert(
-    1,
-    "example/project",
-    "git.example.test:443",
-  );
-  const api = alert.url,
-    web = alert.html_url;
+  const alert = githubDependabotAlert(1, "example/project", "git.test:443");
+  const { url: api, html_url: web } = alert;
   for (const url of [
     api + "?next",
     api.replace("/api/v3", ""),
     api.replace(":443", ""),
-    api.replace("git.example.test", "api.github.com"),
+    api.replace("git.test", "api.github.com"),
     api.replace("project", "other"),
     api.replace("/alerts/1", "/alerts/2"),
   ])
     expect(() => normalize({ ...alert, url })).toThrow("API url and html_url");
   for (const html_url of [
     web + "#state",
+    web.replace("project", "%70roject"),
     web.replace("https://", "https://login@"),
     web.replace("/example/project/", "/example/../"),
     web.replace("project", "project%2Fother"),

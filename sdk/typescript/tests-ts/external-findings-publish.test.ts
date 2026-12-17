@@ -385,18 +385,22 @@ test("Dependabot authenticates the alert ID and URL when projecting evidence", a
   alert.source_finding_id = id;
   alert.evidence.url = githubDependabotAlert(2).html_url;
   await expect(select()).rejects.toThrow(/alert URL/i);
-  alert.evidence.url = dependabot.html_url;
-
   delete alert.evidence.source_data;
+  alert.evidence.url = dependabot.url.replace("project", "%70roject");
   await expect(select()).rejects.toThrow(/does not match/i);
   f.state.repositoryUrl = exampleRepository;
   expect((await select()).preview.requests).toHaveLength(1);
+
+  alert.source_finding_id = "alert-1";
+  f.state.repositoryUrl = otherRepository;
+  alert.evidence.url = dependabot.url + "/?page=1";
+  await expect(select()).rejects.toThrow(/does not match/i);
+  alert.evidence.url = dependabot.url.replace("https:", "http:");
+  await expect(select()).rejects.toThrow("HTTPS");
   alert.evidence.url = dependabot.url;
   alert.evidence.source_data = {
     security_vulnerability: dependabot.security_vulnerability,
   };
-  alert.source_finding_id = "alert-1";
-  f.state.repositoryUrl = otherRepository;
   await expect(select()).rejects.toThrow(/does not match/i);
   expect(f.posts).toHaveLength(0);
   f.state.repositoryUrl = exampleRepository;
