@@ -14,12 +14,12 @@ async function* listEntries(
   params: JsonObject,
 ) {
   while (true) {
-    const { data, nextCursor: cursor } = await request(method, params);
+    const { data, nextCursor } = await request(method, params);
     if (Array.isArray(data)) {
       for (const row of data) if (isRecord(row)) yield row;
     }
-    if (typeof cursor !== "string") return;
-    params = { ...params, cursor };
+    if (typeof nextCursor !== "string") return;
+    params = { ...params, cursor: nextCursor };
   }
 }
 
