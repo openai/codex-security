@@ -6,11 +6,11 @@ Start with the [deterministic triage checks](triage-finding/README.md#check-the-
 
 Choose a suite by what you want to measure in [`cs validate`](../sdk/typescript/docs/validation.md).
 
-| Suite                                                                   | What it measures                                                                                                                                                                              |
-| ----------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [First-party findings](first-party-findings/README.md)                  | Compare verdicts and token usage across two CLI builds on the same findings.                                                                                                                  |
-| [Dependency reachability](dependency-reachability/README.md)            | Check whether a caller reaches an affected dependency using build and stack evidence. The [23 upstream cases](dependency-reachability/README.md#pinned-upstream-suites) cover three projects. |
-| [Package-to-application mapping](package-application-mapping/README.md) | Check which applications use a package across five synthetic checkouts.                                                                                                                       |
+| Suite                                                                   | What it measures                                                                                                                                                                           |
+| ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [First-party findings](first-party-findings/README.md)                  | Compare verdicts and token usage across two CLI builds on the same findings.                                                                                                               |
+| [Dependency validation](dependency-validation/README.md)                | Check dependency versions, caller reachability and the evidence behind each verdict. The [23 upstream cases](dependency-validation/README.md#pinned-upstream-suites) cover three projects. |
+| [Package-to-application mapping](package-application-mapping/README.md) | Check which applications use a package across five synthetic checkouts.                                                                                                                    |
 
 ## Other evaluations
 
