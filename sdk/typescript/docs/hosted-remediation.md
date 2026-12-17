@@ -83,9 +83,14 @@ repository/revision, identity, finding ID, prompt, model, reasoning effort,
 `acceptance_unknown`), `sessionId` (required for completed execution), and
 optional `finalResponse`, opaque `usage`, `message`, and `error`.
 
-The returned result retains that receipt, runtime provenance and request
-identity even when parsing fails. `status: "completed"` means execution and
-result validation finished; it does not imply that a patch fixed the finding:
+The returned result retains the execution receipt, runtime provenance and request
+identity even when the patch or verification report fails validation. If the host
+reply itself fails receipt validation, the result has `status: "failed"` and
+`error.code: "INVALID_RESULT"`. It preserves the reply in `rawExecution` and
+omits `execution`. Use the raw reply only for reconciliation.
+
+A `completed` result means execution and result validation finished. Check the
+operation-specific outcome before treating the finding as fixed.
 
 - `patch` contains `occurrenceId`, `status` (`verified`, `no_change`, `blocked`,
   or `failed`), `files`, and optional `verification`/`reason`. Verified and

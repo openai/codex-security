@@ -111,66 +111,79 @@ export const MAX_ITEMS = 128;
 // Leave room for the tool envelope as well as bounding the item count.
 export const MAX_GRAPH_RESPONSE_BYTES = 32 * 1024;
 
-interface ResponseLimits {
+const detailFields = [
+  "scope",
+  "name",
+  "native_id",
+  "source",
+  "reason",
+  "calleeText",
+  "sourceText",
+  "text",
+] as const;
+type Detail = (typeof detailFields)[number];
+const removable = new Set<string>(detailFields);
+
+// Only detail fields can disappear. Arrays may lose whole items, including
+// citations, but the fields of each retained citation remain intact.
+type Projection<T> = T extends readonly (infer Item)[]
+  ? Projection<Item>[]
+  : T extends object
+    ? {
+        [K in keyof T as K extends Detail ? never : K]: Projection<T[K]>;
+      } & Partial<Pick<T, Extract<keyof T, Detail>>> & {
+          omitted_fields?: Detail[];
+        }
+    : T;
+type Omissions = {
   truncated?: true;
   response_omitted_items?: number;
   response_omitted_fields?: number;
-}
+};
 
 /** Omit whole details, never shorten a citation or silently clip a name. */
 export function boundGraphResponse<T extends object>(
   result: T,
-): T & ResponseLimits {
+): Projection<T> & Omissions;
+export function boundGraphResponse(result: object) {
   const bytes = (value: unknown) =>
     Buffer.byteLength(JSON.stringify(value) ?? "null");
   if (bytes(result) <= MAX_GRAPH_RESPONSE_BYTES) return result;
-  const bounded: T & ResponseLimits = structuredClone(result);
+  const bounded: object & Omissions = structuredClone(result);
   bounded.truncated = true;
-  const detailFields = new Set([
-    "scope",
-    "name",
-    "native_id",
-    "source",
-    "reason",
-    "calleeText",
-    "sourceText",
-  ]);
+  function omitItem(items: unknown[]) {
+    items.pop();
+    bounded.response_omitted_items = (bounded.response_omitted_items ?? 0) + 1;
+  }
   while (bytes(bounded) > MAX_GRAPH_RESPONSE_BYTES) {
     let largest = 0;
     let omit: (() => void) | undefined;
     let citationFallback: (() => void) | undefined;
-    function removeItem(items: unknown[]) {
-      items.pop();
-      bounded.response_omitted_items =
-        (bounded.response_omitted_items ?? 0) + 1;
-    }
-    function visit(value: unknown) {
-      if (Array.isArray(value)) {
-        for (const item of value) visit(item);
-        return;
-      }
-      if (!isRecord(value)) return;
-      for (const [key, child] of Object.entries(value)) {
+    function visit(object: unknown) {
+      if (Array.isArray(object)) return object.forEach(visit);
+      if (!isRecord(object)) return;
+      for (const [key, child] of Object.entries(object)) {
         if (key === "omitted_fields") continue;
-        if (detailFields.has(key)) {
+        if (key === "receiptSelections") {
+          // A citation must be retained or dropped as a whole.
+          if (Array.isArray(child) && child.length)
+            citationFallback = () => omitItem(child);
+          continue;
+        }
+        if (removable.has(key)) {
           // Scope is opaque producer metadata. Omit it whole, without
           // interpreting nested keys as graph fields or receipt selections.
           const size = bytes(child);
           if (size <= largest) continue;
           largest = size;
           omit = () => {
-            delete value[key];
-            if (Array.isArray(value.omitted_fields))
-              value.omitted_fields.push(key);
-            else value.omitted_fields = [key];
+            delete object[key];
+            const fields = object.omitted_fields;
+            if (Array.isArray(fields)) fields.push(key);
+            else object.omitted_fields = [key];
             bounded.response_omitted_fields =
               (bounded.response_omitted_fields ?? 0) + 1;
           };
-          continue;
-        }
-        if (key === "receiptSelections" && Array.isArray(child)) {
-          // Drop a whole citation only if it cannot fit on its own.
-          if (child.length) citationFallback = () => removeItem(child);
           continue;
         }
         if (Array.isArray(child) && child.length > 1) {
@@ -178,9 +191,10 @@ export function boundGraphResponse<T extends object>(
           if (size > largest) {
             largest = size;
             omit = () => {
-              removeItem(child);
-              const count = key + "_omitted";
-              value[count] = Number(value[count] ?? 0) + 1;
+              omitItem(child);
+              const counter = key + "_omitted";
+              const count = object[counter];
+              object[counter] = typeof count === "number" ? count + 1 : 1;
             };
           }
         }
