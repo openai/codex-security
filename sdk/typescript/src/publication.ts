@@ -26,6 +26,10 @@ import {
   type ScanSeverityClassification,
 } from "./classify-scan-severity.js";
 
+/** Only a preview includes the complete local findings. The destination owns ID semantics. */
+export type PublicationDelivery =
+  { dryRun: true; findings: Finding[] } | { dryRun?: never; findings?: never };
+
 export interface LinearPublicationDestination {
   type: "linear";
   teamId: string;
@@ -109,8 +113,10 @@ export async function prepareScanPublication(
   const scanId = contract.manifest.scan.id;
   let classification: SeverityClassification | undefined;
   if (options.classification !== undefined) {
-    const { scanId: assessedScanId, ...assessment } =
-      options.classification as ScanSeverityClassification;
+    const {
+      scanId: assessedScanId,
+      ...assessment
+    }: Partial<ScanSeverityClassification> = options.classification;
     if (assessedScanId !== undefined && assessedScanId !== scanId) {
       throw new CodexSecurityError(
         "Severity classification belongs to a different scan.",

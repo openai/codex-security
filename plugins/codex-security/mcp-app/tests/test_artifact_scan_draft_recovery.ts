@@ -28,6 +28,7 @@ import test from "node:test";
 import { isDeepStrictEqual } from "node:util";
 import {
   draftApi,
+  scanId,
   fixture,
   interruptDraftWrite,
   snapshotFiles,
@@ -1966,3 +1967,71 @@ for (const [what, surfaces, deferred, expected] of [
     assert.deepEqual(checkpoint.reviewState.surfaces, expected);
   });
 }
+
+test("finding scope distinguishes exact files, directories, excluded branches and frozen diffs", () => {
+  const file = {
+    locations: [{ path: "src/api" }],
+    extension: { retained: true },
+  };
+  const child = { locations: [{ path: "src/api/file.ts" }] };
+  const nested = { locations: [{ path: "src/admin/login.ts" }] };
+  const mixed = { locations: [...nested.locations, { path: "lib/a.ts" }] };
+  const rows = [file, child, nested, mixed];
+  const { findingsWithinScope } = draftApi;
+  assert.deepEqual(
+    findingsWithinScope(rows, {
+      includePaths: ["src/api"],
+      filePaths: ["src/api"],
+    }),
+    [file],
+  );
+  assert.deepEqual(findingsWithinScope(rows, { includePaths: ["src/api"] }), [
+    file,
+    child,
+  ]);
+  assert.deepEqual(
+    findingsWithinScope(rows, {
+      includePaths: ["."],
+      excludePaths: ["src/admin"],
+    }),
+    [file, child, mixed],
+  );
+  assert.deepEqual(
+    findingsWithinScope(rows, {
+      includePaths: new Set(["src/api", "src/admin/login.ts"]),
+      excludePaths: ["src/admin"],
+    }),
+    [file],
+  );
+});
+
+test("canonical drafts preserve legacy evidence and extensions before assigning IDs", () => {
+  const row = finding("Legacy review", {
+    code_evidence: [{ id: "entry", code: "run()" }],
+    root_cause: "Legacy explanation",
+    extensions: { retained: true },
+  });
+  const reviewState = {
+    surfaces: [{ label: "RPC", disposition: "needs_follow_up", extra: 123 }],
+    deferred: [{ reason: "Review remains.", extra: true }],
+    explicitExclusions: [],
+  };
+  const parsed = draftApi.parseCanonicalScanDraft({
+    scanId,
+    manifest: { scan: {} },
+    findings: { findings: [row] },
+    reviewState,
+  });
+  assert.deepEqual(parsed.findings, [row]);
+  assert.deepEqual(parsed.reviewState, reviewState);
+  assert.throws(() => draftApi.parseScanDraft(parsed));
+  const { reviewState: normalized } = draftApi.parseScanDraft({
+    ...parsed,
+    findings: [],
+  });
+  assert.equal(typeof normalized.surfaces[0].id, "string");
+  assert.deepEqual(normalized.surfaces[0].receiptRefs, []);
+  assert.equal(normalized.surfaces[0].extra, 123);
+  assert.equal(typeof normalized.deferred[0].id, "string");
+  assert.equal(normalized.deferred[0].extra, true);
+});

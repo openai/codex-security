@@ -1,6 +1,9 @@
 import { statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import type { SQLOutputValue } from "node:sqlite";
+import { macVolumes } from "./mac-volume";
+import { databaseDecoder } from "./database";
+import { repositoryScope } from "./repository-scope";
+import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { resolvedPathText } from "../helpers/helper-files";
 import { filesystemId } from "./git-generation";
 
@@ -12,11 +15,31 @@ function matches(saved: SQLOutputValue, current: bigint) {
   );
 }
 
+// An offline target may have missed the volume migration. Reuse a live UUID
+// only after the Git digests, directory owners and volume dates all verify.
+export function savedVolume(
+  database: DatabaseSync,
+  path: string,
+  volume: SQLOutputValue,
+  revision: SQLOutputValue,
+) {
+  if (
+    process.platform !== "darwin" ||
+    volume != null ||
+    revision === "unversioned"
+  )
+    return volume;
+  return (
+    repositoryScope(database, path, databaseDecoder(database))?.volume ?? null
+  );
+}
+
 /** Check the recorded directory itself, before and after reading a checkout. */
 export function checkoutFailure(
   path: string,
   inode: SQLOutputValue,
   device: SQLOutputValue,
+  volume: SQLOutputValue,
   requireDevice = process.platform !== "linux",
 ) {
   if (resolve(path) !== path) return;
@@ -31,7 +54,9 @@ export function checkoutFailure(
     // Linux device numbers can change across remounts. Elsewhere the
     // directory's native file ID is unique only within its volume.
     return matches(inode, metadata.ino) &&
-      (!requireDevice || matches(device, metadata.dev))
+      (volume != null
+        ? macVolumes([path])?.[0].uuid === volume
+        : !requireDevice || matches(device, metadata.dev))
       ? null
       : replaced;
   } catch (error) {
