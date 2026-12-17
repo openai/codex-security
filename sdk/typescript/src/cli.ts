@@ -518,6 +518,7 @@ import {
 
 import {
   readProjectConfig,
+  projectValidation,
   resolveScanSettings,
   projectScopeTarget,
   configurationSources,
@@ -8973,6 +8974,11 @@ export async function main(
         }
       },
       async createAgent(project, checkoutOwned) {
+        if (project?.input.exploitability !== undefined)
+          writeOptionalDiagnostic(
+            errorOutput,
+            "Warning: The exploitability project setting is deprecated. Rename it to validation.\n",
+          );
         const launch = {
           settings: await investigationSettings(
             project,
@@ -11823,7 +11829,7 @@ async function executeDependencyAgent(
     : undefined;
   const servers = evidence
     ? evidence.selectDependencyEvidenceServers(
-        project?.input.exploitability?.evidence_sources ?? [],
+        projectValidation(project?.input)?.evidence_sources ?? [],
         project?.input.codex?.["mcp_servers"],
       )
     : {};

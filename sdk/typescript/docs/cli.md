@@ -1,9 +1,10 @@
 # CLI and workflows
 
 The global installation includes `codex-security` and its short alias `cs`.
-Both accept the same arguments and options. The examples below use
-`codex-security`; you can also use `cs` or, without a global installation,
-`npx @openai/codex-security`. See the [installation guide](../README.md#install).
+Both accept the same arguments and options. If `cs` runs another program, use
+`codex-security`. To skip the global install or if npm reports an `EEXIST`
+conflict, use `npx @openai/codex-security` in place of either command for
+login and scanning. See the [installation guide](../README.md#install).
 
 ```bash
 codex-security --help
@@ -23,8 +24,10 @@ including file names that begin with a dash.
 
 ## Find a workflow
 
-- [Sign in or configure a provider](#authentication).
+- [Sign in or configure a provider](#authentication) or
+  [check how scans select Daybreak](#select-a-cyber-access-program).
 - [Scan a repository or selected paths](#scan-options-and-output),
+  [set an investigation time budget](#set-investigation-time),
   [configure a Deep Scan](#configure-deep-scans), or
   [save project settings](#project-files).
 - [Export dependency alerts](#export-dependency-alerts) as SARIF.
@@ -40,7 +43,8 @@ including file names that begin with a dash.
   [verify an existing fix](#verify-fixes).
 - [Publish to Cloud](#publish-findings-to-cloud) or
   [Linear](#publish-completed-scans-to-linear), or [export results](#exports-and-ci).
-- [Draft a security policy](#generate-a-security-policy).
+- [Draft a security policy](#generate-a-security-policy) or
+  [export a saved threat model](#export-a-threat-model).
 - [Use a hosted executor](#hosted-standard-scan) or
   [run bulk scans in containers](#containerized-bulk-scans).
 
@@ -1096,8 +1100,13 @@ codex-security scan . -c codex-security.yaml --dry-run --json
 Select a YAML or JSON file with `-c`, or set `CODEX_SECURITY_PROJECT_CONFIG`.
 Keep `-c` on both `info` and the scan preview to inspect the same target and
 limits. Explicit `-c` wins. Without either, no file is discovered. `scan`, `bulk-scan`,
-`scan-components`, and `info` accept project files. SDK calls and saved reruns
-do not load them automatically.
+`scan-components`, `validate`, and `info` accept project files. SDK calls and
+saved reruns do not load them automatically.
+
+Use [`validation`](validation.md#set-the-scope-and-evidence-sources) to configure
+investigations of findings, CVEs and packages. Use
+[`scan.validation`](#host-side-validation-providers) to configure providers for
+saved findings.
 
 JSON project files and component plans (`--components-file`) accept UTF-8 with
 or without a leading byte-order mark.

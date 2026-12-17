@@ -14,7 +14,7 @@ import tempfile
 import uuid
 from collections.abc import Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
@@ -53,6 +53,16 @@ class RolloutUsage:
     warnings: set[str]
     tokens_updated_at: datetime | None
     rate_limits: dict[str, dict[str, Any]]
+
+
+@dataclass
+class UsageReceipts:
+    """Independent SDK sessions are scan roots. Deep workers also identify attempts."""
+
+    by_thread: dict[str, RolloutUsage] = field(default_factory=dict)
+    session_ids: set[str] = field(default_factory=set)
+    attempts: set[str] = field(default_factory=set)
+    missing: set[str] = field(default_factory=set)
 
 
 def stored_scan_cost_fields(value: str | None, *, for_merge: bool = False) -> dict[str, Any]:
@@ -258,6 +268,17 @@ def _merge_usage_coverage(previous: dict[str, Any], observed: dict[str, Any]) ->
     previous_scope = previous.get("coverageScope")
     observed_scope = observed.get("coverageScope")
     both_scoped = previous_scope is not None and observed_scope is not None
+    # Without an index, the workbench can only replay SDK receipts. A replay
+    # adds no coverage evidence to a full SDK read of the same session logs.
+    if (
+        previous["coverage"] == "complete"
+        and both_scoped
+        and previous_scope == observed_scope
+        and observed["totalTokens"] <= previous["totalTokens"]
+        and set(observed.get("warnings", ()))
+        == {"codex_state_unavailable", "session_rollout_usage_incomplete"}
+    ):
+        return previous
     scope_gap = set(previous_scope).difference(observed_scope) if both_scoped else set()
     # A discovered worker attempt replaces the gap left by a failed directory listing.
     if "worker-receipts" in scope_gap and any(
@@ -371,14 +392,14 @@ def collect_scan_usage(
     if started_at is None:
         return _unavailable_usage("scan_window_unavailable")
 
-    receipts, missing_receipts, receipt_scope = _worker_usage_receipts(
-        scan, started_at, stopped_at, warnings
-    )
+    receipts = _usage_receipts(scan, started_at, stopped_at, warnings)
+    roots = _thread_ids(*roots, *sorted(receipts.session_ids))
+    parent_ids.update(receipts.session_ids)
     state_database = _codex_state_database()
     sessions: list[RolloutSession] = []
     missing_thread_ids: set[str] = set()
     if state_database is None:
-        if not receipts:
+        if not receipts.by_thread:
             return _unavailable_usage("codex_state_unavailable", warnings=warnings)
         warnings.add("codex_state_unavailable")
         missing_thread_ids.update(roots)
@@ -394,12 +415,12 @@ def collect_scan_usage(
                 completed_at=stopped_at,
             )
         except (OSError, sqlite3.Error, ValueError):
-            if not receipts:
+            if not receipts.by_thread:
                 return _unavailable_usage("codex_state_unavailable", warnings=warnings)
             warnings.add("codex_state_unavailable")
             missing_thread_ids.update(roots)
 
-    if not sessions and not receipts:
+    if not sessions and not receipts.by_thread:
         return _unavailable_usage("scan_thread_unavailable", warnings=warnings)
 
     rate_limits: dict[str, dict[str, Any]] = {}
@@ -465,14 +486,20 @@ def collect_scan_usage(
             )
 
     runtime_receipts_used = False
-    for receipt_thread_id, receipt in receipts.items():
+    for receipt_thread_id, receipt in receipts.by_thread.items():
         native = measured_threads.get(receipt_thread_id)
         extends_native = native is None or receipt.tokens["totalTokens"] > native["totalTokens"]
         if native is None or _token_quality(receipt.tokens) > _token_quality(native):
             measured_threads[receipt_thread_id] = receipt.tokens
             accepted_thread_ids.add(receipt_thread_id)
             runtime_receipts_used = True
-            if extends_native:
+            # A direct session's completion can be ahead of its indexed rollout.
+            # Still require native evidence of that session and its descendants.
+            if receipt_thread_id in receipts.session_ids:
+                if native is None:
+                    missing_thread_ids.add(receipt_thread_id)
+                    warnings.add("session_rollout_usage_incomplete")
+            elif extends_native:
                 complete_native_thread_ids.discard(receipt_thread_id)
                 # Numeric SDK subtotals cannot establish that descendants and
                 # compaction requests are present when their rollouts are absent.
@@ -482,7 +509,7 @@ def collect_scan_usage(
                 tokens_updated_at = max(
                     tokens_updated_at or receipt.tokens_updated_at, receipt.tokens_updated_at
                 )
-    missing = missing_receipts - _thread_scope(complete_native_thread_ids)
+    missing = receipts.missing - _thread_scope(complete_native_thread_ids)
     if missing:
         warnings.add("worker_usage_unavailable")
     if not accepted_thread_ids:
@@ -517,7 +544,7 @@ def collect_scan_usage(
         "source": "codex_runtime" if runtime_receipts_used else "codex_rollout",
         **_empty_token_usage(),
         "threadCount": len(measured_threads),
-        "coverageScope": sorted(receipt_scope | missing | _thread_scope(measured_threads)),
+        "coverageScope": sorted(receipts.attempts | missing | _thread_scope(measured_threads)),
         "byRole": by_role,
         "window": {"startedAt": started_at.isoformat(), "endedAt": stopped_at.isoformat()},
         "observedAt": observed_at.isoformat(),
@@ -538,29 +565,33 @@ def _thread_scope(threads: Iterable[str]) -> set[str]:
     return {f"thread:{identity}" for identity in threads}
 
 
-def _worker_usage_receipts(
+def _usage_receipts(
     scan: Mapping[str, Any],
     started_at: datetime,
     completed_at: datetime,
     warnings: set[str],
-) -> tuple[dict[str, RolloutUsage], set[str], set[str]]:
-    """Return usage by thread, missing identities, and all receipt identities in scope."""
-    if scan["mode"] != "deep":
-        return {}, set(), set()
+    *,
+    sessions_only: bool = False,
+) -> UsageReceipts:
+    receipts = UsageReceipts()
     directory = worker_usage_directory(scan["id"])
+    pattern = "session-*.json" if sessions_only or scan["mode"] != "deep" else "*.json"
     try:
         if directory.resolve() != directory:
             raise ValueError("Worker usage directory is not a canonical protected directory.")
-        paths = sorted(path for path in directory.iterdir() if path.match("*.json"))
+        paths = sorted(path for path in directory.iterdir() if path.match(pattern))
     except FileNotFoundError:
-        return {}, set(), set()
+        return receipts
     except (OSError, RuntimeError, ValueError):
-        warnings.add("worker_usage_receipt_unavailable")
-        return {}, {"worker-receipts"}, {"worker-receipts"}
-    receipts: dict[str, RolloutUsage] = {}
-    missing: set[str] = set()
-    attempts: set[str] = set()
+        if scan["mode"] == "deep":
+            warnings.add("worker_usage_receipt_unavailable")
+            receipts.missing.add("worker-receipts")
+        else:
+            warnings.add("session_usage_receipt_unavailable")
+        return receipts
     for path in paths:
+        session = path.stem.startswith("session-")
+        kinds = ("scan", "validation", "review") if session else ("discovery", "dedup", "compare")
         attempt = f"worker-attempt:{path.stem}"
         try:
             if _rollout_path(str(path)) is None:
@@ -572,7 +603,7 @@ def _worker_usage_receipts(
                 or receipt.get("source") != "codex_sdk"
                 or receipt.get("usageScope") != "thread_cumulative"
                 or receipt.get("scanId") != scan["id"]
-                or receipt.get("kind") not in ("discovery", "dedup", "compare")
+                or receipt.get("kind") not in kinds
                 or receipt.get("attemptId") != path.stem
             ):
                 raise ValueError("Worker usage receipt identity is invalid.")
@@ -580,31 +611,40 @@ def _worker_usage_receipts(
             observed = _timestamp(receipt.get("observedAt"))
             if begin is None or observed is None:
                 raise ValueError("Worker usage receipt timestamps are invalid.")
-            if begin < started_at or begin > completed_at or attempt in attempts:
+            if begin < started_at or begin > completed_at:
                 continue
-            attempts.add(attempt)
+            if not session:
+                receipts.attempts.add(attempt)
             thread_id = receipt.get("threadId")
             if not isinstance(thread_id, str) or not thread_id:
-                missing.add(attempt)
+                if session:
+                    raise ValueError("Session receipt has no thread ID.")
+                receipts.missing.add(attempt)
                 continue
+            if session:
+                receipts.session_ids.add(thread_id)
             tokens = _usage_counts(receipt.get("usage"))
             if tokens is None:
-                missing.add(f"thread:{thread_id}")
+                if not session:
+                    receipts.missing.add(f"thread:{thread_id}")
                 continue
-            previous = receipts.get(thread_id)
+            previous = receipts.by_thread.get(thread_id)
             if previous is None or _usage_quality(tokens, observed_at=observed) > _usage_quality(
                 previous.tokens, observed_at=previous.tokens_updated_at
             ):
-                receipts[thread_id] = RolloutUsage(tokens, set(), observed, {})
+                receipts.by_thread[thread_id] = RolloutUsage(tokens, set(), observed, {})
         except (OSError, ValueError, RecursionError) as exc:
-            warnings.add("worker_usage_receipt_unavailable")
-            missing.add(attempt)
+            if session:
+                warnings.add("session_usage_receipt_unavailable")
+            else:
+                warnings.add("worker_usage_receipt_unavailable")
+                receipts.missing.add(attempt)
             try:
-                print(f"Could not read worker token usage: {exc}", file=sys.stderr)
+                print(f"Could not read token usage: {exc}", file=sys.stderr)
             except OSError:
                 # The receipt warning and missing-attempt scope are already retained.
                 pass
-    return receipts, missing, attempts | missing | _thread_scope(receipts)
+    return receipts
 
 
 def _thread_ids(*ids: str | None) -> list[str]:
@@ -640,6 +680,13 @@ def _scan_threads(
 
 def scan_thread_fields(connection: sqlite3.Connection, scan: sqlite3.Row) -> dict[str, list[str]]:
     owners, workers = _scan_threads(connection, scan)
+    started_at = _timestamp(scan["started_at"])
+    if started_at:
+        end = _timestamp(scan["log_completed_at"] or scan["completed_at"]) or datetime.now(
+            timezone.utc
+        )
+        sessions = _usage_receipts(scan, started_at, end, set(), sessions_only=True)
+        workers.extend(sorted(sessions.session_ids))
     # CLI recipes identify dedicated executions; Desktop continuations can be shared.
     execution = scan["continuation_thread_id"] if scan["recipe_json"] is not None else None
     return {
