@@ -6,6 +6,10 @@ import { gunzip } from "node:zlib";
 import validSemver from "semver/functions/valid.js";
 import { z } from "zod";
 import { CodexSecurityError, errorMessage } from "./errors.js";
+import {
+  validateExternalEvidence,
+  type ExternalImportTarget,
+} from "./external-import-contract.js";
 import type { ExternalFinding, ExternalFindings } from "./external-findings.js";
 import { REPORTABLE_SEVERITIES, SCAN_SEVERITIES } from "./scan-settings.js";
 import { asRecord, isRecord } from "./record.js";
@@ -685,12 +689,29 @@ export function appendFinding(
   }
 }
 
+/** Validate each scanner projection only after resolving ambiguous source identities. */
+export function normalizeScannerFindings<T>(
+  records: T[],
+  project: (record: T, id: string) => Record<string, unknown>,
+  identify: (record: T) => string,
+  target: ExternalImportTarget,
+  options?: Pick<ExternalFindings, "report">,
+): ExternalFindings {
+  return normalizeRecords(
+    records,
+    (row, id) => validateExternalEvidence(project(row, id), target),
+    identify,
+    target,
+    options,
+  );
+}
+
 /** Exclude every colliding record: choosing the first could overwrite another occurrence. */
 export function normalizeRecords<T>(
   records: T[],
   projectEvidence: (record: T, id: string) => ExternalFinding["evidence"],
   identify: (record: T) => string,
-  target: "local" | "cloud" = "cloud",
+  target: ExternalImportTarget = "cloud",
   options: Pick<ExternalFindings, "report"> = {},
 ): ExternalFindings {
   const result: ExternalFindings = {

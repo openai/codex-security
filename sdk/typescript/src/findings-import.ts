@@ -12,7 +12,10 @@ import { z } from "zod";
 import Papa from "papaparse";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import { scanPathParts } from "./contract-values.js";
-import { decodeExportedCsvCell } from "./finding-csv-rows.js";
+import {
+  decodeExportedCsvCell,
+  findingCsvColumns,
+} from "./finding-csv-rows.js";
 import type { Finding, FindingsDocument } from "./models.js";
 
 export const CSV_TARGET_ID = "codex-security-csv-import";
@@ -24,61 +27,38 @@ const blankAsUndefined = z
     value.trim() === "" && !value.includes("\uFEFF") ? undefined : value,
   );
 
+const requiredText = z.string().refine(hasRequiredFindingText);
 const csvFindingRowSchema = z.object({
-  occurrence_id: z.string().regex(/^occ_[a-f0-9]{24}$/u, {
-    error: "has an invalid occurrence_id",
-  }),
-  finding_id: z.string().regex(/^csf_[a-f0-9]{24}$/u, {
-    error: "has an invalid finding_id",
-  }),
+  occurrence_id: z.string().regex(/^occ_[a-f0-9]{24}$/u),
+  finding_id: z.string().regex(/^csf_[a-f0-9]{24}$/u),
   candidate_id: blankAsUndefined.optional(),
-  title: requiredCsvText("title"),
-  summary: requiredCsvText("summary"),
-  severity: z.enum(["critical", "high", "medium", "low", "informational"], {
-    error: "has an invalid severity",
-  }),
-  confidence: z.enum(["high", "medium", "low"], {
-    error: "has an invalid confidence",
-  }),
-  status: z.enum(["open", "closed"], {
-    error: "has an invalid status",
-  }),
+  title: requiredText,
+  summary: requiredText,
+  severity: z.enum(["critical", "high", "medium", "low", "informational"]),
+  confidence: z.enum(["high", "medium", "low"]),
+  status: z.enum(["open", "closed"]),
   close_reason: z
-    .enum(["", "already_fixed", "wont_fix", "false_positive"], {
-      error: "has an invalid close_reason",
-    })
+    .enum(["", "already_fixed", "wont_fix", "false_positive"])
     .transform((value) => (value === "" ? undefined : value)),
   note: blankAsUndefined,
-  remediation: requiredCsvText("remediation"),
-  path: z.string().refine((value) => scanPathParts(value) !== undefined, {
-    error: "has an invalid path",
-  }),
-  start_line: z
-    .string()
-    .refine(validCsvLine, { error: "has an invalid start_line" })
-    .transform(Number),
+  remediation: requiredText,
+  path: z.string().refine((value) => scanPathParts(value) !== undefined),
+  start_line: z.string().refine(validCsvLine).transform(Number),
   end_line: z
     .string()
-    .refine((value) => value === "" || validCsvLine(value), {
-      error: "has an invalid end_line",
-    })
+    .refine((value) => value === "" || validCsvLine(value))
     .transform((value) => (value === "" ? undefined : Number(value))),
 });
 type CsvFindingRow = z.infer<typeof csvFindingRowSchema>;
-type CsvColumn = keyof typeof csvFindingRowSchema.shape;
-const CSV_COLUMNS = Object.keys(csvFindingRowSchema.shape) as CsvColumn[];
-const REQUIRED_CSV_COLUMNS = CSV_COLUMNS.filter(
-  (column) => !csvFindingRowSchema.shape[column].isOptional(),
-);
+const CSV_COLUMNS = findingCsvColumns(true);
+const REQUIRED_CSV_COLUMNS = findingCsvColumns(false);
 
 export async function parseImportedFindings(
   source: string,
   format: FindingsImportFormat,
   pluginRoot: string,
 ): Promise<Finding[]> {
-  if (format === "csv") {
-    return parseFindingsCsv(source).map(csvRowFinding);
-  }
+  if (format === "csv") return parseFindingsCsv(source).map(csvRowFinding);
 
   let payload: unknown;
   try {
@@ -190,11 +170,7 @@ function exportedCsvNewline(source: string): "\r\n" | "\r" | "\n" | undefined {
 }
 
 export function parseFindingsCsv(source: string): CsvFindingRow[] {
-  const {
-    data: rows,
-    errors,
-    meta,
-  } = Papa.parse<Record<string, string>>(source, {
+  const { data, errors, meta } = Papa.parse<Record<string, string>>(source, {
     header: true,
     delimiter: ",",
     newline: exportedCsvNewline(source),
@@ -204,51 +180,49 @@ export function parseFindingsCsv(source: string): CsvFindingRow[] {
   const fieldMismatch = errors.find(
     (error) => error.code === "TooFewFields" || error.code === "TooManyFields",
   );
-  if (fieldMismatch?.row !== undefined) {
+  if (fieldMismatch?.row !== undefined)
     throw csvRowError(fieldMismatch.row + 2, "must match the header columns");
-  }
-  if (errors.length > 0) {
+  if (errors.length > 0)
     throw new CodexSecurityError(
       `Findings CSV could not be parsed: ${errors[0]!.message}`,
     );
-  }
   const headers = meta.fields;
-  const allowed = new Set<string>(CSV_COLUMNS);
   if (
     headers === undefined ||
     !REQUIRED_CSV_COLUMNS.every((name) => headers.includes(name)) ||
-    headers.some((name) => !allowed.has(name)) ||
+    headers.some((name) => !CSV_COLUMNS.includes(name)) ||
     new Set(headers).size !== headers.length
-  ) {
+  )
     throw new CodexSecurityError(
       `Findings CSV must use the Codex Security export columns: ${REQUIRED_CSV_COLUMNS.join(", ")} (candidate_id is optional).`,
     );
-  }
 
   const occurrenceIds = new Set<string>();
-  return rows.map((record, index) => {
+  return data.map((record, index) => {
     const rowNumber = index + 2;
-    const parsed = csvFindingRowSchema.safeParse(record);
-    if (!parsed.success) {
+    const parsed = csvFindingRowSchema.safeParse(record, {
+      error: (issue) => {
+        const column = issue.path?.[0] as keyof CsvFindingRow;
+        return csvFindingRowSchema.shape[column] === requiredText
+          ? `requires ${column}`
+          : `has an invalid ${column}`;
+      },
+    });
+    if (!parsed.success)
       throw csvRowError(rowNumber, parsed.error.issues[0]!.message);
-    }
     const row = parsed.data;
-    if ((row.status === "closed") !== (row.close_reason !== undefined)) {
+    if ((row.status === "closed") !== (row.close_reason !== undefined))
       throw csvRowError(rowNumber, "has an invalid close_reason");
-    }
     if (
       (row.close_reason === "false_positive" ||
         row.close_reason === "wont_fix") &&
       row.note === undefined
-    ) {
+    )
       throw csvRowError(rowNumber, "requires a note for its close_reason");
-    }
-    if (row.end_line !== undefined && row.end_line < row.start_line) {
+    if (row.end_line !== undefined && row.end_line < row.start_line)
       throw csvRowError(rowNumber, "has end_line before start_line");
-    }
-    if (occurrenceIds.has(row.occurrence_id)) {
+    if (occurrenceIds.has(row.occurrence_id))
       throw csvRowError(rowNumber, "has a duplicate occurrence_id");
-    }
     occurrenceIds.add(row.occurrence_id);
     return row;
   });
@@ -281,7 +255,7 @@ export function csvRowFinding(row: CsvFindingRow): Finding {
       {
         path: row.path,
         startLine: row.start_line,
-        ...(row.end_line === undefined ? {} : { endLine: row.end_line }),
+        ...(row.end_line !== undefined && { endLine: row.end_line }),
       },
     ],
     remediation: row.remediation,
@@ -299,18 +273,9 @@ export function csvRowFinding(row: CsvFindingRow): Finding {
       ].join("\n"),
     },
     provenance: { source: "csv_import" },
-    extensions: {
-      ...(row.candidate_id === undefined
-        ? {}
-        : { candidateId: row.candidate_id }),
-    },
+    extensions:
+      row.candidate_id === undefined ? {} : { candidateId: row.candidate_id },
   };
-}
-
-function requiredCsvText(column: string) {
-  return z.string().refine(hasRequiredFindingText, {
-    error: `requires ${column}`,
-  });
 }
 
 function validCsvLine(value: string): boolean {
