@@ -12,13 +12,13 @@ import {
   repositoryScope,
   scanFilter,
 } from "./repository-scope";
-import { findingGroups, indexedScans, type ScanFilter } from "./finding-groups";
+import { findingGroups, indexedScans } from "./finding-groups";
 import { resolveScanId } from "./scan-thread";
 
 // Rank every eligible occurrence before filtering. A newer, unreviewed
 // occurrence can displace an older dismissal of the same finding.
-const sources = (scope: ScanFilter) => `
-  ${indexedScans(scope)}, ranked AS (
+const sources = (scans: string) => `
+  ${scans}, ranked AS (
     SELECT o.id, o.finding_id, s.id AS scan_id, l.id AS location_id,
       feedback_time(COALESCE(t.updated_at, s.completed_at)) AS updated,
       feedback_time(s.completed_at) AS completed,
@@ -91,8 +91,9 @@ export function reviewedFeedback(
     (value) => times.get(String(value)) ?? null,
   );
   const falsePositives = [];
-  for (const row of iterateRows(database.prepare(sources(scope)), [
-    ...scope.values,
+  const scans = indexedScans(scope);
+  for (const row of iterateRows(database.prepare(sources(scans.sql)), [
+    ...scans.values,
     scanId,
   ])) {
     // SQLite JSON quoting preserves text after embedded NULs on Node 22.

@@ -184,6 +184,7 @@ export function scanFilter(
     values.push(targetId);
   }
   return {
+    ...(generation && aliases?.size ? { generation, aliases } : {}),
     clause: clauses.length ? "(" + clauses.join(" OR ") + ")" : "0",
     values,
   };

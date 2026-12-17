@@ -254,6 +254,7 @@ test(
         export { applyMigrations } from "./migrations";
         export { repositoryScope, setupTools } from "./repository-scope";
         export { targetBinding } from "./workspace-setup";
+        export { findingGroups } from "./finding-groups";
         export { checkoutFailure } from "./scan-target";
         export { gitGeneration } from "./git-generation";`,
         resolveDir: resolve(import.meta.dirname, "../src/workbench"),
@@ -338,6 +339,41 @@ test(
       assert.equal(rows("linked")[0].target_volume_uuid, null);
       assert.equal(rows("linked")[1].repository_generation, old(456n));
       assert.equal(count(repo), 5);
+      // The original dismissal belongs to an offline worktree. Its two
+      // verified v2 fingerprints and the upgraded checkout share one decision.
+      db.exec(`
+        INSERT INTO findings(id,fingerprint,rule_id,identity_anchor,created_at,updated_at)
+          SELECT 'finding','fp','rule','anchor',started_at,started_at FROM scans WHERE id='repo123';
+        INSERT INTO finding_occurrences(id,finding_id,scan_id,title,summary,severity,confidence,remediation,created_at)
+          SELECT id,'finding',id,'title','summary','high','high','fix',started_at
+          FROM scans WHERE id IN ('linked123','linked456','repo123');
+        INSERT INTO finding_triage(occurrence_id,status,close_reason,note,updated_at)
+          SELECT 'linked456','closed','false_positive','reviewed',started_at FROM scans WHERE id='linked456';
+      `);
+      const decision = () => {
+        const { groups, root, status } = app.findingGroups(db, scope(repo));
+        const current = groups.get(root("repo123"));
+        return [current.count, status(current), current.decision?.id];
+      };
+      assert.deepEqual(decision(), [3, "closed", "linked456"]);
+      // A confirmed comparison can connect distinct finding IDs across the
+      // same verified generations. The dismissal follows the comparison.
+      db.exec(`
+        INSERT INTO findings(id,fingerprint,rule_id,identity_anchor,created_at,updated_at)
+          SELECT 'renamed','fp2','rule','anchor2',started_at,started_at FROM scans WHERE id='linked456';
+        UPDATE finding_occurrences SET finding_id='renamed' WHERE id='linked456';
+        INSERT INTO scan_comparisons VALUES ('linked456','repo123','{}','then','then');
+        INSERT INTO scan_comparison_matches VALUES ('linked456','repo123','linked456','repo123','confirmed');
+      `);
+      assert.deepEqual(decision(), [3, "closed", "linked456"]);
+      // A digest that no longer authenticates must not transfer its decision.
+      db.prepare(
+        "UPDATE scans SET repository_generation=? WHERE id='linked456'",
+      ).run(old(999n));
+      assert.deepEqual(decision(), [2, "open", undefined]);
+      db.prepare(
+        "UPDATE scans SET repository_generation=? WHERE id='linked456'",
+      ).run(old(456n));
     } finally {
       renameSync(linked + "-away", linked);
     }
