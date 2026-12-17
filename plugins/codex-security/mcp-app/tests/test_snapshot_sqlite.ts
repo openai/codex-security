@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import {
   linkSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   rmSync,
@@ -9,13 +11,12 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import * as sqlite from "node:sqlite";
+import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { importSource } from "./import-module.ts";
+import { helpersPath } from "./support/commands.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 
-const { DatabaseSync } = sqlite;
-const canReplace = typeof sqlite.backup === "function";
 const { snapshotSqlite } = await importSource("src/helpers/snapshot-sqlite.ts");
 
 async function directory(t: TestContext) {
@@ -58,24 +59,57 @@ test("failed SQLite snapshots preserve the old database, permissions and links f
   linkSync(target, alias);
   const original = statSync(target);
   writeFileSync(source, "corrupt");
-  await assert.rejects(
-    snapshotSqlite(source, alias),
-    canReplace ? /not a database/ : /existing snapshot/,
-  );
+  await assert.rejects(snapshotSqlite(source, alias), /not a database/);
   assert.equal(statSync(target).mode, original.mode);
   const saved = new DatabaseSync(target, { readOnly: true });
   saved.prepare("SELECT * FROM original").all();
   saved.close();
   rmSync(source);
   createSource(source);
-  if (!canReplace) {
-    await assert.rejects(snapshotSqlite(source, alias), /existing snapshot/);
-    return;
-  }
   await snapshotSqlite(source, alias);
   assert.equal(statSync(target).ino, original.ino);
   checkSnapshot(target);
 });
+
+test(
+  "SQLite snapshot retries preserve a chain of links to a new file",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const dir = await directory(t);
+    const source = join(dir, "source");
+    const target = join(dir, "target");
+    const alias = join(dir, "alias");
+    const second = join(dir, "second");
+    symlinkSync("target", alias);
+    symlinkSync("alias", second);
+    const identities = () => [lstatSync(alias).ino, lstatSync(second).ino];
+    const before = identities();
+    writeFileSync(source, "corrupt");
+    await assert.rejects(snapshotSqlite(source, second), /not a database/);
+    assert.equal(statSync(target).mode & 0o777, 0o600);
+    assert.equal(statSync(target).size, 0);
+    rmSync(source);
+    createSource(source);
+    await snapshotSqlite(source, second);
+    checkSnapshot(target);
+    assert.deepEqual(identities(), before);
+    await assert.rejects(snapshotSqlite(target, second), /same file as source/);
+
+    // A dangling link may select the file, never a directory to create.
+    for (const [name, suffix, child] of [
+      ["directory", "/", ""],
+      ["missing", "/target", ""],
+      ["parent", "", "copy"],
+    ] as const) {
+      const link = join(dir, name + "-link");
+      symlinkSync(name + suffix, link);
+      await assert.rejects(snapshotSqlite(source, join(link, child)), {
+        code: "ENOENT",
+      });
+      assert.throws(() => lstatSync(join(dir, name)), { code: "ENOENT" });
+    }
+  },
+);
 
 function createSource(source: string) {
   const db = new DatabaseSync(source);
@@ -134,6 +168,33 @@ test(
 );
 
 test(
+  "SQLite snapshots expand ~ using the original HOME bytes",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const dir = await directory(t);
+    createSource(join(dir, "source"));
+    // Resolve the byte path to a Unicode destination that also works on Node 22.
+    symlinkSync(
+      dir,
+      Buffer.concat([Buffer.from(join(dir, "home")), Buffer.of(0xff)]),
+    );
+    // Use the shell for the raw byte, keeping runtime paths out of the command.
+    symlinkSync(process.execPath, join(dir, "node"));
+    symlinkSync(helpersPath, join(dir, "helpers.mjs"));
+    execFileSync(
+      "/bin/sh",
+      [
+        "-c",
+        String.raw`export HOME="$PWD/home$(printf '\377')"
+exec ./node ./helpers.mjs snapshot-sqlite '~/source' '~/snapshot'`,
+      ],
+      { cwd: dir, stdio: "pipe" },
+    );
+    checkSnapshot(join(dir, "snapshot"));
+  },
+);
+
+test(
   "SQLite snapshots never replace undecodable path bytes with U+FFFD",
   { skip: process.platform !== "linux" },
   async (t) => {
@@ -158,7 +219,7 @@ test(
   },
 );
 
-test("SQLite snapshots update live destinations through SQLite or leave them intact", async (t) => {
+test("SQLite snapshots refresh a live WAL destination in place", async (t) => {
   const dir = await directory(t);
   const source = join(dir, "source");
   const target = join(dir, "target");
@@ -168,16 +229,9 @@ test("SQLite snapshots update live destinations through SQLite or leave them int
     writer.exec(
       "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE original(value); INSERT INTO original VALUES (123)",
     );
-    if (canReplace) {
-      await snapshotSqlite(source, target);
-      checkSnapshot(target);
-    } else {
-      await assert.rejects(snapshotSqlite(source, target), /existing snapshot/);
-      assert.equal(
-        writer.prepare("SELECT value FROM original").get()?.value,
-        123,
-      );
-    }
+    await snapshotSqlite(source, target);
+    assert.equal(writer.prepare("SELECT value FROM records").get()?.value, 42);
+    checkSnapshot(target);
   } finally {
     writer.close();
   }
