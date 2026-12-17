@@ -423,10 +423,9 @@ function repositorySelection(
   // position map. All these traces have unknown severity, so the remaining
   // source rows are provably excluded even when their individual IDs are lost.
   if (!sourcePositions && isCompleteUnscoredOpenGrepReport(report)) {
+    const [only] = report.findings;
     const id =
-      report.findings.length === 1
-        ? report.findings[0]!.source_finding_id
-        : null;
+      only && report.findings.length === 1 ? only.source_finding_id : null;
     for (let row = 1; row <= report.read; row++)
       if (!skipped.has(row)) exclude(row, id, "unknown");
   } else {
@@ -1584,7 +1583,7 @@ async function preparePublicationInput(
 
   function checkRepositories(
     { findings, report }: Pick<ExternalFindings, "findings" | "report">,
-    historical = Boolean(saved),
+    historical = saved !== undefined,
   ) {
     checkTrivyReportProvider(provider, report);
     // A catalog casing or spelling change keeps the original source comparison target.

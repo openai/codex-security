@@ -14,7 +14,8 @@ import {
   workflowDestination,
 } from "./finding-workflow.js";
 import {
-  PublicationTelemetryRecorder,
+  recordPublication,
+  type PublicationTelemetryRecorder,
   type PublicationTelemetry,
   type PublicationTelemetryObserver,
 } from "./publication-telemetry.js";
@@ -62,23 +63,9 @@ export async function publishScanToCustomInternal(
   options: PublishScanToCustomOptions,
   dependencies: CustomPublicationDependencies = {},
 ): Promise<CustomPublicationResult> {
-  const telemetry = new PublicationTelemetryRecorder(
-    "custom",
-    options.onTelemetry,
+  return recordPublication("custom", options, (telemetry) =>
+    publishScanToCustomAttempt(scanDirectory, options, dependencies, telemetry),
   );
-  try {
-    const result = await publishScanToCustomAttempt(
-      scanDirectory,
-      options,
-      dependencies,
-      telemetry,
-    );
-    telemetry.notify(result.telemetry!);
-    return result;
-  } catch (error) {
-    telemetry.notifyFailure(options);
-    throw error;
-  }
 }
 
 async function publishScanToCustomAttempt(
@@ -103,12 +90,11 @@ async function publishScanToCustomAttempt(
     throw new CodexSecurityError(
       "The completed scan has no findings to publish.",
     );
-  const summary = { scanId: scan.id, repositoryId };
+  const summary = { scanId: scan.id, repositoryId, findingCount };
   if (options.dryRun)
     return {
       ...summary,
       findingIds: findings.map(({ findingId }) => findingId),
-      findingCount,
       dryRun: true,
       findings,
       telemetry: telemetry.snapshot("preview"),
@@ -136,7 +122,6 @@ async function publishScanToCustomAttempt(
     return {
       ...summary,
       findingIds,
-      findingCount,
       telemetry: telemetry.snapshot(),
     } satisfies CustomPublicationResult & PublicationDelivery;
   };

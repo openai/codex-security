@@ -4,7 +4,8 @@ import {
 } from "./integration-clients.js";
 import { findingEntry, notify } from "./value.js";
 import {
-  PublicationTelemetryRecorder,
+  recordPublication,
+  type PublicationTelemetryRecorder,
   type PublicationTelemetry,
   type PublicationTelemetryObserver,
 } from "./publication-telemetry.js";
@@ -247,26 +248,9 @@ export async function publishScanInternal(
   options: PublishScanOptions,
   dependencies: PublishScanDependencies = {},
 ): Promise<PublishScanResult> {
-  const telemetry = new PublicationTelemetryRecorder(
-    "linear",
-    options.onTelemetry,
+  return recordPublication("linear", options, (telemetry) =>
+    publishScanAttempt(scanDirectory, options, dependencies, telemetry),
   );
-  try {
-    const result = await publishScanAttempt(
-      scanDirectory,
-      options,
-      dependencies,
-      telemetry,
-    );
-    result.telemetry ??= telemetry.snapshot(
-      options.dryRun ? "preview" : "completed",
-    );
-    telemetry.notify(result.telemetry);
-    return result;
-  } catch (error) {
-    telemetry.notifyFailure(options);
-    throw error;
-  }
 }
 
 async function publishScanAttempt(
