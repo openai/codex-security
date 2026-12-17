@@ -1511,6 +1511,24 @@ test("link labels cannot select text inside an earlier hyperlink target", () => 
   );
 });
 
+test.each([false, true])(
+  "repeated link labels keep their own destinations across rows (color=%s)",
+  (color) => {
+    using t = terminal({ color }, 48);
+    record(
+      t.dashboard,
+      "links",
+      "See report and [report](https://example.test/a) then the other [report](https://example.test/b).",
+    );
+    expect(t.raw()).toContain(
+      "See report and \u001B]8;;https://example.test/a\u0007report\u001B]8;;\u0007",
+    );
+    expect(t.raw()).toContain(
+      "\u001B]8;;https://example.test/b\u0007report\u001B]8;;\u0007.",
+    );
+  },
+);
+
 test("milestones and warnings stay distinguishable with and without color", () => {
   for (const color of [true, false]) {
     using t = terminal({ color });
