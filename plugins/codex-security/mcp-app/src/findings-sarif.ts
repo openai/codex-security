@@ -10,6 +10,7 @@ import type { loadSealedContract } from "./sealed-contract.js";
 import { compareCodePoints } from "./helpers/json.js";
 import { sarifSourceHashes } from "./sarif-source.js";
 import { asRecord, isRecord } from "./record.js";
+import { findingSummary, sarifLeads } from "./lead-citations.js";
 
 const severityDefaults: Record<
   SeverityLevel,
@@ -81,10 +82,10 @@ function rule(id: string, findings: Finding[]) {
 }
 
 function message(finding: Finding) {
-  const { title, summary, severity, taxonomy, remediation } = finding;
+  const { title, severity, taxonomy, remediation } = finding;
   const parts = [
     title,
-    summary,
+    findingSummary(finding),
     "Severity: " + severity.level,
     "Category: " + label(taxonomy.category),
   ];
@@ -222,6 +223,7 @@ function result(
       occurrenceId: finding.occurrenceId,
       severity: finding.severity.level,
       candidateId: explicitCandidateId(finding),
+      leads: sarifLeads(finding),
     },
   };
 }
