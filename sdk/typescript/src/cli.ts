@@ -555,7 +555,6 @@ import {
   DeepScanSettingsSchema,
   DEFAULT_SCAN_AUTH,
   FailureSeveritySchema,
-  REPORTABLE_SEVERITIES,
   SCAN_SEVERITIES,
   ScanSettingsSchema,
   pickScanSettings,
@@ -593,6 +592,13 @@ const findingArguments = z
   .min(1, "A finding must not be empty.")
   .array()
   .optional();
+
+function repositoryArgs(label = "Repository to inspect") {
+  return z.object({
+    repository: optionalText.describe(`${label} (default: current directory).`),
+  });
+}
+
 const MODEL_OPTIONS = modelOptions();
 type ModelCliOptions = z.infer<typeof MODEL_OPTIONS>;
 const MATCHING_OPTIONS = modelOptions(
@@ -695,6 +701,24 @@ function optionalValue(flag: string) {
   return optionValue(flag).optional();
 }
 
+// A description alone declares an optional, nonempty string option.
+// Keep every other schema explicit, including defaults and arrays.
+function commandOptions<Shape extends Record<string, string | z.ZodType>>(
+  shape: Shape,
+) {
+  const fields = Object.entries(shape).map(([key, value]) => {
+    if (typeof value !== "string") return [key, value];
+    return [key, optionalValue(cliOptionFlag(key)).describe(value)];
+  });
+  return z.object(
+    Object.fromEntries(fields) as {
+      [Key in keyof Shape]: Shape[Key] extends string
+        ? ReturnType<typeof optionalValue>
+        : Shape[Key];
+    },
+  );
+}
+
 function repeatedValue(flag: string) {
   return z.array(optionValue(flag)).default([]);
 }
@@ -717,25 +741,19 @@ function hasSkillOverrides({ auth, ...options }: Record<string, unknown>) {
 }
 
 function remediationInputOptions(verb: "Patch" | "Verify") {
-  return z.object({
-    scan: optionalValue("--scan").describe(
-      `${verb} open findings from a saved scan ID or the latest completed scan.`,
+  return commandOptions({
+    scan: `${verb} open findings from a saved scan ID or the latest completed scan.`,
+    severity: FailureSeveritySchema.optional().describe(
+      `${verb} saved findings at or above LEVEL.`,
     ),
-    severity: z
-      .enum(REPORTABLE_SEVERITIES)
-      .optional()
-      .describe(`${verb} saved findings at or above LEVEL.`),
     linearIssue: repeatedValue("--linear-issue").describe(
       "Linear issue identifier or URL; repeat for more issues.",
     ),
-    linearProject: optionalValue("--linear-project").describe(
+    linearProject:
       verb === "Patch"
         ? "Patch every open issue in this Linear project."
         : "Verify issues in this Linear project.",
-    ),
-    linearFilter: optionalValue("--linear-filter").describe(
-      "JSON Linear issue filter for --linear-project.",
-    ),
+    linearFilter: "JSON Linear issue filter for --linear-project.",
     linearApiKey: linearApiKeyOption(),
   });
 }
@@ -751,24 +769,20 @@ function linearApiKeyOption() {
     );
 }
 
-const PUBLICATION_DESTINATION_OPTIONS = z.object({
+const PUBLICATION_DESTINATION_OPTIONS = commandOptions({
   to: z
     .literal("linear")
     .default("linear")
     .describe("Publication destination."),
-  linearTeam: optionalValue("--linear-team").describe(
-    "Linear team ID; defaults to CODEX_SECURITY_LINEAR_TEAM.",
-  ),
+  linearTeam: "Linear team ID; defaults to CODEX_SECURITY_LINEAR_TEAM.",
   linearApiKey: linearApiKeyOption(),
-  linearProject: optionalValue("--linear-project").describe(
+  linearProject:
     "Optional Linear project ID; defaults to CODEX_SECURITY_LINEAR_PROJECT.",
-  ),
   project: optionalValue("--project")
     .describe("Alias for --linear-project.")
     .meta({ deprecated: true }),
-  linearAssignee: optionalValue("--linear-assignee").describe(
+  linearAssignee:
     "Linear assignee email or user ID; omit to leave issues unassigned.",
-  ),
 });
 
 function publicationDestination(
@@ -1331,11 +1345,9 @@ function modelOptions(
   modelDescription = `Model to use (default: ${DEFAULT_SCAN_MODEL_CONFIGURATION.model}).`,
   effortDescription = `Model reasoning effort (default: ${DEFAULT_SCAN_MODEL_CONFIGURATION.reasoningEffort}).`,
 ) {
-  return z.object({
-    model: optionalValue("--model").describe(modelDescription),
-    effort: optionalValue("--effort").describe(
-      `${effortDescription} Passed through to Codex; supported values depend on the model, provider, and Codex version.`,
-    ),
+  return commandOptions({
+    model: modelDescription,
+    effort: `${effortDescription} Passed through to Codex; supported values depend on the model, provider, and Codex version.`,
   });
 }
 
@@ -3276,11 +3288,7 @@ export async function main(
     description: "List open findings for a repository across its scans.",
     examples: [{ args: { repository: "." } }],
     hint: "Use findings false-positive to record a triage decision for an occurrence.",
-    args: z.object({
-      repository: optionalText.describe(
-        "Repository to inspect (default: current directory).",
-      ),
-    }),
+    args: repositoryArgs(),
     output: jsonDocument.optional(),
     async run({ args, format }) {
       const requestedPath = resolveInputPath(
@@ -3336,11 +3344,7 @@ export async function main(
     description: "List imported vendor evidence for a local repository.",
     examples: [{ args: { repository: "." } }],
     hint: "Use publish findings FILE --to local to save a vendor report. See publish findings --help for its required selectors.",
-    args: z.object({
-      repository: optionalText.describe(
-        "Local repository to inspect (default: current directory).",
-      ),
-    }),
+    args: repositoryArgs("Local repository to inspect"),
     output: jsonDocument.optional(),
     async run({ args, format, error: incurError }) {
       const { signal, removeSignals } = commandSignal(dependencies);
@@ -3441,11 +3445,7 @@ export async function main(
       description: "List saved scans for a repository or scan root.",
       examples: [{ args: { repository: "." } }],
       hint: "Use scans show SCAN_ID for results or scans logs SCAN_ID for activity.",
-      args: z.object({
-        repository: optionalText.describe(
-          "Repository to inspect (default: current directory).",
-        ),
-      }),
+      args: repositoryArgs(),
       options: z.object({
         scanRoot: optionalText.describe(
           "Include scans whose output is under ROOT.",
@@ -3688,12 +3688,11 @@ export async function main(
           "Saved scan identifier (default: latest completed in this worktree).",
         ),
       }),
-      options: z.object({
+      options: commandOptions({
         dependencySource: DEPENDENCY_SOURCE_OPTION,
         showCost: SHOW_COST_OPTION,
-        scanPromptFile: optionalValue("--scan-prompt-file").describe(
+        scanPromptFile:
           "Supply additional scan instructions; required when the saved scan used them.",
-        ),
         validationPromptFile: VALIDATION_PROMPT_OPTION.describe(
           "Use FILE for custom validation; required when rerunning a custom-validation scan.",
         ),
@@ -4617,7 +4616,7 @@ export async function main(
             "Saved report in a format accepted by the selected reader.",
           ),
       }),
-      options: z.object({
+      options: commandOptions({
         to: z
           .enum(["cloud", "local"])
           .describe("Import destination (required)."),
@@ -4629,15 +4628,12 @@ export async function main(
           .describe(
             "Select the file reader for this report. OpenGrep findings use the semgrep storage provider. Tenable and Tenzai require --to local and --source-repository-url. CrowdStrike requires --to local.",
           ),
-        sourceRepositoryUrl: optionalValue("--source-repository-url").describe(
+        sourceRepositoryUrl:
           "Source repository URL when required by the selected reader. Checked against the Cloud destination or configured local Git remotes.",
-        ),
-        inspectorProjectArn: optionalValue("--inspector-project-arn").describe(
+        inspectorProjectArn:
           "Full Inspector project ARN independently verified for --source-repository-url. Required when the report does not identify its repository by URL.",
-        ),
-        trivyScanRoot: optionalValue("--trivy-scan-root").describe(
+        trivyScanRoot:
           "Repository-relative directory scanned by Trivy. Use . for the repository root. Required unless Git metadata confirms a whole-checkout scan.",
-        ),
         sourceKey: optionValue("--source-key").describe(
           "Stable namespace for the vendor tenant and findings; does not select a project.",
         ),
@@ -5013,7 +5009,7 @@ export async function main(
         "GitHub repository in OWNER/REPO form.",
       ),
     }),
-    options: z.object({
+    options: commandOptions({
       githubAlert: z
         .array(
           optionValue("--github-alert").regex(
@@ -5025,9 +5021,7 @@ export async function main(
         .describe(
           "Exact alert number, regardless of state; repeat to select a subset.",
         ),
-      githubRef: optionalValue("--github-ref").describe(
-        "Git reference to inspect (default: default branch).",
-      ),
+      githubRef: "Git reference to inspect (default: default branch).",
       githubState: z
         .enum(GITHUB_ALERT_STATES)
         .default("open")
@@ -5128,25 +5122,18 @@ export async function main(
       hint: "Requires AWS CLI v2.38.5 or later installed outside the checkout. Bulk collection requires exactly one Git repository and allows S3 sources. For one finding, pass --finding-id and --source-root. The CLI checks for one Git repository and no S3 sources when --repository-name is omitted. Save --format json output for publish findings --provider continuum.",
       destructive: false,
       args: z.object({ environmentId: continuumEnvironmentId }),
-      options: z
-        .object({
-          awsProfile: optionalValue("--aws-profile").describe(
-            "AWS CLI profile (default: use the AWS CLI's configured credentials).",
-          ),
-          awsRegion: optionalValue("--aws-region").describe(
-            "AWS Region (default: use the AWS CLI's configured Region).",
-          ),
-          findingId: continuumFindingId.optional(),
-          sourceRoot: optionValue("--source-root")
-            .refine(isAbsolute, "--source-root must be an absolute path.")
-            .optional()
-            .describe(
-              "Absolute path of the selected checkout for --finding-id.",
-            ),
-          repositoryName: optionalValue("--repository-name").describe(
-            "Exact AWS source name for the selected finding's repository. Required unless the environment has one Git repository and no S3 sources.",
-          ),
-        })
+      options: commandOptions({
+        awsProfile:
+          "AWS CLI profile (default: use the AWS CLI's configured credentials).",
+        awsRegion: "AWS Region (default: use the AWS CLI's configured Region).",
+        findingId: continuumFindingId.optional(),
+        sourceRoot: optionValue("--source-root")
+          .refine(isAbsolute, "--source-root must be an absolute path.")
+          .optional()
+          .describe("Absolute path of the selected checkout for --finding-id."),
+        repositoryName:
+          "Exact AWS source name for the selected finding's repository. Required unless the environment has one Git repository and no S3 sources.",
+      })
         .refine(
           (options) =>
             options.findingId !== undefined ||
@@ -5283,7 +5270,7 @@ export async function main(
       args: z.object({
         project: requiredArgument.describe("Snyk project ID."),
       }),
-      options: z.object({
+      options: commandOptions({
         org: optionValue("--org").describe(
           "Snyk organization ID (alias: --snyk-org).",
         ),
@@ -5291,9 +5278,8 @@ export async function main(
           .enum(["open-source", "code"])
           .default("open-source")
           .describe("Snyk product to retrieve"),
-        snykApiOrigin: optionalValue("--snyk-api-origin").describe(
+        snykApiOrigin:
           "Official regional Snyk API origin (default: https://api.snyk.io).",
-        ),
         sourceRepositoryUrl: optionValue("--source-repository-url").describe(
           "Explicit source-control repository mapping for the monitored project.",
         ),
@@ -5361,7 +5347,7 @@ export async function main(
           "Exact Semgrep project name, typically owner/repository.",
         ),
       }),
-      options: z.object({
+      options: commandOptions({
         deployment: optionValue("--deployment").describe(
           "Semgrep deployment slug (alias: --semgrep-deployment).",
         ),
@@ -5372,9 +5358,8 @@ export async function main(
           .enum(SEMGREP_PLATFORM_PRODUCTS)
           .default("sast")
           .describe("Semgrep Findings API issue type"),
-        sourceRepositoryUrl: optionalValue("--source-repository-url").describe(
+        sourceRepositoryUrl:
           "Explicit mapping when the Semgrep project has no SCM URL.",
-        ),
       }),
       output: z
         .object({
@@ -5448,22 +5433,17 @@ export async function main(
           "Replay a saved sonar-issues/v1 capture without connecting to Sonar.",
         ),
       }),
-      options: z.object({
-        sonarProject: optionalValue("--sonar-project").describe(
+      options: commandOptions({
+        sonarProject:
           "Sonar project key (defaults to the checkout’s project binding).",
-        ),
-        sonarBranch: optionalValue("--sonar-branch").describe(
+        sonarBranch:
           "Analyzed Sonar branch (default: the project's main branch).",
-        ),
-        sonarPullRequest: optionalValue("--sonar-pull-request").describe(
-          "Sonar pull request key, instead of a branch.",
-        ),
+        sonarPullRequest: "Sonar pull request key, instead of a branch.",
         sonarIssue: repeatedValue("--sonar-issue").describe(
           "Exact Sonar security issue key. Repeat to import a selection. Defaults to open and confirmed security issues.",
         ),
-        sourceRepositoryUrl: optionalValue("--source-repository-url").describe(
+        sourceRepositoryUrl:
           "Verified repository URL when Sonar has no SCM binding.",
-        ),
         to: z
           .enum(["local", "cloud"])
           .default("local")
@@ -5718,21 +5698,14 @@ export async function main(
     .command("policy", {
       description: "Draft SECURITY.md for review.",
       destructive: true,
-      args: z.object({
-        repository: optionalText.describe(
-          "Repository or component directory (default: current directory).",
-        ),
-      }),
-      options: z.object({
-        path: optionalValue("--path").describe(
-          "Generate SECURITY.md for this repository-relative component directory.",
-        ),
+      args: repositoryArgs("Repository or component directory"),
+      options: commandOptions({
+        path: "Generate SECURITY.md for this repository-relative component directory.",
         knowledgeBase: repeatedValue("--knowledge-base").describe(
           "Add architecture or security-context files; repeat for multiple paths.",
         ),
-        outputDir: optionalValue("--output-dir").describe(
+        outputDir:
           "Private artifact directory outside the repository (default: Codex Security state).",
-        ),
         headless: optInFlag("Skip questions and sign-in prompts."),
         dryRun: optInFlag("Check inputs without generating a policy."),
         auth: SKILL_AUTH_OPTION,
@@ -5888,125 +5861,106 @@ export async function main(
         "Execution failures in JSON/JSONL --full-output return ok: false and keep scan results under data.",
       destructive: true,
       alias: { config: "c" },
-      args: z.object({
-        repository: optionalText.describe(
-          "Repository root to scan (default: current directory).",
+      args: repositoryArgs("Repository root to scan"),
+      options: commandOptions({
+        config: PROJECT_CONFIG_OPTION,
+        host: optInFlag(
+          "Run a scan over JSON-RPC stdin/stdout (use alone or with --diff REF). The host supplies the diff head.",
         ),
-      }),
-      options: z
-        .object({
-          config: PROJECT_CONFIG_OPTION,
-          host: optInFlag(
-            "Run a scan over JSON-RPC stdin/stdout (use alone or with --diff REF). The host supplies the diff head.",
+        workflowId:
+          "Reuse completed work in the named local findings workflow.",
+        cyberAccessProgram: ScanSettingsSchema.shape.cyberAccessProgram,
+        auth: SCAN_AUTH_OPTION,
+        verbose: VERBOSE_OPTION,
+        safetyIdentifier:
+          "Stable hashed end-user ID for model requests (1–64 characters). Requires a compatible Codex runtime.",
+        path: optionalRepeatedValue("--path").describe(
+          "Scan only repository-relative paths; repeat for multiple paths.",
+        ),
+        excludePath: optionalRepeatedValue("--exclude-path").describe(
+          "Exclude a literal repository-relative file or directory; repeat for multiple paths.",
+        ),
+        knowledgeBase: optionalRepeatedValue("--knowledge-base").describe(
+          "Security-context files or directories; repeatable. Replaces the configured list.",
+        ),
+        rubric:
+          "Use this Markdown file to grade findings. Takes precedence over the default severity rubric.",
+        scanPromptFile:
+          "Append model instructions from FILE to the scan prompt.",
+        validationPromptFile: VALIDATION_PROMPT_OPTION.describe(
+          "Replace final validation with model instructions from FILE; standard mode only.",
+        ),
+        postScanPromptFile: POST_SCAN_PROMPT_OPTION,
+        diff: "Scan committed changes from this ref to --head; requires a clean, nonsparse checkout, including no untracked files.",
+        workingTree: z
+          .boolean()
+          .optional()
+          .meta({ default: false })
+          .describe(
+            "Scan staged, unstaged, and untracked changes against --base.",
           ),
-          workflowId: optionalValue("--workflow-id").describe(
-            "Reuse completed work in the named local findings workflow.",
+        head: "End ref for --diff; must match the checked-out commit (default: HEAD).",
+        base: "Git base ref for --working-tree (default: HEAD).",
+        mode: ScanSettingsSchema.shape.mode.describe(
+          "standard runs one scan; deep repeats discovery across workers for repository/path targets (default: standard).",
+        ),
+        leads: optionalRepeatedValue("--leads").describe(
+          "Review only the supplied SARIF 2.1.0 results unless dependency review is enabled. Repeat for multiple files. Replaces configured SARIF files.",
+        ),
+        includeDependencies: z
+          .boolean()
+          .optional()
+          .describe(
+            "Run Standard and investigate OSV matches for installed and locked dependencies. Use --include-dependencies=false to keep only supplied SARIF inputs.",
           ),
-          cyberAccessProgram: ScanSettingsSchema.shape.cyberAccessProgram,
-          auth: SCAN_AUTH_OPTION,
-          verbose: VERBOSE_OPTION,
-          safetyIdentifier: optionalValue("--safety-identifier").describe(
-            "Stable hashed end-user ID for model requests (1–64 characters). Requires a compatible Codex runtime.",
-          ),
-          path: optionalRepeatedValue("--path").describe(
-            "Scan only repository-relative paths; repeat for multiple paths.",
-          ),
-          excludePath: optionalRepeatedValue("--exclude-path").describe(
-            "Exclude a literal repository-relative file or directory; repeat for multiple paths.",
-          ),
-          knowledgeBase: optionalRepeatedValue("--knowledge-base").describe(
-            "Security-context files or directories; repeatable. Replaces the configured list.",
-          ),
-          rubric: optionalValue("--rubric").describe(
-            "Use this Markdown file to grade findings. Takes precedence over the default severity rubric.",
-          ),
-          scanPromptFile: optionalValue("--scan-prompt-file").describe(
-            "Append model instructions from FILE to the scan prompt.",
-          ),
-          validationPromptFile: VALIDATION_PROMPT_OPTION.describe(
-            "Replace final validation with model instructions from FILE; standard mode only.",
-          ),
-          postScanPromptFile: POST_SCAN_PROMPT_OPTION,
-          diff: optionalValue("--diff").describe(
-            "Scan committed changes from this ref to --head; requires a clean, nonsparse checkout, including no untracked files.",
-          ),
-          workingTree: z
-            .boolean()
-            .optional()
-            .meta({ default: false })
-            .describe(
-              "Scan staged, unstaged, and untracked changes against --base.",
-            ),
-          head: optionalValue("--head").describe(
-            "End ref for --diff; must match the checked-out commit (default: HEAD).",
-          ),
-          base: optionalValue("--base").describe(
-            "Git base ref for --working-tree (default: HEAD).",
-          ),
-          mode: ScanSettingsSchema.shape.mode.describe(
-            "standard runs one scan; deep repeats discovery across workers for repository/path targets (default: standard).",
-          ),
-          leads: optionalRepeatedValue("--leads").describe(
-            "Review only the supplied SARIF 2.1.0 results unless dependency review is enabled. Repeat for multiple files. Replaces configured SARIF files.",
-          ),
-          includeDependencies: z
-            .boolean()
-            .optional()
-            .describe(
-              "Run Standard and investigate OSV matches for installed and locked dependencies. Use --include-dependencies=false to keep only supplied SARIF inputs.",
-            ),
-          dependencySource: DEPENDENCY_SOURCE_OPTION,
-          dependencyWorkers: ScanSettingsSchema.shape.leadWorkers.describe(
-            "Shared reviewer limit for --include-dependencies or dependencies in scan.inputs (default 1, including the coordinator).",
-          ),
-          leadWorkers: ScanSettingsSchema.shape.leadWorkers.describe(
-            "Shared reviewer limit for --leads (default 1, including the coordinator). Requires an explicit --leads file.",
-          ),
-          onLeadResolutionFailure:
-            ScanSettingsSchema.shape.onLeadResolutionFailure,
-          maxTime: ScanSettingsSchema.shape.maxTimeMinutes,
-          ...DEEP_SCAN_OPTION_SCHEMAS,
-          ...SCAN_MODEL_OPTIONS,
-          outputDir: optionalValue("--output-dir").describe(
-            "New or empty artifact directory outside the enclosing Git worktree (default: Codex Security state; CODEX_SECURITY_STATE_DIR).",
-          ),
-          archiveExisting: ARCHIVE_EXISTING_OPTION.describe(
-            "Archive existing results in the output directory set by --output-dir or configuration.",
-          ),
-          ...RUNTIME_OPTION_SCHEMAS,
-          failOnSeverity: FailureSeveritySchema.optional().describe(
-            "Exit 1 if findings at or above LEVEL remain after optional patching.",
-          ),
-          patch: optInFlag(
-            `Patch and verify findings after a scan without a cost limit. Unless a model is set, prefer ${PREFERRED_PATCH_MODEL} when compatible.`,
-          ),
-          validate: optInFlag(
-            "Validate after sealing the scan. Uses the configured provider, or the existing Codex validator. --validate=NAME overrides the provider.",
-          ),
-          patchSeverity: z
-            .enum(REPORTABLE_SEVERITIES)
-            .optional()
-            .describe(
-              "Patch threshold (default: low); requires --patch. Interactive runs can select findings.",
-            ),
-          createPr: CREATE_PR_OPTION.describe(
-            "Create a draft pull request or merge request after verified patches; requires --patch.",
-          ),
-          maxCost: ScanSettingsSchema.shape.maxCostUsd.describe(
-            "Estimated scan budget in USD; may overshoot. Run patching or validation separately.",
-          ),
-          ownerSuggestions: ScanSettingsSchema.shape.ownerSuggestions,
-          showCost: SHOW_COST_OPTION,
-          headless: optInFlag(
-            "Use plain text progress and skip interactive prompts.",
-          ),
-          dryRun: optInFlag(
-            "Validate local scan inputs without starting a scan.",
-          ),
-          mock: optInFlag(
-            "Save synthetic Standard scan findings without calling an LLM.",
-          ),
-        })
+        dependencySource: DEPENDENCY_SOURCE_OPTION,
+        dependencyWorkers: ScanSettingsSchema.shape.leadWorkers.describe(
+          "Shared reviewer limit for --include-dependencies or dependencies in scan.inputs (default 1, including the coordinator).",
+        ),
+        leadWorkers: ScanSettingsSchema.shape.leadWorkers.describe(
+          "Shared reviewer limit for --leads (default 1, including the coordinator). Requires an explicit --leads file.",
+        ),
+        onLeadResolutionFailure:
+          ScanSettingsSchema.shape.onLeadResolutionFailure,
+        maxTime: ScanSettingsSchema.shape.maxTimeMinutes,
+        ...DEEP_SCAN_OPTION_SCHEMAS,
+        ...SCAN_MODEL_OPTIONS,
+        outputDir:
+          "New or empty artifact directory outside the enclosing Git worktree (default: Codex Security state; CODEX_SECURITY_STATE_DIR).",
+        archiveExisting: ARCHIVE_EXISTING_OPTION.describe(
+          "Archive existing results in the output directory set by --output-dir or configuration.",
+        ),
+        ...RUNTIME_OPTION_SCHEMAS,
+        failOnSeverity: FailureSeveritySchema.optional().describe(
+          "Exit 1 if findings at or above LEVEL remain after optional patching.",
+        ),
+        patch: optInFlag(
+          `Patch and verify findings after a scan without a cost limit. Unless a model is set, prefer ${PREFERRED_PATCH_MODEL} when compatible.`,
+        ),
+        validate: optInFlag(
+          "Validate after sealing the scan. Uses the configured provider, or the existing Codex validator. --validate=NAME overrides the provider.",
+        ),
+        patchSeverity: FailureSeveritySchema.optional().describe(
+          "Patch threshold (default: low); requires --patch. Interactive runs can select findings.",
+        ),
+        createPr: CREATE_PR_OPTION.describe(
+          "Create a draft pull request or merge request after verified patches; requires --patch.",
+        ),
+        maxCost: ScanSettingsSchema.shape.maxCostUsd.describe(
+          "Estimated scan budget in USD; may overshoot. Run patching or validation separately.",
+        ),
+        ownerSuggestions: ScanSettingsSchema.shape.ownerSuggestions,
+        showCost: SHOW_COST_OPTION,
+        headless: optInFlag(
+          "Use plain text progress and skip interactive prompts.",
+        ),
+        dryRun: optInFlag(
+          "Validate local scan inputs without starting a scan.",
+        ),
+        mock: optInFlag(
+          "Save synthetic Standard scan findings without calling an LLM.",
+        ),
+      })
         .refine(
           (options) =>
             options.leadWorkers === undefined || options.leads !== undefined,
@@ -6160,23 +6114,20 @@ export async function main(
           .min(1)
           .describe("Findings file to import."),
       }),
-      options: z
-        .object({
-          inputFormat: z
-            .enum(["csv", "json"])
-            .optional()
-            .describe("Input format (default: inferred from .csv or .json)."),
-          outputDir: optionalValue("--output-dir").describe(
-            "Artifact directory (default: Codex Security state; CODEX_SECURITY_STATE_DIR).",
-          ),
-          archiveExisting: ARCHIVE_EXISTING_OPTION,
-          dryRun: optInFlag("Validate the input without saving a scan."),
-        })
-        .refine(
-          (options) =>
-            !options.archiveExisting || options.outputDir !== undefined,
-          "--archive-existing requires --output-dir.",
-        ),
+      options: commandOptions({
+        inputFormat: z
+          .enum(["csv", "json"])
+          .optional()
+          .describe("Input format (default: inferred from .csv or .json)."),
+        outputDir:
+          "Artifact directory (default: Codex Security state; CODEX_SECURITY_STATE_DIR).",
+        archiveExisting: ARCHIVE_EXISTING_OPTION,
+        dryRun: optInFlag("Validate the input without saving a scan."),
+      }).refine(
+        (options) =>
+          !options.archiveExisting || options.outputDir !== undefined,
+        "--archive-existing requires --output-dir.",
+      ),
       examples: [
         { args: { file: "findings.csv" } },
         { args: { file: "report" }, options: { inputFormat: "json" } },
@@ -6233,21 +6184,16 @@ export async function main(
       ],
       hint: "Require a passing scan in CI to enforce a scan before merging.",
       destructive: true,
-      args: z.object({
-        repository: optionalText.describe(
-          "Git repository (default: current directory).",
-        ),
-      }),
+      args: repositoryArgs("Git repository"),
       options: z.object({
-        failOnSeverity: z
-          .enum(REPORTABLE_SEVERITIES)
-          .default("high")
-          .describe("Block commits for findings at or above LEVEL."),
+        failOnSeverity: FailureSeveritySchema.default("high").describe(
+          "Block commits for findings at or above LEVEL.",
+        ),
       }),
       output: z
         .object({
           hook: z.string(),
-          failOnSeverity: z.enum(REPORTABLE_SEVERITIES),
+          failOnSeverity: FailureSeveritySchema,
         })
         .optional(),
       async run({ args, options }) {
@@ -6315,10 +6261,9 @@ export async function main(
           "Codex Security findings JSON file.",
         ),
       }),
-      options: z.object({
-        sourceRoot: optionalValue("--source-root").describe(
+      options: commandOptions({
+        sourceRoot:
           "Local Git repository (default: current directory); analyzes committed HEAD.",
-        ),
         ...modelOptions(
           "Model for owner suggestions (default: Codex Security model).",
           "Reasoning effort (default: Codex Security effort).",
@@ -6369,7 +6314,7 @@ export async function main(
       examples: [{ options: { scan: "latest" } }],
       hint: `Use the built-in severity rubric or select --rubric FILE. Each uncached finding receives ${DEFAULT_REVIEW_RUNS} model reviews by default. Use --reprocess to replace saved assessments. --records accepts host-provided reviews over JSON-RPC.`,
       destructive: true,
-      options: z.object({
+      options: commandOptions({
         runs: reviewRunsOption.describe(
           "Number of independent classification runs (1–10)",
         ),
@@ -6379,15 +6324,10 @@ export async function main(
         reprocess: optInFlag(
           "Reclassify selected findings even when a matching assessment is saved.",
         ),
-        scan: optionalValue("--scan").describe(
-          "Saved scan ID, unique prefix, or latest.",
-        ),
-        scanDir: optionalValue("--scan-dir").describe(
-          "External completed scan directory.",
-        ),
-        rubric: optionalValue("--rubric").describe(
+        scan: "Saved scan ID, unique prefix, or latest.",
+        scanDir: "External completed scan directory.",
+        rubric:
           "Classification policy document. Takes precedence over the default rubric.",
-        ),
         knowledgeBase: repeatedValue("--knowledge-base").describe(
           "Supporting security context; repeat for more files or directories.",
         ),
@@ -6473,7 +6413,7 @@ export async function main(
       examples: [{ options: { scan: "latest" } }],
       hint: "Set CODEX_SECURITY_EMBEDDINGS_MODEL and CODEX_SECURITY_EMBEDDINGS_DIMENSIONS together. Only text-embedding-3-small and text-embedding-3-large default to OpenAI. Other models require CODEX_SECURITY_EMBEDDINGS_URL. Use CODEX_SECURITY_EMBEDDINGS_API_KEY for a separate token. A URL-only override can forward OPENAI_API_KEY or CODEX_API_KEY. Even with local embeddings, Codex may review findings remotely. Service-backed deduplication can save duplicate groups to the selected findings service. Use --records alone for host-provided reviews over JSON-RPC.",
       destructive: true,
-      options: z.object({
+      options: commandOptions({
         concurrency: positiveInteger
           .default(DEFAULT_DEDUPE_CONCURRENCY)
           .describe(
@@ -6482,12 +6422,9 @@ export async function main(
         records: optInFlag(
           "Run the versioned records JSON-RPC protocol on stdin/stdout; use alone.",
         ),
-        workflowId: optionalValue("--workflow-id").describe(
+        workflowId:
           "Resume the named local findings workflow; reuses its saved scan.",
-        ),
-        scan: optionalValue("--scan").describe(
-          "Saved scan ID, unique prefix, or latest.",
-        ),
+        scan: "Saved scan ID, unique prefix, or latest.",
         allRepositories: optInFlag(
           "Search all repositories instead of only the saved scan's repository.",
         ),
@@ -6664,58 +6601,50 @@ export async function main(
           "Project directory (default: current directory).",
         ),
       }),
-      options: z
-        .object({
-          config: PROJECT_CONFIG_OPTION,
-          cyberAccessProgram: ScanSettingsSchema.shape.cyberAccessProgram,
-          auth: SCAN_AUTH_OPTION,
-          component: repeatedValue("--component").describe(
-            "Scan this repository-relative path as a component; repeat for more.",
-          ),
-          componentsFile: optionalValue("--components-file").describe(
-            "Read a component plan from JSON.",
-          ),
-          auto: optInFlag("Ask Codex to divide the project into components."),
-          planOnly: optInFlag(
-            "Save components.json and print a command to run it. Explicit plans work offline.",
-          ),
-          headless: optInFlag(
-            "Print status lines instead of the interactive dashboard.",
-          ),
-          outputDir: optionalValue("--output-dir").describe(
-            "Empty results directory outside the repository.",
-          ),
-          workers: positiveInteger
-            .default(4)
-            .describe(
-              "Concurrent component scans; deep workers are configured per scan",
-            ),
-          knowledgeBase: optionalRepeatedValue("--knowledge-base").describe(
-            "Read shared security docs for every component.",
-          ),
-          scanPromptFile: optionalValue("--scan-prompt-file").describe(
-            "Append instructions from FILE to every scan.",
-          ),
-          postScanPromptFile: POST_SCAN_PROMPT_OPTION,
-          ...modelOptions("Model for planning and component scans.").shape,
-          provider: PROVIDER_OPTION,
-          maxCost: ScanSettingsSchema.shape.maxCostUsd.describe(
-            "Stop each component scan if estimated USD cost exceeds AMOUNT.",
-          ),
-          maxTotalCost: ScanSettingsSchema.shape.maxCostUsd.describe(
-            "Divide the estimated USD budget among explicit components for this invocation; skip model-based finding matching and owner suggestions.",
-          ),
-          showCost: SHOW_COST_OPTION,
-          ...RUNTIME_OPTION_SCHEMAS,
-        })
-        .refine(
-          (options) =>
-            Number(options.component.length > 0) +
-              Number(options.componentsFile !== undefined) +
-              Number(options.auto) ===
-            1,
-          "Choose exactly one of --component, --components-file, or --auto.",
+      options: commandOptions({
+        config: PROJECT_CONFIG_OPTION,
+        cyberAccessProgram: ScanSettingsSchema.shape.cyberAccessProgram,
+        auth: SCAN_AUTH_OPTION,
+        component: repeatedValue("--component").describe(
+          "Scan this repository-relative path as a component; repeat for more.",
         ),
+        componentsFile: "Read a component plan from JSON.",
+        auto: optInFlag("Ask Codex to divide the project into components."),
+        planOnly: optInFlag(
+          "Save components.json and print a command to run it. Explicit plans work offline.",
+        ),
+        headless: optInFlag(
+          "Print status lines instead of the interactive dashboard.",
+        ),
+        outputDir: "Empty results directory outside the repository.",
+        workers: positiveInteger
+          .default(4)
+          .describe(
+            "Concurrent component scans; deep workers are configured per scan",
+          ),
+        knowledgeBase: optionalRepeatedValue("--knowledge-base").describe(
+          "Read shared security docs for every component.",
+        ),
+        scanPromptFile: "Append instructions from FILE to every scan.",
+        postScanPromptFile: POST_SCAN_PROMPT_OPTION,
+        ...modelOptions("Model for planning and component scans.").shape,
+        provider: PROVIDER_OPTION,
+        maxCost: ScanSettingsSchema.shape.maxCostUsd.describe(
+          "Stop each component scan if estimated USD cost exceeds AMOUNT.",
+        ),
+        maxTotalCost: ScanSettingsSchema.shape.maxCostUsd.describe(
+          "Divide the estimated USD budget among explicit components for this invocation; skip model-based finding matching and owner suggestions.",
+        ),
+        showCost: SHOW_COST_OPTION,
+        ...RUNTIME_OPTION_SCHEMAS,
+      }).refine(
+        (options) =>
+          Number(options.component.length > 0) +
+            Number(options.componentsFile !== undefined) +
+            Number(options.auto) ===
+          1,
+        "Choose exactly one of --component, --components-file, or --auto.",
+      ),
       output: jsonDocument.optional(),
       async run({ args, options }) {
         const controller = new AbortController();
@@ -6978,7 +6907,7 @@ export async function main(
           "CSV repository list; omit to discover repositories interactively.",
         ),
       }),
-      options: z.object({
+      options: commandOptions({
         config: PROJECT_CONFIG_OPTION,
         recover: optInFlag(
           "Recover failed or interrupted attempts in an existing campaign, preserving their artifacts and checkouts.",
@@ -7001,9 +6930,7 @@ export async function main(
         mode: ScanSettingsSchema.shape.mode.describe(
           "Default scan mode for repositories without a CSV mode.",
         ),
-        scanPromptFile: optionalValue("--scan-prompt-file").describe(
-          "Append instructions from FILE to every scan.",
-        ),
+        scanPromptFile: "Append instructions from FILE to every scan.",
         validationPromptFile: VALIDATION_PROMPT_OPTION.describe(
           "Replace final validation with FILE for every standard scan.",
         ),
@@ -7309,42 +7236,33 @@ export async function main(
           "Saved result directory (default: latest completed scan).",
         ),
       }),
-      options: z
-        .object({
-          artifact: z
-            .enum(["findings", "threat-model"])
-            .default("findings")
-            .describe("Saved artifact to export"),
-          scan: optionalValue("--scan").describe(
-            "Saved scan ID, unique prefix, or latest completed scan ('latest').",
+      options: commandOptions({
+        artifact: z
+          .enum(["findings", "threat-model"])
+          .default("findings")
+          .describe("Saved artifact to export"),
+        scan: "Saved scan ID, unique prefix, or latest completed scan ('latest').",
+        exportFormat: z
+          .enum(["csv", "json", "sarif", "md", "servicenow-avit"])
+          .optional()
+          .describe(
+            "Findings: csv, json, servicenow-avit, or sarif (default). Threat models use md.",
           ),
-          exportFormat: z
-            .enum(["csv", "json", "sarif", "md", "servicenow-avit"])
-            .optional()
-            .describe(
-              "Findings: csv, json, servicenow-avit, or sarif (default). Threat models use md.",
-            ),
-          avitTemplate: optionalValue("--avit-template").describe(
-            "Per-application CSV template required for servicenow-avit exports.",
-          ),
-          output: optionalValue("--output").describe(
-            "FILE to replace or '-' for raw stdout. Default filenames are created only if absent.",
-          ),
-          sourceRoot: optionalValue("--source-root").describe(
-            "Repository checkout used for SARIF source-line fingerprints.",
-          ),
-          python: optionalValue("--python").describe(
-            "Deprecated. Accepted for compatibility and ignored.",
-          ),
-        })
-        .refine(
-          (options) =>
-            options.sourceRoot === undefined ||
-            (options.artifact === "findings" &&
-              (options.exportFormat === undefined ||
-                options.exportFormat === "sarif")),
-          "--source-root is only supported with --export-format sarif",
-        ),
+        avitTemplate:
+          "Per-application CSV template required for servicenow-avit exports.",
+        output:
+          "FILE to replace or '-' for raw stdout. Default filenames are created only if absent.",
+        sourceRoot:
+          "Repository checkout used for SARIF source-line fingerprints.",
+        python: "Deprecated. Accepted for compatibility and ignored.",
+      }).refine(
+        (options) =>
+          options.sourceRoot === undefined ||
+          (options.artifact === "findings" &&
+            (options.exportFormat === undefined ||
+              options.exportFormat === "sarif")),
+        "--source-root is only supported with --export-format sarif",
+      ),
       async run({ args, options }) {
         rawExportOutput = options.output === "-";
         try {
@@ -7485,18 +7403,14 @@ export async function main(
           "Finding text, a local file path or file URL. Use text:VALUE to pass path-shaped prose. With --scan, pass saved finding IDs. To replace a failed paid Tenzai test, pass OCCURRENCE_ID@TEST_ID.",
         ),
       }),
-      options: z.object({
+      options: commandOptions({
         ...investigationOptions.shape,
-        package: optionalValue("--package").describe(
+        package:
           "Check a package such as npm:lodash against published advisories or one supplied description.",
-        ),
         config: PROJECT_CONFIG_OPTION,
-        scan: optionalValue("--scan").describe(
-          "Select a completed scan by ID or latest. Submissions use open findings.",
-        ),
-        provider: optionalValue("--provider").describe(
+        scan: "Select a completed scan by ID or latest. Submissions use open findings.",
+        provider:
           "Choose continuum or tenzai for this saved scan. Overrides scan.validation.provider.",
-        ),
         history: optInFlag(
           "Show saved assessments for this scan, including closed findings. Never submit or poll.",
         ),
@@ -7505,18 +7419,14 @@ export async function main(
         ),
         auth: SCAN_AUTH_OPTION,
         ...SKILL_CONFIG_OPTIONS.shape,
-        context: optionalValue("--context").describe(
-          "Add inline security context and reviewer feedback.",
-        ),
-        contextFile: optionalValue("--context-file").describe(
+        context: "Add inline security context and reviewer feedback.",
+        contextFile:
           "Read security context and reviewer feedback from a UTF-8 file.",
-        ),
         knowledgeBase: repeatedValue("--knowledge-base").describe(
           "Add context files or directories (text, PDF, DOCX); repeat for multiple paths.",
         ),
-        outputSchema: optionalValue("--output-schema").describe(
+        outputSchema:
           "Return JSON matching a Codex-supported JSON Schema file.",
-        ),
       }),
       async run({ options, format, formatExplicit }) {
         let knowledgeBase: PreparedKnowledgeBase | undefined;
@@ -8128,7 +8038,7 @@ export async function main(
             "Issue text, a local file path or URL, or a saved finding identifier. Use text:VALUE to pass path-shaped prose.",
           ),
       }),
-      options: z.object({
+      options: commandOptions({
         host: optInFlag(
           "Run one hosted patch over JSON-RPC stdin/stdout; use alone.",
         ),
@@ -8146,9 +8056,8 @@ export async function main(
         validationPromptFile: VALIDATION_PROMPT_OPTION.describe(
           "Read custom patch validation instructions from a UTF-8 file.",
         ),
-        resumePr: optionalValue("--resume-pr").describe(
+        resumePr:
           "Resume publication of a saved patch branch without patching again.",
-        ),
         codex: SKILL_CONFIG_OPTIONS.shape.codex,
       }),
       examples: [
