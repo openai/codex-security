@@ -647,6 +647,8 @@ describe("scan target normalization", () => {
 
     const environment = {
       FILTER_API_KEY: "fixture-scan",
+      HACKERONE_API_USERNAME: secret,
+      HackerOne_Api_Token: secret,
       TENZAI_SERVICE_ACCOUNT_TOKEN: secret,
       Tenzai_Service_Account_Token: secret,
       CODEX_SECURITY_EMBEDDINGS_API_KEY: secret,
