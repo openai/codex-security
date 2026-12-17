@@ -1,4 +1,11 @@
-import { createHash } from "node:crypto";
+import { sha256Text } from "./contract-values.js";
+import {
+  workflowStages,
+  type WorkflowStages,
+  type WorkflowReceipts,
+  type DedupePendingWrite,
+  type ScanMetadata,
+} from "./workflow-receipts.js";
 import { isWithin } from "./trusted-executable.js";
 import type { JsonObject } from "./config.js";
 import type { LoadedContract } from "./contract.js";
@@ -16,7 +23,8 @@ import {
   type WorkbenchCommandOptions,
 } from "./runtime.js";
 
-export type WorkflowStage = "scan" | "publish" | "dedupe";
+export type { DedupePendingWrite } from "./workflow-receipts.js";
+export type WorkflowStage = keyof WorkflowReceipts;
 export interface WorkflowBinding {
   repositoryPath?: string;
   scanRequestDigest?: string;
@@ -29,20 +37,7 @@ export interface WorkflowBinding {
 export interface WorkflowState extends WorkflowBinding {
   id: string;
   recordedCost?: ScanCost | null;
-  stages: Record<
-    WorkflowStage,
-    {
-      status: "pending" | "running" | "failed" | "completed";
-      result?: unknown;
-      error?: string;
-      pendingWrite?: DedupePendingWrite;
-    }
-  >;
-}
-
-export interface DedupePendingWrite {
-  groups: string[][];
-  local?: { inputDigest: string; source: JsonObject; gitDisabled?: boolean };
+  stages: WorkflowStages;
 }
 
 interface SourceSnapshotOptions {
@@ -53,7 +48,7 @@ interface SourceSnapshotOptions {
 }
 
 export function workflowDigest(value: unknown): string {
-  return createHash("sha256").update(canonicalJson(value)).digest("hex");
+  return sha256Text(canonicalJson(value));
 }
 
 type ScanArtifacts = Pick<LoadedContract, "manifest" | "findings" | "review">;
@@ -108,7 +103,7 @@ export class FindingWorkflow {
   }
 
   async get(): Promise<WorkflowState | null> {
-    return (await this.command({ action: "get" })) as WorkflowState | null;
+    return this.command({ action: "get" });
   }
 
   async bind(binding: WorkflowBinding): Promise<WorkflowState> {
@@ -119,17 +114,17 @@ export class FindingWorkflow {
     return (await this.command({ action: "begin", stage }))!;
   }
 
-  async complete(
-    stage: WorkflowStage,
-    result: unknown,
+  async complete<S extends WorkflowStage>(
+    stage: S,
+    result: WorkflowReceipts[S],
   ): Promise<WorkflowState> {
     return (await this.command({ action: "complete", stage, result }))!;
   }
 
-  async fail(
-    stage: WorkflowStage,
+  async fail<S extends WorkflowStage>(
+    stage: S,
     error: unknown,
-    result?: unknown,
+    result?: WorkflowReceipts[S],
   ): Promise<void> {
     await this.command({
       action: "fail",
@@ -139,10 +134,18 @@ export class FindingWorkflow {
     }).catch(() => undefined);
   }
 
-  async run<T>(stage: WorkflowStage, operation: () => Promise<T>): Promise<T> {
+  async run<S extends "publish" | "dedupe">(
+    stage: S,
+    operation: () => Promise<WorkflowReceipts[S]>,
+  ): Promise<WorkflowReceipts[S]> {
     const state = await this.begin(stage);
-    if (state.stages[stage].status === "completed")
-      return state.stages[stage].result as T;
+    const saved: {
+      [K in WorkflowStage]:
+        | { status: "completed"; result: WorkflowReceipts[K] }
+        | { status: "pending" | "running" | "failed" };
+    } = state.stages;
+    const receipt = saved[stage];
+    if (receipt.status === "completed") return receipt.result;
     try {
       const result = await operation();
       await this.complete(stage, result);
@@ -156,7 +159,7 @@ export class FindingWorkflow {
   async completeScan(
     artifacts: ScanArtifacts,
     scanDir: string,
-    result: unknown,
+    result: ScanMetadata,
     mode: "replay" | "fresh",
   ): Promise<WorkflowState> {
     return (await this.command({
@@ -223,7 +226,7 @@ export class FindingWorkflow {
   }
 
   async prepareDedupe(
-    result: unknown,
+    result: WorkflowReceipts["dedupe"],
     pendingWrite: DedupePendingWrite,
   ): Promise<void> {
     await this.command({
@@ -236,7 +239,14 @@ export class FindingWorkflow {
 
   private async command(payload: object): Promise<WorkflowState | null> {
     const result = await this.request(payload);
-    return result["workflow"] as unknown as WorkflowState | null;
+    const workflow = result["workflow"] as
+      (Omit<WorkflowState, "stages"> & { stages: unknown }) | null;
+    if (workflow === null && "action" in payload && payload.action === "get")
+      return null;
+    const stages = workflowStages.safeParse(workflow?.stages);
+    if (!workflow || workflow.id !== this.id || !stages.success)
+      throw new CodexSecurityError("Invalid saved findings workflow receipt.");
+    return { ...workflow, stages: stages.data };
   }
 
   private async request(payload: object): Promise<JsonObject> {

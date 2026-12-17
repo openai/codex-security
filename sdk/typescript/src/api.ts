@@ -225,6 +225,7 @@ import type { LeadSourcePreview, ScanLeads } from "./scan-leads.js";
 import type { LeadRequest } from "./dependency-leads.js";
 import type { DependencySourceCounts } from "./dependency-tools.js";
 import type { LeadSession, LeadTeam } from "./lead-team.js";
+import type { ScanMetadata } from "./workflow-receipts.js";
 import { FindingWorkflow, workflowDigest } from "./finding-workflow.js";
 import { reviewSqliteHome } from "./deduplication/codex-review.js";
 import {
@@ -232,7 +233,6 @@ import {
   ScanResult,
   type RepositoryFinding,
   type TurnResultMetadata,
-  type ScanResultOptions,
 } from "./result.js";
 import {
   formatSecurityPolicyText,
@@ -1014,18 +1014,8 @@ export class CodexSecurity {
     });
     if (state.scanId && state.scanDir) await protectArtifacts(state.scanDir);
     await this.#operationTelemetry?.activatePersistence(toolRoots);
-    type ScanMetadata = Pick<
-      ScanResultOptions,
-      | "threadId"
-      | "turnResult"
-      | "requestedCyberAccessProgram"
-      | "sarifPath"
-      | "repositoryFindings"
-      | "ownerSuggestionsPath"
-      | "ownerSuggestionsError"
-    >;
     if (state.scanId && state.scanDir) {
-      let metadata = state.stages.scan.result as ScanMetadata | undefined;
+      let metadata = state.stages.scan.result ?? undefined;
       let completed = state.stages.scan.status === "completed";
       let expectedManifestDigest: string | undefined;
       if (!completed) {

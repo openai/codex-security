@@ -38,6 +38,7 @@ import {
   workflowDigest,
 } from "../finding-workflow.js";
 import { publishScanToCustomInternal } from "../custom-publish.js";
+import type { WorkflowReceipts } from "../workflow-receipts.js";
 import {
   CheckpointedReviewRunner,
   reviewSettingsDigest,
@@ -281,7 +282,7 @@ async function deduplicateResolvedScan(
       ),
     };
   }
-  const dedupe = async (): Promise<DeduplicateScanResult> => {
+  const dedupe = async (): Promise<WorkflowReceipts["dedupe"]> => {
     if (local) {
       await (
         workflow ?? new FindingWorkflow(scanId, environment)
@@ -294,7 +295,7 @@ async function deduplicateResolvedScan(
       emitDiagnostic(options.onDiagnostic, { event: "preparation.completed" });
     }
     const saved = (await workflow?.get())?.stages.dedupe;
-    if (saved?.pendingWrite) {
+    if (saved?.pendingWrite && saved.result) {
       if (
         local &&
         (saved.pendingWrite.local?.inputDigest !== local.inputDigest ||
@@ -302,9 +303,8 @@ async function deduplicateResolvedScan(
             workflowDigest(
               await workflow!.sourceSnapshot(repositoryPath, {
                 gitDisabled: saved.pendingWrite.local.gitDisabled,
-                privateStatePaths: (saved.pendingWrite.local.source[
-                  "privateStatePaths"
-                ] ?? []) as string[],
+                privateStatePaths:
+                  saved.pendingWrite.local.source.privateStatePaths,
               }),
             ))
       ) {
@@ -313,7 +313,7 @@ async function deduplicateResolvedScan(
         );
       }
       await client.storeDedupeGroups(saved.pendingWrite.groups);
-      return saved.result as DeduplicateScanResult;
+      return saved.result;
     }
     const reviewEnvironment = dependencies.reviewer
       ? environment
@@ -447,10 +447,10 @@ async function deduplicateResolvedScan(
     ? await workflow.run("dedupe", dedupe)
     : await dedupe();
   options.signal?.throwIfAborted();
-  // Completed workflows and pending receipts from older releases omit this field.
-  return result.scanRepresentativeFindingIds === undefined
+  const { scanRepresentativeFindingIds } = result;
+  return scanRepresentativeFindingIds === undefined
     ? scanResult(result)
-    : result;
+    : { ...result, scanRepresentativeFindingIds };
 }
 
 async function modelConfigurationForReview(

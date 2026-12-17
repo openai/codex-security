@@ -111,3 +111,64 @@ test(blankHome, async () => {
     second,
   );
 });
+
+test("workflow digests retain canonical JSON bytes", () => {
+  const input = {
+    z: undefined,
+    a: [{ b: "雪", a: null }, undefined],
+    "10": 10,
+    "2": 2,
+  };
+  expect(workflowDigest(input)).toBe(
+    new Bun.CryptoHasher("sha256")
+      .update('{"2":2,"10":10,"a":[{"a":null,"b":"雪"},null]}')
+      .digest("hex"),
+  );
+});
+
+test("replay rejects invalid receipts before any operation can run", async () => {
+  const run = mock(async () => {
+    throw new Error("Unexpected operation");
+  });
+  const workflow = new FindingWorkflow(
+    "invalid",
+    process.env,
+    async () => ({
+      workflow: {
+        id: "invalid",
+        stages: {
+          scan: { status: "completed", result: null },
+          publish: { status: "completed", result: { findingIds: ["id"] } },
+          dedupe: { status: "pending" },
+        },
+      },
+    }),
+    { workbenchOptions: { pluginRoot: ".", environment: {} } },
+  );
+  await expect(workflow.run("publish", run)).rejects.toThrow(
+    "Invalid saved findings workflow receipt",
+  );
+  expect(run).not.toHaveBeenCalled();
+});
+
+test("a pending group write must agree with its saved deduplication", async () => {
+  const { workflowStages } = await import("../src/workflow-receipts.js");
+  const stages = {
+    scan: { status: "completed", result: null },
+    publish: { status: "pending" },
+    dedupe: {
+      status: "running",
+      previousError: "Lost acknowledgement",
+      result: {
+        scanId: "scan",
+        uniqueFindingIds: ["a"],
+        duplicateGroups: [["a", "b"]],
+        deduplicationStatus: "completed",
+      },
+      pendingWrite: { groups: [["a", "b"]] },
+    },
+  };
+  expect(workflowStages.parse(stages)).toEqual(stages);
+  stages.dedupe.pendingWrite.groups = [["a", "c"]];
+  expect(workflowStages.safeParse(stages).success).toBe(false);
+});

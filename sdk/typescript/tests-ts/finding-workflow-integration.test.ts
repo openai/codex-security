@@ -166,9 +166,18 @@ function restoreLegacyWorkflow(
 test("a terminated workflow resumes the unfinished stage and reuses the completed stage", async () => {
   const { environment } = await fixture();
   const path = new URL("../src/finding-workflow.ts", import.meta.url).href;
+  const publish = {
+    status: "completed",
+    result: {
+      scanId: "scan",
+      repositoryId: "repo",
+      findingCount: 1,
+      findingIds: ["first"],
+    },
+  };
   const source = `import { FindingWorkflow } from ${JSON.stringify(path)};
 const workflow = new FindingWorkflow("interrupted");
-await workflow.run("publish", async () => ({ findingIds: ["first"] }));
+await workflow.run("publish", async () => (${JSON.stringify(publish.result)}));
 await workflow.run("dedupe", async () => {
   setInterval(() => {}, 1000);
   process.stdout.write("ready");
@@ -188,15 +197,19 @@ await workflow.run("dedupe", async () => {
     await child.exited;
   }
   const workflow = new FindingWorkflow("interrupted", environment);
-  const publish = { status: "completed", result: { findingIds: ["first"] } };
   expect((await workflow.get())?.stages).toMatchObject({
     publish,
     dedupe: { status: "running" },
   });
-  expect(
-    (await workflow.run("publish", rejecting("Already published"))) as unknown,
-  ).toEqual(publish.result);
-  const result = { uniqueFindingIds: ["first"] };
+  expect(await workflow.run("publish", rejecting("Already published"))).toEqual(
+    publish.result,
+  );
+  const result = {
+    scanId: "scan",
+    uniqueFindingIds: ["first"],
+    duplicateGroups: [],
+    deduplicationStatus: "completed" as const,
+  };
   expect(await workflow.run("dedupe", async () => result)).toEqual(result);
   expect((await workflow.get())?.stages).toMatchObject({
     publish,
