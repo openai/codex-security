@@ -1,8 +1,15 @@
 import { isDecimalField } from "./contract-json.js";
 import type { Finding } from "./models.js";
-import { isNonEmptyString, isRecord, stringValues } from "./record.js";
+import {
+  canonicalJson,
+  isNonEmptyString,
+  isRecord,
+  stringValues,
+} from "./record.js";
 
 type Fields = Record<string, unknown>;
+type CitedFinding = Pick<Finding, "provenance" | "ruleId" | "locations"> &
+  Partial<Pick<Finding, "identity" | "summary">>;
 
 function isCitation(value: unknown): value is Fields {
   return (
@@ -16,7 +23,9 @@ function isCitation(value: unknown): value is Fields {
 }
 
 /** Keep reviewer order, including the remaining steps of each chain. */
-export function* leadCitations({ provenance }: Finding): Generator<Fields> {
+export function* leadCitations({
+  provenance,
+}: CitedFinding): Generator<Fields> {
   if (!isRecord(provenance)) return;
   const supporting = provenance["corroboratingLeads"];
   function* steps(lead: unknown) {
@@ -34,6 +43,65 @@ export function* leadCitations({ provenance }: Finding): Generator<Fields> {
     for (const lead of supporting) yield* steps(lead);
 }
 
+function chainReference(finding: CitedFinding, lead: Fields, chain: Fields[]) {
+  return {
+    citations: [lead, ...chain].map(({ report, run, result, ruleId }) => ({
+      report,
+      run,
+      result,
+      ruleId,
+    })),
+    description: lead["chainDescription"] || lead["summary"] || finding.summary,
+  };
+}
+
+function* assessments(findings: CitedFinding[]) {
+  for (const [index, finding] of findings.entries()) {
+    const reported = { ruleId: finding.ruleId, identity: finding.identity };
+    for (const lead of leadCitations(finding)) {
+      const chain = lead["chain"];
+      if (!Array.isArray(chain) || !chain.length) continue;
+      const reference = chainReference(finding, lead, chain.filter(isCitation));
+      const path = reference.citations;
+      const keys = [canonicalJson([path, reported])];
+      if (lead["affectedControl"])
+        keys.push(canonicalJson([path, lead["affectedControl"]]));
+      yield { keys, lead, reference, number: index + 1 };
+    }
+  }
+}
+
+/** Keep all assessments that connect the same ordered citations and controls. */
+export function* groupedChains(findings: CitedFinding[]) {
+  const pending = new Set(assessments(findings));
+  const byControl = new Map<string, typeof pending>();
+  for (const row of pending)
+    for (const key of row.keys) {
+      if (!byControl.has(key)) byControl.set(key, new Set());
+      byControl.get(key)!.add(row);
+    }
+
+  for (const first of pending) {
+    const numbers = new Set<number>();
+    const reviews = new Set([first]);
+    // Set iteration visits newly added reviews, including those that link
+    // this path to a second finding through a different control.
+    for (const row of reviews) {
+      pending.delete(row);
+      numbers.add(row.number);
+      for (const key of row.keys) {
+        for (const peer of byControl.get(key) ?? []) reviews.add(peer);
+        byControl.delete(key);
+      }
+    }
+    yield {
+      reference: first.reference,
+      numbers: [...numbers].sort((a, b) => a - b),
+      reviews: Array.from(reviews, (row) => row.lead),
+    };
+  }
+}
+
 const referenceFields = [
   "report",
   "run",
@@ -43,6 +111,7 @@ const referenceFields = [
   "versions",
   "sha256",
   "cveIds",
+  "advisoryIds",
   "chainDescription",
 ];
 
@@ -69,6 +138,9 @@ export function findingSummary(finding: Finding) {
         ? id
         : `${lead["report"]} runs[${lead["run"]}].results[${lead["result"]}]`,
     );
+  }
+  for (const { reviews } of groupedChains([finding])) {
+    const lead = reviews[0]!;
     if (lead["chainDescription"]) {
       const ids = stringValues(lead["cveIds"]).join(" → ");
       chains.push(`Linked CVEs  ${ids || "None"}\n${lead["chainDescription"]}`);
