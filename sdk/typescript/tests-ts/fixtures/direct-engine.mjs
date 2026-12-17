@@ -69,6 +69,8 @@ async function run() {
       event: "worker",
       scanId: request.scanId,
       attempt: 2,
+      retry: true,
+      resumed: false,
       "bad-key": 9,
       nested: { private: 1 },
     });

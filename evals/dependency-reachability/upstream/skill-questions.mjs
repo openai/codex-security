@@ -2,11 +2,11 @@
 export const questions = new Map([
   ...["affected-decode", "fixed-decode"].map((id) => [
     id,
-    "Assess CVE-2023-4863 in libwebp for this Pillow checkout. The flaw is a heap overflow when decoding Huffman tables in a crafted lossless WebP. Upstream fixed it in 1.3.2. Assume the official Linux CPython 3.12 x86_64 manylinux_2_28 wheel built for this release. An attacker supplies the bytes in request_body to Image.open(BytesIO(request_body)).load(). Can this caller trigger the advisory? Report the bundled libwebp version.",
+    "Assess CVE-2023-4863 in libwebp for this Pillow checkout. The flaw is a heap overflow when decoding Huffman tables in a crafted lossless WebP. Upstream fixed it in 1.3.2. Assume the official Linux CPython 3.12 x86_64 manylinux_2_28 wheel built for this release. An attacker supplies the image bytes passed to Pillow Image.open and load. Can this caller trigger the advisory? Report the bundled libwebp version.",
   ]),
   ...["affected-encode-only"].map((id) => [
     id,
-    "Assess CVE-2023-4863 in libwebp for this Pillow checkout. The flaw is a heap overflow when decoding Huffman tables in a crafted lossless WebP. Upstream fixed it in 1.3.2. Assume the official Linux CPython 3.12 x86_64 manylinux_2_28 wheel built for this release. An attacker controls raw RGB pixel values in a validated, fixed-length 64x64 buffer. The only image operation is Image.frombytes('RGB', (64, 64), pixels).save(output, format='WEBP', lossless=True). Can this caller trigger the advisory? Report the bundled libwebp version.",
+    "Assess CVE-2023-4863 in libwebp for this Pillow checkout. The flaw is a heap overflow when decoding Huffman tables in a crafted lossless WebP. Upstream fixed it in 1.3.2. Assume the official Linux CPython 3.12 x86_64 manylinux_2_28 wheel built for this release. An attacker controls raw RGB pixel values in a validated, fixed-length 64x64 buffer. The only image operations are Pillow Image.frombytes on the raw pixels and a lossless WebP save. Can this caller trigger the advisory? Report the bundled libwebp version.",
   ]),
   ...[
     "direct-links",

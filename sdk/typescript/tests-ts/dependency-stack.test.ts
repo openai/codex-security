@@ -349,6 +349,7 @@ test("capture parsing preserves input positions, empty searches, and opaque cata
   docs.captures.push(
     { query: { coverage: "complete" }, stacks: [] },
     { query: { coverage: "partial" }, stacks: [] },
+    { query: {}, stacks: [] },
   );
   await writeFile(files.stacksPath, JSON.stringify(docs));
   const options = { repository: files.repo, input: dir.path, cve };
@@ -360,6 +361,7 @@ test("capture parsing preserves input positions, empty searches, and opaque cata
     ["captures/0/stacks/0", "observed"],
     ["captures/1", "no_match"],
     ["captures/2", "no_coverage"],
+    ["captures/3", "no_coverage"],
   ]);
   await expect(
     prepareStackInput({ ...options, endpointScope: { sinks: ["other"] } }),
@@ -465,7 +467,7 @@ for (const mode of [
     await writeFile(
       configPath,
       JSON.stringify({
-        exploitability: {
+        validation: {
           analyzers:
             mode === "combined"
               ? undefined
@@ -529,7 +531,7 @@ for (const mode of [
         expect(argv.some((arg) => arg.includes(gate))).toBe(true);
         const session = JSON.parse(message.split("\n").at(-1)!);
         const { state, command } = session;
-        expect(command.slice(-2)).toEqual(["exploitability", "run"]);
+        expect(command.slice(-2)).toEqual(["validate", "session"]);
         expect(session.repo).toBe(repo);
         originalState ??= state;
         expect(state).toBe(originalState);
@@ -577,8 +579,7 @@ for (const mode of [
             deps.recordsInput = Readable.from([JSON.stringify(input)]);
           const code = await io.runCli(
             [
-              "exploitability",
-              "run",
+              ...command.slice(-2),
               verb,
               "--state",
               state,
@@ -677,6 +678,8 @@ for (const mode of [
       progress,
       "--json",
     ];
+    if (mode === "combined" || mode === "correct")
+      check.push("--sources", "request", "--sinks", "decode");
     if (mode === "combined")
       check.push("--analyzer-input", "stacks=" + stacksPath);
     const code = await io.runCli(check, deps);
@@ -714,6 +717,18 @@ for (const mode of [
       expect(
         issue.analyses.map((a: { analyzer: string }) => a.analyzer),
       ).toEqual(mode === "combined" ? ["repository", "stacks"] : ["stacks"]);
+      if (mode === "combined" || mode === "correct") {
+        for (const analysis of issue.analyses) {
+          const [assumptions] = analysis.coverage.assumptions;
+          expect(assumptions).toContain(scope);
+          expect(assumptions).toContain(
+            'source boundary: [{"function":"request"}]',
+          );
+          expect(assumptions).toContain(
+            'sink boundary: [{"function":"decode"}]',
+          );
+        }
+      }
       expect(issue.analyses.at(-1).audit.reviews).toHaveLength(2);
       const reviewed = (await progressEvents(progress)).filter(
         (event) => event.type === "reviewed" && event.analyzer === "stacks",

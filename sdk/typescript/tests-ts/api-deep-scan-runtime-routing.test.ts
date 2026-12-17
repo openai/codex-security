@@ -12,10 +12,9 @@ import { resolveCodexCommand } from "../src/runtime.js";
 import { withProtectedExecutableRoots } from "../src/trusted-executable.js";
 import { observeDeepRoute, prepareScanCaller } from "./support/scan-launch.js";
 import { preparedRuntime } from "./support/api-events.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures();
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
 test("a colliding MCP server leaves only the original coordinator's namespace direct", () => {
   const owner = "codex-security";

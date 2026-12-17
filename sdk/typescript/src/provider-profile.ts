@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { lstat, mkdir, readFile, realpath, rm } from "node:fs/promises";
+import { lstat, mkdir, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Codex, CodexOptions } from "@openai/codex-sdk";
@@ -16,7 +16,9 @@ import {
   writePrivateConfig,
   type JsonObject,
 } from "./config.js";
+import { readUtf8File } from "./utf8.js";
 import { isRecord } from "./record.js";
+import { nullIfMissingFile } from "./targets.js";
 import { nativeCodexLaunch } from "./codex-sdk-environment.js";
 import {
   bundledPluginRoot,
@@ -228,17 +230,12 @@ export async function restoreProviderProfile(
     codexHome = await realpath(codexHome);
     await requireSecureCredentialHome(codexHome, { metadata });
   }
-  let saved: unknown;
-  try {
-    saved = JSON.parse(
-      await readFile(join(codexHome, `${profile["name"]}.config.json`), "utf8"),
-    );
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    saved = parse(
-      await readFile(join(codexHome, `${profile["name"]}.config.toml`), "utf8"),
-    );
-  }
+  const base = join(codexHome, `${profile["name"]}.config`);
+  const json = await readUtf8File(`${base}.json`).catch(nullIfMissingFile);
+  const saved: unknown =
+    json === null
+      ? parse(await readUtf8File(`${base}.toml`))
+      : JSON.parse(json);
   if (
     !isRecord(saved) ||
     (saved["model_providers"] !== undefined &&

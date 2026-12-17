@@ -12,11 +12,13 @@ import {
   runDeepScan,
   DIRECT_DEEP_SCAN_CONTROL_USAGE,
 } from "../src/deep-scan.js";
+import { ScanCostTracker } from "../src/cost.js";
+import { writeSession } from "./support/usage-rollout.js";
 import { CodexSecurityError } from "../src/errors.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures();
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
+
 
 async function fixture() {
   const root = await temporaryDirectory();
@@ -26,7 +28,7 @@ async function fixture() {
   await mkdir(home, { mode: 0o700 });
   await mkdir(join(pluginRoot, "mcp"), { recursive: true });
   await mkdir(join(pluginRoot, "scripts"), { recursive: true });
-  const module = new URL("./fixtures/direct-engine.mjs", import.meta.url);
+  const module = new URL("../tests-ts/fixtures/direct-engine.mjs", import.meta.url);
   for (const path of [
     "mcp/server.mjs",
     "mcp/permission-profile-preflight.mjs",
@@ -169,10 +171,84 @@ test("a throwing diagnostic sink leaves both quiet and reporting engines' outcom
       else assert.equal((await events.next()).value.type, "turn.completed");
       assert.deepEqual(
         diagnostics,
-        old ? [] : [{ event: "worker", scanId: id, attempt: 2 }],
+        old ? [] : [{ event: "worker", scanId: id, attempt: 2, retry: true, resumed: false }],
       );
     }
   }
+});
+
+test("direct completion retains the discovery worker and reducer usage", async () => {
+  const request = await fixture();
+  const options = await request();
+  const { scanDir } = options;
+  const codexHome = options.codexOptions.env.CODEX_HOME;
+  const owner = "engine-session";
+  const timestamp = "2026-07-26T12:00:00.000Z";
+  await mkdir(join(codexHome, "sessions"));
+  await writeFile(
+    join(codexHome, "sessions", "owner.jsonl"),
+    JSON.stringify({
+      type: "session_meta",
+      payload: { id: owner, cwd: scanDir, timestamp },
+    }) + "\n",
+  );
+  const artifacts = join(scanDir, "artifacts");
+  for (const [id, cwd, input, cache, write, output] of [
+    [
+      "discovery-session",
+      join(artifacts, "deep_discovery", "workers", "1", "output"),
+      1000,
+      200,
+      100,
+      100,
+    ],
+    ["reducer-session", artifacts, 500, 50, 40, 60],
+  ] as const)
+    await writeSession(
+      codexHome,
+      id,
+      {
+        input_tokens: input,
+        cached_input_tokens: cache,
+        cache_write_input_tokens: write,
+        output_tokens: output,
+      },
+      { cwd, timestamp: "2026-07-26T12:00:01.000Z" },
+    );
+  const events = runDeepScan(options);
+  const first = (await events.next()).value;
+  assert.equal(first?.["thread_id"], owner);
+  const tracker = new ScanCostTracker({
+    codexHome,
+    scanDirectory: scanDir,
+    model: "gpt-6.1-sol",
+  });
+  tracker.recordUsage(DIRECT_DEEP_SCAN_CONTROL_USAGE, owner);
+  tracker.start(owner);
+  const running = await tracker.refresh();
+  const completed = (await events.next()).value;
+  assert.equal(completed?.type, "turn.completed");
+  const final = await tracker.stop(completed?.["usage"]);
+  assert.deepEqual(running.usage, {
+    input_tokens: 1_500,
+    cached_input_tokens: 250,
+    cache_write_input_tokens: 140,
+    output_tokens: 160,
+    reasoning_output_tokens: 0,
+    total_tokens: 1_660,
+  });
+  assert.notEqual(running.cost, null);
+  assert.deepEqual(final.usage, running.usage);
+  assert.deepEqual(final.cost, running.cost);
+  assert.partialDeepStrictEqual(final.measurement, {
+    usage: running.usage,
+    cost: running.cost,
+    coverage: "complete",
+    threadCount: 3,
+    missingThreadCount: 0,
+  });
+  assert.equal(final.cost?.cacheWriteInputTokensReported, undefined);
+  assert.equal((await events.next()).done, true);
 });
 
 test("rejects invalid engine output and identifies silent exit failures", async () => {

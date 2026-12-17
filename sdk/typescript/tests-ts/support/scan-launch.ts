@@ -1,18 +1,12 @@
-import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { CodexOptions, TurnOptions } from "@openai/codex-sdk";
 import { expect } from "bun:test";
 import type { ScanOptions } from "../../src/api.js";
 import { TestClient } from "./api-client.js";
-import { completedEvents, scanRuntimeDependencies } from "./api-events.js";
+import { completedEvents, prepareScanDirectories, scanRuntimeDependencies } from "./api-events.js";
 
 export async function prepareScanCaller(root: string) {
-  const repo = join(root, "repo");
-  const home = join(root, "home");
-  const scanDir = join(root, "scan");
-  await Promise.all(
-    [repo, home, scanDir].map((dir) => mkdir(dir, { mode: 0o700 })),
-  );
+  const { repository: repo, codexHome: home, scanDir } = await prepareScanDirectories(root);
   return {
     root,
     repo,

@@ -168,7 +168,7 @@ async function checkNativeResource() {
           },
         },
       },
-      exploitability: {
+      validation: {
         evidence_sources: [
           { server: "fixture", instructions: "Look up frames." },
         ],

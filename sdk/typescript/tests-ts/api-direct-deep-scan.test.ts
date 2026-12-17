@@ -3,7 +3,6 @@ import { setTimeout as delay } from "node:timers/promises";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { fileURLToPath } from "node:url";
 import { delimiter, dirname, join } from "node:path";
 import { afterEach, expect, mock, test } from "bun:test";
 import { parse as parseToml } from "smol-toml";
@@ -24,12 +23,11 @@ import {
   preparedRuntime,
   scanRuntimeDependencies,
 } from "./support/api-events.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
-import { runTestInSubprocess } from "./support/test-subprocess.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
+import { buildNodeModule, runTestInSubprocess } from "./support/test-subprocess.js";
 import { nativeTestTimeoutMs } from "./support/native-request.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures();
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
 const caller = async () => prepareScanCaller(await temporaryDirectory());
 
@@ -357,17 +355,7 @@ test("Node runs the direct Deep Scan contracts", async () => {
     )
   )
     return;
-  const root = await temporaryDirectory();
-  const source = new URL("./direct-deep-scan.test.ts", import.meta.url);
-  const built = await Bun.build({
-    entrypoints: [fileURLToPath(source)],
-    target: "node",
-    format: "esm",
-    define: { "import.meta.url": JSON.stringify(source.href) },
-  });
-  expect(built.success).toBe(true);
-  const module = join(root, "deep-scan.mjs");
-  await writeFile(module, await built.outputs[0]!.text());
+  const module = await buildNodeModule("tests-ts/direct-deep-scan.test.ts");
   await promisify(execFile)("node", ["--test", module], {
     timeout: nativeTestTimeoutMs,
     windowsHide: true,

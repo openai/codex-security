@@ -47,7 +47,7 @@ test("reports every tracked violation in order after closed CRLF front matter an
     "inline.md":
       "```inline span```\n- Example:\n\n    ```text\n  Wrapped\n  code\n  ```\n\nProse continues\nhere.",
     "plain.md": "Prose continues\nhere.",
-    "oversized.py": "é".repeat(75_000) + "x",
+    "oversized.ts": "é".repeat(75_000) + "x",
     "nested/pnpm-lock.yaml": "x".repeat(2_000_001),
     "notes.MD":
       "---\r\ntitle: |\r\n  ~~~\r\n---\r\n```md\r\ncode\r\n````\r\nProse continues\r\n`here`.\r\n",
@@ -59,7 +59,7 @@ test("reports every tracked violation in order after closed CRLF front matter an
     "inline.md:9: prose is hard-wrapped mid-sentence; use a natural Markdown line",
     "nested/pnpm-lock.yaml: file is 2000001 bytes; maximum is 2000000 bytes",
     "notes.MD:8: prose is hard-wrapped mid-sentence; use a natural Markdown line",
-    "oversized.py: file is 150001 bytes; maximum is 150000 bytes",
+    "oversized.ts: file is 150001 bytes; maximum is 150000 bytes",
     "plain.md:1: prose is hard-wrapped mid-sentence; use a natural Markdown line",
     "",
   ]);
@@ -113,7 +113,7 @@ test("checkout preserves LF source and launcher bytes with autocrlf", (t) => {
     ".gitattributes": readFileSync(
       new URL("../../.gitattributes", import.meta.url),
     ),
-    "module.py": "pass\n".repeat(30_000),
+    "module.ts": "// x\n".repeat(30_000),
     "module.mts": "null\n".repeat(30_000),
     "plugins/codex-security/scripts/launch_codex_security_mcp":
       "#!/bin/sh\nexit 0\n",
