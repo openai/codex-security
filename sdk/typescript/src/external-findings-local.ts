@@ -131,7 +131,7 @@ export interface ExternalFindingProvenance {
   inspectorProjectMap?: [string, string][];
 }
 
-export type LocalExternalFindingSelection = { repository: string } & (
+type LocalFindingPins =
   | {
       importId: string;
       findings?: never;
@@ -141,8 +141,11 @@ export type LocalExternalFindingSelection = { repository: string } & (
   | {
       findings: readonly Pick<StoredExternalFinding, "id" | "version">[];
       importId?: never;
-    }
-);
+    };
+
+export type LocalExternalFindingSelection = {
+  repository: string;
+} & LocalFindingPins;
 
 export interface SelectedLocalExternalFindings extends Omit<
   ExternalFindings,
@@ -1590,8 +1593,7 @@ function preparedLocalStorage(
     repository,
     source: { provider, source_key: sourceKey },
   };
-  const payload = JSON.stringify({
-    repository,
+  const store = prepareFindingCommand("store-external-findings", repository, {
     provider,
     sourceKey,
     read: current.read,
@@ -1652,20 +1654,11 @@ function preparedLocalStorage(
         ),
         "runtime",
       );
-      const result = await abortable(() => {
-        dependencies.signal?.throwIfAborted();
-        return (dependencies.runWorkbench ?? runWorkbench)(
-          { ...workbenchOptions, protectedRoot },
-          ["store-external-findings"],
-          payload,
-        );
-      }, dependencies.signal);
-      return {
-        ...summary,
-        importId: result["importId"] as string,
-        findings: result["findings"] as unknown as StoredExternalFinding[],
-        counts: result["counts"] as LocalExternalImportResult["counts"],
-      };
+      const { importId, findings, counts } = await store(
+        { ...workbenchOptions, protectedRoot },
+        dependencies,
+      );
+      return { ...summary, importId, findings, counts };
     },
   };
 }
@@ -1692,7 +1685,7 @@ export async function readLocalExternalFindings(
   );
   return {
     repository: selectedPath,
-    findings: result["findings"] as unknown as StoredExternalFinding[],
+    findings: result.findings,
   };
 }
 
@@ -1702,19 +1695,22 @@ export async function selectLocalExternalFindings(
   dependencies: LocalExternalImportDependencies = {},
 ): Promise<SelectedLocalExternalFindings> {
   const { repository, importId, findings } = selection;
-  if ((importId === undefined) === (findings === undefined))
+  let pins: LocalFindingPins;
+  if (importId !== undefined && findings === undefined)
+    pins = { importId, ifCurrent: selection.ifCurrent };
+  else if (findings !== undefined && importId === undefined)
+    pins = { findings: findings.map(({ id, version }) => ({ id, version })) };
+  else
     throw new CodexSecurityError(
       "Select one import ID or a list of versioned findings.",
     );
   const { result } = await runLocalFindingWorkbench(
     repository,
     "read-external-findings",
-    importId !== undefined
-      ? { importId, ifCurrent: selection.ifCurrent }
-      : { findings: findings!.map(({ id, version }) => ({ id, version })) },
+    pins,
     dependencies,
   );
-  return result as unknown as SelectedLocalExternalFindings;
+  return result;
 }
 
 /** List this checkout's nonempty imports, most recent first. */
@@ -1728,15 +1724,12 @@ export async function listLocalExternalImports(
     {},
     dependencies,
   );
-  return result["imports"] as unknown as StoredExternalImport[];
+  return result.imports;
 }
 
 /** @internal Attach Cloud acknowledgements to the versions that were submitted. */
 export async function recordExternalFindingPublications(
-  input: CloudFindingDestination & {
-    repository: string;
-    entries: LocalFindingReceipt[];
-  },
+  input: PublicationReceipts & { repository: string },
   dependencies: LocalExternalImportDependencies = {},
 ): Promise<void> {
   const { repository, ...receipt } = input;
@@ -1759,14 +1752,78 @@ export async function listLocalFindingPublications(
     { id },
     dependencies,
   );
-  return result["publications"] as unknown as StoredFindingPublication[];
+  return result.publications;
 }
 
-/** @internal Run a command against the workbench for the selected checkout. */
-async function runLocalFindingWorkbench(
+type PublicationReceipts = CloudFindingDestination & {
+  entries: LocalFindingReceipt[];
+};
+
+// Only pinned reads include the selection summary and any stored reader provenance.
+type FindingRows = { findings: Omit<StoredExternalFinding, "provenance">[] };
+type FindingRead =
+  | { id?: string; importId?: never; findings?: never }
+  | (LocalFindingPins & { id?: never });
+
+type LocalFindingCommands<Selection = FindingRead> = {
+  "read-external-findings": {
+    input: FindingRead;
+    output: Selection extends LocalFindingPins
+      ? SelectedLocalExternalFindings
+      : FindingRows;
+  };
+  "store-external-findings": {
+    input: ExternalFindings & {
+      provider: string;
+      sourceKey: string;
+      provenance: ExternalFindingProvenance;
+    };
+    output: FindingRows &
+      Pick<LocalExternalImportResult, "importId" | "counts">;
+  };
+  "list-external-imports": {
+    input: Record<string, never>;
+    output: { imports: StoredExternalImport[] };
+  };
+  "record-external-finding-publications": {
+    input: PublicationReceipts;
+    output: { recorded: number };
+  };
+  "list-external-finding-publications": {
+    input: { id?: string };
+    output: { publications: StoredFindingPublication[] };
+  };
+};
+
+// Freeze the wire bytes at preparation time, including for deferred imports.
+function prepareFindingCommand<
+  K extends keyof LocalFindingCommands,
+  Input extends LocalFindingCommands[K]["input"],
+>(command: K, repository: string, input: Input) {
+  const payload = JSON.stringify({ repository, ...input });
+  return async (
+    options: WorkbenchCommandOptions,
+    dependencies: LocalExternalImportDependencies,
+  ) => {
+    const result = await abortable(() => {
+      dependencies.signal?.throwIfAborted();
+      return (dependencies.runWorkbench ?? runWorkbench)(
+        options,
+        [command],
+        payload,
+      );
+    }, dependencies.signal);
+    return result as LocalFindingCommands<Input>[K]["output"];
+  };
+}
+
+async function runLocalFindingWorkbench<
+  K extends Exclude<keyof LocalFindingCommands, "store-external-findings">,
+  Input extends LocalFindingCommands[K]["input"],
+>(
   path: string,
-  command: string,
-  selection: Record<string, unknown>,
+  command: K,
+  selection: Input,
   dependencies: LocalExternalImportDependencies,
 ) {
   const { repository, selectedPath, options } = await localContext(
@@ -1774,13 +1831,6 @@ async function runLocalFindingWorkbench(
     dependencies,
     "read",
   );
-  const result = await abortable(() => {
-    dependencies.signal?.throwIfAborted();
-    return (dependencies.runWorkbench ?? runWorkbench)(
-      options,
-      [command],
-      JSON.stringify({ repository, ...selection }),
-    );
-  }, dependencies.signal);
-  return { selectedPath, result };
+  const run = prepareFindingCommand(command, repository, selection);
+  return { selectedPath, result: await run(options, dependencies) };
 }
