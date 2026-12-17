@@ -719,6 +719,90 @@ const standardDenied: PhaseCall[] = [
   [validate, { validations: [] }],
   [assess, { attackPaths: [] }],
 ];
+test("standard corrections without anchors preserve triage through Stop, completion and restart", async (t) => {
+  for (const action of ["cancel_codex_security_scan", complete]) {
+    const { repo, state, connect } = await artifactFixture(t);
+    const tools = await connect();
+    const start = async (thread = owner) => {
+      const { scanId, handoffClaimToken } = await tools.call<ScanClaim>(
+        "start_codex_security_standard_scan",
+        { targetPath: repo },
+        thread,
+      );
+      return { scanId, handoffClaimToken };
+    };
+    const rows = (swap: boolean, anchored: boolean) =>
+      [0, 1].map((i) => ({
+        ...finding("output", fixtureFile),
+        identity: anchored ? { anchor: "site-" + i } : undefined,
+        locations: [{ path: fixtureFile, startLine: i + 1 }],
+        provenance: {
+          source: "local_plugin",
+          candidateId: "c" + (swap ? 1 - i : i),
+        },
+      }));
+    const reviewState = {
+      surfaces: [{ label: "Output", disposition: "reported" }],
+      deferred: [],
+      explicitExclusions: [],
+    };
+    const first = await start(randomUUID());
+    await tools.call(recordDraft, {
+      ...first,
+      reviewState,
+      findings: rows(false, true),
+      complete: true,
+    });
+    await tools.call(complete, first);
+    const original = await tools.call<CompletedResult>(getCompleted, first);
+    const [a, b] = original.findings.findings;
+    await tools.call("set_codex_security_finding_triage", {
+      occurrenceId: a!.occurrenceId,
+      status: "closed",
+      closeReason: "false_positive",
+      note: "First site only.",
+    });
+    const second = await start();
+    await tools.call(recordDraft, {
+      ...second,
+      reviewState,
+      findings: rows(true, true),
+      complete: false,
+    });
+    await tools.call(recordDraft, {
+      ...second,
+      reviewState,
+      findings: rows(false, false),
+      complete: action === complete,
+    });
+    await tools.call(
+      action,
+      action === complete ? second : { scanId: second.scanId },
+    );
+    await tools.close();
+    const reopened = await connect();
+    const page = await reopened.call<{ findings: { findingId: string }[] }>(
+      "list_codex_security_global_findings",
+      { status: "open" },
+    );
+    assert.deepEqual(
+      page.findings.map((row) => row.findingId),
+      [b!.findingId],
+    );
+    const ids = withDatabase(state, (db) =>
+      db
+        .prepare(
+          "SELECT o.finding_id FROM finding_occurrences o JOIN finding_locations l ON l.occurrence_id = o.id WHERE o.scan_id = ? ORDER BY l.start_line",
+        )
+        .all(second.scanId),
+    );
+    assert.deepEqual(
+      ids.map((row) => row.finding_id),
+      [a!.findingId, b!.findingId],
+    );
+  }
+});
+
 test("standard checkpoints assign and retain task identities through phase changes and sealing", async (t) => {
   const { repo, connect } = await artifactFixture(t);
   const tools = await connect();
