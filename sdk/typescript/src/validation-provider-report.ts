@@ -1,3 +1,4 @@
+import { canonicalJson } from "./record.js";
 import type { validationHistory } from "./saved-validation-assessments.js";
 import { formatSecurityPolicyText as escapeTerminalText } from "./security-policy.js";
 import type {
@@ -20,6 +21,12 @@ export function resourceNames(reason: string): string {
     .replaceAll("query_network_reachability", "A network reachability check")
     .replaceAll("returned EXPOSED via", "found public access through")
     .replaceAll(" -> ", " → ");
+}
+
+export function issueExposure(reachable: boolean | undefined, unknown: string) {
+  if (reachable === true) return "reachable from attacker";
+  if (reachable === false) return "not reachable from attacker";
+  return unknown;
 }
 
 function itemConclusion(record: ValidationItemRecord, ids: string[]): string {
@@ -62,12 +69,7 @@ function itemConclusion(record: ValidationItemRecord, ids: string[]): string {
     record.resultScope === "issue" ||
     (record.issueId && record.provider !== "tenzai")
   ) {
-    const exposure =
-      record.reachableFromAttacker === true
-        ? "reachable from attacker"
-        : record.reachableFromAttacker === false
-          ? "not reachable from attacker"
-          : "unknown";
+    const exposure = issueExposure(record.reachableFromAttacker, "unknown");
     lines.push(`Issue reachability: ${exposure}.`);
     const context = record.reasons.find((reason) =>
       reason.reason.startsWith("Basis:"),
@@ -86,36 +88,32 @@ function itemConclusion(record: ValidationItemRecord, ids: string[]): string {
 export function validationSummary(
   assessments: readonly ValidationProviderAssessment[],
 ) {
-  const groups = new Map<
-    string | number,
-    { assessment: ValidationProviderAssessment; ids: string[] }
-  >();
-  for (const [index, assessment] of assessments.entries()) {
-    const record = assessment.record;
-    let key: string | number = index;
-    if (
-      record?.provider === "continuum" &&
-      record.resultScope === "issue" &&
-      record.issueArn &&
-      record.validationArtifactId &&
-      record.freshness.evidenceCreatedAt &&
-      assessment.disposition === "reportable" &&
-      !assessment.unavailable
-    ) {
-      // Exclude only submission identity. In particular, evidence IDs,
-      // freshness, severity, reasons, and status must all agree.
-      const { itemId, findingId, findingArn, submittedAt, ...issue } = record;
-      key = JSON.stringify(issue);
-    }
-    const group = groups.get(key) ?? { assessment, ids: [] as string[] };
-    if (record) group.ids.push(record.itemId);
-    groups.set(key, group);
-  }
-  return Array.from(groups.values(), ({ assessment, ids }) =>
-    assessment.record
-      ? escapeTerminalText(itemConclusion(assessment.record, ids))
-      : escapeTerminalText(assessment.report, true),
-  ).join("\n");
+  const groups = Map.groupBy(
+    assessments,
+    ({ record, disposition, unavailable }, index) => {
+      if (
+        record?.provider === "continuum" &&
+        record.resultScope === "issue" &&
+        record.issueArn &&
+        record.validationArtifactId &&
+        record.freshness.evidenceCreatedAt &&
+        disposition === "reportable" &&
+        !unavailable
+      ) {
+        // Exclude only submission identity. In particular, evidence IDs,
+        // freshness, severity, reasons, and status must all agree.
+        const { itemId, findingId, findingArn, submittedAt, ...issue } = record;
+        return canonicalJson(issue);
+      }
+      return index;
+    },
+  );
+  return Array.from(groups.values(), (group) => {
+    const { record, report } = group[0]!;
+    if (!record) return escapeTerminalText(report, true);
+    const ids = group.map((item) => item.record!.itemId);
+    return escapeTerminalText(itemConclusion(record, ids));
+  }).join("\n");
 }
 
 export function formatValidationHistory(

@@ -313,7 +313,7 @@ export function renderScanHistory(
     };
     const repositoriesByLabel = Map.groupBy(repositoryPaths, repositoryLabel);
     lines.push(
-      `  ${strong(clean(basename(root)))}  ${accent("·")}  ${quantity(scans.length, "scan")}${latest === undefined ? "" : `  ${accent("·")}  latest: ${quantity(latest, "finding")}`}`,
+      `  ${strong(clean(basename(root)))}${separator}${quantity(scans.length, "scan")}${latest === undefined ? "" : `${separator}latest: ${quantity(latest, "finding")}`}`,
     );
     if (!multipleRepositories && target && target !== root) wrap([target], 4);
     lines.push("");
@@ -377,7 +377,7 @@ export function renderScanHistory(
       lines.push(`  No saved scan for ${repository}`);
     } else {
       lines.push(
-        `  ${strong(basename(repository))}  ${accent("·")}  ${quantity(findings.length, "open finding")}`,
+        `  ${strong(basename(repository))}${separator}${quantity(findings.length, "open finding")}`,
       );
     }
     for (const entry of findings) {
@@ -401,17 +401,14 @@ export function renderScanHistory(
     for (const [label, time] of savedScanTimestamps(result))
       field(label.toUpperCase(), clean(time));
     const canonicalCoverage = result.coverage;
-    if (canonicalCoverage) {
-      wrap(
-        formatCoverageScopeParts(canonicalCoverage),
-        11,
-        `  ${strong("SCOPE")}  `,
-      );
-    }
+    const message = (label: string, value: string | readonly string[]) =>
+      wrap(value, 11, `  ${label}  `);
+    if (canonicalCoverage)
+      message(strong("SCOPE"), formatCoverageScopeParts(canonicalCoverage));
     if (result.failureMessage)
-      wrap(result.failureMessage, 11, `  ${paint("ERROR", 31)}  `);
+      message(paint("ERROR", 31), result.failureMessage);
     for (const warning of result.warnings ?? [])
-      wrap(warning, 11, `  ${paint("WARNING", 33)}  `);
+      message(paint("WARNING", 33), warning);
     if (result["parentScanId"])
       field("PARENT SCAN", shortId(result["parentScanId"]));
     const { severityCounts, recipe } = result;
@@ -483,14 +480,15 @@ export function renderScanHistory(
         recipe.knowledgeBasePaths.map((path) => dim(clean(path))).join(", "),
       );
     if (recipe?.leadSources) {
+      const { leadWorkers, onLeadResolutionFailure, leadsSha256 } = recipe;
       field("SCAN INPUTS", dim(recipe.leadSources.map(clean).join(", ")));
-      lines.push(`    Lead reviewer limit: ${clean(recipe["leadWorkers"])}`);
-      if (recipe["onLeadResolutionFailure"] !== undefined)
+      lines.push(`    Lead reviewer limit: ${clean(leadWorkers)}`);
+      if (onLeadResolutionFailure !== undefined)
         lines.push(
-          `    Missing dependency source: ${clean(recipe["onLeadResolutionFailure"])}`,
+          `    Missing dependency source: ${clean(onLeadResolutionFailure)}`,
         );
-      if (recipe["leadsSha256"] !== undefined)
-        lines.push(`    sha256:${clean(recipe["leadsSha256"])}`);
+      if (leadsSha256 !== undefined)
+        lines.push(`    sha256:${clean(leadsSha256)}`);
     }
     const inputs = recipe?.scanInputs;
     if (inputs) {

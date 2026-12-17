@@ -258,14 +258,14 @@ export async function runMultiscan(
       "Bulk scans do not support diff or working-tree scopes because their checkouts are clean, shallow snapshots. Use repository or path scopes instead.",
     );
   }
-  // Direct input paths need no source discovery. Prompts and knowledge share the result.
-  let pendingRoots: Promise<DocumentRoots> | undefined;
-  const documentRoots = () =>
-    (pendingRoots ??= bulkDocumentRoots(tasks, options.signal));
   const requestedOutput = await resolveScanOutputPath(options.outputDir);
   const localSources = [
     ...new Set(tasks.map((task) => task.repository).filter(isAbsolute)),
   ];
+  // Direct input paths need no source discovery. Prompts and knowledge share the result.
+  let pendingRoots: Promise<DocumentRoots> | undefined;
+  const documentRoots = () =>
+    (pendingRoots ??= bulkDocumentRoots(localSources, options.signal));
   const worktrees = await Promise.all(
     localSources.map((source) => gitProtectionRoots(source, options.signal)),
   );
@@ -350,12 +350,11 @@ export async function runMultiscan(
 }
 
 async function bulkDocumentRoots(
-  tasks: readonly MultiscanTask[],
+  localSources: readonly string[],
   signal?: AbortSignal,
 ): Promise<DocumentRoots> {
   const roots: string[] = [];
-  for (const repository of new Set(tasks.map((task) => task.repository))) {
-    if (!isAbsolute(repository)) continue;
+  for (const repository of localSources) {
     const source = await realpath(repository).catch(nullIfMissingPath);
     if (source === null) {
       // Git also accepts an omitted .git suffix; wholly missing rows fail at checkout.

@@ -2,6 +2,8 @@ import { expect, test } from "bun:test";
 import { readFile, readdir, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
+  assembleExploitabilityReport,
+  completedVulnerability,
   runPreparedAnalyzers,
   withDependencyCheckOutput,
   writeDependencyReportFile,
@@ -35,6 +37,40 @@ const search = partialSearch({
   startedAt,
   details: [searchDetail, " quoted path "],
   evidenceReferences: ["receipt:lookup", "", "<span>`ref"],
+});
+
+test("batch assembly preserves first-seen order and separates matching advisory IDs and descriptions", () => {
+  const batch = repositoryBatch(report([]));
+  const advisory = batch.vulnerabilities[0]!;
+  const hypothesis = completedVulnerability(
+    { kind: "hypothesis", description: "CVE-2099-44001" },
+    { analyzer: "stacks", status: "complete" },
+    [],
+  );
+  const second = { ...batch, vulnerabilities: [hypothesis, advisory] };
+  batch.vulnerabilities.push(hypothesis);
+  const result = assembleExploitabilityReport("npm:sample", [batch, second]);
+  expect(result.vulnerabilities.map((v) => v.kind)).toEqual([
+    "advisory",
+    "hypothesis",
+  ]);
+  for (const issue of result.vulnerabilities)
+    expect(issue.analyses).toHaveLength(2);
+  expect(advisory.analyses).toHaveLength(1);
+});
+
+test("an unrecognized analyzer entry stays visible to report validation", () => {
+  const batch = repositoryBatch(report([]));
+  const hypothesis = completedVulnerability(
+    { kind: "hypothesis", description: "unknown dependency" },
+    { analyzer: "stacks", status: "complete" },
+    [],
+  );
+  const invalid = structuredClone(hypothesis);
+  Reflect.set(invalid, "kind", "unknown");
+  batch.vulnerabilities = [hypothesis, invalid, invalid];
+  const draft = assembleExploitabilityReport("npm:sample", [batch]);
+  expect(draft.vulnerabilities).toEqual([hypothesis, invalid, invalid]);
 });
 
 test("Markdown retains repository and stack searches separately from report limitations", () => {
