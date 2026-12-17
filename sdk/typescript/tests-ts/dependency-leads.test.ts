@@ -24,7 +24,7 @@ import { readJson, writeJson } from "./support/json.js";
 import { osvArchive, toolServer } from "./support/lead-tools.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
-async function writeFixture(root: string, path: string, text: string) {
+async function writeFixture(root: string, path: string, text: string | Buffer) {
   const file = join(root, path);
   await mkdir(dirname(file), { recursive: true });
   await writeFile(file, text);
@@ -280,6 +280,12 @@ test("matches only installed copies and preserves every location for source revi
 
 test("reports malformed UTF-8 in lockfiles without returning partial pins", async () => {
   await using tmp = await scopedTemporaryDirectory("inventory-");
+  const metadata = "site/demo-1.0.dist-info/METADATA";
+  await writeFixture(
+    tmp.path,
+    metadata,
+    Buffer.from("Name: demo\nVersion: 1.0\n\ncafé", "latin1"),
+  );
   await writeFile(
     join(tmp.path, "package-lock.json"),
     Buffer.from(
@@ -304,7 +310,9 @@ test("reports malformed UTF-8 in lockfiles without returning partial pins", asyn
       ...options,
       warn: (message) => warnings.push(message),
     }),
-  ).toEqual([]);
+  ).toEqual([
+    { ecosystem: "PyPI", name: "demo", version: "1.0", locations: [metadata] },
+  ]);
   expect(warnings).toHaveLength(1);
   expect(warnings[0]).toContain("package-lock.json");
 });

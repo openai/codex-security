@@ -187,7 +187,9 @@ export async function installedPackages({
         const bytes = await file.readFile({ signal });
         if (!parse) return mavenPackages(path, bytes, signal);
         try {
-          return parse(decodeUtf8Input(bytes, path));
+          return parse(
+            locked ? decodeUtf8Input(bytes, path) : bytes.toString("utf8"),
+          );
         } catch {
           if (locked) malformed.push(path);
           return [];
