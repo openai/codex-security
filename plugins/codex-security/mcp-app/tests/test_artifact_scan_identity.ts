@@ -1501,4 +1501,20 @@ test("a worker rejection only consumes evidence for its explicit candidate", asy
     (await saved(w)).map((row) => row.title),
     ["Independent"],
   );
+  assert.equal((await w.read()).surfaces[0].finding.title, "Rejected");
+});
+
+test("a rejection cannot borrow deferred evidence from a candidate named after its surface", async (t) => {
+  const w = await fixture(t, "worker");
+  const pending = {
+    id: "pending",
+    candidateId: rejection.id,
+    reason: "Review remains.",
+    candidate: { title: "Independent" },
+  };
+  await w.writeReviewState({ deferred: [pending] });
+  await w.finishReview({ surfaces: [rejection] });
+  const review = await w.read();
+  assert.deepEqual(review.deferred, [pending]);
+  assert.equal(review.surfaces[0].candidate, undefined);
 });
