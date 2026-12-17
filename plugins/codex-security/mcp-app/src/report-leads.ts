@@ -1,6 +1,6 @@
-import { groupedChains, leadCitations } from "./lead-citations";
+import { groupedChains, leadCitations, ticketChains } from "./lead-citations";
 import type { Finding, ScanManifest } from "./models";
-import { asRecord, stringValues } from "./record";
+import { asRecord } from "./record";
 import {
   appendValidation,
   assessmentLines,
@@ -42,21 +42,24 @@ export function* leadReviewRows(scan: ScanManifest["scan"]) {
   }
 }
 
+export function chainMarkdown(finding: Finding) {
+  // Preserve each plain-text paragraph's line breaks in Markdown.
+  const paragraph = (text: string) =>
+    text
+      .split("\n")
+      .map((line) => blockText(line))
+      .join("  \n");
+  return ticketChains(finding)
+    .map(({ path, description }) => paragraph(path + "\n" + description))
+    .join("\n\n");
+}
+
 export function attackChains(findings: Finding[]) {
   return Array.from(
     groupedChains(findings),
-    ({ numbers, reference, reviews }) => {
-      const lead = reviews[0];
+    ({ cves, numbers, reference, reviews }) => {
       const { citations, description } = reference;
       const rules = citations.map((step) => step.ruleId);
-      // Older reviews stored only ordered citations and the review summary.
-      const ids = lead.cveIds ?? [
-        ...new Set(
-          rules
-            .map((id) => String(id).toUpperCase())
-            .filter((id) => /^CVE-\d{4}-\d{4,}$/u.test(id)),
-        ),
-      ];
       const details = new Set<string>();
       for (const lead of reviews) {
         const impact = asRecord(lead.attackPath)?.impact;
@@ -87,7 +90,7 @@ export function attackChains(findings: Finding[]) {
       return {
         numbers,
         path: rules.map(cell).join(" → "),
-        cves: stringValues(ids).map(cell).join(" → "),
+        cves: cves.map(cell).join(" → "),
         description: blockText(description),
         details,
       };

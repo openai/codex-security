@@ -74,7 +74,6 @@ export function reviewRows(
     if (!items.length) continue;
     const byId = new Map(output.map((other) => [other.id, other]));
     const declared = new Set(items.map((item) => item?.id));
-    const nextSuffix = new Map<string, number>();
     const reserved = new Set<unknown>();
     if (retry && (key === "deferred" || key === "resolvedDeferred")) {
       const other =
@@ -132,7 +131,7 @@ export function reviewRows(
         key === "resolvedDeferred" ? { id: row.id, reason: row.reason } : row;
       // Compare only after resolving receipts and links. A retry can carry
       // an earlier task unchanged or reuse its local ID for different work.
-      for (let suffix = nextSuffix.get(sourceId) ?? 1; ; suffix++) {
+      for (let suffix = 1; ; suffix++) {
         const local = suffix === 1 ? sourceId : sourceId + "-" + suffix;
         if (suffix > 1 && declared.has(local)) continue;
         const id = workerId + "/" + local;
@@ -145,8 +144,6 @@ export function reviewRows(
           output.push(projected);
           byId.set(id, projected);
         }
-        // Only retries can reuse an earlier ID for identical work.
-        if (!retry) nextSuffix.set(sourceId, suffix + 1);
         if (key === "surfaces" && !surfaceIds.has(sourceId))
           surfaceIds.set(sourceId, id);
         break;

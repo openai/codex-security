@@ -23,7 +23,21 @@ export type SarifLeadContext = {
   sites?: SourceSite[];
   aliasGroups?: string[][];
   citedRules?: string[];
+  /** A Codex finding's rule names a vulnerability family. Only its leads identify advisories. */
+  findingLeadId?: string | null;
 };
+
+// A reference to the whole finding doesn't select one of its attack paths.
+function sharedLeadId(rows: (Fields | undefined)[]) {
+  const ids = new Set(
+    rows.map((row) => {
+      const cves = row?.["cveIds"];
+      const labels = Array.isArray(cves) ? cves : [row?.["ruleId"]];
+      return labels.length === 1 ? text(labels[0])?.toUpperCase() : null;
+    }),
+  );
+  return ids.size === 1 ? ([...ids][0] ?? null) : null;
+}
 
 function localPath({ uri, uriBaseId }: Fields, semgrepRun?: Fields) {
   if (uriBaseId === undefined && typeof uri === "string" && /[?#]/u.test(uri))
@@ -96,14 +110,23 @@ export function sarifLeadContext(
     ? locations.flatMap((location) => sourceSite(location, run, semgrepRun))
     : [];
   const context = sites.length ? { sites } : {};
-  if (tool !== "Codex Security" || !Array.isArray(leads)) return context;
-  const rows = leads.map(asRecord);
+  if (tool !== "Codex Security") return context;
+  const isExport =
+    text(asRecord(run["properties"])?.["codexSecurityScanId"]) !== null;
+  if (!isExport && !Array.isArray(leads)) return context;
+  const rows = Array.isArray(leads) ? leads.map(asRecord) : [];
   const ids = rows.flatMap((row) =>
     strings(row?.["cveIds"]).concat(strings(row?.["advisoryIds"])),
   );
   return {
     ...context,
-    citedRules: strings(rows.map((row) => row?.["ruleId"])),
+    ...(isExport && { findingLeadId: sharedLeadId(rows) }),
+    // Older citations may identify an advisory only by its rule.
+    citedRules: strings(
+      rows
+        .filter((row) => !isExport || !Array.isArray(row?.["advisoryIds"]))
+        .map((row) => row?.["ruleId"]),
+    ),
     // A finding can cite multiple independent advisories.
     aliasGroups: Array.from(new Set(ids), (id) => [id]),
   };
