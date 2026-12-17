@@ -615,6 +615,22 @@ test.each([true, false])(
   },
 );
 
+test("replay never sends a saved group unrelated to the sealed scan", async () => {
+  const f = await groupWrite();
+  await f.run();
+  const state = (await f.workflow.get())!;
+  const groups = [...f.result.duplicateGroups, ["outside", "unrelated"]];
+  state.stages.dedupe = {
+    status: "failed",
+    error: "Interrupted",
+    result: { ...f.result, duplicateGroups: groups },
+    pendingWrite: { groups },
+  };
+  restoreLegacyWorkflow(f.environment, state);
+  await expect(f.run()).rejects.toThrow("sealed scan");
+  f.expectWrites(1);
+});
+
 test("an interrupted request replays a legacy pending write and prepares only the scan-local representative for publication", async () => {
   const f = await groupWrite();
   const controller = new AbortController();

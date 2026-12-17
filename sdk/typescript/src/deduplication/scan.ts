@@ -265,21 +265,34 @@ async function deduplicateResolvedScan(
   const selectedFindingIds = new Set(
     contract.findings.findings.map((finding) => finding.findingId),
   );
-  function scanResult(result: DeduplicationResult): DeduplicateScanResult {
-    // Groups are already ranked by severity and then by finding ID.
-    const representatives = new Map<string, string>();
+  function scanResult(
+    result: DeduplicationResult & { scanRepresentativeFindingIds?: string[] },
+  ): DeduplicateScanResult {
+    const invalid = () =>
+      new CodexSecurityError(
+        "Saved deduplication does not match the sealed scan.",
+      );
+    // Each group replaces its scan-local members with one ranked representative.
+    const representatives = new Map(
+      Array.from(selectedFindingIds, (id) => [id, id]),
+    );
     for (const group of result.duplicateGroups) {
       const representative = group.find((id) => selectedFindingIds.has(id));
-      if (representative !== undefined)
-        representatives.set(group[0]!, representative);
+      const [canonical] = group;
+      if (!canonical || !representative) throw invalid();
+      for (const id of group) representatives.delete(id);
+      representatives.set(canonical, representative);
     }
-    return {
-      ...result,
-      scanId,
-      scanRepresentativeFindingIds: result.uniqueFindingIds.map(
-        (id) => representatives.get(id) ?? id,
-      ),
-    };
+    const localIds = result.uniqueFindingIds.map((id) => {
+      const local = representatives.get(id);
+      if (!local) throw invalid();
+      representatives.delete(id);
+      return local;
+    });
+    const saved = result.scanRepresentativeFindingIds;
+    if (representatives.size || (saved && !isDeepStrictEqual(saved, localIds)))
+      throw invalid();
+    return { ...result, scanId, scanRepresentativeFindingIds: localIds };
   }
   const dedupe = async (saved?: WorkflowStages["dedupe"]) => {
     if (local) {
@@ -310,8 +323,9 @@ async function deduplicateResolvedScan(
           "Local deduplication inputs changed. Use a new workflow ID to review them.",
         );
       }
+      const result = scanResult(saved.result);
       await client.storeDedupeGroups(groups);
-      return saved.result;
+      return result;
     }
     const reviewEnvironment = dependencies.reviewer
       ? environment
@@ -442,13 +456,10 @@ async function deduplicateResolvedScan(
     return result;
   };
   const result = workflow
-    ? await workflow.run("dedupe", dedupe)
+    ? scanResult(await workflow.run("dedupe", dedupe))
     : await dedupe();
   options.signal?.throwIfAborted();
-  const { scanRepresentativeFindingIds } = result;
-  return scanRepresentativeFindingIds === undefined
-    ? scanResult(result)
-    : { ...result, scanRepresentativeFindingIds };
+  return result;
 }
 
 async function modelConfigurationForReview(
