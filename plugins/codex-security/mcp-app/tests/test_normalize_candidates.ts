@@ -66,8 +66,7 @@ test("line 1 anchors an empty changed file, on disk or at a revision", async (t)
   const repoRoot = await temporaryDirectory("empty-policy-");
   t.after(() => rm(repoRoot, { recursive: true, force: true }));
   const path = "policy.conf";
-  const scopePath = join(repoRoot, "inventory.txt");
-  await writeFile(scopePath, path);
+  const inventory = Buffer.from(path);
   await writeFile(join(repoRoot, path), "");
   for (const sources of [
     undefined,
@@ -76,7 +75,7 @@ test("line 1 anchors an empty changed file, on disk or at a revision", async (t)
     const submit = (line: number) =>
       normalizeCandidateBatch({
         repoRoot,
-        scopePath,
+        inventory,
         sources,
         allowMissing: false,
         candidates: [
@@ -96,8 +95,7 @@ test("line 1 anchors an empty changed file, on disk or at a revision", async (t)
 test("reports the candidate field that invalidates the second batch row", async (t) => {
   const root = await temporaryDirectory("normalize-candidates-");
   t.after(() => rm(root, { recursive: true, force: true }));
-  const scopePath = join(root, "inventory.txt");
-  await writeFile(scopePath, "source.ts\n");
+  const inventory = Buffer.from("source.ts\n");
   await writeFile(join(root, "source.ts"), "one\ntwo\n");
   const location = { path: "source.ts", start_line: 2, role: "entrypoint" };
   const valid = {
@@ -148,7 +146,7 @@ test("reports the candidate field that invalidates the second batch row", async 
       () =>
         normalizeCandidateBatch({
           repoRoot: root,
-          scopePath,
+          inventory,
           allowMissing: false,
           candidates: [valid, { ...valid, ...change }],
         }),

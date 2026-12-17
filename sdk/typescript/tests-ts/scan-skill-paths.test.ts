@@ -3,11 +3,9 @@ import { join, relative, toNamespacedPath } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import { resolveCodexProfile, type JsonObject } from "../src/config.js";
 import { scanSkillConfig } from "../src/scan-skill-paths.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } =
-  createApiTestFixtures("scan-skill-paths-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "scan-skill-paths-");
 
 function selection(config: JsonObject) {
   return (resolveCodexProfile(config)["skills"] as JsonObject)[

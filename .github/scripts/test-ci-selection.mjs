@@ -42,28 +42,14 @@ function resultsFor({ required }) {
 
 const matrix = (...include) => ({ include });
 const ubuntuNode = (node) => ({ os: "ubuntu-latest", node });
-const ubuntuPython = (python) => ({ os: "ubuntu-latest", python, markers: "" });
 const ubuntuNode24Install = matrix(ubuntuNode("24"));
-const baselineNode = ["22.13.0", "24.0.0", "24", "26.0.0"].map(ubuntuNode);
-const macNode = { os: "macos-latest", node: "22.13.0" };
-const windowsNode = { os: "windows-latest", node: "22.13.0" };
-const nativePython = [
-  {
-    os: "macos-latest",
-    python: "3.12",
-    markers: "cross_platform or native_macos",
-  },
-  {
-    os: "windows-latest",
-    python: "3.12",
-    markers: "cross_platform or native_windows",
-  },
-];
+const baselineNode = ["22.22.2", "24.15.0", "24", "26.0.0"].map(ubuntuNode);
+const macNode = { os: "macos-latest", node: "22.22.2" };
+const windowsNode = { os: "windows-latest", node: "22.22.2" };
 
 const regularSource = {
   required: required(...sourceJobs, "eval-contracts"),
   "compatibility-matrix": matrix(...baselineNode, macNode, windowsNode),
-  "python-matrix": matrix(ubuntuPython("3.12"), ...nativePython),
 };
 const fullQualification = {
   required: required(...optionalJobs),
@@ -74,10 +60,6 @@ const fullQualification = {
     windowsNode,
     { ...windowsNode, node: "24" },
   ),
-  "python-matrix": matrix(
-    ...["3.10", "3.12", "3.14"].map(ubuntuPython),
-    ...nativePython,
-  ),
 };
 
 const docs = { ...regularSource, required: required() };
@@ -87,16 +69,16 @@ test("the Docker context excludes the test modules skipped by container CI", () 
     .map((file) => new URL(`../../${file}`, import.meta.url))
     .find((file) => fs.existsSync(file));
   const rules = fs.readFileSync(ignore, "utf8");
-  assert.match(rules, /^plugins\/codex-security\/tests\r?$/m);
+  assert.match(rules, /^plugins\/codex-security\/mcp-app\/tests\r?$/m);
   assert.match(rules, /^sdk\/typescript\/tests-ts\/\*\*\/\*\.ts\r?$/m);
   assert.match(rules, /^sdk\/typescript\/tests-ts\/\*\*\/\*\.mts\r?$/m);
   assert.doesNotMatch(rules, /^\s*!/m);
 });
 
-test("only edits to existing direct Python contract tests skip independent jobs", (t) => {
-  const cwd = fs.mkdtempSync(resolve(tmpdir(), "ci-pytest-"));
+test("only edits to existing native contract tests skip independent jobs", (t) => {
+  const cwd = fs.mkdtempSync(resolve(tmpdir(), "ci-native-"));
   t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
-  const files = join(cwd, "plugins/codex-security/tests");
+  const files = join(cwd, "plugins/codex-security/mcp-app/tests");
   const output = join(cwd, "output");
   const script = join(import.meta.dirname, "select-ci-checks.mjs");
   const env = {
@@ -122,20 +104,18 @@ test("only edits to existing direct Python contract tests skip independent jobs"
     git("add", "--force", "plugins");
     git("commit", "-qm", "fixture");
   }
-  const native = "../mcp-app/tests/test_upgrade_python_native.ts";
-  fs.mkdirSync(join(files, "../mcp-app/tests"), { recursive: true });
-  commit("test_2fa.py", native, "conftest.py");
+  const native = "test_workbench_allowance_native.ts";
+  commit(native, "fixture.ts");
   const reduced = {
     ...fullQualification,
     "compatibility-matrix": matrix(...baselineNode, ubuntuNode("26"), macNode),
     required: required(...build, ...pluginJobs, "workflow-quality"),
   };
   for (const [names, expected] of [
-    [["test_2fa.py"], reduced],
     [[native], reduced],
-    [["../mcp-app/tests/test_added_python_native.ts"], fullQualification],
-    [["test_2fa.py", "test_added.py"], fullQualification],
-    [["test_2fa.py", "conftest.py"], fullQualification],
+    [["test_added_native.ts"], fullQualification],
+    [[native, "test_extra_native.ts"], fullQualification],
+    [[native, "fixture.ts"], fullQualification],
   ]) {
     commit(...names);
     fs.writeFileSync(output, "");
@@ -234,10 +214,7 @@ test("ordinary source and helper changes retain the reduced version matrices", (
     "plugins/codex-security/mcp-app/tests/support/fixture.ts",
   ])
     assert.deepEqual(select([path]), regularSource, path);
-  assert.deepEqual(
-    select(["plugins/codex-security/mcp-app/tests/test_workbench_python.ts"]),
-    { ...regularSource, "python-matrix": fullQualification["python-matrix"] },
-  );
+
   assert.deepEqual(
     select([
       "README.md",
@@ -245,20 +222,6 @@ test("ordinary source and helper changes retain the reduced version matrices", (
       "sdk/typescript/src/cost.ts",
     ]),
     regularSource,
-  );
-});
-
-test("Python contracts select all Python versions even alongside SDK test helpers", () => {
-  const contract =
-    "plugins/codex-security/mcp-app/tests/test_deep_scan_request_identity_python.ts";
-  const expected = {
-    ...regularSource,
-    "python-matrix": fullQualification["python-matrix"],
-  };
-  assert.deepEqual(select([contract]), expected);
-  assert.deepEqual(
-    select(["sdk/typescript/tests-ts/support/cli-logs-large.mts", contract]),
-    expected,
   );
 });
 
@@ -279,7 +242,7 @@ test("SDK test-only PRs skip independent suites and retain any changed eval inpu
     sdk,
   );
   const native =
-    "plugins/codex-security/mcp-app/tests/test_upgrade_python_native.ts";
+    "plugins/codex-security/mcp-app/tests/test_workbench_allowance_native.ts";
   assert.deepEqual(
     select([...paths, native], { modifiedOnly: true }),
     fullQualification,
@@ -290,9 +253,9 @@ test("SDK test-only PRs skip independent suites and retain any changed eval inpu
   assert.deepEqual(
     select([
       ...paths,
-      "plugins/codex-security/mcp-app/tests/test_workbench_embedding_python.ts",
+      "plugins/codex-security/mcp-app/tests/test_workbench_embedding.ts",
     ]),
-    { ...regularSource, "python-matrix": fullQualification["python-matrix"] },
+    regularSource,
   );
   for (const options of [
     { event: "push" },
@@ -353,9 +316,8 @@ test("tooling and plugin runtime inputs require full qualification", () => {
     ".github/actions/setup-tools/action.yml",
     "sdk/typescript/scripts/release-pr.mjs",
     "sdk/typescript/pnpm-lock.yaml",
-    "plugins/codex-security/scripts/workbench_db.py",
-    "plugins/codex-security/tests/test_database.py",
-    "plugins/codex-security/requirements-test.txt",
+    "plugins/codex-security/mcp-app/scripts/build.mts",
+    "plugins/codex-security/mcp-app/pnpm-lock.yaml",
     "plugins/codex-security/schemas/finding.schema.json",
     "plugins/codex-security/skills/security-scan/SKILL.md",
     "AGENTS.md",
@@ -400,14 +362,14 @@ test("the final gate distinguishes a failed check from a skipped dependent job",
       encoding: "utf8",
     });
   const needs = resultsFor(select([]));
-  const pythonTests = select(
-    ["plugins/codex-security/tests/test_workbench.py"],
+  const nativeTests = select(
+    ["plugins/codex-security/mcp-app/tests/test_workbench_allowance_native.ts"],
     {
       modifiedOnly: true,
     },
   );
   const passed = run({
-    ...resultsFor(pythonTests),
+    ...resultsFor(nativeTests),
     test: { result: "failure" },
     "windows-test": { result: "cancelled" },
     "container-validate": { result: "skipped" },
