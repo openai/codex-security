@@ -162,6 +162,32 @@ describe("CodexSecurity finding validation", () => {
     },
   );
 
+  test("prices each validation with its selected model and restores defaults", async () => {
+    const fixture = await validationClient();
+    await using client = fixture.client;
+    client.config.codexOverrides!["model"] = "gpt-5.6-sol";
+    fixture.enableTelemetry();
+    for (const model of ["gpt-6-astra", "unpriced", undefined]) {
+      const onTelemetry = mock();
+      await client.validate({
+        ...fixture.options,
+        outputDir: undefined,
+        model,
+        reasoningEffort: model ? "low" : undefined,
+        onTelemetry,
+      });
+      const selected = model ?? "gpt-5.6-sol";
+      expect(fixture.captured.codex?.config).toMatchObject({
+        model: selected,
+        model_reasoning_effort: model ? "low" : "high",
+      });
+      expect(onTelemetry.mock.calls.at(-1)?.[0].measurement).toMatchObject({
+        coverage: "complete",
+        cost: model === "unpriced" ? null : { model: selected },
+      });
+    }
+  });
+
   test("rejects blank validation overrides before launching Codex", async () => {
     const { client: security, options, captured } = await validationClient();
     await using client = security;
