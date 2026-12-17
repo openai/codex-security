@@ -148,12 +148,9 @@ class ProfileThread {
 }
 
 function nativeArguments(options, thread, id, turn, schemaPath) {
-  const args = [
-    "exec",
-    "--experimental-json",
-    "--profile",
-    options.profileName,
-  ];
+  const args = ["exec", "--experimental-json"];
+  if (options.profileName !== undefined)
+    args.push("--profile", options.profileName);
   const config = (key, value) => args.push("--config", `${key}=${toml(value)}`);
   for (const override of profileConfigOverrides(options.config ?? {}))
     args.push("--config", override);
@@ -226,6 +223,21 @@ async function* execute(options, args, input, signal) {
   const stderr = [];
   child.stderr.on("data", (chunk) => stderr.push(chunk));
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  const running = () => child.exitCode === null && child.signalCode === null;
+  // spawn sends SIGTERM on abort. Escalate even if the child stops emitting events.
+  let force;
+  const scheduleKill = () => {
+    force ??= setTimeout(() => {
+      if (running()) child.kill("SIGKILL");
+      // Descendants can keep the pipes open after the worker exits.
+      lines.close();
+      child.stdin.destroy();
+      child.stdout.destroy();
+      child.stderr.destroy();
+    }, 1_000);
+  };
+  if (signal?.aborted) scheduleKill();
+  else signal?.addEventListener("abort", scheduleKill, { once: true });
   child.stdin.end(input);
   try {
     for await (const line of lines) yield line;
@@ -240,6 +252,11 @@ async function* execute(options, args, input, signal) {
     if (inputError) throw inputError;
   } finally {
     lines.close();
-    if (child.exitCode === null && child.signalCode === null) child.kill();
+    signal?.removeEventListener("abort", scheduleKill);
+    // An iterator return can stop a worker without aborting its signal.
+    if (running() && !child.killed) child.kill();
+    scheduleKill();
+    await closed;
+    clearTimeout(force);
   }
 }

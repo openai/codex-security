@@ -103,7 +103,17 @@ try {
       testDraftSubmissionLimit,
       "only accepted drafts reset an attempt's failure streak",
     );
-    await check(t, testCompletedWorkerSettlesWithoutWaitingForProcessExit);
+    for (const mode of [
+      "completed",
+      "capped",
+      "capped with profile",
+    ] as const) {
+      await check(
+        t,
+        () => testWorkerShutdown(mode),
+        `reap a stubborn worker (${mode})`,
+      );
+    }
     if (process.platform !== "win32") {
       await check(t, testStreamTerminationWithoutTerminalEventFails);
     }
@@ -2429,7 +2439,11 @@ async function testStreamTerminationWithoutTerminalEventFails() {
   );
 }
 
-async function testCompletedWorkerSettlesWithoutWaitingForProcessExit() {
+async function testWorkerShutdown(
+  mode: "completed" | "capped" | "capped with profile",
+) {
+  const profiled = mode !== "capped";
+  const capped = mode !== "completed";
   const fixture = await fakeCodexFixture();
   const deep = path.join(fixture.root, "worker.toml");
   await writeFile(
@@ -2441,11 +2455,21 @@ async function testCompletedWorkerSettlesWithoutWaitingForProcessExit() {
     'model_provider = "openai"\n',
   );
   const prompt = path.join(fixture.root, "prompt.md");
-  await writeFile(prompt, "COMPLETE_THEN_HANG_IGNORE_TERMINATION");
+  const hang = "COMPLETE_THEN_HANG_IGNORE_TERMINATION";
+  const failure = {
+    type: "item.completed",
+    item: { ...failedArtifactTool, result: resultWithText("Invalid draft") },
+  };
+  await writeFile(
+    prompt,
+    capped
+      ? `STREAM_EVENTS ${hang}\n${JSON.stringify([failure, failure])}`
+      : hang,
+  );
   const restore = replaceEnvironment({
     CODEX_HOME: fixture.root,
     CODEX_SECURITY_CONFIG_PATH: path.join(fixture.root, "config.toml"),
-    CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: deep,
+    CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: profiled ? deep : undefined,
   });
   let worker: ChildProcess | undefined;
   const restoreSpawn = mockWorkerSpawn(fixture.executablePath, (child) => {
@@ -2453,30 +2477,38 @@ async function testCompletedWorkerSettlesWithoutWaitingForProcessExit() {
   });
   const deadline = Promise.withResolvers<never>();
   const timer = setTimeout(
-    () =>
-      deadline.reject(
-        new Error("profiled worker did not settle after turn.completed"),
-      ),
+    () => deadline.reject(new Error("worker did not settle")),
     10_000,
   );
   const controller = new AbortController();
-  const execution = runWorker(prompt, fixture.root, {
-    resumeThreadId: "resumed",
-    signal: controller.signal,
-  });
+  const execution = capped
+    ? writerFixture(fixture.root, prompt, fixture.root)()
+    : runWorker(prompt, fixture.root, {
+        resumeThreadId: "resumed",
+        signal: controller.signal,
+      });
   try {
     const result = await Promise.race([execution, deadline.promise]);
     controller.abort("canceled siblings");
+    assert.ok(worker);
+    assert.ok(
+      worker.exitCode !== null || worker.signalCode !== null,
+      "worker still running",
+    );
+    if (process.platform !== "win32")
+      assert.equal(worker.signalCode, "SIGKILL");
+    const { argv } = await readJson(fixture.markerPath);
+    if (profiled) assertFlagPair(argv, "--profile", "completion_fixture");
+    else assert.ok(!argv.includes("--profile"));
+    if (capped) {
+      assert.equal(result.draftSubmissionFailure, "rejected");
+      return;
+    }
     assert.equal(result.threadId, "resumed");
     assert.equal(result.usage?.cache_write_input_tokens, 0);
     assert.equal(result.usage?.cache_write_input_tokens_reported, false);
     assert.equal(result.usage?.input_tokens, 2);
     assert.equal(result.usage?.total_tokens, 4);
-    assertFlagPair(
-      (await readJson(fixture.markerPath)).argv,
-      "--profile",
-      "completion_fixture",
-    );
   } finally {
     clearTimeout(timer);
     controller.abort();

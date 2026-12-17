@@ -530,17 +530,21 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         // Raw overrides preserve literal filesystem and MCP keys.
         configOverrides,
       };
-      const codex =
-        runtimeSettings.nativeProfile === undefined
-          ? new Codex(codexOptions)
-          : createCodexProfileClient<ThreadEvent>({
-              ...codexOptions,
-              profileName: runtimeSettings.nativeProfile,
-            });
-      // The pinned SDK defaults missing cache writes to zero; native profiles
-      // preserve field presence before defaulting in our profile adapter.
-      const readUsage = (value: unknown) =>
-        workerTokenUsage(value, runtimeSettings.nativeProfile === undefined);
+      const limit = artifactServer
+        ? this.modelSettings.deepScanConfig?.stopAfterConsecutiveErrors
+        : undefined;
+      // The SDK iterator sends SIGTERM without waiting. A capped worker must
+      // exit before another attempt can resume its thread and reuse its output.
+      const useSdk =
+        runtimeSettings.nativeProfile === undefined && limit === undefined;
+      const codex = useSdk
+        ? new Codex(codexOptions)
+        : createCodexProfileClient<ThreadEvent>({
+            ...codexOptions,
+            profileName: runtimeSettings.nativeProfile,
+          });
+      // Only the SDK defaults missing cache writes to zero without marking them.
+      const readUsage = (value: unknown) => workerTokenUsage(value, useSdk);
       const threadOptions = {
         ...(this.modelSettings.model
           ? { model: this.modelSettings.model }
@@ -584,8 +588,6 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         let draftCall: CodexWorkerResult["draftCall"] = artifactServer
           ? "unobserved"
           : undefined;
-        const limit =
-          this.modelSettings.deepScanConfig?.stopAfterConsecutiveErrors;
         let failures = 0;
         let draftSubmissionFailure: CodexWorkerResult["draftSubmissionFailure"];
         let turnId: string | undefined;
