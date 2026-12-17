@@ -18,6 +18,8 @@ export function isHostCredential(name: string): boolean {
   const key = name.toUpperCase();
   return (
     key === "CODEX_SECURITY_EMBEDDINGS_API_KEY" ||
+    key === "HACKERONE_API_USERNAME" ||
+    key === "HACKERONE_API_TOKEN" ||
     key === "TENZAI_SERVICE_ACCOUNT_TOKEN"
   );
 }
