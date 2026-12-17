@@ -8,7 +8,8 @@ import type { ZodType } from "zod/v4";
 import type { JsonObject as JsonRecord } from "../types.js";
 import {
   createScanArtifactContext,
-  type ArtifactContext,
+  type ParentArtifactContext,
+  type WorkerArtifactContext,
   type RunArtifactWorkbench,
 } from "../artifact-context.js";
 import {
@@ -89,7 +90,7 @@ export function registerCompactArtifactTools(
     Input extends { scanId: string; handoffClaimToken?: string },
   >(
     operation: (
-      context: ArtifactContext,
+      context: ParentArtifactContext,
       input: NoInfer<Input>,
     ) => Promise<object>,
     requiredMode?: "diff",
@@ -239,7 +240,7 @@ async function supplementalContext(
   options: CompactArtifactToolOptions,
   write: boolean,
   extra: ToolExtra,
-): Promise<ArtifactContext> {
+) {
   if (scanId !== undefined && targetPath === undefined)
     return scanContext(
       { scanId, handoffClaimToken },
@@ -263,7 +264,7 @@ async function supplementalContext(
 /** Expose only the operations appropriate to the inherited worker phase. */
 export function registerCompactWorkerArtifactTools(
   server: McpServer,
-  context: ArtifactContext,
+  context: WorkerArtifactContext,
 ): void {
   const board = context.discoveryBoard;
   if (board) {
@@ -342,7 +343,7 @@ async function scanContext(
   options: CompactArtifactToolOptions,
   access: "read" | "write" | "draft",
   extra: ToolExtra,
-): Promise<ArtifactContext> {
+) {
   // A subagent can write an assigned scan, but cannot claim its parent's scan.
   const canBind = access === "draft" && !options.isSubagent(extra);
   return createScanArtifactContext(input.scanId, options.runWorkbench, {

@@ -1,3 +1,4 @@
+import type { ContractHelpers } from "./contract-helpers.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { constants } from "node:fs";
 import { access, realpath, stat } from "node:fs/promises";
@@ -18,6 +19,8 @@ export function isHostCredential(name: string): boolean {
   const key = name.toUpperCase();
   return (
     key === "CODEX_SECURITY_EMBEDDINGS_API_KEY" ||
+    key === "HACKERONE_API_USERNAME" ||
+    key === "HACKERONE_API_TOKEN" ||
     key === "TENZAI_SERVICE_ACCOUNT_TOKEN"
   );
 }
@@ -32,21 +35,12 @@ export interface InspectedExecutable {
   environment: Record<string, string | undefined>;
 }
 
-interface ToolPathView {
-  path: string;
-  cleanup(): void;
-  allows: (path: string) => boolean;
-}
+type ToolPathView = ReturnType<ContractHelpers["inventoryToolPath"]>;
 
 const campaignScope = new AsyncLocalStorage<{
   roots: readonly string[];
   views: Map<string, ToolPathView>;
-  project: (
-    path: string,
-    cwd: string,
-    roots: readonly string[],
-    mode: "campaign",
-  ) => ToolPathView;
+  project: ContractHelpers["inventoryToolPath"];
 }>();
 
 function canonicalRoot(root: string): Promise<string> {
