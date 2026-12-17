@@ -7,6 +7,7 @@ import { finding, scanId } from "./scan-draft-fixture.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 
 const { scanReport } = await importSource("src/scan-report.ts");
+const { renderFindingsHtml } = await importSource("src/findings-html.ts");
 const { findingsSarif } = await importSource("src/findings-sarif.ts");
 const { sarifSourceHashes } = await importSource("src/sarif-source.ts");
 
@@ -180,6 +181,68 @@ test("informational and interrupted reports distinguish omitted findings from in
   assert.match(interrupted, new RegExp(issue.title));
 });
 
+test("offline HTML preserves each finding and renders untrusted content as text", () => {
+  const injection = '</title><script>alert("x")</script>';
+  const first = {
+    ...issue,
+    title: "Check a & b",
+    remediation: injection,
+    locations: [
+      { path: "other.ts", startLine: 2 },
+      { path: "src/<root>.ts", startLine: 1, endLine: 3, role: "root_control" },
+    ],
+  };
+  const info = {
+    ...issue,
+    severity: { level: "informational" },
+    title: "Trace",
+    occurrenceId: "occ_2",
+  };
+  const html = renderFindingsHtml(
+    {
+      ...scan,
+      completedAt: "2026-01-01T00:00:00Z",
+      target: { ...target, displayName: injection },
+    },
+    [info, first],
+    coverage,
+    0,
+  ).toString();
+  assert.match(html, /^<!DOCTYPE html>/);
+  assert.doesNotMatch(html, /<script|<root>|<link|<img/iu);
+  assert.ok(html.includes("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;"));
+  assert.match(
+    html,
+    /Check a &amp; b.*src\/&lt;root&gt;\.ts:1-3.*other\.ts:2.*csf_1.*occ_1.*informational.*Trace.*occ_2/s,
+  );
+});
+
+test("an interrupted HTML report preserves deferred IDs and deduplicates general warnings", () => {
+  const warning = "Unable to review source.";
+  const deferred = ["parser<1>", "parser&2"].map((id) => ({
+    id,
+    paths: ["src/a&b.ts"],
+    reason: "Review pending.",
+  }));
+  const html = renderFindingsHtml(
+    {
+      ...scan,
+      completedAt: "2026-01-01T00:00:00Z",
+      status: "interrupted",
+      scope: { ...scope, limitations: [warning] },
+      warnings: [warning],
+      coverageRef: "coverage.json",
+    },
+    [],
+    { ...coverage, deferred },
+    deferred.length,
+  ).toString();
+  assert.match(html, /No vulnerability conclusion can be drawn/);
+  assert.equal(html.split(warning).length - 1, 1);
+  assert.match(html, /parser&lt;1&gt;.*parser&amp;2/s);
+  assert.equal(html.match(/src\/a&amp;b\.ts: Review pending\./g)?.length, 2);
+});
+
 async function run(
   fields: Fields = {},
   context: Fields = {},
@@ -192,7 +255,7 @@ async function run(
       findings: { findings: [{ ...issue, ...fields }] },
       mode,
     },
-    deferredReasons,
+    coverage: { deferred: deferredReasons.map((reason) => ({ reason })) },
   });
   return JSON.parse(output).runs[0];
 }
