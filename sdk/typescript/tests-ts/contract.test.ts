@@ -24,7 +24,7 @@ import {
   validatedFileDigests,
 } from "../src/contract.js";
 import type { NormalizedTarget, ScanExpectation } from "../src/index.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
+import { copyCompletedScanFixture, PLUGIN_ROOT } from "./plugin-root.js";
 import { completedEvents, runEvents } from "./support/api-events.js";
 import { createContractTestFixtures } from "./support/contract-fixture.js";
 import { reseal } from "./support/sealed-scan.js";
@@ -124,6 +124,39 @@ function expectation(
 }
 
 describe("canonical scan contract", () => {
+  test("the packaged helper preserves inline and legacy review projections", async () => {
+    for (const example of [
+      "completed-scan",
+      "legacy-completed-scan",
+    ] as const) {
+      const directory = join(await temporaryDirectory(), "scan");
+      await copyCompletedScanFixture(directory, example);
+      if (process.platform !== "win32") await chmod(directory, 0o700);
+      const digest = sha256(
+        await readFile(join(directory, "scan-manifest.json")),
+      );
+      const { contract, scanDirectory } = await loadContractWithScanDirectory(
+        directory,
+        {
+          pluginRoot: PLUGIN_ROOT,
+          expectedManifestDigest: "sha256:" + digest,
+        },
+      );
+      expect(scanDirectory).toBe(await realpath(directory));
+      expect(
+        validatedFileDigests.get(contract.manifest)?.get("scan-manifest.json"),
+      ).toBe(digest);
+      expect(contract.mode).toBe("repository");
+      if (example === "completed-scan")
+        expect(contract.review).toBe(contract.manifest.scan.review);
+      else
+        expect(contract.review).toEqual({
+          excludedPaths: [],
+          deferredCount: 0,
+        });
+    }
+  });
+
   test("re-finalizing an imported bundle preserves its sealed projections", async () => {
     const scanDir = await copyExample();
     const manifestPath = join(scanDir, "scan-manifest.json");

@@ -207,9 +207,11 @@ async function validateSubmission(review: Review, args: unknown) {
     .parse(args)
     .findings.map((row, index) => bindLead(review.reports, row, index));
   const helper = await contractHelper();
-  const checked: DraftFinding[] = helper.parseCurrentFindings(
-    rows.map(({ steps, chainDescription, ...row }) => row),
-  );
+  const checked: DraftFinding[] = helper
+    .parseCurrentFindings(
+      rows.map(({ steps, chainDescription, ...row }) => row),
+    )
+    .map((finding, index) => ({ ...finding, identity: rows[index]!.identity }));
   const external = ({ path }: { path: string }) => isExternalSource(path);
   for (const [index, finding] of checked.entries()) {
     const { steps, chainDescription } = rows[index]!;

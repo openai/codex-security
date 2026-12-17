@@ -2,12 +2,9 @@ import { constants, type BigIntStats, type Stats } from "node:fs";
 import { lstat, open, type FileHandle } from "node:fs/promises";
 import { ContractValidationError, throwIfAborted } from "./errors.js";
 import { isRecord } from "./record.js";
-import type {
-  CoverageDocument,
-  FindingsDocument,
-  ScanManifest,
-} from "./models.js";
+import type { CoverageDocument, ScanManifest } from "./models.js";
 import type { NormalizedTarget, ScanMode } from "./targets.js";
+import type { LoadedContract } from "./contract-helpers.js";
 import { contractHelper } from "./bundled-plugin.js";
 import { safeScopePath as sharedSafeScopePath } from "./contract-values.js";
 export {
@@ -29,12 +26,7 @@ export interface ScanExpectation {
   pluginVersion: string;
 }
 
-export interface LoadedContract {
-  mode: NonNullable<ScanManifest["scan"]["mode"]>;
-  manifest: ScanManifest;
-  findings: FindingsDocument;
-  review: NonNullable<ScanManifest["scan"]["review"]>;
-}
+export type { LoadedContract } from "./contract-helpers.js";
 
 // Hosted receipts compare reread files with the bytes that passed validation.
 export const validatedFileDigests = new WeakMap<
@@ -116,16 +108,12 @@ export async function loadContractWithScanDirectory(
   options: LoadContractOptions,
 ): Promise<{ contract: LoadedContract; scanDirectory: string }> {
   return translateContractError(options.signal, async (helper) => {
-    const result = (await helper.loadSealedContract(scanDirectory, {
+    const result = await helper.loadSealedContract(scanDirectory, {
       pluginRoot: options.pluginRoot,
       expectedScanId: options.expectedScanId,
       expectedManifestDigest: options.expectedManifestDigest,
       signal: options.signal,
-    })) as {
-      contract: LoadedContract;
-      scanDirectory: string;
-      fileDigests: ReadonlyMap<string, string>;
-    };
+    });
     if (options.expectation !== undefined)
       validateExpectation(
         result.contract.manifest,

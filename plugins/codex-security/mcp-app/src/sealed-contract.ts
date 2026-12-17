@@ -12,6 +12,7 @@ import { renderThreatModel } from "./threat-model-render.js";
 import { rememberDecimal, normalizeFindingLines } from "./contract-json.js";
 import { isRecord } from "./record.js";
 import { validateParsedJson } from "./validate-json.js";
+import type { LoadedContract } from "./contract-helpers.js";
 import type {
   CoverageDocument,
   FindingsDocument,
@@ -57,12 +58,7 @@ type ScanRoot = {
   reader: ReturnType<typeof openScanReadRoot>;
   profile: AdmissionProfile;
 };
-export interface LoadedSealedContract {
-  mode: NonNullable<ScanManifest["scan"]["mode"]>;
-  manifest: ScanManifest;
-  findings: FindingsDocument;
-  review: NonNullable<ScanManifest["scan"]["review"]>;
-}
+export type { LoadedContract as LoadedSealedContract } from "./contract-helpers.js";
 
 export function manifestIsSealed(scan: Record<string, unknown>) {
   return (
@@ -336,7 +332,7 @@ export async function loadSealedContract(
   scanDirectory: string,
   options: ContractOptions = {},
 ): Promise<{
-  contract: LoadedSealedContract;
+  contract: LoadedContract;
   threatModelPath: string | null;
   scanDirectory: string;
   scanIdentity?: { dev: bigint; ino: bigint };
