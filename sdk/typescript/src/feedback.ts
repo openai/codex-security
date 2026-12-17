@@ -98,17 +98,15 @@ export async function sendFeedback(
         signal: options.signal,
       },
     );
-    const { lines, send, close, errors } = openCodexStdio(
+    const { lines, send, sendRequest, close, errors } = openCodexStdio(
       child,
       options.signal,
     );
     let pendingId = 1;
     let uploaded = false;
     try {
-      send({
-        id: 1,
-        method: "initialize",
-        params: { clientInfo: { name: "codex-security", version: VERSION } },
+      sendRequest(1, "initialize", {
+        clientInfo: { name: "codex-security", version: VERSION },
       });
       for await (const line of lines) {
         options.signal?.throwIfAborted();
@@ -123,24 +121,20 @@ export async function sendFeedback(
         if (message.id === 1) {
           pendingId = 2;
           send({ method: "initialized" });
-          send({
-            id: 2,
-            method: "feedback/upload",
-            params: {
-              classification: "bug",
-              reason: options.reason,
-              threadId,
-              includeLogs,
-              extraLogFiles,
-              tags: {
-                codex_security_version: VERSION,
-                codex_security_plugin_version: BUNDLED_PLUGIN_VERSION,
-                codex_security_codex_version: CODEX_EXECUTABLE_VERSION,
-                codex_security_sdk_version: CODEX_SDK_VERSION,
-                ...(scan === undefined
-                  ? {}
-                  : { codex_security_scan_id: scan.scanId }),
-              },
+          sendRequest(2, "feedback/upload", {
+            classification: "bug",
+            reason: options.reason,
+            threadId,
+            includeLogs,
+            extraLogFiles,
+            tags: {
+              codex_security_version: VERSION,
+              codex_security_plugin_version: BUNDLED_PLUGIN_VERSION,
+              codex_security_codex_version: CODEX_EXECUTABLE_VERSION,
+              codex_security_sdk_version: CODEX_SDK_VERSION,
+              ...(scan === undefined
+                ? {}
+                : { codex_security_scan_id: scan.scanId }),
             },
           });
         } else {
