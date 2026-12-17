@@ -148,6 +148,28 @@ test(
       assert.deepEqual(native(name, { query: "\u1c89" }), {
         requiresPython: true,
       });
+    // A lead reuses dismissed e's ID at a different caller.
+    db.prepare(
+      `UPDATE scans SET recipe_json='{"leadSources":["dependencies"]}' WHERE id=?`,
+    ).run(first);
+    await compare(findings, { targetId });
+    add.run("lead", "e", first, "high", late);
+    db.exec(`UPDATE finding_occurrences SET details_json='{"provenance":{"lead":{"ruleId":"TEST"}}}' WHERE id='lead';
+      INSERT INTO finding_locations (occurrence_id,relative_path,start_line,end_line,sort_order)
+      VALUES ('lead','other.py',1,1,0), ('e','original.py',1,1,0)`);
+    for (const name of [findings, repositories])
+      assert.deepEqual(native(name, { targetId }), { requiresPython: true });
+    assert.deepEqual(native(findings), { requiresPython: true });
+    assert.deepEqual(native("get-scan-feedback", { scanId: last }), {
+      requiresPython: true,
+    });
+    const open = await command(findings, { targetId, status: "open" });
+    assert.ok(
+      open.findings.some(
+        (row: { occurrenceId: string }) => row.occurrenceId === "lead",
+      ),
+    );
+    db.exec("DELETE FROM finding_occurrences WHERE id='lead'");
     db.prepare("UPDATE scans SET repository_generation=NULL WHERE id=?").run(
       last,
     );
