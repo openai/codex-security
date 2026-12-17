@@ -36,6 +36,7 @@ including file names that begin with a dash.
   or [run independent bulk scans](#bulk-scans).
 - [Choose an import command](#import-vendor-findings-locally) to save a scan,
   collect upstream alerts, or store vendor evidence locally or in Cloud.
+- [Export selected HackerOne reports](#export-selected-hackerone-reports) to a private JSON file.
 - [Inspect saved scans and rerun them](#scan-history-and-reruns),
   [classify severity](#classify-finding-severity), or
   [suggest owners](#suggest-finding-owners).
@@ -3207,6 +3208,36 @@ Progress callback failures do not stop matching.
 ## Exports and CI
 
 Export saved findings and threat models without rerunning a scan or signing in.
+
+### Export selected HackerOne reports
+
+Use `hackerone export` to save selected fields from 1–100 distinct reports in
+one program. Set `HACKERONE_API_USERNAME` to the Customer API token identifier
+and `HACKERONE_API_TOKEN` to its value in the command environment. Use a token
+authorized to read the selected reports. Keep credentials out of command arguments.
+
+```sh
+codex-security hackerone export --program-id 11 --report-ids 7101,7102 --output reports.json
+```
+
+On success, the command prints the report count and file path. It checks every
+report and program ID before publishing the file. If a report is unavailable
+or invalid, the command leaves no partial export.
+
+Choose a new file in an existing directory you control on a filesystem that
+supports hard links. The command rejects existing files and directory links
+inside the checkout. On Windows, it uses Windows PowerShell to create a private
+staging directory. The export stops if private permissions are unavailable.
+
+The file contains the IDs, title, state and available severity, timestamps,
+CVEs and scope metadata. It omits report bodies, reporter identity fields,
+attachments and API credentials. **Titles are copied verbatim** and may contain
+personal or sensitive information. Review the file before sharing it.
+
+If your import UI supplied a capture ticket before collection, use
+`--capture PATH` with a regular UTF-8 file containing just that ticket. The CLI
+includes the ticket in the local export for the importer to verify. It does
+not upload the file.
 
 ### Export findings
 
