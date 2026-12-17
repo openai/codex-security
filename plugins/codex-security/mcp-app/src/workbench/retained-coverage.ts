@@ -862,6 +862,7 @@ export async function captureSavedResults(
         scanRoot: dir,
         scanId,
         mode: scanMode,
+        status: typeof binding.status === "string" ? binding.status : undefined,
         recoverParentFindings:
           !id && stoppedDiff ? recoverParentFindings : undefined,
         layout: id ? "worker" : "scan",

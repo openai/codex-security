@@ -1,10 +1,16 @@
 import { hash } from "node:crypto";
-import { contractJson, parseContractJson } from "../contract-json";
+import { basename } from "node:path";
+import {
+  canonicalManifestBytes,
+  contractJson,
+  parseContractJson,
+} from "../contract-json";
 import { canPreviewFindings } from "./finding-page";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { isRecord } from "../record";
 import {
+  checkpointReviewState,
   prepareScanFinalization,
   type PreparedScanFinalization,
   writePreparedScanFinalization,
@@ -23,7 +29,9 @@ import {
 } from "./completion-binding";
 import {
   captureParent,
+  checkpointFiles,
   checkpointSnapshot,
+  matchesPendingDraft,
   readCompletionDraft,
   parentReview,
   sourceOrder,
@@ -125,14 +133,56 @@ function pendingSnapshots(
   return writes;
 }
 
-function sourceState(body: Fields, workerModel?: string) {
+function sourceState(
+  body: Fields,
+  workerModel?: string,
+  sealedAggregate?: boolean,
+) {
   const sources = body.preservedSources as Fields;
-  const threatModelSource =
-    workerModel ??
-    Object.keys(sources).find((path) => path.startsWith("checkpoints/"));
-  return JSON.stringify(
-    isRecord(body.threatModel) ? { sources, threatModelSource } : sources,
+  if (!isRecord(body.threatModel) && !sealedAggregate)
+    return JSON.stringify(sources);
+  const threatModelSource = isRecord(body.threatModel)
+    ? (workerModel ??
+      Object.keys(sources).find((path) => path.startsWith("checkpoints/")))
+    : undefined;
+  return JSON.stringify({ sources, threatModelSource, sealedAggregate });
+}
+
+// A legacy seal has the complete aggregate but no checkpoint head. Replay
+// just its verified documents, never a later live draft or worker result.
+function externalDeepInputs(
+  existing: PreparedScanFinalization,
+  modified: bigint,
+) {
+  const {
+    manifest: { scan },
+    findings,
+    coverage,
+  } = existing;
+  const files = checkpointFiles();
+  const canonicalObservedAtNs = String(modified);
+  const canonical = files.snapshot(
+    "checkpoints",
+    {
+      scanId: scan.id,
+      complete: true,
+      scope: scan.scope,
+      findings: findings.findings,
+      reviewState: checkpointReviewState(coverage),
+      threatModel: scan.threatModel,
+    },
+    canonicalObservedAtNs,
   );
+  files.recordHead("", { checkpoint: basename(canonical) }, modified);
+  const order = sourceOrder(scan.id, files.sources, {
+    canonical,
+    canonicalObservedAtNs,
+  });
+  files.writes.set(order.name, order.bytes);
+  return {
+    ...frozenInputs(order.preservedSources, {}),
+    pendingSnapshots: files.writes,
+  };
 }
 
 // Deep completion can seal a projected checkpoint with a separate submitted
@@ -206,6 +256,31 @@ function deepCompletionInputs(
   };
 }
 
+function verifySealedFindings(
+  prepared: PreparedScanFinalization,
+  digest: string | undefined,
+  deep: boolean,
+) {
+  const receipt = prepared.manifest.scan.artifacts.find(
+    (row) => row.path === "findings.json",
+  );
+  if (digest === receipt?.sha256) return;
+  // Replaying checkpoints can serialize 8.0 as 8. Retain the original
+  // decimal spellings only for identical findings and exact sealed bytes.
+  const bytes = deep && readCompletionFile(prepared.scanDir, "findings.json");
+  const original = bytes && parseContractJson(bytes);
+  if (
+    !bytes ||
+    !receipt ||
+    !isDeepStrictEqual(original, prepared.findings) ||
+    hash("sha256", bytes) !== digest ||
+    !bytes.equals(canonicalManifestBytes(original))
+  )
+    throw new Error("Sealed findings changed after checkpoint selection.");
+  Object.assign(prepared.findings, original);
+  receipt.sha256 = digest;
+}
+
 export async function prepareRetention(
   db: DatabaseSync,
   id: string,
@@ -214,6 +289,7 @@ export async function prepareRetention(
     completedAt: string;
     message?: string;
     recover?: boolean;
+    replayCancellation?: boolean;
   },
 ) {
   const scan = completionScan(db, id),
@@ -239,6 +315,30 @@ export async function prepareRetention(
       ? manifest.scan
       : undefined;
   const { completedAt, recover } = options;
+  if (
+    scan.mode === "deep" &&
+    !sealed &&
+    !retained &&
+    !matchesPendingDraft(scan, bytes)
+  )
+    return;
+  // Only the initial stop can select live files. An external Deep aggregate
+  // can also be retried from its pre-stop digest, checked below, even if
+  // the first publication failed before it could freeze the checkpoints.
+  if (
+    options.replayCancellation &&
+    !hasSeal &&
+    !retained &&
+    !(
+      scan.mode === "deep" &&
+      scan.finalized_review_json !== null &&
+      sealed?.status === "completed" &&
+      sealed.coverageRef === "coverage.json" &&
+      sealed.preservedSources === undefined &&
+      sealed.preservedCheckpointHeads === undefined
+    )
+  )
+    return;
   const outcome =
     options.outcome === "failed" &&
     db
@@ -307,7 +407,16 @@ export async function prepareRetention(
       preservedCheckpointHeads === undefined
     ) {
       if (!retained) {
-        const inputs = deepCompletionInputs(existing, review);
+        const coverage = draft.versions.get("coverage.json");
+        if (
+          review.legacySurfaceCount !== undefined &&
+          review.legacySurfaceCount !== existing.coverage.surfaces.length
+        )
+          return;
+        const inputs =
+          existing.manifest.scan.coverageRef && coverage
+            ? externalDeepInputs(existing, coverage.mtimeNs)
+            : deepCompletionInputs(existing, review);
         if (!inputs) return;
         completionInputs = inputs;
         completionSnapshots = inputs.pendingSnapshots;
@@ -403,7 +512,7 @@ export async function prepareRetention(
   });
   if (!prepared || prepared.wasSealed !== !parent) return;
   // Keep every input of the previous seal bound until publication.
-  if (sealedFiles)
+  if (sealedFiles) {
     for (const [name, digest] of sealedFiles) {
       if (
         prepared.inputDigests.has(name) &&
@@ -412,14 +521,12 @@ export async function prepareRetention(
         throw new Error("Sealed scan input changed during recovery.");
       prepared.inputDigests.set(name, digest);
     }
-  if (
-    sealedFiles &&
-    sealedFiles.get("findings.json") !==
-      prepared.manifest.scan.artifacts.find(
-        (row) => row.path === "findings.json",
-      )?.sha256
-  )
-    throw new Error("Sealed findings changed after checkpoint selection.");
+    verifySealedFindings(
+      prepared,
+      sealedFiles.get("findings.json"),
+      scan.mode === "deep",
+    );
+  }
   if (!canPreviewFindings(db, id, prepared.findings)) return;
   verifyManifestBinding(scan, prepared.manifest);
   const body = prepared.manifest.scan as unknown as Fields;
@@ -432,7 +539,11 @@ export async function prepareRetention(
     parent && (hasSeal || retained?.pendingOrder)
       ? sourceState(body, parent.modelSource)
       : (scan.retained_source_digests_json ??
-        sourceState(body, parent?.modelSource));
+        sourceState(
+          body,
+          parent?.modelSource,
+          completionInputs && !!sealed?.coverageRef,
+        ));
   const heads = JSON.stringify(body.preservedCheckpointHeads);
   const stored = JSON.parse(String(scan.completion_warnings_json)) as string[];
   const warnings = stored.filter(

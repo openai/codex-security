@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
 import { isRecord } from "../record";
+import { legacyDeepReview } from "./completion-parent";
 import { withScanCompletionLock } from "./completion-lock";
 import { cancelActiveWorkers, markRunningScanFailed } from "./deep-coordinator";
 import { timestamp } from "./deep-workers";
@@ -138,6 +139,10 @@ async function stopLocked(db: DatabaseSync, state: string, request: Stop) {
   const directory = JSON.parse(String(dir)) as string;
   const count =
     owner.row.status === "running" ? scopeCount(db, scanId, directory) : null;
+  const legacy =
+    owner.row.status === "running" && owner.row.mode === "deep"
+      ? legacyDeepReview(db, scanId, directory)
+      : undefined;
 
   // Stop first so neither a damaged draft nor unavailable accounting can
   // leave a canceled scan running. Replaying a stop keeps the first outcome.
@@ -150,6 +155,10 @@ async function stopLocked(db: DatabaseSync, state: string, request: Stop) {
       .get(scanId)!;
     if (current.row.status === "running") {
       const now = timestamp();
+      if (legacy && row.dir === dir)
+        db.prepare(
+          "UPDATE scans SET finalized_review_json=? WHERE id=? AND finalized_review_json IS NULL",
+        ).run(legacy, scanId);
       transition(db, request, now, row.dir === dir ? count : null);
       return { completedAt: now, canceled: !failure };
     }
