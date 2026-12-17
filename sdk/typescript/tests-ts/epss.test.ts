@@ -19,6 +19,10 @@ test("matches the daily FIRST archive locally without disclosing the CVE list", 
         "CVE-2099-1000,0,0",
         "CVE-2099-1001,2.1e-3,0.4",
         "CVE-2099-1002,,0.7",
+        // Malformed rows must not overwrite valid scores for the same CVE.
+        "CVE-2099-1000,0,1,0.7",
+        "CVE-2099-1001,0x1,0.9",
+        "CVE-2099-1001,0.2,0x1",
         "CVE-2099-9999,0.9,0.99",
       ].join("\r\n");
       return new Response(gzipSync(csv));
@@ -34,28 +38,6 @@ test("matches the daily FIRST archive locally without disclosing the CVE list", 
     "CVE-2099-1000": { date, score: 0, percentile: 0 },
     "CVE-2099-1001": { date, score: 0.0021, percentile: 0.4 },
   });
-});
-
-test("ignores malformed EPSS rows without shifting scores or dropping valid peers", async () => {
-  const scores = await fetchEpss(
-    cves,
-    new AbortController().signal,
-    async (url) => {
-      const date = /epss_scores-(\d{4}-\d{2}-\d{2})/.exec(url)![1]!;
-      return new Response(
-        gzipSync(
-          [
-            "#model_version:v4,score_date:" + date + "T00:00:00+0000",
-            "cve,epss,percentile",
-            "CVE-2099-1000,0,1,0.7",
-            "CVE-2099-1001,0x1,0.9",
-            "CVE-2099-1002,0.05,0.4",
-          ].join("\n"),
-        ),
-      );
-    },
-  );
-  expect(Object.keys(scores ?? {})).toEqual(["CVE-2099-1002"]);
 });
 
 test("skips an unavailable archive but respects cancellation", async () => {
