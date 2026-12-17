@@ -66,6 +66,18 @@ test("SARIF matches Python bytes for shared rules, historical evidence and exact
   first.severity.score = 8;
   first.remediation = "Ｆ";
   first.extensions = { candidateId: "selected" };
+  const lead = {
+    report: "input.sarif",
+    run: 0,
+    result: 3,
+    ruleId: "CVE-2099-1234",
+  };
+  first.provenance["lead"] = {
+    ...lead,
+    chain: [{ ...lead, result: 4, ruleId: "CVE-2099-5678" }],
+    cveIds: [lead.ruleId, "CVE-2099-5678"],
+    chainDescription: "One leak enables a read.",
+  };
   first.taxonomy.cwe = ["CWE-00022", "CWE-0", "cwe-79"];
   first.locations.push({
     path: "src/a (😀)!.py",
