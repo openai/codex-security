@@ -32,7 +32,9 @@ export function normalizeTokenUsage(
     !isSafeNonNegativeInteger(output) ||
     !isSafeNonNegativeInteger(reasoning) ||
     cached + cacheWrite > input ||
-    reasoning > output
+    reasoning > output ||
+    // A total past the safe range would be rounded, so it is not a count.
+    !Number.isSafeInteger(input + output)
   ) {
     return null;
   }
