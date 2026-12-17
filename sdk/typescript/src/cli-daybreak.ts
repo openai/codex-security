@@ -13,17 +13,13 @@ async function* listEntries(
   method: string,
   params: JsonObject,
 ) {
-  const cursors = new Set<string>();
   while (true) {
-    const { data, nextCursor } = await request(method, params);
+    const { data, nextCursor: cursor } = await request(method, params);
     if (Array.isArray(data)) {
       for (const row of data) if (isRecord(row)) yield row;
     }
-    if (typeof nextCursor !== "string") return;
-    if (!nextCursor || cursors.has(nextCursor))
-      throw new Error(`Invalid pagination from ${method}.`);
-    cursors.add(nextCursor);
-    params = { ...params, cursor: nextCursor };
+    if (typeof cursor !== "string") return;
+    params = { ...params, cursor };
   }
 }
 
@@ -55,12 +51,10 @@ async function findModel(
   model: string,
   includeHidden: boolean,
 ) {
-  for await (const entry of listEntries(request, "model/list", {
-    includeHidden,
-  })) {
+  const models = listEntries(request, "model/list", { includeHidden });
+  for await (const entry of models) {
     if (entry["model"] === model) return entry;
   }
-  return undefined;
 }
 
 export async function modelCyberAccessPrograms(
