@@ -267,3 +267,106 @@ test("SARIF line hashes tolerate invalid UTF-8 and skip missing files, directori
   assert.ok(hashes.has(locations[1]));
   assert.equal(hashes.size, 2);
 });
+
+test("lead review distinguishes missing inventory, lockfile metadata and readable dependency sources", () => {
+  function inventory(status: string, dependencies: Fields) {
+    const extensions = { leadReview: { status, dependencies } };
+    return scanReport(
+      { scan: { ...scan, extensions } },
+      { findings: [] },
+      coverage,
+    ).toString();
+  }
+  const empty = inventory("skipped", { installed: 0, matched: 0, resolved: 0 });
+  assert.match(empty, /Lead review \| skipped/);
+  assert.match(empty, /0 installed/);
+  assert.match(empty, /No dependency versions identified.*lockfiles/);
+  const locked = inventory("completed", {
+    installed: 0,
+    locked: 8,
+    external: 3,
+    matched: 4,
+    resolved: 2,
+    inconclusive: 1,
+    inconclusiveExample: "fixture",
+  });
+  assert.match(
+    locked,
+    /8 from lockfiles only \(3 with matching external metadata\), 4 matched, 2 with local source/,
+  );
+  assert.match(locked, /Inconclusive version comparisons \| 1 \(fixture\)/);
+  assert.doesNotMatch(locked, /No dependency versions/);
+});
+
+for (const kind of ["primary", "corroborating"]) {
+  test(`${kind} lead chains retain citation order and reviewer severity`, async () => {
+    const first = {
+      report: "report.sarif",
+      run: 0,
+      result: 4,
+      ruleId: "CVE-2099-1234",
+    };
+    const second = { ...first, result: 2, ruleId: "CVE-2099-5678" };
+    const chainDescription =
+      "A leaked token lets the caller read another account's files.";
+    const details = { cveIds: [first.ruleId, second.ruleId], chainDescription };
+    const lead = { ...first, ...details, chain: [second] };
+    const provenance =
+      kind === "primary"
+        ? { lead }
+        : {
+            originalSeverity: { level: "medium" },
+            corroboratingLeads: [
+              {
+                ...lead,
+                severity: issue.severity,
+                summary: "One leak enables a read.",
+              },
+            ],
+          };
+    const [result] = (await run({ provenance })).results;
+    assert.deepEqual(result.properties.leads, [
+      { ...first, ...details },
+      second,
+    ]);
+    assert.match(result.message.text, /CVE-2099-1234 → CVE-2099-5678/);
+    assert.ok(result.message.text.includes(chainDescription));
+    const findings = [{ ...issue, provenance }];
+    if (kind === "corroborating")
+      findings.push({
+        ...issue,
+        provenance,
+        occurrenceId: "occ_2",
+        title: "Second issue",
+      });
+    const text = scanReport({ scan }, { findings }, coverage).toString();
+    assert.match(text, /CVE-2099-1234 \| high.*CVE-2099-5678 \| high/s);
+    assert.match(text, /\| Linked CVEs \| CVE-2099-1234 → CVE-2099-5678/);
+    assert.equal(text.split(chainDescription).length, 2);
+    if (kind === "corroborating") {
+      assert.ok(text.includes("[#1](#finding-1), [#2](#finding-2)"));
+      assert.match(text, /CVE-2099-5678 \| high \(initial review: medium\)/);
+    }
+  });
+}
+
+test("legacy chains distinguish the full lead order from linked CVEs", () => {
+  const first = {
+    report: "input.sarif",
+    run: 0,
+    result: 0,
+    ruleId: "public-upload",
+  };
+  const second = { ...first, result: 1, ruleId: "cve-2099-5678" };
+  const summary = "The parser opens a file from the public upload.";
+  const text = report({
+    provenance: { lead: { ...first, chain: [second] } },
+    summary,
+  });
+  const chains = text
+    .split("### Attack chains")[1]
+    .split("### Lead evidence")[0];
+  assert.ok(chains.includes("**CVE-2099-5678**"));
+  assert.ok(chains.includes("public-upload → cve-2099-5678"));
+  assert.ok(chains.includes(summary));
+});

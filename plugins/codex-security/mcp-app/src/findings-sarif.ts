@@ -17,6 +17,7 @@ import type {
   ScanManifest,
 } from "./models.js";
 import { asRecord, isRecord } from "./record.js";
+import { findingSummary, sarifLeads } from "./lead-citations.js";
 
 interface SealedFindingsExport {
   manifest: ScanManifest;
@@ -96,10 +97,10 @@ function rule(id: string, findings: Finding[]) {
 }
 
 function message(finding: Finding) {
-  const { title, summary, severity, taxonomy, remediation } = finding;
+  const { title, severity, taxonomy, remediation } = finding;
   const parts = [
     title,
-    summary,
+    findingSummary(finding),
     "Severity: " + severity.level,
     "Category: " + label(taxonomy.category),
   ];
@@ -237,6 +238,7 @@ function result(
       occurrenceId: finding.occurrenceId,
       severity: finding.severity.level,
       candidateId: explicitCandidateId(finding),
+      leads: sarifLeads(finding),
     },
   };
 }

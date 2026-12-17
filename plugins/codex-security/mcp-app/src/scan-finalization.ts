@@ -23,7 +23,6 @@ import { findingsSarif } from "./findings-sarif";
 import { compareCodePoints, escapeControls } from "./helpers/json";
 import type {
   CoverageDocument,
-  Finding,
   FindingsDocument,
   ScanManifest,
 } from "./models";
@@ -296,8 +295,8 @@ function populateFindingIdentities(scan: Scan, findings: FindingsDocument) {
   }
 }
 
-function scoped(
-  findings: Finding[],
+export function scopedFindings<T extends { locations: { path: string }[] }>(
+  findings: T[],
   scope?: FindingScope,
   exclusions: string[] = [],
 ) {
@@ -516,7 +515,7 @@ export async function prepareScanFinalization(
         "manifest.scan.hardening.portfolioPath: expected a file inside the scan directory",
       );
     }
-    const selected = scoped(
+    const selected = scopedFindings(
       findings.findings,
       options.findingScope,
       binding?.scope.excludePaths,

@@ -1,11 +1,16 @@
 import type { DatabaseSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
-import { isRecord } from "../record";
 import { rolloutLines, stateDatabase } from "./rollout-files";
 import { usageReceipts } from "./usage-receipts";
 import { readRolloutUsage } from "./rollout-usage";
 import { transaction } from "./transaction";
-import { discoverRollouts, usageScan, type Session } from "./usage-graph";
+import {
+  discoverRollouts,
+  usageRequest,
+  usageScan,
+  type Session,
+  type UsageRequest,
+} from "./usage-graph";
 import { compareTokenQuality } from "./usage-merge";
 import {
   addTokens,
@@ -16,12 +21,6 @@ import {
   type RateLimit,
   type Tokens,
 } from "./usage-values";
-
-type Request = {
-  scanId: string;
-  threadId: string;
-  validationThreadId?: string;
-};
 
 function unavailable(
   reason: string,
@@ -40,13 +39,13 @@ function unavailable(
 export async function collectScanUsage(
   db: DatabaseSync,
   state: string,
-  request: Request,
+  request: UsageRequest,
   env: NodeJS.ProcessEnv,
   observed: bigint,
   completedAt?: string,
   completedTurnId?: string,
 ) {
-  const scan = transaction(db, "BEGIN", () => usageScan(db, request));
+  const scan = transaction(db, "BEGIN", () => usageScan(db, state, request));
   const { warnings } = scan;
   const started = timestamp(scan.startedAt);
   if (started === undefined) return unavailable("scan_window_unavailable");
@@ -239,20 +238,15 @@ export async function readScanUsage(
   state: string,
   payload: unknown,
 ) {
-  if (
-    !isRecord(payload) ||
-    typeof payload.scanId !== "string" ||
-    typeof payload.threadId !== "string" ||
-    (payload.validationThreadId !== undefined &&
-      typeof payload.validationThreadId !== "string")
-  )
+  const request = usageRequest.safeParse(payload);
+  if (!request.success)
     throw new Error(
       "read-scan-usage requires a scanId, threadId and optional validationThreadId.",
     );
   const usage = await collectScanUsage(
     db,
     state,
-    payload as Request,
+    request.data,
     process.env,
     BigInt(Date.now()) * 1000n,
   );

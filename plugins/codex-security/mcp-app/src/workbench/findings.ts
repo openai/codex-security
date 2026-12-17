@@ -6,6 +6,7 @@ import {
   requireFiniteNumbers,
   stringifyJson,
 } from "../helpers/json";
+import { findingSummary } from "../lead-citations";
 import type { FindingsDocument } from "../models";
 import { requireSqliteText } from "./database";
 import { transaction } from "./transaction";
@@ -162,7 +163,7 @@ export function occurrenceFields(
     finding.occurrenceId,
     finding.findingId,
     finding.title,
-    finding.summary,
+    findingSummary(finding),
     finding.severity.level,
     finding.confidence.level,
     finding.remediation,

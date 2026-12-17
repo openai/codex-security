@@ -8,6 +8,7 @@ import { isRecord } from "../record";
 import {
   prepareScanFinalization,
   RecoverableContractError,
+  scopedFindings,
   writePreparedScanFinalization,
 } from "../scan-finalization";
 import { isReportable } from "../scan-report";
@@ -42,6 +43,8 @@ import {
 } from "./scan-owner";
 import { failScanLocked } from "./scan-stop";
 import { collectScanUsage } from "./scan-usage";
+import { resolveScanId } from "./scan-thread";
+import { scanContract } from "./scan-contract";
 import { scopeCount } from "./scope-count";
 import { transaction } from "./transaction";
 import {
@@ -50,6 +53,30 @@ import {
   parseScanCost,
 } from "./usage-merge";
 import { parseUsageJson } from "./usage-values";
+
+export function checkFindingScope(
+  db: DatabaseSync,
+  request: { scanId: string; locations: unknown[] },
+) {
+  const scan = completionScan(db, resolveScanId(db, request.scanId));
+  const findings = request.locations.map((locations) => ({
+    locations: Array.isArray(locations)
+      ? locations.filter((location) => typeof location?.path === "string")
+      : [],
+  }));
+  const included = new Set(
+    scopedFindings(
+      findings,
+      requestedFindingScope(scan),
+      scanContract(scan).scope.requiredExcludePaths as string[],
+    ),
+  );
+  return {
+    included: findings.map(
+      (row) => row.locations.length > 0 && included.has(row),
+    ),
+  };
+}
 
 const ids = {
   scanId: z.string(),
