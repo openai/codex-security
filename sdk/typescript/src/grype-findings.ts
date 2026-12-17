@@ -50,10 +50,11 @@ function parseMatch(value: unknown, sourceData: Record<string, unknown>) {
     "Grype advisories",
   ).map((row) => record(row, "Grype advisory")["id"]);
   const severity = text(vulnerability["severity"])?.toLowerCase();
-  const url = [
-    text(vulnerability["dataSource"]),
-    ...strings(vulnerability["urls"]),
-  ].find((url) => url && /^https?:\/\/[^/\\]/iu.test(url) && URL.canParse(url));
+  const links = strings(vulnerability["urls"]);
+  const primary = text(vulnerability["dataSource"]);
+  if (primary) links.unshift(primary);
+  const authority = /^https?:\/\/[^/\\@?#]+(?:[/?#]|$)/iu;
+  const url = links.find((url) => authority.test(url) && URL.canParse(url));
   return {
     id: stableId("grype", identity),
     evidence: {
@@ -79,23 +80,28 @@ function parseMatch(value: unknown, sourceData: Record<string, unknown>) {
   };
 }
 
-// Syft may resolve an absolute filename but report a scan-relative access
-// path. Match the outer file before interpreting literal ":" or "!/" in it.
-function archivePath(path: string, raw: string, java: boolean) {
-  const name = path.replace(/^\.?\//u, "");
-  let outer = raw;
-  while (outer && !name.startsWith(outer)) {
-    const slash = outer.indexOf("/");
-    outer = slash < 0 ? "" : outer.slice(slash + 1);
+// A Syft path can be checkout-relative or resolved. Skip literal delimiters
+// in the outer filename, and the drive prefix in Windows paths such as C:lib.
+function archiveSuffix(path: string, raw: string, java: boolean, known = "") {
+  if (!path || path === raw) return "";
+  const prefix = /^(?:\.?\/)?(?:[a-z]:)?/iu;
+  const name = "/" + path.replace(prefix, "");
+  // Syft may access the same member through a symlink with a different name.
+  if (known && name.endsWith(known)) return known;
+  const resolved = "/" + raw.replace(prefix, "");
+  let nested = name;
+  if (resolved.includes("!/") || (java && resolved.includes(":"))) {
+    const file = resolved.slice(resolved.lastIndexOf("/"));
+    const index = name.indexOf(file);
+    const outer = name.slice(0, index + file.length);
+    if (index >= 0 && (resolved.endsWith(outer) || outer.endsWith(resolved)))
+      nested = name.slice(outer.length);
   }
-  const nested = name.slice(outer.length);
-  const [file, ...members] = nested.split(
-    java && !nested.includes("!/") ? /:(?![\\/])/u : "!/",
-  );
-  return {
-    file: path.slice(0, path.length - nested.length) + file,
-    member: members.length ? "!/" + members.join("!/") : "",
-  };
+  const start =
+    java && !nested.includes("!/")
+      ? nested.search(/:(?![\\/])/u)
+      : nested.indexOf("!/");
+  return start < 0 ? "" : nested.slice(start);
 }
 
 function artifactPaths(
@@ -109,13 +115,12 @@ function artifactPaths(
   const artifactId = text(metadata?.["pomArtifactID"]);
   const maven = group && artifactId ? group + ":" + artifactId : null;
   // Syft appended Maven coordinates for shaded packages.
-  const virtualPath = text(metadata?.["virtualPath"]);
-  const suffix = [maven, artifactId].find(
-    (id) => id && virtualPath?.endsWith(":" + id),
-  );
-  const virtual = suffix
-    ? virtualPath?.slice(0, -suffix.length - 1)
-    : virtualPath;
+  let virtual = text(metadata?.["virtualPath"]) ?? "";
+  for (const id of [maven, artifactId]) {
+    if (!id || !virtual.endsWith(":" + id)) continue;
+    virtual = virtual.slice(0, -id.length - 1);
+    break;
+  }
   const java = artifact["type"] === "java-archive" || !!virtual;
   const directory = source?.["type"] === "directory";
   const relative = (path: string) =>
@@ -126,7 +131,7 @@ function artifactPaths(
     // them when the scan or resolved path identifies a Windows source.
     const windows =
       directory &&
-      [source["target"], location["path"]].some(
+      [source["target"], location["path"], location["fullPath"]].some(
         (value) =>
           typeof value === "string" && /^(?:[a-z]:[\\/]|\\\\)/iu.test(value),
       );
@@ -135,17 +140,22 @@ function artifactPaths(
       return windows ? path.replaceAll("\\", "/") : path;
     };
     const raw = native(location["path"]);
-    const access = archivePath(native(location["accessPath"]), raw, java);
-    const member =
-      archivePath(native(location["fullPath"]), raw, java).member ||
-      access.member ||
-      archivePath(native(virtual), raw, java).member;
+    const full = native(location["fullPath"]);
+    const access = native(location["accessPath"]);
+    const member = archiveSuffix(full, raw, java);
+    const tail = archiveSuffix(access, raw, java, member);
+    const file = access.slice(0, access.length - tail.length);
     const path = directory
-      ? (relative(access.file.replace(/^\//u, "")) ?? relative(raw))
+      ? (relative(file.replace(/^\//u, "")) ?? relative(raw))
       : null;
     if (path) paths.add(path);
-    const outer = path || raw || access.file;
-    if (outer) members.add(member ? outer + "\0" + member : outer);
+    const outer =
+      path || raw || file || full.slice(0, full.length - member.length);
+    const suffix = member || tail || archiveSuffix(native(virtual), raw, java);
+    const entry = suffix.startsWith(":")
+      ? suffix.replaceAll(":", "!/")
+      : suffix;
+    if (outer) members.add(entry ? outer + "\0" + entry : outer);
   }
   return { maven, paths: [...paths].sort(), members: [...members].sort() };
 }
@@ -247,18 +257,14 @@ export function groupedGrypeMatches({
     const additional = data?.["additional_matches"];
     if (data?.["format"] !== grypeReportFormat || !Array.isArray(additional))
       continue;
-    const replay = normalizeGrypeFindings({
-      source: data["source"],
-      matches: [data["match"], ...additional],
-    });
-    if (
-      replay.excluded.length ||
-      replay.findings.length !== 1 ||
-      replay.findings[0]!.source_finding_id !== source_finding_id
-    )
-      throw new CodexSecurityError(
-        "Grouped Grype matches must identify the same finding.",
-      );
+    for (const match of [data["match"], ...additional]) {
+      const row = parseMatch(match, { source: data["source"] });
+      if (row.id !== source_finding_id)
+        throw new CodexSecurityError(
+          "Grouped Grype matches must identify the same finding.",
+        );
+      validateExternalEvidence(row.evidence, "local");
+    }
     count += additional.length;
   }
   return count;

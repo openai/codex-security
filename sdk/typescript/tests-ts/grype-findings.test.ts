@@ -51,10 +51,6 @@ test("imports every installation of one vulnerable package, updates it in place 
   await fixture.writeJson(report(first));
   await updateStoredFinding(fixture, saved);
 
-  for (const read of [1, 4])
-    await expect(
-      fixture.prepareNormalized({ ...preview, read }),
-    ).rejects.toThrow("native match count");
   // Only the normalized SDK path accepts a declared Git URL.
   await expect(
     fixture.prepare({ sourceRepositoryUrl: remote }),
@@ -76,19 +72,33 @@ test("imports every installation of one vulnerable package, updates it in place 
 
 test("separate image keys keep upgrades and replays local to each image", async () => {
   await using fixture = await localReportFixture("grype.json", source);
+  const url = "https://example.org/vuln";
+  const vulnerability = {
+    id: "CVE-1",
+    severity: "Negligible",
+    dataSource: "https://",
+    urls: ["https:///bad", "https://user@host", "https://host\\@other", url],
+  };
   async function save(image: string, version: string) {
-    const target = { userInput: image, imageID: image + "-" + version };
-    const artifact = {
-      ...first.artifact,
-      version,
-      purl: "pkg:npm/%40example/parser@" + version,
-    };
-    await fixture.writeJson({
-      source: { type: "image", target },
-      matches: [{ ...first, artifact }],
+    const imageID = image + "-" + version;
+    const target = { imageID, manifest: "m", config: "c", layers: [] };
+    const imageSource = { type: "image", target };
+    const purl = "pkg:npm/%40example/parser@" + version;
+    const artifact = { ...first.artifact, version, purl };
+    const matches = [{ artifact, vulnerability }];
+    await fixture.writeJson({ source: imageSource, matches });
+    const sourceKey = source.sourceKey + "/" + image;
+    const prepared = await fixture.prepare({ sourceKey });
+    expect(prepared.preview.report?.["source"]).toEqual(imageSource);
+    const { evidence } = prepared.preview.findings[0]!;
+    expect(evidence).toMatchObject({
+      locations: [],
+      severity: "informational",
+      url,
     });
-    const prepared = await fixture.prepare({
-      sourceKey: source.sourceKey + "/" + image,
+    expect(evidence.source_data?.["source"]).toEqual({
+      type: "image",
+      target: { imageID },
     });
     return (await prepared.import()).counts;
   }
@@ -96,13 +106,11 @@ test("separate image keys keep upgrades and replays local to each image", async 
   expect((await save("worker", "1.0.0")).created).toBe(1);
   expect((await save("worker", "1.0.0")).unchanged).toBe(1);
   expect((await save("api", "1.1.0")).updated).toBe(1);
-  const rows = (await fixture.read()).map(
-    ({ sourceKey, version, evidence }) => [
-      sourceKey,
-      version,
-      evidence.packages?.[0]?.installed_version,
-    ],
-  );
+  const rows = (await fixture.read()).map((row) => [
+    row.sourceKey,
+    row.version,
+    row.evidence.packages?.[0]?.installed_version,
+  ]);
   expect(rows.sort()).toEqual([
     ["example/main/api", 2, "1.1.0"],
     ["example/main/worker", 1, "1.0.0"],
@@ -123,50 +131,40 @@ test("grouped matches keep their original row positions and exclude suppressed r
   expect((await fixture.prepareNormalized(preview)).preview.excluded).toEqual(
     preview.excluded,
   );
-  await expect(
-    fixture.prepareNormalized({
-      ...preview,
-      read: 5,
-      report: { ...preview.report, native_match_count: 5 },
-    }),
-  ).rejects.toThrow("Every source record");
-  const custom = structuredClone(preview);
-  delete custom.report;
-  delete custom.findings[0]!.evidence.source_data?.["format"];
-  await expect(fixture.prepareNormalized(custom)).rejects.toThrow(
-    "Every source record",
-  );
-  await expect(
-    fixture.prepareNormalized({
-      ...preview,
-      excluded: [{ position: 4, reason: " ", source_finding_id: null }],
-    }),
-  ).rejects.toThrow("Exclusion reason");
+  const reject = (reason: string, changes: Partial<typeof preview> = {}) =>
+    expect(
+      fixture.prepareNormalized({ ...preview, ...changes }),
+    ).rejects.toThrow(reason);
+  for (const read of [1, 5]) await reject("native match count", { read });
+  await reject("Every source record", {
+    read: 5,
+    report: { ...preview.report, native_match_count: 5 },
+  });
+  await reject("Exclusion reason", {
+    excluded: [{ position: 4, reason: " ", source_finding_id: null }],
+  });
+  const row = preview.findings[0]!;
+  await reject("same finding", {
+    findings: [{ ...row, source_finding_id: "different" }],
+  });
+  const data = row.evidence.source_data!;
+  data["additional_matches"] = [first, example.matches[1]];
+  await reject("same finding");
+  data["additional_matches"] = [{}, {}];
+  await reject("Grype vulnerability");
+  // A custom parser cannot claim grouped rows using a format tag alone.
+  await reject("Every source record", { report: undefined });
+  delete data["format"];
+  await reject("Every source record");
   expect(() => normalizeGrypeFindings({ SchemaVersion: 2 })).toThrow(/matches/);
 });
 
-test("a Grype format tag alone cannot turn unrelated records into grouped matches", async () => {
-  await using fixture = await localReportFixture("grype.json", source);
-  const preview = normalizeGrypeFindings(report(first, first));
-  const data = preview.findings[0]!.evidence.source_data!;
-  const row = preview.findings[0]!;
-  const wrongId = { ...row, source_finding_id: "different" };
-  await expect(
-    fixture.prepareNormalized({ ...preview, findings: [wrongId] }),
-  ).rejects.toThrow("same finding");
-  for (const extra of [{}, example.matches[1]]) {
-    data["additional_matches"] = [extra];
-    await expect(fixture.prepareNormalized(preview)).rejects.toThrow(
-      "same finding",
-    );
-  }
-  delete preview.report;
-  delete data["match"];
-  data["additional_matches"] = [{}];
-  await expect(fixture.prepareNormalized(preview)).rejects.toThrow(
-    "Every source record",
-  );
-});
+function jar(location: object, virtualPath?: string, purl?: string) {
+  const pom = { pomGroupID: "org.example", pomArtifactID: "parser" };
+  const metadata = { ...pom, virtualPath };
+  const locations = [location];
+  return project({ type: "java-archive", purl, locations, metadata });
+}
 
 test.each([
   ["dist/x:one.jar", "/checkout/dist/x:one.jar"],
@@ -174,25 +172,42 @@ test.each([
 ] as const)(
   "Syft separators in the outer filename %s stay literal",
   (path, resolved) => {
-    const jar = (location: object) =>
-      project({ type: "java-archive", locations: [location] });
     const plain = jar({ path });
     const accessPath = "/" + path;
     const literal = jar({ path, accessPath, fullPath: path });
     expect(literal.source_finding_id).toBe(plain.source_finding_id);
     expect(literal.evidence.locations).toEqual([{ path, line: null }]);
-    const nested = {
-      accessPath: accessPath + "!/lib/a.jar",
-      fullPath: path + "!/lib/a.jar",
-    };
-    const member = jar({ path, ...nested });
+    const suffix = "!/lib/a.jar";
+    const fullPath = path + suffix;
+    const member = jar({ path, fullPath });
     expect(member.source_finding_id).not.toBe(plain.source_finding_id);
-    expect(member.evidence.locations).toEqual(plain.evidence.locations);
-    const absolute = jar({ path: resolved, ...nested });
-    expect(absolute.source_finding_id).toBe(member.source_finding_id);
-    expect(absolute.evidence.locations).toEqual(member.evidence.locations);
+    const nested = accessPath + suffix;
+    for (const other of [
+      jar({ path, accessPath: nested, fullPath }),
+      jar({ path: resolved, accessPath: nested, fullPath }),
+      jar({ path, accessPath, fullPath: resolved + suffix }),
+      jar({ path: "/a.jar", accessPath: nested, fullPath: "/a.jar" + suffix }),
+    ]) {
+      expect(other.source_finding_id).toBe(member.source_finding_id);
+      expect(other.evidence.locations).toEqual(plain.evidence.locations);
+    }
   },
 );
+
+test("Java archive paths keep drive prefixes and members out of checkout locations", () => {
+  const path = "C:\\checkout\\app.jar";
+  const drives = ["D:app.jar", "/D:app.jar", "D:\\app.jar", "D:/app.jar"];
+  for (const accessPath of drives) {
+    expect(jar({ path, accessPath }).evidence.locations).toEqual([]);
+    expect(jar({ accessPath }).evidence.locations).toEqual([]);
+    const fullPath = path + ":app.jar";
+    expect(jar({ path, accessPath, fullPath }).evidence.locations).toEqual([]);
+  }
+  const a = jar({ fullPath: "a.jar!/lib/a.jar" });
+  const b = jar({ fullPath: "b.jar!/lib/a.jar" });
+  expect(a.evidence.locations).toEqual([]);
+  expect(a.source_finding_id).not.toBe(b.source_finding_id);
+});
 
 test("directory locations resolve relative to the scan root and identify the lockfile across reordering", () => {
   const path = "nested/package-lock.json";
@@ -212,33 +227,6 @@ test("directory locations resolve relative to the scan root and identify the loc
     expect(files({ path: "/file", accessPath }).evidence.locations).toEqual([]);
 });
 
-test("image packages retain their native paths and store the full image metadata once", () => {
-  const target = { imageID: "example", manifest: "m", config: "c", layers: [] };
-  const source = { type: "image", target };
-  const url = "https://example.org/vuln";
-  const vulnerability = {
-    id: "CVE-1",
-    severity: "Negligible",
-    dataSource: "https://",
-    urls: ["https:///missing-host", url],
-  };
-  const result = normalizeGrypeFindings({
-    ...report({ ...first, vulnerability }),
-    source,
-  });
-  expect(result.report?.["source"]).toEqual(source);
-  const { evidence } = result.findings[0]!;
-  expect(evidence).toMatchObject({
-    locations: [],
-    severity: "informational",
-    url,
-  });
-  expect(evidence.source_data?.["source"]).toEqual({
-    type: "image",
-    target: { imageID: "example" },
-  });
-});
-
 test("a Debian package keeps its architecture-specific identity across metadata and PURL formats", () => {
   const id = (fields: object) =>
     project({ name: "parser", type: "deb", language: "", purl: "", ...fields })
@@ -255,14 +243,6 @@ test("nested Java members keep their identity across Syft path formats and point
   const path = "dist/app.war";
   const legacy = path + ":lib/a.jar:b.jar";
   const fullPath = path + "!/lib/a.jar!/b.jar";
-  const pom = { pomGroupID: "org.example", pomArtifactID: "parser" };
-  const jar = (location: object, virtualPath?: string, purl?: string) =>
-    project({
-      type: "java-archive",
-      purl,
-      locations: [location],
-      metadata: { ...pom, virtualPath },
-    });
   const modern = jar({ path, fullPath }, "", "pkg:maven/org.example/parser@1");
   for (const variant of [
     jar({ path }, legacy + ":parser"),
@@ -272,6 +252,7 @@ test("nested Java members keep their identity across Syft path formats and point
     jar({ path: "/build/" + path, accessPath: "/" + fullPath }),
     jar({ path: "/build/actual.war", accessPath: "/" + fullPath }),
     jar({ path: "actual.war", accessPath: "/" + fullPath }),
+    jar({ path: "b.jar", accessPath: "/" + fullPath }),
     jar({ path: "/build/actual.war", accessPath: "/" + legacy }),
     jar({ path: "/build/actual.war", accessPath: "/" + path, fullPath }),
     jar({
