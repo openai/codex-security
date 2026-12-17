@@ -32,9 +32,23 @@ an existing fix. Each report needs an empty diff, an explanation and results
 from a successful command. The judge checks the base even if all solvers
 agree. Only a confirmed fix with no qualifying patch yields `already_fixed`.
 
+## Propose a patch in the plugin
+
+Select [Patch-Multipass](../plugins/codex-security/skills/patch-multipass/SKILL.md)
+and give Codex a local checkout and one finding.
+
+> Use $codex-security:patch-multipass to propose a fix for the finding in finding.md. Leave my checkout unchanged.
+
+Codex reads the same role prompts, scoring rubric and round rules as the CLI
+directly from the plugin. The skill needs a host that can run independent
+agents in isolated workspaces. It requires no Codex Security CLI installation.
+Ask for multiple candidates to compare independent fixes in the first round.
+You get the reviewed diff, PR description and remaining risks. The skill
+leaves your checkout unchanged and has no automatic checkpoint or resume.
+
 ## Review and resume
 
-Use `--json` for scores, checks and limitations. Progress goes to stderr.
+In the CLI, use `--json` for scores, checks and limitations. Progress goes to stderr.
 Repeat the command with the same checkout and options to resume. A missing
 tree check resumes at the judge, reusing completed reviews. Submodule edits
 start a new checkpoint. Keep checkpoints private because they contain source
