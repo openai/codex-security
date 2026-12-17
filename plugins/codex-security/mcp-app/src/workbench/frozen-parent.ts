@@ -66,6 +66,7 @@ export function retainedEvidence(scan: CompletionScan) {
     throw new Error("Missing saved threat model source.");
   return {
     ...frozenInputs(sources, heads),
+    sealedAggregate: state.sealedAggregate === true,
     replayingRecovery: isRecord(selected?.heads),
     modelSource: state.threatModelSource,
     pendingOrder:

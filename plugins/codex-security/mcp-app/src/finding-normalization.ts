@@ -7,7 +7,9 @@ type JsonObject = Record<string, unknown>;
 export function normalizePersistedFindingDetails(
   finding: JsonObject,
   profile: "sdk" | "tracking" = "sdk",
-): void {
+  copy = false,
+): JsonObject {
+  if (copy) finding = { ...finding };
   const accepted = profile === "tracking" ? hasRequiredFindingText : nonempty;
   const evidenceIds = new Set<string>();
   if (profile === "tracking" && Array.isArray(finding["codeEvidence"])) {
@@ -33,9 +35,9 @@ export function normalizePersistedFindingDetails(
     delete finding["code_evidence"];
   }
 
-  const rootCause = finding["rootCause"];
+  const rootCause = section(finding, "rootCause");
   if (isRecord(rootCause)) normalizeLists(rootCause);
-  const legacyRootCause = finding["root_cause"];
+  const legacyRootCause = section(finding, "root_cause");
   if (isRecord(legacyRootCause)) {
     normalizeLists(legacyRootCause);
     normalizeStrings(legacyRootCause, ["summary", "code", "language"]);
@@ -47,7 +49,7 @@ export function normalizePersistedFindingDetails(
     delete finding["root_cause"];
   }
 
-  const validation = finding["validation"];
+  const validation = section(finding, "validation");
   if (isRecord(validation)) {
     normalizeLists(
       validation,
@@ -64,8 +66,8 @@ export function normalizePersistedFindingDetails(
     }
   }
 
-  const attackPath = finding["attackPath"];
-  if (!isRecord(attackPath)) return;
+  const attackPath = section(finding, "attackPath");
+  if (!isRecord(attackPath)) return finding;
   normalizeLists(
     attackPath,
     "assumptions",
@@ -77,7 +79,7 @@ export function normalizePersistedFindingDetails(
   );
   normalizeStrings(attackPath, ["summary"]);
   for (const field of ["dataFlow", "data_flow", "dataflow", "reachability"]) {
-    const detail = attackPath[field];
+    const detail = section(attackPath, field);
     if (!isRecord(detail)) {
       if (!nonempty(detail)) delete attackPath[field];
       continue;
@@ -96,12 +98,22 @@ export function normalizePersistedFindingDetails(
     );
   }
   for (const field of ["impact", "likelihood"]) {
-    const detail = attackPath[field];
+    const detail = section(attackPath, field);
     if (isRecord(detail)) {
       normalizeStrings(detail, ["level", "rationale", "why"]);
     } else if (detail !== undefined && detail !== null && !nonempty(detail)) {
       delete attackPath[field];
     }
+  }
+
+  return finding;
+
+  // Only these record containers are edited. Lists are replaced, so the
+  // validation view can share the original evidence, strings and locations.
+  function section(parent: JsonObject, key: string) {
+    const value = parent[key];
+    if (!copy || !isRecord(value)) return value;
+    return (parent[key] = { ...value });
   }
 
   function normalizeLists(section: JsonObject, ...fields: string[]): void {
