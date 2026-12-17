@@ -59,7 +59,7 @@ async function setup(owner: string, kind?: "discovery" | "dedup") {
   };
   await mkdir(repository);
   await mkdir(scanDir, { mode: 0o700 });
-  const command = workbenchCommand(() => env);
+  const command = workbenchCommand(env);
   const registered = await command(
     scanRegistrationArguments(repository, scanDir, kind ? "deep" : "standard"),
   );

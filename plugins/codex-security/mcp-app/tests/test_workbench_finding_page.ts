@@ -1,12 +1,10 @@
 import assert from "node:assert/strict";
 import { hash } from "node:crypto";
+import { rename, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { parseJson } from "../src/helpers/json.ts";
-import { workbenchArgs } from "../src/workbench-arguments.ts";
-import { bundledWorkbench } from "./support/commands.ts";
 import {
-  createWorkbenchFixture,
+  createDeepScan,
   writePrivateFile,
 } from "./workbench-command-fixture.ts";
 
@@ -14,19 +12,13 @@ test(
   "per-scan finding pages agree across filtering, paging and review state",
   { skip: process.platform !== "linux" },
   async (t) => {
-    const { command, openDatabase, request, state, runWorkbench } =
-      await createWorkbenchFixture(t);
-    const { deepScan } = await command("begin-deep-scan", request);
-    const scanId: string = deepScan.scanId;
-    const db = openDatabase();
+    const { command, compareRead, scanId, scanDir, db, targetPath } =
+      await createDeepScan(t);
     const reportPath = "findings/demo/demo.md";
     const patch =
       "diff --git a/fixture.py b/fixture.py\n--- a/fixture.py\n+++ b/fixture.py\n-old\n+new\n";
-    await writePrivateFile(
-      join(deepScan.scanDir, reportPath),
-      "Synthetic finding",
-    );
-    await writePrivateFile(join(deepScan.scanDir, "changes.patch"), patch);
+    await writePrivateFile(join(scanDir, reportPath), "Synthetic finding");
+    await writePrivateFile(join(scanDir, "changes.patch"), patch);
     const time = "2099-01-01T00:00:00Z";
     db.prepare(
       "UPDATE scans SET status='complete',completed_at=? WHERE id=?",
@@ -75,20 +67,11 @@ test(
     ).run("sha256:" + hash("sha256", patch), time, time);
 
     type Filters = Record<string, string | number>;
-    function list(fields: Filters) {
-      return parseJson(bundledWorkbench(state, "list-findings", fields));
-    }
     async function compare(filters: Filters, ids: string[]) {
       const fields = { scanId: scanId.slice(0, 12).toUpperCase(), ...filters };
-      const result = list(fields) as {
+      const result = (await compareRead("list-findings", fields)) as {
         findingsPage: { findings: { occurrenceId: string }[] };
       };
-      const expected = await runWorkbench(
-        workbenchArgs("list-findings", fields),
-        undefined,
-        "text",
-      );
-      assert.deepEqual(result, parseJson(expected));
       assert.deepEqual(
         result.findingsPage.findings.map((row) => row.occurrenceId),
         ids,
@@ -120,5 +103,39 @@ test(
     // Missing details on an unrelated row cannot block a filtered page.
     await compare({ severity: "high" }, ["b", "c"]);
     await compare({ severity: "low" }, ["a"]);
+
+    await t.test("moved output hides only file previews", async (t) => {
+      await rename(scanDir, scanDir + "-moved");
+      t.after(() => rename(scanDir + "-moved", scanDir));
+      const { findingsPage } = await command("list-findings", {
+        scanId,
+        status: "closed",
+      });
+      const [finding] = findingsPage.findings;
+      assert.equal(finding.occurrenceId, "b");
+      assert.deepEqual(finding.artifactPaths, []);
+      assert.equal(finding.remediationState.state, "generated");
+      assert.equal(finding.remediationState.patch, null);
+      assert.equal(finding.remediationState.patchStats, null);
+    });
+
+    await t.test(
+      "an inaccessible checkout keeps findings readable",
+      async () => {
+        await rename(targetPath, targetPath + "-moved");
+        await symlink(targetPath, targetPath);
+        const { scan } = await command("get-scan", { scanId });
+        assert.equal(scan.remediationAvailable, false);
+        const [finding] = scan.findings;
+        assert.equal(finding.occurrenceId, "b");
+        assert.equal(finding.locations[0].absolutePath, undefined);
+        assert.equal(finding.sourceExcerpt, undefined);
+        await command("set-finding-triage", {
+          occurrenceId: "b",
+          status: "open",
+        });
+        await compare({ status: "open" }, ["b", "c", "a"]);
+      },
+    );
   },
 );

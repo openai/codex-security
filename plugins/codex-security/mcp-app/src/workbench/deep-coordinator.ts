@@ -1,3 +1,4 @@
+import type { DeepState } from "./deep-state";
 import { readdirSync } from "node:fs";
 import { isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -189,7 +190,7 @@ export function claimCoordinator(
   db: DatabaseSync,
   dir: string,
   request: z.infer<typeof claim>,
-  state: { coordinatorGeneration: number; updatedAt: string; phase: string },
+  state: DeepState,
 ) {
   const { scanId, coordinatorGeneration: requested } = request;
   const generation = state.coordinatorGeneration;
@@ -238,7 +239,6 @@ export function markRunningScanFailed(
 }
 
 // Publishing saved drafts needs the full parent and worker recovery path.
-// Defer before the terminal transition whenever any saved input is present.
 export function requireEmptyDrafts(
   db: DatabaseSync,
   scanId: string,
@@ -298,12 +298,7 @@ export function failDeepScan(
   db: DatabaseSync,
   dir: string,
   request: z.infer<typeof failure> | z.infer<typeof publicationFailure>,
-  state: {
-    coordinatorGeneration: number;
-    status: string;
-    manifestPath: string | null;
-    terminalReason: string | null;
-  },
+  state: DeepState,
   workers: () => Worker[],
 ) {
   const { scanId } = request;
@@ -372,32 +367,31 @@ export function failDeepScan(
     throw new Error("Deep Scan coordinator manifest path is immutable.");
   // Cleanup must not overwrite a terminal cause saved by a worker.
   const cause = state.status === "running" ? (original ?? message) : message;
-  const transition = () => {
-    db.prepare(
-      `UPDATE deep_scan_runs SET status=?, phase='terminal', cancel_requested=1,
-    error_message=?,manifest_path=?,completed_at=?,updated_at=? WHERE scan_id=?`,
-    ).run(request.deepStatus, cause, manifestPath, now, now, scanId);
-    cancelActiveWorkers(db, scanId, now);
-    if (!markRunningScanFailed(db, scanId, cause, now))
-      throw new Error(
-        "Deep Scan failure could not be persisted to its parent scan.",
-      );
-    db.prepare("UPDATE scan_progress SET updated_at=? WHERE scan_id=?").run(
-      now,
-      scanId,
-    );
-  };
+  let publication;
   try {
     requireEmptyDrafts(db, scanId, dir, workers());
   } catch (error) {
     if (!(error instanceof DeepStateUnavailable)) throw error;
-    return {
+    publication = {
       kind: "stopped" as const,
-      now,
-      cause,
+      completedAt: now,
+      message: cause,
       outcome: scan.canceled_at ? ("canceled" as const) : request.deepStatus,
-      transition,
     };
   }
-  transition();
+  // Persist the cause with the manifest even if draft publication later fails.
+  db.prepare(
+    `UPDATE deep_scan_runs SET status=?, phase='terminal', cancel_requested=1,
+    error_message=?,manifest_path=?,completed_at=?,updated_at=? WHERE scan_id=?`,
+  ).run(request.deepStatus, cause, manifestPath, now, now, scanId);
+  cancelActiveWorkers(db, scanId, now);
+  if (!markRunningScanFailed(db, scanId, cause, now))
+    throw new Error(
+      "Deep Scan failure could not be persisted to its parent scan.",
+    );
+  db.prepare("UPDATE scan_progress SET updated_at=? WHERE scan_id=?").run(
+    now,
+    scanId,
+  );
+  return publication;
 }

@@ -6,7 +6,7 @@ import { realpath as callbackRealpath } from "node:fs";
 import { lstat, realpath } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { finished as watchFinished, Writable } from "node:stream";
-import { finished, pipeline } from "node:stream/promises";
+import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import type { JsonObject } from "./config.js";
 import { resolveConfigPath } from "./config-path.js";
@@ -407,7 +407,7 @@ export async function exportArtifact(
   };
 }
 
-async function* artifactChunks(bytes: Buffer, signal?: AbortSignal) {
+function* artifactChunks(bytes: Buffer, signal?: AbortSignal) {
   const chunkSize = 64 * 1024;
   for (let offset = 0; offset < bytes.length; offset += chunkSize) {
     if (signal?.aborted) return;
@@ -440,7 +440,7 @@ export function writeOptionalDiagnostic(
 
 export async function writeArtifactOutput(
   output: ArtifactOutput,
-  value: string | Uint8Array | AsyncIterable<Uint8Array>,
+  value: string | Uint8Array | Iterable<Uint8Array>,
 ): Promise<void> {
   const stream = output instanceof Writable ? output : undefined;
   let writePending = false;
@@ -484,12 +484,7 @@ export async function writeArtifactOutput(
   destination.once("close", detachIfIdle);
   const source =
     typeof value === "string" || value instanceof Uint8Array ? [value] : value;
-  // An exporter may wait for the destination before producing another chunk.
-  // Observe write failures before pipeline waits for the source to close.
-  await Promise.all([
-    finished(destination, { cleanup: true }),
-    pipeline(source, destination),
-  ]);
+  await pipeline(source, destination);
 }
 
 export function exportEnvironment(

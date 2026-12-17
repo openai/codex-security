@@ -9,7 +9,8 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { join, sep } from "node:path";
+import { dirname, join, sep } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import type { Registration } from "../src/workbench/scan-registration.ts";
 import {
@@ -18,12 +19,16 @@ import {
   importSource,
 } from "./import-module.ts";
 import { apiSurface } from "./scan-draft-fixture.ts";
+import { replaceEnvironment } from "./support/fake-codex-source.ts";
 import {
   createWorkbenchFixture,
   writePrivateFile,
   createDeepScan,
 } from "./workbench-command-fixture.ts";
-import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
+import {
+  createRepositoryHistory,
+  gitPath,
+} from "./workbench-repository-fixture.ts";
 
 const { registerCliScan } = await importPluginSource(
   "src/workbench/scan-registration.ts",
@@ -127,6 +132,59 @@ test(
     assert.match((await compare()).unavailable, /replaced/);
     db.prepare("UPDATE scans SET status='failed' WHERE id=?").run(scanId);
     await assert.rejects(resumeCliScan(db, scanId), /requires a running scan/);
+  },
+);
+
+test(
+  "resume ignores other scans' writes but rejects changed sessions and protected tools",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const { registerStandard, openDatabase, state } =
+      await createRepositoryHistory(t);
+    const { scanId } = await registerStandard("first");
+    const other = await registerStandard("second");
+    const db = openDatabase();
+    const writer = new DatabaseSync(join(state, "workbench.sqlite3"));
+    t.after(() => writer.close());
+    const bind = writer.prepare(
+      "UPDATE scans SET continuation_thread_id=? WHERE id=?",
+    );
+    bind.run("owner", scanId);
+    const resume = () => resumeCliScan(db, scanId.slice(0, 8), true);
+
+    // Each write commits while resume is awaiting the checkout digest.
+    const unrelated = resume();
+    bind.run("other", other.scanId);
+    assert.equal((await unrelated).threadId, "owner");
+
+    const rebound = resume();
+    bind.run("new-owner", scanId);
+    await assert.rejects(rebound, /saved scan changed/);
+
+    // A former checkout path may now name a file. Exclude Git itself
+    // without also hiding system tools such as /usr/bin/stat.
+    const reject = writer.prepare(
+      "UPDATE workspaces SET rejected_checkout_roots_json=?",
+    );
+    for (const configured of [undefined, gitPath]) {
+      const restore = replaceEnvironment({
+        PATH: dirname(gitPath),
+        CODEX_SECURITY_GIT: configured,
+      });
+      try {
+        reject.run(null);
+        const protectedGit = resume();
+        reject.run(JSON.stringify([gitPath]));
+        await assert.rejects(
+          protectedGit,
+          configured
+            ? /CODEX_SECURITY_GIT must stay outside the protected repository/
+            : /saved scan changed/,
+        );
+      } finally {
+        restore();
+      }
+    }
   },
 );
 

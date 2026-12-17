@@ -8,7 +8,6 @@ import {
   isoformat,
   timestamp,
   parseUsageJson,
-  type LimitWindow,
   type RolloutUsage,
   type Tokens,
 } from "./usage-values";
@@ -55,7 +54,7 @@ export function sessionMetadata(event: unknown, threadId: string) {
     return payload;
 }
 
-function limitWindow(value: unknown): LimitWindow | null | undefined {
+function limitWindow(value: unknown) {
   if (value == null) return null;
   if (
     !isRecord(value) ||

@@ -124,10 +124,8 @@ export async function listGlobalFindings(
         "Repository findings are unavailable because the checkout no longer matches its saved scan history.",
       );
     const index = findingGroups(database, scope);
-    // A newer, empty scan counts too. Rank all complete scans once, in
-    // completion order, before checking each connected set of findings.
-    const latestScan = new Map<string, number>();
-    const completed: string[] = [];
+    // Include empty scans. A scoped checkout has one latest scan across generations.
+    const latestScan = new Map<string, string>();
     registerScanTime(database, decoder);
     for (const row of iterateRows(
       database.prepare(
@@ -143,8 +141,7 @@ export async function listGlobalFindings(
         string,
         string,
       ];
-      latestScan.set(generation, completed.length);
-      completed.push(id);
+      latestScan.set(scope ? "" : generation, id);
     }
 
     // Load display fields only for the selected occurrence of each component.
@@ -188,9 +185,7 @@ export async function listGlobalFindings(
       .slice(offset, offset + limit)
       .map(({ group, item = details(group.latest.id), status }) => {
         const { latest, decision } = group;
-        const latestRank = scope
-          ? completed.length - 1
-          : (latestScan.get(latest.generation) ?? -1);
+        const last = latestScan.get(scope ? "" : latest.generation);
         const scans = [...group.scans].sort(
           ([idA, a], [idB, b]) =>
             index.compare(a, b) || compareCodePoints(idA, idB),
@@ -207,7 +202,7 @@ export async function listGlobalFindings(
           title: truncateUtf8(item.title, 512),
           summary: truncateUtf8(item.summary, 2000),
           severity: { level: item.severity },
-          confirmedInLatestScan: group.scans.has(completed[latestRank]),
+          confirmedInLatestScan: last !== undefined && group.scans.has(last),
           createdAt: latest.created,
           findingId: latest.finding,
           knownSince: scans[0][1],

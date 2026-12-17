@@ -20,6 +20,11 @@ const { WorkbenchDeepScanStore } = await importSource("src/deep-scan/store.ts");
 const linux = { skip: process.platform !== "linux" };
 const threadId = "owner";
 
+function nativeCommand(state: string) {
+  return (name: string, payload: unknown) =>
+    deepScanCommand(name, state, JSON.parse(JSON.stringify(payload)));
+}
+
 beforeEach((t) => {
   if (!("after" in t)) return;
   t.after(
@@ -93,8 +98,7 @@ test(
   linux,
   async (t) => {
     const fixture = await createWorkbenchFixture(t);
-    const native = (name: string, payload: unknown) =>
-      deepScanCommand(name, fixture.state, JSON.parse(JSON.stringify(payload)));
+    const native = nativeCommand(fixture.state);
     const store = new WorkbenchDeepScanStore(fixture.runWorkbench, native);
     const run = await store.begin(fixture.request);
     const { scanId, scanDir } = run;
@@ -227,12 +231,7 @@ test(
     const fixture = await createWorkbenchFixture(t);
     const store = new WorkbenchDeepScanStore(
       fixture.runWorkbench,
-      (name: string, payload: unknown) =>
-        deepScanCommand(
-          name,
-          fixture.state,
-          JSON.parse(JSON.stringify(payload)),
-        ),
+      nativeCommand(fixture.state),
     );
     const run = await store.begin(fixture.request);
     const owner = { scanId: run.scanId, threadId };
@@ -282,12 +281,7 @@ for (const reason of ["saturated", "capped"]) {
     linux,
     async (t) => {
       const fixture = await createWorkbenchFixture(t);
-      const native = (name: string, payload: unknown) =>
-        deepScanCommand(
-          name,
-          fixture.state,
-          JSON.parse(JSON.stringify(payload)),
-        );
+      const native = nativeCommand(fixture.state);
       const store = new WorkbenchDeepScanStore(fixture.runWorkbench, native);
       const { run } = await fixture.beginAndClaim(store, { threadId });
       const { scanId, scanDir } = run;
@@ -376,16 +370,7 @@ test(
       "scan:\n  deep:\n    workers: 2\n",
     );
     const userContext = " A résumé 😀 ";
-    const native = (
-      name: string,
-      fields: Record<string, unknown>,
-      stdin?: string,
-    ) =>
-      deepScanCommand(
-        name,
-        fixture.state,
-        JSON.parse(JSON.stringify({ ...fields, userContext: stdin })),
-      );
+    const native = nativeCommand(fixture.state);
     const store = new WorkbenchDeepScanStore(fixture.runWorkbench, native);
     const args = {
       ...fixture.request,
@@ -400,7 +385,7 @@ test(
     const request = { ...args, userContext: undefined, userContextStdin: true };
     const compare = async (overrides: Record<string, string | boolean>) => {
       const input = { ...request, ...overrides };
-      const result = await native("begin-deep-scan", input, userContext);
+      const result = await native("begin-deep-scan", { ...args, ...overrides });
       assert.deepEqual(
         result,
         await fixture.command("begin-deep-scan", input, userContext),

@@ -791,6 +791,17 @@ function inheritedToolPaths(additional: string[] = []): Record<string, string> {
   );
 }
 
+export function checkoutGitFlags(root: string) {
+  return [
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "i18n.logOutputEncoding=UTF-8",
+    "-C",
+    root,
+  ];
+}
+
 export function offlineGitEnvironment() {
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const name of Object.keys(env)) {
@@ -812,15 +823,7 @@ function gitProcess(repo: string, args: string[]) {
   const inherited = inheritedToolPaths();
   return spawnInventoryTool(
     command,
-    [
-      "-c",
-      "core.fsmonitor=false",
-      "-c",
-      "i18n.logOutputEncoding=UTF-8",
-      "-C",
-      repo,
-      ...args,
-    ],
+    [...checkoutGitFlags(repo), ...args],
     { env, stdio: ["pipe", "pipe", "pipe"] },
     inherited,
     root,

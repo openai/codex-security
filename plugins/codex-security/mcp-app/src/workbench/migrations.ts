@@ -10,7 +10,7 @@ import { transaction } from "./transaction.ts";
 import {
   backfillTargets,
   normalizePreviewIdentities,
-  upgradeLinuxGenerations,
+  upgradeRepositoryGenerations,
 } from "./repository-migrations.ts";
 import { tableColumns } from "./sqlite-rows.ts";
 import { completionKey } from "./scan-summary.ts";
@@ -263,8 +263,12 @@ export function applyMigrations(
           database,
           repairTargets || !applied.has(67),
         );
-      } else if (item.version === 68 && !applied.has(68)) {
-        upgradeLinuxGenerations(database);
+      } else if (
+        !applied.has(item.version) &&
+        ((item.version === 68 && process.platform === "linux") ||
+          (item.version === 84 && process.platform === "darwin"))
+      ) {
+        upgradeRepositoryGenerations(database);
       } else if ([69, 70, 71, 81, 82, 83, 85].includes(item.version)) {
         // These releases only add columns. Keep partially recorded previews.
         repairSchema(database, item.version);

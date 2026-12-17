@@ -37,7 +37,7 @@ import {
   upsertWorker,
   type Worker,
 } from "./deep-workers";
-import { stripScanText } from "./scan-text";
+import { optionalText } from "./scan-text";
 import { transaction } from "./transaction";
 
 const requests = {
@@ -209,10 +209,8 @@ export async function deepScanCommand(
           throw new Error(
             "Codex Security workspace not found. Reopen it to continue.",
           );
-        const thread = stripScanText(request.threadId);
+        const thread = optionalText(request.threadId, 512);
         if (!thread) throw new Error("thread-id is required.");
-        if (Array.from(thread).length > 512)
-          throw new Error("Text value must be no longer than 512 characters.");
         requireOrchestrator(
           thread,
           row.owner === null ? null : decode.decode(row.owner as Uint8Array),

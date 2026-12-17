@@ -15,7 +15,7 @@ import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { replaceEnvironment } from "./support/fake-codex-source.ts";
-import { open } from "./workbench-database-fixture.ts";
+import { open, openRaw } from "./workbench-database-fixture.ts";
 import { importSource } from "./import-module.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 import { gitPath } from "./workbench-repository-fixture.ts";
@@ -69,6 +69,18 @@ async function checkout(t: TestContext) {
   }
   return { dir, init, ...init("repo") };
 }
+
+test("local diffs keep a file replacing a staged directory", async (t) => {
+  const { root, git } = await checkout(t);
+  const dir = join(root, "new");
+  mkdirSync(join(dir, "sub"), { recursive: true });
+  writeFileSync(join(dir, "direct.ts"), "staged");
+  writeFileSync(join(dir, "sub", "nested.ts"), "staged");
+  git("add", "new");
+  rmSync(dir, { recursive: true });
+  writeFileSync(dir, "replacement");
+  assert.deepEqual(diffPaths(gitPath, root, working), ["new"]);
+});
 
 test("an untracked replacement cannot hide a tracked deletion", async (t) => {
   const { root, git, init } = await checkout(t);
@@ -272,12 +284,27 @@ test(
     const birth = statSync(objects, { bigint: true }).birthtimeNs;
     assert.equal(main.predates(birth - 1n), false);
     assert.equal(main.predates(birth), true);
+    const path = join(dir, "history.sqlite3");
+    const db = open(t, path);
+    const { target, tools } = inspectTarget(root, db);
+    const pending = targetBinding(db, target, tools);
     renameSync(objects, objects + ".old");
     cpSync(objects + ".old", objects, { recursive: true });
     assert.notEqual(generation(root).generation, main.generation);
+    const register = () => pending.register(new Date().toISOString());
+    assert.throws(register, /target changed/);
     rmSync(objects, { recursive: true });
     renameSync(objects + ".old", objects);
     assert.equal(generation(root).generation, main.generation);
+    register();
+    const existing = targetBinding(db, target, inspectTarget(root, db).tools);
+    openRaw(t, path).exec(
+      "UPDATE security_targets SET repository_identity='different'",
+    );
+    assert.throws(
+      () => existing.register(new Date().toISOString()),
+      /target changed/,
+    );
   },
 );
 

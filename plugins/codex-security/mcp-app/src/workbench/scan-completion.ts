@@ -15,7 +15,6 @@ import { manifestIsSealed } from "../sealed-contract";
 import { isReportable } from "../scan-report";
 import {
   completionScan,
-  expectedCoverageMode,
   indexScan,
   publishedManifestDigest,
   readCompletionFile,
@@ -288,7 +287,7 @@ async function completeLocked(
   let prepared;
   try {
     prepared = await prepareScanFinalization(dir, {
-      expectedCoverageMode: expectedCoverageMode(scan),
+      expectedCoverageMode: binding.coverageMode,
       ...(!completed
         ? {
             completionBinding: binding,

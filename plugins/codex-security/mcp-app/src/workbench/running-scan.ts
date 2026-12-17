@@ -13,18 +13,18 @@ import type { targetBinding } from "./workspace-setup";
 
 type Binding = NonNullable<ReturnType<typeof targetBinding>>;
 type Identity = NonNullable<Awaited<ReturnType<typeof captureTarget>>>;
-type ScanWorkspace = {
-  workspaceId: string;
+export type ScanRequest = {
   repository: string;
   mode: string;
   scope: string;
   binding: Binding;
   identity: Identity;
-  timestamp: string;
   userContext?: string | null;
   threadId?: string | null;
   targetSummary?: string | null;
 };
+
+type ScanWorkspace = ScanRequest & { workspaceId: string; timestamp: string };
 
 function segment(name: string) {
   let value = name.replace(/[^\p{L}\p{N}_.-]/gu, "-");
@@ -69,13 +69,26 @@ function needsFeedback(db: DatabaseSync, binding: Binding) {
     .get(binding.id, binding.generation);
 }
 
-export function diffValues({ diff }: Identity) {
-  return [
-    diff?.kind ?? null,
-    diff?.baseRevision ?? null,
-    diff?.headRevision ?? null,
-    diff?.contentDigest ?? null,
-  ];
+// Use the same target and setup fields when inserting or rejoining a scan.
+function workspaceValues(args: ScanRequest) {
+  const { diff } = args.identity;
+  return {
+    path: args.repository,
+    mode: args.mode,
+    scope: args.scope,
+    context: args.userContext ?? null,
+    summary: args.targetSummary ?? null,
+    diff: diff?.kind ?? null,
+    base: diff?.baseRevision ?? null,
+    head: diff?.headRevision ?? null,
+    digest: diff?.contentDigest ?? null,
+  };
+}
+
+export function scanValues(args: ScanRequest) {
+  const { device, inode } = args.binding;
+  const { revision, snapshot } = args.identity;
+  return { ...workspaceValues(args), device, inode, revision, snapshot };
 }
 
 export function insertWorkspace(
@@ -87,22 +100,17 @@ export function insertWorkspace(
     `INSERT INTO workspaces(id,thread_id,target_id,target_path,target_title,target_summary,
       default_scope,default_mode,user_context,diff_target_kind,diff_base_revision,diff_head_revision,
       diff_content_digest,submitted,created_at,updated_at,deep_scan_config_json)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?)`,
-  ).run(
-    workspace.workspaceId,
-    workspace.threadId ?? null,
-    workspace.binding.id,
-    workspace.repository,
-    basename(workspace.repository),
-    workspace.targetSummary ?? null,
-    workspace.scope,
-    workspace.mode,
-    workspace.userContext ?? null,
-    ...diffValues(workspace.identity),
-    workspace.timestamp,
-    workspace.timestamp,
+      VALUES ($id,$thread,$target,$path,$title,$summary,$scope,$mode,$context,
+        $diff,$base,$head,$digest,1,$now,$now,$configJson)`,
+  ).run({
+    ...workspaceValues(workspace),
+    id: workspace.workspaceId,
+    thread: workspace.threadId ?? null,
+    target: workspace.binding.id,
+    title: basename(workspace.repository),
+    now: workspace.timestamp,
     configJson,
-  );
+  });
 }
 
 type RunningScan = ScanWorkspace & {
@@ -132,25 +140,16 @@ export function saved(value: unknown) {
   return escapeNonAscii(canonicalJson(value));
 }
 
-export function filesystemId(value: bigint) {
-  const id = BigInt.asUintN(64, value);
-  return id < 1n << 63n ? id : "stat:" + id.toString(16);
-}
-
 export function insertRunningScan(db: DatabaseSync, args: RunningScan) {
   const {
     scanId,
-    workspaceId: workspace,
-    repository,
-    mode,
-    scope,
-    binding,
-    identity,
     scanDir,
-    timestamp: now,
+    workspaceId,
+    mode,
+    binding,
     cli,
+    timestamp: now,
   } = args;
-  const { revision, snapshot, scopes } = identity;
   const kind = cli?.kind ?? "scan";
   const phase =
     mode === "standard" &&
@@ -166,43 +165,36 @@ export function insertRunningScan(db: DatabaseSync, args: RunningScan) {
         diff_target_kind,diff_base_revision,diff_head_revision,diff_content_digest,scan_dir,model,reasoning_effort,
         target_summary,user_context,deep_scan_owner_thread_id,status,phase,handoff_status,started_at,created_at,updated_at,
         launch_surface,launch_package_version,launch_plugin_version,launch_kind)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'running',?,?,?,?,?,?,?,?,?)`,
-  ).run(
+      VALUES ($scanId,$workspaceId,$target,$generation,$path,$revision,
+        $snapshot,$device,$inode,$scopes,$scope,$mode,
+        $diff,$base,$head,$digest,$scanDir,$model,$effort,
+        $summary,$context,$owner,'running',$phase,$handoff,$now,$now,$now,
+        $surface,$version,$plugin,$kind)`,
+  ).run({
+    ...scanValues(args),
     scanId,
-    workspace,
-    binding.id,
-    binding.generation,
-    repository,
-    revision,
-    snapshot,
-    filesystemId(binding.original.dev),
-    filesystemId(binding.original.ino),
-    saved(scopes),
-    scope,
-    mode,
-    ...diffValues(identity),
+    workspaceId,
     scanDir,
-    args.model ?? null,
-    args.reasoningEffort ?? null,
-    args.targetSummary ?? null,
-    args.userContext ?? null,
-    mode === "deep" ? (args.threadId ?? null) : null,
     phase,
-    args.handoffStatus,
     now,
-    now,
-    now,
-    cli ? cli.surface : "plugin",
-    cli?.packageVersion ?? null,
-    loadedPluginVersion(),
     kind,
-  );
+    target: binding.id,
+    generation: binding.generation,
+    scopes: saved(args.identity.scopes),
+    model: args.model ?? null,
+    effort: args.reasoningEffort ?? null,
+    owner: mode === "deep" ? (args.threadId ?? null) : null,
+    handoff: args.handoffStatus,
+    surface: cli ? cli.surface : "plugin",
+    version: cli?.packageVersion ?? null,
+    plugin: loadedPluginVersion(),
+  });
   db.prepare(
     "INSERT INTO scan_progress(scan_id,review_items_total,review_items_completed,reportable_findings_count,updated_at) VALUES (?,0,0,0,?)",
   ).run(scanId, now);
   db.prepare(
     "UPDATE workspaces SET active_scan_id=?, updated_at=? WHERE id=?",
-  ).run(scanId, now, workspace);
+  ).run(scanId, now, workspaceId);
   if (!cli && needsFeedback(db, binding)) {
     const { falsePositives } = reviewedFeedback(
       db,

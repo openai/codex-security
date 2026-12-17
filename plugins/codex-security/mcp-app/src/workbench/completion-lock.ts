@@ -1,38 +1,10 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { chmodSync, constants, lstatSync } from "node:fs";
+import { constants, lstatSync } from "node:fs";
 import { mkdir, open } from "node:fs/promises";
 import { sep } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
-import { openSqliteDatabase, sqliteBusy } from "../sqlite";
-import { scanUuid } from "../workbench-arguments";
-
-// Use a separate SQLite file per scan so an asynchronous publication can
-// hold an OS lock without blocking unrelated workbench database writes.
-// Closing the connection (including process termination) releases the lock.
-async function withSqliteLock<T>(path: string, action: () => T | Promise<T>) {
-  const entry = lstatSync(path, { throwIfNoEntry: false });
-  if (entry && (!entry.isFile() || entry.nlink !== 1))
-    throw new Error("Scan completion lock must be a regular, unshared file.");
-  const guard = openSqliteDatabase(path);
-  try {
-    if (process.platform !== "win32") chmodSync(path, 0o600);
-    guard.exec("PRAGMA busy_timeout = 0");
-    for (;;) {
-      try {
-        guard.exec("BEGIN EXCLUSIVE");
-        break;
-      } catch (error) {
-        if (!sqliteBusy(error)) throw error;
-        // A caller in this same event loop may be holding the lock.
-        await delay(50);
-      }
-    }
-    return await action();
-  } finally {
-    guard.close();
-  }
-}
+import { withSqliteLock } from "../sqlite";
+import { requireUuid } from "./scan-owner";
 
 /** Acquire the per-scan completion lock before entering a transaction. */
 export async function withScanCompletionLock<T>(
@@ -40,15 +12,18 @@ export async function withScanCompletionLock<T>(
   scanId: string,
   action: () => T | Promise<T>,
 ): Promise<T> {
-  const id = scanUuid(scanId);
-  if (!id) throw new Error("scan-id must be a UUID.");
+  const id = requireUuid(scanId, "scan-id");
   const directory = `${stateDirectory}${sep}completion-locks`;
   await mkdir(directory, { recursive: true, mode: 0o700 });
   if (!lstatSync(directory).isDirectory())
     throw new Error("Expected a non-symlink scan lock directory.");
   const path = `${directory}${sep}${id}.lock`;
+  const lock = `${path}.sqlite`;
+  const entry = lstatSync(lock, { throwIfNoEntry: false });
+  if (entry && (!entry.isFile() || entry.nlink !== 1))
+    throw new Error("Scan completion lock must be a regular, unshared file.");
   // Linux must take both locks: legacy writers only coordinate through flock.
-  return withSqliteLock(`${path}.sqlite`, () =>
+  return withSqliteLock(lock, () =>
     process.platform === "linux" ? withFlock(path, action) : action(),
   );
 }

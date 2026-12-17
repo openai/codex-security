@@ -1,4 +1,4 @@
-import { sortedJson } from "./json.ts";
+import { asciiJson, asciiJsonArray } from "./json.ts";
 import { decodeUtf8 } from "./utf8.ts";
 import {
   lstatSync,
@@ -366,7 +366,7 @@ export function resolveSecurityMd(
     const source = decodePath(inside(policy, root, "SECURITY.md"))
       .split(sep)
       .join("/");
-    let section = `## SECURITY.md source: ${sortedJson(source)}\n\n${content}`;
+    let section = `## SECURITY.md source: ${asciiJson(source)}\n\n${content}`;
     if (!section.endsWith("\n")) section += "\n";
     sections.push(section);
   }
@@ -405,7 +405,7 @@ export function resolveSecurityMdCommand(
     }
     const repo = parsedPath(values.repo);
     const guidance = values.list
-      ? `${sortedJson(listSecurityMd(repo, posixHome))}\n`
+      ? `${asciiJsonArray(listSecurityMd(repo, posixHome))}\n`
       : resolveSecurityMd(repo, parsedPath(values.scope!), posixHome);
     const outputPath = parsedPath(values.out);
     if (outputPath === "-") {

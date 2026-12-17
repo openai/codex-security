@@ -14,9 +14,9 @@ import { test } from "node:test";
 
 import { scanCommand } from "./support/commands.ts";
 import {
-  createWorkbenchFixture,
+  createRunningWorker,
   createWorkerFixture,
-  writePrivateFile,
+  writeWorkerCheckpoint,
   createDeepScan,
 } from "./workbench-command-fixture.ts";
 import { finding } from "./scan-draft-fixture.ts";
@@ -246,22 +246,12 @@ test(
   "a failed snapshot write cannot admit a later worker head after cancellation",
   { skip: process.platform === "win32" || process.getuid?.() === 0 },
   async (t) => {
-    const { command, request } = await createWorkbenchFixture(t);
-    const { deepScan } = await command("begin-deep-scan", request);
-    const { scanId } = deepScan;
-    const { id, artifactDir, promptPath } = await createWorkerFixture(
-      deepScan,
+    const { command, request, deepScan, worker } = await createRunningWorker(
+      t,
       "partial",
-      "discovery",
     );
-    await command("upsert-deep-scan-worker", {
-      scanId,
-      workerId: id,
-      artifactDir,
-      promptPath,
-      kind: "discovery",
-      status: "running",
-    });
+    const { scanId } = deepScan;
+    const { artifactDir } = worker;
     const head = join(artifactDir, "checkpoint-head.json");
     const snapshots = join(artifactDir, "checkpoint-heads");
     const selected = { scanId, threadId: request.threadId };
@@ -277,12 +267,7 @@ test(
         },
         reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
       });
-      const checkpoint = hash("sha256", bytes) + ".json";
-      await writePrivateFile(
-        join(artifactDir, "checkpoints", checkpoint),
-        bytes,
-      );
-      await writePrivateFile(head, JSON.stringify({ checkpoint }));
+      await writeWorkerCheckpoint(artifactDir, bytes);
     }
     await select("original");
     const original = await readFile(head);

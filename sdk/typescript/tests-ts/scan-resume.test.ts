@@ -5,10 +5,7 @@ import {
 } from "./support/usage-rollout.js";
 import { createCliTest } from "./support/cli-run.js";
 import { workbenchCommand } from "./support/workbench-command.js";
-import {
-  copyRegisteredDraft,
-  runWorkbenchFixtureCommands,
-} from "./support/workbench-fixtures.js";
+import { copyRegisteredDraft } from "./support/workbench-fixtures.js";
 import { git } from "./git-fixture.js";
 import { readFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
@@ -107,7 +104,7 @@ async function workspace(bulk = false) {
     CODEX_HOME: codexHome,
     CODEX_SECURITY_STATE_DIR: join(root, "state"),
   };
-  const command = workbenchCommand(() => environment);
+  const command = workbenchCommand(environment);
   const threadId = randomUUID();
   const sessionPath = join(codexHome, "sessions", `rollout-${threadId}.jsonl`);
 
@@ -135,16 +132,8 @@ async function interruptedScan({
   beforeCheckpoint = false,
 }: ResumeOptions = {}) {
   const base = await workspace(bulk);
-  const {
-    root,
-    input,
-    repository,
-    scanDir,
-    environment,
-    command,
-    threadId,
-    sessionPath,
-  } = base;
+  const { root, input, repository, scanDir, command, threadId, sessionPath } =
+    base;
   const knowledge =
     !legacyKnowledge && settings.knowledgeBasePaths?.length
       ? await readKnowledgeBaseSnapshot(settings.knowledgeBasePaths)
@@ -277,7 +266,7 @@ async function interruptedScan({
       ]);
     }
   }
-  await runWorkbenchFixtureCommands(environment, setupCommands);
+  for (const args of setupCommands) await command(args);
 
   const args = bulk
     ? ["bulk-scan", input, "--output-dir", root, "--recover", "--json"]

@@ -48,7 +48,7 @@ export function trustedRoot(
   return true;
 }
 
-const noPatch = { patch: null, patchStats: null };
+export const noPatch = { patch: null, patchStats: null };
 const previewBytes = 16000;
 
 function readPatch(file: File, expectedDigest: string) {

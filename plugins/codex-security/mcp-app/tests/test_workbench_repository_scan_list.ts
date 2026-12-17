@@ -16,7 +16,7 @@ test(
     skip: process.platform !== "linux",
   },
   async (t) => {
-    const { command, state, openDatabase, targetPath, linked, start } =
+    const { compareScanList, state, openDatabase, targetPath, linked, start } =
       await createLinkedHistory(t);
     const alias = targetPath + "-alias";
     const subdir = join(targetPath, "src");
@@ -32,12 +32,9 @@ test(
         bundledWorkbench(state, "list-scans", payload, { env }),
       );
     }
-    async function compare(repository: string, fields: Filters, ids: string[]) {
-      const filters = { repository, status: "complete", ...fields };
-      const result = list(filters);
-      assert.deepEqual(result, await command("list-scans", filters));
-      assert.deepEqual(
-        result.scans.map((scan: { scanId: string }) => scan.scanId),
+    function compare(repository: string, fields: Filters, ids: string[]) {
+      return compareScanList(
+        { repository, status: "complete", ...fields },
         ids,
       );
     }

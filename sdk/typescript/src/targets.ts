@@ -27,7 +27,12 @@ import {
   sep,
 } from "node:path";
 import { promisify } from "node:util";
-import { InvalidTargetError, abortReason, errorMessage } from "./errors.js";
+import {
+  InvalidTargetError,
+  abortReason,
+  errorMessage,
+  throwIfAborted,
+} from "./errors.js";
 import {
   isWithin,
   relativeWithin,
@@ -1310,10 +1315,6 @@ export async function abortable<T>(
       })
       .then(finish(resolvePromise), finish(reject));
   });
-}
-
-function throwIfAborted(signal?: AbortSignal): void {
-  if (signal?.aborted === true) throw abortReason(signal);
 }
 
 function expandHome(value: string): string {

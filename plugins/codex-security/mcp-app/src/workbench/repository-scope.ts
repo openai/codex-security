@@ -1,11 +1,17 @@
-import { lstatSync, statSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { statSync } from "node:fs";
+import { resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { resolvedPathText } from "../helpers/helper-files";
 import { ancestors, sameFile } from "../helpers/inventory-paths";
 import { iterateRows } from "./sqlite-rows";
 import { databaseDecoder } from "./database";
-import { filesystemId, gitGeneration, repositoryTools } from "./git-generation";
+import {
+  checkoutBoundaries,
+  enclosingCheckouts,
+  filesystemId,
+  gitGeneration,
+  repositoryTools,
+} from "./git-generation";
 import { historyPredates } from "./repository-migrations";
 
 type Target = {
@@ -118,20 +124,14 @@ function historyTools(
     if (resolve(path) !== path) return;
     for (const spelling of new Set([path, resolvedPathText(path, false)])) {
       if (!spelling.isWellFormed()) return;
-      const parents = [...ancestors(spelling)];
       if (
         !statSync(spelling, { throwIfNoEntry: false })?.isDirectory() &&
-        !parents.some((parent) => savedRoots.has(parent))
+        ![...ancestors(spelling)].some((parent) => savedRoots.has(parent))
       )
         return;
-      roots.add(spelling);
-      for (const parent of parents) {
-        if (lstatSync(join(parent, ".git"), { throwIfNoEntry: false })) {
-          roots.add(parent);
-          const canonical = resolvedPathText(parent);
-          if (!canonical.isWellFormed()) return;
-          roots.add(canonical);
-        }
+      for (const root of checkoutBoundaries(spelling)) {
+        if (!root.isWellFormed()) return;
+        roots.add(root);
       }
     }
   }
@@ -256,6 +256,7 @@ export function repositoryOwner(
   rows.setReadBigInts(true);
   let historical = false,
     recorded = false,
+    missingOwner = false,
     mismatch = false,
     predates = true;
   let generation: string | null = null;
@@ -288,7 +289,10 @@ export function repositoryOwner(
       !historyPredates(live, [row.started_at, row.created_at])
     )
       predates = false;
-    if (row.target_device === null && row.target_inode === null) continue;
+    if (row.target_device === null && row.target_inode === null) {
+      missingOwner = true;
+      continue;
+    }
     if (row.target_device === null || row.target_inode === null) return;
     recorded = true;
     // Linux device numbers may change across remounts. A verified Git
@@ -320,6 +324,15 @@ export function repositoryOwner(
     if (!stored && !generation && !predates) return;
   }
   if (!live) return { historical, generation: null };
+  // A macOS checkout may have been offline during migration. Authenticate
+  // its old digest only with the same strict owner evidence as migration 84.
+  if (
+    process.platform === "darwin" &&
+    live.previous !== live.generation &&
+    (stored === live.previous || generation === live.previous) &&
+    (mismatch || missingOwner)
+  )
+    return;
   // Keep a surviving older bucket visible until the migration has verified
   // the device and inode evidence for upgrading every linked worktree.
   const previous = database
@@ -386,10 +399,7 @@ export function repositoryScopeReader(
       // and only trust a live directory that still has its recorded owner.
       const canonical = resolvedPathText(target?.path ?? path, false);
       const hasGit =
-        target?.identity != null ||
-        [...ancestors(canonical)].some((parent) =>
-          lstatSync(join(parent, ".git"), { throwIfNoEntry: false }),
-        );
+        target?.identity != null || !enclosingCheckouts(canonical).next().done;
       // Old Git scans can predate both identity and checkout-root columns.
       // Distinguish those from plain directories that gained Git later.
       const unbound =
@@ -442,9 +452,9 @@ export function repositoryScopeReader(
         live.relative !== "." &&
         !database
           .prepare(
-            "SELECT 1 FROM scans WHERE repository_generation = ? LIMIT 1",
+            "SELECT 1 FROM scans WHERE repository_generation IN (?, ?) LIMIT 1",
           )
-          .get(live.generation)
+          .get(live.generation, live.previous)
       ) {
         path = live.root;
         target = targetAt(path);

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readdirSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { transaction } from "./transaction";
 import { isWithin } from "../trusted-executable";
 import { insertRunningScan, insertWorkspace, saved } from "./running-scan";
 import { normalizedScanRelativePath } from "../contract-values";
@@ -190,12 +191,7 @@ export async function registerCliScan(path: string, args: Registration) {
   });
 }
 
-function dataVersion(db: DatabaseSync) {
-  return db.prepare("PRAGMA data_version").get()!.data_version;
-}
-
-async function inspectRegistration(db: DatabaseSync, args: Registration) {
-  const before = dataVersion(db);
+function prepareRegistration(db: DatabaseSync, args: Registration) {
   const { scanDir } = args;
   const inspected = inspectTarget(args.repository, db);
   const repository = inspected.target.targetPath;
@@ -207,14 +203,22 @@ async function inspectRegistration(db: DatabaseSync, args: Registration) {
   if (!args.archiveExisting || args.archivedScanDir)
     requireOutput(repository, scanDir);
   const launch = launchRecipe({ ...args, repository });
-  const { paths } = launch;
   const binding = targetBinding(db, target, tools);
+  return { inspected, launch, binding };
+}
+
+async function inspectRegistration(db: DatabaseSync, args: Registration) {
+  const { inspected, launch, binding } = transaction(db, "BEGIN", () =>
+    prepareRegistration(db, args),
+  );
+  const repository = inspected.target.targetPath;
+  const { paths } = launch;
   const diff = selectedDiff(inspected, launch.target);
   const identity = await captureTarget(inspected, paths, diff);
   if (!identity)
     throw new Error("Could not snapshot the selected working-tree changes.");
   const scope = paths.length === 1 ? paths[0] : ".";
-  return { repository, launch, binding, identity, scope, before };
+  return { repository, launch, binding, identity, scope };
 }
 
 function register(
@@ -223,7 +227,7 @@ function register(
   selected: Awaited<ReturnType<typeof inspectRegistration>>,
 ) {
   const { scanDir } = args;
-  const { repository, launch, binding, identity, scope, before } = selected;
+  const { repository, launch, binding, identity, scope } = selected;
   const { registration, recipe } = launch;
   const mode = identity.diff ? "diff" : launch.mode;
   const kind = isRecord(recipe.import)
@@ -283,10 +287,6 @@ function register(
     args,
     now,
     (archive) => {
-      if (dataVersion(db) !== before)
-        throw new Error(
-          "The selected scan target changed while the scan was starting. Try again.",
-        );
       if (parent) {
         const previous = db
           .prepare(

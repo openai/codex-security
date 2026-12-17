@@ -67,19 +67,9 @@ export interface FinalizationOptions {
   schemaDirectory?: string;
 }
 
-export interface PreparedScanFinalization {
-  scanDir: string;
-  manifest: ScanManifest;
-  findings: FindingsDocument;
-  coverage: CoverageDocument;
-  wasSealed: boolean;
-  reportMarkdownBytes: Buffer;
-  warnings: string[];
-  schemaDirectory?: string;
-  identity: { dev: bigint; ino: bigint };
-  inputDigests: Map<string, string>;
-  validate: () => void;
-}
+export type PreparedScanFinalization = NonNullable<
+  Awaited<ReturnType<typeof prepareScanFinalization>>
+>;
 
 type Binding = {
   scanId: string;
@@ -335,7 +325,7 @@ function assertIdentity(
 export async function prepareScanFinalization(
   scanDir: string,
   options: FinalizationOptions = {},
-): Promise<PreparedScanFinalization | undefined> {
+) {
   if (!scanDir.isWellFormed() || resolve(scanDir) !== scanDir) return;
   if (
     !realpathSync

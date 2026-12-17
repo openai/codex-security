@@ -1,5 +1,7 @@
 import { hash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
+import { dataVersion, transaction } from "./transaction";
 import { parseJson } from "../helpers/json";
 import { SealedContractError } from "../contract-values";
 import { isRecord } from "../record";
@@ -15,6 +17,7 @@ import { finalizedReview } from "./scan-manifest";
 import { resolveScanId } from "./scan-thread";
 import { scanContract } from "./scan-contract";
 import { inspectTarget } from "./setup-inspection";
+import { setupTools } from "./repository-scope";
 import { checkoutFailure } from "./scan-target";
 import { checkoutSnapshot } from "./registration-target";
 import { validateRecipe } from "./scan-registration";
@@ -112,8 +115,7 @@ export async function resumeCliScan(
   requested: string,
   allowUnavailable = false,
 ) {
-  const version = () => db.prepare("PRAGMA data_version").get()!.data_version;
-  const before = version();
+  const before = dataVersion(db);
   const id = resolveScanId(db, requested);
   // JSON strings preserve text after embedded NULs on Node 22.
   const query = db.prepare(`SELECT s.*, l.snapshot,p.scope_file_count,
@@ -172,11 +174,25 @@ export async function resumeCliScan(
         scan.windows_resume_target_identity == null,
     ) === null;
   if (!alive()) return unavailable(replaced);
-  const checkout = checkoutSnapshot(inspectTarget(path, db));
+  const inspected = inspectTarget(path, db);
+  const checkout = checkoutSnapshot(inspected);
   if (!checkout || checkout.revision !== scan.target_revision)
     return unavailable(changed);
+  // Other workers share this database. Recheck our inputs in one snapshot
+  // and throw on conflict: "unavailable" lets bulk recovery start a new scan.
+  const checkSavedScan = () => {
+    if (dataVersion(db) === before) return;
+    transaction(db, "BEGIN", () => {
+      if (
+        resolveScanId(db, requested) !== id ||
+        !isDeepStrictEqual(query.get(id), scan) ||
+        !isDeepStrictEqual(setupTools(path, db), inspected.tools)
+      )
+        throw new Error(retry);
+    });
+  };
   const digest = await checkout.digest(String(scan.target_snapshot_digest));
-  if (version() !== before) return unavailable(retry);
+  checkSavedScan();
   if (!alive()) return unavailable(replaced);
   if (!digest || digest !== scan.target_snapshot_digest || !checkout.current())
     return unavailable(changed);
@@ -201,11 +217,12 @@ export async function resumeCliScan(
     try {
       publication = await resumePublication(scan);
     } catch (error) {
-      const problem = resumeSealProblem(error);
-      if (version() !== before) return unavailable(retry);
-      return unavailable("Cannot resume sealed scan: " + problem);
+      return unavailable(
+        "Cannot resume sealed scan: " + resumeSealProblem(error),
+      );
+    } finally {
+      checkSavedScan();
     }
-    if (version() !== before) return unavailable(retry);
     if (!alive()) return unavailable(replaced);
     if (process.platform === "win32") verifyResumeIdentity(scan, path, scanDir);
     if (!publication)

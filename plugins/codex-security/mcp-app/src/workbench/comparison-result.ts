@@ -1,3 +1,4 @@
+import { normalizePosixPath } from "../helpers/posix-path";
 import type { DatabaseSync } from "node:sqlite";
 import { isRecord } from "../record";
 import { compareCodePoints, parseJson } from "../helpers/json";
@@ -15,22 +16,6 @@ export type Scope = {
   excludePaths: string[];
   patterns: string[];
 };
-
-export function posixPath(value: string) {
-  const root =
-    value.startsWith("//") && !value.startsWith("///")
-      ? "//"
-      : value.startsWith("/")
-        ? "/"
-        : "";
-  return (
-    root +
-      value
-        .split("/")
-        .filter((part) => part && part !== ".")
-        .join("/") || "."
-  );
-}
 
 // Wildcards span path separators. Parse bracket classes once so retries
 // after '*' never compile user-provided regular expressions.
@@ -109,9 +94,9 @@ function covers(
   diffPaths?: ReadonlySet<string>,
 ) {
   if (!path) return false;
-  const name = posixPath(path);
+  const name = normalizePosixPath(path);
   function within(value: string) {
-    const parent = posixPath(value);
+    const parent = normalizePosixPath(value);
     return parent === "." || name === parent || name.startsWith(parent + "/");
   }
   return (
@@ -119,7 +104,7 @@ function covers(
     scope.includePaths.some(within) &&
     !scope.excludePaths.some(within) &&
     !scope.patterns.some(
-      (pattern) => within(pattern) || glob(name, posixPath(pattern)),
+      (pattern) => within(pattern) || glob(name, normalizePosixPath(pattern)),
     )
   );
 }

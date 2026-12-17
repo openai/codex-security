@@ -72,7 +72,7 @@ async function matchHistory() {
     PATH: process.env["PATH"],
     CODEX_SECURITY_STATE_DIR: state,
   };
-  const workbench = workbenchCommand(() => environment);
+  const workbench = workbenchCommand(environment);
   const artifacts: string[] = [];
 
   const controls = [["a"], ["b"], ["c", "d"], ["e"]];

@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { hash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
@@ -9,6 +8,7 @@ import { finding, apiSurface, reviewSurface } from "./scan-draft-fixture.ts";
 import {
   createWorkerFixture,
   writePrivateFile,
+  writeWorkerCheckpoint,
   createDeepScan,
   insertWorker,
 } from "./workbench-command-fixture.ts";
@@ -84,14 +84,8 @@ async function fixture(t: TestContext, reduced = true) {
           ...review,
         },
       });
-      const name = hash("sha256", data) + ".json";
-      const path = join(output, "checkpoints", name);
-      await writePrivateFile(path, data);
-      await writePrivateFile(
-        join(output, "checkpoint-head.json"),
-        JSON.stringify({ checkpoint: name }),
-      );
-      originals.set(path, data);
+      const name = await writeWorkerCheckpoint(output, data);
+      originals.set(join(output, "checkpoints", name), data);
     };
     const result = async (
       complete: unknown,
@@ -149,6 +143,34 @@ async function fixture(t: TestContext, reduced = true) {
   };
   return { worker, file, finish, parent, findings, dir: scanDir as string };
 }
+
+test(
+  "a result alone cannot claim a scan receipt over local evidence",
+  linux,
+  async (t) => {
+    const f = await fixture(t, false);
+    const ref = "artifacts/review.txt";
+    await writePrivateFile(f.file(ref), "shared");
+    const surface = {
+      ...apiSurface("no_issue_found", [ref]),
+      provenance: { scanReceiptRefs: [ref] },
+    };
+    const recorded = await f.worker("recorded");
+    const direct = await f.worker("direct", true);
+    for (const w of [recorded, direct])
+      await writePrivateFile(join(w.output, ref), "local");
+    await recorded.checkpoint([], { surfaces: [surface] });
+    await direct.result(false, [], { surfaces: [surface] });
+    const { review } = await f.finish();
+    const refs = (workerId: string) =>
+      review.surfaces.find((s: { workerId: string }) => s.workerId === workerId)
+        .receiptRefs;
+    assert.deepEqual(refs(recorded.id), [ref]);
+    assert.deepEqual(refs(direct.id), [
+      relative(f.dir, join(direct.output, ref)),
+    ]);
+  },
+);
 
 for (const reduced of [true, false])
   test(

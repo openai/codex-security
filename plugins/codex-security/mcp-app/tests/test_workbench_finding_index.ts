@@ -5,30 +5,32 @@ import { test } from "node:test";
 import { pipedWorkbench } from "./support/commands.ts";
 import { createLinkedHistory } from "./workbench-repository-fixture.ts";
 
-const findings = "list-global-findings";
-const repositories = "list-repositories";
 type Filters = Record<string, string | number>;
 
 test(
   "indexed findings and repository pages stay scoped across checkouts",
   { skip: process.platform !== "linux" },
   async (t) => {
-    const { state, command, openDatabase, targetPath, linked, git, start } =
+    const { state, compareRead, openDatabase, targetPath, linked, git, start } =
       await createLinkedHistory(t);
-    function native(name: string, payload: Filters = {}) {
-      return pipedWorkbench(state, name, payload);
+    async function compareFindings(filters: Filters = {}) {
+      const page = (await compareRead("list-global-findings", filters)) as {
+        findings: { occurrenceId: string; targetId: string }[];
+      };
+      return page.findings;
     }
-    async function compare(name: string, filters: Filters = {}) {
-      const page = native(name, filters);
-      assert.deepEqual(
-        page,
-        await command(name, filters),
-        name + JSON.stringify(filters),
-      );
-      return page;
+    async function compareRepositories(filters: Filters = {}) {
+      const page = (await compareRead("list-repositories", filters)) as {
+        repositories: {
+          duplicateName?: boolean;
+          latestScan: { scanId: string } | null;
+          countsAvailable?: boolean;
+        }[];
+      };
+      return page.repositories;
     }
-    await compare(findings, { limit: 100 });
-    await compare(repositories, { offset: 1 });
+    await compareFindings({ limit: 100 });
+    await compareRepositories({ offset: 1 });
     assert.equal(existsSync(state), false);
 
     const clone = join(targetPath + "-other", basename(targetPath));
@@ -100,68 +102,62 @@ test(
 
     // The microsecond tie selects b's decision. Rediscovery as c reopens
     // the entire component, but the unrelated clone remains separate.
-    const page = await compare(findings);
+    const page = await compareFindings();
     assert.deepEqual(
-      page.findings.map((row: { occurrenceId: string }) => row.occurrenceId),
+      page.map((row) => row.occurrenceId),
       ["c", "d", "clone", "e"],
     );
-    const targetId = page.findings[0].targetId;
-    await compare(findings, {
+    const targetId = page[0].targetId;
+    await compareFindings({
       repository: linked,
       status: "open",
       severity: "high",
       limit: 1,
     });
-    await compare(findings, { targetId, offset: 1, limit: 1 });
-    await compare(findings, { query: "\u0085STRASSE\u3000" });
-    await compare(findings, { query: "%" });
+    await compareFindings({ targetId, offset: 1, limit: 1 });
+    await compareFindings({ query: "\u0085STRASSE\u3000" });
+    await compareFindings({ query: "%" });
 
-    await compare(repositories);
-    await compare(repositories, { status: "not_scanned" });
-    await compare(repositories, {
+    await compareRepositories();
+    await compareRepositories({ status: "not_scanned" });
+    await compareRepositories({
       status: "open_findings",
       sort: "updated_desc",
       limit: 2,
     });
-    await compare(repositories, {
+    await compareRepositories({
       status: "scanned",
       sort: "name_asc",
       offset: 1,
       limit: 1,
     });
-    const filtered = await compare(repositories, {
+    const filtered = await compareRepositories({
       query: "STRASSE",
       sort: "name_desc",
     });
-    assert.equal(filtered.repositories[0].duplicateName, true);
-    assert.equal(filtered.repositories[0].latestScan.scanId, last);
+    assert.equal(filtered[0].duplicateName, true);
+    assert.equal(filtered[0].latestScan?.scanId, last);
 
-    assert.deepEqual(
-      (await compare(findings, { query: "\u1c89" })).findings,
-      [],
-    );
-    assert.deepEqual(
-      (await compare(repositories, { query: "\u1c89" })).repositories,
-      [],
-    );
+    assert.deepEqual(await compareFindings({ query: "\u1c89" }), []);
+    assert.deepEqual(await compareRepositories({ query: "\u1c89" }), []);
     db.prepare("UPDATE scans SET repository_generation=NULL WHERE id=?").run(
       last,
     );
     // A legacy scan belongs to this target. An unrelated generation fails
     // validation even when the target path and checkout inode still match.
-    await compare(findings, { targetId });
+    await compareFindings({ targetId });
     db.prepare(
       "UPDATE scans SET repository_generation='replaced' WHERE id=?",
     ).run(last);
     assert.throws(
-      () => native(findings, { targetId }),
+      () => pipedWorkbench(state, "list-global-findings", { targetId }),
       /checkout no longer matches/,
     );
-    const unavailable = await compare(repositories, {
+    const unavailable = await compareRepositories({
       targetId,
       sort: "updated_desc",
     });
-    assert.equal(unavailable.repositories[0].countsAvailable, false);
-    await compare(findings, { repository: clone });
+    assert.equal(unavailable[0].countsAvailable, false);
+    await compareFindings({ repository: clone });
   },
 );

@@ -198,7 +198,6 @@ export class FakeStore {
       persisted.mergeState = "buffered";
       this.run.consecutiveErrors = 0;
     }
-    persisted.consecutiveErrors = this.run.consecutiveErrors;
     this.workers.set(update.id, persisted);
     if (update.terminalFailure) {
       assert.equal(update.status, "failed");

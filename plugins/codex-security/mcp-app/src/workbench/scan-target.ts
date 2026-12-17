@@ -35,7 +35,7 @@ export function checkoutFailure(
       ? null
       : replaced;
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
+    const { code, errno } = error as NodeJS.ErrnoException;
     if (code === "ENOTDIR") return replaced;
     if (code === "ENOENT") {
       // Windows can report ENOENT for a path beneath a regular file.
@@ -47,6 +47,8 @@ export function checkoutFailure(
           break;
         }
       }
+    }
+    if (code === "ENOENT" || typeof errno === "number") {
       return "Remediation is unavailable because the selected checkout is no longer accessible.";
     }
   }

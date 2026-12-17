@@ -29,10 +29,10 @@ import {
 } from "./src/server/handoff-tools.js";
 import { registerCompactArtifactTools } from "./src/server/compact-artifact-tools.js";
 import { registerFindingIssueTools } from "./src/server/finding-issue-tools.js";
+import { AsyncLock } from "./src/async-lock.js";
 import {
   DeepScanCoordinatorRegistry,
   DeepScanCoordinator,
-  AsyncLock,
 } from "./src/deep-scan/registry.js";
 import { startDeepScanEngine } from "./src/deep-scan/engine.js";
 import type { DeepScanParentTurn } from "./src/deep-scan/permission-profile-preflight.js";
@@ -827,21 +827,17 @@ export function createCodexSecurityServer(): McpServer {
           threadId,
         });
       } else {
-        workspace = await workbench(
-          "create-workspace",
-          {
-            workspaceId: randomUUID(),
-            threadId,
-            mode,
-            targetPath: input.targetPath,
-            targetTitle: input.targetTitle,
-            targetSummary: input.targetSummary,
-            scope: input.scope,
-            userContextStdin: Boolean(input.userContext),
-            ...diffTargetFields(input.diffTarget),
-          },
-          input.userContext,
-        );
+        workspace = await workbench("create-workspace", {
+          workspaceId: randomUUID(),
+          threadId,
+          mode,
+          targetPath: input.targetPath,
+          targetTitle: input.targetTitle,
+          targetSummary: input.targetSummary,
+          scope: input.scope,
+          userContext: input.userContext || undefined,
+          ...diffTargetFields(input.diffTarget),
+        });
       }
       return openWorkspaceResult(workspace as WorkspaceState);
     },
@@ -923,19 +919,15 @@ export function createCodexSecurityServer(): McpServer {
         mode,
       );
       return workspaceResult(
-        (await workbench(
-          "save-workspace",
-          {
-            workspaceId: sessionId,
-            ...selected,
-            scope,
-            mode,
-            targetSummary,
-            userContextStdin: Boolean(userContext),
-            ...diffTargetFields(diffTarget),
-          },
-          userContext,
-        )) as WorkspaceState,
+        (await workbench("save-workspace", {
+          workspaceId: sessionId,
+          ...selected,
+          scope,
+          mode,
+          targetSummary,
+          userContext: userContext || undefined,
+          ...diffTargetFields(diffTarget),
+        })) as WorkspaceState,
       );
     },
   );
@@ -1589,18 +1581,7 @@ export function createCodexSecurityServer(): McpServer {
     maxTimeMinutes?: number;
     workspaceId?: string;
   }) => {
-    const updated = await workbench(
-      "update-scan-context",
-      {
-        scanId: input.scanId,
-        userContextStdin: input.userContext !== undefined,
-        maxTimeMinutes: input.maxTimeMinutes,
-        workspaceId: input.workspaceId,
-        threadId: input.threadId,
-        claimToken: input.claimToken,
-      },
-      input.userContext,
-    );
+    const updated = await workbench("update-scan-context", input);
     return scanActionResult(
       input.threadId ? modelScanContext(updated) : updated,
       "Updated Codex Security scan context.",
@@ -1992,12 +1973,11 @@ async function startConversationScan(
       mode: prompt?.mode,
       ...codexModelSettingsFromExtra(extra),
       targetSummary: input.targetSummary || undefined,
-      userContextStdin: Boolean(input.userContext),
+      userContext: input.userContext || undefined,
       ...diffTargetFields(prompt?.diffTarget),
       scanRoot: await scanRoot(),
     },
     input.projectConfigPath,
-    input.userContext,
   );
 }
 
@@ -2005,13 +1985,11 @@ async function startWithValidation(
   command: ScanStartName,
   args: WorkbenchFields,
   projectConfigPath?: string,
-  userContext?: string,
 ): Promise<JsonObject> {
-  let started = await workbench(
-    command,
-    { ...args, joinOnly: projectConfigPath !== undefined },
-    userContext,
-  );
+  let started = await workbench(command, {
+    ...args,
+    joinOnly: projectConfigPath !== undefined,
+  });
   if (
     projectConfigPath !== undefined &&
     typeof started.newScanTarget === "string"
@@ -2020,7 +1998,7 @@ async function startWithValidation(
       projectConfigPath,
       started.newScanTarget,
     );
-    started = await workbench(command, { ...args, ...selected }, userContext);
+    started = await workbench(command, { ...args, ...selected });
   }
   const configuration = started.validationProviderConfiguration as
     ValidationProviderConfiguration | undefined;

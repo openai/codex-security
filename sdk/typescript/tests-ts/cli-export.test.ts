@@ -661,28 +661,29 @@ describe("CLI", () => {
     );
   });
 
-  test("reports a failed write while the producer's pipe is still closing", async () => {
-    const pipe = new PassThrough({
-      destroy(error, done) {
-        setImmediate(() => done(error));
-      },
-    });
-    pipe.write("A");
-    const failure = new Error("destination closed");
-    const output = new Writable({
-      write(_chunk, _encoding, done) {
-        setImmediate(() => done(failure));
-      },
-      destroy(error, done) {
-        setImmediate(() => done(error));
-      },
-    });
-    const closed = new Promise((resolve) => output.once("close", resolve));
-    await expect(writeArtifactOutput(output, pipe)).rejects.toBe(failure);
-    expect(pipe.closed).toBe(false);
-    await closed;
-    expect(output.listenerCount("error")).toBe(0);
-  });
+  test.each([1, 128 * 1024])(
+    "stops after a delayed failure writing a %i-byte chunk",
+    async (size) => {
+      const failure = new Error("destination closed");
+      const writes: number[] = [];
+      const output = new Writable({
+        write(chunk, _encoding, done) {
+          writes.push(chunk.length);
+          setImmediate(() => done(failure));
+        },
+        destroy(error, done) {
+          setImmediate(() => done(error));
+        },
+      });
+      const closed = new Promise((resolve) => output.once("close", resolve));
+      await expect(
+        writeArtifactOutput(output, [Buffer.alloc(size), Buffer.from("next")]),
+      ).rejects.toBe(failure);
+      await closed;
+      expect(writes).toEqual([size]);
+      expect(output.listenerCount("error")).toBe(0);
+    },
+  );
 
   test("rejects when stdout closes during a backpressured write", async () => {
     const output = new PassThrough({ highWaterMark: 1 });
@@ -692,65 +693,24 @@ describe("CLI", () => {
     });
   });
 
-  test("handles a pending stdout write after the producer fails", async () => {
-    const pipe = new PassThrough();
-    const failure = new Error("producer failed");
-    let finishWrite!: (error?: Error) => void;
+  test("a formatting error preserves a pending write's error listener", async () => {
+    const failure = new Error("formatting failed");
+    function* records() {
+      yield Buffer.from("A");
+      throw failure;
+    }
+    let finishWrite!: (error: Error) => void;
     const output = new Writable({
       write(_chunk, _encoding, done) {
         finishWrite = done;
-        pipe.destroy(failure);
       },
     });
-    pipe.write("A");
     const closed = new Promise((resolve) => output.once("close", resolve));
-    await expect(writeArtifactOutput(output, pipe)).rejects.toBe(failure);
+    await expect(writeArtifactOutput(output, records())).rejects.toBe(failure);
     finishWrite(new Error("stdout failed"));
     await closed;
     expect(output.listenerCount("error")).toBe(0);
   });
-
-  test.each([
-    ["success", 1],
-    ["failure", 1],
-    ["failure", 65536],
-  ] as const)(
-    "forwards a live export through write %s with high water mark %i",
-    async (outcome, highWaterMark) => {
-      const receivedFirst = Promise.withResolvers<void>();
-      async function* source() {
-        yield Buffer.from("A");
-        await receivedFirst.promise;
-        yield Buffer.from("B");
-      }
-      const error = new Error("destination closed");
-      let received = "";
-      const output = new Writable({
-        highWaterMark,
-        write(chunk, _encoding, cb) {
-          received += chunk.toString();
-          if (outcome === "failure") queueMicrotask(() => cb(error));
-          else if (received === "A") {
-            receivedFirst.resolve();
-            cb();
-          } else cb();
-        },
-      });
-      try {
-        const pending = writeArtifactOutput(output, source());
-        if (outcome === "failure") {
-          await expect(pending).rejects.toThrow(error.message);
-          expect(received).toBe("A");
-        } else {
-          await pending;
-          expect(received).toBe("AB");
-        }
-      } finally {
-        receivedFirst.resolve();
-        output.destroy();
-      }
-    },
-  );
 
   const homePaths =
     "exports private SARIF with source hashes and deferred warnings using home-relative paths";

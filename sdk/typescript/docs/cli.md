@@ -2019,7 +2019,10 @@ Recovery requires a matching campaign manifest. It skips completed results
 (including saved results with legacy coverage notes) and repositories never started. For each latest
 failed or interrupted attempt:
 
-- A sealed scan is recorded in `results.jsonl` without scanning again.
+- A sealed scan is recorded in `results.jsonl` without scanning again. If
+  the workbench reports completion but the scan lacks a regular `report.md`
+  file, recovery reports a failure for that attempt. Restore the report and
+  retry recovery, or run without `--recover` to start a new attempt.
 - An eligible running Deep Scan resumes its original session, keeping its ID,
   workers, artifacts, settings, and accumulated cost. The start message shows
   the effective limit after applying both the saved limit and the new budget share.
@@ -2057,6 +2060,9 @@ New attempts use `recovery-checkouts/<id>/attempt-<n>`. Recovery defaults to fou
 workers and one recovery/new attempt per repository. A resume connection failure
 stops only that repository for this invocation. Failed recovery checkouts remain;
 fresh completed checkouts are removed after recording their result.
+If recovery cannot inspect the directory of a failed or interrupted attempt,
+it reports the error and leaves the receipt intact. Use `--max-attempts 2` to
+allow a fresh attempt in the same run.
 
 Warnings from resumed scans appear in progress output and in each attempt's
 `results.jsonl` entry. The final summary includes warnings from completed

@@ -90,32 +90,6 @@ lazyCommands.set("build-explorer", async (args) => {
   const { buildExplorerCommand } = await import("./src/helpers/build-explorer");
   return buildExplorerCommand(args, dirname(dirname(entryPath)));
 });
-lazyCommands.set("deep-scan-config", async (args) => {
-  try {
-    const { values } = parseArgs({
-      args,
-      options: {
-        "available-parallelism": { type: "string" },
-        help: { type: "boolean", short: "h" },
-      },
-    });
-    if (values.help) {
-      console.log("Usage: deep-scan-config --available-parallelism N");
-      return 0;
-    }
-    const count = values["available-parallelism"];
-    if (!count || !/^\d+$/u.test(count) || !(Number(count) > 0))
-      throw new Error("--available-parallelism must be a positive integer.");
-    const { deepSetup } = await import("./src/workbench/setup-inspection");
-    console.log(JSON.stringify(deepSetup().settings));
-    return 0;
-  } catch (error) {
-    console.error(
-      escapeControls(error instanceof Error ? error.message : String(error)),
-    );
-    return 2;
-  }
-});
 
 const directHelp: Record<string, string> = {
   "workbench-cli": "Usage: workbench-cli < request.json",

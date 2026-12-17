@@ -55,9 +55,26 @@ function readPage(database: DatabaseSync, request: ScanList, limit?: number) {
   if (request.scanRoot) {
     const root = resolvedPathText(request.scanRoot, false);
     requireSqliteText([root]);
-    const prefix = root.endsWith(sep) ? root : root + sep;
-    filters.push("(scans.scan_dir = ? OR substr(scans.scan_dir, 1, ?) = ?)");
-    values.push(root, Array.from(prefix).length, prefix);
+    if (process.platform === "win32") {
+      // Stored directories may use a different case, separator or junction.
+      const key = root.toLowerCase();
+      const prefix = key.endsWith(sep) ? key : key + sep;
+      database.function("in_scan_root", (value) => {
+        const path = decoder.decode(value as Uint8Array);
+        try {
+          const saved = resolvedPathText(path, false).toLowerCase();
+          return Number(saved === key || saved.startsWith(prefix));
+        } catch {
+          // An inaccessible directory cannot establish a match.
+          return 0;
+        }
+      });
+      filters.push("in_scan_root(CAST(scans.scan_dir AS BLOB))");
+    } else {
+      const prefix = root.endsWith(sep) ? root : root + sep;
+      filters.push("(scans.scan_dir = ? OR substr(scans.scan_dir, 1, ?) = ?)");
+      values.push(root, Array.from(prefix).length, prefix);
+    }
   }
   for (const [column, value] of Object.entries({
     id: request.scanId?.toLowerCase(),

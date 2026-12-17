@@ -16,6 +16,45 @@ const { registerCliScan } = (await importPluginSource(
 const linux = { skip: process.platform !== "linux" };
 
 test(
+  "overlapping CLI registrations share a target without losing either scan",
+  linux,
+  async (t) => {
+    const {
+      targetPath: repository,
+      scanRoot,
+      state,
+      openDatabase,
+    } = await createWorkbenchFixture(t);
+    const outputs = ["first", "second"].map((name) => join(scanRoot, name));
+    for (const dir of outputs)
+      await mkdir(dir, { recursive: true, mode: 0o700 });
+    const registration = JSON.stringify({
+      recipe: {
+        repository,
+        mode: "standard",
+        config: {},
+        target: { kind: "repository", paths: [] },
+      },
+    });
+    const [first, second] = await Promise.all(
+      outputs.map((scanDir) =>
+        registerCliScan(join(state, "workbench.sqlite3"), {
+          repository,
+          scanDir,
+          registration,
+        }),
+      ),
+    );
+    assert.equal(first.targetId, second.targetId);
+    assert.notEqual(first.scanId, second.scanId);
+    assert.equal(
+      openDatabase().prepare("SELECT count(*) AS n FROM scans").get()!.n,
+      2,
+    );
+  },
+);
+
+test(
   "SDK registration rejects a changed HEAD after waiting for a writer",
   linux,
   async (t) => {

@@ -18,6 +18,7 @@ import { join, resolve, relative, sep } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import {
+  checkoutGitFlags,
   decodeGitPath,
   encodeGitPath,
   offlineGitEnvironment,
@@ -315,17 +316,6 @@ export async function directoryContentDigest(
       if (fd !== undefined) closeSync(fd);
     }
   }
-}
-
-export function checkoutGitFlags(root: string) {
-  return [
-    "-c",
-    "core.fsmonitor=false",
-    "-c",
-    "i18n.logOutputEncoding=UTF-8",
-    "-C",
-    root,
-  ];
 }
 
 export function checkoutGit(

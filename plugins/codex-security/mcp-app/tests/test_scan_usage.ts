@@ -268,21 +268,44 @@ test(
     ]);
     await unlink(parent);
     await mkdir(receipts, { recursive: true });
-    await writeFile(
-      join(receipts, "attempt.json"),
-      JSON.stringify({
-        scanId: id,
-        kind: "discovery",
-        schemaVersion: 1,
-        attemptId: "attempt",
-        threadId: "child",
-        source: "codex_sdk",
-        usageScope: "thread_cumulative",
-        startedAt: begin,
-        observedAt: end,
-        usage: { ...tokens, input_tokens: 8 },
-      }),
-    );
+    const receipt = (usage: typeof tokens) =>
+      writeFile(
+        join(receipts, "attempt.json"),
+        JSON.stringify({
+          scanId: id,
+          kind: "discovery",
+          schemaVersion: 1,
+          attemptId: "attempt",
+          threadId: "child",
+          source: "codex_sdk",
+          usageScope: "thread_cumulative",
+          startedAt: begin,
+          observedAt: end,
+          usage,
+        }),
+      );
+    // Three other threads contribute five tokens each. Overflow can occur
+    // within the worker subtotal or only after adding the parent threads.
+    const largeReceipt = (total_tokens: number) =>
+      receipt({
+        ...tokens,
+        input_tokens: total_tokens - tokens.output_tokens,
+        total_tokens,
+      });
+    await largeReceipt(Number.MAX_SAFE_INTEGER - 15);
+    assert.equal((await collect()).totalTokens, Number.MAX_SAFE_INTEGER);
+    for (const remaining of [14, 0]) {
+      await largeReceipt(Number.MAX_SAFE_INTEGER - remaining);
+      const usage = await collect();
+      assert.equal(usage.coverage, "unavailable");
+      assert.ok(usage.warnings.includes("token_breakdown_unavailable"));
+      assert.ok(!("totalTokens" in usage));
+      assert.deepEqual(
+        usage.accountRateLimits,
+        completeRollout.accountRateLimits,
+      );
+    }
+    await receipt({ ...tokens, input_tokens: 8 });
     await symlink(join(state, "owner.jsonl"), join(state, "link.jsonl"));
     graph
       .prepare("INSERT INTO threads(id,rollout_path) VALUES('linked',?)")

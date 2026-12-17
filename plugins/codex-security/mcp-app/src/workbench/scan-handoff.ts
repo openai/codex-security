@@ -18,7 +18,7 @@ import {
   requireUuid,
   scanOwner,
 } from "./scan-owner";
-import { optionalText } from "./setup-inspection";
+import { optionalText } from "./scan-text";
 import { resolveScanId } from "./scan-thread";
 
 const base = z.strictObject({ scanId: z.string() });

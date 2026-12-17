@@ -420,6 +420,16 @@ linuxTest(
       assert.equal(existsSync(join(targetPath, "filter.result")), false);
       git("config", "--unset", key);
     }
+    git(
+      "config",
+      "filter.Compare.Fixture.smudge",
+      "echo called > filter.result",
+    );
+    git("config", "filter.Compare.Fixture.clean", "");
+    assert.deepEqual(await snapshot(db, scanId), expected);
+    git("config", "filter.Compare.Fixture.required", "true");
+    assert.equal(await snapshot(db, scanId), undefined);
+    assert.equal(existsSync(join(targetPath, "filter.result")), false);
   },
 );
 

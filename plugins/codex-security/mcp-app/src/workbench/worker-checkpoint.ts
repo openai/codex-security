@@ -1,15 +1,17 @@
 import { hash } from "node:crypto";
 import { basename } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { recoverThreatModel } from "../artifact-scan-draft";
+import { recoverThreatModel, workerReceiptClaim } from "../artifact-scan-draft";
 import { contractJson } from "../contract-json";
 import { isRecord } from "../record";
 import type { openScanReadRoot } from "../scan-read-root";
 import {
   readCompletionArtifact,
+  type CompletionScan,
   readCompletionFile,
 } from "./completion-binding";
 import { checkpointSnapshot, completionDocument } from "./completion-parent";
+import { scanContract } from "./scan-contract";
 import { deadlineHistory } from "./deep-worker-history";
 import type { Observations } from "./worker-observation";
 
@@ -64,14 +66,22 @@ function read(dir: string, path: string, allowInterruptedWrite = false) {
   if (!value) throw new Error("Unsupported worker evidence.");
   return {
     path,
+    data: file.data,
     value,
     observedAtNs: String(file.modified),
     digest: hash("sha256", contractJson(value)),
   };
 }
 
+export function hasLocationPaths(value: unknown): value is { path: string }[] {
+  return (
+    Array.isArray(value) &&
+    value.every((item) => isRecord(item) && typeof item.path === "string")
+  );
+}
+
 export function selectWorkerCheckpoint(
-  dir: string,
+  scan: CompletionScan,
   root: Root,
   path: string,
   observations: Observations,
@@ -79,6 +89,7 @@ export function selectWorkerCheckpoint(
   warnings: string[],
   deadline: boolean,
 ) {
+  const dir = String(scan.scan_dir);
   function names(suffix: string) {
     return root
       .readOptionalDirectory(path + "/" + suffix)
@@ -105,7 +116,34 @@ export function selectWorkerCheckpoint(
       ? head.value.checkpoint
       : files[0];
   if (files.some((file) => !/^[0-9a-f]{64}\.json$/u.test(file))) return;
-  const checkpoint = name && read(dir, path + "/checkpoints/" + name);
+  let claim = result && workerReceiptClaim(result.value);
+  const scope = claim && files.length ? scanContract(scan).scope : undefined;
+  const projected =
+    scope &&
+    claim?.projection({
+      includePaths: scope.requiredIncludePaths as string[],
+      excludePaths: scope.requiredExcludePaths as string[],
+      filePaths: scope.filePaths as string[],
+    });
+  function readCheckpoint(file: string) {
+    const saved = read(dir, path + "/checkpoints/" + file);
+    if (!saved) return;
+    const { data, ...entry } = saved;
+    const rows = entry.value.findings;
+    if (
+      claim &&
+      ((claim.name === file && data.toString() === claim.contents) ||
+        (projected &&
+          Array.isArray(rows) &&
+          rows.every(
+            (row) => isRecord(row) && hasLocationPaths(row.locations),
+          ) &&
+          projected(entry.value)))
+    )
+      claim = undefined;
+    return entry;
+  }
+  const checkpoint = name ? readCheckpoint(name) : undefined;
   if (name && !checkpoint) return;
   // Publication installs the head before result.json. If stopped between
   // these writes, a stale partial output cannot establish attempt success.
@@ -122,7 +160,7 @@ export function selectWorkerCheckpoint(
       !included(result.value, checkpoint.value))
   )
     return;
-  function observe(item: NonNullable<typeof result>) {
+  function observe(item: NonNullable<typeof checkpoint>) {
     const { path, digest, observedAtNs } = item;
     observations.sources[path] = { digest, observedAtNs };
   }
@@ -148,10 +186,10 @@ export function selectWorkerCheckpoint(
     observations.sources[key] = { digest, observedAtNs: head.observedAtNs };
   }
   if (!checkpoint && !result) return {};
-  const priorDrafts: NonNullable<typeof result>[] = [];
+  const priorDrafts: NonNullable<typeof checkpoint>[] = [];
   for (const file of files) {
     if (file === name) continue;
-    const prior = read(dir, path + "/checkpoints/" + file);
+    const prior = readCheckpoint(file);
     if (
       !prior ||
       !checkpoint ||
@@ -164,6 +202,8 @@ export function selectWorkerCheckpoint(
     priorDrafts.push(prior);
     observe(prior);
   }
+  // Keep the raw digest and stale checks above, then replay only proven claims.
+  claim?.discard();
   let current =
     result &&
     (!checkpoint ||

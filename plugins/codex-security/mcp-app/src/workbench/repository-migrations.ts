@@ -1,9 +1,9 @@
 import { hash } from "node:crypto";
-import { parse, sep, join, resolve } from "node:path";
-import { lstatSync, statSync } from "node:fs";
-import { ancestors } from "../helpers/inventory-paths.ts";
+import { parse, sep, resolve } from "node:path";
+import { statSync } from "node:fs";
 import { resolvedPathText } from "../helpers/helper-files.ts";
 import {
+  checkoutBoundaries,
   gitGeneration,
   filesystemId,
   repositoryTools,
@@ -60,17 +60,12 @@ function migrationTools(database: DatabaseSync) {
     paths.add(String(row.target_path));
   }
   try {
-    for (const path of new Set([...paths, ...roots])) {
-      for (const spelling of [resolve(path), resolvedPathText(path, false)]) {
-        roots.add(spelling);
-        for (const parent of ancestors(spelling)) {
-          if (lstatSync(join(parent, ".git"), { throwIfNoEntry: false })) {
-            roots.add(parent);
-            roots.add(resolvedPathText(parent));
-          }
-        }
-      }
-    }
+    for (const path of new Set([...paths, ...roots]))
+      for (const spelling of new Set([
+        resolve(path),
+        resolvedPathText(path, false),
+      ]))
+        for (const root of checkoutBoundaries(spelling)) roots.add(root);
     return repositoryTools(roots, false);
   } catch {
     // No generation can be authenticated without a trusted tool chain.
@@ -185,8 +180,7 @@ export function normalizePreviewIdentities(database: DatabaseSync) {
 /** Convert a v2 digest only when the live checkout and its strict scan owners
  * authenticate the old device and inode evidence. A verified digest also
  * identifies matching linked worktrees with the same repository scope. */
-export function upgradeLinuxGenerations(database: DatabaseSync) {
-  if (process.platform !== "linux") return;
+export function upgradeRepositoryGenerations(database: DatabaseSync) {
   const targets = database
     .prepare(
       `SELECT id,current_path,repository_identity FROM security_targets
@@ -201,6 +195,13 @@ export function upgradeLinuxGenerations(database: DatabaseSync) {
     const evidence = read(String(target.id), String(target.current_path));
     if (!evidence?.strict) continue;
     const { identity, generations, rows } = evidence;
+    if (identity.generation === identity.previous) continue;
+    if (
+      process.platform === "darwin" &&
+      !generations.has(identity.previous) &&
+      target.repository_identity !== identity.previous
+    )
+      continue;
     const known = [identity.previous, identity.generation];
     if (
       generations.size > 1 ||

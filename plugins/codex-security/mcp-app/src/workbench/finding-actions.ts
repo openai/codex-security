@@ -15,7 +15,9 @@ import {
 } from "./database";
 import { remediationCheckoutSnapshot } from "./remediation-checkout";
 import {
+  action,
   activeClaim,
+  credential,
   latestAttempt,
   prepareRequest,
   requireOpen,
@@ -23,25 +25,15 @@ import {
 } from "./remediation-requests";
 import { remediationStatusError } from "./scan-availability";
 import { scanContext } from "./scan-context";
-import { stripScanText } from "./scan-text";
+import { optionalText, stripScanText } from "./scan-text";
 
-const occurrenceId = z.string().transform(stripScanText);
 const triage = z.strictObject({
-  occurrenceId,
+  occurrenceId: credential.shape.occurrenceId,
   status: z.enum(["open", "closed"]),
   closeReason: z
     .enum(["already_fixed", "wont_fix", "false_positive"])
     .optional(),
   note: z.string().optional(),
-});
-const credential = z.strictObject({
-  occurrenceId,
-  requestId: z.guid().toLowerCase(),
-  actionToken: z.guid().toLowerCase(),
-});
-const action = credential.extend({
-  expectedVersion: z.int().positive(),
-  action: z.enum(["apply", "verify"]),
 });
 type Triage = z.infer<typeof triage>;
 
@@ -50,14 +42,12 @@ function closeNote({ status, closeReason, note }: Triage) {
     throw new Error("An open finding cannot keep a close reason.");
   if (status === "closed" && !closeReason)
     throw new Error("Choose why this finding is being closed.");
-  const value = stripScanText(note ?? "");
-  if ([...value].length > 2400)
-    throw new Error("Text value must be no longer than 2400 characters.");
+  const value = optionalText(note, 2400);
   if (!value && closeReason === "false_positive")
     throw new Error("Explain why this finding is a false positive.");
   if (!value && closeReason === "wont_fix")
     throw new Error("Explain why this finding will not be fixed.");
-  return value || null;
+  return value;
 }
 
 async function setTriage(
@@ -178,9 +168,7 @@ export async function findingAction(
       else if (prepared) {
         requireOpen(database, id);
         prepared(time);
-      } else if (!updateClaim(database, scanId, command, request, time)) {
-        throw new Error("Unknown remediation claim action.");
-      }
+      } else updateClaim(database, scanId, command, request, time);
 
       // Render before commit. A context failure must leave no partial decision.
       const selected = "status" in request || worker ? id : undefined;

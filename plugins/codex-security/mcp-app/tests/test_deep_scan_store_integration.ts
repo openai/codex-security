@@ -1,7 +1,7 @@
+import type { ScanDraftInput } from "../src/artifact-scan-draft.ts";
 import type { CoordinatorOptions } from "../src/deep-scan/coordinator.js";
 import { readJson, writeJsonLine } from "./support/json.ts";
 import {
-  createWorkbenchRunner,
   publishCoverageFixture,
   readFixtureCoverage,
   writeReceipt,
@@ -10,7 +10,9 @@ import {
 import { apiSurface, finding, reviewSurface } from "./scan-draft-fixture.ts";
 import {
   createWorkbenchFixture,
+  type createWorkbenchRunner,
   createWorkerFixture,
+  pluginRoot,
   writePrivateFile,
 } from "./workbench-command-fixture.ts";
 import assert from "node:assert/strict";
@@ -18,33 +20,21 @@ import { test, type TestContext } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { bundledMcpServerUrl, importModule } from "./import-module.ts";
+import { installedPlugin } from "./support/commands.ts";
+import { engineDefine, importDeepScanHost } from "./import-deep-scan-host.ts";
 import {
   DeepScanCoordinator,
   DeepScanCoordinatorRegistry,
   FakeExecutor,
 } from "./deep_scan_coordinator_fixture.ts";
 
-const mcpAppRoot = path.resolve(import.meta.dirname, "..");
-const pluginRoot = path.resolve(mcpAppRoot, "..");
-const server = fileURLToPath(bundledMcpServerUrl);
 const {
   WorkbenchDeepScanStore,
   startDeepScanEngine,
   createScanArtifactContext,
   recordCodexSecurityScanDraftViaWorkbench,
   saveScanDraftCheckpoint,
-} = await importModule({
-  define: { __filename: JSON.stringify(server) },
-  stdin: {
-    contents: `export { WorkbenchDeepScanStore } from "./src/deep-scan/store.ts";
-export { startDeepScanEngine } from "./src/deep-scan/engine.ts";
-export { createScanArtifactContext } from "./src/artifact-context.ts";
-export { recordCodexSecurityScanDraftViaWorkbench, saveScanDraftCheckpoint } from "./src/artifact-scan-draft.ts";`,
-    resolveDir: mcpAppRoot,
-  },
-});
+} = await importDeepScanHost(engineDefine);
 
 test(testCanonicalParentCheckpointsSurviveSuccessiveWrites);
 for (const scenario of [
@@ -89,11 +79,12 @@ async function startCoordinator(
     store,
     registry,
     runWorkbench,
-    pluginRoot: path.dirname(path.dirname(server)),
+    pluginRoot: installedPlugin,
     parentSandbox: { filesystemDenies: [] },
     threadId,
   });
   assert.equal(joined, false);
+  assert.ok("cancel" in coordinator);
   return coordinator;
 }
 
@@ -148,6 +139,7 @@ async function testJoiningCallerAdmission(
       );
     } else {
       assert.equal(terminal?.status, "failed");
+      assert.ok(terminal.error);
       assert.match(terminal.error, /target is empty.*no security audit/iu);
       assert.equal(executor.discoveryCalls, 0);
       assert.equal(persisted.status, "failed");
@@ -260,12 +252,11 @@ async function testCoordinatorCommitResponseRecovery(
     "replayed commits must not double-count discovery",
   );
   assert.equal(
-    persisted.workers.filter(
-      (worker: { status: string }) => worker.status === "succeeded",
-    ).length,
+    persisted.workers.filter((worker) => worker.status === "succeeded").length,
     2,
   );
   if (!exhaustCommitRetries) {
+    assert.ok(terminal.manifestPath);
     assert.equal(
       await readFile(terminal.manifestPath, "utf8"),
       committedManifest,
@@ -318,7 +309,6 @@ async function testFailedRetryRetainsBothThreadsAndProviderError(
     error: message,
   });
   assert.equal(failed.status, "canceled");
-  assert.equal(failed.consecutiveErrors, 1);
   const manifest = path.join(
     run.scanDir,
     "artifacts",
@@ -334,6 +324,7 @@ async function testFailedRetryRetainsBothThreadsAndProviderError(
     run.scanId,
     threadId,
   );
+  assert.equal(resumed.consecutiveErrors, 1);
   assert.equal(resumed.workers.length, 1);
   assert.equal(resumed.workers[0].threadId, "retry-attempt");
   assert.equal(resumed.workers[0].attempt, 2);
@@ -589,7 +580,7 @@ max_discovery_runs = 4
 max_time_hours = 2.5
 `);
 
-  const userContext = "Review cache\nsettings.";
+  const userContext = "Review cache\0settings.\nRésumé 😀";
   const run = await store.begin({
     userContext,
     model: "gpt-5.6-sol",
@@ -650,7 +641,7 @@ max_time_hours = 2.5
   try {
     const renewed = await Promise.race([
       heartbeat,
-      new Promise((_, reject) => {
+      new Promise<never>((_, reject) => {
         timeout = setTimeout(
           () => reject(new Error("heartbeat blocked by SQLite writer lock")),
           1_000,
@@ -740,7 +731,7 @@ max_time_hours = 2.5
   );
   const finish = {
     scanId: run.scanId,
-    reason: "saturated",
+    reason: "saturated" as const,
     manifestPath,
     stagedManifestPath,
     omittedWorkerIds: [late.id, other.id],
@@ -798,14 +789,15 @@ async function testDeadlinePreservesValidWorkerCheckpoints(t: TestContext) {
     await store.updateWorker({ ...worker, status: "running" });
     const context = {
       root: worker.artifactDir,
-      layout: "worker",
+      layout: "worker" as const,
       repoRoot: targetPath,
     };
     const receipt = "artifacts/review.md";
     await writePrivateFile(path.join(worker.artifactDir, receipt), label);
-    await saveScanDraftCheckpoint(context, {
+    const initial: ScanDraftInput = {
       scanId: run.scanId,
       complete: false,
+      // @ts-expect-error Recovery must skip this malformed saved threat model.
       threatModel: {},
       findings: [
         finding(label, "fixture.py"),
@@ -819,8 +811,9 @@ async function testDeadlinePreservesValidWorkerCheckpoints(t: TestContext) {
           { reason: "Check session expiry." },
         ],
       },
-    });
-    await saveScanDraftCheckpoint(context, {
+    };
+    await saveScanDraftCheckpoint(context, initial);
+    const followup: ScanDraftInput = {
       scanId: run.scanId,
       complete: false,
       findings: [],
@@ -829,7 +822,8 @@ async function testDeadlinePreservesValidWorkerCheckpoints(t: TestContext) {
         explicitExclusions: [],
         deferred: [{ reason: "Check session renewal." }],
       },
-    });
+    };
+    await saveScanDraftCheckpoint(context, followup);
     await store.updateWorker({ ...worker, status: "canceled" });
   }
   const coordinator = await startCoordinator(

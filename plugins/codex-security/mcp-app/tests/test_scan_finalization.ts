@@ -1,5 +1,4 @@
 import { execFileSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import {
   cp,
@@ -14,14 +13,10 @@ import {
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { Finding } from "../src/models.js";
-import {
-  bundledMcpUrl,
-  importPluginSource,
-  importSource,
-} from "./import-module.ts";
+import { importPluginSource, importSource } from "./import-module.ts";
 import { apiSurface, finding, scanId } from "./scan-draft-fixture.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
-import { runHelper } from "./support/commands.ts";
+import { helpersPath, runHelper } from "./support/commands.ts";
 import { pluginRoot } from "./workbench-command-fixture.ts";
 
 const { prepareScanFinalization, writePreparedScanFinalization } =
@@ -88,9 +83,7 @@ async function fixture(t: TestContext, separate = false) {
     );
   await writeFile(join(directory, receipt), "Verified");
   await writeFile(join(directory, "report.html"), "Obsolete");
-  const cli = join(root, "cli");
-  await cp(directory, cli, { recursive: true });
-  return { root, directory, cli };
+  return { root, directory };
 }
 
 async function snapshot(path: string) {
@@ -111,26 +104,35 @@ for (const separate of [false, true]) {
       " match the packaged CLI",
     linux,
     async (t) => {
-      const { directory, cli } = await fixture(t, separate);
+      const { root, directory } = await fixture(t, separate);
+      const cli = join(root, "cli");
+      await cp(directory, cli, { recursive: true });
       if (separate)
         await link(
           join(directory, "scan-manifest.json"),
           join(directory, "report.md"),
         );
-      for (const sealed of [false, true]) {
+      async function finalize(sealed: boolean) {
         const prepared = await prepareScanFinalization(directory);
         assert.equal(prepared?.wasSealed, sealed);
         await writePreparedScanFinalization(prepared);
-        await runHelper("finalize-scan-contract", "--scan-dir", cli);
-        const native = await snapshot(directory);
-        const expected = await snapshot(cli);
-        assert.deepEqual(
-          [...native.keys()].sort(),
-          [...expected.keys()].sort(),
+        execFileSync(
+          process.execPath,
+          [helpersPath, "finalize-scan-contract", "--scan-dir", cli],
+          {
+            env: { ...process.env, PATH: "" },
+          },
         );
-        for (const [file, contents] of expected)
-          assert.equal(native.get(file), contents, file);
+        const files = await snapshot(cli);
+        assert.deepEqual(await snapshot(directory), files);
+        return files;
       }
+      const files = await finalize(false);
+      assert.ok(files.has("report.md"));
+      assert.ok(files.has("threatmodel.md"));
+      assert.ok(files.has("exports/results.sarif"));
+      await runHelper("validate-scan-contract", "--scan-dir", cli);
+      assert.deepEqual(await finalize(true), files);
     },
   );
 }
@@ -158,27 +160,6 @@ test(
     await assert.rejects(prepareScanFinalization(directory), /non-symlink/);
     await rm(join(directory, "report.md"));
     assert.deepEqual(await snapshot(directory), before);
-  },
-);
-
-test(
-  "the bundled finalizer seals current drafts with an empty PATH",
-  linux,
-  async (t) => {
-    const { directory } = await fixture(t);
-    const helper = fileURLToPath(bundledMcpUrl("helpers"));
-    execFileSync(
-      process.execPath,
-      [helper, "finalize-scan-contract", "--scan-dir", directory],
-      {
-        env: { ...process.env, PATH: "" },
-      },
-    );
-    const files = await snapshot(directory);
-    assert.ok(files.has("report.md"));
-    assert.ok(files.has("threatmodel.md"));
-    assert.ok(files.has("exports/results.sarif"));
-    await runHelper("validate-scan-contract", "--scan-dir", directory);
   },
 );
 
