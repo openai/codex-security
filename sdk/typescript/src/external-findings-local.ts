@@ -515,16 +515,10 @@ export function boundSonarWorktree(
   return enclosingGitWorktreeRoot(repository, signal, {
     requireIfPresent: true,
     readGit: (directory, args) =>
-      gitOutput(
-        directory,
-        args,
-        signal,
-        undefined,
-        undefined,
-        "utf8",
+      gitOutput(directory, args, signal, {
         protectedRoots,
-        environment,
-      ),
+        sourceEnvironment: environment,
+      }),
   });
 }
 
@@ -614,16 +608,11 @@ export async function configuredFetchRemotes(
   const readGit = (args: readonly string[]) =>
     abortable(
       () =>
-        gitOutput(
-          repository,
-          args,
-          signal,
-          { LC_ALL: "C" },
-          undefined,
-          "utf8",
-          gitProtectedRoots,
-          environment,
-        ),
+        gitOutput(repository, args, signal, {
+          overrides: { LC_ALL: "C" },
+          protectedRoots: gitProtectedRoots,
+          sourceEnvironment: environment,
+        }),
       signal,
     );
   const remoteNames = await readGitRemoteNames(readGit, signal);

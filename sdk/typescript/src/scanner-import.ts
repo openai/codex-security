@@ -78,6 +78,11 @@ function notificationDescriptors(value: unknown) {
   };
 }
 
+export function acceptedSarifSuppression(value: unknown) {
+  const status = record(value, "Suppression")["status"];
+  return status === undefined || status === "accepted";
+}
+
 export function validateSarifRun(
   run: Record<string, unknown>,
   producer: string,
@@ -694,9 +699,8 @@ export function normalizeRecords<T>(
     excluded: [],
     ...(options.report === undefined ? {} : { report: options.report }),
   };
-  const identified: { position: number; value: T; id: string }[] = [];
   const counts = new Map<string, number>();
-  for (const [index, value] of records.entries()) {
+  const identified = Array.from(records.entries(), ([, value]) => {
     try {
       const id = identify(value);
       if (
@@ -709,28 +713,25 @@ export function normalizeRecords<T>(
             ? "Source finding ID must contain 1–512 UTF-8 bytes and no NUL characters."
             : "Source finding ID must be nonempty and contain no NUL characters.",
         );
-      identified.push({ position: index + 1, value, id });
       counts.set(id, (counts.get(id) ?? 0) + 1);
+      return { value, id };
     } catch (error) {
+      return { id: null, reason: errorMessage(error) };
+    }
+  });
+  for (const [index, { value, id, reason }] of identified.entries()) {
+    if (id !== null && counts.get(id) === 1) {
+      appendFinding(result, index + 1, id, () => projectEvidence(value, id));
+    } else {
       result.excluded.push({
         position: index + 1,
-        source_finding_id: null,
-        reason: errorMessage(error),
-      });
-    }
-  }
-  for (const { position, value, id } of identified) {
-    if (counts.get(id)! > 1) {
-      result.excluded.push({
-        position,
         source_finding_id: id,
         reason:
-          "Ambiguous duplicate source identity; select one complete finding or separate source projects.",
+          id === null
+            ? reason
+            : "Ambiguous duplicate source identity; select one complete finding or separate source projects.",
       });
-      continue;
     }
-    appendFinding(result, position, id, () => projectEvidence(value, id));
   }
-  result.excluded.sort((a, b) => a.position - b.position);
   return result;
 }

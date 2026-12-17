@@ -138,7 +138,6 @@ describe("CodexSecurity finding validation", () => {
           },
           createOperationTelemetry: undefined,
           prepareRuntime,
-          resolvePluginPython: async () => "/managed/python",
           createCodex,
         },
       );
@@ -334,7 +333,6 @@ describe("CodexSecurity finding validation", () => {
     expect(workbench).toHaveBeenCalledTimes(2);
     for (const [runtime, args] of workbench.mock.calls) {
       expect(runtime).toMatchObject({
-        python: "/managed/python",
         pluginRoot,
         environment: { CODEX_SECURITY_STATE_DIR: stateDirectory },
       });
@@ -420,7 +418,6 @@ describe("CodexSecurity finding validation", () => {
       {
         environment,
         prepareRuntime: runtimePreparer(codexHome, () => ({ environment })),
-        resolvePluginPython: async () => "/managed/python",
         createCodex: (options) =>
           new Codex({
             ...options,

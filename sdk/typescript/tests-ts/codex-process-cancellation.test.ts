@@ -20,10 +20,9 @@ import { CodexReviewRunner } from "../src/deduplication/codex-review.js";
 import { sendFeedback } from "../src/feedback.js";
 import { runCodexCommand } from "../src/runtime.js";
 import { nodeCommand } from "./support/shell.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures();
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 const fixture = fileURLToPath(
   new URL("fixtures/inherited-codex-pipes.mjs", import.meta.url),
 );
@@ -238,6 +237,7 @@ for (const surface of ["review", "feedback"] as const) {
   for (const mode of [
     "abandoned",
     "success",
+    "normal",
     "error",
     "unterminated",
     "late",
@@ -284,7 +284,8 @@ for (const surface of ["review", "feedback"] as const) {
           } else {
             pipes.observe(child);
             child.once("exit", () => {
-              if (!["late", "active"].includes(mode)) controller.abort(reason);
+              if (!["late", "active", "normal"].includes(mode))
+                controller.abort(reason);
             });
           }
           return child;
@@ -334,11 +335,9 @@ for (const surface of ["review", "feedback"] as const) {
             expect(child!.signalCode).toBeNull();
             expect(child!.stdout.destroyed).toBe(false);
             expect(child!.stderr.destroyed).toBe(false);
-            if (surface === "review") child!.kill("SIGKILL");
           }
           await pipes.exited();
-          if (mode === "active" && surface === "feedback")
-            expect(child!.signalCode).toBe("SIGKILL");
+          if (mode === "active") expect(child!.signalCode).toBe("SIGKILL");
         }
         if (mode === "late") {
           expect(child!.stdout.destroyed).toBe(false);
@@ -346,7 +345,7 @@ for (const surface of ["review", "feedback"] as const) {
           await pipes.drain();
         }
         const outcome = await result();
-        if (mode === "success") {
+        if (mode === "success" || mode === "normal") {
           expect(outcome).toMatchObject({
             value:
               surface === "feedback"

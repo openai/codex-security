@@ -5,6 +5,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { applicationRoot, buildServer } from "./build-server.ts";
 import { test } from "node:test";
+import { installedPlugin } from "./support/commands.ts";
 import { importSource } from "./import-module.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 import type { readDeepScanProjectConfig as Reader } from "../src/deep-scan/project-config.js";
@@ -64,6 +65,10 @@ await test("unsupported settings and contradictory time aliases fail before laun
       [{ scan: { max_time_minutes: 5761 } }, /no greater than 5760/],
       [{ scan: { mode: "standard" } }, /scan.mode: deep/],
       [
+        { validation: { scope: { instructions: "Check workers." } } },
+        /Unsupported native Deep Scan project settings: validation/,
+      ],
+      [
         {
           codex: { model: "fixture" },
           scan: { knowledge_base: ["context.md"] },
@@ -92,7 +97,10 @@ await test("built MCP setup previews and saves the selected project before scan 
   });
   try {
     await mkdir(targetPath);
-    await writeFile(join(targetPath, "fixture.py"), "print('fixture')\n");
+    await writeFile(
+      join(targetPath, "fixture.py"),
+      "console.log('fixture');\n",
+    );
     await writeFile(
       projectConfigPath,
       "scan:\n  mode: deep\n  max_time_minutes: 30\n  deep:\n    workers: 2\n    subagents_per_worker: 1\n    stop_after_no_new: 3\n    max_discovery_runs: 4\n",
@@ -111,7 +119,7 @@ await test("built MCP setup previews and saves the selected project before scan 
       banner: {
         js: `require("node:diagnostics_channel").subscribe("child_process", ({ process: child }) => {
           child.once("spawn", () => {
-            if (child.spawnargs.some(arg => arg.endsWith("workbench_db.py")))
+            if (child.spawnargs.some(arg => arg.endsWith("helpers.mjs")))
               require("node:fs").appendFileSync(${JSON.stringify(workbenchCalls)}, "call\\n");
           });
         });`,
@@ -126,7 +134,7 @@ await test("built MCP setup previews and saves the selected project before scan 
           HOME: root,
           USERPROFILE: root,
           CODEX_HOME: join(root, "home"),
-          CODEX_SECURITY_PLUGIN_ROOT: join(applicationRoot, ".."),
+          CODEX_SECURITY_PLUGIN_ROOT: installedPlugin,
           CODEX_SECURITY_STATE_DIR: join(root, "state"),
           CODEX_SECURITY_SCAN_ROOT: join(root, "scans"),
           CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: legacyConfigPath,

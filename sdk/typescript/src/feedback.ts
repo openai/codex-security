@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
+import { finished } from "node:stream/promises";
 import { configuredCodexHome, readCodexHomeConfig } from "./auth.js";
 import { definedEnvironment } from "./codex-sdk-environment.js";
 import { isConfigTable } from "./config.js";
@@ -10,6 +10,7 @@ import { CodexSecurityError } from "./errors.js";
 import {
   codexSecurityCredentialHome,
   executablePathForSpawn,
+  openCodexStdio,
   resolveCodexCommand,
   type StartCodex,
 } from "./runtime.js";
@@ -97,53 +98,27 @@ export async function sendFeedback(
         signal: options.signal,
       },
     );
-    const uploaded = Promise.withResolvers<string>();
-    let stderr = "";
-    let stdinError: Error | undefined;
-    const closed = new Promise<void>((resolve) => {
-      child.once("close", () => {
-        uploaded.reject(
-          new CodexSecurityError(
-            stderr || "Codex exited before feedback was uploaded.",
-          ),
-        );
-        resolve();
-      });
-    });
-    child.once("error", uploaded.reject);
-    child.stdin.on("error", (error: Error) => {
-      stdinError ??= error;
-      uploaded.reject(error);
-    });
-    child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
-      stderr += chunk;
-    });
-    const send = (message: object) =>
-      child.stdin.write(`${JSON.stringify(message)}\n`);
-    const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
-    const releaseCanceledPipes = () => {
-      if (!options.signal?.aborted) return;
-      uploaded.reject(options.signal.reason);
-      if (child.exitCode === null && child.signalCode === null) return;
-      lines.close();
-      child.stdin.destroy();
-      child.stdout.destroy();
-      child.stderr.destroy();
-    };
-    options.signal?.addEventListener("abort", releaseCanceledPipes, {
-      once: true,
-    });
-    child.once("exit", releaseCanceledPipes);
+    const { lines, send, close, errors } = openCodexStdio(
+      child,
+      options.signal,
+    );
     let pendingId = 1;
-    lines.on("line", (line) => {
-      try {
+    let uploaded = false;
+    try {
+      send({
+        id: 1,
+        method: "initialize",
+        params: { clientInfo: { name: "codex-security", version: VERSION } },
+      });
+      for await (const line of lines) {
+        options.signal?.throwIfAborted();
         const message = JSON.parse(line) as {
           id?: number;
           method?: string;
           error?: { message: string };
           result?: { threadId?: unknown };
         };
-        if (message.method !== undefined || message.id !== pendingId) return;
+        if (message.method !== undefined || message.id !== pendingId) continue;
         if (message.error) throw new CodexSecurityError(message.error.message);
         if (message.id === 1) {
           pendingId = 2;
@@ -172,43 +147,36 @@ export async function sendFeedback(
           const feedbackId = message.result?.threadId;
           if (typeof feedbackId !== "string" || !feedbackId.trim())
             throw new CodexSecurityError("Codex did not return a feedback ID.");
-          uploaded.resolve(feedbackId);
-        }
-      } catch (error) {
-        uploaded.reject(error);
-      }
-    });
-    try {
-      try {
-        send({
-          id: 1,
-          method: "initialize",
-          params: { clientInfo: { name: "codex-security", version: VERSION } },
-        });
-        return {
-          feedbackId: await uploaded.promise,
-          scanId: scan?.scanId ?? null,
-          includedLogs: includeLogs,
-        };
-      } finally {
-        lines.close();
-        child.stdin.end();
-        child.kill();
-        const timer = setTimeout(() => child.kill("SIGKILL"), 1_000);
-        try {
-          await closed;
-        } finally {
-          clearTimeout(timer);
-          options.signal?.removeEventListener("abort", releaseCanceledPipes);
-          child.removeListener("exit", releaseCanceledPipes);
+          uploaded = true;
+          return {
+            feedbackId,
+            scanId: scan?.scanId ?? null,
+            includedLogs: includeLogs,
+          };
         }
       }
-    } catch (error) {
-      options.signal?.throwIfAborted();
-      if (error === stdinError && stderr)
-        throw new CodexSecurityError(stderr, { cause: error });
-      throw error;
+      // On premature stdout EOF, the server can still be writing its
+      // diagnostic. Bound the wait in case a descendant holds stderr open.
+      if (!errors.process && !errors.input && !options.signal?.aborted) {
+        const timeout = AbortSignal.timeout(500);
+        await finished(child.stderr, {
+          cleanup: true,
+          signal: options.signal
+            ? AbortSignal.any([options.signal, timeout])
+            : timeout,
+        }).catch(() => {});
+      }
+    } finally {
+      await close();
+      // Cancellation during shutdown wins over errors, but cannot undo an upload.
+      if (!uploaded) options.signal?.throwIfAborted();
     }
+    if (errors.process) throw errors.process;
+    if (errors.input && !errors.stderr) throw errors.input;
+    throw new CodexSecurityError(
+      errors.stderr || "Codex exited before feedback was uploaded.",
+      errors.input ? { cause: errors.input } : undefined,
+    );
   } finally {
     if (directory !== undefined)
       await rm(directory, { recursive: true, force: true });
