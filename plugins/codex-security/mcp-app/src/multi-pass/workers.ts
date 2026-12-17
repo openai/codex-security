@@ -288,19 +288,16 @@ export function createBackend(
                 for (const line of output.split(/\r?\n/u)) missing.delete(line);
             },
           );
-          // A file submission carries no authenticated command events. The
-          // checkout verifies each tree before the controller sees the result.
-          if (dispatch)
-            return {
-              ...parseJudgment(message),
-              verifiedCalls: inspections.size,
-            };
-          if (missing.size)
+          if (!dispatch && missing.size)
             throw new CodexSecurityError(
               "Judge did not verify the applied trees for " +
                 [...missing.values()].join(", "),
             );
-          return { ...parseJudgment(message, hasReports), verifiedCalls };
+          return {
+            ...parseJudgment(message, hasReports),
+            // File submissions only attest to the CLI's own tree checks.
+            verifiedCalls: dispatch ? inspections.size : verifiedCalls,
+          };
         },
         Object.fromEntries(
           attempts.map(({ candidate, slot }) => [candidate.patch_id, slot]),

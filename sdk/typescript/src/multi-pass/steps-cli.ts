@@ -6,7 +6,7 @@ import type { PatchStep } from "./steps.js";
 export function patchRunCommands(
   currentDirectory: () => string,
   environment: NodeJS.ProcessEnv,
-  signals: (controller: AbortController) => () => void,
+  withSignal: <T>(run: (signal: AbortSignal) => Promise<T>) => Promise<T>,
 ) {
   const file = z.string().min(1);
   const options = z.object({
@@ -18,18 +18,9 @@ export function patchRunCommands(
   const path = (name: string) => resolveConfigPath(currentDirectory(), name);
   async function execute(state: string, step: PatchStep) {
     const { runPatchStep } = await import("./steps.js");
-    const controller = new AbortController();
-    const release = signals(controller);
-    try {
-      return await runPatchStep(
-        path(state),
-        step,
-        controller.signal,
-        environment,
-      );
-    } finally {
-      release();
-    }
+    return withSignal((signal) =>
+      runPatchStep(path(state), step, signal, environment),
+    );
   }
   return Cli.create("run", {
     description: "Coordinate a resumable multi-pass patch across CLI calls.",

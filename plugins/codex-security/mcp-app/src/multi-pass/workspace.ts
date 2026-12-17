@@ -577,18 +577,27 @@ export async function withCheckout<T>(
   slot?: number,
   selectedSlot?: number,
 ) {
-  if (source.dispatch && slot !== undefined) {
-    const prepared = await source.dispatch.prepare(slot, patch, {
-      solver: role === "solver",
-      selectedSlot,
-    });
+  async function execute(workspace: Workspace) {
+    if (workspace.patch !== patch)
+      throw new CodexSecurityError(
+        "Candidate patch does not match its checkout.",
+      );
     const result = await run(
-      prepared.repo,
-      prepared.capturePatch,
-      prepared.tree,
+      workspace.repo,
+      workspace.capturePatch,
+      workspace.tree,
     );
-    if (role === "reviewer") await prepared.verify("after");
+    if (role === "reviewer") await workspace.verify("after");
     return result;
+  }
+
+  if (source.dispatch && slot !== undefined) {
+    return execute(
+      await source.dispatch.prepare(slot, patch, {
+        solver: role === "solver",
+        selectedSlot,
+      }),
+    );
   }
   const cache = source.cache;
   const slots =
@@ -603,18 +612,7 @@ export async function withCheckout<T>(
           checkout(source, dir, patch),
         ),
       );
-    const prepared = await slots.get(slot)!;
-    if (prepared.patch !== patch)
-      throw new CodexSecurityError(
-        "Candidate patch does not match its checkout.",
-      );
-    const result = await run(
-      prepared.repo,
-      prepared.capturePatch,
-      prepared.tree,
-    );
-    await prepared.verify("after");
-    return result;
+    return execute(await slots.get(slot)!);
   }
   return temporary(source, async (dir) => {
     const keep = slots !== undefined && slot !== undefined;
@@ -627,11 +625,7 @@ export async function withCheckout<T>(
       previous,
       keep,
     });
-    const result = await run(
-      workspace.repo,
-      workspace.capturePatch,
-      workspace.tree,
-    );
+    const result = await execute(workspace);
     if (keep) {
       const exported = workspace.exported;
       if (!exported)
@@ -642,7 +636,7 @@ export async function withCheckout<T>(
       });
       if (from !== undefined && from !== slot) slots.delete(from);
       slots.set(slot, Promise.resolve(ready));
-    } else if (role === "reviewer") await workspace.verify("after");
+    }
     return result;
   });
 }

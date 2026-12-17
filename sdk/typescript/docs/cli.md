@@ -3684,12 +3684,10 @@ check after application still reports `applied: true`.
 
 #### Coordinate a resumable repair
 
-Run `cs patch run skill` to print the [coordinator instructions](hosted-patch/SKILL.md)
-and a complete example input. Use `init`, `next`, `submit` and `finalize` to
-[dispatch the roles yourself](hosted-remediation.md#resumable-repairs) across
-separate CLI calls. The CLI exports the winning patch and leaves the source
-checkout untouched. To pass the literal word `run` as the first issue, use
-`cs patch -- run`.
+If you supply the agents, run `cs patch run skill` for the
+[workflow and example input](hosted-patch/SKILL.md). The CLI
+[exports a reviewed diff](hosted-remediation.md#resumable-repairs) without
+applying it. To pass `run` as the first literal issue, use `cs patch -- run`.
 
 #### Standard patch
 
