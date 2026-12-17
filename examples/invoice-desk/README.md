@@ -76,8 +76,11 @@ Manual and scheduled scans both wait for any required environment approval.
 
 The account needs access to the workflow's model and US endpoint from the
 runner's network. The workflow sets `openai_base_url` explicitly on protected
-`main`. Its version and inference settings apply even when evaluating a PR that
-changes the SDK. Use the package and runtime checks to test the proposed SDK.
+`main`. It pins the CLI to the version in `sdk/typescript/package.json` at
+that same commit. After a release PR merges, wait for npm publication before
+running a scan. The trusted version and inference settings apply even when
+evaluating a PR that changes the SDK. Use the package and runtime checks to
+test the proposed SDK.
 
 ### Triggers and source selection
 

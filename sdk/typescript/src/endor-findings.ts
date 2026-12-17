@@ -8,7 +8,7 @@ import { asRecord } from "./record.js";
 import {
   array,
   normalizeRecords,
-  readScannerJson,
+  scannerJsonReader,
   record,
   relativePath,
   reportableScannerSeverity,
@@ -356,9 +356,4 @@ export function normalizeEndorSarif(
   );
 }
 
-export async function readEndorFindings(
-  path: string,
-  target: ExternalImportTarget = "cloud",
-): Promise<ExternalFindings> {
-  return normalizeEndorFindings(await readScannerJson(path), target);
-}
+export const readEndorFindings = scannerJsonReader(normalizeEndorFindings);

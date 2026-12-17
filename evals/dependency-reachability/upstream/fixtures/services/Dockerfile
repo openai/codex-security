@@ -1,8 +1,6 @@
 FROM node:22-bookworm-slim
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3 python3-boto3 \
-    && rm -rf /var/lib/apt/lists/*
+RUN npm install --prefix /opt --ignore-scripts @aws-sdk/client-s3@3 @aws-sdk/client-sqs@3
 
 WORKDIR /opt/mail
 COPY package.json package-lock.json ./

@@ -18,13 +18,13 @@ import {
 import { ContractValidationError } from "../src/errors.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { observeFile, renameOpenPath } from "./support/observe-file.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "codex-security-directory-identity-",
 );
-afterEach(cleanup);
 
 const emptyRead = "closes an empty scan file before yielding the event loop";
 test(emptyRead, async () => {

@@ -5,15 +5,15 @@ import { afterEach, expect, test, mock } from "bun:test";
 import { publishScanToCustomInternal as publishScanToCustom } from "../src/custom-publish.js";
 import type { FindingsDocument } from "../src/models.js";
 import { copyCompletedScanFixture } from "./plugin-root.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { rejecting } from "./support/errors.js";
 import type { PublicationTelemetry } from "../src/publication-telemetry.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "custom-publish-",
   false,
 );
-afterEach(cleanup);
 
 async function fixture() {
   const scan = await temporaryDirectory();

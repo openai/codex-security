@@ -1,9 +1,7 @@
 import { nonempty as text } from "./schemas.js";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { dependencyScopeChanged } from "./source-identity.js";
-import { bundledPluginRoot } from "../runtime.js";
+import { contractHelper } from "../bundled-plugin.js";
 import {
   dependencyRecordHash,
   type DependencyAttemptStore,
@@ -73,13 +71,8 @@ interface Helpers {
   ): Promise<Bridge>;
 }
 
-async function helpers(): Promise<Helpers> {
-  return (
-    await import(
-      pathToFileURL(join(await bundledPluginRoot(), "mcp/helpers.mjs")).href
-    )
-  ).default;
-}
+const helpers: () => Promise<Helpers> = contractHelper;
+
 export async function openInvestigationGraph(
   { repository, revision }: { repository: string; revision: string },
   catalog: boolean,
