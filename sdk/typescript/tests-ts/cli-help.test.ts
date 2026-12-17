@@ -78,6 +78,34 @@ describe("CLI help", () => {
     },
   );
 
+  test("documents the dashboard and local Basalt adapter commands", async () => {
+    const dashboard = await help(["dashboard", "--help"]);
+    expect(dashboard).toContain("Usage: codex-security dashboard [options]");
+    expect(option(dashboard, "--port")).toContain("4317");
+    expect(option(dashboard, "--bind")).toContain("127.0.0.1");
+    expect(option(dashboard, "--state-dir")).toContain(
+      "CODEX_SECURITY_STATE_DIR",
+    );
+    expect(option(dashboard, "--open")).toContain("default browser");
+
+    const basalt = await help(["basalt", "--help"]);
+    expect(basalt).toContain("Usage: codex-security basalt <command>");
+    expect(basalt).toContain("serve");
+    expect(basalt).toContain("probe");
+
+    const serve = await help(["basalt", "serve", "--help"]);
+    expect(serve).toContain("Usage: codex-security basalt serve [options]");
+    expect(option(serve, "--port")).toContain("8090");
+    expect(option(serve, "--upstream")).toContain("BASALT_BASE_URL");
+    expect(option(serve, "--model")).toContain("ds41-local");
+    expect(option(serve, "--api-key")).toContain("BASALT_API_KEY");
+
+    const probe = await help(["basalt", "probe", "--help"]);
+    expect(probe).toContain("Usage: codex-security basalt probe [options]");
+    expect(option(probe, "--base-url")).toContain("BASALT_BASE_URL");
+    expect(option(probe, "--timeout-seconds")).toContain("10");
+  });
+
   test("groups the common workflow ahead of setup and integrations", async () => {
     const text = await help(["--help"]);
     for (const item of [

@@ -45,6 +45,7 @@
   "files": [
     "bin",
     "dist",
+    "dashboard",
     "schemas",
     "_bundled_plugin",
     "LICENSE",

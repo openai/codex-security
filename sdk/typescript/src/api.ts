@@ -6996,6 +6996,9 @@ export function scanAuthentication(
     return { method: "stored_credentials", verified: false };
   }
   const key = environmentApiKeyEntry(environment, modelProvider, selectedKey);
+  if (key === null && modelProvider === "basalt") {
+    return { method: "api_key", source: "BASALT_API_KEY", verified: false };
+  }
   if (key === null && selectedKey !== undefined) {
     if (preflight && auth === "auto") {
       return {
@@ -7129,6 +7132,7 @@ export function selectedScanEnvironment(
       if (
         key === "OPENROUTER_API_KEY" ||
         key === "FIREWORKS_API_KEY" ||
+        key === "BASALT_API_KEY" ||
         key === "CHEAPER_INFERENCE_API_KEY"
       ) {
         return (
@@ -7295,6 +7299,9 @@ function environmentApiKeyEntry(
   for (const requested of keys) {
     const entry = configuredEnvironmentEntry(environment, requested);
     if (entry) return { source: entry.source, value: entry.value.trim() };
+  }
+  if (modelProvider === "basalt") {
+    return { source: "BASALT_API_KEY", value: "basalt-local" };
   }
   return null;
 }

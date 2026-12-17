@@ -1,6 +1,7 @@
 const distModules = [
   "api",
 
+  "basalt",
   "batch-cost",
   "scan-executor",
   "host-protocol",
@@ -225,6 +226,7 @@ const distModules = [
   "suggest-owners",
   "scan-sessions",
   "server/api",
+  "server/dashboard",
   "deduplication/codex-review",
   "deduplication/checkpointed-review",
   "deduplication/refusal",

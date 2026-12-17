@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark light" />
+    <title>Codex Security · Basalt Console</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23121215'/%3E%3Cpath d='M4 24 15 5h6L10 24zm9 0 9-16 3 5-6 11zm9 0 5-8 4 8z' fill='%23ff5a1f'/%3E%3C/svg%3E"
+    />
+    <link rel="stylesheet" href="/styles.css" />
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <aside id="sidebar" class="sidebar" aria-label="Console">
+      <div class="brand">
+        <svg
+          width="34"
+          height="32"
+          viewBox="0 0 34 32"
+          fill="currentColor"
+          aria-hidden="true"
+        >
+          <path
+            d="M0 28 14 4h7L7 28zm10 0L22.5 6.5 26 12.5 17 28zm10 0 7.5-13L34 28z"
+          />
+        </svg>
+        <div><strong>Basalt</strong><span>Codex Security</span></div>
+        <button
+          id="close-menu"
+          class="mobile-only icon-button"
+          aria-label="Close navigation"
+          data-icon="close"
+        ></button>
+      </div>
+      <nav aria-label="Views">
+        <p class="eyebrow">Workspace</p>
+        <button class="nav-item" data-view="overview" aria-current="page">
+          <span data-icon="overview"></span>Overview
+        </button>
+        <button class="nav-item" data-view="scans">
+          <span data-icon="scan"></span>Scans<small id="nav-scan-count"></small>
+        </button>
+        <button class="nav-item" data-view="findings">
+          <span data-icon="finding"></span>Findings<small
+            id="nav-finding-count"
+          ></small>
+        </button>
+        <button class="nav-item" data-view="repositories">
+          <span data-icon="repo"></span>Repositories
+        </button>
+        <button class="nav-item" data-view="usage">
+          <span data-icon="usage"></span>Usage
+        </button>
+      </nav>
+      <footer>
+        <div id="terrain" aria-hidden="true"></div>
+        <div class="engine">
+          <div class="eyebrow">Local inference</div>
+          <strong
+            ><span data-icon="cpu"></span
+            ><span id="engine-model">—</span></strong
+          >
+          <dl>
+            <div>
+              <dt>Provider</dt>
+              <dd id="engine-provider">—</dd>
+            </div>
+            <div>
+              <dt>Context</dt>
+              <dd id="engine-context">—</dd>
+            </div>
+            <div>
+              <dt>API</dt>
+              <dd>Responses</dd>
+            </div>
+          </dl>
+        </div>
+        <div
+          class="privacy"
+          title="Read-only workspace. Scan data stays on this machine."
+        >
+          <span data-icon="lock"></span>Local only<span id="version"></span>
+        </div>
+      </footer>
+    </aside>
+    <div id="menu-shade" hidden></div>
+    <div class="main">
+      <header class="topbar">
+        <button
+          id="mobile-menu"
+          class="icon-button mobile-only"
+          aria-label="Open navigation"
+          aria-expanded="false"
+          aria-controls="sidebar"
+          data-icon="menu"
+        ></button>
+        <div class="crumb">
+          <span data-icon="folder"></span
+          ><span id="workspace-name">Local state</span
+          ><span class="sep">/</span>
+          <strong id="crumb-view">Overview</strong>
+        </div>
+        <label class="search-box" for="global-search">
+          <span data-icon="search"></span>
+          <input
+            id="global-search"
+            type="search"
+            aria-label="Search workspace"
+            aria-keyshortcuts="/"
+            placeholder="Search workspace"
+            autocomplete="off"
+          />
+          <kbd>/</kbd>
+        </label>
+        <button
+          id="live-toggle"
+          aria-pressed="true"
+          title="Toggle automatic refresh every 5 seconds"
+        >
+          <i></i><span>Live</span>
+        </button>
+        <button
+          id="refresh-button"
+          class="icon-button"
+          aria-label="Refresh dashboard"
+          title="Refresh"
+          data-icon="refresh"
+        ></button>
+        <button
+          id="theme-toggle"
+          class="icon-button"
+          aria-label="Switch color theme"
+          title="Switch theme"
+        >
+          <span data-icon="sun"></span><span data-icon="moon"></span>
+        </button>
+      </header>
+      <main id="view" tabindex="-1"></main>
+    </div>
+    <dialog id="drawer" aria-labelledby="drawer-title">
+      <div class="drawer-controls">
+        <button
+          class="icon-button drawer-close"
+          type="button"
+          data-close-drawer
+          aria-label="Close details"
+          data-icon="close"
+        ></button>
+      </div>
+      <div id="drawer-content"></div>
+    </dialog>
+    <div id="toast" role="status" hidden></div>
+  </body>
+</html>

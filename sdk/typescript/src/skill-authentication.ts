@@ -68,7 +68,9 @@ export function resolveSkillAuthentication(
     }
     authentication = key
       ? { method: "api_key", source: providerEnvKey, verified: false }
-      : { method: "stored_credentials", verified: false };
+      : provider === "basalt"
+        ? { method: "api_key", source: providerEnvKey, verified: false }
+        : { method: "stored_credentials", verified: false };
   } else {
     authentication = scanAuthentication(processEnvironment, options.auth, {
       modelProvider: provider,
@@ -120,6 +122,10 @@ export function resolveSkillAuthentication(
       selectedConfig["requires_openai_auth"] = true;
     }
     configOverrides = modelProviderConfigOverride(overrides);
+  }
+  if (provider === "basalt" && providerEnvKey !== undefined) {
+    const existing = environmentEntry(selected, providerEnvKey)?.trim();
+    if (!existing) selected[providerEnvKey] = "basalt-local";
   }
   return {
     overrides,

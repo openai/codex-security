@@ -479,7 +479,13 @@ describe("CLI", () => {
             minLength: 1,
           },
           provider: {
-            enum: ["openai", "openrouter", "fireworks", "amazon-bedrock"],
+            enum: [
+              "openai",
+              "openrouter",
+              "fireworks",
+              "basalt",
+              "amazon-bedrock",
+            ],
           },
           failOnSeverity: { enum: ["critical", "high", "medium", "low"] },
           patch: { type: "boolean" },
@@ -531,6 +537,9 @@ describe("CLI", () => {
       "scans rerun [scanId]",
       "scans match [beforeId] [afterId]",
       "scans compare [beforeId] [afterId]",
+      "basalt serve",
+      "basalt probe",
+      "dashboard",
       "info",
     ]) {
       expect(manifest.text()).toContain(`codex-security ${usage}`);

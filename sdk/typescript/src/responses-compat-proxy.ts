@@ -225,7 +225,7 @@ export async function startResponsesCompatProxy(
   };
 }
 
-function loopbackEnvironment(
+export function loopbackEnvironment(
   environment: NodeJS.ProcessEnv,
 ): Record<string, string> {
   const upper = environmentEntry(environment, "NO_PROXY");

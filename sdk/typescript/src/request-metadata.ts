@@ -68,6 +68,7 @@ function providerFamily(provider: unknown): string {
     case "gcp":
     case "openrouter":
     case "fireworks":
+    case "basalt":
     case "ollama":
     case "lmstudio":
       return provider;

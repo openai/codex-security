@@ -50,6 +50,41 @@ To scan only committed changes from `origin/main` to `HEAD`, run
 even when it finds vulnerabilities. Add `--fail-on-severity high` to exit with
 code `1` for high or critical findings.
 
+### Local Basalt and DeepSeek
+
+Scan with a local Basalt server serving `ds41-local` over the Responses API:
+
+```sh
+cs scan . --provider basalt --effort low
+```
+
+The preset defaults to `http://127.0.0.1:8080/v1`, model `ds41-local`, a
+303,104-token context window, `summary="none"`, and optimized reasoning replay
+and tool filtering. Override the endpoint with `BASALT_BASE_URL` and set
+`BASALT_API_KEY` when the server requires authentication. Run
+`cs basalt probe --json` to check health and model metadata.
+
+For Chat Completions clients, start the standalone adapter:
+
+```sh
+cs basalt serve --port 8090 --upstream http://127.0.0.1:8080/v1 --model ds41-local
+```
+
+Then point any OpenAI-compatible client at `http://127.0.0.1:8090/v1`.
+
+### Dashboard
+
+Open the local read-only console for scans, findings, repositories, and token
+usage:
+
+```sh
+cs dashboard --open
+```
+
+The dashboard binds `127.0.0.1:4317` by default and reads the same state
+directory as the CLI. Use `--port`, `--bind`, and `--state-dir` to change the
+endpoint or inspected state.
+
 ## Run a scan from TypeScript
 
 Run this ES module from the repository you want to scan.

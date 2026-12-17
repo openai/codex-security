@@ -38,10 +38,86 @@ export const FIREWORKS_CODEX_PROVIDER = {
   wire_api: "responses",
 } as const satisfies JsonObject;
 
+export const BASALT_DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1";
+export const BASALT_DEFAULT_MODEL = "ds41-local";
+export const BASALT_CONTEXT_WINDOW = 303104;
+export const BASALT_AUTO_COMPACT_TOKEN_LIMIT = 245760;
+export const BASALT_DEFAULT_EFFORT = "low";
+export const BASALT_MAX_OUTPUT_TOKENS = 32768;
+
+export const BASALT_CODEX_PROVIDER = {
+  name: "Basalt Local",
+  base_url: BASALT_DEFAULT_BASE_URL,
+  env_key: "BASALT_API_KEY",
+  wire_api: "responses",
+  requires_openai_auth: false,
+} as const satisfies JsonObject;
+
 export const EXTERNAL_CODEX_PROVIDERS = {
   openrouter: OPENROUTER_CODEX_PROVIDER,
   fireworks: FIREWORKS_CODEX_PROVIDER,
+  basalt: BASALT_CODEX_PROVIDER,
 } as const;
+
+/** @internal Normalize a local Basalt endpoint to its Responses API root. */
+export function basaltBaseUrl(value: string): string {
+  const trimmed = value.trim().replace(/\/+$/u, "");
+  if (!trimmed) return BASALT_DEFAULT_BASE_URL;
+  return /\/v1$/u.test(trimmed) ? trimmed : `${trimmed}/v1`;
+}
+
+/** @internal Resolve the local Basalt provider definition, honoring BASALT_BASE_URL. */
+export function basaltProviderDefinition(
+  environment: Readonly<Record<string, string | undefined>> = process.env,
+): JsonObject {
+  const override = environment["BASALT_BASE_URL"];
+  return {
+    ...BASALT_CODEX_PROVIDER,
+    ...(override?.trim() ? { base_url: basaltBaseUrl(override) } : {}),
+  };
+}
+
+/** @internal Apply DeepSeek-oriented defaults without replacing explicit settings. */
+export function basaltModelDefaults(
+  input: JsonObject,
+  environment: Readonly<Record<string, string | undefined>> = process.env,
+): JsonObject {
+  const config = structuredClone(input);
+  if (scanModelProvider(config) !== "basalt") return config;
+  const setDefault = (key: string, value: JsonValue) => {
+    if (config[key] === undefined) config[key] = value;
+  };
+  setDefault("model", BASALT_DEFAULT_MODEL);
+  setDefault("model_reasoning_effort", BASALT_DEFAULT_EFFORT);
+  setDefault("model_reasoning_summary", "none");
+  setDefault("show_raw_agent_reasoning", false);
+  setDefault("model_context_window", BASALT_CONTEXT_WINDOW);
+  setDefault("model_auto_compact_token_limit", BASALT_AUTO_COMPACT_TOKEN_LIMIT);
+  setDefault("model_verbosity", "low");
+  const features = isObject(config["features"])
+    ? { ...config["features"] }
+    : {};
+  if (features["plugins"] === undefined) features["plugins"] = true;
+  if (features["goals"] === undefined) features["goals"] = false;
+  config["features"] = features;
+  const providers = isObject(config["model_providers"])
+    ? { ...config["model_providers"] }
+    : {};
+  const existing = isObject(providers["basalt"])
+    ? { ...providers["basalt"] }
+    : {};
+  const definition = basaltProviderDefinition(environment);
+  if (
+    environment["BASALT_BASE_URL"]?.trim() &&
+    (existing["base_url"] === undefined ||
+      existing["base_url"] === BASALT_DEFAULT_BASE_URL)
+  ) {
+    existing["base_url"] = definition["base_url"] ?? BASALT_DEFAULT_BASE_URL;
+  }
+  providers["basalt"] = { ...definition, ...existing };
+  config["model_providers"] = providers;
+  return config;
+}
 
 export type ExternalModelProvider = keyof typeof EXTERNAL_CODEX_PROVIDERS;
 
@@ -668,8 +744,38 @@ export async function loadCodexConfig(
     // Bedrock models can reject reasoning.summary before the scan starts.
     defaults["model_reasoning_summary"] = "none";
   }
+  if (scanModelProvider(effectiveOverrides) === "basalt") {
+    // Local DeepSeek models reject duplicate reasoning summaries and inherit
+    // Codex's large OpenAI context window unless the scan sets both explicitly.
+    defaults["model"] = BASALT_DEFAULT_MODEL;
+    defaults["model_reasoning_effort"] = BASALT_DEFAULT_EFFORT;
+    defaults["model_reasoning_summary"] = "none";
+    defaults["show_raw_agent_reasoning"] = false;
+    defaults["model_context_window"] = BASALT_CONTEXT_WINDOW;
+    defaults["model_auto_compact_token_limit"] =
+      BASALT_AUTO_COMPACT_TOKEN_LIMIT;
+    defaults["model_verbosity"] = "low";
+    defaults["features"] = {
+      ...(isObject(defaults["features"]) ? defaults["features"] : {}),
+      goals: false,
+    };
+  }
+  const merged = basaltModelDefaults(
+    deepMerge(defaults, effectiveOverrides),
+    process.env,
+  );
+  if (scanModelProvider(merged) === "basalt") {
+    const explicitFeatures = effectiveOverrides["features"];
+    if (
+      !isObject(explicitFeatures) ||
+      explicitFeatures["goals"] === undefined
+    ) {
+      const features = isObject(merged["features"]) ? merged["features"] : {};
+      merged["features"] = { ...features, goals: false };
+    }
+  }
   return {
-    config: deepMerge(defaults, effectiveOverrides),
+    config: merged,
     overrides: effectiveOverrides,
   };
 }

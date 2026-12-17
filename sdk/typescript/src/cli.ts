@@ -27,6 +27,8 @@ import {
   withCodexPreflightLock,
 } from "./provider-profile.js";
 import { startXaiAdapter } from "./responses-compat-proxy.js";
+import { startBasaltAdapter, startBasaltProxy } from "./basalt.js";
+import { startDashboardServer } from "./server/dashboard.js";
 import { isNonEmptyString, notify, parseJson } from "./value.js";
 import { contractHelper } from "./bundled-plugin.js";
 import { compareTimestamps } from "./timestamps.js";
@@ -286,6 +288,11 @@ import {
   scanApprovalPolicy,
   scanPricingContext,
   scanModel,
+  BASALT_CONTEXT_WINDOW,
+  BASALT_DEFAULT_BASE_URL,
+  BASALT_DEFAULT_MODEL,
+  basaltBaseUrl,
+  basaltProviderDefinition,
   scanModelConfiguration,
   scanModelProvider,
   scanProviderAuth,
@@ -627,7 +634,7 @@ const POST_SCAN_PROMPT_OPTION = optionalValue(
 );
 const EXPORT_DEFAULT_OUTPUTS = ARTIFACT_EXPORT_FILENAMES;
 const PROVIDER_OPTION = z
-  .enum(["openai", "openrouter", "fireworks", "amazon-bedrock"])
+  .enum(["openai", "openrouter", "fireworks", "basalt", "amazon-bedrock"])
   .optional()
   .describe("Override the configured provider (default: openai).");
 const SCAN_MODEL_OPTIONS = {
@@ -2310,7 +2317,9 @@ async function runCodexSkillProcess(
         !validationProvider
       )
         await releaseCredentialHome?.();
-      adapter = await startXaiAdapter(resolved.config, selected, provider);
+      adapter =
+        (await startXaiAdapter(resolved.config, selected, provider)) ??
+        (await startBasaltAdapter(resolved.config, selected, provider));
       if (adapter) {
         const routed = mergeCodexOverrides(resolved.overrides, adapter.config);
         const overrides = await preflightConfigOverrides({
@@ -8686,6 +8695,245 @@ export async function main(
       },
     });
 
+  cli.command("dashboard", {
+    description: "Open the local Codex Security web dashboard.",
+    hint: "Serves a read-only console over the local workbench state. Press Ctrl+C to stop.",
+    options: z.object({
+      port: z
+        .number()
+        .int()
+        .min(0)
+        .max(65535)
+        .default(4317)
+        .describe(
+          "TCP port to listen on (default: 4317; 0 picks a free port).",
+        ),
+      bind: optionValue("--bind")
+        .default("127.0.0.1")
+        .describe("Interface to bind (default: 127.0.0.1)."),
+      stateDir: optionalValue("--state-dir").describe(
+        "Codex Security state directory (default: CODEX_SECURITY_STATE_DIR or ~/.codex/state/plugins/codex-security).",
+      ),
+      open: optInFlag("Open the dashboard in the default browser."),
+    }),
+    output: z.record(z.string(), z.unknown()).optional(),
+    async run({ options }) {
+      const directory = dependencies.currentDirectory();
+      const stateDirectory =
+        options.stateDir === undefined
+          ? codexSecurityStateDirectory(dependencies.environment)
+          : resolveCliPath(directory, options.stateDir);
+      const server = await startDashboardServer({
+        host: options.bind,
+        port: options.port,
+        stateDirectory,
+        environment: dependencies.environment,
+      });
+      const port = Number(new URL(server.url).port);
+      output.write(
+        `Dashboard: ${server.url}\nState: ${stateDirectory}\nPress Ctrl+C to stop.\n`,
+      );
+      if (options.open) {
+        const command =
+          process.platform === "win32"
+            ? ["cmd", "/c", "start", "", server.url]
+            : process.platform === "darwin"
+              ? ["open", server.url]
+              : ["xdg-open", server.url];
+        const child = spawn(command[0]!, command.slice(1), {
+          detached: true,
+          stdio: "ignore",
+        });
+        child.on("error", () => undefined);
+        child.unref();
+      }
+      await new Promise<void>((resolve) => {
+        listenForSignals(dependencies, (_signal, drop) => {
+          drop();
+          void server.close().finally(resolve);
+        });
+      });
+      return {
+        url: server.url,
+        host: options.bind,
+        port,
+        stateDirectory,
+      };
+    },
+  });
+
+  const basaltCli = Cli.create("basalt", {
+    description: "Run and inspect the local Basalt inference adapter.",
+  })
+    .command("serve", {
+      description:
+        "Serve optimized Responses and Chat Completions endpoints for local Basalt.",
+      hint: "Point Codex or any OpenAI-compatible client at the printed /v1 URL. Requests are optimized for ds41-local.",
+      options: z.object({
+        port: z
+          .number()
+          .int()
+          .min(0)
+          .max(65535)
+          .default(8090)
+          .describe(
+            "TCP port to listen on (default: 8090; 0 picks a free port).",
+          ),
+        bind: optionValue("--bind")
+          .default("127.0.0.1")
+          .describe("Interface to bind (default: 127.0.0.1)."),
+        upstream: optionalValue("--upstream").describe(
+          `Basalt endpoint (default: BASALT_BASE_URL or ${BASALT_DEFAULT_BASE_URL}).`,
+        ),
+        model: optionalValue("--model").describe(
+          `Model ID sent to Basalt (default: BASALT_MODEL or ${BASALT_DEFAULT_MODEL}).`,
+        ),
+        apiKey: optionalValue("--api-key").describe(
+          "Bearer token for an authenticated Basalt upstream (default: BASALT_API_KEY).",
+        ),
+      }),
+      output: z.record(z.string(), z.unknown()).optional(),
+      async run({ options }) {
+        const upstream = basaltBaseUrl(
+          options.upstream ??
+            dependencies.environment["BASALT_BASE_URL"] ??
+            BASALT_DEFAULT_BASE_URL,
+        );
+        const model =
+          options.model ??
+          dependencies.environment["BASALT_MODEL"] ??
+          BASALT_DEFAULT_MODEL;
+        const apiKey =
+          options.apiKey ?? dependencies.environment["BASALT_API_KEY"];
+        const proxy = await startBasaltProxy({
+          upstreamBaseUrl: upstream,
+          model,
+          host: options.bind,
+          port: options.port,
+          apiKey,
+          onRequest: ({ path, method, bytes, model: requestModel, status }) => {
+            errorOutput.write(
+              `${method} ${path} ${bytes}B ${status} model=${requestModel}\n`,
+            );
+          },
+        });
+        output.write(
+          `Basalt proxy: ${proxy.url}\nUpstream: ${upstream}\nModel: ${model}\nPress Ctrl+C to stop.\n`,
+        );
+        await new Promise<void>((resolve) => {
+          listenForSignals(dependencies, (_signal, drop) => {
+            drop();
+            void proxy.close().finally(resolve);
+          });
+        });
+        return {
+          url: proxy.url,
+          upstream,
+          model,
+        };
+      },
+    })
+    .command("probe", {
+      description: "Check the local Basalt health and model metadata.",
+      options: z.object({
+        baseUrl: optionalValue("--base-url").describe(
+          `Basalt endpoint (default: BASALT_BASE_URL or ${BASALT_DEFAULT_BASE_URL}).`,
+        ),
+        model: optionalValue("--model").describe(
+          `Model ID to inspect (default: BASALT_MODEL or ${BASALT_DEFAULT_MODEL}).`,
+        ),
+        timeoutSeconds: z
+          .number()
+          .int()
+          .positive()
+          .default(10)
+          .describe("Request timeout in seconds (default: 10)."),
+        apiKey: optionalValue("--api-key").describe(
+          "Bearer token for an authenticated Basalt upstream (default: BASALT_API_KEY).",
+        ),
+      }),
+      output: z.record(z.string(), z.unknown()).optional(),
+      async run({ options, error: incurError }) {
+        const base = basaltBaseUrl(
+          options.baseUrl ??
+            dependencies.environment["BASALT_BASE_URL"] ??
+            BASALT_DEFAULT_BASE_URL,
+        );
+        const root = base.replace(/\/v1$/u, "");
+        const model =
+          options.model ??
+          dependencies.environment["BASALT_MODEL"] ??
+          BASALT_DEFAULT_MODEL;
+        const apiKey =
+          options.apiKey ?? dependencies.environment["BASALT_API_KEY"];
+        const headers: Record<string, string> = apiKey
+          ? { authorization: `Bearer ${apiKey}` }
+          : {};
+        const signal = AbortSignal.timeout(options.timeoutSeconds * 1000);
+        try {
+          const [healthResponse, modelsResponse] = await Promise.all([
+            fetch(`${root}/health`, { headers, signal }),
+            fetch(`${base}/models`, { headers, signal }),
+          ]);
+          const health = (await healthResponse.json()) as JsonObject;
+          const modelsBody = (await modelsResponse.json()) as JsonObject;
+          if (!healthResponse.ok)
+            throw new Error(
+              `Health check returned HTTP ${healthResponse.status}.`,
+            );
+          if (!modelsResponse.ok)
+            throw new Error(
+              `Model listing returned HTTP ${modelsResponse.status}.`,
+            );
+          const data: JsonObject[] = Array.isArray(modelsBody["data"])
+            ? modelsBody["data"]
+                .filter(isJsonObject)
+                .map((item) => item as JsonObject)
+            : [];
+          const entry: JsonObject =
+            data.find((item) => item["id"] === model) ?? data[0] ?? {};
+          const numeric = (...values: unknown[]): number | null => {
+            for (const value of values)
+              if (typeof value === "number" && Number.isFinite(value))
+                return value;
+            return null;
+          };
+          const reasoning = isJsonObject(entry["reasoning"])
+            ? (entry["reasoning"] as JsonObject)
+            : {};
+          const efforts = Array.isArray(reasoning["supported_efforts"])
+            ? reasoning["supported_efforts"]
+            : Array.isArray(entry["reasoning_efforts"])
+              ? entry["reasoning_efforts"]
+              : [];
+          return {
+            healthy: health["status"] === "ok" && health["loaded"] !== false,
+            upstream: base,
+            model: typeof entry["id"] === "string" ? entry["id"] : model,
+            loaded: health["loaded"] ?? null,
+            contextWindow:
+              numeric(
+                entry["context_length"],
+                entry["context_window"],
+                entry["max_context"],
+                health["max_context"],
+              ) ?? BASALT_CONTEXT_WINDOW,
+            reasoningEfforts: efforts,
+            defaultEffort: reasoning["default_effort"] ?? null,
+            images: health["images"] ?? null,
+            apiKeyRequired: health["api_key"] ?? null,
+          };
+        } catch (cause) {
+          return incurError({
+            code: "BASALT_PROBE_FAILED",
+            message: errorMessage(cause),
+            exitCode: 2,
+          });
+        }
+      },
+    });
+  cli.command(basaltCli);
+
   if (
     environmentEntry(
       dependencies.environment,
@@ -14957,7 +15205,10 @@ function parseCodexOverrideValues(
   if (isExternalModelProvider(provider)) {
     result["model_provider"] = provider;
     result["model_providers"] = {
-      [provider]: { ...EXTERNAL_CODEX_PROVIDERS[provider] },
+      [provider]:
+        provider === "basalt"
+          ? basaltProviderDefinition(process.env)
+          : { ...EXTERNAL_CODEX_PROVIDERS[provider] },
     };
   } else if (provider !== undefined) {
     result["model_provider"] = provider;
@@ -15036,6 +15287,20 @@ function parseCodexOverrideValues(
       });
     }
   }
+  if (result["model_provider"] === "basalt") {
+    if (result["model"] === undefined) result["model"] = BASALT_DEFAULT_MODEL;
+    const providers = isJsonObject(result["model_providers"])
+      ? { ...result["model_providers"] }
+      : {};
+    const existing = isJsonObject(providers["basalt"])
+      ? { ...providers["basalt"] }
+      : {};
+    providers["basalt"] = {
+      ...basaltProviderDefinition(process.env),
+      ...existing,
+    };
+    result["model_providers"] = providers;
+  }
   return result;
 }
 
@@ -15044,6 +15309,9 @@ function requireExternalProviderModel(
   provider: unknown,
   command?: "info",
 ): void {
+  if (provider === "basalt" && scanModel(config) === undefined) {
+    config["model"] = BASALT_DEFAULT_MODEL;
+  }
   if (isExternalModelProvider(provider) || isBedrockProvider(provider)) {
     const selectedModel = scanModel(config);
     if (typeof selectedModel !== "string" || !selectedModel.trim()) {

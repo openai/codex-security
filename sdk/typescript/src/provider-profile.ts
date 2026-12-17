@@ -6,6 +6,7 @@ import type { Codex, CodexOptions } from "@openai/codex-sdk";
 import { parse } from "smol-toml";
 import { configuredCodexHome, environmentEntry } from "./auth.js";
 import { startXaiAdapter } from "./responses-compat-proxy.js";
+import { startBasaltAdapter } from "./basalt.js";
 import { CodexSecurityError } from "./errors.js";
 import {
   resolveCodexProfile,
@@ -180,7 +181,9 @@ export async function createProviderProfile(
       headerEnvironment[alias] = value;
     }
   }
-  const adapter = await startXaiAdapter(settings, options.environment);
+  const adapter =
+    (await startXaiAdapter(settings, options.environment)) ??
+    (await startBasaltAdapter(settings, options.environment));
   try {
     const config = {
       model_providers: isRecord(definitions) ? definitions : {},

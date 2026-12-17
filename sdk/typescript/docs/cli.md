@@ -471,6 +471,56 @@ unverified with this gateway.
 The SDK has no built-in price for `grok-4.7`, so it rejects `--max-cost` for this
 model before starting a scan.
 
+### Basalt local Responses API
+
+`--provider basalt` targets a local Basalt server serving DeepSeek
+`ds41-local` through the Responses API. The provider preset defaults to
+`http://127.0.0.1:8080/v1`, model `ds41-local`, `low` reasoning effort,
+`summary="none"`, a 303,104-token context window, a 245,760-token auto-compact
+limit, 32,768 maximum output tokens, and `low` verbosity. Goals are disabled,
+plugins stay enabled, and multi-agent support stays available for Deep Scan.
+Override the endpoint with `BASALT_BASE_URL` and supply `BASALT_API_KEY` when
+the local server requires authentication; otherwise the CLI uses the local
+placeholder token `basalt-local`.
+
+```bash
+codex-security scan . --provider basalt --effort low
+codex-security basalt probe --json
+```
+
+The CLI starts a loopback adapter for Basalt requests. It keeps the Responses
+fields Basalt supports, forces `store=false`, defaults `max_output_tokens` to
+32,768, maps `xhigh`/`max` to `max` and `low`/`medium` to `low`, and requests
+`reasoning.summary="none"`. Replayed reasoning items keep only their
+`reasoning_text` content, removing duplicate summary and encrypted payloads.
+Codex multi-agent `agent_message` items are converted into plain user messages
+so local Basalt accepts them. The adapter also filters tool definitions that
+local Basalt does not execute,
+including goal tools, MCP resource discovery, `list_agent_models`,
+`view_image`, `message_user`, and hosted web search. This cuts the first
+request from roughly 800 KB of ambient tool metadata to the scan's actual tool
+catalog.
+
+#### Chat Completions compatibility
+
+The same adapter accepts OpenAI-compatible Chat Completions requests at
+`/v1/chat/completions`. It rewrites the model to the configured Basalt model,
+defaults `max_tokens` to 32,768, and enables `stream_options.include_usage` so
+clients receive token usage in streaming responses.
+
+Run the adapter as a standalone gateway for other clients:
+
+```bash
+codex-security basalt serve --port 8090 --upstream http://127.0.0.1:8080/v1 \
+  --model ds41-local
+```
+
+Point Codex or any OpenAI-compatible client at
+`http://127.0.0.1:8090/v1`. Use `--bind` to change the listen interface,
+`--api-key` to inject a bearer token for an authenticated upstream, and
+`--model` to target another local model ID. The gateway logs one line per
+request with method, path, body size, status, and model.
+
 ### Hugging Face compatibility
 
 In compatibility testing, Codex 0.166.0 sent its scan-completion tool inside a
@@ -1791,6 +1841,41 @@ SDK callers can use `onBudgetApproaching({ maxCostUsd, cost, signal })`, returni
 a larger total or `undefined`. It runs once per limit without blocking the scan.
 Late responses after cancellation/completion are ignored; invalid increases or
 save failures keep the existing limit. `onCost(cost, maxCostUsd)` reports changes.
+
+## Web dashboard
+
+`codex-security dashboard` serves a read-only local console over the Codex
+Security workbench state. It reads scans, deduplicated findings, repositories,
+and measured token usage directly from the same state directory as the CLI.
+
+```bash
+codex-security dashboard --port 4317 --state-dir ~/.codex/state/plugins/codex-security
+codex-security dashboard --open
+```
+
+The server binds `127.0.0.1` by default. Use `--bind` for another interface,
+`--port 0` for a free port, and `--state-dir` to inspect an alternate state
+directory. The console includes:
+
+- **Overview**: scan and finding activity, severity mix, open findings by
+  repository, recent scans, and token totals.
+- **Scans**: status and phase filters, model and effort metadata, measured
+  input/cached/output/reasoning tokens, duration, and a detail drawer with
+  progress, warnings, artifacts, and export links.
+- **Findings**: severity, status, and repository filters plus a detail drawer
+  with confidence, taxonomy, source locations, code evidence, remediation,
+  tests, preventive controls, validation, and attack-path data.
+- **Repositories**: checkout availability, latest scan state, scan count, and
+  open finding count.
+- **Usage & efficiency**: cache hit rate, token breakdown, estimated cost, and
+  per-scan usage.
+
+The UI is bundled locally with no CDN dependencies, supports dark and light
+themes, live refresh every five seconds, keyboard navigation (`/` focuses
+search, `Escape` closes the detail drawer), and responsive layouts. Export links
+download JSON, CSV, SARIF, and the threat-model Markdown when available. The
+HTTP API exposes `/api/overview`, `/api/scans/:id`, `/api/findings/:id`,
+`/api/export/:id?format=json|csv|sarif|md`, `/api/config`, and `/api/refresh`.
 
 ## Review one system across repositories
 
