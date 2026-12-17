@@ -25,7 +25,7 @@ async function lineCountIfShort(file: ScanFile, last: number) {
     const text = decoder.decode(bytes, { stream: true });
     if (text.includes("\0")) return;
     for (let i = 0; i < text.length; i++) {
-      const c = text[i]!;
+      const c = text[i];
       if (cr && c === "\n") {
         cr = false;
         continue;
