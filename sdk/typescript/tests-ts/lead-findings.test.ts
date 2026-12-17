@@ -270,7 +270,7 @@ test("a concurrent checkpoint wins over an in-flight comparison", async () => {
 test("exact and reworded alerts retain their evidence and application ratings on one issue", async () => {
   await using tmp = await scopedTemporaryDirectory("codex-security-citations-");
   const review = await standardDraft(tmp.path);
-  const { scanDir, finding, standard, repeated } = review;
+  const { scanDir, finding, standard } = review;
   const first = { report: "report.sarif", run: 0, result: 3, ruleId: null };
   const second = { ...first, result: 7, ruleId: "EXAMPLE|[link]" };
   const lead = {
@@ -289,6 +289,34 @@ test("exact and reworded alerts retain their evidence and application ratings on
     provenance: { source: "local_plugin", lead },
   };
   const paraphrase = "An overwritten startup script gives code execution.";
+  const startup = {
+    id: "startup",
+    path: "startup.py",
+    startLine: 2,
+    label: "Service startup",
+    code: 'run_path("uploads/install.py")',
+    explanation: "The service runs the overwritten script.",
+  };
+  await writeFile(
+    join(tmp.path, "repo", startup.path),
+    "from runpy import run_path\n" + startup.code,
+  );
+  const repeated = {
+    ...review.repeated,
+    codeEvidence: [startup],
+    attackPath: {
+      impact: {
+        level: "critical",
+        why: "The service account can deploy to every tenant.",
+        rationale: "The replacement inherits the deployment credentials.",
+      },
+    },
+    validation: {
+      method: "Restarted the service with an archive fixture.",
+      evidenceRefs: [startup.id],
+      assertions: ["The replacement script ran with deployment credentials."],
+    },
+  };
   repeated.provenance = {
     ...exact.provenance,
     lead: { ...lead, chainDescription: paraphrase },
@@ -331,8 +359,18 @@ test("exact and reworded alerts retain their evidence and application ratings on
   expect(report).toContain("EXAMPLE\\|\\[link\\]");
   expect(report).toContain(lead.chainDescription);
   expect(report).not.toContain(paraphrase);
-  expect(report).toContain(evidence.remediation);
-  expect(report).toContain(evidence.attackPath.impact);
+  const chains = report
+    .split("### Attack chains")[1]
+    ?.split("### Lead evidence")[0];
+  expect(chains).toContain(evidence.remediation);
+  expect(chains).toContain(evidence.attackPath.impact);
+  expect(chains).toContain(evidence.validation.summary);
+  expect(chains).toContain(repeated.attackPath.impact.why);
+  expect(chains).toContain(repeated.attackPath.impact.rationale);
+  expect(chains).toContain(repeated.validation.method);
+  expect(chains).toContain(repeated.validation.assertions[0]);
+  expect(chains).toContain("startup.py:2");
+  expect(chains).not.toContain(startup.code);
 });
 
 test("swapping ratings and dropping a sibling preserve the CI decision and issue identity", async () => {

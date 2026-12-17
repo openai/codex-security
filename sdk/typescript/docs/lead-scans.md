@@ -66,7 +66,7 @@ list and still shows the rules in order.
 
 If a chain adds evidence to an existing finding, its impact, validation
 and fix appear under **Attack chains**. Follow the numbered links to the
-findings it supports.
+findings it supports. The full source excerpts are in `findings.json`.
 
 Standard can finish even if the lead review was skipped or interrupted.
 To require a completed lead review in CI, run this check in the saved scan
