@@ -22,6 +22,38 @@ describe("scan history renderer", () => {
     );
   });
 
+  test("incomplete historical evidence still shows the finding", () => {
+    const entry = {
+      title: "Earlier finding",
+      severity: "low",
+      matches: [{ title: "Earlier" }],
+      knownSince: "unknown",
+      locations: [],
+    };
+    const text = show({ findings: [entry] });
+    expect(text).toContain(entry.title);
+    expect(text).not.toContain("undefined");
+    expect(text).not.toContain("Known since");
+    const expanded = renderScanHistory({ ...scan, findings: [entry] }, "show", {
+      ...plain,
+      showLinkedFindings: true,
+    });
+    expect(expanded).toContain("↳ Earlier");
+    expect(expanded).not.toContain("undefined");
+  });
+
+  test("unrecognized comparison outcomes do not hide findings", () => {
+    const entry = {
+      title: "Needs review",
+      severity: "low",
+      status: "future",
+      path: "a.ts",
+    };
+    expect(
+      renderScanHistory({ findings: [entry] }, "compare", plain),
+    ).toContain(entry.title);
+  });
+
   test("distinguishes recorded coverage from the saved recipe", () => {
     const recipe = {
       target: { kind: "paths", paths: ["src"] },

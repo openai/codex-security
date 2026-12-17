@@ -6265,6 +6265,37 @@ export class CodexSecurity {
   }
 }
 
+/** Global findings use the top-level reply; per-scan results use findingsPage. */
+export async function* findingPages(
+  workbench: (args: readonly string[]) => Promise<JsonObject>,
+  args: readonly string[],
+): AsyncGenerator<JsonObject[] | undefined> {
+  let offset = 0;
+  while (true) {
+    const response = await workbench(
+      offset ? [...args, "--offset", String(offset)] : args,
+    );
+    const value = response["findingsPage"] ?? response;
+    const page: JsonObject = isRecord(value) ? value : {};
+    const { findings, nextOffset: next, projectionAvailable } = page;
+    if (
+      projectionAvailable === false ||
+      !Array.isArray(findings) ||
+      !findings.every((row): row is JsonObject => isRecord(row))
+    ) {
+      yield undefined;
+      return;
+    }
+    if (next != null && (!safeInteger(next) || next <= offset))
+      throw new CodexSecurityError(
+        "Saved findings returned an invalid page offset.",
+      );
+    yield findings;
+    if (next == null) return;
+    offset = next;
+  }
+}
+
 export async function listRepositoryFindings(
   workbench: (args: readonly string[]) => Promise<JsonObject>,
   target: string | { repository: string },
@@ -6275,24 +6306,12 @@ export async function listRepositoryFindings(
     typeof target === "string"
       ? ["--target-id", target]
       : ["--repository", target.repository];
-  let offset: number | undefined;
-  do {
-    const page = await workbench([
-      "list-global-findings",
-      ...selector,
-      ...(status === "open" ? ["--status", "open"] : []),
-      ...(offset === undefined ? [] : ["--offset", String(offset)]),
-    ]);
-    if (
-      page["projectionAvailable"] === false ||
-      !Array.isArray(page["findings"])
-    ) {
-      return undefined;
-    }
-    findings.push(...(page["findings"] as JsonObject[]));
-    offset =
-      typeof page["nextOffset"] === "number" ? page["nextOffset"] : undefined;
-  } while (offset !== undefined);
+  const args = ["list-global-findings", ...selector];
+  if (status === "open") args.push("--status", "open");
+  for await (const page of findingPages(workbench, args)) {
+    if (!page) return undefined;
+    findings.push(...page);
+  }
   return findings;
 }
 

@@ -202,29 +202,14 @@ export function pickScanSettings(settings: ScanSettings): ScanSettings {
   ) as ScanSettings;
 }
 
-function meetsRank(finding: Pick<Finding, "severity">, thresholdRank: number) {
-  const severity = SCAN_SEVERITIES.indexOf(finding.severity.level);
-  return severity >= 0 && severity <= thresholdRank;
-}
-
 export function atOrAboveSeverity(threshold: SeverityLevel) {
-  const rank = severityThresholdRank(threshold);
-  return (finding: Pick<Finding, "severity">) => meetsRank(finding, rank);
-}
-
-export function meetsSeverity(
-  finding: Pick<Finding, "severity">,
-  threshold: SeverityLevel,
-): boolean {
-  return meetsRank(finding, severityThresholdRank(threshold));
-}
-
-export function severityThresholdRank(threshold: SeverityLevel): number {
   const rank = SCAN_SEVERITIES.indexOf(threshold);
-  if (rank < 0) {
+  if (rank < 0)
     throw new ConfigurationError(
       `Unknown severity threshold: ${String(threshold)}.`,
     );
-  }
-  return rank;
+  return ({ severity }: Pick<Finding, "severity">) => {
+    const current = SCAN_SEVERITIES.indexOf(severity.level);
+    return current >= 0 && current <= rank;
+  };
 }

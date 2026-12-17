@@ -143,6 +143,7 @@ import {
   formatEnvironmentVariableRemovalGuidance,
   initialCredentialsAvailable,
   scanCodexHome,
+  findingPages,
   listRepositoryFindings,
   SCAN_AUTH_MODES,
   scanAuthentication,
@@ -563,7 +564,7 @@ import {
   SCAN_SEVERITIES,
   ScanSettingsSchema,
   pickScanSettings,
-  meetsSeverity,
+  atOrAboveSeverity,
   type FailureSeverity,
   type ResolvedScanSettings,
   type ScanPromptSettings,
@@ -10404,22 +10405,13 @@ async function* workbenchFindings<T = Finding & { scanId?: string }>(
   arguments_: readonly string[],
   dependencies: CliDependencies,
 ): AsyncGenerator<T> {
-  let offset: number | undefined;
-  do {
-    const response = await dependencies.runWorkbench([
-      ...arguments_,
-      ...(offset === undefined ? [] : ["--offset", String(offset)]),
-    ]);
-    const page = (response["findingsPage"] ?? response) as {
-      findings?: T[];
-      nextOffset?: unknown;
-    };
-    if (!Array.isArray(page.findings)) {
-      throw new CodexSecurityError("Could not read saved findings.");
-    }
-    yield* page.findings;
-    offset = typeof page.nextOffset === "number" ? page.nextOffset : undefined;
-  } while (offset !== undefined);
+  for await (const page of findingPages(
+    dependencies.runWorkbench,
+    arguments_,
+  )) {
+    if (!page) throw new CodexSecurityError("Could not read saved findings.");
+    yield* page as T[];
+  }
 }
 
 async function saveAssessments(
@@ -10516,15 +10508,14 @@ async function selectSavedFindings(
     );
   let findings = scan.findings ?? [];
   if (scan.findingsTruncated) {
-    findings = [];
     // Triage can move open findings across offsets. Page the fixed scan
     // order and apply the same status filter as for an inline result.
-    for await (const finding of workbenchFindings(
-      ["list-findings", "--scan-id", scan.scanId],
-      dependencies,
-    )) {
-      findings.push(finding);
-    }
+    findings = await Array.fromAsync(
+      workbenchFindings(
+        ["list-findings", "--scan-id", scan.scanId],
+        dependencies,
+      ),
+    );
     // Recovery can replace a failed scan between pages. An empty selection
     // skips the artifact digest check below, so verify the seal before filtering.
     if (scan.progress?.status === "failed") {
@@ -10546,6 +10537,7 @@ async function selectSavedFindings(
   }
 
   const requested = new Set(identifiers);
+  const meetsThreshold = severity && atOrAboveSeverity(severity);
   const selected = findings.filter(
     (finding) =>
       (purpose === "history" ||
@@ -10553,7 +10545,7 @@ async function selectSavedFindings(
       (!requested.size ||
         requested.has(finding.occurrenceId) ||
         requested.has(finding.findingId)) &&
-      (severity === undefined || meetsSeverity(finding, severity)),
+      (!meetsThreshold || meetsThreshold(finding)),
   );
   for (const finding of purpose === "validation" ? selected : findings) {
     if (!requested.size) break;
@@ -14192,9 +14184,7 @@ async function executeScan(
   }
   const threshold = arguments_.failureSeverity;
   const findings = result.findings.findings;
-  const actionableFindings = findings.filter((finding) =>
-    meetsSeverity(finding, "low"),
-  );
+  const actionableFindings = findings.filter(atOrAboveSeverity("low"));
   const scanData: ScanResultJSON & {
     warnings?: string[];
     validation?: typeof validation;
@@ -14341,12 +14331,13 @@ async function executeScan(
     const patchDaybreakFeatures = Object.fromEntries(
       DAYBREAK_FEATURES.map((key) => [key, featureSettings[key] ?? true]),
     );
+    const patchable = atOrAboveSeverity(patchThreshold);
     const selected: SelectedFindings = {
       repository,
       scanId: result.manifest.scan.id,
       findings: findings.filter(
         (finding) =>
-          meetsSeverity(finding, patchThreshold) &&
+          patchable(finding) &&
           (patchSelection === null ||
             patchSelection.occurrenceIds.includes(finding.occurrenceId)),
       ),
@@ -14439,15 +14430,13 @@ async function executeScan(
       .filter(({ status }) => status === "verified" || status === "no_change")
       .map(({ occurrenceId }) => occurrenceId),
   );
-  const blockingCount =
-    threshold === undefined
-      ? 0
-      : findings.filter(
-          (finding) =>
-            meetsSeverity(finding, threshold) &&
-            !resolved.has(finding.occurrenceId),
-        ).length;
-  const exitCode = Math.max(blockingCount > 0 ? 1 : 0, patchExitCode(patches));
+  const blocks = threshold && atOrAboveSeverity(threshold);
+  const blocked =
+    blocks &&
+    findings.some(
+      (finding) => blocks(finding) && !resolved.has(finding.occurrenceId),
+    );
+  const exitCode = Math.max(blocked ? 1 : 0, patchExitCode(patches));
   return finishResult(exitCode);
 }
 

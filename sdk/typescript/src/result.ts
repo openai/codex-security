@@ -75,19 +75,29 @@ function scanDetails({ mode, review, manifest, coverage }: ScanResultOptions) {
       "Scan result requires a scan mode or legacy coverage.",
     );
   review ??= manifest.scan.review;
-  if (review === undefined) {
-    if (!coverage)
-      throw new ContractValidationError(
-        "Scan result requires review metadata or legacy coverage.",
-      );
-    review = {
+  if (review) return { mode, review };
+  if (!coverage)
+    throw new ContractValidationError(
+      "Scan result requires review metadata or legacy coverage.",
+    );
+  return {
+    mode,
+    review: {
       ...(Array.isArray(coverage.deferred)
         ? { deferredCount: coverage.deferred.length }
         : {}),
       excludedPaths: coverage.explicitExclusions.map((item) => item.pattern),
-    };
+    },
+  };
+}
+
+function savedSarifPath(scanDir: string) {
+  const path = join(scanDir, "exports", "results.sarif");
+  try {
+    return statSync(path, { throwIfNoEntry: false })?.isFile() ? path : null;
+  } catch {
+    return null;
   }
-  return { mode, review };
 }
 
 /** Saved scan artifacts and any available usage estimates or follow-up results. */
@@ -133,24 +143,10 @@ export class ScanResult {
             options.turnResult.pricingContext ??
               options.turnResult.bedrockRegion,
           );
-    if (options.sarifPath !== undefined) {
-      this.sarifPath = options.sarifPath;
-    } else {
-      const defaultSarifPath = join(
-        options.scanDir,
-        "exports",
-        "results.sarif",
-      );
-      try {
-        this.sarifPath = statSync(defaultSarifPath, {
-          throwIfNoEntry: false,
-        })?.isFile()
-          ? defaultSarifPath
-          : null;
-      } catch {
-        this.sarifPath = null;
-      }
-    }
+    this.sarifPath =
+      options.sarifPath === undefined
+        ? savedSarifPath(options.scanDir)
+        : options.sarifPath;
   }
 
   /** The retained threat model, or `null` when the scan did not save one. */
