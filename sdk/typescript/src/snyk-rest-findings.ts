@@ -712,10 +712,6 @@ export async function collectSnykIssues(
   };
 }
 
-function originalJson(document: Resource, kind: string) {
-  return requiredText(document[kind + "Json"], `Snyk original ${kind}`);
-}
-
 function savedContext(
   document: Resource,
   references: readonly ExternalSourceRepository[],
@@ -728,13 +724,19 @@ function savedContext(
       `Expected ${SNYK_REST_ISSUES_FORMAT} for API version ${snykRestApiVersion}.`,
     );
   const selected = scope(document, document["apiOrigin"]);
-  const projectJson = originalJson(document, "project");
+  const projectJson = requiredText(
+    document["projectJson"],
+    "Snyk original project",
+  );
   const project = record(
     parseHostedScannerJson(projectJson),
     "Snyk project resource",
   );
   const context = projectContext(project, selected);
-  const targetJson = originalJson(document, "target");
+  const targetJson = requiredText(
+    document["targetJson"],
+    "Snyk original target",
+  );
   const target = parseHostedScannerJson(targetJson);
   const remote = checkTarget(target, selected, context, references);
   return {
@@ -873,7 +875,9 @@ function bindSnykFinding(
     );
   const format = retained["format"] ?? SNYK_REST_ISSUES_FORMAT;
   const document: Resource = { ...retained, format };
-  const issue = parseHostedScannerJson(originalJson(document, "issue"));
+  const issue = parseHostedScannerJson(
+    requiredText(document["issueJson"], "Snyk original issue"),
+  );
   // A selected issue can retain any of its original monitor fields. Fill only those it omitted.
   const inherit = report && linkedSnykIssue(issue, true);
   let projected = false;
