@@ -6,6 +6,10 @@ The canonical inputs are `scan-manifest.json` and `findings.json`. The host vali
 
 Use the scan runtime's checkpoint writer and completion owner. Preserve authoritative metadata and identity throughout. Save the threat model, findings and pending candidates in early checkpoints. A checkpoint keeps the review open. Submit the final draft only when the assigned review is finished.
 
+Check the draft receipt for warnings about missing files or line ranges beyond the end of a file. Standard scans and Deep discovery workers check in-scope `locations` and `codeEvidence` against the current checkout. Reopen the cited source and correct the draft before finishing. Follow the identity correction rules below if the primary location changes. Keep the finding and describe any unresolved uncertainty if you cannot verify the source.
+
+Completion records remaining citation warnings in the manifest when it can verify the original checkout. These checks skip diff scans, imported reports and previously sealed results. They do not establish that a quoted snippet matches the source or that the finding is valid.
+
 Completion validates existing artifacts; it does not perform missing phases or create an absent draft. Do not claim completion or finish an existing scan goal until finalization succeeds and the generated report exists. No new goal is required by this reference.
 
 If completion includes supplemental `validation`, link its report and summarize its conclusions separately from the sealed source findings. An unavailable provider does not invalidate the completed source scan.
