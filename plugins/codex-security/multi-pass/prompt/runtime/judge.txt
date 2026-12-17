@@ -1,5 +1,9 @@
 Run workspace_verification_command from the initial directory to confirm
-every staged tree. This records workspace access only. Report behavioral
-checks separately. Read each full diff from its patch_path and compare the
-matching repository_root against the common base. When reassess is true,
-check this exact proposal against all completed rounds, including later reviews.
+every submitted tree. This records workspace access only. Report behavioral
+checks separately. The only checkout, repository_root, contains the common
+base. Read each full diff from its patch_path. From repository_root, use
+git show <commit>:<path> to inspect the candidate's exact files and
+git diff HEAD <commit> to compare it to the base. Do not switch revisions,
+create other checkouts, or attribute checks on the base to a candidate.
+When reassess is true, check this exact proposal against all completed rounds,
+including later reviews.

@@ -14,7 +14,7 @@ import {
   utimes,
   writeFile,
 } from "node:fs/promises";
-import { basename, extname, join, relative } from "node:path";
+import { basename, dirname, extname, join, relative } from "node:path";
 import { promisify } from "node:util";
 import { localToolEnvironment } from "../codex-sdk-environment.js";
 import { safeRelativePath } from "../contract-values.js";
@@ -36,7 +36,7 @@ export interface WorkspaceSource {
   submodules?: SubmoduleSnapshot;
   cache?: {
     alternates?: Promise<string>;
-    slots?: Map<number, Promise<Workspace>>;
+    current?: Reusable;
   };
   git: string;
   environment: NodeJS.ProcessEnv;
@@ -50,8 +50,6 @@ interface Reusable {
   identity: { dev: bigint; ino: bigint };
   metadata?: string;
 }
-
-type Workspace = Awaited<ReturnType<typeof checkout>>;
 
 export class CandidateExportError extends CodexSecurityError {}
 
@@ -293,6 +291,14 @@ async function prepareSubmodules(
   return { original, verify };
 }
 
+async function verifyPatchFile(path: string, patch: string) {
+  if (
+    !(await lstat(path)).isFile() ||
+    !(await readFile(path)).equals(Buffer.from(patch))
+  )
+    throw new CodexSecurityError("Candidate patch file changed.");
+}
+
 async function checkDirectories(directory: string) {
   // Do not redirect a move or a Git index write through a replaced checkout.
   const repo = join(directory, "repo");
@@ -340,10 +346,12 @@ async function checkout(
   const reusePatch = previous && !solver && patch === previous.patch;
   if (previous) {
     await checkDirectories(previous.directory);
-    await mkdir(directory, { recursive: true });
-    // Move the same checkout out of the old role's writable parent. Neither
-    // solver notes nor the solver's Git configuration can enter review.
-    await rename(join(previous.directory, "repo"), repo);
+    if (previous.directory !== directory) {
+      // Solvers get a disposable writable parent. All read-only turns use
+      // the same path, including tools that key their caches by workspace.
+      await mkdir(directory, { recursive: true });
+      await rename(join(previous.directory, "repo"), repo);
+    }
     await checkDirectories(directory);
     const moved = await lstat(repo, { bigint: true });
     if (
@@ -372,6 +380,8 @@ async function checkout(
       await rm(join(repo, ".git"), { recursive: true, force: true });
       await rename(previous.metadata, join(repo, ".git"));
     }
+    // Remove ignored build output while the previous ignore rules still apply.
+    await git("clean", "-fdX", "--", ".");
     if (!reusePatch)
       await git(
         "reset",
@@ -380,7 +390,8 @@ async function checkout(
         "--no-recurse-submodules",
         commit,
       );
-    await git("clean", "-fdX", "--", ".");
+    if (previous.directory === directory && previous.patch && !reusePatch)
+      await rm(patchPath);
   } else {
     await mkdir(repo, { recursive: true });
     await initializeGit();
@@ -402,7 +413,8 @@ async function checkout(
   );
   if (patch !== undefined) {
     validatePatch(patch);
-    await writeFile(patchPath, patch);
+    if (!reusePatch || previous.metadata)
+      await writeFile(patchPath, patch, { flag: "wx" });
     if (!reusePatch)
       await git(
         "apply",
@@ -418,15 +430,9 @@ async function checkout(
     await checkDirectories(directory);
     if ((await git("rev-parse", "HEAD")).trim() !== commit)
       throw new CodexSecurityError("Candidate base commit changed.");
-    // A cached diff is read-only, so concurrent reviewers cannot contend for index.lock.
     if ((await diff(git, commit, true)) !== (patch ?? ""))
       throw new CodexSecurityError("Staged candidate tree changed.");
-    if (
-      patch !== undefined &&
-      (!(await lstat(patchPath)).isFile() ||
-        !(await readFile(patchPath)).equals(Buffer.from(patch)))
-    )
-      throw new CodexSecurityError("Candidate patch file changed.");
+    if (patch !== undefined) await verifyPatchFile(patchPath, patch);
     if ((await diff(git, commit)) !== (patch ?? ""))
       throw new CodexSecurityError(
         "Working files differ from the reviewed patch.",
@@ -508,26 +514,11 @@ async function checkout(
       return exported;
     },
     repo,
-    git,
     tree,
     submodules: submodules.original,
-    patchPath,
     verify,
     capturePatch,
   };
-}
-
-async function temporary<T>(
-  source: WorkspaceSource,
-  run: (dir: string) => Promise<T>,
-) {
-  source.signal.throwIfAborted();
-  const path = await mkdtemp(join(source.root, "patch-"));
-  try {
-    return await run(path);
-  } finally {
-    await rm(path, { recursive: true, force: true });
-  }
 }
 
 export async function withCheckout<T>(
@@ -539,68 +530,50 @@ export async function withCheckout<T>(
     tree: string,
   ) => Promise<T>,
   role: "solver" | "reviewer" = patch === undefined ? "solver" : "reviewer",
-  slot?: number,
-  selectedSlot?: number,
 ) {
-  const cache = source.cache;
-  const slots =
-    cache && (cache.slots ??= new Map<number, Promise<Workspace>>());
-  if (slots && slot !== undefined && role === "reviewer") {
-    // On resume, the first reviewer restores the checkpointed patch. All
-    // three await that same preparation, then run separate read-only turns.
-    if (!slots.has(slot))
-      slots.set(
-        slot,
-        mkdtemp(join(source.root, "review-")).then((dir) =>
-          checkout(source, dir, patch),
-        ),
-      );
-    const prepared = await slots.get(slot)!;
-    if (prepared.patch !== patch)
-      throw new CodexSecurityError(
-        "Candidate patch does not match its checkout.",
-      );
-    const result = await run(
-      prepared.repo,
-      prepared.capturePatch,
-      prepared.tree,
-    );
-    await prepared.verify("after");
-    return result;
-  }
-  return temporary(source, async (dir) => {
-    const keep = slots !== undefined && slot !== undefined;
-    const from = selectedSlot ?? slot;
-    const previous =
-      keep && from !== undefined ? await slots.get(from) : undefined;
-
-    const workspace = await checkout(source, dir, patch, {
-      solver: role === "solver",
+  source.signal.throwIfAborted();
+  const { cache } = source;
+  const previous = cache?.current;
+  const solver = role === "solver";
+  const directory =
+    solver || !previous
+      ? await mkdtemp(join(source.root, solver ? "patch-" : "review-"))
+      : previous.directory;
+  try {
+    const workspace = await checkout(source, directory, patch, {
       previous,
-      keep,
+      solver,
+      keep: !!cache,
     });
     const result = await run(
       workspace.repo,
       workspace.capturePatch,
       workspace.tree,
     );
-    if (keep) {
+    if (!solver) {
+      await workspace.verify("after");
+      if (cache) cache.current = workspace;
+    } else if (cache) {
       const exported = workspace.exported;
       if (!exported)
         throw new CodexSecurityError("Missing exported candidate.");
-      const directory = await mkdtemp(join(source.root, "review-"));
-      const ready = await checkout(source, directory, exported.patch, {
+      // The repo moved to the solver. Clear old review files and return the
+      // same directory inode with trusted Git metadata and the captured diff.
+      const review =
+        previous?.directory ?? (await mkdtemp(join(source.root, "review-")));
+      if (previous) await rm(review, { recursive: true, force: true });
+      cache.current = await checkout(source, review, exported.patch, {
         previous: exported,
       });
-      if (from !== undefined && from !== slot) slots.delete(from);
-      slots.set(slot, Promise.resolve(ready));
-    } else if (role === "reviewer") await workspace.verify("after");
+    }
     return result;
-  });
+  } finally {
+    if (solver || !cache) await rm(directory, { recursive: true, force: true });
+  }
 }
 
 export interface JudgeWorkspace {
-  path: string;
+  commit: string;
   patch_path: string;
   tree: string;
   inspection_command: string;
@@ -614,82 +587,82 @@ export async function withJudge<T>(
     entries: Record<string, JudgeWorkspace>,
     baseline: Pick<JudgeWorkspace, "tree" | "inspection_command">,
   ) => Promise<T>,
-  slotNumbers: Record<string, number> = Object.fromEntries(
-    Object.keys(patches).map((id, i) => [id, i + 1]),
-  ),
-  needsBase = !Object.keys(patches).length,
 ) {
   const ids = Object.keys(patches);
   if (ids.some((id) => !/^[0-9a-f]{4}$/u.test(id)))
     throw new CodexSecurityError(
       "Expected candidates with four-hex patch IDs.",
     );
-  const directory = await mkdtemp(join(source.root, "judge-"));
-  const cache = source.cache;
-  const slots =
-    cache && (cache.slots ??= new Map<number, Promise<Workspace>>());
-  try {
-    const checks: Workspace["verify"][] = [];
-    const entries: Record<string, JudgeWorkspace> = {};
-    async function prepare(slot: number, dir: string, patch?: string) {
-      const previous = await slots?.get(slot);
-      const current = await checkout(source, dir, patch, { previous });
-      slots?.set(slot, Promise.resolve(current));
-      checks.push(current.verify);
-      return current;
-    }
-    // A no-patch report already owns an unchanged slot. Otherwise the first
-    // candidate exposes the pinned base through HEAD without a fourth checkout.
-    let baseSlot = 1;
-    const occupied = new Set(Object.values(slotNumbers));
-    while (occupied.has(baseSlot)) baseSlot++;
-    const base = needsBase ? await prepare(baseSlot, directory) : undefined;
-    for (const id of ids) {
-      const patch = patches[id]!;
-      const first = !base && id === ids[0];
-      const name = first ? "repo" : "patch-" + id + "/repo";
-      const workspace = await prepare(
-        slotNumbers[id]!,
-        first ? directory : join(directory, "patch-" + id),
-        patch,
-      );
-      // A read-only judge can inspect a commit but cannot lock the index for write-tree.
-      const ref = (
-        await workspace.git(
-          "-c",
-          "user.name=Codex Security",
-          "-c",
-          "user.email=patch@example.invalid",
-          "commit-tree",
-          workspace.tree,
-          "-p",
-          source.commit,
-          "-m",
-          "Review candidate",
-        )
-      ).trim();
-      entries[id] = {
-        path: workspace.repo,
-        patch_path: workspace.patchPath,
-        tree: workspace.tree,
-        inspection_command: `git --no-pager --no-replace-objects -C ${name} show --no-ext-diff --no-textconv --no-color --stat=100,50,12 --format=MULTI_PASS_PATCH_TREE%x20${id}%x20%T ${ref} --`,
-      };
-    }
-    const result = await run(directory, entries, {
-      tree:
-        base?.tree ??
-        (
-          await localGit(source, join(directory, "repo"))(
-            "rev-parse",
-            "HEAD^{tree}",
+
+  // The judge sees the pinned base on disk and addresses every reviewed
+  // proposal by commit. Build each tree in the private index only.
+  return withCheckout(
+    source,
+    undefined,
+    async (repo, _, baseTree) => {
+      const directory = dirname(repo);
+      const git = localGit(source, repo);
+      const entries: Record<string, JudgeWorkspace> = {};
+      for (const id of ids) {
+        const patch = patches[id]!;
+        validatePatch(patch);
+        const path = join(directory, id + ".patch");
+        await writeFile(path, patch, { flag: "wx" });
+        const apply = (...options: string[]) =>
+          git(
+            "apply",
+            "--cached",
+            "--binary",
+            "--whitespace=nowarn",
+            ...options,
+            "--",
+            path,
+          );
+        await apply();
+        if ((await diff(git, source.commit, true)) !== patch)
+          throw new CodexSecurityError("Staged candidate tree changed.");
+        const tree = (await git("write-tree")).trim();
+        const commit = (
+          await git(
+            "-c",
+            "user.name=Codex Security",
+            "-c",
+            "user.email=patch@example.invalid",
+            "commit-tree",
+            tree,
+            "-p",
+            source.commit,
+            "-m",
+            "Review candidate",
           )
-        ).trim(),
-      inspection_command:
-        "git --no-pager --no-replace-objects -C repo show --no-ext-diff --no-textconv --no-color --no-patch --format=MULTI_PASS_PATCH_TREE%x20base%x20%T HEAD --",
-    });
-    for (const check of checks) await check("after");
-    return result;
-  } finally {
-    if (!slots) await rm(directory, { recursive: true, force: true });
-  }
+        ).trim();
+        await apply("--reverse");
+        entries[id] = {
+          commit,
+          patch_path: path,
+          tree,
+          inspection_command: `git --no-pager --no-replace-objects -C repo show --no-ext-diff --no-textconv --no-color --stat=100,50,12 --format=MULTI_PASS_PATCH_TREE%x20${id}%x20%T ${commit} --`,
+        };
+      }
+      if ((await git("write-tree")).trim() !== baseTree)
+        throw new CodexSecurityError("Judge baseline changed.");
+      const result = await run(directory, entries, {
+        tree: baseTree,
+        inspection_command:
+          "git --no-pager --no-replace-objects -C repo show --no-ext-diff --no-textconv --no-color --no-patch --format=MULTI_PASS_PATCH_TREE%x20base%x20%T HEAD --",
+      });
+      for (const id of ids) {
+        const entry = entries[id]!;
+        await verifyPatchFile(entry.patch_path, patches[id]!);
+        if (
+          (await git("rev-parse", entry.commit + "^{tree}")).trim() !==
+          entry.tree
+        )
+          throw new CodexSecurityError("Judge candidate tree changed.");
+        await rm(entry.patch_path);
+      }
+      return result;
+    },
+    "reviewer",
+  );
 }

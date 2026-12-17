@@ -141,13 +141,11 @@ export interface Backend {
     round: number,
     allowNoPatch: boolean,
     onRetry?: () => void,
-    slot?: number,
   ): Promise<Candidate | { already_fixed: AlreadyFixed }>;
   review(
     role: ReviewerRole,
     candidate: Candidate,
     signal: AbortSignal,
-    slot: number,
   ): Promise<unknown>;
   rank(
     attempts: Attempt[],

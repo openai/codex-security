@@ -59,7 +59,7 @@ export function createBackend(
   finding: string,
   run: RunPatchTurn,
 ): Backend {
-  // A slot owns a single checkout for this invocation, including refinements.
+  // Share one isolated checkout for this finding, including resumed rounds.
   const workspace = { ...source, cache: {} };
   const input = { finding, base_commit: source.commit };
   function turn(
@@ -83,7 +83,7 @@ export function createBackend(
     });
   }
   return {
-    solve(history, previous, signal, _round, allowNoPatch, onRetry, slot = 1) {
+    solve(history, previous, signal, _round, allowNoPatch, onRetry) {
       const schema = allowNoPatch
         ? initialSolverReportSchema
         : solverReportSchema;
@@ -166,11 +166,9 @@ export function createBackend(
           }
         },
         "solver",
-        slot,
-        previous ? history.at(-1)?.selected_slot : undefined,
       );
     },
-    review(role, candidate, signal, slot) {
+    review(role, candidate, signal) {
       return withCheckout(
         { ...workspace, signal },
         candidate.output.patch,
@@ -191,7 +189,6 @@ export function createBackend(
           return JSON.parse(message) as unknown;
         },
         "reviewer",
-        slot,
       );
     },
     rank(attempts, history, reassess, signal, _round, alreadyFixed) {
@@ -214,10 +211,6 @@ export function createBackend(
           if (hasReports) inspections.set("base", baseline);
           const context = {
             repository_root: join(directory, "repo"),
-            ...(!hasReports && {
-              baseline_instructions:
-                "The root is a candidate checkout. Inspect the common base with git show HEAD:<path> or compare a candidate to HEAD.",
-            }),
             already_fixed_reports: alreadyFixed,
             shared_history: await writeHistory(directory, history),
             candidates: Object.fromEntries(
@@ -227,7 +220,7 @@ export function createBackend(
                 return [
                   patch_id,
                   {
-                    repository_root: entry.path,
+                    commit: entry.commit,
                     patch_path: entry.patch_path,
                     pr_description: output.pr_desc_md,
                     solver_report: report,
@@ -280,10 +273,6 @@ export function createBackend(
             );
           return { ...parseJudgment(message, hasReports), verifiedCalls };
         },
-        Object.fromEntries(
-          attempts.map(({ candidate, slot }) => [candidate.patch_id, slot]),
-        ),
-        hasReports,
       );
     },
   };

@@ -17,17 +17,19 @@ When there is no patch to identify the relevant files, the CLI checks all
 tracked files against `HEAD` before reporting `already_fixed`. Batch patches
 and `--create-pr` retain their working-tree snapshots.
 
-Three read-only reviewers check completeness, behavior and maintainability.
-The judge scores each patch. **7/10** qualifies and **9/10** or higher ends
-the search early. The default limit is three rounds per finding.
+Each solver runs in its own session. Three independent read-only reviewers
+then check completeness, behavior and maintainability, one at a time. The
+next solver starts after those reviews finish. The judge scores the round
+after all candidates are ready. **7/10** qualifies and **9/10** or higher
+ends the search early. The default limit is three rounds per finding.
 
-- **Serial** (default) refines one patch even after rejection. After multiple
+- **Default** refines one patch even after rejection. After multiple
   rounds the judge reassesses earlier patches.
-- **Parallel** (`--candidates N`, even `1`) starts N independent solvers.
-  Later rounds refine the selected patch or restart from the base after
-  rejection. There’s no final reassessment.
+- **Batch** (`--candidates N`, even `1`) generates N independent initial
+  proposals from the same base. Later rounds refine the selected patch or
+  restart from the base after rejection. There’s no final reassessment.
 
-Add `--allow-no-patch` to a parallel run to let first-round solvers report
+Add `--allow-no-patch` with `--candidates` to let first-round solvers report
 an existing fix. Each report needs an empty diff, an explanation and results
 from a successful command. The judge checks the base even if all solvers
 agree. Only a confirmed fix with no qualifying patch yields `already_fixed`.
@@ -40,11 +42,12 @@ tree check resumes at the judge, reusing completed reviews. Submodule edits
 start a new checkpoint. Keep checkpoints private because they contain source
 and reviews.
 
-For each finding, the CLI creates at most one checkout per initial candidate
-across all rounds. It exports the diff directly from each solver's checkout
-using a private Git index. Three independent read-only reviewer sessions
-share that candidate's verified files. The judge uses the same checkouts.
-Later rounds reuse a checkout and retain earlier proposals as diffs.
+Each finding uses one isolated checkout across all candidates and rounds.
+The CLI exports each diff directly with a private Git index, verifies the
+candidate before and after review, and restores the base between proposals.
+The judge reads the saved diffs, reviews and exact candidate commits from
+the baseline checkout. An earlier winner can still be applied after a
+weaker refinement.
 
 Snapshots and application bypass checkout filters. If a later patch touches
 an earlier fix, the CLI rechecks

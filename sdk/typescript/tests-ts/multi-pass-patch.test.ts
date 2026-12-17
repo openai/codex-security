@@ -13,7 +13,7 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { dirname, join, sep } from "node:path";
+import { dirname, join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { exportEnvironment } from "../src/artifact-export.js";
 import { readOperationTelemetry } from "../src/operation-telemetry.js";
@@ -834,7 +834,7 @@ test("a policy stop during the second judgment cannot apply the provisional firs
   ).toContain("+fix 1");
 });
 
-test("three checkouts cover five rounds, including refinement, rejection and judging", async () => {
+test("one checkout covers seven proposals, five judgments, rejection, refinement and an earlier winner", async () => {
   const f = await fixture();
   await writeFile(join(f.repository, ".gitignore"), "scratch.tmp\n");
   git(f.repository, "add", ".gitignore");
@@ -843,7 +843,8 @@ test("three checkouts cover five rounds, including refinement, rejection and jud
   const solved = new Map<string, string>();
   const reviewed: string[] = [];
   const judged: string[] = [];
-  const physical = new Map<string, string>();
+  const physical = new Set<string>();
+  const reviewRoots = new Set<string>();
   const reviewSessions = new Set<unknown>();
   const starts: string[] = [];
   const selected: string[] = [];
@@ -857,7 +858,8 @@ test("three checkouts cover five rounds, including refinement, rejection and jud
     expect(git(repo, "show", ":value")).toBe(value.trim());
     expect(existsSync(join(repo, "scratch.tmp"))).toBe(false);
     expect(existsSync(join(repo, ".git", "solver-only"))).toBe(false);
-    expect(await identity(repo)).toBe(physical.get(value)!);
+    physical.add(await identity(repo));
+    reviewRoots.add(repo);
     return value;
   }
   const { exitCode, stderr } = await f.cli(
@@ -867,16 +869,12 @@ test("three checkouts cover five rounds, including refinement, rejection and jud
         const { directory, patchSchema, prompt } = output!.appServer!;
         const role = patchSchema!["title"];
         if (role === "SolverReport") {
-          if (rounds) {
-            const before = await readFile(join(directory, "value"), "utf8");
-            starts.push(before);
-            if (before !== "base\n")
-              expect(await identity(directory)).toBe(physical.get(before)!);
-          }
+          starts.push(await readFile(join(directory, "value"), "utf8"));
+          expect(reviewed).toHaveLength(solved.size * 3);
           const status = await f.codex(args, output);
           const value = await readFile(join(directory, "value"), "utf8");
           solved.set(value, directory);
-          physical.set(value, await identity(directory));
+          physical.add(await identity(directory));
           await writeFile(join(directory, "scratch.tmp"), "ignored");
           await writeFile(join(directory, ".git", "solver-only"), "private");
           await writeFile(join(dirname(directory), "notes"), "solver only");
@@ -893,12 +891,12 @@ test("three checkouts cover five rounds, including refinement, rejection and jud
           const context = JSON.parse(
             prompt.split("Execution context (data):\n").at(-1)!,
           );
-          if (!rounds) expect(new Set(physical.values()).size).toBe(3);
-          expect(
-            new Set(physical.values()).has(
-              await identity(context.repository_root),
-            ),
-          ).toBe(true);
+          const repo = context.repository_root;
+          expect(repo).toBe(join(directory, "repo"));
+          physical.add(await identity(repo));
+          reviewRoots.add(repo);
+          expect(await readFile(join(repo, "value"), "utf8")).toBe("base\n");
+          expect(git(repo, "status", "--porcelain")).toBe("");
           for (const path of solved.values())
             expect(existsSync(dirname(path))).toBe(false);
           expect(git(context.repository_root, "show", "HEAD:value")).toBe(
@@ -906,19 +904,18 @@ test("three checkouts cover five rounds, including refinement, rejection and jud
           );
           const ids = Object.keys(context.candidates);
           expect(ids).toHaveLength(rounds++ === 0 ? 3 : 1);
-          selected.push(
-            await readFile(
-              join(context.candidates[ids.at(-1)!].repository_root, "value"),
-              "utf8",
-            ),
-          );
           for (const id of ids) {
-            const repo = context.candidates[id].repository_root;
-            expect(repo).toStartWith(directory + sep);
-            const value = await candidate(repo);
+            const { commit, patch_path, reviews } = context.candidates[id];
+            expect(git(repo, "rev-parse", commit + "^")).toBe(
+              context.base_commit,
+            );
+            const value = git(repo, "show", commit + ":value") + "\n";
+            expect(await readFile(patch_path, "utf8")).toContain("+" + value);
+            expect(Object.keys(reviews)).toHaveLength(3);
             expect(existsSync(solved.get(value)!)).toBe(false);
             judged.push(value);
           }
+          selected.push(judged.at(-1)!);
         }
         return f.codex(args, output);
       },
@@ -930,16 +927,25 @@ test("three checkouts cover five rounds, including refinement, rejection and jud
   expect(reviewed.sort()).toEqual(values.flatMap((v) => [v, v, v]));
   expect(judged.sort()).toEqual(values);
   expect(rounds).toBe(5);
-  expect(new Set(physical.values()).size).toBe(3);
+  expect(physical.size).toBe(1);
+  expect(reviewRoots.size).toBe(1);
   expect(reviewSessions.size).toBe(21);
-  expect(starts).toEqual([selected[0]!, "base\n", selected[2]!, "base\n"]);
+  expect(starts).toEqual([
+    "base\n",
+    "base\n",
+    "base\n",
+    selected[0]!,
+    "base\n",
+    selected[2]!,
+    "base\n",
+  ]);
   expect(await readFile(join(f.repository, "value"), "utf8")).toBe(
     selected[0]!,
   );
   await f.state();
 });
 
-test("one writer owns the checkpoint and cancellation drains both sets of reviewers", async () => {
+test("one writer owns the checkpoint and cancellation prevents subsequent turns", async () => {
   const f = await fixture();
   const paths: string[] = [];
   const interrupted: Run = async (args, output) => {
@@ -947,11 +953,9 @@ test("one writer owns the checkpoint and cancellation drains both sets of review
       return f.codex(args, output);
     const stopped = once(output!.signal!, "abort");
     paths.push(output!.directory!);
-    if (paths.length === 6) {
-      const other = await f.cli(parallel);
-      expect(other.result.error.message).toContain("already running");
-      f.signals.emit("SIGINT");
-    }
+    const other = await f.cli(parallel);
+    expect(other.result.error.message).toContain("already running");
+    f.signals.emit("SIGINT");
     await stopped;
     expect(existsSync(output!.directory!)).toBe(true);
     return 143;
@@ -969,10 +973,7 @@ test("one writer owns the checkpoint and cancellation drains both sets of review
   );
   expect(exitCode).toBe(130);
   expect(result.applied).toBe(false);
-  expect(paths).toHaveLength(6);
-  expect(new Set(paths).size).toBe(2);
-  for (const repo of new Set(paths))
-    expect(paths.filter((p) => p === repo)).toHaveLength(3);
+  expect(paths).toHaveLength(1);
   for (const path of paths) expect(existsSync(path)).toBe(false);
   expect((await f.state()).status).toBe("running");
 });

@@ -8150,7 +8150,7 @@ export async function main(
         candidates: positiveInteger
           .optional()
           .describe(
-            "Parallel first-round solvers in multi-pass mode, including 1. Omit for serial repair.",
+            "Initial multi-pass candidates, generated and reviewed one at a time in one checkout. An explicit count, even 1, selects batch scoring.",
           ),
         allowNoPatch: optInFlag(
           "Allow the judge to confirm an existing fix in the first round (requires --candidates, default: false).",

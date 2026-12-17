@@ -3622,9 +3622,13 @@ checkout root or select a saved finding targeting one.
 codex-security patch --scan SCAN_ID --mode multi-pass --candidates 2 --max-rounds 2 --json
 ```
 
-These flags customize `--mode multi-pass` (serial by default).
+These flags customize `--mode multi-pass`.
 
-- `--candidates N` selects parallel routing with N initial solvers, even for `1`.
+- `--candidates N` scores N initial candidates together, even for `1`. Each
+  solver and its three independent reviews finish before the next solver
+  starts. Later rounds refine the selected patch or restart after rejection.
+  Omit this option to refine one patch even after rejection and reassess
+  earlier patches at the end.
 - `--allow-no-patch` enables judge-confirmed existing fixes. Requires
   `--candidates` and defaults off.
 - `--max-rounds N` limits rounds per finding (default `3`).
@@ -3640,11 +3644,9 @@ including added and deleted files. Before reporting `already_fixed`, the CLI
 checks all tracked files against `HEAD`. Batches and `--create-pr` still take
 working-tree snapshots.
 
-For each finding, `--candidates N` creates at most N candidate checkouts
-across all rounds. Export, three independent read-only reviews per patch,
-and judging reuse those checkouts. A later round reuses the selected
-checkout or restores one to the base after rejection. Earlier patches
-remain available as diffs.
+One isolated checkout per finding serves all candidates, read-only reviews,
+judgments and rounds. The judge inspects each saved diff and its Git commit
+from the pinned baseline. Earlier patches remain eligible for selection.
 
 With `--json`, each entry in `patches` reports one outcome.
 
