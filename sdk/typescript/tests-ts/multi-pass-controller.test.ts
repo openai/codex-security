@@ -46,7 +46,7 @@ async function fixture(
   maxRounds = 3,
   policy: Pick<
     Parameters<typeof runController>[0],
-    "routes" | "reviewers" | "allowNoPatch"
+    "routes" | "reviewers" | "allowNoPatch" | "sequential"
   > = {},
 ) {
   const checkpoint = await fixtures.temporaryDirectory();
@@ -314,12 +314,17 @@ test("a resumed already_fixed round requires complete evidence and independent j
   await expect(f.run()).rejects.toThrow(/checkpoint/);
 });
 
-test("batch proposals break hash collisions and ties deterministically, including on resume", async () => {
+test("parallel proposals break hash collisions and ties deterministically, including on resume", async () => {
   const f = await fixture(2);
-  f.backend.solve = async () =>
-    proposal(
-      ++f.calls.solves === 1 ? "fixture patch 249" : "fixture patch 418",
-    );
+  const barrier = Promise.withResolvers<void>();
+  f.backend.solve = async () => {
+    if (++f.calls.solves === 1) {
+      await barrier.promise;
+      return proposal("fixture patch 249");
+    }
+    barrier.resolve();
+    return proposal("fixture patch 418");
+  };
   f.backend.rank = async (attempts) => {
     f.calls.judges++;
     for (const { candidate, reviews } of attempts)
@@ -400,9 +405,35 @@ test("concurrent runs keep distinct rejection routes for progress and replay", a
   expect([stop.calls.solves, refine.calls.solves]).toEqual([1, 3]);
 });
 
+test("reviewer order controls dispatch, progress and judge input regardless of completion order", async () => {
+  const reviewers = [...flow.reviewers].reverse();
+  const f = await fixture(1, 1, { reviewers });
+  const started: string[] = [];
+  const finished: string[] = [];
+  const barrier = Promise.withResolvers<void>();
+  f.backend.review = async (role) => {
+    started.push(role);
+    if (role === reviewers[0]) await barrier.promise;
+    if (role === reviewers.at(-1)) barrier.resolve();
+    finished.push(role);
+    return { assessment_md: role };
+  };
+  f.backend.rank = async (attempts) => {
+    expect(Object.keys(attempts[0]!.reviews)).toEqual(reviewers);
+    return scoreAll(attempts, 9);
+  };
+  const result = await f.run();
+  expect(await f.run()).toEqual(result);
+  expect(started).toEqual(reviewers);
+  expect(finished).not.toEqual(started);
+  expect(f.events.some((e) => e.resumed)).toBe(true);
+  for (const event of f.events)
+    expect(Object.keys(event.reviews)).toEqual(reviewers);
+});
+
 test("each solver and its independent reviews run in order before the next candidate", async () => {
   const reviewers = [...flow.reviewers].reverse();
-  const f = await fixture(2, 1, { reviewers });
+  const f = await fixture(2, 1, { reviewers, sequential: true });
   const turns: string[] = [];
   const ordered = async <T>(role: string, result: T) => {
     turns.push("start " + role);
@@ -498,8 +529,47 @@ test("resumes a failed reassessment with the same evidence and discards a provis
   expect(f.calls.reviews).toBe(9);
 });
 
+test("a failed reviewer cancels and drains siblings, then resumes only missing reviews", async () => {
+  const f = await fixture();
+  const started = Promise.withResolvers<void>();
+  let drained = false;
+  f.backend.review = async (role, _candidate, signal) => {
+    if (role === "completeness") return { assessment_md: "Already done" };
+    if (role === "behavior") {
+      await started.promise;
+      throw new Error("Interrupted review");
+    }
+    const stopped = Promise.withResolvers<void>();
+    signal.addEventListener("abort", () => stopped.resolve(), { once: true });
+    started.resolve();
+    await stopped.promise;
+    await f.read();
+    drained = true;
+    signal.throwIfAborted();
+    throw new Error("Expected cancellation");
+  };
+  await expect(f.run()).rejects.toThrow("Interrupted review");
+  expect(drained).toBeTrue();
+  const partial = {
+    stage: "reviewing",
+    generated: 1,
+    reviews: { completeness: 1, behavior: 0, maintainability: 0 },
+  };
+  expect(f.events.at(-1)).toMatchObject(partial);
+  f.events.length = 0;
+  const resumed: string[] = [];
+  f.backend.review = async (role) => {
+    resumed.push(role);
+    return { assessment_md: "Reviewed" };
+  };
+  expect(await f.run()).toMatchObject({ status: "accepted", rounds: 1 });
+  expect(f.events[0]).toMatchObject({ ...partial, resumed: true });
+  expect(resumed.sort()).toEqual(["behavior", "maintainability"]);
+  expect(f.calls.solves).toBe(1);
+});
+
 test("a failed review stops dispatch and resumes with the first missing role", async () => {
-  const f = await fixture(2);
+  const f = await fixture(2, 3, { sequential: true });
   const started: string[] = [];
   f.backend.review = async (role) => {
     started.push(role);

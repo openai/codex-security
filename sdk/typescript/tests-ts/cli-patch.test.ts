@@ -193,6 +193,7 @@ describe("scan and patch workflow", () => {
     expect(await schema("patch")).toMatchObject({
       mode: { enum: ["standard", "multi-pass"], default: "standard" },
       candidates: { type: "integer" },
+      sequential: { type: "boolean", default: false },
       allowNoPatch: { type: "boolean", default: false },
       maxRounds: { type: "integer", default: 3 },
     });
@@ -202,6 +203,7 @@ describe("scan and patch workflow", () => {
     for (const flag of [
       "--mode",
       "--candidates",
+      "--sequential",
       "--allow-no-patch",
       "--max-rounds",
     ])
@@ -213,6 +215,8 @@ describe("scan and patch workflow", () => {
     for (const [options, error] of [
       ["--mode deep", "--mode"],
       ["--candidates 1", "--mode multi-pass"],
+      ["--sequential", "--mode multi-pass"],
+      ["--sequential --resume-pr branch", "--resume-pr"],
       ["--allow-no-patch", "--mode multi-pass"],
       ["--mode multi-pass --allow-no-patch", "--candidates"],
       ["--allow-no-patch --resume-pr branch", "--resume-pr"],

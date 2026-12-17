@@ -8150,8 +8150,11 @@ export async function main(
         candidates: positiveInteger
           .optional()
           .describe(
-            "Initial multi-pass candidates, generated and reviewed one at a time in one checkout. An explicit count, even 1, selects batch scoring.",
+            "Initial multi-pass candidates. An explicit count, even 1, selects batch scoring.",
           ),
+        sequential: optInFlag(
+          "Run multi-pass solvers and reviewers one at a time in one checkout across all rounds (default: parallel).",
+        ),
         allowNoPatch: optInFlag(
           "Allow the judge to confirm an existing fix in the first round (requires --candidates, default: false).",
         ),
@@ -8239,11 +8242,12 @@ export async function main(
               );
           } else if (
             options.candidates !== undefined ||
+            options.sequential ||
             options.allowNoPatch ||
             options.maxRounds !== undefined
           ) {
             throw new CodexSecurityError(
-              "--candidates, --allow-no-patch and --max-rounds require --mode multi-pass.",
+              "--candidates, --sequential, --allow-no-patch and --max-rounds require --mode multi-pass.",
             );
           }
           const { savedFindings, linear } = resolveRemediationInputs(
@@ -11986,7 +11990,12 @@ async function executeDependencyAgent(
 type MultiPassOptions = SkillConfiguration &
   Pick<
     MultiPassPatchInput,
-    "repository" | "signal" | "candidates" | "allowNoPatch" | "maxRounds"
+    | "repository"
+    | "signal"
+    | "candidates"
+    | "sequential"
+    | "allowNoPatch"
+    | "maxRounds"
   > & {
     patchId: string;
     supplied?: readonly { id: string; label?: string }[];
@@ -12233,6 +12242,7 @@ async function runMultiPassPatches(
           commit,
           submodules,
           candidates,
+          sequential: options.sequential,
           allowNoPatch: options.allowNoPatch,
           maxRounds,
           snapshotObjects: snapshots.directory,
