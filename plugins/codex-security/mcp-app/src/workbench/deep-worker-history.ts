@@ -6,6 +6,7 @@ import {
   parseCurrentFindings,
 } from "../artifact-scan-draft";
 import { isRecord } from "../record";
+import { retainedFinding } from "./worker-retention";
 
 type Fields = Record<string, unknown>;
 
@@ -182,7 +183,9 @@ export function readWorkerDraft(
       current.every(validFinding)
     )
       findings = [];
-    for (const finding of current) {
+    // Validate a terminal result before discarding stale host-assigned IDs.
+    for (const row of current) {
+      const finding = retainedFinding(row, "");
       if (!findings.some((previous) => isDeepStrictEqual(previous, finding)))
         findings.push(finding);
     }

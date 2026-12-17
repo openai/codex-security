@@ -269,6 +269,32 @@ test(
   },
 );
 
+const staleIds = {
+  findingId: "previous",
+  occurrenceId: "old-occurrence",
+  fingerprints: { exact: "old" },
+};
+
+test(
+  "A deadline ignores stale host IDs within one attempt",
+  linux,
+  async (t) => {
+    const f = await fixture(t, false);
+    const w = await f.worker("updates");
+    const report = finding("prior", "fixture.py");
+    await w.checkpoint([report, finding("pending", "fixture.py")]);
+    await w.checkpoint([{ ...report, ...staleIds }]);
+    // A result with host-owned fields cannot supersede the pending report.
+    await w.result(true, [{ ...report, ...staleIds }], {});
+
+    const { findings } = await f.finish();
+    assert.deepEqual(findings.map((item) => item.identity.anchor).sort(), [
+      "pending",
+      "prior",
+    ]);
+  },
+);
+
 test(
   "A deadline counts an archived finding carried into the retry only once",
   linux,
@@ -278,7 +304,11 @@ test(
     const prior = finding("prior", "fixture.py");
     await w.checkpoint([prior]);
     await w.checkpoint(
-      [finding("current", "fixture.py"), prior, finding("prior", "other.py")],
+      [
+        finding("current", "fixture.py"),
+        { ...prior, ...staleIds },
+        finding("prior", "other.py"),
+      ],
       {},
       w.current,
     );

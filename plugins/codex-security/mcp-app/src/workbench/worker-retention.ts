@@ -6,7 +6,7 @@ import {
   findingsWithinScope,
   scanDraftInputSchema,
 } from "../artifact-scan-draft";
-import { contractJson } from "../contract-json";
+import { canonicalManifestDigest, contractJson } from "../contract-json";
 import { projectAcceptedReview } from "../deep-scan/artifact-validation";
 import { isRecord } from "../record";
 import {
@@ -177,6 +177,9 @@ export function projectWorkers(
   if ("has" in scope) return false;
   const findings = documents[1].findings;
   if (!Array.isArray(findings)) return false;
+  // Compare authored fields before assigning worker IDs and sibling instances.
+  const reportKey = (row: Fields) =>
+    canonicalManifestDigest(retainedFinding(row, ""));
   const groups = Map.groupBy(workers, (draft) => draft.workerId);
   for (const attempts of groups.values()) {
     const prior =
@@ -202,7 +205,7 @@ export function projectWorkers(
       // Collapse exact carryovers only within the same discovery.
       for (const value of scoped) {
         if (prior) {
-          const key = contractJson(value);
+          const key = reportKey(value);
           const previous = prior.get(key);
           if (previous !== undefined && previous !== index) continue;
           prior.set(key, index);
