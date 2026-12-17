@@ -19,6 +19,7 @@ const repeat = new Set([
   "confirmed-concurrent-scan-id",
   "input-worker-id",
   "omitted-worker-id",
+  "validation-thread-id",
 ]);
 const nonnegative = new Set(
   "attempt no-new-streak consecutive-errors offset phase-items-total phase-items-completed review-items-total review-items-completed reportable-findings-count".split(
@@ -193,6 +194,7 @@ export async function workbenchCli(value: unknown, stdin?: () => Buffer) {
     );
   if (command === "save-artifact" || command === "save-scan-artifact")
     payload.content = base64();
+  if (command === "check-finding-scope") payload.locations = parseJson(input());
   if (payload.patchStdin) payload.patchBase64 = base64();
   if (payload.userContextStdin) {
     payload.userContext = input();

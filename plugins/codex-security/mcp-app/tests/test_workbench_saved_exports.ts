@@ -154,3 +154,67 @@ test(
     );
   },
 );
+
+test("published lead references survive export and search without rewriting the finding", async (t) => {
+  const { registerStandard, command } = await createWorkbenchFixture(t);
+  const { scanId, scanDir, contract } = await registerStandard("results", {
+    kind: "repository",
+    paths: [],
+  });
+  await writeFile(
+    join(scanDir, "scan-manifest.json"),
+    JSON.stringify({
+      scan: {
+        target: { kind: contract.target.allowedKinds[0] },
+        scope: { includePaths: ["."], excludePaths: [] },
+        mode: "repository",
+        reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
+      },
+    }),
+  );
+  const primary = {
+    report: "report.sarif",
+    run: 0,
+    result: 3,
+    ruleId: "CVE-2099-1234",
+  };
+  const supporting = { ...primary, result: 5, ruleId: "CVE-2099-5678" };
+  const issue = finding("issue", "fixture.py");
+  const summary = "The reviewer also mentioned CVE-2099-12345.";
+  const provenance = {
+    ...issue.provenance,
+    lead: primary,
+    corroboratingLeads: [{ ...supporting, severity: { level: "low" } }],
+  };
+  const path = join(scanDir, "findings.json");
+  await writeFile(
+    path,
+    JSON.stringify({ findings: [{ ...issue, summary, provenance }] }),
+  );
+  await command("complete-scan", { scanId });
+  const [saved] = JSON.parse(await readFile(path, "utf8")).findings;
+  assert.equal(saved.summary, summary);
+  assert.deepEqual(saved.provenance, provenance);
+  const report = await readFile(join(scanDir, "report.md"), "utf8");
+  const { export: csv } = await command("export-findings", {
+    scanId,
+    format: "csv",
+  });
+  const rows = await readFile(csv.path, "utf8");
+  const sarif = JSON.parse(
+    await readFile(join(scanDir, "exports/results.sarif"), "utf8"),
+  );
+  const [result] = sarif.runs[0].results;
+  assert.deepEqual(result.properties.leads, [primary, supporting]);
+  for (const { ruleId } of [primary, supporting]) {
+    for (const output of [report, rows, result.message.text])
+      assert.match(output, new RegExp(`\\b${ruleId}\\b`));
+    const scoped = await command("list-findings", {
+      scanId,
+      query: ruleId.toLowerCase(),
+    });
+    assert.equal(scoped.findingsPage.total, 1);
+    const global = await command("list-global-findings", { query: ruleId });
+    assert.equal(global.findings[0].scanId, scanId);
+  }
+});
