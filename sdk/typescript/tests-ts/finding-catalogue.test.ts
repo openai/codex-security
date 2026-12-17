@@ -2,6 +2,7 @@ import { confirmedGroup, findingPair } from "./support/finding-matches.js";
 import { recordingCodex } from "./support/codex.js";
 import { describe, expect, spyOn, test } from "bun:test";
 import {
+  catalogueCard,
   compactFinding,
   type ComparisonFinding,
 } from "../src/finding-catalogue.js";
@@ -68,6 +69,17 @@ function conversation(
 }
 
 describe("finding catalogue", () => {
+  test("equal earlier descriptions retain the first occurrence's data", () => {
+    const cwe = ["CWE-79"];
+    const card = catalogueCard([
+      finding("first", { taxonomy: { cwe } }),
+      finding("second", { taxonomy: { cwe: [...cwe] } }),
+      finding("latest"),
+    ]);
+    cwe.push("CWE-80");
+    expect(card["earlierDescriptions"]).toEqual([{ taxonomy: { cwe } }]);
+  });
+
   test("only string roles identify control locations", () => {
     const control = { path: "owner", role: "expected_control" };
     const card = compactFinding(
