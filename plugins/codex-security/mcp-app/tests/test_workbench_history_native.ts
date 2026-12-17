@@ -296,6 +296,8 @@ if (process.platform === "win32")
     rmSync(link);
     const git = process.env.CODEX_SECURITY_GIT!;
     execFileSync(git, ["init", "--quiet", root]);
+    const command = join(repository, "run.CMD");
+    writeFileSync(command, "x");
     const saved = digest([
       ["format", "codex-security-snapshot/v1"],
       ["tracked-diff", ""],
@@ -312,11 +314,16 @@ if (process.platform === "win32")
           ...script,
         ]),
       ],
+      ["untracked-path", "run.CMD"],
+      ["untracked-mode", String(0o777)],
+      ["untracked-kind", "file"],
+      ["untracked-size", "1"],
+      ["untracked-content-sha256", hash("sha256", "x", "buffer")],
     ]);
-    assert.equal(
-      await worktreeContentDigest(git, repository, ".", saved),
-      saved,
-    );
+    const snapshot = () => worktreeContentDigest(git, repository, ".", saved);
+    assert.equal(await snapshot(), saved);
+    writeFileSync(command, "y");
+    assert.notEqual(await snapshot(), saved);
   });
 
 test("completion accepts trusted local files and refuses redirected directories", (t) => {

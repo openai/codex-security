@@ -219,16 +219,24 @@ type DirectoryOptions = {
 
 // Private directories remain writable for cleanup. Git patches can change
 // file type and executable bits, but cannot describe other permissions.
-function snapshotMode(path: string, mode: number, original = mode) {
+function snapshotMode(
+  path: string,
+  mode: number,
+  original = mode,
+  link?: Buffer,
+) {
   const changed = original ^ mode;
   const type = mode & constants.S_IFMT;
   const mask = constants.S_IFMT | (type === constants.S_IFREG ? 0o100 : 0);
   const permissions = (changed & mask ? mode : original) & 0o7777;
   // Node.js reports no execute bits on Windows. Snapshots saved by the Python
   // workbench have them for directories and names Windows runs directly.
+  // Treat absolute links as junctions without following their targets.
   const executable =
     windows &&
-    (type === constants.S_IFDIR || /\.(?:bat|cmd|com|exe)$/iu.test(path));
+    (type === constants.S_IFDIR ||
+      link?.indexOf(linkPrefix) === 0 ||
+      /\.(?:bat|cmd|com|exe)$/iu.test(path));
   return String(executable ? permissions | 0o111 : permissions);
 }
 
@@ -353,19 +361,15 @@ export async function directoryContentDigest(
         }
         const hash = order === "path" ? [] : directory;
         const link = info.isSymbolicLink() ? linkBytes(child) : undefined;
-        // Junctions are directories, although Node.js reports them as links.
-        const junction = windows && link?.indexOf(linkPrefix) === 0;
-        const fileMode = junction
-          ? constants.S_IFDIR | (info.mode & 0o777)
-          : info.mode;
         field(hash, "path", encodeGitPath(relative));
         field(
           hash,
           "mode",
           snapshotMode(
             name,
-            fileMode,
+            info.mode,
             replay?.modes.get(join(target, relative)),
+            link,
           ),
         );
         if (link) {
