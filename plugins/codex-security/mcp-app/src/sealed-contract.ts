@@ -424,22 +424,30 @@ export function comparisonReader() {
     readSealedContract(
       directory,
       { expectedScanId, expectedManifestDigest, profile },
-      (validators ??= loadContractValidators()),
+      {
+        validators: (validators ??= loadContractValidators()),
+        comparison: true,
+      },
     );
 }
 
 async function readSealedContract(
   scanDirectory: string,
   options: ContractOptions,
-  comparison?: ReturnType<typeof loadContractValidators>,
+  shared?: {
+    validators: ReturnType<typeof loadContractValidators>;
+    comparison?: boolean;
+  },
 ) {
+  const comparison = shared?.comparison;
   const operation =
     options.profile === "validation" ? "tracking" : (options.profile ?? "sdk");
   const exporting = operation === "findings-export";
   const format = options.findingsFormat ?? "json";
   const sarif = exporting && format === "sarif";
   const profile = operation === "sdk" ? "sdk" : "tracking";
-  const validators = await (comparison ?? loadContractValidators(options));
+  const validators = await (shared?.validators ??
+    loadContractValidators(options));
   return withVerifiedScanRoot(
     scanDirectory,
     options.signal,
@@ -667,15 +675,50 @@ function normalizeTrackingCoverage(payload: unknown): void {
   }
 }
 
-// Accept new documents only after schema and cross-document validation. The
-// returned validator is reused if completion adds warnings before publication.
-export async function validatePreparedDocuments(
+// Preparation, sealed replay and automatic SARIF export all use the same
+// installed contract. Keep the compiled validators local to one finalization.
+// An explicit schema directory can change between reads.
+export function finalizationContract() {
+  let installed: ReturnType<typeof loadContractValidators> | undefined;
+  const load = (schemaDirectory?: string) =>
+    schemaDirectory === undefined
+      ? (installed ??= loadContractValidators())
+      : loadContractValidators({ schemaDirectory });
+  return {
+    read: (
+      directory: string,
+      options: Pick<
+        ContractOptions,
+        "schemaDirectory" | "expectedManifestDigest" | "findingsFormat"
+      >,
+    ) =>
+      readSealedContract(
+        directory,
+        { ...options, profile: "findings-export" },
+        { validators: load(options.schemaDirectory) },
+      ),
+    validate: async (
+      manifest: ScanManifest,
+      findings: FindingsDocument,
+      coverage: CoverageDocument,
+      schemaDirectory?: string,
+    ) =>
+      validatePreparedDocuments(
+        manifest,
+        findings,
+        coverage,
+        await load(schemaDirectory),
+      ),
+  };
+}
+
+// Revalidate the documents if completion adds warnings before publication.
+function validatePreparedDocuments(
   manifest: ScanManifest,
   findings: FindingsDocument,
   coverage: CoverageDocument,
-  schemaDirectory?: string,
+  validators: Awaited<ReturnType<typeof loadContractValidators>>,
 ) {
-  const validators = await loadContractValidators({ schemaDirectory });
   const documents = {
     "scan-manifest.json": manifest,
     "findings.json": findings,
@@ -1405,7 +1448,14 @@ async function loadContractValidators({
   // The plugin schemas are the immutable v0 contract. They are valid Draft
   // 2020-12 but intentionally omit redundant local `type` keywords that Ajv's
   // optional strict-schema linter requires.
-  const ajv = new Ajv2020({ allErrors: false, strict: false, verbose: true });
+  const ajv = new Ajv2020({
+    allErrors: false,
+    strict: false,
+    verbose: true,
+    // These short-lived helpers spend more time optimizing generated code
+    // than they save over the few documents in a scan.
+    code: { optimize: false },
+  });
   ajv.addFormat("date-time", validRfc3339DateTime);
   const validators = [];
   for (const [filename, schemaName] of Object.entries(DOCUMENTS)) {

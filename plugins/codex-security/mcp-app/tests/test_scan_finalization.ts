@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
+import { promises as fs } from "node:fs";
 import {
   cp,
   link,
@@ -13,7 +14,11 @@ import {
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { Finding } from "../src/models.js";
-import { importPluginSource, importSource } from "./import-module.ts";
+import {
+  importPluginSource,
+  importSource,
+  syncBuiltinMocks,
+} from "./import-module.ts";
 import { apiSurface, finding, scanId } from "./scan-draft-fixture.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 import { helpersPath, runHelper } from "./support/commands.ts";
@@ -136,6 +141,55 @@ for (const separate of [false, true]) {
     },
   );
 }
+
+test("each finalization loads its own installed schemas once, including SARIF and replay", async (t) => {
+  const { directory } = await fixture(t);
+  const reads = t.mock.method(fs, "readFile");
+  syncBuiltinMocks(t);
+  for (const sealed of [false, true]) {
+    reads.mock.resetCalls();
+    const prepared = await prepareScanFinalization(directory);
+    assert.equal(prepared.wasSealed, sealed);
+    await writePreparedScanFinalization(prepared);
+    const sarif = await readFile(
+      join(directory, "exports/results.sarif"),
+      "utf8",
+    );
+    assert.equal(JSON.parse(sarif).runs[0].results.length, 2);
+    const schemas = reads.mock.calls
+      .map(({ arguments: [path] }) => String(path))
+      .filter((path) => path.endsWith(".schema.json"));
+    assert.deepEqual(
+      schemas.sort(),
+      ["coverage", "findings", "scan-manifest"].map((name) =>
+        join(pluginRoot, "schemas", name + ".schema.json"),
+      ),
+    );
+  }
+});
+
+test("automatic export rechecks an explicit schema directory", async (t) => {
+  const { root, directory } = await fixture(t);
+  const schemaDirectory = join(root, "schemas");
+  await cp(join(pluginRoot, "schemas"), schemaDirectory, { recursive: true });
+  const prepared = await prepareScanFinalization(directory, {
+    schemaDirectory,
+  });
+  await rm(join(schemaDirectory, "findings.schema.json"));
+  const warnings = t.mock.method(console, "error", () => {});
+  await writePreparedScanFinalization(prepared);
+  assert.match(
+    String(warnings.mock.calls[0].arguments[0]),
+    /automatic SARIF export failed: .*findings\.schema\.json/,
+  );
+  await assert.rejects(readFile(join(directory, "exports/results.sarif")), {
+    code: "ENOENT",
+  });
+  const replay = await prepareScanFinalization(directory);
+  assert.equal(replay.wasSealed, true);
+  await writePreparedScanFinalization(replay);
+  assert.ok((await readFile(join(directory, "exports/results.sarif"))).length);
+});
 
 test(
   "scoping, changed receipts, and symlinked outputs fail safely",
