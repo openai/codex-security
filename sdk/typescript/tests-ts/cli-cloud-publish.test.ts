@@ -31,7 +31,7 @@ import {
   csvRow,
   writeCloudLogin,
 } from "./support/cloud-publication.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { rejecting, throwing } from "./support/errors.js";
 
 import { createCliTest, captureCli, failingOutput } from "./support/cli-run.js";
@@ -42,11 +42,11 @@ const receipt = {
   findingCount: 1,
 };
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "cloud-saved-scans-",
   false,
 );
-afterEach(cleanup);
 
 function cloud(...args: string[]) {
   return ["publish", "scan", "--to", "cloud", ...args];
