@@ -33,6 +33,7 @@ CLI. The guides cover local and Cloud imports unless the table says otherwise.
 | [GitHub code scanning](github-code-scanning.md)             | `github`      | Alerts selected for one repository and Git ref                                  |
 | [GitHub Dependabot](github-dependabot.md)                   | `github`      | Dependency alerts exported from one repository                                  |
 | [GitHub Security Advisories](github-security-advisories.md) | `github`      | Selected repository or global advisories                                        |
+| [ModelScan](modelscan.md)                                   | `modelscan`   | Saved model-file JSON report from a checkout-relative scan (local only)         |
 | [OpenGrep](opengrep.md)                                     | `opengrep`    | Native scan JSON, optionally gzip-compressed                                    |
 | [Semgrep](semgrep.md)                                       | `semgrep`     | CLI/CI JSON, SARIF, selected Guardian findings, or Platform Web API reports     |
 | [Snyk](snyk.md)                                             | `snyk`        | CLI JSON, plugin exports, SARIF, or monitored Code and Open Source issues       |
@@ -66,7 +67,7 @@ Ask it to preview the report with your configured model.
 > Endor findings the CLI would import and which it would skip. Stop there.
 
 If you selected specific findings, compare the preview with your selection.
-Check for missing, duplicate or unexpected occurrences. For OpenGrep, check
+Check for missing, duplicate or unexpected occurrences. For OpenGrep and ModelScan, check
 `report.errors` as well as exclusions, even when the findings list is empty.
 
 ## Save or publish and verify
@@ -77,8 +78,8 @@ from the preview for your destination](sonar.md#import-and-verify).
 **Save locally.** Remove `--dry-run` and confirm. In automation, use `--yes`
 after reviewing the preview.
 
-**Send to Cloud.** Tenable One, Tenzai, and CrowdStrike reports support local
-imports only. For a supported Cloud report, keep the file, provider, source key,
+**Send to Cloud.** Check the [scanner table](#choose-your-scanner) for local-only
+readers. For a supported Cloud report, keep the file, provider, source key,
 and scanner options from the local preview. Set `--to cloud` and pass the
 connected repository URL or Cloud ID to `--repository`, then preview again with
 `--dry-run --format json`. See [Cloud setup](../../sdk/typescript/docs/cli.md#preview-and-publish).

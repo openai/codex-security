@@ -136,6 +136,7 @@ const distModules = [
   "tenzai-submissions",
   "tenzai-validation-provider",
   "crowdstrike-findings",
+  "modelscan-findings",
   "wiz-findings",
   "codex-prompt",
   "codex-sdk-environment",
