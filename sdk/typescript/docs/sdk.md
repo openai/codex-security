@@ -526,6 +526,27 @@ mock scans, and the plugin version used at launch. Treat missing fields as unkno
 If `run()` rejects before you receive a registration, record the error separately
 from saved scan outcomes. The caller may have missed the registration receipt.
 
+Use `onFindingUpdate` to observe reviewed findings during a local Standard,
+Diff, or Deep scan.
+The same finding ID links the first assessment to later changes and the final
+disposition. For example:
+
+```ts
+await security.run(repository, {
+  onFindingUpdate(update) {
+    console.log(update.kind, update.findingId, update.severity, update.title);
+  },
+});
+```
+
+Standard and Diff publish accepted review checkpoints. Deep publishes the
+coordinator's merged findings after a batch of completed passes. Resuming a
+scan can replay earlier events. Use `(scanId, cursor)` to recognize a
+delivery your application has already processed. An SDK scan
+using the file-only handoff can first surface findings when the SDK seals its
+result. Use the [plugin MCP feed](https://github.com/openai/codex-security/blob/main/docs/agent-workflows.md#follow-reviewed-findings-during-a-scan)
+to read from a saved cursor.
+
 Use `onProgress` for scan progress and `onMeasurement` for observed token/cost
 subtotals, coverage, and collection time. `onCost` and `onUsage` report complete
 totals. `onUsageObservation` reports the native token measurement time
@@ -534,6 +555,13 @@ Each reading has its own `observedAt` timestamp and percentages used in each
 reported window. An allowance can arrive before any token measurement. See
 [telemetry and measurement](telemetry.md) for operation receipts, collection
 controls, replay, and reporting definitions.
+
+On a local Windows drive, `onActivity` can report a repository-relative path
+when the tool spells the checkout directory with different casing. The SDK
+compares the directories' filesystem identities on the scan host and preserves
+the spelling of the relative filename. A different checkout, an inaccessible
+directory, or a case difference in a UNC share or directory yields no path for
+that operand.
 
 Follow scans with `onWorkerEvent` and `onReconnect`. `onWorkerEvent` reports
 persisted worker sessions discovered by the SDK's existing session tracker,
