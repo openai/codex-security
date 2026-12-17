@@ -112,6 +112,7 @@ interface ScanDashboardOptions {
 
 interface TimedScanActivity extends ScanActivity {
   recordedAt: number;
+  rendered?: { width: number; spin?: string; lines: DashboardActivityLine[] };
 }
 
 interface ComponentView {
@@ -180,10 +181,6 @@ export class ScanDashboard {
   #showComponent = false;
   #componentSummary: string | null = null;
   readonly #activities: TimedScanActivity[] = [];
-  readonly #activityCache = new WeakMap<
-    TimedScanActivity,
-    { width: number; icon: string | undefined; lines: DashboardActivityLine[] }
-  >();
   readonly #details: (ScanSessionEvent & { recordedAt: number })[] = [];
   #detailsCache: {
     width: number;
@@ -659,27 +656,21 @@ export class ScanDashboard {
     );
     const previous = this.#activities[existing];
     const recordedAt = previous?.recordedAt ?? this.#options.clock.now();
-    const entry = { ...activity, recordedAt };
+    const entry = { ...activity, recordedAt, rendered: undefined };
     if (this.#view === "activity" && this.#scrollOffset !== 0) {
       const width = this.#width();
       const rows = (entries: TimedScanActivity[]) =>
         this.#summaryLines(width, entries).length;
-      const newRows = rows([entry]);
-      if (!previous) {
-        // Count the append before evicting the oldest entry.
-        this.#scrollOffset += newRows;
-      } else {
-        const change = newRows - rows([previous]);
-        if (change) {
-          const rowsAfter = rows(this.#activities.slice(existing + 1));
-          const topFromEnd = this.#scrollOffset + this.#activityRows();
-          if (rowsAfter < topFromEnd) {
-            // Changes above the viewport move its index but not its distance from the end.
-            this.#scrollOffset = Math.max(
-              0,
-              this.#scrollOffset + Math.max(change, rowsAfter - topFromEnd),
-            );
-          }
+      const change = rows([entry]) - (previous ? rows([previous]) : 0);
+      // Include an appended entry before evicting old history.
+      if (!previous) this.#scrollOffset += change;
+      else if (change) {
+        // A replacement above the viewport leaves its distance from the end intact.
+        const after = rows(this.#activities.slice(existing + 1));
+        const visible = this.#scrollOffset + this.#activityRows() - after;
+        if (visible > 0) {
+          const delta = Math.max(change, -visible);
+          this.#scrollOffset = Math.max(0, this.#scrollOffset + delta);
         }
       }
     }
@@ -718,8 +709,7 @@ export class ScanDashboard {
     const { footer, details } = this.#usageLayout();
     const maximum = Math.max(
       0,
-      this.#activityLines(this.#width()).length +
-        details.length -
+      this.#activityLines(this.#width(), details).length -
         this.#activityRows(footer.length),
     );
     this.#scrollOffset = Math.max(
@@ -765,14 +755,10 @@ export class ScanDashboard {
     const activityRows = Math.max(1, availableRows);
     const divider = `  ${"─".repeat(Math.max(0, width - 4))}`;
     const time = formatElapsed(this.#elapsed(this.#finishedAt));
-    let history = this.#activityLines(width);
-    if (details.length > 0) history = history.concat(details);
+    const history = this.#activityLines(width, details);
     const maximumOffset = Math.max(0, history.length - activityRows);
     this.#scrollOffset = Math.min(this.#scrollOffset, maximumOffset);
-    const first = Math.max(
-      0,
-      history.length - activityRows - this.#scrollOffset,
-    );
+    const first = maximumOffset - this.#scrollOffset;
     const activity = history.slice(first, first + activityRows);
     if (activity.length === 0) {
       activity.push({
@@ -1165,145 +1151,104 @@ export class ScanDashboard {
     );
   }
 
-  #activityLines(width: number): DashboardActivityLine[] {
-    if (this.#view === "details") {
-      let cache = this.#detailsCache;
-      if (
-        cache === null ||
-        cache.width !== width ||
-        cache.source !== this.#source
-      ) {
-        this.#detailsCache = cache = {
-          width,
-          source: this.#source,
-          count: 0,
-          lines: [],
-          summaries: new Map(),
-        };
+  #activityLines(width: number, readings: DashboardActivityLine[] = []) {
+    if (this.#view !== "details")
+      return this.#summaryLines(width, this.#activities);
+    let cache = this.#detailsCache;
+    if (
+      cache === null ||
+      cache.width !== width ||
+      cache.source !== this.#source
+    ) {
+      this.#detailsCache = cache = {
+        width,
+        source: this.#source,
+        count: 0,
+        lines: [],
+        summaries: new Map(),
+      };
+    }
+    const events = this.#details.slice(cache.count);
+    cache.count = this.#details.length;
+    for (const { threadId, worker, event, recordedAt } of events) {
+      if (this.#source !== "all" && this.#source !== (worker ?? "main")) {
+        continue;
       }
-      if (cache.count === this.#details.length) return cache.lines;
-      const events = this.#details.slice(cache.count);
-      cache.count = this.#details.length;
-      for (const { threadId, worker, event, recordedAt } of events) {
-        if (this.#source !== "all" && this.#source !== (worker ?? "main")) {
-          continue;
-        }
-        const type =
-          typeof event["type"] === "string" ? event["type"] : "event";
-        const raw = event["payload"];
-        let description = detailsDescription(type, raw);
-        if (description === undefined) continue;
+      const type = typeof event["type"] === "string" ? event["type"] : "event";
+      const raw = event["payload"];
+      let description = detailsDescription(type, raw);
+      if (description === undefined) continue;
 
-        const payload = isRecord(raw) ? raw : {};
-        const itemType = payload["type"];
-        const prose =
-          typeof itemType === "string" &&
-          /^(?:message|agent_message|reasoning|agent_reasoning.*)$/u.test(
-            itemType,
-          );
-        if (prose) {
-          const seen = cache.summaries.get(threadId) ?? new Set<string>();
-          cache.summaries.set(threadId, seen);
-          if (itemType === "reasoning" && Array.isArray(payload["summary"])) {
-            const summary = payload["summary"].filter(
-              (part) => !isRecord(part) || !seen.has(String(part["text"])),
-            );
-            if (summary.length === 0) continue;
-            for (const part of summary) {
-              if (isRecord(part) && typeof part["text"] === "string") {
-                seen.add(part["text"]);
-              }
-            }
-            description = detailsDescription(type, { ...payload, summary });
-          }
-          if (description === undefined || seen.has(description)) continue;
-          seen.add(description);
-          if (itemType === "agent_reasoning") {
-            seen.add(detailsText(payload["text"]));
-          }
-        } else {
-          cache.summaries.delete(threadId);
-        }
-
-        const source = worker === undefined ? "main" : `worker ${worker}`;
-        const prefix = fitActivityPrefix(
-          `  [${formatLocalTime(recordedAt)}] ${source} · `,
-          width,
+      const payload = isRecord(raw) ? raw : {};
+      const itemType = payload["type"];
+      const prose =
+        typeof itemType === "string" &&
+        /^(?:message|agent_message|reasoning|agent_reasoning.*)$/u.test(
+          itemType,
         );
-        const { text: content, markup } = prose
-          ? inlineMarkup(description, "details")
-          : { text: description };
-        const paragraphs = content.split(/\r?\n/u);
-        const lines =
-          paragraphs.length === 1
-            ? wrapActivity(prefix, content, width)
-            : paragraphs.flatMap((line, index) =>
-                wrapCode(
-                  index === 0 ? prefix : " ".repeat(prefix.length),
-                  line,
-                  width,
-                ),
-              );
-        for (const text of lines) {
+      if (prose) {
+        const seen = cache.summaries.get(threadId) ?? new Set<string>();
+        cache.summaries.set(threadId, seen);
+        if (itemType === "reasoning" && Array.isArray(payload["summary"])) {
+          const summary = payload["summary"].filter(
+            (part) => !isRecord(part) || !seen.has(String(part["text"])),
+          );
+          if (summary.length === 0) continue;
+          for (const part of summary) {
+            if (isRecord(part) && typeof part["text"] === "string") {
+              seen.add(part["text"]);
+            }
+          }
+          description = detailsDescription(type, { ...payload, summary });
+        }
+        if (description === undefined || seen.has(description)) continue;
+        seen.add(description);
+        if (itemType === "agent_reasoning") {
+          seen.add(detailsText(payload["text"]));
+        }
+      } else {
+        cache.summaries.delete(threadId);
+      }
+
+      const source = worker === undefined ? "main" : `worker ${worker}`;
+      const prefix = fitActivityPrefix(
+        `  [${formatLocalTime(recordedAt)}] ${source} · `,
+        width,
+      );
+      const { text: content, markup } = prose
+        ? inlineMarkup(description, "details")
+        : { text: description };
+      const paragraphs = content.split(/\r?\n/u);
+      const multiline = paragraphs.length > 1;
+      const indent = " ".repeat(prefix.length);
+      for (const [index, paragraph] of paragraphs.entries()) {
+        const label = index ? indent : prefix;
+        for (const text of wrapActivity(label, paragraph, width, multiline))
           cache.lines.push({
             text,
             kind: "path",
-            markup: markup?.(text, prefix.length),
+            markup: markup?.(text, label.length),
           });
-        }
       }
-      return cache.lines;
     }
-    return this.#summaryLines(width, this.#activities);
+    return historyRows(
+      [cache.lines, readings],
+      cache.lines.length + readings.length,
+    );
   }
 
-  #summaryLines(
-    width: number,
-    activities: readonly TimedScanActivity[],
-  ): DashboardActivityLine[] {
+  #summaryLines(width: number, activities: readonly TimedScanActivity[]) {
     const runningIcon = ["◐", "◓", "◑", "◒"][this.#elapsed() % 4];
-    const lines: DashboardActivityLine[] = [];
-    const append = (
-      prefix: string,
-      value: string,
-      kind: DashboardActivityLine["kind"],
-    ): void => {
-      prefix = fitActivityPrefix(prefix, width);
-      if (kind !== "message" && kind !== "reasoning") {
-        for (const text of wrapActivity(prefix, value, width)) {
-          lines.push({ text, kind });
-        }
-        return;
-      }
-
-      const continuation = " ".repeat(prefix.length);
-      let started = false;
-      let fenced = false;
-      for (const source of value.split(/\r?\n/u)) {
-        if (/^\s*```/u.test(source)) {
-          fenced = !fenced;
-          continue;
-        }
-        const { text: description, markup } = fenced
-          ? { text: source }
-          : inlineMarkup(source, "activity");
-        const wrap = fenced ? wrapCode : wrapActivity;
-        const wrapped = wrap(
-          started ? continuation : prefix,
-          description,
-          width,
-        );
-        for (const text of wrapped) {
-          lines.push({
-            text,
-            kind: fenced ? "code" : kind,
-            markup: markup?.(text, prefix.length),
-          });
-          started = true;
-        }
-      }
-    };
+    const groups: DashboardActivityLine[][] = [];
+    let length = 0;
     for (const entry of activities) {
+      const spin = entry.status === "running" ? runningIcon : undefined;
+      const cached = entry.rendered;
+      if (cached?.width === width && cached.spin === spin) {
+        groups.push(cached.lines);
+        length += cached.lines.length;
+        continue;
+      }
       const kind: DashboardActivityKind = entry.id.startsWith("scan-note-")
         ? /\b(?:warning|unavailable|interrupted|retrying)\b|could not be confirmed|capacity changed/iu.test(
             entry.description,
@@ -1312,33 +1257,70 @@ export class ScanDashboard {
           : "status"
         : entry.kind;
       const icon =
-        entry.status === "failed"
-          ? "×"
-          : entry.status === "running"
-            ? runningIcon
-            : ACTIVITY_MARKERS[kind];
-      const cached = this.#activityCache.get(entry);
-      if (cached?.width === width && cached.icon === icon) {
-        for (const line of cached.lines) lines.push(line);
-        continue;
-      }
-      const first = lines.length;
-      const timestamp = `[${formatLocalTime(entry.recordedAt)}]`;
+        entry.status === "failed" ? "×" : (spin ?? ACTIVITY_MARKERS[kind]);
+      const lines: DashboardActivityLine[] = [];
+      const time = formatLocalTime(entry.recordedAt);
+      const label = `  [${time}] ${icon} `;
+      const prefix = fitActivityPrefix(label, width);
       const worker =
         entry.worker === undefined ? "" : `worker ${entry.worker} · `;
-      const prefix = `  ${timestamp} ${icon} `;
-      append(prefix, `${worker}${entry.description}`, kind);
-      for (const path of entry.paths) {
-        append(" ".repeat(prefix.length), path, "path");
+      const value = `${worker}${entry.description}`;
+      if (kind === "message" || kind === "reasoning") {
+        const indent = " ".repeat(prefix.length);
+        let fenced = false;
+        for (const source of value.split(/\r?\n/u)) {
+          if (/^\s*```/u.test(source)) {
+            fenced = !fenced;
+            continue;
+          }
+          const { text: description, markup } = fenced
+            ? { text: source }
+            : inlineMarkup(source, "activity");
+          const start = lines.length ? indent : prefix;
+          for (const text of wrapActivity(start, description, width, fenced)) {
+            lines.push({
+              text,
+              kind: fenced ? "code" : kind,
+              markup: markup?.(text, start.length),
+            });
+          }
+        }
+      } else {
+        for (const text of wrapActivity(prefix, value, width))
+          lines.push({ text, kind });
       }
-      this.#activityCache.set(entry, {
-        width,
-        icon,
-        lines: lines.slice(first),
-      });
+      for (const path of entry.paths) {
+        const indent = fitActivityPrefix(" ".repeat(label.length), width);
+        for (const text of wrapActivity(indent, path, width))
+          lines.push({ text, kind: "path" });
+      }
+      entry.rendered = { width, spin, lines };
+      groups.push(lines);
+      length += lines.length;
     }
-    return lines;
+    return historyRows(groups, length);
   }
+}
+
+// Most refreshes show the live end. Walk back only to the first visible row.
+function historyRows(groups: DashboardActivityLine[][], length: number) {
+  return {
+    length,
+    slice(start: number, end: number) {
+      const result: DashboardActivityLine[] = [];
+      start = Math.trunc(start);
+      end = Math.trunc(end);
+      let offset = length;
+      for (let i = groups.length - 1; i >= 0 && offset > start; i--) {
+        const rows = groups[i]!;
+        offset -= rows.length;
+        const last = Math.min(rows.length, end - offset);
+        const first = Math.max(0, start - offset);
+        for (let j = last - 1; j >= first; j--) result.push(rows[j]!);
+      }
+      return result.reverse();
+    },
+  };
 }
 
 function detailsDescription(
@@ -1507,110 +1489,100 @@ function fitActivityPrefix(prefix: string, width: number): string {
   return width <= 2 ? "" : fitLine(terminalText(prefix), width - 2);
 }
 
-function wrapActivity(prefix: string, value: string, width: number): string[] {
-  prefix = fitActivityPrefix(prefix, width);
-  const available = Math.max(1, width - stringWidth(prefix));
-  const continuation = " ".repeat(prefix.length);
-  const lines: string[] = [];
-  const append = (text: string): void => {
-    lines.push(`${lines.length === 0 ? prefix : continuation}${text}`);
-  };
-  let current = "";
-  let separator = "";
-  let currentWidth = 0;
-  const widths = new Map<string, number>();
-  const wrappedWords = new Map<string, ReturnType<typeof columnChunks>>();
-  const text = terminalText(value);
-  const segments = graphemes.segment(text);
-  let offset = 0;
-  for (const word of text.split(/(\s+)/u)) {
-    const start = offset;
-    offset += word.length;
-    if (/^\s+$/u.test(word)) {
-      separator = word;
-      continue;
-    }
-    const ascii = /^[\u0020-\u007E]*$/u.test(word);
-    let parts = ascii ? undefined : wrappedWords.get(word);
-    if (!parts && (!ascii || word.length > available)) {
-      parts = columnChunks(word, available, widths, segments, start);
-      if (!ascii) wrappedWords.set(word, parts);
-    }
-    const last = parts?.at(-1);
-    const size = last?.columns ?? word.length;
-    const gap = current ? stringWidth(separator) : 0;
-    if ((parts && parts.length > 1) || currentWidth + gap + size > available) {
-      if (current) append(current);
-      if (parts)
-        for (let i = 0; i < parts.length - 1; i++) append(parts[i]!.text);
-      current = last?.text ?? word;
-      currentWidth = size;
-    } else {
-      currentWidth += gap + size;
-      current = current ? current + separator + word : word;
-    }
-    separator = "";
-  }
-  if (current !== "") append(current);
-  return lines;
-}
-
-function columnChunks(
+function wrapActivity(
+  prefix: string,
   value: string,
   width: number,
-  widths = new Map<string, number>(),
-  segments = graphemes.segment(value),
-  offset = 0,
-): { text: string; columns: number }[] {
-  const parts: { text: string; columns: number }[] = [];
-  let start = 0;
-  let cursor = 0;
-  let columns = 0;
-  const flush = () => {
-    parts.push({ text: value.slice(start, cursor), columns });
-    start = cursor;
-    columns = 0;
-  };
-  const appendGraphemes = (end: number) => {
-    while (cursor < end) {
-      const next = segments.containing(offset + cursor)!;
-      const boundary = Math.min(end, next.index + next.segment.length - offset);
-      const segment = value.slice(cursor, boundary);
-      let size = widths.get(segment);
-      if (size === undefined) {
-        size = stringWidth(segment);
-        widths.set(segment, size);
-      }
-      if (cursor > start && columns + size > width) flush();
-      columns += size;
-      cursor = boundary;
-    }
-  };
-  for (const match of value.matchAll(/[\u0020-\u007E]{2,}/gu)) {
-    // Only skip segmentation inside ASCII runs. Edge characters may
-    // belong to graphemes on either side.
-    appendGraphemes(match.index + 1);
-    const end = match.index + match[0].length - 1;
-    while (cursor < end) {
-      if (columns >= width) flush();
-      const size = Math.min(width - columns, end - cursor);
-      columns += size;
-      cursor += size;
-    }
-  }
-  appendGraphemes(value.length);
-  if (cursor > start || !parts.length) flush();
-  return parts;
-}
-
-function wrapCode(prefix: string, value: string, width: number): string[] {
+  code = false,
+): string[] {
   prefix = fitActivityPrefix(prefix, width);
   const prefixWidth = stringWidth(prefix);
-  const continuation = " ".repeat(prefixWidth);
-  return columnChunks(
-    terminalText(value),
-    Math.max(1, width - prefixWidth),
-  ).map((part, index) => `${index === 0 ? prefix : continuation}${part.text}`);
+  const available = Math.max(1, width - prefixWidth);
+  const continuation = " ".repeat(code ? prefixWidth : prefix.length);
+  const text = terminalText(value);
+  const segments = graphemes.segment(text);
+  const widths = new Map<string, number>();
+  if (code) {
+    const { full = [], tail } = columnChunks(text, 0);
+    full.push(tail);
+    return full.map((line, index) => (index ? continuation : prefix) + line);
+  }
+
+  const lines: string[] = [];
+  const append = (line: string) =>
+    lines.push((lines.length ? continuation : prefix) + line);
+  const wrappedWords = new Map<string, ReturnType<typeof columnChunks>>();
+  let current = "";
+  let currentWidth = 0;
+  let start = 0;
+  let separator = "";
+  // A final empty word preserves trailing spaces that fit.
+  for (const gap of text.matchAll(/\s+|$/gu)) {
+    const word = text.slice(start, gap.index);
+    const unicode = /[^\u0020-\u007E]/u.test(word);
+    let parts = unicode ? wrappedWords.get(word) : undefined;
+    if (!parts && (unicode || word.length > available)) {
+      parts = columnChunks(word, start);
+      if (unicode) wrappedWords.set(word, parts);
+    }
+    const size = parts?.columns ?? word.length;
+    const gapWidth = separator === " " ? 1 : stringWidth(separator);
+    const total = currentWidth + gapWidth + size;
+    if (parts?.full || total > available) {
+      if (current) append(current);
+      for (const line of parts?.full ?? []) append(line);
+      current = parts?.tail ?? word;
+      currentWidth = size;
+    } else {
+      currentWidth = total;
+      current += separator + word;
+    }
+    separator = current ? gap[0] : "";
+    start = gap.index + gap[0].length;
+  }
+  if (current) append(current);
+  return lines;
+
+  function columnChunks(value: string, offset: number) {
+    let full: string[] | undefined;
+    let start = 0;
+    let cursor = 0;
+    let columns = 0;
+    const flush = () => {
+      (full ??= []).push(value.slice(start, cursor));
+      start = cursor;
+      columns = 0;
+    };
+    // Only skip segmentation inside ASCII runs. Edge characters may
+    // belong to graphemes on either side.
+    const runs = /[\u0020-\u007E]{2,}/g;
+    while (cursor < value.length) {
+      const run = runs.exec(value);
+      const end = run ? run.index + 1 : value.length;
+      while (cursor < end) {
+        const { index, segment } = segments.containing(offset + cursor)!;
+        const next = Math.min(end, index + segment.length - offset);
+        const glyph = value.slice(cursor, next);
+        let size = widths.get(glyph);
+        if (size === undefined) {
+          size = stringWidth(glyph);
+          widths.set(glyph, size);
+        }
+        if (cursor > start && columns + size > available) flush();
+        columns += size;
+        cursor = next;
+      }
+      if (!run) break;
+      const last = runs.lastIndex - 1;
+      while (cursor < last) {
+        if (columns >= available) flush();
+        const size = Math.min(available - columns, last - cursor);
+        columns += size;
+        cursor += size;
+      }
+    }
+    return { full, tail: value.slice(start), columns };
+  }
 }
 
 function styleLine(
