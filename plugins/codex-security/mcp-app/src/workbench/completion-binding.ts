@@ -14,7 +14,12 @@ import type {
 } from "../scan-finalization";
 import { indexFindings } from "./findings";
 import { scanLocalRegularFile, trustedRoot } from "./finding-artifacts";
-import { scanContract, scanRecipe } from "./scan-contract";
+import {
+  registeredDiffPaths,
+  registeredPathSelection,
+  scanContract,
+  scanRecipe,
+} from "./scan-contract";
 import { manifestBound } from "./scan-manifest";
 import { selectRow } from "./sqlite-rows";
 
@@ -44,35 +49,15 @@ export function expectedCoverageMode(scan: CompletionScan) {
 export function requestedFindingScope(scan: CompletionScan): FindingScope {
   const recipe = scanRecipe(scan);
   if (recipe?.mock === true) return { includePaths: ["mock"] };
-  if (scan.mode === "diff" && scan.source_scopes_json) {
-    const saved = parseJson(String(scan.source_scopes_json));
-    if (isRecord(saved) && "diffPaths" in saved) {
-      if (
-        !Array.isArray(saved.diffPaths) ||
-        !saved.diffPaths.every((p) => typeof p === "string")
-      )
-        throw new Error(
-          "Diff inventory was unavailable at registration. Start a new scan with the required Git objects available locally.",
-        );
-      return new Set(saved.diffPaths);
-    }
+  if (scan.mode === "diff") {
+    const paths = registeredDiffPaths(scan.source_scopes_json);
+    if (paths === null)
+      throw new Error(
+        "Diff inventory was unavailable at registration. Start a new scan with the required Git objects available locally.",
+      );
+    if (paths) return paths;
   }
-  const { scope } = scanContract(scan, recipe);
-  const paths = scope.requiredIncludePaths ?? [String(scan.scope)];
-  const files = scope.filePaths;
-  if (!Array.isArray(files) || !Array.isArray(paths))
-    throw new Error("Invalid registered scan paths.");
-  // Registration treats empty segments and "." as aliases, but preserves "..".
-  const normalize = (path: string) =>
-    path
-      .split("/")
-      .filter((name) => name && name !== ".")
-      .join("/");
-  const exact = new Set(files.map(normalize));
-  return {
-    includePaths: paths,
-    filePaths: paths.filter((path) => exact.has(normalize(path))),
-  };
+  return registeredPathSelection(scanContract(scan, recipe).scope);
 }
 
 export function completionTarget(
@@ -229,7 +214,7 @@ export function publishedManifestDigest(
 const fields = selectRow(`
   id workspace_id status started_at completed_at mode launch_kind scope
   diff_target_kind diff_base_revision diff_head_revision diff_content_digest recipe_json
-  target_id target_path target_snapshot_digest target_device target_inode target_revision
+  target_id target_path target_snapshot_digest target_device target_inode target_volume_uuid target_revision
   repository_generation scan_dir source_scopes_json handoff_claim_token handoff_status
   cost_json completion_warnings_json seal_manifest_digest failure_message finalized_review_json
   retained_source_digests_json retained_checkpoint_heads_json

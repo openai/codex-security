@@ -74,9 +74,12 @@ const rawDiscoveryLocation = z.strictObject({
   role: locationRole,
 });
 
-const normalizedDiscoveryLocation = rawDiscoveryLocation.extend({
-  end_line: integer(1),
-});
+const normalizedDiscoveryLocation = rawDiscoveryLocation
+  .extend({ end_line: integer(1) })
+  .refine(({ start_line, end_line }) => end_line >= start_line, {
+    message: "end_line must be greater than or equal to start_line",
+    path: ["end_line"],
+  });
 
 const rawDiscoveryCandidate = z.strictObject({
   cwe_ids: z.array(cweId),
@@ -88,7 +91,10 @@ const rawDiscoveryCandidate = z.strictObject({
 });
 
 const discoveryCandidate = z.looseObject({
-  candidate_id: z.string().regex(new RegExp("^(?!\\.{1,2}$)[^/\\\\]+$")),
+  candidate_id: z
+    .string()
+    .regex(new RegExp("^(?!\\.{1,2}$)[^/\\\\]+$"))
+    .refine((id) => /\S/u.test(id), "Must contain non-whitespace text"),
   ...rawDiscoveryCandidate.shape,
   cwe_ids: z.array(z.string().regex(new RegExp("^CWE-[1-9][0-9]*$"))),
   locations: z.array(normalizedDiscoveryLocation).min(1),

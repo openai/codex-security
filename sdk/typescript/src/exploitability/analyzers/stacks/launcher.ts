@@ -15,7 +15,7 @@ import type {
 import type { InvestigationAgent } from "../../cli.js";
 import { executeInvestigationRun, isHostedReport } from "../../hosted.js";
 import { investigationSkill } from "../../instructions.js";
-import { endpointScope, prepareStackInput } from "./packet.js";
+import { prepareStackInput, type StackPacket } from "./packet.js";
 
 const command = [
   process.execPath,
@@ -58,8 +58,7 @@ export async function prepareStackAnalyzer(options: {
   input: string;
   vulnDescription?: string;
   callerScope?: string;
-  sources?: string[];
-  sinks?: string[];
+  endpointScope?: StackPacket["endpointScope"];
   repository: string;
   signal: AbortSignal;
   runAgent: InvestigationAgent;
@@ -72,7 +71,7 @@ export async function prepareStackAnalyzer(options: {
     repository,
     signal,
     input: options.input,
-    endpointScope: endpointScope(options),
+    endpointScope: options.endpointScope,
   });
 
   return async function run(

@@ -1,3 +1,4 @@
+import { pendingBudgetStop } from "./completion-stop";
 import { hash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
@@ -16,7 +17,7 @@ import { finalizedReview } from "./scan-manifest";
 import { resolveScanId } from "./scan-thread";
 import { scanContract } from "./scan-contract";
 import { inspectTarget } from "./setup-inspection";
-import { setupTools } from "./repository-scope";
+import { setupTools, scanCheckoutScope } from "./repository-scope";
 import { checkoutFailure } from "./scan-target";
 import { checkoutSnapshot } from "./registration-target";
 import { validateRecipe } from "./scan-registration";
@@ -39,6 +40,8 @@ async function resumePublication(scan: CompletionScan) {
   )
     return;
   const dir = String(scan.scan_dir);
+  const stop = pendingBudgetStop(scan);
+  if (stop?.documents) return { pendingBudgetStop: true };
   const path = "scan-manifest.json";
   const bytes = readCompletionFile(dir, path);
   function resumeDraft() {
@@ -75,12 +78,13 @@ async function resumePublication(scan: CompletionScan) {
   if (
     (scan.seal_manifest_digest !== null &&
       scan.seal_manifest_digest !== expected) ||
-    (scan.finalized_review_json !== null &&
+    (!stop &&
+      scan.finalized_review_json !== null &&
       !finalizedReview({ ...scan, seal_manifest_digest: expected }))
   )
     return;
   const prepared = await prepareScanFinalization(dir, {
-    completionBinding: binding,
+    completionBinding: stop ? { ...binding, status: "failed" } : binding,
     expectedCoverageMode: binding.coverageMode,
   });
   if (
@@ -89,7 +93,10 @@ async function resumePublication(scan: CompletionScan) {
     !readCompletionFile(dir, path)?.equals(bytes)
   )
     return;
-  return { sealedProducerVersion: prepared.manifest.scan.producer.version };
+  return {
+    ...(stop && { pendingBudgetStop: true }),
+    sealedProducerVersion: prepared.manifest.scan.producer.version,
+  };
 }
 
 export async function resumeCliScan(
@@ -146,12 +153,25 @@ export async function resumeCliScan(
   if (!scan.snapshot)
     return unavailable("Scan lifecycle details are unavailable.");
   const path = String(scan.target_path);
+  let volume = scan.target_volume_uuid;
+  if (process.platform === "darwin" && scan.target_revision !== "unversioned") {
+    const scope = scanCheckoutScope(
+      db,
+      path,
+      scan.target_id,
+      scan.repository_generation,
+    );
+    if (!scope || (volume !== null && volume !== scope.volume))
+      return unavailable(replaced);
+    volume = scope.volume ?? null;
+  }
   // Recheck both parts of the original directory identity after each asynchronous read.
   const alive = () =>
     checkoutFailure(
       path,
       scan.target_inode,
       scan.target_device,
+      volume,
       process.platform !== "win32" ||
         scan.windows_resume_target_identity == null,
     ) === null;
