@@ -1,5 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
-import type { NamedDraft, SavedScanDraft } from "./artifact-scan-draft.js";
+import type {
+  ArchivedDraft,
+  NamedDraft,
+  SavedScanDraft,
+} from "./artifact-scan-draft.js";
 import { isRecord as isObject } from "./record.js";
 import type { JsonObject } from "./types.js";
 
@@ -35,24 +39,16 @@ export function selectDeepReplacement(saved: Checkpoint[], previous: Previous) {
         ? link.previousInputCheckpoint
         : undefined;
   }
+  const canonical = previous.input;
   const stale =
-    previous.input &&
+    canonical &&
     [...projections].some((name) =>
-      isDeepStrictEqual(
-        byName.get(name)?.input.findings,
-        previous.input!.findings,
-      ),
+      isDeepStrictEqual(byName.get(name)?.input.findings, canonical.findings),
     );
   const committed =
-    head && (!previous.input || head.modifiedMs >= previous.modifiedMs || stale)
+    head && (!canonical || head.modifiedMs >= previous.modifiedMs || stale)
       ? head
-      : previous.input
-        ? {
-            name: undefined,
-            input: previous.input,
-            modifiedMs: previous.modifiedMs,
-          }
-        : undefined;
+      : previous;
   const terminals = saved.filter(
     (item) =>
       item.input.complete !== false &&
@@ -69,7 +65,7 @@ export function selectDeepReplacement(saved: Checkpoint[], previous: Previous) {
     );
   });
   const chosen = pending ?? committed;
-  if (!chosen || chosen.input.complete === false) return;
+  if (!chosen.input || chosen.input.complete === false) return;
   const partial = saved.filter(
     (entry) =>
       entry.input.complete === false && entry.modifiedMs >= chosen.modifiedMs,
@@ -77,7 +73,6 @@ export function selectDeepReplacement(saved: Checkpoint[], previous: Previous) {
   const legacy = terminals.filter(
     (entry) => !entry.snapshot.publication && !entry.input.scope,
   );
-  if (!pending && !head && !previous.input) return;
   const input = structuredClone(chosen.input);
   input.threatModel ??= previous.input?.threatModel ?? head?.input.threatModel;
   if (!pending)
@@ -94,7 +89,7 @@ export function selectDeepReplacement(saved: Checkpoint[], previous: Previous) {
     input,
     partial,
     modifiedMs: chosen.modifiedMs,
-    source: chosen.name ? "checkpoints/" + chosen.name : undefined,
+    source: "name" in chosen ? "checkpoints/" + chosen.name : undefined,
   };
 }
 
@@ -107,19 +102,21 @@ export function parentModelSource(
   saved: NamedDraft[],
 ) {
   if (!model) return;
-  const matches = saved.filter((row) =>
-    isDeepStrictEqual(row.input.threatModel, model),
-  );
-  if (selected && matches.some((row) => "checkpoints/" + row.name === selected))
+  const chosen =
+    selected && saved.find((row) => "checkpoints/" + row.name === selected);
+  if (chosen && isDeepStrictEqual(chosen.input.threatModel, model))
     return selected;
   if (isDeepStrictEqual(canonical?.threatModel, model)) return;
-  return matches.length ? "checkpoints/" + matches[0].name : undefined;
+  const source = saved.find((row) =>
+    isDeepStrictEqual(row.input.threatModel, model),
+  );
+  if (source) return "checkpoints/" + source.name;
 }
 
 export function selectObservation(
   saved: Checkpoint[],
   previous: Previous,
-  archives: (SavedScanDraft & { source: string })[],
+  archives: ArchivedDraft[],
   terminalParent?: { modifiedMs: number; attempt: number },
 ) {
   if (terminalParent) {
@@ -168,39 +165,55 @@ export function selectObservation(
   };
 }
 
-export function workerModelSource(
+// A loose draft may add findings without replacing the selected model.
+export function selectObservationModel(
   result: SavedScanDraft["input"],
   observation: NonNullable<ReturnType<typeof selectObservation>>,
   prefix: string,
-  modelSource: string | undefined,
-) {
-  const { saved, previous, archives, head, input } = observation;
-  // The latest findings can come from an uncommitted draft. Prefer the
-  // selected model until a newer terminal result supplies its own.
-  const current = previous.input;
+  source: string | undefined,
+): string | undefined {
+  const { saved, previous, archives, archived, head, input } = observation;
+  // Only fall back to an older attempt when the current one has no
+  // selected model. Compare the result and head from the same attempt.
+  const hasModel = (row: ArchivedDraft) =>
+    (row.head || row.result) && row.input.threatModel;
+  let fallback: ArchivedDraft | undefined;
+  if (!previous.input?.threatModel && !head?.input.threatModel)
+    fallback =
+      archived && hasModel(archived) ? archived : archives.find(hasModel);
+  const fromAttempt = (key: "head" | "result") =>
+    fallback?.[key]
+      ? fallback
+      : archives.find((row) => row.attempt === fallback?.attempt && row[key]);
+  const selected = fallback ? fromAttempt("head") : head;
+  const current = fallback
+    ? fromAttempt("result")
+    : { ...previous, source: prefix ? prefix + "result.json" : undefined };
+  // Only a newer completed worker result can supersede a selected model.
+  // Parents can publish partial canonical drafts.
   if (
-    head?.input.threatModel &&
-    (!current?.threatModel ||
-      current.complete === false ||
-      head.modifiedMs >= previous.modifiedMs)
+    current?.input?.threatModel &&
+    (!selected?.input.threatModel ||
+      ((!prefix || current.input.complete !== false) &&
+        current.modifiedMs > selected.modifiedMs))
   ) {
-    result.threatModel = head.input.threatModel;
-    modelSource = prefix + "checkpoints/" + head.name;
-  } else if (head?.input.threatModel && current?.threatModel) {
-    result.threatModel = current.threatModel;
-    modelSource = prefix + "result.json";
-  } else if (!isDeepStrictEqual(result.threatModel, input.threatModel)) {
-    // A model inherited during reconciliation must pin its actual bytes.
-    const carriesModel = (entry: SavedScanDraft) =>
-      isDeepStrictEqual(entry.input.threatModel, result.threatModel);
-    const checkpoint = saved.find(carriesModel);
-    modelSource = checkpoint
-      ? prefix + "checkpoints/" + checkpoint.name
-      : isDeepStrictEqual(current?.threatModel, result.threatModel)
-        ? prefix + "result.json"
-        : archives.find(carriesModel)?.source;
+    result.threatModel = current.input.threatModel;
+    return current.source;
   }
-  return modelSource;
+  if (selected?.input.threatModel) {
+    result.threatModel = selected.input.threatModel;
+    return "source" in selected
+      ? selected.source
+      : prefix + "checkpoints/" + selected.name;
+  }
+  if (!result.threatModel) return;
+  if (isDeepStrictEqual(result.threatModel, input.threatModel)) return source;
+  // A model inherited during reconciliation must pin its actual bytes.
+  const carriesModel = (entry: SavedScanDraft) =>
+    isDeepStrictEqual(entry.input.threatModel, result.threatModel);
+  const checkpoint = saved.find(carriesModel);
+  if (checkpoint) return prefix + "checkpoints/" + checkpoint.name;
+  return archives.find(carriesModel)?.source;
 }
 
 export function withoutPreviousFindings(finding: JsonObject): JsonObject {

@@ -51,8 +51,8 @@ import {
   replayWorkerInput,
   selectDeepReplacement,
   selectObservation,
+  selectObservationModel,
   withoutPreviousFindings,
-  workerModelSource,
 } from "./saved-draft-selection.js";
 import { workerAttemptsPath } from "./workbench/worker-archives.js";
 
@@ -269,6 +269,7 @@ export interface SavedScanDraft {
 }
 
 export type NamedDraft = SavedScanDraft & { name: string; result?: true };
+export type ArchivedDraft = NamedDraft & { source: string };
 
 const pendingWorkerDrafts = new AsyncLock<string>();
 const findingIdentitySchema = draftDefinitions.identity;
@@ -1027,13 +1028,8 @@ export async function recoverSavedDraft(
   previousInputs.sort((a, b) => a.modifiedMs - b.modifiedMs);
   // If interrupted twice before the host publishes, reproduce the semantic
   // identities it would have allocated at each prior checkpoint.
-  if (
-    context.layout === "scan" &&
-    !previous.input &&
-    !head &&
-    previousInputs.length
-  ) {
-    let prior: SavedScanDraft | undefined;
+  let prior: SavedScanDraft | undefined;
+  if (context.layout === "scan" && !previous.input && !head) {
     for (const entry of previousInputs) {
       const value: ScanDraftInput = prior
         ? (await preserveScanDraft(context, entry.input, [prior])).input
@@ -1049,22 +1045,11 @@ export async function recoverSavedDraft(
         modifiedMs: entry.modifiedMs,
       };
     }
-    const { input: result } = await preserveScanDraft(context, input, [prior!]);
-    return {
-      ...selected,
-      input: result,
-      modelSource: parentModelSource(
-        result.threatModel,
-        selected.source,
-        previous.input,
-        saved,
-      ),
-    };
   }
   const { input: result } = await preserveScanDraft(
     context,
     input,
-    previousInputs,
+    prior ? [prior] : previousInputs,
     archives,
   );
   if (context.layout === "worker" && input.complete !== false) {
@@ -1076,16 +1061,12 @@ export async function recoverSavedDraft(
     await qualifyWorkerReceipts(context, review, (surface) => surface);
     result.reviewState = review.reviewState;
   }
-  let modelSource = selected.source;
-  if (context.layout === "scan")
-    modelSource = parentModelSource(
-      result.threatModel,
-      selected.source,
-      previous.input,
-      saved,
-    );
-  else if (result.threatModel)
-    modelSource = workerModelSource(result, observation, prefix, modelSource);
+  const modelSource = selectObservationModel(
+    result,
+    observation,
+    prefix,
+    selected.source,
+  );
   return { ...selected, input: result, modelSource };
 }
 
@@ -2647,7 +2628,7 @@ async function preserveDeepThreatModel(
 async function readArchivedWorkerCheckpoints(
   context: ArtifactContext,
   frozen?: Map<string, FrozenDraft>,
-): Promise<(SavedScanDraft & { source: string })[]> {
+): Promise<ArchivedDraft[]> {
   if (frozen && !frozen.size) return [];
   const { workerRoot, scanRoot, activePrefix, archivePrefix } =
     workerPaths(context);
@@ -2669,7 +2650,7 @@ async function readArchivedWorkerCheckpoints(
     );
   }
 
-  const archived: (SavedScanDraft & { source: string })[] = [];
+  const archived: ArchivedDraft[] = [];
   const attempts = (
     await fs.readdir(canonicalAttemptsRoot, { withFileTypes: true })
   )
