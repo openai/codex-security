@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { compareCodePoints } from "./helpers/json";
 import type {
   CoverageDocument,
+  Finding,
   FindingsDocument,
   ScanManifest,
 } from "./models";
@@ -25,7 +26,7 @@ import { leadReviewRows, leadEvidence } from "./report-leads";
 import { trackingReviewState } from "./sealed-contract";
 import { sections } from "./threat-model-render";
 
-const severity = ["critical", "high", "medium", "low"];
+const severity = ["critical", "high", "medium", "low", "informational"];
 const dispositions = {
   reported: "Reported",
   no_issue_found: "No issue found",
@@ -145,6 +146,29 @@ export function isReportable(finding: FindingsDocument["findings"][number]) {
   return finding.severity.level !== "informational";
 }
 
+export function compareFindings(a: Finding, b: Finding) {
+  return (
+    severity.indexOf(a.severity.level) - severity.indexOf(b.severity.level) ||
+    compareCodePoints(a.occurrenceId, b.occurrenceId) ||
+    compareCodePoints(a.title, b.title)
+  );
+}
+
+export function findingsNotice(
+  status: ScanManifest["scan"]["status"],
+  count: number,
+  note = "",
+) {
+  if (status === "completed")
+    return note || (count ? "" : "No findings were reported.");
+  if (count)
+    return "The scan stopped early. These findings reflect a partial review.";
+  return (
+    (note || "No findings were retained before the scan stopped.") +
+    " The scan did not complete. No vulnerability conclusion can be drawn."
+  );
+}
+
 export function scanReport(
   manifest: ScanManifest,
   document: FindingsDocument,
@@ -154,15 +178,7 @@ export function scanReport(
   const { scope, target } = scan;
   if (scan.review && !scan.coverageRef)
     coverage = trackingReviewState(scan) as CoverageDocument;
-  const findings = document.findings
-    .filter(isReportable)
-    .sort(
-      (a, b) =>
-        severity.indexOf(a.severity.level) -
-          severity.indexOf(b.severity.level) ||
-        compareCodePoints(a.occurrenceId, b.occurrenceId) ||
-        compareCodePoints(a.title, b.title),
-    );
+  const findings = document.findings.filter(isReportable).sort(compareFindings);
   const links = findings.map(writeupReportPath);
   const linked = links.filter((link) => link !== undefined);
   if (new Set(linked).size !== linked.length)
@@ -244,27 +260,15 @@ export function scanReport(
     ? `This report omits details for ${count} informational ${count === 1 ? "finding" : "findings"}. ` +
       "See `findings.json` or export the findings as SARIF or CSV."
     : "";
-  const stopped = scan.status !== "completed";
   if (!findings.length) {
-    let message =
-      note ||
-      (stopped
-        ? "No findings were retained before the scan stopped."
-        : "No findings were reported.");
-    if (stopped)
-      message +=
-        " The scan did not complete. No vulnerability conclusion can be drawn.";
     lines.push(
       note ? "### No reportable findings" : "### No findings",
       "",
-      message,
+      findingsNotice(scan.status, 0, note),
     );
   } else {
-    if (stopped)
-      lines.push(
-        "The scan stopped early. These findings reflect a partial review.",
-        "",
-      );
+    const notice = findingsNotice(scan.status, findings.length);
+    if (notice) lines.push(notice, "");
     if (note) lines.push(note, "");
     if (deepRows) {
       lines.push(
