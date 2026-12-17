@@ -164,9 +164,8 @@ function literalPosixWord(argument: string) {
 }
 
 function posixScriptIndex(argv: string[]) {
-  const executable = argv[0] ?? "";
-  if (!POSIX_SHELL.test(executable)) return -1;
-  const zsh = executable.endsWith("zsh");
+  if (!argv[0] || !POSIX_SHELL.test(argv[0])) return -1;
+  const zsh = argv[0].endsWith("zsh");
   let command = false;
   let i = 1;
   while (/^[-+]/u.test(argv[i] ?? "")) {

@@ -284,6 +284,8 @@ describe("scan activity", () => {
   });
 
   test("unwraps shell launchers before attributing paths and normalizing display whitespace", () => {
+    const python = "python -c 'print(1)'";
+    expect(command(python)?.description).toBe(python);
     const repository = "/code/scan\u00a0project";
     const script =
       'cat  "/code/scan\u00a0project/src/a  b.ts"\n  "$CODEX_SECURITY_REPOSITORY/src/a\u00a0b.ts"';
