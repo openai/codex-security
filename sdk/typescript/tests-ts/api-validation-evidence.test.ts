@@ -34,7 +34,7 @@ describe("CodexSecurity finding validation", () => {
     const scanDir = join(fixture.root, "scan");
     await mkdir(scanDir, { mode: 0o700 });
     const registration = await runWorkbench(
-      { python: fixture.python, pluginRoot: PLUGIN_ROOT, environment },
+      { pluginRoot: PLUGIN_ROOT, environment },
       scanRegistrationArguments(fixture.options.repositoryPath, scanDir),
     );
     return registration["scanId"] as string;

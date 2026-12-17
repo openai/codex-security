@@ -1,57 +1,78 @@
-import { splitCommand } from "./command-words.js";
-import { isSafeNonNegativeInteger, parseJson } from "./value.js";
-import type { JsonObject } from "./config.js";
+import { isSafeNonNegativeInteger } from "./value.js";
+import { type JsonObject } from "./config.js";
 import { workbenchArgs } from "./workbench-arguments.js";
-import { createHash } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import {
   lstat,
+  mkdir,
   open,
   readFile,
   readdir,
   realpath,
   stat,
 } from "node:fs/promises";
-import { join, relative, resolve } from "node:path";
-import { StringDecoder } from "node:string_decoder";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { z } from "zod";
-import { isRecord } from "./record.js";
+import { asRecord, isRecord } from "./record.js";
 import { errorMessage } from "./errors.js";
+import { writeAtomicJson } from "./publication-state.js";
 import { sessionLines } from "./session-lines.js";
 import {
+  addTokenUsage,
   estimateScanCost,
-  subtractTokenUsage,
   tokenUsage,
   type ScanCost,
   type ScanPricingContext,
   type ScanTokenUsage,
 } from "./cost-model.js";
+import { type ScanActivity } from "./scan-activity.js";
+import { isScanArtifactDirectory } from "./scan-sessions.js";
+import { type ScanProgress } from "./worker-progress.js";
 import {
-  proseActivity,
-  scanActivityFromSessionEvent,
-  sessionContentText,
-  sessionProse,
-  sessionReasoningUpdate,
-  type ScanActivity,
-} from "./scan-activity.js";
+  type SessionProgress,
+  type SessionCompletion,
+  type ParentProgressMarker,
+  type ProgressOrder,
+  type OrderedProgress,
+  type LiveInventory,
+  type InventoryEvidence,
+  savedProgress,
+  liveProgress,
+  preferProgress,
+  compareProgressOrder,
+  compareSourceOrder,
+  type StreamedProgressItem,
+  progressKey,
+} from "./progress-order.js";
 import {
-  isScanArtifactDirectory,
-  sessionOwnsTurn,
-  sessionParentThreadId,
-  sessionStartedAt,
-} from "./scan-sessions.js";
-import {
-  scanProgressUpdatesFromText,
-  type ScanProgress,
-} from "./worker-progress.js";
+  type ScanAccountRateLimit,
+  SessionUsage,
+  createMessageProjections,
+  readSessionEvent,
+  shouldReplaceUsage,
+  retainLatestRateLimit,
+  isInventoryProgress,
+  streamedProgressItem,
+  progressItemKey,
+  progressItemKeys,
+} from "./session-usage.js";
+export {
+  type ScanAccountRateLimitWindow,
+  type ScanAccountRateLimit,
+} from "./session-usage.js";
 
-export { estimateScanCost, formatUsd, type ScanCost } from "./cost-model.js";
+export {
+  addTokenUsage,
+  estimateScanCost,
+  formatUsd,
+  type ScanCost,
+} from "./cost-model.js";
 
 export async function readScanBudgetUsage(
   workbench: (args: readonly string[]) => Promise<JsonObject>,
   scanId: string,
   threadId: string,
-  validationThreadId?: string,
+  validationThreadId?: string | readonly string[],
   requireWorkerUsage = false,
 ) {
   const result = await workbench(
@@ -72,28 +93,18 @@ export async function readScanBudgetUsage(
           result["cacheWriteInputTokensReported"] === true,
       })
     : null;
-  const scope = result["coverageScope"];
-  const warnings = result["warnings"];
+  const { coverageScope, warnings, threadCount, missingThreadCount, coverage } =
+    result;
+  const isStringArray = (value: unknown): value is string[] =>
+    Array.isArray(value) && value.every((item) => typeof item === "string");
   const ownership = {
-    ...(Array.isArray(warnings) &&
-    warnings.length > 0 &&
-    warnings.every((item): item is string => typeof item === "string")
-      ? { warnings }
+    ...(isStringArray(warnings) && warnings.length ? { warnings } : {}),
+    ...(isSafeNonNegativeInteger(threadCount) ? { threadCount } : {}),
+    ...(isSafeNonNegativeInteger(missingThreadCount)
+      ? { missingThreadCount }
       : {}),
-    ...(isSafeNonNegativeInteger(result["threadCount"])
-      ? { threadCount: result["threadCount"] }
-      : {}),
-    ...(isSafeNonNegativeInteger(result["missingThreadCount"])
-      ? { missingThreadCount: result["missingThreadCount"] }
-      : {}),
-    ...(Array.isArray(scope) &&
-    scope.every((item): item is string => typeof item === "string")
-      ? { coverageScope: scope }
-      : {}),
+    ...(isStringArray(coverageScope) ? { coverageScope } : {}),
   };
-  const roles = result["byRole"];
-  const workers = isRecord(roles) ? roles["workers"] : undefined;
-  const coverage = result["coverage"];
   if (
     (coverage !== "complete" && coverage !== "partial") ||
     usage === null ||
@@ -101,32 +112,19 @@ export async function readScanBudgetUsage(
   )
     return { ...ownership, usage: null, complete: false };
 
-  const hasWorkers =
-    isRecord(workers) &&
-    typeof workers["threadCount"] === "number" &&
-    workers["threadCount"] > 0;
+  const workers = asRecord(result["byRole"])?.["workers"];
+  const workerCount = asRecord(workers)?.["threadCount"];
+  const missingWorkers =
+    requireWorkerUsage &&
+    (!isSafeNonNegativeInteger(workerCount) || workerCount === 0);
   return {
     ...ownership,
     usage,
-    complete: coverage === "complete" && (!requireWorkerUsage || hasWorkers),
-    ...(requireWorkerUsage && !hasWorkers
+    complete: coverage === "complete" && !missingWorkers,
+    ...(missingWorkers
       ? { missingThreadCount: Math.max(1, ownership.missingThreadCount ?? 0) }
       : {}),
   };
-}
-
-export interface ScanAccountRateLimitWindow {
-  readonly usedPercent: number;
-  readonly windowMinutes: number | null;
-  /** Unix time in seconds. */
-  readonly resetsAt: number | null;
-}
-
-export interface ScanAccountRateLimit {
-  readonly limitId: string;
-  readonly observedAt: string;
-  readonly primary: ScanAccountRateLimitWindow | null;
-  readonly secondary: ScanAccountRateLimitWindow | null;
 }
 
 export interface ScanUsageObservation {
@@ -134,23 +132,6 @@ export interface ScanUsageObservation {
   readonly tokensUpdatedAt: string | null;
   readonly accountRateLimits: readonly ScanAccountRateLimit[];
 }
-
-const rateLimitWindow = z
-  .object({
-    used_percent: z.number(),
-    window_minutes: z.number().int().nullish(),
-    resets_at: z.number().int().nullish(),
-  })
-  .transform((window): ScanAccountRateLimitWindow => ({
-    usedPercent: window.used_percent,
-    windowMinutes: window.window_minutes ?? null,
-    resetsAt: window.resets_at ?? null,
-  }));
-const rateLimitSnapshot = z.object({
-  limit_id: z.string().nullish(),
-  primary: rateLimitWindow.nullish(),
-  secondary: rateLimitWindow.nullish(),
-});
 
 /** A persisted worker session discovered during this run. Contains no model text. */
 export interface ScanWorkerEvent {
@@ -166,48 +147,10 @@ export interface ScanSessionEvent {
   event: Record<string, unknown>;
 }
 
-type SessionReasoning = ReturnType<typeof createSessionReasoning>;
-
-function createSessionReasoning(id: string, text = "") {
-  return { id, text, raw: false, activity: null as ScanActivity | null };
-}
-
-type SessionObservation<T> = { position: number; value: T };
-
-interface SessionProgress {
-  update: ScanProgress;
-  order?: number;
-  position: number;
-  markerIndex: number;
-  // Only native completions retain duplicate markers, for parent ordering.
-  kind: "message" | "receipt" | "completion" | "duplicate";
-  // This saved occurrence already supplied scope before a delayed live copy.
-  inventoryAdmitted?: true;
-  scopeFilesTotal?: number;
-  projection?: StreamedProgressItem;
-}
-
-interface ProgressItem {
-  kind: "message" | "command";
-  outputDigest: string;
-  persistedOutputDigest: string;
-  commandDigest?: string;
-}
-
 type ProgressOccurrenceQueues = Map<
   string,
   { indexes: number[]; next: number }
 >;
-
-interface SessionCompletion {
-  position: number;
-  item: ProgressItem | null;
-  kind?: ProgressItem["kind"];
-  lastCommandProgress?: SessionProgress;
-  // An exact completion, or a complete projection bounded by an exact anchor.
-  // The latter does not identify the live command's occurrence.
-  projection?: StreamedProgressItem;
-}
 
 interface UnresolvedParentCommand {
   live: StreamedProgressItem;
@@ -222,133 +165,38 @@ export type ParentProgressSource =
     }
   | { reconciled: true; inventory?: true; worker?: true };
 
-interface ParentProgressMarker {
-  progress: ScanProgress;
-  index: number;
-  order: number;
-  accepted: boolean;
-  scopeFilesTotal?: number;
-  // Source coordinates of a complete saved projection, not a live occurrence.
-  projection?: { position: number; markerIndex: number };
-}
-
-interface ProgressOrder {
-  order: number;
-  position?: number;
-  markerIndex?: number;
-  live?: StreamedProgressItem;
-  source?: SessionProgress;
-}
-
-interface OrderedProgress extends ProgressOrder {
-  progress: ScanProgress;
-}
-
-interface LiveInventory extends OrderedProgress {
-  marker: ParentProgressMarker;
-  live: StreamedProgressItem;
-}
-
-interface InventoryEvidence extends OrderedProgress {
-  position: number;
-  markerIndex: number;
-  afterLive?: StreamedProgressItem;
-}
-
-function savedProgress(source: SessionProgress) {
-  return {
-    progress: source.update,
-    position: source.position,
-    markerIndex: source.markerIndex,
-    order: source.order ?? 0,
-    source,
-  };
-}
-
-// A live parent keeps authority over an unresolved saved prefix. Once an exact
-// anchor bounds that prefix, source order also governs admission and display.
-// Independent workers and legacy projections still use observation order.
-function compareProgressOrder(
-  left: ProgressOrder,
-  right: ProgressOrder,
-): number {
-  const source = compareSourceOrder(left, right);
-  if (source !== undefined) return source;
-  // A display preference is not source proof. Keep current live authority over
-  // an unresolved prefix, while retaining that prefix for later reconciliation.
-  if (left.live?.after !== undefined && right.position !== undefined) return 1;
-  if (right.live?.after !== undefined && left.position !== undefined) return -1;
-  const observedOrder = (candidate: ProgressOrder) => {
-    const marker =
-      candidate.source?.projection?.markers[candidate.markerIndex ?? 0];
-    // A complete source projection retains its originating live order even
-    // when polling observes that copy after a newer unpositioned phase.
-    return marker !== undefined &&
-      progressKey(marker.progress) === progressKey(candidate.source!.update)
-      ? marker.order
-      : candidate.order;
-  };
-  return observedOrder(left) - observedOrder(right);
-}
-
-function compareSourceOrder(
-  left: ProgressOrder,
-  right: ProgressOrder,
-): number | undefined {
-  const leftPosition = left.position ?? left.live?.position ?? undefined;
-  const rightPosition = right.position ?? right.live?.position ?? undefined;
-  if (leftPosition !== undefined && rightPosition !== undefined)
-    return (
-      leftPosition - rightPosition ||
-      (left.markerIndex ?? 0) - (right.markerIndex ?? 0)
-    );
-  if (leftPosition !== undefined && right.live?.after !== undefined)
-    return leftPosition >= right.live.after ? 1 : undefined;
-  if (rightPosition !== undefined && left.live?.after !== undefined)
-    return rightPosition >= left.live.after ? -1 : undefined;
-  return undefined;
-}
-
-interface StreamedProgressItem {
-  markers: ParentProgressMarker[];
-  // Live review admission rejects later zero inventories in this same item,
-  // even if recovered scope subsequently invalidates that review's cutoff.
-  reviewMarker?: number;
-  item: ProgressItem | null;
-  position: number | null;
-  // First saved position proved to follow an otherwise unpositioned live item.
-  after?: number;
-}
-
-type SessionUsage = ReturnType<typeof createSessionUsage> & {
-  events?: SessionObservation<Record<string, unknown>>[];
-};
-
 type WorkerReceipt = {
   threadId: string | null;
   usage: ScanTokenUsage | null;
 };
 
-function sessionObservation<T>(
-  session: SessionUsage,
-  value: T,
-): SessionObservation<T> {
-  return { position: session.eventPosition, value };
+interface SessionReceipt {
+  kind: "scan" | "validation" | "review";
+  threadId: string;
+  attemptId: string;
+  startedAt: string;
+  usage: ScanTokenUsage | null;
 }
 
 type MeasuredUsage = Awaited<ReturnType<typeof readScanBudgetUsage>>;
 
-interface ScanCostTrackerOptions {
+export interface ScanCostTrackerOptions {
   codexHome: string;
   pricingContext?: ScanPricingContext;
   model: string;
   repository?: string;
   scanDirectory?: string;
-  /** Host-bound store outside model-writable scan artifacts, for Deep scans only. */
-  workerReceipts?: { directory: string; scanId: string };
+  reviewDirectory?: string;
+  /** Host-bound store outside model-writable scan artifacts. */
+  workerReceipts?: {
+    directory: string;
+    scanId: string;
+    includeWorkers?: boolean;
+  };
   maxCostUsd?: number;
   readBudgetUsage?: (
     threadId: string,
+    additionalThreadIds: readonly string[],
   ) => ReturnType<typeof readScanBudgetUsage>;
   expectedFilesTotal?: number;
   /** Incomplete costs are measured subtotals, usable for spending limits only. */
@@ -378,73 +226,31 @@ export interface ScanUsageMeasurement {
   warnings?: string[];
 }
 
+/** A measured subtotal can be unpriced, even when every thread reported. */
+type MeasuredTokens =
+  | { coverage: "unavailable"; usage: null; cost: null }
+  | {
+      coverage: "partial" | "complete";
+      usage: Readonly<ScanTokenUsage>;
+      cost: Readonly<ScanCost> | null;
+    };
+
+type ObservedMeasurement = ScanUsageMeasurement & MeasuredTokens;
+
 export interface ScanCostSnapshot {
-  usage: unknown;
-  cost: ScanCost | null;
-  measurement: ScanUsageMeasurement;
+  usage: Readonly<ScanTokenUsage> | null;
+  cost: Readonly<ScanCost> | null;
+  measurement: ObservedMeasurement;
 }
 
 const COST_POLL_INTERVAL_MS = 100;
 const SESSION_READ_SIZE = 64 * 1_024;
 
-function createMessageProjections() {
-  return {
-    unpaired: new Map<string, number>(),
-    progressIds: new Map<string, number>(),
-    progress: [] as number[],
-    next: { native: 0, event: 0, response: 0 },
-  };
-}
-
-function createSessionUsage(observeUsage: boolean) {
-  return {
-    offset: 0,
-    decoder: new StringDecoder("utf8"),
-    pendingLine: [] as string[],
-    unreadable: false,
-    compressedRead: false,
-    threadId: null as string | null,
-    parentThreadId: null as string | null,
-    workingDirectory: null as string | null,
-    startedAt: null as number | null,
-    inheritedUsage: null as ScanTokenUsage | null,
-    replaying: false,
-    ownedTurnStarted: false,
-    interrupted: false,
-    firstReplayCounter: false,
-    usage: null as ScanTokenUsage | null,
-    nativeUsage: null as ScanTokenUsage | null,
-    tokensUpdatedAt: null as string | null,
-    accountRateLimits: observeUsage
-      ? new Map<string, ScanAccountRateLimit>()
-      : null,
-    responseUsage: null as ScanTokenUsage | null,
-    responseIds: new Set<string>(),
-    eventPosition: 0,
-    calls: new Map<string, ScanActivity>(),
-    activities: [] as SessionObservation<ScanActivity>[],
-    progress: [] as SessionProgress[],
-    position: 0,
-    completions: [] as SessionCompletion[],
-    latestWorkerProgress: null as OrderedProgress | null,
-    pendingWorkerProgress: new Map<
-      number,
-      { progress: ScanProgress; order: number }
-    >(),
-    messages: createMessageProjections(),
-    filesCompleted: 0,
-    filesTotal: null as number | null,
-    prose: new Set<string>(),
-    reasoning: null as SessionReasoning | null,
-    reasoningCount: 0,
-  };
-}
-
 export class ScanCostTracker {
   readonly #options: ScanCostTrackerOptions;
   #lastBudgetPoll = -Infinity;
   readonly #sessions = new Map<string, SessionUsage>();
-  readonly #receipts = new Map<string, ScanTokenUsage | null>();
+  readonly #receipts = new Map<string, SessionReceipt>();
   readonly #workerReceipts = new Map<string, WorkerReceipt>();
   readonly #workers = new Map<string, number>();
   readonly #workerProgress = new Map<string, number>();
@@ -487,7 +293,6 @@ export class ScanCostTracker {
     position: 0,
     markerIndex: -1,
     order: 0,
-    progress: undefined as ScanProgress | undefined,
   };
   #progressOrder = 0;
   #displayedProgress:
@@ -511,18 +316,22 @@ export class ScanCostTracker {
   #observingWorkers = true;
   #timer: NodeJS.Timeout | null = null;
   #pending: Promise<void> = Promise.resolve();
-  #snapshot: ScanCostSnapshot = {
+  #measurement: ObservedMeasurement = {
     usage: null,
     cost: null,
-    measurement: {
-      usage: null,
-      cost: null,
-      coverage: "unavailable",
-      observedAt: new Date().toISOString(),
-      threadCount: 0,
-      missingThreadCount: 0,
-    },
+    coverage: "unavailable",
+    observedAt: new Date().toISOString(),
+    threadCount: 0,
+    missingThreadCount: 0,
   };
+
+  get #snapshot(): ScanCostSnapshot {
+    const measurement = this.#measurement;
+    return measurement.coverage === "complete"
+      ? { usage: measurement.usage, cost: measurement.cost, measurement }
+      : { usage: null, cost: null, measurement };
+  }
+
   #lastCost: string | null = null;
   #lastUsage: string | null = null;
   #lastMeasurement: string | null = null;
@@ -673,13 +482,8 @@ export class ScanCostTracker {
     marker.accepted = true;
     if (progress.filesCompleted > 0) live.reviewMarker ??= marker.index;
     this.#acceptedParent = live;
-    const provenance = {
-      order: marker.order,
-      live,
-      markerIndex: marker.index,
-      ...(live.position === null ? {} : { position: live.position }),
-    };
-    this.#parentProgress = { progress, ...provenance };
+    const provenance = liveProgress(live, marker);
+    this.#parentProgress = { ...provenance, progress };
     this.#rememberParentFact(this.#parentProgress);
     const update = {
       ...progress,
@@ -691,14 +495,7 @@ export class ScanCostTracker {
       progress.filesCompleted,
     );
     this.#liveParentProgress.add(progressKey(progress));
-    this.#recordParentBoundary(
-      progress,
-      live.position ?? undefined,
-      marker.index,
-      true,
-      undefined,
-      live,
-    );
+    this.#recordLiveBoundary(live, marker, progress);
     if (live.position !== null)
       this.#advanceParentFrontier(live.position, marker.index);
   }
@@ -717,9 +514,7 @@ export class ScanCostTracker {
     if (
       previous === undefined ||
       !this.#parentSourceIsEligible(previous) ||
-      candidate.progress.filesCompleted > previous.progress.filesCompleted ||
-      (candidate.progress.filesCompleted === previous.progress.filesCompleted &&
-        compareProgressOrder(candidate, previous) > 0)
+      preferProgress(candidate, previous)
     )
       this.#parentFacts.set(total, candidate);
   }
@@ -807,14 +602,7 @@ export class ScanCostTracker {
             ))
         )
           continue;
-        const candidate = {
-          progress: marker.progress,
-          marker,
-          live,
-          position: live.position ?? undefined,
-          markerIndex: marker.index,
-          order: marker.order,
-        };
+        const candidate = { ...liveProgress(live, marker), marker };
         if ((this.#inventoryReviewOrder(candidate) ?? -1) >= 0) continue;
         if (
           accepted === undefined ||
@@ -920,6 +708,21 @@ export class ScanCostTracker {
     }
   }
 
+  #recordLiveBoundary(
+    live: StreamedProgressItem,
+    marker: ParentProgressMarker,
+    progress = marker.progress,
+  ): void {
+    this.#recordParentBoundary(
+      progress,
+      live.position ?? undefined,
+      marker.index,
+      true,
+      marker.scopeFilesTotal,
+      live,
+    );
+  }
+
   #recordParentBoundary(
     progress: ScanProgress,
     position: number | undefined,
@@ -979,6 +782,12 @@ export class ScanCostTracker {
       boundary === null
         ? 0
         : position - boundary.position || markerIndex - boundary.markerIndex;
+    const projected = projection && {
+      position,
+      markerIndex,
+      order: projection.markers[markerIndex]!.order,
+      live: projection,
+    };
     // Before review starts, each later phase can establish its preceding
     // inventory. Once coverage starts, preserve the first reviewed boundary.
     if (
@@ -991,25 +800,9 @@ export class ScanCostTracker {
         position,
         markerIndex,
         reviewed,
-        projection:
-          projection === undefined
-            ? reviewed
-              ? undefined
-              : boundary?.projection
-            : {
-                position,
-                markerIndex,
-                order: projection.markers[markerIndex]!.order,
-                live: projection,
-              },
+        projection: projected ?? (reviewed ? undefined : boundary?.projection),
       };
-    else if (order === 0 && projection !== undefined)
-      boundary.projection = {
-        position,
-        markerIndex,
-        order: projection.markers[markerIndex]!.order,
-        live: projection,
-      };
+    else if (order === 0 && projected) boundary.projection = projected;
   }
 
   #recordParentSourceBoundaries(
@@ -1036,14 +829,7 @@ export class ScanCostTracker {
         // below. Only omitted admitted reviews contribute this upper bound.
         for (const marker of live.markers)
           if (marker.accepted && marker.progress.filesCompleted > 0)
-            this.#recordParentBoundary(
-              marker.progress,
-              undefined,
-              marker.index,
-              true,
-              undefined,
-              live,
-            );
+            this.#recordLiveBoundary(live, marker);
     }
     const authority = this.#acceptedInventory();
     // Legacy logs without command positions keep the established live scope.
@@ -1103,13 +889,7 @@ export class ScanCostTracker {
             (!marker.accepted && !projectedItems.has(live))
           )
             continue;
-          const bounded = {
-            progress: marker.progress,
-            marker,
-            live,
-            markerIndex: marker.index,
-            order: marker.order,
-          };
+          const bounded = { ...liveProgress(live, marker), marker };
           if (
             // An upper bound does not place this inventory at the anchor.
             // Unknown relative order cannot revoke already admitted scope.
@@ -1153,11 +933,8 @@ export class ScanCostTracker {
       ) {
         const marker = live.markers[index]!;
         const candidate = {
-          progress: marker.progress,
+          ...liveProgress(live, marker),
           position: completion.position,
-          markerIndex: marker.index,
-          order: marker.order,
-          live,
         };
         marker.scopeFilesTotal = scopeAt(candidate, completion);
         if (isInventoryProgress(marker.progress)) {
@@ -1719,50 +1496,30 @@ export class ScanCostTracker {
     );
     // Corroboration admits scope without relocating the inventory to the review.
     // Its original live order continues to participate alongside newer scopes.
-    if (later === undefined && pending.position === null) {
-      inventory.accepted = true;
-      return undefined;
+    if (later) {
+      later.order ??= ++this.#progressOrder;
+      return { ...savedProgress(later), afterLive: pending };
     }
-    return later === undefined
-      ? {
-          progress: inventory.progress,
-          position: pending.position!,
-          markerIndex: inventory.index,
-          order: inventory.order,
-        }
-      : {
-          progress: later.update,
-          position: later.position,
-          markerIndex: later.markerIndex,
-          order: (later.order ??= ++this.#progressOrder),
-          afterLive: pending,
-          source: later,
-        };
+    if (pending.position === null) {
+      inventory.accepted = true;
+      return;
+    }
+    return {
+      progress: inventory.progress,
+      position: pending.position,
+      markerIndex: inventory.index,
+      order: inventory.order,
+    };
   }
 
   #reconcileParentProgress(): ProgressOrder | undefined {
     const ready = [...this.#readyParentMarkers];
     this.#readyParentMarkers.clear();
     for (const [marker, live] of ready) {
-      if (live.position !== null) {
-        this.#rememberParentFact({
-          progress: marker.progress,
-          order: marker.order,
-          position: live.position,
-          markerIndex: marker.index,
-          live,
-        });
-        if (marker.accepted)
-          this.#recordParentBoundary(
-            marker.progress,
-            live.position,
-            marker.index,
-            true,
-            marker.scopeFilesTotal,
-            live,
-          );
-      }
-      if (marker.accepted && live.position !== null) {
+      if (live.position === null) continue;
+      this.#rememberParentFact(liveProgress(live, marker));
+      if (marker.accepted) {
+        this.#recordLiveBoundary(live, marker);
         const source = { position: live.position, markerIndex: marker.index };
         if (this.#parentProgress?.order === marker.order)
           Object.assign(this.#parentProgress, source);
@@ -1820,11 +1577,9 @@ export class ScanCostTracker {
       }
       if (
         (corroborated !== undefined ||
-          marker === acceptedInventory?.marker ||
-          (marker === this.#parentInventory &&
+          ((marker === acceptedInventory?.marker ||
+            marker === this.#parentInventory) &&
             this.#inventoryPrecedesReview(position, marker.index, live))) &&
-        (corroborated !== undefined ||
-          this.#inventoryPrecedesReview(position, marker.index, live)) &&
         isInventoryProgress(progress) &&
         (position > this.#inventoryFrontier.position ||
           (position === this.#inventoryFrontier.position &&
@@ -1836,11 +1591,8 @@ export class ScanCostTracker {
         // marker arrives later. For lossy output, the real matched review marks
         // the scope-proof boundary; the missing inventory position stays unknown.
         this.#inventoryFrontier = corroborated ?? {
+          ...liveProgress(live, marker),
           position,
-          markerIndex: marker.index,
-          order: marker.order,
-          progress,
-          live,
         };
       }
     }
@@ -1856,12 +1608,10 @@ export class ScanCostTracker {
       // its saved occurrence remains unknown until source matching resolves it.
       const progress = acceptedInventory.marker.progress;
       this.#acceptedParent = acceptedInventory.live;
-      this.#parentProgress = {
-        progress,
-        order: acceptedInventory.order,
-        live: acceptedInventory.live,
-        markerIndex: acceptedInventory.marker.index,
-      };
+      this.#parentProgress = liveProgress(
+        acceptedInventory.live,
+        acceptedInventory.marker,
+      );
       this.#liveParentProgress.add(progressKey(progress));
       corrected = { ...this.#parentProgress, owner: "live" };
       witnessParent = this.#acceptedParent;
@@ -1945,10 +1695,7 @@ export class ScanCostTracker {
         : 0;
       // Project the phase from the greatest eligible coverage. A zero-count
       // inventory establishes scope but cannot mask restored worker progress.
-      const workerCoverage = Math.min(
-        this.#expectedFilesTotal!,
-        this.#workerProgress.values().reduce((sum, count) => sum + count, 0),
-      );
+      const workerCoverage = this.#workerCoverage;
       if (
         retainedWorker !== null &&
         workerCoverage > parentCount &&
@@ -1963,10 +1710,13 @@ export class ScanCostTracker {
         this.#parentSession.filesTotal = this.#expectedFilesTotal!;
       }
     }
-    const workerCoverage = Math.min(
-      this.#expectedFilesTotal ?? Number.MAX_SAFE_INTEGER,
-      this.#workerProgress.values().reduce((sum, count) => sum + count, 0),
-    );
+    const workerCoverage = this.#workerCoverage;
+    const preferCorrection = (candidate: OrderedProgress) =>
+      preferProgress(
+        candidate,
+        corrected,
+        corrected?.owner === "worker" ? workerCoverage : undefined,
+      );
     for (const currentCompletion of this.#liveParentItems) {
       if (
         currentCompletion.position !== null ||
@@ -1981,21 +1731,13 @@ export class ScanCostTracker {
       // after provisional worker coverage prevented their live admission.
       for (const marker of currentCompletion.markers) {
         const progress = marker.progress;
-        const candidate: OrderedProgress & { owner: "live" } = {
-          progress,
-          order: marker.order,
-          live: currentCompletion,
-          markerIndex: marker.index,
-          owner: "live",
-        };
+        const candidate = liveProgress(currentCompletion, marker);
         if (
           marker.accepted ||
-          !this.#parentSourceIsEligible(candidate) ||
+          !this.#parentIsEligible(candidate) ||
           // Inventory has its own admission path. A rejected inventory cannot
           // become a phase merely because coverage later falls to zero.
           isInventoryProgress(progress) ||
-          progress.filesTotal >
-            (this.#expectedFilesTotal ?? Number.MAX_SAFE_INTEGER) ||
           progress.filesCompleted < this.#highestFilesCompleted ||
           (this.#parentProgress !== null &&
             compareProgressOrder(candidate, this.#parentProgress) < 0)
@@ -2003,28 +1745,12 @@ export class ScanCostTracker {
           continue;
         marker.accepted = true;
         this.#acceptedParent = currentCompletion;
-        this.#recordParentBoundary(
-          progress,
-          undefined,
-          marker.index,
-          true,
-          undefined,
-          currentCompletion,
-        );
+        this.#recordLiveBoundary(currentCompletion, marker);
         this.#parentProgress = candidate;
         this.#liveParentProgress.add(progressKey(progress));
         this.#highestFilesCompleted = progress.filesCompleted;
-        const correctedCoverage =
-          corrected?.owner === "worker"
-            ? workerCoverage
-            : (corrected?.progress.filesCompleted ?? -1);
-        if (
-          progress.filesCompleted > correctedCoverage ||
-          (progress.filesCompleted === correctedCoverage &&
-            corrected !== null &&
-            compareProgressOrder(candidate, corrected) > 0)
-        )
-          corrected = candidate;
+        if (preferCorrection(candidate))
+          corrected = { ...candidate, owner: "live" };
       }
     }
     for (const [marker, live] of ready) {
@@ -2045,25 +1771,8 @@ export class ScanCostTracker {
           ))
       )
         continue;
-      const candidate: OrderedProgress & { owner: "live" } = {
-        progress,
-        order: marker.order,
-        position,
-        markerIndex: marker.index,
-        live,
-        owner: "live",
-      };
-      const selectedCoverage =
-        corrected?.owner === "worker"
-          ? workerCoverage
-          : (corrected?.progress.filesCompleted ?? -1);
-      // Do not let a newer, lower-coverage worker candidate mask a valid parent
-      // correction before the final display guards can consider it.
-      const preferCandidate =
-        corrected === null ||
-        progress.filesCompleted > selectedCoverage ||
-        (progress.filesCompleted === selectedCoverage &&
-          compareProgressOrder(candidate, corrected) > 0);
+      const candidate = liveProgress(live, marker);
+      const preferCandidate = preferCorrection(candidate);
       if (!marker.accepted) {
         if (
           (this.#expectedFilesTotal !== undefined &&
@@ -2087,13 +1796,7 @@ export class ScanCostTracker {
           progress.filesCompleted !== selectedParent.progress.filesCompleted ||
           compareProgressOrder(candidate, selectedParent) >= 0
         )
-          this.#parentProgress = {
-            progress,
-            order: marker.order,
-            position,
-            markerIndex: marker.index,
-            live,
-          };
+          this.#parentProgress = candidate;
         this.#recordParentBoundary(
           progress,
           position,
@@ -2103,14 +1806,14 @@ export class ScanCostTracker {
         );
         this.#liveParentProgress.add(progressKey(progress));
         this.#highestFilesCompleted = progress.filesCompleted;
-        if (preferCandidate) corrected = candidate;
+        if (preferCandidate) corrected = { ...candidate, owner: "live" };
       } else if (
         this.#parentIsEligible(candidate) &&
         this.#displayedProgress?.owner === "parent" &&
         compareProgressOrder(candidate, this.#displayedProgress) > 0 &&
         preferCandidate
       ) {
-        corrected = candidate;
+        corrected = { ...candidate, owner: "live" };
       }
       this.#advanceParentFrontier(position, marker.index);
     }
@@ -2149,14 +1852,7 @@ export class ScanCostTracker {
         candidate.progress.filesCompleted < workerCoverage
       )
         continue;
-      if (
-        eligible === null ||
-        candidate.progress.filesCompleted > eligible.progress.filesCompleted ||
-        (candidate.progress.filesCompleted ===
-          eligible.progress.filesCompleted &&
-          compareProgressOrder(candidate, eligible) > 0)
-      )
-        eligible = candidate;
+      if (preferProgress(candidate, eligible)) eligible = candidate;
     }
     if (eligible !== null) {
       this.#parentProgress = eligible;
@@ -2179,16 +1875,7 @@ export class ScanCostTracker {
         this.#parentSession.filesTotal =
           this.#expectedFilesTotal ?? eligible.progress.filesTotal;
       }
-      const correctedCoverage =
-        corrected?.owner === "worker"
-          ? workerCoverage
-          : (corrected?.progress.filesCompleted ?? -1);
-      if (
-        corrected === null ||
-        eligible.progress.filesCompleted > correctedCoverage ||
-        (eligible.progress.filesCompleted === correctedCoverage &&
-          compareProgressOrder(eligible, corrected) > 0)
-      )
+      if (preferCorrection(eligible))
         corrected = { ...eligible, owner: "parent" };
     }
     const displayed = this.#displayedProgress;
@@ -2247,17 +1934,10 @@ export class ScanCostTracker {
       ? { ...parent, owner: "parent" as const }
       : selected;
     this.#displayedProgress = {
+      ...displaySource,
       update: progress,
       owner: displaySource?.owner ?? "live",
       order: displaySource?.order ?? 0,
-      live: displaySource?.live,
-      source: displaySource?.source,
-      markerIndex: displaySource?.markerIndex,
-      ...(displaySource?.position === undefined
-        ? {}
-        : {
-            position: displaySource.position,
-          }),
     };
     if (duplicate) return inventoryWitness;
     this.#options.onProgress?.(progress, {
@@ -2298,16 +1978,43 @@ export class ScanCostTracker {
     );
   }
 
-  public recordUsage(usage: unknown, threadId = this.#threadId): void {
+  public recordUsage(
+    usage: unknown,
+    threadId = this.#threadId,
+    kind: SessionReceipt["kind"] = threadId === this.#threadId
+      ? "scan"
+      : "review",
+  ): void {
+    if (threadId === null) return;
     const normalized = tokenUsage(usage);
-    if (threadId !== null) {
-      this.#receipts.set(threadId, normalized);
-    }
+    const previous = this.#receipts.get(threadId);
+    // A resumed thread reports its cumulative total. Its start event and
+    // repeated completion receipts must not erase or charge earlier usage.
+    if (
+      previous &&
+      (!normalized || !shouldReplaceUsage(previous.usage, normalized, true))
+    )
+      return;
+    const receipt = {
+      kind,
+      threadId,
+      startedAt: previous?.startedAt ?? new Date().toISOString(),
+      attemptId: previous?.attemptId ?? `session-${randomUUID()}`,
+      usage: normalized,
+    };
+    this.#receipts.set(threadId, receipt);
+    const store = this.#options.workerReceipts;
+    if (store)
+      this.#pending = this.#pending
+        .then(() => writeSessionReceipt(store, receipt))
+        .catch((error) => this.#options.onError?.(error));
   }
 
-  public start(threadId: string): void {
+  // Inventory can start polling before Standard supplies its session ID.
+  public start(threadId?: string): void {
     if (this.#threadId !== null) return;
-    this.#threadId = threadId;
+    this.#threadId = threadId ?? null;
+    if (this.#timer !== null) return;
     if (
       this.#options.maxCostUsd === undefined &&
       this.#options.onCost === undefined &&
@@ -2351,7 +2058,7 @@ export class ScanCostTracker {
       try {
         await this.#refreshUsage(polling);
       } catch (error) {
-        const previous = this.#snapshot.measurement;
+        const previous = this.#measurement;
         this.#setSnapshot(
           {
             ...previous,
@@ -2371,7 +2078,8 @@ export class ScanCostTracker {
   async #refreshUsage(polling: boolean): Promise<void> {
     const { readBudgetUsage } = this.#options;
     if (readBudgetUsage === undefined) return this.#readSessions();
-    if (this.#threadId === null) return;
+    const root = this.#threadId ?? this.#receipts.keys().next().value;
+    if (root === undefined) return;
     if (
       this.#options.onActivity ||
       this.#options.onProgress ||
@@ -2386,8 +2094,45 @@ export class ScanCostTracker {
     // Reading the indexed graph is more expensive than tailing session activity.
     // Always get fresh usage when stopping, even after a recent live poll.
     if (polling && performance.now() - this.#lastBudgetPoll < 1_000) return;
-    const measured = await readBudgetUsage(this.#threadId);
+    const measured = await readBudgetUsage(
+      root,
+      [...this.#receipts.keys()].filter((id) => id !== root),
+    );
     this.#lastBudgetPoll = performance.now();
+    // The workbench reconciles individual threads. An older workbench or
+    // an in-flight index read may still return less than the SDK alone saw.
+    // A subtotal can stop a scan, but cannot prove complete worker coverage.
+    let subtotal: ScanTokenUsage | null = null;
+    let threadCount = 0;
+    const scope = new Set(measured.coverageScope);
+    for (const { usage, threadId } of this.#receipts.values()) {
+      scope.add(`thread:${threadId}`);
+      if (!usage) continue;
+      subtotal = addTokenUsage(subtotal, usage);
+      threadCount++;
+    }
+    // Either more tokens or more spending exposes a stale index. The two
+    // snapshots can overlap, so use the higher price without adding them.
+    const receiptUsd = this.#estimateCost(subtotal)?.estimatedUsd ?? 0;
+    const indexedUsd = this.#estimateCost(measured.usage)?.estimatedUsd ?? 0;
+    if (
+      subtotal &&
+      (subtotal.total_tokens > (measured.usage?.total_tokens ?? 0) ||
+        receiptUsd > indexedUsd)
+    ) {
+      const useIndex = indexedUsd > receiptUsd;
+      this.#updateCost({
+        usage: useIndex ? measured.usage : subtotal,
+        complete: false,
+        threadCount: useIndex ? measured.threadCount : threadCount,
+        missingThreadCount: measured.missingThreadCount,
+        warnings: [
+          ...new Set([...(measured.warnings ?? []), "usage_scope_incomplete"]),
+        ],
+        coverageScope: [...scope].sort(),
+      });
+      return;
+    }
     this.#updateCost(measured);
   }
 
@@ -2403,8 +2148,8 @@ export class ScanCostTracker {
     if (
       this.#options.readBudgetUsage ||
       this.#receipts.size > 0 ||
-      this.#snapshot.measurement.usage !== null ||
-      this.#snapshot.measurement.missingThreadCount > 0
+      this.#measurement.usage !== null ||
+      this.#measurement.missingThreadCount > 0
     )
       return this.#snapshot;
     const usage = tokenUsage(fallbackUsage);
@@ -2417,7 +2162,7 @@ export class ScanCostTracker {
   }
 
   async #readSessions(): Promise<void> {
-    if (this.#threadId === null) return;
+    if (this.#threadId === null && !this.#receipts.size) return;
     const observeUsage = this.#options.onUsageObservation !== undefined;
     const repository =
       this.#options.onActivity === undefined
@@ -2425,7 +2170,9 @@ export class ScanCostTracker {
         : this.#options.repository;
     const collectionErrors: unknown[] = [];
     const progressThread =
-      this.#options.onProgress === undefined ? undefined : this.#threadId;
+      this.#options.onProgress === undefined
+        ? undefined
+        : (this.#threadId ?? undefined);
     const observeHealthySessions =
       this.#options.maxCostUsd === undefined &&
       (this.#options.onActivity !== undefined ||
@@ -2441,7 +2188,7 @@ export class ScanCostTracker {
         )) {
           let session = this.#sessions.get(path);
           if (session === undefined) {
-            session = createSessionUsage(observeUsage);
+            session = new SessionUsage(observeUsage);
             this.#sessions.set(path, session);
           }
           try {
@@ -2475,24 +2222,18 @@ export class ScanCostTracker {
       }
     }
 
+    // A known thread without a receipt has unknown usage, not zero.
+    const usages = new Map<string, ScanTokenUsage | null>();
+    if (this.#threadId !== null) usages.set(this.#threadId, null);
+    for (const [id, receipt] of this.#receipts) usages.set(id, receipt.usage);
     const workerReceipts = await readWorkerReceipts(
       this.#options.workerReceipts,
       this.#workerReceipts,
+      usages,
     );
     collectionErrors.push(...workerReceipts.errors);
-    // A known thread without a receipt has unknown usage, not zero.
-    const usages = new Map<string, ScanTokenUsage | null>([
-      [this.#threadId, null],
-      ...this.#receipts,
-    ]);
-    for (const [threadId, receipt] of workerReceipts.usages) {
-      const current = usages.get(threadId);
-      if (
-        current == null ||
-        (receipt !== null && receipt.total_tokens > current.total_tokens)
-      )
-        usages.set(threadId, receipt);
-    }
+    for (const [threadId, receipt] of workerReceipts.usages)
+      retainThreadUsage(usages, threadId, receipt);
     if (this.#options.scanDirectory !== undefined) {
       const scanStartedAt =
         [...this.#sessions.values()].find(
@@ -2504,13 +2245,14 @@ export class ScanCostTracker {
           !usages.has(session.threadId) &&
           session.parentThreadId === null &&
           session.workingDirectory !== null &&
-          scanStartedAt !== null &&
-          session.startedAt !== null &&
-          session.startedAt >= scanStartedAt &&
-          isScanArtifactDirectory(
-            this.#options.scanDirectory,
-            session.workingDirectory,
-          )
+          (session.workingDirectory === this.#options.reviewDirectory ||
+            (scanStartedAt !== null &&
+              session.startedAt !== null &&
+              session.startedAt >= scanStartedAt &&
+              isScanArtifactDirectory(
+                this.#options.scanDirectory,
+                session.workingDirectory,
+              )))
         ) {
           usages.set(session.threadId, null);
         }
@@ -2553,8 +2295,10 @@ export class ScanCostTracker {
       if (observe && path.endsWith(".zst") && !tracked.compressedRead) {
         // The metadata pass associates this archive with the scan. A full read
         // starts at the beginning, including when retrying a partial decode.
-        const archive: SessionUsage = createSessionUsage(observeUsage);
-        if (this.#options.onSessionEvent !== undefined) archive.events = [];
+        const archive = new SessionUsage(
+          observeUsage,
+          this.#options.onSessionEvent !== undefined,
+        );
         try {
           await readSessionUsage(path, archive, repository, progressThread);
         } catch (error) {
@@ -2572,8 +2316,7 @@ export class ScanCostTracker {
         this.#options.onSessionEvent !== undefined &&
         session.events === undefined
       ) {
-        const replay: SessionUsage = createSessionUsage(false);
-        replay.events = [];
+        const replay = new SessionUsage(false, true);
         try {
           // Replay raw events only through the tracked snapshot. Keep its progress,
           // usage and decoder so a failed read cannot replace authoritative state.
@@ -2600,21 +2343,13 @@ export class ScanCostTracker {
         }
       }
       interrupted ||= session.interrupted;
-      const receipt = usages.get(threadId);
       if (
         session.usage !== null &&
         session.usage.total_tokens >=
           (workerReceipts.usages.get(threadId)?.total_tokens ?? 0)
       )
         incomplete.delete(threadId);
-      if (
-        session.usage !== null &&
-        (session.usage.total_tokens > (receipt?.total_tokens ?? -1) ||
-          (session.usage.total_tokens === receipt?.total_tokens &&
-            receipt.cache_write_input_tokens_reported === false))
-      ) {
-        usages.set(threadId, session.usage);
-      }
+      retainThreadUsage(usages, threadId, session.usage);
       if (!observe) continue;
       let worker: number | undefined;
       if (threadId !== this.#threadId) {
@@ -2669,20 +2404,18 @@ export class ScanCostTracker {
           // An archive can continue an existing rollout. Keep admitted marker
           // state and process only the suffix unique to this copy.
           const prior = reported.source;
-          session.progress = prior.progress
-            .filter((marker) => marker.position <= reported.progress)
-            .concat(
-              session.progress.filter(
-                (marker) => marker.position > reported.progress,
-              ),
-            );
-          session.completions = prior.completions
-            .filter((completion) => completion.position <= reported.progress)
-            .concat(
-              session.completions.filter(
-                (completion) => completion.position > reported.progress,
-              ),
-            );
+          const continueAfter = <T extends { position: number }>(
+            previous: T[],
+            next: T[],
+          ) =>
+            previous
+              .filter((item) => item.position <= reported.progress)
+              .concat(next.filter((item) => item.position > reported.progress));
+          session.progress = continueAfter(prior.progress, session.progress);
+          session.completions = continueAfter(
+            prior.completions,
+            session.completions,
+          );
           session.latestWorkerProgress = prior.latestWorkerProgress;
           session.pendingWorkerProgress = prior.pendingWorkerProgress;
           session.filesCompleted = prior.filesCompleted;
@@ -2690,39 +2423,27 @@ export class ScanCostTracker {
           reported.source = session;
         }
         reported.progress = session.position;
-        let unresolvedCommand: UnresolvedParentCommand | undefined;
+        const parent = threadId === this.#threadId;
         let inventoryWitness: ProgressOrder | undefined;
-        if (threadId === this.#threadId) {
+        if (parent) {
           this.#parentSession = session;
           for (const saved of session.progress)
             if (saved.order !== undefined && saved.kind !== "duplicate")
               this.#rememberParentFact(savedProgress(saved));
           this.#matchParentCompletions();
           inventoryWitness = this.#reconcileParentProgress();
-          unresolvedCommand = this.#unresolvedParentCommand();
         }
-        const reviewWasUnpositioned =
-          this.#parentInventoryBoundary?.reviewed !== true;
-        this.#reportSessionProgress(
-          session,
-          threadId === this.#threadId,
-          unresolvedCommand,
-          inventoryWitness,
-        );
-        // Fresh saved facts are observed at their source-loop position, so initial
-        // inventory notifications keep their order. Recover after the batch too:
-        // a later accepted parent may have hidden an eligible earlier receipt.
-        if (threadId === this.#threadId) {
+        const command = parent ? this.#unresolvedParentCommand() : undefined;
+        const reviewed = this.#parentInventoryBoundary?.reviewed === true;
+        this.#reportSessionProgress(session, parent, command, inventoryWitness);
+        if (parent) {
           // A newly admitted review locates inventories parked earlier in this
           // batch. Reconsider them before the final refresh returns.
-          if (
-            reviewWasUnpositioned &&
-            this.#parentInventoryBoundary?.reviewed === true
-          )
+          if (!reviewed && this.#parentInventoryBoundary?.reviewed)
             this.#reportSessionProgress(
               session,
               true,
-              unresolvedCommand,
+              command,
               inventoryWitness,
             );
           this.#reconcileParentProgress();
@@ -2779,13 +2500,17 @@ export class ScanCostTracker {
       );
   }
 
-  #updateCost(measured: MeasuredUsage, reportCost = true): void {
-    const { usage, complete } = measured;
-    const cost = estimateScanCost(
+  #estimateCost(usage: ScanTokenUsage | null): ScanCost | null {
+    return estimateScanCost(
       this.#options.model,
       usage,
       this.#options.pricingContext,
     );
+  }
+
+  #updateCost(measured: MeasuredUsage, reportCost = true): void {
+    const { usage, complete } = measured;
+    const cost = this.#estimateCost(usage);
     this.#setSnapshot(measured, cost);
     if (complete && usage !== null) {
       const signature = JSON.stringify(usage);
@@ -2805,23 +2530,20 @@ export class ScanCostTracker {
 
   #setSnapshot(measured: MeasuredUsage, cost: ScanCost | null): void {
     const { usage, complete, coverageScope, warnings } = measured;
+    const tokens: MeasuredTokens =
+      usage === null
+        ? { usage, cost: null, coverage: "unavailable" }
+        : { usage, cost, coverage: complete ? "complete" : "partial" };
     const data = {
-      usage,
-      cost,
-      coverage:
-        usage === null ? "unavailable" : complete ? "complete" : "partial",
+      ...tokens,
       threadCount: measured.threadCount ?? (usage === null ? 0 : 1),
       missingThreadCount:
         measured.missingThreadCount ?? (complete || warnings?.length ? 0 : 1),
       ...(coverageScope === undefined ? {} : { coverageScope }),
       ...(warnings === undefined ? {} : { warnings }),
-    } as const;
-    const measurement = { ...data, observedAt: new Date().toISOString() };
-    this.#snapshot = {
-      usage: complete ? usage : null,
-      cost: complete ? cost : null,
-      measurement,
     };
+    const measurement = { ...data, observedAt: new Date().toISOString() };
+    this.#measurement = measurement;
     const signature = JSON.stringify(data);
     if (signature === this.#lastMeasurement) return;
     this.#lastMeasurement = signature;
@@ -2933,6 +2655,13 @@ export class ScanCostTracker {
     )
       return "retained";
     return "current";
+  }
+
+  get #workerCoverage(): number {
+    return Math.min(
+      this.#expectedFilesTotal ?? Number.MAX_SAFE_INTEGER,
+      this.#workerProgress.values().reduce((sum, count) => sum + count, 0),
+    );
   }
 
   #reportSessionProgress(
@@ -3073,12 +2802,7 @@ export class ScanCostTracker {
         this.#workerProgress.set(session.threadId, progress.filesCompleted);
       const filesCompleted = parent
         ? progress.filesCompleted
-        : Math.min(
-            expectedFilesTotal ?? Number.MAX_SAFE_INTEGER,
-            this.#workerProgress
-              .values()
-              .reduce((total, reviewed) => total + reviewed, 0),
-          );
+        : this.#workerCoverage;
       if (filesCompleted < this.#highestFilesCompleted) {
         // A provisional worker can exceed this global parent receipt, then
         // become ineligible when the parent's earlier inventory is recovered.
@@ -3105,12 +2829,7 @@ export class ScanCostTracker {
       // Known parent positions outrank observation order: polling can park a
       // newer completion before an earlier live completion is displayed.
       const displayed = this.#displayedProgress;
-      const provenance = {
-        order,
-        position: saved.position,
-        markerIndex: saved.markerIndex,
-        source: saved,
-      };
+      const provenance = savedProgress(saved);
       const newerProgress =
         parent &&
         displayed !== null &&
@@ -3130,8 +2849,7 @@ export class ScanCostTracker {
       // Retaining a newer parent phase retains that whole receipt, including
       // its actual inventory. Mixing an older total with its phase would discard
       // valid parent coverage when a later inventory correction arrives.
-      if (parent && newerProgress === null)
-        this.#parentProgress = { progress, ...provenance };
+      if (parent && newerProgress === null) this.#parentProgress = provenance;
       const key = progressKey(update);
       if (parent) {
         // An original multipart response can expose progress absent from its
@@ -3162,9 +2880,55 @@ export class ScanCostTracker {
   }
 }
 
+async function writeSessionReceipt(
+  { directory, scanId }: NonNullable<ScanCostTrackerOptions["workerReceipts"]>,
+  receipt: SessionReceipt,
+): Promise<void> {
+  if (basename(directory) !== scanId)
+    throw new Error("Invalid scan usage directory.");
+  for (const path of [dirname(directory), directory]) {
+    await mkdir(path, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "EEXIST") throw error;
+    });
+    if (!(await lstat(path)).isDirectory())
+      throw new Error(`Expected a real usage directory: ${path}`);
+  }
+  await writeAtomicJson(join(directory, `${receipt.attemptId}.json`), {
+    schemaVersion: 1,
+    source: "codex_sdk",
+    usageScope: "thread_cumulative",
+    scanId,
+    ...receipt,
+    observedAt: new Date().toISOString(),
+  });
+}
+
+// A thread can be observed through the SDK, worker receipts and native logs.
+// Equal totals can fill gaps in cache write counts without adding another turn.
+function retainThreadUsage(
+  usages: Map<string, ScanTokenUsage | null>,
+  threadId: string,
+  usage: ScanTokenUsage | null,
+): void {
+  const previous = usages.get(threadId);
+  if (previous) {
+    if (!usage || usage.total_tokens < previous.total_tokens) return;
+    if (usage.total_tokens === previous.total_tokens) {
+      if (previous.cache_write_input_tokens_reported !== false) return;
+      if (
+        usage.cache_write_input_tokens_reported === false &&
+        usage.cache_write_input_tokens <= previous.cache_write_input_tokens
+      )
+        return;
+    }
+  }
+  usages.set(threadId, usage);
+}
+
 async function readWorkerReceipts(
   store: ScanCostTrackerOptions["workerReceipts"],
   retained: Map<string, WorkerReceipt>,
+  sessions: Map<string, ScanTokenUsage | null>,
 ): Promise<{
   usages: Map<string, ScanTokenUsage | null>;
   unknownAttempts: number;
@@ -3177,7 +2941,7 @@ async function readWorkerReceipts(
     usages,
     unknownAttempts: 0,
     attemptIds: attempts,
-    errors: [] as unknown[],
+    errors: new Array<unknown>(),
   };
   if (store === undefined) return result;
   const { directory, scanId } = store;
@@ -3192,6 +2956,8 @@ async function readWorkerReceipts(
       );
     for (const entry of await readdir(directory, { withFileTypes: true })) {
       if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+      const session = entry.name.startsWith("session-");
+      if (!session && store.includeWorkers === false) continue;
       let receipt: unknown;
       try {
         receipt = JSON.parse(
@@ -3212,12 +2978,15 @@ async function readWorkerReceipts(
         attempts.has(receipt["attemptId"])
       )
         continue;
+      const threadId =
+        typeof receipt["threadId"] === "string" ? receipt["threadId"] : null;
+      const usage = tokenUsage(receipt["usage"]);
+      if (session) {
+        if (threadId !== null) retainThreadUsage(sessions, threadId, usage);
+        continue;
+      }
       attempts.add(receipt["attemptId"]);
-      retained.set(receipt["attemptId"], {
-        threadId:
-          typeof receipt["threadId"] === "string" ? receipt["threadId"] : null,
-        usage: tokenUsage(receipt["usage"]),
-      });
+      retained.set(receipt["attemptId"], { threadId, usage });
     }
   } catch (error) {
     if (!isMissingFile(error)) result.errors.push(error);
@@ -3230,19 +2999,7 @@ async function readWorkerReceipts(
       result.unknownAttempts += 1;
       continue;
     }
-    const existing = usages.get(threadId) ?? null;
-    // Native SDK completions include earlier turns of a resumed thread.
-    usages.set(
-      threadId,
-      usage !== null &&
-        (existing === null ||
-          usage.total_tokens > existing.total_tokens ||
-          (usage.total_tokens === existing.total_tokens &&
-            existing.cache_write_input_tokens_reported === false &&
-            usage.cache_write_input_tokens_reported !== false))
-        ? usage
-        : existing,
-    );
+    retainThreadUsage(usages, threadId, usage);
   }
   return result;
 }
@@ -3340,580 +3097,6 @@ async function readSessionUsage(
   }
 }
 
-function readSessionEvent(
-  line: string,
-  session: SessionUsage,
-  repository?: string,
-  progressThread?: string,
-): void {
-  if (line.length === 0) return;
-  const event = parseJson(() => line);
-  if (!isRecord(event) || !isRecord(event["payload"])) return;
-  session.eventPosition += 1;
-  const payload = event["payload"];
-  if (event["type"] === "session_meta") {
-    if (session.threadId !== null) {
-      session.replaying = payload["id"] !== session.threadId;
-      session.firstReplayCounter = session.replaying;
-      if (!session.replaying)
-        session.events?.push(sessionObservation(session, event));
-      return;
-    }
-    if (typeof payload["id"] === "string") {
-      session.threadId = payload["id"];
-    }
-    if (typeof payload["cwd"] === "string") {
-      session.workingDirectory = payload["cwd"];
-    }
-    session.startedAt = sessionStartedAt(payload["timestamp"]);
-    session.parentThreadId = sessionParentThreadId(payload);
-    session.events?.push(sessionObservation(session, event));
-    return;
-  }
-  if (
-    event["type"] === "event_msg" &&
-    payload["type"] === "task_started" &&
-    sessionOwnsTurn(session, payload, event["timestamp"])
-  ) {
-    session.ownedTurnStarted = true;
-    session.replaying = false;
-  }
-  if (session.replaying) {
-    if (event["type"] !== "event_msg") return;
-    if (payload["type"] === "token_count" && isRecord(payload["info"])) {
-      const usage = tokenUsage(payload["info"]["total_token_usage"]);
-      // Older cumulative snapshots can replay after a newer parent total.
-      // Compare only within one replay, since another fork can start lower.
-      if (
-        usage !== null &&
-        (session.firstReplayCounter ||
-          shouldReplaceUsage(session.inheritedUsage, usage))
-      ) {
-        session.inheritedUsage = usage;
-        session.firstReplayCounter = false;
-      }
-    }
-    return;
-  }
-  session.events?.push(sessionObservation(session, event));
-  const position = ++session.position;
-  if (event["type"] === "token_usage_record") {
-    const responseId = payload["response_id"];
-    if (
-      payload["thread_id"] !== session.threadId ||
-      typeof responseId !== "string" ||
-      session.responseIds.has(responseId)
-    ) {
-      return;
-    }
-    const usage = tokenUsage(payload["usage"]);
-    if (usage === null) return;
-    session.responseIds.add(responseId);
-    session.responseUsage = addTokenUsage(session.responseUsage, usage);
-    // Native thread totals include compaction and any earlier turns. They are
-    // scoped to thread_id, unlike inherited legacy token_count snapshots.
-    const total = tokenUsage(payload["thread_token_usage"]);
-    const responses = session.responseUsage;
-    const recorded =
-      total !== null && shouldReplaceUsage(responses, total)
-        ? total
-        : responses;
-    if (shouldReplaceUsage(session.nativeUsage, recorded))
-      session.nativeUsage = recorded;
-    if (shouldReplaceUsage(session.usage, recorded)) {
-      observeUsageEvent(session, event["timestamp"], recorded);
-      session.usage = recorded;
-    }
-    return;
-  }
-  if (event["type"] === "response_item") {
-    readResponseProgress(session, payload);
-    if (repository === undefined) return;
-    if (
-      payload["type"] === "reasoning" &&
-      typeof payload["id"] === "string" &&
-      Array.isArray(payload["summary"]) &&
-      payload["summary"].length > 1 &&
-      session.reasoning?.raw !== true
-    ) {
-      for (const [index, summary] of payload["summary"].entries()) {
-        const id = payload["call_id"] ?? `${payload["id"]}:${index}`;
-        if (typeof id !== "string") return;
-        const activity = sessionProse(id, "reasoning", [summary]);
-        if (
-          activity === null ||
-          session.prose.has(`${activity.kind}:${activity.description}`)
-        ) {
-          continue;
-        }
-        session.reasoning = createSessionReasoning(
-          activity.id,
-          activity.description,
-        );
-        recordReasoningActivity(session, activity);
-      }
-      return;
-    }
-    const activity = scanActivityFromSessionEvent(event, repository);
-    if (activity !== null) {
-      if (activity.kind === "reasoning") {
-        const reasoning = (session.reasoning ??= createSessionReasoning(
-          activity.id,
-          activity.description,
-        ));
-        recordReasoningActivity(session, {
-          ...activity,
-          id: reasoning.id,
-          description:
-            reasoning.raw && reasoning.activity !== null
-              ? reasoning.activity.description
-              : activity.description,
-        });
-        return;
-      }
-      session.reasoning = null;
-      if (
-        activity.kind === "message" &&
-        session.prose.has(`${activity.kind}:${activity.description}`)
-      ) {
-        return;
-      }
-      if (activity.kind === "message") {
-        session.prose.add(`${activity.kind}:${activity.description}`);
-      }
-      if (activity.status === "running") {
-        session.calls.set(activity.id, activity);
-      }
-      session.activities.push(sessionObservation(session, activity));
-      return;
-    }
-    if (
-      (payload["type"] === "function_call_output" ||
-        payload["type"] === "custom_tool_call_output") &&
-      typeof payload["call_id"] === "string"
-    ) {
-      const call = session.calls.get(payload["call_id"]);
-      if (call !== undefined) {
-        session.activities.push(
-          sessionObservation(session, {
-            ...call,
-            status: payload["status"] === "failed" ? "failed" : "completed",
-          }),
-        );
-        session.calls.delete(call.id);
-      }
-    }
-    return;
-  }
-  if (event["type"] !== "event_msg") return;
-  // A worker can inherit aborts even without a second session_meta record.
-  if (
-    payload["type"] === "turn_aborted" &&
-    (session.parentThreadId === null || session.ownedTurnStarted)
-  )
-    session.interrupted = true;
-  if (
-    session.threadId === progressThread &&
-    payload["type"] === "item_completed"
-  ) {
-    const item = nativeProgressItem(payload["item"]);
-    const signature = item?.signature;
-    const value = payload["item"];
-    const duplicateCompletion =
-      signature?.kind === "message" &&
-      repeatedMessageCompletion(session, signature.outputDigest, "native");
-    let completion: SessionCompletion | undefined;
-    if (
-      isRecord(value) &&
-      (value["type"] === "CommandExecution" ||
-        value["type"] === "AgentMessage") &&
-      !duplicateCompletion
-    ) {
-      completion = {
-        position,
-        item: signature ?? null,
-        kind: signature?.kind,
-      };
-      session.completions.push(completion);
-    }
-    if (item !== null) {
-      const duplicate =
-        item.signature.kind === "message" &&
-        repeatedMessageProjection(
-          session,
-          item.signature.outputDigest,
-          "native",
-          item.updates,
-        );
-      appendSessionProgress(
-        session,
-        item.updates,
-        duplicate ? "duplicate" : "completion",
-        completion,
-      );
-    }
-    return;
-  }
-  if (payload["type"] === "agent_message") {
-    if (typeof payload["message"] === "string") {
-      const signature = progressSignature("message", payload["message"]);
-      const updates = scanProgressUpdatesFromText(payload["message"]);
-      const duplicate = repeatedMessageProjection(
-        session,
-        signature.outputDigest,
-        "event",
-        updates,
-      );
-      // Legacy rollouts persist the finalized message instead of the native
-      // item. It provides the same compact output signature for live matching.
-      if (
-        session.threadId === progressThread &&
-        !repeatedMessageCompletion(session, signature.outputDigest, "event")
-      )
-        session.completions.push({
-          position,
-          item: signature,
-        });
-      if (!duplicate) appendSessionProgress(session, updates, "message");
-    }
-    if (repository === undefined) return;
-    session.reasoning = null;
-    const activity = scanActivityFromSessionEvent(event, repository);
-    if (
-      activity !== null &&
-      !session.prose.has(`${activity.kind}:${activity.description}`)
-    ) {
-      session.prose.add(`${activity.kind}:${activity.description}`);
-      session.activities.push(sessionObservation(session, activity));
-    }
-    return;
-  }
-  if (payload["type"] !== "token_count") {
-    if (repository !== undefined) readSessionReasoning(session, payload);
-    return;
-  }
-  const usage = isRecord(payload["info"])
-    ? tokenUsage(payload["info"]["total_token_usage"])
-    : null;
-  const ownUsage =
-    session.inheritedUsage === null || usage === null
-      ? usage
-      : subtractTokenUsage(usage, session.inheritedUsage);
-  // A later legacy snapshot can correct earlier writes only if the native
-  // record for those counters omitted them.
-  const measured =
-    ownUsage !== null &&
-    shouldReplaceUsage(session.usage, ownUsage) &&
-    shouldReplaceUsage(session.nativeUsage, ownUsage, true);
-  observeUsageEvent(
-    session,
-    event["timestamp"],
-    measured ? ownUsage : null,
-    payload["rate_limits"],
-  );
-  if (measured) session.usage = ownUsage;
-}
-
-function shouldReplaceUsage(
-  previous: ScanTokenUsage | null,
-  next: ScanTokenUsage,
-  preferPreviousOnTie = false,
-): boolean {
-  if (previous === null) return true;
-  if (next.total_tokens !== previous.total_tokens)
-    return next.total_tokens > previous.total_tokens;
-  // Either source can omit cache writes for the same usage.
-  return preferPreviousOnTie
-    ? losesCacheWriteDetail(next, previous)
-    : !losesCacheWriteDetail(previous, next);
-}
-
-function losesCacheWriteDetail(
-  previous: ScanTokenUsage,
-  next: ScanTokenUsage,
-): boolean {
-  return (
-    next.cache_write_input_tokens_reported === false &&
-    (previous.cache_write_input_tokens > next.cache_write_input_tokens ||
-      (previous.cache_write_input_tokens === next.cache_write_input_tokens &&
-        previous.cache_write_input_tokens_reported !== false)) &&
-    previous.input_tokens === next.input_tokens &&
-    previous.cached_input_tokens === next.cached_input_tokens &&
-    previous.output_tokens === next.output_tokens &&
-    previous.reasoning_output_tokens === next.reasoning_output_tokens
-  );
-}
-
-function observeUsageEvent(
-  session: SessionUsage,
-  timestamp: unknown,
-  measured: ScanTokenUsage | null,
-  rateLimits?: unknown,
-): void {
-  if (session.accountRateLimits === null) return;
-  const time = sessionStartedAt(timestamp);
-  if (time === null) {
-    if (measured !== null && !isDeepStrictEqual(measured, session.usage))
-      session.tokensUpdatedAt = null;
-    return;
-  }
-  const observedAt = new Date(time).toISOString();
-  if (measured !== null && observedAt > (session.tokensUpdatedAt ?? ""))
-    session.tokensUpdatedAt = observedAt;
-  if (rateLimits == null) return;
-  const parsed = rateLimitSnapshot.safeParse(rateLimits);
-  if (parsed.success && (parsed.data.primary || parsed.data.secondary)) {
-    retainLatestRateLimit(session.accountRateLimits, {
-      limitId: parsed.data.limit_id || "codex",
-      observedAt,
-      primary: parsed.data.primary ?? null,
-      secondary: parsed.data.secondary ?? null,
-    });
-  }
-}
-
-function retainLatestRateLimit(
-  limits: Map<string, ScanAccountRateLimit>,
-  limit: ScanAccountRateLimit,
-): void {
-  if (limit.observedAt >= (limits.get(limit.limitId)?.observedAt ?? ""))
-    limits.set(limit.limitId, limit);
-}
-
-function readSessionReasoning(
-  session: SessionUsage,
-  payload: Readonly<Record<string, unknown>>,
-): void {
-  const update = sessionReasoningUpdate(payload);
-  if (update === null) return;
-  const { raw, delta, text } = update;
-  if (
-    !delta &&
-    !raw &&
-    session.reasoning?.raw !== true &&
-    session.reasoning?.activity?.status === "completed" &&
-    session.reasoning.text !== text
-  ) {
-    session.reasoning = null;
-  }
-  const reasoning = (session.reasoning ??= createSessionReasoning(
-    `reasoning-${++session.reasoningCount}`,
-  ));
-  if (reasoning.raw && !raw) return;
-  if (raw && !reasoning.raw) {
-    reasoning.text = "";
-    reasoning.raw = true;
-  }
-  reasoning.text = delta ? `${reasoning.text}${text}` : text;
-
-  const activity = proseActivity(
-    reasoning.id,
-    "reasoning",
-    delta ? "running" : "completed",
-    reasoning.text,
-  );
-  if (activity !== null) recordReasoningActivity(session, activity);
-}
-
-function recordReasoningActivity(
-  session: SessionUsage,
-  activity: ScanActivity,
-): void {
-  const reasoning = session.reasoning!;
-  if (
-    reasoning.activity?.description === activity.description &&
-    reasoning.activity.status === activity.status
-  ) {
-    return;
-  }
-  reasoning.activity = activity;
-  session.prose.add(`${activity.kind}:${activity.description}`);
-  session.activities.push(sessionObservation(session, activity));
-}
-
-const PERSISTED_OUTPUT_GAP =
-  "\n... command output truncated for persistence ...\n";
-
-// Native Codex 0.162.1 persists command output with a 64 KiB UTF-8 budget.
-// This signature mirrors that representation; emitted diagnostics stay intact.
-const PERSISTED_COMMAND_OUTPUT_BYTES = 64 * 1024;
-const PERSISTED_OUTPUT_GAP_BYTES = Buffer.byteLength(PERSISTED_OUTPUT_GAP);
-const PERSISTED_COMMAND_PREFIX_BYTES = Math.floor(
-  (PERSISTED_COMMAND_OUTPUT_BYTES - PERSISTED_OUTPUT_GAP_BYTES) / 2,
-);
-const PERSISTED_COMMAND_SUFFIX_BYTES =
-  PERSISTED_COMMAND_OUTPUT_BYTES -
-  PERSISTED_OUTPUT_GAP_BYTES -
-  PERSISTED_COMMAND_PREFIX_BYTES;
-
-function digest(text: string): string {
-  return createHash("sha256").update(text).digest("hex");
-}
-
-function persistedOutputDigest(text: string, fullDigest: string): string {
-  if (Buffer.byteLength(text) <= PERSISTED_COMMAND_OUTPUT_BYTES)
-    return fullDigest;
-  const bytes = Buffer.from(text);
-  let prefixEnd = PERSISTED_COMMAND_PREFIX_BYTES;
-  let suffixStart = bytes.length - PERSISTED_COMMAND_SUFFIX_BYTES;
-  while ((bytes[prefixEnd]! & 0xc0) === 0x80) prefixEnd--;
-  while ((bytes[suffixStart]! & 0xc0) === 0x80) suffixStart++;
-  return createHash("sha256")
-    .update(bytes.subarray(0, prefixEnd))
-    .update(PERSISTED_OUTPUT_GAP)
-    .update(bytes.subarray(suffixStart))
-    .digest("hex");
-}
-
-function isInventoryProgress(progress: ScanProgress): boolean {
-  return progress.phase === "discovery" && progress.filesCompleted === 0;
-}
-
-function progressSignature(
-  kind: ProgressItem["kind"],
-  text: string,
-  command?: readonly string[],
-): ProgressItem {
-  const outputDigest = digest(text);
-  return {
-    kind,
-    outputDigest,
-    persistedOutputDigest:
-      kind === "command"
-        ? persistedOutputDigest(text, outputDigest)
-        : outputDigest,
-    ...(command === undefined
-      ? {}
-      : { commandDigest: digest(JSON.stringify(command)) }),
-  };
-}
-
-// Pair native and legacy completions even when neither contains progress.
-function repeatedMessageCompletion(
-  session: SessionUsage,
-  key: string,
-  projection: "native" | "event",
-): boolean {
-  // Positive balances count unmatched native copies, negative ones legacy.
-  const { unpaired } = session.messages;
-  const previous = unpaired.get(key) ?? 0;
-  const balance = previous + (projection === "native" ? 1 : -1);
-  if (balance === 0) unpaired.delete(key);
-  else unpaired.set(key, balance);
-  return Math.abs(balance) < Math.abs(previous);
-}
-
-function repeatedMessageProjection(
-  session: SessionUsage,
-  textDigest: string,
-  projection: "native" | "event" | "response",
-  updates: readonly ScanProgress[],
-): boolean {
-  if (updates.length === 0) return false;
-  // Multipart responses can recover progress absent from a native copy.
-  const key = `${textDigest}:${digest(JSON.stringify(updates))}`;
-  // Copies arrive in order within each projection. Each cursor passes an
-  // occurrence at most once, even when intervening copies were dropped.
-  const { progress, progressIds, next } = session.messages;
-  let id = progressIds.get(key);
-  if (id === undefined) {
-    id = progressIds.size;
-    progressIds.set(key, id);
-  }
-  const index = progress.indexOf(id, next[projection]);
-  next[projection] = index < 0 ? progress.push(id) : index + 1;
-  return index >= 0;
-}
-
-function progressKey(progress: ScanProgress): string {
-  return `${progress.phase}:${progress.filesCompleted}:${progress.filesTotal}`;
-}
-
-function streamedProgressItem(
-  event: Readonly<Record<string, unknown>>,
-): ProgressItem | null {
-  const item = event["item"];
-  if (!isRecord(item)) return null;
-  if (item["type"] === "agent_message" && typeof item["text"] === "string")
-    return progressSignature("message", item["text"]);
-  if (
-    item["type"] !== "command_execution" ||
-    typeof item["aggregated_output"] !== "string" ||
-    typeof item["command"] !== "string"
-  )
-    return null;
-  const command = splitCommand(item["command"]);
-  return command === null
-    ? null
-    : progressSignature("command", item["aggregated_output"], command);
-}
-
-function nativeProgressItem(value: unknown) {
-  if (!isRecord(value)) return null;
-  let kind: ProgressItem["kind"];
-  let text: string;
-  let command: string[] | undefined;
-  if (value["type"] === "AgentMessage" && Array.isArray(value["content"])) {
-    kind = "message";
-    text = value["content"]
-      .filter(
-        (part): part is { text: string } =>
-          isRecord(part) &&
-          part["type"] === "Text" &&
-          typeof part["text"] === "string",
-      )
-      .map((part) => part.text)
-      .join("");
-  } else if (
-    value["type"] === "CommandExecution" &&
-    typeof value["aggregated_output"] === "string" &&
-    Array.isArray(value["command"]) &&
-    value["command"].every((arg): arg is string => typeof arg === "string")
-  ) {
-    kind = "command";
-    text = value["aggregated_output"];
-    command = value["command"];
-  } else return null;
-  let progressText = text;
-  if (kind === "command") {
-    const bytes = Buffer.from(text);
-    // Native UTF-8 boundary adjustment can shorten each fragment by up to
-    // three bytes. An earlier literal sentinel is ordinary command output.
-    const gap = bytes.indexOf(
-      PERSISTED_OUTPUT_GAP,
-      PERSISTED_COMMAND_PREFIX_BYTES - 3,
-    );
-    const suffixBytes = bytes.length - gap - PERSISTED_OUTPUT_GAP_BYTES;
-    if (
-      gap !== -1 &&
-      gap <= PERSISTED_COMMAND_PREFIX_BYTES &&
-      suffixBytes >= PERSISTED_COMMAND_SUFFIX_BYTES - 3 &&
-      suffixBytes <= PERSISTED_COMMAND_SUFFIX_BYTES
-    ) {
-      // Complete original prefix lines have known fence state. The gap inserts
-      // its own newline, so the partial prefix line and tail remain unproven.
-      // Literal text at these exact boundaries is indistinguishable on disk.
-      const prefix = bytes.subarray(0, gap).toString("utf8");
-      progressText = prefix.slice(0, prefix.lastIndexOf("\n") + 1);
-    }
-  }
-  return {
-    signature: progressSignature(kind, text, command),
-    updates: scanProgressUpdatesFromText(progressText),
-  };
-}
-
-function progressItemKey(item: ProgressItem, persisted = false): string {
-  return `${item.kind}:${item.commandDigest ?? ""}:${persisted ? item.persistedOutputDigest : item.outputDigest}`;
-}
-
-function progressItemKeys(item: ProgressItem): string[] {
-  const keys = [progressItemKey(item)];
-  if (item.outputDigest !== item.persistedOutputDigest)
-    keys.push(progressItemKey(item, true));
-  return keys;
-}
-
 // Min-heap keeps compatible live occurrences ordered without rescanning the
 // unmatched prefix or sorting every completion batch.
 function insertIndex(heap: number[], index: number): void {
@@ -3942,80 +3125,6 @@ function takeFirstIndex(heap: number[]): number {
   }
   heap[parent] = last;
   return first;
-}
-
-function appendSessionProgress(
-  session: SessionUsage,
-  updates: readonly ScanProgress[],
-  kind: SessionProgress["kind"],
-  completion?: SessionCompletion,
-): void {
-  for (const [markerIndex, update] of updates.entries()) {
-    const saved = { update, position: session.position, markerIndex, kind };
-    session.progress.push(saved);
-    if (completion?.kind === "command") completion.lastCommandProgress = saved;
-  }
-}
-
-function readResponseProgress(
-  session: SessionUsage,
-  payload: Readonly<Record<string, unknown>>,
-): void {
-  if (payload["type"] === "message" && payload["role"] === "assistant") {
-    const content = payload["content"];
-    if (!Array.isArray(content)) return;
-    const message = content
-      .filter(isRecord)
-      .map((part) => (typeof part["text"] === "string" ? part["text"] : ""))
-      .join("");
-    const updates = scanProgressUpdatesFromText(sessionContentText(content));
-    if (
-      !repeatedMessageProjection(session, digest(message), "response", updates)
-    )
-      appendSessionProgress(session, updates, "message");
-    return;
-  }
-  if (
-    payload["type"] !== "function_call_output" &&
-    payload["type"] !== "custom_tool_call_output" &&
-    payload["type"] !== "local_shell_call_output"
-  )
-    return;
-  if (payload["status"] === "failed") return;
-  const value = payload["output"];
-  const output =
-    typeof value === "string"
-      ? value
-      : sessionContentText(value, ["output_text", "input_text"]);
-  // Code-mode notifications and the final output can share a call ID.
-  // Each appended output record remains a distinct completion receipt.
-  appendSessionProgress(
-    session,
-    scanProgressUpdatesFromText(output),
-    "receipt",
-  );
-}
-
-export function addTokenUsage(
-  previous: ScanTokenUsage | null,
-  next: ScanTokenUsage,
-): ScanTokenUsage {
-  if (previous === null) return next;
-  return {
-    input_tokens: previous.input_tokens + next.input_tokens,
-    cached_input_tokens:
-      previous.cached_input_tokens + next.cached_input_tokens,
-    cache_write_input_tokens:
-      previous.cache_write_input_tokens + next.cache_write_input_tokens,
-    ...(previous.cache_write_input_tokens_reported === false ||
-    next.cache_write_input_tokens_reported === false
-      ? { cache_write_input_tokens_reported: false }
-      : {}),
-    output_tokens: previous.output_tokens + next.output_tokens,
-    reasoning_output_tokens:
-      previous.reasoning_output_tokens + next.reasoning_output_tokens,
-    total_tokens: previous.total_tokens + next.total_tokens,
-  };
 }
 
 function isBlockedLogRead(error: unknown): boolean {

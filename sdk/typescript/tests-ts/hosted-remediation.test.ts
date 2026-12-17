@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import { afterEach, expect, mock, test } from "bun:test";
 import {
   runHostedRemediation,
+  runHostedRemediationProtocol,
   type HostedRemediationInput,
   type RemediationExecutor,
 } from "../src/index.js";
@@ -11,7 +12,7 @@ import { parseFindingPatch } from "../src/remediation.js";
 import { main } from "../src/cli.js";
 import { capture, dependencies } from "./cli-fixtures.js";
 import { git, initGitFixture } from "./git-fixture.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { writeSource } from "./support/shell.js";
 import { parseJsonLines } from "./support/json.js";
 import { rejecting } from "./support/errors.js";
@@ -22,10 +23,7 @@ import {
   verificationResult,
 } from "./support/hosted-remediation.mjs";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
-  "hosted-remediation-",
-);
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "hosted-remediation-");
 
 async function fixture(
   operation: HostedRemediationInput["operation"] = "patch",
@@ -249,6 +247,57 @@ test("malformed patch and verification results and unsuccessful executions keep 
   }
 });
 
+test.each(["non-object", "missing session"])(
+  "keeps a malformed host reply separate from the receipt (%s)",
+  async (scenario) => {
+    const params = await fixture("verify");
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const send = (frame: object) =>
+      input.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n");
+    let rawExecution: unknown;
+    let result: unknown;
+    let requests = 0;
+    output.on("data", (line) => {
+      const frame = JSON.parse(String(line));
+      if (frame.method === "execution.run") {
+        requests++;
+        rawExecution =
+          scenario === "non-object"
+            ? 123
+            : {
+                requestId: frame.id,
+                status: "completed",
+                usage: { input_tokens: 2 },
+              };
+        send({ id: frame.id, result: rawExecution });
+      } else if (frame.id === "run") result = frame.result;
+    });
+    const run = runHostedRemediationProtocol(input, output);
+    send({ id: "run", method: "run", params });
+    const code = await run;
+    input.destroy();
+    output.destroy();
+    expect(requests).toBe(1);
+    expect(code).toBe(1);
+    expect(result).toMatchObject({
+      status: "failed",
+      error: { code: "INVALID_RESULT" },
+      rawExecution,
+    });
+    if (scenario === "missing session")
+      expect(result).toMatchObject({
+        error: {
+          message: expect.stringContaining(
+            "Completed execution requires a sessionId.",
+          ),
+        },
+      });
+    expect(result).not.toHaveProperty("execution");
+    expect(result).not.toHaveProperty("verification");
+  },
+);
+
 test("the revision is pinned before dispatch and after either operation", async () => {
   const input = await fixture();
   const run = mock(rejecting("Unexpected execution"));
@@ -269,6 +318,25 @@ test("the revision is pinned before dispatch and after either operation", async 
       error: { code: "INVALID_RESULT", reason: "revision_changed" },
     });
   }
+});
+
+test("mutating the dispatched request cannot rebind its receipt or identity", async () => {
+  const input = await fixture("verify");
+  const result = await runHostedRemediation(input, {
+    executor: {
+      async run(request) {
+        request.requestId = "other";
+        request.identity.attemptId = "other";
+        return receipt(request);
+      },
+    },
+  });
+  expect(result).toMatchObject({
+    status: "failed",
+    identity: input.identity,
+    execution: { requestId: "other" },
+    error: { code: "INVALID_RESULT" },
+  });
 });
 
 test("mismatched receipts and unreadable HEAD remain distinct from revision changes", async () => {

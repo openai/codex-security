@@ -16,7 +16,7 @@ import {
   type ScanUsageMeasurement,
 } from "../src/cost.js";
 import type { ScanActivity } from "../src/scan-activity.js";
-import { formatTokenUsage } from "../src/cost-model.js";
+import { formatTokenUsage, tokenUsage } from "../src/cost-model.js";
 import { measuredScanCost } from "../src/scan-measurement.js";
 import { readScanLogs } from "../src/scan-logs.js";
 import { sessionParentThreadId } from "../src/scan-sessions.js";
@@ -43,23 +43,20 @@ import {
   childUuid7Thread,
   higherUuid7Turn,
   lowerUuid7Turn,
-  ownedPythonUsage,
+  ownedPluginUsage,
   ownedSdkUsage,
   parentMetadata,
   writeRollout,
   writeSession,
   writeSessionEvents,
   ownershipRollout,
-  readPythonRolloutUsage,
+  readPluginRolloutUsage,
   scanThreadId,
 } from "./support/usage-rollout.js";
 
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory: codexHome, cleanup } = createApiTestFixtures(
-  "codex-security-cost-",
-);
-afterEach(cleanup);
+const codexHome = useTestDirectory(afterEach, "codex-security-cost-");
 
 test("warning-only budget measurements keep the reason for partial coverage in terminal receipts", async () => {
   const tracker = new ScanCostTracker({
@@ -68,7 +65,7 @@ test("warning-only budget measurements keep the reason for partial coverage in t
     readBudgetUsage: (threadId) =>
       readScanBudgetUsage(
         async () => ({
-          ...ownedPythonUsage,
+          ...ownedPluginUsage,
           threadCount: 1,
           coverage: "partial",
           coverageScope: ["thread:primary"],
@@ -85,9 +82,37 @@ test("warning-only budget measurements keep the reason for partial coverage in t
     threadCount: 1,
     missingThreadCount: 0,
     warnings: ["turn_interrupted"],
-    totalTokens: ownedPythonUsage.totalTokens,
+    totalTokens: ownedPluginUsage.totalTokens,
   });
 });
+
+test.each(["index", "receipt"])(
+  "uses the higher priced %s subtotal for the cap even with fewer tokens",
+  async (higher) => {
+    const inputOnly = basicUsage(8_000, 0);
+    const mixed = basicUsage(1_000, 2_000);
+    const observed: Array<[number, boolean]> = [];
+    const tracker = costTracker(await codexHome(), {
+      maxCostUsd: 0.05,
+      readBudgetUsage: async () => ({
+        usage: tokenUsage(higher === "index" ? mixed : inputOnly),
+        complete: true,
+        coverageScope: ["thread:standard"],
+      }),
+      onCost: (cost, complete) => observed.push([cost.estimatedUsd, complete]),
+    });
+    tracker.start("standard");
+    tracker.recordUsage(higher === "receipt" ? mixed : inputOnly, "leads");
+    const { measurement } = await tracker.stop();
+    expect(observed.at(-1)).toEqual([0.065, false]);
+    expect(measurement).toMatchObject({
+      usage: mixed,
+      coverage: "partial",
+      coverageScope: ["thread:leads", "thread:standard"],
+      warnings: ["usage_scope_incomplete"],
+    });
+  },
+);
 
 test("a partial owned subtotal includes spending absent from local session logs", async () => {
   const home = await codexHome();
@@ -100,7 +125,7 @@ test("a partial owned subtotal includes spending absent from local session logs"
     readBudgetUsage: (threadId) =>
       readScanBudgetUsage(
         async () => ({
-          ...ownedPythonUsage,
+          ...ownedPluginUsage,
           cachedInputTokens: complete ? 17 : 0,
           cacheWriteInputTokens: complete ? 9 : 0,
           reasoningOutputTokens: complete ? 3 : 0,
@@ -156,6 +181,20 @@ function writeScanWorker(
   return writeSession(home, id, usage, { parent: "scan-thread" });
 }
 
+function deepWorkerSession(scanDirectory: string) {
+  return {
+    cwd: join(
+      scanDirectory,
+      "artifacts",
+      "deep_discovery",
+      "workers",
+      "one",
+      "output",
+    ),
+    timestamp: "2026-07-26T12:01:00Z",
+  };
+}
+
 async function workerSessionFixture() {
   const home = await codexHome();
   const usage = basicUsage(100, 10);
@@ -166,9 +205,8 @@ async function workerSessionFixture() {
 
 function costTracker(
   home: string,
-  options: Omit<
-    ConstructorParameters<typeof ScanCostTracker>[0],
-    "codexHome" | "model"
+  options: Partial<
+    Omit<ConstructorParameters<typeof ScanCostTracker>[0], "codexHome">
   > = {},
 ) {
   return new ScanCostTracker({
@@ -176,6 +214,12 @@ function costTracker(
     model: "gpt-5.6-sol",
     ...options,
   });
+}
+
+function startCostTracker(...args: Parameters<typeof costTracker>) {
+  const tracker = costTracker(...args);
+  tracker.start(scanThreadId);
+  return tracker;
 }
 
 function progressTracker(home: string, expectedFilesTotal: number) {
@@ -375,6 +419,17 @@ test("does not multiply pending inventory work across idle refreshes", async () 
   await tracker.stop();
 });
 
+function rateLimitOnly(
+  timestamp: string,
+  rate_limits: Record<string, unknown>,
+) {
+  return {
+    type: "event_msg",
+    timestamp,
+    payload: { type: "token_count", info: null, rate_limits },
+  };
+}
+
 function observedUsage(input: number, percent: number | null, at: string) {
   const receipt = legacyUsageRecord(basicUsage(input, 0));
   const primary = percent === null ? null : { used_percent: percent };
@@ -397,11 +452,10 @@ test.each(["missing", "short"])(
     const file = await writeRollout(home, "validation", rows);
     const events: unknown[] = [];
     const observations: ScanUsageObservation[] = [];
-    const tracker = costTracker(home, {
+    const tracker = startCostTracker(home, {
       onSessionEvent: ({ event }) => events.push(event),
       onUsageObservation: (value) => observations.push(value),
     });
-    tracker.start(scanThreadId);
     await tracker.stop(basicUsage(0, 0));
     if (scenario === "missing") await filesystem.rm(file);
     else await writeRollout(home, "validation", [meta]);
@@ -705,32 +759,20 @@ describe("scan cost", () => {
   test("ignores token-count events without a usage snapshot in both readers", async () => {
     const home = await codexHome();
     const rollout = ownershipRollout([]);
-    rollout.splice(2, 0, {
-      type: "event_msg",
-      timestamp: "2026-07-26T12:04:00Z",
-      payload: {
-        type: "token_count",
-        info: null,
-        rate_limits: { limit_id: "replayed" },
-      },
-    });
-    rollout.push({
-      type: "event_msg",
-      timestamp: "2026-07-26T12:03:00Z",
-      payload: {
-        type: "token_count",
-        info: null,
-        rate_limits: { primary: { used_percent: 5 } },
-      },
-    });
+    rollout.splice(
+      2,
+      0,
+      rateLimitOnly("2026-07-26T12:04:00Z", { limit_id: "replayed" }),
+    );
+    rollout.push(
+      rateLimitOnly("2026-07-26T12:03:00Z", { primary: { used_percent: 5 } }),
+    );
     const path = await writeRollout(home, childUuid7Thread, rollout);
     const observations: ScanUsageObservation[] = [];
-    const tracker = new ScanCostTracker({
-      codexHome: home,
+    const tracker = startCostTracker(home, {
       model: "gpt-6-astra",
       onUsageObservation: (observation) => observations.push(observation),
     });
-    tracker.start(scanThreadId);
     expect((await tracker.stop()).measurement).toMatchObject({
       coverage: "partial",
       usage: ownedSdkUsage,
@@ -749,8 +791,8 @@ describe("scan cost", () => {
         ],
       },
     ]);
-    expect(readPythonRolloutUsage(BUNDLED_PLUGIN_ROOT, path)).toEqual({
-      usage: ownedPythonUsage,
+    expect(readPluginRolloutUsage(BUNDLED_PLUGIN_ROOT, path)).toEqual({
+      usage: ownedPluginUsage,
       warnings: [],
     });
   });
@@ -758,11 +800,7 @@ describe("scan cost", () => {
   test("does not reopen unchanged rollouts and reads appended worker usage", async () => {
     const { home, parent, worker } = await workerSessionFixture();
     await writeSession(home, "unrelated-thread", basicUsage(900, 90));
-    const tracker = new ScanCostTracker({
-      codexHome: home,
-      model: "gpt-6-astra",
-    });
-    tracker.start("scan-thread");
+    const tracker = startCostTracker(home, { model: "gpt-6-astra" });
     await tracker.refresh();
     const opened = spyOn(filesystem, "open");
     try {
@@ -786,12 +824,10 @@ describe("scan cost", () => {
     const home = await codexHome();
     await writeSession(home, "scan-thread", basicUsage(100, 10));
     const usages: unknown[] = [];
-    const tracker = new ScanCostTracker({
-      codexHome: home,
+    const tracker = startCostTracker(home, {
       model: "synthetic-unpriced-model",
       onUsage: (usage) => usages.push(usage),
     });
-    tracker.start("scan-thread");
     const snapshot = await tracker.stop();
     expect(snapshot.cost).toBeNull();
     expect(snapshot.usage).toMatchObject({
@@ -812,25 +848,17 @@ describe("live scan cost tracking", () => {
     const limitAt = "2026-07-26T12:01:00.000Z";
     const tokensAt = "2026-07-26T12:02:00.000Z";
     const later = "2026-07-26T12:03:00.000Z";
-    const limit = (timestamp: string, usedPercent: number) => ({
-      type: "event_msg",
-      timestamp,
-      payload: {
-        type: "token_count",
-        info: null,
-        rate_limits: {
-          limit_id: "codex",
-          secondary: { used_percent: usedPercent, window_minutes: 10_080 },
-        },
-      },
-    });
+    const limit = (timestamp: string, usedPercent: number) =>
+      rateLimitOnly(timestamp, {
+        limit_id: "codex",
+        secondary: { used_percent: usedPercent, window_minutes: 10_080 },
+      });
     await appendRecords(path, [limit(limitAt, 12)]);
     await appendRecords(unrelated, [limit(later, 99)]);
     const observations: ScanUsageObservation[] = [];
-    const tracker = costTracker(home, {
+    const tracker = startCostTracker(home, {
       onUsageObservation: (observation) => observations.push(observation),
     });
-    tracker.start(scanThreadId);
     const accountRateLimits = [
       {
         limitId: "codex",
@@ -881,8 +909,7 @@ describe("live scan cost tracking", () => {
         cache_write_input_tokens: 12,
       });
       await appendRecords(path, [legacyUsageRecord(next)]);
-      const tracker = costTracker(home);
-      tracker.start(scanThreadId);
+      const tracker = startCostTracker(home);
       const snapshot = await tracker.stop();
       expect(snapshot.usage).toMatchObject({
         input_tokens: next.input_tokens,
@@ -914,8 +941,7 @@ describe("live scan cost tracking", () => {
       ]) {
         const home = await codexHome();
         await writeSessionEvents(home, scanThreadId, records);
-        const tracker = costTracker(home);
-        tracker.start(scanThreadId);
+        const tracker = startCostTracker(home);
         expect((await tracker.stop()).cost).toEqual(
           estimateScanCost("gpt-5.6-sol", {
             ...usage,
@@ -938,8 +964,7 @@ describe("live scan cost tracking", () => {
       nativeUsageRecord(scanThreadId, "response-1", usage),
       legacyUsageRecord(ownedSdkUsage),
     ]);
-    const tracker = costTracker(home);
-    tracker.start(scanThreadId);
+    const tracker = startCostTracker(home);
     const snapshot = await tracker.stop({
       ...ownedSdkUsage,
       cache_write_input_tokens_reported: false,
@@ -971,10 +996,9 @@ describe("live scan cost tracking", () => {
       ]);
     await measure(parent, first, 10);
     const times: Array<string | null> = [];
-    const tracker = costTracker(home, {
+    const tracker = startCostTracker(home, {
       onUsageObservation: ({ tokensUpdatedAt }) => times.push(tokensUpdatedAt),
     });
-    tracker.start(scanThreadId);
     try {
       expect((await tracker.refresh()).usage).toMatchObject({
         total_tokens: 10,
@@ -1055,8 +1079,7 @@ describe("live scan cost tracking", () => {
         ),
       ]);
       const model = "gpt-6-astra";
-      const tracker = new ScanCostTracker({ codexHome: home, model });
-      tracker.start(scanThreadId);
+      const tracker = startCostTracker(home, { model });
       const snapshot = await tracker.stop();
       expect(snapshot.usage).toMatchObject({
         ...total,
@@ -1132,8 +1155,7 @@ describe("live scan cost tracking", () => {
       // The worker omits writes from its cumulative snapshot.
       rollout.splice(-2, 1, legacyUsageRecord(basicUsage(1100, 110)));
       await writeRollout(home, childUuid7Thread, rollout);
-      const tracker = costTracker(home);
-      tracker.start(scanThreadId);
+      const tracker = startCostTracker(home);
       expect((await tracker.stop()).usage).toMatchObject({
         ...(newReplay ? basicUsage(1600, 160) : basicUsage(1100, 110)),
         cache_write_input_tokens: 12,
@@ -1167,8 +1189,7 @@ describe("live scan cost tracking", () => {
         }),
       );
       await writeRollout(home, childUuid7Thread, rollout);
-      const tracker = costTracker(home);
-      tracker.start(scanThreadId);
+      const tracker = startCostTracker(home);
       const snapshot = await tracker.stop();
       expect(snapshot.usage).toMatchObject({
         total_tokens: 1210,
@@ -1194,8 +1215,7 @@ describe("live scan cost tracking", () => {
       nativeUsageRecord(scanThreadId, "foreign", inherited),
     );
     const child = await writeRollout(home, childUuid7Thread, rollout);
-    const tracker = costTracker(home);
-    tracker.start(scanThreadId);
+    const tracker = startCostTracker(home);
     expect((await tracker.refresh()).usage).toMatchObject(
       basicUsage(1100, 110),
     );
@@ -1224,8 +1244,7 @@ describe("live scan cost tracking", () => {
         basicUsage(200, 19),
       ),
     ]);
-    const resumed = costTracker(home);
-    resumed.start(scanThreadId);
+    const resumed = startCostTracker(home);
     expect((await resumed.stop(inherited)).usage).toMatchObject(
       basicUsage(1200, 119),
     );
@@ -1276,8 +1295,7 @@ describe("live scan cost tracking", () => {
         ],
         { parent: scanThreadId, timestamp: "2026-07-26T12:02:00.200Z" },
       );
-      const tracker = costTracker(home);
-      tracker.start(scanThreadId);
+      const tracker = startCostTracker(home);
       expect((await tracker.refresh()).usage).toMatchObject({
         total_tokens: 220,
       });
@@ -1303,14 +1321,15 @@ describe("live scan cost tracking", () => {
   );
 
   test.each([
-    [undefined, undefined, "unavailable"],
-    [0, undefined, "0"],
-    [12, undefined, "12"],
-    [12, 0, "0"],
-    [undefined, 12, "12"],
+    [undefined, undefined, false, "unavailable"],
+    [0, undefined, false, "0"],
+    [12, undefined, false, "12"],
+    [12, 0, true, "0"],
+    [undefined, 12, true, "12"],
+    [undefined, 20, false, "at least 20"],
   ] as const)(
-    "merges cache writes from a session log (%p) and SDK receipt (%p)",
-    async (logged, received, expected) => {
+    "merges cache writes from a session log (%p) and SDK receipt (%p, reported %p)",
+    async (logged, received, reported, expected) => {
       const home = await codexHome();
       const usage = {
         input_tokens: 120,
@@ -1324,18 +1343,17 @@ describe("live scan cost tracking", () => {
           ? usage
           : { ...usage, cache_write_input_tokens: logged },
       );
-      const tracker = costTracker(home);
-      tracker.start("scan-thread");
+      const tracker = startCostTracker(home);
       const snapshot = await tracker.stop({
         ...usage,
         cache_write_input_tokens: received ?? 0,
-        cache_write_input_tokens_reported: received !== undefined,
+        cache_write_input_tokens_reported: reported,
       });
       expect(formatTokenUsage(snapshot.usage)).toContain(
         expected + " cache writes",
       );
       expect(snapshot.cost?.cacheWriteInputTokensReported === false).toBe(
-        expected === "unavailable",
+        !reported && logged === undefined,
       );
     },
   );
@@ -1353,11 +1371,7 @@ describe("live scan cost tracking", () => {
       cache_write_input_tokens: 50,
       output_tokens: 20,
     });
-    const tracker = new ScanCostTracker({
-      codexHome: home,
-      model: "gpt-6-astra",
-    });
-    tracker.start("scan-thread");
+    const tracker = startCostTracker(home, { model: "gpt-6-astra" });
     const snapshot = await tracker.stop();
     expect(snapshot.usage).toMatchObject({
       input_tokens: 300,
@@ -1378,12 +1392,10 @@ describe("live scan cost tracking", () => {
   test("reports newly available cache writes even when the dollar amount is unchanged", async () => {
     const home = await codexHome();
     const updates: unknown[] = [];
-    const tracker = new ScanCostTracker({
-      codexHome: home,
+    const tracker = startCostTracker(home, {
       model: "gpt-5.5",
       onCost: (cost) => updates.push(cost),
     });
-    tracker.start("scan-thread");
     tracker.recordUsage(basicUsage(100, 10), "scan-thread");
     await tracker.refresh();
     tracker.recordUsage(
@@ -1438,10 +1450,7 @@ describe("live scan cost tracking", () => {
     });
     const { promise: reportedCost, resolve: reportCost } =
       Promise.withResolvers<unknown>();
-    const tracker = costTracker(home, {
-      onCost: reportCost,
-    });
-    tracker.start("scan-thread");
+    const tracker = startCostTracker(home, { onCost: reportCost });
 
     try {
       await expect(reportedCost).resolves.toMatchObject({
@@ -1780,27 +1789,18 @@ describe("live scan cost tracking", () => {
       if (missing === "parent") await writeMain();
       const worker = await writeSession(home, "worker-thread", usage, {
         parent: missing === "parent" ? "parent-worker" : undefined,
-        cwd: join(
-          scanDirectory,
-          "artifacts",
-          "deep_discovery",
-          "workers",
-          "one",
-          "output",
-        ),
-        timestamp: "2026-07-26T12:01:00Z",
+        ...deepWorkerSession(scanDirectory),
       });
       await appendRecord(worker, responseMessage("Early worker output."));
       const unrelated = await writeSession(home, "unrelated-thread", usage);
       await appendRecord(unrelated, responseMessage("Unrelated output."));
       const events: ScanSessionEvent[] = [];
       const workers: ScanWorkerEvent[] = [];
-      const tracker = costTracker(home, {
+      const tracker = startCostTracker(home, {
         scanDirectory,
         onSessionEvent: (event) => events.push(event),
         onWorkerEvent: (event) => workers.push(event),
       });
-      tracker.start("scan-thread");
       await tracker.refresh();
       expect(events.some((event) => event.threadId === "worker-thread")).toBe(
         false,
@@ -1901,9 +1901,7 @@ describe("live scan cost tracking", () => {
       const reported: number[] = [];
       const observed: string[] = [];
       const progress: number[] = [];
-      const tracker = new ScanCostTracker({
-        codexHome: home,
-        model: "gpt-5.6-sol",
+      const tracker = startCostTracker(home, {
         maxCostUsd: capped ? 1 : undefined,
         onCost: (cost) => reported.push(cost.inputTokens),
         ...(tracking !== "budget" && {
@@ -1913,7 +1911,6 @@ describe("live scan cost tracking", () => {
           },
         }),
       });
-      tracker.start("scan-thread");
       try {
         if (identified) {
           expect((await tracker.refresh()).cost?.inputTokens).toBe(10);
@@ -1986,6 +1983,45 @@ describe("live scan cost tracking", () => {
     },
   );
 
+  test("counts a Leads receipt and prior review usage before Standard has a thread ID", async () => {
+    const home = await codexHome();
+    const reviewDirectory = join(home, "lead-review-current");
+    await writeSession(home, "prior-review", basicUsage(50, 5), {
+      cwd: reviewDirectory,
+    });
+    await writeSession(home, "unrelated", basicUsage(1_000, 0), {
+      cwd: reviewDirectory + "-other",
+    });
+    const tracker = costTracker(home, {
+      scanDirectory: join(home, "scans", "current"),
+      reviewDirectory,
+    });
+    tracker.recordUsage(null, "inventory");
+    tracker.start();
+    tracker.recordUsage(basicUsage(100, 10), "inventory");
+    expect((await tracker.refresh()).measurement).toMatchObject({
+      coverage: "complete",
+      coverageScope: ["thread:inventory", "thread:prior-review"],
+      usage: basicUsage(150, 15),
+    });
+
+    tracker.start(scanThreadId);
+    expect((await tracker.refresh()).measurement).toMatchObject({
+      coverage: "partial",
+      missingThreadCount: 1,
+      usage: basicUsage(150, 15),
+    });
+    // Review resumes the inventory thread. Comparison runs in a new one.
+    tracker.recordUsage(basicUsage(120, 12), "inventory");
+    tracker.recordUsage(basicUsage(30, 3), "comparison");
+    const final = await tracker.stop(basicUsage(200, 20));
+    expect(final.measurement).toMatchObject({
+      coverage: "complete",
+      threadCount: 4,
+      usage: basicUsage(400, 40),
+    });
+  });
+
   test("includes only current Deep artifact directories and their descendants in cost and logs", async () => {
     const home = await codexHome();
     const scanDirectory = join(home, "scans", "current");
@@ -2029,12 +2065,11 @@ describe("live scan cost tracking", () => {
 
     const labels = new Map<string, number | undefined>();
     const workers: ScanWorkerEvent[] = [];
-    const tracker = costTracker(home, {
+    const tracker = startCostTracker(home, {
       scanDirectory,
       onSessionEvent: ({ threadId, worker }) => labels.set(threadId, worker),
       onWorkerEvent: (event) => workers.push(event),
     });
-    tracker.start("scan-thread");
     expect((await tracker.stop()).usage).toMatchObject({
       input_tokens: 425,
       output_tokens: 42,
@@ -2080,10 +2115,7 @@ describe("live scan cost tracking", () => {
         },
       );
       await writeScanWorker(home, "child-worker", basicUsage(250, 2));
-      const tracker = costTracker(home, {
-        scanDirectory,
-      });
-      tracker.start("scan-thread");
+      const tracker = startCostTracker(home, { scanDirectory });
       expect((await tracker.stop()).usage).toMatchObject({
         input_tokens: 1_250,
         output_tokens: 12,
@@ -2124,11 +2156,7 @@ describe("live scan cost tracking", () => {
           ...(after !== null && { cache_write_input_tokens: after }),
         }),
       ]);
-      const tracker = new ScanCostTracker({
-        codexHome: home,
-        model: "gpt-5.6-terra",
-      });
-      tracker.start(scanThreadId);
+      const tracker = startCostTracker(home, { model: "gpt-5.6-terra" });
       const snapshot = await tracker.stop();
       expect(snapshot.usage).toMatchObject({
         input_tokens: 140,
@@ -2210,8 +2238,7 @@ describe("live scan cost tracking", () => {
     const progress: ScanProgress[] = [];
     const activities: ScanActivity[] = [];
     const events: ScanSessionEvent[] = [];
-    const tracker = new ScanCostTracker({
-      codexHome: home,
+    const tracker = startCostTracker(home, {
       model: "gpt-5.6-terra",
       repository: "/code/juice-shop",
       expectedFilesTotal: 8,
@@ -2219,7 +2246,6 @@ describe("live scan cost tracking", () => {
       onActivity: (a) => activities.push(a),
       onSessionEvent: (e) => events.push(e),
     });
-    tracker.start(scanThreadId);
     const snapshot = await tracker.stop();
     expect(snapshot.usage).toEqual({
       input_tokens: 160,
@@ -2264,24 +2290,23 @@ describe("live scan cost tracking", () => {
     const maxCostUsd = 0.001;
     const observedCosts: number[] = [];
     const forwardedEvents: ScanSessionEvent[] = [];
-    const tracker = costTracker(home, {
+    const tracker = startCostTracker(home, {
       maxCostUsd,
       onCost: ({ estimatedUsd }) => observedCosts.push(estimatedUsd),
       onSessionEvent: (event) => forwardedEvents.push(event),
     });
-    tracker.start(scanThreadId);
     const tracked = await tracker.stop();
-    const python = readPythonRolloutUsage(BUNDLED_PLUGIN_ROOT, rolloutPath);
+    const plugin = readPluginRolloutUsage(BUNDLED_PLUGIN_ROOT, rolloutPath);
 
     expect({
       trackedUsage: tracked.measurement.usage,
       estimatedUsd: tracked.measurement.cost?.estimatedUsd,
-      python,
+      plugin,
     }).toMatchObject({
       trackedUsage: ownedSdkUsage,
       estimatedUsd: 0.0008,
-      python: {
-        usage: ownedPythonUsage,
+      plugin: {
+        usage: ownedPluginUsage,
         warnings: [],
       },
     });
@@ -2332,13 +2357,12 @@ describe("live scan cost tracking", () => {
 
     const activities: ScanActivity[] = [];
     const updates: ScanProgress[] = [];
-    const tracker = costTracker(home, {
+    const tracker = startCostTracker(home, {
       repository: "/code/juice-shop",
       expectedFilesTotal: 8,
       onActivity: (activity) => activities.push(activity),
       onProgress: (progress) => updates.push(progress),
     });
-    tracker.start("scan-thread");
     await tracker.stop();
 
     expect(activities).toEqual([
@@ -3000,7 +3024,7 @@ describe("live scan cost tracking", () => {
         'CODEX_SECURITY_SCAN_PROGRESS {"filesCompleted":}',
       ),
       structuredOutput("Example:", "```text\n" + marker(8) + "\n```"),
-      shellOutput("review", "Batch reviewed.\n" + marker(3)),
+      shellOutput("review", "Checking files\r" + marker(3)),
       structuredOutput("Batch reviewed.", marker(4)),
       customToolOutput(marker(5)),
       progressMessage(9),
@@ -3014,11 +3038,10 @@ describe("live scan cost tracking", () => {
 
     const { promise: reportedProgress, resolve: reportProgress } =
       Promise.withResolvers<ScanProgress>();
-    const tracker = costTracker(home, {
+    const tracker = startCostTracker(home, {
       expectedFilesTotal: 8,
       onProgress: reportProgress,
     });
-    tracker.start("scan-thread");
 
     try {
       await expect(reportedProgress).resolves.toEqual(
@@ -3033,12 +3056,10 @@ describe("live scan cost tracking", () => {
     const home = await codexHome();
     const path = await writeSession(home, scanThreadId, basicUsage(100, 10));
     const events: unknown[] = [];
-    const tracker = new ScanCostTracker({
-      codexHome: home,
+    const tracker = startCostTracker(home, {
       model: "gpt-5.6-terra",
       onSessionEvent: ({ event }) => events.push(event),
     });
-    tracker.start(scanThreadId);
     await tracker.stop();
     const event = { ...legacyUsageRecord(basicUsage(250, 20)), details: "😀" };
     const bytes = Buffer.from(
@@ -3057,8 +3078,7 @@ describe("live scan cost tracking", () => {
   test("reads a session event larger than 16 MiB on the next refresh", async () => {
     const home = await codexHome();
     const path = await writeSession(home, scanThreadId, basicUsage(100, 10));
-    const tracker = costTracker(home);
-    tracker.start(scanThreadId);
+    const tracker = startCostTracker(home);
     const receipt = legacyUsageRecord(basicUsage(250, 20));
     const line = JSON.stringify({
       type: receipt.type,
@@ -3085,8 +3105,7 @@ describe("live scan cost tracking", () => {
         await writeSession(home, "scan-thread", basicUsage(parentTokens, 0));
       }
       await writeScanWorker(home, "worker-thread", basicUsage(100, 0));
-      const tracker = costTracker(home);
-      tracker.start("scan-thread");
+      const tracker = startCostTracker(home);
 
       const snapshot = await tracker.stop(basicUsage(1_000, 0));
 
@@ -3101,12 +3120,11 @@ describe("live scan cost tracking", () => {
     const costs: Array<[number, boolean]> = [];
     const usages: unknown[] = [];
     const measurements: Readonly<ScanUsageMeasurement>[] = [];
-    const tracker = costTracker(home, {
+    const tracker = startCostTracker(home, {
       onCost: (cost, complete) => costs.push([cost.estimatedUsd, complete]),
       onUsage: (usage) => usages.push(usage),
       onMeasurement: (measurement) => measurements.push(measurement),
     });
-    tracker.start("scan-thread");
     expect((await tracker.refresh()).cost?.estimatedUsd).toBe(8);
 
     const worker = await writeScanWorker(home, "worker-thread", {});
@@ -3165,28 +3183,10 @@ describe("live scan cost tracking", () => {
         home,
         "compressed-worker",
         basicUsage(900, 90),
-        {
-          cwd: join(
-            scanDirectory,
-            "artifacts",
-            "deep_discovery",
-            "workers",
-            "one",
-            "output",
-          ),
-          timestamp: "2026-07-26T12:01:00Z",
-        },
+        deepWorkerSession(scanDirectory),
       );
       await appendRecords(worker, [
-        {
-          type: "event_msg",
-          timestamp: "2026-07-26T12:03:00Z",
-          payload: {
-            type: "token_count",
-            info: null,
-            rate_limits: { primary: { used_percent: 5 } },
-          },
-        },
+        rateLimitOnly("2026-07-26T12:03:00Z", { primary: { used_percent: 5 } }),
       ]);
       const compressed = zlib.zstdCompressSync(
         await filesystem.readFile(worker),
@@ -3213,12 +3213,11 @@ describe("live scan cost tracking", () => {
       );
       await filesystem.unlink(worker);
       const observations: ScanUsageObservation[] = [];
-      const tracker = costTracker(home, {
+      const tracker = startCostTracker(home, {
         scanDirectory,
         maxCostUsd: 10,
         onUsageObservation: (value) => observations.push(value),
       });
-      tracker.start("scan-thread");
       const original = Object.getOwnPropertyDescriptor(
         zlib,
         "createZstdDecompress",
@@ -3265,11 +3264,10 @@ describe("live scan cost tracking", () => {
       async (missing) => {
         const home = await codexHome();
         const costs: number[] = [];
-        const tracker = costTracker(home, {
+        const tracker = startCostTracker(home, {
           maxCostUsd: 0.003,
           onCost: (cost) => costs.push(cost.estimatedUsd),
         });
-        tracker.start("scan-thread");
         await tracker.stop();
         const plain = await writeSession(
           home,
@@ -3343,10 +3341,9 @@ describe("live scan cost tracking", () => {
         await writeScanWorker(home, "worker-thread", basicUsage(200, 20));
       }
       const measurements: Readonly<ScanUsageMeasurement>[] = [];
-      const tracker = costTracker(home, {
+      const tracker = startCostTracker(home, {
         onMeasurement: (measurement) => measurements.push(measurement),
       });
-      tracker.start("scan-thread");
       await tracker.refresh();
       const originalRead = filesystem.readdir;
       const failure = Object.assign(new Error("Session directory unreadable"), {
@@ -3440,8 +3437,7 @@ describe("live scan cost tracking", () => {
         ...workerUsage,
         ...nativeWrites,
       });
-      const tracker = costTracker(home, { workerReceipts });
-      tracker.start("scan-thread");
+      const tracker = startCostTracker(home, { workerReceipts });
       const snapshot = await tracker.stop();
       expect(snapshot.measurement).toMatchObject({
         coverage: "complete",
@@ -3469,11 +3465,10 @@ describe("live scan cost tracking", () => {
     await writeSession(home, "scan-thread", parentUsage);
     await save("legacy", "resumed-worker", workerUsage);
     const measurements: Readonly<ScanUsageMeasurement>[] = [];
-    const tracker = costTracker(home, {
+    const tracker = startCostTracker(home, {
       workerReceipts,
       onMeasurement: (measurement) => measurements.push(measurement),
     });
-    tracker.start("scan-thread");
     // Poll manually so the late receipt and native session arrive together.
     await tracker.stop();
     await save("current", "resumed-worker", detailed);
@@ -3502,8 +3497,7 @@ describe("live scan cost tracking", () => {
     expect((await tracker.refresh()).measurement.usage).toEqual(
       partial.measurement.usage,
     );
-    const resumed = costTracker(home, { workerReceipts });
-    resumed.start("scan-thread");
+    const resumed = startCostTracker(home, { workerReceipts });
     expect((await resumed.stop(parentUsage)).measurement).toEqual(
       expect.objectContaining({
         coverage: "partial",
@@ -3544,11 +3538,10 @@ describe("live scan cost tracking", () => {
     const home = await codexHome();
     const { workerReceipts, save } = await receiptStore(home);
     const measurements: Readonly<ScanUsageMeasurement>[] = [];
-    const tracker = costTracker(home, {
+    const tracker = startCostTracker(home, {
       workerReceipts,
       onMeasurement: (measurement) => measurements.push(measurement),
     });
-    tracker.start("scan-thread");
     await tracker.stop(basicUsage(100, 1));
 
     await writeFile(join(workerReceipts.directory, "a.json"), "{");
@@ -3581,12 +3574,11 @@ describe("live scan cost tracking", () => {
     await save("latest", "worker", basicUsage(1_000, 10));
     await save("unknown", null, null);
     const measurements: Readonly<ScanUsageMeasurement>[] = [];
-    const tracker = costTracker(home, {
+    const tracker = startCostTracker(home, {
       workerReceipts,
       maxCostUsd: 1,
       onMeasurement: (measurement) => measurements.push(measurement),
     });
-    tracker.start("scan-thread");
     const subtotal = {
       coverage: "partial",
       threadCount: 2,
@@ -3689,13 +3681,12 @@ describe("live scan cost tracking", () => {
 
       const threads = new Set<string>();
       const costs: number[] = [];
-      const tracker = costTracker(home, {
+      const tracker = startCostTracker(home, {
         scanDirectory,
         ...(mode === "deep" && { workerReceipts }),
         onCost: (cost) => costs.push(cost.estimatedUsd),
         onSessionEvent: (event) => threads.add(event.threadId),
       });
-      tracker.start("scan-thread");
       expect((await tracker.stop()).measurement).toMatchObject({
         coverage: "complete",
         threadCount: 1,
@@ -3719,20 +3710,9 @@ describe("live scan cost tracking", () => {
       home,
       "deep-worker",
       {},
-      {
-        cwd: join(
-          scanDirectory,
-          "artifacts",
-          "deep_discovery",
-          "workers",
-          "one",
-          "output",
-        ),
-        timestamp: "2026-07-26T12:01:00Z",
-      },
+      deepWorkerSession(scanDirectory),
     );
-    const tracker = costTracker(home, { scanDirectory });
-    tracker.start("scan-thread");
+    const tracker = startCostTracker(home, { scanDirectory });
     expect(await tracker.refresh()).toMatchObject({ usage: null, cost: null });
 
     tracker.recordUsage(basicUsage(50, 5), "deep-worker");
@@ -3741,6 +3721,25 @@ describe("live scan cost tracking", () => {
       output_tokens: 15,
       total_tokens: 165,
     });
+  });
+
+  test("restores independent sessions once across repeated completions and resume", async () => {
+    const home = await codexHome();
+    const { workerReceipts } = await receiptStore(home);
+    const first = costTracker(home, { workerReceipts });
+    first.start(scanThreadId);
+    first.recordUsage(basicUsage(100, 0));
+    first.recordUsage(basicUsage(50, 0), "validation", "validation");
+    first.recordUsage(null, "validation", "validation");
+    first.recordUsage(basicUsage(25, 0), "validation", "validation");
+    expect((await first.stop()).cost?.inputTokens).toBe(150);
+
+    const resumed = costTracker(home, { workerReceipts });
+    resumed.start(scanThreadId);
+    expect((await resumed.refresh()).cost?.inputTokens).toBe(150);
+    expect((await resumed.stop(basicUsage(130, 0))).cost?.inputTokens).toBe(
+      180,
+    );
   });
 
   test("tracks validation usage through a receipt, matching log and unmeasured child", async () => {

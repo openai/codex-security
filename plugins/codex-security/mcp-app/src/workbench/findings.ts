@@ -6,6 +6,12 @@ import {
   requireFiniteNumbers,
   stringifyJson,
 } from "../helpers/json";
+import { findingSummary } from "../lead-citations";
+import type { FindingsDocument } from "../models";
+import type {
+  EmbeddedFinding as Embedded,
+  FindingStoreCommands,
+} from "../finding-store";
 import { requireSqliteText } from "./database";
 import { transaction } from "./transaction";
 
@@ -17,10 +23,7 @@ export interface Finding {
   [key: string]: unknown;
 }
 
-export interface EmbeddedFinding {
-  finding: Finding;
-  embedding: { model: string; vector: number[] };
-}
+export type EmbeddedFinding = Embedded<Finding>;
 
 const insert = `INSERT INTO findings (id, fingerprint, rule_id, identity_anchor, identity_instance,
   details_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`;
@@ -153,9 +156,85 @@ export function storeFindings(
   });
 }
 
+/** Indexed fields checked against the seal before restoring legacy details. */
+export function occurrenceFields(
+  finding: FindingsDocument["findings"][number],
+) {
+  return [
+    finding.occurrenceId,
+    finding.findingId,
+    finding.title,
+    findingSummary(finding),
+    finding.severity.level,
+    finding.confidence.level,
+    finding.remediation,
+  ] as const;
+}
+
+/** Index validated occurrences in the publication or recovery transaction. */
+export function indexFindings(
+  database: DatabaseSync,
+  scanId: string,
+  document: FindingsDocument,
+  timestamp: string,
+) {
+  const target = database
+    .prepare("SELECT target_id FROM scans WHERE id=?")
+    .get(scanId)!.target_id;
+  const current = database.prepare(
+    "SELECT details_json FROM findings WHERE id=?",
+  );
+  const upsert = database.prepare(
+    findingTable.upsert +
+      `,
+    fingerprint=excluded.fingerprint, rule_id=excluded.rule_id,
+    identity_anchor=excluded.identity_anchor, identity_instance=excluded.identity_instance`,
+  );
+  const repository = database.prepare(findingTable.linkRepository);
+  const occurrence = database.prepare(`
+    INSERT INTO finding_occurrences (id,finding_id,title,summary,severity,confidence,remediation,scan_id,details_json,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?)
+    ON CONFLICT(id) DO UPDATE SET finding_id=excluded.finding_id, scan_id=excluded.scan_id,
+      title=excluded.title, summary=excluded.summary, severity=excluded.severity,
+      confidence=excluded.confidence, remediation=excluded.remediation, details_json=excluded.details_json
+  `);
+  const clear = database.prepare(
+    "DELETE FROM finding_locations WHERE occurrence_id=?",
+  );
+  const location = database.prepare(`
+    INSERT INTO finding_locations (occurrence_id,relative_path,start_line,end_line,role,sort_order)
+    VALUES (?,?,?,?,?,?)`);
+  for (const finding of document.findings) {
+    const { findingId, occurrenceId } = finding;
+    const details = stringifyJson(finding, 0);
+    const stored = current.get(findingId)?.details_json;
+    upsert.run(
+      findingId,
+      ...findingTable.identity(finding),
+      typeof stored === "string" && storedFindingJsonMatches(stored, details)
+        ? stored
+        : details,
+      timestamp,
+      timestamp,
+    );
+    if (target !== null) repository.run(target, findingId);
+    occurrence.run(...occurrenceFields(finding), scanId, details, timestamp);
+    clear.run(occurrenceId);
+    for (const [index, site] of finding.locations.entries())
+      location.run(
+        occurrenceId,
+        site.path,
+        site.startLine,
+        site.endLine ?? site.startLine,
+        site.role ?? null,
+        index,
+      );
+  }
+}
+
 export function listStoredFindings(
   database: DatabaseSync,
-  { limit, offset }: { limit: number; offset: number },
+  { limit, offset }: FindingStoreCommands["list-stored-findings"]["input"],
 ) {
   return transaction(database, "BEGIN", () => {
     const total = Number(

@@ -21,7 +21,7 @@ The mixed-services project uses the published linkify-it CVE-2026-48801, npm dis
 
 ## Run
 
-Use Node.js 22.13 or later, Git and a built CLI. The offline harness supplies a frozen synthetic advisory and uses the built CLI to initialize, draft and finalize an investigation. Point `CLI` to the JavaScript entry point of the installed package to test packed resources. For a local build use `sdk/typescript/bin/codex-security.mjs`. The runner sets `CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1` only for hosted `cs validate session` commands. Live cases use the CLI's normal model credentials. Repository cases also use OSV and OpenGrep.
+Use [a Node.js version supported by the CLI](../../sdk/typescript/README.md#install), Git and a built CLI. The offline harness supplies a frozen synthetic advisory and uses the built CLI to initialize, draft and finalize an investigation. Point `CLI` to the JavaScript entry point of the installed package to test packed resources. For a local build use `sdk/typescript/bin/codex-security.mjs`. The runner sets `CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1` only for hosted `cs validate session` commands. Live cases use the CLI's normal model credentials. Repository cases also use OSV and OpenGrep.
 
 From the repository root, capture the expected behavior and run the offline host contracts. Each `--out` path must be new. If you omit it, the runner creates a temporary output directory.
 
@@ -61,11 +61,11 @@ The optional suites materialize 23 source snapshots. In CLI mode, `cs validate` 
 
 The SHA-256 manifest pins five GitHub archives by full revision, ten selected upstream files and two published npm archives. Snapshot preparation also checks the MIME packages' lockfile SHA-512 integrity and individual file hashes. Upstream source is staged as inert evidence. The checkout's dependency installation scripts and application code are never executed by the snapshot builder. The published wheel manifests describe the exact wheel artifacts in those cases. Rollout records and application overlays are synthetic.
 
-Fetch the sources once into a local cache (about 226 MiB). This optional step uses Python 3.12 or later with HTTPS access to GitHub and npm. Snapshot assembly and verification then work offline. Live runs use the selected CLI's OSV access and model credentials. Put OpenGrep on `PATH` and use a private temporary directory visible inside the Codex sandbox. On Linux, avoid setting `TMPDIR` under `/dev/shm`. Preparation can succeed there even when the investigator cannot see the checkout.
+Fetch the sources once into a local cache (about 226 MiB). This optional step uses Node.js 22.18 or later with HTTPS access to GitHub and npm. Snapshot assembly and verification then work offline using `tar`. Live runs use the selected CLI's OSV access and model credentials. Put OpenGrep on `PATH` and use a private temporary directory visible inside the Codex sandbox. On Linux, avoid setting `TMPDIR` under `/dev/shm`. Preparation can succeed there even when the investigator cannot see the checkout.
 
 ```sh
 cache=$(mktemp -d)
-python3 evals/dependency-reachability/upstream/assets.py fetch "$cache"
+node evals/dependency-reachability/upstream/assets.mts fetch "$cache"
 node evals/dependency-reachability/upstream.mjs --cache "$cache" --prepare-only
 node evals/dependency-reachability/upstream.mjs --cache "$cache" --suite mailparser --cli "$CLI"
 node evals/dependency-reachability/upstream.mjs --cache "$cache" --case fixed-decode --cli "$CLI"

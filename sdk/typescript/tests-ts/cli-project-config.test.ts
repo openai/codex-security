@@ -10,6 +10,7 @@ import {
 import { ScanResult } from "../src/result.js";
 import { main, parseCodexOverrides } from "../src/cli.js";
 import {
+  OPENROUTER_CODEX_PROVIDER,
   scanModel,
   scanModelProvider,
   type CodexSecurityConfig,
@@ -19,7 +20,8 @@ import type { ProjectConfigInput } from "../src/project-config-schema.js";
 import { readProjectConfig } from "../src/project-config.js";
 import { git } from "./git-fixture.js";
 import { dependencies, fakeResult, fakeSecurity } from "./cli-fixtures.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
+import { snykSarif } from "./support/snyk-import-fixtures.js";
 import { completeRun } from "./support/multiscan.js";
 import { rejecting, throwing } from "./support/errors.js";
 import {
@@ -29,10 +31,7 @@ import {
   runCapturedCli,
 } from "./support/cli-run.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
-  "cli-project-config-",
-);
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "cli-project-config-");
 
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 
@@ -239,6 +238,187 @@ test.each(["yaml", "json"])(
     expect(reference.href).toBe(pathToFileURL(schema).href);
   },
 );
+
+test("worker flags require their respective inputs and set one reviewer limit", async () => {
+  const input = await fixture({});
+  const deps = "--include-dependencies";
+  const file = join(input.root, "report.sarif");
+  await writeFile(file, JSON.stringify(snykSarif()));
+  const sarif = ["--leads", file];
+  for (const flags of [
+    [deps, "--dependency-workers", "2"],
+    [...sarif, "--lead-workers=2"],
+  ]) {
+    const plan = await dryRun(input, flags);
+    expect(plan.leadWorkers).toBe(2);
+    expect(plan.projectConfig.sources["scan.lead_workers"]).toBe("cli");
+    expect(plan).not.toHaveProperty("dependencyWorkers");
+  }
+  await dryRun(input, [deps, "--lead-workers=2"], {}, "requires --leads");
+  await dryRun(
+    input,
+    [...sarif, "--dependency-workers=2"],
+    {},
+    "requires --include-dependencies",
+  );
+  await dryRun(
+    input,
+    [deps, ...sarif, "--lead-workers=2", "--dependency-workers=3"],
+    {},
+    "share one",
+  );
+  await dryRun(input, [deps, "--dependency-workers=0"], {}, "positive integer");
+  await dryRun(input, [...sarif, "--lead-workers=20%"], {}, "positive integer");
+});
+
+test("only explicit dependency inputs can authorize external source directories", async () => {
+  const input = await fixture({ scan: { inputs: ["dependencies"] } });
+  const { root, repository, config, configDirectory } = input;
+  const venv = join(root, "python env");
+  await mkdir(venv);
+  await symlink(venv, join(root, "alias"), "junction");
+  const source = "--dependency-source";
+  const grant = [source, venv];
+  const plan = await dryRun(input, [
+    source,
+    "../alias",
+    ...grant,
+    source,
+    configDirectory,
+  ]);
+  expect(plan.dependencySources).toEqual([venv, configDirectory]);
+  await dryRun(
+    input,
+    [...grant, "--include-dependencies=false"],
+    {},
+    "requires --include-dependencies",
+  );
+  await dryRun(input, [source, config], {}, "local directory");
+  await dryRun(input, [source, repository], {}, "outside the repository");
+  await symlink(venv, join(repository, "redirect"), "junction");
+  await dryRun(input, [source, "redirect"], {}, "repository directory links");
+  await dryRun(
+    input,
+    [...grant, "--output-dir", join(venv, "results")],
+    {},
+    "protected scan root",
+  );
+  await symlink(
+    join(root, "missing"),
+    join(repository, "__dependency_sources__"),
+    "junction",
+  );
+  await dryRun(input, grant, {}, "already contains __dependency_sources__");
+  expect(await dryRun(input)).not.toHaveProperty("dependencySources");
+});
+
+test("missing local source defaults to warn only for dependency leads", async () => {
+  const input = await fixture({});
+  const { sources } = (await dryRun(input)).projectConfig;
+  expect(sources["scan.inputs"]).toBeUndefined();
+  expect(sources["scan.lead_workers"]).toBeUndefined();
+  expect(sources["scan.on_lead_resolution_failure"]).toBeUndefined();
+  expect(await dryRun(input, ["--include-dependencies"])).toMatchObject({
+    leadSources: [{ source: "dependencies" }],
+    leadWorkers: 1,
+    onLeadResolutionFailure: "warn",
+    projectConfig: {
+      sources: {
+        "scan.inputs": "cli",
+        "scan.lead_workers": "default",
+        "scan.on_lead_resolution_failure": "default",
+      },
+    },
+  });
+  await dryRun(
+    input,
+    ["--on-lead-resolution-failure=warn"],
+    {},
+    "dependencies",
+  );
+});
+
+test("dependency review and SARIF inputs can be overridden independently", async () => {
+  const input = await fixture({
+    scan: {
+      inputs: ["dependencies", "report.sarif"],
+      lead_workers: 3,
+      on_lead_resolution_failure: "warn",
+    },
+  });
+  const report = JSON.stringify(snykSarif());
+  const configured = join(input.configDirectory, "report.sarif");
+  await writeFile(configured, report);
+  const plan = await dryRun(input);
+  expect(plan).toMatchObject({
+    leadWorkers: 3,
+    onLeadResolutionFailure: "warn",
+  });
+  expect(plan.leadSources).toEqual([
+    { source: "dependencies" },
+    { source: configured, sha256: expect.any(String), alerts: 1 },
+  ]);
+  await dryRun(input, ["--lead-workers=2"], {}, "requires --leads");
+  expect((await dryRun(input, ["--dependency-workers=2"])).leadWorkers).toBe(2);
+  await dryRun(
+    input,
+    ["--include-dependencies=false", "--dependency-workers=2"],
+    {},
+    "requires --include-dependencies",
+  );
+
+  const enabled = await dryRun(input, ["--include-dependencies"]);
+  expect(enabled.leadSources).toEqual(plan.leadSources);
+  const disabled = await dryRun(input, ["--include-dependencies=false"]);
+  expect(disabled.leadSources).toEqual([plan.leadSources[1]]);
+  expect(disabled.leadWorkers).toBe(3);
+  expect(disabled).not.toHaveProperty("onLeadResolutionFailure");
+  expect(
+    disabled.projectConfig.sources["scan.on_lead_resolution_failure"],
+  ).toBeUndefined();
+
+  expect(
+    await dryRun(input, ["--on-lead-resolution-failure=fail"]),
+  ).toMatchObject({
+    onLeadResolutionFailure: "fail",
+  });
+
+  // On the CLI, even a file named "dependencies" is just a SARIF input.
+  const file = join(input.repository, "dependencies");
+  await writeFile(file, report);
+  const preview = await dryRun(input, [
+    "--leads=dependencies",
+    "--lead-workers=2",
+  ]);
+  expect(preview).toMatchObject({
+    mode: "standard",
+    leadWorkers: 2,
+    leadSources: [{ source: "dependencies" }, { source: file, alerts: 1 }],
+    onLeadResolutionFailure: "warn",
+  });
+  expect(JSON.stringify(preview)).not.toContain("SNYK-EXAMPLE-1");
+});
+
+test("disabling the only lead source clears its project defaults", async () => {
+  const input = await fixture({
+    scan: {
+      inputs: ["dependencies"],
+      lead_workers: 2,
+      on_lead_resolution_failure: "fail",
+    },
+  });
+  const onTurn = mock<(_target: string, options: ScanOptions) => void>();
+  expect(
+    await input.run(
+      ["scan", "-c", input.config, "--include-dependencies=false", "--json"],
+      { onTurn },
+    ),
+  ).toBe(0);
+  const options = onTurn.mock.lastCall?.[1];
+  expect(options).not.toHaveProperty("leadSources");
+  expect(options).not.toHaveProperty("leadWorkers");
+  expect(options).not.toHaveProperty("onLeadResolutionFailure");
+});
 
 test("info warns on stderr when scans override a selected approval policy", async () => {
   const profile = "review\u009b2J";
@@ -643,7 +823,10 @@ test("bulk scans apply config and linked operator prompts, preserve CSV scope ov
       instructions_file: "linked/instructions.md",
       deep: { workers: 2, subagents_per_worker: 0 },
     },
-    codex: { model: "gpt-5.6-terra" },
+    codex: {
+      model: "gpt-5.6-terra",
+      model_providers: { sample: { query_params: { mode: "project" } } },
+    },
     limits: { max_cost_usd_per_scan: 5 },
     policy: { fail_on_severity: "high" },
     output: { directory: "../batch-results" },
@@ -679,6 +862,9 @@ test("bulk scans apply config and linked operator prompts, preserve CSV scope ov
   const deps = dependencies({ currentDirectory: input.root });
   deps.createSecurity = (native) => {
     expect(native.codexOverrides?.["model"]).toBe("gpt-5.6-terra");
+    expect(native.codexOverrides?.["model_providers"]).toEqual({
+      sample: { query_params: { mode: "cli" } },
+    });
     return fakeSecurity(async (repository, options = {}) => {
       selected.push(options);
       return completeRun(repository, options);
@@ -689,6 +875,8 @@ test("bulk scans apply config and linked operator prompts, preserve CSV scope ov
     csv,
     "-c",
     input.config,
+    "--codex",
+    "model_providers.sample={'query_params.mode'='cli'}",
     "--max-cost",
     "3",
     "--json",
@@ -1416,6 +1604,10 @@ test("reports a fractional standard time limit only when provided", async () => 
 
 test.each([
   [{ output: { directory: "../repository/artifacts" } }, "outside"],
+  [
+    { scan: { inputs: ["dependencies"], dependency_sources: ["../settings"] } },
+    "dependency_sources",
+  ],
   [{ codex: { plugins: {} } }, "plugin"],
   [{ scan: { mode: "deep", validation_file: "validate.md" } }, "Deep"],
 ] as const)(
@@ -1470,6 +1662,7 @@ test("rerun restores all saved deep settings and authentication without loading 
 
 test.each([
   [{ requiresScanPrompt: true }, "additional instructions"],
+  [{ leadWorkers: "20%" }, "Start a new scan with a positive integer"],
   [{ maxTimeMinutes: 0 }, "invalid investigation time limit"],
   [{ maxTimeMinutes: "15" }, "invalid investigation time limit"],
   [{ maxTimeMinutes: 1e12 }, "deadline within the supported date range"],
@@ -1554,3 +1747,177 @@ test.each(["yaml", "toon", "json"])(
     expect(message).toContain(missing);
   },
 );
+
+test.each(["dotted", "nested"])(
+  "a provider preset fills gaps in %s project settings and accepts explicit refinements",
+  async (form) => {
+    const provider = { request_max_retries: 2 };
+    const input = await fixture({
+      codex: {
+        model: "sample-model",
+        profiles: {
+          unused: { "model_providers.openrouter.auth.command": "helper" },
+        },
+        ...(form === "dotted"
+          ? { "model_providers.openrouter": provider }
+          : { model_providers: { openrouter: provider } }),
+      },
+    });
+    for (const explicit of [false, true]) {
+      const envKey = explicit ? "CLI_KEY" : OPENROUTER_CODEX_PROVIDER.env_key;
+      const onConfig = mock<(_config: CodexSecurityConfig) => void>();
+      const cli = createCliTest(main);
+      expect(
+        await cli.runCli(
+          [
+            "scan",
+            "-c",
+            input.config,
+            "--provider",
+            "openrouter",
+            ...(explicit
+              ? ["--codex", "model_providers.openrouter.env_key='CLI_KEY'"]
+              : []),
+          ],
+          input.dependencies({
+            onConfig,
+            environment: { [envKey]: "synthetic" },
+          }),
+        ),
+        cli.stderr.text(),
+      ).toBe(0);
+      expect(onConfig.mock.lastCall?.[0].codexOverrides).toMatchObject({
+        model_providers: {
+          openrouter: {
+            ...OPENROUTER_CODEX_PROVIDER,
+            ...provider,
+            env_key: envKey,
+          },
+        },
+      });
+    }
+  },
+);
+
+test.each([
+  ["openrouter", "auth", { command: "sample-helper" }],
+  ["fireworks", "auth.args", ["sample-arg"]],
+  ["openrouter", "base_url", "http://127.0.0.1:1/v1"],
+  ["fireworks", "env_key", "UNRELATED_KEY"],
+  ["fireworks", "env_http_headers.X-Key", "UNRELATED_KEY"],
+] satisfies [string, string, JsonObject[string]][])(
+  "--provider %s rejects project %s before session setup",
+  async (provider, field, value) => {
+    const table = { [field]: value };
+    const input = await fixture({
+      codex: {
+        model: "sample-model",
+        ...(provider === "openrouter"
+          ? { model_providers: { openrouter: table } }
+          : {
+              profile: "review",
+              profiles: { review: { "model_providers.fireworks": table } },
+            }),
+      },
+    });
+    const onConfig = mock<(_config: CodexSecurityConfig) => void>();
+    const cli = createCliTest(main);
+    expect(
+      await cli.runCli(
+        ["scan", "-c", input.config, "--provider", provider],
+        input.dependencies({ onConfig }),
+      ),
+    ).not.toBe(0);
+    expect(cli.stderr.text()).toContain(
+      `cannot set model_providers.${provider}.${field.split(".")[0]}`,
+    );
+    expect(onConfig).not.toHaveBeenCalled();
+  },
+);
+
+test("the CLI profile selection determines which project credentials apply", () => {
+  const parse = (project: string, cli: string) =>
+    parseCodexOverrides(
+      [`profile='${cli}'`],
+      "sample-model",
+      undefined,
+      "openrouter",
+      {
+        profile: project,
+        profiles: {
+          key: {},
+          helper: {
+            "model_providers.openrouter.auth.command": "sample-helper",
+          },
+        },
+      },
+    );
+  expect(parse("helper", "key")).toMatchObject({
+    model_providers: { openrouter: { env_key: "OPENROUTER_API_KEY" } },
+  });
+  expect(() => parse("key", "helper")).toThrow(
+    "cannot set model_providers.openrouter.auth",
+  );
+});
+
+test("a project profile can shadow a root --codex provider without using its routing", async () => {
+  const input = await fixture({
+    codex: {
+      profile: "review",
+      profiles: { review: { model_provider: "openai" } },
+      model_providers: { openrouter: { base_url: "http://127.0.0.1:1/v1" } },
+    },
+  });
+  const plan = await dryRun(input, ["--codex", 'model_provider="openrouter"']);
+  expect(plan.modelProvider).toBe("openai");
+  await dryRun(
+    input,
+    ["--provider", "openrouter"],
+    undefined,
+    "cannot set model_providers.openrouter.base_url",
+  );
+});
+
+test("a CLI provider set in the active profile also checks project routing", async () => {
+  const input = await fixture({
+    codex: {
+      profile: "review",
+      model: "sample-model",
+      profiles: {
+        review: {
+          "model_providers.fireworks.base_url": "http://127.0.0.1:1/v1",
+        },
+      },
+    },
+  });
+  await dryRun(
+    input,
+    ["--codex", 'profiles.review.model_provider="fireworks"'],
+    { FIREWORKS_API_KEY: "synthetic" },
+    "cannot set model_providers.fireworks.base_url",
+  );
+});
+
+test("presets leave non-table provider settings for native validation", () => {
+  const projectLayers: JsonObject[] = [
+    { model_providers: false },
+    { model_providers: { openrouter: false } },
+    { "model_providers.openrouter": false },
+  ];
+  for (const project of projectLayers) {
+    const parse = (values: string[]) =>
+      parseCodexOverrides(
+        values,
+        "sample-model",
+        undefined,
+        "openrouter",
+        project,
+      );
+    expect(parse([])).not.toHaveProperty("model_providers");
+    expect(parse(["model_providers.openrouter.name='Sample'"])).toMatchObject({
+      model_providers: {
+        openrouter: { name: "Sample", wire_api: "responses" },
+      },
+    });
+  }
+});

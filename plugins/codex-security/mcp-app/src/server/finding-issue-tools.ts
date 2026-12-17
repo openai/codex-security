@@ -1,62 +1,49 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
+import type { RunArtifactWorkbench } from "../artifact-context.js";
 import type { JsonObject } from "../types.js";
 import { readingAnnotations, writingAnnotations } from "./tool-annotations.js";
 
 const identifier = z.string().min(1);
 const destinationSchema = z.discriminatedUnion("type", [
-  z
-    .object({
-      type: z.literal("linear"),
-      teamId: identifier,
-      projectId: identifier.optional(),
-    })
-    .strict(),
-  z
-    .object({
-      type: z.literal("jira"),
-      cloudId: identifier,
-      projectId: identifier,
-    })
-    .strict(),
-  z
-    .object({
-      type: z.enum(["github-issue", "github-advisory"]),
-      hostname: identifier,
-      repository: identifier,
-    })
-    .strict(),
+  z.strictObject({
+    type: z.literal("linear"),
+    teamId: identifier,
+    projectId: identifier.optional(),
+  }),
+  z.strictObject({
+    type: z.literal("jira"),
+    cloudId: identifier,
+    projectId: identifier,
+  }),
+  z.strictObject({
+    type: z.enum(["github-issue", "github-advisory"]),
+    hostname: identifier,
+    repository: identifier,
+  }),
 ]);
-const sourceSchema = z
-  .object({
-    scanDirectory: identifier,
-    destination: destinationSchema,
-    findingIds: z.array(identifier).optional(),
-  })
-  .strict();
-const receiptSchema = z
-  .object({
-    findingId: identifier,
-    occurrenceId: identifier,
-    issueIdentifier: identifier,
-    url: identifier.optional(),
-    operation: z.enum(["create", "update", "reuse"]),
-    readback: z
-      .object({
-        status: z.enum(["verified", "failed"]),
-        error: z.string().optional(),
-      })
-      .strict()
-      .optional(),
-  })
-  .strict();
+export const sourceSchema = z.strictObject({
+  scanDirectory: identifier,
+  destination: destinationSchema,
+  findingIds: z.array(identifier).optional(),
+});
+export const receiptSchema = z.strictObject({
+  findingId: identifier,
+  occurrenceId: identifier,
+  issueIdentifier: identifier,
+  url: identifier.optional(),
+  operation: z.enum(["create", "update", "reuse"]),
+  readback: z
+    .strictObject({
+      status: z.enum(["verified", "failed"]),
+      error: z.string().optional(),
+    })
+    .optional(),
+});
 
 export function registerFindingIssueTools(
   server: McpServer,
-  runWorkbench: (
-    args: string[],
-    input?: string | Buffer,
-  ) => Promise<JsonObject>,
+  runWorkbench: RunArtifactWorkbench,
 ): void {
   const meta = { ui: { visibility: ["model"] } };
   const execute = async (action: "inspect" | "record", input: object) => {

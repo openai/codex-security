@@ -195,7 +195,8 @@ describe("CLI help", () => {
       "--provider <provider>",
       "Concurrent repository scans.",
       "bundled plugin",
-      "PYTHON",
+      "--python <path>",
+      "Deprecated. Accepted for compatibility and ignored.",
       "codex-security bulk-scan repositories.csv",
     ])
       expect(text.replace(/\s+/gu, " ")).toContain(label);

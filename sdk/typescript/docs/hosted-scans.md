@@ -194,7 +194,7 @@ required `params.requestId`. Params contain `version: 2`, normalized
 
 - `pluginRoot` and `pluginVersion`: the matching bundled plugin.
 - `stateDirectory` and `outputDirectory`: writable paths outside the repository.
-- `environment`: explicit runtime paths and interpreter settings, never host
+- `environment` carries runtime paths and settings. The executor supplies
   inference credentials.
 
 The CLI and executor must share these filesystem paths or explicitly transfer
@@ -209,7 +209,11 @@ the same state. This includes:
 - The temporary files named by `CODEX_SECURITY_CONFIG_PATH` and, for path scans,
   `CODEX_SECURITY_TARGET_PATHS_FILE` in `runtime.environment`. These are required
   by preflight and scope binding, even though they can live outside the state
-  and output directories. The supplied interpreter paths must also resolve.
+  and output directories.
+
+Keep the supplied Node.js executable and plugin settings on the executor.
+Select executables from the trusted host environment and keep them outside
+the target checkout.
 
 Keep these paths available throughout the invocation. The CLI removes its
 temporary config/scope files when the invocation closes; caller-owned state
@@ -243,10 +247,23 @@ A subagent can write only to a scan already assigned to it. Have the parent
 save the final draft for its own scan.
 
 Before using the bundled diff review tools, the host must bind `scanId` to
-the executor's thread. Run
-`scripts/workbench_db.py set-scan-thread --scan-id ID --thread-id THREAD`
-from `pluginRoot` with the supplied Python interpreter and environment. Send
-the same thread ID in MCP request metadata (`_meta["openai/threadId"]`).
+the executor's thread. On Linux, run
+`scripts/launch_codex_security_mcp --helper set-scan-thread` from `pluginRoot`
+with the supplied environment. Pass the absolute state directory, registered
+scan ID and executor thread ID as JSON on standard input.
+
+```json
+{
+  "stateDirectory": "/path/to/state",
+  "payload": { "scanId": "ID", "threadId": "THREAD" }
+}
+```
+
+The equivalent command from the installed plugin directory is
+`node scripts/workbench_db.mjs set-scan-thread --scan-id ID --thread-id THREAD`.
+Confirm that the binding succeeded before using
+the tools. Send the same thread ID in MCP request metadata
+(`_meta["openai/threadId"]`).
 
 Run the plugin stdio server from
 `pluginRoot/scripts/launch_codex_security_mcp --stdio` with the supplied

@@ -1,7 +1,4 @@
-import { join } from "node:path";
-import { readJson } from "./support/json.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
-import type { FindingsDocument } from "../src/models.js";
+import { legacyFindings } from "./plugin-root.js";
 import { expect, mock, test } from "bun:test";
 import { workflowDestination } from "../src/finding-workflow.js";
 import {
@@ -9,11 +6,7 @@ import {
   type FindingsRequest,
 } from "../src/findings-client.js";
 
-const example = (
-  await readJson<FindingsDocument>(
-    join(PLUGIN_ROOT, "examples/legacy-completed-scan/findings.json"),
-  )
-).findings[0]!;
+const example = (await legacyFindings()).findings[0]!;
 const findings = ["a", "b"].map((findingId) => ({ ...example, findingId }));
 const repositoryId = "repo+1";
 const groups = [["a", "b"]];
@@ -110,6 +103,16 @@ test.each([
     expect(f.wait).not.toHaveBeenCalled();
   },
 );
+
+test("bulk acknowledgements match each occurrence even when IDs repeat", async () => {
+  const submitted = [...findings, findings[0]!];
+  const publish = (receipt: string[]) =>
+    new FindingsClient(origin, undefined, async () =>
+      Response.json(receipt),
+    ).publish(submitted, repositoryId);
+  expect(await publish(["b", "a", "a"])).toEqual(["b", "a", "a"]);
+  await expect(publish(["b", "b", "a"])).rejects.toThrow("did not acknowledge");
+});
 
 test("publishing permits 20 redirects and refuses the 21st", async () => {
   const chain = Array.from({ length: 20 }, () => redirect(308, "/next"));
@@ -249,6 +252,41 @@ test("a group write replays the same payload after lost and truncated acknowledg
   ).toEqual([{ groups }, { groups }, { groups }]);
 });
 
+test("lookup accepts the requested singleton and its source context", async () => {
+  const singleton = {
+    finding: findings[0]!,
+    potentialDuplicates: [],
+    repositoryIds: { a: [repositoryId] },
+    sourceSnapshots: {
+      a: { repositoryId, revision: "abc", snapshotDigest: null },
+    },
+  };
+  expect(await service(Response.json(singleton)).lookup()).toEqual(singleton);
+});
+
+test.each([
+  {
+    body: { finding: findings[1], potentialDuplicates: [] },
+    reason: "different finding",
+  },
+  {
+    body: { ...neighborhood, potentialDuplicates: [{ findingId: "b" }] },
+    reason: "invalid neighborhood",
+  },
+  {
+    body: { ...neighborhood, repositoryIds: { a: "repo" } },
+    reason: "invalid neighborhood",
+  },
+])(
+  "lookup rejects $reason without retrying (case %#)",
+  async ({ body, reason }) => {
+    const f = service(Response.json(body));
+    await expect(f.lookup()).rejects.toThrow(reason);
+    expect(f.request).toHaveBeenCalledTimes(1);
+    expect(f.wait).not.toHaveBeenCalled();
+  },
+);
+
 test("lookup recovers on its last attempt after a lost connection and truncated JSON", async () => {
   const f = service(
     new TypeError("network"),
@@ -347,10 +385,14 @@ test.each(
 test.each(["/service?source=example#fragment", "/service/ "])(
   "retains the base path %s on every endpoint and strips credentials from workflow state",
   async (path) => {
+    const encoded = {
+      ...neighborhood,
+      finding: { ...example, findingId: "a/b" },
+    };
     const f = service(
       acknowledgement(),
-      Response.json(neighborhood),
-      Response.json(neighborhood),
+      Response.json(encoded),
+      Response.json(encoded),
       Response.json({}),
     );
     const base = "https://user:password@service.test" + path;

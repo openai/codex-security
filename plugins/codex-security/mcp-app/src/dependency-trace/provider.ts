@@ -1,6 +1,7 @@
 import { isUtf8 } from "node:buffer";
 import { spawn } from "node:child_process";
 import { webcrypto } from "node:crypto";
+import { once } from "node:events";
 import { constants } from "node:fs";
 import {
   lstat,
@@ -25,6 +26,7 @@ import {
   resolve,
   sep,
 } from "node:path";
+import { killProcessTree } from "../helpers/kill-process-tree.ts";
 import { decodeUtf8 } from "../helpers/utf8.ts";
 import {
   isWithin,
@@ -147,30 +149,10 @@ async function invoke(
   });
   let stopping = false;
   function stop() {
-    if (stopping || child.pid === undefined) return;
+    if (stopping) return;
     stopping = true;
     // Some OpenGrep installations launch a separate native engine process.
-    if (windows) {
-      const taskkill = join(
-        process.env.SystemRoot || "C:\\Windows",
-        "System32",
-        "taskkill.exe",
-      );
-      const killer = spawn(taskkill, ["/T", "/F", "/PID", String(child.pid)], {
-        stdio: "ignore",
-        windowsHide: true,
-      });
-      killer.once("error", () => child.kill());
-      killer.once("close", (code) => {
-        if (code !== 0) child.kill();
-      });
-    } else {
-      try {
-        process.kill(-child.pid, "SIGKILL");
-      } catch {
-        child.kill("SIGKILL");
-      }
-    }
+    killProcessTree(child);
   }
   const output: Buffer[] = [],
     errors: Buffer[] = [];
@@ -214,10 +196,7 @@ async function invoke(
       });
       source.pipe(child.stdin!);
     }
-    const code = await new Promise<number | null>((resolve, reject) => {
-      child.once("error", reject);
-      child.once("close", resolve);
-    });
+    const [code] = await once(child, "close");
     signal.throwIfAborted();
     if (inputError) throw inputError;
     if (truncated && !mode)
@@ -1032,7 +1011,7 @@ export function localProvider(
     async fingerprint(scope, signal) {
       if (scope.kind === "source_batch") {
         if (!scope.rules?.length) return undefined;
-        const inputs = await Promise.all(scope.files!.map(sourceSnapshot));
+        const inputs = await Promise.all(scope.files.map(sourceSnapshot));
         return snapshotFingerprint(scope, signal, "opengrep", inputs);
       }
       if (scope.kind !== "file") return undefined;
@@ -1056,7 +1035,7 @@ export function localProvider(
         }
         if (scope.kind === "source_batch") {
           const snapshots = await Promise.allSettled(
-            scope.files!.map(async (file) => ({
+            scope.files.map(async (file) => ({
               file,
               contents: await sourceSnapshot(file),
             })),

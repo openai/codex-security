@@ -5,9 +5,8 @@ import type { CoverageDocument } from "../src/models.js";
 import { loadContract } from "../src/contract.js";
 import { readReviewState } from "./support/review-state.js";
 import { afterEach, expect, test } from "bun:test";
-import { workbenchCommand as workbench } from "./support/workbench-command.js";
+import { workbenchCommand } from "./support/workbench-command.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { runPython } from "./support/python-probe.js";
 import { createTemporaryDirectories } from "./support/temporary-directories.js";
 
 const { renderDiscoveryPrompt } = await import(
@@ -18,7 +17,6 @@ const { renderDiscoveryPrompt } = await import(
 );
 const temporaryDirectories = createTemporaryDirectories(true);
 afterEach(temporaryDirectories.cleanup);
-const python = Bun.which("python3") ?? Bun.which("python") ?? "python3";
 const thread = ["--thread-id", "synthetic-thread"];
 
 async function workspace() {
@@ -30,11 +28,12 @@ async function workspace() {
   await mkdir(configDir, { recursive: true });
   await mkdir(repository);
   await mkdir(scanDir, { mode: 0o700 });
-  const command = workbench(python, () => ({
+  const environment: NodeJS.ProcessEnv = {
     ...process.env,
     CODEX_HOME: dirname(configDir),
     CODEX_SECURITY_STATE_DIR: stateDir,
-  }));
+  };
+  const command = workbenchCommand(environment);
   const source = async (name: string) => {
     const path = join(repository, name);
     await mkdir(dirname(path), { recursive: true });
@@ -103,6 +102,7 @@ async function workspace() {
     root,
     repository,
     configDir,
+    environment,
     scanDir,
     command,
     source,
@@ -171,9 +171,9 @@ test("target-based begin reads oversized user context from stdin", async () => {
   expect(run["deepScan"]).toMatchObject({ userContext });
 }, 30000);
 
-test("the bundled config command reads an isolated config and reports invalid deadlines", async () => {
-  const { root, configDir } = await workspace();
-  const codexHome = dirname(configDir);
+test("the bundled workbench reads an isolated config and reports invalid deadlines", async () => {
+  const { root, repository, configDir, command, environment } =
+    await workspace();
   const sharedConfig = join(configDir, "config.toml");
   const isolatedConfig = join(root, "config.toml");
   await writeFile(sharedConfig, "[deep_scan]\nworkers = 2\n");
@@ -181,33 +181,22 @@ test("the bundled config command reads an isolated config and reports invalid de
     isolatedConfig,
     "[deep_scan]\nworkers = 7\nmax_time_hours = 0.5\n",
   );
-  const readConfig = () =>
-    runPython(
-      python,
-      [
-        join(PLUGIN_ROOT, "scripts", "deep_scan_config.py"),
-        "--available-parallelism",
-        "8",
-      ],
-      {
-        env: {
-          ...process.env,
-          CODEX_HOME: codexHome,
-          CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: isolatedConfig,
-        },
-      },
-    );
-  const result = readConfig();
-  expect(result.exitCode, new TextDecoder().decode(result.stderr)).toBe(0);
-  expect(JSON.parse(new TextDecoder().decode(result.stdout))).toMatchObject({
-    workers: 7,
-    maxTimeHours: 0.5,
+  environment["CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH"] = isolatedConfig;
+  const inspect = () =>
+    command([
+      "inspect-setup",
+      "--target-path",
+      repository,
+      "--scope",
+      ".",
+      "--mode",
+      "deep",
+    ]);
+  expect((await inspect())["deepScanConfig"]).toMatchObject({
+    settings: { workers: 7, maxTimeHours: 0.5 },
   });
-
   await writeFile(isolatedConfig, "[deep_scan]\nmax_time_hours = 96.5\n");
-  const invalid = readConfig();
-  expect(invalid.exitCode).not.toBe(0);
-  expect(new TextDecoder().decode(invalid.stderr)).toContain(
+  await expect(inspect()).rejects.toThrow(
     "deep_scan.max_time_hours must be a positive finite number no greater than 96",
   );
 });
@@ -306,7 +295,7 @@ test.each(["scoped_path", "repository"] as const)(
       )
     )["scan"];
     expect(scan).toMatchObject({
-      progress: { status: "complete" },
+      progress: { status: "failed" },
       warnings: expect.arrayContaining([warning]),
     });
     const json = async (name: string) =>
@@ -314,7 +303,7 @@ test.each(["scoped_path", "repository"] as const)(
     expect((await json("findings.json")).findings).toEqual([]);
     const { surfaces, deferred } = await readReviewState(f.scanDir);
     expect((await json("scan-manifest.json")).scan).toMatchObject({
-      status: "completed",
+      status: "failed",
       scope: { includePaths: scoped ? ["src"] : ["."] },
       review: { deferredCount: deferred.length },
     });
@@ -354,7 +343,9 @@ test.each(["scoped_path", "repository"] as const)(
         },
       ]);
     }
-    expect(await f.report()).toContain("No findings were reported.");
+    expect(await f.report()).toContain(
+      "No vulnerability conclusion can be drawn.",
+    );
   },
 );
 

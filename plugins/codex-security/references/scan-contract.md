@@ -27,7 +27,9 @@ Retention is an explicit consumer decision. Producing a sealed bundle must not s
 
 ## Validation receipts
 
-Run `python scripts/validate_scan_contract.py --scan-dir <scan-dir> --json-errors` from the plugin directory to get one JSON receipt on stdout. A valid bundle exits with code 0 and returns the usual success receipt. A missing completion timestamp produces this receipt.
+The standalone `finalize-scan-contract` helper exits with code 0 on success. A scan contract violation or malformed JSON exits with code 2 and writes a diagnostic to stderr. For example, a finding whose `endLine` precedes `startLine` needs a corrected range before you retry.
+
+From the installed plugin directory, run `scripts/launch_codex_security_mcp --helper validate-scan-contract --scan-dir <scan-dir> --json-errors` to get one JSON receipt on stdout. On Windows use `scripts\launch_codex_security_mcp.cmd` with the same arguments. Build the plugin first when running from a source checkout. A valid bundle exits with code 0 and returns the usual success receipt. A missing completion timestamp produces this receipt.
 
 ```json
 {"status":"invalid","reason":"missing_required_field","location":"manifest.scan.completedAt"}
@@ -49,7 +51,7 @@ The optional `location` identifies a standard artifact or completion field. Cons
 
 The manifest records the terminal timestamp and a SHA-256 digest for each file listed in `scan.artifacts`. Each path appears exactly once. The current example lists `findings.json` alone. A legacy bundle also lists its referenced coverage file, and scans that retain immutable evidence receipts list those files too. The manifest carries these digests and does not hash itself. Adapters read the sealed files and write reports or exports separately from the seal.
 
-Producers should use UTC ISO 8601 timestamps in the native SDK or plugin format. All schema-valid fractional widths remain readable on supported Python versions; parsing uses native microsecond precision. History and finding queries use native date precision and stable ID tie-breakers; ordering beyond millisecond precision is not guaranteed. Stored timestamp text remains unchanged.
+Producers should use UTC ISO 8601 timestamps in the native SDK or plugin format. All schema-valid fractional widths remain readable. History and finding queries use native date precision and stable ID tie-breakers; ordering beyond millisecond precision is not guaranteed. Stored timestamp text remains unchanged.
 
 `scan.status` records why the bundle was sealed:
 
@@ -61,6 +63,7 @@ Producers should use UTC ISO 8601 timestamps in the native SDK or plugin format.
 | `interrupted` | The scan stopped before normal completion because execution was interrupted; retained artifacts may be partial. |
 
 Only `completed` supports a completed-scan conclusion. For every stopped outcome, consumers must preserve retained findings and review state while treating absence of findings as inconclusive.
+Reaching a configured scan cost limit is a stopped outcome, including when Deep Scan discovery finished before the limit was observed. The sealed bundle uses `failed` and retains validated findings. The local review checkpoint retains deferred candidates.
 
 Optional `scan.warnings` records run-level diagnostics available when the bundle is first sealed. SARIF exports include these messages alongside deferred-task reasons in `toolExecutionNotifications`; warnings do not change `executionSuccessful`, which follows `scan.status`. Missing or empty warnings add no notifications. Existing sealed bundles remain unchanged, and export or publication warnings discovered afterward remain separate operation diagnostics.
 

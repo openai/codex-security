@@ -608,5 +608,22 @@
     "statements": [
       "ALTER TABLE finding_issue_receipts ADD COLUMN handoff_only INTEGER NOT NULL DEFAULT 0;"
     ]
+  },
+  {
+    "version": 84,
+    "name": "use exact macOS repository birth times",
+    "statements": []
+  },
+  {
+    "version": 85,
+    "name": "retain reviewed patch replay paths",
+    "statements": [
+      "ALTER TABLE finding_remediation_attempts ADD COLUMN replay_paths_json TEXT;"
+    ]
+  },
+  {
+    "version": 91,
+    "name": "stabilize macOS repository generations",
+    "statements": ["ALTER TABLE scans ADD COLUMN target_volume_uuid TEXT;"]
   }
 ]

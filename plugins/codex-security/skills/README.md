@@ -2,6 +2,8 @@
 
 With the plugin enabled, ask Codex to "check my uncommitted changes for security bugs" or include a skill name, such as `$security-diff-scan`, in your request. See [setup and CLI examples](https://github.com/openai/codex-security/blob/main/docs/agent-workflows.md).
 
+When your reader opens one skill at a time, [security-references](security-references/SKILL.md) provides the shared guides, schemas, examples and command templates used by other skills.
+
 ## Choose a scan
 
 - [security-scan](security-scan/SKILL.md) audits a repository or selected paths in a Standard scan. Start here for a general security review.
@@ -26,6 +28,7 @@ With the plugin enabled, ask Codex to "check my uncommitted changes for security
 - [finding-discovery](finding-discovery/SKILL.md) looks for possible vulnerabilities in a path or diff and flags what still needs proof.
 - [validation](validation/SKILL.md) checks whether a suspected vulnerability is supported by code evidence or an authorized reproduction.
 - [attack-path-analysis](attack-path-analysis/SKILL.md) traces how an attacker could trigger the bug and what they'd gain.
+- [chain-findings](chain-findings/SKILL.md) checks whether one issue gives an attacker what they need to exploit another. Give it a list of findings and the relevant checkout.
 
 ## Reviewing encryption and PQC readiness
 
