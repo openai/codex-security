@@ -33,6 +33,8 @@
 - bump the install-action group across 2 directories with 1 update ([#3877](https://github.com/openai/codex-security/pull/3877))
 - bump github/codeql-action/upload-sarif from 4.39.5 to 4.39.6 in /examples/github-actions ([#3878](https://github.com/openai/codex-security/pull/3878))
 - bump github/codeql-action/upload-sarif from 4.39.5 to 4.39.6 in /github-action/examples ([#3879](https://github.com/openai/codex-security/pull/3879))
+- bump the codex group across 3 directories with 2 updates ([#3849](https://github.com/openai/codex-security/pull/3849))
+- bump semver and @openai/codex-security in /docker/wolfi/payload ([#3863](https://github.com/openai/codex-security/pull/3863))
 
 </details>
 
