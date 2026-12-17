@@ -73,8 +73,8 @@ test("paged relations follow recurring identities and confirmed links in both di
   });
   const known = (last: "c" | "d", ...matches: ReturnType<typeof link>[]) => ({
     matches,
-    knownSince: times.a,
-    knownScanIds: ["a", last],
+    knownSince: times.b,
+    knownScanIds: ["b", last],
   });
   const separate = {
     scanId: "c",

@@ -53,7 +53,10 @@ function neighborOf(anchor: Finding, id = "csf_neighbor") {
   return {
     ...anchor,
     findingId: id,
-    fingerprints: { ...anchor.fingerprints, primary: "neighbor" },
+    fingerprints: {
+      ...anchor.fingerprints,
+      primary: `codex-security/v1:sha256:${sha256(id)}`,
+    },
   };
 }
 
@@ -683,6 +686,24 @@ test("preparation retries with current evidence in the selected repository and r
     all.storeDedupeGroups([[f.anchor.findingId, other.findingId]]),
   ).rejects.toThrow("Findings changed");
   expect(await f.store.listDedupeGroups(f.anchor.findingId)).toEqual([]);
+});
+
+test("overlapping preparations cannot store stale embeddings under a newer cache key", async () => {
+  const f = await fixture();
+  const newer = { ...f.anchor, title: "Updated while embedding" };
+  const local = f.local({
+    async embed(findings) {
+      if (findings[0]?.title === f.anchor.title) {
+        await f.insertFinding(newer);
+        await local.prepare([newer], f.targetId);
+      }
+      return f.embed(findings);
+    },
+  });
+  await expect(local.prepare([f.anchor], f.targetId)).rejects.toThrow(
+    "Findings changed",
+  );
+  expect(f.embed.mock.calls).toEqual([[[newer]], [[f.anchor]]]);
 });
 
 test("preparation checkpoints completed batches across malformed and cancelled embedding responses", async () => {

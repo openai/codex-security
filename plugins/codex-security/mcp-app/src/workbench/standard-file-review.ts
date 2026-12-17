@@ -8,7 +8,7 @@ import { checkoutGit, directoryContentDigest } from "./checkout-digest";
 import type { CompletionScan } from "./completion-binding";
 import { scanCheckoutScope, setupTools } from "./repository-scope";
 import { scanContract } from "./scan-contract";
-import { checkoutFailure } from "./scan-target";
+import { checkoutFailure, savedVolume } from "./scan-target";
 import {
   directoryScopeResolver,
   gitTreeReader,
@@ -143,23 +143,18 @@ export async function reviewFileDigests(
   }
   if (!files.size) return files;
   const target = String(scan.target_path);
+  const volume = savedVolume(database,target,scan.target_volume_uuid,scan.target_revision);
   const verify = () => {
-    if (checkoutFailure(target, scan.target_inode, scan.target_device) !== null)
+    if (checkoutFailure(target, scan.target_inode, scan.target_device, volume) !== null)
       throw new Error(
         "Cannot verify the registered scan target. Start a new scan.",
       );
   };
   verify();
   const { scope } = scanContract(scan);
-  const normalize = (values: unknown) => {
-    if (!Array.isArray(values))
-      throw new Error("Invalid registered scan paths.");
-    return values.map((path) =>
-      safeRelativePath(path, "registered path", true),
-    );
-  };
-  const includes = normalize(scope.requiredIncludePaths);
-  const excludes = normalize(scope.requiredExcludePaths);
+  const normalize = (path: string) => safeRelativePath(path, "registered path", true);
+  const includes = (scope.requiredIncludePaths ?? []).map(normalize);
+  const excludes = scope.requiredExcludePaths.map(normalize);
   if (scan.target_revision === "unversioned") {
     const expected = String(scan.target_snapshot_digest);
     const digest = await directoryContentDigest(

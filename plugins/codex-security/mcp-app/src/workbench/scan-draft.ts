@@ -1,3 +1,4 @@
+import { budgetStop } from "./completion-stop";
 import { hash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
@@ -632,7 +633,11 @@ export async function scanWriteCommand(
           : "Scan artifacts are owned by another continuation.",
       );
       const scan = completionScan(db, id);
-      if (scan.status !== "running" || scan.seal_manifest_digest !== null)
+      if (
+        scan.status !== "running" ||
+        scan.seal_manifest_digest !== null ||
+        budgetStop(scan)
+      )
         throw new Error(
           command === "write-scan-draft"
             ? "The scan stopped; its saved checkpoint was retained without replacing sealed results."
