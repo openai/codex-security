@@ -130,7 +130,7 @@ export function sourceForScan(database: DatabaseSync, scanId: string) {
     row.target_device,
     savedVolume(database, scan.path, row.target_volume_uuid, scan.revision),
   );
-  if (failure === undefined) return;
+  // A noncanonical legacy path cannot supply source, but the indexed findings remain readable.
   if (failure !== null) return unavailable;
   return scanSource(scan, () => {
     const scope = repositoryScope(database, scan.path, decoder);
