@@ -215,9 +215,10 @@ function parentRegistrations(
   const servers = { ...pluginServers, ...configured };
   const ownerConfig = servers[PLUGIN_NAME];
   if (!isRecord(ownerConfig) || ownerConfig["enabled"] === false) return;
+  const omitted = ownerConfig["omit_tools_from"];
+  if (Array.isArray(omitted) && omitted.includes("direct")) return;
   // Only edit a native transport or an existing omission leaf in place.
   // Adding an owner here would shadow the plugin's transport and policy.
-  const omitted = ownerConfig["omit_tools_from"];
   const editable =
     Object.hasOwn(configured, PLUGIN_NAME) &&
     (Array.isArray(omitted) ||
@@ -268,7 +269,6 @@ export function deepScanParentToolOverrides(
   const registrations = parentRegistrations(config, pluginServers);
   if (!registrations) return [];
   const { peers, omitted, editable } = registrations;
-  if (Array.isArray(omitted) && omitted.includes("direct")) return [];
   if (editable) {
     if (omitted != null && !Array.isArray(omitted)) return [];
     const surfaces = omitted ?? [];

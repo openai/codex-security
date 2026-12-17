@@ -562,6 +562,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   const read = (
     detail: JsonObject,
     settings: JsonObject = { result: { config } },
+    pluginServers?: JsonObject,
   ) =>
     readDeepScanParentConfig({
       codexOptions: { env: { CODEX_HOME: home } },
@@ -575,7 +576,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       },
       scanDir,
       signal: new AbortController().signal,
-      plugin,
+      ...(pluginServers ? { pluginServers } : { plugin }),
     });
   const requests = async () => JSON.parse(await readFile(log, "utf8"));
   const configRead = {
@@ -605,6 +606,18 @@ for await (const line of createInterface({ input: process.stdin })) {
     read(detail, { error: { code: -32602, message: "invalid configuration" } }),
   ).rejects.toThrow(
     /Could not read the Deep Scan parent configuration[\s\S]*invalid configuration/u,
+  );
+  expect((await requests()).calls).toEqual([configRead]);
+
+  // An installed coordinator can opt out in its own manifest. No other
+  // server's tool catalog is needed to honor that choice.
+  const filteredPeer = {
+    mcp_servers: { [alias]: { enabled_tools: ["peer_ping"] } },
+  };
+  await read(
+    detail,
+    { result: { config: filteredPeer } },
+    { [owner]: noDirect },
   );
   expect((await requests()).calls).toEqual([configRead]);
 });

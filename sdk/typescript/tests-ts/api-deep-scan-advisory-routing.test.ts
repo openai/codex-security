@@ -3,7 +3,6 @@ import { join } from "node:path";
 import { expect, mock, test } from "bun:test";
 import { parse } from "smol-toml";
 import type { ScanOptions, ScanAuthentication } from "../src/api.js";
-import { isBedrockProvider } from "../src/config.js";
 import { preparedRuntime } from "./support/api-events.js";
 import { observeDeepRoute, prepareScanCaller } from "./support/scan-launch.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
@@ -102,9 +101,10 @@ test.each(routes)(
         }
       : model;
     const onAuthentication = mock();
-    const cyberAccessProgram = isBedrockProvider(provider)
-      ? undefined
-      : "daybreak_blue";
+    const cyberAccessProgram =
+      provider === bedrock || provider === "amazon-bedrock-runtime"
+        ? undefined
+        : "daybreak_blue";
     const invocation = await observeDeepRoute(
       caller,
       { codexOverrides: overrides },

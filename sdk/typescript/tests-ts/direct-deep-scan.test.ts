@@ -19,7 +19,6 @@ import { useTestDirectory } from "./support/temporary-directories.js";
 
 const temporaryDirectory = useTestDirectory(afterEach);
 
-
 async function fixture() {
   const root = await temporaryDirectory();
   const repository = await temporaryDirectory();
@@ -28,7 +27,10 @@ async function fixture() {
   await mkdir(home, { mode: 0o700 });
   await mkdir(join(pluginRoot, "mcp"), { recursive: true });
   await mkdir(join(pluginRoot, "scripts"), { recursive: true });
-  const module = new URL("../tests-ts/fixtures/direct-engine.mjs", import.meta.url);
+  const module = new URL(
+    "../tests-ts/fixtures/direct-engine.mjs",
+    import.meta.url,
+  );
   for (const path of [
     "mcp/server.mjs",
     "mcp/permission-profile-preflight.mjs",
@@ -171,7 +173,17 @@ test("a throwing diagnostic sink leaves both quiet and reporting engines' outcom
       else assert.equal((await events.next()).value.type, "turn.completed");
       assert.deepEqual(
         diagnostics,
-        old ? [] : [{ event: "worker", scanId: id, attempt: 2, retry: true, resumed: false }],
+        old
+          ? []
+          : [
+              {
+                event: "worker",
+                scanId: id,
+                attempt: 2,
+                retry: true,
+                resumed: false,
+              },
+            ],
       );
     }
   }

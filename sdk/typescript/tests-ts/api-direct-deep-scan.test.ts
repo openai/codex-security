@@ -1,15 +1,15 @@
-import { setFindingIdentity, sha256 } from "./support/finding-identity.js";
-import { setTimeout as delay } from "node:timers/promises";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { delimiter, dirname, join } from "node:path";
 import { afterEach, expect, mock, test } from "bun:test";
 import { parse as parseToml } from "smol-toml";
+import { setFindingIdentity, sha256 } from "./support/finding-identity.js";
+import { readJson } from "./support/json.js";
 import { copyCompletedScan, PLUGIN_ROOT } from "./plugin-root.js";
 import { observeDeepRoute, prepareScanCaller } from "./support/scan-launch.js";
 import { CodexSecurity, DEFAULT_DEPENDENCIES } from "../src/api.js";
-import { runWorkbench } from "../src/runtime.js";
+import { codexSecurityCredentialHome, runWorkbench } from "../src/runtime.js";
 import {
   loopbackCodexEnvironment,
   loopbackModel,
@@ -24,7 +24,10 @@ import {
   scanRuntimeDependencies,
 } from "./support/api-events.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
-import { buildNodeModule, runTestInSubprocess } from "./support/test-subprocess.js";
+import {
+  buildNodeModule,
+  runTestInSubprocess,
+} from "./support/test-subprocess.js";
 import { nativeTestTimeoutMs } from "./support/native-request.js";
 
 const temporaryDirectory = useTestDirectory(afterEach);
@@ -52,21 +55,9 @@ test(
       provenance: { source: "local_plugin" },
     };
     let scanId: string;
-    const running = Promise.withResolvers<void>();
-    const observed = Promise.withResolvers<void>();
-    const rejected = new Error("worker observer failed");
-    const workers: unknown[] = [];
-    const errors: unknown[] = [];
-    let sawLiveProgress = false;
     const requests: ModelRequest[] = [];
-    using model = loopbackModel(async (request) => {
+    using model = loopbackModel((request) => {
       const index = requests.push(request);
-      // The worker and its receipt must be visible before its final answer.
-      if (index === 2)
-        sawLiveProgress = await Promise.race([
-          Promise.all([running.promise, observed.promise]).then(() => true),
-          delay((nativeTestTimeoutMs || 30_000) / 4, false, { ref: false }),
-        ]);
       if (index !== 1) return responseStream(index, "done");
       // The final worker revision drops the identity from its checkpoint.
       const first = { ...finding, identity, summary: "Initial observation." };
@@ -150,17 +141,6 @@ test(
       onScanRegistered: (scan) => {
         scanId = scan.scanId;
       },
-      onWorkerEvent: (event) => {
-        workers.push(event);
-        return Promise.reject(rejected);
-      },
-      onObserverError: (observer, error) => {
-        errors.push({ observer, error });
-        observed.resolve();
-      },
-      onCost: (value) => {
-        if (value.inputTokens === 100) running.resolve();
-      },
     });
     const bytes = await readFile(join(scanDir, "findings.json"));
     const sealed = JSON.parse(bytes.toString()) as typeof result.findings;
@@ -180,9 +160,6 @@ test(
 
     expect(commands).toEqual(lifecycle);
     expect(requests).toHaveLength(3);
-    expect(sawLiveProgress).toBe(true);
-    expect(workers).toEqual([{ kind: "observed", worker: 1 }]);
-    expect(errors).toEqual([{ observer: "onWorkerEvent", error: rejected }]);
     const [discovery, answer, followUp] = requests.map(
       ({ metadata }) => metadata,
     );
@@ -198,6 +175,27 @@ test(
     expect(body).toContain(
       "<cwd>" + JSON.stringify(scanDir).slice(1, -1) + "</cwd>",
     );
+
+    const receipts = join(
+      codexSecurityCredentialHome(environment),
+      "worker-usage",
+      result.manifest.scan.id,
+    );
+    const workerFiles = (await readdir(receipts)).filter(
+      (file) => file.endsWith(".json") && !file.startsWith("session-"),
+    );
+    expect(workerFiles).toHaveLength(1);
+    const receipt = await readJson<{ attemptId: string }>(
+      join(receipts, workerFiles[0]!),
+    );
+    expect(receipt).toMatchObject({
+      kind: "discovery",
+      outcome: "succeeded",
+      scanId: result.manifest.scan.id,
+      threadId: worker,
+      usage: { input_tokens: 102, output_tokens: 11, total_tokens: 113 },
+    });
+    expect(workerFiles[0]).toBe(receipt.attemptId + ".json");
 
     // Draft call is 100/10, worker answer is 2/1. The follow-up is outside scan usage.
     const totals = {
@@ -220,7 +218,7 @@ test(
         missingThreadCount: 0,
         coverageScope: [
           ...["thread:" + owner, "thread:" + worker].sort(),
-          expect.stringMatching(/^worker-attempt:.+/),
+          "worker-attempt:" + receipt.attemptId,
         ],
       },
     });

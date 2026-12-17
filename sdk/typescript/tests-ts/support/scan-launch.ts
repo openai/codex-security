@@ -3,10 +3,18 @@ import type { CodexOptions, TurnOptions } from "@openai/codex-sdk";
 import { expect } from "bun:test";
 import type { ScanOptions } from "../../src/api.js";
 import { TestClient } from "./api-client.js";
-import { completedEvents, prepareScanDirectories, scanRuntimeDependencies } from "./api-events.js";
+import {
+  completedEvents,
+  prepareScanDirectories,
+  scanRuntimeDependencies,
+} from "./api-events.js";
 
 export async function prepareScanCaller(root: string) {
-  const { repository: repo, codexHome: home, scanDir } = await prepareScanDirectories(root);
+  const {
+    repository: repo,
+    codexHome: home,
+    scanDir,
+  } = await prepareScanDirectories(root);
   return {
     root,
     repo,
