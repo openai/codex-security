@@ -83,6 +83,7 @@ test("ignores incomplete and unrelated events", () => {
     },
     { type: "item.completed", item: { type: "agent_message", text: null } },
     message(`Example: ${progress(1)}\nExample: ${dispatch(1)}`),
+    message(["~~~example with `ticks`", text, "~~~"].join("\n")),
     message(
       "CODEX_SECURITY_SCAN_PROGRESS not-json\nCODEX_SECURITY_WORKER_STATUS null",
     ),
@@ -120,6 +121,25 @@ test.each([
     ).toBe(valid);
   },
 );
+
+test("only the host validates and reports completed review counts", () => {
+  const files: ScanProgress = {
+    phase: "validation",
+    filesCompleted: 3,
+    filesTotal: 4,
+  };
+  for (const completed of [2, 3]) {
+    const progress = { ...files, reviewItems: { completed, total: 2 } };
+    const marker = message(
+      `CODEX_SECURITY_SCAN_PROGRESS ${JSON.stringify(progress)}`,
+    );
+    expect(scanProgressUpdatesFromEvent(marker)).toEqual([files]);
+    const hosted = { type: "progress", progress } as const;
+    const event = ScanExecutionEventSchema.safeParse(hosted);
+    expect(event.success).toBe(completed === 2);
+    if (event.success) expect(event.data).toEqual(hosted);
+  }
+});
 
 test("reports valid progress in order through mixed command output, ignoring dispatch markers", () => {
   const event = command(
