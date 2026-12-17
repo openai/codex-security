@@ -182,17 +182,39 @@ test(
       assert.equal(finding.remediationState.patchStats, null);
     });
 
+    async function checkUnavailableSource() {
+      const { scan } = await command("get-scan", { scanId });
+      assert.equal(scan.remediationAvailable, false);
+      const [finding] = scan.findings;
+      assert.equal(finding.occurrenceId, "b");
+      assert.equal(finding.locations[0].absolutePath, undefined);
+      assert.equal(finding.sourceExcerpt, undefined);
+    }
+
+    await t.test(
+      "a noncanonical legacy path hides only live source",
+      async (t) => {
+        const setPath = db.prepare("UPDATE scans SET target_path=? WHERE id=?");
+        setPath.run(targetPath + "/./", scanId);
+        t.after(() => {
+          setPath.run(targetPath, scanId);
+        });
+        await checkUnavailableSource();
+        await command("set-finding-triage", {
+          occurrenceId: "b",
+          status: "closed",
+          closeReason: "already_fixed",
+        });
+        await compare({ status: "closed" }, ["b"]);
+      },
+    );
+
     await t.test(
       "an inaccessible checkout keeps findings readable",
       async () => {
         await rename(targetPath, targetPath + "-moved");
         await symlink(targetPath, targetPath);
-        const { scan } = await command("get-scan", { scanId });
-        assert.equal(scan.remediationAvailable, false);
-        const [finding] = scan.findings;
-        assert.equal(finding.occurrenceId, "b");
-        assert.equal(finding.locations[0].absolutePath, undefined);
-        assert.equal(finding.sourceExcerpt, undefined);
+        await checkUnavailableSource();
         await command("set-finding-triage", {
           occurrenceId: "b",
           status: "open",
