@@ -112,8 +112,15 @@ export function inventoryFor(
       );
   }
   if (!root) return;
-  return {
-    root: path,
-    files: gitSelection(git, path, { LC_ALL: "C", LANGUAGE: "C" }, [], report),
-  };
+  const files = gitSelection(
+    git,
+    path,
+    { LC_ALL: "C", LANGUAGE: "C" },
+    [],
+    report,
+  );
+  // As when reached through its parent, enumerate a deinitialized gitlink
+  // directly because the enclosing index cannot list its children.
+  if (!marked && files.nested.has(".")) return;
+  return { root: path, files };
 }

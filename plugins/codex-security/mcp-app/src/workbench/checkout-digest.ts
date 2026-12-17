@@ -138,8 +138,12 @@ function pathSelection(
   );
   for (const raw of paths) {
     if (!raw) continue;
-    // A selection at a gitlink can contain a record for the directory itself.
-    if (onDiagnostic && raw === "./") continue;
+    // Git reports a directly selected gitlink as "./". Keep that marker for
+    // admission without treating the directory itself as reviewable content.
+    if (onDiagnostic && raw === "./") {
+      nested.add(".");
+      continue;
+    }
     let parts;
     try {
       parts = resolvePath(raw);

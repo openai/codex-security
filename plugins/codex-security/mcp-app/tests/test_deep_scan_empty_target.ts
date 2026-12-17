@@ -482,12 +482,6 @@ for (const layout of ["single", "untracked", "gitlink"]) {
       assert.throws(() => check(targetPath, [scope]), /target is empty/iu);
     await writeFile(join(source, "file.ts"), "");
     for (const scope of scopes) check(targetPath, [scope]);
-    if (layout === "gitlink") {
-      const backup = join(targetPath, ".git", "nested-backup");
-      await rename(metadata, backup);
-      check(targetPath);
-      await rename(backup, metadata);
-    }
     await rm(join(source, "file.ts"));
     for (const name of ["index", "config", "HEAD"]) {
       const path = join(metadata, name);
@@ -505,6 +499,28 @@ for (const layout of ["single", "untracked", "gitlink"]) {
       await rm(join(targetPath, "ok"));
       if (previous) await writeFile(path, previous);
       else await rm(path);
+    }
+    if (layout === "gitlink") {
+      await rm(join(source, "cache.ignored"));
+      await rename(metadata, join(targetPath, ".git", "nested-backup"));
+      for (const scope of scopes)
+        assert.throws(() => check(targetPath, [scope]), /target is empty/iu);
+
+      // Git lists the deinitialized gitlink itself as "./" when selected
+      // directly. Its ordinary files must count at every scope.
+      await writeFile(join(source, "file.ts"), "");
+      for (const scope of scopes) check(targetPath, [scope]);
+      check(checkout);
+      assert.throws(
+        () =>
+          checkSelectedTargets({
+            targetPath,
+            includePaths: ["nested"],
+            filePaths: [],
+            excludePaths: ["nested/src/file.ts"],
+          }),
+        /target is empty/iu,
+      );
     }
   });
 }
