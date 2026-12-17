@@ -620,5 +620,10 @@
     "statements": [
       "ALTER TABLE finding_remediation_attempts ADD COLUMN replay_paths_json TEXT;"
     ]
+  },
+  {
+    "version": 91,
+    "name": "stabilize macOS repository generations",
+    "statements": ["ALTER TABLE scans ADD COLUMN target_volume_uuid TEXT;"]
   }
 ]

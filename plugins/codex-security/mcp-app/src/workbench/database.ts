@@ -81,6 +81,11 @@ function createStateDirectory(path: string): void {
   }
 }
 
+export function waitForBusyDatabase(error: unknown, attempt: number) {
+  if (attempt === 4 || !sqliteBusy(error, true)) throw error;
+  return setTimeout(50 * 2 ** attempt);
+}
+
 export async function openWorkbenchDatabase(
   databasePath: string,
   { deferred = false }: { deferred?: boolean } = {},
@@ -99,8 +104,7 @@ export async function openWorkbenchDatabase(
         return database;
       } catch (error) {
         database.close();
-        if (attempt === 4 || !sqliteBusy(error, true)) throw error;
-        await setTimeout(50 * 2 ** attempt);
+        await waitForBusyDatabase(error, attempt);
       }
     }
   } catch (error) {
