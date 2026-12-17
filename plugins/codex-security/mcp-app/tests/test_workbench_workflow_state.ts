@@ -185,6 +185,12 @@ test("stage replay preserves completed results, pending writes and workflow owne
     { action: "begin", stage: "unknown" },
     { action: "bind", binding: { extra: true } },
     { action: "invalid", stage: "publish" },
+    {
+      action: "prepare-dedupe",
+      stage: "publish",
+      result: {},
+      pendingWrite: { groups: [] },
+    },
   ]) {
     await assert.rejects(apply(args.action, args), /Unknown workflow/);
     // BEGIN rejects a nested transaction, including on Node 22.13.
@@ -219,8 +225,18 @@ test("stage replay preserves completed results, pending writes and workflow owne
   await apply("prepare-dedupe", { stage, result, pendingWrite });
   await apply("fail", { stage, error: "Lost acknowledgement" });
   const resumed = (await apply("begin", { stage }))!.stages.dedupe;
-  assert.deepEqual(resumed.pendingWrite, pendingWrite);
-  assert.deepEqual(resumed.result, result);
+  assert.deepEqual(resumed, {
+    status: "running",
+    previousError: "Lost acknowledgement",
+    pendingWrite,
+    result,
+  });
+  assert.deepEqual((await apply("get"))!.stages.dedupe, resumed);
+  assert.deepEqual((await apply("begin", { stage }))!.stages.dedupe, resumed);
+  assert.deepEqual(
+    (await apply("fail", { stage, error: "Retry failed" }))!.stages.dedupe,
+    { status: "failed", error: "Retry failed", pendingWrite, result },
+  );
   assert.deepEqual(
     (await apply("complete", { stage, result }))!.stages.dedupe,
     { status: "completed", result },

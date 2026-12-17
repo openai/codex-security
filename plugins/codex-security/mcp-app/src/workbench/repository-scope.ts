@@ -12,6 +12,7 @@ import {
   gitGeneration,
   repositoryTools,
 } from "./git-generation";
+import { macAliases, macOwner } from "./mac-history";
 import { historyPredates } from "./repository-migrations";
 
 type Target = {
@@ -141,20 +142,40 @@ function historyTools(
 export type RepositoryScope = {
   path: string;
   generation?: string;
+  aliases?: Set<string>;
+  volume?: string;
   targetId?: string;
   checkout?: { root: string; git: string; relative: string };
   clause: string;
   values: string[];
 };
 
+export function matchesGeneration(
+  scope: { generation?: string | null; aliases?: Set<string> },
+  generation: unknown,
+) {
+  return (
+    scope.generation === generation ||
+    (typeof generation === "string" && !!scope.aliases?.has(generation))
+  );
+}
+
 // A verified checkout includes older, unversioned scans only for its
 // own target. They never authorize reading another worktree's history.
-export function scanFilter(generation?: string | null, targetId?: string) {
+export function scanFilter(
+  generation?: string | null,
+  targetId?: string,
+  aliases?: Set<string>,
+) {
   const clauses: string[] = [];
   const values: string[] = [];
   if (generation) {
-    clauses.push("scans.repository_generation = ?");
-    values.push(generation);
+    values.push(generation, ...(aliases ?? []));
+    clauses.push(
+      "scans.repository_generation IN (" +
+        values.map(() => "?").join(",") +
+        ")",
+    );
   }
   if (targetId) {
     clauses.push(
@@ -163,6 +184,7 @@ export function scanFilter(generation?: string | null, targetId?: string) {
     values.push(targetId);
   }
   return {
+    ...(generation && aliases?.size ? { generation, aliases } : {}),
     clause: clauses.length ? "(" + clauses.join(" OR ") + ")" : "0",
     values,
   };
@@ -191,7 +213,7 @@ export function scanCheckoutScope(
   if (generation === null) {
     if (!scope.targetId || scope.targetId !== targetId || scope.path !== path)
       return;
-  } else if (!generation || scope.generation !== generation) return;
+  } else if (!generation || !matchesGeneration(scope, generation)) return;
   return scope;
 }
 
@@ -246,6 +268,15 @@ export function repositoryOwner(
   live: ReturnType<typeof gitGeneration>,
   purpose: "history" | "register" | "local-only" = "history",
 ) {
+  if (live?.volumes && purpose !== "local-only")
+    return macOwner(
+      database,
+      targetId,
+      path,
+      stored,
+      live,
+      purpose === "register",
+    );
   const owner = statSync(path, { bigint: true });
   if (!owner.isDirectory()) return;
   const device = filesystemId(owner.dev);
@@ -324,7 +355,7 @@ export function repositoryOwner(
     if (!stored && !generation && !predates) return;
   }
   if (!live) return { historical, generation: null };
-  // A macOS checkout may have been offline during migration. Authenticate
+  // A macOS checkout without a volume UUID may have been offline during migration. Authenticate
   // its old digest only with the same strict owner evidence as migration 84.
   if (
     process.platform === "darwin" &&
@@ -342,6 +373,22 @@ export function repositoryOwner(
     )
     .get(live.previous, live.previous);
   return { historical, generation: previous ? live.previous : live.generation };
+}
+
+function hasComponentHistory(
+  database: DatabaseSync,
+  live: NonNullable<ReturnType<typeof gitGeneration>>,
+) {
+  const scope = scanFilter(
+    live.generation,
+    undefined,
+    live.volumes
+      ? macAliases(database, live.volumes)
+      : new Set([live.previous]),
+  );
+  return database
+    .prepare("SELECT 1 FROM scans WHERE " + scope.clause + " LIMIT 1")
+    .get(...scope.values);
 }
 
 export function repositoryScopeReader(
@@ -450,11 +497,7 @@ export function repositoryScopeReader(
       if (
         !target &&
         live.relative !== "." &&
-        !database
-          .prepare(
-            "SELECT 1 FROM scans WHERE repository_generation IN (?, ?) LIMIT 1",
-          )
-          .get(live.generation, live.previous)
+        !hasComponentHistory(database, live)
       ) {
         path = live.root;
         target = targetAt(path);
@@ -471,12 +514,15 @@ export function repositoryScopeReader(
       );
       if (!owner?.generation) return;
       const { generation } = owner;
+      const aliases = "aliases" in owner ? owner.aliases : undefined;
       return {
         path,
         generation,
+        aliases,
+        volume: live.volumes?.target.uuid,
         checkout: { root: live.root, git: tools.git, relative: live.relative },
         targetId: target?.id,
-        ...scanFilter(generation, target?.id),
+        ...scanFilter(generation, target?.id, aliases),
       };
     } catch (error) {
       if (error instanceof Error && "syscall" in error) return;

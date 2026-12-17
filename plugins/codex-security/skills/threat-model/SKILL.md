@@ -7,6 +7,8 @@ description: Use when Codex is already in the threat-modeling phase of a securit
 
 Create or reuse a model of the repository's actual architecture, attacker capabilities, trust boundaries, and security-relevant failure modes. Standard scans and Deep workers build models within their own workflow rather than invoking this phase skill.
 
+If your reader opens one skill at a time, use `$codex-security:security-references` for plugin files outside this skill.
+
 Read `../../references/artifact-storage.md` for storage and cache ownership, and `../../references/scan-artifacts.md` for target identity, source version, and output paths. Honor explicit paths. If an explicitly required input is missing, ask for it rather than substituting a generated model.
 
 ## Select the Model
