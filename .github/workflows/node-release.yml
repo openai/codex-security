@@ -315,14 +315,18 @@ jobs:
   macos-review-items:
     name: release tests / packaged macOS review items
     needs: verify
-    if: >-
-      !cancelled() && needs.verify.result == 'success' &&
-      needs.verify.outputs.mode == 'publish' && needs.verify.outputs.artifact-id != ''
+    if: needs.verify.outputs.mode == 'publish'
     runs-on: macos-15
     permissions:
       contents: read
     steps:
       - *checkout-release
+      # An empty ID downloads every artifact and a comma-separated list merges packages.
+      - &require-verified-package
+        name: Require the verified package ID
+        env:
+          ARTIFACT_ID: ${{ needs.verify.outputs.artifact-id }}
+        run: '[[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
       - &download-verified-package
         name: Download verified package
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -337,8 +341,7 @@ jobs:
 
   publish:
     needs: [verify, test, macos-review-items]
-    if: >-
-      needs.verify.outputs.mode == 'publish' && needs.verify.outputs.artifact-id != ''
+    if: needs.verify.outputs.mode == 'publish'
     name: Publish npm and container images
     runs-on: ubuntu-latest
     environment: npm
@@ -358,6 +361,7 @@ jobs:
         name: Set up release npm
         uses: ./.github/actions/setup-release-npm
 
+      - *require-verified-package
       - *download-verified-package
 
       - name: Revalidate protected release tag
@@ -368,8 +372,7 @@ jobs:
 
   recover:
     needs: [verify, test]
-    if: >-
-      needs.verify.outputs.mode == 'recover' && needs.verify.outputs.artifact-id != ''
+    if: needs.verify.outputs.mode == 'recover'
     name: Verify existing npm release
     runs-on: ubuntu-latest
     environment: npm
@@ -379,6 +382,7 @@ jobs:
     steps:
       - *checkout-npm-source
       - *setup-release-npm
+      - *require-verified-package
       - *download-verified-package
 
       - name: Verify recovered npm release provenance

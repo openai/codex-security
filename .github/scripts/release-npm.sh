@@ -4,7 +4,10 @@ release_npm_sha512='zcoUuF1kezGSAo0CqtvoLXX3mkRqzuqYdL6Y5tdo8g69NVV3CkjQ6ZBhBgB4
 release_npm_bin="$RUNNER_TEMP/codex-security-provenance-npm"
 
 verify_release_npm() {
-  if [[ "$1" != "$release_npm_bin/npm" || "$("$1" --version)" != "$release_npm_version" ]]; then
+  local version
+  if [[ "$1" != "$release_npm_bin/npm" ]] ||
+     ! version="$("$1" --version)" ||
+     [[ "$version" != "$release_npm_version" ]]; then
     echo "Expected npm $release_npm_version at $release_npm_bin/npm for provenance verification." >&2
     return 1
   fi

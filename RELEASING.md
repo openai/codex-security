@@ -496,7 +496,11 @@ original tag and package identity.
 `node-release` can recover only the highest stable version published on npm.
 A newer stable version stops recovery before approval. On eligible retries,
 **Verify existing npm release** requests **npm** approval to check the
-original archive and its signed provenance.
+original archive and its signed provenance. This recovery job has read-only
+access. Only the new-version publisher can request an npm publishing token.
+When updating the npm CLI in `.github/scripts/release-npm.sh`, update its
+version and SHA-512 digest together. The release jobs verify the archive
+before unpacking it.
 
 Container publication reuses the signing attempt’s combined approval.
 If none was recorded, the coordinator requests **container** approval before

@@ -1469,7 +1469,12 @@ ${script}`,
   );
 
   test("verifies recovered npm versions in a protected read-only job", () => {
-    const { verify, publish, recover } = protectedReleaseWorkflow.jobs;
+    const {
+      verify,
+      publish,
+      recover,
+      "macos-review-items": macos,
+    } = protectedReleaseWorkflow.jobs;
     const archive = verify!.steps!.find(
       (s) => s.name === "Recover the published npm release archive",
     );
@@ -1486,11 +1491,27 @@ ${script}`,
     expect(audit?.if).toBeUndefined();
     expect(audit?.run).toContain("verify-recovered-provenance");
     for (const mode of ["publish", "recover", ""]) {
-      const context = {
-        needs: { verify: { outputs: { mode, "artifact-id": "1" } } },
-      };
+      const context = { needs: { verify: { outputs: { mode } } } };
+      expect(expression(macos!.if!, context)).toBe(mode === "publish");
       expect(expression(publish!.if!, context)).toBe(mode === "publish");
       expect(expression(recover!.if!, context)).toBe(mode === "recover");
+    }
+  });
+
+  test("requires a single package ID before any release download", () => {
+    const root = directories.create("release package ");
+    const outputs = { "artifact-id": "" };
+    const run = releaseRunner(root, { needs: { verify: { outputs } } });
+    const check = "Require the verified package ID";
+    for (const job of ["macos-review-items", "publish", "recover"]) {
+      const steps = protectedReleaseWorkflow.jobs[job]!.steps!;
+      const download = namedStep(steps, "Download verified package");
+      expect(steps[steps.indexOf(download) - 1]?.name).toBe(check);
+      for (const id of ["", "0", "12,13", "12x", "12"]) {
+        outputs["artifact-id"] = id;
+        const result = run(protectedReleaseWorkflow, job, check);
+        expect(result.status === 0).toBe(id === "12");
+      }
     }
   });
 
@@ -2219,6 +2240,7 @@ source ${script}
 mkdir -p package/bin
 echo "#!/usr/bin/env node" > package/bin/npm-cli.js
 echo "console.log(process.env.TEST_NPM_VERSION ?? '$release_npm_version')" >> package/bin/npm-cli.js
+echo "process.exitCode = Number(process.env.TEST_NPM_STATUS ?? 0)" >> package/bin/npm-cli.js
 chmod +x package/bin/npm-cli.js
 tar -czf download.tgz package
 curl() {
@@ -2239,7 +2261,7 @@ ${verifyPath!.run}
 verify
 cp "$release_npm_bin/npm" "$PWD/npm"
 chmod +x "$PWD/npm"
-if TEST_NPM_VERSION=0.0.0 verify || PATH="$PWD:$PATH" verify; then exit 1; fi`,
+if TEST_NPM_VERSION=0.0.0 verify || TEST_NPM_STATUS=2 verify || PATH="$PWD:$PATH" verify; then exit 1; fi`,
       {},
       { cwd: root, timeout: releaseWorkflowTimeout },
     );
