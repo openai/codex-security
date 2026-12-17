@@ -13,7 +13,6 @@ import {
   chmod,
   link,
   mkdir,
-  realpath,
   readFile,
   rm,
   symlink,
@@ -42,7 +41,7 @@ import {
   failingSecurity,
 } from "./cli-fixtures.js";
 import { chatGptTokens } from "./support/chatgpt-credentials.js";
-import { temporaryDirectory } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { throwing } from "./support/errors.js";
 
 import {
@@ -68,19 +67,17 @@ const GATEWAY_CONFIGURATION = [
   "requires_openai_auth=true",
 ].join("\n");
 
+const temporaryDirectory = useTestDirectory(afterEach);
+
 let stateDirectory: string;
 let skillDirectory: string;
 
 beforeEach(async () => {
-  stateDirectory = await realpath(
-    await temporaryDirectory("codex-security-cli-authentication-"),
+  stateDirectory = await temporaryDirectory(
+    "codex-security-cli-authentication-",
   );
   skillDirectory = join(stateDirectory, "selected-directory");
   await mkdir(skillDirectory, { mode: 0o700 });
-});
-
-afterEach(async () => {
-  await rm(stateDirectory, { recursive: true, force: true });
 });
 
 function authEnvironment() {

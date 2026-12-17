@@ -33,18 +33,12 @@ import { execFile } from "node:child_process";
 import { hash } from "node:crypto";
 import { runInNewContext } from "node:vm";
 import * as fs from "node:fs/promises";
-import {
-  mkdtemp,
-  mkdir,
-  readFile,
-  readdir,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { promisify } from "node:util";
 import { gzipSync } from "node:zlib";
-import { Database } from "bun:sqlite";
+import { DatabaseSync as Database } from "node:sqlite";
+import { sqliteBusy } from "../src/sqlite.js";
 import { NoPublishableFindingsError } from "../src/index.js";
 import { expect, spyOn, test, mock } from "bun:test";
 import {
@@ -1502,7 +1496,7 @@ test("an undefined optional Snyk context permits generic SDK evidence", async ()
   ).rejects.toThrow("Expected a versioned Snyk REST report context");
 });
 
-test("a Guardian supply-chain file binds its occurrence to the selected repository and ref", async () => {
+test("a Guardian supply-chain file stays bound to the approved repository and ref across a rename", async () => {
   const capture = await guardianCapture();
   const id = "09007199254740993";
   const report = {
@@ -1516,17 +1510,12 @@ test("a Guardian supply-chain file binds its occurrence to the selected reposito
     },
   };
   const f = await hostedFixture("semgrep", report, capture.sourceRepositoryUrl);
-  const row = (await f.prepareFile()).preview.findings[0]!;
+  const initial = await f.prepareFile();
+  const row = initial.preview.findings[0]!;
   expect(row.evidence.source_data?.["finding"]).toMatchObject({
     id,
     issueType: "sca",
   });
-  f.state.repositoryUrl = "https://github.com/other/project";
-  await expect(f.prepareFile()).rejects.toThrow(/repository/iu);
-  await expect(f.prepareNormalized(selectedRows(row))).rejects.toThrow(
-    /repository/iu,
-  );
-  f.state.repositoryUrl = capture.sourceRepositoryUrl;
   const missing = structuredClone(row);
   delete missing.evidence.source_data!["sourceRepositoryUrl"];
   await expect(f.prepareNormalized(selectedRows(missing))).rejects.toThrow(
@@ -1545,8 +1534,26 @@ test("a Guardian supply-chain file binds its occurrence to the selected reposito
     ),
   ).rejects.toThrow(/original Guardian finding/);
   expect(f.posts).toHaveLength(0);
-  const published = await (await f.prepareFile()).publish();
-  expect(published.verified).toBe(1);
+  await f.loseResponse(initial);
+  f.state.repositoryUrl = "https://github.com/example/renamed";
+  await expect(f.prepareNormalized(selectedRows(row))).rejects.toThrow(
+    /repository/iu,
+  );
+  await f.verifyReplay(await f.prepareFile());
+  await expect(f.prepareFile()).rejects.toThrow(/repository/iu);
+});
+
+test("Guardian rows without a report header can replay their own approved request after a rename", async () => {
+  const report = await guardianCapture();
+  const f = await hostedFixture("semgrep", report, report.sourceRepositoryUrl);
+  const rows = selectedRows(
+    ...normalizeSemgrepFindings(report, {}, "cloud").findings,
+  );
+  const prepare = () => f.prepareNormalized(rows);
+  await f.loseResponse(await prepare());
+  f.state.repositoryUrl = "https://github.com/example/renamed";
+  await f.verifyReplay(await prepare());
+  await expect(prepare()).rejects.toThrow(/repository/iu);
 });
 
 test("a saved selection with Guardian evidence cannot resume under another provider", async () => {
@@ -3583,8 +3590,7 @@ async function startWaiting<T>(start: () => Promise<T>) {
     try {
       return exec.apply(this, args);
     } catch (error) {
-      if ((error as { code?: string }).code === "SQLITE_BUSY")
-        blocked.resolve();
+      if (sqliteBusy(error)) blocked.resolve();
       throw error;
     }
   });
@@ -4107,12 +4113,7 @@ test.each(["write", "sync"])(
 
 test("malformed JSON and JSONL keep Node parser diagnostics terminal-safe", async () => {
   const f = await fixture();
-  const bundle = await mkdtemp(join(import.meta.dir, "..", ".import-parser-"));
-  cleanups.push(() => rm(bundle, { recursive: true, force: true }));
-  const invocation = await buildNodeModule(
-    join(import.meta.dir, "../src/cli.ts"),
-    bundle,
-  );
+  const invocation = await buildNodeModule("src/cli.ts");
   for (const prefix of ["", "{}\n"]) {
     await writeFile(f.file, prefix + "\u001b[2Jmalformed");
     const child = Bun.spawn(

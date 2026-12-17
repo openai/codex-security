@@ -1,14 +1,14 @@
 # Security workflows in Codex
 
-Use Codex Security to scan code, investigate a supplied finding, or make and
-verify a security fix. Choose the task that matches the evidence you already
-have; a repository scan is the default when you are looking for new findings.
+Start with a repository scan to look for vulnerabilities. You can also use
+Codex Security to investigate a reported finding, make a fix, or verify an
+existing fix.
 
 ## Get started
 
-Open your repository in Codex. Find **Codex Security** in the desktop plugin
-browser, or enter `/plugins` in the interactive Codex CLI. Install the plugin,
-confirm it is enabled, and start a new chat. See the
+With your repository open in Codex, find **Codex Security** in the desktop
+plugin browser or enter `/plugins` in the interactive Codex CLI. Once the plugin
+is installed and enabled, start a new chat. See the
 [plugin quickstart](https://learn.chatgpt.com/docs/security/plugin) for host setup
 and access requirements.
 
@@ -18,9 +18,9 @@ security context:
 > Scan this repository with Codex Security. Focus on authorization boundaries,
 > use the existing SECURITY.md, and return the saved report and coverage limits.
 
-The [task map](#choose-a-task) below also gives explicit skill names. Local scans
-do not require the optional Cloud connection. To read existing Cloud findings,
-follow the separate [Cloud setup](../sdk/typescript/docs/sdk.md#read-existing-cloud-findings).
+The [task map](#choose-a-task) lists the skill names you can use directly. Local
+scans work without a Cloud connection. To read saved Cloud findings, follow the
+[Cloud setup](../sdk/typescript/docs/sdk.md#read-existing-cloud-findings).
 
 The terminal package includes the plugin used by its own scans. You can follow
 [the CLI quick start](../README.md#quick-start) without setting up an interactive
@@ -49,7 +49,7 @@ An npm upgrade updates the copy bundled with the standalone CLI.
 | Scan a repository or selected paths                     | Ask for a [Standard scan](../plugins/codex-security/skills/security-scan/SKILL.md) (`$security-scan`).                                                                                                                                     | `cs scan .` or `cs scan . --path src`                                                                                 |
 | Review a PR, commit, branch diff, or working-tree patch | Ask for [`$security-diff-scan`](../plugins/codex-security/skills/security-diff-scan/SKILL.md) with the change to review.                                                                                                                   | `cs scan . --diff origin/main` for committed changes, or `cs scan . --working-tree` for local changes.                |
 | Run repeated audits of the same target                  | Ask for [`$deep-security-scan`](../plugins/codex-security/skills/deep-security-scan/SKILL.md). Later audits use findings from earlier ones.                                                                                                | `cs scan . --mode deep`                                                                                               |
-| Assess supplied findings against the source             | [`$triage-finding`](../plugins/codex-security/skills/triage-finding/SKILL.md) returns a verdict and any missing evidence for each claim.                                                                                                   | `cs validate findings.json` returns a [validation report](../sdk/typescript/docs/cli.md#validate-and-patch-findings). |
+| Assess supplied findings against the source             | [`$triage-finding`](../plugins/codex-security/skills/triage-finding/SKILL.md) returns a verdict and any missing evidence for each claim.                                                                                                   | [`cs validate findings.json`](../sdk/typescript/docs/validation.md#check-first-party-findings) assesses each finding. |
 | Validate a finding with an external provider            | Select a trusted file with a Continuum default for [automatic validation](validation-providers.md). Paid Tenzai tests require the CLI.                                                                                                     | `cs validate --scan SCAN_ID -c FILE --provider NAME OCCURRENCE_ID`                                                    |
 | Compare saved assessments                               | Read [validation history](validation-providers.md#compare-saved-assessments) locally without contacting providers.                                                                                                                         | `cs validate --scan SCAN_ID --history`                                                                                |
 | Shrink a container image                                | Ask [`$codex-security:optimize-container`](../plugins/codex-security/skills/optimize-container/SKILL.md) to preserve monthly exports and test an upgrade.                                                                                  | `cs optimize-container --experimental --skill`                                                                        |
@@ -65,17 +65,18 @@ to list the records saved for that checkout. Give the relevant record to
 `$resolve-dependency-alert` to check installed versions and upgrade options.
 To bring in an alert from your scanner, use the [scanner import guides](scanner-imports/README.md).
 
-A scan or triage request produces findings. Ask to fix a specific finding when
-you want a patch. A separate fix verification reports `fixed`,
-`still_vulnerable`, or `inconclusive` with evidence.
+A scan can discover findings; triage assesses findings you supply. To get a patch,
+ask Codex to fix a specific finding. You can then verify the fix; the result is `fixed`,
+`still_vulnerable`, or `inconclusive`, with supporting evidence.
 
-For a Standard or diff scan in Codex, you can ask for an investigation allowance,
-such as “spend 15 minutes reviewing this change.” The workbench saves the advisory
-deadline and returns it when you resume. Before starting another Deep Scan,
-Codex lists the active Deep Scans and asks whether to run them concurrently.
+For a Standard or diff scan in Codex, you can request a time allowance, such as
+“spend 15 minutes reviewing this change.” This is advisory, and the saved deadline
+is available when you resume. Before starting another Deep Scan, Codex lists any
+active Deep Scans and asks whether to run them concurrently.
 
 Existing root and component `SECURITY.md` files already guide scans. Use
-[policy generation](../README.md#generate-securitymd) to draft or update one.
+[policy generation](../sdk/typescript/docs/cli.md#generate-a-security-policy)
+to draft or update one.
 
 ### Review a skill before installation
 
@@ -90,19 +91,18 @@ its path to the checker. If you already opened the checkout as your workspace
 or enabled its skills, start a clean chat with the target outside discovery.
 The previous chat may have loaded its `AGENTS.md` or a replacement checker.
 
-Point it at a file, an extracted bundle, a checkout containing several skills,
-or paste the skill text. It returns a per-skill **PASS**, **REVIEW**, **BLOCK**,
-or **INCOMPLETE** with source evidence and coverage limits. A file review covers
-only that file. Supply the folder to include helpers and references. The review
-does not install the target or require the plugin MCP server.
+Pass a file, an extracted bundle, a checkout containing several skills, or the
+skill text. The checker returns **PASS**, **REVIEW**, **BLOCK**, or **INCOMPLETE**
+for each skill, with source evidence and coverage limits. Pass the whole folder
+to include helpers and references; a file review covers only that file. The
+checker does not install the skill or require the plugin MCP server.
 
 ## Read the result
 
-Open the report at the path in the completion summary. Read the source
-locations and validation evidence for each finding. Check the
-`scan.review.excludedPaths` list in `scan-manifest.json` for additional
-exclusions. To find the files selected for discovery, [check the retained
-scope list](#check-a-revision-range-scan-for-missing-files).
+Open the report at the path in the completion summary for each finding's source
+locations and validation evidence. Additional exclusions are recorded in
+`scan-manifest.json` under `scan.review.excludedPaths`. The [retained scope list](#check-a-revision-range-scan-for-missing-files)
+shows which files were selected for discovery.
 
 For new plugin-managed output, set `CODEX_SECURITY_SCAN_ROOT` to override the
 scan directory root. The default is `scans/` under `CODEX_SECURITY_STATE_DIR`,
@@ -182,14 +182,28 @@ for command discovery and output formats.
 | A macOS helper reports `different Team IDs`              | Update the affected CLI or plugin. For a pinned version, select a compatible [helper Node runtime](../sdk/typescript/docs/cli.md#helper-node-runtime).  |
 | Authentication fails on a headless machine               | Use [device or SSH login](../sdk/typescript/docs/cli.md#authentication), or configured API credentials for CI.                                          |
 
+Deep Scan workers save results through a separate MCP server, `cs_artifacts`.
+If Deep Scan reports that `cs_artifacts.record_codex_security_scan_draft` is
+unavailable, check `enabled`, `enabled_tools`, `disabled_tools` and
+`omit_tools_from` for that server in the worker's user, profile and trusted
+project settings. If your organization
+restricts MCP servers, ask your administrator to verify the executable and
+ordered arguments shown in the error against the trusted plugin installation
+and the MCP allowlist. Workers can save results with read-only file access.
+
+When direct calls are hidden, Deep Scan checks whether the worker can still
+use tool search or code mode to save results. If it can't determine the
+model's capabilities, it lets the worker start. If `result.json` is missing,
+check the worker's last observed draft call and any tool error. A call that
+wasn't observed may still have run.
+
 ## Recover an interrupted task
 
 If Codex stops waiting for a Deep Scan in chat, ask it to continue the same
 scan ID. The scan can keep running after the turn ends. If a scan reports an
 error, keep its ID, output directory, and error message.
 
-For terminal scans, inspect an explicit ID so history commands refer to the same
-run:
+For terminal scans, use the scan ID to inspect the same run in each command:
 
 ```bash
 cs scans show SCAN_ID

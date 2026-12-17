@@ -1,5 +1,4 @@
 import { threatModelSchemas } from "./threat-model-schema.ts";
-import { discoveryLocationRoles } from "./discovery-location-roles.js";
 import * as z from "zod/v4";
 import { findingDetailSchemas } from "./finding-detail-schemas.ts";
 
@@ -20,7 +19,7 @@ function pattern(schema: z.ZodString, source: string) {
   });
 }
 
-// Match Python str.strip in both runtimes; \S differs on BOM and C0/NEL whitespace.
+// Preserve existing blank-text checks for BOM and C0/NEL whitespace.
 const nonEmptyText = z
   .string()
   .min(1)
@@ -38,7 +37,7 @@ const repositoryPath = pattern(
   "^(?:\\./)?(?!/)(?![A-Za-z]:)(?![\\s\\S]*\\\\)(?![\\s\\S]*(?:^|/)\\.\\.?(/|$))(?![\\s\\S]*//)(?![\\s\\S]*[\\u0000-\\u001f\\u007f])(?![\\s\\S]*\\/$)[\\s\\S]+$",
 );
 
-// Reject blank IDs in both runtimes, including Python’s NEL and JavaScript’s BOM.
+// Reject blank IDs, including NEL and BOM.
 const candidateId = z
   .string()
   .min(1)
@@ -56,7 +55,15 @@ const cweId = z
   .string()
   .regex(new RegExp("^\\s*[Cc][Ww][Ee]-0*[1-9][0-9]*\\s*$"));
 
-const locationRole = z.enum(discoveryLocationRoles);
+const locationRole = z.enum([
+  "entrypoint",
+  "entrypoint/wrapper",
+  "source",
+  "root_control",
+  "sink",
+  "concrete_implementation",
+  "evidence",
+]);
 
 const rawDiscoveryLocation = z.strictObject({
   path: nonEmptyTextWithoutMinimum,
