@@ -1,3 +1,4 @@
+import { repositoryOrigin } from "./repository-origin.js";
 import { openSqliteDatabase } from "./sqlite.js";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { scanUuid } from "./workbench-arguments.js";
@@ -105,18 +106,6 @@ export async function savedScanWorkbench(
     signal = options.signal,
   ) => {
     signal?.throwIfAborted();
-    const selectingLatest =
-      requestedId === "latest" && args[0] === "list-scans";
-    const target =
-      args[0] === "get-scan"
-        ? latest
-          ? targets.find((row) => row.id === args[2])
-          : targets[0]
-        : undefined;
-    if (args[0] === "get-scan" && !target)
-      throw new CodexSecurityError(
-        "Saved scan history changed during lookup. Retry the command.",
-      );
     const execute = (command: readonly string[], payload = input) =>
       runWorkbench(
         {
@@ -130,38 +119,37 @@ export async function savedScanWorkbench(
         command,
         payload,
       );
-    if (selectingLatest) {
-      // Let the workbench enforce the caller's persisted generation and component scope,
-      // including history whose original linked worktree has since been removed.
-      const scoped = new Map<string, JsonValue[]>();
-      const scansAt = async (repository: string): Promise<JsonValue[]> => {
-        let scans = scoped.get(repository);
-        if (scans === undefined) {
-          const result = await execute(
-            ["list-scans"],
-            JSON.stringify({
-              repository,
-              status: "complete",
-              skipUnverifiedRepository: true,
-            }),
-          );
-          scans = Array.isArray(result["scans"]) ? result["scans"] : [];
-          scoped.set(repository, scans);
+    if (requestedId === "latest" && args[0] === "list-scans") {
+      // The workbench scopes history to the caller's generation and component,
+      // even after a worktree moves. Index each scope once, keeping the first match.
+      const scoped = new Map<string, Map<string, JsonValue>>();
+      const scansAt = async (repository: string) => {
+        const cached = scoped.get(repository);
+        if (cached) return cached;
+        const { scans: rows } = await execute(
+          ["list-scans"],
+          JSON.stringify({
+            repository,
+            status: "complete",
+            skipUnverifiedRepository: true,
+          }),
+        );
+        const scans = new Map<string, JsonValue>();
+        if (Array.isArray(rows)) {
+          for (const scan of rows) {
+            const id = isRecord(scan) && scan["scanId"];
+            if (typeof id === "string" && !scans.has(id)) scans.set(id, scan);
+          }
         }
+        scoped.set(repository, scans);
         return scans;
       };
       const callerScans = await scansAt(options.currentDirectory);
-      for (const candidate of targets) {
-        let selected = callerScans.find(
-          (scan) => isRecord(scan) && scan["scanId"] === candidate.id,
-        );
-        // Dedupe also accepts the same component of an independent same-origin clone.
-        // Validate that clone's current ownership before using its saved history.
-        if (selected === undefined && candidate.relation === "clone") {
-          selected = (await scansAt(candidate.target_path)).find(
-            (scan) => isRecord(scan) && scan["scanId"] === candidate.id,
-          );
-        }
+      for (const { id, relation, target_path } of targets) {
+        let selected = callerScans.get(id);
+        // Validate a same-origin clone's ownership before using its history.
+        if (selected === undefined && relation === "clone")
+          selected = (await scansAt(target_path)).get(id);
         if (selected !== undefined) return { scans: [selected] };
       }
       if (environment["CODEX_SECURITY_GIT"] === "") {
@@ -171,17 +159,14 @@ export async function savedScanWorkbench(
       }
       return { scans: [] };
     }
-    const result = await execute(
-      target ? ["get-scan", "--scan-id", target.id] : args,
-    );
-    if (typeof requestedId !== "string" && args[0] === "finding-workflow") {
-      const workflow = result["workflow"];
-      if (!isRecord(workflow) || workflow["scanId"] !== targets[0]!.id)
-        throw new CodexSecurityError(
-          "Saved workflow changed during lookup. Retry the command.",
-        );
-    }
-    if (target) {
+    if (args[0] === "get-scan") {
+      const target = latest
+        ? targets.find((row) => row.id === args[2])
+        : targets[0];
+      const changed =
+        "Saved scan history changed during lookup. Retry the command.";
+      if (!target) throw new CodexSecurityError(changed);
+      const result = await execute(["get-scan", "--scan-id", target.id]);
       const scan = result["scan"];
       if (
         !isRecord(scan) ||
@@ -189,8 +174,15 @@ export async function savedScanWorkbench(
         typeof scan["targetPath"] !== "string" ||
         resolve(scan["targetPath"]) !== resolve(target.target_path)
       )
+        throw new CodexSecurityError(changed);
+      return result;
+    }
+    const result = await execute(args);
+    if (typeof requestedId !== "string" && args[0] === "finding-workflow") {
+      const workflow = result["workflow"];
+      if (!isRecord(workflow) || workflow["scanId"] !== targets[0]!.id)
         throw new CodexSecurityError(
-          "Saved scan history changed during lookup. Retry the command.",
+          "Saved workflow changed during lookup. Retry the command.",
         );
     }
     return result;
@@ -368,7 +360,7 @@ function exactTargets(
       requestedId.workflowId,
     );
   }
-  const id = scanUuid(requestedId);
+  const id = scanUuid(requestedId, "lookup");
   if (id) return select("WHERE scans.id = ?", id);
   const length = Array.from(requestedId).length;
   if (length < 8)
@@ -509,7 +501,9 @@ async function selectSavedGit(
   for (const key of Object.keys(environment))
     if (key.toUpperCase() === "CODEX_SECURITY_GIT") delete environment[key];
   environment["CODEX_SECURITY_GIT"] = inspected.executable ?? "";
-  return inspected;
+  const { executable } = inspected;
+  if (executable !== null)
+    return { executable, environment: inspected.environment };
 }
 
 async function latestTargets(
@@ -523,42 +517,35 @@ async function latestTargets(
   const related = new Map<string, TargetRelation>();
   for (const path of paths)
     if (await sameFile(path, directory)) related.set(path, "same-target");
-  let gitMatchingUnavailable = false;
   const caller = await gitMarkerRoot(directory, signal, "outermost");
-  if (caller !== null) {
-    const inspected = await selectSavedGit(
+  const git =
+    caller === null
+      ? undefined
+      : await selectSavedGit(directory, environment, checkouts, signal);
+  if (git) {
+    const { commonDirectory, relativePath, origin } = await gitHistoryIdentity(
       directory,
-      environment,
-      checkouts,
+      git,
       signal,
     );
-    gitMatchingUnavailable = inspected.executable === null;
-    if (inspected.executable !== null) {
-      const git = {
-        executable: inspected.executable,
-        environment: inspected.environment,
-      };
-      const identity = await gitHistoryIdentity(directory, git, signal);
-      const origin = repositoryOrigin(identity.origin);
-      for (const path of paths) {
-        signal?.throwIfAborted();
-        if (identity.commonDirectory === null || identity.relativePath === null)
-          break;
-        if (related.has(path)) continue;
-        const candidate = await gitHistoryIdentity(path, git, signal);
-        if (
-          candidate.commonDirectory === null ||
-          candidate.relativePath !== identity.relativePath
-        )
-          continue;
-        if (await sameFile(identity.commonDirectory, candidate.commonDirectory))
-          related.set(path, "same-target");
-        else if (
-          origin !== null &&
-          repositoryOrigin(candidate.origin) === origin
-        )
-          related.set(path, "clone");
-      }
+    const remote = repositoryOrigin(origin);
+    for (const path of paths) {
+      signal?.throwIfAborted();
+      if (commonDirectory === null || relativePath === null) break;
+      if (related.has(path)) continue;
+      const candidate = await gitHistoryIdentity(path, git, signal);
+      if (
+        candidate.commonDirectory === null ||
+        candidate.relativePath !== relativePath
+      )
+        continue;
+      if (await sameFile(commonDirectory, candidate.commonDirectory))
+        related.set(path, "same-target");
+      else if (
+        remote !== undefined &&
+        repositoryOrigin(candidate.origin) === remote
+      )
+        related.set(path, "clone");
     }
   }
   const selected: ScanTarget[] = [];
@@ -573,7 +560,7 @@ async function latestTargets(
     )
       selected.push({ ...scan, relation });
   }
-  if (related.size === 0 && gitMatchingUnavailable)
+  if (related.size === 0 && caller !== null && !git)
     throw new CodexSecurityError(
       "No completed saved scan matched this exact path, and Git-based matching across worktrees or clones is unavailable. Use an explicit saved scan ID: codex-security dedupe --scan SCAN_ID",
     );
@@ -604,51 +591,4 @@ function timestampOrderKey(value: string): string {
 
 function compareOrderKeys(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
-}
-
-// Match the workbench history's host/path identity across HTTPS and SSH origins.
-function repositoryOrigin(remote: string | null): string | null {
-  if (!remote) return null;
-  let host: string;
-  let path: string;
-  if (remote.includes("://")) {
-    let parsed: URL;
-    try {
-      parsed = new URL(remote);
-    } catch {
-      return null;
-    }
-    if (
-      !["https:", "ssh:"].includes(parsed.protocol) ||
-      parsed.search ||
-      parsed.hash
-    )
-      return null;
-    host = parsed.hostname.replace(/^\[|\]$/g, "");
-    if (
-      parsed.port &&
-      parsed.port !== (parsed.protocol === "https:" ? "443" : "22")
-    )
-      host += `:${parsed.port}`;
-    path = remote.match(/^[^:]+:\/\/[^/?#]*([^?#]*)/)?.[1] ?? "";
-  } else {
-    const colon = remote.indexOf(":");
-    if (colon < 0 || /[?#]/.test(remote)) return null;
-    host = remote.slice(0, colon).split("@").at(-1)!;
-    path = remote.slice(colon + 1);
-  }
-  path = trimBoundary(path, "/", "/").replace(/\.git$/, "");
-  return host && path ? JSON.stringify([host.toLowerCase(), path]) : null;
-}
-
-function trimBoundary(
-  value: string,
-  leading: string,
-  trailing: string,
-): string {
-  let start = 0;
-  let end = value.length;
-  while (value[start] === leading) start++;
-  while (end > start && value[end - 1] === trailing) end--;
-  return value.slice(start, end);
 }

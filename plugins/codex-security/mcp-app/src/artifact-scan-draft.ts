@@ -903,8 +903,12 @@ function replayWorkerInput(value: JsonObject) {
   };
 }
 
+type DraftRecoveryContext = ArtifactContext & {
+  recoverParentFindings?: (document: JsonObject) => Promise<void>;
+};
+
 async function replayDraft(
-  context: ArtifactContext,
+  context: DraftRecoveryContext,
   frozen: FrozenDraft,
   warnings: string[],
 ) {
@@ -931,7 +935,7 @@ async function replayDraft(
     if (!parent) {
       await retainRecordedReceiptOwnership(context, value, frozen);
       recoverFindingRows(value, warnings, true);
-    }
+    } else await context.recoverParentFindings?.(value);
     input = parent
       ? parseCanonicalCheckpoint(value)
       : parsePersistedCheckpoint(replayWorkerInput(value));
@@ -1029,7 +1033,7 @@ function deepReplacement(
 // saving a checkpoint and replacing the canonical result. Recovery must leave
 // the source tree untouched, including archived receipts.
 export async function recoverSavedDraft(
-  context: ArtifactContext,
+  context: DraftRecoveryContext,
   warnings: string[],
   frozen?: FrozenDraft,
   terminalParent?: { modifiedMs: number; attempt: number },
@@ -1181,6 +1185,25 @@ export async function recoverSavedDraft(
   return { ...selected, input: result };
 }
 
+// Only an exact repeat without an authored identity can be removed before
+// assigning sibling instances. Host-generated IDs do not distinguish reports.
+export function isDuplicateUnidentifiedFinding(
+  row: JsonObject,
+  seen: Set<string>,
+) {
+  const {
+    identity,
+    findingId: _id,
+    occurrenceId: _occ,
+    fingerprints: _fp,
+    ...rest
+  } = row;
+  const key = JSON.stringify(rest);
+  const duplicate = !identity && seen.has(key);
+  seen.add(key);
+  return duplicate;
+}
+
 function recoverFindingRows(
   document: JsonObject,
   warnings: string[],
@@ -1201,22 +1224,13 @@ function recoverFindingRows(
       );
       return false;
     }
-    const {
-      identity: _,
-      findingId: _id,
-      occurrenceId: _occ,
-      fingerprints: _fp,
-      ...rest
-    } = row;
-    const key = JSON.stringify(rest);
-    if (seen.has(key) && !row.identity) {
+    if (isDuplicateUnidentifiedFinding(row, seen)) {
       if (!worker)
         warnings.push(
           `Skipped malformed finding ${index + 1}: duplicate logical finding.`,
         );
       return false;
     }
-    seen.add(key);
     return true;
   });
 }
@@ -2601,7 +2615,7 @@ function scanDraftCheckpointName(input: JsonObject): string {
 }
 
 async function readPreviousScanDraft(
-  context: ArtifactContext,
+  context: DraftRecoveryContext,
   warnings?: string[],
   hasCheckpoint = false,
 ): Promise<{ input?: ScanDraftInput; digest?: string; modifiedMs: number }> {
@@ -2644,7 +2658,9 @@ async function readPreviousScanDraft(
     contents[1]!,
     "previous scan draft findings",
   );
-  if (warnings) recoverFindingRows(findings, warnings);
+  if (warnings && context.recoverParentFindings)
+    await context.recoverParentFindings(findings);
+  else if (warnings) recoverFindingRows(findings, warnings);
   const scan = requireObject(
     manifest.scan,
     "previous scan draft manifest.scan",

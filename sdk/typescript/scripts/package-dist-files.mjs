@@ -181,6 +181,7 @@ const distModules = [
   "finding-csv-rows",
   "git-remote",
   "git-worktree",
+  "repository-origin",
   "local-git-metadata",
   "github",
   "github-advisories",
