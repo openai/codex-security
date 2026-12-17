@@ -3102,6 +3102,11 @@ and accumulated cost. A Standard scan continues in its original Codex session wi
 the same `--max-cost` limit and `--max-time` deadline. Only one CLI or SDK call
 can run it at a time. If the connection fails after the session is saved, the CLI
 prints the resume command. Work since the last checkpoint may need to be repeated.
+
+If the CLI reports that `scan-manifest.json` does not match the canonical
+manifest and offers a resume command, use it to have the original Standard
+scan session save a fresh draft. The SDK validates and seals the draft.
+
 Use `scans rerun` for canceled or failed scans, including authentication failures.
 For custom validation, rerun with the original validation instructions.
 Resume uses the saved alert sources and reviewer limit. For `--leads`,
