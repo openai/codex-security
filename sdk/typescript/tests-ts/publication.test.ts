@@ -143,6 +143,21 @@ test("prepares a traceable Linear issue only from the selected sealed scan", asy
   await expect(prepare(scanId)).rejects.toThrow(/sealed artifact changed/i);
 });
 
+test("a Linear issue explains a chain that corroborates the published finding", async () => {
+  const lead = { report: "alerts.sarif", run: 0, result: 0 };
+  const chain = {
+    ...lead,
+    cveIds: ["CVE-2099-1000", "CVE-2099-2000"],
+    chain: [{ ...lead, result: 1 }],
+    chainDescription: "The leaked key signs the archive manifest.",
+  };
+  const description = await describeFinding({
+    provenance: { source: "local_plugin", corroboratingLeads: [chain] },
+  });
+  expect(description).toContain("CVE-2099-1000 → CVE-2099-2000");
+  expect(description).toContain("The leaked key signs the archive manifest.");
+});
+
 test("puts actionable evidence ahead of scan metadata and shows each limitation once", async () => {
   const unrun = "No runtime reproduction was run.";
   const description = await describeFinding({

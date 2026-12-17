@@ -6,7 +6,7 @@ import {
   primaryLocation,
   explicitCandidateIds,
 } from "./contract-values.js";
-import { findingSummary } from "./lead-citations.js";
+import { findingSummary, findingSummaryParts } from "./lead-citations.js";
 import type { Finding } from "./models.js";
 
 function hasIdentity(value: unknown): value is string {
@@ -172,10 +172,13 @@ export function renderServiceNowAvit(
   const { headers, values } = readTemplate(template, path);
   const lines = [row(headers)];
   let missing = 0;
+  let warning = "";
   for (const finding of findings) {
     const { path, startLine, endLine = startLine } = primaryLocation(finding);
     const range = endLine === startLine ? startLine : `${startLine}-${endLine}`;
-    const details = `${finding.findingId} | ${path}:${range}\n${finding.title}\n${findingSummary(finding)}\n${finding.remediation}`;
+    const { summary, chains } = findingSummaryParts(finding);
+    const body = [...chains, summary].join("\n\n");
+    const details = `${finding.findingId} | ${path}:${range}\n${finding.title}\n${body}\n${finding.remediation}`;
     const raw = finding.attackPath?.steps;
     const steps = (Array.isArray(raw) ? raw : [raw]).filter(hasText).join("\n");
     if (!steps) missing++;
@@ -192,13 +195,19 @@ export function renderServiceNowAvit(
     values.set("CWE CATEGORY", cwe?.toUpperCase() ?? "");
     values.set("VULNERABILITY ID", cwe ? "" : finding.findingId);
     values.set("STEPS TO REPRODUCE", narrative(csvCell(steps)));
-    values.set("TECHNICAL DETAILS", narrative(details));
+    const capped = narrative(details);
+    values.set("TECHNICAL DETAILS", capped);
+    if (capped !== details && chains.length) {
+      warning =
+        "ServiceNow’s 1,000-character limit shortened Technical details for a finding with an attack chain. See the full scan report for the complete finding." +
+        EOL;
+    }
     lines.push(row([...values.values()]));
   }
   return {
     contents: Buffer.from(lines.join("")),
     stderr: findings.length
-      ? `Review Steps to reproduce before uploading. Populated steps describe the recorded attack path. Rows with no recorded steps: ${missing}.${EOL}`
+      ? `Review Steps to reproduce before uploading. Populated steps describe the recorded attack path. Rows with no recorded steps: ${missing}.${EOL}${warning}`
       : "",
   };
 }

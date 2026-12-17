@@ -128,7 +128,7 @@ export function sarifLeads(finding: Finding) {
 }
 
 /** Index exact alert IDs without changing the authored finding. */
-export function findingSummary(finding: Finding) {
+export function findingSummaryParts(finding: Finding) {
   const labels = new Set<string>();
   const chains = [];
   for (const lead of leadCitations(finding)) {
@@ -146,11 +146,13 @@ export function findingSummary(finding: Finding) {
       chains.push(`Linked CVEs  ${ids || "None"}\n${lead["chainDescription"]}`);
     }
   }
-  return labels.size
-    ? [
-        finding.summary,
-        "Lead alerts: " + [...labels].join(", "),
-        ...chains,
-      ].join("\n\n")
+  const summary = labels.size
+    ? finding.summary + "\n\nLead alerts: " + [...labels].join(", ")
     : finding.summary;
+  return { summary, chains };
+}
+
+export function findingSummary(finding: Finding) {
+  const { summary, chains } = findingSummaryParts(finding);
+  return [summary, ...chains].join("\n\n");
 }

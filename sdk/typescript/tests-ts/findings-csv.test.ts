@@ -130,6 +130,31 @@ test("AVIT preserves template columns, embedded newlines, code points and missin
   expect(empty.stderr).toBe("");
 });
 
+test("a long summary cannot hide a chain from the ServiceNow export", () => {
+  const f = finding();
+  f.summary = "x".repeat(1000);
+  const alert = { report: "alerts.sarif", run: 0, result: 0 };
+  f.provenance["lead"] = {
+    ...alert,
+    chain: [{ ...alert, result: 1 }],
+    cveIds: ["CVE-2099-1000", "CVE-2099-2000"],
+    chainDescription: "The leaked key signs the archive manifest.",
+  };
+  const { contents, stderr } = renderServiceNowAvit(
+    [f],
+    Buffer.from(example),
+    "template.csv",
+  );
+  const {
+    data: [row],
+  } = Papa.parse<Record<string, string>>(contents.toString(), { header: true });
+  expect(row?.["Technical details"]).toContain("CVE-2099-1000 → CVE-2099-2000");
+  expect(row?.["Technical details"]).toContain(
+    "The leaked key signs the archive manifest.",
+  );
+  expect(stderr).toContain("full scan report");
+});
+
 test("AVIT maps each finding independently while preserving the application row", () => {
   const columns =
     header.replace(

@@ -1,4 +1,8 @@
-import { groupedChains, leadCitations } from "./lead-citations";
+import {
+  findingSummaryParts,
+  groupedChains,
+  leadCitations,
+} from "./lead-citations";
 import type { Finding, ScanManifest } from "./models";
 import { asRecord, stringValues } from "./record";
 import {
@@ -40,6 +44,16 @@ export function* leadReviewRows(scan: ScanManifest["scan"]) {
     const detail = inconclusiveExample ? ` (${cell(inconclusiveExample)})` : "";
     yield `| Inconclusive version comparisons | ${inconclusive}${detail} |`;
   }
+}
+
+export function chainMarkdown(finding: Finding) {
+  // Preserve each plain-text paragraph's line breaks in Markdown.
+  const paragraph = (text: string) =>
+    text
+      .split("\n")
+      .map((line) => blockText(line))
+      .join("  \n");
+  return findingSummaryParts(finding).chains.map(paragraph).join("\n\n");
 }
 
 export function attackChains(findings: Finding[]) {
