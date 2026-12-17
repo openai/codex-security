@@ -1,8 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { hash } from "node:crypto";
 import { importTargetName } from "../contract-values";
-import { basename, join } from "node:path";
-import type { DatabaseSync } from "node:sqlite";
+import { basename } from "node:path";
 import { contractJson, parseContractJson } from "../contract-json";
 import type { ScanManifest } from "../models";
 import { asRecord, isRecord } from "../record";
@@ -30,74 +29,36 @@ export function matchesPendingDraft(
   scan: CompletionScan,
   bytes: Buffer | undefined | null,
 ) {
-  const dir = String(scan.scan_dir);
-  if (scan.seal_manifest_digest !== null) return;
+  if (scan.seal_manifest_digest !== null) return false;
   if (scan.finalized_review_json === null) return true;
-  // The checkpoint selection may have committed just before the seal write.
-  // Budget recovery can create the first manifest, so a missing draft
-  // digest must match an absent file. Both projected files are required.
+  // The selection may commit just before the seal write. For budget
+  // recovery the manifest need not exist yet, but both projections must.
   const review: unknown = JSON.parse(String(scan.finalized_review_json));
-  if (!isRecord(review) || !isRecord(review.pendingDraft)) return;
+  if (!isRecord(review) || !isRecord(review.pendingDraft)) return false;
   const pending = review.pendingDraft;
-  const external = typeof pending.coverage === "string";
-  const reviewFile = readCompletionFile(
-    dir,
-    external ? "coverage.json" : "checkpoint-head.json",
+  if (pending.manifest !== (bytes ? hash("sha256", bytes) : undefined))
+    return false;
+  function matches(name: string, digest: unknown) {
+    const file = readCompletionFile(String(scan.scan_dir), name);
+    return file !== null && hash("sha256", file) === digest;
+  }
+  return (
+    (typeof pending.coverage === "string"
+      ? matches("coverage.json", pending.coverage)
+      : matches("checkpoint-head.json", pending.head)) &&
+    matches("findings.json", pending.findings)
   );
-  const findings = readCompletionFile(dir, "findings.json");
-  if (
-    pending.manifest === (bytes ? hash("sha256", bytes) : undefined) &&
-    reviewFile &&
-    (external ? pending.coverage : pending.head) ===
-      hash("sha256", reviewFile) &&
-    findings &&
-    pending.findings === hash("sha256", findings)
-  )
-    return true;
 }
 
-// Older workbenches recorded the selected aggregate and its surface count,
-// but no digest for separate coverage. Snapshot it on the first verified
-// resume or on stop. Retention still verifies the whole seal, scope and count.
-export function legacyDeepReview(
-  db: DatabaseSync,
-  id: string,
-  dir: string,
-  verified?: { digest: string; surfaces: number },
+// Old preparations with separate coverage recorded only the surface count.
+// Check it before a resume or direct completion pins a manifest digest.
+export function verifyLegacySurfaceCount(
+  run: CompletionScan,
+  surfaces: number,
 ) {
-  const name = "scan-manifest.json";
-  const row = db
-    .prepare(
-      `SELECT r.terminal_reviewed_surface_count AS count
-       FROM deep_scan_runs r JOIN scans s ON r.scan_id=s.id
-       WHERE s.id=? AND s.finalized_review_json IS NULL AND r.status='succeeded'
-       AND r.manifest_path=? AND r.terminal_reviewed_surface_count IS NOT NULL`,
-    )
-    .get(id, join(dir, name));
-  if (!row) return;
-  const record = (manifestDigest: string) =>
-    JSON.stringify({ manifestDigest, legacySurfaceCount: row.count });
-  if (verified) {
-    if (row.count !== verified.surfaces)
-      throw new Error("Prepared Deep Scan surface count changed.");
-    return record(verified.digest);
-  }
-  try {
-    const bytes = readCompletionFile(dir, name);
-    const body = bytes && completionDocument(bytes)?.scan;
-    if (
-      !bytes ||
-      !isRecord(body) ||
-      body.status !== "completed" ||
-      body.coverageRef !== "coverage.json" ||
-      body.id !== id
-    )
-      return;
-    return record("sha256:" + hash("sha256", bytes));
-  } catch {
-    // An unreadable aggregate must not prevent cancellation.
-    return;
-  }
+  const count = run.terminal_reviewed_surface_count;
+  if (count !== null && Number(count) !== surfaces)
+    throw new Error("Prepared Deep Scan surface count changed.");
 }
 
 // Initial publication, replay and interrupted writes must derive identical
