@@ -680,7 +680,9 @@ export function closesCandidate(surface: Record<string, unknown>): boolean {
   );
 }
 
-function candidateDisposition(surface: JsonObject) {
+function candidateDisposition(
+  surface: JsonObject,
+): surface is JsonObject & { candidateId: string } {
   return closesCandidate(surface) && typeof surface.candidateId === "string";
 }
 
@@ -1209,7 +1211,8 @@ export async function recoverSavedDraft(
 }
 
 // A loose observation may contribute independent findings and revisions,
-// but cannot reverse the selected worker's candidate decisions.
+// but cannot reverse the selected worker's candidate decisions. A surface ID
+// can independently name a different candidate.
 function preserveWorkerDecisions(
   accepted: ScanDraftInput,
   saved: SavedScanDraft[],
@@ -1218,7 +1221,7 @@ function preserveWorkerDecisions(
   const rejected = new Set(
     accepted.reviewState.surfaces
       .filter(candidateDisposition)
-      .flatMap(coverageIds),
+      .map((surface) => surface.candidateId),
   );
   for (const { input } of saved) {
     if (input === accepted) continue;
@@ -1228,10 +1231,7 @@ function preserveWorkerDecisions(
         return !id || !rejected.has(id) || reported.has(id);
       });
     for (const surface of input.reviewState.surfaces)
-      if (
-        candidateDisposition(surface) &&
-        coverageIds(surface).some((id) => reported.has(id))
-      )
+      if (candidateDisposition(surface) && reported.has(surface.candidateId))
         surface.disposition = "needs_follow_up";
   }
 }
@@ -1795,7 +1795,7 @@ async function preserveScanDraft(
         const candidateRow = candidateRows.find(
           (item) =>
             !keepsGenericWork(item) &&
-            (item.candidateId === candidateId || item.id === candidateId),
+            (item.candidateId ?? item.id) === candidateId,
         );
         if (candidateRow) {
           for (const field of ["candidate", "finding"] as const) {
@@ -1823,10 +1823,7 @@ async function preserveScanDraft(
       const disposition =
         candidateId === undefined
           ? undefined
-          : dispositions.find(
-              (item) =>
-                item.candidateId === candidateId || item.id === candidateId,
-            );
+          : dispositions.find((item) => item.candidateId === candidateId);
       if (disposition) {
         disposition.finding ??= structuredClone(finding);
         continue;
