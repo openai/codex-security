@@ -20,7 +20,7 @@ import { localToolEnvironment } from "../codex-sdk-environment.js";
 import { safeRelativePath } from "../contract-values.js";
 import { CodexSecurityError } from "../errors.js";
 import { executablePathForSpawn } from "../executable-path.js";
-import { nullIfMissingFile } from "../targets.js";
+import { nullIfMissingFile } from "./host.js";
 
 // The worker ships beside this module in source, the SDK and the bundled plugin.
 const snapshotPath = join(
@@ -51,7 +51,11 @@ export class CandidateExportError extends CodexSecurityError {}
 const execFile = promisify(execFileCallback);
 
 // Keep the caller's index, hooks, filters and Git configuration out of role checkouts.
-function localGit(source: WorkspaceSource, cwd: string, metadata?: string) {
+export function localGit(
+  source: Pick<WorkspaceSource, "git" | "environment" | "signal">,
+  cwd: string,
+  metadata?: string,
+) {
   const env = localToolEnvironment(source.environment);
   for (const name of Object.keys(env))
     if (name.toUpperCase().startsWith("GIT_")) delete env[name];

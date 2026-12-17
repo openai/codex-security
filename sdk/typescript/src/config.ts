@@ -72,7 +72,7 @@ export const MODEL_FILE_SETTINGS = [
   "experimental_compact_prompt_file",
 ] as const;
 
-export const PREFERRED_PATCH_MODEL = "gpt-6.2-astra";
+export { PREFERRED_PATCH_MODEL } from "./cli-daybreak.js";
 
 export const DEFAULT_CODEX_CONFIG: Readonly<JsonObject> = Object.freeze({
   approval_policy: "on-request",
