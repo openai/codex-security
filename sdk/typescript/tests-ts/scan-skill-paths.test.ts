@@ -144,19 +144,39 @@ test("leaves malformed user rules available for native validation", async () => 
   }
 });
 
+test("replaces only plain cached path rules when a selected profile is applied again", async () => {
+  const { home, plugin, blocked } = await fixture();
+  const { path } = blocked[0]!;
+  const retained: JsonObject[] = [
+    { path: { toString: 1 }, enabled: true },
+    { path: [path], enabled: false },
+    { path, enabled: "invalid" },
+    { path },
+    { path, name: "ambiguous", enabled: true },
+    { path, enabled: true, extra: 1 },
+  ];
+  const skills = {
+    config: [{ path, enabled: true }, ...retained, { path, enabled: false }],
+  };
+  const config = {
+    skills: { config: [{ name: "overridden", enabled: true }] },
+    profile: "active",
+    profiles: { active: { skills } },
+  };
+  const first = await scanSkillConfig(config, plugin, home);
+  expectRules(first, retained, blocked);
+  expect(await scanSkillConfig(first, plugin, home)).toEqual(first);
+});
+
 test.each([null, { config: null }])(
-  "inherits malformed rules and aliases when profile skills are %j",
+  "inherits root rules and aliases when profile skills are %j",
   async (skills) => {
     const { home, plugin, blocked } = await fixture();
     const path = blocked[0]!.path;
     const retained: JsonObject[] = [
       { name: "user-skill", enabled: false },
       { path: `${dirname(path)}/./SKILL.md`, enabled: true },
-      { path: [path], enabled: false },
       { path, enabled: "invalid" },
-      { path },
-      { path, name: "ambiguous", enabled: true },
-      { path, enabled: true, extra: 1 },
     ];
     const actual = await scanSkillConfig(
       {
