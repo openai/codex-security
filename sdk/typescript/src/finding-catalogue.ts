@@ -1,3 +1,5 @@
+import { asRecord, isRecord } from "./record.js";
+
 export type ComparisonFinding = { occurrenceId: string } & Record<
   string,
   unknown
@@ -70,16 +72,13 @@ export function catalogueCard(occurrences: readonly ComparisonFinding[]) {
 
 export function compactFinding(finding: ComparisonFinding): ComparisonFinding {
   const rootCause = finding["rootCause"] ?? finding["root_cause"];
-  const attackPath = record(finding["attackPath"]);
+  const attackPath = asRecord(finding["attackPath"]);
   const dataFlow =
     attackPath?.["dataFlow"] ??
     attackPath?.["data_flow"] ??
     attackPath?.["dataflow"];
   const locations = Array.isArray(finding["locations"])
-    ? finding["locations"].flatMap((value) => {
-        const location = record(value);
-        return location === undefined ? [] : [location];
-      })
+    ? finding["locations"].flatMap((item) => (isRecord(item) ? [item] : []))
     : [];
   let controls = locations.filter(
     (location) => location["role"] === "root_control",
@@ -104,7 +103,7 @@ export function compactFinding(finding: ComparisonFinding): ComparisonFinding {
       rootCause:
         (typeof rootCause === "string"
           ? rootCause
-          : record(rootCause)?.["summary"]) ?? finding["summary"],
+          : asRecord(rootCause)?.["summary"]) ?? finding["summary"],
       remediation: finding["remediation"],
       locations: controls.map((location) =>
         pick(location, ["path", "startLine", "endLine", "role"]),
@@ -122,31 +121,23 @@ export function compactFinding(finding: ComparisonFinding): ComparisonFinding {
   };
 }
 
-function record(value: unknown): Record<string, unknown> | undefined {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
-}
-
-function pick(value: unknown, fields: readonly string[]): unknown {
+function pick(value: unknown, fields: readonly string[]) {
   if (typeof value === "string") return value;
-  const object = record(value);
-  return object === undefined
-    ? undefined
-    : present(
-        Object.fromEntries(fields.map((field) => [field, object[field]])),
-      );
+  if (isRecord(value)) return present(value, fields);
 }
 
-function present(value: Record<string, unknown>): Record<string, unknown> {
+function present(value: Record<string, unknown>, fields?: readonly string[]) {
+  const entries = fields
+    ? fields.map((key): [string, unknown] => [key, value[key]])
+    : Object.entries(value);
   return Object.fromEntries(
-    Object.entries(value).filter(
+    entries.filter(
       ([, item]) =>
         item !== undefined &&
         item !== null &&
         item !== "" &&
         (!Array.isArray(item) || item.length > 0) &&
-        (record(item) === undefined || Object.keys(item as object).length > 0),
+        (!isRecord(item) || Object.keys(item).length > 0),
     ),
   );
 }
@@ -156,17 +147,16 @@ export function findingGroupRoots(
   groups: Iterable<readonly string[]>,
 ): ReadonlyMap<string, string> {
   const parents = new Map<string, string>();
-  const root = (identity: string): string => {
-    if (!parents.has(identity)) parents.set(identity, identity);
-    const path: string[] = [];
-    let current = identity;
-    while (parents.get(current) !== current) {
-      path.push(current);
-      current = parents.get(current)!;
+  const path: string[] = [];
+  function root(id: string): string {
+    if (!parents.has(id)) parents.set(id, id);
+    for (let next = parents.get(id)!; next !== id; next = parents.get(id)!) {
+      path.push(id);
+      id = next;
     }
-    for (const item of path) parents.set(item, current);
-    return current;
-  };
+    while (path.length) parents.set(path.pop()!, id);
+    return id;
+  }
   for (const group of groups) {
     if (!group.length) continue;
     const first = root(group[0]!);
