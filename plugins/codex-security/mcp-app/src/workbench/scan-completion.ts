@@ -7,6 +7,7 @@ import { canonicalManifestBytes } from "../contract-json";
 import { SealedContractError } from "../contract-values";
 import { isRecord } from "../record";
 import {
+  bindFinalizationInputs,
   prepareScanFinalization,
   RecoverableContractError,
   writePreparedScanFinalization,
@@ -356,10 +357,19 @@ export async function completeLocked(
     prepared.wasSealed &&
     scan.seal_manifest_digest == null &&
     !bytes?.equals(canonicalManifestBytes(prepared.manifest))
-  )
-    throw new RecoverableContractError(
+  ) {
+    const error = new RecoverableContractError(
       "Sealed scan-manifest.json does not match the canonical manifest. Restore the original sealed file or save a new scan draft before retrying.",
     );
+    if (prepare && !completed && scan.mode === "standard") {
+      // Signal a retry only if the rejected seal and its inputs still match
+      // the files that passed validation.
+      await bindFinalizationInputs(prepared, versions);
+      draft.verify();
+      throw Object.assign(error, { exitCode: 75 });
+    }
+    throw error;
+  }
   for (const message of prepared.warnings) warn(message);
   if (!completed) warn(await targetWarning(db, scan));
   if (

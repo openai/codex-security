@@ -90,6 +90,47 @@ for (const [replacement, name] of [
   });
 }
 
+test(
+  "a manifest replaced after validation is not a formatting retry",
+  linux,
+  async (t) => {
+    const { registerDraft, openDatabase, state } =
+      await createWorkbenchFixture(t);
+    const { scanId, scanDir, manifest } = await registerDraft("replacement");
+    const db = openDatabase();
+    const prepare = () =>
+      completionCommand(db, state, "prepare-scan-completion", { scanId });
+    await prepare();
+    const sealed = await readFile(manifest);
+    const draft = sealed.subarray(0, -1);
+    await writeFile(manifest, draft);
+    await writeFile(manifest + ".next", "{}");
+    const report = join(scanDir, "report.md");
+    await unlink(report);
+    // Swap the file as the validated bytes are compared to the canonical form.
+    const equals = Buffer.prototype.equals;
+    let replaced = false;
+    t.mock.method(
+      Buffer.prototype,
+      "equals",
+      function (this: Buffer, other: Uint8Array) {
+        if (
+          !replaced &&
+          equals.call(this, draft) &&
+          equals.call(sealed, other)
+        ) {
+          renameSync(manifest + ".next", manifest);
+          replaced = true;
+        }
+        return equals.call(this, other);
+      },
+    );
+    await assert.rejects(prepare(), /changed/i);
+    assert.equal(replaced, true);
+    await assert.rejects(stat(report), { code: "ENOENT" });
+  },
+);
+
 for (const reportable of [0, 1]) {
   const name = `scoped completion indexes all findings once and reports ${reportable}`;
   test(name, linux, async (t) => {
