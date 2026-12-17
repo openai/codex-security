@@ -6,11 +6,10 @@ import { DeduplicationReviewError } from "../src/errors.js";
 import { readdir } from "node:fs/promises";
 import { runHostCli } from "./support/host-cli.mjs";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
-import { readJson } from "./support/json.js";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
-import type { Finding, FindingsDocument } from "../src/models.js";
+import type { Finding } from "../src/models.js";
 import {
   deduplicateRecords,
   recordsReviewAttribution,
@@ -21,7 +20,7 @@ import type { DeduplicationReviewRequest } from "../src/deduplication/review.js"
 import { runHostRecordsProtocol } from "../src/host-records-protocol.js";
 import { main } from "../src/cli.js";
 import { capture, dependencies, FakeSignals } from "./cli-fixtures.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
+import { legacyFindings } from "./plugin-root.js";
 
 import { rejecting } from "./support/errors.js";
 
@@ -52,9 +51,7 @@ test("attribution reports sorted unique observation IDs only for the assigned pa
   expect(() => attribute(["id-3"])).toThrow("no incoming observation");
 });
 
-const document = await readJson<FindingsDocument>(
-  join(PLUGIN_ROOT, "examples/legacy-completed-scan/findings.json"),
-);
+const document = await legacyFindings();
 function record(id: string, title = id) {
   const finding = structuredClone(document.findings[0]!);
   finding.title = title;

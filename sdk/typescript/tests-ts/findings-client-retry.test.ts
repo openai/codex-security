@@ -1,7 +1,4 @@
-import { join } from "node:path";
-import { readJson } from "./support/json.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
-import type { FindingsDocument } from "../src/models.js";
+import { legacyFindings } from "./plugin-root.js";
 import { expect, mock, test } from "bun:test";
 import { workflowDestination } from "../src/finding-workflow.js";
 import {
@@ -9,11 +6,7 @@ import {
   type FindingsRequest,
 } from "../src/findings-client.js";
 
-const example = (
-  await readJson<FindingsDocument>(
-    join(PLUGIN_ROOT, "examples/legacy-completed-scan/findings.json"),
-  )
-).findings[0]!;
+const example = (await legacyFindings()).findings[0]!;
 const findings = ["a", "b"].map((findingId) => ({ ...example, findingId }));
 const repositoryId = "repo+1";
 const groups = [["a", "b"]];
