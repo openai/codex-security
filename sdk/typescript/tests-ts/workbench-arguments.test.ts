@@ -1,22 +1,18 @@
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
-import { resolvePluginPython } from "../src/runtime.js";
 import {
   measuredScanCost,
   measurementFromUsage,
 } from "../src/scan-measurement.js";
 import { workbenchArgs } from "../src/workbench-arguments.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import {
   scanRegistrationArguments,
   workbenchCommand,
 } from "./support/workbench-command.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
-  "workbench-arguments-",
-);
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "workbench-arguments-");
 
 test("workbench arguments preserve field order, values, and repeated flags", () => {
   expect(
@@ -60,13 +56,13 @@ test.each(["fail-scan", "cancel-scan"])(
     const scanDirectory = join(root, "scan");
     await mkdir(repository);
     await mkdir(scanDirectory, { mode: 0o700 });
-    const workbench = workbenchCommand(await resolvePluginPython(), () => ({
+    const workbench = workbenchCommand({
       PATH: process.env["PATH"],
       CODEX_SECURITY_STATE_DIR: join(root, "state"),
       CODEX_HOME: join(root, "codex-home"),
       CODEX_SQLITE_HOME: join(root, "codex-sqlite"),
       CODEX_STATE_DB: "",
-    }));
+    });
     const registration = await workbench(
       scanRegistrationArguments(repository, scanDirectory),
     );

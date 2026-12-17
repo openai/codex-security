@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { expect, test } from "bun:test";
 import {
+  listLocalExternalFindings,
   listLocalExternalImports,
   prepareNormalizedLocalImport,
   selectLocalExternalFindings,
@@ -64,7 +65,8 @@ test("a parser-defined provider stores its reviewed selection and can retrieve i
       { repository, importId: repeat.importId! },
       { environment },
     );
-  expect(await select()).toMatchObject({
+  const saved = await select();
+  expect(saved).toMatchObject({
     read: input.read,
     report: input.report,
     excluded: input.excluded,
@@ -79,6 +81,19 @@ test("a parser-defined provider stores its reviewed selection and can retrieve i
       },
     ],
   });
+  const { id, version } = first.findings[0]!;
+  const listed = await listLocalExternalFindings(
+    { repository, id },
+    { environment },
+  );
+  expect(listed).toEqual(first.findings);
+  expect(listed[0]).not.toHaveProperty("provenance");
+  const pinned = await selectLocalExternalFindings(
+    { repository, findings: [{ id, version }] },
+    { environment },
+  );
+  expect(pinned).toEqual({ read: 1, excluded: [], findings: saved.findings });
+
   input.findings[0]!.evidence.title = "New evidence";
   await (await prepare()).import();
   await expect(select()).rejects.toThrow(/changed/);
@@ -161,7 +176,9 @@ test("a custom parser binds all declared sources to one repository", async () =>
   expect((await prepare()).matchesRepositoryRemote).toBe(false);
   const other = "https://github.com/example/other";
   await expect(prepare(other)).rejects.toThrow(/does not match/u);
-  for (const provider of ["wiz", "snyk"])
+  const legacy = await prepare(source.sourceRepositoryUrl, "modelscan");
+  expect(legacy.preview.findings).toMatchObject(input.findings);
+  for (const provider of ["wiz", "snyk", "modelscan"])
     await expect(prepare(other, provider)).rejects.toThrow(/does not match/u);
   fixture.git("remote", "add", "upstream", other);
   const details = {

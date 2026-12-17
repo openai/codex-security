@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { ScanExecutionEventSchema } from "../src/scan-executor.js";
 import {
   formatScanProgressCount,
   scanPhaseLabel,
@@ -95,6 +96,31 @@ test("ignores incomplete and unrelated events", () => {
   }
 });
 
+test.each([
+  [0, 0, true],
+  [2, 2, true],
+  [-1, 2, false],
+  [3, 2, false],
+] as const)(
+  "checks %i of %i files in local and hosted progress",
+  (filesCompleted, filesTotal, valid) => {
+    const files: ScanProgress = {
+      phase: "discovery",
+      filesCompleted,
+      filesTotal,
+    };
+    const progress = { ...files, reviewItems: { completed: 1, total: 2 } };
+    const marker = message(
+      `CODEX_SECURITY_SCAN_PROGRESS ${JSON.stringify(progress)}`,
+    );
+    expect(scanProgressUpdatesFromEvent(marker)).toEqual(valid ? [files] : []);
+    expect(
+      ScanExecutionEventSchema.safeParse({ type: "progress", progress })
+        .success,
+    ).toBe(valid);
+  },
+);
+
 test("reports valid progress in order through mixed command output, ignoring dispatch markers", () => {
   const event = command(
     [
@@ -102,8 +128,8 @@ test("reports valid progress in order through mixed command output, ignoring dis
       "--- server.py ---",
       progress(3),
       dispatch(1),
-      progress(2),
-    ].join("\n"),
+      `50%\r   \r${progress(2)}`,
+    ].join("\r\n"),
   );
   expect(scanProgressUpdatesFromEvent(event)).toEqual([
     { phase: "discovery", filesCompleted: 0, filesTotal: 2 },
@@ -151,7 +177,7 @@ test("ignores command output inside indented and nested Markdown fences", () => 
   ]);
 });
 
-test("reports only the live progress and dispatch after a tilde-fenced example", () => {
+test("reports only the live progress and dispatch after fenced and inline examples", () => {
   const event = message(
     [
       "~~~text",
@@ -159,6 +185,7 @@ test("reports only the live progress and dispatch after a tilde-fenced example",
       progress(1),
       dispatch(1),
       "~~~",
+      "```example with `ticks```",
       progress(2),
       dispatch(2),
     ].join("\n"),

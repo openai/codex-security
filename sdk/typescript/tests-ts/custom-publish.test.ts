@@ -5,15 +5,15 @@ import { afterEach, expect, test, mock } from "bun:test";
 import { publishScanToCustomInternal as publishScanToCustom } from "../src/custom-publish.js";
 import type { FindingsDocument } from "../src/models.js";
 import { copyCompletedScanFixture } from "./plugin-root.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { rejecting } from "./support/errors.js";
 import type { PublicationTelemetry } from "../src/publication-telemetry.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "custom-publish-",
   false,
 );
-afterEach(cleanup);
 
 async function fixture() {
   const scan = await temporaryDirectory();
@@ -172,35 +172,41 @@ test("does not retry failed uploads or report incomplete receipts as successful"
   }
 });
 
-test("preserves an aborted upload's error and indeterminate status after the caller disposes its options", async () => {
+test.each([true, false])("abort upload (attempted %s)", async (attempted) => {
   const { scan } = await fixture();
   const controller = new AbortController();
   const reason = new Error("Synthetic upload cancellation");
-  const observed: PublicationTelemetry[] = [];
+  const onTelemetry = mock();
   const { proxy, revoke } = Proxy.revocable(
     {
       findingsUrl: "http://synthetic.test",
       signal: controller.signal,
-      onTelemetry: (event: PublicationTelemetry) => observed.push(event),
+      onTelemetry,
     },
     {},
   );
-  const fetchMock = mock(async () => {
+  const fetch = mock(async () => {
     controller.abort(reason);
-    revoke();
+    revoke(); // A caller can dispose its options while the upload is in flight.
     throw reason;
   });
   await expect(
-    publishScanToCustom(scan, proxy, { fetch: fetchMock }),
-  ).rejects.toBe(reason);
-  expect(fetchMock).toHaveBeenCalledTimes(1);
-  expect(observed).toEqual([
-    expect.objectContaining({
-      outcome: "indeterminate",
-      attempted: true,
-      counts: expect.objectContaining({ acknowledged: null, failed: null }),
+    publishScanToCustom(scan, proxy, {
+      get fetch() {
+        if (!attempted) controller.abort(reason);
+        return fetch;
+      },
     }),
-  ]);
+  ).rejects.toBe(reason);
+  expect(fetch).toHaveBeenCalledTimes(attempted ? 1 : 0);
+  expect(onTelemetry).toHaveBeenCalledTimes(1);
+  expect(onTelemetry.mock.calls[0]?.[0]).toMatchObject({
+    outcome: attempted ? "indeterminate" : "canceled",
+    attempted,
+    counts: attempted
+      ? { acknowledged: null, failed: null }
+      : { selected: 1, submitted: 0 },
+  });
 });
 
 test.each(["failed", "canceled"] as const)(

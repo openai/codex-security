@@ -12,11 +12,10 @@ import type {
   SecurityPolicyStage,
   SecurityPolicyOptions,
 } from "../../src/index.js";
-import type { PluginPythonOptions } from "../../src/runtime.js";
 import { completedTurn, preparedRuntime } from "./api-events.js";
 import { rejecting } from "./errors.js";
 import { InternalSecurity } from "./internal-security.js";
-import { PYTHON, stageResult } from "./security-policy.js";
+import { stageResult } from "./security-policy.js";
 import { completedMessage } from "./usage-rollout.js";
 
 export function createPolicyClient(
@@ -60,7 +59,6 @@ export function createPolicyClient(
   const threads: ThreadOptions[] = [];
   const prompts: string[] = [];
   const turns: TurnOptions[] = [];
-  const pythonSelections: PluginPythonOptions[] = [];
   const stages: SecurityPolicyStage[] = [
     "architecture",
     "threat_model",
@@ -76,10 +74,6 @@ export function createPolicyClient(
         ...options.environment,
       },
       prepareRuntime: prepare,
-      resolvePluginPython: async (selection: PluginPythonOptions) => {
-        pythonSelections.push(selection);
-        return PYTHON;
-      },
       preparePolicyOutputDirectory: async (path: string) => {
         await options.secureOutput?.(path);
       },
@@ -105,7 +99,6 @@ export function createPolicyClient(
     threads,
     prompts,
     turns,
-    pythonSelections,
     prepare,
     configuration: () => createCodex.mock.lastCall![0],
     generate: (options: SecurityPolicyOptions = {}) =>

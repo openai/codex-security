@@ -27,13 +27,12 @@ import {
   runEvents,
   type ScanObserverName,
 } from "./support/api-events.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
+import { writePublicationFindings } from "./support/sealed-scan.js";
 import { throwing } from "./support/errors.js";
 import { runScanEvents } from "../src/api.js";
 
-const { cleanup, temporaryDirectory } = createApiTestFixtures();
-
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
 async function completedScan() {
   return await copyCompletedScan(await temporaryDirectory());
@@ -117,6 +116,17 @@ describe("one-shot scan events", () => {
       outputTokens: 3,
       estimatedUsd: 0.000131,
     });
+  });
+
+  test("rejects another sealed scan installed during finalization", async () => {
+    const scanDir = await completedScan();
+    await expect(
+      runEvents(scanDir, completedEvents(), {
+        async onFinalize() {
+          await writePublicationFindings(scanDir, "scan_example_002", 1);
+        },
+      }),
+    ).rejects.toThrow("do not match selected scan scan_example_001");
   });
 
   test.each([null, undefined])(
@@ -315,6 +325,7 @@ describe("one-shot scan events", () => {
       ),
       signal: new AbortController().signal,
       scanDir,
+      scanId: "scan_example_001",
       pluginRoot: PLUGIN_ROOT,
       expectation: {
         repository: "/repository",
