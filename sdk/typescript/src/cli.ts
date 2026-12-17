@@ -237,6 +237,7 @@ import {
 import { runHostRecordsProtocol } from "./host-records-protocol.js";
 import { runHostedScanProtocol } from "./hosted-scan-protocol.js";
 import { runHostedRemediationProtocol } from "./hosted-remediation-protocol.js";
+import { patchRunCommands } from "./multi-pass/steps-cli.js";
 import {
   hasValidationAssessment,
   parseFindingVerifications,
@@ -3190,6 +3191,14 @@ export async function main(
     exitCode = status;
     writeCommandError(error, hint);
     throw error;
+  }
+  async function withSignal<T>(run: (signal: AbortSignal) => Promise<T>) {
+    const { signal, removeSignals } = commandSignal(dependencies);
+    try {
+      return await run(signal);
+    } finally {
+      removeSignals();
+    }
   }
   async function runFindingCommand<T>(
     canceled: string,
@@ -8116,13 +8125,17 @@ export async function main(
         }
       },
     })
-    .command("patch", {
+    .command(createPatchCommands());
+
+  function createPatchCommands() {
+    return Cli.create("patch", {
       usage: [
         { suffix: "ISSUE... [options]" },
         { suffix: "--scan ID [--severity LEVEL] [options]" },
         { suffix: "(--linear-issue ID | --linear-project PROJECT) [options]" },
         { suffix: "--resume-pr BRANCH" },
         { suffix: "--host" },
+        { suffix: "run <command>" },
       ],
       description: "Patch one or more security issues.",
       destructive: true,
@@ -8133,7 +8146,7 @@ export async function main(
           .array()
           .optional()
           .describe(
-            "Issue text, a local file path or URL, or a saved finding identifier. Use text:VALUE to pass path-shaped prose.",
+            "Issue text, a local file path or URL, or a saved finding identifier. Use text:VALUE to pass path-shaped prose. Use patch -- run for the literal issue run.",
           ),
       }),
       options: commandOptions({
@@ -8150,7 +8163,7 @@ export async function main(
         candidates: positiveInteger
           .optional()
           .describe(
-            "Parallel first-round solvers in multi-pass mode, including 1. Omit for serial repair.",
+            "Parallel first-round solvers in multi-pass mode, including 1. Omit for serial patching.",
           ),
         allowNoPatch: optInFlag(
           "Allow the judge to confirm an existing fix in the first round (requires --candidates, default: false).",
@@ -8503,7 +8516,15 @@ export async function main(
           await snapshots.close();
         }
       },
-    })
+    }).command(
+      patchRunCommands(
+        dependencies.currentDirectory,
+        dependencies.environment,
+        withSignal,
+      ),
+    );
+  }
+  cli
     .command(
       Cli.create("login", {
         description:
@@ -8876,14 +8897,7 @@ export async function main(
         recordValidationFailure(format);
       },
       recordsInput: dependencies.recordsInput ?? process.stdin,
-      async withSignal(run) {
-        const { signal, removeSignals } = commandSignal(dependencies);
-        try {
-          return await run(signal);
-        } finally {
-          removeSignals();
-        }
-      },
+      withSignal,
       async createAgent(project, checkoutOwned) {
         if (project?.input.exploitability !== undefined)
           writeOptionalDiagnostic(
@@ -9000,6 +9014,7 @@ export async function main(
   argv = importArgs.args;
   if (
     ((command === "scan" && !scanImport) ||
+      (command === "patch" && following !== "run") ||
       (command === "validate" && following !== "session")) &&
     (literalArgs.length ||
       argv.some(
@@ -9206,7 +9221,7 @@ export async function main(
     const variadic =
       commandPath === "validate" ||
       command === "verify-fix" ||
-      command === "patch";
+      commandPath === "patch";
     const beforeDelimiter = positionals.length;
     positionals.push(...literalArgs);
     if (command === "login" && !subcommand && positionals.length)
@@ -12088,7 +12103,7 @@ async function prepareMultiPassRuntime(
     if (status !== 0)
       throw new CodexSecurityError(
         diagnostic.text().trimEnd() ||
-          "Codex repair turn exited with code " + status,
+          "Codex patch turn exited with code " + status,
       );
     return response.text();
   };
