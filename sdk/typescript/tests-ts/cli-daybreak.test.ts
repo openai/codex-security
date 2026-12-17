@@ -1,26 +1,11 @@
 import { expect, test } from "bun:test";
 import {
   appServerCyberAccessProgram,
-  daybreakFeatures,
   preferredPatchModel,
 } from "../src/cli-daybreak.js";
 import type { JsonObject } from "../src/config.js";
 
 type Request = Parameters<typeof appServerCyberAccessProgram>[4];
-
-test.each([{ cursors: ["a", "b", "a"] }, { cursors: [""] }])(
-  "stops invalid feature pagination %j",
-  async ({ cursors }) => {
-    let calls = 0;
-    await expect(
-      daybreakFeatures(async () => {
-        if (calls === cursors.length) throw new Error("unexpected request");
-        return { data: [], nextCursor: cursors[calls++]! };
-      }),
-    ).rejects.toThrow("pagination");
-    expect(calls).toBe(cursors.length);
-  },
-);
 
 function select(
   request: Request,
@@ -61,6 +46,13 @@ function catalog(
     ],
   };
 }
+
+test("rejects empty and cyclic feature cursors", async () => {
+  for (const pages of [[""], ["a", "b", "a"]]) {
+    const list = async () => ({ data: [], nextCursor: pages.shift() ?? null });
+    await expect(select(list)).rejects.toThrow("Invalid pagination");
+  }
+});
 
 test("prefers Blue for the selected hidden model on a later catalog page", async () => {
   const program = await select(

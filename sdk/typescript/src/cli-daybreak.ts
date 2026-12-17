@@ -14,22 +14,17 @@ async function* listEntries(
   params: JsonObject,
 ) {
   const cursors = new Set<string>();
-  let cursor: string | undefined;
-  do {
-    const { data, nextCursor } = await request(
-      method,
-      cursor === undefined ? params : { ...params, cursor },
-    );
+  while (true) {
+    const { data, nextCursor } = await request(method, params);
     if (Array.isArray(data)) {
       for (const row of data) if (isRecord(row)) yield row;
     }
-    cursor = typeof nextCursor === "string" ? nextCursor : undefined;
-    if (cursor !== undefined) {
-      if (!cursor || cursors.has(cursor))
-        throw new Error(`Invalid pagination from ${method}.`);
-      cursors.add(cursor);
-    }
-  } while (cursor !== undefined);
+    if (typeof nextCursor !== "string") return;
+    if (!nextCursor || cursors.has(nextCursor))
+      throw new Error(`Invalid pagination from ${method}.`);
+    cursors.add(nextCursor);
+    params = { ...params, cursor: nextCursor };
+  }
 }
 
 export async function daybreakFeatures(
