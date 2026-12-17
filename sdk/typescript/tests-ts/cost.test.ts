@@ -16,7 +16,7 @@ import {
   type ScanUsageMeasurement,
 } from "../src/cost.js";
 import type { ScanActivity } from "../src/scan-activity.js";
-import { formatTokenUsage } from "../src/cost-model.js";
+import { formatTokenUsage, tokenUsage } from "../src/cost-model.js";
 import { measuredScanCost } from "../src/scan-measurement.js";
 import { readScanLogs } from "../src/scan-logs.js";
 import { sessionParentThreadId } from "../src/scan-sessions.js";
@@ -88,6 +88,34 @@ test("warning-only budget measurements keep the reason for partial coverage in t
     totalTokens: ownedPluginUsage.totalTokens,
   });
 });
+
+test.each(["index", "receipt"])(
+  "uses the higher priced %s subtotal for the cap even with fewer tokens",
+  async (higher) => {
+    const inputOnly = basicUsage(8_000, 0);
+    const mixed = basicUsage(1_000, 2_000);
+    const observed: Array<[number, boolean]> = [];
+    const tracker = costTracker(await codexHome(), {
+      maxCostUsd: 0.05,
+      readBudgetUsage: async () => ({
+        usage: tokenUsage(higher === "index" ? mixed : inputOnly),
+        complete: true,
+        coverageScope: ["thread:standard"],
+      }),
+      onCost: (cost, complete) => observed.push([cost.estimatedUsd, complete]),
+    });
+    tracker.start("standard");
+    tracker.recordUsage(higher === "receipt" ? mixed : inputOnly, "leads");
+    const { measurement } = await tracker.stop();
+    expect(observed.at(-1)).toEqual([0.065, false]);
+    expect(measurement).toMatchObject({
+      usage: mixed,
+      coverage: "partial",
+      coverageScope: ["thread:leads", "thread:standard"],
+      warnings: ["usage_scope_incomplete"],
+    });
+  },
+);
 
 test("a partial owned subtotal includes spending absent from local session logs", async () => {
   const home = await codexHome();
@@ -3741,6 +3769,25 @@ describe("live scan cost tracking", () => {
       output_tokens: 15,
       total_tokens: 165,
     });
+  });
+
+  test("restores independent sessions once across repeated completions and resume", async () => {
+    const home = await codexHome();
+    const { workerReceipts } = await receiptStore(home);
+    const first = costTracker(home, { workerReceipts });
+    first.start(scanThreadId);
+    first.recordUsage(basicUsage(100, 0));
+    first.recordUsage(basicUsage(50, 0), "validation", "validation");
+    first.recordUsage(null, "validation", "validation");
+    first.recordUsage(basicUsage(25, 0), "validation", "validation");
+    expect((await first.stop()).cost?.inputTokens).toBe(150);
+
+    const resumed = costTracker(home, { workerReceipts });
+    resumed.start(scanThreadId);
+    expect((await resumed.refresh()).cost?.inputTokens).toBe(150);
+    expect((await resumed.stop(basicUsage(130, 0))).cost?.inputTokens).toBe(
+      180,
+    );
   });
 
   test("tracks validation usage through a receipt, matching log and unmeasured child", async () => {
