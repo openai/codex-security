@@ -44,11 +44,15 @@ export function parseJudgment(message: string, hasReports = false) {
 }
 
 // Keep complete prior rounds, including diffs, outside the prompt.
-async function writeHistory(directory: string, history: RoundRecord[]) {
+async function writeHistory(
+  directory: string,
+  history: RoundRecord[],
+  resume = false,
+) {
   const paths: string[] = [];
   for (const record of history) {
     const path = join(directory, `round_${record.round}.json`);
-    await writeFile(path, JSON.stringify(record));
+    if (!resume) await writeFile(path, JSON.stringify(record));
     paths.push(path);
   }
   return paths;
@@ -61,6 +65,7 @@ export function createBackend(
 ): Backend {
   // This cache lives for one finding, including refinements.
   const workspace = { ...source, cache: {} };
+  const { dispatch } = source;
   const input = { finding, base_commit: source.commit };
   function turn(
     signal: AbortSignal,
@@ -77,6 +82,7 @@ export function createBackend(
       role,
       directory,
       context: { ...input, ...context },
+      inline: !!dispatch,
       outputSchema,
       instructions,
       onCommandOutput,
@@ -92,10 +98,14 @@ export function createBackend(
         previous?.output.patch,
         async (repo, capturePatch) => {
           const context = {
-            shared_history: await writeHistory(dirname(repo), history),
+            shared_history: await writeHistory(
+              dirname(repo),
+              history,
+              dispatch?.resume,
+            ),
             previous_candidate_id: previous?.candidate_id ?? null,
           };
-          let correction: object | undefined;
+          let correction = dispatch?.correction;
           for (;;) {
             const { message, verifiedCalls } = await turn(
               signal,
@@ -163,6 +173,7 @@ export function createBackend(
               previous_solver_report: { outcome, ...report },
               deliverable_correction: problem,
             };
+            if (dispatch) dispatch.correction = correction;
           }
         },
         "solver",
@@ -220,7 +231,11 @@ export function createBackend(
                   "The root is a candidate checkout. Inspect the common base with git show HEAD:<path> or compare a candidate to HEAD.",
               }),
             already_fixed_reports: alreadyFixed,
-            shared_history: await writeHistory(directory, history),
+            shared_history: await writeHistory(
+              directory,
+              history,
+              dispatch?.resume,
+            ),
             candidates: Object.fromEntries(
               attempts.map(({ candidate, reviews }) => {
                 const { patch_id, report, output } = candidate;
@@ -276,6 +291,13 @@ export function createBackend(
                 for (const line of output.split(/\r?\n/u)) missing.delete(line);
             },
           );
+          // A file submission carries no authenticated command events. The
+          // checkout verifies each tree before the controller sees the result.
+          if (dispatch)
+            return {
+              ...parseJudgment(message),
+              verifiedCalls: inspections.size,
+            };
           if (missing.size)
             throw new CodexSecurityError(
               "Judge did not verify the applied trees for " +

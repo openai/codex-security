@@ -10,10 +10,18 @@ export { nullIfMissingFile } from "../targets.js";
 /** @internal */
 export { notify } from "../value.js";
 
-export type Checkpoint = string;
+// A short-lived coordinator persists its pending request and controller together.
+export type Checkpoint = string | { controller?: RunState };
 
 /** @internal */
 export async function openCheckpoint(directory: Checkpoint) {
+  if (typeof directory !== "string")
+    return {
+      saved: directory.controller,
+      persist(state: RunState) {
+        directory.controller = state;
+      },
+    };
   const path = join(directory, "state.json");
   return {
     saved: await readRegularInputFile(path, null).catch(nullIfMissingFile),

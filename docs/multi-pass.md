@@ -63,5 +63,9 @@ an earlier fix, the CLI rechecks
 it on the final tree with `verify-fix`. An inconclusive or failed check
 leaves the edits for review and stops publication.
 
+If your own agents will perform the turns, run `cs patch run skill` for the
+[resumable workflow](../sdk/typescript/docs/hosted-remediation.md#resumable-repairs).
+You can collect a decision and the exact diff without applying it.
+
 See [patch options](../sdk/typescript/docs/cli.md#choose-a-patch-mode) to
 change the candidate count or round limit.

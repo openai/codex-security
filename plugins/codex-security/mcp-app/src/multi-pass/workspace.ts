@@ -35,6 +35,17 @@ export interface WorkspaceSource {
   snapshotObjects?: string;
   submodules?: SubmoduleSnapshot;
   sequential?: boolean;
+  dispatch?: {
+    resume: boolean;
+    correction?: object;
+    judgeDirectory: string;
+    entries: Record<string, JudgeWorkspace>;
+    prepare(
+      slot: number,
+      patch: string | undefined,
+      options: { solver?: boolean; selectedSlot?: number; judgePath?: string },
+    ): Promise<Workspace>;
+  };
   cache?: {
     alternates?: Promise<string>;
     slots?: Map<number, Promise<Workspace>>;
@@ -325,7 +336,7 @@ async function checkDirectories(directory: string, metadata?: string) {
     throw new CodexSecurityError("Candidate Git metadata was replaced.");
 }
 
-async function checkout(
+export async function checkout(
   source: WorkspaceSource,
   directory: string,
   patch?: string,
@@ -333,7 +344,17 @@ async function checkout(
     previous,
     solver,
     keep,
-  }: { previous?: Reusable; solver?: boolean; keep?: boolean } = {},
+    resume,
+    savedIndex,
+    moveMetadata,
+  }: {
+    previous?: Reusable;
+    solver?: boolean;
+    keep?: boolean;
+    resume?: { dev: string; ino: string; tree: string; submodules: string };
+    savedIndex?: string;
+    moveMetadata?: boolean;
+  } = {},
 ) {
   const { commit } = source;
   if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(commit))
@@ -342,7 +363,9 @@ async function checkout(
   // Never discover host Git configuration through a checkout once a solver
   // has had write access. Read-only roles get a gitfile for their own tools.
   const initial = solver ? repo : join(directory, "private");
-  const metadata = previous?.metadata ?? join(initial, ".git");
+  // A dispatched reviewer or judge can only read its assigned workspace.
+  const metadata =
+    previous && !moveMetadata ? previous.metadata : join(initial, ".git");
   const dotGit = join(repo, ".git");
   const git = localGit(source, repo, metadata);
   const patchPath = join(directory, "candidate.patch");
@@ -365,8 +388,17 @@ async function checkout(
   }
 
   const reusePatch = previous && !solver && patch === previous.patch;
-  if (previous) {
-    const pointer = previous.fromSolver ? undefined : metadata;
+  if (resume) {
+    // A pending solver may have changed its Git config or index. Only use the
+    // index saved outside its workspace and the original directory identity.
+    await checkDirectories(directory, metadata);
+    const entry = await lstat(repo, { bigint: true });
+    if (String(entry.dev) !== resume.dev || String(entry.ino) !== resume.ino)
+      throw new CandidateExportError(
+        "Candidate checkout directory was replaced.",
+      );
+  } else if (previous) {
+    const pointer = previous.fromSolver ? undefined : previous.metadata;
     await checkDirectories(previous.directory, pointer);
     if (previous.directory !== directory) {
       // Keep solver notes out of read-only sessions. Sequential reviews
@@ -399,6 +431,12 @@ async function checkout(
         throw new CandidateExportError(
           "Submodule contents changed before review.",
         );
+    }
+    if (moveMetadata) {
+      await mkdir(initial);
+      await rename(previous.metadata, metadata);
+    }
+    if (previous.fromSolver || moveMetadata) {
       await rm(dotGit, { recursive: true, force: true });
       await writeFile(dotGit, gitfile(metadata), { flag: "wx" });
     }
@@ -412,8 +450,8 @@ async function checkout(
         "--no-recurse-submodules",
         commit,
       );
-    if (previous.directory === directory && previous.patch && !reusePatch)
-      await rm(patchPath);
+    if (previous.directory === directory && !reusePatch)
+      await rm(patchPath, { force: true });
   } else {
     await mkdir(repo, { recursive: true });
     if (!solver) await mkdir(initial);
@@ -423,23 +461,28 @@ async function checkout(
   }
   // Bind external metadata to the current path for the CLI's worktree
   // ownership checks, including after moving from review to a new solver.
-  if (metadata !== dotGit && previous?.directory !== directory)
+  if (!resume && metadata !== dotGit && previous?.directory !== directory)
     await git("config", "--local", "core.worktree", repo);
   if (solver) {
     // Save the trusted stat cache before the solver can modify its own index.
+    const path = resume && savedIndex ? savedIndex : index;
     baseIndex = {
-      bytes: await readFile(index),
-      mtime: (await lstat(index)).mtime,
+      bytes: await readFile(path),
+      mtime: (await lstat(path)).mtime,
     };
+    if (savedIndex && !resume) {
+      await writeFile(savedIndex, baseIndex.bytes);
+      await utimes(savedIndex, baseIndex.mtime, baseIndex.mtime);
+    }
   }
   const submodules = await prepareSubmodules(
     source,
     repo,
     git,
-    previous?.submodules,
+    resume?.submodules ?? previous?.submodules,
     patch !== undefined,
   );
-  if (patch !== undefined) {
+  if (patch !== undefined && !resume) {
     validatePatch(patch);
     if (!reusePatch || previous.directory !== directory)
       await writeFile(patchPath, patch, { flag: "wx" });
@@ -453,7 +496,7 @@ async function checkout(
         patchPath,
       );
   }
-  const tree = (await git("write-tree")).trim();
+  const tree = resume?.tree ?? (await git("write-tree")).trim();
   async function verify(phase: "before" | "after") {
     await checkDirectories(directory, metadata);
     if ((await git("rev-parse", "HEAD")).trim() !== commit)
@@ -473,7 +516,7 @@ async function checkout(
       );
     await submodules.verify();
   }
-  if (patch !== undefined || previous) await verify("before");
+  if (!resume && (patch !== undefined || previous)) await verify("before");
   if (solver && previous) {
     // Only hand off the index after the last trusted Git operation. Export
     // creates independent metadata outside this solver's writable parent.
@@ -589,6 +632,20 @@ export async function withCheckout<T>(
   // Sequential turns always restore the requested diff into the one slot,
   // even when refining a candidate that originally came from another slot.
   const slot = source.sequential ? 1 : candidateSlot;
+  if (source.dispatch && slot !== undefined) {
+    const prepared = await source.dispatch.prepare(slot, patch, {
+      solver: role === "solver",
+      selectedSlot,
+    });
+    const result = await run(
+      prepared.repo,
+      prepared.capturePatch,
+      prepared.tree,
+      prepared.git,
+    );
+    if (role === "reviewer") await prepared.verify("after");
+    return result;
+  }
   const cache = source.cache;
   const slots =
     cache && (cache.slots ??= new Map<number, Promise<Workspace>>());
@@ -773,16 +830,21 @@ export async function withJudge<T>(
     );
   }
 
-  const directory = await mkdtemp(join(source.root, "judge-"));
+  const directory =
+    source.dispatch?.judgeDirectory ??
+    (await mkdtemp(join(source.root, "judge-")));
   const cache = source.cache;
   const slots =
     cache && (cache.slots ??= new Map<number, Promise<Workspace>>());
   try {
     const checks: Workspace["verify"][] = [];
-    const entries: Record<string, JudgeWorkspace> = {};
+    const entries: Record<string, JudgeWorkspace> =
+      source.dispatch?.entries ?? {};
     async function prepare(slot: number, dir: string, patch?: string) {
       const previous = await slots?.get(slot);
-      const current = await checkout(source, dir, patch, { previous });
+      const current = source.dispatch
+        ? await source.dispatch.prepare(slot, patch, { judgePath: dir })
+        : await checkout(source, dir, patch, { previous });
       slots?.set(slot, Promise.resolve(current));
       checks.push(current.verify);
       return current;
@@ -804,6 +866,7 @@ export async function withJudge<T>(
         patch,
       );
       baseTree ??= (await workspace.git("rev-parse", "HEAD^{tree}")).trim();
+      if (source.dispatch?.resume) continue;
       entries[id] = await judgeEntry(
         name,
         id,

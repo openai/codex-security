@@ -237,6 +237,7 @@ import {
 import { runHostRecordsProtocol } from "./host-records-protocol.js";
 import { runHostedScanProtocol } from "./hosted-scan-protocol.js";
 import { runHostedRemediationProtocol } from "./hosted-remediation-protocol.js";
+import { patchRunCommands } from "./multi-pass/steps-cli.js";
 import {
   hasValidationAssessment,
   parseFindingVerifications,
@@ -8116,13 +8117,17 @@ export async function main(
         }
       },
     })
-    .command("patch", {
+    .command(createPatchCommands());
+
+  function createPatchCommands() {
+    return Cli.create("patch", {
       usage: [
         { suffix: "ISSUE... [options]" },
         { suffix: "--scan ID [--severity LEVEL] [options]" },
         { suffix: "(--linear-issue ID | --linear-project PROJECT) [options]" },
         { suffix: "--resume-pr BRANCH" },
         { suffix: "--host" },
+        { suffix: "run <command>" },
       ],
       description: "Patch one or more security issues.",
       destructive: true,
@@ -8133,7 +8138,7 @@ export async function main(
           .array()
           .optional()
           .describe(
-            "Issue text, a local file path or URL, or a saved finding identifier. Use text:VALUE to pass path-shaped prose.",
+            "Issue text, a local file path or URL, or a saved finding identifier. Use text:VALUE to pass path-shaped prose. Use patch -- run for the literal issue run.",
           ),
       }),
       options: commandOptions({
@@ -8507,7 +8512,15 @@ export async function main(
           await snapshots.close();
         }
       },
-    })
+    }).command(
+      patchRunCommands(
+        dependencies.currentDirectory,
+        dependencies.environment,
+        (controller) => listenForAbort(dependencies, controller),
+      ),
+    );
+  }
+  cli
     .command(
       Cli.create("login", {
         description:
@@ -9004,6 +9017,7 @@ export async function main(
   argv = importArgs.args;
   if (
     ((command === "scan" && !scanImport) ||
+      (command === "patch" && following !== "run") ||
       (command === "validate" && following !== "session")) &&
     (literalArgs.length ||
       argv.some(
@@ -9210,7 +9224,7 @@ export async function main(
     const variadic =
       commandPath === "validate" ||
       command === "verify-fix" ||
-      command === "patch";
+      commandPath === "patch";
     const beforeDelimiter = positionals.length;
     positionals.push(...literalArgs);
     if (command === "login" && !subcommand && positionals.length)

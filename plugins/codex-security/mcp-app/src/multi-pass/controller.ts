@@ -19,6 +19,10 @@ import {
 } from "./contracts.js";
 import { flow } from "./prompts.js";
 
+// A coordinator can leave a turn outstanding between invocations. Let the
+// other slots reach their own dispatch points before returning control.
+export class PendingPatchTurn extends Error {}
+
 export interface MultiPassProgress {
   round: number;
   maxRounds: number;
@@ -489,8 +493,18 @@ export async function runController(
     }
     const tasks = items.map(turn);
     try {
-      await Promise.all(tasks);
+      const results = await Promise.all(
+        tasks.map((task) =>
+          task.catch((error: unknown) => {
+            if (error instanceof PendingPatchTurn) return error;
+            throw error;
+          }),
+        ),
+      );
+      const pending = results.find(Boolean);
+      if (pending) throw pending;
     } catch (error) {
+      if (error instanceof PendingPatchTurn) throw error;
       stop.abort(error);
       await Promise.allSettled(tasks);
       // A sibling can finish cancellation before the original failure drains.
@@ -621,6 +635,7 @@ export async function runController(
     await save();
     return result;
   } catch (error) {
+    if (error instanceof PendingPatchTurn) throw error;
     state.error = errorMessage(error);
     await save();
     throw error;

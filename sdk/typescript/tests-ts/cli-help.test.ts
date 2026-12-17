@@ -1,6 +1,6 @@
 import { expectCliExit } from "./support/cli-expect.js";
 import { describe, expect, mock, test } from "bun:test";
-import { readdir } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { $ } from "bun";
 import { main, parseCodexOverrides } from "../src/cli.js";
@@ -40,6 +40,22 @@ function option(helpText: string, flag: string): string {
 }
 
 describe("CLI help", () => {
+  test("patch run exposes resumable steps alongside ordinary patching", async () => {
+    expect(await help(["patch", "--help"])).toContain("patch run <command>");
+    const schema = JSON.parse(
+      await help(["patch", "run", "init", "--schema", "--json"]),
+    );
+    expect(schema.options.required.sort()).toEqual(["input", "state"]);
+    expect(await help(["patch", "run", "--help"])).toContain("submit");
+    const skill = new URL("../docs/hosted-patch/SKILL.md", import.meta.url);
+    const printed = await expectCliExit(
+      0,
+      ["patch", "run", "skill"],
+      dependencies(),
+    );
+    expect(printed.stdout.trim()).toBe((await readFile(skill, "utf8")).trim());
+  });
+
   test("shows validate session by default and hides deprecated spellings", async () => {
     const deps = dependencies();
     const root = await expectCliExit(0, ["--help"], deps);
