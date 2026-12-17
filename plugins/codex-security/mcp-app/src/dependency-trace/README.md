@@ -27,7 +27,7 @@ Direct and batch cache identities include the serialized rule configuration and 
 A matched call is a syntactic candidate, not proof of execution or access.
 
 Trace citations retain `source` and `lines` and add `matches` with the native `start`/`end` line, column (`col`), byte offset, and native rule and rule-execution references.
-Grouped citations retain each distinct match.
+Grouped citations retain each distinct match. The grouped call includes `nativeRuleId` or `ruleExecutionId` only when all contributing steps agree on that field.
 Static graph facts expose the same range as `match`.
 These ranges are exact: a receiver-only focus is not widened to a whole call.
 

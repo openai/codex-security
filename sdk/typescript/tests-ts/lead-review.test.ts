@@ -177,6 +177,7 @@ test("lead reviewer can correct invalid submissions and cite original filtered a
         { validation: { disposition: "deferred" } },
         { identity: undefined },
         { identity: { anchor: "not a slug" } },
+        { identity: { anchor: "valid", extra: "not permitted" } },
         { findingId: "forged" },
         { provenance: { source: "forged" } },
         { ruleId: ruleId.toLowerCase() },
@@ -326,6 +327,7 @@ test.each([false, true])(
           },
         ],
         ["supplied.sarif", { sha256: "a".repeat(64), runs: [[alert]] }],
+        ["unmatched.sarif", { hasScores: false, runs: [[alert]], copies: [] }],
       ]),
       workers: 1,
       repository,
@@ -339,7 +341,7 @@ test.each([false, true])(
         const call = toolServer(overrides)!;
         const first = { report, run: 0, result: 0, ruleId };
         const submit = (path: string, evidence: object[], citation = first) => {
-          const site = { ...caller, path };
+          const site = { ...caller, path: path.replace(/^\.\//, "") };
           const finding = {
             ...example,
             locations: [{ path, startLine: 1 }],
@@ -355,10 +357,17 @@ test.each([false, true])(
         await expect(submit("other.js", [implementation])).rejects.toThrow(
           "caller",
         );
+        await expect(
+          submit(caller.path, [implementation], {
+            ...first,
+            report: "unmatched.sarif",
+          }),
+        ).rejects.toThrow("no matched releases");
         if (external) {
-          await expect(submit(fixed, [implementation])).rejects.toThrow(
-            "locations",
-          );
+          for (const path of [fixed, "./" + fixed])
+            await expect(submit(path, [implementation])).rejects.toThrow(
+              "locations",
+            );
           await expect(
             submit(caller.path, [implementation], {
               ...first,
@@ -387,7 +396,11 @@ test.each([false, true])(
             submit(caller.path, [onlyOne], explained),
           ).rejects.toThrow("implementation");
         expect(
-          await submit(caller.path, [implementation, signer], explained),
+          await submit(
+            external ? "./" + caller.path : caller.path,
+            [implementation, signer],
+            explained,
+          ),
         ).toBe(true);
         throw new Error("lost connection");
       },

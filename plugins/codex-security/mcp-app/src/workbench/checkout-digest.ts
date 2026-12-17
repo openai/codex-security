@@ -83,8 +83,28 @@ export async function fileHash(
 }
 
 // Git emits raw filename bytes on POSIX. Windows requires valid UTF-8.
-function gitRecords(...args: Parameters<typeof checkoutGit>) {
-  const result = checkoutGit(...args);
+function gitRecords(
+  git: string,
+  root: string,
+  args: string[],
+  env?: NodeJS.ProcessEnv,
+  onDiagnostic?: (error: Error) => void,
+) {
+  const result = checkoutGit(
+    git,
+    root,
+    args,
+    env,
+    // Capture stderr for admission. Git may report a partial inventory even
+    // when ls-files succeeds, e.g. a directory without read permission.
+    onDiagnostic ? Buffer.alloc(0) : undefined,
+  );
+  if (onDiagnostic) {
+    if (result.error) throw result.error;
+    const detail = result.stderr.toString().trim();
+    if (result.status !== 0 && detail) throw new Error(detail);
+    if (/^(?:warning|error): /mu.test(detail)) onDiagnostic(new Error(detail));
+  }
   if (
     result.status !== 0 ||
     (process.platform === "win32" && !isUtf8(result.stdout))
@@ -101,18 +121,26 @@ export function gitSelection(
   target: string,
   env?: NodeJS.ProcessEnv,
   retained: Iterable<string> = [],
+  onDiagnostic?: (error: Error) => void,
 ) {
   const entries = gitRecords(
     git,
     target,
     ["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "."],
     env,
+    onDiagnostic,
   );
   if (!entries)
     throw new Error(
       "Could not inspect files in the selected Git working tree.",
     );
-  return pathSelection(git, target, [...entries, ...retained], env);
+  return pathSelection(
+    git,
+    target,
+    [...entries, ...retained],
+    env,
+    onDiagnostic,
+  );
 }
 
 function pathSelection(
@@ -120,6 +148,7 @@ function pathSelection(
   target: string,
   paths: readonly string[],
   env?: NodeJS.ProcessEnv,
+  onDiagnostic?: (error: Error) => void,
 ) {
   const names = new Set<string>();
   const directories = new Set<string>();
@@ -131,7 +160,21 @@ function pathSelection(
   );
   for (const raw of paths) {
     if (!raw) continue;
-    const parts = resolvePath(raw);
+    // Git reports a directly selected gitlink as "./". Keep that marker for
+    // admission without treating the directory itself as reviewable content.
+    if (onDiagnostic && raw === "./") {
+      nested.add(".");
+      continue;
+    }
+    let parts;
+    try {
+      parts = resolvePath(raw);
+    } catch (error) {
+      if (!onDiagnostic || !(error instanceof Error && "syscall" in error))
+        throw error;
+      onDiagnostic(error);
+      continue;
+    }
     const name = parts.join("/");
     names.add(name);
     // Untracked repositories end in a slash. Indexed gitlinks do not.
