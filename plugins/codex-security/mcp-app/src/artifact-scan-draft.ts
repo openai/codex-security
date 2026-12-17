@@ -45,6 +45,7 @@ import {
   replaceArtifactText,
 } from "./artifact-io.js";
 import { readScanFile } from "./scan-read-root.js";
+import { sourceReferenceWarnings } from "./finding-source.js";
 import { artifactSchemaDocuments } from "./artifact-contracts.js";
 import { projectArtifactToolSchema } from "./artifact-schema-loader.js";
 import { saveThreatModelDocument } from "./threat-model-document.js";
@@ -328,12 +329,13 @@ export async function recordCodexSecurityScanDraftViaWorkbench(
       trustedScope,
     );
     const scope = buildScope(context, trustedScope, reconciled.scope);
+    const findingScope = {
+      ...scope,
+      filePaths: requireTextArray(trustedScope.filePaths, "exact files"),
+    };
     const scopedFindings =
       context.mode === "deep" || scope.excludePaths.length > 0
-        ? findingsWithinScope(reconciled.findings, {
-            ...scope,
-            filePaths: requireTextArray(trustedScope.filePaths, "exact files"),
-          })
+        ? findingsWithinScope(reconciled.findings, findingScope)
         : reconciled.findings;
     // Coordinator publication also carries retained historical payloads.
     if (finalDeepDraft && publication === undefined)
@@ -449,9 +451,18 @@ export async function recordCodexSecurityScanDraftViaWorkbench(
           .catch(() => {}),
       ]);
     }
+    const references =
+      context.mode === "standard"
+        ? await sourceReferenceWarnings(
+            context.repoRoot,
+            parsed.findings,
+            findingScope,
+          )
+        : [];
     return draftResult(reconciled.scanId, findings.length, reviewState, [
       ...(preserved.warnings ?? []),
       ...(documentWarnings ?? []),
+      ...references,
     ]);
   }
 }
@@ -477,14 +488,12 @@ export async function recordCodexSecurityWorkerScanDraft(
   for (const surface of parsed.reviewState.surfaces) {
     if (isObject(surface.provenance)) delete surface.provenance.scanReceiptRefs;
   }
+  const findingScope = workerFindingScope(context);
   const { input: scoped, warnings: preservedWarnings } =
     await pendingWorkerDrafts.run(async () => {
       const preserved = await preserveScanDraft(context, {
         ...parsed,
-        findings: findingsWithinScope(
-          parsed.findings,
-          workerFindingScope(context),
-        ),
+        findings: findingsWithinScope(parsed.findings, findingScope),
       });
       const destination = await artifactDestination(
         context,
@@ -507,6 +516,11 @@ export async function recordCodexSecurityWorkerScanDraft(
     [
       ...(preservedWarnings ?? []),
       ...(documentWarning === undefined ? [] : [documentWarning]),
+      ...(await sourceReferenceWarnings(
+        context.repoRoot,
+        parsed.findings,
+        findingScope,
+      )),
     ],
   );
 }
