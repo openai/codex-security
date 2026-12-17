@@ -1,0 +1,584 @@
+import { expect, mock, test } from "bun:test";
+import { mkdir, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { dirname, join, posix } from "node:path";
+import {
+  matchDependencies,
+  type InstalledPackage,
+} from "../src/dependency-leads.js";
+import {
+  ownsSource,
+  readSource,
+  resolveDependencies,
+  type DependencyResolution,
+} from "../src/dependency-tools.js";
+import { installedPackages } from "../src/installed-packages.js";
+import { readJson, writeJson } from "./support/json.js";
+import { osvArchive, toolServer } from "./support/lead-tools.js";
+import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
+
+async function writeFixture(root: string, path: string, text: string) {
+  const file = join(root, path);
+  await mkdir(dirname(file), { recursive: true });
+  await writeFile(file, text);
+}
+
+test("matches active OSV advisories at every severity for affected releases only", async () => {
+  const pin: InstalledPackage = {
+    ecosystem: "Go",
+    name: "example.org/codec",
+    version: "v1.2.0",
+    locations: ["vendor/modules.txt"],
+  };
+  const advisory = {
+    id: "GO-2099-1234",
+    aliases: ["CVE-2099-1234"],
+    affected: [
+      {
+        package: pin,
+        ecosystem_specific: {
+          imports: [{ path: pin.name, symbols: ["Server.Decode"] }],
+        },
+        ranges: [
+          {
+            type: "SEMVER",
+            events: [{ introduced: "1.0.0" }, { fixed: "2.0.0" }],
+          },
+        ],
+      },
+    ],
+  };
+  const { matches, alerts } = await matchDependencies(
+    [pin, { ...pin, version: "v2.0.0" }],
+    new AbortController().signal,
+    async () =>
+      osvArchive(
+        advisory,
+        { ...advisory, id: "withdrawn", withdrawn: "2024-01-01" },
+        ...["MODERATE", "LOW", "UNRATED"].map((severity) => ({
+          id: severity,
+          database_specific: severity === "UNRATED" ? {} : { severity },
+          affected: [{ package: pin, versions: [pin.version] }],
+        })),
+      ),
+  );
+
+  expect(matches).toEqual([pin]);
+  const source = "vendor/example.org/codec/codec.go";
+  const results = alerts(new Map([[pin, source]]));
+  expect(results.map((r) => r.ruleId).sort()).toEqual([
+    "CVE-2099-1234",
+    "LOW",
+    "MODERATE",
+    "UNRATED",
+  ]);
+  expect(results[0]!.properties.advisories).toEqual([
+    {
+      ...advisory,
+      affected: [
+        {
+          severity: "UNRATED",
+          matches: [{ version: pin.version, source, locations: pin.locations }],
+          symbols: ["Server.Decode"],
+        },
+      ],
+    },
+  ]);
+});
+
+test("an explicit OSV match wins even when Maven range comparisons are inconclusive", async () => {
+  const pkg = { ecosystem: "Maven", name: "org.example:codec" } as const;
+  const pins = ["15.10.12", "15.10.13", "15.10.14"].map((version) => ({
+    ...pkg,
+    version,
+    locations: [`vendor/codec-${version}.pom`],
+  }));
+  const { matches, inconclusive, inconclusiveExample } =
+    await matchDependencies(pins, new AbortController().signal, async () =>
+      osvArchive({
+        id: "GHSA-example",
+        affected: [
+          {
+            package: pkg,
+            versions: ["15.10.12"],
+            ranges: [
+              {
+                type: "ECOSYSTEM",
+                events: [{ introduced: "1.9M1" }, { fixed: "15.10.14" }],
+              },
+            ],
+          },
+        ],
+      }),
+    );
+  expect(matches).toEqual([pins[0]!]);
+  expect(inconclusive).toBe(2);
+  expect(inconclusiveExample).toContain("org.example:codec@15.10.13");
+  expect(inconclusiveExample).toContain("1.9M1");
+});
+
+test("groups aliases only for the same resolved versions", async () => {
+  const old: InstalledPackage = {
+    ecosystem: "PyPI",
+    name: "Test_Dep",
+    version: "1.0",
+    locations: ["site/test_dep-1.0.dist-info/METADATA"],
+  };
+  const next = {
+    ...old,
+    version: "2.0",
+    locations: ["site/test_dep-2.0.dist-info/METADATA"],
+  };
+  const advisory = (id: string, versions: string[]) => ({
+    id,
+    aliases: ["CVE-2099-1234"],
+    database_specific: { severity: "HIGH" },
+    affected: [{ package: { ecosystem: "PyPI", name: "test-dep" }, versions }],
+  });
+  const records = [
+    { ...advisory("PYSEC-1", ["1.0", "2.0"]), aliases: ["GHSA-1"] },
+    { ...advisory("GHSA-1", ["1.0"]), summary: "Requires legacy mode" },
+    advisory("PYSEC-2", ["2.0"]),
+  ];
+  const match = (input: typeof records) =>
+    matchDependencies([old, next], new AbortController().signal, async () =>
+      osvArchive(...input),
+    );
+  const { matches, alerts } = await match(records);
+
+  expect(matches).toEqual([old, next]);
+  const sources = new Map([[old, "vendor/test_dep/main.py"]]);
+  const resolved = alerts(sources);
+  expect(resolved).toHaveLength(1);
+  expect(resolved[0]!.ruleId).toBe("CVE-2099-1234");
+  expect((await match(records.toReversed())).alerts(sources)).toEqual(resolved);
+  expect(resolved[0]!.properties).toMatchObject({
+    package: "PyPI:test-dep",
+    advisories: [
+      { id: "GHSA-1", summary: "Requires legacy mode" },
+      { id: "PYSEC-1" },
+    ],
+  });
+  sources.set(next, "vendor/v2/test_dep/main.py");
+  const versions = alerts(sources).map((alert) => alert.versions);
+  expect(versions.sort()).toEqual([["1.0"], ["1.0", "2.0"], ["2.0"]]);
+});
+
+test("matches only installed copies and preserves every location for source review", async () => {
+  await using tmp = await scopedTemporaryDirectory("codex-security-pins-");
+  const scanDir = join(tmp.path, "work");
+  const repository = join(tmp.path, "repo");
+  await mkdir(scanDir);
+  await mkdir(repository);
+  const name = "codec";
+  const metadata = "node_modules/codec/package.json";
+  const nested = ".hidden/node_modules/tool/" + metadata;
+  const second = "frontend/" + metadata;
+  const install = (path: string, version: string) =>
+    writeFixture(repository, path, JSON.stringify({ name, version }));
+  await install(metadata, "2.0.0");
+  await writeFixture(repository, "broken/" + metadata, "{");
+  await install(nested, "1.0.0");
+  await writeFixture(
+    repository,
+    second,
+    "\uFEFF" + JSON.stringify({ name, version: "1.0.0" }),
+  );
+  await install("ignored/" + metadata, "1.0.1");
+  await install("../outside/" + metadata, "1.0.2");
+  await symlink(
+    join(tmp.path, "outside"),
+    join(repository, "linked"),
+    "junction",
+  );
+  await writeJson(join(repository, "package-lock.json"), {
+    packages: { "node_modules/codec": { name, version: "v1.0.0" } },
+  });
+  let source = posix.dirname(nested) + "/index.js";
+  await writeFile(join(repository, source), "module.exports = {}");
+  const requests: string[] = [];
+  const onSources = mock<DependencyResolution["onSources"]>();
+  const options: DependencyResolution = {
+    scanDir,
+    repository,
+    scope: "repository",
+    excludePaths: ["ignored"],
+    signal: new AbortController().signal,
+    onSources,
+    async request(url) {
+      requests.push(url);
+      return osvArchive({
+        id: "GHSA-test",
+        database_specific: { severity: "HIGH" },
+        affected: [
+          {
+            package: { ecosystem: "npm", name },
+            versions: ["1.0.0", "1.0.1", "1.0.2"],
+          },
+        ],
+      });
+    },
+    async run(_, overrides) {
+      const file = join(scanDir, (await readdir(scanDir))[0]!, "matches.json");
+      const rows =
+        await readJson<(InstalledPackage & { source: string | null })[]>(file);
+      expect(rows).toEqual([
+        {
+          ecosystem: "npm",
+          name,
+          version: "1.0.0",
+          locations: expect.arrayContaining([nested, second]),
+          source: null,
+        },
+      ]);
+      await writeJson(file, [{ ...rows[0], locations: ["invented"], source }]);
+      await toolServer(overrides)!("check_sources");
+    },
+  };
+  const result = await resolveDependencies(options);
+  expect(onSources).toHaveBeenCalledWith({
+    installed: 2,
+    matched: 1,
+    resolved: 1,
+  });
+  expect(requests).toEqual([
+    "https://osv-vulnerabilities.storage.googleapis.com/npm/all.zip",
+  ]);
+  expect(result[0]?.copies).toMatchObject([
+    {
+      version: "1.0.0",
+      source,
+      locations: expect.arrayContaining([nested, second]),
+      lockfiles: ["package-lock.json"],
+    },
+  ]);
+
+  await writeFile(join(repository, source), Buffer.from([0xff, 0xfe, 0xff]));
+  await expect(resolveDependencies(options)).rejects.toThrow("npm:codec@1.0.0");
+  // A readable implementation from the fixed top-level copy is not evidence
+  // for the vulnerable nested copy.
+  source = "node_modules/codec/index.js";
+  await writeFile(join(repository, source), "module.exports = {}");
+  await expect(resolveDependencies(options)).rejects.toThrow("npm:codec@1.0.0");
+});
+
+test("keeps duplicate installations in stable order across directory and metadata reads", async () => {
+  await using tmp = await scopedTemporaryDirectory("inventory-");
+  const manifest = "node_modules/codec/package.json";
+  const pin = { name: "codec", version: "1.0.0" };
+  const nested = "z/node_modules/codec";
+  const copies = ["z", nested, "ab", "a/sub", "a", "9", "8", "7", "6", "5"];
+  for (const dir of [...copies, "ignored", "also-ignored"])
+    await writeFixture(tmp.path, join(dir, manifest), JSON.stringify(pin));
+
+  const inventory = await installedPackages({
+    repository: tmp.path,
+    excludePaths: ["ignored", "also-ignored/" + manifest],
+    signal: new AbortController().signal,
+  });
+  expect(inventory).toEqual([
+    {
+      ecosystem: "npm",
+      ...pin,
+      locations: copies.map((dir) => dir + "/" + manifest),
+    },
+  ]);
+});
+
+test("resolves an installed wheel from its own file list before delegating", async () => {
+  await using tmp = await scopedTemporaryDirectory("codex-security-wheel-");
+  const repository = join(tmp.path, "repo");
+  const scanDir = join(tmp.path, "work");
+  await mkdir(scanDir);
+  const dist = ".venv/lib/test_dep-1.0.dist-info/";
+  const source = ".venv/lib/test_dep/__init__.py";
+  await writeFixture(
+    repository,
+    dist + "METADATA",
+    "Name: Test-Dep\nVersion: 1.0",
+  );
+  await writeFixture(repository, dist + "RECORD", "test_dep/__init__.py,,\n");
+  await writeFixture(repository, dist + "WHEEL", "Root-Is-Purelib: true\n");
+  await writeFixture(repository, source, "def decode(): pass");
+  const options: DependencyResolution = {
+    repository,
+    scanDir,
+    scope: ".",
+    excludePaths: [],
+    signal: new AbortController().signal,
+    onSources() {},
+    async request() {
+      return osvArchive({
+        id: "PYSEC-2099-1",
+        affected: [
+          {
+            package: { ecosystem: "PyPI", name: "test-dep" },
+            versions: ["1.0"],
+          },
+        ],
+      });
+    },
+    async run() {
+      throw new Error("needs resolver");
+    },
+  };
+  const alerts = await resolveDependencies(options);
+  expect(alerts[0]?.copies[0]?.source).toBe(source);
+  await writeFixture(repository, dist + "RECORD", "other.py,,\n");
+  await expect(resolveDependencies(options)).rejects.toThrow("needs resolver");
+  await writeFixture(repository, dist + "RECORD", "test_dep/__init__.py,,\n");
+  await writeFixture(repository, dist + "WHEEL", "Root-Is-Purelib: false\n");
+  await writeFixture(repository, source, "from ._native import *");
+  await expect(resolveDependencies(options)).rejects.toThrow("needs resolver");
+});
+
+test("ties implementations to installed releases across vendor trees", async () => {
+  await using tmp = await scopedTemporaryDirectory("source-ownership-");
+  const repository = tmp.path;
+  const add = (name: string, contents: string) =>
+    writeFixture(repository, name, contents);
+  for (const [copy, v] of [
+    ["old", "1.0.0"],
+    ["fixed", "2.0.0"],
+  ] as const) {
+    const dist = copy + "/site/codec-" + v + ".dist-info/";
+    await add(dist + "METADATA", "Name: codec\nVersion: " + v);
+    await add(dist + "RECORD", '"shared/lib,codec.py",,\n');
+    await add(
+      "mixed/codec-" + v + ".dist-info/METADATA",
+      "Name: codec\nVersion: " + v,
+    );
+    await add(
+      copy + "/vendor/codec/Cargo.toml",
+      '[package]\nname = "codec"\nversion = "' + v + '"',
+    );
+    await add(
+      copy + "/vendor/modules.txt",
+      "# demo.test/mod v1.0.0 => demo.test/fork v" +
+        v +
+        "\ndemo.test/mod/sub\n",
+    );
+  }
+  const packages = await installedPackages({
+    repository,
+    excludePaths: [],
+    signal: new AbortController().signal,
+  });
+  expect(packages).toHaveLength(6);
+  for (const [ecosystem, file] of [
+    ["Go", "vendor/demo.test/mod/sub/lib.go"],
+    ["PyPI", "site/shared/lib,codec.py"],
+    ["crates.io", "vendor/codec/src/lib.rs"],
+  ]) {
+    const pin = packages.find(
+      (pkg) => pkg.ecosystem === ecosystem && pkg.version.endsWith("1.0.0"),
+    )!;
+    const owned = (path: string) => ownsSource(pin, { path, repository });
+    expect(await owned("old/" + file)).toBe(true);
+    expect(await owned("fixed/" + file)).toBe(false);
+    expect(await owned("mixed/codec/lib.py")).toBe(false);
+    expect(await owned("old/site/codec/unlisted.py")).toBe(false);
+  }
+});
+
+test.skipIf(process.platform !== "linux")(
+  "an invalid UTF-8 directory cannot redirect inventory through a symlink",
+  async () => {
+    await using tmp = await scopedTemporaryDirectory("codex-security-pins-");
+    const metadata = "node_modules/codec/package.json";
+    const pin = { name: "codec", version: "1.0.0" };
+    for (const directory of ["excluded", "real-\uFFFD"])
+      await writeFixture(
+        tmp.path,
+        join(directory, metadata),
+        JSON.stringify(pin),
+      );
+    await symlink("excluded", join(tmp.path, "alias-\uFFFD"));
+    const raw = Buffer.concat([
+      Buffer.from(join(tmp.path, "alias-")),
+      Buffer.from([0xff]),
+    ]);
+    await mkdir(raw);
+    try {
+      const packages = await installedPackages({
+        repository: tmp.path,
+        excludePaths: ["excluded"],
+        signal: new AbortController().signal,
+      });
+      expect(packages).toEqual([
+        { ecosystem: "npm", ...pin, locations: ["real-\uFFFD/" + metadata] },
+      ]);
+    } finally {
+      await rm(raw, { recursive: true });
+    }
+  },
+);
+
+test("warns once for affected missing releases and fails before model work in strict mode", async () => {
+  await using tmp = await scopedTemporaryDirectory("codex-security-lock-");
+  const names = ["a", "b", "c", "d", "unaffected"];
+  await writeJson(join(tmp.path, "package-lock.json"), {
+    packages: Object.fromEntries(
+      names.map((name) => ["node_modules/" + name, { version: "1.0.0" }]),
+    ),
+  });
+  const options: DependencyResolution = {
+    scanDir: tmp.path,
+    repository: tmp.path,
+    scope: "repository",
+    excludePaths: [],
+    signal: new AbortController().signal,
+    onSources(counts) {
+      expect(counts).toEqual({
+        installed: 0,
+        locked: 5,
+        external: 0,
+        matched: 4,
+        resolved: 0,
+      });
+    },
+    async request() {
+      return osvArchive({
+        id: "GHSA-test",
+        affected: names.slice(0, 4).map((name) => ({
+          package: { ecosystem: "npm", name },
+          versions: ["1.0.0"],
+        })),
+      });
+    },
+    async run() {
+      throw new Error("Unexpected model request");
+    },
+  };
+  await expect(resolveDependencies(options)).rejects.toThrow(
+    "--on-lead-resolution-failure=warn",
+  );
+  const warnings: string[] = [];
+  const alerts = await resolveDependencies({
+    ...options,
+    warn: (message) => warnings.push(message),
+  });
+  expect(alerts).toEqual([]);
+  expect(warnings).toHaveLength(1);
+  expect(warnings[0]).toContain("4 matched dependency versions");
+  expect(warnings[0]).toContain("npm:a@1.0.0");
+  expect(warnings[0]).not.toContain("npm:d@");
+  expect(warnings[0]).toContain("--dependency-source");
+});
+
+test("an external wheel supplies source only for a matching lockfile release", async () => {
+  await using tmp = await scopedTemporaryDirectory("external-wheel-");
+  const repository = join(tmp.path, "repo");
+  const scanDir = join(tmp.path, "work");
+  const site = join(tmp.path, "venv");
+  for (const path of [repository, scanDir, site]) await mkdir(path);
+  const lock = (version: string) => `[[package]]
+name = "test-dep"
+version = "${version}"
+source = { registry = "https://pypi.org/simple" }
+`;
+  await writeFile(join(repository, "uv.lock"), lock("1.0") + lock("2.0"));
+  const dist = join(site, "test_dep-1.0.dist-info");
+  await mkdir(dist);
+  await writeFile(join(dist, "METADATA"), "Name: Test_Dep\nVersion: 1.0\n");
+  await writeFile(join(dist, "RECORD"), "decoder.py,,\nescape.py,,\n");
+  await writeFile(join(site, "decoder.py"), "def decode(): pass");
+  await symlink(join(repository, "uv.lock"), join(site, "escape.py"));
+  const extra = join(site, "unrelated-1.0.dist-info");
+  await mkdir(extra);
+  await writeFile(join(extra, "METADATA"), "Name: unrelated\nVersion: 1.0\n");
+  const prefix = "__dependency_sources__/1/";
+  const warnings: string[] = [];
+  const options: DependencyResolution = {
+    repository,
+    scanDir,
+    scope: ".",
+    excludePaths: [],
+    dependencySources: [site],
+    signal: new AbortController().signal,
+    warn: (message) => warnings.push(message),
+    onSources(counts) {
+      expect(counts).toEqual({
+        installed: 0,
+        locked: 2,
+        matched: 2,
+        external: 1,
+        resolved: 1,
+      });
+    },
+    async request() {
+      return osvArchive({
+        id: "GHSA-test",
+        affected: ["test-dep", "unrelated"].map((name) => ({
+          package: { ecosystem: "PyPI", name },
+          versions: ["1.0", "2.0"],
+        })),
+      });
+    },
+    async run(prompt, overrides) {
+      expect(prompt).toContain(prefix);
+      expect(prompt).toContain(JSON.stringify(site));
+      const file = join(scanDir, (await readdir(scanDir))[0]!, "matches.json");
+      const rows = await readJson<InstalledPackage[]>(file);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({
+        version: "1.0",
+        locations: [prefix + "test_dep-1.0.dist-info/METADATA"],
+      });
+      const call = toolServer(overrides)!;
+      await writeJson(file, [{ ...rows[0], source: prefix + "decoder.py" }]);
+      await call("check_sources");
+    },
+  };
+  const result = await resolveDependencies(options);
+  expect(warnings).toHaveLength(1);
+  expect(warnings[0]).toContain("test-dep@2.0");
+  expect(result[0]?.copies[0]?.source).toBe(prefix + "decoder.py");
+  expect(result[0]?.properties.advisories).toMatchObject([
+    { affected: [{ matches: [{ lockfiles: ["uv.lock"] }] }] },
+  ]);
+  expect(JSON.stringify(result)).not.toContain(site);
+  await expect(
+    resolveDependencies({ ...options, warn: undefined }),
+  ).rejects.toThrow("test-dep@2.0");
+  expect(await readSource(options, prefix + "escape.py")).toBeUndefined();
+  expect(await readSource(options, prefix + "../repo/uv.lock")).toBeUndefined();
+  expect(
+    await readSource(options, "__dependency_sources__/2/decoder.py"),
+  ).toBeUndefined();
+});
+
+test("reads exact module cache releases, ignoring external projects and their lockfiles", async () => {
+  await using tmp = await scopedTemporaryDirectory("external-cache-");
+  const files = {
+    "node_modules/codec/package.json": '{"name":"codec","version":"1.2.0"}',
+    "node_modules/codec/uv.lock": "invalid",
+    "registry/src/index/codec-1.2.0/Cargo.toml":
+      '[package]\nname="codec"\nversion="1.2.0"',
+    "pkg/mod/example.org/!codec@v1.2.0/go.mod": "module example.org/Codec",
+    "pkg/mod/example.org/!codec@v2.0.0/go.mod": "module example.org/other",
+    "pkg/mod/project/go.mod":
+      "module example.org/project\nrequire example.org/Codec v2.0.0",
+  };
+  for (const [path, data] of Object.entries(files))
+    await writeFixture(tmp.path, path, data);
+  for (const [root, ecosystem, version] of [
+    ["node_modules", "npm", "1.2.0"],
+    ["registry/src", "crates.io", "1.2.0"],
+    ["pkg/mod", "Go", "v1.2.0"],
+  ] as const) {
+    const repository = join(tmp.path, root);
+    const packages = await installedPackages({
+      repository,
+      external: true,
+      excludePaths: [],
+      signal: new AbortController().signal,
+    });
+    expect(packages).toMatchObject([{ ecosystem, version }]);
+    if (ecosystem === "Go") {
+      const owned = (path: string) =>
+        ownsSource(packages[0]!, { path, repository });
+      expect(await owned("example.org/!codec@v1.2.0/lib/main.go")).toBeTrue();
+      expect(await owned("example.org/!codec@v2.0.0/lib/main.go")).toBeFalse();
+    }
+  }
+});

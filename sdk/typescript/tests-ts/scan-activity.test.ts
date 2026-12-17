@@ -74,6 +74,7 @@ describe("scan activity", () => {
       ["src/O'Brien.ts"],
     ],
     ["sh -c \"cat '\\$CODEX_SECURITY_REPOSITORY/src/file.ts'\"", undefined, []],
+    ["cat /repo/a # /repo/no", "dash", ["a"]],
     ["(# skip /repo/no\ncat /repo/yes)", "sh", ["yes"]],
     ["cat /repo/a \\\n# skip /repo/no", "sh", ["a"]],
     ["cat /repo/a\u00a0#b\\ c", "sh", ["a\u00a0#b c"]],
@@ -201,6 +202,12 @@ describe("scan activity", () => {
       "/repo",
       ["run.sh", "options.conf"],
     ],
+    [["pwsh", "-ep", "Bypass", "-c", "/repo/run.ps1 -Verbose"], "/repo", []],
+    [
+      ["pwsh", "-f", "/repo/run.ps1", "-c", "/repo/config.json"],
+      "/repo",
+      ["run.ps1", "config.json"],
+    ],
     [
       ["pwsh", "-Command", "/repo/script.ps1", "/repo/script text"],
       "/repo",
@@ -253,6 +260,7 @@ describe("scan activity", () => {
   });
 
   test.each([
+    "/bin/dash -ec",
     "/bin/bash -Euc",
     "bash -E -uc",
     "bash -c -e",
@@ -276,6 +284,8 @@ describe("scan activity", () => {
   });
 
   test("unwraps shell launchers before attributing paths and normalizing display whitespace", () => {
+    const python = "python -c 'print(1)'";
+    expect(command(python)?.description).toBe(python);
     const repository = "/code/scan\u00a0project";
     const script =
       'cat  "/code/scan\u00a0project/src/a  b.ts"\n  "$CODEX_SECURITY_REPOSITORY/src/a\u00a0b.ts"';
@@ -311,16 +321,18 @@ describe("scan activity", () => {
 
   test.each([
     '"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -NoProfile',
-    "PowerShell.EXE -noprofile",
+    'PowerShell.EXE -noprofile -ExecutionPolicy Bypass -wd "C:\\scan root"',
     "pwsh",
   ])("unwraps %s -Command only on Windows", (launcher) => {
     const script =
       'Get-Content -LiteralPath "$env:CODEX_SECURITY_REPOSITORY/app.ts"';
-    const wrapped = launcher + " -Command '" + script + "'";
-    expect(command(wrapped)).toMatchObject({
-      description: windows ? script : wrapped,
-      paths: windows ? ["app.ts"] : [],
-    });
+    for (const flag of ["-Command", "-c"]) {
+      const wrapped = launcher + " " + flag + " '" + script + "'";
+      expect(command(wrapped)).toMatchObject({
+        description: windows ? script : wrapped,
+        paths: windows ? ["app.ts"] : [],
+      });
+    }
   });
 
   test("keeps inner PowerShell literals quoted after stripping the launcher", () => {
@@ -339,6 +351,7 @@ describe("scan activity", () => {
       "/bin/sh -i 'text'",
       "echo /bin/zsh -lc 'code'",
       "pwsh -File 'example.ps1'",
+      "pwsh -f example.ps1 -c 'argument'",
       "pwsh -EncodedCommand 'ZQB4AGEAbQBwAGwAZQA='",
       "other.exe -Command 'example'",
       "echo pwsh -Command 'example'",

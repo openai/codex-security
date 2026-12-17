@@ -107,6 +107,7 @@ async function publishScanToCustomAttempt(
           dependencies.fetch,
         );
     if (client !== null) {
+      options.signal?.throwIfAborted();
       telemetry.attempted = true;
       telemetry.counts.submitted = findings.findings.length;
       // The bulk API acknowledges IDs; it does not distinguish inserts from upserts.
@@ -138,6 +139,7 @@ async function publishScanToCustomAttempt(
     options.workflowId,
     dependencies.environment,
     dependencies.runWorkbench,
+    { protectedRoot: canonicalDirectory },
   );
   await workflow.protectArtifacts(canonicalDirectory);
   await workflow.bind({

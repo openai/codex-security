@@ -1,0 +1,195 @@
+import assert from "node:assert/strict";
+import { hash } from "node:crypto";
+import { existsSync } from "node:fs";
+import {
+  mkdir,
+  readFile,
+  writeFile,
+  unlink,
+  symlink,
+  utimes,
+} from "node:fs/promises";
+import { dirname, join, relative } from "node:path";
+import { test } from "node:test";
+import { importPluginSource, importSource } from "./import-module.ts";
+import {
+  assertRetained,
+  captureWorkers,
+  completionScan,
+  stoppedBinding,
+  unchangedSelection,
+} from "./retention-reference.ts";
+import { apiSurface, finding, workerDraft } from "./scan-draft-fixture.ts";
+import {
+  createWorkerFixture,
+  createDeepScan,
+  insertWorker,
+} from "./workbench-command-fixture.ts";
+
+const { archiveDirectory } = await importSource("src/deep-scan/artifacts.ts");
+const { scanWriteCommand } = await importPluginSource(
+  "src/workbench/scan-draft.ts",
+);
+const { deepScanCommand } = await importPluginSource(
+  "src/workbench/deep-state.ts",
+);
+
+for (const retry of [true, false]) {
+  test(
+    retry
+      ? "interruption retains an archived worker without accepting a changed retry"
+      : "interruption preserves a linked terminal parent publication",
+    { skip: process.platform !== "linux" || !existsSync("/usr/bin/flock") },
+    async (t) => {
+      const f = await createDeepScan(t);
+      const { scanId, scanDir, db } = f;
+      db.prepare(
+        "UPDATE scans SET handoff_status='delivered', handoff_claim_token=NULL, continuation_thread_id='owner' WHERE id=?",
+      ).run(scanId);
+      const scan = () => completionScan(db, scanId);
+      const binding = stoppedBinding(scan(), "interrupted");
+      const stage = join(scanDir, "drafts");
+      await mkdir(stage, { recursive: true });
+      const request = {
+        scanId,
+        modelThreadId: "owner",
+        draftPath: join(stage, "abc.json"),
+        checkpointPath: join(stage, "abc.checkpoint.json"),
+      };
+      for (const first of [true, false]) {
+        const complete = !(retry || first);
+        const input = {
+          ...workerDraft(first ? [] : [finding("parent", "fixture.py")]),
+          scanId,
+          complete,
+        };
+        const draft = {
+          manifest: {
+            scan: {
+              target: { kind: binding.allowedTargetKinds[0] },
+              ...(complete ? {} : { complete }),
+            },
+          },
+          findings: { findings: input.findings },
+          reviewState: input.reviewState,
+        };
+        await writeFile(request.checkpointPath, JSON.stringify(input));
+        await writeFile(request.draftPath, JSON.stringify(draft));
+        assert.equal(
+          (await scanWriteCommand(f.state, "write-scan-draft", request)).status,
+          "draft_written",
+        );
+      }
+      const read = async (path: string) =>
+        JSON.parse(await readFile(join(scanDir, path), "utf8"));
+      const manifest = await read("scan-manifest.json");
+      const head = await read("checkpoint-head.json");
+      const input = await read("checkpoints/" + head.inputCheckpoint);
+      assert.ok(input.publication.previousInputCheckpoint);
+      let archive: string | undefined;
+      if (retry) {
+        const worker = await createWorkerFixture(f, "retry", "discovery");
+        const result = JSON.stringify({
+          scanId,
+          findings: [finding("archived", "fixture.py")],
+          complete: false,
+          reviewState: {
+            surfaces: [
+              apiSurface("needs_follow_up", [
+                "artifacts/review.txt",
+                relative(
+                  scanDir,
+                  join(worker.artifactDir, "artifacts/qualified.txt"),
+                ),
+              ]),
+            ],
+            deferred: [{ id: "todo", reason: "later", surfaceIds: ["api"] }],
+          },
+        });
+        const checkpoint = hash("sha256", result) + ".json";
+        await mkdir(join(worker.artifactDir, "artifacts"));
+        await writeFile(
+          join(worker.artifactDir, "artifacts/review.txt"),
+          "review",
+        );
+        await writeFile(
+          join(worker.artifactDir, "artifacts/qualified.txt"),
+          "first attempt",
+        );
+        await mkdir(join(worker.artifactDir, "checkpoints"));
+        await writeFile(
+          join(worker.artifactDir, "checkpoints", checkpoint),
+          result,
+        );
+        await writeFile(
+          join(worker.artifactDir, "checkpoint-head.json"),
+          JSON.stringify({ checkpoint }),
+        );
+        archive = join(dirname(worker.artifactDir), "attempts", "attempt-01");
+        await archiveDirectory(worker.artifactDir, archive);
+        await mkdir(join(worker.artifactDir, "artifacts"), { recursive: true });
+        await writeFile(
+          join(worker.artifactDir, "artifacts/qualified.txt"),
+          "retry",
+        );
+        await writeFile(
+          worker.resultPath,
+          JSON.stringify({
+            ...workerDraft([finding("retry", "fixture.py")]),
+            scanId,
+            complete: false,
+          }),
+        );
+        insertWorker(db, worker, "running", 2);
+      }
+      const capture = () => captureWorkers(db, scan(), binding, manifest);
+      const plan = capture();
+      assert.ok(plan);
+      assertRetained(
+        plan.documents,
+        retry ? ["parent", "retry", "archived"] : ["parent"],
+      );
+      assert.equal(plan.documents[2].surfaces.length, retry ? 1 : 0);
+      assert.equal(plan.documents[2].deferred.length, retry ? 1 : 0);
+      if (archive) {
+        const alias = join(dirname(archive), "attempt-03");
+        await symlink(archive, alias);
+        assert.equal(capture(), undefined);
+        await assert.rejects(plan.publishCheckpoint(), /changed/);
+        await unlink(alias);
+      }
+      const orphan = JSON.stringify({
+        ...input,
+        complete: false,
+        publication: {
+          previousCheckpoint: head.checkpoint,
+          previousInputCheckpoint: head.inputCheckpoint,
+        },
+      });
+      const orphanPath = join(
+        scanDir,
+        "checkpoints",
+        hash("sha256", orphan) + ".json",
+      );
+      await writeFile(orphanPath, orphan);
+      await utimes(orphanPath, 123, 123);
+      const args = {
+        scanId,
+        deepStatus: "interrupted",
+        message: "interrupted",
+      };
+      const fail = () => deepScanCommand("fail-deep-scan", f.state, args);
+      assert.equal(capture(), undefined);
+      assert.equal(scan().status, "running");
+      await unlink(orphanPath);
+      const stopped = await fail();
+      assert.equal(stopped.deepScan.status, "interrupted");
+      assert.deepEqual(await f.command("fail-deep-scan", args), stopped);
+      assert.equal(
+        (await read("findings.json")).findings.length,
+        retry ? 3 : 1,
+      );
+      assert.ok(unchangedSelection(db, scan()));
+    },
+  );
+}

@@ -1,6 +1,11 @@
-import { promises as fs } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { existsSync, promises as fs } from "node:fs";
+import { dirname, join, relative, resolve, sep } from "node:path";
+import { relativeWithin } from "../trusted-executable.js";
 import { replaceArtifactJson } from "../artifact-io.js";
+import { isRecord } from "../record.js";
+import { AsyncLock } from "../async-lock.js";
+import { withSqliteLock } from "../sqlite.js";
+import { readScanFile } from "../scan-read-root.js";
 import { errorMessage } from "./errors.js";
 export type DeepScanArtifacts = ReturnType<typeof createDeepScanArtifacts>;
 
@@ -40,6 +45,35 @@ export async function writePrivateFile(
   });
 }
 
+const pendingWorkerDrafts = new AsyncLock<string>();
+
+// Codex and its MCP writer are separate processes. The private limits file
+// exists only for this attempt. Check it under the lock that covers publication.
+export function writeWorkerDraft<T>(
+  root: string,
+  attempt: string | undefined,
+  write: () => Promise<T>,
+) {
+  return pendingWorkerDrafts.run(async () => {
+    if (!attempt) return write();
+    await fs.access(attempt); // Avoid recreating a lock for a closed attempt.
+    return withSqliteLock(attempt + ".sqlite", async () => {
+      await fs.access(attempt);
+      return write();
+    });
+  }, root);
+}
+
+export async function finishWorkerDrafts(attempt: string, signal: AbortSignal) {
+  // Revoke queued writes first, then wait for a writer already past the check.
+  await fs.rm(attempt, { force: true });
+  const lock = attempt + ".sqlite";
+  if (existsSync(lock)) {
+    await withSqliteLock(lock, () => {}, signal);
+    await fs.rm(lock, { force: true });
+  }
+}
+
 export async function writeJsonAtomic(
   path: string,
   payload: unknown,
@@ -48,54 +82,48 @@ export async function writeJsonAtomic(
   await replaceArtifactJson(path, payload);
 }
 
-export async function readJsonObject(
-  path: string,
-): Promise<Record<string, unknown>> {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(await fs.readFile(path, "utf8"));
-  } catch (error) {
-    throw new Error(
-      `Invalid Deep Scan JSON artifact ${path}: ${errorMessage(error)}`,
-    );
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error(`Deep Scan JSON artifact must contain an object: ${path}`);
-  }
-  return parsed as Record<string, unknown>;
-}
-
-export async function requireRegularFile(
-  path: string,
-  root: string,
-  allowEmpty = false,
-): Promise<void> {
+async function checkedFile(path: string, root: string) {
   const rootPath = await fs.realpath(root);
   const resolvedPath = await fs.realpath(path);
-  const containmentMessage = `Deep Scan artifact escaped its scan directory: ${path}`;
-  const child = relative(rootPath, resolvedPath);
-  if (
-    child !== "" &&
-    (isAbsolute(child) || child === ".." || child.startsWith(`..${sep}`))
-  ) {
-    throw new Error(containmentMessage);
-  }
+  const child = relativeWithin(rootPath, resolvedPath);
+  if (child === undefined)
+    throw new Error(`Deep Scan artifact escaped its scan directory: ${path}`);
   if (relative(resolve(path), resolvedPath) !== "") {
     throw new Error(
       `Deep Scan artifact must use a canonical non-symlink path: ${path}`,
     );
   }
-  const [linkStat, fileStat] = await Promise.all([
-    fs.lstat(path),
-    fs.stat(path),
-  ]);
-  if (
-    linkStat.isSymbolicLink() ||
-    !fileStat.isFile() ||
-    (!allowEmpty && fileStat.size === 0)
-  ) {
-    throw new Error(`Deep Scan artifact is not a valid regular file: ${path}`);
+  return { rootPath, child, entry: await fs.lstat(path) };
+}
+
+export async function hasReceipt(root: string, ref: string) {
+  try {
+    return (await checkedFile(join(root, ref), root)).entry.isFile();
+  } catch {
+    return false;
   }
+}
+
+export async function readJsonObject(path: string, root: string) {
+  const { rootPath, child, entry } = await checkedFile(path, root);
+  if (!entry.isFile() || entry.size === 0)
+    throw new Error(`Deep Scan artifact is not a valid regular file: ${path}`);
+  let parsed: unknown;
+  try {
+    const { contents } = await readScanFile(
+      rootPath,
+      child.split(sep).join("/"),
+      (file) => file.readText(),
+    );
+    parsed = JSON.parse(contents);
+  } catch (error) {
+    throw new Error(
+      `Invalid Deep Scan JSON artifact ${path}: ${errorMessage(error)}`,
+    );
+  }
+  if (!isRecord(parsed))
+    throw new Error(`Deep Scan JSON artifact must contain an object: ${path}`);
+  return parsed;
 }
 
 export async function archiveDirectory(

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { promises as fs } from "node:fs";
+import { existsSync, promises as fs } from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { readJson } from "./support/json.ts";
@@ -13,7 +13,12 @@ const { createCodexSecurityArtifactWriterServer } = await importSource(
   "artifact-writer-main.ts",
 );
 
-async function worker(t: TestContext, root: string, label = "discovery-0001") {
+async function worker(
+  t: TestContext,
+  root: string,
+  label = "discovery-0001",
+  attempt?: string,
+) {
   const output = path.join(
     root,
     "artifacts/deep_discovery/workers",
@@ -28,6 +33,7 @@ async function worker(t: TestContext, root: string, label = "discovery-0001") {
   await fs.mkdir(reducerRoot, { recursive: true });
   const server = await createCodexSecurityArtifactWriterServer({
     CODEX_SECURITY_ARTIFACT_ROOT: output,
+    CODEX_SECURITY_DRAFT_ATTEMPT: attempt,
     CODEX_SECURITY_REPO_ROOT: root,
     CODEX_SECURITY_SCAN_ID: scanId,
   });
@@ -119,4 +125,39 @@ test("a failed worker write releases the next registered draft", async (t) => {
   assert.equal(replies.filter((reply) => reply.isError).length, 1);
   const accepted = replies.findIndex((reply) => !reply.isError);
   assert.deepEqual(await w.findings(), [ids[accepted]]);
+});
+
+test("ending an attempt drains a pending result and rejects later writes from its server", async (t) => {
+  const { finishWorkerDrafts } = await importSource(
+    "src/deep-scan/artifacts.ts",
+  );
+  const root = await scan(t);
+  const token = path.join(root, "limits.toml");
+  await fs.writeFile(token, "");
+  const first = await worker(t, root, "discovery-0001", token);
+  const blocked = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const rename = fs.rename;
+  t.mock.method(fs, "rename", async (...args: Parameters<typeof rename>) => {
+    if (args[1] === path.join(first.output, "result.json")) {
+      blocked.resolve();
+      await release.promise;
+    }
+    return rename(...args);
+  });
+  const draft = first.draft("first");
+  try {
+    await blocked.promise;
+    const closing = finishWorkerDrafts(token, t.signal);
+    const result = closing.then(() => first.findings());
+    // The attempt marker is revoked even while the active write is blocked.
+    await t.waitFor(() => !existsSync(token));
+    release.resolve();
+    assert.deepEqual(await result, ["first"]);
+    assert.equal((await first.draft("late")).isError, true);
+    assert.deepEqual(await first.findings(), ["first"]);
+  } finally {
+    release.resolve();
+    await draft;
+  }
 });

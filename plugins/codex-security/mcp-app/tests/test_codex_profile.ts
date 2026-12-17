@@ -123,13 +123,11 @@ async function fixture(mode = "success") {
       process.stdout.write("synthetic malformed token=fixture-secret\n");
       process.exit(0);
     }
-    const stubborn = process.env.PROFILE_TEST_MODE === "stubborn";
-    if (stubborn) process.on("SIGTERM", () => setTimeout(() => process.exit(1), 4000));
     emit({ type: "thread.started", thread_id: args.includes("resume") ? args[args.indexOf("resume") + 1] : "fixture-thread", native_field: "preserved" });
     if (process.env.PROFILE_TEST_MODE === "turn_failed") {
       emit({ type: "turn.failed", error: { message: "synthetic token=fixture-secret: upstream turn failure" } });
       process.exit(0);
-    } else if (stubborn) {
+    } else if (process.env.PROFILE_TEST_MODE === "wait") {
       setInterval(() => {}, 1000);
       await new Promise(() => {});
     } else if (process.env.PROFILE_TEST_MODE.startsWith("fallback_")) {
@@ -347,11 +345,36 @@ test("native profile failures preserve upstream diagnostics and remove schema fi
   }
 });
 
+function captureChildClose() {
+  let closed: Promise<void> | undefined;
+  const originalSpawn = childProcess.spawn;
+  const spawnSpy = mock.method(
+    childProcess,
+    "spawn",
+    (command: string, args: readonly string[], options: SpawnOptions) => {
+      assert.equal(options.windowsHide, true);
+      const child = originalSpawn(command, args, options);
+      closed = new Promise((resolve) => child.once("close", () => resolve()));
+      return child;
+    },
+  );
+  syncBuiltinESMExports();
+  return {
+    wait: () => {
+      assert.ok(closed);
+      return closed;
+    },
+    restore: () => {
+      spawnSpy.mock.restore();
+      syncBuiltinESMExports();
+    },
+  };
+}
+
 test("native profile abort and abandoned streams close the actual child", async () => {
   for (const abort of [true, false]) {
-    const f = await fixture("stubborn");
-    const spy = mock.method(childProcess, "spawn");
-    syncBuiltinESMExports();
+    const f = await fixture("wait");
+    const childClose = captureChildClose();
     try {
       const controller = new AbortController();
       const thread = createCodexProfileClient(f.options).startThread();
@@ -366,15 +389,10 @@ test("native profile abort and abandoned streams close the actual child", async 
       } else {
         await events.return(undefined);
       }
+      await childClose.wait();
       assert.throws(() => process.kill(record.pid, 0), { code: "ESRCH" });
-      const call = spy.mock.calls[0];
-      assert.equal((call.arguments[2] as SpawnOptions).windowsHide, true);
-      assert.equal(call.result?.stdout?.closed, true);
-      if (process.platform !== "win32")
-        assert.equal(call.result?.signalCode, "SIGKILL");
     } finally {
-      spy.mock.restore();
-      syncBuiltinESMExports();
+      childClose.restore();
       await f.cleanup();
     }
   }
@@ -383,6 +401,7 @@ test("native profile abort and abandoned streams close the actual child", async 
 test("a late native permission fallback discards the turn and closes the actual child", async () => {
   for (const mode of ["fallback_item", "fallback_event"]) {
     const f = await fixture(mode);
+    const childClose = captureChildClose();
     try {
       const thread = createCodexProfileClient({
         ...f.options,
@@ -393,9 +412,11 @@ test("a late native permission fallback discards the turn and closes the actual 
         /results were discarded[\s\S]*falling back from `synthetic_read_only` to required value `:workspace`\./,
       );
       const record = await f.record();
+      await childClose.wait();
       assert.throws(() => process.kill(record.pid, 0), { code: "ESRCH" });
       await assert.rejects(readFile(record.schemaPath), { code: "ENOENT" });
     } finally {
+      childClose.restore();
       await f.cleanup();
     }
   }

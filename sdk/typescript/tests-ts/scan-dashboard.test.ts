@@ -1013,7 +1013,9 @@ test("keeps the budget value and cursor visible at 32 columns", async () => {
   const response = t.dashboard.requestBudgetIncrease(budgetRequest());
   t.send("9".repeat(40));
   expect(t.frame()).toContain("999_");
-  t.send("\u0015" + "121.50");
+  t.send("\u0015", "121.50💰e\u0301", "\u007f");
+  expect(t.frame()).toContain("USD: 121.50💰_");
+  t.send("\b");
   fits(t.frame(), 32, 10);
   expect(t.frame()).toContain("USD: 121.50_");
   expect(t.frame()).toContain("Ctrl+C");

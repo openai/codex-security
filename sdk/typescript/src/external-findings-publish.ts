@@ -531,6 +531,19 @@ function validatePublicationReceipt(
   return receipt;
 }
 
+/** @internal Receipts follow batch order, but results within a batch may be reordered. */
+export function* publicationItems(
+  requests: readonly FindingImportRequest[],
+  receipts: readonly FindingImportReceipt[],
+) {
+  for (const [index, receipt] of receipts.entries()) {
+    const batch = requests[index]!;
+    const items = new Map(batch.items.map((item) => [item.client_id, item]));
+    for (const item of receipt.results)
+      yield { receipt, batch, item, expected: items.get(item.client_id)! };
+  }
+}
+
 function acknowledgedReceipts({ receipts = [], requests }: SavedSubmission) {
   if (receipts.length > requests.length)
     throw new CodexSecurityError(
@@ -1555,11 +1568,6 @@ async function preparePublicationInput(
     if (provider === "armorcode")
       requireDestination("ArmorCode source", declaredUrl);
     requireDestination("Declared source", fileSource);
-    if (report?.["format"] === guardianSelectionFormat)
-      requireDestination(
-        "Guardian source",
-        declaredScannerRepositoryUrl(report["repositoryUrl"], "Guardian"),
-      );
     // An immutable retry may refer to an earlier repository name. Additional
     // file declarations outside its saved findings authorize no new writes.
     if (!historical)
@@ -1628,11 +1636,6 @@ async function preparePublicationInput(
       // Resume only the exact bytes already approved under an older reader.
       if (provider === "continuum" && !historical)
         checkRetainedContinuumPatches(evidence.source_data);
-      const guardian = guardianFindingRepository(finding, "cloud");
-      if (guardian) {
-        requireDestination(id, guardian);
-        requireDestination(id, evidence.details?.repository?.url);
-      }
       checkRetainedTrivyProvider(provider, finding);
       if (trivyReportUrls) {
         const remote = trivyRepositoryUrl(
@@ -2042,21 +2045,18 @@ async function preparePublicationInput(
       ): ExternalPublicationResult => {
         const counts = { created: 0, updated: 0, unchanged: 0, error: 0 };
         const failures: ExternalPublicationResult["failures"] = [];
-        for (const [index, receipt] of acknowledged.entries()) {
-          for (const outcome of Object.keys(counts) as (keyof typeof counts)[])
-            counts[outcome] += receipt.counts[outcome] ?? 0;
-          const ids = new Map(
-            requests[index]!.items.map((item) => [
-              item.client_id,
-              item.source_finding_id,
-            ]),
-          );
-          for (const item of receipt.results)
-            if (item.error)
-              failures.push({
-                source_finding_id: ids.get(item.client_id)!,
-                ...item.error,
-              });
+        let unacknowledged = direct.findings.length;
+        for (const { item, expected } of publicationItems(
+          requests,
+          acknowledged,
+        )) {
+          counts[item.outcome]++;
+          unacknowledged--;
+          if (item.error)
+            failures.push({
+              source_finding_id: expected.source_finding_id,
+              ...item.error,
+            });
         }
         return {
           cloudApiUrl,
@@ -2072,9 +2072,7 @@ async function preparePublicationInput(
           receipts: acknowledged,
           counts,
           failures,
-          unacknowledged:
-            direct.findings.length -
-            Object.values(counts).reduce((sum, count) => sum + count, 0),
+          unacknowledged,
           verified,
         };
       };
@@ -2178,19 +2176,9 @@ async function preparePublicationInput(
           }
           // Verify readable source records without mistaking a newer concurrent
           // observation for failure of the original, immutable import receipt.
-          const readbacks = acknowledged.flatMap((receipt, batchIndex) => {
-            const batch = requests[batchIndex]!;
-            const batchItems = new Map(
-              batch.items.map((item) => [item.client_id, item]),
-            );
-            return receipt.results
-              .filter((item) => item.outcome !== "error")
-              .map((item) => ({
-                item,
-                expected: batchItems.get(item.client_id)!,
-                batch,
-              }));
-          });
+          const readbacks = publicationItems(requests, acknowledged)
+            .filter(({ item }) => item.outcome !== "error")
+            .toArray();
           progress({
             phase: "verifying",
             completed: 0,

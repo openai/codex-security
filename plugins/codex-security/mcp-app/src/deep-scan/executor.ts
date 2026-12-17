@@ -1,3 +1,8 @@
+import {
+  WORKER_DRAFT_TOOL,
+  writerSettings,
+  unavailableWriterError,
+} from "./worker-writer.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
   type BigIntStats,
@@ -37,10 +42,11 @@ import {
   executablePathForSpawn,
   isExecutableFile,
 } from "../executable-path.js";
-import { writePrivateFile } from "./artifacts.js";
+import { finishWorkerDrafts, writePrivateFile } from "./artifacts.js";
 import { workerTokenUsage } from "./usage-receipt.js";
 import {
   classifyCodexWorkerError,
+  codexWorkerStartupError,
   codexWorkerTurnError,
   DeepScanNonRetryableError,
 } from "./errors.js";
@@ -81,7 +87,6 @@ export interface CodexSdkWorkerArtifactContext {
   includePaths?: readonly string[];
   excludePaths?: readonly string[];
   filePaths?: readonly string[];
-  pythonCommand?: string;
 }
 
 interface BoundCodexExecutable {
@@ -97,6 +102,7 @@ interface CodexSdkWorkerRuntimeSettings {
   preflightProviderOverrides?: string[];
   nativeProfile?: string;
   profileMcpServerNames?: string[];
+  profileWriterSettings?: ReturnType<typeof writerSettings>;
   completeToolCatalog?: boolean;
   cyberAccessProgram?: CyberAccessProgram;
 }
@@ -173,7 +179,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
   }
 
   async run(request: CodexWorkerRequest): Promise<CodexWorkerResult> {
-    const { finalResponse, ...result } = await this.runTurn(request);
+    const { finalResponse: _, ...result } = await this.runTurn(request);
     return result;
   }
 
@@ -464,9 +470,20 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         // Explicit per-scan feature settings remain authoritative.
         configOverrides.push("features.api_key_cyber_access_programs=true");
       }
-      const { useOpenAiApiKey, mcpServerNames } =
+      const verifyExecutable = () =>
+        verifyBoundCodexExecutable(executable, request.signal);
+      const artifactServer =
+        discovery &&
+        this.compactArtifactServer(discovery, includePathsFile, deepConfigFile);
+      const { useOpenAiApiKey, mcpServerNames, writerUnavailable } =
         await preflightDeepScanWorkerPermissionProfile({
           ...preflightOptions,
+          artifactWriter: artifactServer && {
+            registration: artifactServer.cs_artifacts,
+            profileSettings: runtimeSettings.profileWriterSettings,
+            model: this.modelSettings.model,
+            verifyExecutable,
+          },
           expectedProfile: workerProfile,
           allowOpenAiApiKeyFallback: Boolean(
             openAiApiKey && !codexApiKey && !runtimeSettings.hasProviderEnvKey,
@@ -483,24 +500,27 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
             "codex-security": inheritedServers.has("codex-security")
               ? { enabled: false }
               : { command: "node", enabled: false },
-            ...this.compactArtifactServer(discovery, includePathsFile),
+            ...artifactServer,
           }
         : Object.fromEntries(
             [...inheritedServers].map((name) => [name, { enabled: false }]),
           );
       configOverrides.push(...profileConfigOverrides({ mcp_servers: servers }));
+      if (artifactServer && writerUnavailable) {
+        const error = await unavailableWriterError(
+          writerUnavailable,
+          artifactServer.cs_artifacts,
+          { ...preflightOptions, verifyExecutable },
+          runtimeSettings.nativeProfile,
+        );
+        discovery?.onNonRetryableError?.(error);
+        request.signal.throwIfAborted();
+        throw error;
+      }
       const prompt =
         request.kind === "compare"
           ? request.prompt
           : await fs.readFile(request.promptPath, "utf8");
-      const submissionErrorLimit =
-        discovery &&
-        this.modelSettings.deepScanConfig?.stopAfterConsecutiveErrors;
-      // The SDK signals the process on early return but does not wait for it
-      // to exit. A stopped writer must finish before we validate its draft.
-      const useSdk =
-        submissionErrorLimit === undefined &&
-        runtimeSettings.nativeProfile === undefined;
       const codexOptions = {
         codexPathOverride: executablePathForSpawn(executable.path),
         env: childEnv,
@@ -510,15 +530,17 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         // Raw overrides preserve literal filesystem and MCP keys.
         configOverrides,
       };
-      const codex = useSdk
-        ? new Codex(codexOptions)
-        : createCodexProfileClient<ThreadEvent>({
-            ...codexOptions,
-            profileName: runtimeSettings.nativeProfile,
-          });
-      // The pinned SDK defaults missing cache writes to zero; the native adapter
-      // preserves field presence.
-      const readUsage = (value: unknown) => workerTokenUsage(value, useSdk);
+      const codex =
+        runtimeSettings.nativeProfile === undefined
+          ? new Codex(codexOptions)
+          : createCodexProfileClient<ThreadEvent>({
+              ...codexOptions,
+              profileName: runtimeSettings.nativeProfile,
+            });
+      // The pinned SDK defaults missing cache writes to zero; native profiles
+      // preserve field presence before defaulting in our profile adapter.
+      const readUsage = (value: unknown) =>
+        workerTokenUsage(value, runtimeSettings.nativeProfile === undefined);
       const threadOptions = {
         ...(this.modelSettings.model
           ? { model: this.modelSettings.model }
@@ -559,7 +581,12 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
             parentProgram ?? runtimeSettings.cyberAccessProgram,
         });
         const diagnostics: CodexWorkerDiagnostic[] = [];
-        let failedSubmissions = 0;
+        let draftCall: CodexWorkerResult["draftCall"] = artifactServer
+          ? "unobserved"
+          : undefined;
+        const limit =
+          this.modelSettings.deepScanConfig?.stopAfterConsecutiveErrors;
+        let failures = 0;
         let draftSubmissionFailure: CodexWorkerResult["draftSubmissionFailure"];
         let turnId: string | undefined;
         const turn = await readCodexSessionTurn({
@@ -567,6 +594,25 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
           events,
           stopOnCompletion: true,
           onEvent: async (event) => {
+            if (
+              artifactServer &&
+              (event.type === "item.started" ||
+                event.type === "item.completed") &&
+              event.item.type === "mcp_tool_call" &&
+              event.item.server === "cs_artifacts" &&
+              event.item.tool === WORKER_DRAFT_TOOL
+            ) {
+              draftCall = event.item.status;
+              if (event.type === "item.completed") {
+                if (draftCall === "completed") failures = 0;
+                if (draftCall === "failed" && ++failures === limit) {
+                  draftSubmissionFailure = isRecord(event.item.result)
+                    ? "rejected"
+                    : "transport";
+                  await events.return(undefined);
+                }
+              }
+            }
             if (
               (event.type === "turn.started" ||
                 event.type === "turn.completed") &&
@@ -594,26 +640,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
             if (event.type === "thread.started") {
               await request.onThreadStarted?.(event.thread_id);
             } else if (event.type === "item.completed") {
-              appendItemDiagnostic(diagnostics, item);
-              if (
-                submissionErrorLimit !== undefined &&
-                item.type === "mcp_tool_call" &&
-                item.server === "cs_artifacts" &&
-                item.tool === "record_codex_security_scan_draft"
-              ) {
-                if (item.status === "completed") failedSubmissions = 0;
-                if (item.status === "failed") failedSubmissions++;
-                if (failedSubmissions >= submissionErrorLimit) {
-                  draftSubmissionFailure = isRecord(item.result)
-                    ? "rejected"
-                    : "transport";
-                  diagnostics.unshift({
-                    code: "artifact_tool_failed",
-                    message: `Deep Scan worker stopped after ${failedSubmissions} consecutive failed draft submissions.`,
-                  });
-                  await events.return(undefined);
-                }
-              }
+              appendItemDiagnostic(diagnostics, event.item);
             } else if (event.type === "turn.completed") {
               request.signal.removeEventListener("abort", forwardAbort);
             } else if (event.type === "turn.failed") {
@@ -648,12 +675,23 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         }
         return {
           finalResponse: turn.finalResponse,
-          ...(draftSubmissionFailure && { draftSubmissionFailure }),
+          ...(draftCall && { draftCall }),
           threadId: turn.threadId ?? thread.id ?? undefined,
-          ...(turnId === undefined ? {} : { turnId }),
-          usage: readUsage(turn.usage),
-          ...(diagnostics.length > 0 ? { diagnostics } : {}),
+          turnId,
+          // A stopped turn has no final usage. Preserve any usage already observed.
+          ...(draftSubmissionFailure
+            ? { draftSubmissionFailure }
+            : { usage: readUsage(turn.usage) }),
+          ...(diagnostics.length > 0 && { diagnostics }),
         };
+      } catch (error) {
+        if (
+          process.platform === "win32" &&
+          !thread.id &&
+          !request.signal.aborted
+        )
+          throw codexWorkerStartupError(error);
+        throw error;
       } finally {
         request.signal.removeEventListener("abort", forwardAbort);
       }
@@ -666,16 +704,17 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       if (includePathsFile !== undefined)
         await fs.rm(includePathsFile, { force: true });
       if (deepConfigFile !== undefined)
-        await fs.rm(deepConfigFile, { force: true });
+        await finishWorkerDrafts(deepConfigFile, request.signal);
     }
   }
 
   private compactArtifactServer(
     request: CodexWorkerRequest,
     includePathsFile?: string,
+    attemptFile?: string,
   ) {
     const scan = this.modelSettings.artifactContext;
-    if (!scan) return {};
+    if (!scan) return;
 
     const assigned = request.artifactContext;
     if (!assigned) {
@@ -694,6 +733,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         ],
         env: {
           CODEX_SECURITY_ARTIFACT_ROOT: assigned.root,
+          ...(attemptFile && { CODEX_SECURITY_DRAFT_ATTEMPT: attemptFile }),
           CODEX_SECURITY_REPO_ROOT: scan.repoRoot,
           CODEX_SECURITY_ARTIFACT_LAYOUT: assigned.layout,
           CODEX_SECURITY_SCAN_ID: scan.scanId,
@@ -708,9 +748,6 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
           ...(includePathsFile === undefined
             ? {}
             : { CODEX_SECURITY_INCLUDE_PATHS_FILE: includePathsFile }),
-          ...(scan.pythonCommand !== undefined
-            ? { CODEX_SECURITY_PYTHON_COMMAND: scan.pythonCommand }
-            : {}),
         },
         required: true,
         startup_timeout_sec: 180,
@@ -1120,6 +1157,7 @@ export async function workerRuntimeSettings(
     settings.completeToolCatalog =
       isRecord(nativeProfileConfig.features) &&
       nativeProfileConfig.features.incremental_tools === false;
+    settings.profileWriterSettings = writerSettings(nativeProfileConfig);
     if (isRecord(nativeProfileConfig.mcp_servers)) {
       settings.profileMcpServerNames = Object.keys(
         nativeProfileConfig.mcp_servers,
