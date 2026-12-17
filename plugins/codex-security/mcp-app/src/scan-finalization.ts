@@ -8,6 +8,7 @@ import {
 } from "./artifact-scan-draft";
 import {
   canonicalManifestBytes,
+  canonicalManifestDigest,
   normalizeFindingLines,
   parseContractJson,
 } from "./contract-json";
@@ -309,7 +310,7 @@ function record(path: string, value: unknown) {
   return {
     path,
     mediaType: "application/json",
-    sha256: hash("sha256", canonicalManifestBytes(value)),
+    sha256: canonicalManifestDigest(value),
   };
 }
 

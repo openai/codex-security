@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { Finding } from "./models.js";
 import {
   compareCodePoints,
@@ -46,52 +47,84 @@ export function normalizeFindingLines(finding: Finding) {
 
 // Seal and checkpoint digests bind the exact serialized bytes.
 // JSON.stringify would reorder numeric member names after sorting.
+function writeJson(
+  value: unknown,
+  pretty: boolean,
+  sort: boolean,
+  flush: (part: string) => void,
+): void {
+  // Flush complete tokens so large finding arrays do not retain a tree of strings.
+  let chunk = "";
+  function emit(text: string) {
+    chunk += text;
+    if (chunk.length >= 65536) {
+      flush(escapeNonAscii(chunk));
+      chunk = "";
+    }
+  }
+  function write(item: unknown, depth: number, decimal = false): void {
+    if (typeof item === "number") {
+      if (!Number.isFinite(item))
+        throw new TypeError("Expected a finite JSON number.");
+      if (!Number.isInteger(item) || (decimal && Number.isSafeInteger(item)))
+        return emit(jsonFloat(item));
+    }
+    if (item === null || typeof item !== "object")
+      return emit(JSON.stringify(item));
+    const array = Array.isArray(item);
+    const fields = decimals.get(item);
+    const pad = pretty ? "\n" + "  ".repeat(depth) : "";
+    const gap = pad && pad + "  ";
+    emit(array ? "[" : "{");
+    let first = true;
+    if (array) {
+      for (let index = 0; index < item.length; index++) {
+        emit(first ? gap : "," + gap);
+        first = false;
+        if (item[index] !== undefined)
+          write(item[index], depth + 1, fields?.has(String(index)));
+      }
+    } else {
+      const object = item as Record<string, unknown>;
+      const keys = Object.keys(object);
+      if (sort) keys.sort(compareCodePoints);
+      for (const key of keys) {
+        const element = object[key];
+        if (element === undefined) continue;
+        emit(first ? gap : "," + gap);
+        first = false;
+        emit(JSON.stringify(key) + (pretty ? ": " : ":"));
+        write(element, depth + 1, fields?.has(key));
+      }
+    }
+    if (!first) emit(pad);
+    emit(array ? "]" : "}");
+  }
+  write(value, 0);
+  flush(escapeNonAscii(chunk));
+}
+
 export function contractJson(
   value: unknown,
   pretty = false,
   sort = true,
 ): string {
-  function members(item: object) {
-    const entries = Object.entries(item).filter(
-      ([, element]) => element !== undefined,
-    );
-    if (sort) entries.sort(([a], [b]) => compareCodePoints(a, b));
-    return entries;
-  }
-  function write(item: unknown, depth: number, decimal = false): string {
-    if (typeof item === "number") {
-      if (!Number.isFinite(item))
-        throw new TypeError("Expected a finite JSON number.");
-      if (!Number.isInteger(item) || (decimal && Number.isSafeInteger(item)))
-        return jsonFloat(item);
-      return JSON.stringify(item);
-    }
-    if (item === null || typeof item !== "object") return JSON.stringify(item);
-    const array = Array.isArray(item);
-    const fields = decimals.get(item);
-    const entries = array
-      ? item.map((element, index) =>
-          write(element, depth + 1, fields?.has(String(index))),
-        )
-      : members(item).map(
-          ([key, element]) =>
-            JSON.stringify(key) +
-            (pretty ? ": " : ":") +
-            write(element, depth + 1, fields?.has(key)),
-        );
-    const pad = pretty && entries.length ? "\n" + "  ".repeat(depth) : "";
-    const gap = pad && pad + "  ";
-    return (
-      (array ? "[" : "{") +
-      gap +
-      entries.join("," + gap) +
-      pad +
-      (array ? "]" : "}")
-    );
-  }
-  return escapeNonAscii(write(value, 0));
+  const chunks: string[] = [];
+  writeJson(value, pretty, sort, (part) => chunks.push(part));
+  return chunks.join("");
 }
 
 export function canonicalManifestBytes(value: unknown): Buffer {
-  return Buffer.from(contractJson(value, true) + "\n");
+  const chunks: Buffer[] = [];
+  writeJson(value, true, true, (part) =>
+    chunks.push(Buffer.from(part, "ascii")),
+  );
+  chunks.push(Buffer.from("\n"));
+  return Buffer.concat(chunks);
+}
+
+export function canonicalManifestDigest(value: unknown): string {
+  const hash = createHash("sha256");
+  writeJson(value, true, true, (part) => hash.update(part));
+  return hash.update("\n").digest("hex");
 }
