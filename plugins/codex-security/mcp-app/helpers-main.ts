@@ -79,7 +79,7 @@ lazyCommands.set("snapshot-sqlite", async (args) => {
   if (args.length !== 2) {
     console.error("Usage: snapshot-sqlite <source> <destination>");
     console.error(
-      "On Node.js 22.13, use a new destination file for each snapshot, even if the previous snapshot is closed.",
+      "Requires sqlite.backup from node:sqlite. On Node.js 22.x, use a UTF-8 destination path.",
     );
     return args.includes("--help") ? 0 : 2;
   }

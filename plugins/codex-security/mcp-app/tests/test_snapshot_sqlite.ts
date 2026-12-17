@@ -10,14 +10,12 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import * as sqlite from "node:sqlite";
+import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { importSource } from "./import-module.ts";
 import { helpersPath } from "./support/commands.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 
-const { DatabaseSync } = sqlite;
-const canReplace = typeof sqlite.backup === "function";
 const { snapshotSqlite } = await importSource("src/helpers/snapshot-sqlite.ts");
 
 async function directory(t: TestContext) {
@@ -60,20 +58,13 @@ test("failed SQLite snapshots preserve the old database, permissions and links f
   linkSync(target, alias);
   const original = statSync(target);
   writeFileSync(source, "corrupt");
-  await assert.rejects(
-    snapshotSqlite(source, alias),
-    canReplace ? /not a database/ : /existing snapshot/,
-  );
+  await assert.rejects(snapshotSqlite(source, alias), /not a database/);
   assert.equal(statSync(target).mode, original.mode);
   const saved = new DatabaseSync(target, { readOnly: true });
   saved.prepare("SELECT * FROM original").all();
   saved.close();
   rmSync(source);
   createSource(source);
-  if (!canReplace) {
-    await assert.rejects(snapshotSqlite(source, alias), /existing snapshot/);
-    return;
-  }
   await snapshotSqlite(source, alias);
   assert.equal(statSync(target).ino, original.ino);
   checkSnapshot(target);
@@ -190,7 +181,7 @@ test(
   },
 );
 
-test("SQLite snapshots update live destinations through SQLite or leave them intact", async (t) => {
+test("SQLite snapshots refresh a live WAL destination in place", async (t) => {
   const dir = await directory(t);
   const source = join(dir, "source");
   const target = join(dir, "target");
@@ -200,16 +191,9 @@ test("SQLite snapshots update live destinations through SQLite or leave them int
     writer.exec(
       "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE original(value); INSERT INTO original VALUES (123)",
     );
-    if (canReplace) {
-      await snapshotSqlite(source, target);
-      checkSnapshot(target);
-    } else {
-      await assert.rejects(snapshotSqlite(source, target), /existing snapshot/);
-      assert.equal(
-        writer.prepare("SELECT value FROM original").get()?.value,
-        123,
-      );
-    }
+    await snapshotSqlite(source, target);
+    assert.equal(writer.prepare("SELECT value FROM records").get()?.value, 42);
+    checkSnapshot(target);
   } finally {
     writer.close();
   }
