@@ -3286,7 +3286,7 @@ The command writes `results.sarif` in the current directory. The output director
 must already exist.
 
 SARIF is the default format, and `./results.sarif` is the default output path.
-Use `--export-format json` or `--export-format csv` to choose another format.
+Use `--export-format` to select `json`, `csv`, `html`, or `servicenow-avit`.
 An existing default output file is preserved. Pass `--output FILE` to choose
 a filename or explicitly replace it. Use `--output -` to pipe the complete
 artifact. Response filters, token controls, and `--full-output` require a
@@ -3299,7 +3299,7 @@ bytes to stdout. On Linux, file verification uses `/proc/self/fd`.
 codex-security export /path/to/scan-results --export-format json --output -
 ```
 
-You can also pipe CSV, ServiceNow AVIT CSV, or SARIF from the scan directory.
+You can also pipe CSV, HTML, ServiceNow AVIT CSV, or SARIF from the scan directory.
 For ServiceNow AVIT, supply `--avit-template FILE`. For SARIF, use
 `--source-root` to resolve source files. Exports by ID require verified saved
 artifacts. Selecting the latest scan also requires a repository lookup.
@@ -3314,9 +3314,9 @@ Replace `SCAN_ID` with the ID printed by `scan`. If you omit both the results
 directory and `--scan`, `export` uses the current repository's latest completed
 scan.
 
-When a scan records deferred review items, JSON, CSV, and ServiceNow AVIT
-exports print the count to stderr. The exported data stays unchanged.
-SARIF includes deferred review warnings in the report.
+When a scan records deferred review items, JSON, CSV, HTML, and ServiceNow AVIT
+exports print the count to stderr. HTML and SARIF include deferred review
+warnings in the report.
 For older results, select the saved scan by ID so the exporter can use the
 review stored in local history. A copied results directory may lack the count.
 
@@ -3324,6 +3324,11 @@ JSON preserves the saved findings. CSV marks them open, omits local triage state
 and retains distinct occurrence IDs. It escapes spreadsheet-formula prefixes and
 leading apostrophes; import removes the escape. Use JSON to recover ambiguous
 apostrophes from older CSV exports.
+
+For offline review, run `codex-security export --scan SCAN_ID --export-format html`
+and open `./findings.html`. This self-contained snapshot includes informational
+findings, warnings, and available details of deferred work. Expand a finding
+for locations and remediation. Check the workbench for current triage.
 
 For SARIF, `--source-root` adds source-line fingerprints that help tools match
 findings across scans. Before changing the scanned files or applying patches,
@@ -3403,9 +3408,10 @@ To print a policy workflow's saved threat model, pass its results directory and
 codex-security export /path/to/policy-results --artifact threat-model --output -
 ```
 
-`--output -` emits only artifact content, with diagnostics on stderr. Markdown
-and CSV stdout cannot combine with JSON command output. Exporting into a checkout
-does not make the model scan input; pass it with `--knowledge-base`.
+`--output -` emits only artifact content, with diagnostics on stderr. Markdown,
+CSV, and HTML stdout cannot combine with JSON command output. To use an exported
+threat model as scan input, pass it with `--knowledge-base` even if you saved
+it in the checkout.
 
 ### Export with the SDK
 
@@ -3422,7 +3428,8 @@ const exported = await exportArtifact({
 console.log(exported.path, exported.provenance);
 ```
 
-Use `artifact: "findings"` with `format: "csv" | "json" | "sarif"` for findings.
+Use `artifact: "findings"` with `format: "csv" | "html" | "json" | "sarif"` for findings.
+Only SARIF exports accept `sourceRoot` to compute source-line fingerprints.
 For ServiceNow, use `format: "servicenow-avit"` and set `avitTemplate` to the
 path of the application's populated CSV template.
 `output: "-"` streams stdout and returns null path/provenance. `signal` cancels the export.

@@ -9,7 +9,7 @@ security plugin, and TypeScript declarations, and uses ES modules.
 - Validate findings, generate patches, and verify existing fixes.
 - Draft security policies and save threat models.
 - Review saved findings, identify duplicates, classify severity, and suggest owners.
-- Import GitHub code scanning alerts, export SARIF, JSON, or CSV, and publish
+- Import GitHub code scanning alerts, export SARIF, JSON, CSV, or HTML, and publish
   findings to Linear or a findings service.
 - Import saved scanner reports locally or publish them to Codex Security Cloud.
   See the [scanner import guides](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/README.md) for supported vendors and formats.
@@ -786,8 +786,8 @@ await exportArtifact({
 });
 ```
 
-On Linux and macOS the same call also accepts `format: "csv"`, `format: "sarif"`,
-or `format: "servicenow-avit"` with `avitTemplate`.
+On Linux and macOS the same call also accepts `format: "csv"`, `format: "html"`,
+`format: "sarif"`, or `format: "servicenow-avit"` with `avitTemplate`.
 SARIF accepts `sourceRoot` on both systems. To export a saved model as
 Markdown, set `artifact: "threat-model"` and omit `format`. This also works
 for policy drafts and historical Markdown. To export by scan ID, the plugin
