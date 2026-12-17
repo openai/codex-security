@@ -348,7 +348,8 @@ test.skipIf(process.platform !== "win32")(
     await writeFile(
       preload,
       `const sqlite = require("node:sqlite");
-if (process.execPath === ${JSON.stringify(caches.LOCALAPPDATA)}) sqlite.DatabaseSync = undefined;
+if (process.execPath === ${JSON.stringify(caches.LOCALAPPDATA)}) sqlite.DatabaseSync = sqlite.backup = undefined;
+if (process.execPath === ${JSON.stringify(caches.XDG_CACHE_HOME)}) sqlite.backup = undefined;
 if (process.execPath === ${JSON.stringify(caches.USERPROFILE)} && !process.env.USERPROFILE)
   require("node:fs").writeFileSync(${JSON.stringify(marker)}, "used");
 `,
@@ -356,16 +357,18 @@ if (process.execPath === ${JSON.stringify(caches.USERPROFILE)} && !process.env.U
     Object.assign(environment, paths, {
       NODE_OPTIONS: `--require=${JSON.stringify(preload)}`,
     });
+    const snapshot = ["--helper", "snapshot-sqlite", "source"];
     launch(caches.XDG_CACHE_HOME, "--helper", "database-info");
-    environment["CODEX_MCP_NODE_PATH"] = caches.LOCALAPPDATA;
-    launch(caches.LOCALAPPDATA, "--helper", "database-info");
+    launch(caches.USERPROFILE, ...snapshot);
+    environment["CODEX_MCP_NODE_PATH"] = caches.XDG_CACHE_HOME;
+    launch(caches.XDG_CACHE_HOME, ...snapshot);
     delete environment["CODEX_MCP_NODE_PATH"];
 
     // Without a compatible managed runtime, never start a node.exe from the checkout.
-    delete environment["XDG_CACHE_HOME"];
     delete environment["USERPROFILE"];
     environment["PATH"] = dirname(caches.USERPROFILE);
-    launch(caches.LOCALAPPDATA, "--helper", "database-info");
+    launch(caches.LOCALAPPDATA, ...snapshot);
+    delete environment["XDG_CACHE_HOME"];
     launch(caches.LOCALAPPDATA, "--helper", "resolve-security-md");
     await expect(readFile(marker)).rejects.toMatchObject({ code: "ENOENT" });
   },

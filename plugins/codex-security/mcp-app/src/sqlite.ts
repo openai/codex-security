@@ -4,10 +4,12 @@ import { setTimeout as delay } from "node:timers/promises";
 import { sqliteFilename } from "./windows-path.js";
 
 /** Keep SDK imports and commands that don't use a database independent of SQLite. */
-export function requireSqlite() {
+export function requireSqlite(
+  feature: "DatabaseSync" | "backup" = "DatabaseSync",
+) {
   const sqlite = process.getBuiltinModule("node:sqlite");
-  if (typeof sqlite?.DatabaseSync !== "function")
-    throw new Error("node:sqlite.DatabaseSync is unavailable.");
+  if (typeof sqlite?.[feature] !== "function")
+    throw new Error(`node:sqlite.${feature} is unavailable.`);
   return sqlite;
 }
 
