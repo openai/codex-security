@@ -7,6 +7,7 @@ export { startDependencyToolServer } from "./src/dependency-trace/host-server.js
 import { closeSync, readFileSync, existsSync, realpathSync } from "node:fs";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { SealedContractError } from "./src/contract-values.js";
 export {
   parseCanonicalScanDraft,
   parseCurrentFindings,
@@ -144,7 +145,7 @@ function workbenchHelp(command: string) {
   return `Usage: ${command}\nReads a JSON object with stateDirectory and payload from stdin.${fields}`;
 }
 
-function reportError(error: unknown) {
+function reportError(error: unknown, fallback = 1) {
   console.error(
     escapeControls(error instanceof Error ? error.message : String(error)),
   );
@@ -153,7 +154,7 @@ function reportError(error: unknown) {
     "exitCode" in error &&
     (error.exitCode === 2 || error.exitCode === 73)
       ? error.exitCode
-      : 1;
+      : fallback;
 }
 
 const invokedPath = process.argv[1];
@@ -216,7 +217,16 @@ async function runHelper(): Promise<void> {
     // A closed diagnostic pipe must not invalidate a completed export.
     process.stderr.on("error", () => {});
     process.stdout.on("error", reportError);
-    await finalizeScanCommand(args);
+    // The standalone finalizer historically returns 2 for rejected input.
+    // Keep this mapping local to the helper so workbench failures retain their status.
+    await finalizeScanCommand(args).catch((error: unknown) =>
+      reportError(
+        error,
+        error instanceof SealedContractError || error instanceof SyntaxError
+          ? 2
+          : 1,
+      ),
+    );
   } else if (command === "validate-scan-contract") {
     process.exitCode = await validateScanContractCommand(args, posixHome);
   } else if (lazyCommand) {

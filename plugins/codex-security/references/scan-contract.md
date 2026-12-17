@@ -27,6 +27,8 @@ Retention is an explicit consumer decision. Producing a sealed bundle must not s
 
 ## Validation receipts
 
+The standalone `finalize-scan-contract` helper exits with code 0 on success. A scan contract violation or malformed JSON exits with code 2 and writes a diagnostic to stderr. For example, a finding whose `endLine` precedes `startLine` needs a corrected range before you retry.
+
 From the installed plugin directory, run `scripts/launch_codex_security_mcp --helper validate-scan-contract --scan-dir <scan-dir> --json-errors` to get one JSON receipt on stdout. On Windows use `scripts\launch_codex_security_mcp.cmd` with the same arguments. Build the plugin first when running from a source checkout. A valid bundle exits with code 0 and returns the usual success receipt. A missing completion timestamp produces this receipt.
 
 ```json

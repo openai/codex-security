@@ -469,6 +469,25 @@ test("stopped scans drop unsafe deferred paths and preserve the remaining review
   assert.match(prepared.warnings.join("\n"), /deferred coverage item/);
 });
 
+test("the standalone finalizer exits with status 2 for rejected drafts", async (t) => {
+  const { directory } = await fixture(t);
+  const file = join(directory, "findings.json");
+  const draft = JSON.parse(await readFile(file, "utf8"));
+  draft.findings[0].locations[0].startLine = 3;
+  for (const [contents, diagnostic] of [
+    [JSON.stringify(draft), /endLine must not precede startLine/],
+    ["{", /JSON/],
+  ] as const) {
+    await writeFile(file, contents);
+    const before = await snapshot(directory);
+    await assert.rejects(
+      runHelper("finalize-scan-contract", "--scan-dir", directory),
+      { code: 2, stdout: "", stderr: diagnostic },
+    );
+    assert.deepEqual(await snapshot(directory), before);
+  }
+});
+
 test("packaged exports validate the seal, respect custom schemas and preserve existing files", async (t) => {
   const { root, directory } = await fixture(t);
   const run = (...args: string[]) =>
