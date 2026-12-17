@@ -1,7 +1,7 @@
 import { mkdir, readdir, rename, symlink } from "node:fs/promises";
 import { writeJson } from "./support/json.js";
 import { git } from "./git-fixture.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { join, sep } from "node:path";
 import { afterEach, expect, mock, test } from "bun:test";
 import { main } from "../src/cli.js";
@@ -20,9 +20,7 @@ import {
   inspectorRepositoryUrl,
 } from "./support/inspector-import-fixtures.js";
 
-const { temporaryDirectory, cleanup } =
-  createApiTestFixtures("local-import-cli-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "local-import-cli-");
 
 const url = "https://github.com/example/project";
 const readback = ["findings", "imported", "example project"];

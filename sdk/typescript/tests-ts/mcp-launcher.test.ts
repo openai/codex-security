@@ -11,9 +11,8 @@ import {
 import { dirname, join, parse } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
-const { temporaryDirectory, cleanup } = createApiTestFixtures("mcp-launcher-");
-afterEach(cleanup);
+import { useTestDirectory } from "./support/temporary-directories.js";
+const temporaryDirectory = useTestDirectory(afterEach, "mcp-launcher-");
 const node = Bun.which("node")!;
 
 async function installWindowsLauncher(plugin: string) {
@@ -43,6 +42,26 @@ function runBatch(
     },
   );
 }
+
+test.skipIf(process.platform !== "win32")(
+  "Checkmarx collection never probes batch launcher runtimes",
+  async () => {
+    const root = await temporaryDirectory();
+    const launcher = await installWindowsLauncher(root);
+    const decoy = join(root, "decoy.cmd");
+    await writeFile(decoy, "@echo probed\r\n");
+    const result = runBatch(
+      `"${launcher}" --helper collect-checkmarx --help`,
+      root,
+      {
+        CODEX_BROWSER_USE_NODE_PATH: decoy,
+      },
+    );
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain("Checkmarx PowerShell");
+    expect(result.status).toBe(1);
+  },
+);
 
 function nodeCaches(root: string) {
   const runtime = join(
