@@ -139,8 +139,8 @@ test(
       { path: "examples/helper.py", excludedBy: "examples" },
     ]);
     assert.equal(
-      boundTraceResponse(second).coverage.discovery_omissions,
-      undefined,
+      "discovery_omissions" in boundTraceResponse(second).coverage,
+      false,
     );
   },
 );

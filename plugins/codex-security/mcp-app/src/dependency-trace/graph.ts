@@ -110,32 +110,45 @@ export const MAX_ITEMS = 128;
 // Leave room for the tool envelope as well as bounding the item count.
 export const MAX_GRAPH_RESPONSE_BYTES = 32 * 1024;
 
-/** Omit whole details, never shorten a citation or silently clip a name. */
-export function boundGraphResponse<T extends object>(
-  result: T,
-): T & {
+const detailFields = [
+  "scope",
+  "name",
+  "native_id",
+  "source",
+  "reason",
+  "calleeText",
+  "sourceText",
+] as const;
+type Detail = (typeof detailFields)[number];
+const removable = new Set<string>(detailFields);
+
+// Only detail fields can disappear. Arrays may lose whole items, including
+// citations, but the fields of each retained citation remain intact.
+type Projection<T> = T extends readonly (infer Item)[]
+  ? Projection<Item>[]
+  : T extends object
+    ? {
+        [K in keyof T as K extends Detail ? never : K]: Projection<T[K]>;
+      } & Partial<Pick<T, Extract<keyof T, Detail>>> & {
+          omitted_fields?: Detail[];
+        }
+    : T;
+type Omissions = {
   truncated?: true;
   response_omitted_items?: number;
   response_omitted_fields?: number;
-} {
+};
+
+/** Omit whole details, never shorten a citation or silently clip a name. */
+export function boundGraphResponse<T extends object>(
+  result: T,
+): Projection<T> & Omissions;
+export function boundGraphResponse(result: object) {
   const bytes = (value: unknown) =>
     Buffer.byteLength(JSON.stringify(value) ?? "null");
   if (bytes(result) <= MAX_GRAPH_RESPONSE_BYTES) return result;
-  const bounded = structuredClone(result) as T & {
-    truncated?: true;
-    response_omitted_items?: number;
-    response_omitted_fields?: number;
-  };
+  const bounded: object & Omissions = structuredClone(result);
   bounded.truncated = true;
-  const detailFields = new Set([
-    "scope",
-    "name",
-    "native_id",
-    "source",
-    "reason",
-    "calleeText",
-    "sourceText",
-  ]);
   while (bytes(bounded) > MAX_GRAPH_RESPONSE_BYTES) {
     let largest = 0;
     let omit: (() => void) | undefined;
@@ -162,7 +175,7 @@ export function boundGraphResponse<T extends object>(
           continue;
         }
         const size = bytes(child);
-        if (detailFields.has(key) && size > largest) {
+        if (removable.has(key) && size > largest) {
           largest = size;
           omit = () => {
             delete object[key];

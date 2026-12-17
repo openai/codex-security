@@ -5,7 +5,6 @@ import type {
   TraceEntity,
   TraceResult,
   TraceStep,
-  RuleExecution,
   TextMatch,
   NativeMatch,
 } from "./types.ts";
@@ -14,40 +13,51 @@ function entityKey({ kind, name, scope }: TraceEntity) {
   return [kind, name, scope];
 }
 
+type TraceResponse = ReturnType<typeof traceResponse>;
+type TraceSummary = Omit<TraceResponse, "coverage" | "ruleExecutions"> & {
+  coverage: Omit<TraceResponse["coverage"], "discovery_omissions"> & {
+    discovery_omitted_file_count?: number;
+  };
+  ruleExecutions?: ReturnType<typeof executionSummary>[];
+  trace_omitted?: number;
+  textMatches_omitted?: number;
+  truncated?: true;
+};
+
 // Keep the graph and the CLI candidate registry independent of the model view.
-export function boundTraceResponse<T extends object>(result: T) {
-  const view = { ...result };
-  const coverage = (
-    result as { coverage?: ReturnType<typeof traceResponse>["coverage"] }
-  ).coverage;
-  if (coverage?.discovery_omissions) {
-    const { discovery_omissions, ...rest } = coverage;
-    Object.assign(view, {
-      coverage: {
-        ...rest,
+export function traceSummary({
+  coverage,
+  ruleExecutions,
+  ...result
+}: TraceResponse) {
+  const { discovery_omissions, ...summary } = coverage;
+  const view: TraceSummary = {
+    ...result,
+    coverage: {
+      ...summary,
+      ...(discovery_omissions && {
         discovery_omitted_file_count: discovery_omissions.length,
-      },
-    });
+      }),
+    },
+    ...(ruleExecutions && {
+      ruleExecutions: ruleExecutions.map(executionSummary),
+    }),
+  };
+  if (view.trace.length > MAX_ITEMS) {
+    view.trace_omitted = view.trace.length - MAX_ITEMS;
+    view.trace = view.trace.slice(0, MAX_ITEMS);
+    view.truncated = true;
   }
-  const executions = (view as Record<string, unknown>).ruleExecutions;
-  if (Array.isArray(executions))
-    Object.assign(view, {
-      ruleExecutions: executions.map((entry) =>
-        entry.config === undefined
-          ? entry
-          : executionSummary(entry as RuleExecution),
-      ),
-    });
-  for (const key of ["trace", "textMatches"] as const) {
-    const items = (view as Record<string, unknown>)[key];
-    if (!Array.isArray(items) || items.length <= MAX_ITEMS) continue;
-    Object.assign(view, {
-      [key]: items.slice(0, MAX_ITEMS),
-      [key + "_omitted"]: items.length - MAX_ITEMS,
-      truncated: true,
-    });
+  if (view.textMatches.length > MAX_ITEMS) {
+    view.textMatches_omitted = view.textMatches.length - MAX_ITEMS;
+    view.textMatches = view.textMatches.slice(0, MAX_ITEMS);
+    view.truncated = true;
   }
-  return boundGraphResponse(view);
+  return view;
+}
+
+export function boundTraceResponse(result: TraceResponse) {
+  return boundGraphResponse(traceSummary(result));
 }
 
 export function traceResponse(result: TraceResult) {
@@ -103,8 +113,14 @@ export function traceResponse(result: TraceResult) {
       ]);
       let entry = steps.get(key);
       if (!entry) {
-        entry = { step, sources: new Map() };
+        entry = { step: { ...step }, sources: new Map() };
         steps.set(key, entry);
+      } else {
+        // A grouped call can span rules. Each native match retains its own IDs.
+        if (step.ruleExecutionId !== entry.step.ruleExecutionId)
+          delete entry.step.ruleExecutionId;
+        if (step.nativeRuleId !== entry.step.nativeRuleId)
+          delete entry.step.nativeRuleId;
       }
       let cited = entry.sources.get(source);
       if (!cited) {
