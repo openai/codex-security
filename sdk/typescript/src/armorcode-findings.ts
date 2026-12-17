@@ -27,7 +27,7 @@ function armorCodeId(value: unknown): string {
 }
 
 function stringValues(value: unknown): string[] {
-  const values = Array.isArray(value) ? value : value == null ? [] : [value];
+  const values = Array.isArray(value) ? value : [value];
   return values.flatMap((item) => {
     if (typeof item === "string" && item.trim()) return [item];
     if (typeof item === "number" && Number.isSafeInteger(item))
@@ -36,29 +36,32 @@ function stringValues(value: unknown): string[] {
   });
 }
 
+function armorCodeFile(value: unknown) {
+  return typeof value === "string" && !/[\\/]\.$/u.test(value)
+    ? repositoryFilePath(value)
+    : null;
+}
+
+function armorCodeLocation(value: unknown) {
+  if (!isRecord(value)) return [];
+  const { path, filePath, file, line, startLine, lineNumber } = value;
+  const source =
+    armorCodeFile(path) ?? armorCodeFile(filePath) ?? armorCodeFile(file);
+  if (!source) return [];
+  const number = [line, startLine, lineNumber].find(
+    (n): n is number => isSafeNonNegativeInteger(n) && n > 0,
+  );
+  return [{ path: source, line: number ?? null }];
+}
+
 function armorCodeLocations(finding: ArmorCodeFinding) {
-  for (const candidates of [
-    Array.isArray(finding["locations"]) ? finding["locations"] : [],
-    [finding["location"]],
-    [{ path: finding["filePath"], line: finding["lineNumber"] }],
-  ]) {
-    const locations = candidates.flatMap((value: unknown) => {
-      if (!isRecord(value)) return [];
-      const path = repositoryFilePath(
-        value["path"] ?? value["filePath"] ?? value["file"],
-      );
-      if (!path) return [];
-      const line = value["line"] ?? value["startLine"] ?? value["lineNumber"];
-      return [
-        {
-          path,
-          line: isSafeNonNegativeInteger(line) && line > 0 ? line : null,
-        },
-      ];
-    });
-    if (locations.length) return locations;
-  }
-  return [];
+  const { locations, location, filePath, lineNumber } = finding;
+  const files = Array.isArray(locations)
+    ? locations.flatMap(armorCodeLocation)
+    : [];
+  if (files.length) return files;
+  const single = armorCodeLocation(location);
+  return single.length ? single : armorCodeLocation({ filePath, lineNumber });
 }
 
 /** Recover the source repository independently of the finding's scan type. */
@@ -121,8 +124,6 @@ export function normalizeArmorCodeFindings(
           (value) =>
             typeof value === "string" && value.toLowerCase() === "sast",
         );
-      const cve = finding["cve"];
-      const advisories = strings(Array.isArray(cve) ? cve : [cve]);
       const ruleIds = stringValues(finding["ruleId"]);
       const weaknessIds = [
         ...stringValues(finding["cwe"]),
@@ -136,7 +137,7 @@ export function normalizeArmorCodeFindings(
         );
       const { url, findingUrl } = finding;
       const primary = scannerPrimaryUrl(url ?? findingUrl, "ArmorCode");
-      const evidence = {
+      const base = {
         title: requiredText(
           finding["title"] ?? finding["name"] ?? finding["findingName"],
           "ArmorCode finding title",
@@ -148,8 +149,6 @@ export function normalizeArmorCodeFindings(
             ? `${description}\n\nMitigation: ${mitigation}`
             : (description ?? mitigation),
         url: primary,
-        advisory_ids: [...new Set(advisories.map((id) => id.trim()))],
-        locations: armorCodeLocations(finding),
         ...(typeof lastUpdated === "number" &&
           Number.isSafeInteger(lastUpdated) && {
             source_updated_at: Math.floor(lastUpdated / 1000),
@@ -172,15 +171,23 @@ export function normalizeArmorCodeFindings(
         }),
         source_data: structuredClone(finding),
       } satisfies ExternalFindingEvidence;
-      // A bad secondary link must not disqualify an otherwise valid finding.
       const fallback =
-        typeof url === "string" && !evidence.url ? text(findingUrl) : null;
-      return validateEnrichedExternalEvidence(
-        evidence,
-        target,
+        typeof url === "string" && !primary ? text(findingUrl) : null;
+      const evidence =
         fallback && !/\p{Cc}/u.test(fallback) && URL.canParse(fallback)
-          ? { url: fallback }
-          : undefined,
+          ? validateEnrichedExternalEvidence(base, target, { url: fallback })
+          : base;
+      const cve = finding["cve"];
+      const ids = strings(Array.isArray(cve) ? cve : [cve]);
+      const advisory_ids = [...new Set(ids.map((id) => id.trim()))];
+      const locations = armorCodeLocations(finding);
+      // Keep the other field if one exceeds the target's limits.
+      return validateEnrichedExternalEvidence(
+        { ...evidence },
+        target,
+        { locations, advisory_ids },
+        { locations },
+        { advisory_ids },
       );
     },
     (finding) =>

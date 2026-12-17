@@ -245,48 +245,56 @@ test("numeric and text aliases for the same ArmorCode ID exclude both rows", asy
 });
 
 test.each(["local", "cloud"] as const)(
-  "prefers usable repository locations, retaining the original paths and CVEs in %s imports",
+  "normalizes ArmorCode paths and CVEs without losing %s source records",
   (target) => {
+    const cve = "CVE-2026-0101";
+    const longId = "é".repeat(257);
+    const longPath = "a".repeat(2049);
+    const link = "https://armorcode.example/1";
     const rows = [
-      {
-        locations: [],
-        filePath: "src\\query.ts",
-        lineNumber: 27,
-        cve: "CVE-2026-0101",
-      },
+      { locations: [], filePath: "src\\a.ts", lineNumber: 27, cve },
       {
         locations: [
           { path: "../outside" },
           { path: "C:\\app\\web.config" },
           { path: "./deploy/nginx.yaml", line: 8 },
+          { path: "/build/b.ts", filePath: "b.ts", line: 0, startLine: 9 },
         ],
-        filePath: "fallback.yaml",
-        cve: ["", "   ", "CVE-2026-0102", " CVE-2026-0102 "],
-      },
-      {
-        locations: [{ path: "/etc/service.conf" }],
-        location: { file: "src/handler.ts", startLine: 19 },
         filePath: "fallback.ts",
+        cve: ["", "   ", cve, " " + cve],
       },
-      {
-        locations: [{ path: "deploy/" }],
-        location: { path: "https://app.example/status" },
-        filePath: "src/status.ts",
-      },
-      { location: { path: "/etc/service.conf" }, cve: [" ", "CVE-2026-0103"] },
-    ].map((row, id) => ({ id, title: "Example", ...row }));
+      { locations: [{ path: "deploy/." }], location: { file: "src/c.ts" } },
+      { location: { path: "https://app.example/status" }, filePath: "d.ts" },
+      { location: { path: "/etc/service.conf" } },
+      { filePath: "e.ts", cve: longId, url: " ", findingUrl: link },
+      { locations: [], filePath: longPath, cve },
+    ].map((row, id) => ({ title: "Example", id, ...row }));
     const { findings, excluded } = normalizeArmorCodeFindings(rows, target);
     expect(excluded).toEqual([]);
-    expect(findings.map(({ evidence }) => evidence.source_data)).toEqual(rows);
-    expect(findings.map(({ evidence }) => evidence.locations)).toEqual([
-      [{ path: "src/query.ts", line: 27 }],
-      [{ path: "deploy/nginx.yaml", line: 8 }],
-      [{ path: "src/handler.ts", line: 19 }],
-      [{ path: "src/status.ts", line: null }],
+    const evidence = findings.map((f) => f.evidence);
+    expect(evidence.map((e) => e.source_data)).toEqual(rows);
+    const local = target === "local";
+    expect(evidence.map((e) => e.locations)).toEqual([
+      [{ path: "src/a.ts", line: 27 }],
+      [
+        { path: "deploy/nginx.yaml", line: 8 },
+        { path: "b.ts", line: 9 },
+      ],
+      [{ path: "src/c.ts", line: null }],
+      [{ path: "d.ts", line: null }],
       [],
+      [{ path: "e.ts", line: null }],
+      local ? [{ path: longPath, line: null }] : [],
     ]);
-    expect(findings[4]!.evidence.advisory_ids).toEqual(["CVE-2026-0103"]);
-    expect(findings[0]!.evidence.advisory_ids).toEqual(["CVE-2026-0101"]);
-    expect(findings[1]!.evidence.advisory_ids).toEqual(["CVE-2026-0102"]);
+    expect(evidence.map((e) => e.advisory_ids)).toEqual([
+      [cve],
+      [cve],
+      [],
+      [],
+      [],
+      local ? [longId] : [],
+      [cve],
+    ]);
+    expect(evidence[5]?.url).toBe(link);
   },
 );
