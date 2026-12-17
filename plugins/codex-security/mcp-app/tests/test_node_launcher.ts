@@ -11,6 +11,7 @@ const launcherTest = process.platform === "win32" ? test.skip : test;
 const directories = createTemporaryDirectories(true);
 after(() => directories.cleanup());
 const sourcePluginRoot = path.resolve(import.meta.dirname, "../..");
+const systemPaths = "/usr/local/bin/node /usr/bin/node /bin/node";
 
 function shellQuote(value: string): string {
   return "'" + value.replaceAll("'", "'\\''") + "'";
@@ -23,7 +24,12 @@ async function readLog(path: string) {
     .map((line) => JSON.parse(line));
 }
 
-async function fixture(managedHasSqlite = true, ordinaryHasSqlite = true) {
+type SqliteSupport = "none" | "database" | "backup";
+
+async function fixture(
+  support: SqliteSupport = "backup",
+  platform: "darwin" | "linux" = "darwin",
+) {
   const root = await directories.create("codex-security-node-launcher-");
   const launcher = path.join(root, "scripts", "launch_codex_security_mcp");
   const mcp = path.join(root, "mcp");
@@ -34,7 +40,7 @@ async function fixture(managedHasSqlite = true, ordinaryHasSqlite = true) {
       mkdir(directory, { recursive: true }),
     ),
   );
-  // Keep host-installed Node runtimes out of the simulated macOS runtime set.
+  // Keep host-installed Node runtimes out of the simulated runtime set.
   const fallback = path.join(root, "fallback-bin");
   await mkdir(fallback);
   const source = await readFile(
@@ -43,7 +49,9 @@ async function fixture(managedHasSqlite = true, ordinaryHasSqlite = true) {
   );
   await writeFile(
     launcher,
-    source.replace(/^ *PATH=.*$/m, `  PATH="\${PATH}:"${shellQuote(fallback)}`),
+    source
+      .replace(/^ *PATH=.*$/m, `  PATH="\${PATH}:"${shellQuote(fallback)}`)
+      .replace(systemPaths, '"$HOME/bin/node" "$HOME/later-bin/node"'),
   );
   await symlink(path.join(pluginRoot, "mcp"), mcp);
   await writeFile(
@@ -54,7 +62,7 @@ async function fixture(managedHasSqlite = true, ordinaryHasSqlite = true) {
   async function runtime(
     label: string,
     executable: string,
-    hasSqlite: boolean,
+    sqlite: SqliteSupport,
   ) {
     const preload = path.join(root, `${label}.cjs`);
     await mkdir(path.dirname(executable), { recursive: true });
@@ -63,19 +71,14 @@ async function fixture(managedHasSqlite = true, ordinaryHasSqlite = true) {
       `
 const { appendFileSync } = require("node:fs");
 appendFileSync(${JSON.stringify(launchLog)}, JSON.stringify({ runtime: ${JSON.stringify(label)}, argv: process.argv.slice(1) }) + "\\n");
-if (process.execArgv.includes("-e")) Object.defineProperty(process, "platform", { value: "darwin" });
-const Module = require("node:module");
-const load = Module._load;
-Module._load = function(request, ...args) {
-  if (${JSON.stringify(!hasSqlite)} && request === "node:sqlite")
-    throw new Error("No such built-in module: node:sqlite");
-  return load.call(this, request, ...args);
-};
+if (process.execArgv.includes("-e")) Object.defineProperty(process, "platform", { value: ${JSON.stringify(platform)} });
+if (${sqlite === "database"}) require("node:sqlite").backup = undefined;
 `,
     );
+    const flags = sqlite === "none" ? "--no-experimental-sqlite" : "";
     await writeFile(
       executable,
-      `#!/bin/sh\nexec ${shellQuote(process.execPath)} --no-addons --require ${shellQuote(preload)} "$@"\n`,
+      `#!/bin/sh\nexec ${shellQuote(process.execPath)} --no-addons ${flags} --require ${shellQuote(preload)} "$@"\n`,
       { mode: 0o755 },
     );
     return executable;
@@ -87,12 +90,12 @@ Module._load = function(request, ...args) {
       root,
       "codex-runtimes/codex-primary-runtime/dependencies/node/bin/node",
     ),
-    managedHasSqlite,
+    support,
   );
   const ordinary = await runtime(
     "ordinary",
     path.join(root, "bin", "node"),
-    ordinaryHasSqlite,
+    support,
   );
   const env: NodeJS.ProcessEnv = {
     ...process.env,
@@ -116,13 +119,14 @@ Module._load = function(request, ...args) {
     fallback,
     launcher,
     ordinary,
-    async addPathRuntime() {
+    async addFallbackRuntime() {
       const executable = await runtime(
         "later",
         path.join(root, "later-bin", "node"),
-        true,
+        "backup",
       );
-      env.PATH += path.delimiter + path.dirname(executable);
+      if (platform === "darwin")
+        env.PATH += path.delimiter + path.dirname(executable);
     },
     run(args: string[], override?: string, input = "preserved helper input\n") {
       return spawnSync("/bin/sh", [launcher, "--helper", ...args], {
@@ -189,8 +193,8 @@ printf '%s' "$PATH"
 launcherTest(
   "macOS helpers try later PATH runtimes after an incompatible first runtime",
   async () => {
-    const setup = await fixture(false, false);
-    await setup.addPathRuntime();
+    const setup = await fixture("none");
+    await setup.addFallbackRuntime();
     const result = setup.run(
       ["database-info"],
       undefined,
@@ -207,6 +211,45 @@ launcherTest(
     assert.deepEqual(await setup.helperRuntimes(), ["later"]);
   },
 );
+
+for (const platform of ["darwin", "linux"] as const) {
+  launcherTest(
+    `${platform} prefers SQLite backup only for snapshots`,
+    async () => {
+      const setup = await fixture("database", platform);
+      await setup.addFallbackRuntime();
+      const info = setup.run(
+        ["database-info"],
+        undefined,
+        JSON.stringify(setup.root),
+      );
+      assert.equal(info.status, 0, info.stderr);
+      const { databasePath } = JSON.parse(info.stdout);
+      const destination = path.join(setup.root, "snapshot.db");
+      const snapshot = setup.run([
+        "snapshot-sqlite",
+        databasePath,
+        destination,
+      ]);
+      assert.equal(snapshot.status, 0, snapshot.stderr);
+      assert.ok(existsSync(destination));
+
+      const parent = path.join(setup.root, "nested");
+      const explicit = setup.run(
+        ["snapshot-sqlite", databasePath, path.join(parent, "snapshot.db")],
+        setup.ordinary,
+      );
+      assert.equal(explicit.status, 1);
+      assert.match(explicit.stderr, /node:sqlite\.backup/);
+      assert.equal(existsSync(parent), false);
+      assert.deepEqual(await setup.helperRuntimes(), [
+        "managed",
+        "later",
+        "ordinary",
+      ]);
+    },
+  );
+}
 
 test(
   "Linux helpers use a system SQLite fallback without probing the checkout PATH",
@@ -240,7 +283,6 @@ test(
     await symlink(installedNode, systemLink);
     const source = await readFile(launcher, "utf8");
     // Relocate only the fixed system paths so the test can supply a system symlink.
-    const systemPaths = "/usr/local/bin/node /usr/bin/node /bin/node";
     assert.ok(source.includes(systemPaths));
     const fixtureLauncher = path.join(root, "scripts", "launch");
     await mkdir(path.dirname(fixtureLauncher));
@@ -281,6 +323,17 @@ test(
     const selected = run(systemLink, path.dirname(systemLink));
     assert.equal(selected.status, 0, selected.stderr);
     assert.deepEqual(JSON.parse(selected.stdout), JSON.parse(linked.stdout));
+
+    // A later managed runtime must work even when system fallback is disabled.
+    const cached = path.join(
+      root,
+      ".cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node",
+    );
+    await mkdir(path.dirname(cached), { recursive: true });
+    await symlink(installedNode, cached);
+    const managed = run(systemLink, "");
+    assert.equal(managed.status, 0, managed.stderr);
+    assert.deepEqual(JSON.parse(managed.stdout), JSON.parse(linked.stdout));
     assert.equal(existsSync(marker), false);
   },
 );
@@ -343,7 +396,7 @@ launcherTest(
       "validate-patch-risk-assessment",
       "resolve-security-md",
     ]) {
-      const setup = await fixture(false, false);
+      const setup = await fixture("none");
       const result = setup.run(
         command === "resolve-security-md"
           ? [command, "--repo", setup.repo, "--list"]
