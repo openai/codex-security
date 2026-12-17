@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { hash } from "node:crypto";
 import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { importSource } from "./import-module.ts";
+import { importPluginSource, importSource } from "./import-module.ts";
 import { finding, scanId } from "./scan-draft-fixture.ts";
+import { readJson, writeJson } from "./support/json.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 
 const { scanReport } = await importSource("src/scan-report.ts");
@@ -320,6 +322,53 @@ test("lead review distinguishes missing inventory, lockfile metadata and readabl
   );
   assert.match(locked, /Inconclusive version comparisons \| 1 \(fixture\)/);
   assert.doesNotMatch(locked, /No dependency versions/);
+});
+
+test("sealed exports require integer tokens for lead run and result indices", async (t) => {
+  const { exportScanArtifact } = await importPluginSource(
+    "src/artifact-export.ts",
+  );
+  const temporary = createTemporaryDirectories(true);
+  t.after(() => temporary.cleanup());
+  const scanDir = await temporary.create("lead-export-");
+  const example = join(import.meta.dirname, "../../examples/completed-scan");
+  const manifest = await readJson(example, "scan-manifest.json");
+  const document = await readJson(example, "findings.json");
+  const lead = {
+    report: "alerts.sarif",
+    run: 0,
+    result: 1,
+    ruleId: "retained",
+  };
+  document.findings[0].provenance.lead = {
+    ...lead,
+    chain: [
+      { ...lead, run: 2, ruleId: "decimal-run" },
+      { ...lead, result: 3, ruleId: "decimal-result" },
+    ],
+  };
+  const findings = JSON.stringify(document)
+    .replace('"run":2', '"run":2.0')
+    .replace('"result":3', '"result":3e0');
+  manifest.scan.artifacts[0].sha256 = hash("sha256", findings);
+  await writeFile(join(scanDir, "findings.json"), findings);
+  await writeJson(join(scanDir, "scan-manifest.json"), manifest);
+  for (const format of ["sarif", "csv", "servicenow-avit"]) {
+    const { contents } = await exportScanArtifact({
+      scanDir,
+      format,
+      output: "-",
+      avitTemplate:
+        format === "servicenow-avit"
+          ? join(
+              import.meta.dirname,
+              "../../../../examples/servicenow-avit-template.csv",
+            )
+          : undefined,
+    });
+    assert.match(contents.toString(), /Lead alerts: retained/, format);
+    assert.doesNotMatch(contents.toString(), /decimal-(run|result)/, format);
+  }
 });
 
 for (const kind of ["primary", "corroborating"]) {

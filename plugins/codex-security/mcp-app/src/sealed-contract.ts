@@ -474,7 +474,8 @@ async function readSealedContract(
         path,
         bytes,
         profile,
-        sarif && filename === "findings.json",
+        // All projected summaries require integer tokens for lead citations.
+        exporting && format !== "json" && filename === "findings.json",
       );
     }
     const rawManifest = await readScanJson(manifestFile);
@@ -1360,7 +1361,7 @@ function parseJson(
   path: string,
   bytes: Uint8Array,
   profile: AdmissionProfile | "model-draft" = "sdk",
-  sarif = false,
+  preserveDecimals = false,
 ): Record<string, unknown> {
   let text: string;
   try {
@@ -1374,7 +1375,7 @@ function parseJson(
   }
   let payload: unknown;
   try {
-    payload = JSON.parse(text, sarif ? rememberDecimal : undefined);
+    payload = JSON.parse(text, preserveDecimals ? rememberDecimal : undefined);
   } catch (error) {
     const message = `${path}: invalid JSON: ${String(error)}`;
     throw new ContractValidationError(
