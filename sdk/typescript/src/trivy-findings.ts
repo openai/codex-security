@@ -1,6 +1,5 @@
 import { posix, sep } from "node:path";
 import type { ExternalImportTarget } from "./external-import-contract.js";
-import { validateExternalEvidence } from "./external-import-contract.js";
 import type { ExternalFindings } from "./external-findings.js";
 import { isGitHubCloudHost, isGitSsh, parseGitRemote } from "./git-remote.js";
 import {
@@ -9,8 +8,8 @@ import {
 } from "./hosted-git-repository.js";
 import { isRecord } from "./record.js";
 import {
+  normalizeScannerFindings,
   array,
-  normalizeRecords,
   scannerJsonReader,
   record,
   relativePath,
@@ -452,7 +451,7 @@ export function normalizeTrivyFindings(
       entries.push({ result: context, packages, value });
   }
 
-  const findings = normalizeRecords(
+  const findings = normalizeScannerFindings(
     entries,
     (entry) => {
       const row = occurrence(entry, root);
@@ -497,53 +496,50 @@ export function normalizeTrivyFindings(
         if (!lines.size) locations.push({ path: declaration, line: null });
         for (const line of lines) locations.push({ path: declaration, line });
       }
-      return validateExternalEvidence(
-        {
-          title: text(vulnerability["Title"]) ?? `${advisory} in ${name}`,
-          severity: reportableScannerSeverity(vulnerability["Severity"]),
-          description: text(vulnerability["Description"]),
-          url: scannerPrimaryUrl(vulnerability["PrimaryURL"], "Trivy"),
-          advisory_ids: [
-            ...new Set([advisory, ...strings(vulnerability["VendorIDs"])]),
-          ],
-          packages: [
-            {
-              name,
-              ecosystem,
-              manifest_path: manifest,
-              installed_version: text(vulnerability["InstalledVersion"]),
-              fixed_versions:
-                text(vulnerability["FixedVersion"])
-                  ?.split(",")
-                  .map((version) => version.trim())
-                  .filter(Boolean) ?? [],
-            },
-          ],
-          locations,
-          branch: text(metadata["Branch"]),
-          source_scan_id: text(document["ReportID"]),
-          source_data: structuredClone({
-            scanRoot: root,
-            report,
-            result,
-            vulnerability,
-            ...(pkg
-              ? {
-                  package: pick(pkg, [
-                    "ID",
-                    "Name",
-                    "Version",
-                    "Identifier",
-                    "FilePath",
-                    "Relationship",
-                    "Locations",
-                  ]),
-                }
-              : {}),
-          }),
-        },
-        target,
-      );
+      return {
+        title: text(vulnerability["Title"]) ?? `${advisory} in ${name}`,
+        severity: reportableScannerSeverity(vulnerability["Severity"]),
+        description: text(vulnerability["Description"]),
+        url: scannerPrimaryUrl(vulnerability["PrimaryURL"], "Trivy"),
+        advisory_ids: [
+          ...new Set([advisory, ...strings(vulnerability["VendorIDs"])]),
+        ],
+        packages: [
+          {
+            name,
+            ecosystem,
+            manifest_path: manifest,
+            installed_version: text(vulnerability["InstalledVersion"]),
+            fixed_versions:
+              text(vulnerability["FixedVersion"])
+                ?.split(",")
+                .map((version) => version.trim())
+                .filter(Boolean) ?? [],
+          },
+        ],
+        locations,
+        branch: text(metadata["Branch"]),
+        source_scan_id: text(document["ReportID"]),
+        source_data: structuredClone({
+          scanRoot: root,
+          report,
+          result,
+          vulnerability,
+          ...(pkg
+            ? {
+                package: pick(pkg, [
+                  "ID",
+                  "Name",
+                  "Version",
+                  "Identifier",
+                  "FilePath",
+                  "Relationship",
+                  "Locations",
+                ]),
+              }
+            : {}),
+        }),
+      };
     },
     (entry) => {
       const { result, advisory, name, pkgPath, targetPath, packagePath } =

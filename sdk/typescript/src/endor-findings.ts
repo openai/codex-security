@@ -1,11 +1,11 @@
 import {
   type ExternalImportTarget,
   validateEnrichedExternalEvidence,
-  validateExternalEvidence,
 } from "./external-import-contract.js";
 import type { ExternalFindings } from "./external-findings.js";
 import { asRecord } from "./record.js";
 import {
+  normalizeScannerFindings,
   array,
   normalizeRecords,
   scannerJsonReader,
@@ -270,7 +270,7 @@ export function normalizeEndorSarif(
     if (driver["name"] !== "endorctl")
       throw new Error("Expected the endorctl SARIF producer.");
   });
-  return normalizeRecords(
+  return normalizeScannerFindings(
     entries,
     ({ result: value, context }) => {
       const result = record(value, "Endor result");
@@ -321,28 +321,25 @@ export function normalizeEndorSarif(
           },
         ];
       });
-      return validateExternalEvidence(
-        {
-          title: text(short["text"]) ?? text(rule?.["name"]) ?? ruleId,
-          url: scannerPrimaryUrl(properties["finding-url"], "Endor"),
-          description: [
-            text(message["markdown"]) ?? text(message["text"]),
-            text(full["text"]),
-            text(help["markdown"]) ?? text(help["text"]),
-          ]
-            .filter(Boolean)
-            .join("\n\n"),
-          // Diagnostic level and CVSS are not Endor's finding severity. Keep both as source evidence.
-          severity: "unknown",
-          locations: [
-            ...new Map(
-              locations.map((location) => [JSON.stringify(location), location]),
-            ).values(),
-          ],
-          source_data: sourceData(),
-        },
-        target,
-      );
+      return {
+        title: text(short["text"]) ?? text(rule?.["name"]) ?? ruleId,
+        url: scannerPrimaryUrl(properties["finding-url"], "Endor"),
+        description: [
+          text(message["markdown"]) ?? text(message["text"]),
+          text(full["text"]),
+          text(help["markdown"]) ?? text(help["text"]),
+        ]
+          .filter(Boolean)
+          .join("\n\n"),
+        // Diagnostic level and CVSS are not Endor's finding severity. Keep both as source evidence.
+        severity: "unknown",
+        locations: [
+          ...new Map(
+            locations.map((location) => [JSON.stringify(location), location]),
+          ).values(),
+        ],
+        source_data: sourceData(),
+      };
     },
     ({ result }) =>
       requiredText(
