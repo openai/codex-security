@@ -185,7 +185,7 @@ export async function writeAttributions(root: string, wanted: Packages) {
   );
   const scannerSource =
     "https://github.com/openai/codex-security/tree/" +
-    (process.env["SCANNER_SHA"] || "f05a0b096cc881242ddf34a4d6b3ce0f322f3cf9");
+    (process.env["SCANNER_SHA"] || "582429da47920b95ed88cbc8b5a3bb1018db80eb");
   const sources: Record<string, string> = readJson(
     join(here, "native-sources.json"),
   );
