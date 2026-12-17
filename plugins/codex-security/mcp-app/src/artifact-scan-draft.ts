@@ -1428,15 +1428,16 @@ async function preserveScanDraft(
     let acceptProgress = retainedHasOutstandingWork;
     for (const observation of progressSources) {
       const progress = structuredClone(observation);
-      const deferred = progress.reviewState.deferred.filter(
+      const review = progress.reviewState;
+      const deferred = review.deferred.filter(
         (row) =>
           keepsGenericWork(row) || !includesWork(terminalOutcomeIds, row),
       );
       const pending = new Set(deferred);
-      progress.reviewState.surfaces = progress.reviewState.surfaces.filter(
+      review.surfaces = review.surfaces.filter(
         (surface) =>
           surface.disposition !== "needs_follow_up" ||
-          !progress.reviewState.deferred.some(
+          !review.deferred.some(
             (row) => !pending.has(row) && linkedToSurface(row, surface.id),
           ) ||
           deferred.some((row) => linkedToSurface(row, surface.id)),
@@ -1449,8 +1450,8 @@ async function preserveScanDraft(
         ),
       );
       const newWork = [
-        ...progress.reviewState.deferred,
-        ...progress.reviewState.surfaces.filter(
+        ...review.deferred,
+        ...review.surfaces.filter(
           (row) => row.disposition === "needs_follow_up",
         ),
       ].some((row) => !includesWork(terminalWorkIds, row));
@@ -1462,7 +1463,7 @@ async function preserveScanDraft(
           sources.unshift({
             ...progress,
             reviewState: {
-              ...progress.reviewState,
+              ...review,
               surfaces: [],
               deferred: [],
               openQuestions: [],
@@ -1473,7 +1474,7 @@ async function preserveScanDraft(
       }
       result.complete = false;
       const resolved = reconcileDeferredSurfaces(
-        progress.reviewState,
+        review,
         sources,
         reopenedIds,
         new Set(),
@@ -1485,7 +1486,7 @@ async function preserveScanDraft(
         {
           ...result.reviewState,
           deferred,
-          surfaces: progress.reviewState.surfaces.filter(
+          surfaces: review.surfaces.filter(
             (surface) =>
               (keepsGenericWork(surface) ||
                 !coverageIds(surface).some((id) =>
@@ -1536,20 +1537,6 @@ async function preserveScanDraft(
         ? surfaces.filter((row) => row.disposition === "needs_follow_up")
         : [],
   );
-
-  const preserveDetails = (current: JsonObject, previous: JsonObject) => {
-    const reservedIdentity =
-      current.identity === undefined &&
-      previous.identity !== undefined &&
-      result.findings.some(
-        (finding) =>
-          finding !== current &&
-          finding.identity !== undefined &&
-          sameSavedFinding(finding, previous),
-      );
-    preserveFindingDetails(current, previous);
-    if (reservedIdentity) delete current.identity;
-  };
 
   for (const source of sources) {
     for (const previous of source.reviewState.surfaces) {
@@ -1621,12 +1608,10 @@ async function preserveScanDraft(
         (item) => findingCandidateId(item) === candidateId,
       );
       if (finding) {
-        const provenance = finding.provenance;
+        const { provenance } = finding;
         if (pending.candidate !== undefined)
           provenance.originalCandidates = exactUnion(
-            Array.isArray(provenance.originalCandidates)
-              ? provenance.originalCandidates
-              : [],
+            asArray(provenance.originalCandidates),
             [pending.candidate],
           );
         if (isObject(pending.finding))
@@ -1645,107 +1630,8 @@ async function preserveScanDraft(
         }
       }
     }
-    const uniqueSource = (matches: (row: CanonicalFinding) => boolean) =>
-      source.findings.filter(matches).length === 1;
-    const assignedFindings = new Set<CanonicalFinding>();
-    const unmatchedFindings = new Set(
-      source.findings.filter((previous) => {
-        const matches = result.findings.filter((current) =>
-          sameExplicitFinding(current, previous),
-        );
-        for (const current of matches) assignedFindings.add(current);
-        return !matches.length;
-      }),
-    );
-    for (const finding of source.findings) {
-      const candidateId = findingCandidateId(finding);
-      const disposition =
-        candidateId === undefined
-          ? undefined
-          : dispositions.find((item) => item.candidateId === candidateId);
-      if (disposition) {
-        disposition.finding ??= structuredClone(finding);
-        continue;
-      }
-      const available = result.findings.filter(
-        (current) =>
-          !assignedFindings.has(current) ||
-          sameExplicitFinding(current, finding),
-      );
-      const matches = available.filter((current) =>
-        sameSavedFinding(current, finding),
-      );
-      const containing = matches.filter((current) =>
-        containsSavedFinding(current, finding),
-      );
-      const match = only(matches);
-      const unchanged = only(containing);
-      const revision = only(
-        matches.filter((current) => sameSavedRevision(current, finding)),
-      );
-      let selected: CanonicalFinding | undefined;
-      if (
-        match &&
-        uniqueSource(
-          (current) =>
-            (finding.identity === undefined ||
-              match.identity === undefined ||
-              current.identity !== undefined) &&
-            (current === finding ||
-              unmatchedFindings.has(current) ||
-              sameExplicitFinding(current, finding)) &&
-            sameSavedFinding(current, unchanged ? finding : match),
-        )
-      )
-        selected = match;
-      // An unchanged sibling still owns its previously published identity.
-      else if (
-        unchanged &&
-        uniqueSource((previous) => containsSavedFinding(unchanged, previous))
-      )
-        selected = unchanged;
-      else if (
-        revision &&
-        uniqueSource((current) => sameSavedRevision(current, revision))
-      )
-        selected = revision;
-      if (selected) {
-        preserveDetails(selected, finding);
-        assignedFindings.add(selected);
-      } else if (
-        !available.some((current) => {
-          const history = current.provenance.previousFindings;
-          return (
-            Array.isArray(history) &&
-            history.some((previous) => {
-              if (
-                !isObject(previous) ||
-                !containsSavedFinding(previous, finding) ||
-                !uniqueSource((sibling) =>
-                  containsSavedFinding(previous, sibling),
-                )
-              )
-                return false;
-              preserveFindingDetails(previous, finding);
-              return true;
-            })
-          );
-        }) &&
-        containing.length === 0
-      ) {
-        const retained = structuredClone(finding);
-        result.findings.push(retained);
-        assignedFindings.add(retained);
-      }
-    }
-    const resolvedIds = new Set(
-      [
-        ...result.findings.map(findingCandidateId),
-        ...dispositions
-          .filter((item) => !keepsGenericWork(item))
-          .map((item) => item.candidateId ?? item.id),
-      ].filter((value): value is string => typeof value === "string"),
-    );
+    mergeSavedFindings(result.findings, source.findings, dispositions);
+    const resolvedIds = completedCandidateIds(result);
     const pendingIds = new Set(
       deferred
         .filter((item) => !keepsGenericWork(item))
@@ -3164,16 +3050,96 @@ function restoreStandardAnchors(
   }
 }
 
-function only(rows: CanonicalFinding[]) {
-  return rows.length === 1 ? rows[0] : undefined;
-}
-
-function sameExplicitFinding(left: CanonicalFinding, right: CanonicalFinding) {
-  return (
-    left.identity !== undefined &&
-    right.identity !== undefined &&
-    sameSavedFinding(left, right)
+function mergeSavedFindings(
+  findings: CanonicalFinding[],
+  saved: CanonicalFinding[],
+  dispositions: DraftSurface[],
+) {
+  const identifiedMatch = (a: JsonObject, b: JsonObject) =>
+    a.identity !== undefined &&
+    b.identity !== undefined &&
+    sameSavedFinding(a, b);
+  // Reserve explicit identities before matching siblings without IDs.
+  const assigned = new Set<CanonicalFinding>();
+  const unmatched = new Set(
+    saved.filter((previous) => {
+      const matches = findings.filter((row) => identifiedMatch(row, previous));
+      for (const row of matches) assigned.add(row);
+      return !matches.length;
+    }),
   );
+  const uniqueOwner = (row: JsonObject) =>
+    saved.filter((sibling) => containsSavedFinding(row, sibling)).length === 1;
+  for (const finding of saved) {
+    const id = findingCandidateId(finding);
+    const disposition =
+      id === undefined
+        ? undefined
+        : dispositions.find((item) => item.candidateId === id);
+    if (disposition) {
+      disposition.finding ??= structuredClone(finding);
+      continue;
+    }
+    const available = findings.filter(
+      (row) => !assigned.has(row) || identifiedMatch(row, finding),
+    );
+    const matches = available.filter((row) => sameSavedFinding(row, finding));
+    const containing = matches.filter((row) =>
+      containsSavedFinding(row, finding),
+    );
+    const revisions = matches.filter((row) => sameSavedRevision(row, finding));
+    // A unique match must also be unambiguous in the opposite direction.
+    const match = matches.length === 1 ? matches[0] : undefined;
+    const direct =
+      match &&
+      saved.filter(
+        (row) =>
+          (finding.identity === undefined ||
+            match.identity === undefined ||
+            row.identity !== undefined) &&
+          (row === finding ||
+            unmatched.has(row) ||
+            identifiedMatch(row, finding)) &&
+          sameSavedFinding(row, containing.length === 1 ? finding : match),
+      ).length === 1;
+    let target = direct ? match : undefined;
+    if (!target && containing.length === 1 && uniqueOwner(containing[0]!))
+      target = containing[0];
+    if (
+      !target &&
+      revisions.length === 1 &&
+      saved.filter((row) => sameSavedRevision(row, revisions[0]!)).length === 1
+    )
+      target = revisions[0];
+    if (target) {
+      // An unchanged sibling still owns its previously published identity.
+      const reserved =
+        target.identity === undefined &&
+        findings.some((row) => identifiedMatch(row, finding));
+      preserveFindingDetails(target, finding);
+      if (reserved) delete target.identity;
+      assigned.add(target);
+      continue;
+    }
+    const preserved = available.some((row) => {
+      const history = row.provenance.previousFindings;
+      if (!Array.isArray(history)) return false;
+      const previous = history.find(
+        (item) =>
+          isObject(item) &&
+          containsSavedFinding(item, finding) &&
+          uniqueOwner(item),
+      );
+      if (!previous) return false;
+      preserveFindingDetails(previous, finding);
+      return true;
+    });
+    if (!preserved && !containing.length) {
+      const retained = structuredClone(finding);
+      findings.push(retained);
+      assigned.add(retained);
+    }
+  }
 }
 
 function sameSavedFinding(left: JsonObject, right: JsonObject): boolean {
@@ -3246,8 +3212,8 @@ export function preserveFindingDetails(
     "originalCandidates",
   ] as const) {
     const values = exactUnion(
-      Array.isArray(provenance[field]) ? provenance[field] : [],
-      Array.isArray(oldProvenance[field]) ? oldProvenance[field] : [],
+      asArray(provenance[field]),
+      asArray(oldProvenance[field]),
     );
     const fieldSchema =
       field === "sourceFindingIds" || field === "sourceFindings"
@@ -3270,9 +3236,7 @@ export function preserveFindingDetails(
     )
       delete original.provenance.sourceFindings;
     provenance.previousFindings = exactUnion(
-      Array.isArray(provenance.previousFindings)
-        ? provenance.previousFindings
-        : [],
+      asArray(provenance.previousFindings),
       [original],
     );
   }
@@ -3369,6 +3333,10 @@ function preserveScanCoverage(
     }
   }
   return result;
+}
+
+function asArray(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : [];
 }
 
 function exactUnion<Value>(...groups: Value[][]): Value[] {
