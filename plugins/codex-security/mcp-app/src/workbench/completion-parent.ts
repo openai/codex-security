@@ -1,7 +1,8 @@
 import { isDeepStrictEqual } from "node:util";
 import { hash } from "node:crypto";
 import { importTargetName } from "../contract-values";
-import { basename } from "node:path";
+import { basename, join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import { contractJson, parseContractJson } from "../contract-json";
 import type { ScanManifest } from "../models";
 import { asRecord, isRecord } from "../record";
@@ -23,6 +24,80 @@ type Document = Record<string, unknown>;
 export function completionDocument(bytes: Buffer): Document | undefined {
   const value = parseContractJson(bytes);
   return isRecord(value) ? value : undefined;
+}
+
+export function matchesPendingDraft(
+  scan: CompletionScan,
+  bytes: Buffer | undefined | null,
+) {
+  const dir = String(scan.scan_dir);
+  if (scan.seal_manifest_digest !== null) return;
+  if (scan.finalized_review_json === null) return true;
+  // The checkpoint selection may have committed just before the seal write.
+  // Budget recovery can create the first manifest, so a missing draft
+  // digest must match an absent file. Both projected files are required.
+  const review: unknown = JSON.parse(String(scan.finalized_review_json));
+  if (!isRecord(review) || !isRecord(review.pendingDraft)) return;
+  const pending = review.pendingDraft;
+  const external = typeof pending.coverage === "string";
+  const reviewFile = readCompletionFile(
+    dir,
+    external ? "coverage.json" : "checkpoint-head.json",
+  );
+  const findings = readCompletionFile(dir, "findings.json");
+  if (
+    pending.manifest === (bytes ? hash("sha256", bytes) : undefined) &&
+    reviewFile &&
+    (external ? pending.coverage : pending.head) ===
+      hash("sha256", reviewFile) &&
+    findings &&
+    pending.findings === hash("sha256", findings)
+  )
+    return true;
+}
+
+// Older workbenches recorded the selected aggregate and its surface count,
+// but no digest for separate coverage. Snapshot it on the first verified
+// resume or on stop. Retention still verifies the whole seal, scope and count.
+export function legacyDeepReview(
+  db: DatabaseSync,
+  id: string,
+  dir: string,
+  verified?: { digest: string; surfaces: number },
+) {
+  const name = "scan-manifest.json";
+  const row = db
+    .prepare(
+      `SELECT r.terminal_reviewed_surface_count AS count
+       FROM deep_scan_runs r JOIN scans s ON r.scan_id=s.id
+       WHERE s.id=? AND s.finalized_review_json IS NULL AND r.status='succeeded'
+       AND r.manifest_path=? AND r.terminal_reviewed_surface_count IS NOT NULL`,
+    )
+    .get(id, join(dir, name));
+  if (!row) return;
+  const record = (manifestDigest: string) =>
+    JSON.stringify({ manifestDigest, legacySurfaceCount: row.count });
+  if (verified) {
+    if (row.count !== verified.surfaces)
+      throw new Error("Prepared Deep Scan surface count changed.");
+    return record(verified.digest);
+  }
+  try {
+    const bytes = readCompletionFile(dir, name);
+    const body = bytes && completionDocument(bytes)?.scan;
+    if (
+      !bytes ||
+      !isRecord(body) ||
+      body.status !== "completed" ||
+      body.coverageRef !== "coverage.json" ||
+      body.id !== id
+    )
+      return;
+    return record("sha256:" + hash("sha256", bytes));
+  } catch {
+    // An unreadable aggregate must not prevent cancellation.
+    return;
+  }
 }
 
 // Initial publication, replay and interrupted writes must derive identical

@@ -66,7 +66,9 @@ export function unchangedSelection(
     const dir = String(scan.scan_dir),
       id = String(scan.id);
     const frozen = frozenSelection(dir, id, sources, heads);
-    if (preserve) return true;
+    // A verified external aggregate is already the coordinator's selection.
+    // Live workers cannot contribute further results to it.
+    if (preserve || retained.sealedAggregate) return true;
 
     // Sealing a Deep aggregate fixes the chosen projection and input.
     // Older batches on disk are not new work to recover.

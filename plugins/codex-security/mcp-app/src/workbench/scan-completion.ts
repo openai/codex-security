@@ -30,6 +30,7 @@ import { savedWorkers } from "./worker-observation";
 import {
   captureParent,
   completionDocument,
+  matchesPendingDraft,
   readCompletionDraft,
 } from "./completion-parent";
 import { targetWarning, targetWarnings } from "./completion-target";
@@ -48,6 +49,7 @@ import { failScanLocked } from "./scan-stop";
 import { collectScanUsage } from "./scan-usage";
 import { resolveScanId } from "./scan-thread";
 import { scanContract } from "./scan-contract";
+import { finalizedReview } from "./scan-manifest";
 import { scopeCount } from "./scope-count";
 import { transaction } from "./transaction";
 import {
@@ -214,6 +216,8 @@ async function completeLocked(
   if (manifest && !isRecord(body))
     throw new SealedContractError("manifest.scan: expected an object.");
   const sealed = isRecord(body) && manifestIsSealed(body);
+  if (run && !sealed && !matchesPendingDraft(scan, bytes))
+    throw new SealedContractError("The prepared Deep Scan draft changed.");
   if (completed) {
     verifyManifestBinding(scan, manifest);
     if (!sealed)
@@ -325,6 +329,17 @@ async function completeLocked(
       prepared.inputDigests.set(name, digest);
   verifyManifestBinding(scan, prepared.manifest);
   if (
+    run &&
+    prepared.wasSealed &&
+    scan.finalized_review_json !== null &&
+    !finalizedReview({
+      ...scan,
+      seal_manifest_digest:
+        "sha256:" + prepared.inputDigests.get("scan-manifest.json"),
+    })
+  )
+    throw new SealedContractError("The prepared Deep Scan manifest changed.");
+  if (
     prepared.wasSealed &&
     scan.seal_manifest_digest == null &&
     !bytes?.equals(canonicalManifestBytes(prepared.manifest))
@@ -376,26 +391,26 @@ async function completeLocked(
       const saved = prepared.manifest.scan;
       if (
         run &&
-        (!prepared.wasSealed ||
-          saved.coverageRef ||
-          saved.reviewState?.surfaces)
+        prepared.wasSealed &&
+        (saved.coverageRef || saved.reviewState?.surfaces)
       )
         db.prepare(
           "UPDATE deep_scan_runs SET terminal_reviewed_surface_count=? WHERE scan_id=?",
         ).run(prepared.coverage.surfaces.length, id);
     });
-  // The inline Deep checkpoint exists only after writing the aggregate.
-  // Commit its content-addressed selection before the seal becomes visible.
-  const inlineDeep = run && !prepared.manifest.scan.coverageRef;
-  const { deferred } = prepared.coverage;
+  // Bind both Deep layouts before the seal becomes visible. A separate
+  // coverage file is itself a sealed input and has no selected draft head.
+  const { coverageRef: external, artifacts } = prepared.manifest.scan;
+  const { deferred, surfaces } = prepared.coverage;
   const draftDigest = prepared.inputDigests.get("scan-manifest.json");
-  const findingsDigest = prepared.manifest.scan.artifacts.find(
-    (artifact) => artifact.path === "findings.json",
-  )?.sha256;
+  const digestOf = (path: string) =>
+    artifacts.find((row) => row.path === path)?.sha256;
   let selection: Record<string, unknown> | undefined;
   function beforeSeal(bytes: Buffer) {
-    if (!inlineDeep) return;
-    const head = readCompletionFile(dir, "checkpoint-head.json");
+    if (!run) return;
+    const head = external
+      ? null
+      : readCompletionFile(dir, "checkpoint-head.json");
     const chosen = head && completionDocument(head);
     selection = {
       // Old records omit the field. Null must never admit a later head.
@@ -404,6 +419,9 @@ async function completeLocked(
     };
     transaction(db, "BEGIN IMMEDIATE", () => {
       current();
+      db.prepare(
+        "UPDATE deep_scan_runs SET terminal_reviewed_surface_count=? WHERE scan_id=?",
+      ).run(surfaces.length, id);
       db.prepare("UPDATE scans SET finalized_review_json=? WHERE id=?").run(
         JSON.stringify({
           manifestDigest: "sha256:" + hash("sha256", bytes),
@@ -411,8 +429,9 @@ async function completeLocked(
           ...selection,
           pendingDraft: {
             manifest: draftDigest,
-            findings: findingsDigest,
+            findings: digestOf("findings.json"),
             head: head && hash("sha256", head),
+            coverage: external ? digestOf(external) : undefined,
           },
         }),
         id,
@@ -434,7 +453,8 @@ async function completeLocked(
   const digest = publishedManifestDigest(dir, prepared.manifest);
   const count = scopeCount(db, id, dir);
   const review =
-    !prepared.wasSealed && !prepared.manifest.scan.coverageRef
+    (!prepared.wasSealed && (run || !external)) ||
+    (run && external && scan.finalized_review_json === null)
       ? JSON.stringify({
           manifestDigest: digest,
           deferred,

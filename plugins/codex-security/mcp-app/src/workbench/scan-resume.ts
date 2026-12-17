@@ -11,7 +11,12 @@ import {
   readCompletionFile,
   workbenchCompletionBinding,
 } from "./completion-binding";
-import { completionDocument } from "./completion-parent";
+import {
+  completionDocument,
+  legacyDeepReview,
+  matchesPendingDraft,
+} from "./completion-parent";
+import { canonicalManifestBytes } from "../contract-json";
 import { finalizedReview } from "./scan-manifest";
 import { resolveScanId } from "./scan-thread";
 import { scanContract } from "./scan-contract";
@@ -31,7 +36,10 @@ const changed =
 
 // A successful coordinator can outlive its parent turn. A prepared seal pins
 // the original producer only after its binding and all receipts verify again.
-async function resumePublication(scan: CompletionScan) {
+async function resumePublication(
+  db: DatabaseSync,
+  scan: CompletionScan,
+): Promise<{ sealedProducerVersion?: string; legacy?: string } | undefined> {
   if (
     scan.mode !== "deep" ||
     scan.retained_source_digests_json !== null ||
@@ -41,26 +49,7 @@ async function resumePublication(scan: CompletionScan) {
   const dir = String(scan.scan_dir);
   const path = "scan-manifest.json";
   const bytes = readCompletionFile(dir, path);
-  function resumeDraft() {
-    if (scan.seal_manifest_digest !== null) return;
-    if (scan.finalized_review_json === null) return {};
-    // The checkpoint selection may have committed just before the seal write.
-    // Budget recovery can create the first manifest, so a missing draft
-    // digest must match an absent file. Both projected files are required.
-    const review = parseJson(String(scan.finalized_review_json));
-    if (!isRecord(review) || !isRecord(review.pendingDraft)) return;
-    const pending = review.pendingDraft;
-    const head = readCompletionFile(dir, "checkpoint-head.json");
-    const findings = readCompletionFile(dir, "findings.json");
-    if (
-      pending.manifest === (bytes ? hash("sha256", bytes) : undefined) &&
-      head &&
-      pending.head === hash("sha256", head) &&
-      findings &&
-      pending.findings === hash("sha256", findings)
-    )
-      return {};
-  }
+  const resumeDraft = () => (matchesPendingDraft(scan, bytes) ? {} : undefined);
   if (!bytes) return resumeDraft();
   const manifest = completionDocument(bytes);
   if (!isRecord(manifest?.scan)) return;
@@ -89,7 +78,21 @@ async function resumePublication(scan: CompletionScan) {
     !readCompletionFile(dir, path)?.equals(bytes)
   )
     return;
-  return { sealedProducerVersion: prepared.manifest.scan.producer.version };
+  // Remember the first verified legacy seal so a later stop cannot select
+  // a replacement with new, self-consistent artifact digests.
+  const legacy =
+    scan.finalized_review_json === null &&
+    prepared.manifest.scan.coverageRef &&
+    bytes.equals(canonicalManifestBytes(prepared.manifest))
+      ? legacyDeepReview(db, String(scan.id), dir, {
+          digest: expected,
+          surfaces: prepared.coverage.surfaces.length,
+        })
+      : undefined;
+  return {
+    sealedProducerVersion: prepared.manifest.scan.producer.version,
+    legacy,
+  };
 }
 
 export async function resumeCliScan(
@@ -102,7 +105,7 @@ export async function resumeCliScan(
   // JSON strings preserve text after embedded NULs on Node 22.
   const query = db.prepare(`SELECT s.*, l.snapshot,p.scope_file_count,
       json_array(s.continuation_thread_id,s.deep_scan_owner_thread_id,w.thread_id,s.user_context) AS context,
-      r.status AS run_status, r.cancel_requested
+      r.status AS run_status, r.cancel_requested,r.terminal_reviewed_surface_count,json_quote(r.manifest_path) AS run_manifest
     FROM scans s LEFT JOIN workspaces w ON w.id=s.workspace_id
     LEFT JOIN scan_progress p ON p.scan_id=s.id
     LEFT JOIN scan_lifecycles l ON l.scan_id=s.id
@@ -197,7 +200,7 @@ export async function resumeCliScan(
   // Active coordinators can still be partway through a draft write.
   if (scan.run_status === "succeeded") {
     try {
-      publication = await resumePublication(scan);
+      publication = await resumePublication(db, scan);
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       return unavailable("Cannot resume sealed scan: " + detail);
@@ -211,9 +214,21 @@ export async function resumeCliScan(
         "Cannot resume sealed scan: the original publication or retained checkpoint could not be verified.",
       );
     if (!checkout.current()) return unavailable(changed);
+    if (publication.legacy) {
+      const { legacy } = publication;
+      transaction(db, "BEGIN IMMEDIATE", () => {
+        if (!isDeepStrictEqual(query.get(id), scan)) throw new Error(retry);
+        db.prepare("UPDATE scans SET finalized_review_json=? WHERE id=?").run(
+          legacy,
+          id,
+        );
+      });
+    }
   }
   return {
-    ...publication,
+    ...(publication?.sealedProducerVersion && {
+      sealedProducerVersion: publication.sealedProducerVersion,
+    }),
     contract: scanContract(scan),
     lifecycle: parseJson(String(scan.snapshot)),
     recipe,
