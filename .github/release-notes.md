@@ -81,6 +81,7 @@
 - keep findings visible when a scanned directory becomes a file ([#3936](https://github.com/openai/codex-security/pull/3936))
 - explain Windows npm custom prefixes ([#3835](https://github.com/openai/codex-security/pull/3835))
 - configure Hugging Face with an optional gateway ([#2648](https://github.com/openai/codex-security/pull/2648))
+- escape terminal controls in publish scan output ([#3829](https://github.com/openai/codex-security/pull/3829))
 
 </details>
 
