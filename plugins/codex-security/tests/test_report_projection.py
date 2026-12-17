@@ -50,6 +50,71 @@ def canonical_documents() -> tuple[dict[str, object], dict[str, object], dict[st
     return manifest, findings, coverage
 
 
+def dependency_report(status, **counts):
+    manifest, findings, coverage = canonical_documents()
+    findings["findings"] = []
+    manifest["scan"]["extensions"] = {"leadReview": {"status": status, "dependencies": counts}}
+    return PROJECTION.build_report_markdown(manifest, findings, coverage)
+
+
+def test_empty_inventory_is_visible_in_a_scan_without_findings():
+    report = dependency_report("skipped", installed=0, matched=0, resolved=0)
+    assert "skipped" in report and "0 installed" in report and "lockfile" in report
+
+
+@pytest.mark.parametrize("corroborating", [False, True])
+def test_chain_citations_keep_review_order_and_rating(corroborating):
+    manifest, findings, coverage = canonical_documents()
+    finding = findings["findings"][0]
+    first = {"report": "report.sarif", "run": 0, "result": 4, "ruleId": "CVE-2099-1234"}
+    second = {**first, "result": 2, "ruleId": "CVE-2099-5678"}
+    description = "A leaked token lets the caller read another account's files."
+    details = {"cveIds": [first["ruleId"], second["ruleId"]], "chainDescription": description}
+    lead = {**first, **details, "chain": [second]}
+    if corroborating:
+        review = {**lead, "severity": finding["severity"], "summary": "One leak enables a read."}
+        finding["provenance"] = {
+            "originalSeverity": {"level": "medium"},
+            "corroboratingLeads": [review],
+        }
+        findings["findings"].append({**finding, "occurrenceId": "occ_2", "title": "Second issue"})
+    else:
+        finding["provenance"] = {"lead": lead}
+
+    assert PROJECTION.sarif_leads(finding) == [{**first, **details}, second]
+    summary = PROJECTION.finding_summary(finding)
+    assert "CVE-2099-1234 → CVE-2099-5678" in summary and description in summary
+    report = PROJECTION.build_report_markdown(manifest, findings, coverage)
+    assert report.index("CVE-2099-1234 | high") < report.index("CVE-2099-5678 | high")
+    assert "CVE-2099-1234 → CVE-2099-5678" in report
+    assert report.count(description) == 1
+    if corroborating:
+        assert "[#1](#finding-1), [#2](#finding-2)" in report
+
+
+def test_legacy_chain_separates_rule_ids_from_cves():
+    first = {"report": "input.sarif", "run": 0, "result": 0, "ruleId": "public-upload"}
+    second = {**first, "result": 1, "ruleId": "cve-2099-5678"}
+    report = report_with_finding(
+        provenance={"lead": {**first, "chain": [second]}},
+        summary="The parser opens a file from the public upload.",
+    )
+    chains = report.split("### Attack chains")[1].split("### Lead evidence")[0]
+    assert "**CVE-2099-5678**" in chains
+    assert "public-upload → cve-2099-5678" in chains
+    assert "The parser opens a file from the public upload." in chains
+
+
+def test_lockfile_matches_distinguish_external_metadata_from_readable_source():
+    report = dependency_report(
+        "completed", installed=0, locked=8, matched=4, external=3, resolved=2
+    )
+    assert "8 from lockfiles only" in report
+    assert "3 with matching external metadata" in report
+    assert "4 matched, 2 with local source" in report
+    assert "No dependency versions" not in report
+
+
 @pytest.mark.parametrize("external", [False, True], ids=["inline", "coverage"])
 @pytest.mark.parametrize("distinct", [False, True], ids=["same-model", "additional-model"])
 def test_report_points_to_saved_distinct_worker_models(external, distinct):
