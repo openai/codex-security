@@ -1262,6 +1262,27 @@ test("keyboard and trackpad navigate the same selectable history", () => {
   expect(t.all()).not.toMatch(/\u001B\[\?100[06]h/);
 });
 
+test("a nested activity update preserves the scrolled viewport", () => {
+  let update: (() => void) | undefined;
+  const clock = fakeClock(() => {
+    const callback = update;
+    update = undefined;
+    callback?.();
+    return STARTED_AT;
+  });
+  using t = terminal({ clock }, 80, 15);
+  for (let i = 1; i <= 20; i++) record(t.dashboard, String(i), `step ${i}`);
+  t.dashboard.scroll(2);
+  const before = t.frame();
+
+  // The same activity grows while measuring its one-line replacement.
+  update = () => record(t.dashboard, "17", "one\ntwo\nthree\nfour");
+  record(t.dashboard, "17", "step 17");
+  expect(t.frame()).toBe(before);
+  t.dashboard.scroll(-2);
+  expect(t.frame()).toContain("step 20");
+});
+
 test("keeps scrolled history in place once the oldest activity is dropped", () => {
   const stderr = capture(true);
   const input = new DashboardTestInput();
@@ -1393,6 +1414,59 @@ test("session details merge duplicate descriptions in timestamp order and keep o
   expect(frame.match(/Confirmed\./gu)).toHaveLength(1);
 
   expect(t.raw()).not.toContain("never-display-encrypted-reasoning");
+});
+
+test("returning to live details during event capture keeps the newest result visible", () => {
+  using t = terminal({}, 90, 10);
+  for (let i = 0; i < 10; i++) toolOutput(t.dashboard, "row " + i);
+  t.send("d");
+  t.dashboard.scroll(3);
+  expect(t.frame()).toContain("above live");
+
+  t.dashboard.recordDetails({
+    threadId: "synthetic-thread",
+    parentThreadId: null,
+    event: {
+      type: "response_item",
+      get timestamp() {
+        t.dashboard.scroll(-3);
+        return undefined;
+      },
+      payload: { type: "function_call_output", output: "Newest result" },
+    },
+  });
+  t.dashboard.note("Background activity");
+  expect(t.frame()).toContain("Newest result");
+  expect(t.frame()).not.toContain("above live");
+});
+
+test("a view change while measuring a detail still refreshes the scroll position", () => {
+  using t = terminal({}, 90, 10);
+  recordActions(t.dashboard, 10);
+  for (let i = 0; i < 10; i++) toolOutput(t.dashboard, "row " + i);
+  t.send("d");
+  t.dashboard.scroll(3);
+
+  let switched = false;
+  t.dashboard.recordDetails({
+    threadId: "synthetic-thread",
+    parentThreadId: null,
+    event: {
+      type: "response_item",
+      get payload() {
+        if (!switched) {
+          switched = true;
+          t.send("d");
+        }
+        return { type: "function_call_output", output: "Newest result" };
+      },
+    },
+  });
+
+  expect(switched).toBe(true);
+  const frame = t.frame();
+  t.dashboard.scroll(0);
+  expect(frame).toEqual(t.frame());
 });
 
 test("scrolling and filtering details stays independent of live activity", () => {
