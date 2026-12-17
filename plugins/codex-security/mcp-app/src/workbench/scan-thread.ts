@@ -34,7 +34,7 @@ export function resolveScanId(database: DatabaseSync, requested: string) {
 }
 
 const bindThread = `UPDATE scans SET continuation_thread_id = CASE
-    WHEN json_extract(recipe_json, '$._codexSecurityHostedScanId') = id
+    WHEN mode='standard' AND json_extract(recipe_json, '$._codexSecurityHostedScanId') = id
     THEN coalesce(continuation_thread_id, :threadId) ELSE :threadId END,
     updated_at = :timestamp,
     recipe_json = CASE WHEN :timeBudgetStartedAt IS NULL THEN recipe_json

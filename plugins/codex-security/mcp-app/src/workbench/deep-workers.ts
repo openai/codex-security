@@ -1,5 +1,6 @@
 import { isSubscriptionLimit } from "../deep-scan/errors";
 import { pluginRunning } from "./quota-state";
+import { recordDeepIterationUpdates } from "./finding-updates";
 import { replaceableFailureKinds } from "../deep-scan/types.js";
 import type { DeepState } from "./deep-state";
 import { lstatSync, realpathSync } from "node:fs";
@@ -356,4 +357,5 @@ export function recordIteration(
     `UPDATE scan_progress SET deep_review_pass = COALESCE(deep_review_pass,0) + 1, updated_at = ?
     WHERE scan_id = ?`,
   ).run(now, scanId);
+  recordDeepIterationUpdates(db, scanId, root, result);
 }
