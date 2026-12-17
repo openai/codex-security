@@ -384,6 +384,19 @@ test("state discovery selects numeric versions and literal explicit paths", asyn
     stateDatabase({ ...env, CODEX_STATE_DB: relativePath }),
     explicit,
   );
+  // An unavailable optional root must not mask a valid one.
+  assert.equal(stateDatabase({ ...env, CODEX_HOME: "\ud800" }), chosen);
+  assert.equal(
+    stateDatabase({ ...env, CODEX_SQLITE_HOME: "\ud800" }),
+    alternate,
+  );
+  if (process.platform !== "win32") {
+    // Follow the link before resolving ".." and testing the sqlite fallback.
+    await unlink(alternate);
+    const link = join(nested, "link");
+    await symlink(nested, link);
+    assert.equal(stateDatabase({ CODEX_HOME: link + "/.." }), chosen);
+  }
 });
 
 function useStateIndex(t: TestContext, path: string) {
@@ -590,18 +603,21 @@ function indexedSessions(
   t: TestContext,
   state: string,
   index: string,
-  at = begin,
+  defaultTime = begin,
 ) {
   const graph = openRaw(t, index);
   graph.exec(`
     CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, created_at INTEGER);
     CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT);
   `);
-  return async function rollout(
+  async function rollout(
     thread: string,
     total: number,
-    parent?: string,
-    cwd?: string,
+    {
+      parent,
+      cwd,
+      at = defaultTime,
+    }: { parent?: string; cwd?: string; at?: string } = {},
   ) {
     const path = join(state, thread + ".jsonl");
     const event = (type: string, payload: object) =>
@@ -627,18 +643,106 @@ function indexedSessions(
       graph
         .prepare("INSERT INTO thread_spawn_edges VALUES (?,?)")
         .run(parent, thread);
-  };
+  }
+  return { graph, rollout };
 }
 
+async function indexedUsage(t: TestContext, mode: string) {
+  const fixture = await sessionUsage(t, mode);
+  const sessions = indexedSessions(t, fixture.state, fixture.index);
+  t.after(fixture.cleanup);
+  await sessions.rollout("scan-parent", 10);
+  return { ...fixture, ...sessions };
+}
+
+test("a damaged rollout path cannot select another file or erase other threads", async (t) => {
+  const { state, graph, rollout, collect } = await indexedUsage(t, "standard");
+  await rollout("child-\ufffd", 90, { parent: "scan-parent" });
+  assert.equal((await collect()).totalTokens, 100);
+  // Malformed UTF-8 must not open a different, literal U+FFFD filename.
+  const bad = Buffer.concat([
+    Buffer.from(join(state, "child-")),
+    Buffer.from([0xff]),
+    Buffer.from(".jsonl"),
+  ]);
+  graph
+    .prepare("UPDATE threads SET rollout_path=CAST(? AS TEXT) WHERE id=?")
+    .run(bad, "child-\ufffd");
+  const partial = await collect();
+  assert.equal(partial.totalTokens, 10);
+  assert.equal(partial.coverage, "partial");
+  assert.equal(partial.missingThreadCount, 1);
+  assert.deepEqual(partial.warnings, ["rollout_unavailable"]);
+  graph
+    .prepare("UPDATE threads SET rollout_path=? WHERE id=?")
+    .run(Buffer.from(join(state, "child-\ufffd.jsonl")), "child-\ufffd");
+  assert.deepEqual(await collect(), partial);
+});
+
+test("non-text worker identities leave valid usage visible but incomplete", async (t) => {
+  const { db, collect } = await indexedUsage(t, "deep");
+  db.prepare(
+    "INSERT INTO deep_scan_worker_threads(scan_id,worker_id,sdk_thread_id) VALUES(?,?,?)",
+  ).run(id, "worker", Buffer.from("invalid"));
+  const partial = await collect();
+  assert.equal(partial.totalTokens, 10);
+  assert.equal(partial.coverage, "partial");
+  assert.deepEqual(partial.warnings, ["worker_thread_unavailable"]);
+});
+
+test("invalid scan and worker directories cannot claim sessions at replacement paths", async (t) => {
+  const { db, state, rollout, collect, graph } = await indexedUsage(t, "deep");
+  const other = join(state, "other-\ufffd");
+  const damaged = Buffer.concat([
+    Buffer.from(join(state, "other-")),
+    Buffer.from([0xff]),
+  ]);
+  const worker = join(state, "worker");
+  await rollout("comparison", 90, {
+    cwd: join(other, "artifacts", "deep_discovery"),
+  });
+  await rollout("discovery", 80, { cwd: other });
+  await rollout("valid", 20, { cwd: worker });
+  const check = async (total: number) => {
+    const usage = await collect();
+    assert.equal(usage.totalTokens, total);
+    assert.equal(usage.coverage, "partial");
+    assert.deepEqual(usage.warnings, ["worker_directories_unavailable"]);
+  };
+  db.prepare(
+    `INSERT INTO deep_scan_runs(scan_id,schema_version,workflow_version,status,phase,
+    workers,subagents,stop_after_no_new,max_discovery_runs,created_at,updated_at)
+    VALUES(?,1,'test','running','discovery',1,0,1,2,'t','t')`,
+  ).run(id);
+  db.prepare(
+    `INSERT INTO deep_scan_workers(id,scan_id,kind,status,prompt_path,
+    artifact_dir,attempt,started_at,created_at,updated_at)
+    VALUES('worker',?,'discovery','running','prompt',CAST(? AS TEXT),1,'t','t','t')`,
+  ).run(id, worker);
+  const setDirectory = db.prepare("UPDATE scans SET scan_dir=CAST(? AS TEXT)");
+  setDirectory.run(damaged);
+  await check(30);
+  // A damaged working directory cannot establish the original archive location.
+  setDirectory.run(other + ".previous-1");
+  graph
+    .prepare("UPDATE threads SET cwd=CAST(? AS TEXT) WHERE id='scan-parent'")
+    .run(damaged);
+  await check(30);
+  setDirectory.run(join(state, "scan"));
+  for (const path of [damaged, ""]) {
+    db.prepare("UPDATE deep_scan_workers SET artifact_dir=CAST(? AS TEXT)").run(
+      path,
+    );
+    await check(10);
+  }
+});
+
 test("SARIF-only usage does not require a worker directory index", async (t) => {
-  const { db, state, index, collect, cleanup } = await sessionUsage(
-    t,
-    "standard",
+  const { db, graph, collect } = await indexedUsage(t, "standard");
+  db.exec(
+    `UPDATE scans SET recipe_json = '{"leadSources":["input.sarif"]}', scan_dir = x'ff'`,
   );
-  t.after(cleanup);
-  db.exec(`UPDATE scans SET recipe_json = '{"leadSources":["input.sarif"]}'`);
-  await indexedSessions(t, state, index)("scan-parent", 10);
-  openRaw(t, index).exec("ALTER TABLE threads DROP COLUMN cwd");
+  graph.exec("ALTER TABLE threads DROP COLUMN cwd");
   const usage = await collect();
   assert.equal(usage.coverage, "complete");
   assert.equal(usage.totalTokens, 10);
@@ -677,20 +781,20 @@ for (const [name, leadSources, phase, total, count] of [
     const dirs = createTemporaryDirectories(true);
     const index = join(await dirs.create("lead-usage-"), "state.sqlite");
     useStateIndex(t, index);
-    const rollout = indexedSessions(t, state, index, new Date().toISOString());
+    const { rollout } = indexedSessions(
+      t,
+      state,
+      index,
+      new Date().toISOString(),
+    );
     t.after(() => dirs.cleanup());
     const review = join(state, "lead-review-" + scanId);
     await rollout("scan-parent", 10);
-    await rollout("first", 20, undefined, review);
-    await rollout("current", 30, undefined, review);
-    await rollout("validation", 40, undefined, join(scanDir, "artifacts"));
-    await rollout(
-      "other-scan",
-      100,
-      undefined,
-      join(state, "lead-review-other"),
-    );
-    await rollout("child", 5, "first");
+    await rollout("first", 20, { cwd: review });
+    await rollout("current", 30, { cwd: review });
+    await rollout("validation", 40, { cwd: join(scanDir, "artifacts") });
+    await rollout("other-scan", 100, { cwd: join(state, "lead-review-other") });
+    await rollout("child", 5, { parent: "first" });
     const independentReview = leadSources?.some(
       (source) => source === "dependencies",
     );
@@ -738,15 +842,9 @@ for (const mode of ["standard", "deep"]) {
     const { scanThreadFields } = await importSource(
       "src/workbench/scan-thread.ts",
     );
-    const { db, state, index, collect, receipt, cleanup } = await sessionUsage(
-      t,
-      mode,
-    );
-    const rollout = indexedSessions(t, state, index);
-    t.after(cleanup);
-    await rollout("scan-parent", 10);
+    const { db, collect, receipt, rollout } = await indexedUsage(t, mode);
     await rollout("review", 20);
-    await rollout("child", 5, "review");
+    await rollout("child", 5, { parent: "review" });
     await receipt("scan", "scan-parent", 100);
     await receipt("review", "review", 20, 2);
     await receipt("review", "review", 50, 3);
@@ -773,6 +871,26 @@ for (const mode of ["standard", "deep"]) {
     assert.deepEqual(new Set(saved.executionThreadIds), expected);
   });
 }
+
+test("an excluded fork cannot clear missing session coverage on retry", async (t) => {
+  const { mergeScanUsageFields } = await importSource(
+    "src/workbench/usage-merge.ts",
+  );
+  const { collect, receipt, rollout } = await indexedUsage(t, "standard");
+  await receipt("review", "review", null);
+  const initial = await collect();
+  assert.equal(initial.coverage, "partial");
+  await rollout("review", 90, {
+    parent: "scan-parent",
+    at: "2026-05-01T00:00:00Z",
+  });
+  const fresh = await collect();
+  assert.deepEqual(fresh.coverageScope, ["thread:scan-parent"]);
+  const { usage } = mergeScanUsageFields({ usage: initial }, { usage: fresh });
+  assert.equal(usage.totalTokens, 10);
+  assert.equal(usage.coverage, "partial");
+  assert.ok(usage.warnings.includes("usage_scope_incomplete"));
+});
 
 test("receipts without an index only reopen coverage for new usage", async (t) => {
   const { mergeScanUsageFields } = await importSource(
