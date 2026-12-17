@@ -90,6 +90,7 @@ generate().then((models) => {
   const pluginSource = "../../plugins/codex-security/mcp-app/src";
   const shared = [
     "checkmarx-encoding",
+    "finding-store",
     "workbench-arguments",
     "executable-path",
     "contract-values",

@@ -26,6 +26,10 @@ import {
   type ScanSeverityClassification,
 } from "./classify-scan-severity.js";
 
+/** Only a preview includes the complete local findings. The destination owns ID semantics. */
+export type PublicationDelivery =
+  { dryRun: true; findings: Finding[] } | { dryRun?: never; findings?: never };
+
 export interface LinearPublicationDestination {
   type: "linear";
   teamId: string;

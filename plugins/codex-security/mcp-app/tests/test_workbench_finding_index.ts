@@ -55,7 +55,7 @@ test(
       "UPDATE security_targets SET display_name='Straße' WHERE current_path=?",
     ).run(targetPath);
     const early = "2099-04-01T00:00:00.1234567892Z";
-    const tie = "2099-04-01T01:00:00.1234567891+01:00";
+    const tie = "2099-04-01T01:00:00.1234567892+01:00";
     const late = "2099-04-02T00:00:00Z";
     const add = db.prepare(`INSERT INTO finding_occurrences
       (id,finding_id,scan_id,title,summary,severity,confidence,remediation,created_at)
@@ -100,7 +100,7 @@ test(
     db.exec(`INSERT INTO finding_locations (occurrence_id,relative_path,start_line,end_line,role,sort_order)
       VALUES ('c','sink.py',1,1,NULL,0), ('c','Straße.py',2,3,'root_control',1)`);
 
-    // The microsecond tie selects b's decision. Rediscovery as c reopens
+    // The exact tie selects b's decision. Rediscovery as c reopens
     // the entire component, but the unrelated clone remains separate.
     const page = await compareFindings();
     assert.deepEqual(
