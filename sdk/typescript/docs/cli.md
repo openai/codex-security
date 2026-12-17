@@ -492,12 +492,16 @@ model before starting a scan.
 
 ### Hugging Face compatibility
 
-In compatibility testing, Codex 0.166.0 sent its scan-completion tool inside a
-`namespace` and could request `web_search`. Hugging Face's published Responses
-implementation accepts `function` and remote `mcp` tool declarations. A named
-Hugging Face scan provider is deferred until the scanner and router can exchange
-the tools a complete scan requires. [Hugging Face's implementation notes](https://huggingface.co/docs/inference-providers/en/guides/gpt-oss#responses-api)
-and [request schema](https://github.com/huggingface/responses.js/blob/0e3e84c469a9f59ad16e2eb3a0d6f1c4de637a7b/src/schemas.ts#L219-L232).
+For a direct [Responses profile](#runtime-configuration-and-worker-limits), use
+`base_url = "https://router.huggingface.co/v1"` and `env_key = "HF_TOKEN"` from
+[Hugging Face's Codex guide](https://huggingface.co/docs/inference-providers/integrations/codex).
+If you use a gateway, set its URL and `env_key = "GATEWAY_API_KEY"` instead. Keep the
+Hub token on the gateway.
+
+Hugging Face's [published schema](https://github.com/huggingface/responses.js/blob/0e3e84c469a9f59ad16e2eb3a0d6f1c4de637a7b/src/schemas.ts#L219-L232)
+omits `namespace`, which Codex uses for its scan-completion tool. Support can
+vary by route. A dry run checks configuration only. Verify a full Standard scan
+with code you can share with Hugging Face and the selected inference provider.
 
 ### Amazon Bedrock
 
@@ -1864,6 +1868,20 @@ directory name, so `scan .` shows the current directory's name. CI, redirected o
 `--headless`, and `--verbose` use plain status lines. Explicitly formatted results go to stdout; progress,
 summaries, and diagnostics go to stderr. Press `d` in the dashboard for details, then `a` for
 all sources, `m` for the main scan, or `1`–`9` for a worker.
+
+Local Standard, Diff (`cs scan . --diff main`), and Deep (`cs scan . --mode deep`)
+scans show reviewed findings. Standard and Diff report accepted checkpoints.
+Deep reports findings when the coordinator merges a batch of completed passes.
+Use `--headless` for plain progress lines on stderr.
+Follow the same finding ID to see revisions, withdrawals, and the final
+assessment. The completed report remains the source for the final set.
+The [plugin MCP feed](https://github.com/openai/codex-security/blob/main/docs/agent-workflows.md#follow-reviewed-findings-during-a-scan)
+lets another client replay these changes by scan ID.
+
+If startup reports `Unsupported workbench migration 87`, a different build used
+that version for another schema change. Use the build that created the database
+to open its history. To start a separate history with this build, set
+`CODEX_SECURITY_STATE_DIR` to a new private directory.
 
 In plain progress output, `scan-components` marks token and cost subtotals
 as `(partial)` when some usage is missing. If there is no reading or estimate,
@@ -3279,7 +3297,7 @@ The command writes `results.sarif` in the current directory. The output director
 must already exist.
 
 SARIF is the default format, and `./results.sarif` is the default output path.
-Use `--export-format json` or `--export-format csv` to choose another format.
+Use `--export-format` to select `json`, `csv`, `html`, or `servicenow-avit`.
 An existing default output file is preserved. Pass `--output FILE` to choose
 a filename or explicitly replace it. Use `--output -` to pipe the complete
 artifact. Response filters, token controls, and `--full-output` require a
@@ -3292,7 +3310,7 @@ bytes to stdout. On Linux, file verification uses `/proc/self/fd`.
 codex-security export /path/to/scan-results --export-format json --output -
 ```
 
-You can also pipe CSV, ServiceNow AVIT CSV, or SARIF from the scan directory.
+You can also pipe CSV, HTML, ServiceNow AVIT CSV, or SARIF from the scan directory.
 For ServiceNow AVIT, supply `--avit-template FILE`. For SARIF, use
 `--source-root` to resolve source files. Exports by ID require verified saved
 artifacts. Selecting the latest scan also requires a repository lookup.
@@ -3307,9 +3325,9 @@ Replace `SCAN_ID` with the ID printed by `scan`. If you omit both the results
 directory and `--scan`, `export` uses the current repository's latest completed
 scan.
 
-When a scan records deferred review items, JSON, CSV, and ServiceNow AVIT
-exports print the count to stderr. The exported data stays unchanged.
-SARIF includes deferred review warnings in the report.
+When a scan records deferred review items, JSON, CSV, HTML, and ServiceNow AVIT
+exports print the count to stderr. HTML and SARIF include deferred review
+warnings in the report.
 For older results, select the saved scan by ID so the exporter can use the
 review stored in local history. A copied results directory may lack the count.
 
@@ -3317,6 +3335,11 @@ JSON preserves the saved findings. CSV marks them open, omits local triage state
 and retains distinct occurrence IDs. It escapes spreadsheet-formula prefixes and
 leading apostrophes; import removes the escape. Use JSON to recover ambiguous
 apostrophes from older CSV exports.
+
+For offline review, run `codex-security export --scan SCAN_ID --export-format html`
+and open `./findings.html`. This self-contained snapshot includes informational
+findings, warnings, and available details of deferred work. Expand a finding
+for locations and remediation. Check the workbench for current triage.
 
 For SARIF, `--source-root` adds source-line fingerprints that help tools match
 findings across scans. Before changing the scanned files or applying patches,
@@ -3396,9 +3419,10 @@ To print a policy workflow's saved threat model, pass its results directory and
 codex-security export /path/to/policy-results --artifact threat-model --output -
 ```
 
-`--output -` emits only artifact content, with diagnostics on stderr. Markdown
-and CSV stdout cannot combine with JSON command output. Exporting into a checkout
-does not make the model scan input; pass it with `--knowledge-base`.
+`--output -` emits only artifact content, with diagnostics on stderr. Markdown,
+CSV, and HTML stdout cannot combine with JSON command output. To use an exported
+threat model as scan input, pass it with `--knowledge-base` even if you saved
+it in the checkout.
 
 ### Export with the SDK
 
@@ -3415,7 +3439,8 @@ const exported = await exportArtifact({
 console.log(exported.path, exported.provenance);
 ```
 
-Use `artifact: "findings"` with `format: "csv" | "json" | "sarif"` for findings.
+Use `artifact: "findings"` with `format: "csv" | "html" | "json" | "sarif"` for findings.
+Only SARIF exports accept `sourceRoot` to compute source-line fingerprints.
 For ServiceNow, use `format: "servicenow-avit"` and set `avitTemplate` to the
 path of the application's populated CSV template.
 `output: "-"` streams stdout and returns null path/provenance. `signal` cancels the export.
