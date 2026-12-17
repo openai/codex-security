@@ -2167,14 +2167,21 @@ function reconcileDeferredSurfaces(
   const observations = new Map(
     savedSources.map((source) => [source.input, source]),
   );
+  const proposals = current.concat(
+    inherited.flatMap((source) => source.reviewState.surfaces),
+  );
+  const wanted = new Set(proposals.map((surface) => surface.id));
   const history = sources.map((source) => {
     const { surfaces, deferred } = source.reviewState;
     const work = deferred.filter((row) => workIds.has(row.id as string));
-    return {
-      source,
-      byId: Map.groupBy(surfaces, (row) => row.id),
-      links: linkedSurfaces(work),
-    };
+    // A duplicate or candidate-owned surface disqualifies the ID for this checkpoint.
+    const byId = new Map<string, Surface | null>();
+    surfaces.forEach((row) => {
+      const { id } = row;
+      if (id === undefined || !wanted.has(id)) return;
+      byId.set(id, byId.has(id) || carriesCandidate(row) ? null : row);
+    });
+    return { source, byId, links: linkedSurfaces(work) };
   });
   const latestDeferred = [...reviewState.deferred];
   appendDeferred(
@@ -2192,9 +2199,6 @@ function reconcileDeferredSurfaces(
   );
   const firstInherited = current.length;
   const positions = Map.groupBy(current.keys(), (i) => current[i]!.id);
-  const proposals = current.concat(
-    inherited.flatMap((source) => source.reviewState.surfaces),
-  );
   for (const [index, original] of proposals.entries()) {
     const id = original.id;
     if (typeof id !== "string" || carriesCandidate(original)) continue;
@@ -2202,13 +2206,8 @@ function reconcileDeferredSurfaces(
     const position = slots?.[0] ?? current.length;
     if (slots && (slots.length > 1 || current[position] !== original)) continue;
     const matches = history.filter(({ byId }) => byId.has(id));
-    const previousSurfaces = matches.flatMap(({ byId }) => byId.get(id)!);
-    // Each checkpoint must identify at most one surface, without a candidate.
-    if (
-      previousSurfaces.length !== matches.length ||
-      previousSurfaces.some(carriesCandidate)
-    )
-      continue;
+    const previousSurfaces = matches.map(({ byId }) => byId.get(id));
+    if (!previousSurfaces.every((row) => row != null)) continue;
     let surface = original;
     if (index >= firstInherited || retainedFinal) {
       // An equally recent follow-up wins over a terminal observation.
