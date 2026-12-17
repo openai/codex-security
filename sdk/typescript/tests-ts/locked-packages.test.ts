@@ -70,6 +70,20 @@ replace (
   ]);
 });
 
+test("keeps go.mod separators inside quoted local replacements", () => {
+  const mod = [
+    "module example.org/app",
+    "require example.org/codec v1.2.3",
+    "require example.org/other v1.0.0",
+    "require example.org/second v1.0.0",
+    'replace example.org/second => "../copy // mirror"',
+    'replace example.org/codec => "../copy => mirror" // local checkout',
+  ].join("\n");
+  expect(lockfileParser("go.mod")!(mod)).toEqual([
+    { ecosystem: "Go", name: "example.org/other", version: "v1.0.0" },
+  ]);
+});
+
 test("broken lockfiles report parse failures instead of partial inventories", () => {
   for (const [path, text] of [
     ["uv.lock", "[[package"],

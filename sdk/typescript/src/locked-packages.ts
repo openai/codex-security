@@ -64,22 +64,31 @@ function goRequirements(text: string) {
   const replacements = new Map<string, string>();
   let block: string | undefined;
   for (const line of text.split(/\r?\n/u)) {
-    const code = line.split("//", 1)[0]!.trim();
+    // A quoted local path can contain both comment and replacement delimiters.
+    const code = line
+      .replace(/"(?:\\.|[^"\\])*"|\/\/.*/gu, (part) =>
+        part.startsWith("//") ? "" : part,
+      )
+      .trim();
     if (!code) continue;
     if (code === ")") {
       if (!block) throw new Error("Unexpected closing parenthesis in go.mod.");
       block = undefined;
       continue;
     }
-    const words = code.split(/\s+/u);
+    const words = (code.match(/"(?:\\.|[^"\\])*"|\S+/gu) ?? []).map((word) =>
+      word.startsWith('"') && word.endsWith('"') ? word.slice(1, -1) : word,
+    );
     const directive = block ?? words.shift()!;
-    const value = words.join(" ").replace(/"([^"]*)"/gu, "$1");
+    const value = words.join(" ");
     if (!block && value === "(") block = directive;
     else if (directive === "require") required.push(value);
     else if (directive === "exclude") excluded.add(value);
     else if (directive === "replace") {
-      const [from, to, extra] = value.split(" => ");
-      if (!from || !to || extra !== undefined)
+      const separator = words.indexOf("=>");
+      const from = words.slice(0, separator).join(" ");
+      const to = words.slice(separator + 1).join(" ");
+      if (separator < 1 || !to || words.lastIndexOf("=>") !== separator)
         throw new Error("Invalid go.mod replacement.");
       replacements.set(from, to);
     }
