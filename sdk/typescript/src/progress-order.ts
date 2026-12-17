@@ -1,10 +1,25 @@
 import { type ScanProgress } from "./worker-progress.js";
 
-export interface SessionProgress {
-  update: ScanProgress;
-  order?: number;
+// A position identifies the saved event. Multiple progress markers can
+// share that event, so its position alone does not order the markers.
+export interface MarkerPosition {
   position: number;
   markerIndex: number;
+}
+
+export function compareMarkers(left: MarkerPosition, right: MarkerPosition) {
+  return left.position - right.position || left.markerIndex - right.markerIndex;
+}
+
+export function hasPosition(
+  marker: Partial<MarkerPosition>,
+): marker is MarkerPosition {
+  return marker.position !== undefined && marker.markerIndex !== undefined;
+}
+
+export interface SessionProgress extends MarkerPosition {
+  update: ScanProgress;
+  order?: number;
   // Only native completions retain duplicate markers, for parent ordering.
   kind: "message" | "receipt" | "completion" | "duplicate";
   // This saved occurrence already supplied scope before a delayed live copy.
@@ -37,13 +52,11 @@ export interface ParentProgressMarker {
   accepted: boolean;
   scopeFilesTotal?: number;
   // Source coordinates of a complete saved projection, not a live occurrence.
-  projection?: { position: number; markerIndex: number };
+  projection?: MarkerPosition;
 }
 
-export interface ProgressOrder {
+export interface ProgressOrder extends Partial<MarkerPosition> {
   order: number;
-  position?: number;
-  markerIndex?: number;
   live?: StreamedProgressItem;
   source?: SessionProgress;
 }
@@ -57,11 +70,10 @@ export interface LiveInventory extends OrderedProgress {
   live: StreamedProgressItem;
 }
 
-export interface InventoryEvidence extends OrderedProgress {
-  position: number;
-  markerIndex: number;
-  afterLive?: StreamedProgressItem;
-}
+export type InventoryEvidence = OrderedProgress &
+  MarkerPosition & {
+    afterLive?: StreamedProgressItem;
+  };
 
 export function liveProgress(
   live: StreamedProgressItem,

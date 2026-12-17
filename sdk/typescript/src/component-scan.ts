@@ -383,9 +383,10 @@ export async function runComponentScans(
       notify(() => options.onProgress?.(copyReceipt(receipt)));
     }
   }
+  const unmatched = unmatchedFindings(receipts, results);
   const { findings, matches, uncertain, related, error, skipped } =
     await matchComponents(
-      unmatchedFindings(receipts, results),
+      unmatched,
       { ...options, repository, environment, onWarning },
       options.maxTotalCostUsd !== undefined,
     );
@@ -417,10 +418,7 @@ export async function runComponentScans(
     reportPath: join(output, "report.md"),
     ...(retryPlanPath === undefined ? {} : { retryPlanPath }),
     findingCount: findings.length,
-    sourceFindingCount: findings.reduce(
-      (total, finding) => total + finding.sources.length,
-      0,
-    ),
+    sourceFindingCount: unmatched.length,
     deduplication,
     ...(failureSeverity === undefined
       ? {}
@@ -580,7 +578,7 @@ async function matchComponents(
   );
   if (capped && components.size > 1)
     return { ...matching, findings, skipped: true };
-  const [first, ...remaining] = components.values();
+  const [first = [], ...remaining] = components.values();
   // Only confirmed matches link components. Occurrence IDs are unique across
   // the document, even when finding IDs repeat or contain separators.
   const componentFindings = (group: CombinedFinding[]): Finding[] =>
@@ -588,7 +586,7 @@ async function matchComponents(
       ...finding,
       findingId: finding.occurrenceId,
     }));
-  const previous = first === undefined ? [] : componentFindings(first);
+  const previous = componentFindings(first);
   const groups = new Map<string, string[]>();
   let error: string | undefined;
   try {
@@ -687,42 +685,29 @@ function renderReport(
   receipts: ComponentReceipt[],
   findings: CombinedFinding[],
 ): string {
-  return [
+  const { deduplication, completed, failed, notStarted } = summary;
+  const intro = [
     "# Component scan report",
-    "",
-    `${summary.completed} complete, ${formatComponentFailures(summary.failed, summary.notStarted)}. ${formatItemCount(findings.length, "finding group")}.`,
-    ...(summary.deduplication?.status === "skipped"
-      ? [
-          "",
-          "Cross-component matching skipped under the total cost limit. Findings are listed separately. To match them later at additional cost, use resumeComponentMatching() in the SDK with the saved findings.json.",
-        ]
-      : []),
-    ...(summary.deduplication?.status === "failed"
-      ? [
-          "",
-          `Cross-component matching failed: ${reportText(summary.deduplication.error ?? "Unknown error")}`,
-        ]
-      : []),
-    ...(summary.deduplication?.uncertainPairs
-      ? [
-          "",
-          `Kept ${formatItemCount(summary.deduplication.uncertainPairs, "possible duplicate pair")} separate. See findings.json.`,
-        ]
-      : []),
-    "",
+    `${completed} complete, ${formatComponentFailures(failed, notStarted)}. ${formatItemCount(findings.length, "finding group")}.`,
+    deduplication?.status === "skipped" &&
+      "Cross-component matching skipped under the total cost limit. Findings are listed separately. To match them later at additional cost, use resumeComponentMatching() in the SDK with the saved findings.json.",
+    deduplication?.status === "failed" &&
+      `Cross-component matching failed: ${reportText(deduplication.error ?? "Unknown error")}`,
+    deduplication?.uncertainPairs &&
+      `Kept ${formatItemCount(deduplication.uncertainPairs, "possible duplicate pair")} separate. See findings.json.`,
     "Coverage applies only to the selected components. See each scan for exclusions and deferred work.",
-    ...(summary.retryPlanPath === undefined
-      ? []
-      : [
-          "",
-          "[Retry plan for unfinished components](./retry-components.json)",
-        ]),
+    summary.retryPlanPath !== undefined &&
+      "[Retry plan for unfinished components](./retry-components.json)",
+  ];
+  return [
+    intro.filter(Boolean).join("\n\n"),
     "",
     "## Components",
     "",
     ...receipts.map((receipt) => {
+      const label = reportText(JSON.stringify(receipt.name));
       if (receipt.notStarted)
-        return `- ${reportText(JSON.stringify(receipt.name))}: not started — ${reportText(receipt.error ?? "Unknown error")}`;
+        return `- ${label}: not started — ${reportText(receipt.error ?? "Unknown error")}`;
       const modelLink = receipt.threatModelPath
         ? ` · [Threat model](./${receipt.id}/${relative(receipt.outputDir, receipt.threatModelPath).split(sep).join("/")})`
         : "";
@@ -730,7 +715,7 @@ function renderReport(
         receipt.deferredCount === undefined
           ? ""
           : ` ${formatItemCount(receipt.deferredCount, "deferred review item")}.`;
-      return `- ${reportText(JSON.stringify(receipt.name))}: ${receipt.status}.${deferred} [Scan files](./${receipt.id}/)${modelLink}${receipt.error ? ` — ${reportText(receipt.error)}` : ""}`;
+      return `- ${label}: ${receipt.status}.${deferred} [Scan files](./${receipt.id}/)${modelLink}${receipt.error ? ` — ${reportText(receipt.error)}` : ""}`;
     }),
     "",
     "## Findings",

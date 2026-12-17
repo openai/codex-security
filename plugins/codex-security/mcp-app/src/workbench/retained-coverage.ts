@@ -1,3 +1,4 @@
+import { restorePublicationIdentity } from "../deep-scan/artifact-validation";
 import { hash } from "node:crypto";
 import { basename, isAbsolute, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -51,6 +52,7 @@ type RecoveryOptions = Partial<CheckpointSelection> & {
   scanMode?: string;
   findingScope?: FindingScope;
   ignoreInvalidParent?: boolean;
+  modelSource?: string;
 };
 const dispositions = new Set<unknown>(surfaceDispositionSchema.options);
 
@@ -322,7 +324,7 @@ export function frozenSelection(
       checkpoints,
     };
   }
-  return (owner: string) => {
+  function draftFor(owner: string) {
     const draft = read(owner);
     if (owner) {
       draft.archives = new Map();
@@ -335,6 +337,15 @@ export function frozenSelection(
       }
     }
     return draft;
+  }
+  return {
+    draftFor,
+    modelAt(source: string) {
+      const draft = files.get(source)?.value;
+      if (draft?.scanId !== scanId || !Array.isArray(draft.findings))
+        throw new Error("Frozen stopped-scan model source is unavailable.");
+      return draft.threatModel;
+    },
   };
 }
 
@@ -827,7 +838,8 @@ export async function captureSavedResults(
         pendingSnapshots,
       );
   }
-  const replay = readFrozen();
+  const frozen = readFrozen();
+  const replay = frozen?.draftFor;
   const before = observeDrafts(dir, scanId, replay ? [] : inputs);
   if (replay) {
     Object.assign(before.heads, checkpointHeads);
@@ -878,8 +890,29 @@ export async function captureSavedResults(
     scan.threatModel = model;
     modelSource = source;
   }
+  // An interrupted publication can pin a model from a different source
+  // than the latest findings. Use only the bytes verified during replay.
+  let pinnedOwner: string | undefined;
+  const pinnedSource = options.modelSource;
+  if (frozen && pinnedSource) {
+    const owner = inputs.find(({ path }) =>
+      path
+        ? pinnedSource.startsWith(path + "/") ||
+          pinnedSource.startsWith(workerAttemptsPath(path) + "/")
+        : pinnedSource.startsWith("checkpoints/"),
+    );
+    if (!owner)
+      throw new Error("Frozen stopped-scan model source is unavailable.");
+    // Older writers sometimes pinned a findings-only draft that inherited a
+    // model. Allow replay to recover it from that owner's frozen observations.
+    pinnedOwner = owner.path;
+    const pinned = frozen.modelAt(pinnedSource);
+    if (pinned !== undefined)
+      selectModel(pinned, pinnedSource, !!owner.id && !owner.reducer);
+  }
   const reduced = new Set<Fields>();
   for (const { id, path, root, attempt, accepted, reducer } of inputs) {
+    const canSelectModel = pinnedOwner === undefined || pinnedOwner === path;
     if (reducer) {
       if (terminalParent) continue;
       const source = path + "/result.json";
@@ -894,10 +927,10 @@ export async function captureSavedResults(
       )
         throw new Error("Invalid saved reduction.");
       // Only models salvaged from a discovery attempt have a recovered origin.
-      selectModel(result.threatModel, source);
+      if (canSelectModel) selectModel(result.threatModel, source);
       for (const row of inScope(result.findings.filter(isRecord)))
         if (!parent.some((current) => sameObservation(current, row))) {
-          delete provenance(row).deepScanRepairGroups;
+          restorePublicationIdentity(row);
           reduced.add(row);
           parent.push(row);
         }
@@ -964,10 +997,10 @@ export async function captureSavedResults(
       if (input.complete !== undefined) scan.complete = input.complete;
       if (input.scope) scan.scope = { ...input.scope, ...scope };
     }
-    if (input.threatModel)
+    if (canSelectModel && input.threatModel)
       selectModel(
         input.threatModel,
-        recovered.source ?? parentContext?.canonical,
+        recovered.modelSource ?? parentContext?.canonical,
         !!id,
       );
     // Compare the published JSON representation, including -0 becoming 0.
@@ -1075,6 +1108,8 @@ export async function captureSavedResults(
       }
     }
   }
+  if (pinnedOwner !== undefined && !scan.threatModel)
+    throw new Error("Frozen stopped-scan model source is unavailable.");
   let orderBytes: Buffer | undefined;
   if (frozenSourceDigests) Object.assign(preservedSources, frozenSourceDigests);
   else {

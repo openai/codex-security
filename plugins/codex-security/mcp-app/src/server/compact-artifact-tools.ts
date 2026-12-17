@@ -54,20 +54,25 @@ import {
   type ArtifactLocation,
 } from "../artifact-storage.js";
 
+type ToolExtra = Parameters<ToolCallback>[0];
+
 export interface CompactArtifactToolOptions {
-  threadIdFromExtra: (requestContext: unknown) => string | undefined;
-  isSubagent: (requestContext: unknown) => boolean;
+  threadIdFromExtra: (extra: ToolExtra) => string | undefined;
+  isSubagent: (extra: ToolExtra) => boolean;
   runWorkbench: RunArtifactWorkbench;
   pluginRoot: string;
   resolveScanRoot: () => Promise<string>;
   resolveHandoffClaimToken?: (
     scanId: string,
-    requestContext: unknown,
+    extra: ToolExtra,
   ) => string | undefined;
 }
 
-const modelOnlyMeta = {
-  ui: { visibility: ["model"] as const },
+const draftTool = {
+  name: "record_codex_security_scan_draft",
+  title: "Record Codex Security Scan Draft",
+  inputSchema: scanDraftInputSchema,
+  annotations: writingAnnotations,
 };
 
 const semanticFindingGuidance =
@@ -90,13 +95,8 @@ export function registerCompactArtifactTools(
     ) => Promise<object>,
     requiredMode?: "diff",
   ): CompactToolRegistration<Input>["handler"] {
-    return async (input, requestContext) => {
-      const context = await scanContext(
-        input,
-        options,
-        "write",
-        requestContext,
-      );
+    return async (input, extra) => {
+      const context = await scanContext(input, options, "write", extra);
       if (context.mode !== "deep" && context.mode !== "diff") {
         throw new Error(
           "This operation is only available for Deep or diff scans.",
@@ -114,7 +114,7 @@ export function registerCompactArtifactTools(
     title: "Prepare Codex Security Review Items",
     description: "Generate the changed-file inventory for a diff scan.",
     inputSchema: prepareReviewItemsInputSchema,
-    readOnly: false,
+    annotations: writingAnnotations,
     handler: phaseHandler(prepareCodexSecurityReviewItems, "diff"),
   });
 
@@ -123,7 +123,7 @@ export function registerCompactArtifactTools(
     title: "List Codex Security Review Items",
     description: "Read one page of the diff or Deep scan discovery inventory.",
     inputSchema: reviewItemsReaderInputSchema,
-    readOnly: true,
+    annotations: readingAnnotations,
     handler: phaseHandler(listCodexSecurityReviewItems),
   });
 
@@ -132,7 +132,7 @@ export function registerCompactArtifactTools(
     title: "Record Codex Security Discovery Candidates",
     description: "Normalize and replace the selected diff scan's candidates.",
     inputSchema: workbenchDiscoveryCandidatesInputSchema,
-    readOnly: false,
+    annotations: writingAnnotations,
     handler: phaseHandler(
       (context, input) =>
         recordCodexSecurityDiscoveryCandidates(input, context),
@@ -145,7 +145,7 @@ export function registerCompactArtifactTools(
     title: "List Codex Security Candidates",
     description: "Read one page of diff or Deep scan discovery candidates.",
     inputSchema: workbenchListCodexSecurityCandidatesInputSchema,
-    readOnly: true,
+    annotations: readingAnnotations,
     handler: phaseHandler((context, input) =>
       listCodexSecurityCandidates(input, context),
     ),
@@ -156,7 +156,7 @@ export function registerCompactArtifactTools(
     title: "Record Codex Security Candidate Validations",
     description: "Record the diff or Deep scan candidate validation results.",
     inputSchema: candidateValidationsInputSchema,
-    readOnly: false,
+    annotations: writingAnnotations,
     handler: phaseHandler(recordCodexSecurityCandidateValidations),
   });
 
@@ -165,26 +165,23 @@ export function registerCompactArtifactTools(
     title: "Record Codex Security Candidate Attack Paths",
     description: "Record the diff or Deep scan candidate attack-path results.",
     inputSchema: candidateAttackPathsInputSchema,
-    readOnly: false,
+    annotations: writingAnnotations,
     handler: phaseHandler(recordCodexSecurityCandidateAttackPaths),
   });
 
   /** Register draft construction and read-only completed scan retrieval. */
   registerCompactTool(server, {
-    name: "record_codex_security_scan_draft",
-    title: "Record Codex Security Scan Draft",
+    ...draftTool,
     description:
       "Save the canonical threat model, findings and reviewState as an unsealed draft. Use complete:false as soon as a model is available, even with empty findings, then for progress checkpoints; use complete:true for the final result. The host derives threatmodel.md. Keep unvalidated candidates in reviewState.deferred. On terminal Standard or diff drafts, close generic review tasks with reviewState.resolvedDeferred:[{id,reason}]." +
       semanticFindingGuidance +
       reviewStateGuidance,
-    inputSchema: scanDraftInputSchema,
-    readOnly: false,
-    handler: async (input, requestContext) => {
+    handler: async (input, extra) => {
       const saved = await recordCodexSecurityScanDraftViaWorkbench(
-        await scanContext(input, options, "draft", requestContext),
+        await scanContext(input, options, "draft", extra),
         input,
         options.runWorkbench,
-        requestContext.signal,
+        extra.signal,
       );
       return scanDraftToolResponse(saved, input);
     },
@@ -196,9 +193,9 @@ export function registerCompactArtifactTools(
     description:
       "Read the selected scan's sealed canonical documents and saved supplemental validation.",
     inputSchema: completedScanInputSchema,
-    readOnly: true,
-    handler: async (input, requestContext) => {
-      const context = await scanContext(input, options, "read", requestContext);
+    annotations: readingAnnotations,
+    handler: async (input, extra) => {
+      const context = await scanContext(input, options, "read", extra);
       const completed = await getCodexSecurityCompletedScan(context, input);
       const validation = await readCompletedValidation({
         scanId: input.scanId,
@@ -214,14 +211,13 @@ export function registerCompactArtifactTools(
     description:
       "Save a supplemental document or evidence file with temporary or persistent storage. Use scanId for a running scan, or targetPath for standalone documents and shared threat models. Omit path/content/sourcePath to prepare and return the selected directory. Otherwise provide a portable relative path under artifacts/, findings/ or hardening/ (or threatmodel.md for a standalone model) and either exact text content or a sourcePath inside the returned temporary directory. Scan threatmodel.md is host-generated from semantic drafts; canonical scan files and recovery checkpoints use the existing typed scan tools. Does not edit completed scans or source/configuration files.",
     inputSchema: saveArtifactInputSchema,
-    readOnly: false,
-    handler: async (input, requestContext) => {
-      return saveCodexSecurityArtifact(
-        await supplementalContext(input, options, true, requestContext),
+    annotations: writingAnnotations,
+    handler: async (input, extra) =>
+      saveCodexSecurityArtifact(
+        await supplementalContext(input, options, true, extra),
         input,
         options.runWorkbench,
-      );
-    },
+      ),
   });
   registerCompactTool(server, {
     name: "read_codex_security_artifact",
@@ -229,42 +225,39 @@ export function registerCompactArtifactTools(
     description:
       "Read a saved supplemental artifact from temporary or persistent storage, including after an MCP restart. Use the same scanId or standalone targetPath, storage and relative path used to save it. A scan's host-generated model is threatmodel.md; standalone legacy threat_model.md remains readable.",
     inputSchema: readArtifactInputSchema,
-    readOnly: true,
-    handler: async (input, requestContext) => {
-      return readCodexSecurityArtifact(
-        await supplementalContext(input, options, false, requestContext),
+    annotations: readingAnnotations,
+    handler: async (input, extra) =>
+      readCodexSecurityArtifact(
+        await supplementalContext(input, options, false, extra),
         input,
         options.runWorkbench,
-      );
-    },
+      ),
   });
 }
 
 async function supplementalContext(
-  input: ArtifactLocation,
+  { scanId, targetPath, handoffClaimToken, storage }: ArtifactLocation,
   options: CompactArtifactToolOptions,
   write: boolean,
-  requestContext: unknown,
+  extra: ToolExtra,
 ) {
-  if ((input.scanId === undefined) === (input.targetPath === undefined)) {
-    throw new Error("Provide exactly one scanId or standalone targetPath.");
-  }
-  if (input.scanId !== undefined)
+  if (scanId !== undefined && targetPath === undefined)
     return scanContext(
-      { ...input, scanId: input.scanId },
+      { scanId, handoffClaimToken },
       options,
       write ? "write" : "read",
-      requestContext,
+      extra,
     );
-  if (input.handoffClaimToken !== undefined)
+  if (scanId !== undefined || targetPath === undefined)
+    throw new Error("Provide exactly one scanId or standalone targetPath.");
+  if (handoffClaimToken !== undefined)
     throw new Error("A handoff claim requires a scanId.");
-  const root = await options.resolveScanRoot();
   return standaloneArtifactContext(
-    input.targetPath!,
+    targetPath,
     options.runWorkbench,
     write,
-    root,
-    input.storage,
+    await options.resolveScanRoot(),
+    storage,
   );
 }
 
@@ -281,7 +274,7 @@ export function registerCompactWorkerArtifactTools(
       description:
         "Share a lead or ask another discovery worker to check specific evidence. Pass its threadId to reply with your independent check. The host identifies the author.",
       inputSchema: postPeerNoteInput,
-      readOnly: false,
+      annotations: writingAnnotations,
       handler: (input) => postPeerNote(board, context.scanId, input),
     });
     registerCompactTool(server, {
@@ -290,19 +283,16 @@ export function registerCompactWorkerArtifactTools(
       description:
         "List this scan’s shared leads and questions, or pass a threadId to read that lead and its replies.",
       inputSchema: readPeerNotesInput,
-      readOnly: true,
+      annotations: readingAnnotations,
       handler: (input) => readPeerNotes(board, input),
     });
   }
   registerCompactTool(server, {
-    name: "record_codex_security_scan_draft",
-    title: "Record Codex Security Scan Draft",
+    ...draftTool,
     description:
       "Save this Standard worker's semantic findings and reviewState. Use complete:false for progress checkpoints or when source access or execution blocks the audit; record blockers and unvalidated candidates in reviewState.deferred. Use complete:true only after the source review finishes, including a review with no findings. On terminal drafts, close generic review tasks with reviewState.resolvedDeferred:[{id,reason}]." +
       semanticFindingGuidance +
       reviewStateGuidance,
-    inputSchema: scanDraftInputSchema,
-    readOnly: false,
     handler: async (input) =>
       scanDraftToolResponse(
         await recordCodexSecurityWorkerScanDraft(context, input),
@@ -316,30 +306,19 @@ interface CompactToolRegistration<Input> {
   title: string;
   description: string;
   inputSchema: ZodType<Input>;
-  readOnly: boolean;
-  handler: (
-    value: Input,
-    requestContext: Parameters<ToolCallback<ZodType<Input>>>[1],
-  ) => Promise<object>;
+  annotations: typeof readingAnnotations;
+  handler: (value: Input, extra: ToolExtra) => Promise<object>;
 }
 
 function registerCompactTool<Input>(
   server: McpServer,
-  registration: CompactToolRegistration<Input>,
+  { name, handler, ...config }: CompactToolRegistration<Input>,
 ): void {
   server.registerTool(
-    registration.name,
-    {
-      title: registration.title,
-      description: registration.description,
-      inputSchema: registration.inputSchema,
-      annotations: registration.readOnly
-        ? readingAnnotations
-        : writingAnnotations,
-      _meta: modelOnlyMeta,
-    },
-    async (input, requestContext) => {
-      const value = await registration.handler(input, requestContext);
+    name,
+    { ...config, _meta: { ui: { visibility: ["model"] } } },
+    async (input, extra) => {
+      const value = await handler(input, extra);
       let structured = true;
       const text = JSON.stringify(value, (key, item: unknown) => {
         if (
@@ -363,17 +342,17 @@ async function scanContext(
   input: { scanId: string; handoffClaimToken?: string },
   options: CompactArtifactToolOptions,
   access: "read" | "write" | "draft",
-  requestContext?: unknown,
+  extra: ToolExtra,
 ) {
   // A subagent can write an assigned scan, but cannot claim its parent's scan.
-  const canBind = access === "draft" && !options.isSubagent(requestContext);
+  const canBind = access === "draft" && !options.isSubagent(extra);
   return createScanArtifactContext(input.scanId, options.runWorkbench, {
     requireRunning: access !== "read",
     command: canBind ? "prepare-scan-draft" : "get-scan",
-    modelThreadId: options.threadIdFromExtra(requestContext) ?? "",
+    modelThreadId: options.threadIdFromExtra(extra) ?? "",
     handoffClaimToken:
       input.handoffClaimToken ??
-      options.resolveHandoffClaimToken?.(input.scanId, requestContext),
+      options.resolveHandoffClaimToken?.(input.scanId, extra),
     pluginRoot: options.pluginRoot,
   });
 }

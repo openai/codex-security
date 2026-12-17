@@ -4827,7 +4827,7 @@ test("lookups and readback each preserve bounded concurrency, ordering and progr
   const count = 9;
   const ids = Array.from({ length: count }, (_, i) => "vendor-" + i);
   const f = await fixture(ids.map((id) => normalized(id)));
-  const phases = new Map<string, ExternalPublicationProgress>();
+  const progress: ExternalPublicationProgress[] = [];
   let active = 0,
     peak = 0;
   const checkBound = () => {
@@ -4839,7 +4839,7 @@ test("lookups and readback each preserve bounded concurrency, ordering and progr
   const prepared = await prepareExternalPublication(f.file, options, {
     ...f.deps,
     onProgress: (event) => {
-      phases.set(event.phase, event);
+      progress.push(event);
       if (event.phase === "reading")
         return Promise.reject(new Error("Optional async observer failed"));
       throw Error("Optional observer failed");
@@ -4859,16 +4859,21 @@ test("lookups and readback each preserve bounded concurrency, ordering and progr
   ).toEqual(ids);
   expect((await prepared.publish()).verified).toBe(count);
   checkBound();
-  expect([...phases.keys()]).toEqual([
-    "reading",
-    "discovering",
-    "preparing",
-    "waiting",
-    "uploading",
-    "verifying",
+  const steps = (phase: ExternalPublicationProgress["phase"]) =>
+    Array.from({ length: count + 1 }, (_, completed) => ({
+      phase,
+      completed,
+      total: count,
+    }));
+  expect(progress).toStrictEqual([
+    { phase: "reading", completed: 0 },
+    { phase: "discovering", completed: 0 },
+    ...steps("preparing"),
+    { phase: "waiting", completed: 0 },
+    { phase: "uploading", completed: 0, total: count },
+    { phase: "uploading", completed: count, total: count },
+    ...steps("verifying"),
   ]);
-  for (const phase of ["preparing", "uploading", "verifying"])
-    expect(phases.get(phase)).toMatchObject({ completed: count, total: count });
 });
 
 test("human previews stay compact while JSON previews retain complete evidence", async () => {
