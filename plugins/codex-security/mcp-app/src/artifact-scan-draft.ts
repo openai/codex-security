@@ -174,7 +174,7 @@ const canonicalScanDraftInputSchema = z.lazy(() => {
 type DraftSurface = Partial<CoverageSurface> &
   Pick<CoverageSurface, "label" | "disposition">;
 type DraftTask = Partial<DeferredCoverage> & Pick<DeferredCoverage, "reason">;
-type CanonicalDraft = z.infer<typeof canonicalScanDraftInputSchema>;
+export type CanonicalDraft = z.infer<typeof canonicalScanDraftInputSchema>;
 
 function normalizeReview(review: DraftCoverage) {
   return {
@@ -904,7 +904,7 @@ function parseWorkerResult(value: JsonObject) {
 }
 
 type DraftRecoveryContext = ArtifactContext & {
-  prepareStoppedDraft?: (draft: ScanDraftInput, pending: boolean) => void;
+  prepareStoppedDraft?: (draft: CanonicalDraft, pending: boolean) => void;
   recoverParentFindings?: (document: JsonObject) => Promise<void>;
   skipWorkerResult?: boolean;
 };

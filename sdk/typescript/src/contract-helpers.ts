@@ -22,6 +22,7 @@ export type ParsedFinding = Partial<Finding> &
 
 /** The SDK-facing parts of the bundled helpers. The plugin checks its exports against this interface. */
 export interface ContractHelpers {
+  preserveProfilePaths(env: NodeJS.ProcessEnv): void;
   loadSealedContract(
     directory: string,
     options: {
