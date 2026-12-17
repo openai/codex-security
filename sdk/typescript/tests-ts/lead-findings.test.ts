@@ -8,7 +8,10 @@ import {
 } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { deriveFindingIdentity, loadContract } from "../src/contract.js";
-import { appendLeadFindings } from "../src/lead-findings.js";
+import {
+  appendLeadFindings,
+  summarizePriorFindings,
+} from "../src/lead-findings.js";
 import { citeChain, indexLeadReports } from "../src/lead-reports.js";
 import type { FindingsDocument } from "../src/models.js";
 import { prepareScanLeads } from "../src/scan-leads.js";
@@ -189,7 +192,7 @@ test("alert review appends distinct findings to Standard and seals both together
       ],
       compare,
     ),
-  ).toBe(true);
+  ).toBeTruthy();
   expect(compare).toHaveBeenCalledTimes(1);
   expect(await readReviewState(scanDir)).toEqual(review.reviewState);
   const sealed = await review.seal();
@@ -329,7 +332,7 @@ test("exact and reworded alerts retain their evidence and application ratings on
   await appendLeadFindings(review, [exact]);
   expect(
     await appendLeadFindings(review, [repeated], async () => match()),
-  ).toBe(true);
+  ).toHaveLength(1);
   expect(await appendLeadFindings(review, [exact])).toBe(false);
   const sealed = await review.seal();
   expect(sealed.findings.findings).toMatchObject([
@@ -372,6 +375,13 @@ test("exact and reworded alerts retain their evidence and application ratings on
   expect(chains).toContain(repeated.validation.assertions[0]);
   expect(chains).toContain("startup.py:2");
   expect(chains).not.toContain(startup.code);
+  expect(await summarizePriorFindings(sealed.findings.findings)).toMatchObject([
+    {
+      chains: [
+        { citations: [first, second], description: lead.chainDescription },
+      ],
+    },
+  ]);
 });
 
 test("swapping ratings and dropping a sibling preserve the CI decision and issue identity", async () => {
@@ -444,6 +454,22 @@ test("a scoped caller survives when the original draft only cited an excluded li
     ],
   };
   await appendLeadFindings(review, [caller]);
+  const workbench = mock(review.workbench);
+  const status = {
+    ...review,
+    workbench,
+    leadReview: { status: "completed" as const },
+  };
+  const snapshot = await appendLeadFindings(
+    { ...status, forChainReview: true },
+    [],
+  );
+  expect(snapshot).toMatchObject([{ locations: caller.locations }]);
+  await appendLeadFindings(status, []);
+  expect(
+    workbench.mock.calls.filter(([args]) => args[0] === "check-finding-scope"),
+  ).toHaveLength(1);
+
   // Custom validation runs before final scope filtering. Both provisional
   // surfaces must still have a candidate, even with the same semantic anchor.
   const { findings } = await readJson<FindingsDocument>(
