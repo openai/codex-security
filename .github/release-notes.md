@@ -121,6 +121,7 @@
 - index saved scan surfaces only for proposed IDs (#3937) ([b2dd965](https://github.com/openai/codex-security/commit/b2dd965a792b3413c5d252cff2059c2c2963a3ea))
 - show reviewed findings before a local scan finishes ([#2671](https://github.com/openai/codex-security/pull/2671))
 - keep Windows file paths when checkout casing differs ([#2684](https://github.com/openai/codex-security/pull/2684))
+- preserve thread event checks at their call sites ([#3953](https://github.com/openai/codex-security/pull/3953))
 
 </details>
 
