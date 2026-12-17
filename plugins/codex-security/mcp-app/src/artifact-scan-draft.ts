@@ -3674,9 +3674,7 @@ function buildCoverage(
   };
 }
 
-function normalizeSurfaces(
-  surfaces: DraftCoverage["surfaces"],
-): DraftCoverage["surfaces"] {
+export function normalizeSurfaces<T extends JsonObject>(surfaces: T[]) {
   const reservedSurfaceIds = new Set(surfaces.flatMap(coverageIds));
   const surfaceIds = new Set<string>();
   return surfaces.map((surface) => {

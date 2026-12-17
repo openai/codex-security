@@ -1,4 +1,5 @@
 import { hash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
   buildFindings,
   findingCandidateId,
@@ -24,7 +25,11 @@ function empty(value: unknown) {
 
 // Success binds the current output to an attempt. Unfinished worker
 // checkpoints retain their local IDs, qualified by their owner on the parent.
-export function reviewRows(draft: WorkerDraft, coverage: Fields) {
+export function reviewRows(
+  draft: WorkerDraft,
+  coverage: Fields,
+  mode: "stopped" | "deadline" | "retry" = "stopped",
+) {
   const { review, workerId, attempt, accepted } = draft;
   const reported = new Set<unknown>(draft.findings.map(findingCandidateId));
   if (accepted) {
@@ -54,6 +59,7 @@ export function reviewRows(draft: WorkerDraft, coverage: Fields) {
     return true;
   }
   if (!empty(review.reviews)) return false;
+  const retry = mode === "retry";
   const surfaceIds = new Map<string, string>();
   for (const key of [
     "surfaces",
@@ -65,6 +71,23 @@ export function reviewRows(draft: WorkerDraft, coverage: Fields) {
     const items = review[key] ?? [],
       output = (coverage[key] ??= []);
     if (!Array.isArray(items) || !Array.isArray(output)) return false;
+    if (!items.length) continue;
+    const byId = new Map(output.map((other) => [other.id, other]));
+    const otherTasks =
+      key === "deferred"
+        ? coverage.resolvedDeferred
+        : key === "resolvedDeferred"
+          ? coverage.deferred
+          : undefined;
+    const reserved = new Set(
+      retry && Array.isArray(otherTasks)
+        ? otherTasks.flatMap((item) => [item.id, item.candidateId])
+        : [],
+    );
+    const questions =
+      retry && key === "openQuestions"
+        ? new Set(output.map((item) => contractJson(item)))
+        : undefined;
     for (const value of items) {
       const item =
         key === "openQuestions" && typeof value === "string"
@@ -74,15 +97,17 @@ export function reviewRows(draft: WorkerDraft, coverage: Fields) {
         !isRecord(item) ||
         "workerId" in item ||
         "candidate" in item ||
-        ((key === "openQuestions" || key === "explicitExclusions") &&
+        (mode === "stopped" &&
+          (key === "openQuestions" || key === "explicitExclusions") &&
           "id" in item) ||
         "finding" in item
       )
         return false;
       const row: Fields = { ...item, workerId };
-      if (key === "explicitExclusions")
-        row.id =
-          workerId + "/saved-" + hash("sha256", contractJson(row)).slice(0, 16);
+      if (key === "openQuestions") {
+        if (!questions?.has(contractJson(row))) output.push(row);
+        continue;
+      }
       if ("candidateId" in item) {
         const candidateId = item.candidateId;
         if (typeof candidateId !== "string" || !candidateId) return false;
@@ -94,37 +119,37 @@ export function reviewRows(draft: WorkerDraft, coverage: Fields) {
           row.disposition = "needs_follow_up";
         }
       }
-      if (
-        key === "surfaces" ||
-        key === "deferred" ||
-        key === "resolvedDeferred"
-      ) {
-        const sourceId =
-          typeof item.id === "string" && item.id
-            ? item.id
-            : `saved-${hash("sha256", contractJson(row)).slice(0, 16)}`;
-        const projected = workerId + "/" + sourceId;
-        let next = projected;
-        for (
-          let suffix = 2;
-          output.some((existing) => existing.id === next);
-          suffix++
-        )
-          next = projected + "-" + suffix;
-        row.id = next;
-        if (key === "surfaces") {
-          if (!surfaceIds.has(sourceId)) surfaceIds.set(sourceId, next);
-          row.receiptRefs ??= [];
-        } else if (Array.isArray(item.surfaceIds)) {
-          if (item.surfaceIds.some((id) => !surfaceIds.has(id))) return false;
-          row.surfaceIds = item.surfaceIds.map((id) => surfaceIds.get(id));
-        }
+      const sourceId =
+        typeof item.id === "string" && item.id
+          ? item.id
+          : `saved-${hash("sha256", contractJson(row)).slice(0, 16)}`;
+      if (key === "surfaces") row.receiptRefs ??= [];
+      if (key === "deferred" && Array.isArray(item.surfaceIds)) {
+        if (item.surfaceIds.some((id) => !surfaceIds.has(id))) return false;
+        row.surfaceIds = item.surfaceIds.map((id) => surfaceIds.get(id));
       }
       // Closure rows have a strict two-field schema. Their owner is
       // already encoded in the projected task identifier.
-      if (key === "resolvedDeferred")
-        output.push({ id: row.id, reason: row.reason });
-      else output.push(row);
+      const projected =
+        key === "resolvedDeferred" ? { id: row.id, reason: row.reason } : row;
+      const base = workerId + "/" + sourceId;
+      // Compare only after resolving receipts and links. A retry can carry
+      // an earlier task unchanged or reuse its local ID for different work.
+      for (let suffix = 1; ; suffix++) {
+        const id = suffix === 1 ? base : base + "-" + suffix;
+        if (reserved.has(id)) continue;
+        projected.id = id;
+        const existing = byId.get(id);
+        if (existing && !(retry && isDeepStrictEqual(existing, projected)))
+          continue;
+        if (!existing) {
+          output.push(projected);
+          byId.set(id, projected);
+        }
+        if (key === "surfaces" && !surfaceIds.has(sourceId))
+          surfaceIds.set(sourceId, id);
+        break;
+      }
     }
   }
   return true;
@@ -148,23 +173,45 @@ export function projectWorkers(
   documents: Draft,
   workers: WorkerDraft[],
   excludePaths: string[],
+  deadline = false,
 ) {
   const scope = requestedFindingScope(scan);
   if ("has" in scope) return false;
   const findings = documents[1].findings;
   if (!Array.isArray(findings)) return false;
-  for (const draft of workers) {
-    // Filter before assigning identities: out-of-scope siblings must not
-    // force an instance suffix on a retained observation.
-    const scoped = findingsWithinScope(
-      draft.findings,
-      scope.includePaths,
-      scope.filePaths,
-      excludePaths,
-    );
-    if (!reviewRows({ ...draft, findings: scoped }, documents[2])) return false;
-    for (const value of scoped)
-      findings.push(retainedFinding(value, draft.workerId));
+  const groups = Map.groupBy(workers, (draft) => draft.workerId);
+  for (const attempts of groups.values()) {
+    const prior =
+      deadline && attempts.length > 1 ? new Map<string, number>() : undefined;
+    for (const [index, draft] of attempts.entries()) {
+      // Filter before assigning identities: out-of-scope siblings must not
+      // force an instance suffix on a retained observation.
+      const scoped = findingsWithinScope(
+        draft.findings,
+        scope.includePaths,
+        scope.filePaths,
+        excludePaths,
+      );
+      if (
+        !reviewRows(
+          { ...draft, findings: scoped },
+          documents[2],
+          !deadline ? "stopped" : index ? "retry" : "deadline",
+        )
+      )
+        return false;
+      // Keep the full attempt available to verify reported dispositions.
+      // Collapse exact carryovers only within the same discovery.
+      for (const value of scoped) {
+        if (prior) {
+          const key = contractJson(value);
+          const previous = prior.get(key);
+          if (previous !== undefined && previous !== index) continue;
+          prior.set(key, index);
+        }
+        findings.push(retainedFinding(value, draft.workerId));
+      }
+    }
   }
   // The same semantic anchor can describe different source locations.
   // Reuse the reducer's collision policy for these independent reviews.

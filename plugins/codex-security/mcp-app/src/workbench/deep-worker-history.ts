@@ -3,6 +3,7 @@ import {
   closesCandidate,
   findingCandidateId,
   parseCurrentFindings,
+  normalizeSurfaces,
 } from "../artifact-scan-draft";
 import { isRecord } from "../record";
 
@@ -30,6 +31,14 @@ function sameTask(a: Fields, b: Fields) {
   );
 }
 
+// A raw checkpoint may predate the writer's ID assignment. Use its
+// normalization for repeated IDs, where links refer to the first occurrence.
+function surfaceIds(surfaces: Fields[]): Fields[] {
+  const normalized = normalizeSurfaces(surfaces);
+  // Only adopt IDs. Invalid receipt references still need to be checked.
+  return surfaces.map((row, index) => ({ ...row, id: normalized[index]!.id }));
+}
+
 export function deadlineHistory(
   drafts: { value: Fields; path: string }[],
   warnings: string[],
@@ -48,7 +57,7 @@ export function deadlineHistory(
     return {
       complete: !invalid && value.complete !== false,
       review,
-      updates: rows(review.surfaces),
+      updates: surfaceIds(rows(review.surfaces)),
       findings: value.findings,
     };
   });
@@ -61,6 +70,7 @@ export function readWorkerDraft(
   payload: Fields,
   history: ReturnType<typeof deadlineHistory> | undefined,
   prepare: (review: Fields, paths?: Map<string, string>) => Fields | undefined,
+  deadline = false,
 ) {
   if (!history) {
     const raw =
@@ -71,7 +81,11 @@ export function readWorkerDraft(
       !isRecord(raw)
     )
       return;
-    const review = prepare(raw);
+    const review = prepare(
+      deadline && Array.isArray(raw.surfaces) && raw.surfaces.every(isRecord)
+        ? { ...raw, surfaces: surfaceIds(raw.surfaces) }
+        : raw,
+    );
     if (review)
       return { findings: payload.findings, complete: payload.complete, review };
     return;
@@ -86,15 +100,25 @@ export function readWorkerDraft(
     openQuestions: [],
     explicitExclusions: [],
   };
+  // The same ID can refer to different candidates in successive checkpoints.
+  // Remember which observation each task linked to before assigning unique IDs.
+  const latest = new Map<unknown, number>();
+  const links = new Map<Fields, (number | undefined)[]>();
   for (const { complete, review, updates } of history) {
     for (const row of updates) {
       const previous = surfaces.findIndex(
         (item) => item.id === row.id && item.candidateId === row.candidateId,
       );
-      if (previous < 0) surfaces.push(row);
-      else surfaces[previous] = row;
+      const index = previous < 0 ? surfaces.length : previous;
+      surfaces[index] = row;
+      latest.set(row.id, index);
     }
     for (const row of rows(review.deferred)) {
+      if (Array.isArray(row.surfaceIds))
+        links.set(
+          row,
+          row.surfaceIds.map((id) => latest.get(id)),
+        );
       const closed = resolvedDeferred.findIndex((item) => sameTask(item, row));
       if (closed >= 0) resolvedDeferred.splice(closed, 1);
       const previous = deferred.findIndex((item) => sameTask(item, row));
@@ -117,6 +141,19 @@ export function readWorkerDraft(
             previous.push(item);
     }
   }
+  const projected = surfaceIds(surfaces);
+  reviewState.surfaces = projected;
+  reviewState.deferred = deferred.map((row) => {
+    const origins = links.get(row);
+    if (!origins || !Array.isArray(row.surfaceIds)) return row;
+    return {
+      ...row,
+      surfaceIds: row.surfaceIds.map((id, i) => {
+        const index = origins[i];
+        return index === undefined ? id : projected[index]!.id;
+      }),
+    };
+  });
   const prepared = prepare(reviewState);
   if (!prepared) return;
   const verified = prepared.surfaces as Fields[];

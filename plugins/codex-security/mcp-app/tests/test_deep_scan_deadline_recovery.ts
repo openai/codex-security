@@ -72,10 +72,16 @@ async function fixture(t: TestContext, reduced = true) {
     const output = archived
       ? join(dirname(w.artifactDir), "attempts/attempt-1")
       : w.artifactDir;
-    const checkpoint = async (findings: unknown[], review = {}) => {
+    const checkpoint = async (
+      findings: unknown[],
+      review = {},
+      directory = output,
+      threatModel?: { summary: string },
+    ) => {
       const data = JSON.stringify({
         scanId,
         complete: false,
+        threatModel,
         findings,
         reviewState: {
           surfaces: [],
@@ -84,8 +90,8 @@ async function fixture(t: TestContext, reduced = true) {
           ...review,
         },
       });
-      const name = await writeWorkerCheckpoint(output, data);
-      originals.set(join(output, "checkpoints", name), data);
+      const name = await writeWorkerCheckpoint(directory, data);
+      originals.set(join(directory, "checkpoints", name), data);
     };
     const result = async (
       complete: unknown,
@@ -139,6 +145,7 @@ async function fixture(t: TestContext, reduced = true) {
       warnings: scan.warnings as string[],
       findings: findings as ReturnType<typeof finding>[],
       review: manifest.reviewState,
+      threatModel: manifest.threatModel,
     };
   };
   return { worker, file, finish, parent, findings, dir: scanDir as string };
@@ -221,6 +228,254 @@ for (const reduced of [true, false])
       }
     },
   );
+
+test(
+  "A deadline retains pending work from both attempts of one discovery",
+  linux,
+  async (t) => {
+    const f = await fixture(t);
+    const w = await f.worker("retry", true);
+    const tasks = [
+      { id: "prior", reason: "Verify the earlier finding." },
+      { id: "current", reason: "Verify the retry finding." },
+    ];
+    await w.checkpoint([finding("prior", "fixture.py")], {
+      deferred: [tasks[0]],
+    });
+    await w.checkpoint(
+      [finding("current", "fixture.py")],
+      { deferred: tasks },
+      w.current,
+    );
+
+    const { findings, review } = await f.finish();
+    assert.deepEqual(findings.map((item) => item.identity.anchor).sort(), [
+      "current",
+      "parent",
+      "prior",
+    ]);
+    assert.deepEqual(
+      review.deferred
+        .filter((row: { workerId: string }) => row.workerId === w.id)
+        .map((row: { reason: string }) => row.reason)
+        .sort(),
+      tasks.map((task) => task.reason).sort(),
+    );
+  },
+);
+
+test(
+  "A deadline counts an archived finding carried into the retry only once",
+  linux,
+  async (t) => {
+    const f = await fixture(t, false);
+    const w = await f.worker("retry", true);
+    const prior = finding("prior", "fixture.py");
+    await w.checkpoint([prior]);
+    await w.checkpoint(
+      [finding("current", "fixture.py"), prior, finding("prior", "other.py")],
+      {},
+      w.current,
+    );
+    const other = await f.worker("other");
+    await other.checkpoint([prior]);
+
+    const { findings } = await f.finish();
+    assert.deepEqual(
+      findings
+        .map((item) => [
+          item.identity.anchor,
+          item.locations[0].path,
+          (item.provenance as { workerId?: string }).workerId,
+        ])
+        .sort(),
+      [
+        ["current", "fixture.py", w.id],
+        ["prior", "fixture.py", w.id],
+        ["prior", "other.py", w.id],
+        ["prior", "fixture.py", other.id],
+      ].sort(),
+    );
+  },
+);
+
+test(
+  "A deadline keeps conflicting retry surfaces and task links local to each attempt",
+  linux,
+  async (t) => {
+    const f = await fixture(t);
+    const w = await f.worker("retry", true);
+    const ref = "artifacts/review.txt";
+    for (const dir of [w.output, w.current]) {
+      await writePrivateFile(join(dir, ref), dir);
+      await w.checkpoint(
+        [],
+        {
+          surfaces: [apiSurface("no_issue_found", [ref])],
+          deferred: [
+            { id: "later", reason: relative(f.dir, dir), surfaceIds: ["api"] },
+          ],
+        },
+        dir,
+      );
+    }
+    const { review } = await f.finish();
+    assert.equal(review.surfaces.length, 2);
+    for (const dir of [w.output, w.current]) {
+      const task = review.deferred.find(
+        (row: { reason: string }) => row.reason === relative(f.dir, dir),
+      );
+      const surface = review.surfaces.find(
+        (row: { id: string }) => row.id === task.surfaceIds[0],
+      );
+      assert.deepEqual(surface.receiptRefs, [relative(f.dir, join(dir, ref))]);
+    }
+  },
+);
+
+test(
+  "An archived terminal result with a malformed sibling does not suppress a retry",
+  linux,
+  async (t) => {
+    const f = await fixture(t);
+    const w = await f.worker("retry", true);
+    const { remediation: _, ...invalid } = finding("invalid", "fixture.py");
+    await w.result(true, [finding("prior", "fixture.py"), invalid], {});
+    await w.checkpoint([finding("current", "fixture.py")], {}, w.current);
+    const { findings, warnings } = await f.finish();
+    assert.deepEqual(findings.map((item) => item.identity.anchor).sort(), [
+      "current",
+      "parent",
+      "prior",
+    ]);
+    assert.ok(warnings.some((text) => text.includes("remediation")));
+  },
+);
+
+test(
+  "A deadline preserves surface links when a candidate is attached or removed",
+  linux,
+  async (t) => {
+    const f = await fixture(t, false);
+    const w = await f.worker("candidate");
+    const surface = apiSurface("needs_follow_up", []);
+    for (const [id, row] of [
+      ["initial", surface],
+      ["candidate", { ...surface, candidateId: "candidate" }],
+      ["other", { ...surface, candidateId: "other" }],
+      ["reopened", surface],
+    ] as const) {
+      await w.checkpoint([finding("saved", "fixture.py")], {
+        surfaces: [row],
+        deferred: [{ id, reason: id, surfaceIds: ["api"] }],
+      });
+    }
+    const { findings, review } = await f.finish();
+    assert.deepEqual(
+      findings.map((item) => item.identity.anchor),
+      ["saved"],
+    );
+    assert.equal(review.surfaces.length, 3);
+    for (const id of ["initial", "candidate", "other", "reopened"]) {
+      const task = review.deferred.find(
+        (row: { reason: string }) => row.reason === id,
+      );
+      const linked = review.surfaces.find(
+        (row: { id: string }) => row.id === task.surfaceIds[0],
+      );
+      assert.equal(
+        linked.candidateId,
+        ["initial", "reopened"].includes(id) ? undefined : id,
+      );
+    }
+  },
+);
+
+test(
+  "A raw checkpoint with repeated surface IDs keeps the first link and reserves explicit IDs",
+  linux,
+  async (t) => {
+    const f = await fixture(t, false);
+    const w = await f.worker("duplicate");
+    await w.checkpoint([], {
+      surfaces: ["first", "second", "reserved"].map((label, index) =>
+        reviewSurface(index === 2 ? "api-2" : "api", label, "needs_follow_up"),
+      ),
+      deferred: [{ id: "follow", reason: "Pending", surfaceIds: ["api"] }],
+    });
+    const { review } = await f.finish();
+    assert.deepEqual(
+      review.surfaces.map((row: { id: string }) => row.id),
+      ["api", "api-3", "api-2"].map((id) => w.id + "/" + id),
+    );
+    assert.deepEqual(
+      review.deferred.find((row: { workerId: string }) => row.workerId === w.id)
+        .surfaceIds,
+      [w.id + "/api"],
+    );
+  },
+);
+
+test(
+  "A retry retains an archived model and keeps a reopened task separate from the earlier closure",
+  linux,
+  async (t) => {
+    const f = await fixture(t, false);
+    const w = await f.worker("retry", true);
+    const model = { summary: "Worker model" };
+    const task = { id: "later", reason: "Verify the retry." };
+    await w.checkpoint([], { deferred: [task] }, w.output, model);
+    await w.result(true, [], {
+      resolvedDeferred: [{ id: "later", reason: "Verified earlier work." }],
+    });
+    await w.checkpoint(
+      [finding("current", "fixture.py")],
+      { deferred: [task] },
+      w.current,
+    );
+    const { review, threatModel } = await f.finish();
+    assert.equal(threatModel.summary, model.summary);
+    const active = review.deferred.find(
+      (row: { workerId: string }) => row.workerId === w.id,
+    );
+    assert.equal(active.reason, task.reason);
+    assert.notEqual(active.id, review.resolvedDeferred[0].id);
+  },
+);
+
+test(
+  "A deadline retains named and anonymous questions and exclusions with the worker owner",
+  linux,
+  async (t) => {
+    const f = await fixture(t, false);
+    const w = await f.worker("metadata");
+    const question = { id: "open", question: "Which routes?" };
+    const exclusion = {
+      id: "dep",
+      pattern: "src/vendor",
+      reason: "Third party",
+    };
+    await w.checkpoint([finding("saved", "fixture.py")], {
+      openQuestions: [question, "Which hosts?"],
+      explicitExclusions: [exclusion, { pattern: "test", reason: "Fixtures" }],
+    });
+    const { findings, review } = await f.finish();
+    assert.deepEqual(
+      findings.map((item) => item.identity.anchor),
+      ["saved"],
+    );
+    assert.deepEqual(review.openQuestions, [
+      { ...question, workerId: w.id },
+      { question: "Which hosts?", workerId: w.id },
+    ]);
+    assert.deepEqual(review.explicitExclusions[0], {
+      ...exclusion,
+      workerId: w.id,
+      id: w.id + "/dep",
+    });
+    assert.ok(review.explicitExclusions[1].id.startsWith(w.id + "/saved-"));
+  },
+);
 
 test(
   "Unverified worker receipts cannot support a terminal review",

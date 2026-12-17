@@ -292,6 +292,7 @@ export function captureWorkers(
       documents,
       structuredClone(observed.drafts),
       binding.scope.excludePaths as string[],
+      deadline,
     )
   )
     return;
