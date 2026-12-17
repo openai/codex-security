@@ -1,3 +1,4 @@
+import { repositoryOrigin } from "../repository-origin";
 import { relative } from "node:path";
 import { isUtf8 } from "node:buffer";
 import type { DatabaseSync } from "node:sqlite";
@@ -58,33 +59,6 @@ export function selectedScan(database: DatabaseSync, id: string) {
   const [scan] = scans(database, "id=?", [resolveScanId(database, id)]);
   if (!scan) throw new Error("Codex Security scan not found.");
   return scan;
-}
-
-// Compare repository paths without retaining user names or credentials. Keep
-// project names case-sensitive, including the portion after the host.
-export function repositoryOrigin(remote: string) {
-  let host: string, path: string;
-  if (remote.includes("://")) {
-    const match = /^(https|ssh):\/\/([^/?#]+)(\/[^?#]*)$/iu.exec(remote);
-    if (!match) return;
-    try {
-      const url = new URL(remote);
-      host = url.hostname;
-      if (url.port && url.port !== (url.protocol === "ssh:" ? "22" : "443"))
-        host += ":" + url.port;
-    } catch {
-      return;
-    }
-    path = match[3];
-  } else {
-    const separator = remote.indexOf(":");
-    if (separator < 1) return;
-    host = remote.slice(0, separator).split("@").at(-1)!;
-    path = remote.slice(separator + 1);
-    if (path.includes("#") || path.includes("?")) return;
-  }
-  path = path.replace(/^\/+|\/+$/gu, "").replace(/\.git$/u, "");
-  if (host && path) return JSON.stringify([host.toLowerCase(), path]);
 }
 
 // Explicit comparisons can span clones. Resolve each owner only once within

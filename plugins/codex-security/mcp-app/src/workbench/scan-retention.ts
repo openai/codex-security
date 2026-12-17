@@ -330,7 +330,9 @@ export async function prepareRetention(
     } else if (retained && !hasWorkers) parent = frozenDraft(scan, binding);
     else if (
       manifest &&
-      !recover &&
+      (!recover ||
+        (scan.mode === "diff" &&
+          !draft.versions.get("checkpoint-head.json"))) &&
       scan.retained_checkpoint_heads_json === null
     )
       parent = captureParent(scan, manifest);
@@ -400,13 +402,6 @@ export async function prepareRetention(
       : {}),
   });
   if (!prepared || prepared.wasSealed !== !parent) return;
-  if (
-    scan.mode === "diff" &&
-    parent &&
-    Array.isArray(parent.documents[1].findings) &&
-    parent.documents[1].findings.length !== prepared.findings.findings.length
-  )
-    return;
   // Keep every input of the previous seal bound until publication.
   if (sealedFiles)
     for (const [name, digest] of sealedFiles) {

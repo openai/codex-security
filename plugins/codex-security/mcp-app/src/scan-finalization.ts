@@ -399,7 +399,7 @@ export async function prepareScanFinalization(
           findings,
           scanDir,
           warnings,
-          options.schemaDirectory,
+          options,
         );
       } else populateFindingIdentities(scan, findings);
       if (options.recoverUnsealed) {

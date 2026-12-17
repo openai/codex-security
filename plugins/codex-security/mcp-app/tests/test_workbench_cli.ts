@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { hash, randomUUID } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
@@ -9,11 +10,56 @@ import {
 } from "../src/workbench-arguments.ts";
 import { bundledMcpDefine, importSource } from "./import-module.ts";
 import { finding } from "./scan-draft-fixture.ts";
+import { workbenchPath } from "./support/commands.ts";
 import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
 
 const { workbenchCli } = await importSource("src/workbench/cli.ts", {
   define: bundledMcpDefine("helpers"),
 });
+
+test(
+  "standalone history filters follow links before parent segments",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { state, targetPath, scanRoot, registerDraft, command } =
+      await createWorkbenchFixture(t);
+    const { scanId, scanDir } = await registerDraft("scan");
+    await command("complete-scan", { scanId });
+    const subdir = join(targetPath, "src");
+    await mkdir(subdir);
+    await symlink(subdir, join(scanRoot, "link"));
+    await symlink(scanDir, join(targetPath, "out"));
+    const env = {
+      ...process.env,
+      HOME: scanRoot,
+      CODEX_SECURITY_STATE_DIR: state,
+    };
+    const run = (...args: string[]) =>
+      JSON.parse(
+        execFileSync(process.execPath, [workbenchPath, ...args], {
+          cwd: targetPath,
+          env,
+          encoding: "utf8",
+        }),
+      );
+    for (const name of [
+      "list-scans",
+      "list-global-findings",
+      "list-unmatched-scan-pairs",
+    ]) {
+      await t.test(name, async () => {
+        const expected = await command(name, { repository: targetPath });
+        assert.deepEqual(run(name, "--repository", "."), expected);
+        assert.deepEqual(run(name, "--repository", "~/link/.."), expected);
+      });
+    }
+    for (const root of ["./out/..", "~/scan"])
+      assert.equal(run("list-scans", "--scan-r", root).scans[0].scanId, scanId);
+    assert.equal(run("list-scans", "--repo", ".").scans[0].scanId, scanId);
+    assert.throws(() => run("list-scans", "--s", "."), { status: 2 });
+    assert.deepEqual(run("list-scans", "--repository", "missing/..").scans, []);
+  },
+);
 
 test("context flags consume UTF-8 stdin once and reject conflicting options before reading", async (t) => {
   const { state } = await createWorkbenchFixture(t);
@@ -27,7 +73,6 @@ test("context flags consume UTF-8 stdin once and reject conflicting options befo
           "create-workspace",
           "--workspace-id",
           randomUUID(),
-          "--user-context-s",
           "--user-context-stdin",
         ],
       },

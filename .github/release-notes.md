@@ -27,6 +27,7 @@
 - share Node.js helpers for scan history, packaging and cleanup (#3735) ([c36f37f](https://github.com/openai/codex-security/commit/c36f37fb9fcf51e279114e81995800ec38631b2a))
 - keep concurrent scans from interrupting launch and recovery (#3748) ([18fef13](https://github.com/openai/codex-security/commit/18fef13eda5107cfca51ac637a915dd99b910036))
 - allow retries after canceling an import or bulk scan recovery (#3764) ([8bbb311](https://github.com/openai/codex-security/commit/8bbb311f2f18fb78fa3bd589f81d0353d3d39fdf))
+- retain valid stopped diff findings and restore history lookups ([#3768](https://github.com/openai/codex-security/pull/3768))
 
 </details>
 
