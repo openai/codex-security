@@ -1,26 +1,25 @@
 import {
   captureCounts,
   prepareDependencyReport,
-} from "../src/exploitability/report/model.js";
-import { renderDependencyReport } from "../src/exploitability/report/renderer.js";
-import { renderDependencyReportMarkdown } from "../src/exploitability/report/text.js";
+} from "../src/validation/report/model.js";
+import { renderDependencyReport } from "../src/validation/report/renderer.js";
+import { renderDependencyReportMarkdown } from "../src/validation/report/text.js";
 import { hash } from "node:crypto";
 import { expect, spyOn, test } from "bun:test";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Readable } from "node:stream";
-import { prepareStackInput } from "../src/exploitability/analyzers/stacks/packet.js";
-import { DependencyAttemptStore } from "../src/exploitability/attempt-store.js";
+import { prepareStackInput } from "../src/validation/analyzers/stacks/packet.js";
+import { DependencyAttemptStore } from "../src/validation/attempt-store.js";
 import {
   investigationSkill,
   repositorySkill,
-} from "../src/exploitability/instructions.js";
+} from "../src/validation/instructions.js";
 import { main } from "../src/cli.js";
-import { exploitabilityReportSchema } from "../src/exploitability/report/schema.js";
+import { exploitabilityReportSchema } from "../src/validation/report/schema.js";
 import { dependencies } from "./cli-fixtures.js";
 import { git } from "./git-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
-import { enabled } from "./support/dependency-cli-fixture.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 const cve = "CVE-2099-0001";
@@ -104,7 +103,6 @@ async function fixture(root: string) {
   ) {
     const deps = dependencies({
       currentDirectory: root,
-      environment: enabled,
       onCodex: () => {
         throw new Error("A hosted investigation must not launch Codex.");
       },
@@ -191,30 +189,15 @@ test("trace coverage keeps exact manifest paths and identifies changes in scope"
   );
 });
 
-test.each([
-  ["validate", "session"],
-  ["exploitability", "run"],
-])(
-  "%s %s skill requires the hosted investigation opt-in",
-  async (command, group) => {
-    const io = createCliTest(main);
-    const code = await io.runCli([command, group, "skill"], dependencies());
-    expect(code).not.toBe(0);
-    expect(io.stderr.text()).toContain(
-      "CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1",
-    );
-    expect(io.stdout.text()).not.toContain(investigationSkill("Review"));
-  },
-);
-
 test("validate session skill includes self-review but omits repository-only roles", async () => {
   const io = createCliTest(main);
   const code = await io.runCli(
     ["validate", "session", "skill"],
-    dependencies({ environment: enabled }),
+    dependencies(),
   );
   expect(code, io.stderr.text()).toBe(0);
   const skill = io.stdout.text();
+  expect(skill).toContain("name: validation-session");
   expect(skill).toContain("cs validate session");
   expect(skill).toContain(investigationSkill("Review"));
   expect(skill).not.toContain(repositorySkill("Split work"));
