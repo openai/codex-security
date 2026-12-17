@@ -1660,9 +1660,7 @@ for (const preview of ["original", "reopened", "missing table"]) {
     }
     old.close();
 
-    for (let open = 0; open < 2; open++) {
-      await databaseInfo(directory);
-    }
+    for (let open = 0; open < 2; open++) await databaseInfo(directory);
     const current = new DatabaseSync(path);
     try {
       const reviewed = current
@@ -1676,11 +1674,7 @@ for (const preview of ["original", "reopened", "missing table"]) {
           ? []
           : [["reviewed", digest, "first review"]],
       );
-      const receipt = current
-        .prepare(
-          "SELECT name, applied_at FROM schema_migrations WHERE version=42",
-        )
-        .get();
+      const receipt = migrationRecord(current, 42);
       assert.equal(receipt?.name, previewName);
       assert.equal(receipt?.applied_at, "original");
       assert.equal(

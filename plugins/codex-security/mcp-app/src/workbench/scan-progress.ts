@@ -89,7 +89,19 @@ LEFT JOIN deep_scan_runs AS run ON scans.mode = 'deep' AND run.scan_id = scans.i
 WHERE scans.id = ?`;
 
 export function scanProgressResult(database: DatabaseSync, scanId: string) {
-  const select = database.prepare(progressSnapshot);
+  let select;
+  try {
+    select = database.prepare(progressSnapshot);
+  } catch (error) {
+    // Direct progress polling is read-only, including while an older host
+    // is running a scan that predates the optional file receipts table.
+    if (
+      !(error instanceof Error) ||
+      error.message !== "no such table: standard_reviewed_files"
+    )
+      throw error;
+    select = database.prepare(progressSnapshot.replace(reviewedFileCount, "0"));
+  }
   select.setReadBigInts(true);
   const row = select.get(scanId);
   if (!row) throw new Error("Codex Security scan not found.");

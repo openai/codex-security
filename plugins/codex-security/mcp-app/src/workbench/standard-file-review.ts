@@ -143,16 +143,25 @@ export async function reviewFileDigests(
   }
   if (!files.size) return files;
   const target = String(scan.target_path);
-  const volume = savedVolume(database,target,scan.target_volume_uuid,scan.target_revision);
+  const volume = savedVolume(
+    database,
+    target,
+    scan.target_volume_uuid,
+    scan.target_revision,
+  );
   const verify = () => {
-    if (checkoutFailure(target, scan.target_inode, scan.target_device, volume) !== null)
+    if (
+      checkoutFailure(target, scan.target_inode, scan.target_device, volume) !==
+      null
+    )
       throw new Error(
         "Cannot verify the registered scan target. Start a new scan.",
       );
   };
   verify();
   const { scope } = scanContract(scan);
-  const normalize = (path: string) => safeRelativePath(path, "registered path", true);
+  const normalize = (path: string) =>
+    safeRelativePath(path, "registered path", true);
   const includes = (scope.requiredIncludePaths ?? []).map(normalize);
   const excludes = scope.requiredExcludePaths.map(normalize);
   if (scan.target_revision === "unversioned") {
