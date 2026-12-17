@@ -73,6 +73,10 @@ test(
     assert.deepEqual(await inventory("Équipe"), expected);
     assert.deepEqual(await inventory("Équipe", [], true), expected);
     assert.deepEqual(await inventory(".", ["src"]), expected);
+    assert.deepEqual(
+      await inventory(".", ["src/ROUTES.ts", "src/routes.ts"]),
+      expected,
+    );
     assert.deepEqual(await inventory("src/routes.ts"), {
       path: "src/routes.ts",
     });
@@ -81,6 +85,11 @@ test(
       inventory(".", ["src/ROUTES.ts"]),
       /Ambiguous Git working tree path/,
     );
+
+    fs.renameSync(join(repo, "src"), join(repo, "Src"));
+    fs.mkdirSync(join(repo, "SRC"));
+    assert.deepEqual(await inventory("Équipe"), expected);
+    await assert.rejects(inventory("Src"), /Ambiguous Git working tree path/);
   },
 );
 

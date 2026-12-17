@@ -1,4 +1,5 @@
 import { hash } from "node:crypto";
+import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { dataVersion, transaction } from "./transaction";
@@ -13,8 +14,8 @@ import {
 } from "./completion-binding";
 import {
   completionDocument,
-  legacyDeepReview,
   matchesPendingDraft,
+  verifyLegacySurfaceCount,
 } from "./completion-parent";
 import { canonicalManifestBytes } from "../contract-json";
 import { finalizedReview } from "./scan-manifest";
@@ -37,7 +38,6 @@ const changed =
 // A successful coordinator can outlive its parent turn. A prepared seal pins
 // the original producer only after its binding and all receipts verify again.
 async function resumePublication(
-  db: DatabaseSync,
   scan: CompletionScan,
 ): Promise<{ sealedProducerVersion?: string; legacy?: string } | undefined> {
   if (
@@ -64,8 +64,7 @@ async function resumePublication(
   if (
     (scan.seal_manifest_digest !== null &&
       scan.seal_manifest_digest !== expected) ||
-    (scan.finalized_review_json !== null &&
-      !finalizedReview({ ...scan, seal_manifest_digest: expected }))
+    (scan.finalized_review_json !== null && !finalizedReview(scan, expected))
   )
     return;
   const prepared = await prepareScanFinalization(dir, {
@@ -80,15 +79,19 @@ async function resumePublication(
     return;
   // Remember the first verified legacy seal so a later stop cannot select
   // a replacement with new, self-consistent artifact digests.
-  const legacy =
+  let legacy;
+  if (
     scan.finalized_review_json === null &&
-    prepared.manifest.scan.coverageRef &&
-    bytes.equals(canonicalManifestBytes(prepared.manifest))
-      ? legacyDeepReview(db, String(scan.id), dir, {
-          digest: expected,
-          surfaces: prepared.coverage.surfaces.length,
-        })
-      : undefined;
+    prepared.manifest.scan.coverageRef
+  ) {
+    verifyLegacySurfaceCount(scan, prepared.coverage.surfaces.length);
+    if (
+      scan.terminal_reviewed_surface_count !== null &&
+      JSON.parse(String(scan.run_manifest)) === join(dir, path) &&
+      bytes.equals(canonicalManifestBytes(prepared.manifest))
+    )
+      legacy = JSON.stringify({ manifestDigest: expected });
+  }
   return {
     sealedProducerVersion: prepared.manifest.scan.producer.version,
     legacy,
@@ -200,7 +203,7 @@ export async function resumeCliScan(
   // Active coordinators can still be partway through a draft write.
   if (scan.run_status === "succeeded") {
     try {
-      publication = await resumePublication(db, scan);
+      publication = await resumePublication(scan);
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       return unavailable("Cannot resume sealed scan: " + detail);

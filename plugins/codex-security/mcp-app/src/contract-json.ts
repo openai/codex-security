@@ -69,8 +69,11 @@ function writeJson(
       if (!Number.isInteger(item) || (decimal && Number.isSafeInteger(item)))
         return emit(jsonFloat(item));
     }
-    if (item === null || typeof item !== "object")
-      return emit(JSON.stringify(item));
+    if (item === null || typeof item !== "object") {
+      const token = JSON.stringify(item);
+      if (token === undefined) throw new TypeError("Expected a JSON value.");
+      return emit(token);
+    }
     const array = Array.isArray(item);
     const fields = decimals.get(item);
     const pad = pretty ? "\n" + "  ".repeat(depth) : "";
@@ -81,8 +84,7 @@ function writeJson(
       for (let index = 0; index < item.length; index++) {
         emit(first ? gap : "," + gap);
         first = false;
-        if (item[index] !== undefined)
-          write(item[index], depth + 1, fields?.has(String(index)));
+        write(item[index] ?? null, depth + 1, fields?.has(String(index)));
       }
     } else {
       const object = item as Record<string, unknown>;
@@ -114,17 +116,19 @@ export function contractJson(
   return chunks.join("");
 }
 
+function writeManifest(value: unknown, flush: (part: string) => void) {
+  writeJson(value, true, true, flush);
+  flush("\n");
+}
+
 export function canonicalManifestBytes(value: unknown): Buffer {
   const chunks: Buffer[] = [];
-  writeJson(value, true, true, (part) =>
-    chunks.push(Buffer.from(part, "ascii")),
-  );
-  chunks.push(Buffer.from("\n"));
+  writeManifest(value, (part) => chunks.push(Buffer.from(part, "ascii")));
   return Buffer.concat(chunks);
 }
 
 export function canonicalManifestDigest(value: unknown): string {
   const hash = createHash("sha256");
-  writeJson(value, true, true, (part) => hash.update(part));
-  return hash.update("\n").digest("hex");
+  writeManifest(value, (part) => hash.update(part));
+  return hash.digest("hex");
 }

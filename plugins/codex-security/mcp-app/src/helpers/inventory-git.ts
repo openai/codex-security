@@ -1039,7 +1039,7 @@ export async function directoryPaths(
   );
   const found = new Set<string>(),
     matching = new Map<string, boolean>();
-  function selected(parts: string[]) {
+  function scopedPath(parts: string[]) {
     // A case collision can occur in an ancestor of the requested directory.
     const length = Math.min(parts.length, depth);
     if (length) {
@@ -1051,20 +1051,22 @@ export async function directoryPaths(
         );
         matching.set(indexed, sameFile(indexed, requested));
       }
-      if (!matching.get(indexed)) return false;
+      if (!matching.get(indexed)) return;
     }
-    return !excluded?.(append(target, parts.slice(depth).join(sep)));
+    const path = append(target, parts.slice(depth).join(sep));
+    if (!excluded?.(path)) return path;
   }
   const resolvePath = gitPathResolver(
     repository,
     (await git(repository, ["config", "--bool", "core.ignorecase"])).stdout,
-    selected,
+    (parts) => scopedPath(parts) !== undefined,
   );
   for (const name of listing) {
     const parts = resolvePath(name);
     if (parts.some((part) => sourceMetadata.has(part))) continue;
-    if (parts.length <= depth || !selected(parts)) continue;
-    const path = append(target, parts.slice(depth).join(sep));
+    if (parts.length <= depth) continue;
+    const path = scopedPath(parts);
+    if (path === undefined) continue;
     let metadata;
     try {
       if (linkedParent(target, path)) continue;

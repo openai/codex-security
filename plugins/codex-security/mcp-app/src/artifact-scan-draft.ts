@@ -3018,11 +3018,12 @@ function sameEvidence(left: JsonObject, right: JsonObject) {
 
 // Multiple candidates can share an entire source range. An explicit instance
 // distinguishes siblings even if their titles coincide or change on retry.
-function matchCandidates(row: DraftFinding, rows: DraftFinding[]) {
-  if (row.identity)
-    return rows.filter((other) =>
-      isDeepStrictEqual(other.identity, row.identity),
-    );
+function matchCandidates(row: DraftFinding, site: Map<string, DraftFinding>) {
+  if (row.identity) {
+    const match = site.get(scanFindingIdentity(row));
+    return match ? [match] : [];
+  }
+  const rows = [...site.values()];
   if (rows.length < 2) return rows;
   const same = rows.filter((other) => sameEvidence(row, other));
   if (same.length) return same;
@@ -3044,18 +3045,25 @@ function reconcileStandardCandidates(
   const tasks = new Map<string, Set<string>>();
   const candidates = new Set<string>();
   const boundRows = new Map<DraftFinding, ScanDraftInput>();
-  const raw = saved.filter(
-    ({ snapshot }) =>
-      snapshot && !asRecord(snapshot.reviewState ?? snapshot.coverage)?.mode,
-  );
+  // Only authored checkpoints establish identity. Workbench projections
+  // carry a coverage mode and may already have host-generated anchors.
+  const authored: ScanDraftInput[] = [];
+  const projections = new Set<ScanDraftInput>();
+  for (const { input, snapshot } of saved) {
+    if (snapshot && !asRecord(snapshot.reviewState ?? snapshot.coverage)?.mode)
+      authored.push(input);
+    else projections.add(input);
+  }
+  authored.reverse();
   const drafts = saved.map(({ input }) => input);
   if (submitted) drafts.unshift(submitted);
-  const rawInputs = new Set(raw.map(({ input }) => input));
-  const idsOf = (row: JsonObject) =>
-    [
-      asRecord(row.provenance)?.candidateId,
-      asRecord(row.extensions)?.candidateId,
-    ].filter(isNonEmptyString);
+  function idsOf(row: JsonObject) {
+    const candidate = asRecord(row.provenance)?.candidateId;
+    const tracking = asRecord(row.extensions)?.candidateId;
+    return candidate === tracking && isNonEmptyString(candidate)
+      ? [candidate]
+      : [candidate, tracking].filter(isNonEmptyString);
+  }
   function ambiguous(): false {
     const advice =
       "Preserve the checkpoints and start a fresh scan of the same revision.";
@@ -3096,9 +3104,8 @@ function reconcileStandardCandidates(
       tasks.set(row.id, owners);
     }
   }
-  const authored = [...rawInputs].reverse();
   const observations = Map.groupBy(
-    authored.flatMap((input) => input.findings),
+    candidates.size ? authored.flatMap((input) => input.findings) : [],
     candidateSite,
   );
   const independent = new Set<string>();
@@ -3121,14 +3128,14 @@ function reconcileStandardCandidates(
     }
     for (const row of input.findings) {
       const id = findingIdentityCandidate(row);
+      if (!id) continue;
       if (
         input !== submitted &&
-        id &&
         seenCandidates.has(id) &&
-        new Set(idsOf(row)).size === 1
+        idsOf(row).length === 1
       )
         boundRows.set(row, input);
-      const owners = id && tasks.get(id);
+      const owners = tasks.get(id);
       if (!row.identity || !owners) continue;
       // The identity must predate the task or appear alongside its owner.
       if (
@@ -3145,8 +3152,12 @@ function reconcileStandardCandidates(
   }
   for (const draft of drafts) {
     draft.findings = draft.findings.filter((row) => {
-      const ids = [...new Set(idsOf(row))];
-      if (!ids.length) return true;
+      const ids = idsOf(row);
+      if (
+        ids.length < 2 &&
+        !ids.some((id) => candidates.has(id) || tasks.has(id))
+      )
+        return true;
       // A report or ledger can have its own tracking identifier alongside
       // the original candidate. Neither identifier may be a deferred task.
       const extensions = asRecord(row.extensions);
@@ -3239,7 +3250,7 @@ function reconcileStandardCandidates(
           isDeepStrictEqual(new Set(ids), new Set(idsOf(other))),
       );
       const generated =
-        !rawInputs.has(draft) &&
+        projections.has(draft) &&
         isDeepStrictEqual(row.identity, {
           anchor: semanticIdentifier(wrong, wrong),
         });
@@ -3257,38 +3268,31 @@ function reconcileStandardCandidates(
       return false;
     });
   }
-  restoreStandardAnchors(
-    authored,
-    drafts.filter((draft) => draft !== submitted && !rawInputs.has(draft)),
-    submitted,
-    ambiguous,
-  );
+  restoreStandardAnchors(authored, projections, submitted, ambiguous);
 }
 
 function restoreStandardAnchors(
   authored: ScanDraftInput[],
-  projections: ScanDraftInput[],
+  projections: Set<ScanDraftInput>,
   submitted: ScanDraftInput | undefined,
   ambiguous: () => false,
 ) {
   // An omitted identity must not follow a candidate ID to another site.
   // Match each correction to earlier authored anchors, including when a
   // crash left just the raw checkpoint and no new projection.
-  const anchored = new Map<string, DraftFinding[]>();
+  const anchored = new Map<string, Map<string, DraftFinding>>();
   const previousIds = new Set<string>();
   const repairs = new Map<string, DraftFinding[]>();
   for (const draft of authored) {
-    const originals = draft.findings.filter((row) => row.identity);
     const changes = new Map<string, string>();
     const restore = new Map<DraftFinding, DraftFinding["identity"]>();
     let ambiguousExchange = false;
     for (const row of draft.findings) {
       const id = findingIdentityCandidate(row);
       if (!id || !previousIds.has(id)) continue;
-      const matches = matchCandidates(
-        row,
-        anchored.get(candidateSite(row)) ?? [],
-      );
+      const site = anchored.get(candidateSite(row));
+      if (!site) continue;
+      const matches = matchCandidates(row, site);
       // Multiple reports of one candidate still use ordinary sibling matching.
       if (matches.every((prior) => findingIdentityCandidate(prior) === id))
         continue;
@@ -3325,22 +3329,22 @@ function restoreStandardAnchors(
       for (const [row, identity] of restore) {
         if (exchanged) row.identity = structuredClone(identity);
         if (draft === submitted) continue;
-        const rows = repairs.get(candidateSite(row)) ?? [];
+        const key = candidateSite(row);
+        const rows = repairs.get(key) ?? [];
         rows.push(row);
-        repairs.set(candidateSite(row), rows);
+        repairs.set(key, rows);
       }
     }
-    for (const row of originals) {
+    // A verified correction also establishes the binding for a later retry
+    // that may repeat only one side of the exchange.
+    for (const row of draft.findings) {
+      if (!row.identity) continue;
       const id = findingIdentityCandidate(row);
       if (!id) continue;
       previousIds.add(id);
       const key = candidateSite(row);
-      const entries = anchored.get(key) ?? [];
-      const index = entries.findIndex(
-        (other) => scanFindingIdentity(other) === scanFindingIdentity(row),
-      );
-      if (index === -1) entries.push(row);
-      else entries[index] = row;
+      const entries = anchored.get(key) ?? new Map<string, DraftFinding>();
+      entries.set(scanFindingIdentity(row), row);
       anchored.set(key, entries);
     }
   }
@@ -3356,17 +3360,9 @@ function restoreStandardAnchors(
       const matches = repairs.get(key)?.filter(matchesRow);
       if (!matches?.length) return true;
       // An explicit anchor on a separate observation still owns its evidence.
-      if (
-        row.identity &&
-        anchored
-          .get(key)
-          ?.some(
-            (other) =>
-              matchesRow(other) &&
-              isDeepStrictEqual(other.identity, row.identity),
-          )
-      )
-        return true;
+      const original =
+        row.identity && anchored.get(key)?.get(scanFindingIdentity(row));
+      if (original && matchesRow(original)) return true;
       const identity = matches[0]!.identity;
       if (matches.some((other) => !isDeepStrictEqual(other.identity, identity)))
         return ambiguous();
@@ -4118,7 +4114,17 @@ function buildCoverage(
   };
 }
 
-export function normalizeSurfaces<T extends JsonObject>(surfaces: T[]) {
+function normalizeSurfaces(surfaces: DraftCoverage["surfaces"]) {
+  const normalized = assignSurfaceIds(surfaces);
+  for (const surface of normalized) surface.receiptRefs ??= [];
+  return normalized;
+}
+
+// Raw worker checkpoints still need their original receipt values validated.
+export function assignSurfaceIds<T extends JsonObject>(
+  surfaces: T[],
+  historyIds?: ReadonlySet<unknown>,
+) {
   const reservedSurfaceIds = new Set(surfaces.flatMap(coverageIds));
   const surfaceIds = new Set<string>();
   return surfaces.map((surface) => {
@@ -4132,10 +4138,14 @@ export function normalizeSurfaces<T extends JsonObject>(surfaces: T[]) {
       do {
         id = `${baseId}-${suffix}`;
         suffix += 1;
-      } while (surfaceIds.has(id) || reservedSurfaceIds.has(id));
+      } while (
+        surfaceIds.has(id) ||
+        reservedSurfaceIds.has(id) ||
+        historyIds?.has(id)
+      );
     }
     surfaceIds.add(id);
-    return { ...surface, id, receiptRefs: surface.receiptRefs ?? [] };
+    return { ...surface, id };
   });
 }
 

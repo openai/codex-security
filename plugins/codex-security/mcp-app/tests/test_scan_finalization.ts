@@ -327,17 +327,28 @@ test("draft repair errors identify the original finding and nested location", as
   const first = finding("first", "src/first.ts");
   const second = finding("second", "src/second.ts");
   for (const [invalid, message] of [
-    [{ remediation: undefined }, /"path":\s*\[\s*1,\s*"remediation"\s*\]/],
+    [null, /findings\[1\]: expected an object/],
+    [first, /findings\[1\]: Duplicate occurrence identity/],
     [
-      { locations: [{ ...second.locations[0], startLine: "invalid" }] },
+      { ...second, remediation: undefined },
+      /"path":\s*\[\s*1,\s*"remediation"\s*\]/,
+    ],
+    [
+      {
+        ...second,
+        locations: [{ ...second.locations[0], startLine: "invalid" }],
+      },
       /"path":\s*\[\s*1,\s*"locations",\s*0,\s*"startLine"\s*\]/,
     ],
     [
-      { locations: [{ ...second.locations[0], startLine: 3, endLine: 2 }] },
+      {
+        ...second,
+        locations: [{ ...second.locations[0], startLine: 3, endLine: 2 }],
+      },
       /findings\[1\]\.locations\[0\]\.endLine/,
     ],
   ] as const) {
-    await draftFindings(directory, [first, { ...second, ...invalid }]);
+    await draftFindings(directory, [first, invalid]);
     await assert.rejects(prepareScanFinalization(directory), {
       name: "RecoverableContractError",
       message,

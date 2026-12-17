@@ -141,11 +141,13 @@ function sourceState(
   const sources = body.preservedSources as Fields;
   if (!isRecord(body.threatModel) && !sealedAggregate)
     return JSON.stringify(sources);
-  const threatModelSource = isRecord(body.threatModel)
-    ? (workerModel ??
-      Object.keys(sources).find((path) => path.startsWith("checkpoints/")))
-    : undefined;
-  return JSON.stringify({ sources, threatModelSource, sealedAggregate });
+  const state: Fields = { sources };
+  if (isRecord(body.threatModel))
+    state.threatModelSource =
+      workerModel ??
+      Object.keys(sources).find((path) => path.startsWith("checkpoints/"));
+  if (sealedAggregate) state.sealedAggregate = true;
+  return JSON.stringify(state);
 }
 
 // A legacy seal has the complete aggregate but no checkpoint head. Replay
@@ -322,22 +324,18 @@ export async function prepareRetention(
     !matchesPendingDraft(scan, bytes)
   )
     return;
-  // Only the initial stop can select live files. An external Deep aggregate
-  // can also be retried from its pre-stop digest, checked below, even if
-  // the first publication failed before it could freeze the checkpoints.
-  if (
-    options.replayCancellation &&
-    !hasSeal &&
-    !retained &&
-    !(
-      scan.mode === "deep" &&
-      scan.finalized_review_json !== null &&
-      sealed?.status === "completed" &&
-      sealed.coverageRef === "coverage.json" &&
-      sealed.preservedSources === undefined &&
-      sealed.preservedCheckpointHeads === undefined
-    )
-  )
+  // A completed Deep aggregate has a recorded digest but no stopped-scan
+  // selection. Separate coverage can reconstruct that selection without
+  // consulting any live files, even on a cancellation retry.
+  const preparedDeep =
+    scan.mode === "deep" &&
+    scan.finalized_review_json !== null &&
+    sealed?.status === "completed" &&
+    sealed.preservedSources === undefined &&
+    sealed.preservedCheckpointHeads === undefined;
+  const externalAggregate =
+    preparedDeep && sealed.coverageRef === "coverage.json";
+  if (options.replayCancellation && !hasSeal && !retained && !externalAggregate)
     return;
   const outcome =
     options.outcome === "failed" &&
@@ -395,17 +393,10 @@ export async function prepareRetention(
     if (!existing?.wasSealed) return;
     verifyManifestBinding(scan, existing.manifest);
     const digest = publishedManifestDigest(dir, existing.manifest);
-    const review = completed
-      ? finalizedReview({ ...scan, seal_manifest_digest: digest })
-      : undefined;
+    const review = completed ? finalizedReview(scan, digest) : undefined;
     if (completed && scan.finalized_review_json !== null && !review) return;
     sealedFiles = existing.inputDigests;
-    if (
-      scan.mode === "deep" &&
-      review &&
-      preservedSources === undefined &&
-      preservedCheckpointHeads === undefined
-    ) {
+    if (preparedDeep && review) {
       if (!retained) {
         const coverage = draft.versions.get("coverage.json");
         if (
@@ -413,10 +404,9 @@ export async function prepareRetention(
           review.legacySurfaceCount !== existing.coverage.surfaces.length
         )
           return;
-        const inputs =
-          existing.manifest.scan.coverageRef && coverage
-            ? externalDeepInputs(existing, coverage.mtimeNs)
-            : deepCompletionInputs(existing, review);
+        const inputs = externalAggregate
+          ? coverage && externalDeepInputs(existing, coverage.mtimeNs)
+          : deepCompletionInputs(existing, review);
         if (!inputs) return;
         completionInputs = inputs;
         completionSnapshots = inputs.pendingSnapshots;
@@ -539,11 +529,7 @@ export async function prepareRetention(
     parent && (hasSeal || retained?.pendingOrder)
       ? sourceState(body, parent.modelSource)
       : (scan.retained_source_digests_json ??
-        sourceState(
-          body,
-          parent?.modelSource,
-          completionInputs && !!sealed?.coverageRef,
-        ));
+        sourceState(body, parent?.modelSource, externalAggregate));
   const heads = JSON.stringify(body.preservedCheckpointHeads);
   const stored = JSON.parse(String(scan.completion_warnings_json)) as string[];
   const warnings = stored.filter(

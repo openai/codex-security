@@ -361,32 +361,65 @@ test(
   },
 );
 
-test("a generated surface ID cannot claim an unresolved task link", async () => {
+test("a generated or later surface cannot claim a missing task link", async () => {
   const { deadlineHistory, readWorkerDraft } = await importSource(
     "src/workbench/deep-worker-history.ts",
   );
-  const history = deadlineHistory(
-    ["first", "second"].map((candidateId, index) => ({
-      path: String(index),
-      value: {
-        scanId,
-        complete: false,
-        findings: [],
-        reviewState: {
-          surfaces: [{ ...apiSurface("needs_follow_up", []), candidateId }],
-          deferred: index
-            ? []
-            : [{ id: "task", reason: "Verify", surfaceIds: ["api-2"] }],
-        },
-      },
-    })),
-    [],
-  );
-  assert.equal(
-    readWorkerDraft({}, history, (review: unknown) => review),
-    undefined,
-  );
+  const surface = apiSurface("needs_follow_up", []);
+  const task = { id: "task", reason: "Verify", surfaceIds: ["api-2"] };
+  const draft = (surfaces: object[], deferred: object[] = []) => ({
+    scanId,
+    complete: false,
+    findings: [],
+    reviewState: { surfaces, deferred },
+  });
+  const first = draft([{ ...surface, candidateId: "first" }], [task]);
+  const second = { ...surface, candidateId: "second" };
+  const duplicate = draft([surface, second], [task]);
+  const prepare = (review: unknown) => review;
+  assert.equal(readWorkerDraft(duplicate, undefined, prepare, true), undefined);
+  for (const drafts of [
+    [first, draft([second])],
+    [first, draft([{ ...second, id: "api-2" }])],
+    [duplicate, draft([])],
+  ]) {
+    const history = deadlineHistory(
+      drafts.map((value, i) => ({ path: String(i), value })),
+      [],
+    );
+    assert.equal(readWorkerDraft({}, history, prepare), undefined);
+  }
 });
+
+test(
+  "A retry reserves explicit surface IDs before suffixing conflicting ones",
+  linux,
+  async (t) => {
+    const f = await fixture(t, false);
+    const w = await f.worker("retry", true);
+    const surface = apiSurface("needs_follow_up", []);
+    await w.checkpoint([], { surfaces: [surface] });
+    await w.checkpoint(
+      [],
+      {
+        surfaces: [
+          { ...surface, label: "New" },
+          { ...surface, label: "New", id: "api-2" },
+        ],
+        deferred: [
+          { id: "check", reason: "Verify", surfaceIds: ["api", "api-2"] },
+        ],
+      },
+      w.current,
+    );
+    const { review } = await f.finish();
+    const task = review.deferred.find(
+      (item: { workerId?: string }) => item.workerId === w.id,
+    );
+    assert.equal(review.surfaces.length, 3);
+    assert.deepEqual(task.surfaceIds, [w.id + "/api-3", w.id + "/api-2"]);
+  },
+);
 
 test(
   "A deadline preserves surface links when a candidate is attached or removed",
@@ -427,30 +460,35 @@ test(
   },
 );
 
-test(
-  "A raw checkpoint with repeated surface IDs keeps the first link and reserves explicit IDs",
-  linux,
-  async (t) => {
-    const f = await fixture(t, false);
-    const w = await f.worker("duplicate");
-    await w.checkpoint([], {
-      surfaces: ["first", "second", "reserved"].map((label, index) =>
-        reviewSurface(index === 2 ? "api-2" : "api", label, "needs_follow_up"),
-      ),
-      deferred: [{ id: "follow", reason: "Pending", surfaceIds: ["api"] }],
-    });
-    const { review } = await f.finish();
-    assert.deepEqual(
-      review.surfaces.map((row: { id: string }) => row.id),
-      ["api", "api-3", "api-2"].map((id) => w.id + "/" + id),
-    );
-    assert.deepEqual(
-      review.deferred.find((row: { workerId: string }) => row.workerId === w.id)
-        .surfaceIds,
-      [w.id + "/api"],
-    );
-  },
-);
+for (const later of [false, true])
+  test(
+    `Repeated surface IDs keep the first link and reserve IDs from ${later ? "a later" : "the same"} checkpoint`,
+    linux,
+    async (t) => {
+      const f = await fixture(t, false);
+      const w = await f.worker("duplicate");
+      const surfaces = ["first", "second"].map((label) =>
+        reviewSurface("api", label, "needs_follow_up"),
+      );
+      const reserved = reviewSurface("api-2", "reserved", "needs_follow_up");
+      await w.checkpoint([], {
+        surfaces: later ? surfaces : [...surfaces, reserved],
+        deferred: [{ id: "follow", reason: "Pending", surfaceIds: ["api"] }],
+      });
+      if (later) await w.checkpoint([], { surfaces: [reserved] });
+      const { review } = await f.finish();
+      assert.deepEqual(
+        review.surfaces.map((row: { id: string }) => row.id),
+        ["api", "api-3", "api-2"].map((id) => w.id + "/" + id),
+      );
+      assert.deepEqual(
+        review.deferred.find(
+          (row: { workerId: string }) => row.workerId === w.id,
+        ).surfaceIds,
+        [w.id + "/api"],
+      );
+    },
+  );
 
 test(
   "A retry retains an archived model and keeps a reopened task separate from the earlier closure",
