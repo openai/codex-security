@@ -3326,10 +3326,22 @@ export function parseScanDraft(input: unknown): ScanDraftInput {
 
 export function parseCurrentFindings(
   input: unknown,
+  firstIndex = 0,
 ): ScanDraftInput["findings"] {
-  const findings = scanDraftInputSchema.shape.findings.parse(input);
-  validateFindingSemantics(findings);
-  return findings;
+  const parsed = scanDraftInputSchema.shape.findings.safeParse(input);
+  if (!parsed.success) {
+    if (!firstIndex) throw parsed.error;
+    throw new z.ZodRealError(
+      parsed.error.issues.map((issue) => {
+        const [index, ...path] = issue.path;
+        return typeof index === "number"
+          ? { ...issue, path: [firstIndex + index, ...path] }
+          : issue;
+      }),
+    );
+  }
+  validateFindingSemantics(parsed.data, firstIndex);
+  return parsed.data;
 }
 
 /** Validate current draft fields without assigning workbench-owned identities. */
@@ -3745,9 +3757,10 @@ function inventoryStrategy(
 
 export function validateFindingSemantics(
   findings: ScanDraftInput["findings"],
+  firstIndex = 0,
 ): void {
   for (const [index, finding] of findings.entries()) {
-    const context = `scan draft: findings[${index}]`;
+    const context = `scan draft: findings[${firstIndex + index}]`;
     const { severity } = finding;
     if (
       severity.score !== undefined &&

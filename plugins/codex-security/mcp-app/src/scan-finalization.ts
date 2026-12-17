@@ -255,9 +255,11 @@ function populateReview(scan: Scan, coverage: CoverageDocument) {
 function populateFindingIdentities(scan: Scan, findings: FindingsDocument) {
   try {
     const seen = new Set<string>();
-    for (const finding of findings.findings) {
-      const { findingId, occurrenceId, fingerprints, ...authored } = finding;
-      if (scan.status === "completed") parseCurrentFindings([authored]);
+    for (const [index, finding] of findings.findings.entries()) {
+      if (scan.status === "completed") {
+        const { findingId, occurrenceId, fingerprints, ...authored } = finding;
+        parseCurrentFindings([authored], index);
+      }
       Object.assign(
         finding,
         deriveFindingIdentity(

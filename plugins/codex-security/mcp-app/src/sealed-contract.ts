@@ -618,7 +618,7 @@ async function readSealedContract(
 
 /** Tracking validates this materialized coverage view for current manifests. */
 export function trackingReviewState(scan: ScanManifest["scan"]) {
-  const mode = scan.mode ?? "repository";
+  const { mode = "repository" } = scan;
   return {
     surfaces: [],
     deferred: [],
