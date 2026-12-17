@@ -240,6 +240,7 @@ const definitions = {
       status: ["scanned", "not_scanned", "open_findings"],
     },
   }),
+  "list-finding-updates": longCommand("scan-id", "after-cursor limit"),
   "list-findings": longCommand(
     "scan-id",
     "query occurrence-hash sort severity status offset limit",
