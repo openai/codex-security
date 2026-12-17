@@ -728,6 +728,12 @@ has a usable threat model, it can save a first draft before validating any
 findings. Deep mode uses repeated discovery workers, then combines and
 validates their findings. Deep scans support repository and path targets.
 
+Before the first discovery worker starts, Deep Scan checks the selected paths
+for files or links. Directory searches skip `.git`, `.svn`, excluded paths and
+untracked files ignored by Git. An explicitly selected regular file can still
+be reviewed if Git ignores it. Exclusions always take precedence. If the
+selection is empty, the scan stops and reports that no audit was performed.
+
 `--path` selects files or directories. A finding must have at least one location
 in the selected scope. For a diff, include a location in a changed file, even
 when the finding also covers unchanged supporting code.

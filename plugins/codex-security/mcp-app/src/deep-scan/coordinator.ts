@@ -73,6 +73,7 @@ export interface ParentScanState {
 
 export interface CoordinatorOptions {
   run: DeepScanRunState;
+  workbenchDatabasePath?: string;
   store: DeepScanStore;
   executor: CodexWorkerExecutor;
   pluginRoot: string;
@@ -91,6 +92,7 @@ export interface CoordinatorOptions {
   checkFreshTarget?: (
     run: DeepScanRunState,
     signal: AbortSignal,
+    workbenchDatabasePath?: string,
   ) => Promise<void>;
   onComplete?: (
     draft: ScanDraftInput,
@@ -334,7 +336,11 @@ export class DeepScanCoordinator {
       if (this.canceled || this.externallyFailed) return;
 
       if (this.options.checkFreshTarget && isFreshRun(this.state)) {
-        await this.options.checkFreshTarget(this.state, this.discoverySignal);
+        await this.options.checkFreshTarget(
+          this.state,
+          this.discoverySignal,
+          this.options.workbenchDatabasePath,
+        );
       }
       if (this.canceled || this.externallyFailed) return;
 
