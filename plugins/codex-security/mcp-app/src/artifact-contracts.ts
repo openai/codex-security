@@ -28,9 +28,10 @@ const nonEmptyText = z
   );
 
 const scanId = z
-  .string()
-  .check(z.uuid())
+  .uuid()
+  .toLowerCase()
   .register(artifactJsonMetadata, { pattern: undefined });
+export const scanSchema = { scanId };
 
 const repositoryPath = pattern(
   z.string().min(1).max(4096),
@@ -50,6 +51,7 @@ const page = z.strictObject({
 });
 
 const nonEmptyTextWithoutMinimum = z.string().regex(new RegExp("\\S"));
+const discoveryScanId = nonEmptyTextWithoutMinimum.toLowerCase();
 
 const cweId = z
   .string()
@@ -417,11 +419,11 @@ export const artifactSchemaDocuments = {
   "tools/discovery-candidates": {
     $defs: {
       workbenchRecordDiscoveryCandidatesInput: z.strictObject({
-        scanId: nonEmptyTextWithoutMinimum,
+        scanId: discoveryScanId,
         ...recordDiscoveryCandidatesInput.shape,
       }),
       workbenchListCandidatesInput: z.strictObject({
-        scanId: nonEmptyTextWithoutMinimum,
+        scanId: discoveryScanId,
         ...page.shape,
       }),
     },

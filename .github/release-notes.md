@@ -39,6 +39,18 @@
 - bump @inquirer/confirm from 6.4.1 to 7.0.0 in /sdk/typescript ([#3852](https://github.com/openai/codex-security/pull/3852))
 - bump undici from 7.30.5 to 8.14.1 in /sdk/typescript ([#3650](https://github.com/openai/codex-security/pull/3650))
 - keep interrupt exit codes when a saved-finding patch is interrupted ([#3826](https://github.com/openai/codex-security/pull/3826))
+- write owner suggestions when a Deep Scan completes after its budget stop ([#3834](https://github.com/openai/codex-security/pull/3834))
+- exclude informational findings from the reportable count ([#3837](https://github.com/openai/codex-security/pull/3837))
+- accept uppercase scan IDs in artifact and Deep Scan progress tools ([#3828](https://github.com/openai/codex-security/pull/3828))
+- preserve Markdown and quote explicit TOON report strings ([#3870](https://github.com/openai/codex-security/pull/3870))
+- validate GitHub identities before case folding ([#3868](https://github.com/openai/codex-security/pull/3868))
+- reject malformed UTF-8 when restoring saved profiles ([#3856](https://github.com/openai/codex-security/pull/3856))
+- select the model and reasoning effort per validation ([#3780](https://github.com/openai/codex-security/pull/3780))
+- report validation cost through onCost and onMeasurement ([#3617](https://github.com/openai/codex-security/pull/3617))
+- import ModelScan model-file findings ([#3142](https://github.com/openai/codex-security/pull/3142))
+- keep boolean coordinator fields in direct verbose diagnostics ([#3831](https://github.com/openai/codex-security/pull/3831))
+- recognize dash scripts in recorded commands ([#3858](https://github.com/openai/codex-security/pull/3858))
+- delete complete graphemes in the budget prompt ([#3855](https://github.com/openai/codex-security/pull/3855))
 
 </details>
 
