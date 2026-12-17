@@ -187,6 +187,12 @@ test("verifies and independently rebuilds read-only, then promotes exact identif
   expect(publication.permissions).toEqual({ contents: "write" });
   expect(publication.needs).toContain("action-verify");
   expect(publication.needs).toContain("action-rebuild");
+  const steps = publication.steps!;
+  const promote = step("action", "Promote the latest Action release");
+  expect(steps.indexOf(promote)).toBeGreaterThan(
+    steps.indexOf(step("action", publish)),
+  );
+  expect(promote.if).toBeUndefined();
   expect(step("action", "Checkout verified CLI source").with).toMatchObject({
     ref: "${{ needs.release.outputs.sha }}",
     path: "release-source",
@@ -550,6 +556,15 @@ test("rejects promoted bytes that differ from an existing tagged distribution", 
   expect(result.stderr).toContain(
     "distribution differs from its commit: github-action/dist/index.cjs",
   );
+});
+
+test("stops before completing a draft marked as a prerelease", () => {
+  const release = recovery();
+  writeFileSync(join(release.dir, "prerelease"), "");
+  const result = release.publish();
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toContain("prerelease");
+  expect(release.writes()).toBe("");
 });
 
 test.each([

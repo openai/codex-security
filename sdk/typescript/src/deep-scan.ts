@@ -15,9 +15,10 @@ import {
   type JsonValue,
 } from "./config.js";
 import { isRecord } from "./record.js";
+import { notify } from "./value.js";
 import {
+  captureCommandOutput,
   executablePathForSpawn,
-  isDisconnectedChildStdin,
   PLUGIN_NAME,
   runCodexCommand,
   type CodexCommand,
@@ -29,7 +30,8 @@ import {
   withCodexPreflightLock,
 } from "./provider-profile.js";
 
-export type DeepScanDiagnostic = Readonly<Record<string, string | number>>;
+type DiagnosticFields = Record<string, string | number | boolean>;
+export type DeepScanDiagnostic = Readonly<DiagnosticFields>;
 
 export interface DirectDeepScanOptions {
   onDiagnostic?: (event: DeepScanDiagnostic) => void;
@@ -436,44 +438,29 @@ function runEngine(
   if (onDiagnostic) {
     child.on("message", (message) => {
       if (!isRecord(message) || typeof message["event"] !== "string") return;
-      const fields: Record<string, string | number> = {};
+      const fields: DiagnosticFields = {};
       for (const [name, value] of Object.entries(message)) {
         if (
           /^[a-zA-Z][a-zA-Z0-9]*$/u.test(name) &&
-          (typeof value === "number" || typeof value === "string")
+          (typeof value === "number" ||
+            typeof value === "string" ||
+            typeof value === "boolean")
         )
           fields[name] = value;
       }
-      try {
-        void Promise.resolve(onDiagnostic(fields)).catch(() => {});
-      } catch {
-        // The optional diagnostic sink cannot stop the scan.
-      }
+      notify(() => onDiagnostic(fields));
     });
   }
   // EOF requests graceful coordinator/worker cleanup on Windows as well as Unix.
   // Keep the control pipe open until completion or explicit cancellation.
   const cancel = () => child.stdin.end();
-  let stdout = "";
-  let stderr = "";
-  let processError: Error | undefined;
-  child.stdout.setEncoding("utf8").on("data", (chunk) => {
-    stdout += chunk;
-  });
-  child.stderr.setEncoding("utf8").on("data", (chunk) => {
-    stderr += chunk;
-  });
-  child.once("error", (error) => {
-    processError = error;
-  });
-  child.stdin.on("error", (error: NodeJS.ErrnoException) => {
-    if (!isDisconnectedChildStdin(error)) processError = error;
-  });
+  const output = captureCommandOutput(child);
   const result = new Promise<string>((resolve, reject) => {
     child.once("close", (code) => {
       signal.removeEventListener("abort", cancel);
+      const { stdout, stderr, error } = output;
       if (signal.aborted) reject(signal.reason);
-      else if (processError) reject(processError);
+      else if (error) reject(error);
       else if (code !== 0)
         reject(
           new CodexSecurityError(

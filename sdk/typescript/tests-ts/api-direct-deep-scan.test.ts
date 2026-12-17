@@ -1,7 +1,6 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { fileURLToPath } from "node:url";
 import { delimiter, dirname, join } from "node:path";
 import { afterEach, expect, mock, test } from "bun:test";
 import { parse as parseToml } from "smol-toml";
@@ -10,27 +9,26 @@ import { TestClient, mockWorkbench } from "./support/api-client.js";
 import {
   completedEvents,
   preparedRuntime,
+  prepareScanDirectories,
   scanRuntimeDependencies,
 } from "./support/api-events.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
-import { runTestInSubprocess } from "./support/test-subprocess.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
+import {
+  buildNodeModule,
+  runTestInSubprocess,
+} from "./support/test-subprocess.js";
 import { writeSession } from "./support/usage-rollout.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures();
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
 test.each([undefined, "Summarize the completed scan."])(
   "Deep Scan preserves worker usage and the finalized report with post-scan prompt %p",
   async (postScanPrompt) => {
     const root = await temporaryDirectory();
-    const repository = join(root, "repository");
-    const codexHome = join(root, "codex-home");
-    const scanDir = join(root, "scan");
     const bootstrapWorkspace = join(root, "bootstrap");
     await mkdir(bootstrapWorkspace);
-    await mkdir(repository);
-    await mkdir(codexHome);
-    await mkdir(scanDir, { mode: 0o700 });
+    const { repository, codexHome, scanDir } =
+      await prepareScanDirectories(root);
     const finalReport =
       "# Final scan report\n\nFinalized synthetic findings.\n";
     const commands: string[] = [];
@@ -209,12 +207,7 @@ test.each([undefined, "Summarize the completed scan."])(
 
 test("Bun Deep Scans retain the parent route and managed Node configuration", async () => {
   const root = await temporaryDirectory();
-  const repository = join(root, "repository");
-  const codexHome = join(root, "codex-home");
-  const scanDir = join(root, "scan");
-  await mkdir(repository);
-  await mkdir(codexHome);
-  await mkdir(scanDir, { mode: 0o700 });
+  const { repository, codexHome, scanDir } = await prepareScanDirectories(root);
   const inheritedTools = join(root, "operator-tools");
   await mkdir(inheritedTools);
   const runtimeEnvironment = { XDG_CACHE_HOME: join(root, "managed-cache") };
@@ -305,17 +298,7 @@ test("Node runs the direct Deep Scan contracts", async () => {
     )
   )
     return;
-  const root = await temporaryDirectory();
-  const source = new URL("./direct-deep-scan.test.ts", import.meta.url);
-  const built = await Bun.build({
-    entrypoints: [fileURLToPath(source)],
-    target: "node",
-    format: "esm",
-    define: { "import.meta.url": JSON.stringify(source.href) },
-  });
-  expect(built.success).toBe(true);
-  const module = join(root, "deep-scan.mjs");
-  await writeFile(module, await built.outputs[0]!.text());
+  const module = await buildNodeModule("tests-ts/direct-deep-scan.test.ts");
   await promisify(execFile)("node", ["--test", module], {
     timeout: Number(process.env["CODEX_SECURITY_TEST_TIMEOUT_MS"] ?? "30000"),
     windowsHide: true,

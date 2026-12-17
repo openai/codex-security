@@ -1,16 +1,14 @@
-import { createHash } from "node:crypto";
+import { hash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { DatabaseSync } from "node:sqlite";
-import { parseJson } from "../helpers/json";
+import { compareCodePoints, escapeNonAscii, parseJson } from "../helpers/json";
+import { iterateRows } from "./sqlite-rows";
 import { writeFindingState } from "./findings";
 import { transaction } from "./transaction";
 import { requireSqliteText } from "./database";
 
-export interface DedupeGroup {
-  groupId: string;
-  findingIds: string[];
-  createdAt: string;
-}
+import type { FindingDedupeGroup as DedupeGroup } from "../finding-store";
+export type { DedupeGroup };
 
 function normalizedVector(vector: number[]): number[] {
   const maximum = vector.reduce(
@@ -69,7 +67,7 @@ export function findPotentialDuplicates(
     const ranked: { id: string; similarity: number }[] = [];
     try {
       const vector = normalizedVector(JSON.parse(anchor.vector_json as string));
-      for (const row of rows.iterate(...scope, findingId, findingId)) {
+      for (const row of iterateRows(rows, [...scope, findingId, findingId])) {
         const id: string = JSON.parse(row.finding_id_json as string);
         if (
           expectedCacheKeys !== undefined &&
@@ -183,16 +181,9 @@ export function storeDedupeGroups(
     for (const group of groups) {
       requireSqliteText(group);
       // Durable group IDs use code-point sorting and ASCII-escaped JSON.
-      const findingIds = [...new Set(group)].sort((left, right) =>
-        Buffer.compare(Buffer.from(left), Buffer.from(right)),
-      );
-      const encoded = JSON.stringify(findingIds).replace(
-        /[\u007f-\uffff]/g,
-        (character) =>
-          `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`,
-      );
-      const groupId =
-        "fdg_" + createHash("sha256").update(encoded).digest("hex");
+      const findingIds = [...new Set(group)].sort(compareCodePoints);
+      const encoded = escapeNonAscii(JSON.stringify(findingIds));
+      const groupId = "fdg_" + hash("sha256", encoded);
       insertGroup.run(groupId, timestamp);
       for (const findingId of findingIds) insertMember.run(groupId, findingId);
       stored.set(groupId, {
