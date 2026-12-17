@@ -11,7 +11,7 @@ export const readingAnnotations = {
   openWorldHint: false,
 };
 
-const writingAnnotations = {
+export const writingAnnotations = {
   ...readingAnnotations,
   readOnlyHint: false,
 };
@@ -19,8 +19,14 @@ const writingAnnotations = {
 type Audience = "model" | "app";
 export type ToolRegistry<A extends Audience> = ReturnType<typeof toolsFor<A>>;
 
-export function toolsFor<A extends Audience>(server: McpServer, audience: A) {
-  const _meta = { ui: { visibility: [audience] } };
+export function toolsFor<A extends Audience>(
+  server: McpServer,
+  audience: A,
+  metadata: "group" | "per-tool" = "group",
+) {
+  // The in-memory MCP transport can return nested UI metadata by reference.
+  const createMeta = () => ({ ui: { visibility: [audience] } });
+  const meta = createMeta();
   function register(annotations: typeof readingAnnotations) {
     return <S extends z.ZodRawShape | z.ZodType>(
       name: string,
@@ -28,15 +34,17 @@ export function toolsFor<A extends Audience>(server: McpServer, audience: A) {
       title: string,
       description: string,
       handler: ToolCallback<S>,
-    ) =>
-      server.registerTool(
+    ) => {
+      const _meta = metadata === "group" ? meta : createMeta();
+      return server.registerTool(
         name,
         { title, description, inputSchema, annotations, _meta },
         handler,
       );
+    };
   }
   return {
-    meta: _meta,
+    meta,
     read: register(readingAnnotations),
     write: register(writingAnnotations),
     destructive: register({ ...writingAnnotations, destructiveHint: true }),

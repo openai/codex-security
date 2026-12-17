@@ -112,7 +112,7 @@ interface ScanDashboardOptions {
 
 interface TimedScanActivity extends ScanActivity {
   recordedAt: number;
-  rendered?: { width: number; spin?: string; lines: DashboardActivityLine[] };
+  rendered?: { width: number; icon?: string; lines: DashboardActivityLine[] };
 }
 
 interface ComponentView {
@@ -1242,13 +1242,6 @@ export class ScanDashboard {
     const groups: DashboardActivityLine[][] = [];
     let length = 0;
     for (const entry of activities) {
-      const spin = entry.status === "running" ? runningIcon : undefined;
-      const cached = entry.rendered;
-      if (cached?.width === width && cached.spin === spin) {
-        groups.push(cached.lines);
-        length += cached.lines.length;
-        continue;
-      }
       const kind: DashboardActivityKind = entry.id.startsWith("scan-note-")
         ? /\b(?:warning|unavailable|interrupted|retrying)\b|could not be confirmed|capacity changed/iu.test(
             entry.description,
@@ -1257,7 +1250,17 @@ export class ScanDashboard {
           : "status"
         : entry.kind;
       const icon =
-        entry.status === "failed" ? "×" : (spin ?? ACTIVITY_MARKERS[kind]);
+        entry.status === "failed"
+          ? "×"
+          : entry.status === "running"
+            ? runningIcon
+            : ACTIVITY_MARKERS[kind];
+      const cached = entry.rendered;
+      if (cached?.width === width && cached.icon === icon) {
+        groups.push(cached.lines);
+        length += cached.lines.length;
+        continue;
+      }
       const lines: DashboardActivityLine[] = [];
       const time = formatLocalTime(entry.recordedAt);
       const label = `  [${time}] ${icon} `;
@@ -1294,7 +1297,7 @@ export class ScanDashboard {
         for (const text of wrapActivity(indent, path, width))
           lines.push({ text, kind: "path" });
       }
-      entry.rendered = { width, spin, lines };
+      entry.rendered = { width, icon, lines };
       groups.push(lines);
       length += lines.length;
     }
@@ -1514,16 +1517,21 @@ function wrapActivity(
   const wrappedWords = new Map<string, ReturnType<typeof columnChunks>>();
   let current = "";
   let currentWidth = 0;
-  let start = 0;
+  let offset = 0;
   let separator = "";
   // A final empty word preserves trailing spaces that fit.
-  for (const gap of text.matchAll(/\s+|$/gu)) {
-    const word = text.slice(start, gap.index);
-    const unicode = /[^\u0020-\u007E]/u.test(word);
-    let parts = unicode ? wrappedWords.get(word) : undefined;
-    if (!parts && (unicode || word.length > available)) {
+  for (const word of text.split(/(\s+)/u)) {
+    const start = offset;
+    offset += word.length;
+    if (/^\s+$/u.test(word)) {
+      separator = current ? word : "";
+      continue;
+    }
+    const ascii = /^[\u0020-\u007E]*$/u.test(word);
+    let parts = ascii ? undefined : wrappedWords.get(word);
+    if (!parts && (!ascii || word.length > available)) {
       parts = columnChunks(word, start);
-      if (unicode) wrappedWords.set(word, parts);
+      if (!ascii) wrappedWords.set(word, parts);
     }
     const size = parts?.columns ?? word.length;
     const gapWidth = separator === " " ? 1 : stringWidth(separator);
@@ -1537,8 +1545,7 @@ function wrapActivity(
       currentWidth = total;
       current += separator + word;
     }
-    separator = current ? gap[0] : "";
-    start = gap.index + gap[0].length;
+    separator = "";
   }
   if (current) append(current);
   return lines;

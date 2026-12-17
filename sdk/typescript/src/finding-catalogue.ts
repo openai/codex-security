@@ -46,8 +46,8 @@ export function catalogueCard(occurrences: readonly ComparisonFinding[]) {
   const latest = occurrences.at(-1)!;
   const card = compactFinding(latest);
   if (occurrences.length > 1) {
-    const aliases = new Map<string, Record<string, unknown>>();
-    for (const finding of occurrences.slice(0, -1)) {
+    const seen = new Set<string>();
+    const aliases = occurrences.slice(0, -1).flatMap((finding) => {
       const value = Object.fromEntries(
         Object.entries(compactFinding(finding)).filter(
           ([field, value]) =>
@@ -56,12 +56,14 @@ export function catalogueCard(occurrences: readonly ComparisonFinding[]) {
             JSON.stringify(value) !== JSON.stringify(card[field]),
         ),
       );
-      if (!Object.keys(value).length) continue;
+      if (Object.keys(value).length === 0) return [];
       const key = JSON.stringify(value);
-      if (!aliases.has(key)) aliases.set(key, value);
-    }
+      if (seen.has(key)) return [];
+      seen.add(key);
+      return [value];
+    });
     card["occurrenceCount"] = occurrences.length;
-    if (aliases.size) card["earlierDescriptions"] = [...aliases.values()];
+    if (aliases.length > 0) card["earlierDescriptions"] = aliases;
   }
   const findingId = findingIdentity(occurrences[0]!);
   if (findingId !== undefined) card["issueId"] = findingId;

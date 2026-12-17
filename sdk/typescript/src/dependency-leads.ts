@@ -156,6 +156,8 @@ export async function matchDependencies(
 
   return {
     matches: [...matches],
+    // Native reviewers resolve source in the scan thread after matching.
+    advisories,
     inconclusive,
     inconclusiveExample,
     // SARIF export includes every match, even if the package isn't installed.

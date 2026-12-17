@@ -95,3 +95,29 @@ test("an indexed OpenGrep result requires evidence at its literal source path an
     sarifLeadContext({ locations }, remote, "OpenGrep").sites,
   ).toBeUndefined();
 });
+
+test("alternative attacks in one finding do not establish a longer chain", () => {
+  const a = "CVE-2099-1234";
+  const b = "CVE-2099-5678";
+  const ref = { report: "saved.sarif", run: 0, result: 0, ruleId: "decoder" };
+  const cite = (...paths: string[][]) => {
+    const context = sarifLeadContext(
+      { properties: { leads: paths.map((cveIds) => ({ cveIds })) } },
+      { properties: { codexSecurityScanId: "saved" } },
+      "Codex Security",
+    );
+    const input = { sha256: "a".repeat(64), runs: [[{ ...ref, context }]] };
+    return indexLeadReports(new Map([[ref.report, input]])).resolveChain([
+      ref,
+    ])[0]!.citation;
+  };
+  const c = "CVE-2099-9000";
+  expect(cite([a, c], [c], [a, b, c], [b], [c])).toMatchObject({
+    cveIds: [],
+    advisoryIds: [a, b, c],
+  });
+  expect(cite([b.toLowerCase()], [b]).cveIds).toEqual([b]);
+  expect(cite([], [b])).toMatchObject({ cveIds: [], advisoryIds: [b] });
+  for (const ambiguous of [cite([b], [a]), cite([b, a], [a, b])])
+    expect(ambiguous).toMatchObject({ cveIds: [], advisoryIds: [a, b] });
+});

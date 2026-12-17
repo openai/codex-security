@@ -147,16 +147,7 @@ export class SessionUsage {
   recordActivity(value: ScanActivity, source?: SessionActivity["source"]) {
     if (value.kind === "message" || value.kind === "reasoning") {
       const key = `${value.kind}:${value.description}`;
-      const reasoning = value.kind === "reasoning" ? this.reasoning : null;
-      if (reasoning) {
-        // Reasoning can evolve under the same ID and finish with unchanged text.
-        if (
-          reasoning.activity?.description === value.description &&
-          reasoning.activity.status === value.status
-        )
-          return;
-        reasoning.activity = value;
-      } else if (value.kind === "message" && this.prose.has(key)) return;
+      if (value.kind === "message" && this.prose.has(key)) return;
       this.prose.add(key);
     }
     const observation = { position: this.eventPosition, value, source };
@@ -277,7 +268,7 @@ export function readSessionEvent(
           activity.id,
           activity.description,
         );
-        session.recordActivity(activity);
+        recordReasoningActivity(session, activity);
       }
       return;
     }
@@ -300,7 +291,7 @@ export function readSessionEvent(
           activity.id,
           activity.description,
         ));
-        session.recordActivity({
+        recordReasoningActivity(session, {
           ...activity,
           id: reasoning.id,
           description:
@@ -537,7 +528,22 @@ function readSessionReasoning(
     delta ? "running" : "completed",
     reasoning.text,
   );
-  if (activity !== null) session.recordActivity(activity);
+  if (activity !== null) recordReasoningActivity(session, activity);
+}
+
+function recordReasoningActivity(
+  session: SessionUsage,
+  activity: ScanActivity,
+): void {
+  const reasoning = session.reasoning!;
+  if (
+    reasoning.activity?.description === activity.description &&
+    reasoning.activity.status === activity.status
+  ) {
+    return;
+  }
+  reasoning.activity = activity;
+  session.recordActivity(activity);
 }
 
 const PERSISTED_OUTPUT_GAP =
