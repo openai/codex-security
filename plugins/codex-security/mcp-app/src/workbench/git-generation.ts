@@ -37,9 +37,15 @@ function canonical(path: string): string {
 // A nested checkout is still inside every outer checkout. Include .git
 // files and symlinks as well as directories when excluding host tools.
 export function* enclosingCheckouts(path: string) {
-  for (const parent of ancestors(path))
-    if (lstatSync(join(parent, ".git"), { throwIfNoEntry: false }))
-      yield parent;
+  for (const parent of ancestors(path)) {
+    try {
+      if (lstatSync(join(parent, ".git"), { throwIfNoEntry: false }))
+        yield parent;
+    } catch (error) {
+      // A saved directory can become a file. Still check its ancestors.
+      if ((error as NodeJS.ErrnoException).code !== "ENOTDIR") throw error;
+    }
+  }
 }
 
 export function* checkoutBoundaries(path: string, strict = true) {
