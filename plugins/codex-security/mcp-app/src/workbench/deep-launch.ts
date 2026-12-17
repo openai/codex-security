@@ -109,16 +109,13 @@ async function attemptLaunch<T>(
     return admission;
 
   const binding = launchBinding(db, inspected, before);
-  const identity = await captureTarget(
-    { target, tools, git },
-    [scope],
-    undefined,
-    true,
-  );
-  if (!identity)
+  const initial = await captureTarget({ target, tools, git }, [scope]);
+  if (!initial)
     throw new Error("Could not snapshot the selected working-tree changes.");
-  await recheckScanTarget(db, { binding, identity, scope, summary: null }, () =>
-    inspectScanTarget(db, { ...args, mode: "deep" }, before),
+  const { identity } = await recheckScanTarget(
+    db,
+    { binding, identity: initial, scope, summary: null },
+    () => inspectScanTarget(db, { ...args, mode: "deep" }, before, true),
   );
   let scanDir: string | undefined;
   try {
@@ -129,7 +126,8 @@ async function attemptLaunch<T>(
       const previous = db
         .prepare(
           `SELECT s.id,s.target_id,w.deep_scan_config_json,json_extract(s.source_scopes_json,'$.deepScanGitInventory') AS inventory ${terminal}
-        AND s.target_revision=? AND s.target_snapshot_digest=? AND s.target_device=? AND s.target_inode=?
+        AND s.target_revision=? AND s.target_snapshot_digest=? AND (s.target_volume_uuid=? OR (s.target_volume_uuid IS NULL AND
+              (s.target_device=? OR (? IS NOT NULL AND s.target_path=?)))) AND s.target_inode=?
         ORDER BY (coalesce(s.deep_scan_owner_thread_id,w.thread_id)=?) DESC,
           r.completed_at DESC,s.updated_at DESC,s.id LIMIT 1`,
         )
@@ -137,7 +135,10 @@ async function attemptLaunch<T>(
           ...match,
           identity.revision,
           identity.snapshot,
+          binding.volume,
           binding.device,
+          binding.volume,
+          repository,
           binding.inode,
           threadId,
         );

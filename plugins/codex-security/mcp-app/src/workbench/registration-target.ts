@@ -155,7 +155,7 @@ export async function captureTarget(
   inspected: Inspection,
   paths: string[],
   diff?: Diff,
-  pluginDeep = false,
+  saveInventory = false,
 ) {
   const checkout = checkoutSnapshot(inspected);
   if (!checkout) return;
@@ -192,13 +192,8 @@ export async function captureTarget(
       return;
     }
   }
-  if (
-    live &&
-    ((diff && (await checkout.digest(diff.contentDigest)) !== digest) ||
-      !checkout.current())
-  )
-    throw new Error(targetChanged);
-  if (pluginDeep && root && !diff) {
+  if (saveInventory && root && !diff) {
+    // Capture the resume baseline only on the final inspection before launch.
     // Git diffs alone omit filtered bytes and files hidden by index flags.
     // Unreadable files prevent later resumption, not the first launch.
     scopes.deepScanGitInventory = await directoryContentDigest(
@@ -208,5 +203,11 @@ export async function captureTarget(
       git,
     ).catch(() => undefined);
   }
+  if (
+    live &&
+    ((diff && (await checkout.digest(diff.contentDigest)) !== digest) ||
+      !checkout.current())
+  )
+    throw new Error(targetChanged);
   return { diff, revision, snapshot: diff ? null : (digest ?? null), scopes };
 }

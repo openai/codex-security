@@ -76,6 +76,7 @@ export interface ParentScanState {
 
 export interface CoordinatorOptions {
   run: DeepScanRunState;
+  workbenchDatabasePath?: string;
   store: DeepScanStore;
   executor: CodexWorkerExecutor;
   modelSettings?: Pick<DeepScanRunState, "model" | "reasoningEffort">;
@@ -98,6 +99,7 @@ export interface CoordinatorOptions {
   checkFreshTarget?: (
     run: DeepScanRunState,
     signal: AbortSignal,
+    workbenchDatabasePath?: string,
   ) => Promise<void>;
   onComplete?: (
     draft: ScanDraftInput,
@@ -346,7 +348,11 @@ export class DeepScanCoordinator {
       if (this.canceled || this.externallyFailed) return;
 
       if (this.options.checkFreshTarget && isFreshRun(this.state)) {
-        await this.options.checkFreshTarget(this.state, this.discoverySignal);
+        await this.options.checkFreshTarget(
+          this.state,
+          this.discoverySignal,
+          this.options.workbenchDatabasePath,
+        );
       }
       if (this.canceled || this.externallyFailed) return;
 
@@ -378,12 +384,11 @@ export class DeepScanCoordinator {
         );
       }
       // Publish the current scope without rewriting accepted source artifacts.
-      draft.findings = findingsWithinScope(
-        draft.findings,
-        this.state.includePaths ?? [this.state.scope],
-        this.state.filePaths,
-        this.state.excludePaths,
-      );
+      draft.findings = findingsWithinScope(draft.findings, {
+        includePaths: this.state.includePaths ?? [this.state.scope],
+        filePaths: this.state.filePaths,
+        excludePaths: this.state.excludePaths,
+      });
       await this.options.onComplete?.(
         draft,
         this.publicationAbortController.signal,

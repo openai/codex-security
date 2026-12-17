@@ -1,8 +1,18 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { once } from "node:events";
+import { createServer, type AddressInfo } from "node:net";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { chmod, mkdir, rm, symlink, watch, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  rm,
+  symlink,
+  readFile,
+  writeFile,
+  rename,
+} from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import type { DeepScanRunState } from "../src/deep-scan/types.js";
@@ -17,12 +27,17 @@ import {
   temporaryDirectories,
 } from "./deep_scan_coordinator_fixture.ts";
 import { bundledMcpServerUrl, importSource } from "./import-module.ts";
+import { replaceEnvironment } from "./support/fake-codex-source.ts";
 
 const server = fileURLToPath(bundledMcpServerUrl);
 const native = process.platform === "linux" && existsSync("/proc/self/fd");
 const { checkFreshTarget } = await importSource("src/deep-scan/engine.ts", {
   define: { __filename: JSON.stringify(server) },
 });
+
+const { checkSelectedTargets } = await importSource(
+  "src/deep-scan/selected-targets.ts",
+);
 
 function inspect(run: DeepScanRunState) {
   return checkFreshTarget(run, new AbortController().signal);
@@ -55,6 +70,10 @@ test("a directory tree emptied after registration dispatches no workers", async 
   assert.match(outcome.error ?? "", /target is empty.*no security audit/iu);
   await writeFile(source, "");
   await inspect(fixture.run);
+  await assert.rejects(
+    inspect({ ...fixture.run, excludePaths: ["first/nested"] }),
+    /target is empty/iu,
+  );
 });
 
 test(
@@ -115,6 +134,83 @@ test(
   },
 );
 
+test(
+  "fresh admission preserves the configured Git loader paths",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { run } = await fixtureRun();
+    await mkdir(run.targetPath);
+    git(run.targetPath, "init", "-q");
+    await writeFile(join(run.targetPath, "source.ts"), "");
+    const launcher = join(dirname(run.targetPath), "configured-git");
+    await writeFile(
+      launcher,
+      '#!/bin/sh\n[ "$LD_LIBRARY_PATH" = "$0.libs" ] || exit 127\nexec git "$@"\n',
+      { mode: 0o755 },
+    );
+    t.after(
+      replaceEnvironment({
+        CODEX_SECURITY_GIT: launcher,
+        LD_LIBRARY_PATH: launcher + ".libs",
+        NODE_OPTIONS: "--require=./missing-target-preload.js",
+      }),
+    );
+    check(run.targetPath);
+    await inspect(run);
+  },
+);
+
+for (const setting of ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"]) {
+  test(`fresh admission honors inline Git exclusions via ${setting}`, async (t) => {
+    const { run } = await fixtureRun();
+    const root = dirname(run.targetPath);
+    const globalConfig = join(root, "gitconfig");
+    const excludes = join(root, "global-ignore");
+    t.after(
+      replaceEnvironment({
+        GIT_CONFIG_GLOBAL: globalConfig,
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_COUNT: undefined,
+        GIT_CONFIG_PARAMETERS: undefined,
+        NODE_OPTIONS: "--require=./missing-target-preload.js",
+      }),
+    );
+    await mkdir(run.targetPath);
+    git(run.targetPath, "init", "-q");
+    await writeFile(excludes, "*.ts\n");
+    git(
+      run.targetPath,
+      "config",
+      "--file",
+      globalConfig,
+      "core.excludesFile",
+      excludes.replaceAll("\\", "/"),
+    );
+    await writeFile(join(run.targetPath, "source.ts"), "");
+    await writeFile(join(run.targetPath, ".git", "empty-ignore"), "");
+    await assert.rejects(inspect(run), /target is empty/iu);
+
+    const restore = replaceEnvironment(
+      setting === "GIT_CONFIG_COUNT"
+        ? {
+            GIT_CONFIG_COUNT: "2",
+            GIT_CONFIG_KEY_0: "core.excludesFile",
+            GIT_CONFIG_VALUE_0: excludes,
+            GIT_CONFIG_KEY_1: "core.excludesFile",
+            GIT_CONFIG_VALUE_1: ".git/empty-ignore",
+          }
+        : { GIT_CONFIG_PARAMETERS: "'core.excludesFile=.git/empty-ignore'" },
+    );
+    try {
+      // The host inventory and the child admission check must agree.
+      check(run.targetPath);
+      await inspect(run);
+    } finally {
+      restore();
+    }
+  });
+}
+
 test("only registered paths determine whether the target is empty", async () => {
   const { run } = await fixtureRun();
   run.includePaths = ["left", "right"];
@@ -144,9 +240,23 @@ test("only registered paths determine whether the target is empty", async () => 
   );
   await assert.rejects(inspect(run), /target is empty.*no security audit/iu);
 
-  // A file counts even when normal source inventory would ignore it.
-  await writeFile(join(right, ".gitignore"), "*");
-  await inspect(run);
+  const ignored = "right/generated.py";
+  await writeFile(join(run.targetPath, ".gitignore"), "*.py\n");
+  await writeFile(join(run.targetPath, ignored), "");
+  await assert.rejects(inspect(run), /no security audit/iu);
+
+  const explicit = { ...run, includePaths: [ignored], filePaths: [ignored] };
+  await inspect(explicit);
+  await assert.rejects(
+    inspect({ ...explicit, excludePaths: ["right"] }),
+    /target is empty/iu,
+  );
+  git("add", "-f", "--", ignored);
+  await assert.rejects(
+    inspect({ ...run, excludePaths: [ignored] }),
+    /target is empty/iu,
+  );
+  await inspect({ ...run, excludePaths: ["right/generated"] });
 
   await rm(left, { recursive: true });
   await writeFile(left, "");
@@ -242,21 +352,27 @@ for (const stop of ["cancellation", "deadline"]) {
       await mkdir(blockedPath, { recursive: true });
       const scripts = join(fixture.pluginRoot, "scripts");
       await mkdir(scripts, { recursive: true });
-      const markerDir = join(dirname(run.targetPath), "ready");
-      await mkdir(markerDir);
+      const listener = createServer();
+      t.after(() => {
+        listener.close();
+      });
+      listener.listen(0, "127.0.0.1");
+      await once(listener, "listening");
+      const { port } = listener.address() as AddressInfo;
+      const pidFile = join(dirname(run.targetPath), "helper.pid");
       const script = join(scripts, "blocked-target.mjs");
       // Pause only after the real target checker reaches the nested directory.
       await writeFile(
         script,
         `
         import fs from "node:fs";
-        import path from "node:path";
+        import {spawnSync} from "node:child_process";
         import {syncBuiltinESMExports} from "node:module";
         const open=fs.opendirSync;
         fs.opendirSync=(file,opts)=>{
           if(fs.realpathSync(file)===${JSON.stringify(blockedPath)}){
-            fs.writeFileSync(path.join(${JSON.stringify(markerDir)},String(process.pid)),"");
-            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,30_000);
+            fs.writeFileSync(${JSON.stringify(pidFile)},String(process.pid));
+            spawnSync(process.execPath, ["-e", 'require("node:net").connect(${port},"127.0.0.1")']);
           }
           return open(file,opts);
         };
@@ -278,12 +394,11 @@ for (const stop of ["cancellation", "deadline"]) {
           checkFreshTarget: (state, signal) => check(state, signal),
         },
       );
-      const watcher = watch(markerDir, { signal: t.signal });
-      const ready = watcher.next();
+      const ready = once(listener, "connection", { signal: t.signal });
       if (stop === "deadline") t.mock.timers.enable({ apis: ["setTimeout"] });
       coordinator.start();
       try {
-        const marker = await Promise.race([
+        const [witness] = await Promise.race([
           ready,
           coordinator
             .settled()
@@ -293,8 +408,14 @@ for (const stop of ["cancellation", "deadline"]) {
               ),
             ),
         ]);
-        assert.ok(!marker.done && marker.value.filename);
-        const pid = Number(marker.value.filename);
+        // Terminating a child can reset its connection on Windows.
+        witness.on("error", (error: NodeJS.ErrnoException) => {
+          assert.equal(error.code, "ECONNRESET");
+        });
+        t.after(() => {
+          witness.destroy();
+        });
+        const pid = Number(await readFile(pidFile, "utf8"));
         assert.ok(Number.isSafeInteger(pid) && pid > 0);
         if (stop === "deadline") {
           t.mock.timers.tick(60_000);
@@ -311,6 +432,7 @@ for (const stop of ["cancellation", "deadline"]) {
           stop === "deadline" ? "capped" : undefined,
         );
         assert.equal(executor.discoveryCalls, 0);
+        await eventually(() => witness.destroyed);
         await eventually(() => {
           try {
             process.kill(pid, 0);
@@ -322,7 +444,6 @@ for (const stop of ["cancellation", "deadline"]) {
       } finally {
         t.mock.timers.reset();
         coordinator.cancel("fixture cleanup");
-        await watcher.return?.();
       }
     },
   );
@@ -365,3 +486,175 @@ test("prior dispatch history bypasses fresh admission", async () => {
   assert.equal(result?.status, "succeeded", result?.error);
   assert.equal(executor.discoveryCalls, 1);
 });
+
+function check(targetPath: string, includePaths = ["."]) {
+  return checkSelectedTargets({ targetPath, includePaths, filePaths: [] });
+}
+function git(root: string, ...args: string[]) {
+  execFileSync("git", ["-C", root, ...args], { stdio: "pipe" });
+}
+
+test("metadata is ignored during discovery but explicit files remain eligible", async () => {
+  const {
+    run: { targetPath },
+  } = await fixtureRun();
+  const file = "nested/.svn/entries";
+  await mkdir(dirname(join(targetPath, file)), { recursive: true });
+  await writeFile(join(targetPath, file), "");
+  assert.throws(() => check(targetPath), /target is empty/iu);
+  check(targetPath, [file]);
+  git(targetPath, "init", "-q");
+  assert.throws(() => check(targetPath), /target is empty/iu);
+});
+
+test("a directory replacing an indexed file retains the checkout ignore rules", async () => {
+  const {
+    run: { targetPath },
+  } = await fixtureRun();
+  const file = join(targetPath, "item");
+  await mkdir(targetPath);
+  git(targetPath, "init", "-q");
+  await writeFile(file, "");
+  git(targetPath, "add", "item");
+  await rm(file);
+  await mkdir(file);
+  await writeFile(join(targetPath, ".git", "info", "exclude"), "*.ignored\n");
+  await writeFile(join(file, "cache.ignored"), "");
+  for (const scope of [".", "item"])
+    assert.throws(() => check(targetPath, [scope]), /target is empty/iu);
+  await writeFile(join(file, "source.ts"), "");
+  check(targetPath);
+});
+
+for (const layout of ["single", "untracked", "gitlink"]) {
+  test(`broken ${layout} checkout cannot turn ignored files into reviewable work`, async () => {
+    const {
+      run: { targetPath },
+    } = await fixtureRun();
+    const nested = layout !== "single";
+    const checkout = nested ? join(targetPath, "nested") : targetPath;
+    const source = join(checkout, "src");
+    await mkdir(source, { recursive: true });
+    git(targetPath, "init", "-q");
+    if (nested) git(checkout, "init", "-q");
+    if (layout === "gitlink") {
+      git(
+        checkout,
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "--allow-empty",
+        "-qm",
+        "nested",
+      );
+      git(targetPath, "add", "nested");
+    }
+    const metadata = join(checkout, ".git");
+    await writeFile(join(metadata, "info", "exclude"), "*.ignored\n");
+    await writeFile(join(source, "cache.ignored"), "");
+    const scopes = nested ? [".", "nested", "nested/src"] : [".", "src"];
+    for (const scope of scopes)
+      assert.throws(() => check(targetPath, [scope]), /target is empty/iu);
+    await writeFile(join(source, "file.ts"), "");
+    for (const scope of scopes) check(targetPath, [scope]);
+    await rm(join(source, "file.ts"));
+    for (const name of ["index", "config", "HEAD"]) {
+      const path = join(metadata, name);
+      const previous = existsSync(path) ? await readFile(path) : undefined;
+      if (name === "HEAD") await rm(path);
+      else await writeFile(path, "[invalid");
+      for (const scope of scopes)
+        assert.throws(
+          () => check(targetPath, [scope]),
+          /git repository|index|config/iu,
+        );
+      await writeFile(join(targetPath, "ok"), "");
+      check(targetPath, [".", "ok"]);
+      if (nested) check(targetPath);
+      await rm(join(targetPath, "ok"));
+      if (previous) await writeFile(path, previous);
+      else await rm(path);
+    }
+    if (layout === "gitlink") {
+      await rm(join(source, "cache.ignored"));
+      await rename(metadata, join(targetPath, ".git", "nested-backup"));
+      for (const scope of scopes)
+        assert.throws(() => check(targetPath, [scope]), /target is empty/iu);
+
+      // Git lists the deinitialized gitlink itself as "./" when selected
+      // directly. Its ordinary files must count at every scope.
+      await writeFile(join(source, "file.ts"), "");
+      for (const scope of scopes) check(targetPath, [scope]);
+      check(checkout);
+      assert.throws(
+        () =>
+          checkSelectedTargets({
+            targetPath,
+            includePaths: ["nested"],
+            filePaths: [],
+            excludePaths: ["nested/src/file.ts"],
+          }),
+        /target is empty/iu,
+      );
+    }
+  });
+}
+
+test(
+  "a named pipe or socket cannot substitute for reviewable source",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const {
+      run: { targetPath },
+    } = await fixtureRun();
+    await mkdir(targetPath);
+    const server = createServer();
+    server.listen(join(targetPath, "socket"));
+    await once(server, "listening");
+    t.after(() => {
+      server.close();
+    });
+    const source = join(targetPath, "source");
+    execFileSync("mkfifo", [source]);
+    assert.throws(() => check(targetPath), /target is empty/iu);
+    await rm(source);
+    git(targetPath, "init", "-q");
+    await writeFile(source, "");
+    git(targetPath, "add", "source");
+    await rm(source);
+    execFileSync("mkfifo", [source]);
+    assert.throws(() => check(targetPath), /target is empty/iu);
+    await writeFile(join(targetPath, "file.ts"), "");
+    check(targetPath);
+  },
+);
+
+test(
+  "a partial Git listing preserves unreadable path diagnostics unless a sibling is usable",
+  { skip: process.platform === "win32" || process.getuid?.() === 0 },
+  async () => {
+    const {
+      run: { targetPath },
+    } = await fixtureRun();
+    const denied = join(targetPath, "denied");
+    await mkdir(denied, { recursive: true });
+    git(targetPath, "init", "-q");
+    await writeFile(join(denied, "file.ts"), "");
+    for (const tracked of [false, true]) {
+      if (tracked) git(targetPath, "add", "denied/file.ts");
+      await chmod(denied, 0);
+      try {
+        assert.throws(() => check(targetPath), /permission denied|EACCES/iu);
+        await writeFile(join(targetPath, "file.ts"), "");
+        check(targetPath);
+        await rm(join(targetPath, "file.ts"));
+      } finally {
+        await chmod(denied, 0o700);
+      }
+    }
+  },
+);

@@ -1,3 +1,4 @@
+import type { CoordinatorOptions } from "../src/deep-scan/coordinator.js";
 import { testSharedReceiptSurvivesWorkerRetry } from "./deep_scan_receipt_cases.ts";
 import { readJson, writeJson } from "./support/json.ts";
 import {
@@ -1046,7 +1047,10 @@ async function testCoordinatorHeartbeatsContinueDuringBlockedOwnershipRead() {
   }
 }
 
-async function expiredObserver(t: TestContext) {
+async function expiredObserver(
+  t: TestContext,
+  checkFreshTarget?: CoordinatorOptions["checkFreshTarget"],
+) {
   const { fixture, store } = await coordinatorFixture();
   store.run.updatedAt = "2000-01-01T00:00:00Z";
   const observer = new DeepScanRemoteCoordinator({
@@ -1055,6 +1059,7 @@ async function expiredObserver(t: TestContext) {
     options: {
       store,
       executor: new FakeExecutor(),
+      checkFreshTarget,
       pluginRoot: fixture.pluginRoot,
       threadId: "owner",
     },
@@ -1063,6 +1068,28 @@ async function expiredObserver(t: TestContext) {
   t.mock.method(Date, "now", () => expired);
   return { store, observer };
 }
+
+test("a remote takeover checks the selected target against the claimed workbench", async (t) => {
+  let database: string | undefined;
+  const { store, observer } = await expiredObserver(
+    t,
+    async (_run, _signal, file) => {
+      database = file;
+    },
+  );
+  const workbenchDatabasePath = path.join(
+    store.run.scanDir,
+    "workbench.sqlite3",
+  );
+  store.claimCoordinator = async () => ({
+    acquired: true,
+    run: { ...store.run, quotaResumed: true },
+    workbenchDatabasePath,
+  });
+  const result = await observer.wait(AbortSignal.timeout(10_000));
+  assert.equal(result.status, "succeeded", result.error);
+  assert.equal(database, workbenchDatabasePath);
+});
 
 test("a remote waiter survives a locked poll, a locked claim, and a lost race with cancellation", async (t) => {
   const { store, observer } = await expiredObserver(t);

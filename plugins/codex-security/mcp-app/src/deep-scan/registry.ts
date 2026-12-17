@@ -145,7 +145,7 @@ export class DeepScanRemoteCoordinator {
             }
           }
           if (claim?.acquired) {
-            const coordinator = startClaim(this.input, claim.run);
+            const coordinator = startClaim(this.input, claim);
             return await coordinator.wait(signal);
           }
           if (claim) this.nextClaimAt = Date.now() + COORDINATOR_LEASE_MS;
@@ -188,19 +188,20 @@ export async function startOrJoinDeepScanCoordinator(
   }
   // A waiter that later takes over an expired lease did not initiate the scan.
   return {
-    coordinator: startClaim(input, claim.run, threadId),
+    coordinator: startClaim(input, claim, threadId),
     joined: false,
   };
 }
 
 function startClaim(
   { registry, options }: CoordinatorRequest,
-  run: DeepScanRunState,
+  claim: DeepScanCoordinatorClaim,
   initiatingThread?: string,
 ) {
+  const { run } = claim;
   const saved = !initiatingThread || run.quotaResumed;
   const workers = saved ? options.workersWithSavedSettings?.(run) : undefined;
-  const claimed = { ...options, ...workers, run };
+  const claimed = { ...options, ...workers, ...claim };
   if (initiatingThread) claimed.executor.watchParentTurn?.(initiatingThread);
   return registry.start(claimed);
 }

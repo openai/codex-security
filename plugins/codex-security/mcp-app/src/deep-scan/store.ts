@@ -261,8 +261,16 @@ export class WorkbenchDeepScanStore {
       throw new Error(
         "Codex Security workbench returned an invalid coordinator disposition.",
       );
+    const { workbenchDatabasePath } = result;
+    if (
+      workbenchDatabasePath !== undefined &&
+      typeof workbenchDatabasePath !== "string"
+    )
+      throw new Error(
+        "Codex Security workbench returned an invalid database path.",
+      );
     this.rememberLease(input, run);
-    return { run, acquired: true };
+    return { run, acquired: true, workbenchDatabasePath };
   }
 
   private leaseFor(input: DeepScanCoordinatorLeaseInput) {

@@ -2,7 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { checkoutSnapshot } from "./registration-target";
 import { directoryContentDigest } from "./checkout-digest";
-import { checkoutFailure } from "./scan-target";
+import { checkoutFailure, savedVolume } from "./scan-target";
 import { inspectTarget } from "./setup-inspection";
 import { requireScanDirectory } from "./scan-archive";
 
@@ -11,16 +11,27 @@ import { requireScanDirectory } from "./scan-archive";
 export async function verifyRecoveryCheckout(db: DatabaseSync, scanId: string) {
   const query =
     db.prepare(`SELECT target_path, target_revision, target_snapshot_digest,
-      target_inode, target_device, scan_dir,
+      target_inode, target_device, target_volume_uuid, scan_dir,
       json_extract(source_scopes_json,'$.deepScanGitInventory') AS inventory
     FROM scans WHERE id=?`);
   query.setReadBigInts(true);
   const scan = query.get(scanId)!;
   const path = String(scan.target_path);
+  const volume = savedVolume(
+    db,
+    path,
+    scan.target_volume_uuid,
+    scan.target_revision,
+  );
   const verifyDirectory = () => {
     if (
-      checkoutFailure(path, scan.target_inode, scan.target_device, true) !==
-      null
+      checkoutFailure(
+        path,
+        scan.target_inode,
+        scan.target_device,
+        volume,
+        true,
+      ) !== null
     )
       throw new Error(
         "Cannot resume: the original checkout is missing or was replaced.",

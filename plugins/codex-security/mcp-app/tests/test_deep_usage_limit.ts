@@ -252,6 +252,37 @@ for (const flag of ["assume-unchanged", "skip-worktree"]) {
 }
 
 test(
+  "resume and takeover verify the saved checkout volume",
+  gitTest,
+  async (t) => {
+    const { db, pause, start, claim } = await launch(
+      await createRepositoryHistory(t),
+    );
+    const { target_volume_uuid: volume } = db
+      .prepare("SELECT target_volume_uuid FROM scans")
+      .get()!;
+    const setVolume = db.prepare("UPDATE scans SET target_volume_uuid=?");
+    const other = "0".repeat(32);
+    const replaced = /no longer matches|original checkout .* replaced/;
+    await pause();
+    setVolume.run(other);
+    await assert.rejects(start(2), replaced);
+    setVolume.run(volume);
+    // APFS remounts can change the device number without changing the volume.
+    if (volume) db.exec("UPDATE scans SET target_device=target_device+1");
+    const resumed = await start(2);
+    assert.equal(resumed.coordinatorDisposition, "adopted");
+    db.exec("UPDATE deep_scan_runs SET updated_at='2000-01-01T00:00:00Z'");
+    setVolume.run(other);
+    await assert.rejects(claim(), replaced);
+    setVolume.run(volume);
+    const adopted = await claim();
+    assert.equal(adopted.coordinatorDisposition, "adopted");
+    assert.equal(adopted.workbenchDatabasePath, db.location());
+  },
+);
+
+test(
   "an observer cannot take over a resumed scan after its Git directory is replaced",
   gitTest,
   async (t) => {

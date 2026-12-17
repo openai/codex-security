@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { setupTools } from "./repository-scope";
+import { matchesGeneration, setupTools } from "./repository-scope";
 import { optionalText } from "./scan-text";
 import { deepSettings } from "./deep-begin";
 import { randomUUID } from "node:crypto";
@@ -102,6 +102,7 @@ async function inspect(
   db: DatabaseSync,
   args: Setup,
   before: ReturnType<typeof dataVersion>,
+  final = false,
 ) {
   const inspected = await inspectSetup(args, db);
   const {
@@ -114,7 +115,7 @@ async function inspect(
     { target, tools, git },
     [scope],
     diffTarget ?? undefined,
-    args.mode === "deep",
+    final && args.mode === "deep",
   );
   if (!identity)
     throw new Error("Could not snapshot the selected working-tree changes.");
@@ -128,13 +129,12 @@ function sameTarget(first: Selection, second: Selection) {
   return (
     first.binding.id === second.binding.id &&
     first.binding.generation === second.binding.generation &&
+    first.binding.volume === second.binding.volume &&
     first.binding.original.dev === second.binding.original.dev &&
     first.binding.original.ino === second.binding.original.ino &&
     first.scope === second.scope &&
     first.identity.revision === second.identity.revision &&
     first.identity.snapshot === second.identity.snapshot &&
-    first.identity.scopes.deepScanGitInventory ===
-      second.identity.scopes.deepScanGitInventory &&
     isDeepStrictEqual(first.identity.diff, second.identity.diff)
   );
 }
@@ -172,7 +172,9 @@ function joinedScan(
          AND w.diff_target_kind IS $diff AND w.diff_base_revision IS $base
          AND w.diff_head_revision IS $head AND w.diff_content_digest IS $digest
          AND s.target_revision=$revision AND s.target_snapshot_digest IS $snapshot
-         AND s.target_device=$device AND s.target_inode=$inode AND s.status='running'
+         AND (s.target_volume_uuid=$volume OR (s.target_volume_uuid IS NULL AND
+            (s.target_device=$device OR ($volume IS NOT NULL AND s.target_path=$path))))
+         AND s.target_inode=$inode AND s.status='running'
          AND s.handoff_status='delivered'
          AND (s.handoff_claim_token IS NOT NULL)=$headless
          AND (s.handoff_claim_token IS NULL OR s.continuation_thread_id=w.thread_id)
@@ -182,7 +184,7 @@ function joinedScan(
   if (!row) return;
   if (
     row.target_id !== binding.id ||
-    row.repository_generation !== binding.generation
+    !matchesGeneration(binding, row.repository_generation)
   )
     throw new Error(targetChanged);
   requireModelOwner(scanOwner(db, String(row.id)), thread);
@@ -298,7 +300,7 @@ async function start(
       const binding = targetBinding(db, inspected.target, inspected.tools);
       if (
         existing.target_id !== binding.id ||
-        existing.repository_generation !== binding.generation
+        !matchesGeneration(binding, existing.repository_generation)
       )
         throw new Error(targetChanged);
       return context(db, String(existing.id), true, "joined");
@@ -337,7 +339,7 @@ async function start(
     };
   }
   const selected = await inspect(db, setup, before);
-  const { binding, scope, identity } = selected;
+  const { binding, scope } = selected;
   if (workspace && workspace.targetId !== binding.id)
     throw new Error(
       "The saved workspace no longer matches the selected repository target.",
@@ -347,7 +349,9 @@ async function start(
       ? null
       : optionalText(setup.targetSummary, 2400)) ?? selected.summary;
   const userContext = optionalText(setup.userContext);
-  await recheckScanTarget(db, selected, () => inspect(db, setup, before));
+  const { identity } = await recheckScanTarget(db, selected, () =>
+    inspect(db, setup, before, true),
+  );
   let scanDir: string | undefined;
   try {
     return transaction(db, "BEGIN IMMEDIATE", () => {

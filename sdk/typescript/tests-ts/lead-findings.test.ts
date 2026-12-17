@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { deriveFindingIdentity, loadContract } from "../src/contract.js";
 import { appendLeadFindings } from "../src/lead-findings.js";
 import type { FindingsDocument } from "../src/models.js";
-import { meetsSeverity } from "../src/scan-settings.js";
+import { atOrAboveSeverity } from "../src/scan-settings.js";
 import { workbenchArgs } from "../src/workbench-arguments.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { readJson, writeJson } from "./support/json.js";
@@ -332,7 +332,7 @@ test("swapping ratings and dropping a sibling preserve the CI decision and issue
     const { findings } = (await review.seal()).findings;
     const kept = findings.at(-1)!;
     expect(kept.locations).toEqual(invoice.locations);
-    expect(meetsSeverity(kept, "high")).toBe(true);
+    expect(atOrAboveSeverity("high")(kept)).toBe(true);
     expect(kept.provenance["corroboratingLeads"]).toMatchObject([
       { severity: firstScan ? invoice.severity : low.severity },
     ]);

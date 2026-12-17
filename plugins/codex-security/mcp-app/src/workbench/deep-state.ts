@@ -307,6 +307,8 @@ export async function deepScanCommand(
         );
         if (disposition === "verify") return "verify" as const;
         extra.coordinatorDisposition = disposition;
+        if (disposition !== "observing")
+          extra.workbenchDatabasePath = workbenchDatabasePath(stateDirectory);
       } else if ("terminalReason" in request)
         plan = finishDeepScan(db, scan.scanDir, request, state, requireRunning);
       else if ("message" in request)

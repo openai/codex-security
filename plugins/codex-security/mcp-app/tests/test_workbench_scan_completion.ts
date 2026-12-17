@@ -372,9 +372,25 @@ test(
       await unlink(file);
     }
     db.exec("DROP TRIGGER late_draft");
-    const completed = await native();
+    // Force an interruption immediately after committing the stop receipt,
+    // before any mutable output has been installed.
+    file = join(scanDir, "checkpoint-head.json");
+    await writeFile(file + ".next", "{}");
+    db.exec(
+      "CREATE TEMP TRIGGER interrupt_budget AFTER UPDATE OF finalized_review_json ON scans WHEN NEW.status='running' BEGIN SELECT install_file(); END",
+    );
+    await assert.rejects(native(), /changed/i);
+    db.exec("DROP TRIGGER interrupt_budget");
+    assert.ok(!(await readdir(scanDir)).includes("findings.json"));
+    await assert.rejects(native(), /checkpoint-head.json changed/);
+    await unlink(file);
+    const completed = await command("fail-scan", {
+      scanId,
+      message: "later failure",
+    });
     assert.ok("scan" in completed);
-    assert.equal(completed.scan.progress.status, "complete");
+    assert.equal(completed.scan.progress.status, "failed");
+    assert.equal(completed.scan.cost.estimatedUsd, 2.12345678);
     assert.match(
       await readFile(join(scanDir, "scan-manifest.json"), "utf8"),
       /estimated \$2\.12345678;/,
@@ -386,7 +402,7 @@ test(
       JSON.parse(String(row.finalized_review_json)).deferred[0].candidateId,
       "test",
     );
-    assert.deepEqual(completed, await command("complete-scan", { scanId }));
+    assert.deepEqual(completed.scan, (await native()).scan);
   },
 );
 
