@@ -1,4 +1,4 @@
-import { verifyPausedCheckout } from "./deep-quota";
+import { verifyRecoveryCheckout } from "./deep-quota";
 import { canPause } from "./quota-state";
 import { concurrentConfirmation } from "./deep-admission";
 import { requireClaim } from "./scan-owner";
@@ -181,7 +181,7 @@ export async function deepScanCommand(
   );
   async function run(db: DatabaseSync) {
     const decode = databaseDecoder(db);
-    let verifyResume: (() => void) | undefined;
+    let verifyCheckout: (() => void) | undefined;
     let promotion: ReturnType<typeof promoteManifest> | undefined;
     const mutation = (
       request: Exclude<Request, { targetPath: string }>,
@@ -199,25 +199,6 @@ export async function deepScanCommand(
       if ("workflowVersion" in request)
         extra = beginRegistered(db, decode, request);
       if ("newScanTarget" in extra) return extra;
-      if (verifyResume && "workflowVersion" in request) {
-        const pending = concurrentConfirmation(
-          db,
-          request.confirmedConcurrentScanId,
-        );
-        if (pending) return pending;
-        verifyResume();
-        const previous = runState(db, scanId, decode).state;
-        const dir = db
-          .prepare("SELECT scan_dir FROM scans WHERE id=?")
-          .get(scanId)!.scan_dir;
-        extra.coordinatorDisposition = claimCoordinator(
-          db,
-          String(dir),
-          request,
-          previous,
-          true,
-        );
-      }
       const row = db
         .prepare(
           `
@@ -288,18 +269,41 @@ export async function deepScanCommand(
       )
         throw new DeepStateUnavailable();
       let plan: DeepPublication | undefined;
-      if (command === "claim-deep-scan-coordinator" && "threadId" in request) {
+      // A stale resume generation only observes the current state.
+      const resume =
+        "workflowVersion" in request &&
+        request.coordinatorGeneration === state.coordinatorGeneration &&
+        state.status === "interrupted" &&
+        Boolean(row.running);
+      if (resume || command === "claim-deep-scan-coordinator") {
         const lease = request as z.infer<typeof claim>;
-        const token =
-          row.token === null ? null : decode.decode(row.token as Uint8Array);
-        requireClaim({ row, token }, lease.claimToken, deepClaimError);
-        requireRunning();
-        extra.coordinatorDisposition = claimCoordinator(
+        if (resume) {
+          if (!row.resumable)
+            throw new Error(
+              "Cannot verify the original snapshot. Cancel the paused scan before starting a new one.",
+            );
+          const pending = concurrentConfirmation(
+            db,
+            request.confirmedConcurrentScanId,
+          );
+          if (pending) return pending;
+        } else {
+          const token =
+            row.token === null ? null : decode.decode(row.token as Uint8Array);
+          requireClaim({ row, token }, lease.claimToken, deepClaimError);
+          requireRunning();
+        }
+        const disposition = claimCoordinator(
           db,
           scan.scanDir,
           lease,
           state,
+          resume || row.resumed
+            ? { resume, verify: verifyCheckout }
+            : undefined,
         );
+        if (disposition === "verify") return "verify" as const;
+        extra.coordinatorDisposition = disposition;
       } else if ("terminalReason" in request)
         plan = finishDeepScan(db, scan.scanDir, request, state, requireRunning);
       else if ("message" in request)
@@ -383,7 +387,7 @@ export async function deepScanCommand(
             ...(row.resumable && state.status === "interrupted"
               ? { resumeAvailable: true }
               : {}),
-            ...(row.resumed ? { quotaResumed: true } : {}),
+            ...(resume || row.resumed ? { quotaResumed: true } : {}),
             ...(recipe && "severityRubric" in recipe
               ? { severityRubric: recipe.severityRubric }
               : {}),
@@ -422,16 +426,17 @@ export async function deepScanCommand(
     const { scanId } = request;
     const apply = async () => {
       try {
-        if (
-          "workflowVersion" in request &&
-          request.coordinatorGeneration !== undefined
-        )
-          verifyResume = await verifyPausedCheckout(db, request);
-        const result = transaction(
-          db,
-          writing ? "BEGIN IMMEDIATE" : "BEGIN",
-          () => mutation(request),
-        );
+        // Recheck ownership and lease liveness after hashing. Passive observers
+        // and renewals of a held lease never need to read the checkout.
+        const execute = () =>
+          transaction(db, writing ? "BEGIN IMMEDIATE" : "BEGIN", () =>
+            mutation(request),
+          );
+        let result = execute();
+        if (result === "verify") {
+          verifyCheckout = await verifyRecoveryCheckout(db, scanId);
+          result = execute();
+        }
         return typeof result === "function" ? await result() : result;
       } finally {
         // Publication may fail after committing the terminal row. The lock

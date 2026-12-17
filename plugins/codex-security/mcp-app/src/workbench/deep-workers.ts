@@ -1,5 +1,5 @@
 import { isSubscriptionLimit } from "../deep-scan/errors";
-import { canPause } from "./quota-state";
+import { pluginRunning } from "./quota-state";
 import { replaceableFailureKinds } from "../deep-scan/types.js";
 import type { DeepState } from "./deep-state";
 import { lstatSync, realpathSync } from "node:fs";
@@ -299,7 +299,7 @@ export function upsertWorker(
       isSubscriptionLimit(run.error) && !isSubscriptionLimit(error);
     db.prepare(
       `UPDATE deep_scan_runs SET error_message = ? WHERE scan_id = ? AND
-      (error_message IS NULL OR (? AND EXISTS(SELECT 1 FROM scans WHERE id=? AND ${canPause})))`,
+      (error_message IS NULL OR (? AND EXISTS(SELECT 1 FROM scans WHERE id=? AND ${pluginRunning})))`,
     ).run(error, scanId, Number(supersedes), scanId);
   }
 }

@@ -407,7 +407,7 @@ lifecycle(
     });
     assert.match(toolError(premature), /Wait for Deep Scan discovery/);
     await server.success("update_codex_security_scan_progress", {
-      scanId,
+      scanId: scanId.toUpperCase(),
       phase: "discovery",
       reviewItemsTotal: 6,
       reviewItemsCompleted: 0,
@@ -419,7 +419,7 @@ lifecycle(
     server.detach(id);
     const waiters = [
       server.send(startTool, request),
-      server.send(startTool, { scanId }),
+      server.send(startTool, { scanId: scanId.toUpperCase() }),
     ];
     await waitFor(
       "both callers to rejoin after removing their config",
@@ -512,7 +512,10 @@ lifecycle(
     assert.equal(server.rpc.response(id), undefined);
     process.kill(worker.pid, 0);
     const message = "fixture unrecoverable failure\0source";
-    await server.success("fail_codex_security_scan", { scanId, message });
+    await server.success("fail_codex_security_scan", {
+      scanId: scanId.toUpperCase(),
+      message,
+    });
     const response = await server.rpc.waitForResponse(id);
     assert.equal(response.result?.structuredContent, undefined);
     assert.match(toolError(response), /fixture unrecoverable failure/);
@@ -766,6 +769,16 @@ lifecycle(
     checkWorker(fixture, (await fixture.workers(3))[2], scanId, model, "high");
     await resuming.rpc.stop();
     await expireCoordinator(fixture, scanId);
+    const source = path.join(fixture.targetPath, "fixture.py");
+    const original = await readFile(source);
+    await writeFile(source, "changed during downtime");
+    await fixture.workerMode("complete");
+    const rejected = await next.call(startTool, { scanId }, later);
+    assert.match(toolError(rejected), /checkout revision or contents changed/);
+    assert.equal((await fixture.starts()).length, 3);
+    assert.equal((await fixture.scan(scanId)).reportAvailable, false);
+    await writeFile(source, original);
+    await fixture.workerMode("wait");
     // Race two processes for immediate takeover, then expire the winner's lease.
     const clients = [next, other].map((server) => ({
       server,

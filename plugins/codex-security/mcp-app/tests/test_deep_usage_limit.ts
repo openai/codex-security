@@ -235,15 +235,41 @@ for (const flag of ["assume-unchanged", "skip-worktree"]) {
       const original = await readFile(path);
       f.git("update-index", "--" + flag, "fixture.py");
       await writeFile(path, "scanned");
-      const { pause, start } = await launch(f);
+      const { pause, start, claim, db } = await launch(f);
       await pause();
       await writeFile(path, original);
       await assert.rejects(start(2), /contents changed/);
       await writeFile(path, "scanned");
       assert.equal((await start(2)).coordinatorDisposition, "adopted");
+      await writeFile(path, original);
+      assert.equal((await claim()).coordinatorDisposition, "observing");
+      db.exec("UPDATE deep_scan_runs SET updated_at='2000-01-01T00:00:00Z'");
+      await assert.rejects(claim(), /contents changed/);
+      await writeFile(path, "scanned");
+      assert.equal((await claim()).coordinatorDisposition, "adopted");
     },
   );
 }
+
+test(
+  "a Git launch without a readable inventory cannot offer a quota resume",
+  gitTest,
+  async (t) => {
+    const f = await createRepositoryHistory(t);
+    const { db, pause, dispatch } = await launch(f);
+    db.exec("UPDATE scans SET source_scopes_json='{}'");
+    const worker = await dispatch("limited");
+    await worker.update("failed", {
+      terminalFailure: true,
+      errorMessage: quota,
+    });
+    const stopped = await pause();
+    assert.equal(stopped.status, "failed");
+    assert.equal(stopped.resumeAvailable, undefined);
+    assert.match(stopped.error, /usage limit.*inventory is unavailable/);
+    assert.deepEqual(await pause(), stopped);
+  },
+);
 
 test(
   "a clean filter cannot hide changes from quota resume",

@@ -1,5 +1,5 @@
 import { isSubscriptionLimit } from "../deep-scan/errors";
-import { canPause, replacedAttempt } from "./quota-state";
+import { hasSnapshot, pluginRunning, replacedAttempt } from "./quota-state";
 import type { DeepState } from "./deep-state";
 import { readdirSync } from "node:fs";
 import { isAbsolute, join, posix, relative, resolve, sep } from "node:path";
@@ -194,37 +194,39 @@ export function claimCoordinator(
   dir: string,
   request: z.infer<typeof claim>,
   state: DeepState,
-  resume = false,
+  quota?: { resume: boolean; verify?: () => void },
 ) {
   const { scanId, coordinatorGeneration: requested } = request;
   const generation = state.coordinatorGeneration;
   const now = timestamp();
   let disposition = "claimed";
   let restore: ReturnType<typeof ledgerRecovery>;
-  if (resume) {
-    if (state.status !== "interrupted" || generation !== requested)
-      throw new Error("The pause belongs to another coordinator generation.");
-    db.prepare(
-      "UPDATE deep_scan_runs SET status='running',error_message=NULL,cancel_requested=0 WHERE scan_id=?",
-    ).run(scanId);
-    db.prepare(
-      `UPDATE scans SET source_scopes_json=json_set(coalesce(source_scopes_json,'{}'),'$.quotaResumeVerifiedAt',?),updated_at=? WHERE id=?`,
-    ).run(now, now, scanId);
-    restore = recover(db, scanId, dir, generation === 1, now);
-    disposition = "adopted";
-  } else if (requested !== undefined) requireGeneration(generation, requested);
+  const renewing = !quota?.resume && requested !== undefined;
+  if (renewing) requireGeneration(generation, requested);
   else {
-    const legacy = generation === 1;
-    if (coordinatorLeaseLive(db, dir, scanId, state, now)) return "observing";
-    if (!legacy || state.phase !== "setup") {
-      restore = recover(db, scanId, dir, legacy, now);
+    if (!quota?.resume && coordinatorLeaseLive(db, dir, scanId, state, now))
+      return "observing";
+    if (quota) {
+      if (!quota.verify) return "verify";
+      quota.verify();
+    }
+    if (quota?.resume) {
+      db.prepare(
+        "UPDATE deep_scan_runs SET status='running',error_message=NULL,cancel_requested=0 WHERE scan_id=?",
+      ).run(scanId);
+      db.prepare(
+        `UPDATE scans SET source_scopes_json=json_set(coalesce(source_scopes_json,'{}'),'$.quotaResumeVerifiedAt',?),updated_at=? WHERE id=?`,
+      ).run(now, now, scanId);
+    }
+    if (quota || generation !== 1 || state.phase !== "setup") {
+      restore = recover(db, scanId, dir, generation === 1, now);
       disposition = "adopted";
     }
   }
   db.prepare(
     `UPDATE deep_scan_runs SET coordinator_generation=coordinator_generation+?,updated_at=?
     WHERE scan_id=? AND status='running'`,
-  ).run(Number(resume || requested === undefined), now, scanId);
+  ).run(Number(!renewing), now, scanId);
   if (restore) {
     requireScanDirectory(dir);
     const root = openScanReadRoot(dir, true);
@@ -317,14 +319,15 @@ export function failDeepScan(
   workers: () => Worker[],
 ) {
   const { scanId } = request;
-  const message = stripScanText(request.message);
+  let message = stripScanText(request.message);
   if (!message) throw new Error("message is required.");
   requireGeneration(state.coordinatorGeneration, request.coordinatorGeneration);
   const scan = db
     .prepare(
-      `SELECT s.status, s.canceled_at, s.seal_manifest_digest, json_quote(s.failure_message) AS failure,
-      (SELECT ${canPause} FROM scans WHERE id=s.id) AS resumable,
-    json_quote(r.error_message) AS original FROM scans s JOIN deep_scan_runs r ON r.scan_id=s.id WHERE s.id=?`,
+      `SELECT scans.status, scans.canceled_at, scans.seal_manifest_digest, json_quote(scans.failure_message) AS failure,
+        scans.recipe_json IS NULL AS plugin, ${pluginRunning} AS running, ${hasSnapshot} AS snapshot,
+        json_quote(r.error_message) AS original
+      FROM scans JOIN deep_scan_runs r ON r.scan_id=scans.id WHERE scans.id=?`,
     )
     .get(scanId)!;
   const now = timestamp();
@@ -358,10 +361,15 @@ export function failDeepScan(
   const original = JSON.parse(String(scan.original)) as string | null;
   const workerError = state.status === "running" ? original : null;
   const permanent =
-    workerError && !(scan.resumable && isSubscriptionLimit(workerError));
+    workerError && !(scan.plugin && isSubscriptionLimit(workerError));
+  const quota = request.deepStatus === "usage_limit";
+  if (quota && scan.plugin && !scan.snapshot && !permanent)
+    message +=
+      " Cannot resume because the original checkout inventory is unavailable. Start a new scan after the allowance resets.";
   const pause =
-    request.deepStatus === "usage_limit" &&
-    scan.resumable &&
+    quota &&
+    scan.running &&
+    scan.snapshot &&
     (state.status === "running" || state.status === "interrupted") &&
     !(
       permanent ||
