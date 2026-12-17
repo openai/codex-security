@@ -5,10 +5,7 @@ import {
 } from "./support/usage-rollout.js";
 import { createCliTest } from "./support/cli-run.js";
 import { workbenchCommand } from "./support/workbench-command.js";
-import {
-  copyRegisteredDraft,
-  runWorkbenchFixtureCommands,
-} from "./support/workbench-fixtures.js";
+import { copyRegisteredDraft } from "./support/workbench-fixtures.js";
 import { git } from "./git-fixture.js";
 import { readFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
@@ -32,6 +29,8 @@ import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { parse as parseToml } from "smol-toml";
 import { strToU8, zipSync } from "fflate";
 import { main } from "../src/cli.js";
+import { estimateScanCost } from "../src/cost.js";
+import { ScanCostLimitExceededError } from "../src/errors.js";
 import { scanPreflightCodexConfig, type ScanOptions } from "../src/api.js";
 import { writeCodexConfig, type JsonObject } from "../src/config.js";
 import { resolvePluginSource, runWorkbench } from "../src/runtime.js";
@@ -43,7 +42,6 @@ import {
   readOperationTelemetry,
 } from "../src/operation-telemetry.js";
 import { dependencies } from "./cli-fixtures.js";
-import { useTestPython } from "./support/python.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { TestClient } from "./support/api-client.js";
 import {
@@ -51,19 +49,15 @@ import {
   failedEvents,
   preparedRuntime,
 } from "./support/api-events.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { fail } from "./support/errors.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures();
-const pythonOnPath =
-  process.platform === "win32"
-    ? useTestPython(false)
-    : () => Bun.which("python3") ?? Bun.which("python");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
 type ResumeOptions = {
   mode?: "deep" | "standard";
   bulk?: boolean;
+  overrun?: boolean;
   settings?: Pick<
     ScanOptions,
     | "safetyIdentifier"
@@ -99,8 +93,6 @@ async function workspace(bulk = false) {
   await mkdir(join(codexHome, "sessions"), { recursive: true });
   await writeFile(join(repository, "source.py"), "# synthetic source\n");
   const input = join(root, "repositories.csv");
-  const python = pythonOnPath();
-  if (python === null) throw new Error("Python is required for this test.");
   const environment: NodeJS.ProcessEnv & {
     CODEX_SECURITY_STATE_DIR: string;
     CODEX_HOME: string;
@@ -112,7 +104,7 @@ async function workspace(bulk = false) {
     CODEX_HOME: codexHome,
     CODEX_SECURITY_STATE_DIR: join(root, "state"),
   };
-  const command = workbenchCommand(python, () => environment);
+  const command = workbenchCommand(environment);
   const threadId = randomUUID();
   const sessionPath = join(codexHome, "sessions", `rollout-${threadId}.jsonl`);
 
@@ -123,7 +115,6 @@ async function workspace(bulk = false) {
     scanDir,
     codexHome,
     environment,
-    python,
     command,
     threadId,
     sessionPath,
@@ -134,23 +125,15 @@ const context = "Keep the original scan instructions.";
 async function interruptedScan({
   mode = "deep",
   bulk = false,
+  overrun = false,
   settings = {},
   resolvedDeep = false,
   legacyKnowledge = false,
   beforeCheckpoint = false,
 }: ResumeOptions = {}) {
   const base = await workspace(bulk);
-  const {
-    root,
-    input,
-    repository,
-    scanDir,
-    environment,
-    python,
-    command,
-    threadId,
-    sessionPath,
-  } = base;
+  const { root, input, repository, scanDir, command, threadId, sessionPath } =
+    base;
   const knowledge =
     !legacyKnowledge && settings.knowledgeBasePaths?.length
       ? await readKnowledgeBaseSnapshot(settings.knowledgeBasePaths)
@@ -168,14 +151,18 @@ async function interruptedScan({
       revision: git(repository, "rev-parse", "HEAD"),
       mode,
     };
+    const tasks = overrun ? [{ ...task, id: "overrun" }, task] : [task];
     await writeFile(
       input,
-      `id,repository,revision,mode\nrepo,${source},${task.revision},${mode}\n`,
+      [
+        "id,repository,revision,mode",
+        ...tasks.map(({ id }) => `${id},${source},${task.revision},${mode}`),
+      ].join("\n"),
     );
 
     await writeJson(join(root, "manifest.json"), {
       version: 2,
-      tasks: [task],
+      tasks,
       knowledgeBaseDigests: knowledge
         ? { [mode]: workflowDigest(knowledge.documents) }
         : undefined,
@@ -279,7 +266,7 @@ async function interruptedScan({
       ]);
     }
   }
-  await runWorkbenchFixtureCommands(python, environment, setupCommands);
+  for (const args of setupCommands) await command(args);
 
   const args = bulk
     ? ["bulk-scan", input, "--output-dir", root, "--recover", "--json"]
@@ -350,7 +337,6 @@ function resumeDependencies(
           ).version;
           return runtime;
         },
-        resolvePluginPython: async () => f.python,
         runWorkbench,
         createCodex,
         ...overrides,
@@ -1263,6 +1249,47 @@ test("an already finished coordinator resumes with terminal progress and cleared
   expect(result.cost).toMatchObject({ inputTokens: 10000, outputTokens: 2000 });
 });
 
+test("bulk recovery registers a completed scan after exhausting the budget", async () => {
+  const f = await interruptedScan({ bulk: true, overrun: true });
+  await mkdir(join(f.root, "artifacts", "overrun", "attempt-1"), {
+    recursive: true,
+    mode: 0o700,
+  });
+  const cost = estimateScanCost("gpt-5.6-sol", basicUsage(10000, 2000))!;
+  const launches: string[] = [];
+  const deps = dependencies({
+    environment: f.environment,
+    onWorkbench: f.command,
+    onTurn: (_repo, { outputDir, maxCostUsd }) => {
+      launches.push(outputDir!);
+      throw new ScanCostLimitExceededError(maxCostUsd!, cost, outputDir!);
+    },
+  });
+  const recover = async () => {
+    const { output } = await f.resume(
+      deps,
+      "--workers=1",
+      `--max-total-cost=${cost.estimatedUsd}`,
+    );
+    return JSON.parse(output);
+  };
+  expect(await recover()).toMatchObject({ failed: 1, deferred: 1 });
+  await finishDiscovery(f);
+  await f.scanCommand("complete-scan");
+  expect(await recover()).toMatchObject({ failed: 1, completed: 1 });
+  expect(launches.map((dir) => dirname(dir))).toEqual(
+    Array(2).fill(join(f.root, "artifacts", "overrun")),
+  );
+  expect(
+    (await readJsonLines(join(f.root, "results.jsonl"))).at(-1),
+  ).toMatchObject({
+    id: "repo",
+    attempt: 1,
+    outputDir: f.scanDir,
+    status: "completed",
+  });
+});
+
 test("bulk resume restores a lost completion receipt for the original attempt and skips it thereafter", async () => {
   const f = await interruptedScan({ bulk: true });
   await clearContext(f);
@@ -1315,7 +1342,7 @@ test("an upgraded plugin validates historical sealed artifacts before either res
   const f = await interruptedScan({ bulk: true });
   await finishDiscovery(f);
   const oldPlugin = join(f.root, "old-plugin");
-  for (const path of ["scripts", "schemas", "shared", ".codex-plugin"]) {
+  for (const path of ["mcp", "scripts", "schemas", ".codex-plugin"]) {
     await cp(join(PLUGIN_ROOT, path), join(oldPlugin, path), {
       recursive: true,
     });
@@ -1324,10 +1351,11 @@ test("an upgraded plugin validates historical sealed artifacts before either res
   const plugin = JSON.parse(await readFile(pluginManifest, "utf8"));
   plugin.version = f.recipe.pluginVersion;
   await writeFile(pluginManifest, JSON.stringify(plugin));
-  await runWorkbench(
-    { python: f.python, pluginRoot: oldPlugin, environment: f.environment },
-    ["prepare-scan-completion", "--scan-id", f.scanId],
-  );
+  await runWorkbench({ pluginRoot: oldPlugin, environment: f.environment }, [
+    "prepare-scan-completion",
+    "--scan-id",
+    f.scanId,
+  ]);
   const manifestPath = join(f.scanDir, "scan-manifest.json");
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
   expect(manifest.scan.producer.version).toBe(f.recipe.pluginVersion);

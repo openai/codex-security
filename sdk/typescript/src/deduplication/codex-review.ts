@@ -2,7 +2,6 @@ import { spawn } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { createInterface } from "node:readline";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { JsonObject } from "../config.js";
@@ -16,6 +15,7 @@ import {
   codexSecurityStateDirectory,
   executablePathForSpawn,
   expandHome,
+  openCodexStdio,
   resolveCodexCommand,
   type StartCodex,
 } from "../runtime.js";
@@ -320,45 +320,12 @@ export class CodexReviewRunner {
           signal: this.signal,
         },
       );
-      const closed = new Promise<void>((resolve) =>
-        child.once("close", () => resolve()),
+      const { lines, send, close, errors } = openCodexStdio(
+        child,
+        this.signal,
+        (message) =>
+          emitDiagnostic(onDiagnostic, { event: "review.stderr", message }),
       );
-      const lines = createInterface({
-        input: child.stdout,
-        crlfDelay: Infinity,
-      });
-      let processError: Error | undefined;
-      let inputError: Error | undefined;
-      child.once("error", (error) => {
-        processError = error;
-        lines.close();
-      });
-      child.stdin.on("error", (error) => {
-        inputError = error;
-        lines.close();
-      });
-      const releaseCanceledPipes = () => {
-        if (!this.signal?.aborted) return;
-        lines.close();
-        if (child.exitCode === null && child.signalCode === null) return;
-        child.stdin.destroy();
-        child.stdout.destroy();
-        child.stderr.destroy();
-      };
-      this.signal?.addEventListener("abort", releaseCanceledPipes, {
-        once: true,
-      });
-      child.once("exit", releaseCanceledPipes);
-      let diagnostic = "";
-      child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
-        diagnostic += chunk;
-        emitDiagnostic(onDiagnostic, {
-          event: "review.stderr",
-          message: chunk,
-        });
-      });
-      const send = (message: object) =>
-        child.stdin.write(`${JSON.stringify(message)}\n`);
       const startThread = () =>
         send({
           id: 3,
@@ -680,20 +647,12 @@ export class CodexReviewRunner {
           }
         }
       } finally {
-        lines.close();
-        child.stdin.end();
-        if (child.exitCode === null) child.kill();
-        try {
-          await closed;
-        } finally {
-          this.signal?.removeEventListener("abort", releaseCanceledPipes);
-          child.removeListener("exit", releaseCanceledPipes);
-        }
+        await close();
       }
-      if (processError) throw processError;
+      if (errors.process) throw errors.process;
       throw new ReviewAttemptError(
         "transport",
-        [inputError?.message, diagnostic].filter(Boolean).join("\n") ||
+        [errors.input?.message, errors.stderr].filter(Boolean).join("\n") ||
           "Codex exited before completing the review",
         "Codex review transport failed.",
         true,

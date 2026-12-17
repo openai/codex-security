@@ -1,5 +1,4 @@
 import { setFindingIdentity, sha256 } from "./support/finding-identity.js";
-import { existsSync } from "node:fs";
 import { getEventListeners } from "node:events";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { writeFile, mkdir } from "node:fs/promises";
@@ -141,42 +140,18 @@ async function fixture() {
   };
 }
 
-test.skipIf(process.platform === "win32")(
-  "repository Python stays unexecuted for direct, fresh and resumed directory dedupe",
-  async () => {
-    const f = await fixture();
-    const resumed = { workflowId: "resumed" };
-    const python = join(f.repository, "python3");
-    const marker = join(f.root, "python-probed");
-    await writeFile(
-      python,
-      '#!/bin/sh\nprintf "probed" > "$TEST_PYTHON_PROBE"\nprintf "codex-security-python-ok\\n"\n',
-      { mode: 0o700 },
-    );
-    const deps = {
-      environment: {
-        ...f.environment,
-        PYTHON: python,
-        TEST_PYTHON_PROBE: marker,
-      },
-      reviewer: emptyNeighborhoodReviewer(),
-    };
-    expect((await f.dedupe({}, deps)).deduplicationStatus).toBe("completed");
-    expect(f.embed).toHaveBeenCalledWith([f.anchor]);
-    await f.dedupe(resumed);
-    f.embed.mockClear();
-    for (const options of [resumed, { workflowId: "fresh" }]) {
-      await expect(
-        f.dedupe(options, {
-          ...deps,
-          runWorkbench: rejecting("Repository Python reached workbench"),
-        }),
-      ).rejects.toThrow("PYTHON interpreter is unavailable or unusable");
-    }
-    expect(existsSync(marker)).toBe(false);
-    expect(f.embed).not.toHaveBeenCalled();
-  },
-);
+test("fresh and resumed workflows reuse embeddings from directory dedupe", async () => {
+  const f = await fixture();
+  const resumed = { workflowId: "resumed" };
+  expect((await f.dedupe()).deduplicationStatus).toBe("completed");
+  expect(f.embed).toHaveBeenCalledWith([f.anchor]);
+  await f.dedupe(resumed);
+  f.embed.mockClear();
+  for (const options of [resumed, { workflowId: "fresh" }]) {
+    expect((await f.dedupe(options)).deduplicationStatus).toBe("completed");
+  }
+  expect(f.embed).not.toHaveBeenCalled();
+});
 
 test("the primary key and custom endpoint survive a copied Windows environment", async () => {
   const f = await fixture();
@@ -296,7 +271,10 @@ test("directory dedupe recovers from throttling and a lost connection, then reus
     .mockResolvedValueOnce(
       new Response(new ReadableStream({ cancel }), {
         status: 429,
-        headers: { "Retry-After": "5" },
+        headers: {
+          Date: "Fri, 06 Nov 2026 08:48:00 GMT",
+          "Retry-After": "Fri, 06 Nov 2026 08:48:05 GMT",
+        },
       }),
     )
     .mockRejectedValueOnce(new TypeError("connection lost"));

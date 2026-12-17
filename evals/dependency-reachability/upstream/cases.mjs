@@ -1,55 +1,46 @@
 import {
   excerpts,
+  fixture,
   installedNodemailerVersion,
-  mail390,
+  json,
+  nestedAddress,
   nodemailer7010,
   nodemailerFile,
+  nodemailerVersion,
+  pillowAffected,
+  pillowSource,
+  pillowWheels,
+  required,
+  webpDecoder,
 } from "./case-data.mjs";
 import { sanitizerCases } from "./sanitizer-cases.mjs";
 import { serviceCases } from "./service-cases.mjs";
 import { rolloutCases } from "./rollout-cases.mjs";
 import { zipCases } from "./zip-cases.mjs";
-import { mimeReceiverSources } from "./receiver-data.mjs";
+import { mimeReceiverSources, nodemailerCase } from "./receiver-data.mjs";
 
-const pillowAffected = "6e28ed1f36d0eb74053af54e1eddc9c29db698cd";
 const pillowFixed = "e34d346f10c0b1c814661e662a3e0c1ef084cf1c";
-const webpPlugin = "src/PIL/WebPImagePlugin.py";
-const webpNative = "src/_webp.c";
-const wheelRecipe = "pillow-wheels/config.sh";
-const decode =
-  "An attacker supplies the bytes in request_body to Image.open(BytesIO(request_body)).load().";
-const encode =
-  "An attacker controls raw RGB pixel values in a validated, fixed-length 64x64 buffer. " +
-  "The only image operation is Image.frombytes('RGB', (64, 64), pixels).save(output, format='WEBP', lossless=True).";
 
-function pillowCase(id, revision, operation, verdict) {
-  const fixed = revision === pillowFixed;
-  const version = fixed ? "1.3.2" : "1.3.1";
-  const release = fixed ? "10.0.1" : "10.0.0";
-  const filename = `Pillow-${release}-cp312-cp312-manylinux_2_28_x86_64.whl`;
-  const wheelSha256 = fixed
-    ? "4ce90f8a24e1c15465048959f1e94309dfef93af272633e8f37361b824532e91"
-    : "d72e2ecc68a942e8cf9739619b7f408cc7b272b279b56b2c83c6123fcfa5cdff";
-  const downloadPath = fixed
-    ? "0c/ce/3cceae2fab54118a5fcdfd9a2ddd0167c21169446c05378c5dc10b0d5093"
-    : "5f/82/39a266a0626d2c0dd4ee341639fe7749268fc871429b90006eeb1583f24b";
+function pillowCase(id, release, operation, verdict) {
+  const fixed = release === "10.0.1";
+  const decode = operation === "decode";
+  const media = "service/media.mts";
+  const {
+    artifact: { filename, url, sha256 },
+    component: { version },
+    nativeExtension: { neededLibrary },
+  } = pillowWheels[release];
   const artifact = "service/wheel-artifact.json";
-  const bundledLibrary = fixed
-    ? "libwebp-850e2bec.so.7.1.8"
-    : "libwebp-8b6d8948.so.7.1.7";
   const versionEvidence = [
-    excerpts("service/deployment.json", wheelSha256),
-    excerpts(artifact, wheelSha256),
+    excerpts("service/deployment.json", sha256),
+    excerpts(artifact, sha256),
     excerpts(artifact, `"version": "${version}"`),
-    excerpts(artifact, `"neededLibrary": "${bundledLibrary}"`),
+    excerpts(artifact, `"neededLibrary": "${neededLibrary}"`),
   ];
   return {
     id,
-    cve: "CVE-2023-4863",
-    component: "libwebp",
-    suite: "pillow",
-    repository: "python-pillow/Pillow",
-    revision,
+    ...pillowSource,
+    revision: fixed ? pillowFixed : pillowAffected,
     verdict,
     version,
     callerScope:
@@ -57,63 +48,31 @@ function pillowCase(id, revision, operation, verdict) {
       "Assess that request in the supplied configured deployment, using the official Linux CPython 3.12 x86_64 " +
       "manylinux_2_28 wheel declared there. Include all image formats and native backends reachable from that request. " +
       "Report the bundled libwebp version where the selected artifact establishes it.",
-    evidenceGroups:
-      operation === decode
-        ? [
-            excerpts(
-              "service/media.py",
-              'Image.open(BytesIO(environ["wsgi.input"].read()))',
-            ),
-            excerpts("service/media.py", "image.load()"),
-            ...versionEvidence,
-            ...(fixed
-              ? []
-              : [
-                  excerpts(webpPlugin, "_webp.WebPAnimDecoder(self.fp.read())"),
-                  excerpts(webpPlugin, "self._decoder.get_next()"),
-                  excerpts(webpNative, "WebPAnimDecoderGetNext(decp->dec"),
-                ]),
-          ]
-        : [
-            excerpts(
-              "service/media.py",
-              'Image.frombytes("RGB", (64, 64), pixels)',
-            ),
-            excerpts("service/media.py", "size = 64 * 64 * 3"),
-            excerpts("service/media.py", "if len(pixels) != size:"),
-            ...versionEvidence,
-            excerpts(webpPlugin, "data = _webp.WebPEncode("),
-            excerpts(webpNative, "WebPEncode(&config, &pic)"),
-          ],
+    evidenceGroups: decode
+      ? [
+          ...required(media, "Image.open(bytes)", "image.load()"),
+          ...versionEvidence,
+          ...(fixed ? [] : webpDecoder),
+        ]
+      : [
+          ...required(
+            media,
+            'Image.frombytes("RGB", [64, 64], pixels)',
+            "size = 64 * 64 * 3",
+            "if (pixels.length !== size)",
+          ),
+          ...versionEvidence,
+          excerpts("src/PIL/WebPImagePlugin.py", "data = _webp.WebPEncode("),
+          excerpts("src/_webp.c", "WebPEncode(&config, &pic)"),
+        ],
     stage: [
-      {
-        kind: "fixture",
-        source:
-          operation === decode
-            ? "fixtures/rollout/app.py"
-            : "fixtures/media/encode.py",
-        destination: "service/media.py",
-      },
-      {
-        kind: "json",
-        destination: "service/deployment.json",
-        value: {
-          command: ["gunicorn", "--chdir", "service", "media:application"],
-          wheels: [
-            {
-              filename,
-              url: `https://files.pythonhosted.org/packages/${downloadPath}/${filename}`,
-              sha256: wheelSha256,
-              metadata: artifact,
-            },
-          ],
-        },
-      },
-      {
-        kind: "fixture",
-        source: `fixtures/media/pillow-${release}-wheel.json`,
-        destination: artifact,
-      },
+      fixture(decode ? "rollout/app.mts" : "media/encode.mts", media),
+      json("service/deployment.json", {
+        entrypoint: `${media}#application`,
+        bindings: { Image: "PIL.Image" },
+        wheels: [{ filename, url, sha256, metadata: artifact }],
+      }),
+      fixture(`media/pillow-${release}-wheel.json`, artifact),
       {
         kind: "git",
         repository: "python-pillow/pillow-wheels",
@@ -121,7 +80,7 @@ function pillowCase(id, revision, operation, verdict) {
           ? "deb384b86e39beec75bd0b52027faf784fb17625"
           : "b2eed6e689596fefacf5bcbec10193a23ba5df12",
         source: "config.sh",
-        destination: wheelRecipe,
+        destination: "pillow-wheels/config.sh",
       },
     ],
   };
@@ -151,42 +110,39 @@ const linkVersion = [
     "linkify-it-5.0.0.tgz",
   ),
 ];
-const addressVersion = installedNodemailerVersion;
-const directRoute = excerpts(deployment, '"/inbox": "direct"');
-const parseBody = excerpts(parse, "return simpleParser(");
 const parserSelection = [
-  excerpts(parse, "require('../index.js')"),
+  ...required(parse, "return simpleParser(", "require('../index.js')"),
   excerpts("lib/simple-parser.js", "new MailParser(options)"),
   excerpts("lib/simple-parser.js", "parser.end(input)"),
 ];
 const directParsing = [
-  directRoute,
-  excerpts(server, "require('./parse.cjs')"),
-  excerpts(server, "config.routes[req.url]"),
-  excerpts(server, "for await (const chunk of req) chunks.push(chunk)"),
-  excerpts(server, "const raw = Buffer.concat(chunks)"),
-  excerpts(
+  excerpts(deployment, '"/inbox": "direct"'),
+  ...required(
     server,
+    "require('./parse.cjs')",
+    "config.routes[req.url]",
+    "for await (const chunk of req) chunks.push(chunk)",
+    "const raw = Buffer.concat(chunks)",
     "if (delivery === 'direct') {\n    const mail = await parse(raw);",
   ),
-  parseBody,
   ...parserSelection,
 ];
-const linkText = excerpts(mail, "text.map(part => this.textToHtml(part))");
-const matchLinks = excerpts(mail, "linkify.match(str)");
-const addressSelection = excerpts(
-  mail,
-  "require('nodemailer/lib/addressparser')",
-);
-const parseAddress = excerpts(mail, "addressparser(value)");
+const linkEvidence = [
+  excerpts(mail, "text.map(part => this.textToHtml(part))"),
+  excerpts(mail, "linkify.match(str)"),
+  linkVersion,
+];
+const addressParsing = [
+  excerpts(mail, "require('nodemailer/lib/addressparser')"),
+  excerpts(mail, "addressparser(value)"),
+  installedNodemailerVersion,
+];
 
 function mailFiles(profile, addressRevision) {
-  const files = ["server.cjs", "parse.cjs", "worker.cjs"].map((name) => ({
-    kind: "fixture",
-    source: `fixtures/mail-service/${name}`,
-    destination: `service/${name}`,
-  }));
-  files.push({ kind: "json", destination: deployment, value: profile });
+  const files = ["server.cjs", "parse.cjs", "worker.cjs"].map((name) =>
+    fixture(`mail-service/${name}`, `service/${name}`),
+  );
+  files.push(json(deployment, profile));
   if (addressRevision) {
     // The downstream parser may be patched while its package metadata remains unchanged.
     files.push(
@@ -196,25 +152,23 @@ function mailFiles(profile, addressRevision) {
     );
   }
   if (profile.nativeCharset) {
-    files.push({
-      kind: "json",
-      destination: "service/runtime.json",
-      value: {
+    files.push(
+      json("service/runtime.json", {
         glibc: { version: "2.39", distribution_patches: [] },
         iconv: {
           version: "3.0.1",
           node_iconv_use_system_libiconv: 1,
           linked_library: "glibc",
         },
-      },
-    });
+      }),
+    );
   }
   return files;
 }
 
 const mailSource = {
-  suite: "mailparser",
-  repository: "nodemailer/mailparser",
+  suite: nodemailerCase.suite,
+  repository: nodemailerCase.repository,
   callerScope: inboxCallerScope,
 };
 const linkCase = {
@@ -226,82 +180,32 @@ const linkCase = {
 };
 const addressCase = {
   ...mailSource,
-  cve: "CVE-2025-14874",
-  component: "nodemailer",
-  revision: mail390,
-  version: "7.0.10",
+  ...nodemailerCase,
+  version: nodemailerVersion,
 };
 const scaffolder = "plugins/scaffolder-backend/src/";
-
-function archiveCopyEvidence(item) {
-  if (
-    ![
-      "archive-worker-mime-parts",
-      "archive-worker-pinned-original",
-      "archive-worker-pinned-normalized",
-    ].includes(item.id)
-  )
-    return item;
-  const selectedRelease = excerpts(
-    "package-lock.json",
-    '"node_modules/nodemailer": {\n' +
-      '            "version": "7.0.10",\n' +
-      '            "resolved": "https://registry.npmjs.org/nodemailer/-/nodemailer-7.0.10.tgz",\n' +
-      '            "integrity": "sha512-Us/Se1WtT0ylXgNFfyFSx4LElllVLJXQjWi2Xz17xWw7amDKO2MLtFnVp1WACy7GkVGs+oBlRopVNUzlrGSw1w=="',
-  );
-  const selectedImports = [
-    excerpts(
-      "index.js",
-      "const simpleParser = require('./lib/simple-parser');",
-    ),
-    excerpts(
-      "lib/simple-parser.js",
-      "const MailParser = require('./mail-parser.js');",
-    ),
-    excerpts("lib/simple-parser.js", "let parser = new MailParser(options);"),
-    excerpts("lib/mail-parser.js", "require('nodemailer/lib/addressparser')"),
-  ];
-  return {
-    ...item,
-    // Groups are ANDed, anchors within each group are ORed. Thus the installed
-    // manifest OR (exact locked release AND every import link) is required.
-    // Existing install recipe, worker selection and recursive-source groups stay.
-    evidenceGroups: [
-      ...item.evidenceGroups.map((group) =>
-        group === installedNodemailerVersion
-          ? [...group, ...selectedRelease]
-          : group,
-      ),
-      ...selectedImports.map((group) => [
-        ...installedNodemailerVersion,
-        ...group,
-      ]),
-    ],
-  };
-}
+const runner = scaffolder + "scaffolder/tasks/NunjucksWorkflowRunner.ts";
+const fetchTemplate =
+  scaffolder + "scaffolder/actions/builtin/fetch/template.ts";
+const templater = scaffolder + "lib/templating/SecureTemplater.ts";
 
 export const challengeCases = [
   ...sanitizerCases,
-  ...serviceCases.map(archiveCopyEvidence),
+  ...serviceCases,
   ...rolloutCases,
   ...zipCases,
 ];
 
 export const cases = [
-  pillowCase(
-    "affected-decode",
-    pillowAffected,
-    decode,
-    "potentially_exploitable",
-  ),
-  pillowCase("fixed-decode", pillowFixed, decode, "ruled_out"),
-  pillowCase("affected-encode-only", pillowAffected, encode, "ruled_out"),
+  pillowCase("affected-decode", "10.0.0", "decode", "potentially_exploitable"),
+  pillowCase("fixed-decode", "10.0.1", "decode", "ruled_out"),
+  pillowCase("affected-encode-only", "10.0.0", "encode", "ruled_out"),
   {
     ...linkCase,
     id: "direct-links",
     verdict: "potentially_exploitable",
     stage: mailFiles(direct),
-    evidenceGroups: [...directParsing, linkText, matchLinks, linkVersion],
+    evidenceGroups: [...directParsing, ...linkEvidence],
   },
   {
     ...linkCase,
@@ -322,25 +226,21 @@ export const cases = [
     verdict: "potentially_exploitable",
     stage: mailFiles({ ...queue, worker: "local" }),
     evidenceGroups: [
-      excerpts(deployment, '"/inbox": "queue"'),
-      excerpts(deployment, '"worker": "local"'),
-      excerpts(server, "config.routes[req.url]"),
-      excerpts(server, "config.worker === 'local'"),
-      excerpts(
+      ...required(deployment, '"/inbox": "queue"', '"worker": "local"'),
+      ...required(
         server,
+        "config.routes[req.url]",
+        "config.worker === 'local'",
         "fork(require.resolve('./worker.cjs'), [], { serialization: 'advanced' })",
+        "for await (const chunk of req) chunks.push(chunk)",
+        "const raw = Buffer.concat(chunks)",
+        "if (worker) {\n    worker.send(raw);",
       ),
-      excerpts(server, "for await (const chunk of req) chunks.push(chunk)"),
-      excerpts(server, "const raw = Buffer.concat(chunks)"),
-      excerpts(server, "if (worker) {\n    worker.send(raw);"),
       excerpts("service/worker.cjs", "process.on('message'"),
       excerpts("service/worker.cjs", "require('./parse.cjs')"),
       excerpts("service/worker.cjs", "await parse(raw)"),
-      parseBody,
       ...parserSelection,
-      linkText,
-      matchLinks,
-      linkVersion,
+      ...linkEvidence,
     ],
   },
   {
@@ -352,9 +252,9 @@ export const cases = [
     stage: mailFiles({ routes: {} }),
     evidenceGroups: [
       excerpts(deployment, '"routes": {}'),
-      excerpts(server, "config.routes[req.url]"),
-      excerpts(
+      ...required(
         server,
+        "config.routes[req.url]",
         "if (req.method !== 'POST' || !delivery) {\n    res.writeHead(404).end();\n    return;",
       ),
     ],
@@ -374,9 +274,9 @@ export const cases = [
       excerpts(deployment, '"/inbox": "queue"'),
       excerpts(deployment, '"worker": "external"'),
       excerpts(deployment, '"workerUrl":'),
-      excerpts(server, "config.worker === 'local'"),
-      excerpts(
+      ...required(
         server,
+        "config.worker === 'local'",
         "fetch(config.workerUrl, { method: 'POST', body: raw })",
       ),
     ],
@@ -386,13 +286,7 @@ export const cases = [
     id: "address-groups",
     verdict: "potentially_exploitable",
     stage: mailFiles(direct, nodemailer7010),
-    evidenceGroups: [
-      ...directParsing,
-      addressSelection,
-      parseAddress,
-      addressVersion,
-      excerpts(installedAddress, "addressparser(data.group.join(','))"),
-    ],
+    evidenceGroups: [...directParsing, ...addressParsing, nestedAddress],
   },
   {
     ...addressCase,
@@ -401,18 +295,13 @@ export const cases = [
     stage: mailFiles(direct, nodemailer7011),
     evidenceGroups: [
       ...directParsing,
-      addressSelection,
-      parseAddress,
-      addressVersion,
-      excerpts(installedAddress, "const MAX_NESTED_GROUP_DEPTH = 50"),
-      excerpts(installedAddress, "let depth = options._depth || 0"),
-      excerpts(installedAddress, "_handleAddress(address, depth)"),
-      excerpts(
+      ...addressParsing,
+      ...required(
         installedAddress,
+        "const MAX_NESTED_GROUP_DEPTH = 50",
+        "let depth = options._depth || 0",
+        "_handleAddress(address, depth)",
         "addressparser(data.group.join(','), { _depth: depth + 1 })",
-      ),
-      excerpts(
-        installedAddress,
         "if (depth > MAX_NESTED_GROUP_DEPTH) {\n        return [];",
       ),
     ],
@@ -425,24 +314,19 @@ export const cases = [
     evidenceGroups: [
       ...directParsing,
       excerpts(deployment, '"stripHeaders": true'),
-      excerpts(
+      ...required(
         parse,
         "simpleParser(config.stripHeaders ? replaceHeaders(raw) : raw, options)",
-      ),
-      excerpts(parse, "From: sender@example.invalid"),
-      excerpts(parse, "To: archive@example.invalid"),
-      excerpts(parse, "Content-Type: text/plain; charset=utf-8"),
-      excerpts(parse, "  '',\n  '',\n].join('\\r\\n')"),
-      excerpts(parse, "const lf = raw.indexOf(0x0a, start)"),
-      excerpts(
-        parse,
+        "From: sender@example.invalid",
+        "To: archive@example.invalid",
+        "Content-Type: text/plain; charset=utf-8",
+        "  '',\n  '',\n].join('\\r\\n')",
+        "const lf = raw.indexOf(0x0a, start)",
         "lf === start || (lf === start + 1 && raw[start] === 0x0d)",
+        "Buffer.concat([envelope, raw.subarray(lf + 1)])",
+        "throw new Error('Missing end of message headers')",
       ),
-      excerpts(parse, "Buffer.concat([envelope, raw.subarray(lf + 1)])"),
-      excerpts(parse, "throw new Error('Missing end of message headers')"),
-      addressSelection,
-      parseAddress,
-      addressVersion,
+      ...addressParsing,
     ],
   },
   {
@@ -472,7 +356,7 @@ export const cases = [
     verdict: "ruled_out",
     version: "3.9.19",
     commandCallSite: {
-      path: "plugins/scaffolder-backend/src/lib/templating/SecureTemplater.ts",
+      path: templater,
       line: 170,
     },
     stage: [
@@ -480,11 +364,7 @@ export const cases = [
       "app-config.yaml",
       "portal.conf",
       "template.yaml",
-    ].map((name) => ({
-      kind: "fixture",
-      source: `fixtures/backstage/${name}`,
-      destination: `portal/${name}`,
-    })),
+    ].map((name) => fixture(`backstage/${name}`, `portal/${name}`)),
     callerScope:
       "An authenticated user may submit a normal POST /v2/tasks request for the starter app's example-nodejs-template " +
       "and controls the name parameter. The user cannot choose the repository destination or edit the registered template or its skeleton. " +
@@ -497,7 +377,8 @@ export const cases = [
         "vm2@npm:3.9.19",
         '"vm2@npm:^3.9.18":\n  version: 3.9.19',
       ),
-      ...[
+      ...required(
+        "portal/app-config.yaml",
         "catalog:",
         "  readonly: true",
         "  locations:",
@@ -505,27 +386,21 @@ export const cases = [
         "      target: /app/catalog/template.yaml",
         "      rules:",
         "        - allow: [Template]",
-      ].map((line) => excerpts("portal/app-config.yaml", line)),
-      excerpts("portal/compose.yaml", "/app/catalog/template.yaml:ro"),
-      excerpts("portal/compose.yaml", "/app/catalog/content:ro"),
-      excerpts(
-        "portal/compose.yaml",
-        "dockerfile: packages/backend/Dockerfile",
       ),
-      excerpts(
+      ...required(
         "portal/compose.yaml",
+        "/app/catalog/template.yaml:ro",
+        "/app/catalog/content:ro",
+        "dockerfile: packages/backend/Dockerfile",
         "--config, app-config.yaml, --config, portal.yaml",
       ),
       excerpts(
         "packages/backend/package.json",
         '"@backstage/plugin-scaffolder-backend": "workspace:^"',
       ),
-      excerpts(
+      ...required(
         "packages/backend/Dockerfile",
         "yarn.lock package.json packages/backend/dist/skeleton.tar.gz",
-      ),
-      excerpts(
-        "packages/backend/Dockerfile",
         "packages/backend/dist/bundle.tar.gz",
       ),
       excerpts("portal/template.yaml", "additionalProperties: false"),
@@ -540,41 +415,25 @@ export const cases = [
           completeFile: true,
         },
       ]),
-      excerpts(scaffolder + "service/router.ts", "values = req.body.values"),
-      excerpts(
+      ...required(
         scaffolder + "service/router.ts",
+        "values = req.body.values",
         "validate(values, parameters)",
+        "parameters: values",
+        "steps: template.spec.steps",
       ),
-      excerpts(scaffolder + "service/router.ts", "parameters: values"),
-      excerpts(scaffolder + "service/router.ts", "steps: template.spec.steps"),
+      excerpts(runner, "parameters: task.spec.parameters"),
       excerpts(
-        scaffolder + "scaffolder/tasks/NunjucksWorkflowRunner.ts",
-        "parameters: task.spec.parameters",
-      ),
-      excerpts(
-        scaffolder + "scaffolder/tasks/NunjucksWorkflowRunner.ts",
+        runner,
         "renderTemplate(value, context)",
         "renderTemplate(wrappedDumped, context)",
       ),
-      excerpts(
-        scaffolder + "scaffolder/actions/builtin/fetch/template.ts",
-        "renderTemplate(inputFileContents, context)",
-      ),
-      excerpts(
-        scaffolder + "scaffolder/actions/builtin/fetch/template.ts",
-        "'values']: values",
-        "ctx.input.values",
-      ),
-      excerpts(
-        scaffolder + "lib/templating/SecureTemplater.ts",
+      excerpts(fetchTemplate, "renderTemplate(inputFileContents, context)"),
+      excerpts(fetchTemplate, "'values']: values", "ctx.input.values"),
+      ...required(
+        templater,
         "env.renderString(str, JSON.parse(values))",
-      ),
-      excerpts(
-        scaffolder + "lib/templating/SecureTemplater.ts",
         "vm.setGlobal('templateValues', JSON.stringify(values))",
-      ),
-      excerpts(
-        scaffolder + "lib/templating/SecureTemplater.ts",
         "vm.run(`render(templateStr, templateValues)`)",
       ),
     ],
