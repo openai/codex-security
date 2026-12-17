@@ -27,10 +27,7 @@ import {
 } from "./deduplication-reviewer.js";
 import { FindingsClient, type FindingsRequest } from "../findings-client.js";
 import type { waitForRetry } from "./retry.js";
-import type {
-  FindingSearchScope,
-  FindingSourceSnapshot,
-} from "../finding-retrieval.js";
+import type { FindingSearchScope } from "../finding-retrieval.js";
 import {
   FindingWorkflow,
   scanArtifactDigest,
@@ -51,11 +48,18 @@ import { comparisonEnvironment } from "../scan-comparison.js";
 import { isDeepStrictEqual } from "node:util";
 import { isRecord } from "../record.js";
 import { resolveCodexProfile, type JsonObject } from "../config.js";
-import { savedSourceContext } from "./deduplication-prompts.js";
+import {
+  savedSourceContext,
+  type FindingSourceContext,
+} from "./deduplication-prompts.js";
 import {
   emitDiagnostic,
   type DeduplicationDiagnosticObserver,
 } from "./diagnostics.js";
+
+function ownEntry<T>(values: Record<string, T> | undefined, id: string) {
+  return values && Object.hasOwn(values, id) ? values[id] : undefined;
+}
 
 export interface DeduplicateScanOptions {
   /** Resume the named findings workflow; remote mode includes custom publication. */
@@ -198,10 +202,11 @@ async function deduplicateResolvedScan(
     },
   );
   const scanId = contract.manifest.scan.id;
+  const repositoryId = contract.manifest.scan.target.targetId;
   const scope: FindingSearchScope =
     options.allRepositories === true
       ? { allRepositories: true }
-      : { repositoryId: contract.manifest.scan.target.targetId };
+      : { repositoryId };
   const injectedWorkbench = dependencies.runWorkbench;
   const workbench: typeof runWorkbench | undefined =
     injectedWorkbench &&
@@ -287,10 +292,7 @@ async function deduplicateResolvedScan(
         workflow ?? new FindingWorkflow(scanId, environment)
       ).protectArtifacts(scanDirectory);
       emitDiagnostic(options.onDiagnostic, { event: "preparation.started" });
-      await local.prepare(
-        contract.findings.findings,
-        contract.manifest.scan.target.targetId,
-      );
+      await local.prepare(contract.findings.findings, repositoryId);
       emitDiagnostic(options.onDiagnostic, { event: "preparation.completed" });
     }
     const saved = (await workflow?.get())?.stages.dedupe;
@@ -369,8 +371,8 @@ async function deduplicateResolvedScan(
           options.onDiagnostic,
         )
       : undefined;
-    const sourceRepositories = new Map<Finding, readonly string[]>();
-    const sourceSnapshots = new Map<Finding, FindingSourceSnapshot>();
+    // Two queries can return different observations of the same finding ID.
+    const sources = new Map<Finding, FindingSourceContext>();
     const deduplicator = new FindingDeduplicator(
       {
         potentialDuplicates: async (findingId) => {
@@ -378,32 +380,18 @@ async function deduplicateResolvedScan(
             findingId,
             scope,
           );
-          for (const finding of [
-            neighborhood.finding,
-            ...neighborhood.potentialDuplicates,
-          ]) {
-            const repositories = Object.hasOwn(
-              neighborhood.repositoryIds ?? {},
-              finding.findingId,
-            )
-              ? neighborhood.repositoryIds![finding.findingId]
-              : undefined;
-            if (repositories !== undefined)
-              sourceRepositories.set(finding, repositories);
-            else if (
-              scope.repositoryId !== undefined ||
-              selectedFindingIds.has(finding.findingId)
-            )
-              sourceRepositories.set(finding, [
-                scope.repositoryId ?? contract.manifest.scan.target.targetId,
-              ]);
-            const snapshot = Object.hasOwn(
-              neighborhood.sourceSnapshots ?? {},
-              finding.findingId,
-            )
-              ? neighborhood.sourceSnapshots![finding.findingId]
-              : undefined;
-            if (snapshot !== undefined) sourceSnapshots.set(finding, snapshot);
+
+          const { finding, potentialDuplicates } = neighborhood;
+          for (const item of [finding, ...potentialDuplicates]) {
+            const id = item.findingId;
+            const inScope =
+              scope.repositoryId !== undefined || selectedFindingIds.has(id);
+            sources.set(item, {
+              repositoryIds:
+                ownEntry(neighborhood.repositoryIds, id) ??
+                (inScope ? [repositoryId] : []),
+              sourceSnapshot: ownEntry(neighborhood.sourceSnapshots, id),
+            });
           }
           return neighborhood;
         },
@@ -412,13 +400,7 @@ async function deduplicateResolvedScan(
         new CodexGroupingReviewer(
           checkpoints ?? runner,
           reviewConfiguration,
-          (findings) =>
-            savedSourceContext(
-              contract.manifest.scan.target.targetId,
-              findings,
-              sourceRepositories,
-              sourceSnapshots,
-            ),
+          (findings) => savedSourceContext(repositoryId, findings, sources),
         ),
       options.signal,
       options.concurrency,

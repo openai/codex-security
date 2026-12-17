@@ -934,7 +934,12 @@ upload retains the approved revision and any prior job ID.
 
 Pass normalized evidence to `prepareNormalizedLocalImport(findings, options)`
 or `prepareNormalizedExternalPublication(findings, options)`, then review the
-preview in the same way. Cloud file imports use `ExternalPublicationOptions`,
+preview in the same way. Set `read` to the number of source records. Each
+exclusion needs a unique one-based position within that count. Built-in readers
+can group several records into one finding. Custom local providers must
+account for every record with one finding or exclusion.
+
+Cloud file imports use `ExternalPublicationOptions`,
 and normalized Cloud imports use `NormalizedExternalPublicationOptions`. Keep
 Cloud receipts and saved requests when retrying an interrupted submission. Use the SDK build that created a pending submission to finish it before upgrading.
 

@@ -893,6 +893,35 @@ test("an entirely excluded report fails with all positions intact and a short di
   expect(f.posts).toHaveLength(0);
 });
 
+test("normalized imports reject inconsistent counts and exclusion positions before destination access", async () => {
+  const deps = rejectCloudAccess();
+  const exclusion = {
+    position: 1,
+    source_finding_id: null,
+    reason: "Excluded row",
+  };
+  const valid = selectedRows(localFinding());
+  for (const [selection, error] of [
+    [{ ...valid, read: 0 }, "Every source record"],
+    [
+      { ...valid, read: 3, excluded: [exclusion, exclusion] },
+      "excluded position",
+    ],
+    [
+      { ...valid, read: 2, excluded: [{ ...exclusion, position: 3 }] },
+      "excluded position",
+    ],
+  ] satisfies [ExternalFindings, string][]) {
+    await expect(
+      prepareNormalizedLocalImport(selection, options, deps),
+    ).rejects.toThrow(error);
+    await expect(
+      prepareNormalizedExternalPublication(selection, options, deps),
+    ).rejects.toThrow(error);
+  }
+  expect(deps.credentials).not.toHaveBeenCalled();
+});
+
 test("normalized SDK callers can distinguish an empty report from exclusions without authenticating", async () => {
   for (const selection of [
     { read: 0, findings: [], excluded: [] },
@@ -1947,6 +1976,7 @@ test("Semgrep Supply Chain binds package evidence to its case-sensitive source p
   const mixed = normalizeSemgrepFindings(sarif, { sourceRepositoryUrl: other });
   delete mixed.findings[0]!.evidence.details;
   mixed.findings.push(...first.preview.findings);
+  mixed.read += first.preview.findings.length;
   await expect(f.prepareNormalized(mixed)).rejects.toThrow(/does not match/);
   const prepareSarif = (repositoryUri: string) => {
     mixed.findings[0]!.evidence.source_data!["runContext"] = {
@@ -2005,6 +2035,7 @@ test("Semgrep Supply Chain binds package evidence to its case-sensitive source p
       source_data: { sourceRepositoryUrl: url.toLowerCase() },
     },
   });
+  strict.read++;
   await expect(f.prepareNormalized(strict)).rejects.toThrow(/does not match/);
   f.state.repositoryUrl = url.replace(
     "scm.example.test/",
@@ -3128,7 +3159,11 @@ test("Inspector publication checks its source and reuses the finding ARN", async
   opaque.evidence.details = { kind: "sast", repository: { url: other } };
   await expect(
     f.prepareNormalized(
-      { ...prepared.preview, findings: [row, opaque] },
+      {
+        ...prepared.preview,
+        read: prepared.preview.read + 1,
+        findings: [row, opaque],
+      },
       inspectorOptions,
     ),
   ).rejects.toThrow(/typed-only.*does not match/i);
@@ -4066,6 +4101,14 @@ test("a held retry returns its completed result until it is replaced or removed,
   await expect(submit(0)).rejects.toThrow("Slow down");
   const path = await f.pendingPath();
   const staged = await readFile(path, "utf8");
+  const completedPath = path.replace(/\.pending\.json$/, ".result.json");
+  const savedResult = await readFile(completedPath, "utf8");
+  await writeFile(
+    completedPath,
+    JSON.stringify({ ...completed, verified: "101" }),
+  );
+  expect((await publicationFailure(held)).result.status).toBe("interrupted");
+  await writeFile(completedPath, savedResult);
   expect(await held.publish()).toEqual(completed);
   expect(await readFile(path, "utf8")).toBe(staged);
   expect(f.posts).toHaveLength(4);
