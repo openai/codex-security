@@ -27,6 +27,7 @@ import {
   temporaryDirectories,
 } from "./deep_scan_coordinator_fixture.ts";
 import { bundledMcpServerUrl, importSource } from "./import-module.ts";
+import { replaceEnvironment } from "./support/fake-codex-source.ts";
 
 const server = fileURLToPath(bundledMcpServerUrl);
 const native = process.platform === "linux" && existsSync("/proc/self/fd");
@@ -128,6 +129,57 @@ test(
     await assert.rejects(inspect(run), /no longer a regular file/iu);
   },
 );
+
+for (const setting of ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"]) {
+  test(`fresh admission honors inline Git exclusions via ${setting}`, async (t) => {
+    const { run } = await fixtureRun();
+    const root = dirname(run.targetPath);
+    const globalConfig = join(root, "gitconfig");
+    const excludes = join(root, "global-ignore");
+    t.after(
+      replaceEnvironment({
+        GIT_CONFIG_GLOBAL: globalConfig,
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_COUNT: undefined,
+        GIT_CONFIG_PARAMETERS: undefined,
+        NODE_OPTIONS: "--require=./missing-target-preload.js",
+      }),
+    );
+    await mkdir(run.targetPath);
+    git(run.targetPath, "init", "-q");
+    await writeFile(excludes, "*.ts\n");
+    git(
+      run.targetPath,
+      "config",
+      "--file",
+      globalConfig,
+      "core.excludesFile",
+      excludes.replaceAll("\\", "/"),
+    );
+    await writeFile(join(run.targetPath, "source.ts"), "");
+    await writeFile(join(run.targetPath, ".git", "empty-ignore"), "");
+    await assert.rejects(inspect(run), /target is empty/iu);
+
+    const restore = replaceEnvironment(
+      setting === "GIT_CONFIG_COUNT"
+        ? {
+            GIT_CONFIG_COUNT: "2",
+            GIT_CONFIG_KEY_0: "core.excludesFile",
+            GIT_CONFIG_VALUE_0: excludes,
+            GIT_CONFIG_KEY_1: "core.excludesFile",
+            GIT_CONFIG_VALUE_1: ".git/empty-ignore",
+          }
+        : { GIT_CONFIG_PARAMETERS: "'core.excludesFile=.git/empty-ignore'" },
+    );
+    try {
+      // The host inventory and the child admission check must agree.
+      check(run.targetPath);
+      await inspect(run);
+    } finally {
+      restore();
+    }
+  });
+}
 
 test("only registered paths determine whether the target is empty", async () => {
   const { run } = await fixtureRun();

@@ -94,6 +94,31 @@ export function startDeepScanEngine(options: {
   });
 }
 
+// Keep Node startup overrides out of the helper. Git's inline settings can
+// override the ignore rules in global and system configuration files.
+function targetCheckEnvironment(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    PATH: process.env.PATH,
+    HOME: process.env.HOME,
+    USERPROFILE: process.env.USERPROFILE,
+    SystemRoot: process.env.SystemRoot,
+    ProgramFiles: process.env.ProgramFiles,
+    XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+    GIT_CONFIG_SYSTEM: process.env.GIT_CONFIG_SYSTEM,
+    GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL,
+    GIT_CONFIG_NOSYSTEM: process.env.GIT_CONFIG_NOSYSTEM,
+    GIT_CONFIG_PARAMETERS: process.env.GIT_CONFIG_PARAMETERS,
+    GIT_CONFIG_COUNT: process.env.GIT_CONFIG_COUNT,
+    CODEX_SECURITY_GIT: process.env.CODEX_SECURITY_GIT,
+  };
+  for (const name of Object.keys(process.env)) {
+    const key = process.platform === "win32" ? name.toUpperCase() : name;
+    if (/^GIT_CONFIG_(?:KEY|VALUE)_\d+$/u.test(key))
+      env[key] = process.env[name];
+  }
+  return env;
+}
+
 export async function checkFreshTarget(
   run: DeepScanRunState,
   signal: AbortSignal,
@@ -116,20 +141,7 @@ export async function checkFreshTarget(
       input,
       label,
       signal,
-      // Keep Node startup overrides out of the helper. Only inherit host Git
-      // discovery and configuration paths needed for the checkout's ignore rules.
-      {
-        PATH: process.env.PATH,
-        HOME: process.env.HOME,
-        USERPROFILE: process.env.USERPROFILE,
-        SystemRoot: process.env.SystemRoot,
-        ProgramFiles: process.env.ProgramFiles,
-        XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
-        GIT_CONFIG_SYSTEM: process.env.GIT_CONFIG_SYSTEM,
-        GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL,
-        GIT_CONFIG_NOSYSTEM: process.env.GIT_CONFIG_NOSYSTEM,
-        CODEX_SECURITY_GIT: process.env.CODEX_SECURITY_GIT,
-      },
+      targetCheckEnvironment(),
     );
     if (result !== "ok" && !signal.aborted)
       throw new Error("Missing Deep Scan target check result.");
