@@ -5,9 +5,8 @@ import { shellEnvironmentReference } from "./codex-prompt.js";
 import type { DependencyAlert } from "./dependency-leads.js";
 import { isExternalSource, sourceInstructions } from "./dependency-sources.js";
 import { IncompleteScanError, errorMessage } from "./errors.js";
-import { cveIdSchema } from "./validation/package.js";
 import type { DraftFinding } from "./lead-findings.js";
-import { leadReference, type LeadInputs } from "./lead-reports.js";
+import { citeChain, leadReference, type LeadInputs } from "./lead-reports.js";
 import { startLeadTools, type LeadRun } from "./lead-tools.js";
 import { asRecord } from "./record.js";
 import { checkLeadEvidence } from "./sarif-leads.js";
@@ -205,21 +204,7 @@ async function validateSubmission(review: Review, args: unknown) {
         if (sites) checkLeadEvidence(sites, codeEvidence);
       await dependencyEvidence(review, locations, codeEvidence, dependencies);
     }
-    const citations = steps.map((step) => step.citation);
-    const [lead, ...chain] = citations;
-    if (chain.length) {
-      // Only verified citations establish CVE links. Free text can mention unrelated IDs.
-      const cves = citations.flatMap(({ ruleId }) => {
-        const id = cveIdSchema.safeParse(ruleId?.toUpperCase());
-        return id.success ? [id.data] : [];
-      });
-      finding.provenance["lead"] = {
-        ...lead,
-        chain,
-        cveIds: [...new Set(cves)],
-        chainDescription,
-      };
-    } else finding.provenance["lead"] = lead;
+    finding.provenance["lead"] = citeChain(steps, chainDescription);
   }
   return checked;
 }

@@ -622,6 +622,13 @@
     ]
   },
   {
+    "version": 86,
+    "name": "remember native dependency review opt-in",
+    "statements": [
+      "ALTER TABLE scans ADD COLUMN include_dependencies INTEGER NOT NULL DEFAULT 0 CHECK (include_dependencies IN (0, 1));"
+    ]
+  },
+  {
     "version": 87,
     "name": "Standard scan reviewed finding updates",
     "statements": [

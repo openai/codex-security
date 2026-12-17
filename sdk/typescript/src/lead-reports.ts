@@ -49,9 +49,10 @@ export function indexLeadReports(reports: Map<string, LeadReport>) {
   const aliases = Map.groupBy(roots.keys(), (id) => roots.get(id)!);
 
   function issues({ ruleId, context = {} }: LeadResult) {
-    const { aliasGroups = [], citedRules = [] } = context;
+    const { aliasGroups = [], citedRules = [], findingLeadId } = context;
+    const direct = findingLeadId === undefined ? [ruleId] : [];
     const found = new Set<string>();
-    for (const name of [ruleId, ...citedRules, ...aliasGroups.flat()]) {
+    for (const name of [...direct, ...citedRules, ...aliasGroups.flat()]) {
       if (!name) continue;
       const id = normalize(name);
       const root = roots.get(id);
@@ -70,6 +71,10 @@ export function indexLeadReports(reports: Map<string, LeadReport>) {
       );
     const { context, ...original } = alert;
     const found = issues(alert);
+    const imported = context?.findingLeadId !== undefined;
+    const label = imported ? context.findingLeadId : ruleId;
+    const parsed = cveIdSchema.safeParse(label?.toUpperCase());
+    const cves = parsed.success ? [parsed.data] : [];
     // Retain aliases learned from other inputs so the export can stand alone.
     const ids = [...found].flatMap((id) => aliases.get(id) ?? [id]);
     return {
@@ -77,9 +82,12 @@ export function indexLeadReports(reports: Map<string, LeadReport>) {
         report,
         run,
         ...original,
-        ...(ids.length > 0 && { advisoryIds: ids.sort() }),
+        // Explicit empty lists preserve the distinction when re-exported.
+        ...(imported && { cveIds: cves }),
+        ...((imported || ids.length > 0) && { advisoryIds: ids.sort() }),
         ...("sha256" in input && { sha256: input.sha256 }),
       },
+      cves,
       issues: found,
       sites: context?.sites,
       copies:
@@ -118,3 +126,17 @@ export function indexLeadReports(reports: Map<string, LeadReport>) {
 }
 
 export type LeadInputs = ReturnType<typeof indexLeadReports>;
+
+export function citeChain(
+  steps: ReturnType<LeadInputs["resolveChain"]>,
+  chainDescription?: string,
+) {
+  const [lead, ...chain] = steps.map((step) => step.citation);
+  if (!chain.length) return lead;
+  return {
+    ...lead,
+    chain,
+    cveIds: [...new Set(steps.flatMap((step) => step.cves))],
+    chainDescription,
+  };
+}

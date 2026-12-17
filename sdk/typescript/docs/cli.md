@@ -2678,7 +2678,8 @@ codex-security publish scan --scan SCAN_ID --to linear --linear-team TEAM_ID
 
 Select one completed scan by ID, prefix, `latest`, or directory; omit the selector
 for the picker. Live publication and `--skip-existing` require local history.
-A directory-only dry run does not.
+A directory-only dry run does not. If a finding has an attack chain, the
+Linear description includes the linked CVEs and how they connect.
 
 `--linear-project PROJECT_ID` selects a project. Existing scripts using the deprecated
 `--project PROJECT_ID` spelling continue to work. Flags override
@@ -3381,7 +3382,10 @@ the first CWE when available, otherwise the Codex finding ID. Technical details
 include that ID, the primary file and line, the summary, and remediation. For
 **Steps to reproduce**, review any recorded attack-path steps and complete blank
 cells before uploading. Both text fields have a 1,000-character limit. An ellipsis
-marks shortened text. Other template columns keep their original values.
+marks shortened text. If a finding has multiple attack chains, Technical
+details lists each chain's steps before explaining how they connect. If the
+field is too short, the CLI directs you to the full scan report.
+Other template columns keep their original values.
 
 The output defaults to `servicenow-avit.csv`. Upload the completed file in the
 same ServiceNow screen. Each upload creates a new penetration-test form for the
