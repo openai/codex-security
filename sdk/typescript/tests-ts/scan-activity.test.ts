@@ -605,9 +605,12 @@ describe("scan activity", () => {
       }),
     ).toBeNull();
     expect(
-      message({ type: "agent_message", message: "Reviewed login.\n" + status }),
+      message({
+        type: "agent_message",
+        message: `Reviewed login.\r${status}\nDone.`,
+      }),
     ).toMatchObject({
-      description: "Reviewed login.",
+      description: "Reviewed login. Done.",
       kind: "message",
       status: "completed",
     });

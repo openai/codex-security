@@ -344,14 +344,16 @@ export function proseActivity(
   status: ScanActivityStatus,
   text: string,
 ): ScanActivity | null {
+  // Keep bare carriage returns in prose so they don't create Markdown fences.
   const description = prose(
     text
-      .split(/\r?\n/u)
+      .replaceAll("\r\n", "\n")
+      .split(/(?<=[\r\n])/u)
       .filter(
         (line) =>
           !/^CODEX_SECURITY_(?:WORKER_STATUS|SCAN_PROGRESS)\s/u.test(line),
       )
-      .join("\n"),
+      .join(""),
   );
   if (description === "") {
     return null;

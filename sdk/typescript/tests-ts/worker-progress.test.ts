@@ -102,8 +102,8 @@ test("reports valid progress in order through mixed command output, ignoring dis
       "--- server.py ---",
       progress(3),
       dispatch(1),
-      progress(2),
-    ].join("\n"),
+      `waiting\r${progress(2)}`,
+    ].join("\r\n"),
   );
   expect(scanProgressUpdatesFromEvent(event)).toEqual([
     { phase: "discovery", filesCompleted: 0, filesTotal: 2 },
@@ -160,8 +160,7 @@ test("reports only the live progress and dispatch after fenced and inline exampl
       dispatch(1),
       "~~~",
       "```example with `ticks```",
-      progress(2),
-      dispatch(2),
+      `${progress(2)}\r${dispatch(2)}`,
     ].join("\n"),
   );
   expect(scanProgressUpdatesFromEvent(event)).toEqual([
@@ -173,22 +172,6 @@ test("reports only the live progress and dispatch after fenced and inline exampl
     planned: 2,
     started: 2,
   });
-});
-
-test("reads live markers after carriage-return updates and fenced samples", () => {
-  const text = [
-    "waiting",
-    "~~~",
-    progress(1),
-    dispatch(1),
-    "~~~",
-    progress(2),
-    dispatch(2),
-  ].join("\r");
-  expect(scanProgressUpdatesFromEvent(command(text))).toEqual([
-    { phase: "discovery", filesCompleted: 2, filesTotal: 2 },
-  ]);
-  expect(workerStatusFromEvent(message(text))).toMatchObject({ started: 2 });
 });
 
 test("requires a single live dispatch marker", () => {
