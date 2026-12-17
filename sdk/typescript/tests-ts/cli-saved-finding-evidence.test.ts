@@ -8,7 +8,6 @@ import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { ContinuumValidationProvider } from "../src/continuum-validation-provider.js";
 import { exportEnvironment, runRepositoryCommand } from "../src/cli.js";
 import type { Finding, FindingsDocument, ScanManifest } from "../src/models.js";
-import { resolvePluginPython } from "../src/runtime.js";
 import { dependencies, completePatch } from "./cli-fixtures.js";
 import { copyRegisteredDraft } from "./support/workbench-fixtures.js";
 import { readJson, writeJson } from "./support/json.js";
@@ -25,7 +24,7 @@ import {
   registeredSource,
 } from "./support/continuum-validation-fixtures.js";
 import { setFindingIdentity } from "./support/finding-identity.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import {
   scanRegistrationArguments,
   workbenchCommand,
@@ -38,10 +37,10 @@ function createRepository(repository: string, slug: string) {
   return git(repository, "rev-parse", "HEAD");
 }
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "saved-finding-evidence-",
 );
-afterEach(cleanup);
 async function savedEvidence(git = false) {
   const root = await temporaryDirectory();
   const repository = join(root, "repository");
@@ -50,10 +49,7 @@ async function savedEvidence(git = false) {
     ...exportEnvironment(),
     CODEX_SECURITY_STATE_DIR: join(root, "state"),
   };
-  const workbench = workbenchCommand(
-    await resolvePluginPython(),
-    () => environment,
-  );
+  const workbench = workbenchCommand(environment);
   await mkdir(join(repository, "src"), { recursive: true });
   const revision = git
     ? createRepository(repository, "example/repo")
@@ -199,7 +195,11 @@ test("saved validation polls receipts after edits but cannot upload for a replac
   try {
     await expectCliExit(0, [...fixture.validate, "--json"], current);
     await writeFile(join(fixture.repository, "changed.txt"), "local edit");
-    await expectCliExit(0, [...fixture.validate, "--json"], current);
+    await expectCliExit(
+      0,
+      [...fixture.validate, "--json", "--auth", "auto"],
+      current,
+    );
     expect(calls).toEqual([
       "create-code-finding",
       "get-code-finding",

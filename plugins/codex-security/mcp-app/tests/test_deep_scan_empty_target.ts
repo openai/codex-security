@@ -1,19 +1,22 @@
-import { fixturePython as python } from "./support/python.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { createServer, type AddressInfo } from "node:net";
+import { existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import {
   chmod,
   mkdir,
-  readFile,
   rm,
   symlink,
+  readFile,
   writeFile,
+  rename,
 } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import type { DeepScanRunState } from "../src/deep-scan/types.js";
+import { decodePosixBytes } from "../src/helpers/posix-path.ts";
 import {
   createCoordinator,
   eventually,
@@ -23,18 +26,16 @@ import {
   runCoordinator,
   temporaryDirectories,
 } from "./deep_scan_coordinator_fixture.ts";
-import { importSource } from "./import-module.ts";
+import { bundledMcpServerUrl, importSource } from "./import-module.ts";
 
-const pluginRoot = resolve(import.meta.dirname, "../..");
-const { checkFreshTarget } = await importSource("src/deep-scan/engine.ts");
+const server = fileURLToPath(bundledMcpServerUrl);
+const native = process.platform === "linux" && existsSync("/proc/self/fd");
+const { checkFreshTarget } = await importSource("src/deep-scan/engine.ts", {
+  define: { __filename: JSON.stringify(server) },
+});
 
 function inspect(run: DeepScanRunState) {
-  return checkFreshTarget(
-    run,
-    new AbortController().signal,
-    python,
-    pluginRoot,
-  );
+  return checkFreshTarget(run, new AbortController().signal);
 }
 
 after(() => temporaryDirectories.cleanup());
@@ -69,6 +70,64 @@ test("a directory tree emptied after registration dispatches no workers", async 
     /target is empty/iu,
   );
 });
+
+test(
+  "fresh admission handles raw directory entries and selected links",
+  { skip: !native },
+  async () => {
+    const { run } = await fixtureRun();
+    await mkdir(run.targetPath);
+    const raw = Buffer.concat([
+      Buffer.from(run.targetPath + "/"),
+      Buffer.from([0xff]),
+    ]);
+    await mkdir(raw);
+    await assert.rejects(inspect(run), /target is empty/iu);
+
+    // A nested dangling link counts as content, but may never be explicitly selected.
+    await symlink("missing", Buffer.concat([raw, Buffer.from("/link")]));
+    const previous = process.env.NODE_OPTIONS;
+    try {
+      // Process startup overrides must not load code from the target.
+      process.env.NODE_OPTIONS = "--require=./missing-target-preload.js";
+      await inspect(run);
+    } finally {
+      if (previous === undefined) delete process.env.NODE_OPTIONS;
+      else process.env.NODE_OPTIONS = previous;
+    }
+    run.includePaths = [".", "\udcff/link"];
+    await assert.rejects(inspect(run), /symbolic links/iu);
+  },
+);
+
+test(
+  "filesystem errors keep their errno and path, and a directory cannot replace a selected file",
+  { skip: !native },
+  async () => {
+    const { run } = await fixtureRun();
+    await mkdir(run.targetPath);
+    await writeFile(join(run.targetPath, "file"), "");
+    execFileSync("mkfifo", [join(run.targetPath, "pipe")]);
+    for (const [selection, diagnostic] of [
+      ["file/child", /ENOTDIR/],
+      ["pipe", /Expected a regular file or directory/],
+      ["missing", /ENOENT/],
+    ] as const) {
+      run.includePaths = ["file", selection];
+      await assert.rejects(inspect(run), (error: Error) => {
+        assert.match(error.message, diagnostic);
+        assert.ok(
+          error.message.includes(join(run.targetPath, selection)),
+          error.message,
+        );
+        return true;
+      });
+    }
+    run.filePaths = ["missing"];
+    await mkdir(join(run.targetPath, "missing"));
+    await assert.rejects(inspect(run), /no longer a regular file/iu);
+  },
+);
 
 test("only registered paths determine whether the target is empty", async () => {
   const { run } = await fixtureRun();
@@ -174,9 +233,6 @@ test(
   { skip: process.platform === "win32" },
   async () => {
     const { run } = await fixtureRun();
-    const { decodePosixBytes } = await importSource(
-      "src/helpers/posix-path.ts",
-    );
     const name =
       process.platform === "darwin" ? Buffer.from("雪") : Buffer.from([0xff]);
     const directory = Buffer.concat([Buffer.from(run.targetPath + "/"), name]);
@@ -195,23 +251,11 @@ test(
     await mkdir(run.targetPath);
     run.includePaths = ["selected-\ud800"];
     const selected = join(run.targetPath, run.includePaths[0]!);
-    // Create the unpaired UTF-16 name through Python; Node string paths replace it.
-    const changeDirectory = (operation: "mkdir" | "rmdir") =>
-      execFileSync(python, [
-        "-I",
-        "-c",
-        `import os, sys; os.${operation}(bytes.fromhex(sys.argv[1]).decode('utf-16-le','surrogatepass'))`,
-        Buffer.from(selected, "utf16le").toString("hex"),
-      ]);
-    changeDirectory("mkdir");
     const replacement = join(run.targetPath, "selected-\ufffd");
     await mkdir(replacement);
-    await writeFile(join(replacement, "source.py"), "");
-    try {
-      await assert.rejects(inspect(run), /target is empty/iu);
-    } finally {
-      changeDirectory("rmdir");
-    }
+    await writeFile(join(replacement, "source.ts"), "");
+    assert.notEqual(selected, replacement);
+    await assert.rejects(inspect(run), /invalid|ENOENT|inside repo|Unicode/iu);
   },
 );
 
@@ -234,24 +278,29 @@ for (const stop of ["cancellation", "deadline"]) {
       await once(listener, "listening");
       const { port } = listener.address() as AddressInfo;
       const pidFile = join(dirname(run.targetPath), "helper.pid");
-      const scriptName = "check_deep_scan_target.py";
-      // The child connects only after the helper has written its PID.
+      const script = join(scripts, "blocked-target.mjs");
+      // Pause only after the real target checker reaches the nested directory.
       await writeFile(
-        join(scripts, scriptName),
+        script,
         `
-import os, runpy, subprocess, sys
-from pathlib import Path
-real_scan = os.scandir
-def blocked(path):
-    if os.fsdecode(path) == ${JSON.stringify(blockedPath)}:
-        Path(${JSON.stringify(pidFile)}).write_text(str(os.getpid()))
-        child = "import socket; s = socket.create_connection(('127.0.0.1', ${port})); s.recv(1)"
-        subprocess.run([sys.executable, "-I", "-c", child], check=True)
-    return real_scan(path)
-os.scandir = blocked
-sys.path.insert(0, ${JSON.stringify(join(pluginRoot, "scripts"))})
-runpy.run_path(${JSON.stringify(join(pluginRoot, "scripts", scriptName))}, run_name="__main__")
-`,
+        import fs from "node:fs";
+        import {spawnSync} from "node:child_process";
+        import {syncBuiltinESMExports} from "node:module";
+        const open=fs.opendirSync;
+        fs.opendirSync=(file,opts)=>{
+          if(fs.realpathSync(file)===${JSON.stringify(blockedPath)}){
+            fs.writeFileSync(${JSON.stringify(pidFile)},String(process.pid));
+            spawnSync(process.execPath, ["-e", 'require("node:net").connect(${port},"127.0.0.1")']);
+          }
+          return open(file,opts);
+        };
+        syncBuiltinESMExports();
+        await import(${JSON.stringify(bundledMcpServerUrl)});
+      `,
+      );
+      const { checkFreshTarget: check } = await importSource(
+        "src/deep-scan/engine.ts",
+        { define: { __filename: JSON.stringify(script) } },
       );
       const executor = new FakeExecutor();
       const coordinator = createCoordinator(
@@ -260,8 +309,7 @@ runpy.run_path(${JSON.stringify(join(pluginRoot, "scripts", scriptName))}, run_n
         executor,
         {
           discoveryTimeoutMs: 60_000,
-          checkFreshTarget: (state, signal) =>
-            checkFreshTarget(state, signal, python, fixture.pluginRoot),
+          checkFreshTarget: (state, signal) => check(state, signal),
         },
       );
       const ready = once(listener, "connection", { signal: t.signal });
@@ -323,7 +371,7 @@ test("legacy setup workers still require admission before the first discovery", 
   const fixture = await fixtureRun();
   const { run } = fixture;
   await mkdir(run.targetPath);
-  run.persistedWorkers = [
+  run.workers = [
     {
       id: "setup-1",
       kind: "setup",
@@ -356,3 +404,162 @@ test("prior dispatch history bypasses fresh admission", async () => {
   assert.equal(result?.status, "succeeded", result?.error);
   assert.equal(executor.discoveryCalls, 1);
 });
+
+const { checkSelectedTargets } = await importSource(
+  "src/deep-scan/selected-targets.ts",
+);
+function check(targetPath: string, includePaths = ["."]) {
+  return checkSelectedTargets({ targetPath, includePaths, filePaths: [] });
+}
+function git(root: string, ...args: string[]) {
+  execFileSync("git", ["-C", root, ...args], { stdio: "pipe" });
+}
+
+test("metadata is ignored during discovery but explicit files remain eligible", async () => {
+  const {
+    run: { targetPath },
+  } = await fixtureRun();
+  const file = "nested/.svn/entries";
+  await mkdir(dirname(join(targetPath, file)), { recursive: true });
+  await writeFile(join(targetPath, file), "");
+  assert.throws(() => check(targetPath), /target is empty/iu);
+  check(targetPath, [file]);
+  git(targetPath, "init", "-q");
+  assert.throws(() => check(targetPath), /target is empty/iu);
+});
+
+test("a directory replacing an indexed file retains the checkout ignore rules", async () => {
+  const {
+    run: { targetPath },
+  } = await fixtureRun();
+  const file = join(targetPath, "item");
+  await mkdir(targetPath);
+  git(targetPath, "init", "-q");
+  await writeFile(file, "");
+  git(targetPath, "add", "item");
+  await rm(file);
+  await mkdir(file);
+  await writeFile(join(targetPath, ".git", "info", "exclude"), "*.ignored\n");
+  await writeFile(join(file, "cache.ignored"), "");
+  for (const scope of [".", "item"])
+    assert.throws(() => check(targetPath, [scope]), /target is empty/iu);
+  await writeFile(join(file, "source.ts"), "");
+  check(targetPath);
+});
+
+for (const layout of ["single", "untracked", "gitlink"]) {
+  test(`broken ${layout} checkout cannot turn ignored files into reviewable work`, async () => {
+    const {
+      run: { targetPath },
+    } = await fixtureRun();
+    const nested = layout !== "single";
+    const checkout = nested ? join(targetPath, "nested") : targetPath;
+    const source = join(checkout, "src");
+    await mkdir(source, { recursive: true });
+    git(targetPath, "init", "-q");
+    if (nested) git(checkout, "init", "-q");
+    if (layout === "gitlink") {
+      git(
+        checkout,
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "--allow-empty",
+        "-qm",
+        "nested",
+      );
+      git(targetPath, "add", "nested");
+    }
+    const metadata = join(checkout, ".git");
+    await writeFile(join(metadata, "info", "exclude"), "*.ignored\n");
+    await writeFile(join(source, "cache.ignored"), "");
+    const scopes = nested ? [".", "nested", "nested/src"] : [".", "src"];
+    for (const scope of scopes)
+      assert.throws(() => check(targetPath, [scope]), /target is empty/iu);
+    await writeFile(join(source, "file.ts"), "");
+    for (const scope of scopes) check(targetPath, [scope]);
+    if (layout === "gitlink") {
+      const backup = join(targetPath, ".git", "nested-backup");
+      await rename(metadata, backup);
+      check(targetPath);
+      await rename(backup, metadata);
+    }
+    await rm(join(source, "file.ts"));
+    for (const name of ["index", "config", "HEAD"]) {
+      const path = join(metadata, name);
+      const previous = existsSync(path) ? await readFile(path) : undefined;
+      if (name === "HEAD") await rm(path);
+      else await writeFile(path, "[invalid");
+      for (const scope of scopes)
+        assert.throws(
+          () => check(targetPath, [scope]),
+          /git repository|index|config/iu,
+        );
+      await writeFile(join(targetPath, "ok"), "");
+      check(targetPath, [".", "ok"]);
+      if (nested) check(targetPath);
+      await rm(join(targetPath, "ok"));
+      if (previous) await writeFile(path, previous);
+      else await rm(path);
+    }
+  });
+}
+
+test(
+  "a named pipe or socket cannot substitute for reviewable source",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const {
+      run: { targetPath },
+    } = await fixtureRun();
+    await mkdir(targetPath);
+    const server = createServer();
+    server.listen(join(targetPath, "socket"));
+    await once(server, "listening");
+    t.after(() => {
+      server.close();
+    });
+    const source = join(targetPath, "source");
+    execFileSync("mkfifo", [source]);
+    assert.throws(() => check(targetPath), /target is empty/iu);
+    await rm(source);
+    git(targetPath, "init", "-q");
+    await writeFile(source, "");
+    git(targetPath, "add", "source");
+    await rm(source);
+    execFileSync("mkfifo", [source]);
+    assert.throws(() => check(targetPath), /target is empty/iu);
+    await writeFile(join(targetPath, "file.ts"), "");
+    check(targetPath);
+  },
+);
+
+test(
+  "a partial Git listing preserves unreadable path diagnostics unless a sibling is usable",
+  { skip: process.platform === "win32" || process.getuid?.() === 0 },
+  async () => {
+    const {
+      run: { targetPath },
+    } = await fixtureRun();
+    const denied = join(targetPath, "denied");
+    await mkdir(denied, { recursive: true });
+    git(targetPath, "init", "-q");
+    await writeFile(join(denied, "file.ts"), "");
+    for (const tracked of [false, true]) {
+      if (tracked) git(targetPath, "add", "denied/file.ts");
+      await chmod(denied, 0);
+      try {
+        assert.throws(() => check(targetPath), /permission denied|EACCES/iu);
+        await writeFile(join(targetPath, "file.ts"), "");
+        check(targetPath);
+        await rm(join(targetPath, "file.ts"));
+      } finally {
+        await chmod(denied, 0o700);
+      }
+    }
+  },
+);
