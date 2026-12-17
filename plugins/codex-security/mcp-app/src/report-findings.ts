@@ -7,7 +7,7 @@ import {
   mergeCauses,
   nonblank,
 } from "./finding-evidence";
-import type { Finding } from "./models";
+import type { Finding, FindingLocation } from "./models";
 import { asRecord, isRecord, stringValues } from "./record";
 import { attackChains } from "./report-leads";
 import {
@@ -197,14 +197,18 @@ function appendEvidence(lines: string[], rows: Evidence[]) {
   }
 }
 
+export function locationLabel(
+  { path, startLine, endLine = startLine }: FindingLocation,
+  formatPath = pathLabel,
+) {
+  return (
+    `${formatPath(path)}:${startLine}` +
+    (startLine === endLine ? "" : `-${endLine}`)
+  );
+}
+
 function locations(f: Finding) {
-  return f.locations
-    .map(
-      ({ path, startLine, endLine = startLine }) =>
-        `${pathText(path)}:${startLine}` +
-        (startLine === endLine ? "" : `-${endLine}`),
-    )
-    .join(", ");
+  return f.locations.map((row) => locationLabel(row, pathText)).join(", ");
 }
 
 function appendRemediation(lines: string[], f: Finding) {

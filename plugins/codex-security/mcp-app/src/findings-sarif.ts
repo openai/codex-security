@@ -217,7 +217,7 @@ function result(
 export async function findingsSarif(
   {
     contract: { manifest, findings, mode },
-    deferredReasons,
+    coverage,
   }: Awaited<ReturnType<typeof loadSealedContract>>,
   savedDeferredCount?: number,
   sourceRoot?: Buffer,
@@ -251,7 +251,7 @@ export async function findingsSarif(
         : undefined;
 
   const executionSuccessful = scan.status === "completed";
-  const messages = [...deferredReasons];
+  const messages = (coverage?.deferred ?? []).map((item) => item.reason);
   // Legacy external coverage already lists each deferred reason.
   const count = scan.coverageRef
     ? 0

@@ -93,7 +93,7 @@ describe("offline artifact export", () => {
     expect(spawn).not.toHaveBeenCalled();
   });
 
-  const formats = ["csv", "servicenow-avit", "sarif"] as const;
+  const formats = ["csv", "html", "servicenow-avit", "sarif"] as const;
   const template = fileURLToPath(
     new URL("../../../examples/servicenow-avit-template.csv", import.meta.url),
   );
@@ -351,13 +351,33 @@ describe("offline artifact export", () => {
     }
     await writeFile(path, original);
     await filesystem.appendFile(join(dir, "findings.json"), "\n");
-    await expect(
-      runArtifactExport(projection(dir, "sarif"), output),
-    ).rejects.toThrow(/digest|SHA-256|seal/iu);
+    for (const format of ["html", "sarif"] as const)
+      await expect(
+        runArtifactExport(projection(dir, format), output),
+      ).rejects.toThrow(/digest|SHA-256|seal/iu);
     expect(output.read()).toBeNull();
   });
 
   const request = { source: { directory: scanDir }, ...json };
+
+  test("exports standalone HTML and rejects source roots and scan artifact replacement", async () => {
+    const directory = await copyCompletedScan(
+      await fixtures.temporaryDirectory(),
+    );
+    const output = join(directory, "exports", "findings.html");
+    const options = { source: { directory }, format: "html", output } as const;
+    await expect(
+      // @ts-expect-error Only SARIF exports accept a source root.
+      exportArtifact({ ...options, sourceRoot: directory }),
+    ).rejects.toThrow("source-root is only supported for SARIF exports");
+    await expect(
+      exportArtifact({ ...options, output: join(directory, "findings.json") }),
+    ).rejects.toThrow("cannot overwrite a scan artifact");
+    await exportArtifact(options);
+    const html = await readFile(output, "utf8");
+    expect(html).toStartWith("<!DOCTYPE html>");
+    expect(html).toContain("src/extract.py:41-44");
+  });
 
   test("ignores a deprecated interpreter path for directory exports", async () => {
     const pythonPath = join(PLUGIN_ROOT, "missing-python");
