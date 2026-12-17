@@ -17,20 +17,17 @@ import {
 import type {
   DependencyCoordinatorRecovery,
   DependencyCoordinatorEvents,
-} from "./exploitability/analyzers/repository/coordinator.js";
+} from "./validation/analyzers/repository/coordinator.js";
 import {
   createLegacyCheckCli,
   createValidationSessionCli,
   runInvestigation,
   type DependencyAgentRequest,
   type DependencyCliContext,
-} from "./exploitability/cli.js";
-import { investigationOptions } from "./exploitability/options.js";
-import {
-  cveIdSchema,
-  parseDependencyPackage,
-} from "./exploitability/package.js";
-import { investigationSkill } from "./exploitability/instructions.js";
+} from "./validation/cli.js";
+import { investigationOptions } from "./validation/options.js";
+import { cveIdSchema, parseDependencyPackage } from "./validation/package.js";
+import { investigationSkill } from "./validation/instructions.js";
 import {
   preflightConfigOverrides,
   providerPreflightCommand,
@@ -11663,7 +11660,7 @@ async function runDependencyAgent(
   if (!request.investigationTools)
     return executeDependencyAgent(request, dependencies, stderr, launch);
   const { startInvestigationTools } =
-    await import("./exploitability/investigation-session.js");
+    await import("./validation/investigation-session.js");
   const bridge = await startInvestigationTools(request.investigationTools);
   try {
     return await executeDependencyAgent(
@@ -11809,7 +11806,7 @@ async function executeDependencyAgent(
     deny,
   );
   const evidence = request.onEvidence
-    ? await import("./exploitability/evidence-sources.js")
+    ? await import("./validation/evidence-sources.js")
     : undefined;
   const servers = evidence
     ? evidence.selectDependencyEvidenceServers(
@@ -11824,7 +11821,7 @@ async function executeDependencyAgent(
   const linked =
     request.coordinator && request.onEvidence && Object.keys(servers).length
       ? (
-          await import("./exploitability/linked-resources.js")
+          await import("./validation/linked-resources.js")
         ).createDependencyLinkedResourceCapture({
           servers: { ...servers },
           onEvidence: request.onEvidence,
@@ -11858,7 +11855,7 @@ async function executeDependencyAgent(
           ...(request.abortInvestigation && {
             abort: {
               ...(
-                await import("./exploitability/analyzers/repository/blocked-evidence.js")
+                await import("./validation/analyzers/repository/blocked-evidence.js")
               ).dependencyAbortTool,
               call: request.abortInvestigation,
             },
@@ -11867,7 +11864,7 @@ async function executeDependencyAgent(
       : undefined;
   if (toolsUrl) {
     const { investigationServer } =
-      await import("./exploitability/evidence-sources.js");
+      await import("./validation/evidence-sources.js");
     if (Object.hasOwn(servers, investigationServer))
       throw new ConfigurationError(
         "The project MCP server name conflicts with the built-in investigation tools.",
@@ -12404,7 +12401,7 @@ export async function readSkillCommandOutput(
   const resumeId = recovery?.threadId;
   const coordinator = appServer?.linkedEvidence
     ? (
-        await import("./exploitability/analyzers/repository/coordinator.js")
+        await import("./validation/analyzers/repository/coordinator.js")
       ).createDependencyCoordinatorSession(
         appServer.linkedEvidence,
         send,
@@ -12774,7 +12771,7 @@ export async function readSkillCommandOutput(
           }
           if (resumeId && recovery) {
             const { recoveredDependencyTurn, continueDependencyInvestigation } =
-              await import("./exploitability/analyzers/repository/coordinator.js");
+              await import("./validation/analyzers/repository/coordinator.js");
             const saved = recoveredDependencyTurn(result.thread, recovery);
             if (saved.kind === "completed") {
               completed = true;

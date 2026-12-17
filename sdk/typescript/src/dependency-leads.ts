@@ -7,11 +7,8 @@ import {
   affectedSymbols,
   groupOsvAliases,
   osvLeadRecord,
-} from "./exploitability/advisory.js";
-import {
-  type DependencyPackage,
-  pythonName,
-} from "./exploitability/package.js";
+} from "./validation/advisory.js";
+import { type DependencyPackage, pythonName } from "./validation/package.js";
 
 export const packagePin = z.object({
   ecosystem: z.enum(["npm", "PyPI", "Go", "crates.io", "Maven"]),

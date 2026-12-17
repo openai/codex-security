@@ -6,18 +6,18 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { main, runCodexSkillCommand } from "../src/cli.js";
 import { parse as parseToml } from "smol-toml";
-import { DependencyAttemptStore } from "../src/exploitability/attempt-store.js";
+import { DependencyAttemptStore } from "../src/validation/attempt-store.js";
 import {
   validateTriggerAnalysis,
   lookupDependencyAdvisory,
-} from "../src/exploitability/advisory.js";
+} from "../src/validation/advisory.js";
 import {
   captureObservations,
   indexStackPacket,
   prepareStackInput,
-} from "../src/exploitability/analyzers/stacks/packet.js";
-import { firstPinnedCaller } from "../src/exploitability/analyzers/stacks/observations.js";
-import { resolveSink } from "../src/exploitability/analyzers/stacks/sinks.js";
+} from "../src/validation/analyzers/stacks/packet.js";
+import { firstPinnedCaller } from "../src/validation/analyzers/stacks/observations.js";
+import { resolveSink } from "../src/validation/analyzers/stacks/sinks.js";
 import { capture, dependencies } from "./cli-fixtures.js";
 import { git, initGitFixture } from "./git-fixture.js";
 import { createCliTest } from "./support/cli-run.js";

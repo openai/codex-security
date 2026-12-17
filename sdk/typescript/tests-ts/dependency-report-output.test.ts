@@ -5,15 +5,15 @@ import {
   runPreparedAnalyzers,
   withDependencyCheckOutput,
   writeDependencyReportFile,
-} from "../src/exploitability/check-output.js";
-import { exploitabilityReportSchema } from "../src/exploitability/report/schema.js";
-import { synthesizeVulnerabilityResult } from "../src/exploitability/report/synthesis.js";
-import { renderDependencyReport } from "../src/exploitability/report/renderer.js";
+} from "../src/validation/check-output.js";
+import { exploitabilityReportSchema } from "../src/validation/report/schema.js";
+import { synthesizeVulnerabilityResult } from "../src/validation/report/synthesis.js";
+import { renderDependencyReport } from "../src/validation/report/renderer.js";
 import {
   renderDependencyReportMarkdown,
   summarizeDependencyReport,
-} from "../src/exploitability/report/text.js";
-import { prepareDependencyReport } from "../src/exploitability/report/model.js";
+} from "../src/validation/report/text.js";
+import { prepareDependencyReport } from "../src/validation/report/model.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import {
   partialSearch,

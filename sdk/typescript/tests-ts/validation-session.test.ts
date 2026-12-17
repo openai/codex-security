@@ -1,18 +1,18 @@
-import { renderDependencyReport } from "../src/exploitability/report/renderer.js";
-import { renderDependencyReportMarkdown } from "../src/exploitability/report/text.js";
+import { renderDependencyReport } from "../src/validation/report/renderer.js";
+import { renderDependencyReportMarkdown } from "../src/validation/report/text.js";
 import { hash } from "node:crypto";
 import { expect, spyOn, test } from "bun:test";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Readable } from "node:stream";
-import { prepareStackInput } from "../src/exploitability/analyzers/stacks/packet.js";
-import { DependencyAttemptStore } from "../src/exploitability/attempt-store.js";
+import { prepareStackInput } from "../src/validation/analyzers/stacks/packet.js";
+import { DependencyAttemptStore } from "../src/validation/attempt-store.js";
 import {
   investigationSkill,
   repositorySkill,
-} from "../src/exploitability/instructions.js";
+} from "../src/validation/instructions.js";
 import { main } from "../src/cli.js";
-import { exploitabilityReportSchema } from "../src/exploitability/report/schema.js";
+import { exploitabilityReportSchema } from "../src/validation/report/schema.js";
 import { dependencies } from "./cli-fixtures.js";
 import { git } from "./git-fixture.js";
 import { createCliTest } from "./support/cli-run.js";

@@ -60,7 +60,7 @@ export async function smokeStackRun({
     }),
   );
   const { lookupDependencyAdvisory } = await import(
-    pathToFileURL(join(installedRoot, "dist/exploitability/advisory.js")).href
+    pathToFileURL(join(installedRoot, "dist/validation/advisory.js")).href
   );
   const advisory = {
     id: cve,

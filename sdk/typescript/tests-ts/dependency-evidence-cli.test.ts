@@ -3,7 +3,7 @@ import { expect, mock, test } from "bun:test";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Writable } from "node:stream";
-import { exploitabilityReportSchema } from "../src/exploitability/report/schema.js";
+import { exploitabilityReportSchema } from "../src/validation/report/schema.js";
 import {
   synthesisAnswer,
   checkReportSchema,

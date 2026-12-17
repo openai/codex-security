@@ -18,7 +18,7 @@ import {
   isExternalSource,
 } from "./dependency-sources.js";
 import { ConfigurationError } from "./errors.js";
-import { pythonName } from "./exploitability/package.js";
+import { pythonName } from "./validation/package.js";
 import { findJavaSource } from "./installed-maven.js";
 import { installedMetadata } from "./installed-metadata.js";
 import {

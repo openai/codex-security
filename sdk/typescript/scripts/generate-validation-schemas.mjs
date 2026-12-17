@@ -1,7 +1,7 @@
 import { writeFile } from "node:fs/promises";
 import { z } from "zod";
-import { stackPacketJsonSchema } from "../dist/exploitability/analyzers/stacks/packet.js";
-import { checkReportSchema } from "../dist/exploitability/report/schema.js";
+import { stackPacketJsonSchema } from "../dist/validation/analyzers/stacks/packet.js";
+import { checkReportSchema } from "../dist/validation/report/schema.js";
 
 const report = z.toJSONSchema(checkReportSchema, { reused: "ref" });
 const schemas = {
