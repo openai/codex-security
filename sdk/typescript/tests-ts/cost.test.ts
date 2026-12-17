@@ -3023,7 +3023,7 @@ describe("live scan cost tracking", () => {
         'CODEX_SECURITY_SCAN_PROGRESS {"filesCompleted":}',
       ),
       structuredOutput("Example:", "```text\n" + marker(8) + "\n```"),
-      shellOutput("review", "Batch reviewed.\n" + marker(3)),
+      shellOutput("review", "Checking files\r" + marker(3)),
       structuredOutput("Batch reviewed.", marker(4)),
       customToolOutput(marker(5)),
       progressMessage(9),
