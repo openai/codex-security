@@ -19,7 +19,8 @@ import type { ProjectConfigInput } from "../src/project-config-schema.js";
 import { readProjectConfig } from "../src/project-config.js";
 import { git } from "./git-fixture.js";
 import { dependencies, fakeResult, fakeSecurity } from "./cli-fixtures.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
+import { snykSarif } from "./support/snyk-import-fixtures.js";
 import { completeRun } from "./support/multiscan.js";
 import { rejecting, throwing } from "./support/errors.js";
 import {
@@ -29,10 +30,7 @@ import {
   runCapturedCli,
 } from "./support/cli-run.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
-  "cli-project-config-",
-);
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "cli-project-config-");
 
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 
@@ -240,6 +238,224 @@ test.each(["yaml", "json"])(
   },
 );
 
+test("worker flags require their respective inputs and set one reviewer limit", async () => {
+  const input = await fixture({});
+  const deps = "--include-dependencies";
+  const file = join(input.root, "report.sarif");
+  await writeFile(file, JSON.stringify(snykSarif()));
+  const sarif = ["--leads", file];
+  for (const flags of [
+    [deps, "--dependency-workers", "2"],
+    [...sarif, "--lead-workers=2"],
+  ]) {
+    const plan = await dryRun(input, flags);
+    expect(plan.leadWorkers).toBe(2);
+    expect(plan.projectConfig.sources["scan.lead_workers"]).toBe("cli");
+    expect(plan).not.toHaveProperty("dependencyWorkers");
+  }
+  await dryRun(input, [deps, "--lead-workers=2"], {}, "requires --leads");
+  await dryRun(
+    input,
+    [...sarif, "--dependency-workers=2"],
+    {},
+    "requires --include-dependencies",
+  );
+  await dryRun(
+    input,
+    [deps, ...sarif, "--lead-workers=2", "--dependency-workers=3"],
+    {},
+    "share one",
+  );
+  await dryRun(input, [deps, "--dependency-workers=0"], {}, "positive integer");
+  await dryRun(input, [...sarif, "--lead-workers=20%"], {}, "positive integer");
+});
+
+test("only explicit dependency inputs can authorize external source directories", async () => {
+  const input = await fixture({ scan: { inputs: ["dependencies"] } });
+  const { root, repository, config, configDirectory } = input;
+  const venv = join(root, "python env");
+  await mkdir(venv);
+  await symlink(venv, join(root, "alias"), "junction");
+  const source = "--dependency-source";
+  const grant = [source, venv];
+  const plan = await dryRun(input, [
+    source,
+    "../alias",
+    ...grant,
+    source,
+    configDirectory,
+  ]);
+  expect(plan.dependencySources).toEqual([venv, configDirectory]);
+  await dryRun(
+    input,
+    [...grant, "--include-dependencies=false"],
+    {},
+    "requires --include-dependencies",
+  );
+  await dryRun(input, [source, config], {}, "local directory");
+  await dryRun(input, [source, repository], {}, "outside the repository");
+  await symlink(venv, join(repository, "redirect"), "junction");
+  await dryRun(input, [source, "redirect"], {}, "repository directory links");
+  await dryRun(
+    input,
+    [...grant, "--output-dir", join(venv, "results")],
+    {},
+    "protected scan root",
+  );
+  await symlink(
+    join(root, "missing"),
+    join(repository, "__dependency_sources__"),
+    "junction",
+  );
+  await dryRun(input, grant, {}, "already contains __dependency_sources__");
+  expect(await dryRun(input)).not.toHaveProperty("dependencySources");
+});
+
+test("missing local source defaults to warn only for dependency leads", async () => {
+  const input = await fixture({});
+  const { sources } = (await dryRun(input)).projectConfig;
+  expect(sources["scan.inputs"]).toBeUndefined();
+  expect(sources["scan.lead_workers"]).toBeUndefined();
+  expect(sources["scan.on_lead_resolution_failure"]).toBeUndefined();
+  expect(await dryRun(input, ["--include-dependencies"])).toMatchObject({
+    leadSources: [{ source: "dependencies" }],
+    leadWorkers: 1,
+    onLeadResolutionFailure: "warn",
+    projectConfig: {
+      sources: {
+        "scan.inputs": "cli",
+        "scan.lead_workers": "default",
+        "scan.on_lead_resolution_failure": "default",
+      },
+    },
+  });
+  await dryRun(
+    input,
+    ["--on-lead-resolution-failure=warn"],
+    {},
+    "dependencies",
+  );
+});
+
+test("dependency review and SARIF inputs can be overridden independently", async () => {
+  const input = await fixture({
+    scan: {
+      inputs: ["dependencies", "report.sarif"],
+      lead_workers: 3,
+      on_lead_resolution_failure: "warn",
+    },
+  });
+  const report = JSON.stringify(snykSarif());
+  const configured = join(input.configDirectory, "report.sarif");
+  await writeFile(configured, report);
+  const plan = await dryRun(input);
+  expect(plan).toMatchObject({
+    leadWorkers: 3,
+    onLeadResolutionFailure: "warn",
+  });
+  expect(plan.leadSources).toEqual([
+    { source: "dependencies" },
+    { source: configured, sha256: expect.any(String), alerts: 1 },
+  ]);
+  await dryRun(input, ["--lead-workers=2"], {}, "requires --leads");
+  expect((await dryRun(input, ["--dependency-workers=2"])).leadWorkers).toBe(2);
+  await dryRun(
+    input,
+    ["--include-dependencies=false", "--dependency-workers=2"],
+    {},
+    "requires --include-dependencies",
+  );
+
+  const enabled = await dryRun(input, ["--include-dependencies"]);
+  expect(enabled.leadSources).toEqual(plan.leadSources);
+  const disabled = await dryRun(input, ["--include-dependencies=false"]);
+  expect(disabled.leadSources).toEqual([plan.leadSources[1]]);
+  expect(disabled.leadWorkers).toBe(3);
+  expect(disabled).not.toHaveProperty("onLeadResolutionFailure");
+  expect(
+    disabled.projectConfig.sources["scan.on_lead_resolution_failure"],
+  ).toBeUndefined();
+
+  expect(
+    await dryRun(input, ["--on-lead-resolution-failure=fail"]),
+  ).toMatchObject({
+    onLeadResolutionFailure: "fail",
+  });
+
+  // On the CLI, even a file named "dependencies" is just a SARIF input.
+  const file = join(input.repository, "dependencies");
+  await writeFile(file, report);
+  const preview = await dryRun(input, [
+    "--leads=dependencies",
+    "--lead-workers=2",
+  ]);
+  expect(preview).toMatchObject({
+    mode: "standard",
+    leadWorkers: 2,
+    leadSources: [{ source: "dependencies" }, { source: file, alerts: 1 }],
+    onLeadResolutionFailure: "warn",
+  });
+  expect(JSON.stringify(preview)).not.toContain("SNYK-EXAMPLE-1");
+});
+
+test("disabling the only lead source clears its project defaults", async () => {
+  const input = await fixture({
+    scan: {
+      inputs: ["dependencies"],
+      lead_workers: 2,
+      on_lead_resolution_failure: "fail",
+    },
+  });
+  const onTurn = mock<(_target: string, options: ScanOptions) => void>();
+  expect(
+    await input.run(
+      ["scan", "-c", input.config, "--include-dependencies=false", "--json"],
+      { onTurn },
+    ),
+  ).toBe(0);
+  const options = onTurn.mock.lastCall?.[1];
+  expect(options).not.toHaveProperty("leadSources");
+  expect(options).not.toHaveProperty("leadWorkers");
+  expect(options).not.toHaveProperty("onLeadResolutionFailure");
+});
+
+test("info warns on stderr when scans override a selected approval policy", async () => {
+  const profile = "review\u009b2J";
+  const granular = {
+    sandbox_approval: false,
+    rules: false,
+    mcp_elicitations: false,
+  };
+  const input = await fixture({
+    codex: {
+      approval_policy: "never",
+      profile,
+      profiles: { [profile]: { approval_policy: { granular } } },
+    },
+  });
+  const { runCli, stdout, stderr } = createCliTest(main);
+  expect(
+    await runCli(["info", "-c", input.config, "--json"], input.dependencies()),
+  ).toBe(0);
+  expect(JSON.parse(stdout.text()).model).toBeString();
+  expect(stderr.text()).not.toContain("\u009b");
+  expect(stderr.text()).toMatch(
+    /warning: .*approval_policy=.*granular.*review.*on-request/,
+  );
+});
+
+test("info returns JSON when the approval warning fails to write", async () => {
+  const input = await fixture({ codex: { approval_policy: "nevre" } });
+  const { stdout } = createCliTest(main);
+  const stderr = failingOutput("async");
+  const args = ["info", "-c", input.config, "--json"];
+  expect(
+    await main(args, stdout.stream, stderr.stream, input.dependencies()),
+  ).toBe(0);
+  await stderr.check();
+  expect(JSON.parse(stdout.text()).model).toBeString();
+});
+
 test("info resolves a config and its sources without a target, prompt reads, or runtime", async () => {
   const input = await fixture({
     scan: {
@@ -345,6 +561,7 @@ test.each([
       model,
       modelProvider: "openrouter",
       reasoningEffort: "low",
+      configuredParentSessionThreadLimit: 9,
     });
   },
 );
@@ -1176,10 +1393,11 @@ test("Bedrock Runtime model errors name the native provider", async () => {
   );
 });
 
-test("resolves project and profile models for an explicit provider before requiring a model", async () => {
+test("resolves the model and thread limit for an explicit provider and profile", async () => {
   const flags = ["--provider", "amazon-bedrock", "--verbose"];
   const input = await fixture({
     codex: {
+      features: { multi_agent_v2: { max_concurrent_threads_per_session: 1 } },
       profiles: { review: { model: "selected-model" } },
       model_reasoning_effort: "low",
     },
@@ -1196,6 +1414,7 @@ test("resolves project and profile models for an explicit provider before requir
     model: "selected-model",
     modelProvider: "amazon-bedrock",
     reasoningEffort: "low",
+    configuredParentSessionThreadLimit: 1,
   });
   const root = await fixture({ codex: { model: "root-model" } });
   expect(
@@ -1205,11 +1424,14 @@ test("resolves project and profile models for an explicit provider before requir
       'profile="review"',
       "--codex",
       'profiles.review.model_reasoning_effort="medium"',
+      "--codex",
+      "profiles.review.features.multi_agent_v2.max_concurrent_threads_per_session=3",
     ]),
   ).toMatchObject({
     model: "root-model",
     modelProvider: "amazon-bedrock",
     reasoningEffort: "medium",
+    configuredParentSessionThreadLimit: 3,
   });
 });
 
@@ -1282,6 +1504,7 @@ test("a malformed selected file fails before constructing a client", async () =>
 
 test("dry-run uses the real SDK without initializing its runtime and reports provenance", async () => {
   const input = await fixture({
+    limits: { max_cost_usd_per_scan: 12 },
     scan: {
       mode: "deep",
       cyber_access_program: "daybreak_blue",
@@ -1331,6 +1554,10 @@ test("dry-run uses the real SDK without initializing its runtime and reports pro
     stopAfterNoNew: 5,
     stopAfterConsecutiveErrors: 2,
     maxDiscoveryRuns: 40,
+    maxCostUsd: 12,
+    costLimitNote: expect.stringMatching(
+      /scan\.review\.deferredCount.*scan-manifest\.json.*scans show SCAN_ID/,
+    ),
     maxTimeHours: 96,
     maxTimeMinutes: 5760,
     timeLimitNote: expect.stringMatching(/stops discovery.*merging/i),
@@ -1368,6 +1595,10 @@ test("reports a fractional standard time limit only when provided", async () => 
 
 test.each([
   [{ output: { directory: "../repository/artifacts" } }, "outside"],
+  [
+    { scan: { inputs: ["dependencies"], dependency_sources: ["../settings"] } },
+    "dependency_sources",
+  ],
   [{ codex: { plugins: {} } }, "plugin"],
   [{ scan: { mode: "deep", validation_file: "validate.md" } }, "Deep"],
 ] as const)(
@@ -1422,6 +1653,7 @@ test("rerun restores all saved deep settings and authentication without loading 
 
 test.each([
   [{ requiresScanPrompt: true }, "additional instructions"],
+  [{ leadWorkers: "20%" }, "Start a new scan with a positive integer"],
   [{ maxTimeMinutes: 0 }, "invalid investigation time limit"],
   [{ maxTimeMinutes: "15" }, "invalid investigation time limit"],
   [{ maxTimeMinutes: 1e12 }, "deadline within the supported date range"],

@@ -2,22 +2,24 @@ import { splitCommand } from "./command-words.js";
 import { isSafeNonNegativeInteger, parseJson } from "./value.js";
 import type { JsonObject } from "./config.js";
 import { workbenchArgs } from "./workbench-arguments.js";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   lstat,
+  mkdir,
   open,
   readFile,
   readdir,
   realpath,
   stat,
 } from "node:fs/promises";
-import { join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { isRecord } from "./record.js";
 import { errorMessage } from "./errors.js";
 import type { ActivityObservations } from "./observed-activities.js";
+import { writeAtomicJson } from "./publication-state.js";
 import { sessionLines } from "./session-lines.js";
 import {
   estimateScanCost,
@@ -53,7 +55,7 @@ export async function readScanBudgetUsage(
   workbench: (args: readonly string[]) => Promise<JsonObject>,
   scanId: string,
   threadId: string,
-  validationThreadId?: string,
+  validationThreadId?: string | readonly string[],
   requireWorkerUsage = false,
 ) {
   const result = await workbench(
@@ -178,8 +180,15 @@ type SessionObservation<T> = { position: number; value: T };
 
 type SessionActivity = SessionObservation<ScanActivity> & {
   // A call and its completion share the decision made for the originating row.
-  source?: { event: Record<string, unknown>; paths?: string[] };
+  source?: { event?: Record<string, unknown>; paths?: string[] };
 };
+
+interface SessionObservers {
+  parent?: string;
+  progress: boolean;
+  repository?: string;
+  aliases?: string;
+}
 
 interface SessionProgress {
   update: ScanProgress;
@@ -336,6 +345,14 @@ type WorkerReceipt = {
   usage: ScanTokenUsage | null;
 };
 
+interface SessionReceipt {
+  kind: "scan" | "validation" | "review";
+  threadId: string;
+  attemptId: string;
+  startedAt: string;
+  usage: ScanTokenUsage | null;
+}
+
 function sessionObservation<T>(
   session: SessionUsage,
   value: T,
@@ -345,18 +362,24 @@ function sessionObservation<T>(
 
 type MeasuredUsage = Awaited<ReturnType<typeof readScanBudgetUsage>>;
 
-interface ScanCostTrackerOptions {
+export interface ScanCostTrackerOptions {
   codexHome: string;
   pricingContext?: ScanPricingContext;
   model: string;
   repository?: string;
   activityObservations?: ActivityObservations;
   scanDirectory?: string;
-  /** Host-bound store outside model-writable scan artifacts, for Deep scans only. */
-  workerReceipts?: { directory: string; scanId: string };
+  reviewDirectory?: string;
+  /** Host-bound store outside model-writable scan artifacts. */
+  workerReceipts?: {
+    directory: string;
+    scanId: string;
+    includeWorkers?: boolean;
+  };
   maxCostUsd?: number;
   readBudgetUsage?: (
     threadId: string,
+    additionalThreadIds: readonly string[],
   ) => ReturnType<typeof readScanBudgetUsage>;
   expectedFilesTotal?: number;
   /** Incomplete costs are measured subtotals, usable for spending limits only. */
@@ -375,6 +398,7 @@ interface ScanCostTrackerOptions {
 export interface ScanUsageMeasurement {
   usage: Readonly<ScanTokenUsage> | null;
   cost: Readonly<ScanCost> | null;
+  /** Completeness of usage collection across sessions, not source-code coverage. */
   coverage: "complete" | "partial" | "unavailable";
   observedAt: string;
   threadCount: number;
@@ -403,9 +427,8 @@ function createMessageProjections() {
   };
 }
 
-function createSessionUsage(observeUsage: boolean, aliasRepository?: string) {
+function createSessionUsage(observeUsage: boolean) {
   return {
-    aliasRepository,
     offset: 0,
     decoder: new StringDecoder("utf8"),
     pendingLine: [] as string[],
@@ -452,7 +475,7 @@ export class ScanCostTracker {
   readonly #options: ScanCostTrackerOptions;
   #lastBudgetPoll = -Infinity;
   readonly #sessions = new Map<string, SessionUsage>();
-  readonly #receipts = new Map<string, ScanTokenUsage | null>();
+  readonly #receipts = new Map<string, SessionReceipt>();
   readonly #workerReceipts = new Map<string, WorkerReceipt>();
   readonly #workers = new Map<string, number>();
   readonly #workerProgress = new Map<string, number>();
@@ -2307,16 +2330,43 @@ export class ScanCostTracker {
     );
   }
 
-  public recordUsage(usage: unknown, threadId = this.#threadId): void {
+  public recordUsage(
+    usage: unknown,
+    threadId = this.#threadId,
+    kind: SessionReceipt["kind"] = threadId === this.#threadId
+      ? "scan"
+      : "review",
+  ): void {
+    if (threadId === null) return;
     const normalized = tokenUsage(usage);
-    if (threadId !== null) {
-      this.#receipts.set(threadId, normalized);
-    }
+    const previous = this.#receipts.get(threadId);
+    // A resumed thread reports its cumulative total. Its start event and
+    // repeated completion receipts must not erase or charge earlier usage.
+    if (
+      previous &&
+      (!normalized || !shouldReplaceUsage(previous.usage, normalized, true))
+    )
+      return;
+    const receipt = {
+      kind,
+      threadId,
+      startedAt: previous?.startedAt ?? new Date().toISOString(),
+      attemptId: previous?.attemptId ?? `session-${randomUUID()}`,
+      usage: normalized,
+    };
+    this.#receipts.set(threadId, receipt);
+    const store = this.#options.workerReceipts;
+    if (store)
+      this.#pending = this.#pending
+        .then(() => writeSessionReceipt(store, receipt))
+        .catch((error) => this.#options.onError?.(error));
   }
 
-  public start(threadId: string): void {
+  // Inventory can start polling before Standard supplies its session ID.
+  public start(threadId?: string): void {
     if (this.#threadId !== null) return;
-    this.#threadId = threadId;
+    this.#threadId = threadId ?? null;
+    if (this.#timer !== null) return;
     if (
       this.#options.maxCostUsd === undefined &&
       this.#options.onCost === undefined &&
@@ -2381,7 +2431,8 @@ export class ScanCostTracker {
   async #refreshUsage(polling: boolean): Promise<void> {
     const { readBudgetUsage } = this.#options;
     if (readBudgetUsage === undefined) return this.#readSessions();
-    if (this.#threadId === null) return;
+    const root = this.#threadId ?? this.#receipts.keys().next().value;
+    if (root === undefined) return;
     if (
       this.#options.onActivity ||
       this.#options.activityObservations?.verifyDirectory ||
@@ -2397,8 +2448,45 @@ export class ScanCostTracker {
     // Reading the indexed graph is more expensive than tailing session activity.
     // Always get fresh usage when stopping, even after a recent live poll.
     if (polling && performance.now() - this.#lastBudgetPoll < 1_000) return;
-    const measured = await readBudgetUsage(this.#threadId);
+    const measured = await readBudgetUsage(
+      root,
+      [...this.#receipts.keys()].filter((id) => id !== root),
+    );
     this.#lastBudgetPoll = performance.now();
+    // The workbench reconciles individual threads. An older workbench or
+    // an in-flight index read may still return less than the SDK alone saw.
+    // A subtotal can stop a scan, but cannot prove complete worker coverage.
+    let subtotal: ScanTokenUsage | null = null;
+    let threadCount = 0;
+    const scope = new Set(measured.coverageScope);
+    for (const { usage, threadId } of this.#receipts.values()) {
+      scope.add(`thread:${threadId}`);
+      if (!usage) continue;
+      subtotal = addTokenUsage(subtotal, usage);
+      threadCount++;
+    }
+    // Either more tokens or more spending exposes a stale index. The two
+    // snapshots can overlap, so use the higher price without adding them.
+    const receiptUsd = this.#estimateCost(subtotal)?.estimatedUsd ?? 0;
+    const indexedUsd = this.#estimateCost(measured.usage)?.estimatedUsd ?? 0;
+    if (
+      subtotal &&
+      (subtotal.total_tokens > (measured.usage?.total_tokens ?? 0) ||
+        receiptUsd > indexedUsd)
+    ) {
+      const useIndex = indexedUsd > receiptUsd;
+      this.#updateCost({
+        usage: useIndex ? measured.usage : subtotal,
+        complete: false,
+        threadCount: useIndex ? measured.threadCount : threadCount,
+        missingThreadCount: measured.missingThreadCount,
+        warnings: [
+          ...new Set([...(measured.warnings ?? []), "usage_scope_incomplete"]),
+        ],
+        coverageScope: [...scope].sort(),
+      });
+      return;
+    }
     this.#updateCost(measured);
   }
 
@@ -2428,20 +2516,19 @@ export class ScanCostTracker {
   }
 
   async #readSessions(): Promise<void> {
-    if (this.#threadId === null) return;
+    if (this.#threadId === null && !this.#receipts.size) return;
     const observeUsage = this.#options.onUsageObservation !== undefined;
-    const repository =
-      this.#options.onActivity === undefined
-        ? undefined
-        : this.#options.repository;
-    const observations = this.#options.activityObservations;
-    const aliasRepository =
-      repository !== undefined || observations?.verifyDirectory !== undefined
-        ? observations?.repository
-        : undefined;
+    const { onActivity, activityObservations: observations } = this.#options;
+    const observers: SessionObservers = {
+      parent: this.#threadId ?? undefined,
+      progress: !!this.#options.onProgress,
+      repository: onActivity && this.#options.repository,
+      aliases:
+        onActivity || observations?.verifyDirectory
+          ? observations?.repository
+          : undefined,
+    };
     const collectionErrors: unknown[] = [];
-    const progressThread =
-      this.#options.onProgress === undefined ? undefined : this.#threadId;
     const observeHealthySessions =
       this.#options.maxCostUsd === undefined &&
       (this.#options.onActivity !== undefined ||
@@ -2457,18 +2544,11 @@ export class ScanCostTracker {
         )) {
           let session = this.#sessions.get(path);
           if (session === undefined) {
-            session = createSessionUsage(observeUsage, aliasRepository);
+            session = createSessionUsage(observeUsage);
             this.#sessions.set(path, session);
           }
           try {
-            await readSessionUsage(
-              path,
-              session,
-              repository,
-              progressThread,
-              undefined,
-              true,
-            );
+            await readSessionUsage(path, session, observers, undefined, true);
           } catch (error) {
             if (session.threadId !== null) unreadable.set(session, error);
             else if (isRecord(error) && typeof error["syscall"] === "string") {
@@ -2491,16 +2571,16 @@ export class ScanCostTracker {
       }
     }
 
+    // A known thread without a receipt has unknown usage, not zero.
+    const usages = new Map<string, ScanTokenUsage | null>();
+    if (this.#threadId !== null) usages.set(this.#threadId, null);
+    for (const [id, receipt] of this.#receipts) usages.set(id, receipt.usage);
     const workerReceipts = await readWorkerReceipts(
       this.#options.workerReceipts,
       this.#workerReceipts,
+      usages,
     );
     collectionErrors.push(...workerReceipts.errors);
-    // A known thread without a receipt has unknown usage, not zero.
-    const usages = new Map<string, ScanTokenUsage | null>([
-      [this.#threadId, null],
-      ...this.#receipts,
-    ]);
     for (const [threadId, receipt] of workerReceipts.usages) {
       const current = usages.get(threadId);
       if (
@@ -2520,13 +2600,14 @@ export class ScanCostTracker {
           !usages.has(session.threadId) &&
           session.parentThreadId === null &&
           session.workingDirectory !== null &&
-          scanStartedAt !== null &&
-          session.startedAt !== null &&
-          session.startedAt >= scanStartedAt &&
-          isScanArtifactDirectory(
-            this.#options.scanDirectory,
-            session.workingDirectory,
-          )
+          (session.workingDirectory === this.#options.reviewDirectory ||
+            (scanStartedAt !== null &&
+              session.startedAt !== null &&
+              session.startedAt >= scanStartedAt &&
+              isScanArtifactDirectory(
+                this.#options.scanDirectory,
+                session.workingDirectory,
+              )))
         ) {
           usages.set(session.threadId, null);
         }
@@ -2569,13 +2650,10 @@ export class ScanCostTracker {
       if (observe && path.endsWith(".zst") && !tracked.compressedRead) {
         // The metadata pass associates this archive with the scan. A full read
         // starts at the beginning, including when retrying a partial decode.
-        const archive: SessionUsage = createSessionUsage(
-          observeUsage,
-          aliasRepository,
-        );
+        const archive: SessionUsage = createSessionUsage(observeUsage);
         if (this.#options.onSessionEvent !== undefined) archive.events = [];
         try {
-          await readSessionUsage(path, archive, repository, progressThread);
+          await readSessionUsage(path, archive, observers);
         } catch (error) {
           collectionErrors.push(error);
         }
@@ -2596,26 +2674,14 @@ export class ScanCostTracker {
         try {
           // Replay raw events only through the tracked snapshot. Keep its progress,
           // usage and decoder so a failed read cannot replace authoritative state.
-          await readSessionUsage(
-            path,
-            replay,
-            undefined,
-            undefined,
-            session.offset,
-          );
+          await readSessionUsage(path, replay, undefined, session.offset);
           if (
             replay.offset === session.offset &&
             replay.threadId === threadId
           ) {
             session.events = replay.events;
             if (this.#timer === null)
-              await readSessionUsage(
-                path,
-                session,
-                repository,
-                progressThread,
-                "file-size",
-              );
+              await readSessionUsage(path, session, observers, "file-size");
           }
         } catch (error) {
           collectionErrors.push(error);
@@ -2670,22 +2736,27 @@ export class ScanCostTracker {
       // A failed replay can leave activity/progress available without raw events.
       if (session.events !== undefined)
         reported.events = Math.max(reported.events, session.eventPosition);
-      if (worker !== undefined) {
+      if (worker === undefined) {
+        // Inventory polling can start before the primary thread ID is known.
+        session.activities.length = 0;
+        session.calls.clear();
+      } else {
         for (const {
           position,
           value: activity,
           source,
         } of session.activities.splice(0)) {
           if (position <= reported.activities) continue;
-          if (source && observations) {
-            source.paths ??= await observations.workerPaths(
+          if (source?.event && observations) {
+            source.paths = await observations.workerPaths(
               threadId,
               path,
               activity,
               source.event,
             );
+            source.event = undefined;
           }
-          this.#options.onActivity?.({
+          onActivity?.({
             ...activity,
             paths: source?.paths ?? activity.paths,
             id: `${threadId}:${activity.id}`,
@@ -2812,13 +2883,17 @@ export class ScanCostTracker {
       );
   }
 
-  #updateCost(measured: MeasuredUsage, reportCost = true): void {
-    const { usage, complete } = measured;
-    const cost = estimateScanCost(
+  #estimateCost(usage: ScanTokenUsage | null): ScanCost | null {
+    return estimateScanCost(
       this.#options.model,
       usage,
       this.#options.pricingContext,
     );
+  }
+
+  #updateCost(measured: MeasuredUsage, reportCost = true): void {
+    const { usage, complete } = measured;
+    const cost = this.#estimateCost(usage);
     this.#setSnapshot(measured, cost);
     if (complete && usage !== null) {
       const signature = JSON.stringify(usage);
@@ -3195,9 +3270,33 @@ export class ScanCostTracker {
   }
 }
 
+async function writeSessionReceipt(
+  { directory, scanId }: NonNullable<ScanCostTrackerOptions["workerReceipts"]>,
+  receipt: SessionReceipt,
+): Promise<void> {
+  if (basename(directory) !== scanId)
+    throw new Error("Invalid scan usage directory.");
+  for (const path of [dirname(directory), directory]) {
+    await mkdir(path, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "EEXIST") throw error;
+    });
+    if (!(await lstat(path)).isDirectory())
+      throw new Error(`Expected a real usage directory: ${path}`);
+  }
+  await writeAtomicJson(join(directory, `${receipt.attemptId}.json`), {
+    schemaVersion: 1,
+    source: "codex_sdk",
+    usageScope: "thread_cumulative",
+    scanId,
+    ...receipt,
+    observedAt: new Date().toISOString(),
+  });
+}
+
 async function readWorkerReceipts(
   store: ScanCostTrackerOptions["workerReceipts"],
   retained: Map<string, WorkerReceipt>,
+  sessions: Map<string, ScanTokenUsage | null>,
 ): Promise<{
   usages: Map<string, ScanTokenUsage | null>;
   unknownAttempts: number;
@@ -3225,6 +3324,8 @@ async function readWorkerReceipts(
       );
     for (const entry of await readdir(directory, { withFileTypes: true })) {
       if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+      const session = entry.name.startsWith("session-");
+      if (!session && store.includeWorkers === false) continue;
       let receipt: unknown;
       try {
         receipt = JSON.parse(
@@ -3245,12 +3346,21 @@ async function readWorkerReceipts(
         attempts.has(receipt["attemptId"])
       )
         continue;
+      const threadId =
+        typeof receipt["threadId"] === "string" ? receipt["threadId"] : null;
+      const usage = tokenUsage(receipt["usage"]);
+      if (session) {
+        if (threadId === null) continue;
+        const previous = sessions.get(threadId);
+        if (
+          previous === undefined ||
+          (usage && shouldReplaceUsage(previous, usage, true))
+        )
+          sessions.set(threadId, usage);
+        continue;
+      }
       attempts.add(receipt["attemptId"]);
-      retained.set(receipt["attemptId"], {
-        threadId:
-          typeof receipt["threadId"] === "string" ? receipt["threadId"] : null,
-        usage: tokenUsage(receipt["usage"]),
-      });
+      retained.set(receipt["attemptId"], { threadId, usage });
     }
   } catch (error) {
     if (!isMissingFile(error)) result.errors.push(error);
@@ -3304,8 +3414,7 @@ export async function* sessionFiles(directory: string): AsyncGenerator<string> {
 async function readSessionUsage(
   path: string,
   session: SessionUsage,
-  repository?: string,
-  progressThread?: string,
+  observers?: SessionObservers,
   throughOffset?: number | "file-size",
   metadataOnly = false,
 ): Promise<void> {
@@ -3315,7 +3424,7 @@ async function readSessionUsage(
     if (metadataOnly && session.threadId !== null) return;
     try {
       for await (const line of sessionLines(path)) {
-        readSessionEvent(line, session, repository, progressThread);
+        readSessionEvent(line, session, observers);
         if (metadataOnly && session.threadId !== null) return;
       }
     } catch (error) {
@@ -3354,12 +3463,7 @@ async function readSessionUsage(
           .split("\n");
         session.pendingLine.push(lines[0]!);
         for (const line of lines.slice(1)) {
-          readSessionEvent(
-            session.pendingLine.join(""),
-            session,
-            repository,
-            progressThread,
-          );
+          readSessionEvent(session.pendingLine.join(""), session, observers);
           session.pendingLine = [line];
         }
       } catch (error) {
@@ -3376,8 +3480,7 @@ async function readSessionUsage(
 function readSessionEvent(
   line: string,
   session: SessionUsage,
-  repository?: string,
-  progressThread?: string,
+  observers?: SessionObservers,
 ): void {
   if (line.length === 0) return;
   const event = parseJson(() => line);
@@ -3459,13 +3562,16 @@ function readSessionEvent(
     }
     return;
   }
+  // The SDK already streams primary activity. Session logs still own usage and progress.
+  const primary = session.threadId === observers?.parent;
+  const repository = primary ? undefined : observers?.repository;
   if (event["type"] === "response_item") {
     readResponseProgress(session, payload);
+    if (primary) return;
+    const aliases = observers?.aliases;
     const activityRepository =
       repository ??
-      (isSessionToolCall(payload["type"])
-        ? session.aliasRepository
-        : undefined);
+      (aliases && isSessionToolCall(payload["type"]) ? aliases : undefined);
     if (activityRepository === undefined) return;
     if (
       payload["type"] === "reasoning" &&
@@ -3497,14 +3603,12 @@ function readSessionEvent(
     const activity = scanActivityFromSessionEvent(
       event,
       activityRepository,
-      session.aliasRepository
+      aliases
         ? Object.assign(
             () => {
               ambiguous = true;
               return false;
             },
-            // Recognize a potentially observable UNC spelling without doing
-            // any I/O. The owned-session pass checks saved or verified paths.
             { observedUnc: true as const },
           )
         : undefined,
@@ -3548,8 +3652,7 @@ function readSessionEvent(
       return;
     }
     if (
-      (payload["type"] === "function_call_output" ||
-        payload["type"] === "custom_tool_call_output") &&
+      isToolOutput(payload["type"]) &&
       typeof payload["call_id"] === "string"
     ) {
       const call = session.calls.get(payload["call_id"]);
@@ -3574,10 +3677,7 @@ function readSessionEvent(
     (session.parentThreadId === null || session.ownedTurnStarted)
   )
     session.interrupted = true;
-  if (
-    session.threadId === progressThread &&
-    payload["type"] === "item_completed"
-  ) {
+  if (primary && observers?.progress && payload["type"] === "item_completed") {
     const item = nativeProgressItem(payload["item"]);
     const signature = item?.signature;
     const value = payload["item"];
@@ -3629,7 +3729,8 @@ function readSessionEvent(
       // Legacy rollouts persist the finalized message instead of the native
       // item. It provides the same compact output signature for live matching.
       if (
-        session.threadId === progressThread &&
+        primary &&
+        observers?.progress &&
         !repeatedMessageCompletion(session, signature.outputDigest, "event")
       )
         session.completions.push({
@@ -4019,6 +4120,14 @@ function appendSessionProgress(
   }
 }
 
+function isToolOutput(type: unknown): boolean {
+  return (
+    type === "function_call_output" ||
+    type === "custom_tool_call_output" ||
+    type === "local_shell_call_output"
+  );
+}
+
 function readResponseProgress(
   session: SessionUsage,
   payload: Readonly<Record<string, unknown>>,
@@ -4037,13 +4146,7 @@ function readResponseProgress(
       appendSessionProgress(session, updates, "message");
     return;
   }
-  if (
-    payload["type"] !== "function_call_output" &&
-    payload["type"] !== "custom_tool_call_output" &&
-    payload["type"] !== "local_shell_call_output"
-  )
-    return;
-  if (payload["status"] === "failed") return;
+  if (!isToolOutput(payload["type"]) || payload["status"] === "failed") return;
   const value = payload["output"];
   const output =
     typeof value === "string"
