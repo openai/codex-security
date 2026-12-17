@@ -1,6 +1,6 @@
 import type { ScanPricingContext } from "./cost-model.js";
 import { randomUUID } from "node:crypto";
-import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
+import { mkdir, open, rename, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { inspect } from "node:util";
 import type { CyberAccessProgram } from "@openai/codex-sdk";
@@ -126,7 +126,7 @@ export async function readCodexAuthConfig(
 ): Promise<JsonObject> {
   let config: JsonObject;
   try {
-    config = parse(await readFile(join(home, "config.toml"), "utf8"), {
+    config = parse(await readUtf8File(join(home, "config.toml")), {
       integersAsBigInt: "asNeeded",
     }) as JsonObject;
   } catch (error) {
