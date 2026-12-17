@@ -1,9 +1,10 @@
 import { mkdir, readdir, rename, symlink } from "node:fs/promises";
 import { writeJson } from "./support/json.js";
 import { git } from "./git-fixture.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { join, sep } from "node:path";
 import { afterEach, expect, mock, test } from "bun:test";
+import modelscan from "../../../examples/modelscan/report.json";
 import { main } from "../src/cli.js";
 import { prepareLocalExternalImport } from "../src/external-findings-import.js";
 import { readLocalExternalFindings } from "../src/external-findings-local.js";
@@ -20,9 +21,7 @@ import {
   inspectorRepositoryUrl,
 } from "./support/inspector-import-fixtures.js";
 
-const { temporaryDirectory, cleanup } =
-  createApiTestFixtures("local-import-cli-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "local-import-cli-");
 
 const url = "https://github.com/example/project";
 const readback = ["findings", "imported", "example project"];
@@ -103,6 +102,61 @@ async function fixture(provider = "wiz", destination = "local") {
       expect(readdir(state)).rejects.toThrow("ENOENT"),
   };
 }
+
+test.each([
+  { total_issues: 1 },
+  { total_issues_by_severity: { CRITICAL: 1, MEDIUM: 0 } },
+  { scanned: { total_scanned: 1, scanned_files: [] } },
+  { skipped: { total_skipped: 0, skipped_files: [{ source: "file" }] } },
+  { scanned: { total_scanned: "0" } },
+  { scanned: { total_scanned: -1 } },
+  { skipped: { total_skipped: 0.5 } },
+])("ModelScan rejects inconsistent counts in %j", async (counts) => {
+  const f = await fixture("modelscan");
+  await f.write({ summary: { ...modelscan.summary, ...counts }, issues: [] });
+  const args = [...f.command, "--source-repository-url", url, "--dry-run"];
+  expect((await f.json(args, 2)).error).toContain("total_");
+});
+
+test("ModelScan distinguishes no coverage, a clean scan and partial findings", async () => {
+  const f = await fixture("modelscan");
+  const args = [...f.command, "--source-repository-url", url, "--dry-run"];
+  const summary = { ...modelscan.summary, scanned: { total_scanned: 0 } };
+  await f.write({ summary, issues: [], errors: [] });
+  expect(await f.json(args, 2)).toMatchObject({
+    error: expect.stringContaining("scanned no files"),
+    report: { total_scanned: 0 },
+  });
+  summary.scanned.total_scanned = 1;
+  await f.write({ summary, issues: [], errors: [] });
+  expect(await f.json(args)).toMatchObject({ read: 0, report: { errors: [] } });
+
+  await writeJson(join(f.repository, "encoder.keras"), {});
+  const errors = [{ source: "broken.pkl", description: "Parsing error" }];
+  const skipped = { total_skipped: 1, skipped_files: [{ source: "file" }] };
+  const issue = modelscan.issues[0]!;
+  const invalid = { ...issue, scanner: "" };
+  const issues = [issue, issue, invalid, { ...issue, module: "" }, invalid];
+  const totals = {
+    total_issues: issues.length,
+    total_issues_by_severity: { MEDIUM: issues.length, HIGH: 0 },
+  };
+  await f.write({
+    issues,
+    summary: { ...summary, ...totals, skipped },
+    errors,
+  });
+  expect(await f.json(args)).toMatchObject({
+    read: 5,
+    findings: [{ evidence: { source_data: { occurrences: 2 } } }],
+    excluded: [{ position: 3 }, { position: 4 }, { position: 5 }],
+    report: { issue_count: 5, total_scanned: 1, total_skipped: 1, errors },
+  });
+  const { stderr } = await f.run(args);
+  expect(stderr).toContain("skipped 1 file");
+  expect(stderr).toContain("Scan coverage may be incomplete");
+  expect(stderr).toContain(errors[0]!.source);
+});
 
 test.each(["local", "cloud"])(
   "zero-record OpenGrep imports to %s preserve scanner diagnostics",

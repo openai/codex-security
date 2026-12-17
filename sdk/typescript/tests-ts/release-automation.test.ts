@@ -1070,7 +1070,7 @@ describe("GitHub release workflow safeguards", () => {
 
   test("uses the supported minimum Node runtime for verification and the release runtime for cutting", () => {
     for (const [job, expected] of [
-      [protectedReleaseWorkflow.jobs["verify"], "22.13.0"],
+      [protectedReleaseWorkflow.jobs["verify"], "22.22.2"],
       [releaseCutWorkflow.jobs["cut"], "24.15.0"],
     ] as const) {
       const setup = job!.steps!.find((step) =>

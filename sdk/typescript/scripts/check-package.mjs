@@ -52,7 +52,7 @@ const archiveBytes = gunzipSync(compressedArchive, {
 });
 const storedArchive = readTarArchive(archiveBytes);
 const rawEntries = storedArchive.entries;
-validatePackagePaths(rawEntries.map(({ path }) => path));
+const expectedPaths = validatePackagePaths(rawEntries.map(({ path }) => path));
 assertPublicPackageContents(
   storedArchive.files,
   Buffer.concat(storedArchive.metadata),
@@ -125,6 +125,9 @@ function validatePackagePaths(entries) {
     "package/package.json",
     "package/README.md",
     "package/docs/cli.md",
+    "package/docs/dependency-scans.md",
+    "package/docs/lead-scans.md",
+    "package/docs/validation.md",
     "package/docs/dependency-exploitability.md",
     "package/docs/dependency-exploitability/SKILL.md",
     "package/docs/dependency-repository/SKILL.md",
@@ -165,7 +168,9 @@ function validatePackagePaths(entries) {
   for (const file of [...allowedFiles]) {
     const parts = file.split("/");
     for (let index = 1; index < parts.length; index++) {
-      allowedFiles.add(`${parts.slice(0, index).join("/")}/`);
+      const parent = parts.slice(0, index).join("/");
+      if (allowedFiles.has(parent)) invalidTarEntry();
+      allowedFiles.add(parent + "/");
     }
   }
   const unsafePath = /(?:^|\/)\.{1,2}(?:\/|$)/u;
@@ -185,13 +190,10 @@ function validatePackagePaths(entries) {
       );
     }
   }
+  return allowedFiles;
 }
 
 const entries = tar(["-tzf", "-"], "utf8").split(/\r?\n/u).filter(Boolean);
-const files = new Set(entries);
-if (files.size !== entries.length) {
-  throw new Error("npm tarball contains duplicate paths.");
-}
 if (
   rawEntries.length !== entries.length ||
   rawEntries.some(({ path }, index) => path !== entries[index])
@@ -241,19 +243,7 @@ function privateExtractionDirectories(directory) {
   }
 }
 
-function extractedArchiveFiles() {
-  const expectedSizes = new Map(
-    entries.map((path, index) => [path, listingSizes[index]]),
-  );
-  for (const path of entries) {
-    const parts = path.split("/");
-    for (let depth = 1; depth < parts.length; depth++) {
-      const parent = parts.slice(0, depth).join("/");
-      if (expectedSizes.has(parent)) invalidTarEntry();
-      expectedSizes.set(parent + "/", 0);
-    }
-  }
-
+function extractedArchiveFiles(remaining) {
   const extractionRoot = mkdtempSync(
     join(tmpdir(), "codex-security-package-check-"),
   );
@@ -289,35 +279,36 @@ function extractedArchiveFiles() {
         const path = relative === "" ? name : `${relative}/${name}`;
         const extractedPath = join(extractionRoot, path);
         const stats = lstatSync(extractedPath);
-        if (expectedSizes.delete(path + "/")) {
+        if (remaining.delete(path + "/")) {
           if (!stats.isDirectory()) invalidTarEntry();
           visit(extractedPath, path);
           continue;
         }
+        const expected = storedArchive.files.get(path);
         if (
+          !remaining.delete(path) ||
           !stats.isFile() ||
           stats.nlink !== 1 ||
-          stats.size !== expectedSizes.get(path)
+          stats.size !== expected?.length
         ) {
           invalidTarEntry();
         }
-        expectedSizes.delete(path);
         chmodSync(extractedPath, 0o600);
         const contents = readFileSync(extractedPath);
-        if (!storedArchive.files.get(path)?.equals(contents)) invalidTarEntry();
+        if (!expected.equals(contents)) invalidTarEntry();
         archiveFiles.set(path, contents);
       }
     }
     visit(extractionRoot);
 
-    if (expectedSizes.size !== 0) invalidTarEntry();
+    if (remaining.size !== 0) invalidTarEntry();
     return archiveFiles;
   } finally {
     rmSync(extractionRoot, { force: true, recursive: true });
   }
 }
 
-const archiveFiles = extractedArchiveFiles();
+const archiveFiles = extractedArchiveFiles(expectedPaths);
 assertPublicPackageContents(archiveFiles);
 // Keep the separate UTF-8 decoding of headers and padding alongside the raw metadata scan.
 assertPublicText(
@@ -352,4 +343,4 @@ if (args.length === 1) {
   }
 }
 
-console.log(`Validated ${archive}: ${files.size} entries.`);
+console.log(`Validated ${archive}: ${entries.length} entries.`);

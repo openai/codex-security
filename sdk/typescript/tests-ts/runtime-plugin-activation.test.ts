@@ -19,10 +19,9 @@ import * as timers from "node:timers/promises";
 import { resolveBundledCodexExecutable } from "../src/codex-sdk-environment.js";
 import { bootstrapPlugin } from "../src/runtime.js";
 import { nodeCommand } from "./support/shell.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures();
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 const testWindows = test.skipIf(process.platform !== "win32");
 const migration = join(".codex-plugin", "migrated-command-skills");
 const sample = "source-command-sample";
