@@ -242,6 +242,7 @@ import {
   type TurnResultMetadata,
 } from "./result.js";
 import {
+  bindPolicyOutput,
   formatSecurityPolicyText,
   inspectSecurityPolicySources,
   readSecurityPolicySnapshot,
@@ -1924,6 +1925,7 @@ export class CodexSecurity {
       budgetController.signal,
     ]);
     let outputDir = "";
+    let output: Awaited<ReturnType<typeof bindPolicyOutput>> | undefined;
     let knowledgeBase: PreparedKnowledgeBase | null = null;
     let accumulatedCost: ScanCost | null = null;
     let completeCost = true;
@@ -1993,6 +1995,7 @@ export class CodexSecurity {
         this.#dependencies.preparePolicyOutputDirectory ??
         preparePolicyOutputDirectory
       )(outputDir);
+      output = await bindPolicyOutput(outputDir);
       if (options.knowledgeBasePaths?.length) {
         knowledgeBase = await prepareKnowledgeBase(
           options.knowledgeBasePaths,
@@ -2002,6 +2005,7 @@ export class CodexSecurity {
         );
       }
       notifyObserver(options, "onOutputDirReady")(outputDir);
+      await output.verify();
       const guidance = await resolveSecurityPolicyGuidance(
         target,
         runtime.plugin.pluginRoot,
@@ -2194,6 +2198,7 @@ export class CodexSecurity {
         }
       };
       return await runSecurityPolicyStages({
+        output,
         target,
         snapshot,
         policyPaths: inputs.policyPaths,
@@ -2228,6 +2233,11 @@ export class CodexSecurity {
         );
       throw error;
     } finally {
+      try {
+        await output?.close();
+      } catch (error) {
+        warnCleanupFailed(options, error, "policy generation");
+      }
       try {
         await knowledgeBase?.cleanup();
       } catch (error) {

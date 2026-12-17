@@ -1,6 +1,7 @@
 import { requestMetadata } from "./support/request-metadata.js";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
+import { mkdirSync, renameSync } from "node:fs";
 import * as filesystem from "node:fs/promises";
 import {
   chmod,
@@ -316,6 +317,39 @@ describe("CodexSecurity policy API", () => {
     expect(f.threads).toHaveLength(0);
     expect(await readdir(f.outputDir)).toEqual([]);
   });
+
+  test.each(["announcement", "stage callback", "policy turn"])(
+    "rejects output directory substitution during %s",
+    async (when) => {
+      const files = await fixture();
+      const archived = join(files.root, "archived");
+      function substitute() {
+        renameSync(files.outputDir, archived);
+        mkdirSync(files.outputDir, { mode: 0o700 });
+      }
+      await using f = createPolicyClient(files, {
+        stream: async function* (stage) {
+          if (stage === "policy" && when === "policy turn") substitute();
+          yield* policyEvents(stage, stageResult(stage));
+        },
+      });
+      const generation = f.generate({
+        onOutputDirReady: when === "announcement" ? substitute : undefined,
+        onStage: (stage) => {
+          if (when === "stage callback" && stage === "policy") substitute();
+        },
+      });
+      await expect(generation).rejects.toThrow(
+        "Policy output directory changed",
+      );
+      expect(await readdir(files.outputDir)).toEqual([]);
+      if (when === "announcement") expect(f.threads).toHaveLength(0);
+      else
+        expect(await policyCheckpoint({ outputDir: archived })).toMatchObject({
+          status: "threat_model_ready",
+        });
+    },
+  );
 
   test("keeps prompt data on one encoded line", async () => {
     const marker = "source\u0085line\u2028separator\u2029end";
