@@ -620,23 +620,23 @@ function snykIssueId(
   ]);
 }
 
-/** Apply the same scope and cursor checks to live responses and saved pages. */
-function issuePages(selected: Scope) {
-  const base = issuesEndpoint(selected);
-  const seen = new Set<string>();
-  function read(response: Resource, current: string | null) {
-    const issues = array(response["data"], "Snyk issue page data").map(
-      (value) => scopedIssue(value, selected),
-    );
-    const next = nextCursor(response["links"], base, current);
-    if (next !== null) {
-      if (seen.has(next))
-        throw new Error("Snyk Issues pagination repeated a cursor.");
-      seen.add(next);
-    }
-    return { issues, next };
+function issuePage(
+  response: Resource,
+  selected: Scope,
+  url: URL,
+  seen: Set<string>,
+  current: string | null,
+) {
+  const issues = array(response["data"], "Snyk issue page data").map((value) =>
+    scopedIssue(value, selected),
+  );
+  const next = nextCursor(response["links"], url, current);
+  if (next !== null) {
+    if (seen.has(next))
+      throw new Error("Snyk Issues pagination repeated a cursor.");
+    seen.add(next);
   }
-  return { base, read };
+  return { issues, next };
 }
 
 export async function collectSnykIssues(
@@ -677,7 +677,8 @@ export async function collectSnykIssues(
         );
   checkTarget(target, selected, context, references);
   const pages: SnykIssuesExport["pages"] = [];
-  const { base, read } = issuePages(selected);
+  const base = issuesEndpoint(selected);
+  const cursors = new Set<string>();
   const issueIds = new Set<string>();
   let startingAfter: string | null = null;
   do {
@@ -685,7 +686,7 @@ export async function collectSnykIssues(
     if (startingAfter !== null)
       url.searchParams.set("starting_after", startingAfter);
     const response = await get(url, "Snyk issue page");
-    const page = read(response, startingAfter);
+    const page = issuePage(response, selected, base, cursors, startingAfter);
     for (const issue of page.issues) {
       const { id } = selectedIssue(issue, selected);
       if (issueIds.has(id))
@@ -914,18 +915,26 @@ function bindSnykFinding(
 function readIssues(document: Resource, selected: Scope) {
   if (document["complete"] !== true)
     throw new Error("Expected a complete Snyk REST Issues export.");
-  const { read } = issuePages(selected);
+  const url = issuesEndpoint(selected);
   const pages = array(document["pages"], "Snyk issue pages");
   if (!pages.length)
     throw new Error("Incomplete Snyk collection: no issue page.");
+  const seen = new Set<string>();
   let cursor: string | null = null;
   const issues = pages.flatMap((value, index) => {
     const page = record(value, "Snyk saved page");
     if ((index !== 0 && cursor === null) || page["startingAfter"] !== cursor)
       throw new Error("Incomplete or inconsistent Snyk issue page sequence.");
-    const json = requiredText(page["responseJson"], "Snyk original issue page");
-    const parsed = read(
-      jsonApi(parseHostedScannerJson(json), "Snyk issue page"),
+    const parsed = issuePage(
+      jsonApi(
+        parseHostedScannerJson(
+          requiredText(page["responseJson"], "Snyk original issue page"),
+        ),
+        "Snyk issue page",
+      ),
+      selected,
+      url,
+      seen,
       cursor,
     );
     cursor = parsed.next;
