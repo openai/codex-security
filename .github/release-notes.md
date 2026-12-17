@@ -122,6 +122,7 @@
 - show reviewed findings before a local scan finishes ([#2671](https://github.com/openai/codex-security/pull/2671))
 - keep Windows file paths when checkout casing differs ([#2684](https://github.com/openai/codex-security/pull/2684))
 - preserve thread event checks at their call sites ([#3953](https://github.com/openai/codex-security/pull/3953))
+- cite distinct issues and preserve the evidence for attack chains ([#3938](https://github.com/openai/codex-security/pull/3938))
 
 </details>
 
