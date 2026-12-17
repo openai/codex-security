@@ -79,7 +79,7 @@ export async function savedScanCommand(
     },
     (_key, value) => (typeof value === "string" ? value.toWellFormed() : value),
   );
-  return executeWorkbench(command, input, signal);
+  return executeWorkbench({ command, fields }, input, signal);
 }
 
 export async function runWorkbench(
@@ -114,24 +114,37 @@ function workbenchExitMessage(error: unknown, command: string) {
     return `${operation} exited with code ${error.code}.`;
 }
 
-function workbenchTimeout(command: string, returnsContext: boolean): number {
-  const contextHandoff = command === "mark-handoff-delivered" && returnsContext;
+function workbenchTimeout(
+  command: string,
+  request: WorkbenchFields | string[],
+): number {
+  const argv = Array.isArray(request);
+  // Starting by path can hash the whole tree twice before registration.
+  // A scan ID reuses the registered snapshot.
+  if (command === "begin-deep-scan") {
+    const byPath = argv
+      ? request.some(
+          (arg) => arg === "--target-path" || arg.startsWith("--target-path="),
+        )
+      : request.targetPath !== undefined;
+    if (byPath) return 60 * 60_000;
+  }
+  const contextHandoff =
+    command === "mark-handoff-delivered" &&
+    (!argv || request.includes("--return-context"));
   const longRunningCommand =
     Object.hasOwn(commands, command) && commands[command].longRunning;
   return contextHandoff || longRunningCommand ? 300_000 : 30_000;
 }
 
 async function executeWorkbench(
-  request: PayloadCommand | string[],
+  request: { command: PayloadCommand; fields: WorkbenchFields } | string[],
   input: string,
   signal?: AbortSignal,
 ): Promise<JsonObject> {
-  const native = typeof request === "string";
-  const command = native ? request : request[0];
-  const timeout = workbenchTimeout(
-    command,
-    native || request.includes("--return-context"),
-  );
+  const native = !Array.isArray(request);
+  const command = native ? request.command : request[0];
+  const timeout = workbenchTimeout(command, native ? request.fields : request);
   const env = {
     ...process.env,
     CODEX_MCP_NODE_PATH: process.env.CODEX_MCP_NODE_PATH || process.execPath,
@@ -142,7 +155,7 @@ async function executeWorkbench(
     [
       "--disable-warning=ExperimentalWarning",
       join(PLUGIN_ROOT, "mcp", "helpers.mjs"),
-      native ? request : "workbench-cli",
+      native ? request.command : "workbench-cli",
     ],
     {
       cwd: PLUGIN_ROOT,

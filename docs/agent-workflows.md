@@ -74,6 +74,11 @@ For a Standard or diff scan in Codex, you can request a time allowance, such as
 is available when you resume. Before starting another Deep Scan, Codex lists any
 active Deep Scans and asks whether to run them concurrently.
 
+When you start a local Deep Scan by path, the plugin allows up to one hour
+to register the target. It can read the entire tree twice to verify that the
+snapshot stayed consistent. Rejoining by scan ID keeps the five-minute
+registration limit. These limits are separate from the discovery budget.
+
 Existing root and component `SECURITY.md` files already guide scans. Use
 [policy generation](../sdk/typescript/docs/cli.md#generate-a-security-policy)
 to draft or update one.

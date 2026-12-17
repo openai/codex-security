@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { promisify } from "node:util";
 import { importSource } from "./import-module.ts";
 
-test("workbench publication gets five minutes and timeout errors retain the helper diagnostic", async (t) => {
+test("workbench timeouts account for target snapshots and retain helper diagnostics", async (t) => {
   let failure: Error = Object.assign(new Error("helper diagnostic"), {
     killed: true,
     signal: "SIGTERM",
@@ -32,11 +32,34 @@ test("workbench publication gets five minutes and timeout errors retain the help
     syncBuiltinESMExports();
   });
   syncBuiltinESMExports();
-  const { runWorkbench } = await importSource("src/workbench-client.ts", {
-    define: { __dirname: JSON.stringify(import.meta.dirname) },
-  });
+  const { runWorkbench, savedScanCommand } = await importSource(
+    "src/workbench-client.ts",
+    {
+      define: { __dirname: JSON.stringify(import.meta.dirname) },
+    },
+  );
+
+  const begin = "begin-deep-scan";
+  for (const launch of [
+    () => savedScanCommand(begin, { targetPath: "project" }),
+    () => runWorkbench([begin, "--target-path", "project"]),
+    () => runWorkbench([begin, "--target-path=-project"]),
+  ]) {
+    await assert.rejects(launch(), {
+      message:
+        /begin-deep-scan timed out after 3600 seconds: helper diagnostic/,
+      cause: failure,
+    });
+    assert.equal(timeout, 3_600_000);
+  }
+  await assert.rejects(
+    savedScanCommand(begin, { scanId: "existing", targetPath: undefined }),
+    /timed out after 300 seconds/,
+  );
+  assert.equal(timeout, 300_000);
 
   const publication = [
+    [begin, "--scan-id", "existing"],
     ["cancel-scan"],
     ["fail-scan"],
     ["preserve-scan-results"],
