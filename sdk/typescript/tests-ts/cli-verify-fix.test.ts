@@ -23,10 +23,9 @@ import { PLUGIN_ROOT } from "./plugin-root.js";
 import { errorMonitor } from "node:events";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { createCliTest } from "./support/cli-run.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures("verify-fix-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "verify-fix-");
 
 function verdicts(...results: unknown[]) {
   return JSON.stringify({ results });
