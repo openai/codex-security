@@ -8,28 +8,23 @@ import {
   statSync,
 } from "node:fs";
 import { dirname } from "node:path";
-import * as sqlite from "node:sqlite";
-import { fsPath, resolvedPathText } from "./helper-files";
-import { encodePosixPath } from "./posix-path";
+import { requireSqlite } from "../sqlite";
+import { environmentValue, fsPath, resolvedPathText } from "./helper-files";
 import { expandHome } from "./resolve-security-md";
 import { sqliteFilename } from "../windows-path";
 
 // Keep non-UTF-8 POSIX filenames as native bytes to avoid substituting U+FFFD.
 function filename(path: string) {
-  if (process.platform === "win32") return sqliteFilename(path);
-  return path.isWellFormed() ? path : encodePosixPath(path);
+  return path.isWellFormed() ? sqliteFilename(path) : fsPath(path);
 }
 
 export async function snapshotSqlite(source: string, destination: string) {
+  const sqlite = requireSqlite();
+  const home = environmentValue("HOME");
   // Resolve links before ".." and give SQLite absolute names, even for a
   // literal file named ":memory:". The output's parents may not exist yet.
-  const input = filename(
-    resolvedPathText(expandHome(source, process.env.HOME)),
-  );
-  const path = resolvedPathText(
-    expandHome(destination, process.env.HOME),
-    false,
-  );
+  const input = filename(resolvedPathText(expandHome(source, home)));
+  const path = resolvedPathText(expandHome(destination, home), false);
   const output = filename(path);
   const from = statSync(input, { bigint: true });
   const to = statSync(output, { bigint: true, throwIfNoEntry: false });
