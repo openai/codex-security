@@ -29,6 +29,8 @@ import { compareCodePoints } from "../helpers/json";
 import { openScanReadRoot } from "../scan-read-root";
 
 const format = "codex-security-snapshot/v1";
+const directoryFlags =
+  constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 
 export class UnreadableLocalFile extends Error {
   constructor(relative: string, cause?: unknown) {
@@ -80,6 +82,37 @@ export async function fileHash(
   }
 }
 
+// Git emits raw filename bytes on POSIX. Windows requires valid UTF-8.
+function gitRecords(
+  git: string,
+  root: string,
+  args: string[],
+  env?: NodeJS.ProcessEnv,
+  onDiagnostic?: (error: Error) => void,
+) {
+  const result = checkoutGit(
+    git,
+    root,
+    args,
+    env,
+    // Capture stderr for admission. Git may report a partial inventory even
+    // when ls-files succeeds, e.g. a directory without read permission.
+    onDiagnostic ? Buffer.alloc(0) : undefined,
+  );
+  if (onDiagnostic) {
+    if (result.error) throw result.error;
+    const detail = result.stderr.toString().trim();
+    if (result.status !== 0 && detail) throw new Error(detail);
+    if (/^(?:warning|error): /mu.test(detail)) onDiagnostic(new Error(detail));
+  }
+  if (
+    result.status !== 0 ||
+    (process.platform === "win32" && !isUtf8(result.stdout))
+  )
+    return;
+  return decodeGitPath(result.stdout).split("\0");
+}
+
 // A Git directory without a revision still has index entries and ignore rules.
 // Store the listed leaves separately so traversing a path does not add unlisted
 // parent directories to the snapshot.
@@ -90,32 +123,21 @@ export function gitSelection(
   retained: Iterable<string> = [],
   onDiagnostic?: (error: Error) => void,
 ) {
-  const listing = checkoutGit(
+  const entries = gitRecords(
     git,
     target,
     ["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "."],
     env,
-    // Capture stderr for admission. Git may report a partial inventory even
-    // when ls-files succeeds, e.g. a directory without read permission.
-    onDiagnostic ? Buffer.alloc(0) : undefined,
+    onDiagnostic,
   );
-  if (onDiagnostic) {
-    if (listing.error) throw listing.error;
-    const detail = listing.stderr.toString().trim();
-    if (listing.status !== 0 && detail) throw new Error(detail);
-    if (/^(?:warning|error): /mu.test(detail)) onDiagnostic(new Error(detail));
-  }
-  if (
-    listing.status !== 0 ||
-    (process.platform === "win32" && !isUtf8(listing.stdout))
-  )
+  if (!entries)
     throw new Error(
       "Could not inspect files in the selected Git working tree.",
     );
   return pathSelection(
     git,
     target,
-    [...decodeGitPath(listing.stdout).split("\0"), ...retained],
+    [...entries, ...retained],
     env,
     onDiagnostic,
   );
@@ -204,6 +226,10 @@ function snapshotMode(mode: number, original = mode) {
   return String((changed & mask ? mode : original) & 0o7777);
 }
 
+function linkBytes(path: string) {
+  return readlinkSync(fsPath(path), { encoding: "buffer" });
+}
+
 export async function directoryContentDigest(
   target: string,
   excluded: readonly string[] = [],
@@ -269,10 +295,7 @@ export async function directoryContentDigest(
     const fd =
       process.platform === "win32"
         ? undefined
-        : openSync(
-            fsPath(path),
-            constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
-          );
+        : openSync(fsPath(path), directoryFlags);
     try {
       const parent =
         process.platform === "linux" ? "/proc/self/fd/" + fd : path;
@@ -316,11 +339,7 @@ export async function directoryContentDigest(
         );
         if (info.isSymbolicLink()) {
           field(hash, "kind", "symlink");
-          field(
-            hash,
-            "content",
-            readlinkSync(fsPath(child), { encoding: "buffer" }),
-          );
+          field(hash, "content", linkBytes(child));
         } else if (info.isDirectory()) {
           field(hash, "kind", "directory");
           const nested = join(target, relative);
@@ -360,10 +379,7 @@ export function checkoutGit(
   // replace its raw bytes in argv, potentially selecting a different tree.
   const fd = root.isWellFormed()
     ? undefined
-    : openSync(
-        fsPath(root),
-        constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
-      );
+    : openSync(fsPath(root), directoryFlags);
   try {
     const base = checkoutGitFlags(
       fd === undefined
@@ -411,6 +427,10 @@ function trackedHash(diff: Buffer, stable: boolean) {
   return hash;
 }
 
+function invalidComponent(name: string) {
+  return !name || name === "." || name === "..";
+}
+
 // Linux Git lists names in raw bytes. The snapshot uses byte order even for
 // non-ASCII names, without interpreting quoted filenames or line separators.
 export function untrackedNames(
@@ -419,36 +439,22 @@ export function untrackedNames(
   paths: string[] = [],
   replay?: NodeJS.ProcessEnv,
 ) {
-  const result = checkoutGit(
-    git,
-    root,
-    [
-      "--no-literal-pathspecs",
-      "ls-files",
-      "--others",
-      "--exclude-standard",
-      "-z",
-      "--",
-      ...paths,
-    ],
-    replay,
+  const options = [
+    "--no-literal-pathspecs",
+    "ls-files",
+    "--others",
+    "--exclude-standard",
+    "-z",
+    "--",
+  ];
+  const names = gitRecords(git, root, [...options, ...paths], replay)?.filter(
+    Boolean,
   );
-  if (
-    result.status !== 0 ||
-    (process.platform === "win32" && !isUtf8(result.stdout))
-  )
-    return;
-  const names = decodeGitPath(result.stdout).split("\0").filter(Boolean);
+  if (!names) return;
   // Nested repositories require their own inventory and ignore rules.
-  if (
-    names.some((name) =>
-      name
-        .replace(/\/$/u, "")
-        .split("/")
-        .some((part) => !part || part === ".." || part === "."),
-    )
-  )
-    return;
+  for (const name of names) {
+    if (name.replace(/\/$/u, "").split("/").some(invalidComponent)) return;
+  }
   return names.sort((a, b) =>
     Buffer.compare(encodeGitPath(a), encodeGitPath(b)),
   );
@@ -465,14 +471,16 @@ async function appendUntracked(
   if (!names.length) return true;
   const reader = openScanReadRoot(root, true);
   const versions = [];
+  const keys = ["dev", "ino", "ctimeNs", "mtimeNs", "size"] as const;
+  const stat = (path: string) =>
+    lstatSync(fsPath(path), { bigint: true, throwIfNoEntry: false });
   try {
     for (const name of names) {
       const path = join(root, name.replace(/\/$/u, ""));
-      const file = fsPath(path);
-      const info = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+      const info = stat(path);
       if (!info) throw new Error("Could not read untracked file: " + name);
-      const { dev, ino, ctimeNs, mtimeNs, size: length } = info;
-      versions.push({ path, dev, ino, ctimeNs, mtimeNs, length });
+      const { dev, ino, ctimeNs, mtimeNs, size } = info;
+      versions.push({ path, dev, ino, ctimeNs, mtimeNs, size });
       field(hash, "untracked-path", encodeGitPath(name));
       field(
         hash,
@@ -481,11 +489,7 @@ async function appendUntracked(
       );
       if (info.isSymbolicLink()) {
         field(hash, "untracked-kind", "symlink");
-        field(
-          hash,
-          "untracked-content",
-          readlinkSync(file, { encoding: "buffer" }),
-        );
+        field(hash, "untracked-content", linkBytes(path));
         continue;
       }
       if (info.isDirectory()) {
@@ -500,27 +504,17 @@ async function appendUntracked(
       }
       if (!info.isFile())
         throw new Error("Unsupported untracked file type: " + name);
-      const { size, digest } = await fileHash(reader, name);
+      const contents = await fileHash(reader, name);
       field(hash, "untracked-kind", "file");
-      field(hash, "untracked-size", String(size));
-      field(hash, "untracked-content-sha256", digest);
+      field(hash, "untracked-size", String(contents.size));
+      field(hash, "untracked-content-sha256", contents.digest);
     }
     // Reading a later file can yield while an earlier one changes. Recheck
     // every path together without keeping the file descriptors open.
     for (const version of versions) {
-      const current = lstatSync(fsPath(version.path), {
-        bigint: true,
-        throwIfNoEntry: false,
-      });
-      if (
-        !current ||
-        current.dev !== version.dev ||
-        current.ino !== version.ino ||
-        current.ctimeNs !== version.ctimeNs ||
-        current.mtimeNs !== version.mtimeNs ||
-        current.size !== version.length
-      )
-        return false;
+      const current = stat(version.path);
+      if (!current) return false;
+      for (const key of keys) if (current[key] !== version[key]) return false;
     }
     reader.verify();
     return true;
@@ -530,29 +524,22 @@ async function appendUntracked(
 }
 
 export function checkSubmodules(git: string, root: string, pathspec: string) {
-  const staged = checkoutGit(git, root, [
+  const records = gitRecords(git, root, [
     "ls-files",
     "--stage",
     "-z",
     "--",
     pathspec,
   ]);
-  if (
-    staged.status !== 0 ||
-    (process.platform === "win32" && !isUtf8(staged.stdout))
-  )
-    throw new Error(
-      "Could not inspect Git submodules in the selected working tree.",
-    );
-  for (const record of decodeGitPath(staged.stdout).split("\0")) {
+  const invalid =
+    "Could not inspect Git submodules in the selected working tree.";
+  if (!records) throw new Error(invalid);
+  for (const record of records) {
     if (!record.startsWith("160000 ")) continue;
     const tab = record.indexOf("\t");
     const id = record.split(" ")[1];
     const parts = record.slice(tab + 1).split("/");
-    if (tab < 0 || parts.some((part) => !part || part === "." || part === ".."))
-      throw new Error(
-        "Could not inspect Git submodules in the selected working tree.",
-      );
+    if (tab < 0 || parts.some(invalidComponent)) throw new Error(invalid);
     let child = root;
     if (
       !parts.every((part) => {
