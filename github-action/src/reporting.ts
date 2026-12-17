@@ -33,16 +33,19 @@ export function formatEstimatedCost(result: ScanResults): string {
   return result.estimatedCost === undefined ? 'unavailable' : `$${result.estimatedCost.toFixed(4)}`;
 }
 
+export function formatCounts({counts}: ScanResults, separator: string): string {
+  return counts ? Object.entries(counts).map(([level, count]) => `${level}: ${count}`).join(separator) : 'unavailable';
+}
+
 export function resultSummary(result: ScanResults, inputs: Inputs, target: Target, artifactUrl?: string): string {
   const esc = (value: string, limit = 4000) => html(plain(value, limit));
   const code = (value: string) => `<code>${esc(value)}</code>`;
-  const counts = result.counts ? Object.entries(result.counts).map(([level, count]) => `${level}: ${count}`).join(' · ') : 'unavailable';
   const usage = result.usage;
   const tokens = usage ? `${usage.input_tokens.toLocaleString('en-US')} input (${usage.cached_input_tokens.toLocaleString('en-US')} cached) · ${usage.output_tokens.toLocaleString('en-US')} output` : 'unavailable';
   const parts = [
     `**Scan:** ${result.scanStatus} · **Findings policy:** ${result.policyStatus} · **Report:** ${result.reportStatus}`,
     ...(artifactUrl ? [`**Reports:** <a href="${html(artifactUrl)}">${esc(inputs.artifactName)}</a> · Retention: up to ${inputs.retentionDays} days.`] : []),
-    `**Findings:** ${counts}`,
+    `**Findings:** ${formatCounts(result, ' · ')}`,
     `**Deferred review items:** ${result.deferredCount ?? 'unavailable'}`,
     `**Scope:** ${inputs.scope}${inputs.paths.length ? ` ${code(inputs.paths.join(', '))}` : ''} · **Mode:** ${inputs.mode}`,
     `**Commit:** ${code(target.scannedSha)}`,

@@ -154,6 +154,12 @@ Read `result.manifest.scan.status` and `result.manifest.scan.scope` alongside
 `result.review.excludedPaths` to see the outcome, the requested scope and any
 additional exclusions. A completed scan can report zero findings within that scope.
 
+When constructing a `ScanResult`, explicit `mode` and `review` options take
+precedence over manifest fields. Legacy coverage supplies either missing
+value. If a value is still missing, construction raises a
+`ContractValidationError`. Use `ScanResultJSON` for the return type of
+`result.toJSON()`.
+
 For legacy reports with a coverage file, `result.review.deferredCount` counts
 open deferred items. It excludes resolved items. A missing count means the
 number of deferred items is unknown.
@@ -599,10 +605,11 @@ Verifying the limit requires complete usage for the scan and its workers.
 If a provider omits usage for a response, `maxCostUsd` can underestimate
 spending even when coverage appears complete.
 
-After successful Deep discovery, an observed subtotal above the limit can
-still yield a completed report.
-If usage is partial, `cost` and `turnResult.usage` are null. Use `onMeasurement`
-for the subtotal and `onWarning` for the cost stop.
+After Deep discovery, an observed subtotal above the limit causes
+`run()` to reject with `ScanCostLimitExceededError`, even when some worker usage
+is missing. Use `onMeasurement` for the subtotal. The workbench can still save
+validated findings and deferred work in the failed scan. Check the report in
+the error’s `scanDir` and the `scan.review.deferredCount` field in `scan-manifest.json`.
 See [progress and cost](cli.md#progress-and-cost) for accounting and budget callbacks.
 
 ### Validate an existing finding
@@ -954,7 +961,12 @@ upload retains the approved revision and any prior job ID.
 
 Pass normalized evidence to `prepareNormalizedLocalImport(findings, options)`
 or `prepareNormalizedExternalPublication(findings, options)`, then review the
-preview in the same way. Cloud file imports use `ExternalPublicationOptions`,
+preview in the same way. Set `read` to the number of source records. Each
+exclusion needs a unique one-based position within that count. Built-in readers
+can group several records into one finding. Custom local providers must
+account for every record with one finding or exclusion.
+
+Cloud file imports use `ExternalPublicationOptions`,
 and normalized Cloud imports use `NormalizedExternalPublicationOptions`. Keep
 Cloud receipts and saved requests when retrying an interrupted submission. Use the SDK build that created a pending submission to finish it before upgrading.
 

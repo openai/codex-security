@@ -10,6 +10,7 @@ import {
 import { contractJson, parseContractJson } from "../contract-json";
 import { deriveFindingIdentity, safeRelativePath } from "../contract-values";
 import { restorePublicationIdentity } from "../deep-scan/artifact-validation";
+import { hasFindingLocations } from "../finding-scope";
 import { compareCodePoints } from "../helpers/json";
 import { truncateUtf8 } from "../helpers/source-preview";
 import type { Finding, ScanManifest } from "../models";
@@ -27,6 +28,7 @@ import {
 import { scanFindingLimit } from "./finding-page";
 import { locationLimit } from "./finding-result";
 import { latestResult } from "./reducer-selection";
+import { parseRecipe } from "./scan-metadata";
 import { resolveScanId } from "./scan-thread";
 import { iterateRows } from "./sqlite-rows";
 import { transaction } from "./transaction";
@@ -34,14 +36,15 @@ import { transaction } from "./transaction";
 const finalWarning =
   "Could not save final finding updates. The feed will replay the indexed result.";
 
-function supportsFeed(scan: CompletionScan) {
+function supportsFeed(scan: CompletionScan, checkpoint = false) {
   if (
     !["standard", "diff", "deep"].includes(String(scan.mode)) ||
     scan.launch_kind === "import"
   )
     return false;
   if (scan.recipe_json === null || scan.launch_kind === "mock") return true;
-  const recipe = JSON.parse(String(scan.recipe_json));
+  const recipe = parseRecipe(String(scan.recipe_json));
+  if (checkpoint && recipe.validationMode === "custom") return false;
   // A range registered before the origin marker could also be hosted.
   if (
     scan.diff_target_kind === "range" &&
@@ -204,9 +207,8 @@ function checkpoint(
   iteration = false,
 ) {
   if (
-    !supportsFeed(scan) ||
-    asRecord(draft.scope)?.validationMode === "custom_pending" ||
-    JSON.parse(String(scan.recipe_json ?? "{}")).validationMode === "custom"
+    !supportsFeed(scan, true) ||
+    asRecord(draft.scope)?.validationMode === "custom_pending"
   )
     return;
   // A malformed batch must never turn earlier observations into withdrawals.
@@ -220,6 +222,8 @@ function checkpoint(
         throw new Error("Invalid finding location.");
     }
   }
+  if (!draft.findings.every(hasFindingLocations))
+    throw new Error("Invalid finding locations.");
   const visible = registeredFindings(scan, draft.findings);
   const scanId = String(scan.id);
   const target = String(scan.target_id);
@@ -252,7 +256,7 @@ function checkpoint(
       )
         rejected.add(row.candidateId);
     }
-  const revisions = [...visible];
+  const revisions: Record<string, unknown>[] = [...visible];
   while (revisions.length) {
     const previous = asRecord(revisions.pop()!.provenance)?.previousFindings;
     if (!Array.isArray(previous)) continue;

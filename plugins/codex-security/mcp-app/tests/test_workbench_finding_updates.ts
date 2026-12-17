@@ -232,9 +232,21 @@ test(
   "an aborted terminal append replays exactly the missing changes and withdrawals",
   linux,
   async (t) => {
-    const { db, invoke, feed, first, publish } = await fixture(t);
-    await publish([first, finding("removed", path)]);
+    const { db, invoke, feed, first, publish, surfaces } = await fixture(t);
+    const other = finding("removed", path);
+    await publish([
+      first,
+      { ...other, provenance: { ...other.provenance, candidateId: "removed" } },
+    ]);
     const [kept, removed] = (await feed()).updates;
+    surfaces.push({
+      id: "removed",
+      candidateId: "removed",
+      label: "Reviewed second observation",
+      disposition: "rejected",
+      notes: "Ruled out after reviewing the caller.",
+      receiptRefs: [],
+    });
     // Losing an optional checkpoint append leaves the old IDs in the journal.
     db.exec(`CREATE TRIGGER fail_checkpoint BEFORE INSERT ON scan_finding_updates
       BEGIN SELECT RAISE(ABORT,'checkpoint unavailable'); END`);

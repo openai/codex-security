@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
 import { iterateRows } from "./sqlite-rows";
-import { microsecondKey, scanStartKey } from "./scan-summary";
+import { scanStartKey } from "./scan-summary";
 
 // Only children have a parent, so matching an ID to itself never creates a group.
 export class FindingAliases {
@@ -30,21 +30,37 @@ export class FindingAliases {
   }
 }
 
-export type ScanFilter = { clause: string; values: string[] };
+type ScanFilter = {
+  clause: string;
+  values: string[];
+  generation?: string;
+  aliases?: Set<string>;
+};
 
-// Infer a legacy scan's group only when every saved generation for its
-// target agrees. Filter the original rows first, before inferring aliases.
+// A linked checkout can still have pre-migration fingerprints while offline.
+// Normalize only aliases verified by the live scope, before testing whether
+// the history of a target identifies a single generation for its unbound rows.
 export function indexedScans(scope?: ScanFilter) {
-  return `WITH generations AS (
-    SELECT target_id, min(repository_generation) AS generation FROM scans
-    WHERE repository_generation IS NOT NULL GROUP BY target_id
-    HAVING count(DISTINCT repository_generation) = 1
+  const aliases =
+    scope?.generation && scope.aliases?.size
+      ? [JSON.stringify([...scope.aliases]), scope.generation]
+      : [];
+  const generation = aliases.length
+    ? "CASE WHEN repository_generation IN (SELECT value FROM json_each(?)) THEN ? ELSE repository_generation END"
+    : "repository_generation";
+  const sql = `WITH recorded AS NOT MATERIALIZED (
+    SELECT scans.*, ${generation} AS bound_generation FROM scans
+  ), generations AS (
+    SELECT target_id, min(bound_generation) AS generation FROM recorded
+    WHERE bound_generation IS NOT NULL GROUP BY target_id
+    HAVING count(DISTINCT bound_generation) = 1
   ), selected AS (
-    SELECT scans.*, coalesce(scans.repository_generation, generations.generation,
+    SELECT scans.*, coalesce(scans.bound_generation, generations.generation,
       'target:' || scans.target_id) AS group_key
-    FROM scans LEFT JOIN generations USING(target_id)
+    FROM recorded scans LEFT JOIN generations USING(target_id)
     WHERE ${scope?.clause ?? "1"}
   )`;
+  return { sql, values: [...aliases, ...(scope?.values ?? [])] };
 }
 
 export const matchedOccurrences = `FROM scan_comparison_matches m
@@ -58,7 +74,7 @@ export const matchedOccurrences = `FROM scan_comparison_matches m
 function matchedFindings(
   database: DatabaseSync,
   entries: Map<string, Occurrence>,
-  scope?: ScanFilter,
+  index: ReturnType<typeof indexedScans>,
 ) {
   const aliases = new FindingAliases();
   const identity = (entry: Occurrence) =>
@@ -67,13 +83,13 @@ function matchedFindings(
   for (const entry of entries.values())
     if (entry.lead) siteSensitive.add(identity(entry));
   const matches = database.prepare(`
-    ${indexedScans(scope)} SELECT json_array(a.id, b.id) AS pair
+    ${index.sql} SELECT json_array(a.id, b.id) AS pair
     ${matchedOccurrences}
     JOIN selected sa ON sa.id = a.scan_id
     JOIN selected sb ON sb.id = b.scan_id
     WHERE sa.group_key = sb.group_key
-      AND (sa.target_id = sb.target_id OR sa.repository_generation = sb.repository_generation)`);
-  for (const row of iterateRows(matches, scope?.values ?? [])) {
+      AND (sa.target_id = sb.target_id OR sa.bound_generation = sb.bound_generation)`);
+  for (const row of iterateRows(matches, index.values)) {
     const [a, b] = JSON.parse(String(row.pair)) as string[];
     const before = entries.get(a)!;
     const after = entries.get(b)!;
@@ -132,16 +148,16 @@ type Group = {
 };
 
 export function findingGroups(database: DatabaseSync, scope?: ScanFilter) {
+  const index = indexedScans(scope);
   const times = new Map<string, string>();
-  const micros = new Map<string, string>();
   const compare = (a: string, b: string) => {
-    const left = micros.get(a)!;
-    const right = micros.get(b)!;
+    const left = times.get(a)!;
+    const right = times.get(b)!;
     return left === right ? 0 : left < right ? -1 : 1;
   };
   const groups = new Map<string, Group>();
   const rows = database.prepare(`
-    ${indexedScans(scope)} SELECT json_object('id',o.id,'finding',o.finding_id,'severity',o.severity,'generation',s.group_key,'recorded',s.repository_generation,'targetId',s.target_id,
+    ${index.sql} SELECT json_object('id',o.id,'finding',o.finding_id,'severity',o.severity,'generation',s.group_key,'recorded',s.bound_generation,'targetId',s.target_id,
       'scanId',s.id,'created',o.created_at,'started',s.started_at,'updated',s.updated_at,
       'completed',s.completed_at,'decided',t.updated_at,'reason',t.close_reason,'status',t.status,
       'lead',CASE WHEN json_valid(s.recipe_json) THEN
@@ -153,11 +169,11 @@ export function findingGroups(database: DatabaseSync, scope?: ScanFilter) {
     FROM finding_occurrences o JOIN selected s ON s.id = o.scan_id
     LEFT JOIN finding_triage t ON t.occurrence_id = o.id`);
   const entries = new Map<string, Occurrence>();
-  for (const row of iterateRows(rows, scope?.values ?? [])) {
+  for (const row of iterateRows(rows, index.values)) {
     const entry = JSON.parse(String(row.history)) as Occurrence;
     entries.set(entry.id, entry);
   }
-  const root = matchedFindings(database, entries, scope);
+  const root = matchedFindings(database, entries, index);
   const targets = new Map<string, string>();
   const linked = new Set<string>();
   for (const entry of entries.values()) {
@@ -179,7 +195,6 @@ export function findingGroups(database: DatabaseSync, scope?: ScanFilter) {
       const key = scanStartKey(time);
       if (!key) throw new Error("Could not order saved finding decisions.");
       times.set(time, key);
-      micros.set(time, microsecondKey(key));
     }
     // A legacy link cannot carry a decision between different checkouts.
     // A recorded generation can still link worktrees of that checkout.

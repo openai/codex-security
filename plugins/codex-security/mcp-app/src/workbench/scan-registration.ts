@@ -1,3 +1,4 @@
+import { matchesGeneration } from "./repository-scope";
 import { randomUUID } from "node:crypto";
 import { readdirSync, statSync } from "node:fs";
 import { resolve } from "node:path";
@@ -304,7 +305,7 @@ function register(
         if (
           previous.repository_generation === null
             ? previous.target_id !== binding.id
-            : previous.repository_generation !== binding.generation
+            : !matchesGeneration(binding, previous.repository_generation)
         )
           throw new Error(
             "A rerun must belong to the same repository as its parent scan.",
