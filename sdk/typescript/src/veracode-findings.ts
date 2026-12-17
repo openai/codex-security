@@ -1,12 +1,15 @@
 import { z } from "zod";
 import { CodexSecurityError } from "./errors.js";
 import type { Provider } from "./external-import-models.js";
-import type { ExternalImportTarget } from "./external-import-contract.js";
+import {
+  type ExternalImportTarget,
+  validateExternalEvidence,
+} from "./external-import-contract.js";
 import type { ExternalFinding, ExternalFindings } from "./external-findings.js";
 import { isRecord } from "./record.js";
 import {
-  normalizeScannerFindings,
   array,
+  normalizeRecords,
   scannerJsonReader,
   record,
   requiredText,
@@ -477,7 +480,7 @@ export function normalizeVeracodeFindings(
     target,
   );
   const { scope, rows } = readReport(input);
-  return normalizeScannerFindings(
+  return normalizeRecords(
     rows,
     (row) => {
       const details = findingDetails(row);
@@ -492,25 +495,28 @@ export function normalizeVeracodeFindings(
         severityByScore[integer(details["severity"], "severity")];
       if (!severity)
         throw new Error("Veracode severity must be on the native 0–5 scale.");
-      return {
-        title: text(category?.["name"]) ?? text(cwe["name"]) ?? weakness,
-        severity,
-        description: text(row["description"]),
-        details: {
-          kind: "sast",
-          repository: { url: repository },
-          source_status: requiredText(
-            status["status"],
-            "Veracode finding status",
-          ),
-          weakness_ids: [weakness],
-        },
-        source_data: structuredClone({
-          sourceRepositoryUrl: repository,
-          applicationUrl: scope.applicationUrl,
-          row,
-        }),
-      };
+      return validateExternalEvidence(
+        {
+          title: text(category?.["name"]) ?? text(cwe["name"]) ?? weakness,
+          severity,
+          description: text(row["description"]),
+          details: {
+            kind: "sast",
+            repository: { url: repository },
+            source_status: requiredText(
+              status["status"],
+              "Veracode finding status",
+            ),
+            weakness_ids: [weakness],
+          },
+          source_data: structuredClone({
+            sourceRepositoryUrl: repository,
+            applicationUrl: scope.applicationUrl,
+            row,
+          }),
+        } satisfies ExternalFinding["evidence"],
+        target,
+      );
     },
     (row) => occurrenceId(row, scope),
     target,

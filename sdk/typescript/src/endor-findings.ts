@@ -102,12 +102,6 @@ function endorListObjects(root: Record<string, unknown>): unknown[] {
   return values;
 }
 
-function uniqueLocations(locations: { path: string; line: number | null }[]) {
-  return new Map(
-    locations.map((location) => [JSON.stringify(location), location]),
-  ).values();
-}
-
 /** Saved Endor Finding objects, an array, or an unmasked ListFindingsResponse. */
 export function normalizeEndorFindings(
   input: unknown,
@@ -167,7 +161,9 @@ export function normalizeEndorObjects(
             (path) => !codeLocations.some((location) => location.path === path),
           )
           .map((path) => ({ path })),
-        ...uniqueLocations(codeLocations),
+        ...new Map(
+          codeLocations.map((location) => [JSON.stringify(location), location]),
+        ).values(),
       ];
       const vulnerability = record(
         metadata["vulnerability"] ?? {},
@@ -322,7 +318,11 @@ export function normalizeEndorSarif(
             .join("\n\n"),
           // Diagnostic level and CVSS are not Endor's finding severity. Keep both as source evidence.
           severity: "unknown",
-          locations: [...uniqueLocations(locations)],
+          locations: [
+            ...new Map(
+              locations.map((location) => [JSON.stringify(location), location]),
+            ).values(),
+          ],
           source_data: sourceData(),
         } satisfies ExternalFinding["evidence"],
         target,

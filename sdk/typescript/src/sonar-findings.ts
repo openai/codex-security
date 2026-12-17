@@ -3,13 +3,14 @@ import {
   cloudRepositoryUrlKey,
   type ExternalImportTarget,
   repositoryUrlKey,
+  validateExternalEvidence,
 } from "./external-import-contract.js";
-import type { ExternalFindings } from "./external-findings.js";
+import type { ExternalFinding, ExternalFindings } from "./external-findings.js";
 import type { Provider, Severity } from "./external-import-models.js";
 import { isRecord } from "./record.js";
 import {
-  normalizeScannerFindings,
   array,
+  normalizeRecords,
   scannerJsonReader,
   record,
   relativePath,
@@ -348,7 +349,7 @@ export function normalizeSonarFindings(
     ...scope,
     repositoryUrl: repository,
   };
-  return normalizeScannerFindings(
+  return normalizeRecords(
     rows,
     ({ issue, page }, id) => {
       const component = requiredText(
@@ -375,39 +376,43 @@ export function normalizeSonarFindings(
       const name = text(descriptor?.["name"]);
       const updated = text(issue["updateDate"]);
       const severity = securitySeverity(issue);
-      return {
-        title: name ?? rule,
-        severity,
-        description: text(issue["message"]),
-        url: capture
-          ? issueLink(
-              capture.server,
-              capture.project,
-              id,
-              scope.branch,
-              scope.pullRequest,
-            )
-          : null,
-        locations: path ? [{ path, line }] : [],
-        branch: scope.branch ?? null,
-        source_updated_at: updated
-          ? Math.floor(Date.parse(updated) / 1000)
-          : null,
-        details: {
-          kind: "sast",
-          scanner_origin: "SonarQube",
-          repository: { url: repository },
-          source_status: text(issue["issueStatus"]) ?? text(issue["status"]),
-          rule: { id: rule, name },
-          code: { end_line: path ? (range?.["endLine"] ?? null) : null },
-        },
-        source_data: structuredClone({
-          ...context,
-          issue,
-          components: relatedComponents(issue, component, page.components),
-          ...(descriptor && { rule: descriptor }),
-        }),
-      };
+      return validateExternalEvidence(
+        {
+          title: name ?? rule,
+          severity,
+          description: text(issue["message"]),
+          url: capture
+            ? issueLink(
+                capture.server,
+                capture.project,
+                id,
+                scope.branch,
+                scope.pullRequest,
+              )
+            : null,
+          locations: path ? [{ path, line }] : [],
+          branch: scope.branch ?? null,
+          source_updated_at: updated
+            ? Math.floor(Date.parse(updated) / 1000)
+            : null,
+          details: {
+            kind: "sast",
+            scanner_origin: "SonarQube",
+            repository: { url: repository },
+            source_status: text(issue["issueStatus"]) ?? text(issue["status"]),
+            rule: { id: rule, name },
+            code: { end_line: path ? (range?.["endLine"] ?? null) : null },
+          },
+          source_data: structuredClone({
+            ...context,
+            issue,
+            components: relatedComponents(issue, component, page.components),
+            ...(descriptor && { rule: descriptor }),
+          }),
+        } satisfies Pick<ExternalFinding["evidence"], "title" | "severity"> &
+          Record<string, unknown>,
+        target,
+      );
     },
     ({ issue }) => requiredText(issue["key"], "Sonar issue key"),
     target,
