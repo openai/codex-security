@@ -594,7 +594,14 @@ const DEFAULT_SCAN_MODEL_CONFIGURATION =
   scanModelConfiguration(DEFAULT_CODEX_CONFIG);
 const booleanFlag = z.boolean().default(false);
 const optInFlag = (description: string) => booleanFlag.describe(description);
-const optionalArgument = z.string().min(1).optional();
+const optionalText = z.string().optional();
+const requiredArgument = z.string().min(1);
+const optionalArgument = requiredArgument.optional();
+const findingArguments = z
+  .string()
+  .min(1, "A finding must not be empty.")
+  .array()
+  .optional();
 const MODEL_OPTIONS = modelOptions();
 type ModelCliOptions = z.infer<typeof MODEL_OPTIONS>;
 const MATCHING_OPTIONS = modelOptions(
@@ -3233,7 +3240,7 @@ export async function main(
         .max(2_400, "--reason must not exceed 2400 characters.")
         .describe("Explanation for why the finding is a false positive."),
     }),
-    output: z.record(z.string(), z.unknown()).optional(),
+    output: jsonDocument.optional(),
     async run({ args, options }) {
       return await history(() =>
         dependencies.runWorkbench([
@@ -3254,12 +3261,11 @@ export async function main(
     examples: [{ args: { repository: "." } }],
     hint: "Use findings false-positive to record a triage decision for an occurrence.",
     args: z.object({
-      repository: z
-        .string()
-        .optional()
-        .describe("Repository to inspect (default: current directory)."),
+      repository: optionalText.describe(
+        "Repository to inspect (default: current directory).",
+      ),
     }),
-    output: z.record(z.string(), z.unknown()).optional(),
+    output: jsonDocument.optional(),
     async run({ args, format }) {
       const requestedPath = resolveInputPath(
         args.repository ?? ".",
@@ -3315,12 +3321,11 @@ export async function main(
     examples: [{ args: { repository: "." } }],
     hint: "Use publish findings FILE --to local to save a vendor report. See publish findings --help for its required selectors.",
     args: z.object({
-      repository: z
-        .string()
-        .optional()
-        .describe("Local repository to inspect (default: current directory)."),
+      repository: optionalText.describe(
+        "Local repository to inspect (default: current directory).",
+      ),
     }),
-    output: z.record(z.string(), z.unknown()).optional(),
+    output: jsonDocument.optional(),
     async run({ args, format, error: incurError }) {
       const { signal, removeSignals } = commandSignal(dependencies);
       try {
@@ -3379,7 +3384,7 @@ export async function main(
       ),
     }),
     options: z.object({}),
-    output: z.record(z.string(), z.unknown()),
+    output: jsonDocument,
     async run({ args }) {
       const controller = new AbortController();
       const remove = listenForAbort(dependencies, controller);
@@ -3421,18 +3426,16 @@ export async function main(
       examples: [{ args: { repository: "." } }],
       hint: "Use scans show SCAN_ID for results or scans logs SCAN_ID for activity.",
       args: z.object({
-        repository: z
-          .string()
-          .optional()
-          .describe("Repository to inspect (default: current directory)."),
+        repository: optionalText.describe(
+          "Repository to inspect (default: current directory).",
+        ),
       }),
       options: z.object({
-        scanRoot: z
-          .string()
-          .optional()
-          .describe("Include scans whose output is under ROOT."),
+        scanRoot: optionalText.describe(
+          "Include scans whose output is under ROOT.",
+        ),
       }),
-      output: z.record(z.string(), z.unknown()).optional(),
+      output: jsonDocument.optional(),
       async run({ args, format, options }) {
         const directory = dependencies.currentDirectory();
         const scanRoot =
@@ -3488,7 +3491,7 @@ export async function main(
           description: "Show a saved scan by ID or unique prefix.",
         },
       ],
-      output: z.record(z.string(), z.unknown()).optional(),
+      output: jsonDocument.optional(),
       async run({ args: { scanId: requestedId = "latest" }, format, options }) {
         let scanId;
         try {
@@ -3552,7 +3555,7 @@ export async function main(
           description: "Show activity from a saved scan.",
         },
       ],
-      output: z.record(z.string(), z.unknown()).optional(),
+      output: jsonDocument.optional(),
       async run({ args: { scanId: requestedId = "latest" }, format }) {
         const scanId = await resolveHistoryId(requestedId, "any");
         const result = await history(async () => {
@@ -3596,7 +3599,7 @@ export async function main(
       examples: [{ args: { scanId: "SCAN_ID" } }],
       hint: "Execution failures keep available scan results under data in failed full-output JSON, JSONL, YAML, or TOON envelopes.",
       args: z.object({
-        scanId: z.string().min(1).describe("Interrupted scan identifier."),
+        scanId: requiredArgument.describe("Interrupted scan identifier."),
       }),
       options: z.object({
         dependencySource: DEPENDENCY_SOURCE_OPTION,
@@ -3806,7 +3809,7 @@ export async function main(
         all: optInFlag("Match all completed scans of the current repository."),
         ...MATCHING_OPTIONS.shape,
       }),
-      output: z.record(z.string(), z.unknown()).optional(),
+      output: jsonDocument.optional(),
       async run({ args, format, options }) {
         if (options.all) {
           if (args.beforeId !== undefined || args.afterId !== undefined) {
@@ -3858,7 +3861,7 @@ export async function main(
           "Use finding IDs and saved matches without calling a model or saving new decisions.",
         ),
       }),
-      output: z.record(z.string(), z.unknown()).optional(),
+      output: jsonDocument.optional(),
       async run({ args, format, options }) {
         const { skipModel, force, model, effort } = options;
         if (skipModel && (force || model || effort)) {
@@ -3927,10 +3930,9 @@ export async function main(
     hint: "Use --dry-run to preview the selected findings before publishing.",
     destructive: true,
     args: z.object({
-      scanDir: z
-        .string()
-        .optional()
-        .describe("Completed scan directory; omit to select a saved scan."),
+      scanDir: optionalText.describe(
+        "Completed scan directory; omit to select a saved scan.",
+      ),
     }),
     options: PUBLICATION_DESTINATION_OPTIONS.extend({
       findingId: repeatedValue("--finding-id").describe(
@@ -3951,10 +3953,7 @@ export async function main(
         .refine(
           (value) =>
             value === "linear" || value === "cloud" || value === "custom",
-          {
-            message:
-              "Unsupported publication destination. Use --to linear or --to custom.",
-          },
+          "Unsupported publication destination. Use --to linear or --to custom.",
         )
         .describe("Publish to linear or custom (required)."),
       findingsUrl: optionValue("--findings-url")
@@ -3971,7 +3970,7 @@ export async function main(
         "Skip findings already recorded for this exact Linear destination.",
       ),
     }),
-    output: z.record(z.string(), z.unknown()).optional(),
+    output: jsonDocument.optional(),
     async run({ args, format, options }) {
       return await withTerminalErrorsHandled(errorOutput, async () => {
         const controller = new AbortController();
@@ -4639,7 +4638,7 @@ export async function main(
           "Confirm the previewed input without a prompt. Continuum inbox updates require a matching --dry-run.",
         ),
       }),
-      output: z.record(z.string(), z.unknown()).optional(),
+      output: jsonDocument.optional(),
       async run({ args, options, format, formatExplicit, error: incurError }) {
         return await withTerminalErrorsHandled(errorOutput, async () => {
           const writeDiagnostic = (message: string): void =>
@@ -4968,7 +4967,7 @@ export async function main(
         scanDir: z.string().describe("Completed scan directory."),
       }),
       options: PUBLICATION_DESTINATION_OPTIONS,
-      output: z.record(z.string(), z.unknown()).optional(),
+      output: jsonDocument.optional(),
       async run({ args, options }) {
         return await withTerminalErrorsHandled(errorOutput, async () => {
           const { signal, removeSignals } = commandSignal(dependencies);
@@ -5007,10 +5006,9 @@ export async function main(
     hint: "Save the complete --format json output for publish findings --provider github. Dependabot and secret-scanning alerts are not supported. To save CSV or JSON findings as a local scan, see codex-security scan import --help.",
     destructive: false,
     args: z.object({
-      repository: z
-        .string()
-        .min(1)
-        .describe("GitHub repository in OWNER/REPO form."),
+      repository: requiredArgument.describe(
+        "GitHub repository in OWNER/REPO form.",
+      ),
     }),
     options: z.object({
       githubAlert: z
@@ -5041,7 +5039,7 @@ export async function main(
           repository: z.string(),
           number: positiveInteger,
           url: z.string(),
-          alert: z.record(z.string(), z.unknown()),
+          alert: jsonDocument,
         }),
       )
       .optional(),
@@ -5137,9 +5135,7 @@ export async function main(
           ),
           findingId: continuumFindingId.optional(),
           sourceRoot: optionValue("--source-root")
-            .refine(isAbsolute, {
-              message: "--source-root must be an absolute path.",
-            })
+            .refine(isAbsolute, "--source-root must be an absolute path.")
             .optional()
             .describe(
               "Absolute path of the selected checkout for --finding-id.",
@@ -5153,15 +5149,12 @@ export async function main(
             options.findingId !== undefined ||
             (options.sourceRoot === undefined &&
               options.repositoryName === undefined),
-          {
-            message:
-              "--source-root and --repository-name require --finding-id.",
-          },
+          "--source-root and --repository-name require --finding-id.",
         )
         .refine(
           (options) =>
             options.findingId === undefined || options.sourceRoot !== undefined,
-          { message: "--finding-id requires --source-root." },
+          "--finding-id requires --source-root.",
         ),
       output: continuumImportOutput.optional(),
       run: ({ args, options, error, format }) => {
@@ -5204,12 +5197,9 @@ export async function main(
       hint: "Defaults to published repository advisories. Use --github-advisory-source global with explicit --github-advisory IDs to select public database entries. Advisories do not establish an installed dependency or applicability to the selected repository.",
       destructive: false,
       args: z.object({
-        repository: z
-          .string()
-          .min(1)
-          .describe(
-            "Source repository, or target context for global IDs, in OWNER/REPO form.",
-          ),
+        repository: requiredArgument.describe(
+          "Source repository, or target context for global IDs, in OWNER/REPO form.",
+        ),
       }),
       options: z.object({
         githubAdvisory: z
@@ -5245,7 +5235,7 @@ export async function main(
             githubHost: z.string(),
             ghsaId: z.string(),
             url: z.string(),
-            advisory: z.record(z.string(), z.unknown()),
+            advisory: jsonDocument,
           }),
         )
         .optional(),
@@ -5288,7 +5278,7 @@ export async function main(
       hint: "Requires SNYK_TOKEN. Save the complete --format json output. Use publish findings --provider snyk with --to local or --to cloud.",
       destructive: false,
       args: z.object({
-        project: z.string().min(1).describe("Snyk project ID."),
+        project: requiredArgument.describe("Snyk project ID."),
       }),
       options: z.object({
         org: optionValue("--org").describe(
@@ -5364,10 +5354,9 @@ export async function main(
       hint: "Requires SEMGREP_APP_TOKEN with Web API access. Import the saved --format json output with publish findings --provider semgrep and --to local or --to cloud. Selected Guardian MCP captures also support both destinations.",
       destructive: false,
       args: z.object({
-        project: z
-          .string()
-          .min(1)
-          .describe("Exact Semgrep project name, typically owner/repository."),
+        project: requiredArgument.describe(
+          "Exact Semgrep project name, typically owner/repository.",
+        ),
       }),
       options: z.object({
         deployment: optionValue("--deployment").describe(
@@ -5426,12 +5415,11 @@ export async function main(
       hint: "Set TENZAI_SERVICE_ACCOUNT_TOKEN with read access and TENZAI_ORG_ID for multi-organization tenants. Save --format json for local import. Verify each finding belongs to this checkout.",
       destructive: false,
       args: z.object({
-        testId: z
-          .string()
-          .min(1)
-          .describe("Tenzai Test UUID or console link ID."),
+        testId: requiredArgument.describe(
+          "Tenzai Test UUID or console link ID.",
+        ),
       }),
-      output: z.array(z.record(z.string(), z.unknown())).optional(),
+      output: z.array(jsonDocument).optional(),
       run: ({ args, error, format }) => {
         setTerminalOutputFormat(format);
         return collectHostedFindings("Tenzai", error, (signal) =>
@@ -5482,7 +5470,7 @@ export async function main(
         ),
         yes: optInFlag("Confirm import of the reviewed selection."),
       }),
-      output: z.record(z.string(), z.unknown()).optional(),
+      output: jsonDocument.optional(),
       async run({ args, options, format, formatExplicit, error: incurError }) {
         return await withTerminalErrorsHandled(errorOutput, async () => {
           const humanSummary = !formatExplicit && useDefaultOutput(format);
@@ -5686,7 +5674,7 @@ export async function main(
     model: z.string(),
     reasoningEffort: z.string(),
     nextStep: z.string(),
-    configuration: z.record(z.string(), z.unknown()),
+    configuration: jsonDocument,
   });
 
   const cliOptions: Cli.create.Options = {
@@ -5728,12 +5716,9 @@ export async function main(
       description: "Draft SECURITY.md for review.",
       destructive: true,
       args: z.object({
-        repository: z
-          .string()
-          .optional()
-          .describe(
-            "Repository or component directory (default: current directory).",
-          ),
+        repository: optionalText.describe(
+          "Repository or component directory (default: current directory).",
+        ),
       }),
       options: z.object({
         path: optionalValue("--path").describe(
@@ -5766,9 +5751,7 @@ export async function main(
         "  codex-security policy . --output-dir ../policy-draft --json\n\n" +
         "Review the diff and notes. Edit the draft, then copy only SECURITY.md to the Policy target shown.\n" +
         "Your existing policy stays unchanged until you replace it.",
-      output: z
-        .union([z.record(z.string(), z.unknown()), z.string()])
-        .optional(),
+      output: z.union([jsonDocument, z.string()]).optional(),
       async run({ args, error: incurError, options, format }) {
         const { explicitOutput, transformFlag, filters } = frameworkFlags;
         const fail = (message: string, failureExitCode: number) => {
@@ -5903,10 +5886,9 @@ export async function main(
       destructive: true,
       alias: { config: "c" },
       args: z.object({
-        repository: z
-          .string()
-          .optional()
-          .describe("Repository root to scan (default: current directory)."),
+        repository: optionalText.describe(
+          "Repository root to scan (default: current directory).",
+        ),
       }),
       options: z
         .object({
@@ -6025,43 +6007,35 @@ export async function main(
         .refine(
           (options) =>
             options.leadWorkers === undefined || options.leads !== undefined,
-          {
-            message:
-              "--lead-workers requires --leads. For --include-dependencies, use --dependency-workers.",
-          },
+          "--lead-workers requires --leads. For --include-dependencies, use --dependency-workers.",
         )
         .refine(
           (options) =>
             options.dependencyWorkers === undefined ||
             options.leadWorkers === undefined,
-          {
-            message:
-              "Dependency and SARIF reviews share one limit. Use either --dependency-workers or --lead-workers.",
-          },
+          "Dependency and SARIF reviews share one limit. Use either --dependency-workers or --lead-workers.",
         )
         .refine(
           (options) => options.patchSeverity === undefined || options.patch,
-          {
-            message: "--patch-severity requires --patch.",
-          },
+          "--patch-severity requires --patch.",
         )
-        .refine((options) => !options.createPr || options.patch, {
-          message: "--create-pr requires --patch.",
-        })
-        .refine((options) => !options.patch || !options.dryRun, {
-          message: "--patch cannot be combined with --dry-run.",
-        })
-        .refine((options) => !options.validate || !options.dryRun, {
-          message: "--validate cannot be combined with --dry-run.",
-        })
+        .refine(
+          (options) => !options.createPr || options.patch,
+          "--create-pr requires --patch.",
+        )
+        .refine(
+          (options) => !options.patch || !options.dryRun,
+          "--patch cannot be combined with --dry-run.",
+        )
+        .refine(
+          (options) => !options.validate || !options.dryRun,
+          "--validate cannot be combined with --dry-run.",
+        )
         .refine(
           (options) =>
             !options.mock ||
             (!options.dryRun && !options.patch && !options.validate),
-          {
-            message:
-              "--mock cannot be combined with --dry-run, --patch, or --validate.",
-          },
+          "--mock cannot be combined with --dry-run, --patch, or --validate.",
         ),
       output: scanOutputSchema("SCAN_FAILED"),
       async run({ args, error: incurError, format, options }) {
@@ -6198,14 +6172,14 @@ export async function main(
         .refine(
           (options) =>
             !options.archiveExisting || options.outputDir !== undefined,
-          { message: "--archive-existing requires --output-dir." },
+          "--archive-existing requires --output-dir.",
         ),
       examples: [
         { args: { file: "findings.csv" } },
         { args: { file: "report" }, options: { inputFormat: "json" } },
       ],
       hint: "Finding IDs may repeat. Each occurrence ID must be unique within the file. Use FILE --json for JSON output. Legacy --csv FILE and --json FILE still select the input format.",
-      output: z.record(z.string(), z.unknown()).optional(),
+      output: jsonDocument.optional(),
       async run({ args, options, format, error: incurError }) {
         const directory = dependencies.currentDirectory();
         const inputFormat =
@@ -6257,10 +6231,9 @@ export async function main(
       hint: "Require a passing scan in CI to enforce a scan before merging.",
       destructive: true,
       args: z.object({
-        repository: z
-          .string()
-          .optional()
-          .describe("Git repository (default: current directory)."),
+        repository: optionalText.describe(
+          "Git repository (default: current directory).",
+        ),
       }),
       options: z.object({
         failOnSeverity: z
@@ -6335,10 +6308,9 @@ export async function main(
       description: "Suggest finding owners from CODEOWNERS and Git history.",
       destructive: false,
       args: z.object({
-        findings: z
-          .string()
-          .min(1)
-          .describe("Codex Security findings JSON file."),
+        findings: requiredArgument.describe(
+          "Codex Security findings JSON file.",
+        ),
       }),
       options: z.object({
         sourceRoot: optionalValue("--source-root").describe(
@@ -6349,7 +6321,7 @@ export async function main(
           "Reasoning effort (default: Codex Security effort).",
         ).shape,
       }),
-      output: z.record(z.string(), z.unknown()).optional(),
+      output: jsonDocument.optional(),
       async run({ args, options }) {
         const canceled = "Owner suggestions canceled.";
         return runFindingCommand(canceled, async (signal) => {
@@ -6424,7 +6396,7 @@ export async function main(
           "Classification reasoning effort (default: medium).",
         ).shape,
       }),
-      output: z.record(z.string(), z.unknown()).optional(),
+      output: jsonDocument.optional(),
       async run({ options }) {
         if (options.records)
           throw new CodexSecurityError(
@@ -6720,12 +6692,9 @@ export async function main(
               Number(options.componentsFile !== undefined) +
               Number(options.auto) ===
             1,
-          {
-            message:
-              "Choose exactly one of --component, --components-file, or --auto.",
-          },
+          "Choose exactly one of --component, --components-file, or --auto.",
         ),
-      output: z.record(z.string(), z.unknown()).optional(),
+      output: jsonDocument.optional(),
       async run({ args, options }) {
         const controller = new AbortController();
         let dashboard: ScanDashboard | null = null;
@@ -7045,7 +7014,7 @@ export async function main(
         },
       ],
       hint: "Omit the CSV to select repositories interactively. A configured output.directory can supply the results directory; --max-cost applies per repository attempt.",
-      output: z.record(z.string(), z.unknown()).optional(),
+      output: jsonDocument.optional(),
       async run({ args, options }) {
         const { signal, removeSignals } = commandSignal(dependencies);
         try {
@@ -7317,10 +7286,9 @@ export async function main(
         "framework output such as --schema; it does not change exported files.",
       destructive: true,
       args: z.object({
-        scanDir: z
-          .string()
-          .optional()
-          .describe("Saved result directory (default: latest completed scan)."),
+        scanDir: optionalText.describe(
+          "Saved result directory (default: latest completed scan).",
+        ),
       }),
       options: z
         .object({
@@ -7356,10 +7324,7 @@ export async function main(
             (options.artifact === "findings" &&
               (options.exportFormat === undefined ||
                 options.exportFormat === "sarif")),
-          {
-            message:
-              "--source-root is only supported with --export-format sarif",
-          },
+          "--source-root is only supported with --export-format sarif",
         ),
       async run({ args, options }) {
         rawExportOutput = options.output === "-";
@@ -7494,14 +7459,9 @@ export async function main(
         "Investigate findings, CVEs and packages, or validate saved findings with a provider.",
       destructive: true,
       args: z.object({
-        findings: z
-          .string()
-          .min(1, "A finding must not be empty.")
-          .array()
-          .optional()
-          .describe(
-            "Finding text, a local file path or file URL. Use text:VALUE to pass path-shaped prose. With --scan, pass saved finding IDs. To replace a failed paid Tenzai test, pass OCCURRENCE_ID@TEST_ID.",
-          ),
+        findings: findingArguments.describe(
+          "Finding text, a local file path or file URL. Use text:VALUE to pass path-shaped prose. With --scan, pass saved finding IDs. To replace a failed paid Tenzai test, pass OCCURRENCE_ID@TEST_ID.",
+        ),
       }),
       options: z.object({
         ...investigationOptions.shape,
@@ -7903,14 +7863,9 @@ export async function main(
         "Verify existing security fixes without changing the repository.",
       destructive: false,
       args: z.object({
-        findings: z
-          .string()
-          .min(1, "A finding must not be empty.")
-          .array()
-          .optional()
-          .describe(
-            "Finding text, a local file path or URL, or a saved finding identifier. Use text:VALUE to pass path-shaped prose.",
-          ),
+        findings: findingArguments.describe(
+          "Finding text, a local file path or URL, or a saved finding identifier. Use text:VALUE to pass path-shaped prose.",
+        ),
       }),
       options: z.object({
         host: optInFlag(
@@ -8185,7 +8140,7 @@ export async function main(
           description: "Patch a finding described in a file.",
         },
       ],
-      output: z.record(z.string(), z.unknown()).optional(),
+      output: jsonDocument.optional(),
       async run({ format, options, error: commandError }) {
         const jsonOutput = isJsonFormat(format);
         const structuredOutput = !useDefaultOutput(format);
@@ -8222,124 +8177,29 @@ export async function main(
           }
           // Pin the first automatic selection for all findings and the risk review.
           const patchConfiguration: SkillConfiguration = { ...options };
-          if (savedFindings) {
-            const selected = await selectSavedFindings(
-              positionals,
-              options.scan,
-              options.severity,
-              dependencies,
-            );
-            const { repository, scanId } = selected;
-            const validationPrompt = await resolvePatchValidationPrompt(
-              options.validationPromptFile,
-              repository,
-              dependencies.currentDirectory(),
-            );
-            const publication =
-              options.createPr && selected.findings.length > 0
-                ? await prepareSavedPatchPublication(repository, dependencies)
-                : undefined;
-            const patchBase =
-              publication?.worktree ??
-              (options.assessPatchRisk
-                ? await snapshotPatchTree(repository, dependencies)
-                : await snapshotPatchState(repository, dependencies));
-            const patches: FindingPatch[] = [];
-            patchResult = { scanId, repository, patches };
-            exitCode = await runFindingPatches(
-              selected,
-              patches,
-              patchConfiguration,
-              errorOutput,
-              dependencies,
-              {
-                auth: options.auth,
-                externalSandbox: options.externalSandbox,
-                validationPrompt,
-                verificationMode: options.verificationMode,
-                publication,
-              },
-            );
-            const interrupted = isInterruptedExit(exitCode);
-            const { files, git } = await capturePatchChanges(
-              repository,
-              patchBase,
-              dependencies,
-              publication ? ["--ignore-submodules=none"] : [],
-            ).catch((error: unknown) => {
-              if (!interrupted) throw error;
-              throw new CodexSecurityError(
-                `${PATCH_INTERRUPTED} Could not list changed files. Review the working tree before retrying.\n${errorMessage(error)}`,
-              );
-            });
-            patchResult = { ...patchResult, ...patchInventory(files) };
-            if (exitCode !== 0 || files.length === 0) {
-              throw new PatchCommandError(
-                exitCode === 0 ? "NO_PATCH_APPLIED" : "PATCH_FAILED",
-                `${interrupted ? PATCH_INTERRUPTED : "Patch did not complete successfully."} ${formatItemCount(files.length, "file")} changed. Review the working tree before retrying.`,
-              );
-            }
-            errorOutput.write(
-              `Patch applied. Files changed: ${files.length}.\n`,
-            );
-            let patchRisk: PatchRiskAssessment | undefined;
-            if (options.assessPatchRisk && git) {
-              const verified = publication
-                ? undefined
-                : verifiedPatchFiles(selected, patches);
-              if (publication ? publication.hasChanges : verified?.length) {
-                patchRisk = await runPatchRiskAssessment(
-                  {
-                    repository,
-                    environment: snapshots.assessmentEnvironment(),
-                    base: publication?.parent ?? git.base,
-                    head: publication?.tree ?? git.head,
-                    files: verified,
-                    observedFiles: files,
-                    configuration: patchConfiguration,
-                    auth: options.auth,
-                  },
-                  errorOutput,
-                  dependencies,
-                );
-              }
-            }
-            const pullRequest = publication
-              ? await createPatchPullRequest(
-                  repository,
-                  scanId,
-                  publication,
-                  errorOutput,
-                  dependencies,
-                  patchRisk,
-                )
-              : undefined;
-            if (structuredOutput) {
-              return {
-                ...patchResult,
-                ...(patchRisk === undefined
-                  ? {}
-                  : { patchRisk: { report: patchRisk.report } }),
-                ...(pullRequest === undefined ? {} : { pullRequest }),
-              };
-            }
-            return;
-          }
-          if (positionals.length === 0 && !linear) {
+
+          if (!savedFindings && !positionals.length && !linear)
             throw new CodexSecurityError(
               "Patch requires an issue, --linear-issue, or --linear-project.",
             );
-          }
-          if (options.severity !== undefined) {
+          if (!savedFindings && options.severity !== undefined)
             throw new CodexSecurityError(
               "--severity requires a saved finding identifier or --scan.",
             );
-          }
-          const repository = dependencies.currentDirectory();
+          const selected = savedFindings
+            ? await selectSavedFindings(
+                positionals,
+                options.scan,
+                options.severity,
+                dependencies,
+              )
+            : undefined;
+          const cwd = dependencies.currentDirectory();
+          const repository = selected?.repository ?? cwd;
           const validationPrompt = await resolvePatchValidationPrompt(
             options.validationPromptFile,
             repository,
-            repository,
+            cwd,
           );
           const imports = linear
             ? await importLinearIssues({
@@ -8352,10 +8212,11 @@ export async function main(
             imports.length === 0
               ? undefined
               : withoutLinearCredentials(dependencies.environment);
-          const publication = options.createPr
-            ? await prepareSavedPatchPublication(repository, dependencies)
-            : undefined;
-          if (publication && !publication.isClean)
+          const publication =
+            options.createPr && (!selected || selected.findings.length > 0)
+              ? await prepareSavedPatchPublication(repository, dependencies)
+              : undefined;
+          if (!selected && publication && !publication.isClean)
             throw new CodexSecurityError(
               "Pull request creation for supplied issues requires a clean working tree and index.",
             );
@@ -8364,88 +8225,131 @@ export async function main(
             (options.assessPatchRisk
               ? await snapshotPatchTree(repository, dependencies)
               : await snapshotPatchState(repository, dependencies));
-          const report = captureOutput();
-          exitCode = await runSkill(
-            "fix-finding",
-            [...positionals, ...imports],
-            patchConfiguration,
-            report.stream,
-            errorOutput,
-            dependencies,
-            {
-              environment,
-              auth: options.auth,
-              externalSandbox: options.externalSandbox,
-              validationPrompt,
-              verificationMode: options.verificationMode,
-            },
-          );
-          if (!structuredOutput)
-            await writeCliOutput(
-              output,
-              escapeTerminalText(report.text(), true),
+
+          const skillOptions = {
+            auth: options.auth,
+            externalSandbox: options.externalSandbox,
+            validationPrompt,
+            verificationMode: options.verificationMode,
+          };
+          const patches: FindingPatch[] = [];
+          let report: ReturnType<typeof captureOutput> | undefined;
+          if (selected) {
+            patchResult = { scanId: selected.scanId, repository, patches };
+            exitCode = await runFindingPatches(
+              selected,
+              patches,
+              patchConfiguration,
+              errorOutput,
+              dependencies,
+              { ...skillOptions, publication },
             );
+          } else {
+            report = captureOutput();
+            exitCode = await runSkill(
+              "fix-finding",
+              [...positionals, ...imports],
+              patchConfiguration,
+              report.stream,
+              errorOutput,
+              dependencies,
+              { ...skillOptions, environment },
+            );
+            if (!structuredOutput)
+              await writeCliOutput(
+                output,
+                escapeTerminalText(report.text(), true),
+              );
+          }
+
+          const interrupted = selected && isInterruptedExit(exitCode);
+          const diffOptions = publication ? ["--ignore-submodules=none"] : [];
+          if (publication && !selected) diffOptions.unshift("--relative");
           const { files, git } = await capturePatchChanges(
             repository,
             patchBase,
             dependencies,
-            publication ? ["--relative", "--ignore-submodules=none"] : [],
-          );
-          patchResult = { repository, ...patchInventory(files) };
-          if (exitCode !== 0) {
-            throw new PatchCommandError(
-              "PATCH_FAILED",
-              `Patch command exited with status ${exitCode}.`,
+            diffOptions,
+          ).catch((error: unknown) => {
+            if (!interrupted) throw error;
+            throw new CodexSecurityError(
+              `${PATCH_INTERRUPTED} Could not list changed files. Review the working tree before retrying.\n${errorMessage(error)}`,
             );
-          }
-          if (files.length === 0) {
+          });
+          patchResult = {
+            ...(selected ? patchResult : { repository }),
+            ...patchInventory(files),
+          };
+          if (exitCode !== 0 || files.length === 0) {
+            const message = selected
+              ? `${interrupted ? PATCH_INTERRUPTED : "Patch did not complete successfully."} ${formatItemCount(files.length, "file")} changed. Review the working tree before retrying.`
+              : exitCode !== 0
+                ? `Patch command exited with status ${exitCode}.`
+                : "No patch was applied; 0 files changed.";
             throw new PatchCommandError(
-              "NO_PATCH_APPLIED",
-              "No patch was applied; 0 files changed.",
+              exitCode === 0 ? "NO_PATCH_APPLIED" : "PATCH_FAILED",
+              message,
             );
           }
           errorOutput.write(`Patch applied. Files changed: ${files.length}.\n`);
-          if (publication && git) {
+          if (!selected && publication && git) {
             // Supplied issues select the changes under the current directory,
             // including both sides of a rename, from the completed snapshot.
             const reason = await publication.record(["."], git.base, git.head);
             if (reason) throw new CodexSecurityError(reason);
           }
-          const patchRisk =
-            options.assessPatchRisk && git
-              ? await runPatchRiskAssessment(
-                  {
-                    repository,
-                    environment: snapshots.assessmentEnvironment(environment),
-                    base: publication?.parent ?? git.base,
-                    head: publication?.tree ?? git.head,
-                    files: publication ? undefined : files,
-                    configuration: patchConfiguration,
-                    auth: options.auth,
-                  },
-                  errorOutput,
-                  dependencies,
-                )
-              : undefined;
+
+          let patchRisk: PatchRiskAssessment | undefined;
+          if (options.assessPatchRisk && git) {
+            // Published trees already contain just the selected changes.
+            // For local saved scans, assess only files verified per finding.
+            const scope = publication
+              ? undefined
+              : selected
+                ? verifiedPatchFiles(selected, patches)
+                : files;
+            if (
+              !selected ||
+              (publication ? publication.hasChanges : scope?.length)
+            ) {
+              patchRisk = await runPatchRiskAssessment(
+                {
+                  repository,
+                  environment: snapshots.assessmentEnvironment(environment),
+                  base: publication?.parent ?? git.base,
+                  head: publication?.tree ?? git.head,
+                  files: scope,
+                  observedFiles: selected ? files : undefined,
+                  configuration: patchConfiguration,
+                  auth: options.auth,
+                },
+                errorOutput,
+                dependencies,
+              );
+            }
+          }
           let pullRequest: { branch: string; url: string } | undefined;
           if (publication) {
-            const identifier = directPatchIdentifier(positionals, imports);
+            const { patchId, introduction } = selected
+              ? { patchId: selected.scanId, introduction: PATCH_PR_BODY }
+              : directPatchDetails(positionals, imports);
             pullRequest = await createPatchPullRequest(
               repository,
-              identifier ?? directPatchDigest(positionals, imports),
+              patchId,
               publication,
               errorOutput,
               dependencies,
               patchRisk,
-              identifier === undefined
-                ? "Applies a security fix generated from supplied issue data."
-                : `Applies a security fix generated for ${identifier}.`,
+              introduction,
             );
           }
           if (structuredOutput)
             return {
               ...patchResult,
-              report: report.text(),
+              ...(report ? { report: report.text() } : {}),
+              ...(selected && patchRisk
+                ? { patchRisk: { report: patchRisk.report } }
+                : {}),
               ...(pullRequest === undefined ? {} : { pullRequest }),
             };
         } catch (error) {
@@ -10441,13 +10345,21 @@ function directPatchIdentifier(
   return isLinearIssueIdentifier(candidate) ? candidate : undefined;
 }
 
-function directPatchDigest(
+function directPatchDetails(
   positionals: readonly string[],
   imports: readonly ImportedIssue[],
-): string {
-  return `issues-${sha256Text(
-    JSON.stringify([...positionals, ...imports.map(({ id }) => id)]),
-  ).slice(0, 12)}`;
+) {
+  const identifier = directPatchIdentifier(positionals, imports);
+  if (identifier !== undefined)
+    return {
+      patchId: identifier,
+      introduction: `Applies a security fix generated for ${identifier}.`,
+    };
+  const issues = [...positionals, ...imports.map(({ id }) => id)];
+  return {
+    patchId: `issues-${sha256Text(JSON.stringify(issues)).slice(0, 12)}`,
+    introduction: "Applies a security fix generated from supplied issue data.",
+  };
 }
 
 async function publishPatchBranch(

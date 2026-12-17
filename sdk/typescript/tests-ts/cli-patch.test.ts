@@ -507,6 +507,28 @@ describe("scan and patch workflow", () => {
     }
   });
 
+  test.each([130, 143])(
+    "direct patch preserves a file listing error after interrupt %i",
+    async (status) => {
+      const result = await runWorkflow(
+        ["patch", "text:Synthetic issue", "--json"],
+        {
+          onCodex: () => status,
+          onRepositoryCommand: (_command, args) => {
+            if (args.includes("--name-only"))
+              throw new Error("Cannot list files");
+            return "";
+          },
+        },
+      );
+      expect(result.exitCode).toBe(status);
+      expect(JSON.parse(result.stdout).error).toEqual({
+        code: "PATCH_FAILED",
+        message: "Cannot list files",
+      });
+    },
+  );
+
   test("a closed JSON pipe preserves the patch interrupt status", async () => {
     const result = resultWithFindings(["high"]);
     const stdout = failingOutput("async");
