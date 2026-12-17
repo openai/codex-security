@@ -4,6 +4,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { promisify } from "node:util";
+import type { WorkbenchFields } from "../src/workbench-arguments.ts";
 import { importSource } from "./import-module.ts";
 
 test("workbench timeouts account for target snapshots and retain helper diagnostics", async (t) => {
@@ -39,48 +40,43 @@ test("workbench timeouts account for target snapshots and retain helper diagnost
     },
   );
 
-  const begin = "begin-deep-scan";
-  for (const launch of [
-    () => savedScanCommand(begin, { targetPath: "project" }),
-    () => runWorkbench([begin, "--target-path", "project"]),
-    () => runWorkbench([begin, "--target-path=-project"]),
-  ]) {
-    await assert.rejects(launch(), {
-      message:
-        /begin-deep-scan timed out after 3600 seconds: helper diagnostic/,
+  async function check(
+    seconds: number,
+    command: string,
+    args: string[] | WorkbenchFields = [],
+  ) {
+    const result = Array.isArray(args)
+      ? runWorkbench([command, ...args])
+      : savedScanCommand(command, args);
+    await assert.rejects(result, {
+      message: `Codex Security workbench ${command} timed out after ${seconds} seconds: helper diagnostic`,
       cause: failure,
     });
-    assert.equal(timeout, 3_600_000);
+    assert.equal(timeout, seconds * 1000, command);
   }
-  await assert.rejects(
-    savedScanCommand(begin, { scanId: "existing", targetPath: undefined }),
-    /timed out after 300 seconds/,
-  );
-  assert.equal(timeout, 300_000);
 
-  const publication = [
-    [begin, "--scan-id", "existing"],
-    ["cancel-scan"],
-    ["fail-scan"],
-    ["preserve-scan-results"],
-    ["complete-scan"],
-    ["finding-issues"],
-    ["start-prompt-only-scan"],
-    ["start-scan"],
-    ["get-scan"],
-    ["mark-handoff-delivered", "--return-context"],
-  ];
-  for (const args of publication) {
-    await assert.rejects(runWorkbench(args), {
-      message: new RegExp(`${args[0]}.*timed out.*300.*helper diagnostic`),
-      cause: failure,
-    });
-    assert.equal(timeout, 300_000, args.join(" "));
-  }
-  for (const name of ["inspect-target", "mark-handoff-delivered"]) {
-    await assert.rejects(runWorkbench([name]), /timed out.*30 /);
-    assert.equal(timeout, 30_000);
-  }
+  const begin = "begin-deep-scan";
+  await check(3600, begin, { targetPath: "project" });
+  await check(3600, begin, ["--target-path", "project"]);
+  await check(3600, begin, ["--target-path=-project"]);
+  await check(300, begin, { scanId: "existing", targetPath: undefined });
+  await check(300, begin, ["--scan-id", "existing"]);
+  await check(300, "mark-handoff-delivered", { returnContext: true });
+  await check(300, "mark-handoff-delivered", ["--return-context"]);
+  for (const command of [
+    "cancel-scan",
+    "fail-scan",
+    "preserve-scan-results",
+    "complete-scan",
+    "finding-issues",
+    "start-prompt-only-scan",
+    "start-scan",
+    "get-scan",
+  ])
+    await check(300, command);
+  await check(30, "inspect-target");
+  await check(30, "mark-handoff-delivered");
+
   failure = Object.assign(new Error("buffer too large"), {
     killed: true,
     code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",

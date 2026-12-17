@@ -79,7 +79,7 @@ export async function savedScanCommand(
     },
     (_key, value) => (typeof value === "string" ? value.toWellFormed() : value),
   );
-  return executeWorkbench({ command, fields }, input, signal);
+  return executeWorkbench(command, fields, input, signal);
 }
 
 export async function runWorkbench(
@@ -89,6 +89,7 @@ export async function runWorkbench(
 ): Promise<JsonObject> {
   const { stateDirectory, configuredState } = statePath(PLUGIN_ROOT);
   return executeWorkbench(
+    args[0],
     args,
     JSON.stringify({
       stateDirectory,
@@ -119,15 +120,12 @@ function workbenchTimeout(
   request: WorkbenchFields | string[],
 ): number {
   const argv = Array.isArray(request);
-  // Starting by path can hash the whole tree twice before registration.
-  // A scan ID reuses the registered snapshot.
+  // Only a path launch can hash the whole tree twice during registration.
   if (command === "begin-deep-scan") {
     const byPath = argv
-      ? request.some(
-          (arg) => arg === "--target-path" || arg.startsWith("--target-path="),
-        )
+      ? request.some((arg) => /^--target-path(?:=|$)/u.test(arg))
       : request.targetPath !== undefined;
-    if (byPath) return 60 * 60_000;
+    if (byPath) return 3_600_000;
   }
   const contextHandoff =
     command === "mark-handoff-delivered" &&
@@ -138,13 +136,12 @@ function workbenchTimeout(
 }
 
 async function executeWorkbench(
-  request: { command: PayloadCommand; fields: WorkbenchFields } | string[],
+  command: string,
+  request: WorkbenchFields | string[],
   input: string,
   signal?: AbortSignal,
 ): Promise<JsonObject> {
-  const native = !Array.isArray(request);
-  const command = native ? request.command : request[0];
-  const timeout = workbenchTimeout(command, native ? request.fields : request);
+  const timeout = workbenchTimeout(command, request);
   const env = {
     ...process.env,
     CODEX_MCP_NODE_PATH: process.env.CODEX_MCP_NODE_PATH || process.execPath,
@@ -155,7 +152,7 @@ async function executeWorkbench(
     [
       "--disable-warning=ExperimentalWarning",
       join(PLUGIN_ROOT, "mcp", "helpers.mjs"),
-      native ? request.command : "workbench-cli",
+      Array.isArray(request) ? "workbench-cli" : command,
     ],
     {
       cwd: PLUGIN_ROOT,
