@@ -120,11 +120,12 @@ tracks usage, and controls publication. Neither operation publishes a pull
 request or closes a finding. If saving a result fails, retry that write without
 resubmitting execution.
 
-## Resumable repairs
+## Resumable patches
 
-Run `cs patch run skill` for the [input and dispatch loop](hosted-patch/SKILL.md)
-when your host runs the [multi-pass roles](../../../docs/multi-pass.md) across
-separate CLI calls. The host provides the agents and enforces their sandboxes.
+Run `cs patch run skill` for the
+[input and dispatch loop](hosted-multi-pass-patch/SKILL.md) when your host runs
+the [multi-pass roles](../../../docs/multi-pass.md) across separate CLI calls.
+The host provides the agents and enforces their sandboxes.
 Protect the state directory because it contains source, responses and reviews.
 
 `next` returns outstanding requests with stable IDs. Preserve pending workspaces

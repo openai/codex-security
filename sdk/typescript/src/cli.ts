@@ -12112,7 +12112,7 @@ async function prepareMultiPassRuntime(
     if (status !== 0)
       throw new CodexSecurityError(
         diagnostic.text().trimEnd() ||
-          "Codex repair turn exited with code " + status,
+          "Codex patch turn exited with code " + status,
       );
     return response.text();
   };

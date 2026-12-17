@@ -188,7 +188,7 @@ function validatePatch(patch: string) {
       .some((section) => !section.includes("\nindex ") && dirty.test(section))
   )
     throw new CandidateExportError(
-      "The patch cannot export changes inside Git submodules or new nested repositories. Keep build checkouts outside the repair tree.",
+      "The patch cannot export changes inside Git submodules or new nested repositories. Keep build checkouts outside the patch workspace.",
     );
 }
 

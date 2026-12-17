@@ -211,7 +211,7 @@ async function advance(run: Run, source: StepSource, step: PatchStep) {
   } catch (error) {
     if (!(error instanceof PendingPatchTurn)) throw error;
     if (step.action === "finalize")
-      throw new Error("This repair is still awaiting role submissions.");
+      throw new Error("This patch run is still awaiting role submissions.");
     if (result && !consumed) throw new Error("This role has already finished.");
   } finally {
     await work.cleanup();
@@ -262,7 +262,7 @@ export async function runPatchStep(
       })) ||
     input.revision !== (await repositoryRevision(repository, signal))
   )
-    throw new Error("Use the pinned Git checkout root for this repair.");
+    throw new Error("Use the pinned Git checkout root for this patch run.");
   input.repository = repository;
   const host = await patchHost(repository, environment, signal);
   if (fresh) {
@@ -272,7 +272,7 @@ export async function runPatchStep(
 
   const release = await acquireSqliteExecutionLock(
     join(state, "lock.sqlite3"),
-    "This repair is already running.",
+    "This patch is already running.",
   );
   try {
     const path = join(state, "run.json");
@@ -307,11 +307,11 @@ export async function runPatchStep(
     // A submission may have committed between reading the input and locking.
     const run: Run = await json(path);
     if (run.fingerprint !== fingerprint)
-      throw new Error("The saved repair inputs or runtime changed.");
+      throw new Error("The saved patch inputs or runtime changed.");
     run.input = input;
     for (const { request } of Object.values(run.pending)) {
       const entry = await lstat(request.directory).catch(nullIfMissingFile);
-      if (!entry?.isDirectory()) throw new Error("Invalid repair workspace.");
+      if (!entry?.isDirectory()) throw new Error("Invalid patch workspace.");
     }
     const completed = await advance(
       run,

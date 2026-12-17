@@ -509,7 +509,10 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
   assert.equal(
     runLauncher(["patch", "run", "skill"]).trim(),
     (
-      await readFile(join(packageRoot, "docs/hosted-patch/SKILL.md"), "utf8")
+      await readFile(
+        join(packageRoot, "docs/hosted-multi-pass-patch/SKILL.md"),
+        "utf8",
+      )
     ).trim(),
   );
   const { flow } = await import(

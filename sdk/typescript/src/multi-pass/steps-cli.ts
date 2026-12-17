@@ -11,7 +11,7 @@ export function patchRunCommands(
   const file = z.string().min(1);
   const options = z.object({
     state: file.describe(
-      "Private repair state directory outside the checkout.",
+      "Private directory for patch state outside the checkout.",
     ),
   });
   const config = { format: "json", mcp: false, options } as const;
@@ -26,13 +26,16 @@ export function patchRunCommands(
     description: "Coordinate a resumable multi-pass patch across CLI calls.",
   })
     .command("skill", {
-      description: "Print the resumable repair instructions.",
+      description: "Print the multi-pass patch instructions.",
       format: "md",
       output: z.string(),
       mcp: false,
       run: () =>
         readFile(
-          new URL("../../docs/hosted-patch/SKILL.md", import.meta.url),
+          new URL(
+            "../../docs/hosted-multi-pass-patch/SKILL.md",
+            import.meta.url,
+          ),
           "utf8",
         ),
     })

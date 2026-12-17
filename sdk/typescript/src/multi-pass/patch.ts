@@ -128,7 +128,7 @@ export async function applyMultiPassWinner(
   expectedBefore?: string,
 ) {
   signal.throwIfAborted();
-  // A single local repair starts from one pinned commit. Snapshot-based
+  // A single local patch starts from one pinned commit. Snapshot-based
   // workflows can also operate on an unborn HEAD.
   const head = () =>
     git(["rev-parse", snapshot ? "--revs-only" : "--verify", "HEAD"]);
@@ -322,7 +322,7 @@ export async function runMultiPassWorker(
   notify(() => input.onCheckpoint?.(checkpoint));
   const release = await acquireSqliteExecutionLock(
     join(checkpoint, "lock.sqlite3"),
-    "This repair is already running.",
+    "This patch is already running.",
   );
   let root: string | undefined;
   try {

@@ -65,7 +65,7 @@
     "docs/hosted-scans.md",
     "docs/validate-records.md",
     "docs/hosted-remediation.md",
-    "docs/hosted-patch/SKILL.md",
+    "docs/hosted-multi-pass-patch/SKILL.md",
     "docs/telemetry.md"
   ],
   "publishConfig": {
