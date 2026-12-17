@@ -2110,14 +2110,15 @@ export class ScanCostTracker {
     let previousSize: number;
     do {
       previousSize = usages.size;
-      for (const { threadId, parentThreadId } of this.#sessions.values()) {
+      for (const session of this.#sessions.values()) {
         if (
-          threadId !== null &&
-          parentThreadId !== null &&
-          usages.has(parentThreadId) &&
-          !usages.has(threadId)
-        )
-          usages.set(threadId, null);
+          session.threadId !== null &&
+          session.parentThreadId !== null &&
+          usages.has(session.parentThreadId) &&
+          !usages.has(session.threadId)
+        ) {
+          usages.set(session.threadId, null);
+        }
       }
     } while (usages.size !== previousSize);
     for (const [session, error] of unreadable) {
@@ -2191,13 +2192,13 @@ export class ScanCostTracker {
         }
       }
       interrupted ||= session.interrupted;
-      const usage = session.usage;
-      if (usage !== null) {
-        const workerReceipt = workerReceipts.usages.get(threadId);
-        if (usage.total_tokens >= (workerReceipt?.total_tokens ?? 0))
-          incomplete.delete(threadId);
-        retainThreadUsage(usages, threadId, usage);
-      }
+      if (
+        session.usage !== null &&
+        session.usage.total_tokens >=
+          (workerReceipts.usages.get(threadId)?.total_tokens ?? 0)
+      )
+        incomplete.delete(threadId);
+      retainThreadUsage(usages, threadId, session.usage);
       if (!observe) continue;
       let worker: number | undefined;
       if (threadId !== this.#threadId) {
