@@ -103,6 +103,7 @@ import {
   isExternalModelProvider,
   validateScanCyberAccessProgram,
   mergedCodexConfig,
+  removeReplayApprovalPolicy,
   resolveCodexProfile,
   resolveCommandAuthConfig,
   MODEL_FILE_SETTINGS,
@@ -1809,6 +1810,7 @@ export class CodexSecurity {
     const configuration = await mergedCodexConfig(
       this.config,
       scanCodexHome(this.#dependencies.environment),
+      localScan ? "scan" : undefined,
     );
     if (localScan)
       scanApprovalPolicy(configuration, notifyObserver(options, "onWarning"));
@@ -2787,6 +2789,7 @@ export class CodexSecurity {
         // from the readable recipe in the existing private replay snapshot.
         delete recipeConfig["model_providers"];
         replayOverrides = privateReplayOverrides(overrides, recipeConfig);
+        removeReplayApprovalPolicy(replayOverrides, recipeConfig);
         resolveNestedConfigPaths(replayOverrides, scanDir);
       } else {
         // The readable recipe can contain a provider's defaults in place of its overrides.
@@ -5364,7 +5367,11 @@ export class CodexSecurity {
     try {
       const ambientHome = scanCodexHome(environment);
       const requestedConfig = resolveCommandAuthConfig(
-        await mergedCodexConfig(this.config, ambientHome),
+        await mergedCodexConfig(
+          this.config,
+          ambientHome,
+          scanMode ? "scan" : undefined,
+        ),
         ambientHome,
       );
       const providerAuth = scanProviderAuth(requestedConfig);
