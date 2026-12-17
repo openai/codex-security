@@ -501,11 +501,14 @@ describe("scan and patch workflow", () => {
     for (const [command, failSnapshot] of [
       [savedPatch, false],
       [savedPatch, true],
+      [[...savedPatch, "--full-output"], false],
+      [["patch", "--scan", "scan-1", "--format=jsonl", "--full-output"], true],
       [["scan", "--patch", "--json"], false],
     ] as const) {
       const f = await publicationFixtures({}, ["high", "high", "high"]);
       let calls = 0;
-      const outcome = await runWorkflow([...command, "--create-pr"], {
+      const args = [...command, "--create-pr"];
+      const outcome = await runWorkflow(args, {
         ...f,
         onRepositoryCommand: runGitRepositoryCommand,
         onCodex: (...args) => {
@@ -518,7 +521,13 @@ describe("scan and patch workflow", () => {
       });
       expect(outcome.exitCode, outcome.stderr).toBe(status);
       expect(calls).toBe(2);
-      const data = JSON.parse(outcome.stdout);
+      const result = JSON.parse(outcome.stdout);
+      const full = args.includes("--full-output");
+      if (full) {
+        expect(result.ok).toBe(false);
+        expect(result.error.code).toBe("PATCH_FAILED");
+      }
+      const data = full ? result.data : result;
       expect(data.patches).toMatchObject([{ status: "verified" }]);
       if (failSnapshot) {
         expect(data.scanId).toBe("scan-1");
@@ -528,9 +537,9 @@ describe("scan and patch workflow", () => {
         ).toBe("unfinished\n");
         for (const key of ["applied", "filesChanged", "files"])
           expect(data).not.toHaveProperty(key);
-        expect(data.error.message).toContain("nested");
+        expect(result.error.message).toContain("nested");
         expect(outcome.stderr).toContain("Review the working tree");
-      } else if (command === savedPatch) {
+      } else if (command[0] === "patch") {
         expect(data.files).toEqual(["src/finding-1.ts", "src/finding-2.ts"]);
         expect(outcome.stderr).toContain("2 files changed");
       }
