@@ -47,7 +47,7 @@ export function deepScanOptions(
     if ((options.mode ?? DEFAULT_SCAN_MODE) !== "deep") {
       throw new CodexSecurityError("Deep scan settings require deep mode.");
     }
-    selected[name] = requireDeepScanValue(name, value, name);
+    selected[name] = requireDeepScanValue(name, value);
   }
   if (minutes.data !== undefined && options.mode === "deep") {
     if (minutes.data > 5760) {
@@ -55,7 +55,7 @@ export function deepScanOptions(
         "Deep scan maxTimeMinutes / --max-time must be no greater than 5760 minutes.",
       );
     }
-    const hours = minutes.data / 60;
+    const hours = requireDeepScanValue("maxTimeHours", minutes.data / 60);
     if (hoursConflict(hours, selected.maxTimeHours)) {
       throw new CodexSecurityError(
         "Conflicting maxTimeMinutes / --max-time and maxTimeHours / --max-time-hours settings.",
@@ -77,7 +77,7 @@ export function deepScanOptions(
 function requireDeepScanValue(
   name: keyof DeepScanOptions,
   value: unknown,
-  label: string,
+  label: string = name,
 ): number {
   const parsed = DeepScanSettingsSchema.shape[name].unwrap().safeParse(value);
   if (!parsed.success) {
