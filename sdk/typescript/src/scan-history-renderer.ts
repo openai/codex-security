@@ -41,6 +41,10 @@ const SEVERITY_COLORS: Record<string, number> = {
   INFORMATIONAL: 37,
 };
 
+const severityOrder = Object.keys(SEVERITY_COLORS);
+const severityRank = (level: string) =>
+  severityOrder.indexOf(level.toUpperCase());
+
 const KNOWN_SINCE_DATE = new Intl.DateTimeFormat("en-US", {
   month: "short",
   day: "numeric",
@@ -97,6 +101,15 @@ export function renderScanHistory(
     `  ${accent("◆")} ${strong("CODEX SECURITY")}  ${accent("/")}  ${strong(labels[command])}`,
     `  ${accent("━".repeat(width - 4))}`,
   ];
+  const separator = `  ${accent("·")}  `;
+  const shortId = (id: unknown) => clean(id).slice(0, 8);
+  const statusBadge = (status: string) => {
+    const complete = status === "complete";
+    return paint(
+      `${complete ? "✓" : "●"} ${status.toUpperCase()}`,
+      complete ? 32 : status === "running" ? 36 : 31,
+    );
+  };
 
   const wrap = (
     value: string | readonly string[],
@@ -106,34 +119,38 @@ export function renderScanHistory(
     const available = width - indent - 2;
     let line = "";
     let lineWidth = 0;
+    const flush = () => {
+      lines.push(`${prefix || " ".repeat(indent)}${line}`);
+      prefix = undefined;
+      line = "";
+      lineWidth = 0;
+    };
     const words =
       typeof value === "string" ? clean(value).split(/\s+/) : value.map(clean);
     for (const word of words) {
-      if (line.length > 0 && lineWidth + stringWidth(word) + 1 > available) {
-        lines.push(`${prefix || " ".repeat(indent)}${line}`);
-        prefix = undefined;
-        line = "";
-        lineWidth = 0;
-      }
-      if (line.length > 0) {
+      if (line && lineWidth + stringWidth(word) + 1 > available) flush();
+      if (line) {
         line += " ";
         lineWidth += 1;
       }
       for (const { segment } of graphemes.segment(word)) {
         const segmentWidth = stringWidth(segment);
-        if (lineWidth + segmentWidth > available) {
-          lines.push(`${prefix || " ".repeat(indent)}${line}`);
-          prefix = undefined;
-          line = "";
-          lineWidth = 0;
-        }
+        if (lineWidth + segmentWidth > available) flush();
         line += segment;
         lineWidth += segmentWidth;
       }
     }
-    if (line.length > 0) {
-      lines.push(`${prefix || " ".repeat(indent)}${line}`);
-    }
+    if (line) flush();
+  };
+
+  const link = (item: JsonObject, kind: "MATCHED" | "RELATED") => {
+    const scanId = item["scanId"];
+    if (kind === "MATCHED" || scanId !== undefined)
+      lines.push(
+        `                ${strong(kind + " SCAN")} ${accent(shortId(scanId))}`,
+      );
+    wrap(`↳ ${clean(item["title"])}`, 18);
+    if (kind === "RELATED") wrap(clean(item["reason"]), 20);
   };
 
   const finding = (entry: JsonObject, includeReason = true): void => {
@@ -146,17 +163,17 @@ export function renderScanHistory(
     const after = entry["afterOccurrenceIds"] as string[] | undefined;
     const grouped =
       before?.length || after?.length
-        ? `  ${accent("·")}  ${before?.length ?? (entry["beforeOccurrenceId"] ? 1 : 0)} → ${after?.length ?? (entry["afterOccurrenceId"] ? 1 : 0)}`
+        ? `${separator}${before?.length ?? (entry["beforeOccurrenceId"] ? 1 : 0)} → ${after?.length ?? (entry["afterOccurrenceId"] ? 1 : 0)}`
         : "";
     const matches = entry["matches"] as JsonObject[] | undefined;
     const related = entry["related"] as JsonObject[] | undefined;
     const knownScanIds = entry["knownScanIds"] as string[] | undefined;
     const knownScans = knownScanIds?.length
-      ? ` in ${clean(knownScanIds[0]).slice(0, 8)}${knownScanIds.length > 1 ? ` … ${clean(knownScanIds[knownScanIds.length - 1]).slice(0, 8)}` : ""}`
+      ? ` in ${shortId(knownScanIds[0])}${knownScanIds.length > 1 ? ` … ${shortId(knownScanIds[knownScanIds.length - 1])}` : ""}`
       : "";
     const knownSince =
       command === "show" && matches?.length && entry["knownSince"]
-        ? `  ${accent("·")}  ${strong(`Known since ${KNOWN_SINCE_DATE.format(new Date(clean(entry["knownSince"])))}`)}${knownScans}`
+        ? `${separator}${strong(`Known since ${KNOWN_SINCE_DATE.format(new Date(clean(entry["knownSince"])))}`)}${knownScans}`
         : "";
     const location = (entry["locations"] as JsonObject[] | undefined)?.[0];
     const path =
@@ -167,27 +184,14 @@ export function renderScanHistory(
     const showLinkedFindings = command !== "show" || options.showLinkedFindings;
     if (matches?.length && showLinkedFindings) {
       lines.push(`              ${accent("↔")} ${strong("LINKED FINDINGS")}`);
-      for (const match of matches) {
-        lines.push(
-          `                ${strong("MATCHED SCAN")} ${accent(clean(match["scanId"]).slice(0, 8))}`,
-        );
-        wrap(`↳ ${clean(match["title"])}`, 18);
-      }
+      for (const match of matches) link(match, "MATCHED");
     }
     if (related?.length) {
       lines.push(
         `              ${accent("↔")} ${related.length} related finding${related.length === 1 ? "" : "s"}, kept separate`,
       );
       if (showLinkedFindings) {
-        for (const relation of related) {
-          if (relation["scanId"] !== undefined) {
-            lines.push(
-              `                ${strong("RELATED SCAN")} ${accent(clean(relation["scanId"]).slice(0, 8))}`,
-            );
-          }
-          wrap(`↳ ${clean(relation["title"])}`, 18);
-          wrap(clean(relation["reason"]), 20);
-        }
+        for (const relation of related) link(relation, "RELATED");
       }
     }
     const reason =
@@ -198,14 +202,12 @@ export function renderScanHistory(
             "; ",
           )
         : undefined);
-    if (includeReason && reason && (!matches?.length || showLinkedFindings)) {
-      if (matches?.length) {
-        lines.push(`                ${strong("SAME ROOT CAUSE")}`);
-        wrap(clean(reason), 18);
-      } else {
-        wrap(`↳ ${clean(reason)}`, 14);
-      }
-    }
+    if (!includeReason || !reason || (matches?.length && !showLinkedFindings))
+      return;
+    if (matches?.length) {
+      lines.push(`                ${strong("SAME ROOT CAUSE")}`);
+      wrap(clean(reason), 18);
+    } else wrap(`↳ ${clean(reason)}`, 14);
   };
 
   if (command === "list") {
@@ -228,7 +230,7 @@ export function renderScanHistory(
     };
     const repositoriesByLabel = Map.groupBy(repositoryPaths, repositoryLabel);
     lines.push(
-      `  ${strong(clean(basename(root)))}  ${accent("·")}  ${scans.length} ${scans.length === 1 ? "scan" : "scans"}${latest === undefined ? "" : `  ${accent("·")}  latest: ${clean(latest)} finding${latest === 1 ? "" : "s"}`}`,
+      `  ${strong(clean(basename(root)))}${separator}${scans.length} ${scans.length === 1 ? "scan" : "scans"}${latest === undefined ? "" : `${separator}latest: ${clean(latest)} finding${latest === 1 ? "" : "s"}`}`,
     );
     if (!multipleRepositories && target && target !== root) wrap([target], 4);
     lines.push("");
@@ -239,12 +241,7 @@ export function renderScanHistory(
     }
     for (const scan of scans) {
       const status = clean((scan["progress"] as JsonObject)["status"]);
-      const complete = status === "complete";
-      const statusColor = complete ? 32 : status === "running" ? 36 : 31;
-      const statusLabel = paint(
-        `${complete ? "✓" : "●"} ${status.toUpperCase()}`,
-        statusColor,
-      );
+      const statusLabel = statusBadge(status);
       const started = clean(scan["startedAt"]).slice(0, 10);
       const findings = clean(scan["findingCount"]);
       const repositoryPath = String(scan["targetPath"]);
@@ -257,7 +254,6 @@ export function renderScanHistory(
         if (ambiguous) wrap([repositoryPath], 4);
       } else {
         lines.push(`  ${clean(scan["scanId"])}`);
-        const separator = `  ${accent("·")}  `;
         const summary = `${findings} finding${scan["findingCount"] === 1 ? "" : "s"}${separator}${statusLabel}`;
         const scanRepository = ambiguous ? clean(repositoryPath) : label;
         const location = multipleRepositories ? scanRepository + separator : "";
@@ -297,7 +293,7 @@ export function renderScanHistory(
       lines.push(`  No saved scan for ${repository}`);
     } else {
       lines.push(
-        `  ${strong(basename(repository))}  ${accent("·")}  ${findings.length} open finding${findings.length === 1 ? "" : "s"}`,
+        `  ${strong(basename(repository))}${separator}${findings.length} open finding${findings.length === 1 ? "" : "s"}`,
       );
     }
     for (const entry of findings) {
@@ -312,103 +308,74 @@ export function renderScanHistory(
         );
     }
   } else if (command === "show") {
-    const status = clean((result["progress"] as JsonObject)["status"]);
-    const statusColor =
-      status === "complete" ? 32 : status === "running" ? 36 : 31;
+    const progress = result["progress"] as JsonObject;
+    const status = clean(progress["status"]);
+    const field = (label: string, value: string) => {
+      lines.push(`  ${strong(label)}  ${value}`);
+    };
     lines.push(
-      `  ${strong(clean(basename(result["targetPath"] as string)))}  ${accent("·")}  ${clean(result["scanId"])}`,
-      `  ${paint(`${status === "complete" ? "✓" : "●"} ${status.toUpperCase()}`, statusColor)}  ${accent("·")}  ${clean(result["mode"])}`,
+      `  ${strong(clean(basename(result["targetPath"] as string)))}${separator}${clean(result["scanId"])}`,
+      `  ${statusBadge(status)}${separator}${clean(result["mode"])}`,
     );
     for (const [label, time] of savedScanTimestamps(result))
-      lines.push(`  ${strong(label.toUpperCase())}  ${clean(time)}`);
+      field(label.toUpperCase(), clean(time));
     const canonicalCoverage = result["coverage"] as
       | (CoverageSummary & {
           deferredCount?: number;
           deferredReview?: { reason: string; paths: string[] }[];
         })
       | undefined;
-    if (canonicalCoverage) {
-      wrap(
-        formatCoverageScopeParts(canonicalCoverage),
-        11,
-        `  ${strong("SCOPE")}  `,
-      );
-    }
-    if (result["failureMessage"]) {
-      wrap(String(result["failureMessage"]), 11, `  ${paint("ERROR", 31)}  `);
-    }
-    const warnings = result["warnings"];
+    const message = (label: string, value: string | readonly string[]) =>
+      wrap(value, 11, `  ${label}  `);
+    if (canonicalCoverage)
+      message(strong("SCOPE"), formatCoverageScopeParts(canonicalCoverage));
+    const { failureMessage, warnings } = result;
+    if (failureMessage) message(paint("ERROR", 31), String(failureMessage));
     if (Array.isArray(warnings)) {
-      for (const warning of warnings) {
-        if (typeof warning === "string") {
-          wrap(warning, 11, `  ${paint("WARNING", 33)}  `);
-        }
-      }
+      for (const warning of warnings)
+        if (typeof warning === "string") message(paint("WARNING", 33), warning);
     }
-    if (result["parentScanId"]) {
-      lines.push(
-        `  ${strong("PARENT SCAN")}  ${clean(result["parentScanId"]).slice(0, 8)}`,
-      );
-    }
+    if (result["parentScanId"])
+      field("PARENT SCAN", shortId(result["parentScanId"]));
     const summary = result["severityCounts"] as JsonObject | undefined;
     if (summary) {
-      lines.push(
-        `  ${Object.entries(summary)
-          .filter(([, count]) => count)
-          .sort(
-            ([left], [right]) =>
-              Object.keys(SEVERITY_COLORS).indexOf(left.toUpperCase()) -
-              Object.keys(SEVERITY_COLORS).indexOf(right.toUpperCase()),
-          )
-          .map(([severity, count]) => {
-            const label = clean(severity).toUpperCase();
-            return paint(
-              `${clean(count)} ${label}`,
-              SEVERITY_COLORS[label] ?? 37,
-            );
-          })
-          .join(`  ${accent("·")}  `)}`,
-      );
+      const counts = Object.entries(summary)
+        .filter(([, count]) => count)
+        .sort(([a], [b]) => severityRank(a) - severityRank(b))
+        .map(([severity, count]) => {
+          const label = clean(severity).toUpperCase();
+          return paint(
+            `${clean(count)} ${label}`,
+            SEVERITY_COLORS[label] ?? 37,
+          );
+        });
+      lines.push(`  ${counts.join(separator)}`);
     }
     const recipe = result["recipe"] as JsonObject | undefined;
-    const target = recipe?.["target"] as JsonObject | undefined;
-    if (target) {
-      lines.push(
-        `  ${strong("SAVED SCOPE")}  ${clean(JSON.stringify(target))}`,
-      );
-    }
-    const deepScan = recipe?.["deepScan"] as JsonObject | undefined;
-    if (deepScan) {
-      lines.push(
-        `  ${strong("DEEP SCAN")}  ${clean(JSON.stringify(deepScan))}`,
-      );
-    }
+    if (recipe?.["target"])
+      field("SAVED SCOPE", clean(JSON.stringify(recipe["target"])));
+    if (recipe?.["deepScan"])
+      field("DEEP SCAN", clean(JSON.stringify(recipe["deepScan"])));
     const config = recipe?.["config"] as JsonObject | undefined;
     if (config && Object.keys(config).length > 0) {
-      lines.push(
-        `  ${strong("CONFIGURATION")}  ${Object.entries(config)
-          .map(([key, value]) => {
-            return `${clean(key)}=${clean(typeof value === "object" ? JSON.stringify(value) : value)}`;
-          })
-          .join(`  ${accent("·")}  `)}`,
+      const settings = Object.entries(config).map(
+        ([key, value]) =>
+          `${clean(key)}=${clean(typeof value === "object" ? JSON.stringify(value) : value)}`,
       );
+      field("CONFIGURATION", settings.join(separator));
     }
-    const coverage = (result["progress"] as JsonObject)["coverage"] as
-      JsonObject | undefined;
+    const { filesTotal, closedRows, worklistRows } =
+      (progress["coverage"] as JsonObject | undefined) ?? {};
     if (status === "complete") {
-      if (coverage?.["filesTotal"] != null) {
+      if (filesTotal != null) {
         const estimate =
           result["sourceFileCountEstimated"] === true ? " (estimated)" : "";
-        lines.push(
-          `  ${strong("SOURCE FILES")}  ${clean(coverage["filesTotal"])} in scope${estimate}`,
-        );
+        field("SOURCE FILES", `${clean(filesTotal)} in scope${estimate}`);
       }
-      if (
-        coverage?.["closedRows"] != null &&
-        coverage["worklistRows"] != null
-      ) {
-        lines.push(
-          `  ${strong("SOURCE REVIEW TASKS")}  ${clean(coverage["closedRows"])} of ${clean(coverage["worklistRows"])} closed`,
+      if (closedRows != null && worklistRows != null) {
+        field(
+          "SOURCE REVIEW TASKS",
+          `${clean(closedRows)} of ${clean(worklistRows)} closed`,
         );
       }
       const deferred = canonicalCoverage?.deferredReview;
@@ -432,37 +399,25 @@ export function renderScanHistory(
           for (const path of paths) wrap([path], 6);
         }
       }
-    } else if (coverage) {
-      const parts = [
-        ...(coverage["worklistRows"] == null
-          ? []
-          : [
-              `${clean(coverage["closedRows"])} of ${clean(coverage["worklistRows"])} reviewed`,
-            ]),
-        ...(coverage["filesTotal"] == null
-          ? []
-          : [
-              `${clean(coverage["filesTotal"])} file${coverage["filesTotal"] === 1 ? "" : "s"}`,
-            ]),
-      ];
-      if (parts.length > 0) {
-        lines.push(
-          `  ${strong("REVIEW")}  ${parts.join(`  ${accent("·")}  `)}`,
-        );
-      }
+    } else {
+      const parts = [];
+      if (worklistRows != null)
+        parts.push(`${clean(closedRows)} of ${clean(worklistRows)} reviewed`);
+      if (filesTotal != null)
+        parts.push(`${clean(filesTotal)} file${filesTotal === 1 ? "" : "s"}`);
+      if (parts.length) field("REVIEW", parts.join(separator));
     }
     const knowledgeBase = recipe?.["knowledgeBasePaths"] as
       string[] | undefined;
     if (knowledgeBase?.length) {
-      lines.push(
-        `  ${strong("KNOWLEDGE BASE")}  ${knowledgeBase.map((path) => dim(clean(path))).join(", ")}`,
+      field(
+        "KNOWLEDGE BASE",
+        knowledgeBase.map((path) => dim(clean(path))).join(", "),
       );
     }
     if (Array.isArray(recipe?.["leadSources"])) {
-      lines.push(
-        `  ${strong("SCAN INPUTS")}  ${dim(recipe["leadSources"].map(clean).join(", "))}`,
-        `    Lead reviewer limit: ${clean(recipe["leadWorkers"])}`,
-      );
+      field("SCAN INPUTS", dim(recipe["leadSources"].map(clean).join(", ")));
+      lines.push(`    Lead reviewer limit: ${clean(recipe["leadWorkers"])}`);
       if (recipe["onLeadResolutionFailure"] !== undefined)
         lines.push(
           `    Missing dependency source: ${clean(recipe["onLeadResolutionFailure"])}`,
@@ -472,14 +427,11 @@ export function renderScanHistory(
     }
     const inputs = recipe?.["scanInputs"] as JsonObject | undefined;
     if (inputs) {
-      lines.push(
-        `  ${strong("SCAN INSTRUCTIONS")}  ${inputs["scanPromptSha256"] ? `sha256:${clean(inputs["scanPromptSha256"])}` : "none"}`,
-      );
+      const hash = inputs["scanPromptSha256"];
+      field("SCAN INSTRUCTIONS", hash ? `sha256:${clean(hash)}` : "none");
       const knowledge = inputs["knowledgeBase"] as JsonObject | null;
       if (knowledge) {
-        lines.push(
-          `  ${strong("KNOWLEDGE SNAPSHOT")}  sha256:${clean(knowledge["sha256"])}`,
-        );
+        field("KNOWLEDGE SNAPSHOT", `sha256:${clean(knowledge["sha256"])}`);
         for (const document of knowledge["documents"] as JsonObject[]) {
           lines.push(
             `    ${clean(document["name"])}  sha256:${clean(document["sha256"])}`,
@@ -508,13 +460,11 @@ export function renderScanHistory(
         typeof result["findingCount"] === "number"
           ? result["findingCount"]
           : findings.length;
-      lines.push(
-        "",
-        `  ${strong("FINDINGS")}  ${strong(
-          result["findingsTruncated"] || count > findings.length
-            ? `${findings.length} of ${count}`
-            : String(count),
-        )}`,
+      const truncated = result["findingsTruncated"] || count > findings.length;
+      lines.push("");
+      field(
+        "FINDINGS",
+        strong(truncated ? `${findings.length} of ${count}` : String(count)),
       );
       for (const entry of findings) {
         lines.push("");
@@ -528,7 +478,7 @@ export function renderScanHistory(
       );
     }
     lines.push(
-      `  ${clean(result["beforeScanId"]).slice(0, 8)} → ${clean(result["afterScanId"]).slice(0, 8)}`,
+      `  ${shortId(result["beforeScanId"])} → ${shortId(result["afterScanId"])}`,
     );
     const groups = Map.groupBy(result["findings"] as JsonObject[], (entry) =>
       entry["status"] === "unknown" &&
@@ -554,15 +504,13 @@ export function renderScanHistory(
     }
     if (summaryLength > 2) lines.push(summaryLine);
 
-    for (const status of Object.keys(STATUS_STYLES)) {
+    for (const [status, style] of Object.entries(STATUS_STYLES)) {
       const group = groups.get(status);
       if (!group) continue;
       group.sort(
-        (first, second) =>
-          Object.keys(SEVERITY_COLORS).indexOf(findingSeverity(first)) -
-          Object.keys(SEVERITY_COLORS).indexOf(findingSeverity(second)),
+        (a, b) =>
+          severityRank(findingSeverity(a)) - severityRank(findingSeverity(b)),
       );
-      const style = STATUS_STYLES[status]!;
       const title = `${style.icon} ${status[0]!.toUpperCase()}${status.slice(1).replaceAll("_", " ")}`;
       const heading = `${title} (${group.length} finding${group.length === 1 ? "" : "s"})`;
       const rule = "━".repeat(Math.max(2, width - heading.length - 8));

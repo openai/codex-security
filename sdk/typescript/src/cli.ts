@@ -431,7 +431,7 @@ import {
   type ScanComparisonOptions,
   type ScanMatchingPlan,
 } from "./scan-comparison.js";
-import { scanActivitiesFromEvent } from "./scan-activity.js";
+import { scanActivitiesFromEvent, type ScanActivity } from "./scan-activity.js";
 import {
   OperationTelemetry,
   type OperationTelemetryEvent,
@@ -1024,59 +1024,90 @@ function renderPublicationSummary(
   return `${lines.join("\n")}\n`;
 }
 
-class PublicationProgressPresenter {
-  readonly #stream: Writable;
-  readonly #dependencies: CliDependencies;
-  readonly #repository: string;
-  readonly #seenActivities = new Set<string>();
-  #dashboard: ScanDashboard | null = null;
+function supportsProgress(env: NodeJS.ProcessEnv) {
+  return env["CI"] === undefined && env["TERM"] !== "dumb";
+}
 
-  public constructor(
-    stream: Writable,
-    dependencies: CliDependencies,
-    repository: string,
-  ) {
-    this.#stream = stream;
-    this.#dependencies = dependencies;
-    this.#repository = repository;
-  }
+function supportsColor(env: NodeJS.ProcessEnv) {
+  return env["NO_COLOR"] === undefined && env["TERM"] !== "dumb";
+}
 
-  public start(): void {
-    if (
-      this.#stream.isTTY !== true ||
-      this.#dependencies.environment["CI"] !== undefined ||
-      this.#dependencies.environment["TERM"] === "dumb"
-    ) {
-      return;
-    }
+function activityRecorder(write: (message: string) => void) {
+  const seen = new Set<string>();
+  return (dashboard: ScanDashboard | null, activity: ScanActivity) => {
+    if (dashboard) return dashboard.record(activity);
+    const { id, kind, description } = activity;
+    const key = `${id}\0${description}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const label = kind === "reasoning" || kind === "message" ? "Codex" : "Tool";
+    write(`${label}: ${description}`);
+  };
+}
 
-    const dashboard = new ScanDashboard(this.#stream, {
-      repository: this.#repository,
-      presentation: "publication",
-      clock: this.#dependencies,
-      color: this.#dependencies.environment["NO_COLOR"] === undefined,
-    });
+function startFindingsDashboard(
+  stream: Writable,
+  dependencies: CliDependencies,
+  repository: string,
+  verificationTotal?: number,
+) {
+  const dashboard = new ScanDashboard(stream, {
+    repository,
+    presentation:
+      verificationTotal === undefined ? "publication" : "verification",
+    clock: dependencies,
+    color: dependencies.environment["NO_COLOR"] === undefined,
+  });
+  if (verificationTotal === undefined)
     dashboard.setStage("Connecting to Linear");
-    try {
-      dashboard.start();
-      this.#dashboard = dashboard;
-    } catch {}
+  else {
+    dashboard.setPublicationProgress(0, verificationTotal);
+    dashboard.setStage(`Verifying findings · 0/${verificationTotal}`);
+  }
+  try {
+    dashboard.start();
+    return dashboard;
+  } catch {
+    return null;
+  }
+}
+
+function publicationProgress(
+  stream: Writable,
+  dependencies: CliDependencies,
+  repository: string,
+) {
+  let dashboard: ScanDashboard | null = null;
+  const record = activityRecorder((message) => write(message, true));
+
+  function start() {
+    if (stream.isTTY === true && supportsProgress(dependencies.environment))
+      dashboard = startFindingsDashboard(stream, dependencies, repository);
   }
 
-  public stop(): void {
-    try {
-      this.#dashboard?.stop();
-    } catch {}
-    this.#dashboard = null;
+  function stop() {
+    notify(() => dashboard?.stop());
+    dashboard = null;
   }
 
-  public observe(event: PublishScanProgress): void {
+  function write(message: string, compact = false) {
+    const sanitized = diagnosticValue(message);
+    const visible = compact
+      ? fitProgressLine(
+          sanitized,
+          Math.max(24, Math.min(stream.columns ?? 120, 160)),
+        )
+      : sanitized;
+    stream.write(`${visible}\n`);
+  }
+
+  function observe(event: PublishScanProgress) {
     if (event.type === "started") {
-      if (this.#dashboard !== null) {
-        this.#dashboard.setPublicationProgress(0, event.total);
-        this.#dashboard.setStage(`Publishing findings · 0/${event.total}`);
+      if (dashboard !== null) {
+        dashboard.setPublicationProgress(0, event.total);
+        dashboard.setStage(`Publishing findings · 0/${event.total}`);
       } else {
-        this.#write(
+        write(
           `Publishing ${formatItemCount(event.total, "finding")} to Linear.`,
         );
       }
@@ -1085,10 +1116,7 @@ class PublicationProgressPresenter {
 
     if (event.type === "codex_event") {
       if (!isJsonObject(event.event)) return;
-      for (const activity of scanActivitiesFromEvent(
-        event.event,
-        this.#repository,
-      )) {
+      for (const activity of scanActivitiesFromEvent(event.event, repository)) {
         const item = event.event["item"];
         const tool = isJsonObject(item) ? item["tool"] : undefined;
         const hidesShellCommand =
@@ -1105,27 +1133,15 @@ class PublicationProgressPresenter {
               paths: [],
             }
           : activity;
-        if (this.#dashboard !== null) {
-          this.#dashboard.record(visibleActivity);
-          continue;
-        }
-        const key = `${visibleActivity.id}\0${visibleActivity.description}`;
-        if (this.#seenActivities.has(key)) continue;
-        this.#seenActivities.add(key);
-        const label =
-          visibleActivity.kind === "reasoning" ||
-          visibleActivity.kind === "message"
-            ? "Codex"
-            : "Tool";
-        this.#write(`${label}: ${visibleActivity.description}`, true);
+        record(dashboard, visibleActivity);
       }
       return;
     }
 
     if (event.type === "handoff_recorded") {
       const message = `[${event.recorded}/${event.total}] Saved Linear publication evidence.`;
-      if (this.#dashboard === null) this.#write(message, true);
-      else this.#dashboard.setStage(message);
+      if (dashboard === null) write(message, true);
+      else dashboard.setStage(message);
       return;
     }
 
@@ -1134,105 +1150,74 @@ class PublicationProgressPresenter {
         event.error === undefined
           ? `Created ${event.issueIdentifier ?? event.findingId}`
           : `Failed ${event.findingId}: ${event.error}`;
-      if (this.#dashboard !== null) {
-        this.#dashboard.setPublicationProgress(event.completed, event.total);
-        this.#dashboard.setStage(
+      if (dashboard !== null) {
+        dashboard.setPublicationProgress(event.completed, event.total);
+        dashboard.setStage(
           `Publishing findings · ${event.completed}/${event.total}`,
         );
-        this.#dashboard.note(detail);
+        dashboard.note(detail);
       } else {
-        this.#write(`[${event.completed}/${event.total}] ${detail}`, true);
+        write(`[${event.completed}/${event.total}] ${detail}`, true);
       }
       return;
     }
 
     const summary = `Published ${event.created}/${formatItemCount(event.total, "finding")}${event.failed === 0 ? "" : ` (${event.failed} failed)`}.`;
-    if (this.#dashboard !== null) {
-      this.#dashboard.setPublicationProgress(
+    if (dashboard !== null) {
+      dashboard.setPublicationProgress(
         event.created + event.failed,
         event.total,
       );
-      this.#dashboard.setStage(summary);
+      dashboard.setStage(summary);
     } else {
-      this.#write(summary);
+      write(summary);
     }
   }
 
-  #write(message: string, compact = false): void {
-    const sanitized = diagnosticValue(message);
-    if (!compact) {
-      this.#stream.write(`${sanitized}\n`);
-      return;
-    }
-    const width = Math.max(24, Math.min(this.#stream.columns ?? 120, 160));
-    const visible = fitProgressLine(sanitized, width);
-    this.#stream.write(`${visible}\n`);
-  }
+  return { start, stop, observe };
 }
 
-class FindingProgressPresenter {
-  readonly #stream: Writable;
-  readonly #dependencies: CliDependencies;
-  readonly #repository: string;
-  readonly #total: number;
-  readonly #progress: Progress;
-  readonly #seenActivities = new Set<string>();
-  readonly #reasoning = new Map<string, string>();
-  #dashboard: ScanDashboard | null = null;
+function findingProgress(
+  stream: Writable,
+  dependencies: CliDependencies,
+  repository: string,
+  total: number,
+  interactive = true,
+) {
+  const progress = new Progress(
+    stream,
+    dependencies,
+    interactive && supportsProgress(dependencies.environment),
+  );
+  let dashboard: ScanDashboard | null = null;
+  const record = activityRecorder(note);
+  const reasoning = new Map<string, string>();
 
-  public constructor(
-    stream: Writable,
-    dependencies: CliDependencies,
-    repository: string,
-    total: number,
-    interactive = true,
-  ) {
-    this.#stream = stream;
-    this.#dependencies = dependencies;
-    this.#repository = repository;
-    this.#total = total;
-    this.#progress = new Progress(
-      stream,
-      dependencies,
-      interactive &&
-        dependencies.environment["CI"] === undefined &&
-        dependencies.environment["TERM"] !== "dumb",
-    );
+  function startVerification() {
+    if (progress.interactive)
+      dashboard = startFindingsDashboard(
+        stream,
+        dependencies,
+        repository,
+        total,
+      );
+    if (!dashboard)
+      note(
+        `Verifying ${formatItemCount(total, "finding")} against the current checkout.`,
+      );
   }
 
-  public startVerification(): void {
-    if (this.#progress.interactive) {
-      const dashboard = new ScanDashboard(this.#stream, {
-        repository: this.#repository,
-        presentation: "verification",
-        clock: this.#dependencies,
-        color: this.#dependencies.environment["NO_COLOR"] === undefined,
-      });
-      dashboard.setPublicationProgress(0, this.#total);
-      dashboard.setStage(`Verifying findings · 0/${this.#total}`);
-      try {
-        dashboard.start();
-        this.#dashboard = dashboard;
-        return;
-      } catch {}
-    }
-
-    this.note(
-      `Verifying ${formatItemCount(this.#total, "finding")} against the current checkout.`,
-    );
-  }
-
-  public startPatch(finding: Finding, index: number): void {
+  function startPatch(finding: Finding, index: number) {
     try {
-      this.#progress.startTimer(
-        `Patching ${index + 1}/${this.#total} · ${safePatchText(finding.title)}`,
+      progress.startTimer(
+        `Patching ${index + 1}/${total} · ${safePatchText(finding.title)}`,
       );
     } catch {
-      this.stop();
+      stop();
     }
   }
 
-  public observe(event: Readonly<Record<string, unknown>>): void {
+  function observe(event: Readonly<Record<string, unknown>>) {
     const method = event["method"];
     const params = event["params"];
     if (!isJsonObject(params)) {
@@ -1244,9 +1229,9 @@ class FindingProgressPresenter {
       const id = params["itemId"];
       const delta = params["delta"];
       if (typeof id !== "string" || typeof delta !== "string") return;
-      if (this.#dashboard === null) return;
-      const text = `${this.#reasoning.get(id) ?? ""}${delta}`;
-      this.#reasoning.set(id, text);
+      if (dashboard === null) return;
+      const text = `${reasoning.get(id) ?? ""}${delta}`;
+      reasoning.set(id, text);
       normalized = {
         type: "item.updated",
         item: { id, type: "reasoning", text },
@@ -1285,51 +1270,54 @@ class FindingProgressPresenter {
       return;
     }
 
-    for (const activity of scanActivitiesFromEvent(
-      normalized,
-      this.#repository,
-    )) {
-      if (this.#dashboard !== null) {
-        this.#dashboard.record(activity);
-        continue;
-      }
-      const key = `${activity.id}\0${activity.description}`;
-      if (this.#seenActivities.has(key)) continue;
-      this.#seenActivities.add(key);
-      const label =
-        activity.kind === "reasoning" || activity.kind === "message"
-          ? "Codex"
-          : "Tool";
-      this.note(`${label}: ${activity.description}`);
+    for (const activity of scanActivitiesFromEvent(normalized, repository)) {
+      record(dashboard, activity);
     }
   }
 
-  public complete(results: readonly FindingVerification[]): void {
-    if (this.#dashboard === null) return;
-    this.#dashboard.setPublicationProgress(results.length, this.#total);
-    this.#dashboard.setStage(
-      `Verification complete · ${results.length}/${this.#total}`,
-    );
+  function complete(results: readonly FindingVerification[]) {
+    if (dashboard === null) return;
+    dashboard.setPublicationProgress(results.length, total);
+    dashboard.setStage(`Verification complete · ${results.length}/${total}`);
     for (const result of results) {
-      this.#dashboard.note(`${result.status.toUpperCase()} ${result.id}`);
+      dashboard.note(`${result.status.toUpperCase()} ${result.id}`);
     }
   }
 
-  public stop(): void {
-    try {
-      this.#progress.stopTimer();
-      this.#dashboard?.stop();
-    } catch {}
-    this.#dashboard = null;
+  function stop() {
+    notify(() => {
+      progress.stopTimer();
+      dashboard?.stop();
+    });
+    dashboard = null;
   }
 
-  public note(message: string): void {
-    try {
-      this.#progress.writeAboveTimer(() => {
-        this.#stream.write(`${safePatchText(message)}\n`);
-      });
-    } catch {}
+  function note(message: string) {
+    notify(() =>
+      progress.writeAboveTimer(() => {
+        stream.write(`${safePatchText(message)}\n`);
+      }),
+    );
   }
+
+  function errorStream(capture?: ReturnType<typeof captureOutput>["stream"]) {
+    return new NodeWritable({
+      write(chunk, _encoding, callback) {
+        capture?.write(chunk);
+        stop();
+        void writeCliOutput(stream, chunk).then(() => callback(), callback);
+      },
+    });
+  }
+  return {
+    startVerification,
+    startPatch,
+    observe,
+    complete,
+    stop,
+    note,
+    errorStream,
+  };
 }
 
 function modelOptions(
@@ -1584,7 +1572,7 @@ const SANDBOX_UNAVAILABLE_MESSAGE =
   "The patch sandbox could not start. Check the runner's sandbox permissions and retry. No patch was applied; 0 files changed.";
 
 interface SkillRunOptions {
-  patchProgress?: FindingProgressPresenter;
+  patchProgress?: ReturnType<typeof findingProgress>;
   readonly signal?: AbortSignal;
   context?: string;
   contextFile?: string;
@@ -3203,9 +3191,7 @@ export async function main(
     }
     renderedOutput = renderScanHistory(result, command, {
       columns: output.columns,
-      color:
-        dependencies.environment["NO_COLOR"] === undefined &&
-        dependencies.environment["TERM"] !== "dumb",
+      color: supportsColor(dependencies.environment),
       now: dependencies.now(),
       ...settings,
     });
@@ -4016,7 +4002,7 @@ export async function main(
           error === controller.signal.reason
             ? `Any upload already in flight may have been accepted. Check Cloud before retrying.${csvRetryHint}`
             : errorMessage(error);
-        let presentation: PublicationProgressPresenter | undefined;
+        let presentation: ReturnType<typeof publicationProgress> | undefined;
         let firstSignalAt = 0;
         let removeSignalListeners: (() => void) | undefined;
         let cloudBatch:
@@ -4241,8 +4227,7 @@ export async function main(
             const now = dependencies.now();
             const emphasizeRepository =
               errorOutput.isTTY === true &&
-              dependencies.environment["NO_COLOR"] === undefined &&
-              dependencies.environment["TERM"] !== "dumb";
+              supportsColor(dependencies.environment);
             const repositories = new Map<string, string>();
             const scansById = new Map<
               string,
@@ -4507,7 +4492,7 @@ export async function main(
             return { ...result };
           }
 
-          const progress = new PublicationProgressPresenter(
+          const progress = publicationProgress(
             errorOutput,
             dependencies,
             publicationRepository,
@@ -4536,8 +4521,7 @@ export async function main(
               ...(options.dryRun
                 ? {}
                 : {
-                    onProgress: (event: PublishScanProgress) =>
-                      progress.observe(event),
+                    onProgress: progress.observe,
                   }),
             });
           } finally {
@@ -4557,9 +4541,7 @@ export async function main(
           if (!options.dryRun && useDefaultOutput(format)) {
             renderedOutput = renderPublicationSummary(
               result,
-              output.isTTY === true &&
-                dependencies.environment["NO_COLOR"] === undefined &&
-                dependencies.environment["TERM"] !== "dumb",
+              output.isTTY === true && supportsColor(dependencies.environment),
             );
           }
           return { ...result };
@@ -6831,8 +6813,7 @@ export async function main(
             !options.headless &&
             !options.planOnly &&
             errorOutput.isTTY === true &&
-            dependencies.environment["CI"] === undefined &&
-            dependencies.environment["TERM"] !== "dumb"
+            supportsProgress(dependencies.environment)
           ) {
             const dashboardConfig = await mergedCodexConfig(
               config,
@@ -8063,7 +8044,7 @@ export async function main(
             batchedVerification = batches.length > 1;
             const progress = batchedVerification
               ? undefined
-              : new FindingProgressPresenter(
+              : findingProgress(
                   errorOutput,
                   dependencies,
                   repository,
@@ -8082,18 +8063,9 @@ export async function main(
                   identifiers;
                 const response = captureOutput();
                 const diagnostics = captureOutput();
-                const verificationErrors = progress
-                  ? new NodeWritable({
-                      write(chunk, _encoding, callback) {
-                        diagnostics.stream.write(chunk);
-                        progress.stop();
-                        void writeCliOutput(errorOutput, chunk).then(
-                          () => callback(),
-                          callback,
-                        );
-                      },
-                    })
-                  : diagnostics.stream;
+                const verificationErrors =
+                  progress?.errorStream(diagnostics.stream) ??
+                  diagnostics.stream;
                 exitCode = await runSkill(
                   "verify-fix",
                   selected === undefined ? [...positionals, ...imports] : [],
@@ -8109,7 +8081,7 @@ export async function main(
                     signal: controller?.signal,
                     verificationMode: options.verificationMode,
                     environment,
-                    onEvent: progress?.observe.bind(progress),
+                    onEvent: progress?.observe,
                   },
                 );
                 if (exitCode === 130 || exitCode === 143) {
@@ -11434,7 +11406,7 @@ async function runFindingPatches(
   for (const finding of await remediationFindings(selected, dependencies)) {
     const response = captureOutput();
     const instruction = options.findingInstructions?.[finding.occurrenceId];
-    const progress = new FindingProgressPresenter(
+    const progress = findingProgress(
       stderr,
       dependencies,
       repository,
@@ -11442,12 +11414,7 @@ async function runFindingPatches(
       interactive,
     );
     progress.startPatch(finding, patches.length);
-    const patchErrors = new NodeWritable({
-      write(chunk, _encoding, callback) {
-        progress.stop();
-        void writeCliOutput(stderr, chunk).then(() => callback(), callback);
-      },
-    });
+    const patchErrors = progress.errorStream();
     let status: number;
     let changes: Set<string> | { before: string; after: string };
     try {
@@ -11467,7 +11434,7 @@ async function runFindingPatches(
           findingInstructions: instruction?.trim()
             ? { [finding.occurrenceId]: instruction }
             : undefined,
-          onEvent: progress.observe.bind(progress),
+          onEvent: progress.observe,
         },
       );
       if (status === 130 || status === 143) {
@@ -13314,8 +13281,7 @@ async function executeScan(
       dependencies,
       interactive &&
         !arguments_.headless &&
-        dependencies.environment["CI"] === undefined &&
-        dependencies.environment["TERM"] !== "dumb",
+        supportsProgress(dependencies.environment),
     );
     if (progress.interactive && !arguments_.dryRun && !verbose) {
       dashboard = new ScanDashboard(errorOutput, {
@@ -13381,6 +13347,11 @@ async function executeScan(
       progress?.stopTimer();
       if (message !== undefined) progress?.stage(message);
       if (restartTimer) progress?.startTimer(runningMessage());
+    };
+    const reportPhase = (stage: string, message: string) => {
+      if (!dashboard) return refreshProgress(message);
+      dashboard.setStage(stage);
+      dashboard.note(message);
     };
     const totalsUpdateCount = () => usageUpdateCount + costUpdateCount;
     if (arguments_.mock) {
@@ -13531,16 +13502,10 @@ async function executeScan(
           : undefined,
       onOutputArchived: (archiveDir) => {
         diagnostic("scan.output_archived", { archive_dir: archiveDir });
-        if (dashboard !== null) {
-          dashboard.note(
-            `Moved existing results to: ${errorMessage(archiveDir)}`,
-          );
-          return;
-        }
+        const message = `Moved existing results to: ${errorMessage(archiveDir)}`;
+        if (dashboard) return dashboard.note(message);
         progress?.stopTimer();
-        errorOutput.write(
-          `Moved existing results to: ${errorMessage(archiveDir)}\n`,
-        );
+        errorOutput.write(`${message}\n`);
       },
       signal: preparationAbortController.signal,
       onScanRegistered: (scan) => {
@@ -13589,50 +13554,35 @@ async function executeScan(
             "source" in authentication ? authentication.source : undefined,
           verified: authentication.verified,
         });
+        const label =
+          authentication.method === "api_key"
+            ? `API key from ${authentication.source}`
+            : authentication.method === "aws_credentials"
+              ? `AWS credentials from ${authentication.source}`
+              : authentication.method === "command"
+                ? "native Codex command"
+                : authentication.method === "host"
+                  ? "native provider configuration"
+                  : "stored Codex credentials";
+        const bedrockNote =
+          "Amazon Bedrock uses AWS authentication; OpenAI sign-in is not required for model access or local results.";
         if (dashboard !== null) {
-          dashboard.note(
-            authentication.method === "api_key"
-              ? `Using API key from ${authentication.source}`
-              : authentication.method === "aws_credentials"
-                ? `Using AWS credentials from ${authentication.source}`
-                : authentication.method === "command"
-                  ? "Using native Codex command authentication"
-                  : authentication.method === "host"
-                    ? "Using native provider configuration"
-                    : "Using stored Codex credentials",
-          );
-          if (bedrock) {
-            dashboard.note(
-              "Amazon Bedrock uses AWS authentication; OpenAI sign-in is not required for model access or local results.",
-            );
-          }
+          const suffix =
+            authentication.method === "command" ? " authentication" : "";
+          dashboard.note(`Using ${label}${suffix}`);
+          if (bedrock) dashboard.note(bedrockNote);
           return;
         }
         progress?.stopTimer();
-        if (authentication.method === "api_key") {
+        progress?.stage(`Authentication: ${label}.`);
+        if (
+          authentication.method === "api_key" &&
+          providerAuth.providerEnvKey === undefined
+        )
           progress?.stage(
-            `Authentication: API key from ${authentication.source}.`,
+            "To use your ChatGPT sign-in, retry with --auth chatgpt.",
           );
-          if (providerAuth.providerEnvKey === undefined)
-            progress?.stage(
-              "To use your ChatGPT sign-in, retry with --auth chatgpt.",
-            );
-        } else if (authentication.method === "aws_credentials") {
-          progress?.stage(
-            `Authentication: AWS credentials from ${authentication.source}.`,
-          );
-        } else if (authentication.method === "command") {
-          progress?.stage("Authentication: native Codex command.");
-        } else if (authentication.method === "host") {
-          progress?.stage("Authentication: native provider configuration.");
-        } else {
-          progress?.stage("Authentication: stored Codex credentials.");
-        }
-        if (bedrock) {
-          progress?.stage(
-            "Amazon Bedrock uses AWS authentication; OpenAI sign-in is not required for model access or local results.",
-          );
-        }
+        if (bedrock) progress?.stage(bedrockNote);
         progress?.startTimer("Preparing scan");
       },
       onTrustedAccessStatus: (status) => {
@@ -13721,13 +13671,10 @@ async function executeScan(
           update.consolidating === true ||
           (deepConsolidating && update.active === 0);
         phase = deepConsolidating ? "consolidating results" : "discovery";
-        const message = `Scan phase: ${phase} | ${formatDeepScanReviews(update)}`;
-        if (dashboard !== null) {
-          dashboard.setStage(phase);
-          dashboard.note(message);
-          return;
-        }
-        refreshProgress(message);
+        reportPhase(
+          phase,
+          `Scan phase: ${phase} | ${formatDeepScanReviews(update)}`,
+        );
       },
       onWorkerStatus: (status) => {
         const update = `dispatch:${status.phase}:${status.planned}:${status.started}`;
@@ -13740,13 +13687,7 @@ async function executeScan(
         });
         workerCapacity = { planned: status.planned, started: status.started };
         phase = scanPhase(status.phase);
-        const message = workerStatusMessage(status);
-        if (dashboard !== null) {
-          dashboard.setStage(scanPhase(status.phase));
-          dashboard.note(message);
-          return;
-        }
-        refreshProgress(message);
+        reportPhase(phase, workerStatusMessage(status));
       },
       onDependencySources: (counts) =>
         writeAboveProgress(() =>
@@ -14214,9 +14155,7 @@ async function executeScan(
     result,
     progress,
     errorOutput,
-    progress?.interactive === true &&
-      dependencies.environment["NO_COLOR"] === undefined &&
-      dependencies.environment["TERM"] !== "dumb",
+    progress?.interactive === true && supportsColor(dependencies.environment),
     showCost,
     latestMeasurement,
     deepScanStop,
@@ -14290,9 +14229,7 @@ async function executeScan(
             return runPatchTui(target, candidates, {
               createPullRequest,
               stdout: errorOutput as NodeJS.WriteStream,
-              color:
-                dependencies.environment["NO_COLOR"] === undefined &&
-                dependencies.environment["TERM"] !== "dumb",
+              color: supportsColor(dependencies.environment),
             });
           });
         patchSelection = await selectPatches(
