@@ -98,8 +98,12 @@ export function targetBinding(
     );
     if (
       !owner ||
-      (owner.historical && !saved) ||
-      (alias && (owner.historical || owner.generation !== saved.identity))
+      (owner.historical && (!saved || alias)) ||
+      // An unscanned Python draft can have a v2 fingerprint on macOS.
+      // Require a match on the current devices, never a historical alias.
+      (alias &&
+        owner.generation !== saved.identity &&
+        !live?.volumes?.prior().includes(saved.identity ?? ""))
     ) {
       throw new Error(
         "The repository checkout at " +
@@ -190,25 +194,23 @@ export function targetBinding(
       // Only targets without history may be rebound to a generation.
       const { path: stored, identity: previous } = saved;
       const identity = owner.historical ? previous : generation;
-      if (stored === path && wider === saved.root && identity === previous) {
-        if ("upgrade" in owner) owner.upgrade?.();
-        return;
-      }
-      const result = database
-        .prepare(
-          `UPDATE security_targets SET current_path=$path,git_checkout_root=$wider,repository_identity=$identity,updated_at=$timestamp
-         WHERE id=$id AND current_path=$stored AND repository_identity IS $previous
-           AND (repository_identity IS $identity OR NOT EXISTS (
-             SELECT 1 FROM scans WHERE target_id=$id OR target_path=$path))`,
-        )
-        .run({ id, path, stored, wider, previous, identity, timestamp });
-      if (!result.changes) throw new Error(changed);
-      if (stored !== path)
-        database
+      if (stored !== path || wider !== saved.root || identity !== previous) {
+        const result = database
           .prepare(
-            "UPDATE workspaces SET target_path=? WHERE target_id=? AND target_path=?",
+            `UPDATE security_targets SET current_path=$path,git_checkout_root=$wider,repository_identity=$identity,updated_at=$timestamp
+           WHERE id=$id AND current_path=$stored AND repository_identity IS $previous
+             AND (repository_identity IS $identity OR NOT EXISTS (
+               SELECT 1 FROM scans WHERE target_id=$id OR target_path=$path))`,
           )
-          .run(path, id, stored);
+          .run({ id, path, stored, wider, previous, identity, timestamp });
+        if (!result.changes) throw new Error(changed);
+        if (stored !== path)
+          database
+            .prepare(
+              "UPDATE workspaces SET target_path=? WHERE target_id=? AND target_path=?",
+            )
+            .run(path, id, stored);
+      }
       if ("upgrade" in owner) owner.upgrade?.();
     },
   };
