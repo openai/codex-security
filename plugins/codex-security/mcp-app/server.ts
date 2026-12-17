@@ -546,7 +546,6 @@ export function createCodexSecurityServer(): McpServer {
     deepScanHost.abort();
     deepScanCoordinators.shutdown("mcp_transport_closed");
   };
-  const modelActionMeta = { ui: { visibility: ["model"] as const } };
   const appTools = toolsFor(server, "app");
   const modelTools = toolsFor(server, "model");
 
@@ -574,7 +573,7 @@ export function createCodexSecurityServer(): McpServer {
       inputSchema: z.strictObject({}),
       annotations: readingAnnotations,
       _meta: {
-        ...modelActionMeta,
+        ...modelTools.meta,
         "openai/requestedEntitlements": ["cyber_trusted_access"],
       },
     },
@@ -696,7 +695,7 @@ export function createCodexSecurityServer(): McpServer {
         "Fallback for interactive Codex Security workflows when the host-native request_user_input tool is unavailable. Presents one to three non-sensitive multiple-choice questions through standard MCP form elicitation and waits for the user's response. Never call this tool in headless, automation, or other non-interactive sessions.",
       inputSchema: requestUserInputSchema,
       annotations: { ...readingAnnotations, idempotentHint: false },
-      _meta: modelActionMeta,
+      _meta: modelTools.meta,
     },
     async ({ questions }, extra) => {
       const answer = await elicitUserInput(server, questions, extra.signal);
@@ -1305,7 +1304,7 @@ export function createCodexSecurityServer(): McpServer {
 
   const handoff = (command: HandoffCommand) => async (input: WorkbenchFields) =>
     workspaceResult((await workbench(command, input)) as WorkspaceState);
-  registerScanHandoffTools(server, handoff);
+  registerScanHandoffTools(appTools, handoff);
 
   appTools.write(
     "get_codex_security_scan",
@@ -1719,8 +1718,8 @@ export function createCodexSecurityServer(): McpServer {
     ),
   );
 
-  registerFindingIssueTools(server, runWorkbench);
-  registerCompactArtifactTools(server, {
+  registerFindingIssueTools(modelTools, runWorkbench);
+  registerCompactArtifactTools(modelTools, {
     runWorkbench,
     threadIdFromExtra,
     isSubagent: (extra) =>

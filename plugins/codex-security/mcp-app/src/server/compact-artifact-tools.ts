@@ -1,4 +1,4 @@
-import { toolsFor } from "./tool-annotations.js";
+import { toolsFor, type ToolRegistry } from "./tool-annotations.js";
 import { readCompletedValidation } from "../validation-provider.js";
 import type {
   McpServer,
@@ -81,10 +81,9 @@ const reviewStateGuidance =
   " reviewState shape: {surfaces:[{label,disposition}],explicitExclusions:[{pattern,reason}],deferred:[{id?,reason}]}. Surface dispositions: reported,no_issue_found,rejected,not_applicable,needs_follow_up. Arrays may be empty. Exclusions and unresolved review questions do not prevent a terminal result. Omit host-owned reviewState documentType,schemaVersion,scanId,mode,inventoryStrategy,includePaths,excludePaths,receiptRefs. Reuse saved IDs. assignedSurfaces and assignedDeferred return {index,id} only when the host assigns an ID, using the zero-based index in the submitted array. retainedSurfaces returns omitted needs_follow_up surfaces and retainedDeferred returns omitted deferred tasks, both with saved IDs and evidence. Omit resolvedDeferred from complete:false checkpoints; on a terminal draft use it only for finished generic tasks, and resolve candidates with a finding carrying the saved candidate ID in provenance.candidateId or a rejected/not_applicable surface carrying candidateId.";
 
 export function registerCompactArtifactTools(
-  server: McpServer,
+  tools: ToolRegistry<"model">,
   options: CompactArtifactToolOptions,
 ): void {
-  const tools = toolsFor(server, "model");
   // Infer Input from the registered schema, even when an operation consumes only a subset.
   function phaseHandler<
     Input extends { scanId: string; handoffClaimToken?: string },

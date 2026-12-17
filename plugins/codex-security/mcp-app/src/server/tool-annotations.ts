@@ -16,7 +16,10 @@ const writingAnnotations = {
   readOnlyHint: false,
 };
 
-export function toolsFor(server: McpServer, audience: "model" | "app") {
+type Audience = "model" | "app";
+export type ToolRegistry<A extends Audience> = ReturnType<typeof toolsFor<A>>;
+
+export function toolsFor<A extends Audience>(server: McpServer, audience: A) {
   const _meta = { ui: { visibility: [audience] } };
   function register(annotations: typeof readingAnnotations) {
     return <S extends z.ZodRawShape | z.ZodType>(
@@ -33,6 +36,7 @@ export function toolsFor(server: McpServer, audience: "model" | "app") {
       );
   }
   return {
+    meta: _meta,
     read: register(readingAnnotations),
     write: register(writingAnnotations),
     destructive: register({ ...writingAnnotations, destructiveHint: true }),

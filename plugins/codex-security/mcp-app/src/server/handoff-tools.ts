@@ -1,7 +1,6 @@
 import type { WorkbenchFields } from "../workbench-arguments.js";
 import type { HandoffCommand } from "../workbench/cli-options.js";
-import { toolsFor } from "./tool-annotations.js";
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { ToolRegistry } from "./tool-annotations.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import * as z from "zod/v4";
 import type { JsonObject } from "../types.js";
@@ -35,12 +34,11 @@ const scanContinuationThreadSchema = handoffClaimSchema.extend({
 });
 
 export function registerScanHandoffTools(
-  server: McpServer,
+  appTools: ToolRegistry<"app">,
   handoff: (
     command: HandoffCommand,
   ) => (input: WorkbenchFields) => Promise<CallToolResult>,
 ) {
-  const appTools = toolsFor(server, "app");
   appTools.write(
     "mark_codex_security_scan_handoff_delivered",
     handoffClaimSchema,

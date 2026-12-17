@@ -1,8 +1,7 @@
 import * as z from "zod/v4";
 import type { RunArtifactWorkbench } from "../artifact-context.js";
 import type { JsonObject } from "../types.js";
-import { toolsFor } from "./tool-annotations.js";
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { ToolRegistry } from "./tool-annotations.js";
 
 const identifier = z.string().min(1);
 const destinationSchema = z.discriminatedUnion("type", [
@@ -42,10 +41,9 @@ export const receiptSchema = z.strictObject({
 });
 
 export function registerFindingIssueTools(
-  server: McpServer,
+  modelTools: ToolRegistry<"model">,
   runWorkbench: RunArtifactWorkbench,
 ): void {
-  const modelTools = toolsFor(server, "model");
   const execute = async (action: "inspect" | "record", input: object) => {
     let result: JsonObject;
     try {
