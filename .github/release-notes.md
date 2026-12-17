@@ -38,6 +38,7 @@
 - investigate SARIF results or add dependency review to Standard ([#3595](https://github.com/openai/codex-security/pull/3595))
 - bump @inquirer/confirm from 6.4.1 to 7.0.0 in /sdk/typescript ([#3852](https://github.com/openai/codex-security/pull/3852))
 - bump undici from 7.30.5 to 8.14.1 in /sdk/typescript ([#3650](https://github.com/openai/codex-security/pull/3650))
+- keep interrupt exit codes when a saved-finding patch is interrupted ([#3826](https://github.com/openai/codex-security/pull/3826))
 
 </details>
 
