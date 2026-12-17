@@ -355,3 +355,21 @@ test('invalid deferred counts stay unavailable without changing the severity pol
     assert.equal(result.scanStatus, 'completed');
   }
 });
+
+test('malformed findings and warnings never produce a passing policy or partial counts', async t => {
+  const {value, analyze} = await fixture(t);
+  const first = value.findings.findings[0];
+  for (const fields of [
+    ...[{severity: {level: 'urgent'}}, {severity: {level: 'constructor'}}, {title: 1}, {summary: {}}, {locations: [null]}]
+      .map(change => ({findings: {...value.findings, findings: [first, {...first, ...change}]}})),
+    {warnings: {}}, {warnings: [false]}, {warnings: 'warning'},
+  ]) {
+    const result = await analyze({stdout: JSON.stringify({...value, ...fields})});
+    assert.equal(result.scanStatus, 'failed');
+    assert.equal(result.policyStatus, 'not-evaluated');
+    assert.equal(result.sarifUploadReady, false);
+    assert.equal(result.counts, undefined);
+    assert.deepEqual(result.findings, []);
+    assert.ok(result.errors.length);
+  }
+});

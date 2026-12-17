@@ -54514,6 +54514,52 @@ async function runProcess(executable, args, options) {
   });
 }
 
+// src/sarif.ts
+function isRecord(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function safeSourcePath(value) {
+  return typeof value === "string" && value.length > 0 && !/[\\\x00-\x1f\x7f]/u.test(value) && !value.startsWith("/") && !/^(?:[a-z]:|[a-z][a-z0-9+.-]*:\/\/)/iu.test(value) && value.split("/").every((part) => part !== "..");
+}
+function memberCount(source) {
+  let count = 0;
+  let quoted = false;
+  for (let i = 0; i < source.length; i++) {
+    if (quoted && source[i] === "\\") i++;
+    else if (source[i] === '"') quoted = !quoted;
+    else if (!quoted && source[i] === ":") count++;
+  }
+  return count;
+}
+function isSarifReport(value) {
+  return isRecord(value) && value.version === "2.1.0" && Array.isArray(value.runs) && value.runs.length > 0 && value.runs.every((run) => isRecord(run) && isRecord(run.tool) && isRecord(run.tool.driver) && typeof run.tool.driver.name === "string" && run.tool.driver.name.length > 0);
+}
+function parseSarif(bytes) {
+  const source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  const value = JSON.parse(source);
+  if (!isSarifReport(value)) throw new Error("Invalid SARIF report.");
+  let members = 0;
+  const pending = [value];
+  while (pending.length) {
+    const item = pending.pop();
+    if (Array.isArray(item)) {
+      for (const child of item) pending.push(child);
+    } else if (isRecord(item)) {
+      for (const [key, child] of Object.entries(item)) {
+        members++;
+        if (key === "externalPropertyFileReferences" || key === "originalUriBaseIds")
+          throw new Error("External SARIF references are unsupported.");
+        if (key === "artifactLocation") {
+          if (!isRecord(child) || typeof child.uri !== "string" || child.uriBaseId !== void 0 || child.index !== void 0 || /^[a-z][a-z0-9+.-]*:/iu.test(child.uri) || !safeSourcePath(decodeURIComponent(child.uri))) throw new Error("Unsafe SARIF source location.");
+        }
+        if (typeof child === "object" && child !== null) pending.push(child);
+      }
+    }
+  }
+  if (members !== memberCount(source)) throw new Error("Duplicate SARIF object member.");
+  return value;
+}
+
 // ../sdk/typescript/src/git-remote.ts
 function parseGitRemote(remote) {
   if (remote.includes("://")) {
@@ -54546,10 +54592,12 @@ function validateEvent(event) {
     throw new Error("This release supports GitHub.com and GitHub Enterprise Cloud on *.ghe.com. GitHub Enterprise Server is unsupported.");
   if (event.eventName === "pull_request") {
     const pr = event.payload.pull_request;
-    if (!pr || pr.head?.repo?.full_name !== event.repository || pr.base?.repo?.full_name !== event.repository)
+    if (!isRecord(pr) || !isRecord(pr.head) || !isRecord(pr.base) || !isRecord(pr.head.repo) || pr.head.repo.full_name !== event.repository || !isRecord(pr.base.repo) || pr.base.repo.full_name !== event.repository)
       throw new Error("Fork PR scans are not supported. Use a dedicated trusted workflow; do not switch to pull_request_target to expose secrets.");
-    if (!SHA.test(pr.head?.sha ?? "") || !SHA.test(pr.base?.sha ?? "") || !Number.isSafeInteger(pr.number ?? event.payload.number))
+    const number = pr.number ?? event.payload.number;
+    if (typeof pr.head.sha !== "string" || !SHA.test(pr.head.sha) || typeof pr.base.sha !== "string" || !SHA.test(pr.base.sha) || typeof number !== "number" || !Number.isSafeInteger(number) || number < 1)
       throw new Error("Pull request context does not identify valid immutable revisions.");
+    return { head: pr.head.sha, base: pr.base.sha, number };
   }
 }
 function gitEnvironment() {
@@ -54625,7 +54673,7 @@ function originMatches(url2, repository, serverUrl) {
   }
 }
 async function resolveTarget(inputs, event) {
-  validateEvent(event);
+  const pr = validateEvent(event);
   const repository = await (0, import_promises.realpath)((0, import_node_path2.resolve)(inputs.repository));
   if ((await git(repository, ["rev-parse", "--show-toplevel"])).trim() !== repository)
     throw new Error("repository must point to the checkout root. Use paths for folders within it.");
@@ -54635,8 +54683,7 @@ async function resolveTarget(inputs, event) {
   const origin = (await git(repository, ["config", "--no-includes", "--get", "remote.origin.url"])).trim();
   if (!originMatches(origin, event.repository, event.serverUrl)) throw new Error("The checkout origin does not match GITHUB_SERVER_URL and GITHUB_REPOSITORY. Cross-repository checkouts are not supported.");
   const scannedSha = await commit(repository, "HEAD");
-  const pr = event.eventName === "pull_request" ? event.payload.pull_request : void 0;
-  if (pr && scannedSha !== pr.head.sha) throw new Error("PR scans must check out github.event.pull_request.head.sha, not the merge commit.");
+  if (pr && scannedSha !== pr.head) throw new Error("PR scans must check out github.event.pull_request.head.sha, not the merge commit.");
   if (!pr && scannedSha !== event.sha) throw new Error("Checkout HEAD must match GITHUB_SHA. Select the intended branch when dispatching; do not silently check out a different revision.");
   const status = await git(repository, ["status", "--porcelain=v1", "-z", "--untracked-files=normal"]);
   if (status) throw new Error("The checkout has local changes. Scan a clean checkout.");
@@ -54647,12 +54694,12 @@ async function resolveTarget(inputs, event) {
   if (inputs.scope === "diff") {
     diffHead = scannedSha;
     if (inputs.diffBase) diffBase = await commit(repository, inputs.diffBase);
-    else if (pr) diffBase = (await git(repository, ["merge-base", pr.base.sha, diffHead])).trim();
+    else if (pr) diffBase = (await git(repository, ["merge-base", pr.base, diffHead])).trim();
     else throw new Error("diff-base is required for diff scans outside pull_request events.");
     if (!SHA.test(diffBase)) throw new Error("Could not resolve the diff base. Fetch full history.");
     emptyDiff = (await gitResult(repository, ["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--quiet", diffBase, diffHead, "--"], [0, 1])).exitCode === 0;
   }
-  const analysisRef = pr ? `refs/pull/${pr.number ?? event.payload.number}/head` : event.ref;
+  const analysisRef = pr ? `refs/pull/${pr.number}/head` : event.ref;
   const publishable = /^refs\/(heads|tags|pull)\//.test(analysisRef);
   return { repository, scannedSha, analysisRef: publishable ? analysisRef : "", publishable, emptyDiff, diffBase, diffHead };
 }
@@ -55004,54 +55051,7 @@ ${details}`);
 var import_node_fs2 = require("node:fs");
 var import_promises4 = require("node:fs/promises");
 var import_node_path5 = require("node:path");
-
-// src/sarif.ts
-function isRecord(value) {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-function safeSourcePath(value) {
-  return typeof value === "string" && value.length > 0 && !/[\\\x00-\x1f\x7f]/u.test(value) && !value.startsWith("/") && !/^(?:[a-z]:|[a-z][a-z0-9+.-]*:\/\/)/iu.test(value) && value.split("/").every((part) => part !== "..");
-}
-function memberCount(source) {
-  let count = 0;
-  let quoted = false;
-  for (let i = 0; i < source.length; i++) {
-    if (quoted && source[i] === "\\") i++;
-    else if (source[i] === '"') quoted = !quoted;
-    else if (!quoted && source[i] === ":") count++;
-  }
-  return count;
-}
-function isSarifReport(value) {
-  return isRecord(value) && value.version === "2.1.0" && Array.isArray(value.runs) && value.runs.length > 0 && value.runs.every((run) => isRecord(run) && isRecord(run.tool) && isRecord(run.tool.driver) && typeof run.tool.driver.name === "string" && run.tool.driver.name.length > 0);
-}
-function parseSarif(bytes) {
-  const source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-  const value = JSON.parse(source);
-  if (!isSarifReport(value)) throw new Error("Invalid SARIF report.");
-  let members = 0;
-  const pending = [value];
-  while (pending.length) {
-    const item = pending.pop();
-    if (Array.isArray(item)) {
-      for (const child of item) pending.push(child);
-    } else if (isRecord(item)) {
-      for (const [key, child] of Object.entries(item)) {
-        members++;
-        if (key === "externalPropertyFileReferences" || key === "originalUriBaseIds")
-          throw new Error("External SARIF references are unsupported.");
-        if (key === "artifactLocation") {
-          if (!isRecord(child) || typeof child.uri !== "string" || child.uriBaseId !== void 0 || child.index !== void 0 || /^[a-z][a-z0-9+.-]*:/iu.test(child.uri) || !safeSourcePath(decodeURIComponent(child.uri))) throw new Error("Unsafe SARIF source location.");
-        }
-        if (typeof child === "object" && child !== null) pending.push(child);
-      }
-    }
-  }
-  if (members !== memberCount(source)) throw new Error("Duplicate SARIF object member.");
-  return value;
-}
-
-// src/results.ts
+var SEVERITY_RANK = { critical: 0, high: 1, medium: 2, low: 3, informational: 4 };
 var REPORT_FILES = /* @__PURE__ */ new Set(["scan-manifest.json", "findings.json", "coverage.json", "exports/results.sarif"]);
 async function processReportFile(root, name, adapt) {
   if (!REPORT_FILES.has(name)) throw new Error("Unsupported report filename.");
@@ -55124,6 +55124,26 @@ async function prepareSarif(root, scanId) {
     if (changed) return Buffer.from(JSON.stringify(sarif));
   });
 }
+function isSeverity(value) {
+  return typeof value === "string" && Object.hasOwn(SEVERITY_RANK, value);
+}
+function isCount(value) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+function isAmount(value) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+function readFinding(value) {
+  if (!isRecord(value) || typeof value.title !== "string" || typeof value.summary !== "string" || !isRecord(value.severity) || !isSeverity(value.severity.level) || !Array.isArray(value.locations))
+    throw new Error("CLI returned an invalid finding.");
+  const finding = { title: value.title, summary: value.summary, severity: value.severity.level };
+  const locations = value.locations;
+  if (!locations.length) return finding;
+  const location = locations.find((item) => isRecord(item) && item.role === "root_control") ?? locations[0];
+  if (!isRecord(location) || !safeSourcePath(location.path) || !isCount(location.startLine) || location.startLine < 1 || location.endLine !== void 0 && (!isCount(location.endLine) || location.endLine < location.startLine))
+    throw new Error("CLI finding has an unsafe source location for GitHub annotations.");
+  return { ...finding, path: location.path, startLine: location.startLine, endLine: location.endLine ?? location.startLine };
+}
 async function analyzeResults(options) {
   const result = {
     scanStatus: "failed",
@@ -55137,13 +55157,13 @@ async function analyzeResults(options) {
   let value;
   try {
     value = JSON.parse(options.stdout);
-    if (isRecord(value) && value.status === "failed" && typeof value.message === "string") {
-      result.errors.push(value.message);
-      return result;
-    }
-    if (!value?.manifest?.scan?.target || !Array.isArray(value?.findings?.findings) || !(value?.review ?? value?.coverage))
-      throw new Error();
   } catch {
+  }
+  if (isRecord(value) && value.status === "failed" && typeof value.message === "string") {
+    result.errors.push(value.message);
+    return result;
+  }
+  if (!isRecord(value) || !isRecord(value.manifest) || !isRecord(value.manifest.scan) || !isRecord(value.manifest.scan.target) || typeof value.manifest.scan.status !== "string" || !isRecord(value.findings) || !Array.isArray(value.findings.findings) || !isRecord(value.review ?? value.coverage) || value.coverage != null && !isRecord(value.coverage) || value.warnings !== void 0 && (!Array.isArray(value.warnings) || !value.warnings.every((item) => typeof item === "string"))) {
     result.errors.push("CLI did not return a usable JSON scan result. See the CLI diagnostics.");
     return result;
   }
@@ -55162,42 +55182,30 @@ async function analyzeResults(options) {
     return result;
   }
   try {
-    result.findings = value.findings.findings.map((finding) => {
-      const location = finding.locations.find((item) => item.role === "root_control") ?? finding.locations[0];
-      if (location && (!safeSourcePath(location.path) || !Number.isSafeInteger(location.startLine) || location.startLine < 1 || location.endLine !== void 0 && (!Number.isSafeInteger(location.endLine) || location.endLine < location.startLine)))
-        throw new Error("CLI finding has an unsafe source location for GitHub annotations.");
-      return {
-        title: finding.title,
-        summary: finding.summary,
-        severity: finding.severity.level,
-        path: location?.path,
-        startLine: location?.startLine,
-        endLine: location?.endLine ?? location?.startLine
-      };
-    });
+    result.findings = value.findings.findings.map(readFinding);
   } catch (error2) {
-    result.errors.push(error2.message);
+    result.errors.push(error2 instanceof Error ? error2.message : String(error2));
     return result;
   }
-  const deferredCount = value.review?.deferredCount ?? value.manifest.scan.review?.deferredCount;
-  if (Number.isSafeInteger(deferredCount) && deferredCount >= 0) result.deferredCount = deferredCount;
+  const { review, scope } = value.manifest.scan;
+  const deferredCount = (isRecord(value.review) ? value.review.deferredCount : void 0) ?? (isRecord(review) ? review.deferredCount : void 0);
+  if (isCount(deferredCount)) result.deferredCount = deferredCount;
   else if (Array.isArray(value.coverage?.deferred)) result.deferredCount = value.coverage.deferred.length;
-  const limitations = value.manifest.scan.scope?.limitations;
-  if (Array.isArray(limitations)) result.scopeLimitations = limitations.filter((item) => typeof item === "string");
+  if (isRecord(scope) && Array.isArray(scope.limitations))
+    result.scopeLimitations = scope.limitations.filter((item) => typeof item === "string");
   result.counts = { critical: 0, high: 0, medium: 0, low: 0, informational: 0 };
   for (const finding of result.findings) result.counts[finding.severity] += 1;
-  const usage = value.turn?.usage;
-  if (usage != null) {
-    const { input_tokens, cached_input_tokens, output_tokens } = usage;
-    if ([input_tokens, cached_input_tokens, output_tokens].every((count) => Number.isSafeInteger(count) && count >= 0) && cached_input_tokens <= input_tokens) {
+  if (isRecord(value.turn) && isRecord(value.turn.usage)) {
+    const { input_tokens, cached_input_tokens, output_tokens } = value.turn.usage;
+    if (isCount(input_tokens) && isCount(cached_input_tokens) && isCount(output_tokens) && cached_input_tokens <= input_tokens)
       result.usage = { input_tokens, cached_input_tokens, output_tokens };
-    }
   }
-  const estimate = value.cost?.estimatedUsd;
-  const range2 = value.cost?.estimatedUsdRange;
-  if (Number.isFinite(estimate) && estimate >= 0) result.estimatedCost = estimate;
-  if (Number.isFinite(range2?.min) && range2.min >= 0 && (range2.max === null || Number.isFinite(range2.max) && range2.max >= range2.min))
-    result.estimatedCostRange = range2;
+  if (isRecord(value.cost)) {
+    const { estimatedUsd: estimate, estimatedUsdRange: range2 } = value.cost;
+    if (isAmount(estimate)) result.estimatedCost = estimate;
+    if (isRecord(range2) && isAmount(range2.min) && (range2.max === null || isAmount(range2.max) && range2.max >= range2.min))
+      result.estimatedCostRange = { ...range2, min: range2.min, max: range2.max };
+  }
   result.reportIdentity = { id, status, target };
   result.paths = {
     resultsDirectory: options.resultsDirectory,
@@ -55218,7 +55226,7 @@ async function analyzeResults(options) {
   if (value.sarifPath != null) {
     try {
       if (value.sarifPath !== sarifPath) throw new Error("SARIF path is outside the expected report location.");
-      await prepareSarif(options.resultsDirectory, value.manifest.scan.id);
+      await prepareSarif(options.resultsDirectory, id);
       result.paths.sarifPath = sarifPath;
     } catch {
       result.errors.push("SARIF report is missing, unsafe, unreadable, or from a different scan.");
@@ -98372,7 +98380,6 @@ function emitAnnotations(result) {
 }
 
 // src/main.ts
-var SEVERITY_RANK = { critical: 0, high: 1, medium: 2, low: 3, informational: 4 };
 var OUTPUT_NAMES = [
   "sarif-path",
   "json-path",
@@ -98400,7 +98407,7 @@ async function context5() {
   const path6 = process.env.GITHUB_EVENT_PATH;
   if (!path6) throw new Error("GITHUB_EVENT_PATH is required; run this action in GitHub Actions.");
   const payload = JSON.parse(await (0, import_promises10.readFile)(path6, "utf8"));
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("Invalid GitHub event payload.");
+  if (!isRecord(payload)) throw new Error("Invalid GitHub event payload.");
   return {
     eventName: process.env.GITHUB_EVENT_NAME ?? "",
     repository: process.env.GITHUB_REPOSITORY ?? "",

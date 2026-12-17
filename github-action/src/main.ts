@@ -4,11 +4,11 @@ import { parseInputs, scanArguments, type Inputs } from './inputs.ts';
 import { resolveTarget, type EventContext, type Target } from './targets.ts';
 import { SUPPORTED_CLI_VERSION, setupRuntime, cleanupRuntime, runtimeEnvironment, scanCredentials, API_KEY_ENVIRONMENT_VARIABLES, type Runtime } from './runtime.ts';
 import { runProcess, safeLogLines } from './process.ts';
-import { analyzeResults, type ScanResults, type Severity } from './results.ts';
+import { isRecord } from './sarif.ts';
+import { analyzeResults, type ScanResults, SEVERITY_RANK } from './results.ts';
 import { collectReports, uploadReports } from './artifacts.ts';
 import { formatEstimatedCost, resultSummary, emitAnnotations, plain, resultTitle } from './reporting.ts';
 
-const SEVERITY_RANK: Record<Severity, number> = { critical: 0, high: 1, medium: 2, low: 3, informational: 4 };
 
 export const OUTPUT_NAMES = [
   'sarif-path', 'json-path', 'manifest-path', 'coverage-path', 'results-directory', 'scan-status', 'skip-reason',
@@ -25,10 +25,10 @@ async function context(): Promise<EventContext> {
   const path = process.env.GITHUB_EVENT_PATH;
   if (!path) throw new Error('GITHUB_EVENT_PATH is required; run this action in GitHub Actions.');
   const payload: unknown = JSON.parse(await readFile(path, 'utf8'));
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error('Invalid GitHub event payload.');
+  if (!isRecord(payload)) throw new Error('Invalid GitHub event payload.');
   return {eventName: process.env.GITHUB_EVENT_NAME ?? '', repository: process.env.GITHUB_REPOSITORY ?? '',
     sha: process.env.GITHUB_SHA ?? '', ref: process.env.GITHUB_REF ?? '',
-    serverUrl: process.env.GITHUB_SERVER_URL ?? '', payload: payload as Record<string, unknown>};
+    serverUrl: process.env.GITHUB_SERVER_URL ?? '', payload};
 }
 function outputs(result: ScanResults, target: Target, exitCode: number): void {
   const values: Record<string, string | number | boolean> = {

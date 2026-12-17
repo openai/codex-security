@@ -3,7 +3,8 @@ import { lstat, open, realpath } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { isRecord, safeSourcePath, parseSarif } from './sarif.ts';
 
-export type Severity = 'critical' | 'high' | 'medium' | 'low' | 'informational';
+export const SEVERITY_RANK = { critical: 0, high: 1, medium: 2, low: 3, informational: 4 };
+export type Severity = keyof typeof SEVERITY_RANK;
 export type ScanStatus = 'completed' | 'failed' | 'skipped';
 export type PolicyStatus = 'passed' | 'failed' | 'not-evaluated';
 export type ReportStatus = 'ready' | 'partial' | 'failed';
@@ -125,21 +126,48 @@ async function prepareSarif(root: string, scanId: string): Promise<void> {
   });
 }
 
+function isSeverity(value: unknown): value is Severity {
+  return typeof value === 'string' && Object.hasOwn(SEVERITY_RANK, value);
+}
+
+function isCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isAmount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+function readFinding(value: unknown): Finding {
+  if (!isRecord(value) || typeof value.title !== 'string' || typeof value.summary !== 'string' ||
+      !isRecord(value.severity) || !isSeverity(value.severity.level) || !Array.isArray(value.locations))
+    throw new Error('CLI returned an invalid finding.');
+  const finding = {title: value.title, summary: value.summary, severity: value.severity.level};
+  const locations: unknown[] = value.locations;
+  if (!locations.length) return finding;
+  const location = locations.find(item => isRecord(item) && item.role === 'root_control') ?? locations[0];
+  if (!isRecord(location) || !safeSourcePath(location.path) || !isCount(location.startLine) || location.startLine < 1 ||
+      (location.endLine !== undefined && (!isCount(location.endLine) || location.endLine < location.startLine)))
+    throw new Error('CLI finding has an unsafe source location for GitHub annotations.');
+  return {...finding, path: location.path, startLine: location.startLine, endLine: location.endLine ?? location.startLine};
+}
+
 // Consume only the fields needed for GitHub reporting. The CLI owns the report contract.
 export async function analyzeResults(options: ResultOptions): Promise<ScanResults> {
   const result: ScanResults = { scanStatus: 'failed', policyStatus: 'not-evaluated', reportStatus: 'failed', findings: [],
     paths: { resultsDirectory: '', manifestPath: '', jsonPath: '', coveragePath: '', sarifPath: '' }, errors: [],
     sarifUploadReady: false };
-  let value: any;
-  try {
-    value = JSON.parse(options.stdout);
-    if (isRecord(value) && value.status === 'failed' && typeof value.message === 'string') {
-      result.errors.push(value.message);
-      return result;
-    }
-    if (!value?.manifest?.scan?.target || !Array.isArray(value?.findings?.findings) || !(value?.review ?? value?.coverage))
-      throw new Error();
-  } catch {
+  let value: unknown;
+  try { value = JSON.parse(options.stdout); } catch { /* handled below */ }
+  if (isRecord(value) && value.status === 'failed' && typeof value.message === 'string') {
+    result.errors.push(value.message);
+    return result;
+  }
+  if (!isRecord(value) || !isRecord(value.manifest) || !isRecord(value.manifest.scan) ||
+      !isRecord(value.manifest.scan.target) || typeof value.manifest.scan.status !== 'string' ||
+      !isRecord(value.findings) || !Array.isArray(value.findings.findings) ||
+      !isRecord(value.review ?? value.coverage) || (value.coverage != null && !isRecord(value.coverage)) ||
+      (value.warnings !== undefined && (!Array.isArray(value.warnings) || !value.warnings.every(item => typeof item === 'string')))) {
     result.errors.push('CLI did not return a usable JSON scan result. See the CLI diagnostics.');
     return result;
   }
@@ -160,39 +188,31 @@ export async function analyzeResults(options: ResultOptions): Promise<ScanResult
     return result;
   }
   try {
-    result.findings = value.findings.findings.map((finding: any): Finding => {
-      const location = finding.locations.find((item: any) => item.role === 'root_control') ?? finding.locations[0];
-      if (location && (!safeSourcePath(location.path) || !Number.isSafeInteger(location.startLine) || location.startLine < 1 ||
-          (location.endLine !== undefined && (!Number.isSafeInteger(location.endLine) || location.endLine < location.startLine))))
-        throw new Error('CLI finding has an unsafe source location for GitHub annotations.');
-      return {title: finding.title, summary: finding.summary, severity: finding.severity.level as Severity,
-        path: location?.path, startLine: location?.startLine, endLine: location?.endLine ?? location?.startLine};
-    });
+    result.findings = value.findings.findings.map(readFinding);
   } catch (error) {
-    result.errors.push((error as Error).message);
+    result.errors.push(error instanceof Error ? error.message : String(error));
     return result;
   }
-  const deferredCount = value.review?.deferredCount ?? value.manifest.scan.review?.deferredCount;
-  if (Number.isSafeInteger(deferredCount) && deferredCount >= 0) result.deferredCount = deferredCount;
+  const {review, scope} = value.manifest.scan;
+  const deferredCount = (isRecord(value.review) ? value.review.deferredCount : undefined) ??
+    (isRecord(review) ? review.deferredCount : undefined);
+  if (isCount(deferredCount)) result.deferredCount = deferredCount;
   else if (Array.isArray(value.coverage?.deferred)) result.deferredCount = value.coverage.deferred.length;
-  const limitations = value.manifest.scan.scope?.limitations;
-  if (Array.isArray(limitations)) result.scopeLimitations = limitations.filter((item: unknown) => typeof item === 'string');
+  if (isRecord(scope) && Array.isArray(scope.limitations))
+    result.scopeLimitations = scope.limitations.filter(item => typeof item === 'string');
   result.counts = { critical: 0, high: 0, medium: 0, low: 0, informational: 0 };
   for (const finding of result.findings) result.counts[finding.severity] += 1;
-  const usage = value.turn?.usage;
-  if (usage != null) {
-    const {input_tokens, cached_input_tokens, output_tokens} = usage;
-    if ([input_tokens, cached_input_tokens, output_tokens].every(count => Number.isSafeInteger(count) && count >= 0) &&
-        cached_input_tokens <= input_tokens) {
+  if (isRecord(value.turn) && isRecord(value.turn.usage)) {
+    const {input_tokens, cached_input_tokens, output_tokens} = value.turn.usage;
+    if (isCount(input_tokens) && isCount(cached_input_tokens) && isCount(output_tokens) && cached_input_tokens <= input_tokens)
       result.usage = {input_tokens, cached_input_tokens, output_tokens};
-    }
   }
-  const estimate = value.cost?.estimatedUsd;
-  const range = value.cost?.estimatedUsdRange;
-  if (Number.isFinite(estimate) && estimate >= 0) result.estimatedCost = estimate;
-  if (Number.isFinite(range?.min) && range.min >= 0 &&
-      (range.max === null || (Number.isFinite(range.max) && range.max >= range.min)))
-    result.estimatedCostRange = range;
+  if (isRecord(value.cost)) {
+    const {estimatedUsd: estimate, estimatedUsdRange: range} = value.cost;
+    if (isAmount(estimate)) result.estimatedCost = estimate;
+    if (isRecord(range) && isAmount(range.min) && (range.max === null || (isAmount(range.max) && range.max >= range.min)))
+      result.estimatedCostRange = {...range, min: range.min, max: range.max};
+  }
   result.reportIdentity = {id, status, target};
   result.paths = {resultsDirectory: options.resultsDirectory, manifestPath: join(options.resultsDirectory, 'scan-manifest.json'),
     jsonPath: join(options.resultsDirectory, 'findings.json'), coveragePath: value.coverage ? join(options.resultsDirectory, 'coverage.json') : '', sarifPath: ''};
@@ -211,7 +231,7 @@ export async function analyzeResults(options: ResultOptions): Promise<ScanResult
   if (value.sarifPath != null) {
     try {
       if (value.sarifPath !== sarifPath) throw new Error('SARIF path is outside the expected report location.');
-      await prepareSarif(options.resultsDirectory, value.manifest.scan.id);
+      await prepareSarif(options.resultsDirectory, id);
       result.paths.sarifPath = sarifPath;
     } catch { result.errors.push('SARIF report is missing, unsafe, unreadable, or from a different scan.'); }
   }
