@@ -105,6 +105,9 @@ async function fixture(provider = "wiz", destination = "local") {
 
 test.each([
   { total_issues: 1 },
+  { total_issues_by_severity: { CRITICAL: 1, MEDIUM: 0 } },
+  { scanned: { total_scanned: 1, scanned_files: [] } },
+  { skipped: { total_skipped: 0, skipped_files: [{ source: "file" }] } },
   { scanned: { total_scanned: "0" } },
   { scanned: { total_scanned: -1 } },
   { skipped: { total_skipped: 0.5 } },
@@ -130,13 +133,17 @@ test("ModelScan distinguishes no coverage, a clean scan and partial findings", a
 
   await writeJson(join(f.repository, "encoder.keras"), {});
   const errors = [{ source: "broken.pkl", description: "Parsing error" }];
-  const skipped = { total_skipped: 1 };
+  const skipped = { total_skipped: 1, skipped_files: [{ source: "file" }] };
   const issue = modelscan.issues[0]!;
   const invalid = { ...issue, scanner: "" };
   const issues = [issue, issue, invalid, { ...issue, module: "" }, invalid];
+  const totals = {
+    total_issues: issues.length,
+    total_issues_by_severity: { MEDIUM: issues.length, HIGH: 0 },
+  };
   await f.write({
     issues,
-    summary: { ...summary, skipped, total_issues: issues.length },
+    summary: { ...summary, ...totals, skipped },
     errors,
   });
   expect(await f.json(args)).toMatchObject({

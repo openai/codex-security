@@ -2,7 +2,6 @@ import { expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import { join } from "node:path";
 import example from "../../../examples/modelscan/report.json";
-import { prepareLocalExternalImport } from "../src/external-findings-import.js";
 import {
   createAndReplayFinding,
   expectLookupCancellation,
@@ -69,17 +68,14 @@ test("checkout, directory and file imports update one finding for repeated layer
 
 test("cancelling a model lookup stops further filesystem checks", async () => {
   await using f = await checkout();
-  const path = join(f.repository, "encoder.keras");
-  await fs.writeFile(path, "");
-  await f.writeJson(example);
+  const path = join(f.repository, "models");
+  await fs.symlink(f.repository, path, "junction");
+  const summary = { ...example.summary, input_path: "models" };
+  await f.writeJson({ ...example, summary });
   const controller = new AbortController();
   using lookups = spyOn(fs, "realpath");
   await expectLookupCancellation("lstat", path, controller, () =>
-    prepareLocalExternalImport(
-      f.file,
-      { ...source, repository: f.repository },
-      { environment: f.environment, signal: controller.signal },
-    ),
+    f.prepare({ signal: controller.signal }),
   );
   expect(lookups.mock.calls.map(([file]) => file)).not.toContain(path);
 });
@@ -100,9 +96,8 @@ test("a missing directory rules out longer archive names", async () => {
   using lookups = spyOn(fs, "lstat");
   await expect(f.locate("missing/a:b:c:weights.pkl")).rejects.toThrow(/not in/);
   const missing = join(f.repository, "missing");
-  expect(lookups.mock.calls.filter(([path]) => path === missing)).toHaveLength(
-    1,
-  );
+  const calls = lookups.mock.calls.filter(([path]) => path === missing);
+  expect(calls).toHaveLength(1);
 });
 
 test("rejects absolute inputs, traversal and links outside the checkout", async () => {
@@ -117,16 +112,15 @@ test("rejects absolute inputs, traversal and links outside the checkout", async 
   await expect(locate("C", "/models")).rejects.toThrow(/input_path/);
   for (const source of ["C:/model.pkl", "/C", "../models/C"])
     await expect(locate(source, "models")).rejects.toThrow(
-      /relative paths|selected ModelScan checkout/,
+      /relative paths|not in the checkout/,
     );
   await fs.symlink(
     join(repository, "models"),
     join(repository, "alias"),
     "junction",
   );
-  expect((await locate("alias/C")).evidence.locations?.[0]?.path).toBe(
-    "alias/C",
-  );
+  const alias = await locate("alias/C");
+  expect(alias.evidence.locations?.[0]?.path).toBe("alias/C");
   const link = process.platform === "win32" ? "link" : "encoder.pt:link";
   await fileAt("encoder.pt");
   await fs.symlink(root, join(repository, link), "junction");
@@ -171,7 +165,11 @@ test.skipIf(process.platform === "win32")(
     const literal = model + ":x:y.pkl";
     await fileAt(literal);
     expect((await locate(literal)).evidence.locations?.[0]?.path).toBe(literal);
+    const member = model + ":layer/.:weights.pkl";
+    await fileAt(model + ":layer");
+    await expect(locate(member)).rejects.toThrow(/not in/);
     await fileAt(model);
+    expect((await locate(member)).evidence.locations?.[0]?.path).toBe(model);
     await fs.symlink("z".repeat(256), join(repository, model + ":x"));
     await expect(locate(literal)).rejects.toThrow("Ambiguous");
     await fs.mkdir(join(repository, model + ":dir"));

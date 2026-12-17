@@ -302,26 +302,16 @@ export async function readExternalFindings(
     const findings = normalizeSemgrepFindings(
       input,
       {
-        sourceRepositoryUrl: options.sourceRepositoryUrl,
+        sourceRepositoryUrl,
         sourceRepositories: references,
       },
       target,
     );
     if (semgrepPlatformReportRepository(findings)) return { findings };
     const sourceRepositories = sarifFileRepositories(input, "Semgrep") ?? [];
-    if (!sourceRepositories.length && options.sourceRepositoryUrl)
-      sourceRepositories.push({ url: options.sourceRepositoryUrl });
+    if (!sourceRepositories.length && sourceRepositoryUrl)
+      sourceRepositories.push({ url: sourceRepositoryUrl });
     return { findings, sourceRepositories };
-  }
-  if (provider === "armorcode") {
-    const input = await readScannerJson(path);
-    return {
-      findings: normalizeArmorCodeFindings(
-        input,
-        target,
-        options.sourceRepositoryUrl,
-      ),
-    };
   }
   if (provider === "github")
     return { findings: await readGitHubFindings(path, target) };
@@ -336,6 +326,10 @@ export async function readExternalFindings(
     };
   }
   const input = await readScannerJson(path);
+  if (provider === "armorcode")
+    return {
+      findings: normalizeArmorCodeFindings(input, target, sourceRepositoryUrl),
+    };
   if (provider === "trivy")
     return {
       findings: normalizeTrivyFindings(input, target, options.trivyScanRoot),
