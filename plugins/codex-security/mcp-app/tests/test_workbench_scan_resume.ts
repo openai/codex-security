@@ -310,7 +310,7 @@ for (const inline of [false, true])
       );
       assert.ok(!("sealedProducerVersion" in (await compare())));
       const draft = await readFile(manifest);
-      if (inline) {
+      {
         db.exec(`CREATE TRIGGER interrupt_seal BEFORE UPDATE OF finalized_review_json ON scans
           WHEN OLD.finalized_review_json IS NOT NULL
           BEGIN SELECT RAISE(ABORT, 'interrupted seal'); END;`);
@@ -319,6 +319,7 @@ for (const inline of [false, true])
           /interrupted seal/,
         );
         db.exec("DROP TRIGGER interrupt_seal");
+        const seal = await readFile(manifest);
         // Recreate a stop between recording the selection and publishing the seal.
         await writeFile(manifest, draft);
         const findings = join(scanDir, "findings.json");
@@ -330,6 +331,16 @@ for (const inline of [false, true])
           /Cannot resume sealed scan/,
         );
         await writeFile(findings, savedFindings);
+        if (!inline) {
+          const path = join(scanDir, "coverage.json");
+          const coverage = await readFile(path);
+          await writeFile(path, "{}");
+          assert.match(
+            (await compare()).unavailable,
+            /Cannot resume sealed scan/,
+          );
+          await writeFile(path, coverage);
+        }
         await unlink(manifest);
         assert.match(
           (await compare()).unavailable,
@@ -340,7 +351,16 @@ for (const inline of [false, true])
           (await compare()).unavailable,
           /Cannot resume sealed scan/,
         );
+        // After a successful resume verifies the seal, the old draft must
+        // no longer be eligible even if the last database commit was lost.
+        await writeFile(manifest, seal);
+        assert.ok((await compare()).sealedProducerVersion);
         await writeFile(manifest, draft);
+        assert.match(
+          (await compare()).unavailable,
+          /Cannot resume sealed scan/,
+        );
+        await writeFile(manifest, seal);
       }
       await command("prepare-scan-completion", { scanId });
       const published = await readFile(manifest, "utf8");
@@ -357,16 +377,30 @@ for (const inline of [false, true])
           /Cannot resume sealed scan/,
         );
       }
+      if (!inline) {
+        // The first successful resume of an older scan records the
+        // verified manifest without changing any of its files.
+        db.prepare(
+          "UPDATE scans SET finalized_review_json=NULL WHERE id=?",
+        ).run(scanId);
+        assert.equal(
+          (await compare()).sealedProducerVersion,
+          saved.scan.producer.version,
+        );
+        assert.equal(await readFile(manifest, "utf8"), published);
+      }
       saved.scan.producer.version = "0.0.8";
       await writeFile(manifest, JSON.stringify(saved));
-      if (inline) {
-        // The saved review still describes the exact prepared manifest.
-        assert.match(
-          (await resumeCliScan(db, scanId, true)).unavailable,
-          /Cannot resume sealed scan/,
-        );
-        return;
-      }
+      // Both layouts now pin the exact prepared manifest.
+      assert.match(
+        (await resumeCliScan(db, scanId, true)).unavailable,
+        /Cannot resume sealed scan/,
+      );
+      if (inline) return;
+      // Older external preparations did not persist a digest.
+      db.prepare("UPDATE scans SET finalized_review_json=NULL WHERE id=?").run(
+        scanId,
+      );
       assert.equal((await compare()).sealedProducerVersion, "0.0.8");
       // An interrupted stopped-scan publication needs its own recovery logic.
       const freeze = db.prepare(
