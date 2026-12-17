@@ -102,8 +102,8 @@ test("reports valid progress in order through mixed command output, ignoring dis
       "--- server.py ---",
       progress(3),
       dispatch(1),
-      progress(2),
-    ].join("\n"),
+      `50%\r   \r${progress(2)}`,
+    ].join("\r\n"),
   );
   expect(scanProgressUpdatesFromEvent(event)).toEqual([
     { phase: "discovery", filesCompleted: 0, filesTotal: 2 },
