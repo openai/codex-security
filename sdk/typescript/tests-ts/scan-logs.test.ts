@@ -1,5 +1,19 @@
+import {
+  observedEventKey,
+  saveLiveActivityPaths,
+  saveObservedActivity,
+} from "../src/observed-activities.js";
 import { writeJsonLines } from "./support/json.js";
-import { cp, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import {
+  appendFile,
+  cp,
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { zstdCompressSync } from "node:zlib";
@@ -95,6 +109,147 @@ const desktop = {
 const allowMissingRoot = { allowMissingRoot: true };
 
 describe("saved scan logs", () => {
+  const call = commandEvent('type "c:/WORK/repo/Src/A.ts"', "call-1", during);
+  const observation = (threadId: string, event = call) => ({
+    eventKey: observedEventKey(threadId, event)!,
+    paths: ["Src/A.ts"],
+  });
+
+  test("replays repeated SDK item IDs in capture order within each scan and thread", async () => {
+    const home = await temporaryHome();
+    await writeSession(home, "parent", [call]);
+    await writeSession(home, "worker", [], { parent: "parent" });
+    const activity = (path: string) => ({
+      id: "item_0",
+      kind: "tool" as const,
+      status: "running" as const,
+      paths: [path],
+    });
+    const save = (
+      occurrence: string,
+      path: string,
+      scan = "scan-1",
+      thread = "parent",
+    ) => saveLiveActivityPaths(home, scan, thread, activity(path), occurrence);
+    await Promise.all([
+      save("run:4", "A.ts"),
+      save("run:4", "A.ts"),
+      save("run:4", "other.ts", "scan-2"),
+      save("run:4", "worker.ts", "scan-1", "worker"),
+    ]);
+    await save("run:4", "retry.ts");
+    await save("run:15", "B.ts");
+    await save("resume:1", "C.ts");
+    const logs = await readParentLogs(home);
+    expect(
+      logs.sessions.map((s) => [s.threadId, s.observedActivities]),
+    ).toEqual([
+      ["parent", [activity("A.ts"), activity("B.ts"), activity("C.ts")]],
+      ["worker", [activity("worker.ts")]],
+    ]);
+    expect(logs.events).toContainEqual({ threadId: "parent", event: call });
+    const second = await readScanLogs({
+      codexHome: home,
+      scanId: "scan-2",
+      threadId: "parent",
+    });
+    expect(second.sessions[0]?.observedActivities).toEqual([
+      activity("other.ts"),
+    ]);
+  });
+
+  test("keeps a deeply nested native event readable when a path receipt exists", async () => {
+    const home = await temporaryHome();
+    const path = await writeSession(home, "parent", [call]);
+    await saveObservedActivity(home, "scan-1", observation("parent"));
+    const nested =
+      '\n{"type":"response_item","payload":{"type":"function_call","arguments":' +
+      "[".repeat(20_000) +
+      "0" +
+      "]".repeat(20_000) +
+      "}}\n";
+    await appendFile(path, nested);
+    const result = await readParentLogs(home);
+    expect(result.events).toHaveLength(3);
+    expect(result.events[1]?.["paths"]).toEqual(["Src/A.ts"]);
+    expect(result.events[2]?.["paths"]).toBeUndefined();
+  });
+
+  test.each(["directory", "journal"])(
+    "ignores a linked activity-path %s and preserves the raw log",
+    async (kind) => {
+      const home = await temporaryHome();
+      const redirected = await temporaryHome();
+      const directory = join(home, "activity-paths");
+      if (kind === "journal") await mkdir(directory);
+      await symlink(
+        redirected,
+        kind === "directory"
+          ? directory
+          : join(directory, "observations.sqlite3-journal"),
+        process.platform === "win32" ? "junction" : "dir",
+      );
+      await writeSession(home, "parent", [call]);
+      await saveObservedActivity(home, "scan-1", observation("parent"));
+      expect(await readdir(redirected)).toEqual([]);
+      if (kind === "journal")
+        expect(await readdir(directory)).toEqual([
+          "observations.sqlite3-journal",
+        ]);
+      const logs = await readParentLogs(home);
+      expect(logs.events.at(-1)).toEqual({ threadId: "parent", event: call });
+    },
+  );
+
+  test("attaches worker paths only to the original scan, thread and in-scope call", async () => {
+    const home = await temporaryHome();
+    const other = await temporaryHome();
+    const previous = { ...call, timestamp: before };
+    const repeated = { ...call, timestamp: start };
+    const changed = commandEvent(
+      'type "c:/WORK/repo/Src/B.ts"',
+      "call-1",
+      during,
+    );
+    await writeSession(home, "parent", [call]);
+    await writeSession(home, "worker", [previous, repeated, call, changed], {
+      parent: "parent",
+    });
+    const record = observation("worker");
+    await Promise.all([
+      saveObservedActivity(other, "scan-1", record),
+      saveObservedActivity(other, "scan-1", record),
+      saveObservedActivity(home, "scan-1", observation("worker", previous)),
+    ]);
+    await saveObservedActivity(other, "scan-1", {
+      ...record,
+      paths: ["retry.ts"],
+    });
+    const read = (scanId: string) =>
+      readSavedScanLogs(
+        {
+          ...parentScan(),
+          scanId,
+          lifecycle: { startedAt: start },
+          progress: completion,
+          logCompletedAt: finish,
+        },
+        [home, other],
+      );
+    const logs = await read("scan-1");
+    expect(logs.events).toEqual([
+      expect.objectContaining({ threadId: "parent" }),
+      { threadId: "parent", event: call },
+      expect.objectContaining({ threadId: "worker" }),
+      { threadId: "worker", event: repeated },
+      { threadId: "worker", event: call, paths: ["Src/A.ts"] },
+      { threadId: "worker", event: changed },
+    ]);
+    expect(
+      (await read("scan-2")).events.every((row) => !("paths" in row)),
+    ).toBe(true);
+  });
+
   test("prefers a complete active copy, then an archived compressed extension preserving every event", async () => {
     const first = await temporaryHome();
     const second = await temporaryHome();
