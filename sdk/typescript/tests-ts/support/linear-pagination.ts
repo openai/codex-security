@@ -1,7 +1,10 @@
 import { Connection, PageInfo, type LinearRequest } from "@linear/sdk";
 
 /** Replace page transport while retaining the SDK's pagination behavior. */
-export function paginated<Value>(values: Value[]) {
+export function paginated<Value>(
+  values: Value[],
+  endCursor?: () => string | null,
+) {
   const request: LinearRequest = async () => {
     throw new Error("Unexpected request outside the synthetic page transport.");
   };
@@ -14,7 +17,9 @@ export function paginated<Value>(values: Value[]) {
         __typename: "PageInfo",
         hasNextPage: offset + 1 < values.length,
         hasPreviousPage: offset > 0,
-        endCursor: String(Math.min(offset + 1, values.length)),
+        endCursor: endCursor
+          ? endCursor()
+          : String(Math.min(offset + 1, values.length)),
       }),
     );
   return page(0);

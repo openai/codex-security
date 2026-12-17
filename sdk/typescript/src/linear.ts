@@ -49,15 +49,15 @@ export interface ImportedIssue {
   text: string;
 }
 
-async function fetchRemainingPages(
-  page: Pick<Connection<unknown>, "pageInfo" | "fetchNext">,
-) {
+async function fetchRemainingPages(page: Connection<unknown>) {
   const cursors = new Set<string>();
   while (page.pageInfo.hasNextPage) {
-    const cursor = page.pageInfo.endCursor;
-    if (!cursor || cursors.has(cursor))
-      throw new CodexSecurityError("Linear returned invalid pagination.");
-    cursors.add(cursor);
+    const { startCursor, endCursor } = page.pageInfo;
+    if (!endCursor || cursors.has(endCursor))
+      throw new CodexSecurityError("Linear pagination did not advance.");
+    cursors.add(endCursor);
+    // The SDK reuses the initial start cursor when a later end cursor is missing.
+    if (startCursor) cursors.add(startCursor);
     await page.fetchNext();
   }
 }
