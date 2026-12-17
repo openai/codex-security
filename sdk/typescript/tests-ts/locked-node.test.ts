@@ -1,0 +1,90 @@
+import { expect, test } from "bun:test";
+import type { PackagePin } from "../src/dependency-leads.js";
+import { lockfileParser } from "../src/locked-packages.js";
+
+test("npm uses resolved packages, including nested installs and aliases", () => {
+  const lock = JSON.stringify({
+    lockfileVersion: 2,
+    packages: {
+      "": { name: "app", version: "1.0.0" },
+      "packages/local": { name: "local", version: "1.0.0" },
+      "node_modules/local": { link: true, resolved: "packages/local" },
+      "node_modules/alias": {
+        name: "codec",
+        version: "1.2.3",
+        resolved: "https://registry.npmjs.org/codec/-/codec-1.2.3.tgz",
+      },
+      "node_modules/a/node_modules/codec": { version: "1.2.3" },
+      "packages/app/node_modules/@lib/codec": { version: "2.0.0-beta.1" },
+      "node_modules/fork": {
+        version: "1.2.3",
+        resolved: "git+https://example.org/pkg",
+      },
+      "node_modules/archive": { version: "1.2.3", resolved: "file:pkg.tgz" },
+      "node_modules/range": { version: "^1.2.3" },
+    },
+    dependencies: { alias: { version: "1.2.3" } },
+  });
+  expect(lockfileParser("web/package-lock.json")!(lock)).toEqual([
+    { ecosystem: "npm", name: "codec", version: "1.2.3" },
+    { ecosystem: "npm", name: "@lib/codec", version: "2.0.0-beta.1" },
+  ]);
+});
+
+test("npm v1 shrinkwrap follows nested dependencies but ignores requirements", () => {
+  const lock = JSON.stringify({
+    lockfileVersion: 1,
+    dependencies: {
+      app: {
+        version: "1.0.0",
+        requires: { other: "3.0.0" },
+        dependencies: { alias: { version: "npm:@lib/codec@2.0.0" } },
+      },
+    },
+  });
+  expect(lockfileParser("npm-shrinkwrap.json")!(lock)).toEqual([
+    { ecosystem: "npm", name: "app", version: "1.0.0" },
+    { ecosystem: "npm", name: "@lib/codec", version: "2.0.0" },
+  ]);
+});
+
+test("pnpm reads package releases once across peers, excluding local and Git sources", () => {
+  const packages = `'@lib/codec@1.2.3': {resolution: {integrity: sha512-test}}
+/codec@2.0.0(peer@3): {}
+/codec/2.0.0_peer@4: {}
+local@link:../local: {}
+archive@1.0.0: {resolution: {tarball: 'file:../local.tgz'}}
+fork@1.0.0: {resolution: {type: git, repo: 'https://example.org/pkg'}}
+workspace@1.0.0: {resolution: {directory: ../workspace}}`;
+  const lock = `lockfileVersion: '9.0'
+importers:
+  app: {dependencies: {foo: {version: 1.0.0}}}
+packages:
+  ${packages.replaceAll("\n", "\n  ")}
+snapshots:
+  ignored@1.0.0: {}`;
+  const expected: PackagePin[] = [
+    { ecosystem: "npm", name: "@lib/codec", version: "1.2.3" },
+    { ecosystem: "npm", name: "codec", version: "2.0.0" },
+  ];
+  expect(lockfileParser("pnpm-lock.yaml")!(lock)).toEqual(expected);
+  expect(
+    lockfileParser("web/pnpm-lock/shards/packages/c.yaml")!(packages),
+  ).toEqual(expected);
+  expect(
+    lockfileParser("web/pnpm-lock/shards/snapshots/c.yaml"),
+  ).toBeUndefined();
+});
+
+test("malformed npm and pnpm lockfiles throw instead of silently dropping pins", () => {
+  for (const [path, text] of [
+    ["package-lock.json", "{invalid"],
+    ["package-lock.json", '{"packages":[]}'],
+    ["pnpm-lock.yaml", "packages:\n  foo@1.0.0: {"],
+    ["pnpm-lock/shards/packages/c.yaml", "foo@1.0.0: *anchor"],
+  ] as const) {
+    const parse = lockfileParser(path);
+    expect(parse).toBeDefined();
+    expect(() => parse!(text)).toThrow();
+  }
+});

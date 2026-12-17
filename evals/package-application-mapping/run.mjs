@@ -65,7 +65,7 @@ async function run(c) {
       config = join(scratch, "project.json");
     if (c.catalog) await jsonFile(catalog, c.catalog);
     await jsonFile(config, {
-      exploitability: {
+      validation: {
         scope: {
           instructions:
             "Identify the applications that launch the affected dependency's consuming code. Trace importers through shared libraries, distinguish CI and similarly named projects, and check actual launcher settings. When finished, query the graph by each matching source file path to record its mappings.",

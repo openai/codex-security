@@ -1,12 +1,12 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { CodexSecurity } from "../src/api.js";
 import * as targets from "../src/targets.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "operation-registration-",
 );
-afterEach(cleanup);
 
 const invalid = { repositoryPath: "/synthetic-never-read", finding: "" };
 const invalidFinding = "A finding must be nonempty text or a JSON object";

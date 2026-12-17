@@ -55,7 +55,7 @@ test("validate shares stack evidence across findings in one turn and honors invo
   );
   const config = join(project.path, "project.json");
   await writeJson(config, {
-    exploitability: {
+    validation: {
       analyzers: { repository: {}, stacks: { input: "trace.json" } },
     },
   });

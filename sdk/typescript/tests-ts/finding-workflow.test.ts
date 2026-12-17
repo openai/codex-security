@@ -98,6 +98,13 @@ test(blankHome, async () => {
   await writeFile(join(".codex", "config.toml"), 'model="second"\n');
   const second = await reviewSettingsDigest(environment);
   expect(second).not.toBe(first);
+  expect(
+    await reviewSettingsDigest({
+      ...environment,
+      OPENAI_API_KEY: "rotated",
+      CODEX_API_KEY: "rotated",
+    }),
+  ).toBe(second);
   await writeFile("config.toml", 'model="irrelevant"\n');
   expect(await reviewSettingsDigest(environment)).toBe(second);
   expect(await reviewSettingsDigest({ ...environment, CODEX_HOME: "  " })).toBe(

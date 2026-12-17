@@ -1,4 +1,5 @@
 import { localToolEnvironment } from "./codex-sdk-environment.js";
+import { worktreeConfig } from "./git-worktree.js";
 import { normalizedScanRelativePath } from "./contract-values.js";
 import { isNonEmptyString } from "./value.js";
 import { isUtf8 } from "node:buffer";
@@ -26,8 +27,15 @@ import {
   sep,
 } from "node:path";
 import { promisify } from "node:util";
-import { InvalidTargetError, abortReason, errorMessage } from "./errors.js";
 import {
+  InvalidTargetError,
+  abortReason,
+  errorMessage,
+  throwIfAborted,
+} from "./errors.js";
+import {
+  isWithin,
+  relativeWithin,
   resolveTrustedExecutable,
   type TrustedExecutable,
 } from "./trusted-executable.js";
@@ -37,6 +45,20 @@ import type { ScanMode } from "./scan-modes.js";
 export type { ScanMode } from "./scan-modes.js";
 
 const execFile = promisify(execFileCallback);
+
+// Keep raw filenames until the caller decides which entries need valid UTF-8.
+// Bun drops Dirent metadata in buffer mode, so use lossless Latin-1 on POSIX.
+const direntEncoding = process.platform === "win32" ? "utf8" : "latin1";
+export function readTargetDirectory(path: string) {
+  return process.versions["bun"]
+    ? readdir(path, { withFileTypes: true, encoding: direntEncoding })
+    : readdir(path, { withFileTypes: true, encoding: "buffer" });
+}
+
+export function targetNameBytes(name: string | Buffer): Buffer {
+  return typeof name === "string" ? Buffer.from(name, direntEncoding) : name;
+}
+
 export const UNSUPPORTED_GIT_ENVIRONMENT: ReadonlySet<string> = new Set([
   "GIT_DIR",
   "GIT_WORK_TREE",
@@ -432,7 +454,7 @@ export async function isGitMetadataDirectory(
           "core.repositoryformatversion",
         ],
         signal,
-        { LC_ALL: "C" },
+        { overrides: { LC_ALL: "C" } },
       );
       return /^\d+$/u.test(version);
     } catch (error) {
@@ -461,8 +483,7 @@ export async function isGitMetadataDirectory(
       repository,
       ["rev-parse", "--resolve-git-dir", repository],
       signal,
-      { LC_ALL: "C" },
-      dirname(repository),
+      { overrides: { LC_ALL: "C" }, workingDirectory: dirname(repository) },
     );
     return (
       relative(await realpath(directory), await realpath(repository)) === ""
@@ -592,9 +613,7 @@ export async function gitObjectDirectories(
   return [...visited].filter(
     (path) =>
       options.includeLocalObjects ||
-      metadataDirectories.every((root) =>
-        relativePathIsOutside(relative(root, path)),
-      ),
+      metadataDirectories.every((root) => !isWithin(root, path)),
   );
 }
 
@@ -611,9 +630,7 @@ async function requireGitWorktreeBinding(
       { readGit },
     );
     if (
-      [directory, commonDirectory].every(
-        (path) => !relativePathIsOutside(relative(repository, path)),
-      )
+      [directory, commonDirectory].every((path) => isWithin(repository, path))
     )
       return;
     if (relative(directory, commonDirectory) === "") {
@@ -652,10 +669,6 @@ async function requireGitWorktreeBinding(
     "Git metadata is not bound to the selected checkout. Select the intended checkout, repair a moved worktree with git worktree repair, or set core.worktree for a separate Git directory you own.",
     { cause },
   );
-}
-
-export function relativePathIsOutside(path: string): boolean {
-  return path === ".." || path.startsWith(`..${sep}`) || isAbsolute(path);
 }
 
 export function validatedGitEnvironment(
@@ -775,8 +788,8 @@ export async function normalizeSourceTarget(
         cause: error,
       });
     }
-    const relativePath = relative(root, canonical);
-    if (relativePathIsOutside(relativePath)) {
+    const relativePath = relativeWithin(root, canonical);
+    if (relativePath === undefined) {
       throw new InvalidTargetError(
         `Path target is outside the repository: ${value}`,
       );
@@ -817,9 +830,23 @@ export async function validateCommittedDiffCheckout(
     );
   }
 
+  await requireCleanWorktree(repository, signal);
+}
+
+async function requireCleanWorktree(
+  repository: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  // Inspect each populated checkout with its own filter settings. Git still
+  // checks the recorded submodule revision in the parent.
   const status = await gitOutput(
     repository,
-    ["status", "--porcelain=v1", "--untracked-files=all"],
+    [
+      "status",
+      "--porcelain=v1",
+      "--untracked-files=all",
+      "--ignore-submodules=dirty",
+    ],
     signal,
   );
   if (status.length !== 0) {
@@ -829,8 +856,12 @@ export async function validateCommittedDiffCheckout(
   }
 
   const tracked = (
-    await gitOutput(repository, ["ls-files", "-v", "-z"], signal)
-  ).split("\0");
+    await gitOutput(repository, ["ls-files", "-v", "--stage", "-z"], signal, {
+      encoding: "buffer",
+    })
+  )
+    .toString("latin1")
+    .split("\0");
   if (tracked.some((entry) => /^[Ss] /u.test(entry))) {
     throw new InvalidTargetError(
       "Committed-diff scans require a full repository checkout. Sparse checkouts are not supported; materialize skipped tracked files and retry.",
@@ -838,6 +869,23 @@ export async function validateCommittedDiffCheckout(
   }
   if (tracked.some((entry) => entry.startsWith("h "))) {
     await verifyAssumedUnchangedFiles(repository, signal);
+  }
+  for (const entry of tracked) {
+    if (!/^\S 160000 /u.test(entry)) continue;
+    const path = Buffer.from(entry.slice(entry.indexOf("\t") + 1), "latin1");
+    const child = resolve(repository, path.toString());
+    if (!isUtf8(path) || !relativeWithin(repository, child))
+      throw new InvalidTargetError("Could not inspect the Git submodule path.");
+    const canonical = await realpath(child).catch(nullIfMissingPath);
+    if (!canonical) continue;
+    if (relative(child, canonical))
+      throw new InvalidTargetError("The Git submodule path is linked.");
+    const marker = join(child, ".git");
+    const metadata = await lstat(marker).catch(nullIfMissingPath);
+    if (!metadata) continue;
+    requireDirectGitEntry(marker, metadata);
+    await requireGitRepository(child, signal);
+    await requireCleanWorktree(child, signal);
   }
 }
 
@@ -869,7 +917,7 @@ async function verifyAssumedUnchangedFiles(
         "--really-refresh",
       ],
       signal,
-      { GIT_INDEX_FILE: copy },
+      { overrides: { GIT_INDEX_FILE: copy } },
     );
   } catch (error) {
     if (error instanceof Error && "code" in error && error.code === 1) {
@@ -1041,35 +1089,36 @@ export async function trustedGitCommand(
   return command;
 }
 
+type GitOptions = {
+  overrides?: NodeJS.ProcessEnv;
+  workingDirectory?: string;
+  protectedRoots?: string | readonly string[];
+  sourceEnvironment?: NodeJS.ProcessEnv;
+};
+
 export function gitOutput(
   repository: string,
   args: readonly string[],
   signal?: AbortSignal,
-  environment?: NodeJS.ProcessEnv,
-  workingDirectory?: string,
-  encoding?: "utf8",
-  protectedRoots?: string | readonly string[],
-  sourceEnvironment?: NodeJS.ProcessEnv,
+  options?: GitOptions & { encoding?: "utf8" },
 ): Promise<string>;
 export function gitOutput(
   repository: string,
   args: readonly string[],
   signal: AbortSignal | undefined,
-  environment: NodeJS.ProcessEnv | undefined,
-  workingDirectory: string | undefined,
-  encoding: "buffer",
-  protectedRoots?: string | readonly string[],
-  sourceEnvironment?: NodeJS.ProcessEnv,
+  options: GitOptions & { encoding: "buffer" },
 ): Promise<Buffer>;
 export async function gitOutput(
   repository: string,
   args: readonly string[],
   signal?: AbortSignal,
-  environment: NodeJS.ProcessEnv = {},
-  workingDirectory = repository,
-  encoding: "utf8" | "buffer" = "utf8",
-  protectedRoots: string | readonly string[] = [],
-  sourceEnvironment: NodeJS.ProcessEnv = process.env,
+  {
+    overrides = {},
+    workingDirectory = repository,
+    encoding = "utf8",
+    protectedRoots = [],
+    sourceEnvironment = process.env,
+  }: GitOptions & { encoding?: "utf8" | "buffer" } = {},
 ): Promise<string | Buffer> {
   throwIfAborted(signal);
   const command = await trustedGitCommand(
@@ -1098,16 +1147,24 @@ export async function gitOutput(
   );
   throwIfAborted(signal);
   const remoteUrl = args[0] === "remote" && args[1] === "get-url";
-  const { stdout } = await execFile(
-    command.executable,
-    ["-c", "core.fsmonitor=false", "-C", workingDirectory, ...args],
-    {
-      encoding: remoteUrl ? "buffer" : encoding,
+  const base = ["-c", "core.fsmonitor=false", "-C", workingDirectory];
+  const env = localToolEnvironment({ ...command.environment, ...overrides });
+  const config = worktreeConfig(args);
+  if (config) {
+    const cfg = await execFile(command.executable, [...base, ...config.query], {
+      encoding: "buffer",
       signal,
-      env: localToolEnvironment({ ...command.environment, ...environment }),
+      env,
       maxBuffer: Infinity,
-    },
-  );
+    });
+    args = config.command(cfg.stdout);
+  }
+  const { stdout } = await execFile(command.executable, [...base, ...args], {
+    encoding: remoteUrl ? "buffer" : encoding,
+    signal,
+    env,
+    maxBuffer: Infinity,
+  });
   if (encoding === "buffer") return stdout;
   if (Buffer.isBuffer(stdout) && !isUtf8(stdout))
     throw new Error(
@@ -1258,10 +1315,6 @@ export async function abortable<T>(
       })
       .then(finish(resolvePromise), finish(reject));
   });
-}
-
-function throwIfAborted(signal?: AbortSignal): void {
-  if (signal?.aborted === true) throw abortReason(signal);
 }
 
 function expandHome(value: string): string {

@@ -163,12 +163,9 @@ export async function processTrace(
     signal?.throwIfAborted();
     if (request.source_terms) {
       // Deduplicate overlapping directories without depending on scan timing.
-      // Process completed batches in scope order, independently of scan timing.
       const seen = new Set<string>();
-      const ordered = scopes
-        .map((node) => ({ node, key: scopeKey(node.scope) }))
-        .sort((a, b) => (a.key < b.key ? -1 : a.key === b.key ? 0 : 1));
-      for (const { node } of ordered) {
+      for (const scopeId of [...scheduled.keys()].sort()) {
+        const node = scopes[scheduled.get(scopeId)!];
         node.evidence = node.evidence.filter((item) => {
           const key = JSON.stringify(item);
           if (seen.has(key)) return false;
