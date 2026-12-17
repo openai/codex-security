@@ -314,9 +314,13 @@ describe("CodexSecurity finding validation", () => {
 
   type Settings = Pick<
     ValidationOptions,
-    "safetyIdentifier" | "cyberAccessProgram"
+    "safetyIdentifier" | "cyberAccessProgram" | "model" | "reasoningEffort"
   >;
   const settingsCases: [string, Settings[]][] = [
+    [
+      "model and effort",
+      [{ model: "alternate" }, { reasoningEffort: "low" }, {}],
+    ],
     [
       "access program",
       [

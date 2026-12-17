@@ -611,8 +611,9 @@ session directory. If you need runtime evidence, arrange a separate check.
 
 The disposition is `reportable`, `suppressed`, `not_applicable`, or `deferred`.
 `reportable` can rely on static analysis; `deferred` means there is insufficient
-evidence. Failed or malformed responses reject the promise. `outputDir`, `auth`,
-and `signal` are also supported.
+evidence. Failed or malformed responses reject the promise. You can pass `auth`
+and `signal`. For the Codex validator, override `model` or `reasoningEffort`
+per call. Workflow retries reuse assessments only if both settings match.
 
 To validate GitHub code scanning alerts, first import them with
 `importGitHubCodeScanningAlerts()`. See the

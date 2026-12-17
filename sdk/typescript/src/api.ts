@@ -538,6 +538,9 @@ export interface ValidationOptions extends Pick<
   workflowId?: string;
   /** Run supplemental validation in the host process. Omit for the unchanged Codex validator. */
   validationProvider?: ValidationProviderSettings | ValidationProvider;
+  /** Per-call overrides for the Codex validator. */
+  model?: string;
+  reasoningEffort?: string;
 }
 
 const validationResponseSchema = z.strictObject({
@@ -1141,6 +1144,7 @@ export class CodexSecurity {
       Awaited<ReturnType<typeof prepareFindingPrompt>> | undefined;
     try {
       throwIfAborted(signal);
+      const { model: override, reasoningEffort } = options;
       const finding = standaloneFindingForPrompt(options.finding);
       let repository = options.repositoryPath;
       let snapshot: KnowledgeBaseSnapshot | undefined;
@@ -1182,7 +1186,12 @@ export class CodexSecurity {
         signal,
         temporaryRoot,
       );
-      const { runtime } = session;
+      session.sessionConfig = resolveCodexProfile(session.sessionConfig);
+      const { runtime, sessionConfig: configuration } = session;
+      if (override !== undefined) configuration["model"] = override;
+      if (reasoningEffort !== undefined)
+        configuration["model_reasoning_effort"] = reasoningEffort;
+      const model = scanModelConfiguration(configuration);
       const validationInstructions = await standaloneValidationPrompt(
         runtime.plugin.pluginRoot,
         "json",
@@ -1243,7 +1252,6 @@ export class CodexSecurity {
       // Codex resolves file-backed instructions in its validation working directory.
       const canCache = async (): Promise<boolean> => {
         if (this.config.pluginPath !== undefined) return false;
-        const configuration = resolveCodexProfile(session.effectiveConfig);
         if (typeof configuration["model_instructions_file"] === "string")
           return false;
         // Codex owns instruction discovery. Leave file-backed native guidance to it.
@@ -1306,7 +1314,7 @@ export class CodexSecurity {
               ...withoutCodexHome(git.environment),
               CODEX_HOME: runtime.codexHome,
             },
-            resolveCodexProfile(session.sessionConfig),
+            configuration,
           ),
         );
         let source: JsonObject | null = null;
@@ -1323,7 +1331,6 @@ export class CodexSecurity {
           });
         }
         if (source !== null) {
-          const model = scanModelConfiguration(session.effectiveConfig);
           const binding = {
             // Increment when the standalone validation prompt or execution contract changes.
             version: 5,
@@ -1440,7 +1447,6 @@ export class CodexSecurity {
         (path) => requireOutputOutsideRepositories(inputs.protectedRoots, path),
       );
       throwIfAborted(signal, outputDir);
-      session.sessionConfig = resolveCodexProfile(session.sessionConfig);
       session.sessionConfig["features"] = {
         ...(session.sessionConfig["features"] as JsonObject),
         plugins: false,
@@ -1488,7 +1494,7 @@ export class CodexSecurity {
       );
       tracker = new ScanCostTracker({
         codexHome: runtime.codexHome,
-        model: scanModelConfiguration(session.effectiveConfig).model,
+        model: model.model,
         pricingContext: session.pricingContext,
         repository: inputs.repository,
         onMeasurement: (measurement) => {
