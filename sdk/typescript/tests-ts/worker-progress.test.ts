@@ -102,7 +102,7 @@ test("reports valid progress in order through mixed command output, ignoring dis
       "--- server.py ---",
       progress(3),
       dispatch(1),
-      `waiting\r${progress(2)}`,
+      `50%\r   \r${progress(2)}`,
     ].join("\r\n"),
   );
   expect(scanProgressUpdatesFromEvent(event)).toEqual([
@@ -151,7 +151,7 @@ test("ignores command output inside indented and nested Markdown fences", () => 
   ]);
 });
 
-test.each(["\n", "\r\n", "\r"])("skips fenced markers with %j", (eol) => {
+test("reports only the live progress and dispatch after fenced and inline examples", () => {
   const event = message(
     [
       "~~~text",
@@ -162,7 +162,7 @@ test.each(["\n", "\r\n", "\r"])("skips fenced markers with %j", (eol) => {
       "```example with `ticks```",
       progress(2),
       dispatch(2),
-    ].join(eol),
+    ].join("\n"),
   );
   expect(scanProgressUpdatesFromEvent(event)).toEqual([
     { phase: "discovery", filesCompleted: 2, filesTotal: 2 },

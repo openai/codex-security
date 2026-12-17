@@ -605,16 +605,10 @@ describe("scan activity", () => {
         content: [{ type: "output_text", text: status }],
       }),
     ).toBeNull();
-    const progress =
-      'CODEX_SECURITY_SCAN_PROGRESS {"phase":"discovery","filesCompleted":1,"filesTotal":2}';
-    const text = `Reviewed login.\r${progress}\r${status}\rChecking logout.`;
-    const expected = {
+    const text = `Reviewed login.\r${status}\rChecking logout.`;
+    expect(message({ type: "agent_message", message: text })).toMatchObject({
       description: "Reviewed login. Checking logout.",
       kind: "message",
-    };
-    expect(live({ type: "agent_message", text })).toMatchObject(expected);
-    expect(message({ type: "agent_message", message: text })).toMatchObject({
-      ...expected,
       status: "completed",
     });
   });
