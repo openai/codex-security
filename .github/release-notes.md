@@ -84,6 +84,7 @@
 - escape terminal controls in publish scan output ([#3829](https://github.com/openai/codex-security/pull/3829))
 - align stopped draft recovery and profile helpers with the workbench ([#3949](https://github.com/openai/codex-security/pull/3949))
 - normalize ArmorCode location paths and CVE entries ([#2728](https://github.com/openai/codex-security/pull/2728))
+- warn about missing source files and out-of-range citations ([#3926](https://github.com/openai/codex-security/pull/3926))
 
 </details>
 
