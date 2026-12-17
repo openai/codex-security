@@ -95,7 +95,7 @@
     "types": "node scripts/generate-plugin-defaults.mjs --check && pnpm run generate:models:check && pnpm run generate:external-import-models:check && pnpm --dir ../../plugins/codex-security/mcp-app run typecheck && tsc --noEmit"
   },
   "dependencies": {
-    "@inquirer/checkbox": "5.3.1",
+    "@inquirer/checkbox": "6.0.0",
     "@inquirer/confirm": "6.4.1",
     "@inquirer/input": "5.2.1",
     "@inquirer/search": "4.4.1",
