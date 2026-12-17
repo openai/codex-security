@@ -481,20 +481,16 @@ model before starting a scan.
 
 ### Hugging Face compatibility
 
-Hugging Face’s [Responses schema](https://github.com/huggingface/responses.js/blob/0e3e84c469a9f59ad16e2eb3a0d6f1c4de637a7b/src/schemas.ts#L219-L232)
-omits the namespaced tool Codex uses to finish a scan. [CLIProxyAPI v8.1.18](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.18)
-translated it to Chat Completions in a local Standard scan. Hosted models remain unverified.
-**The gateway sends source code to Hugging Face and the selected inference provider.**
+For a direct [Responses profile](#runtime-configuration-and-worker-limits), use
+`base_url = "https://router.huggingface.co/v1"` and `env_key = "HF_TOKEN"` from
+[Hugging Face's Codex guide](https://huggingface.co/docs/inference-providers/integrations/codex).
+If you use a gateway, set its URL and `env_key = "GATEWAY_API_KEY"` instead. Keep the
+Hub token on the gateway.
 
-1. Copy the private [gateway config](#cliproxyapi-gateway). Replace `api-keys.xai` with
-   `api-keys.openai-compatibility`, set `base-url` to `https://router.huggingface.co/v1`,
-   and replace `<xai-api-key>` with a Hub token with Inference Providers permission.
-   Choose a model that streams tool calls and a separate `oauth.auth-dir`. Start the gateway.
-2. Use that model in the [Responses profile](#runtime-configuration-and-worker-limits).
-   Set `base_url` to `http://127.0.0.1:8317/v1` and `web_search = "disabled"`.
-3. In the scan shell, unset `HF_TOKEN` and export the `access.api-keys` client key as
-   `GATEWAY_API_KEY`. Run the profile preview with `--auth api-key`. Check the model and
-   `authentication.source` before scanning. The preview never contacts the provider.
+Hugging Face's [published schema](https://github.com/huggingface/responses.js/blob/0e3e84c469a9f59ad16e2eb3a0d6f1c4de637a7b/src/schemas.ts#L219-L232)
+omits `namespace`, which Codex uses for its scan-completion tool. Support can
+vary by route. A dry run checks configuration only. Verify a full Standard scan
+with code you can share with Hugging Face and the selected inference provider.
 
 ### Amazon Bedrock
 
