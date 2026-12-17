@@ -5,10 +5,10 @@ import {
   evidenceRefs,
   mergeCauses,
   nonblank,
-  stringValues,
 } from "./finding-evidence";
 import type { Finding } from "./models";
-import { asRecord, isRecord } from "./record";
+import { asRecord, isRecord, stringValues } from "./record";
+import { attackChains } from "./report-leads";
 import {
   blockText,
   bulletSection,
@@ -284,6 +284,10 @@ export function findingSection(
     `| Confidence rationale | ${cell(confidence.rationale)} |`,
     `| Category | ${cell(taxonomy.category)} |`,
     `| CWE | ${cell(taxonomy.cwe.join(", "))} |`,
+    ...attackChains(f).map(
+      ({ cves }) =>
+        `| Linked CVEs | ${cves || "None"} · [How they link](#attack-chains) |`,
+    ),
     `| Affected lines | ${paths.replaceAll("|", "\\|")} |`,
   ];
   function section(label: string, content: string) {
