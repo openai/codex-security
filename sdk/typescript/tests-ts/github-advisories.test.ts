@@ -51,27 +51,30 @@ test("carries only the next cursor onto the authenticated repository route", asy
     ...defaultAdvisory.advisory,
     ghsa_id: "GHSA-2222-3333-4444",
   };
-  const pages = (last: () => Response) =>
-    collect((url) => {
+  const previous = '<https://elsewhere.test/other?after=older>; rel="prev"';
+  const next =
+    '<https://elsewhere.test/other?after=a,b&state=draft>; title="page, two"; rel="next"';
+  const pages = (link: string, status = 200) => {
+    const last = Response.json([second], { status, headers: { link } });
+    return collect((url) => {
       expect(url.origin + url.pathname).toBe("https://api.github.com" + path);
       expect(url.searchParams.get("state")).toBe("published");
       if (!url.searchParams.has("after"))
         return Response.json([defaultAdvisory.advisory], {
-          headers: {
-            link: '<https://elsewhere.test/other?before=x>; rel="prev", <https://elsewhere.test/other?after=a,b&state=draft>; rel="next"',
-          },
+          headers: { link: `${previous}, ${next}` },
         });
       expect(url.searchParams.get("after")).toBe("a,b");
-      return last();
+      return last;
     });
-  const rows = await pages(() => Response.json([second]));
+  };
+  const rows = await pages(previous);
   expect(rows.map((row) => row.advisory)).toEqual([
     defaultAdvisory.advisory,
     second,
   ]);
-  await expect(pages(() => Response.json({}, { status: 429 }))).rejects.toThrow(
-    "rate limited",
-  );
+  for (const link of [next, `${previous}, broken; rel="next"`])
+    await expect(pages(link)).rejects.toThrow("invalid advisory pagination");
+  await expect(pages(previous, 429)).rejects.toThrow("rate limited");
 });
 
 test.each(["repository", "global"] as const)(
