@@ -23,6 +23,7 @@ import {
 } from "node:fs/promises";
 import { isAbsolute, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
+import { parse } from "yaml";
 import { packageSmokeTimeouts } from "./package-smoke-timeouts.mjs";
 import { smokeStackRun } from "./smoke-stack-run.mjs";
 import { bundledPluginFiles, pluginContractFiles } from "./plugin-contract.mjs";
@@ -505,45 +506,16 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
   assert.deepEqual(patch.mode.enum, ["standard", "multi-pass"]);
   assert.equal(patch.candidates.default, undefined);
   assert.equal(patch.allowNoPatch.default, false);
-  const { flow } = await import(
-    pathToFileURL(join(installedRoot, "dist/multi-pass/prompts.js")).href
+  const plugin = join(installedRoot, "_bundled_plugin");
+  const settings = await readFile(
+    join(plugin, "multi-pass/flows/latest.yaml"),
+    "utf8",
   );
-  assert.equal(patch.maxRounds.default, flow.maxRounds);
-  const promptSource = join(
-    packageRoot,
-    "../../plugins/codex-security/multi-pass/prompt",
+  assert.equal(patch.maxRounds.default, parse(settings).max_rounds);
+  assert.match(
+    await readFile(join(plugin, "skills/patch-multipass/SKILL.md"), "utf8"),
+    /^name: patch-multipass$/mu,
   );
-  for (const [role, file] of Object.entries({
-    solver: "solver/latest",
-    completeness: "reviewer/completeness_latest",
-    behavior: "reviewer/behavior_latest",
-    maintainability: "reviewer/maintainability_latest",
-    judge: "review_agg/agentic_parallel",
-  })) {
-    const text = await readFile(
-      join(installedRoot, "multi-pass/prompt", file + ".txt"),
-      "utf8",
-    );
-    // Ship the original assets verbatim. Only the assembled solver and
-    // judge instructions adapt the I/O contract to the CLI.
-    assert.equal(
-      text,
-      await readFile(join(promptSource, file + ".txt"), "utf8"),
-      role,
-    );
-    const instructions = flow.prompts[role];
-    if (role === "solver") {
-      assert.match(instructions, /^Repair the reported vulnerability/u);
-      assert.match(instructions, /return the PR description in pr_desc_md/u);
-      assert.doesNotMatch(instructions, /supplied output path/u);
-    } else if (role === "judge") {
-      assert.match(instructions, /^You are the final review aggregator/u);
-      assert.match(instructions, /from finding in the execution context/u);
-      assert.doesNotMatch(instructions, /inputs_directory/u);
-    } else {
-      assert.ok(instructions.startsWith(text.trim()), role);
-    }
-  }
 
   const policyHelp = runLauncher(["policy", "--help"]);
   assert.match(policyHelp, /SECURITY\.md/u);

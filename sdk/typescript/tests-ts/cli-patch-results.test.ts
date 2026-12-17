@@ -225,14 +225,14 @@ describe("patch outcomes", () => {
             expect(await readFile(join(directory, "local.txt"), "utf8")).toBe(
               "untracked",
             );
-          } else if (patchSchema!["title"] === "SolverReport") {
-            expect(await readFile(join(directory, "app.ts"), "utf8")).toBe(
+          } else {
+            expect(patchSchema).toBeDefined();
+            const repo = join(directory, "repo");
+            expect(await readFile(join(repo, "app.ts"), "utf8")).toBe(
               "original\n",
             );
             for (const name of [edited, "local.txt"])
-              await expect(
-                readFile(join(directory, name)),
-              ).rejects.toMatchObject({
+              await expect(readFile(join(repo, name))).rejects.toMatchObject({
                 code: "ENOENT",
               });
           }

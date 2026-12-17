@@ -3650,7 +3650,9 @@ checkout root or select a saved finding targeting one.
 codex-security patch --scan SCAN_ID --mode multi-pass --candidates 2 --max-rounds 2 --json
 ```
 
-These flags customize `--mode multi-pass` (serial by default).
+Multi-pass mode runs the [Patch-Multipass skill](../../../plugins/codex-security/skills/patch-multipass/SKILL.md)
+in one Codex session per finding. It requires native agents and isolated
+workspaces. Use these flags to customize the request.
 
 - `--candidates N` selects parallel routing with N initial solvers, even for `1`.
 - `--allow-no-patch` enables judge-confirmed existing fixes. Requires
@@ -3668,11 +3670,11 @@ including added and deleted files. Before reporting `already_fixed`, the CLI
 checks all tracked files against `HEAD`. Batches and `--create-pr` still take
 working-tree snapshots.
 
-For each finding, `--candidates N` creates at most N candidate checkouts
-across all rounds. Export, three independent read-only reviews per patch,
-and judging reuse those checkouts. A later round reuses the selected
-checkout or restores one to the base after rejection. Earlier patches
-remain available as diffs.
+Codex coordinates the workspaces, reviews and selection. The CLI checks
+the reported score and round limit, then replays the winning diff against
+a private Git index. It applies the diff only if the resulting tree matches
+the tree ID Codex reports. It cannot independently verify how many agents
+reviewed a patch. Retrying starts a fresh session without prior rounds.
 
 With `--json`, each entry in `patches` reports one outcome.
 
@@ -3779,9 +3781,8 @@ model (default `gpt-5.6-sol`).
 
 - Standard mode prints the model, effort and reason on stderr and uses that
   model for the batch and `--assess-patch-risk`.
-- In multi-pass mode, each solver selects its model independently.
-  Reviewers and the judge use the configured default. An explicit model
-  applies to all roles.
+- In multi-pass mode, model selection applies to the coordinating session.
+  Codex manages the agents it starts.
 
 `scan --patch` keeps the scan's [Cyber access program](#select-a-cyber-access-program).
 For example, if bundled Codex automatically selects Daybreak Blue for the

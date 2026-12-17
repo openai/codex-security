@@ -332,10 +332,11 @@ import {
 import { restoreScanKnowledge, scanInputIdentity } from "./scan-inputs.js";
 import { workflowDigest } from "./finding-workflow.js";
 import { DeduplicateScanResultSchema } from "./workflow-receipts.js";
-import type { MultiPassPatchResult } from "./multi-pass/contracts.js";
-import type { MultiPassProgress } from "./multi-pass/controller.js";
-import type { MultiPassPatchInput } from "./multi-pass/patch.js";
-import type { PatchRole, RunPatchTurn } from "./multi-pass/turn.js";
+import type {
+  MultiPassPatchInput,
+  MultiPassPatchResult,
+  PatchSkillRequest,
+} from "./multi-pass/patch.js";
 import {
   CodexSecurityError,
   AuthenticationRequiredError,
@@ -1238,7 +1239,6 @@ function findingProgress(
   let dashboard: ScanDashboard | null = null;
   const record = activityRecorder(note);
   const reasoning = new Map<string, string>();
-  const rounds: { score: string; decision: string }[] = [];
 
   function startVerification() {
     if (progress.interactive)
@@ -1275,101 +1275,23 @@ function findingProgress(
       : text;
   }
 
-  function repair(event: MultiPassProgress): void {
-    const { round, maxRounds, stage, candidates, generated, reviews } = event;
-    const label = `Round ${round}/${maxRounds}`;
-    const roles = Object.entries(reviews);
-    const done = roles.reduce((n, [, count]) => n + count, 0);
-    const activity = {
-      generating: "Generating patch",
-      already_fixed: "Already fixed",
-      retry: "Retrying patch generation",
-      reviewing: `Reviewing patch · ${done}/${roles.length * candidates} reviews complete`,
-      judging: candidates ? "Judging patch" : "Checking the existing fix",
-      reassessing: `Reassessing round ${round}`,
-      scored: event.revise ? "Revising patch" : "Finalizing review",
-      reassessed: "Finalizing review",
-    };
-    let message = activity[stage];
-    let lines: string[] = [];
-    if (stage === "scored" || stage === "reassessed") {
-      const decision = event.revise
-        ? paint("Revise", 33)
-        : stage === "reassessed"
-          ? "Reassessed"
-          : "Scored";
-      const score =
-        event.score === undefined ? "No patch" : `${event.score}/10`;
-      rounds[round - 1] = {
-        score: `  ${label}   ${score.padStart(6)}`,
-        decision,
-      };
-      if (!progress.interactive) message = `${score}   ${decision}`;
-    } else if (!progress.interactive && stage === "reviewing") {
-      const counts = roles
-        .filter(([, count]) => count > 0)
-        .map(([role, count]) => (candidates > 1 ? `${role} ${count}` : role));
-      message = `Generated ${generated}/${candidates} · ${done}/${roles.length * candidates} reviews complete`;
-      if (counts.length) message += ` (${counts.join(", ")})`;
-    } else if (
-      progress.interactive &&
-      candidates > 0 &&
-      stage !== "reassessing" &&
-      stage !== "already_fixed"
-    ) {
-      const row = (title: string, count: number) => {
-        const mark = count === candidates ? paint("✓", 32) : "·";
-        return `    ${mark} ${title}${candidates > 1 ? ` · ${count}/${candidates}` : ""}`;
-      };
-      lines = [
-        `  ${label}`,
-        row(
-          candidates === 1 ? "Generated patch" : "Generated patches",
-          generated,
-        ),
-        ...roles.map(([role, count]) =>
-          row(`${role[0]!.toUpperCase()}${role.slice(1)} review`, count),
-        ),
-      ];
-    }
-    if (event.resumed) message = `Resumed from checkpoint · ${message}`;
-    progress.updateTimer(
-      progress.interactive ? message : `${label} · ${message}`,
-      [
-        ...rounds.map(({ score, decision }) => `${score}   ${decision}`),
-        ...lines,
-      ],
-    );
-  }
-
   function finishRepair(result: MultiPassPatchResult, files: number): void {
     const outcome =
       result.status === "accepted"
-        ? `${paint("ACCEPTED", 32)} · ${result.rating.score}/10 · Round ${result.accepted_round} of ${result.rounds}`
+        ? `${paint("ACCEPTED", 32)} · ${result.score}/10 · Round ${result.accepted_round} of ${result.rounds}`
         : result.status === "already_fixed"
           ? paint("ALREADY FIXED", 32)
           : `${paint("NO PATCH", 33)} · ${formatItemCount(result.rounds, "round")}`;
     notify(() =>
       progress.updateTimer(
         `${outcome} · ${formatItemCount(files, "file")} changed`,
-        rounds.map(({ score }, index) =>
-          result.status === "accepted" && result.accepted_round === index + 1
-            ? `${score}   ${paint("Selected", 32)}`
-            : score,
-        ),
       ),
     );
   }
 
   function reportRepair(summary: string, limitations: string[]): void {
     const width = Math.min(stream.columns ?? 80, 88);
-    // The solver's scratch checkout has already been removed.
-    const text = safePatchReport(summary)
-      .replace(
-        /\[PR description\]\(<?[^)\n]*[/\\]pr_description\.md>?\)$/iu,
-        "",
-      )
-      .trim();
+    const text = safePatchReport(summary).trim();
     const lines: string[] = [];
     if (text)
       lines.push("", paint("Summary", 1), ...wrapActivity("  ", text, width));
@@ -1475,7 +1397,6 @@ function findingProgress(
   return {
     startVerification,
     startPatch,
-    repair,
     finishRepair,
     reportRepair,
     observe,
@@ -1688,7 +1609,6 @@ type SkillThreadSource = Extract<
 
 interface SkillAppServer {
   readonly patchSchema?: JsonObject;
-  readonly patchRole?: PatchRole["role"];
   readonly prompt: string;
   readonly threadSource: SkillThreadSource;
   readonly onAutomaticPatchModel?: (model: string, reason: string) => void;
@@ -1738,7 +1658,7 @@ const SANDBOX_UNAVAILABLE_MESSAGE =
 
 interface SkillRunOptions {
   patchProgress?: ReturnType<typeof findingProgress>;
-  patchRole?: PatchRole;
+  multiPass?: PatchSkillRequest;
   skillOverrides?: JsonObject;
   readonly signal?: AbortSignal;
   context?: string;
@@ -2256,12 +2176,11 @@ async function runCodexSkillProcess(
       const directory = await realpath(
         output.directory ?? output.appServer?.directory ?? process.cwd(),
       );
-      // The judge runs above its baseline checkout. Start Git discovery there
+      // The skill runs above its baseline checkout. Start Git discovery there
       // so empty sandbox .git placeholders don't hide real enclosing roots.
-      const checkout =
-        output.appServer?.patchRole === "judge"
-          ? join(directory, "repo")
-          : directory;
+      const checkout = output.appServer?.patchSchema
+        ? join(directory, "repo")
+        : directory;
       const protectedRoots = [
         directory,
         ...(await enclosingGitWorktreeRoots(checkout, output.signal)),
@@ -8145,7 +8064,7 @@ export async function main(
           .optional()
           .meta({ default: "standard" })
           .describe(
-            "Choose standard or multi-pass patching (default: standard). A single local multi-pass patch starts at HEAD. Keep the checkout clean and unchanged during review.",
+            "Choose standard or multi-pass patching (default: standard). Multi-pass requires native Codex agents. A single local multi-pass patch starts at HEAD. Keep the checkout clean and unchanged during review.",
           ),
         candidates: positiveInteger
           .optional()
@@ -12022,111 +11941,6 @@ function skillOverrides(configuration: SkillConfiguration) {
   return overrides;
 }
 
-async function prepareMultiPassRuntime(
-  options: MultiPassOptions,
-  repository: string,
-  environment: NodeJS.ProcessEnv,
-) {
-  const {
-    auth,
-    signal,
-    snapshots: { dependencies },
-  } = options;
-  const overrides = skillOverrides(options);
-  // Role threads start in disposable checkouts, but credentials must also
-  // stay outside the original repository.
-  await checkSkillHome(environment, [
-    repository,
-    ...(await enclosingGitWorktreeRoots(repository, signal)),
-  ]);
-  const ambient = resolveCodexProfile(
-    await readCodexHomeConfig(environment, signal),
-  );
-  const effective = mergeCodexOverrides(ambient, overrides);
-  const provider = String(effective["model_provider"] ?? "openai");
-  // Only a digest crosses into the controller or binds a checkpoint.
-  const digest = workflowDigest({
-    ...scanModelConfiguration(
-      await mergedCodexConfig({ codexOverrides: overrides }),
-    ),
-    automaticPatchModel: overrides["model"] === undefined,
-    provider,
-    providerConfiguration: asRecord(effective["model_providers"])?.[provider],
-    auth,
-    serviceTier: effective["service_tier"],
-    daybreak: effective["daybreak"],
-    features: effective["features"],
-  });
-
-  const runTurn: RunPatchTurn = async ({
-    directory,
-    signal,
-    onEvent,
-    ...patchRole
-  }) => {
-    const response = captureOutput();
-    const diagnostic = captureOutput();
-    const status = await runSkill(
-      "fix-finding",
-      [],
-      // Automatic selection by a solver must not pin later or resumed roles.
-      { ...options },
-      response.stream,
-      diagnostic.stream,
-      dependencies,
-      {
-        auth,
-        environment,
-        directory,
-        signal,
-        onEvent,
-        patchRole,
-        skillOverrides: overrides,
-      },
-    );
-    signal.throwIfAborted();
-    if (status !== 0)
-      throw new CodexSecurityError(
-        diagnostic.text().trimEnd() ||
-          "Codex repair turn exited with code " + status,
-      );
-    return response.text();
-  };
-
-  async function verifyFinal(
-    directory: string,
-    id: string,
-    finding: string | Finding,
-  ) {
-    const response = captureOutput();
-    const diagnostic = captureOutput();
-    const status = await runSkill(
-      "verify-fix",
-      [],
-      { ...options },
-      response.stream,
-      diagnostic.stream,
-      dependencies,
-      {
-        directory,
-        environment,
-        signal,
-        auth,
-        findings: [finding],
-        verificationIds: [id],
-        skillOverrides: overrides,
-      },
-    );
-    signal.throwIfAborted();
-    if (status !== 0)
-      throw new CodexSecurityError(
-        `Could not recheck ${id} on the final tree. ${diagnostic.text().trim()}`,
-      );
-    return parseFindingVerifications(response.text(), [id])[0]!;
-  }
-  return { digest, runTurn, verifyFinal };
-}
-
 async function runMultiPassPatches(
   findings: readonly (string | Finding)[],
   options: MultiPassOptions,
@@ -12157,11 +11971,43 @@ async function runMultiPassPatches(
 
   const { applyMultiPassWinner, runMultiPassWorker, withFinalPatch } =
     await import("./multi-pass/patch.js");
-  const { digest, runTurn, verifyFinal } = await prepareMultiPassRuntime(
-    options,
+  // The skill starts outside the original checkout. Check both credential boundaries.
+  await checkSkillHome(environment, [
     repository,
-    environment,
-  );
+    ...(await enclosingGitWorktreeRoots(repository, signal)),
+  ]);
+  const overrides = skillOverrides(options);
+  async function invoke(
+    directory: string,
+    request:
+      | { multiPass: PatchSkillRequest }
+      | { findings: [string | Finding]; verificationIds: [string] },
+  ) {
+    const response = captureOutput();
+    const diagnostic = captureOutput();
+    const status = await runSkill(
+      "multiPass" in request ? "patch-multipass" : "verify-fix",
+      [],
+      { ...options },
+      response.stream,
+      diagnostic.stream,
+      dependencies,
+      {
+        auth,
+        environment,
+        directory,
+        signal,
+        skillOverrides: overrides,
+        ...request,
+      },
+    );
+    signal.throwIfAborted();
+    if (status !== 0)
+      throw new CodexSecurityError(
+        diagnostic.text().trimEnd() || "Codex exited with code " + status,
+      );
+    return response.text();
+  }
 
   // Use the same objects as the isolated checkouts. Once git apply starts,
   // finish reading back the edit before honoring cancellation.
@@ -12239,12 +12085,9 @@ async function runMultiPassPatches(
           finding: hasValidationAssessment(finding)
             ? issue
             : STANDALONE_REMEDIATION_EVIDENCE + "\n\n" + issue,
-          onCheckpoint: (path) => progress.note(`  Checkpoint ${path}`),
-          onProgress: (event) => progress.repair(event),
         },
-        digest,
         environment,
-        runTurn,
+        (multiPass) => invoke(multiPass.directory, { multiPass }),
       );
     let result: Awaited<ReturnType<typeof applyMultiPassWinner>>;
     let changed: string[] = [];
@@ -12291,6 +12134,7 @@ async function runMultiPassPatches(
       const reason = "No candidate qualified after multi-pass review.";
       patches.push({ ...id, ...result, reason, files: [] });
       stderr.write(reason + "\n");
+      notify(() => progress.reportRepair(result.summary, result.limitations));
       continue;
     }
 
@@ -12298,8 +12142,9 @@ async function runMultiPassPatches(
     const {
       before,
       after,
-      candidate,
-      rating,
+      report,
+      score,
+      feedback,
       rounds,
       accepted_round,
       justification,
@@ -12318,8 +12163,8 @@ async function runMultiPassPatches(
       files: changed,
       description: [
         `Multi-pass review accepted round ${accepted_round} of ${rounds}.`,
-        candidate.output.pr_desc_md,
-        `Final score ${rating.score}/10.`,
+        result.pr_desc_md,
+        `Final score ${score}/10.`,
       ].join("\n\n"),
     });
     patches.push({
@@ -12328,12 +12173,13 @@ async function runMultiPassPatches(
       files: changed,
       rounds,
       acceptedRound: accepted_round,
-      ...rating,
+      score,
+      feedback,
       justification,
-      ...candidate.report,
+      ...report,
     });
     Object.assign(output, { applied: true, filesChanged: files.length, files });
-    const { summary, limitations } = candidate.report;
+    const { summary, limitations } = report;
     notify(() => progress.reportRepair(summary, limitations));
 
     if (publication) {
@@ -12403,11 +12249,11 @@ async function runMultiPassPatches(
             stderr.write(
               `Rechecking ${safePatchText(id)} against the final tree.\n`,
             );
-            const verification = await verifyFinal(
-              directory,
-              id,
-              findings[index]!,
-            );
+            const response = await invoke(directory, {
+              findings: [findings[index]!],
+              verificationIds: [id],
+            });
+            const verification = parseFindingVerifications(response, [id])[0]!;
             patches[index]!["finalVerification"] = verification;
             // The original description may describe edits that no longer exist.
             step.description = verification.evidence;
@@ -12460,7 +12306,12 @@ async function runMultiPassPatches(
     );
 }
 
-type Skill = "validation" | "fix-finding" | "verify-fix" | "assess-patch-risk";
+type Skill =
+  | "validation"
+  | "patch-multipass"
+  | "fix-finding"
+  | "verify-fix"
+  | "assess-patch-risk";
 async function readSkillInputs(
   skill: Skill,
   inputs: readonly (string | ImportedIssue)[],
@@ -12542,14 +12393,11 @@ async function runSkill(
         );
   const verify = skill === "verify-fix";
   const assess = skill === "assess-patch-risk";
-  const patch = skill === "fix-finding";
+  const patch = skill === "fix-finding" || skill === "patch-multipass";
   const validate = skill === "validation";
-  const { patchRole } = options;
-  const patchMode = patch ? (patchRole ? "multi-pass" : "standard") : undefined;
-  const readOnlyReview =
-    verify ||
-    assess ||
-    (patchRole !== undefined && patchRole.role !== "solver");
+  const { multiPass } = options;
+  const patchMode = patch ? (multiPass ? "multi-pass" : "standard") : undefined;
+  const readOnlyReview = verify || assess;
   const { contents, standaloneFileContents } = await readSkillInputs(
     skill,
     inputs,
@@ -12562,7 +12410,7 @@ async function runSkill(
     () => undefined,
   );
   const preparedPrompt =
-    patchRole ??
+    multiPass ??
     (await prepareFindingPrompt(
       JSON.stringify(contents),
       async (findingData) => {
@@ -12633,10 +12481,9 @@ async function runSkill(
   try {
     const { prompt } = preparedPrompt;
     const appServer = patch || verify || assess;
-    const threadSource =
-      patch && !readOnlyReview
-        ? CODEX_SECURITY_THREAD_SOURCES.remediation
-        : CODEX_SECURITY_THREAD_SOURCES.validation;
+    const threadSource = patch
+      ? CODEX_SECURITY_THREAD_SOURCES.remediation
+      : CODEX_SECURITY_THREAD_SOURCES.validation;
     const requestContext = codexSecurityRequestContext(
       {
         ...effectiveOverrides,
@@ -12654,10 +12501,10 @@ async function runSkill(
       const args = ["--disable", "plugins"];
       if (validate) args.push("--ephemeral", "--color", "never", "--json");
       const configure = (value: string) => args.push("--config", value);
-      if (patchRole?.role === "solver") {
-        configure(
-          `sandbox_workspace_write.writable_roots=${inlineToml([dirname(directory)])}`,
-        );
+      if (multiPass) {
+        configure("features.multi_agent=false");
+        configure("features.multi_agent_v2=true");
+        configure('web_search="disabled"');
         configure("sandbox_workspace_write.exclude_tmpdir_env_var=true");
         configure("sandbox_workspace_write.exclude_slash_tmp=true");
       }
@@ -12724,10 +12571,9 @@ async function runSkill(
                 directory,
                 prompt,
                 threadSource,
-                patchSchema: patchRole?.outputSchema,
-                patchRole: patchRole?.role,
+                patchSchema: multiPass?.outputSchema,
                 onAutomaticPatchModel:
-                  patch && !readOnlyReview && overrides["model"] === undefined
+                  patch && overrides["model"] === undefined
                     ? (selected, reason) => {
                         configuration.model = selected;
                         const message = `Patch model: ${selected} (${reasoningEffort}) · ${reason}.`;
@@ -13221,7 +13067,6 @@ export async function readSkillCommandOutput(
           turn: { id: string; status: string; error?: { message: string } };
         };
         if (params.threadId !== threadId || params.turn.id !== turnId) continue;
-        if (patchSchema) notify(() => appServer.onEvent?.(value));
         completed = params.turn.status === "completed";
         if (!completed) {
           error =
@@ -15894,7 +15739,6 @@ export class Progress {
   #timer: NodeJS.Timeout | null = null;
   #timerMessage: string | null = null;
   #timerLineActive = false;
-  #detailRows = 0;
   #cursorHidden = false;
   readonly #terminalErrors: TerminalErrorListener;
 
@@ -15946,11 +15790,11 @@ export class Progress {
     this.#timerMessage = message;
   }
 
-  public updateTimer(message: string, details: string[]): void {
+  public updateTimer(message: string): void {
     if (!this.interactive) return this.stage(message);
     if (this.#timerMessage === null) return;
     this.#timerMessage = message;
-    this.#renderTimer(message, details);
+    this.#renderTimer(message);
   }
 
   public stopTimer(): void {
@@ -15960,7 +15804,6 @@ export class Progress {
         this.#timer = null;
       }
       this.#timerMessage = null;
-      this.#detailRows = 0;
       if (this.#timerLineActive) {
         this.#stream.write("\n");
         this.#timerLineActive = false;
@@ -15993,21 +15836,9 @@ export class Progress {
     return `[${String(Math.floor(elapsedSeconds / 60)).padStart(2, "0")}:${String(elapsedSeconds % 60).padStart(2, "0")}] ${message}`;
   }
 
-  #renderTimer(message: string, details?: string[]): void {
+  #renderTimer(message: string): void {
     const width = Math.max(0, (this.#stream.columns ?? 80) - 1);
-    let prefix = this.#timerLineActive ? "\r\u001B[K" : "";
-    // A timer tick only updates the clock line. Redraw the rows above it when work changes.
-    if (details) {
-      const rows = details.slice(
-        Math.max(0, details.length + 1 - (this.#stream.rows ?? 24)),
-      );
-      const rewind = this.#detailRows ? `\u001B[${this.#detailRows}F` : "\r";
-      prefix =
-        rewind +
-        "\u001B[J" +
-        rows.map((row) => fitProgressLine(row, width) + "\n").join("");
-      this.#detailRows = rows.length;
-    }
+    const prefix = this.#timerLineActive ? "\r\u001B[K" : "";
     this.#stream.write(prefix + fitProgressLine(this.#line(message), width));
     this.#timerLineActive = true;
   }

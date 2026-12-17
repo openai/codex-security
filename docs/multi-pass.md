@@ -1,11 +1,13 @@
 # Multi-pass patching
 
-Run these commands from the root of a clean Git checkout. They apply the
-best qualifying patch.
+The CLI runs the [Patch-Multipass skill](../plugins/codex-security/skills/patch-multipass/SKILL.md)
+in one Codex session per finding. Use a host that supports native agents
+and isolated workspaces. Run from the root of a clean Git checkout to
+apply the best qualifying patch.
 
 ```bash
 cs patch finding.md --mode multi-pass
-cs patch finding.md --mode multi-pass --candidates 2 --allow-no-patch
+cs patch finding.md --mode multi-pass --candidates 3 --allow-no-patch
 ```
 
 For one local finding, the solvers start from the commit at `HEAD`.
@@ -46,24 +48,20 @@ Ask for multiple candidates to compare independent fixes in the first round.
 You get the reviewed diff, PR description and remaining risks. The skill
 leaves your checkout unchanged and has no automatic checkpoint or resume.
 
-## Review and resume
+## Review the result
 
-In the CLI, use `--json` for scores, checks and limitations. Progress goes to stderr.
-Repeat the command with the same checkout and options to resume. A missing
-tree check resumes at the judge, reusing completed reviews. Submodule edits
-start a new checkpoint. Keep checkpoints private because they contain source
-and reviews.
+Use `--json` for scores, checks and limitations. Codex manages the candidate
+copies, review assignments, round history and scoring. The CLI trusts
+Codex’s account of those steps. It checks the reported round and score
+and replays the winning diff in a private Git index. A mismatch with the
+reported tree ID stops application.
 
-For each finding, the CLI creates at most one checkout per initial candidate
-across all rounds. It exports the diff directly from each solver's checkout
-using a private Git index. Three independent read-only reviewer sessions
-share that candidate's verified files. The judge uses the same checkouts.
-Later rounds reuse a checkout and retain earlier proposals as diffs.
+The CLI removes the temporary workspace when the session ends. Retrying
+starts a new run. There are no round checkpoints to resume.
 
 Snapshots and application bypass checkout filters. If a later patch touches
-an earlier fix, the CLI rechecks
-it on the final tree with `verify-fix`. An inconclusive or failed check
-leaves the edits for review and stops publication.
+an earlier fix, the CLI rechecks it on the final tree with `verify-fix`. An
+inconclusive or failed check leaves the edits for review and stops publication.
 
 See [patch options](../sdk/typescript/docs/cli.md#choose-a-patch-mode) to
 change the candidate count or round limit.
