@@ -1982,6 +1982,45 @@ describe("live scan cost tracking", () => {
     },
   );
 
+  test("counts a Leads receipt and prior review usage before Standard has a thread ID", async () => {
+    const home = await codexHome();
+    const reviewDirectory = join(home, "lead-review-current");
+    await writeSession(home, "prior-review", basicUsage(50, 5), {
+      cwd: reviewDirectory,
+    });
+    await writeSession(home, "unrelated", basicUsage(1_000, 0), {
+      cwd: reviewDirectory + "-other",
+    });
+    const tracker = costTracker(home, {
+      scanDirectory: join(home, "scans", "current"),
+      reviewDirectory,
+    });
+    tracker.recordUsage(null, "inventory");
+    tracker.start();
+    tracker.recordUsage(basicUsage(100, 10), "inventory");
+    expect((await tracker.refresh()).measurement).toMatchObject({
+      coverage: "complete",
+      coverageScope: ["thread:inventory", "thread:prior-review"],
+      usage: basicUsage(150, 15),
+    });
+
+    tracker.start(scanThreadId);
+    expect((await tracker.refresh()).measurement).toMatchObject({
+      coverage: "partial",
+      missingThreadCount: 1,
+      usage: basicUsage(150, 15),
+    });
+    // Review resumes the inventory thread. Comparison runs in a new one.
+    tracker.recordUsage(basicUsage(120, 12), "inventory");
+    tracker.recordUsage(basicUsage(30, 3), "comparison");
+    const final = await tracker.stop(basicUsage(200, 20));
+    expect(final.measurement).toMatchObject({
+      coverage: "complete",
+      threadCount: 4,
+      usage: basicUsage(400, 40),
+    });
+  });
+
   test("includes only current Deep artifact directories and their descendants in cost and logs", async () => {
     const home = await codexHome();
     const scanDirectory = join(home, "scans", "current");

@@ -124,6 +124,7 @@ type RunningScan = ScanWorkspace & {
     surface: string | null;
     packageVersion: string | null;
     hosted: boolean;
+    leadsOnly: boolean;
   };
 };
 export function loadedPluginVersion() {
@@ -151,13 +152,14 @@ export function insertRunningScan(db: DatabaseSync, args: RunningScan) {
     timestamp: now,
   } = args;
   const kind = cli?.kind ?? "scan";
-  const phase =
+  let phase = "preflight";
+  if (
     mode === "standard" &&
     !cli?.hosted &&
     kind === "scan" &&
     args.handoffStatus === "delivered"
-      ? "threat_model"
-      : "preflight";
+  )
+    phase = cli?.leadsOnly ? "discovery" : "threat_model";
   db.prepare(
     `
       INSERT INTO scans(id,workspace_id,target_id,repository_generation,target_path,target_revision,

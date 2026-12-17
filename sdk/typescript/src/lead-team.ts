@@ -14,7 +14,7 @@ const threadLimit = "max_concurrent_threads_per_session";
 type LeadTurn =
   { kind: "inventory" | "review" } | { kind: "compare"; schema: object };
 
-interface LeadSession extends Omit<DependencyResolution, "run"> {
+export interface LeadSession extends Omit<DependencyResolution, "run"> {
   standardScanDir: string;
   context(): string;
   includePaths: readonly string[];
