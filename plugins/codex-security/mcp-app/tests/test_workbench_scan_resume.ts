@@ -319,6 +319,7 @@ for (const inline of [false, true])
           /interrupted seal/,
         );
         db.exec("DROP TRIGGER interrupt_seal");
+        const seal = await readFile(manifest);
         // Recreate a stop between recording the selection and publishing the seal.
         await writeFile(manifest, draft);
         const findings = join(scanDir, "findings.json");
@@ -350,7 +351,16 @@ for (const inline of [false, true])
           (await compare()).unavailable,
           /Cannot resume sealed scan/,
         );
+        // After a successful resume verifies the seal, the old draft must
+        // no longer be eligible even if the last database commit was lost.
+        await writeFile(manifest, seal);
+        assert.ok((await compare()).sealedProducerVersion);
         await writeFile(manifest, draft);
+        assert.match(
+          (await compare()).unavailable,
+          /Cannot resume sealed scan/,
+        );
+        await writeFile(manifest, seal);
       }
       await command("prepare-scan-completion", { scanId });
       const published = await readFile(manifest, "utf8");

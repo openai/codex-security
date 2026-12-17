@@ -50,7 +50,7 @@ import { failScanLocked } from "./scan-stop";
 import { collectScanUsage } from "./scan-usage";
 import { resolveScanId } from "./scan-thread";
 import { scanContract } from "./scan-contract";
-import { finalizedReview } from "./scan-manifest";
+import { verifiedReviewUpdate } from "./scan-manifest";
 import { scopeCount } from "./scope-count";
 import { transaction } from "./transaction";
 import {
@@ -340,19 +340,8 @@ async function completeLocked(
     if (!external) selection = { deferred: prepared.coverage.deferred };
     else if (run) selection = {};
   } else if (run) {
-    if (scan.finalized_review_json !== null) {
-      const saved = finalizedReview(scan, "sha256:" + draftDigest);
-      if (!saved)
-        throw new SealedContractError(
-          "The prepared Deep Scan manifest changed.",
-        );
-      // A crash after writing the seal can leave the old draft eligible for
-      // retry. Once this seal verifies, retire that draft on commit.
-      if (saved.pendingDraft) {
-        delete saved.pendingDraft;
-        selection = saved;
-      }
-    } else if (external) {
+    selection = verifiedReviewUpdate(scan, "sha256:" + draftDigest);
+    if (external && scan.finalized_review_json === null) {
       verifyLegacySurfaceCount(run, surfaces.length);
       selection = {};
     }
