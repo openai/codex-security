@@ -491,34 +491,35 @@ export async function recordCodexSecurityWorkerScanDraft(
     if (isObject(surface.provenance)) delete surface.provenance.scanReceiptRefs;
   }
   const findingScope = workerFindingScope(context);
-  const { input: scoped, warnings: preservedWarnings } = await writeWorkerDraft(
-    context,
-    async () => {
-      const preserved = await preserveScanDraft(context, {
-        ...parsed,
-        findings: findingsWithinScope(parsed.findings, findingScope),
-      });
-      const destination = await artifactDestination(
-        context,
-        ["result.json"],
-        "worker scan draft",
-      );
-      await replaceArtifactJson(destination, preserved.input);
-      return preserved;
-    },
-  );
-  // Convenience rendering must not delay the next worker checkpoint.
-  const documentWarning = await saveThreatModelDocument(
-    context,
-    scoped.threatModel,
-  );
+  const {
+    input: scoped,
+    warnings = [],
+    documentWarning,
+  } = await writeWorkerDraft(context, async () => {
+    const preserved = await preserveScanDraft(context, {
+      ...parsed,
+      findings: findingsWithinScope(parsed.findings, findingScope),
+    });
+    const destination = await artifactDestination(
+      context,
+      ["result.json"],
+      "worker scan draft",
+    );
+    await replaceArtifactJson(destination, preserved.input);
+    // A late Markdown write must not overwrite the next attempt's model.
+    const documentWarning = await saveThreatModelDocument(
+      context,
+      preserved.input.threatModel,
+    );
+    return { ...preserved, documentWarning };
+  });
 
   return draftResult(
     parsed.scanId,
     scoped.findings.length,
     scoped.reviewState,
     [
-      ...(preservedWarnings ?? []),
+      ...warnings,
       ...(documentWarning === undefined ? [] : [documentWarning]),
       ...(await sourceReferenceWarnings(
         context.repoRoot,

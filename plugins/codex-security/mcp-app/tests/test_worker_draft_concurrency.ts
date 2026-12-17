@@ -25,15 +25,11 @@ async function worker(
     label,
     "output",
   );
-  const reducerRoot = path.join(
-    root,
-    "artifacts/deep_discovery/dedup/run/output",
-  );
   await fs.mkdir(output, { recursive: true });
-  await fs.mkdir(reducerRoot, { recursive: true });
   const server = await createCodexSecurityArtifactWriterServer({
     CODEX_SECURITY_ARTIFACT_ROOT: output,
     CODEX_SECURITY_DRAFT_ATTEMPT: attempt,
+    CODEX_SECURITY_PLUGIN_ROOT: root,
     CODEX_SECURITY_REPO_ROOT: root,
     CODEX_SECURITY_SCAN_ID: scanId,
   });
@@ -51,7 +47,9 @@ async function worker(
     draft: (id: string) =>
       client.callTool({
         name: "record_codex_security_scan_draft",
-        arguments: workerDraft([finding(id, `src/${id}.ts`)]),
+        arguments: workerDraft([finding(id, `src/${id}.ts`)], {
+          threatModel: { format: "markdown", content: `# ${id}\n` },
+        }),
       }),
     async findings() {
       const result = await readJson(output, "result.json");
@@ -68,40 +66,41 @@ async function scan(t: TestContext) {
   return root;
 }
 
-test("a blocked draft serializes the same worker’s writes while another worker publishes", async (t) => {
-  const root = await scan(t);
-  const first = await worker(t, root);
-  const other = await worker(t, root, "discovery-0002");
+function pauseRename(t: TestContext, destination: string) {
   const blocked = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const rename = fs.rename;
-  let paused = false;
   t.mock.method(fs, "rename", async (...args: Parameters<typeof rename>) => {
-    if (
-      !paused &&
-      String(args[1]).startsWith(
-        path.join(first.output, "checkpoints") + path.sep,
-      )
-    ) {
-      paused = true;
+    if (String(args[1]).startsWith(destination)) {
       blocked.resolve();
       await release.promise;
     }
     return rename(...args);
   });
+  return { blocked: blocked.promise, release: release.resolve };
+}
+
+test("a blocked draft serializes the same worker’s writes while another worker publishes", async (t) => {
+  const root = await scan(t);
+  const first = await worker(t, root);
+  const other = await worker(t, root, "discovery-0002");
+  const { blocked, release } = pauseRename(
+    t,
+    path.join(first.output, "checkpoints") + path.sep,
+  );
   const pending = first.draft("first");
   try {
-    await blocked.promise;
+    await blocked;
     const next = first.draft("second");
     const reply = await other.draft("other");
     assert.equal(reply.isError, undefined);
     assert.deepEqual(await other.findings(), ["other"]);
-    release.resolve();
+    release();
     assert.equal((await pending).isError, undefined);
     assert.equal((await next).isError, undefined);
     assert.deepEqual(await first.findings(), ["first", "second"]);
   } finally {
-    release.resolve();
+    release();
     await pending;
   }
 });
@@ -127,46 +126,42 @@ test("a failed worker write releases the next registered draft", async (t) => {
   assert.deepEqual(await w.findings(), [ids[accepted]]);
 });
 
-test("ending an attempt drains a pending result and rejects later writes from its server", async (t) => {
-  const { finishWorkerDrafts } = await importSource(
-    "src/deep-scan/artifacts.ts",
-  );
-  const root = await scan(t);
-  const token = path.join(root, "limits.toml");
-  await fs.writeFile(token, "");
-  const first = await worker(t, root, "discovery-0001", token);
-  const blocked = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<void>();
-  const rename = fs.rename;
-  t.mock.method(fs, "rename", async (...args: Parameters<typeof rename>) => {
-    if (args[1] === path.join(first.output, "result.json")) {
-      blocked.resolve();
-      await release.promise;
+for (const file of ["result.json", "threatmodel.md"]) {
+  test(`ending an attempt drains ${file} and rejects queued and late drafts`, async (t) => {
+    const { finishWorkerDrafts } = await importSource(
+      "src/deep-scan/artifacts.ts",
+    );
+    const root = await scan(t);
+    const token = path.join(root, "limits.toml");
+    await fs.writeFile(token, "");
+    const first = await worker(t, root, "discovery-0001", token);
+    const destination = path.join(first.output, file);
+    const { blocked, release } = pauseRename(t, destination);
+    const draft = first.draft("first");
+    try {
+      await blocked;
+      const queued = first.draft("queued");
+      const published = finishWorkerDrafts(token).then(() =>
+        existsSync(destination),
+      );
+      // The attempt marker is revoked even while the active write is blocked.
+      await t.waitFor(() => !existsSync(token));
+      release();
+      assert.equal(await published, true);
+      assert.equal((await queued).isError, true);
+      const retry = path.join(root, "retry.toml");
+      await fs.writeFile(retry, "");
+      const next = await worker(t, root, "discovery-0001", retry);
+      assert.equal((await next.draft("second")).isError, undefined);
+      assert.equal((await first.draft("late")).isError, true);
+      await finishWorkerDrafts(retry);
+      assert.deepEqual(await next.findings(), ["first", "second"]);
+      for (const marker of [token, retry]) {
+        assert.equal(existsSync(marker + ".sqlite"), false);
+      }
+    } finally {
+      release();
+      await draft;
     }
-    return rename(...args);
   });
-  const draft = first.draft("first");
-  try {
-    await blocked.promise;
-    const queued = first.draft("queued");
-    const result = finishWorkerDrafts(token).then(() => first.findings());
-    // The attempt marker is revoked even while the active write is blocked.
-    await t.waitFor(() => !existsSync(token));
-    release.resolve();
-    assert.deepEqual(await result, ["first"]);
-    assert.equal((await queued).isError, true);
-    const retry = path.join(root, "retry.toml");
-    await fs.writeFile(retry, "");
-    const next = await worker(t, root, "discovery-0001", retry);
-    assert.equal((await next.draft("second")).isError, undefined);
-    assert.equal((await first.draft("late")).isError, true);
-    await finishWorkerDrafts(retry);
-    assert.deepEqual(await next.findings(), ["first", "second"]);
-    for (const marker of [token, retry]) {
-      assert.equal(existsSync(marker + ".sqlite"), false);
-    }
-  } finally {
-    release.resolve();
-    await draft;
-  }
-});
+}

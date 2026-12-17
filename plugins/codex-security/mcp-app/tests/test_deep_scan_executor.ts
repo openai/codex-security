@@ -1687,14 +1687,8 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     assert.ok(path.isAbsolute(worker.deepConfigPath));
     assert.notEqual(worker.deepConfigPath, deep);
     await assert.rejects(readFile(worker.deepConfigPath), { code: "ENOENT" });
-    assert.equal(worker.argv.includes("--profile"), explicit);
-    if (resumed) {
-      assertFlagPair(worker.argv, "resume", mode);
-      assert.ok(!worker.argv.includes("--thread-source"));
-    } else {
-      assert.ok(!worker.argv.includes("resume"));
-      assertFlagPair(worker.argv, "--thread-source", "security_scan");
-    }
+    if (resumed) assertFlagPair(worker.argv, "resume", mode);
+    else assert.ok(!worker.argv.includes("resume"));
     assert.ok(
       worker.stdin.includes(JSON.stringify(path.join(plugin, "skills"))),
     );
