@@ -9,6 +9,13 @@ import {
 } from "../helpers/inventory-git";
 import { ancestors } from "../helpers/inventory-paths";
 import { databaseEncoding } from "./database";
+import { isRecord } from "../record";
+import { manifestIsSealed } from "../scan-finalization";
+import { readCompletionFile } from "./completion-binding";
+import { completionDocument } from "./completion-parent";
+import { requireEmptyDrafts } from "./deep-coordinator";
+import { unchangedWorkers } from "./retained-workers";
+import { savedWorkers } from "./worker-observation";
 import { unchangedParent, publicationWarning } from "./frozen-parent";
 import { repositoryScope } from "./repository-scope";
 import { checkoutFailure } from "./scan-target";
@@ -89,6 +96,34 @@ export function remediationReason(database: DatabaseSync, scan: Row) {
     : "Remediation is unavailable because the selected checkout is not at the revision that was scanned. Check out the scanned revision or start a new scan.";
 }
 
+// A lone unsealed parent manifest has no review to publish. Never apply
+// this shortcut to a checkpoint, saved worker, pinned seal or unreadable file.
+export function missingParentFindings(
+  database: DatabaseSync,
+  id: string,
+  dir: string,
+) {
+  try {
+    if (
+      database
+        .prepare("SELECT 1 FROM deep_scan_workers WHERE scan_id=?")
+        .get(id)
+    )
+      return false;
+    requireEmptyDrafts(database, id, dir, [], true);
+    const bytes = readCompletionFile(dir, "scan-manifest.json");
+    const scan = bytes && completionDocument(bytes)?.scan;
+    return (
+      isRecord(scan) &&
+      !manifestIsSealed(scan) &&
+      !("preservedSources" in scan) &&
+      !("preservedCheckpointHeads" in scan)
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function recoveryNeeded(database: DatabaseSync, scan: Row) {
   if (scan.status !== "failed" || scan.canceled_at !== null) return false;
   const warnings = JSON.parse(
@@ -110,24 +145,27 @@ export function recoveryNeeded(database: DatabaseSync, scan: Row) {
   )
     return true;
 
-  // Comparing a failed publication with checkpoints, retained snapshots and
-  // worker results requires Python's recovery reader.
+  // Only established, unchanged source sets can skip recovery.
   const dir = String(scan.scan_dir);
   if (
     !lstatSync(dir, { throwIfNoEntry: false })?.isDirectory() ||
     resolvedPathText(dir) !== dir
   )
     return false;
-  if (
-    database
-      .prepare("SELECT 1 FROM deep_scan_workers WHERE scan_id=? LIMIT 1")
-      .get(scan.id)
-  )
-    return;
+  const workers = savedWorkers(database, String(scan.id));
+  if (workers.length) {
+    if (scan.retained_source_digests_json !== null)
+      return unchangedWorkers(database, scan) ? false : undefined;
+    requireEmptyDrafts(database, String(scan.id), dir, workers);
+    return false;
+  }
   if (scan.retained_source_digests_json !== null)
     return unchangedParent(scan) ? false : undefined;
+  if (lstatSync(join(dir, "scan-manifest.json"), { throwIfNoEntry: false }))
+    return missingParentFindings(database, String(scan.id), dir)
+      ? false
+      : undefined;
   for (const name of [
-    "scan-manifest.json",
     "checkpoint-head.json",
     "checkpoint-heads",
     "checkpoints",

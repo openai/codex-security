@@ -119,6 +119,7 @@ export async function readSealedFindingsExport(
   scanDirectory: string,
   signal?: AbortSignal,
   findingsFormat: "json" | "csv" | "servicenow-avit" | "sarif" = "json",
+  expectedManifestDigest?: string,
 ): Promise<SealedFindingsExport> {
   return translateContractError(signal, async (helper) => {
     const {
@@ -130,6 +131,7 @@ export async function readSealedFindingsExport(
     } = await helper.loadSealedContract(scanDirectory, {
       profile: "findings-export",
       findingsFormat,
+      expectedManifestDigest,
       signal,
     });
     const { manifest, review } = contract as LoadedContract;
@@ -217,6 +219,7 @@ export function safeScopePath(value: string): string {
 export async function readThreatModelExport(
   scanDirectory: string,
   signal?: AbortSignal,
+  expectedManifestDigest?: string,
 ): Promise<{
   scanIdentity: SealedFindingsExport["scanIdentity"];
   contents: Buffer;
@@ -225,7 +228,7 @@ export async function readThreatModelExport(
   unsealed: boolean;
 }> {
   return translateContractError(signal, (helper) =>
-    helper.readThreatModelExport(scanDirectory, signal),
+    helper.readThreatModelExport(scanDirectory, signal, expectedManifestDigest),
   );
 }
 

@@ -32,6 +32,7 @@ import {
   type Comparison,
 } from "./comparison-save";
 import { databaseEncoding, openWorkbenchDatabase } from "./database";
+import { backfillLegacyDetails } from "./legacy-findings";
 import { DeferredRepositoryRepair } from "./migrations";
 import { repositoryScope } from "./repository-scope";
 import { transaction } from "./transaction";
@@ -165,7 +166,21 @@ export async function compareScans(
     const before = selectedScan(db, request.beforeScanId);
     const after = selectedScan(db, request.afterScanId);
     requirePair(before, after);
-    if (request.requireMatches) comparisonState(db, request, before, after);
+    const { cached } = comparisonState(db, request, before, after);
+    if (
+      request.includeMatchingInputs &&
+      (request.includeMatchingInputs !== "if-missing" || !cached)
+    ) {
+      // Inputs can repair details. A cached comparison never authorizes a repair
+      // unless the caller explicitly asks for evidence again.
+      for (const scan of [before, after]) {
+        if (
+          !scan.digest ||
+          !(await backfillLegacyDetails(db, scan.id, { pluginRoot }))
+        )
+          return defer;
+      }
+    }
     const scope = await coverage(after, comparisonReader(pluginRoot));
     supportsScope(scope);
     return transaction(db, "BEGIN", () => {

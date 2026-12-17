@@ -27,14 +27,14 @@ const destinationSchema = z.discriminatedUnion("type", [
     })
     .strict(),
 ]);
-const sourceSchema = z
+export const sourceSchema = z
   .object({
     scanDirectory: identifier,
     destination: destinationSchema,
     findingIds: z.array(identifier).optional(),
   })
   .strict();
-const receiptSchema = z
+export const receiptSchema = z
   .object({
     findingId: identifier,
     occurrenceId: identifier,

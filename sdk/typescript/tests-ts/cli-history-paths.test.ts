@@ -1,6 +1,14 @@
 import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test, mock, onTestFinished } from "bun:test";
@@ -213,6 +221,49 @@ test.skipIf(process.platform !== "linux")(
     });
   },
   60_000,
+);
+
+test.skipIf(process.platform !== "linux")(
+  "Node exports a saved scan by prefix without Python and keeps canonical findings immutable",
+  async () => {
+    await using dir = await scopedTemporaryDirectory("saved-export-");
+    const root = await realpath(dir.path);
+    const state = join(root, "state"),
+      target = join(root, "target");
+    await mkdir(target);
+    const environment = { CODEX_SECURITY_STATE_DIR: state };
+    const scans = await registerFixtureScans(python()!, environment, [
+      { target, scanDir: join(root, "results") },
+    ]);
+    const { scanId, scanDir } = scans[0]!;
+    await copyRegisteredDraft(scanDir, scanId);
+    await completeFixtureScans(python()!, environment, scans);
+    const history = await bundledHistory(target, state);
+    const run = (destination: string) =>
+      history(
+        "export",
+        "--scan",
+        scanId.slice(0, 12),
+        "--export-format",
+        "json",
+        "--output",
+        destination,
+      );
+    const source = join(scanDir, "findings.json");
+    const contents = await readFile(source, "utf8");
+    const actual = await run("-");
+    expect(actual.status, actual.stderr).toBe(0);
+    expect(actual.stdout).toBe(contents);
+    const rejected = await run(source);
+    expect(rejected.status, rejected.stderr).not.toBe(0);
+    expect(rejected.stderr).toContain("cannot overwrite a scan artifact");
+    const manifest = join(scanDir, "scan-manifest.json");
+    await writeFile(manifest, (await readFile(manifest, "utf8")) + " ");
+    const changed = await run("-");
+    expect(changed.status, changed.stderr).not.toBe(0);
+    expect(changed.stderr).toContain("changed after completion");
+  },
+  90_000,
 );
 
 test.skipIf(process.platform !== "win32")(

@@ -1199,6 +1199,9 @@ export async function runWorkbench(
       args[0] === "get-scan-feedback" ||
       (args[0] === "list-global-findings" && args[1] === "--target-id") ||
       args[0] === "get-scan" ||
+      args[0] === "get-deep-scan" ||
+      args[0] === "list-scans" ||
+      args[0] === "get-scan-recipe" ||
       args[0] === "read-scan-usage" ||
       args[0] === "write-scan-draft" ||
       args[0] === "cancel-scan" ||
@@ -1231,9 +1234,13 @@ export async function runWorkbench(
         arguments_[0] === "restore-cli-scan-archive" ||
         arguments_[0] === "register-cli-scan" ||
         arguments_[0] === "get-scan-recipe" ||
+        (arguments_[0] === "finding-issues" &&
+          options.stateDirectory !== undefined) ||
         arguments_[0] === "get-scan-feedback" ||
+        arguments_[0] === "export-findings" ||
         arguments_[0] === "list-findings" ||
         arguments_[0] === "list-global-findings" ||
+        arguments_[0] === "get-deep-scan" ||
         arguments_[0] === "get-scan" ||
         arguments_[0] === "get-scan-progress" ||
         arguments_[0] === "read-scan-usage" ||
@@ -1294,6 +1301,10 @@ export async function runWorkbench(
           currentDirectory: options.currentDirectory,
           signal: options.signal,
         }));
+    if (command === NO_SCAN_PYTHON)
+      throw new PluginPythonUnavailableError(
+        `The workbench operation ${arguments_[0]} requires a trusted Python interpreter. Set pythonPath, --python or PYTHON.`,
+      );
     const stateDirectory = native
       ? (options.stateDirectory ??
         codexSecurityStateDirectory(options.environment))
@@ -1598,8 +1609,27 @@ export async function tryBundledScanHistory(
   if (process.versions["bun"]) return;
   let [command, flag, value] = args;
   let payload: JsonObject | undefined;
-  if (input !== undefined && command !== "save-scan-comparison") return;
-  if (isScanCompletion(command)) {
+  if (
+    input !== undefined &&
+    command !== "save-scan-comparison" &&
+    command !== "finding-workflow" &&
+    command !== "finding-issues"
+  )
+    return;
+  if (command === "finding-issues" || command === "finding-workflow") {
+    if (
+      process.platform !== "linux" ||
+      !isBuiltin("node:sqlite") ||
+      args.length !== 1 ||
+      input === undefined
+    )
+      return;
+    payload = JSON.parse(input) as JsonObject;
+    if (command === "finding-workflow") {
+      if (payload?.["action"] !== "get") return;
+      command = "finding-workflow-state";
+    }
+  } else if (isScanCompletion(command)) {
     // Keep unsupported argv and future protocol extensions with the selected plugin.
     if (
       process.platform !== "linux" ||
@@ -1623,6 +1653,24 @@ export async function tryBundledScanHistory(
         payload["message"] = args[5].slice("--message=".length).toWellFormed();
       else if (args.length !== 5) return;
     }
+  } else if (command === "export-findings") {
+    if (
+      process.platform !== "linux" ||
+      args.length !== 6 ||
+      flag !== "--scan-id" ||
+      !value ||
+      value.startsWith("-") ||
+      args[3] !== "--artifact" ||
+      (args[4] !== "findings" && args[4] !== "threat-model") ||
+      args[5] !== "--validate-only"
+    )
+      return;
+    payload = {
+      scanId: value,
+      artifact: args[4],
+      validateOnly: true,
+      includeDigest: true,
+    };
   } else if (isScanComparison(command)) {
     payload = comparisonPayload(args, input);
     if (!payload) return;
@@ -1725,6 +1773,7 @@ export async function tryBundledScanHistory(
         payload["costJson"] = args[next + 1]!.toWellFormed();
       else if (args.length !== next) return;
     } else if (
+      command === "get-deep-scan" ||
       command === "read-scan-usage" ||
       command === "finalize-scan-usage"
     ) {
@@ -1737,7 +1786,9 @@ export async function tryBundledScanHistory(
       )
         return;
       payload = { scanId, threadId: args[4].toWellFormed() };
-      if (command === "read-scan-usage") {
+      if (command === "get-deep-scan") {
+        if (args.length !== 5) return;
+      } else if (command === "read-scan-usage") {
         if (
           args.length === 7 &&
           args[5] === "--validation-thread-id" &&
@@ -3595,9 +3646,23 @@ export async function pluginMetadata(
   return { name: PLUGIN_NAME, version };
 }
 
-export async function resolvePluginPython(
+// Use a non-directory component so exec can never resolve this pin, even
+// if a child runs in a checkout with an entirely different PATH.
+const NO_SCAN_PYTHON = "/dev/null/codex-security-python";
+
+export function resolvePluginPython(
   options: PluginPythonOptions = {},
 ): Promise<string> {
+  return resolveScanPython(options);
+}
+
+/** Bundled scan helpers may run without Python after protected discovery. */
+export async function resolveScanPython(
+  options: PluginPythonOptions,
+  bundledRoot?: string,
+  customResolver?: typeof resolvePluginPython,
+): Promise<string> {
+  if (customResolver) return customResolver(options);
   const environment = options.environment ?? process.env;
   const cwd = process.cwd();
   const requestedRoots = options.protectedRoot ?? cwd;
@@ -3726,6 +3791,26 @@ export async function resolvePluginPython(
       options.signal,
     );
     if (resolved !== null) return resolved;
+  }
+  if (
+    bundledRoot !== undefined &&
+    process.platform === "linux" &&
+    !process.versions["bun"] &&
+    isBuiltin("node:sqlite") &&
+    isExecutableFile("/usr/bin/flock") &&
+    !environmentValue(environment, "CODEX_SECURITY_PYTHON_COMMAND", true) &&
+    (await sameFile(bundledRoot, await bundledPluginRoot())) &&
+    (await lstat(join(bundledRoot, "mcp", "helpers.mjs")).then(
+      (file) => file.isFile(),
+      () => false,
+    )) &&
+    (await stat("/proc/self/fd").then(
+      (file) => file.isDirectory(),
+      () => false,
+    ))
+  ) {
+    throwIfSignalAborted(options.signal);
+    return NO_SCAN_PYTHON;
   }
   throw new PluginPythonUnavailableError(
     "The bundled Codex Security plugin requires Python 3.10 or later (Python 3.10 also requires tomli), but no usable interpreter was found. " +

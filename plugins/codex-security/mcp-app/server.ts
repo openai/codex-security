@@ -1228,6 +1228,7 @@ export function createCodexSecurityServer(): McpServer {
           registry: deepScanCoordinators,
           store: deepScanStore,
           runWorkbench,
+          savedScanCommand,
           ...modelSettings,
           parentSandbox,
           parentTurn: codexParentTurnFromExtra(extra),
@@ -2468,7 +2469,6 @@ function workbench(
     command === "list-scans" ||
     command === "rename-scan" ||
     (process.platform === "linux" &&
-      fields.diffTargetKind !== "working_tree" &&
       (command === "inspect-target" ||
         command === "inspect-setup" ||
         command === "get-workspace" ||
@@ -2480,6 +2480,7 @@ function workbench(
     command === "cancel-scan" ||
     command === "recover-scan-results" ||
     command === "fail-scan" ||
+    (command === "export-findings" && process.platform === "linux") ||
     command === "list-findings" ||
     command === "acknowledge-deep-scan-result" ||
     command === "list-global-findings" ||

@@ -52,6 +52,7 @@ import {
   normalizeCandidateBatch,
   normalizeCandidatesCommand,
 } from "./src/helpers/normalize-candidates";
+import { validateScanContractCommand } from "./src/helpers/validate-scan-contract.js";
 import { validateTrackingSourceCommand } from "./src/helpers/validate-tracking-source.js";
 import { deepReviewInputCommand } from "./src/helpers/deep-review-input";
 import { inventoryCommand } from "./src/helpers/generate-inventory";
@@ -137,6 +138,8 @@ function runHelper(): void {
       "Usage: store-dedupe-groups\nReads a JSON object from stdin with an absolute stateDirectory and payload.groups containing arrays of finding IDs.",
     "list-dedupe-groups":
       "Usage: list-dedupe-groups\nReads a JSON object from stdin with an absolute stateDirectory and payload.findingId.",
+    "export-findings":
+      "Usage: export-findings\nReads stateDirectory and payload with scanId, optional artifact, format and validateOnly from JSON on stdin.",
     "list-findings":
       "Usage: list-findings\nReads stateDirectory, payload.scanId and page filters from JSON on stdin. Lists finding previews or returns requiresPython for unsupported history.",
     "list-global-findings":
@@ -171,6 +174,8 @@ function runHelper(): void {
       "Usage: acknowledge-deep-scan-result\nReads stateDirectory and payload.scanId from JSON on stdin. Returns requiresPython for unsupported requests.",
     "rename-scan":
       "Usage: rename-scan\nReads a JSON object from stdin with an absolute stateDirectory and payload containing scanId and name. Changes only the scan's display name.",
+    "finding-issues":
+      "Usage: finding-issues\nReads stateDirectory and payload from JSON on stdin. Inspects or records issue receipts for a sealed scan. Set requireHistory to bind publication to a completed local scan.",
     "get-scan-feedback":
       "Usage: get-scan-feedback\nReads stateDirectory and payload.scanId from JSON on stdin. Returns reviewed false positives or requiresPython for unsupported history.",
     "inspect-target":
@@ -268,6 +273,10 @@ function runHelper(): void {
         );
         process.exitCode = 1;
       });
+  } else if (command === "validate-scan-contract") {
+    void validateScanContractCommand(args, posixHome).then((status) => {
+      process.exitCode = status;
+    });
   } else if (command === "validate-tracking-source") {
     void validateTrackingSourceCommand(args, posixHome).then((status) => {
       process.exitCode = status;
@@ -320,11 +329,17 @@ function runHelper(): void {
       console.error(
         escapeControls(error instanceof Error ? error.message : String(error)),
       );
-      process.exitCode = 1;
+      process.exitCode =
+        command === "finding-issues" &&
+        error instanceof Error &&
+        "exitCode" in error &&
+        error.exitCode === 73
+          ? 73
+          : 1;
     });
   } else {
     console.error(
-      `Usage: launch_codex_security_mcp[.cmd] --helper <generate-in-scope-files | make-repo-scope-input | make-diff-rank-input | resolve-security-md | normalize-candidates | validate-patch-risk-assessment | finalize-scan-contract | validate-tracking-source | copy-deep-review-input | bind-repo-scopes | ${Object.keys(workbenchUsage).join(" | ")}> [options]`,
+      `Usage: launch_codex_security_mcp[.cmd] --helper <generate-in-scope-files | make-repo-scope-input | make-diff-rank-input | resolve-security-md | normalize-candidates | validate-patch-risk-assessment | finalize-scan-contract | validate-scan-contract | validate-tracking-source | copy-deep-review-input | bind-repo-scopes | ${Object.keys(workbenchUsage).join(" | ")}> [options]`,
     );
     process.exitCode = 2;
   }

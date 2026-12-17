@@ -21,6 +21,7 @@ import {
   requireOrchestrator,
   requireGeneration,
 } from "./deep-coordinator";
+import { deferPublication, type DeepPublication } from "./deep-publication";
 import { finish, finishDeepScan } from "./deep-finish";
 import { launch, launchDeepScan } from "./deep-launch";
 import { DeferredRepositoryRepair } from "./migrations";
@@ -271,6 +272,7 @@ export async function deepScanCommand(
           ))
       )
         throw new DeepRequiresPython();
+      let plan: DeepPublication | undefined;
       if (command === "claim-deep-scan-coordinator" && "threadId" in request) {
         const lease = request as z.infer<typeof claim>;
         const token =
@@ -284,9 +286,9 @@ export async function deepScanCommand(
           state,
         );
       } else if ("terminalReason" in request)
-        finishDeepScan(db, scan.scanDir, request, state, requireRunning);
+        plan = finishDeepScan(db, scan.scanDir, request, state, requireRunning);
       else if ("message" in request)
-        failDeepScan(db, scan.scanDir, request, state, () =>
+        plan = failDeepScan(db, scan.scanDir, request, state, () =>
           workers(db, scanId, decode),
         );
       else if ("workerId" in request) {
@@ -313,41 +315,46 @@ export async function deepScanCommand(
           );
         else recordIteration(db, scan.scanDir, request, current);
       }
-      if (writing) state = runState(db, scanId, decode).state;
-      return {
-        ...extra,
-        deepScan: {
-          ...scan,
-          ...state,
-          sdkOwnsCompletion: row.recipe !== null,
-          ...(recipe && "severityRubric" in recipe
-            ? { severityRubric: recipe.severityRubric }
-            : {}),
-          includePaths:
-            recipe?.target.kind === "paths"
-              ? recipe.target.paths
-              : [scan.scope],
-          excludePaths: recipe?.excludePaths ?? [],
-          filePaths: recipe?.scopeFilePaths ?? [],
-          workerUsageDirectory: join(
-            stateDirectory,
-            "codex-home",
-            "worker-usage",
-            scanId,
-          ),
-          discoveryStarted:
-            !["preflight", "threat_model"].includes(String(row.phase)) ||
-            ["discovery", "reducing"].includes(state.phase),
-          canonicalArtifacts: null,
-          workers: workers(db, scanId, decode),
-          dedupInputs: db
-            .prepare(
-              `SELECT dedup_worker_id AS dedupWorkerId, discovery_worker_id AS discoveryWorkerId,
+      const response = () => {
+        if (writing) state = runState(db, scanId, decode).state;
+        return {
+          ...extra,
+          deepScan: {
+            ...scan,
+            ...state,
+            sdkOwnsCompletion: row.recipe !== null,
+            ...(recipe && "severityRubric" in recipe
+              ? { severityRubric: recipe.severityRubric }
+              : {}),
+            includePaths:
+              recipe?.target.kind === "paths"
+                ? recipe.target.paths
+                : [scan.scope],
+            excludePaths: recipe?.excludePaths ?? [],
+            filePaths: recipe?.scopeFilePaths ?? [],
+            workerUsageDirectory: join(
+              stateDirectory,
+              "codex-home",
+              "worker-usage",
+              scanId,
+            ),
+            discoveryStarted:
+              !["preflight", "threat_model"].includes(String(row.phase)) ||
+              ["discovery", "reducing"].includes(state.phase),
+            canonicalArtifacts: null,
+            workers: workers(db, scanId, decode),
+            dedupInputs: db
+              .prepare(
+                `SELECT dedup_worker_id AS dedupWorkerId, discovery_worker_id AS discoveryWorkerId,
           input_order AS inputOrder FROM deep_scan_dedup_inputs WHERE scan_id = ? ORDER BY dedup_worker_id,input_order`,
-            )
-            .all(scanId),
-        },
+              )
+              .all(scanId),
+          },
+        };
       };
+      return plan
+        ? deferPublication(db, scanId, plan, response, pluginRoot)
+        : response();
     };
     if ("targetPath" in request)
       return await launchDeepScan(
@@ -358,10 +365,14 @@ export async function deepScanCommand(
         pluginRoot,
       );
     const { scanId } = request;
-    const apply = () =>
-      transaction(db, writing ? "BEGIN IMMEDIATE" : "BEGIN", () =>
-        mutation(request),
+    const apply = () => {
+      const result = transaction(
+        db,
+        writing ? "BEGIN IMMEDIATE" : "BEGIN",
+        () => mutation(request),
       );
+      return typeof result === "function" ? result() : result;
+    };
     return locked
       ? await withScanCompletionLock(stateDirectory, scanId, apply)
       : apply();

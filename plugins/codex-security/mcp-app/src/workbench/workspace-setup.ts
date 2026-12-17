@@ -19,6 +19,7 @@ import {
 } from "./scan-context";
 import {
   deepSetup,
+  diffSummary,
   inspectSetup,
   inspectTarget,
   optionalText,
@@ -190,6 +191,7 @@ async function prepare(
           diffTargetKind: previous.diffTarget?.kind,
           diffBaseRevision: previous.diffTarget?.baseRevision,
           diffHeadRevision: previous.diffTarget?.headRevision,
+          diffContentDigest: previous.diffTarget?.contentDigest,
         } as Partial<Setup>)
       : args;
   const path = selected.targetPath;
@@ -242,11 +244,7 @@ async function prepare(
       : changed
         ? null
         : (previous?.targetSummary ?? null);
-  if (!create && !summary && diff)
-    summary =
-      diff.kind === "commit"
-        ? "Commit " + diff.headRevision.slice(0, 7)
-        : diff.baseRevision.slice(0, 7) + "…" + diff.headRevision.slice(0, 7);
+  if (!create && !summary && diff) summary = diffSummary(diff);
 
   const values = {
     id,
@@ -261,6 +259,7 @@ async function prepare(
     kind: diff?.kind ?? null,
     base: diff?.baseRevision ?? null,
     head: diff?.headRevision ?? null,
+    digest: diff?.kind === "working_tree" ? diff.contentDigest : null,
     now: new Date().toISOString(),
   };
   return () => {
@@ -270,8 +269,8 @@ async function prepare(
         .prepare(
           `
         INSERT INTO workspaces(id, thread_id, target_id, target_path, target_title, target_summary, default_scope,
-          default_mode, user_context, diff_target_kind, diff_base_revision, diff_head_revision, created_at, updated_at)
-        VALUES ($id, $thread, $target, $path, $title, $summary, $scope, $mode, $context, $kind, $base, $head, $now, $now)
+          default_mode, user_context, diff_target_kind, diff_base_revision, diff_head_revision, diff_content_digest, created_at, updated_at)
+        VALUES ($id, $thread, $target, $path, $title, $summary, $scope, $mode, $context, $kind, $base, $head, $digest, $now, $now)
       `,
         )
         .run({ ...values, thread });
@@ -281,7 +280,7 @@ async function prepare(
           `
         UPDATE workspaces SET target_id=$target, target_path=$path, target_title=$title, target_summary=$summary,
           default_scope=$scope, default_mode=$mode, user_context=$context, diff_target_kind=$kind, diff_base_revision=$base,
-          diff_head_revision=$head, diff_content_digest=NULL, deep_scan_config_json=$config, submitted=1, updated_at=$now
+          diff_head_revision=$head, diff_content_digest=$digest, deep_scan_config_json=$config, submitted=1, updated_at=$now
         WHERE id=$id AND active_scan_id IS NULL AND target_path_unvalidated=0
       `,
         )
@@ -297,8 +296,7 @@ export async function workspaceCommand(
   command: WorkspaceCommand,
   args: WorkspaceSetup,
 ) {
-  if (process.platform !== "linux" || args.diffTargetKind === "working_tree")
-    return defer;
+  if (process.platform !== "linux") return defer;
   const database = await openWorkbenchDatabase(path, {
     deferred: true,
     requireRepository: true,

@@ -7,9 +7,19 @@ the Codex runtime and security plugin.
 
 ## Install
 
-The package runs on Node.js 22.x (22.13.0 or later), 24.x, or 26.x on macOS,
-Linux, or Windows.
-Scans also require Python 3.10 or later. On Python 3.10, install `tomli`.
+Use Node.js 22.x (22.13.0 or later), 24.x, or 26.x on macOS, Linux, or Windows.
+Install Python 3.10 or later for full feature and platform support. On Python
+3.10, install `tomli`.
+
+On Linux, the bundled plugin can start fresh scans and import findings
+without Python when Node.js has `node:sqlite`, `/usr/bin/flock` is executable
+and `/proc/self/fd` is available. You can also
+[export verified results](docs/cli.md#exports-and-ci) by scan ID.
+
+Install Python to generate policies, resume scans, archive existing output or
+repair legacy history. Some worker histories and saved false-positive decisions
+for non-Git targets also need Python. If you set `--python`, `pythonPath` or `PYTHON` for a
+scan, the interpreter must be usable. External plugins keep their own requirements.
 
 ### Install the CLI
 

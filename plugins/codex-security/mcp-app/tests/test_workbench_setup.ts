@@ -160,7 +160,30 @@ test(
       diffTargetKind: "commit",
       diffHeadRevision: "HEAD",
     };
-    const setup = await compare("save-workspace", diff);
+    const working = {
+      targetPath: linked,
+      scope: ".",
+      mode: "diff",
+      diffTargetKind: "working_tree",
+    };
+    await writeFile(join(linked, "untracked"), "A");
+    const workingSetup = await compare("save-workspace", working);
+    await compare("get-workspace", { threadId: "owner" });
+    await writeFile(join(linked, "untracked"), "B");
+    const stale = {
+      ...working,
+      workspaceId,
+      diffContentDigest: workingSetup.diffTarget.contentDigest,
+    };
+    await assert.rejects(
+      workspaceCommand(path, "save-workspace", stale),
+      /contents changed/,
+    );
+    await assert.rejects(command("save-workspace", stale), /contents changed/);
+    const setup = await compare("save-workspace", {
+      ...diff,
+      targetSummary: "",
+    });
     assert.match(setup.targetSummary, /^Commit [0-9a-f]{7}$/u);
     await compare("get-workspace", { threadId: "owner" });
     await assert.rejects(
@@ -224,7 +247,17 @@ test(
       await command("inspect-setup", deep),
     );
     const saved = await compare("save-workspace", deep);
-    await writeFile(config, "[deep_scan]\nworkers = 1\n");
+    await writeFile(
+      config,
+      '[deep_scan]\nworkers = "auto"\nmax_time_hours = 1.5\n',
+    );
+    const selected = await inspectionCommand("inspect-setup", deep);
+    assert.deepEqual(selected, await command("inspect-setup", deep));
+    assert.equal(selected.deepScanConfig.settings.workers, 2);
+    assert.equal(selected.deepScanConfig.settings.maxTimeHours, 1.5);
+    assert.equal(selected.deepScanConfig.sources.maxTimeHours, "legacy");
+    assert.equal(selected.deepScanConfig.legacyConfigPath, config);
+    await writeFile(config, "[deep_scan]\nunknown = 1\n");
     assert.deepEqual(await inspectionCommand("inspect-setup", deep), {
       requiresPython: true,
     });

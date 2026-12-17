@@ -217,6 +217,7 @@ import {
   IncompleteScanError,
   OutputDirectoryError,
   OutputDirectoryNotEmptyError,
+  PluginPythonUnavailableError,
   errorMessage,
   ScanCostLimitExceededError,
   ScanInterruptedError,
@@ -336,7 +337,8 @@ import {
   resolveCodexCommand,
   resolvePluginPath,
   resolvePluginSource,
-  resolvePluginPython,
+  type resolvePluginPython,
+  resolveScanPython,
   resolveScanOutputPath,
   runWorkbench,
   setScanCostLimit,
@@ -2465,7 +2467,10 @@ export class CodexSecurity {
         options,
         signal,
         temporaryRoot,
-        mode,
+        {
+          deep: mode === "deep",
+          fresh: !options.resumeScanId && !options.archiveExisting,
+        },
       );
       const {
         runtime,
@@ -5205,7 +5210,7 @@ export class CodexSecurity {
     >,
     signal: AbortSignal,
     temporaryRoot?: string,
-    scanMode?: ScanMode,
+    scan?: { deep: boolean; fresh: boolean },
   ): Promise<PreparedSession> {
     await preloadIntegrationClients();
     if (this.#activeOperation?.journalStarted)
@@ -5242,11 +5247,10 @@ export class CodexSecurity {
         },
       };
       this.#runtime = runtime;
-      const python = await resolvePluginPython({
-        environment,
-        protectedRoot,
-        signal,
-      });
+      const python = await resolveScanPython(
+        { environment, protectedRoot, signal },
+        scan?.fresh ? pluginRoot : undefined,
+      );
       return {
         toolRoots: protectedRoots,
         runtime,
@@ -5336,7 +5340,7 @@ export class CodexSecurity {
         );
       }
       const runtime = this.#runtime;
-      if (scanMode === "deep") await requireCurrentDeepScanPlugin(runtime);
+      if (scan?.deep) await requireCurrentDeepScanPlugin(runtime);
       const effectiveConfig = await scanSkillConfig(
         scanCyberAccessConfig(requestedConfig, options.cyberAccessProgram),
         runtime.plugin,
@@ -5344,7 +5348,7 @@ export class CodexSecurity {
       );
       const approvalPolicy = scanApprovalPolicy(
         effectiveConfig,
-        scanMode && notifyObserver(options, "onWarning"),
+        scan && notifyObserver(options, "onWarning"),
       );
       const resolvedConfig = resolveCodexProfile(effectiveConfig);
       const preflightConfig = scanPreflightCodexConfig(
@@ -5437,14 +5441,18 @@ export class CodexSecurity {
         scanEnvironment,
         providerEnvKey,
       );
-      const python = await (
-        this.#dependencies.resolvePluginPython ?? resolvePluginPython
-      )({
-        configuredPath: this.config.pythonPath,
-        environment: helperEnvironment,
-        protectedRoot,
-        signal,
-      });
+      const python = await resolveScanPython(
+        {
+          configuredPath: this.config.pythonPath,
+          environment: helperEnvironment,
+          protectedRoot,
+          signal,
+        },
+        scan?.fresh && this.config.pluginPath === undefined
+          ? runtime.plugin.pluginRoot
+          : undefined,
+        this.#dependencies.resolvePluginPython,
+      );
       checkOpen();
       return {
         runtime,
@@ -5642,14 +5650,18 @@ export class CodexSecurity {
           "The selected plugin version does not match the expected plugin version.",
         );
       }
-      const python = await (
-        this.#dependencies.resolvePluginPython ?? resolvePluginPython
-      )({
-        configuredPath: this.config.pythonPath,
-        environment: this.#dependencies.environment,
-        protectedRoot: local.protectedRoot,
-        signal,
-      });
+      const python = await resolveScanPython(
+        {
+          configuredPath: this.config.pythonPath,
+          environment: this.#dependencies.environment,
+          protectedRoot: local.protectedRoot,
+          signal,
+        },
+        !options.archiveExisting && this.config.pluginPath === undefined
+          ? pluginRoot
+          : undefined,
+        this.#dependencies.resolvePluginPython,
+      );
       if (options.knowledgeBasePaths?.length) {
         const knowledgeBase = await prepareKnowledgeBase(
           options.knowledgeBaseSnapshot ?? options.knowledgeBasePaths,
@@ -5814,10 +5826,22 @@ export class CodexSecurity {
         this.#modelPathOptions(local.protectedRoot, python),
       );
       // Stable fixture identities are indexed by complete-scan without model matching.
-      result.repositoryFindings = (await listRepositoryFindings(
-        (args) => workbench(workbenchOptions, args),
-        targetId,
-      )) as RepositoryFinding[] | undefined;
+      try {
+        result.repositoryFindings = (await listRepositoryFindings(
+          (args) => workbench(workbenchOptions, args),
+          targetId,
+        )) as RepositoryFinding[] | undefined;
+      } catch (error) {
+        if (
+          !(error instanceof CodexSecurityError) ||
+          !(error.cause instanceof PluginPythonUnavailableError)
+        )
+          throw error;
+        notifyObserver(
+          options,
+          "onWarning",
+        )(`Could not update repository findings: ${errorMessage(error.cause)}`);
+      }
       return result;
     } catch (error) {
       if (activeScan !== undefined) {

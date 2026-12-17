@@ -662,8 +662,8 @@ describe("scan target normalization", () => {
       API_ROUTE_API_KEY: secret,
     };
     const result = validateCommittedDiffWithCredentialConfig(repo, environment);
-    expect(result.status).toBe(0);
-    expect(await readFile(filterKey, "utf8")).toBe("fixture-scan");
+    expect(result.status).not.toBe(0);
+    expect(existsSync(filterKey)).toBe(false);
     expect(existsSync(leaked)).toBe(false);
 
     await writeFile(join(repo, "src", "app.ts"), "patched\n");
@@ -673,6 +673,49 @@ describe("scan target normalization", () => {
     });
     expect(await readFile(filterKey, "utf8")).toBe("fixture-patch");
     expect(existsSync(leaked)).toBe(false);
+  });
+
+  test("validates a populated submodule with its own Git settings", async () => {
+    const repo = await repository();
+    const source = await repository("child");
+    git(
+      repo,
+      "-c",
+      "protocol.file.allow=always",
+      "submodule",
+      "add",
+      source,
+      "child",
+    );
+    git(repo, "commit", "-m", "add child");
+    const target = await normalizeTarget(
+      repo,
+      DiffTarget.refs({ base: "HEAD" }),
+    );
+    await validateCommittedDiffCheckout(repo, target);
+    const child = join(repo, "child");
+    const attributes = git(
+      child,
+      "rev-parse",
+      "--path-format=absolute",
+      "--git-path",
+      "info/attributes",
+    );
+    await writeFile(attributes, "*.ts filter=fixture\n");
+    git(child, "config", "filter.fixture.clean", "echo called > filter.result");
+    await utimes(join(child, "src/app.ts"), new Date(0), new Date(0));
+    await expect(validateCommittedDiffCheckout(repo, target)).rejects.toThrow();
+    expect(existsSync(join(child, "filter.result"))).toBe(false);
+    git(child, "config", "--unset", "filter.fixture.clean");
+    git(child, "update-index", "--assume-unchanged", "src/app.ts");
+    await writeFile(join(child, "src/app.ts"), "changed");
+    await expect(validateCommittedDiffCheckout(repo, target)).rejects.toThrow(
+      /assume-unchanged/u,
+    );
+    git(child, "update-index", "--skip-worktree", "src/app.ts");
+    await expect(validateCommittedDiffCheckout(repo, target)).rejects.toThrow(
+      /full repository checkout/u,
+    );
   });
 
   test("does not expose Git configuration to repository promisor helpers", async () => {
