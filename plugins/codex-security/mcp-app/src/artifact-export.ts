@@ -9,6 +9,7 @@ import {
 } from "./artifact-format";
 import { checkTemplateOutput, writeExportFile } from "./artifact-output";
 import { renderFindingsCsv, renderServiceNowAvit } from "./findings-csv";
+import { renderFindingsHtml } from "./findings-html";
 import { findingsSarif } from "./findings-sarif";
 import { loadSealedContract, readThreatModelExport } from "./sealed-contract";
 
@@ -61,6 +62,17 @@ async function projectFindings(
     : "";
   if (format === "json")
     return { scanIdentity, contents: sealed.findingsBytes!, stderr };
+  if (format === "html")
+    return {
+      scanIdentity,
+      contents: renderFindingsHtml(
+        scan,
+        findings.findings,
+        sealed.coverage!,
+        count,
+      ),
+      stderr,
+    };
   if (format === "csv")
     return {
       scanIdentity,
