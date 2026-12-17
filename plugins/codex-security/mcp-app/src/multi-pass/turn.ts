@@ -70,9 +70,7 @@ export async function runPatchTurn(
           const detail = String(error?.["message"] ?? "");
           if (error && isReviewRefusal(detail, error["codexErrorInfo"]))
             policy.abort(
-              new CodexSecurityError(
-                detail || "Codex blocked the patch turn.",
-              ),
+              new CodexSecurityError(detail || "Codex blocked the patch turn."),
             );
         }
         if (
