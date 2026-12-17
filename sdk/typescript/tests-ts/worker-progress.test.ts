@@ -104,7 +104,11 @@ test.each([
 ] as const)(
   "checks %i of %i files in local and hosted progress",
   (filesCompleted, filesTotal, valid) => {
-    const files = { phase: "discovery", filesCompleted, filesTotal };
+    const files: ScanProgress = {
+      phase: "discovery",
+      filesCompleted,
+      filesTotal,
+    };
     const progress = { ...files, reviewItems: { completed: 1, total: 2 } };
     const marker = message(
       `CODEX_SECURITY_SCAN_PROGRESS ${JSON.stringify(progress)}`,
