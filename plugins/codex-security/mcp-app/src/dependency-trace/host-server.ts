@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { createServer } from "node:http";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -58,13 +59,7 @@ export async function startDependencyToolServer(
       await server.close();
     }
   });
-  await new Promise<void>((resolve, reject) => {
-    http.once("error", reject);
-    http.listen(0, "127.0.0.1", () => {
-      http.removeListener("error", reject);
-      resolve();
-    });
-  });
+  await once(http.listen(0, "127.0.0.1"), "listening");
   const address = http.address();
   if (!address || typeof address === "string")
     throw new Error("Investigation tool server has no local address.");

@@ -107,7 +107,7 @@ describe("built candidate normalizer", () => {
         `
 const fs = require("node:fs");
 fs.renameSync = () => { throw new Error("Synthetic output rename failed"); };
-fs.unlinkSync = () => { throw new Error("Synthetic temporary unlink failed" + String.fromCharCode(27, 155)); };
+fs.rmSync = () => { throw new Error("Synthetic temporary unlink failed" + String.fromCharCode(27, 155)); };
 require("node:module").syncBuiltinESMExports();
 `,
       );

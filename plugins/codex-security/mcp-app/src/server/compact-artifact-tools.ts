@@ -55,6 +55,7 @@ import {
 
 export interface CompactArtifactToolOptions {
   threadIdFromExtra: (requestContext: unknown) => string | undefined;
+  isSubagent: (requestContext: unknown) => boolean;
   runWorkbench: RunArtifactWorkbench;
   pluginRoot: string;
   resolveScanRoot: () => Promise<string>;
@@ -78,18 +79,42 @@ export function registerCompactArtifactTools(
   server: McpServer,
   options: CompactArtifactToolOptions,
 ): void {
-  /** Prepare diff inventories and read existing diff or Deep inventories. */
+  // Infer Input from the registered schema, even when an operation consumes only a subset.
+  function phaseHandler<
+    Input extends { scanId: string; handoffClaimToken?: string },
+  >(
+    operation: (
+      context: ArtifactContext,
+      input: NoInfer<Input>,
+    ) => Promise<object>,
+    requiredMode?: "diff",
+  ): CompactToolRegistration<Input>["handler"] {
+    return async (input, requestContext) => {
+      const context = await scanContext(
+        input,
+        options,
+        "write",
+        requestContext,
+      );
+      if (context.mode !== "deep" && context.mode !== "diff") {
+        throw new Error(
+          "This operation is only available for Deep or diff scans.",
+        );
+      }
+      if (requiredMode && context.mode !== requiredMode) {
+        throw new Error("This operation is only available for diff scans.");
+      }
+      return operation(context, input);
+    };
+  }
+
   registerCompactTool(server, {
     name: "prepare_codex_security_review_items",
     title: "Prepare Codex Security Review Items",
     description: "Generate the changed-file inventory for a diff scan.",
     inputSchema: prepareReviewItemsInputSchema,
     readOnly: false,
-    handler: async (input, requestContext) => {
-      return prepareCodexSecurityReviewItems(
-        await phaseScanContext(input, options, requestContext, "diff"),
-      );
-    },
+    handler: phaseHandler(prepareCodexSecurityReviewItems, "diff"),
   });
 
   registerCompactTool(server, {
@@ -98,27 +123,20 @@ export function registerCompactArtifactTools(
     description: "Read one page of the diff or Deep scan discovery inventory.",
     inputSchema: reviewItemsReaderInputSchema,
     readOnly: true,
-    handler: async (input, requestContext) => {
-      return listCodexSecurityReviewItems(
-        await phaseScanContext(input, options, requestContext),
-        input,
-      );
-    },
+    handler: phaseHandler(listCodexSecurityReviewItems),
   });
 
-  /** Record diff candidates and read existing diff or Deep candidates. */
   registerCompactTool(server, {
     name: "record_codex_security_discovery_candidates",
     title: "Record Codex Security Discovery Candidates",
     description: "Normalize and replace the selected diff scan's candidates.",
     inputSchema: workbenchDiscoveryCandidatesInputSchema,
     readOnly: false,
-    handler: async (input, requestContext) => {
-      return recordCodexSecurityDiscoveryCandidates(
-        input,
-        await phaseScanContext(input, options, requestContext, "diff"),
-      );
-    },
+    handler: phaseHandler(
+      (context, input) =>
+        recordCodexSecurityDiscoveryCandidates(input, context),
+      "diff",
+    ),
   });
 
   registerCompactTool(server, {
@@ -127,42 +145,27 @@ export function registerCompactArtifactTools(
     description: "Read one page of diff or Deep scan discovery candidates.",
     inputSchema: workbenchListCodexSecurityCandidatesInputSchema,
     readOnly: true,
-    handler: async (input, requestContext) => {
-      return listCodexSecurityCandidates(
-        input,
-        await phaseScanContext(input, options, requestContext),
-      );
-    },
+    handler: phaseHandler((context, input) =>
+      listCodexSecurityCandidates(input, context),
+    ),
   });
 
-  /** Record centralized validation results for a diff or Deep scan. */
   registerCompactTool(server, {
     name: "record_codex_security_candidate_validations",
     title: "Record Codex Security Candidate Validations",
     description: "Record the diff or Deep scan candidate validation results.",
     inputSchema: candidateValidationsInputSchema,
     readOnly: false,
-    handler: async (input, requestContext) => {
-      return recordCodexSecurityCandidateValidations(
-        await phaseScanContext(input, options, requestContext),
-        input,
-      );
-    },
+    handler: phaseHandler(recordCodexSecurityCandidateValidations),
   });
 
-  /** Record centralized attack-path results for a diff or Deep scan. */
   registerCompactTool(server, {
     name: "record_candidate_attack_paths",
     title: "Record Codex Security Candidate Attack Paths",
     description: "Record the diff or Deep scan candidate attack-path results.",
     inputSchema: candidateAttackPathsInputSchema,
     readOnly: false,
-    handler: async (input, requestContext) => {
-      return recordCodexSecurityCandidateAttackPaths(
-        await phaseScanContext(input, options, requestContext),
-        input,
-      );
-    },
+    handler: phaseHandler(recordCodexSecurityCandidateAttackPaths),
   });
 
   /** Register draft construction and read-only completed scan retrieval. */
@@ -361,30 +364,15 @@ async function scanContext(
   access: "read" | "write" | "draft",
   requestContext?: unknown,
 ): Promise<ArtifactContext> {
+  // A subagent can write an assigned scan, but cannot claim its parent's scan.
+  const canBind = access === "draft" && !options.isSubagent(requestContext);
   return createScanArtifactContext(input.scanId, options.runWorkbench, {
     requireRunning: access !== "read",
-    command: access === "draft" ? "prepare-scan-draft" : "get-scan",
-    requireClaim: true,
+    command: canBind ? "prepare-scan-draft" : "get-scan",
     modelThreadId: options.threadIdFromExtra(requestContext) ?? "",
     handoffClaimToken:
       input.handoffClaimToken ??
       options.resolveHandoffClaimToken?.(input.scanId, requestContext),
     pluginRoot: options.pluginRoot,
   });
-}
-
-async function phaseScanContext(
-  input: { scanId: string; handoffClaimToken?: string },
-  options: CompactArtifactToolOptions,
-  requestContext?: unknown,
-  requiredMode?: "diff",
-): Promise<ArtifactContext> {
-  const context = await scanContext(input, options, "write", requestContext);
-  if (context.mode !== "deep" && context.mode !== "diff") {
-    throw new Error("This operation is only available for Deep or diff scans.");
-  }
-  if (requiredMode && context.mode !== requiredMode) {
-    throw new Error("This operation is only available for diff scans.");
-  }
-  return context;
 }

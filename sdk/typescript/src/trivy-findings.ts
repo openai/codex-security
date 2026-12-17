@@ -11,7 +11,7 @@ import { isRecord } from "./record.js";
 import {
   array,
   normalizeRecords,
-  readScannerJson,
+  scannerJsonReader,
   record,
   relativePath,
   reportableScannerSeverity,
@@ -566,10 +566,4 @@ export function normalizeTrivyFindings(
 }
 
 /** Read a saved Trivy JSON or gzip report and normalize its dependency findings. */
-export async function readTrivyFindings(
-  path: string,
-  target: ExternalImportTarget = "cloud",
-  scanRoot?: string,
-): Promise<ExternalFindings> {
-  return normalizeTrivyFindings(await readScannerJson(path), target, scanRoot);
-}
+export const readTrivyFindings = scannerJsonReader(normalizeTrivyFindings);

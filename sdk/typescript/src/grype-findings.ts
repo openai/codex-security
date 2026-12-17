@@ -1,4 +1,3 @@
-import { posix } from "node:path";
 import { errorMessage } from "./errors.js";
 import type { ExternalFindings } from "./external-findings.js";
 import { validateExternalEvidence } from "./external-import-contract.js";
@@ -28,8 +27,10 @@ function parseMatch(value: unknown, sourceData: Record<string, unknown>) {
   const advisory = requiredText(vulnerability["id"], "Grype vulnerability id");
   const artifactName = requiredText(artifact["name"], "Grype artifact name");
   const purl = text(artifact["purl"]);
-  const directory = asRecord(sourceData["source"])?.["type"] === "directory";
-  const { paths, members, maven } = artifactPaths(artifact, directory);
+  const { paths, members, maven } = artifactPaths(
+    artifact,
+    asRecord(sourceData["source"]),
+  );
   const pkg = parsePackageUrl(purl);
   const name = pkg?.name ?? maven ?? artifactName;
   const ecosystem =
@@ -78,65 +79,65 @@ function parseMatch(value: unknown, sourceData: Record<string, unknown>) {
   };
 }
 
-// Older Syft Java catalogers appended ":entry" to the access path of the
-// outer archive. Its directory prefix can differ from the resolved path.
-function archiveSuffix(
-  path: string | null,
-  nested: string | null,
-  java: boolean,
-): string {
-  if (!path || !nested || posix.join("/", nested) === posix.join("/", path))
-    return "";
-  const basename = posix.basename(path);
-  for (const separator of java ? ["!/", ":"] : ["!/"]) {
-    if (nested.startsWith(path + separator)) return nested.slice(path.length);
-    const index = ("/" + nested).indexOf("/" + basename + separator);
-    if (index >= 0) return nested.slice(index + basename.length);
-  }
-  return "";
+// Syft's access path may use a symlink with a different filename from the
+// resolved file. Split each path independently, including legacy Java members.
+function archivePath(path: string, java: boolean) {
+  const [file, ...members] = path.split(
+    java && !path.includes("!/") ? /:(?![\\/])/u : "!/",
+  );
+  return {
+    file: file!,
+    member: members.length ? "!/" + members.join("!/") : "",
+  };
 }
 
-function artifactPaths(artifact: Record<string, unknown>, directory: boolean) {
+function artifactPaths(
+  artifact: Record<string, unknown>,
+  source?: Record<string, unknown>,
+) {
   const paths = new Set<string>();
   const members = new Set<string>();
-  // Older reports keep Java members in metadata.virtualPath. Syft appended
-  // :artifactId for shaded packages before switching to :groupId:artifactId.
   const metadata = asRecord(artifact["metadata"]);
-  const nativePath = (value: unknown) => {
-    const path = text(value);
-    return directory && path ? path.replaceAll("\\", "/") : path;
-  };
-  let virtualPath = nativePath(metadata?.["virtualPath"]);
   const group = text(metadata?.["pomGroupID"]);
   const artifactId = text(metadata?.["pomArtifactID"]);
   const maven = group && artifactId ? group + ":" + artifactId : null;
-  for (const suffix of [maven, artifactId]) {
-    if (suffix && virtualPath?.endsWith(":" + suffix)) {
-      virtualPath = virtualPath.slice(0, -suffix.length - 1);
-      break;
-    }
-  }
-  const java = artifact["type"] === "java-archive" || !!virtualPath;
+  // Syft appended Maven coordinates for shaded packages.
+  const virtualPath = text(metadata?.["virtualPath"]);
+  const suffix = [maven, artifactId].find(
+    (id) => id && virtualPath?.endsWith(":" + id),
+  );
+  const virtual = suffix
+    ? virtualPath?.slice(0, -suffix.length - 1)
+    : virtualPath;
+  const java = artifact["type"] === "java-archive" || !!virtual;
+  const directory = source?.["type"] === "directory";
+  const relative = (path: string) =>
+    path.includes("\\") ? null : repositoryFilePath(path);
   for (const value of array(artifact["locations"] ?? [], "Grype locations")) {
     const location = record(value, "Grype location");
-    const raw = nativePath(location["path"]);
-    let access = nativePath(location["accessPath"]);
-    const full = nativePath(location["fullPath"]);
-    const accessSuffix = archiveSuffix(raw, access, java);
-    const suffix =
-      archiveSuffix(raw, full, java) ||
-      accessSuffix ||
-      archiveSuffix(raw, virtualPath, java);
-    if (accessSuffix && access) access = access.slice(0, -accessSuffix.length);
-    const member = suffix.startsWith(":")
-      ? suffix.replaceAll(":", "!/")
-      : suffix;
+    // Backslashes can be literal POSIX filename characters. Only translate
+    // them when the scan or resolved path identifies a Windows source.
+    const windows =
+      directory &&
+      [source["target"], location["path"]].some(
+        (value) =>
+          typeof value === "string" && /^(?:[a-z]:[\\/]|\\\\)/iu.test(value),
+      );
+    const native = (value: unknown) => {
+      const path = text(value) ?? "";
+      return windows ? path.replaceAll("\\", "/") : path;
+    };
+    const raw = native(location["path"]);
+    const access = archivePath(native(location["accessPath"]), java);
+    const member =
+      archivePath(native(location["fullPath"]), java).member ||
+      access.member ||
+      archivePath(native(virtual), java).member;
     const path = directory
-      ? (repositoryFilePath(raw) ??
-        repositoryFilePath(access?.replace(/^\//u, "")))
+      ? (relative(access.file.replace(/^\//u, "")) ?? relative(raw))
       : null;
     if (path) paths.add(path);
-    const outer = path ?? raw;
+    const outer = path || raw || access.file;
     if (outer) members.add(member ? outer + "\0" + member : outer);
   }
   return { maven, paths: [...paths].sort(), members: [...members].sort() };
@@ -200,14 +201,14 @@ export function normalizeGrypeFindings(input: unknown): ExternalFindings {
       else groups.set(id, [row.evidence]);
     } catch (error) {
       excluded.push({
-        position: groups.size + excluded.length + 1,
+        position: index + 1,
         source_finding_id: id,
-        reason: `matches[${index}]: ${errorMessage(error)}`,
+        reason: errorMessage(error),
       });
     }
   }
   return {
-    read: groups.size + excluded.length,
+    read: matches.length,
     findings: Array.from(groups, ([id, rows]) => ({
       source_finding_id: id,
       evidence: combine(rows),

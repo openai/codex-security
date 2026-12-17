@@ -29,7 +29,7 @@ test("imports every installation of one vulnerable package, updates it in place 
   upgraded.vulnerability.severity = "Critical";
   upgraded.vulnerability.fix!.versions = ["2.0.1"];
   await fixture.writeJson(report(first, bundled, upgraded));
-  const preview = await localOnlyPreview(fixture, source);
+  const preview = await localOnlyPreview(fixture, source, 3);
   expect(preview.report?.["native_match_count"]).toBe(3);
   expect(preview.findings[0]?.evidence).toMatchObject({
     severity: "critical",
@@ -51,6 +51,9 @@ test("imports every installation of one vulnerable package, updates it in place 
   await fixture.writeJson(report(first));
   await updateStoredFinding(fixture, saved);
 
+  await expect(
+    fixture.prepareNormalized({ ...preview, read: 4 }),
+  ).rejects.toThrow("Every source record");
   // Only the normalized SDK path accepts a declared Git URL.
   await expect(
     fixture.prepare({ sourceRepositoryUrl: remote }),
@@ -70,13 +73,32 @@ test("imports every installation of one vulnerable package, updates it in place 
   );
 });
 
-test("a malformed match reports its index in the original file after installations are grouped", () => {
-  const result = normalizeGrypeFindings(report(first, first, null));
-  expect(result.read).toBe(2);
-  expect(result.excluded[0]).toMatchObject({
-    position: 2,
-    reason: expect.stringContaining("matches[2]"),
+test("grouped matches keep their original row positions and exclude suppressed results from the input count", async () => {
+  await using fixture = await localReportFixture("grype.json", source);
+  await fixture.writeJson({
+    ...report(first, first, first, null),
+    ignoredMatches: [example.matches[1]],
   });
+  const { preview } = await fixture.prepare();
+  expect(preview.read).toBe(4);
+  expect(preview.findings).toHaveLength(1);
+  expect(preview.excluded).toMatchObject([{ position: 4 }]);
+  expect(preview.excluded[0]?.reason).toContain("Grype match");
+  expect((await fixture.prepareNormalized(preview)).preview.excluded).toEqual(
+    preview.excluded,
+  );
+  const custom = structuredClone(preview);
+  delete custom.report;
+  delete custom.findings[0]!.evidence.source_data?.["format"];
+  await expect(fixture.prepareNormalized(custom)).rejects.toThrow(
+    "Every source record",
+  );
+  await expect(
+    fixture.prepareNormalized({
+      ...preview,
+      excluded: [{ position: 4, reason: " ", source_finding_id: null }],
+    }),
+  ).rejects.toThrow("Exclusion reason");
   expect(() => normalizeGrypeFindings({ SchemaVersion: 2 })).toThrow(/matches/);
 });
 
@@ -89,6 +111,9 @@ test("directory locations resolve relative to the scan root and identify the loc
   const rooted = files({ path: "/checkout" + accessPath, accessPath }, bin);
   expect(rooted.source_finding_id).toBe(initial.source_finding_id);
   expect(rooted.evidence.packages![0]!.manifest_path).toBe(path);
+  const literal = files({ path: "nested\\package-lock.json" });
+  expect(literal.source_finding_id).not.toBe(files({ path }).source_finding_id);
+  expect(literal.evidence.locations).toEqual([]);
   const multiple = files({ path }, { path: "package-lock.json" });
   expect(multiple.evidence.packages![0]!.manifest_path).toBeNull();
   for (const accessPath of [undefined, "//host/file", "/../outside"])
@@ -153,6 +178,10 @@ test("nested Java members keep their identity across Syft path formats and point
     jar({ path, fullPath: path, accessPath: "/" + path }, legacy),
     jar({ path: "/build/" + path, accessPath: "/" + legacy }),
     jar({ path: "/build/" + path, accessPath: "/" + fullPath }),
+    jar({ path: "/build/actual.war", accessPath: "/" + fullPath }),
+    jar({ path: "actual.war", accessPath: "/" + fullPath }),
+    jar({ path: "/build/actual.war", accessPath: "/" + legacy }),
+    jar({ path: "/build/actual.war", accessPath: "/" + path, fullPath }),
     jar({
       path: "C:\\build\\dist\\app.war",
       accessPath: "\\dist\\app.war",

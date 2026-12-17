@@ -56,7 +56,7 @@ title category.
 
 ## Dependency updates
 
-Dependabot checks npm packages, Python test dependencies, and GitHub Actions
+Dependabot checks npm packages and GitHub Actions
 daily, including weekends. OpenAI dependencies have no release cooldown; other
 releases must be at least seven days old. Security updates do not wait for the
 version-update cooldown.
@@ -132,11 +132,12 @@ updates that pin and lockfile to the verified publication. This lets release
 PRs run CI while the next npm version is still unavailable; `node-ci` also
 tests the Action against the packed CLI candidate before publication.
 
-The standalone workflow in `examples/github-actions/codex-security.yml` also
-pins `CODEX_SECURITY_VERSION` to the proposed release version. Only that value
-changes; other workflow content comes from the latest `main`. After the release
-PR merges, this example can reference the new version before npm publication
-finishes. Wait for publication before using that pin.
+The GitHub Actions and Azure Pipelines examples pin `CODEX_SECURITY_VERSION`
+and `codexSecurityVersion` to the proposed release. The updater changes only
+those values. Invoice Desk takes its pin from the SDK manifest at the trusted
+workflow revision. After the release PR merges, wait for npm publication before
+running these workflows. For older CLI pins, the workflows set up Python only
+when the installed plugin contains the legacy database helper.
 
 The updater sets the `version` in [CITATION.cff](CITATION.cff) to the same
 package version. The tagged GitHub release supplies the publication date.
@@ -325,8 +326,14 @@ for that exact commit:
    `action-vX.Y.Z` and publishes a companion GitHub Release with the Action
    manifest and SBOM attached before publication makes those assets immutable.
    The companion links to the `npm-vX.Y.Z` changelog and lists the full Action
-   distribution commit SHA. It is never marked Latest. A final status job
-   reports publication, installation smoke, Action, and container results.
+   distribution commit SHA. The workflow leaves the previous **Latest** release
+   in place while it prepares the Action. After publishing and verifying the
+   Action metadata, it rechecks npm and GitHub for newer stable versions. If
+   npm lists this version and it is still the newest stable version, the workflow
+   marks `action-vX.Y.Z` **Latest** so
+   Marketplace's **Use latest version** button selects the tested distribution.
+   A final status job reports publication, installation smoke, Action, and
+   container results.
 
 Recovery of an already published
 version uses the original npm archive.
@@ -421,9 +428,10 @@ must publish the companion `action-vX.Y.Z` release to GitHub Marketplace.
 4. Select **Security** as the primary category and **Code review** as the
    optional secondary category. Confirm the security contact and complete any
    organization-owned Marketplace agreement requirements.
-5. Review the listing details, keep the Action release unmarked as **Latest**,
-   and choose **Update release**. Verify that the public Marketplace page links
-   to this repository and offers the intended `action-vX.Y.Z` version.
+5. Review the listing details, leave the workflow's **Latest** selection in
+   place, and choose **Update release**. On the public Marketplace page, verify
+   that **Use latest version** shows `uses: openai/codex-security@action-vX.Y.Z`
+   for the newest version. For a backfill, select the older version explicitly.
 
 Changing the Marketplace display name does not change the repository reference
 used by workflows or the npm package name. Existing releases retain their tagged
@@ -450,8 +458,10 @@ Check the published state before announcing the release:
   runtime lock identify the same CLI version and npm integrity.
 - For new releases with the Action, the public Marketplace listing offers the
   matching `action-vX.Y.Z` version.
-- The newest npm release is marked Latest. Action releases and historical
-  backfills are not.
+- GitHub's **Latest** release is `action-vX.Y.Z` for the newest stable version
+  with an Action. Only releases that predate the Action can mark `npm-vX.Y.Z`
+  **Latest**, and only if no newer stable version exists. Backfills leave the
+  newer release in place.
 - For releases created under this process, the reviewed highlights, category
   headings, documentation links, and full comparison link are correct.
   Historical releases may have generated notes only.
@@ -503,7 +513,10 @@ lockfiles against the reviewed source and CLI release identity before installing
 dependencies or running package scripts. It then reuses that distribution commit.
 Do not move that tag or regenerate the release from newer Action source.
 The workflow verifies existing Action release assets and can finish a partial
-draft before publishing it. It does not replace assets on a published release.
+draft before publishing it. It stops if the release is marked as a prerelease
+and never replaces assets on a published release. If only the **Latest** update
+failed, rerun the workflow for the same tag. It checks for newer versions again
+before promoting the Action.
 
 For example, if `npm-v0.4.0` is already immutable and its Action publication
 failed, rerun `node-github-release` from `main` with `tag: npm-v0.4.0`. The retry

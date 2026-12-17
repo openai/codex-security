@@ -1,4 +1,4 @@
-import { mkdir, readFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { CodexOptions, TurnOptions } from "@openai/codex-sdk";
 import { afterEach, expect, test, mock } from "bun:test";
@@ -14,6 +14,7 @@ import {
   codexWithStream,
   failedEvents,
   preparedRuntime,
+  prepareScanDirectories,
   scanRuntimeDependencies,
 } from "./support/api-events.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
@@ -94,12 +95,8 @@ test.each(cases)(
   "forwards %p and preserves API-key gates %j",
   async (program, overrides, expected) => {
     const root = await fixtures.temporaryDirectory();
-    const repository = join(root, "repository");
-    const codexHome = join(root, "codex-home");
-    const scanDir = join(root, "scan");
-    await mkdir(repository);
-    await mkdir(codexHome);
-    await mkdir(scanDir, { mode: 0o700 });
+    const { repository, codexHome, scanDir } =
+      await prepareScanDirectories(root);
     const configPath = join(root, "runtime.toml");
     const environment = { OPENAI_API_KEY: "synthetic-api-key" };
     const runStreamed = mock(async (_input: string, _options: TurnOptions) => ({

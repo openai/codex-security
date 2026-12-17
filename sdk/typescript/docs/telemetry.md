@@ -227,14 +227,18 @@ Bulk recovery of an already sealed scan copies the saved `usage` object with its
 original source, observation time, coverage, and scope into the receipt without
 creating a new inference attempt or live measurement.
 
-Both live and saved collectors read plain and compressed rollouts. Deep workers
-persist a receipt per attempt before validating their output, including failed
-and canceled attempts. These receipts live under
+Both live and saved collectors read plain and compressed rollouts. For each
+local scan, the SDK records each independent session's thread ID, role and
+latest cumulative usage. This lets a resumed scan check its spending limit
+before starting another turn and lets `scans logs` include independent sessions
+such as custom validation. Deep workers also persist a receipt per attempt
+before validating their output, including failed and canceled attempts.
+These receipts live under
 `codex-home/worker-usage/<scanId>/` in the host's Codex Security state directory,
 with the scan and worker permission profiles protecting the host-managed store.
 Collectors bind receipts to the selected scan and attempt; model-authored scan
 artifacts cannot introduce usage totals or authorize reading another session.
-Worker receipts remain local runtime state, subject to the host's retention and
+Receipts remain local runtime state, subject to the host's retention and
 deletion policy. A comparison succeeds when its response reader accepts the
 output. An uncertain decision can be valid. Rejected responses retain their
 usage, and discovery can continue with separate findings and a limitation.

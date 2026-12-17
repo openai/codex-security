@@ -1,25 +1,33 @@
 # Import Grype dependency findings locally
 
-Run from the scanned checkout. Grype records no Git remote, so omit
-`--source-repository-url` and use a stable key for the project and branch.
+Use a saved Grype JSON report. For a fresh scan, run Grype outside the checkout
+with a trusted configuration. Grype can load settings from its working directory.
+Scan the root of the checkout you will select for import.
 
 ```sh
+checkout=/path/to/checkout
 report="$(mktemp -d)/grype.json"
-grype dir:. -o json --file "$report"
+grype --config /path/to/trusted/grype.yaml "dir:$checkout" -o json --file "$report"
 codex-security publish findings "$report" --provider grype --to local \
-  --repository . --source-key example/project/main --format json --dry-run
+  --repository "$checkout" --source-key example/project/main --format json --dry-run
 ```
 
-Replace `--dry-run` with `--yes` to [save and verify](README.md#save-or-publish-and-verify).
-The [offline example](../../examples/normalized-import/grype-report.json)
+Grype records no Git remote. Omit `--source-repository-url` and use a stable
+key for the project and branch. Replace `--dry-run` with `--yes` to
+[save and verify](README.md#save-or-publish-and-verify). The
+[offline example](../../examples/normalized-import/grype-report.json)
 creates two findings. Repeating it leaves both unchanged.
+
+The importer counts only entries in `matches`. Suppressed findings in
+`ignoredMatches` are neither imported nor counted as exclusions. Exclusion
+positions start at 1 in the original `matches` array.
 
 Each finding groups matches by advisory, ecosystem, package, architecture and
 location, including archive member. Upgrades update the same finding. The
 highest severity supplies the summary. See `source_data.match` and
-`additional_matches` for the records and `report.native_match_count` for the
-input count. Exclusions name the original match index.
+`source_data.additional_matches` for the original records.
 
 Directory locations point to files under the scan root, including outer
 archives. A single recognized manifest or lockfile supplies `manifest_path`.
-Image paths stay in native evidence and image metadata in `report.source`.
+Ambiguous paths and image paths stay in native evidence. Image metadata is
+stored once in `report.source`.

@@ -41,6 +41,7 @@ export async function localOnlyPreview(
     environment,
   }: Awaited<ReturnType<typeof localReportFixture>>,
   source: Source,
+  read = 1,
 ): Promise<ExternalFindings> {
   const { provider, sourceKey, sourceRepositoryUrl } = source;
   const cli = createCliTest(main);
@@ -66,7 +67,7 @@ export async function localOnlyPreview(
   expect(preview).toMatchObject({
     dryRun: true,
     source: { provider, source_key: sourceKey },
-    read: 1,
+    read,
     excluded: [],
   });
   expect(preview.findings).toHaveLength(1);
