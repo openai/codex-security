@@ -31,6 +31,7 @@ import {
 } from "./contract.js";
 import { normalizedScanRelativePath } from "./contract-values.js";
 import type { ScanCost, ScanUsageMeasurement } from "./cost.js";
+import { isRecord } from "./record.js";
 import {
   BATCH_COST_EXHAUSTED,
   BatchCostPool,
@@ -121,10 +122,29 @@ interface AttemptDetails {
   checkoutOccupied?: true;
 }
 
+// Replay needs only the evidence used to check saved artifacts. Policy is
+// recomputed from sealed findings, and prices belong to the original attempt.
+type SavedCompletion = Pick<
+  MultiscanReceipt,
+  "outputDir" | "scanId" | "resolvedPaths" | "deferredCount" | "cleanupPending"
+> & {
+  matchesTask: boolean;
+  warnings: string[];
+};
+
+type HistoryEntry =
+  | { kind: "budget-denied" | "pre-scan"; attempt: number }
+  | {
+      kind: "scan";
+      attempt: number;
+      operationId?: string;
+      completed?: SavedCompletion;
+    };
+
 interface MultiscanHistory {
-  onlyBudgetDenials?: boolean;
+  onlyBudgetDenials: boolean;
   maxAttempt: number;
-  scan?: MultiscanReceipt;
+  scan?: Extract<HistoryEntry, { kind: "scan" }>;
 }
 
 type MultiscanKnowledge = Partial<
@@ -409,7 +429,7 @@ async function runCampaign(
     ? await readReceipts(
         ledger,
         existing,
-        new Map(tasks.map(({ id }) => [id.toLowerCase(), id])),
+        new Map(tasks.map((task) => [task.id.toLowerCase(), task])),
         options.recoverScan !== undefined,
       )
     : new Map<string, MultiscanHistory>();
@@ -458,64 +478,61 @@ async function runCampaign(
       task.id,
       `attempt-${receipt.attempt}`,
     );
-    const completedReceipt =
-      receipt.status === "completed" ||
-      (receipt.status === "failed" &&
-        receipt.error === "Multiscan repository coverage is incomplete.");
-    const selectedOutputMatches =
-      receipt.outputDir === artifactOutput ||
-      receipt.outputDir === selectedArtifactOutput;
-    const candidate = completedReceipt && selectedOutputMatches;
-    const saved = candidate
-      ? await completedContract(
-          artifactOutput,
-          await resumePluginRoot(),
-          task,
-          receipt,
-          options,
-        )
-      : undefined;
-    if (!saved?.review) {
-      if (candidate) rejectedCompleted.add(artifactOutput);
+    const completion = receipt.completed;
+    if (
+      !completion ||
+      (completion.outputDir !== artifactOutput &&
+        completion.outputDir !== selectedArtifactOutput)
+    ) {
       pending.push(task);
       continue;
     }
-    if (receipt.status === "completed") {
-      try {
-        if (receipt.cleanupPending === "checkout") {
-          await removeCheckout(
-            join(output, "checkouts", task.id),
-            artifactOutput,
-            options.signal,
-          );
-        } else if (receipt.cleanupPending === "recovery-checkout") {
-          const recoveryRoot = join(output, "recovery-checkouts");
-          await lstat(recoveryRoot);
-          await ensureOutputDirectory(recoveryRoot);
-          const taskRoot = join(recoveryRoot, task.id);
-          await lstat(taskRoot);
-          await ensureOutputDirectory(taskRoot);
-          await removeCheckout(
-            join(taskRoot, `attempt-${receipt.attempt}`),
-            artifactOutput,
-            options.signal,
-          );
-        }
-      } catch {}
-      if (receipt.warnings?.length) {
-        warnings.push({ repository: task.id, warnings: receipt.warnings });
-        for (const warning of receipt.warnings) {
-          notifyProgress(options, {
-            repository: task.id,
-            status: "completed",
-            attempt: receipt.attempt,
-            warning,
-          });
-        }
+    const saved = await completedContract(
+      artifactOutput,
+      await resumePluginRoot(),
+      task,
+      completion,
+      options,
+    );
+    if (!saved?.review) {
+      rejectedCompleted.add(artifactOutput);
+      pending.push(task);
+      continue;
+    }
+    try {
+      if (completion.cleanupPending === "checkout") {
+        await removeCheckout(
+          join(output, "checkouts", task.id),
+          artifactOutput,
+          options.signal,
+        );
+      } else if (completion.cleanupPending === "recovery-checkout") {
+        const recoveryRoot = join(output, "recovery-checkouts");
+        await lstat(recoveryRoot);
+        await ensureOutputDirectory(recoveryRoot);
+        const taskRoot = join(recoveryRoot, task.id);
+        await lstat(taskRoot);
+        await ensureOutputDirectory(taskRoot);
+        await removeCheckout(
+          join(taskRoot, `attempt-${receipt.attempt}`),
+          artifactOutput,
+          options.signal,
+        );
+      }
+    } catch {}
+    if (completion.warnings.length) {
+      warnings.push({ repository: task.id, warnings: completion.warnings });
+      for (const warning of completion.warnings) {
+        notifyProgress(options, {
+          repository: task.id,
+          status: "completed",
+          attempt: receipt.attempt,
+          warning,
+        });
       }
     }
     const deferredCount =
-      saved.review["deferredCount"] ?? receipt.deferredCount;
+      saved.review["deferredCount"] ?? completion.deferredCount;
     policyFailed ||=
       failsSeverityPolicy(
         saved.findings,
@@ -1379,15 +1396,102 @@ async function ensureManifest(
   }
 }
 
-// Older versions wrote failed receipts when the budget denied dispatch.
-function budgetDenied(receipt: MultiscanReceipt, previous?: MultiscanHistory) {
-  return (
-    receipt.status === "failed" &&
-    receipt.error === BATCH_COST_EXHAUSTED &&
-    receipt.operationId === previous?.scan?.operationId &&
-    !receipt.cost &&
-    !receipt.measurement
-  );
+function historyEntry(
+  saved: Record<string, unknown>,
+  task: MultiscanTask,
+  previous?: MultiscanHistory,
+): HistoryEntry | undefined {
+  const { attempt, status, outputDir, cleanupPending, operationId } = saved;
+  const failed = status === "failed";
+  // Older versions wrote failed receipts when the budget denied dispatch.
+  const denied =
+    failed &&
+    saved["error"] === BATCH_COST_EXHAUSTED &&
+    operationId === previous?.scan?.operationId &&
+    !saved["cost"] &&
+    !saved["measurement"];
+  // After a pre-scan failure, these denials used zero because no scan ran.
+  if (attempt === 0 && previous && !previous.scan && denied) return;
+  if (!isSafeNonNegativeInteger(attempt) || attempt < 1)
+    throw new Error("Expected a positive integer receipt attempt");
+  const legacyCoverage = status === "completed_with_incomplete_coverage";
+  if (!failed && status !== "completed" && !legacyCoverage)
+    throw new Error("Expected a completed or failed receipt status");
+  // Campaigns can move. Check the attempt suffix, never follow a saved path.
+  if (!failed || outputDir !== undefined) {
+    const suffix = join("artifacts", task.id, `attempt-${attempt}`);
+    if (
+      typeof outputDir !== "string" ||
+      !isAbsolute(outputDir) ||
+      outputDir.includes("\0") ||
+      !outputDir.endsWith(sep + suffix)
+    )
+      throw new Error(
+        "Expected outputDir to match the receipt task and attempt",
+      );
+  }
+  if (
+    cleanupPending !== undefined &&
+    (failed ||
+      (cleanupPending !== "checkout" && cleanupPending !== "recovery-checkout"))
+  )
+    throw new Error("Invalid checkout cleanup marker");
+  for (const flag of ["knowledgeBaseFailure", "checkoutOccupied"]) {
+    const value = saved[flag];
+    if (
+      value !== undefined &&
+      (typeof value !== "boolean" || (value && !failed))
+    )
+      throw new Error(`Invalid ${flag} marker`);
+  }
+  if (denied) return { kind: "budget-denied", attempt };
+  if (saved["knowledgeBaseFailure"] || saved["checkoutOccupied"])
+    return { kind: "pre-scan", attempt };
+
+  const scan: HistoryEntry = {
+    kind: "scan",
+    attempt,
+    operationId: typeof operationId === "string" ? operationId : undefined,
+  };
+  // Old workers marked a sealed report with incomplete coverage as failed.
+  if (
+    typeof outputDir !== "string" ||
+    (failed &&
+      saved["error"] !== "Multiscan repository coverage is incomplete.")
+  )
+    return scan;
+  const { warnings, warning, deferredCount, resolvedPaths, scanId } = saved;
+  const messages =
+    !failed && Array.isArray(warnings) ? warnings.filter(isNonEmptyString) : [];
+  if (
+    legacyCoverage &&
+    isNonEmptyString(warning) &&
+    !messages.includes(warning)
+  )
+    messages.push(warning);
+  const paths =
+    Array.isArray(resolvedPaths) && resolvedPaths.every(isNonEmptyString)
+      ? resolvedPaths
+      : undefined;
+  scan.completed = {
+    outputDir,
+    cleanupPending,
+    warnings: messages,
+    deferredCount: isSafeNonNegativeInteger(deferredCount)
+      ? deferredCount
+      : undefined,
+    scanId: typeof scanId === "string" ? scanId : undefined,
+    resolvedPaths: paths,
+    matchesTask:
+      saved["repository"] === task.repository &&
+      saved["revision"] === task.revision &&
+      saved["mode"] === task.mode &&
+      saved["scope"] === task.scope &&
+      saved["prompt"] === task.prompt &&
+      (scanId === undefined || typeof scanId === "string") &&
+      (resolvedPaths == null || paths !== undefined),
+  };
+  return scan;
 }
 
 function failsSeverityPolicy(
@@ -1401,7 +1505,7 @@ function failsSeverityPolicy(
 async function readReceipts(
   path: string,
   selected: BigIntStats,
-  campaignIds: ReadonlyMap<string, string>,
+  campaign: ReadonlyMap<string, MultiscanTask>,
   preserveInterrupted: boolean,
 ): Promise<Map<string, MultiscanHistory>> {
   const contents = await withLedger(
@@ -1415,85 +1519,31 @@ async function readReceipts(
   const receipts = new Map<string, MultiscanHistory>();
   for (const [index, line] of lines.entries()) {
     if (!line) continue;
-    let saved;
     try {
-      saved = JSON.parse(line);
-      if (typeof saved?.id !== "string")
+      const saved: unknown = JSON.parse(line);
+      if (!isRecord(saved) || typeof saved["id"] !== "string")
         throw new Error("Expected a receipt with a string id");
-      const task = campaignIds.get(saved.id.toLowerCase());
+      const id = saved["id"].toLowerCase();
+      const task = campaign.get(id);
       if (!task)
         throw new Error("Receipt task id is absent from the campaign manifest");
-      // Old budget denials after a pre-scan failure used zero because no scan ran.
-      if (saved.attempt === 0) {
-        const previous = receipts.get(saved.id.toLowerCase());
-        if (previous && !previous.scan && budgetDenied(saved, previous))
-          continue;
-      }
-      if (!Number.isSafeInteger(saved.attempt) || saved.attempt < 1)
-        throw new Error("Expected a positive integer receipt attempt");
-      const failed = saved.status === "failed";
-      if (
-        !failed &&
-        saved.status !== "completed" &&
-        saved.status !== "completed_with_incomplete_coverage"
-      )
-        throw new Error("Expected a completed or failed receipt status");
-      // Campaigns can move. Check the attempt suffix, never follow a saved path.
-      if (!failed || saved.outputDir !== undefined) {
-        const suffix = join("artifacts", task, `attempt-${saved.attempt}`);
-        if (
-          typeof saved.outputDir !== "string" ||
-          !isAbsolute(saved.outputDir) ||
-          saved.outputDir.includes("\0") ||
-          !saved.outputDir.endsWith(sep + suffix)
-        )
-          throw new Error(
-            "Expected outputDir to match the receipt task and attempt",
-          );
-      }
-      if (
-        saved.cleanupPending !== undefined &&
-        (failed ||
-          !["checkout", "recovery-checkout"].includes(saved.cleanupPending))
-      )
-        throw new Error("Invalid checkout cleanup marker");
-      for (const flag of ["knowledgeBaseFailure", "checkoutOccupied"]) {
-        const value = saved[flag];
-        if (
-          value !== undefined &&
-          (typeof value !== "boolean" || (value && !failed))
-        )
-          throw new Error(`Invalid ${flag} marker`);
-      }
+      const previous = receipts.get(id);
+      const entry = historyEntry(saved, task, previous);
+      if (!entry) continue;
+      receipts.set(id, {
+        maxAttempt: Math.max(previous?.maxAttempt ?? 0, entry.attempt),
+        onlyBudgetDenials:
+          entry.kind === "budget-denied" &&
+          (!previous || previous.onlyBudgetDenials),
+        // Pre-scan failures reserve an attempt but leave the last scan recoverable.
+        scan: entry.kind === "scan" ? entry : previous?.scan,
+      });
     } catch (cause) {
       throw new Error(
         `${path}:${index + 1}: ${errorMessage(cause)}. Restore a complete ledger backup that includes every committed attempt, or start a separate campaign in a new --output-dir.`,
         { cause },
       );
     }
-    const warnings = Array.isArray(saved.warnings)
-      ? saved.warnings.filter(isNonEmptyString)
-      : [];
-    if (saved.status === "completed_with_incomplete_coverage") {
-      saved.status = "completed";
-      // Older receipts stored the coverage warning separately from run warnings.
-      if (isNonEmptyString(saved.warning) && !warnings.includes(saved.warning))
-        warnings.push(saved.warning);
-    }
-    saved.warnings = warnings;
-    const receipt = saved as MultiscanReceipt;
-    const id = receipt.id.toLowerCase();
-    const previous = receipts.get(id);
-    const denied = budgetDenied(receipt, previous);
-    receipts.set(id, {
-      maxAttempt: Math.max(previous?.maxAttempt ?? 0, receipt.attempt),
-      onlyBudgetDenials: denied && (!previous || previous.onlyBudgetDenials),
-      // Pre-scan failures reserve an attempt but leave the last scan recoverable.
-      scan:
-        denied || receipt.knowledgeBaseFailure || receipt.checkoutOccupied
-          ? previous?.scan
-          : receipt,
-    });
   }
   if (end < contents.length) {
     const partial = contents.subarray(end);
@@ -1526,7 +1576,7 @@ async function completedContract(
   path: string,
   pluginRoot: string,
   task: MultiscanTask,
-  receipt: MultiscanReceipt,
+  receipt: SavedCompletion,
   options: MultiscanOptions,
 ) {
   const { signal } = options;
@@ -1547,11 +1597,7 @@ async function completedContract(
     );
     const { includePaths, excludePaths } = scan.scope;
     if (
-      receipt.repository !== task.repository ||
-      receipt.revision !== task.revision ||
-      receipt.mode !== task.mode ||
-      receipt.scope !== task.scope ||
-      receipt.prompt !== task.prompt ||
+      !receipt.matchesTask ||
       scan.target.revision !== task.revision ||
       scan.status !== "completed" ||
       (scan.target.kind !== "git_revision" &&
