@@ -31,6 +31,42 @@ export function completionDocument(bytes: Buffer): Document | undefined {
   return isRecord(value) ? value : undefined;
 }
 
+export function matchesPendingDraft(
+  scan: CompletionScan,
+  bytes: Buffer | undefined | null,
+) {
+  if (scan.seal_manifest_digest !== null) return false;
+  if (scan.finalized_review_json === null) return true;
+  // The selection may commit just before the seal write. For budget
+  // recovery the manifest need not exist yet, but both projections must.
+  const review: unknown = JSON.parse(String(scan.finalized_review_json));
+  if (!isRecord(review) || !isRecord(review.pendingDraft)) return false;
+  const pending = review.pendingDraft;
+  if (pending.manifest !== (bytes ? hash("sha256", bytes) : undefined))
+    return false;
+  function matches(name: string, digest: unknown) {
+    const file = readCompletionFile(String(scan.scan_dir), name);
+    return file !== null && hash("sha256", file) === digest;
+  }
+  return (
+    (typeof pending.coverage === "string"
+      ? matches("coverage.json", pending.coverage)
+      : matches("checkpoint-head.json", pending.head)) &&
+    matches("findings.json", pending.findings)
+  );
+}
+
+// Old preparations with separate coverage recorded only the surface count.
+// Check it before a resume or direct completion pins a manifest digest.
+export function verifyLegacySurfaceCount(
+  run: CompletionScan,
+  surfaces: number,
+) {
+  const count = run.terminal_reviewed_surface_count;
+  if (count !== null && Number(count) !== surfaces)
+    throw new Error("Prepared Deep Scan surface count changed.");
+}
+
 // Initial publication, replay and interrupted writes must derive identical
 // content-addressed names from the same canonical JSON bytes.
 export function checkpointSnapshot(folder: string, value: unknown) {
