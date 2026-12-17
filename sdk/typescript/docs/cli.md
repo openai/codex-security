@@ -3685,6 +3685,13 @@ With `--json`, each entry in `patches` reports one outcome.
 Each entry lists that step’s files. The total counts net changes. A failed
 check after application still reports `applied: true`.
 
+#### Coordinate a resumable patch
+
+If you supply the agents, run `cs patch run skill` for the
+[workflow and example input](hosted-multi-pass-patch/SKILL.md). The CLI
+[exports a reviewed diff](hosted-remediation.md#resumable-patches) without
+applying it. To pass `run` as the first literal issue, use `cs patch -- run`.
+
 #### Standard patch
 
 `--validation-prompt-file PATH` supplies setup, authorized targets, expected

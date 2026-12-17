@@ -34,6 +34,17 @@ export interface WorkspaceSource {
   root: string;
   snapshotObjects?: string;
   submodules?: SubmoduleSnapshot;
+  dispatch?: {
+    resume: boolean;
+    correction?: object;
+    judgeDirectory: string;
+    entries: Record<string, JudgeWorkspace>;
+    prepare(
+      slot: number,
+      patch: string | undefined,
+      options: { solver?: boolean; selectedSlot?: number; judgePath?: string },
+    ): Promise<Workspace>;
+  };
   cache?: {
     alternates?: Promise<string>;
     slots?: Map<number, Promise<Workspace>>;
@@ -175,7 +186,7 @@ function validatePatch(patch: string) {
       .some((section) => !section.includes("\nindex ") && dirty.test(section))
   )
     throw new CandidateExportError(
-      "The patch cannot export changes inside Git submodules or new nested repositories. Keep build checkouts outside the repair tree.",
+      "The patch cannot export changes inside Git submodules or new nested repositories. Keep build checkouts outside the patch workspace.",
     );
 }
 
@@ -303,7 +314,7 @@ async function checkDirectories(directory: string) {
       );
 }
 
-async function checkout(
+export async function checkout(
   source: WorkspaceSource,
   directory: string,
   patch?: string,
@@ -311,7 +322,15 @@ async function checkout(
     previous,
     solver,
     keep,
-  }: { previous?: Reusable; solver?: boolean; keep?: boolean } = {},
+    resume,
+    savedIndex,
+  }: {
+    previous?: Reusable;
+    solver?: boolean;
+    keep?: boolean;
+    resume?: { dev: string; ino: string; tree: string; submodules: string };
+    savedIndex?: string;
+  } = {},
 ) {
   const { commit } = source;
   if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(commit))
@@ -338,13 +357,24 @@ async function checkout(
   }
 
   const reusePatch = previous && !solver && patch === previous.patch;
-  if (previous) {
-    await checkDirectories(previous.directory);
-    await mkdir(directory, { recursive: true });
-    // Move the same checkout out of the old role's writable parent. Neither
-    // solver notes nor the solver's Git configuration can enter review.
-    await rename(join(previous.directory, "repo"), repo);
+  if (resume) {
+    // A pending solver may have changed its Git config or index. Only use the
+    // index saved outside its workspace and the original directory identity.
     await checkDirectories(directory);
+    const entry = await lstat(repo, { bigint: true });
+    if (String(entry.dev) !== resume.dev || String(entry.ino) !== resume.ino)
+      throw new CandidateExportError(
+        "Candidate checkout directory was replaced.",
+      );
+  } else if (previous) {
+    await checkDirectories(previous.directory);
+    if (previous.directory !== directory) {
+      // A reassessment keeps the judge's directory. For other handoffs,
+      // move the checkout out of the previous role's writable parent.
+      await mkdir(directory, { recursive: true });
+      await rename(join(previous.directory, "repo"), repo);
+      await checkDirectories(directory);
+    }
     const moved = await lstat(repo, { bigint: true });
     if (
       moved.dev !== previous.identity.dev ||
@@ -388,19 +418,24 @@ async function checkout(
   }
   if (solver) {
     // Save the trusted stat cache before the solver can modify its own index.
+    const path = resume && savedIndex ? savedIndex : index;
     baseIndex = {
-      bytes: await readFile(index),
-      mtime: (await lstat(index)).mtime,
+      bytes: await readFile(path),
+      mtime: (await lstat(path)).mtime,
     };
+    if (savedIndex && !resume) {
+      await writeFile(savedIndex, baseIndex.bytes);
+      await utimes(savedIndex, baseIndex.mtime, baseIndex.mtime);
+    }
   }
   const submodules = await prepareSubmodules(
     source,
     repo,
     git,
-    previous?.submodules,
+    resume?.submodules ?? previous?.submodules,
     patch !== undefined,
   );
-  if (patch !== undefined) {
+  if (patch !== undefined && !resume) {
     validatePatch(patch);
     await writeFile(patchPath, patch);
     if (!reusePatch)
@@ -413,7 +448,7 @@ async function checkout(
         patchPath,
       );
   }
-  const tree = (await git("write-tree")).trim();
+  const tree = resume?.tree ?? (await git("write-tree")).trim();
   async function verify(phase: "before" | "after") {
     await checkDirectories(directory);
     if ((await git("rev-parse", "HEAD")).trim() !== commit)
@@ -439,7 +474,7 @@ async function checkout(
       );
     await submodules.verify();
   }
-  if (patch !== undefined || previous) await verify("before");
+  if (!resume && (patch !== undefined || previous)) await verify("before");
   const identity = await lstat(repo, { bigint: true });
   let exported: Reusable | undefined;
   async function capturePatch() {
@@ -542,6 +577,28 @@ export async function withCheckout<T>(
   slot?: number,
   selectedSlot?: number,
 ) {
+  async function execute(workspace: Workspace) {
+    if (workspace.patch !== patch)
+      throw new CodexSecurityError(
+        "Candidate patch does not match its checkout.",
+      );
+    const result = await run(
+      workspace.repo,
+      workspace.capturePatch,
+      workspace.tree,
+    );
+    if (role === "reviewer") await workspace.verify("after");
+    return result;
+  }
+
+  if (source.dispatch && slot !== undefined) {
+    return execute(
+      await source.dispatch.prepare(slot, patch, {
+        solver: role === "solver",
+        selectedSlot,
+      }),
+    );
+  }
   const cache = source.cache;
   const slots =
     cache && (cache.slots ??= new Map<number, Promise<Workspace>>());
@@ -555,18 +612,7 @@ export async function withCheckout<T>(
           checkout(source, dir, patch),
         ),
       );
-    const prepared = await slots.get(slot)!;
-    if (prepared.patch !== patch)
-      throw new CodexSecurityError(
-        "Candidate patch does not match its checkout.",
-      );
-    const result = await run(
-      prepared.repo,
-      prepared.capturePatch,
-      prepared.tree,
-    );
-    await prepared.verify("after");
-    return result;
+    return execute(await slots.get(slot)!);
   }
   return temporary(source, async (dir) => {
     const keep = slots !== undefined && slot !== undefined;
@@ -579,11 +625,7 @@ export async function withCheckout<T>(
       previous,
       keep,
     });
-    const result = await run(
-      workspace.repo,
-      workspace.capturePatch,
-      workspace.tree,
-    );
+    const result = await execute(workspace);
     if (keep) {
       const exported = workspace.exported;
       if (!exported)
@@ -594,7 +636,7 @@ export async function withCheckout<T>(
       });
       if (from !== undefined && from !== slot) slots.delete(from);
       slots.set(slot, Promise.resolve(ready));
-    } else if (role === "reviewer") await workspace.verify("after");
+    }
     return result;
   });
 }
@@ -624,16 +666,21 @@ export async function withJudge<T>(
     throw new CodexSecurityError(
       "Expected candidates with four-hex patch IDs.",
     );
-  const directory = await mkdtemp(join(source.root, "judge-"));
+  const directory =
+    source.dispatch?.judgeDirectory ??
+    (await mkdtemp(join(source.root, "judge-")));
   const cache = source.cache;
   const slots =
     cache && (cache.slots ??= new Map<number, Promise<Workspace>>());
   try {
     const checks: Workspace["verify"][] = [];
-    const entries: Record<string, JudgeWorkspace> = {};
+    const entries: Record<string, JudgeWorkspace> =
+      source.dispatch?.entries ?? {};
     async function prepare(slot: number, dir: string, patch?: string) {
       const previous = await slots?.get(slot);
-      const current = await checkout(source, dir, patch, { previous });
+      const current = source.dispatch
+        ? await source.dispatch.prepare(slot, patch, { judgePath: dir })
+        : await checkout(source, dir, patch, { previous });
       slots?.set(slot, Promise.resolve(current));
       checks.push(current.verify);
       return current;
@@ -653,6 +700,7 @@ export async function withJudge<T>(
         first ? directory : join(directory, "patch-" + id),
         patch,
       );
+      if (source.dispatch?.resume) continue;
       // A read-only judge can inspect a commit but cannot lock the index for write-tree.
       const ref = (
         await workspace.git(
