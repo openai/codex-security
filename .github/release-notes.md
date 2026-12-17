@@ -123,6 +123,7 @@
 - keep Windows file paths when checkout casing differs ([#2684](https://github.com/openai/codex-security/pull/2684))
 - preserve thread event checks at their call sites ([#3953](https://github.com/openai/codex-security/pull/3953))
 - cite distinct issues and preserve the evidence for attack chains ([#3938](https://github.com/openai/codex-security/pull/3938))
+- keep Windows scan history saved by the Python workbench ([#3952](https://github.com/openai/codex-security/pull/3952))
 
 </details>
 
