@@ -716,6 +716,28 @@ describe("multiscan", () => {
     });
   });
 
+  test.each([false, true])(
+    "uses saved path bindings only for scoped scans (scoped=%p)",
+    async (scoped) => {
+      const { paths } = await repositoryFixture("bindings");
+      const { ledger, receipt, configured, run } = await sealed(
+        paths,
+        scoped
+          ? {
+              scanOptionsByMode: { standard: { target: ["src"] } },
+            }
+          : {},
+      );
+      await writeFile(
+        ledger,
+        JSON.stringify({ ...receipt, resolvedPaths: [42] }) + "\n",
+      );
+      const summary = await runMultiscan(configured);
+      expect(summary.skipped).toBe(scoped ? 0 : 1);
+      expect(run).toHaveBeenCalledTimes(scoped ? 2 : 1);
+    },
+  );
+
   test("keeps malformed scan bindings out of replay and retry telemetry", async () => {
     const { paths } = await repositoryFixture("retry");
     const { ledger, receipt, configured, scanDir } = await sealed(paths);
