@@ -148,7 +148,7 @@ describe("canonical scan contract", () => {
       ).toBe(digest);
       expect(contract.mode).toBe("repository");
       if (example === "completed-scan")
-        expect(contract.review).toBe(contract.manifest.scan.review);
+        expect(contract.manifest.scan.review).toBe(contract.review);
       else
         expect(contract.review).toEqual({
           excludedPaths: [],
