@@ -11,6 +11,7 @@ import {
   backfillTargets,
   normalizePreviewIdentities,
   upgradeRepositoryGenerations,
+  upgradeMacVolumes,
 } from "./repository-migrations.ts";
 import { tableColumns } from "./sqlite-rows.ts";
 import { completionKey } from "./scan-summary.ts";
@@ -26,7 +27,8 @@ export interface Migration {
 // A new shared migration can require a data backfill in addition to its SQL.
 // Review each version before letting Node record that it was applied.
 export const migrations: readonly Migration[] = history.filter(
-  ({ version }) => version <= 72 || (version >= 81 && version <= 85),
+  ({ version }) =>
+    version <= 72 || (version >= 81 && version <= 85) || version === 91,
 );
 const migration = (version: number) =>
   migrations.find((item) => item.version === version)!;
@@ -269,6 +271,10 @@ export function applyMigrations(
           (item.version === 84 && process.platform === "darwin"))
       ) {
         upgradeRepositoryGenerations(database);
+      } else if (item.version === 91) {
+        repairSchema(database, item.version);
+        if (!applied.has(91) && process.platform === "darwin")
+          upgradeMacVolumes(database);
       } else if ([69, 70, 71, 81, 82, 83, 85].includes(item.version)) {
         // These releases only add columns. Keep partially recorded previews.
         repairSchema(database, item.version);

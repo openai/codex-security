@@ -11,6 +11,7 @@ import { isRecord } from "../record";
 import { iterateRows } from "./sqlite-rows";
 import { checkoutGit } from "./checkout-digest";
 import {
+  matchesGeneration,
   repositoryScopeReader,
   type RepositoryScope,
 } from "./repository-scope";
@@ -76,7 +77,7 @@ export function repositoryMatcher(database: DatabaseSync) {
     if (
       !scope?.checkout ||
       scope.targetId !== scan.target ||
-      (scan.generation && scope.generation !== scan.generation)
+      (scan.generation && !matchesGeneration(scope, scan.generation))
     )
       return;
     return scope;
@@ -99,8 +100,12 @@ export function repositoryMatcher(database: DatabaseSync) {
   }
   return (a: Scan, b: Scan) => {
     if (a.generation !== null && a.generation === b.generation) return true;
-    if (a.target && a.target === b.target)
-      return a.generation === null || b.generation === null;
+    if (
+      a.target &&
+      a.target === b.target &&
+      (a.generation === null || b.generation === null)
+    )
+      return true;
     const left = live(a),
       right = live(b);
     if (!left || !right) return false;
