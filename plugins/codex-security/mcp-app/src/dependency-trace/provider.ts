@@ -1,6 +1,7 @@
 import { isUtf8 } from "node:buffer";
 import { spawn } from "node:child_process";
 import { webcrypto } from "node:crypto";
+import { once } from "node:events";
 import { constants } from "node:fs";
 import {
   lstat,
@@ -214,10 +215,7 @@ async function invoke(
       });
       source.pipe(child.stdin!);
     }
-    const code = await new Promise<number | null>((resolve, reject) => {
-      child.once("error", reject);
-      child.once("close", resolve);
-    });
+    const [code] = await once(child, "close");
     signal.throwIfAborted();
     if (inputError) throw inputError;
     if (truncated && !mode)

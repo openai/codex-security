@@ -1,3 +1,4 @@
+import { readScanFile, type ScanFile } from "./scan-read-root.js";
 import { canonicalDirectory } from "./artifact-context.js";
 import type { ZodType, ZodError } from "zod/v4";
 import { randomUUID } from "node:crypto";
@@ -15,6 +16,8 @@ export interface DiscoveryBoardContext {
  */
 export interface ArtifactContext {
   root: string;
+  /** The owning scan directory when recovering a saved worker layout. */
+  scanRoot?: string;
   repoRoot: string;
   layout: "scan" | "worker";
   discoveryBoard?: DiscoveryBoardContext;
@@ -24,7 +27,6 @@ export interface ArtifactContext {
   excludePaths?: readonly string[];
   filePaths?: readonly string[];
   pluginRoot?: string;
-  pythonCommand?: string;
   targetContract?: Readonly<Record<string, unknown>>;
   targetRevision?: string;
   handoffClaimToken?: string;
@@ -46,15 +48,8 @@ export async function readArtifactText(
   components: readonly string[],
   label: string,
 ): Promise<string> {
-  const canonical = await artifactSourcePath(context, components, label);
-  try {
-    return await fs.readFile(canonical, "utf8");
-  } catch (error) {
-    throw new Error(
-      `${label}: the requested artifact cannot be read: ${error instanceof Error ? error.message : String(error)}`,
-      { cause: error },
-    );
-  }
+  return (await readArtifactTextWithMetadata(context, components, label))
+    .contents;
 }
 
 export async function readArtifactTextWithMetadata(
@@ -62,16 +57,20 @@ export async function readArtifactTextWithMetadata(
   components: readonly string[],
   label: string,
 ): Promise<{ contents: string; modifiedMs: number }> {
-  const canonical = await artifactSourcePath(context, components, label);
+  return readArtifactFile(context, components, label, (file) =>
+    file.readText(),
+  );
+}
+
+export async function readArtifactFile<T>(
+  context: ArtifactContext,
+  components: readonly string[],
+  label: string,
+  read: (file: ScanFile) => Promise<T>,
+) {
+  const root = await artifactSource(context, components, label);
   try {
-    const handle = await fs.open(canonical, "r");
-    try {
-      const contents = await handle.readFile("utf8");
-      const metadata = await handle.stat();
-      return { contents, modifiedMs: Number(metadata.mtimeMs) };
-    } finally {
-      await handle.close();
-    }
+    return await readScanFile(root, components.join("/"), read);
   } catch (error) {
     throw new Error(
       `${label}: the requested artifact cannot be read: ${error instanceof Error ? error.message : String(error)}`,
@@ -80,11 +79,13 @@ export async function readArtifactTextWithMetadata(
   }
 }
 
-export async function artifactSourcePath(
+export class ArtifactUnavailable extends Error {}
+
+export async function artifactSource(
   context: ArtifactContext,
   components: readonly string[],
   label: string,
-): Promise<string> {
+) {
   validateArtifactComponents(components, label);
   const root = await requireArtifactRoot(context.root, label);
   let current = root;
@@ -93,7 +94,9 @@ export async function artifactSourcePath(
     current = join(current, component);
     const metadata = await inspectOptionalPath(current, label);
     if (!metadata) {
-      throw new Error(label + ": the requested artifact is unavailable.");
+      throw new ArtifactUnavailable(
+        label + ": the requested artifact is unavailable.",
+      );
     }
     const isLast = index === components.length - 1;
     if (isLast ? !metadata.isFile() : !metadata.isDirectory()) {
@@ -109,7 +112,7 @@ export async function artifactSourcePath(
       label + ": the requested artifact escaped its bound context.",
     );
   }
-  return canonical;
+  return root;
 }
 
 export async function readArtifactJsonObject(
@@ -337,14 +340,15 @@ export function requireArtifactRoot(
   return canonicalDirectory(artifactRoot, label + ": artifact context");
 }
 
-async function inspectOptionalPath(
+export async function inspectOptionalPath(
   path: string,
-  label: string,
+  label?: string,
 ): Promise<Awaited<ReturnType<typeof fs.lstat>> | undefined> {
   try {
     return await fs.lstat(path);
   } catch (error) {
     if (isNodeError(error) && error.code === "ENOENT") return undefined;
+    if (label === undefined) throw error;
     throw new Error(
       `${label}: artifact path cannot be inspected: ${error instanceof Error ? error.message : String(error)}`,
       { cause: error },

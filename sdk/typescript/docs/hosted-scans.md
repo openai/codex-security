@@ -175,12 +175,16 @@ remain readable as context, but findings located only in excluded paths are
 removed. Hosts must support the added scope field before requesting exclusions;
 requests without exclusions retain the previous scope shape.
 
-Every included path must exist and remain inside
-the repository at the frozen revision before any execution request. Missing paths fail the whole
-request. Paths available only in the working tree are rejected. A detected
-checkout change fails the receipt even when HEAD stayed the same. Canonical path aliases
-are rejected with an actionable correction. Working-tree diffs, Deep, resume,
-mock, local workflow and post-scan execution are unsupported in this API.
+Repository and path scans can start with local changes at the requested commit.
+The manifest records a `git_worktree` target with the revision and snapshot
+digest when those changes affect the snapshot. A detected change during the
+scan still fails the receipt, even when HEAD stays the same.
+
+Every included path must exist at the frozen revision and resolve inside the
+repository before execution. A missing path, including one that exists only in
+the working tree, fails the whole request. Canonical path aliases are rejected
+with an actionable correction. Working-tree diffs, Deep, resume, mock, local
+workflow and post-scan execution are unsupported in this API.
 
 The CLI verifies HEAD before path existence, registers the scan with its bundled
 workbench, and sends one `execution.run` request. Its JSON-RPC ID equals the
@@ -190,7 +194,7 @@ required `params.requestId`. Params contain `version: 2`, normalized
 
 - `pluginRoot` and `pluginVersion`: the matching bundled plugin.
 - `stateDirectory` and `outputDirectory`: writable paths outside the repository.
-- `environment`: explicit runtime paths and interpreter settings, never host
+- `environment` carries runtime paths and settings. The executor supplies
   inference credentials.
 
 The CLI and executor must share these filesystem paths or explicitly transfer
@@ -205,7 +209,11 @@ the same state. This includes:
 - The temporary files named by `CODEX_SECURITY_CONFIG_PATH` and, for path scans,
   `CODEX_SECURITY_TARGET_PATHS_FILE` in `runtime.environment`. These are required
   by preflight and scope binding, even though they can live outside the state
-  and output directories. The supplied interpreter paths must also resolve.
+  and output directories.
+
+Keep the supplied Node.js executable and plugin settings on the executor.
+Select executables from the trusted host environment and keep them outside
+the target checkout.
 
 Keep these paths available throughout the invocation. The CLI removes its
 temporary config/scope files when the invocation closes; caller-owned state
@@ -229,18 +237,33 @@ State transfers include private inventories named
 `<scope-input-filename>.scoped-<24 lowercase hex digits>.jsonl`. Hosts can
 remove the request's private inventories after execution finishes.
 
-For repository and path scans, start a dedicated MCP server for the executor
-with the supplied runtime environment. Send the executor's Codex thread ID in
-MCP request metadata (`_meta["openai/threadId"]`). The first draft call binds
-that thread to the running scan if the host has not already bound one. Only
-expose this server to the intended executor. Other threads cannot take over
-the scan. The session ID returned after execution can differ from the thread ID.
+For repository and path scans, start a dedicated MCP server with the supplied
+runtime environment. Expose it only to the intended executor. Send the
+executor's thread ID in `_meta["openai/threadId"]`. Its first draft call
+claims an unassigned scan. The session ID can differ from the thread ID.
+
+Preserve `_meta["x-codex-turn-metadata"].parent_thread_id` on subagent calls.
+A subagent can write only to a scan already assigned to it. Have the parent
+save the final draft for its own scan.
 
 Before using the bundled diff review tools, the host must bind `scanId` to
-the executor's thread. Run
-`scripts/workbench_db.py set-scan-thread --scan-id ID --thread-id THREAD`
-from `pluginRoot` with the supplied Python interpreter and environment. Send
-the same thread ID in MCP request metadata (`_meta["openai/threadId"]`).
+the executor's thread. On Linux, run
+`scripts/launch_codex_security_mcp --helper set-scan-thread` from `pluginRoot`
+with the supplied environment. Pass the absolute state directory, registered
+scan ID and executor thread ID as JSON on standard input.
+
+```json
+{
+  "stateDirectory": "/path/to/state",
+  "payload": { "scanId": "ID", "threadId": "THREAD" }
+}
+```
+
+The equivalent command from the installed plugin directory is
+`node scripts/workbench_db.mjs set-scan-thread --scan-id ID --thread-id THREAD`.
+Confirm that the binding succeeded before using
+the tools. Send the same thread ID in MCP request metadata
+(`_meta["openai/threadId"]`).
 
 Run the plugin stdio server from
 `pluginRoot/scripts/launch_codex_security_mcp --stdio` with the supplied

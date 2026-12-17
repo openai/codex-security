@@ -2,13 +2,18 @@ import { spawn } from "node:child_process";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
+export const hostedCommand = ["validate", "session"];
+
 export async function invokeCli(cli, repo, args, { input, signal } = {}) {
-  const child = spawn(process.execPath, [cli, "exploitability", ...args], {
+  const env = { ...process.env };
+  if (hostedCommand.every((word, index) => args[index] === word)) {
+    env.CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY = "1";
+  } else {
+    delete env.CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY;
+  }
+  const child = spawn(process.execPath, [cli, ...args], {
     cwd: repo,
-    env: {
-      ...process.env,
-      CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY: "1",
-    },
+    env,
     signal,
     stdio: ["pipe", "pipe", "pipe"],
   });

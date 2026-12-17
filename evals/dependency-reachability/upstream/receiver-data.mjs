@@ -1,58 +1,29 @@
-import { excerpts } from "./case-data.mjs";
+import { excerpts, fixture } from "./case-data.mjs";
+import lock from "./fixtures/mime-receiver/artifacts.json" with { type: "json" };
 
-// Exact published source from the lockfile's integrity-verified artifacts.
-// Retain original package bytes and licenses; these are evidence, not an install.
-const packages = [
-  {
-    name: "@zone-eu/mailsplit",
-    directory: "mailsplit-5.4.7",
-    files: [
-      "LICENSE.EUPL-1.2",
-      "lib/chunked-passthrough.js",
-      "lib/flowed-decoder.js",
-      "lib/headers.js",
-      "index.js",
-      "lib/message-joiner.js",
-      "lib/message-splitter.js",
-      "lib/mime-node.js",
-      "lib/node-rewriter.js",
-      "lib/node-streamer.js",
-      "package.json",
-      "README.md",
-      "LICENSE.MIT",
-    ],
-  },
-  {
-    name: "libmime",
-    directory: "libmime-5.3.7",
-    files: [
-      "LICENSE",
-      "lib/charset.js",
-      "lib/charsets.js",
-      "lib/get-charset-name.js",
-      "lib/libmime.js",
-      "lib/mimetypes.js",
-      "package.json",
-      "CHANGELOG.md",
-      "README.md",
-    ],
-  },
-];
+export const nodemailerCase = {
+  cve: "CVE-2025-14874",
+  component: "nodemailer",
+  suite: "mailparser",
+  repository: lock.lockRepository,
+  revision: lock.lockRevision,
+};
 
+// Stage every pinned package file, including the original licenses.
 export const mimeReceiverSources = [
-  ...packages.flatMap(({ name, directory, files }) =>
-    files.map((file) => ({
+  ...lock.artifacts.flatMap(({ name, version, files }) => {
+    const archive = name.split("/").at(-1) + "-" + version;
+    return files.map(({ path }) => ({
       kind: "npm",
-      archive: directory,
-      member: file,
-      destination: `node_modules/${name}/${file}`,
-    })),
+      archive,
+      member: path,
+      destination: `node_modules/${name}/${path}`,
+    }));
+  }),
+  fixture(
+    "mime-receiver/artifacts.json",
+    "dependency-artifacts/mime-receiver.json",
   ),
-  {
-    kind: "fixture",
-    source: "fixtures/mime-receiver/artifacts.json",
-    destination: "dependency-artifacts/mime-receiver.json",
-  },
 ];
 
 const splitter = "node_modules/@zone-eu/mailsplit/lib/message-splitter.js";
