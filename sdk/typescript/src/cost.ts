@@ -3622,15 +3622,10 @@ function readSessionEvent(
       event,
       activityRepository,
       session.aliasRepository
-        ? Object.assign(
-            () => {
-              ambiguous = true;
-              return false;
-            },
-            // Recognize a potentially observable UNC spelling without doing
-            // any I/O. The owned-session pass checks saved or verified paths.
-            { observedUnc: true as const },
-          )
+        ? () => {
+            ambiguous = true;
+            return false;
+          }
         : undefined,
     );
     if (repository === undefined && !ambiguous) return;

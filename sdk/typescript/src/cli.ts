@@ -13409,6 +13409,7 @@ async function executeScan(
     );
     const options: ScanOptions = {
       ...pickScanSettings(arguments_),
+      ...(arguments_.validate && { activityRepository: repositoryPath }),
       ...(arguments_.rubricPath === undefined
         ? {}
         : { rubricPath: arguments_.rubricPath }),

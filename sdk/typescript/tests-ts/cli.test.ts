@@ -241,6 +241,7 @@ describe("CLI", () => {
           currentDirectory: home,
           onTurn: (path, options) => {
             expect(path).toBe(repository);
+            expect(options.activityRepository).toBe(join(home, "linked"));
             lifecycle.push("scan");
             expect(options.safetyIdentifier).toBe("synthetic-user");
             expect(

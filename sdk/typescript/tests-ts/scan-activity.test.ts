@@ -4,6 +4,8 @@ import {
   scanActivitiesFromEvent,
   scanActivityFromEvent,
   scanActivityFromSessionEvent,
+  sameWindowsActivityDirectory,
+  windowsActivityVerifier,
 } from "../src/scan-activity.js";
 
 const repo = "/repo";
@@ -58,6 +60,33 @@ function customExec(input: string) {
 }
 
 describe("source-host Windows activity", () => {
+  const read = (
+    root: string,
+    paths: string[],
+    verify: Parameters<typeof live>[3],
+  ) =>
+    live(
+      { type: "mcp_tool_call", tool: "read_file", arguments: { paths } },
+      root,
+      "item.started",
+      verify,
+    )?.paths;
+
+  test("accepts only the observed UNC spelling after the server name", () => {
+    const repo = "//Files/Docs/Repo";
+    const selected = "//files/Docs/repo";
+    const verify = windowsActivityVerifier(selected, repo);
+    expect(windowsActivityVerifier("//files/Docs/Repo", repo)).toBeUndefined();
+    expect(windowsActivityVerifier("//other/Docs/repo", repo)).toBeUndefined();
+    const paths = [
+      "//FILES/Docs/repo/ReadMe.MD",
+      "//files/docs/repo/other.ts",
+      "//files/Docs/REPO/other.ts",
+      "//files/Docs/repo/../other.ts",
+    ];
+    expect(read(repo, paths, verify)).toEqual(["ReadMe.MD"]);
+  });
+
   test("checks only drive-directory case aliases and keeps verified suffix spelling", () => {
     const repository = "C:/Work/Repo";
     const verify = mock(
@@ -70,15 +99,17 @@ describe("source-host Windows activity", () => {
       "c:/Work/Repo-other/Foreign.ts",
       "D:/WORK/REPO/Foreign.ts",
     ];
-    const read = (root: string, paths: string[]) =>
-      live(
-        { type: "mcp_tool_call", tool: "read_file", arguments: { paths } },
-        root,
-        "item.started",
-        verify,
-      )?.paths;
-    expect(read(repository, paths)).toEqual(["Src/App.ts", "Src/Exact.ts"]);
-    expect(read("//Server/Share", ["//server/share/File.ts"])).toEqual([]);
+    expect(read(repository, paths, verify)).toEqual([
+      "Src/App.ts",
+      "Src/Exact.ts",
+    ]);
+    expect(
+      read(
+        "//Server/Share",
+        ["//server/share/File.ts"],
+        sameWindowsActivityDirectory,
+      ),
+    ).toEqual([]);
     expect(verify.mock.calls).toEqual([
       [repository, "c:/WORK/REPO"],
       [repository, "c:/Work/repo"],

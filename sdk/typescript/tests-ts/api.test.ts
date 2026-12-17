@@ -77,7 +77,7 @@ import { ScanProgressTracker } from "../src/scan-progress.js";
 import * as ownerArtifacts from "../src/scan-owner-suggestions.js";
 import * as providerProfiles from "../src/provider-profile.js";
 import { matchScanFindingsInternal } from "../src/scan-comparison.js";
-import { normalizeTarget } from "../src/targets.js";
+import * as targets from "../src/targets.js";
 import { withProtectedExecutableRoots } from "../src/trusted-executable.js";
 import {
   copyCompletedScan,
@@ -2301,7 +2301,7 @@ await import(pathToFileURL(process.argv[1]));
     Object.assign(process.env, overrides);
     try {
       await expect(
-        normalizeTarget(repository, DiffTarget.refs({ base: "HEAD" })),
+        targets.normalizeTarget(repository, DiffTarget.refs({ base: "HEAD" })),
       ).resolves.toMatchObject({
         kind: "refs",
         base: revision,
@@ -2314,6 +2314,46 @@ await import(pathToFileURL(process.argv[1]));
       }
     }
   });
+
+  test.skipIf(process.platform === "win32")(
+    "keeps the selected UNC spelling for tool activity at scan startup",
+    async () => {
+      const { repository, codexHome, scanDir } = await scanDirectories();
+      // A double slash still names the local fixture on Linux. Never open a network share.
+      const resolved = "/" + repository;
+      const selected = resolved.replace(/repository$/, "Repository");
+      using _resolve = spyOn(
+        targets,
+        "resolveRepositoryPath",
+      ).mockReturnValueOnce(selected);
+      using _normalize = spyOn(
+        targets,
+        "normalizeRepository",
+      ).mockResolvedValueOnce(resolved);
+      const turn = captureCodexTurn(async function* () {
+        yield { type: "thread.started", thread_id: "thread-1" };
+        yield completedCommand(
+          `cat "${selected}/ReadMe.MD" "${selected.toUpperCase()}/Other.ts"`,
+          "",
+        );
+        yield* failedEvents("end of UNC fixture");
+      });
+      await using client = TestClient.withDependencies({
+        ...scanRuntimeDependencies(codexHome, scanDir),
+        createCodex: turn.createCodex,
+      });
+      const paths: string[][] = [];
+      await expect(
+        client.run(selected, {
+          onActivity: (event) => paths.push(event.paths),
+        }),
+      ).rejects.toThrow("end of UNC fixture");
+      expect(turn.captured.codex?.env?.["CODEX_SECURITY_REPOSITORY"]).toBe(
+        resolved,
+      );
+      expect(paths).toEqual([["ReadMe.MD"]]);
+    },
+  );
 
   test("keeps a relative repository stable if runtime initialization changes cwd", async () => {
     if (

@@ -4,15 +4,13 @@ import { appendFile, mkdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, expect, mock, test } from "bun:test";
-import { runScanEvents } from "../src/api.js";
 import { ScanCostTracker } from "../src/cost.js";
 import { ActivityObservations } from "../src/observed-activities.js";
 import {
-  observedUncDirectoryAlias,
   sameWindowsActivityDirectory,
+  windowsActivityVerifier,
 } from "../src/scan-activity.js";
 import { readScanLogs } from "../src/scan-logs.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { writeSession } from "./support/usage-rollout.js";
 
@@ -46,8 +44,7 @@ afterAll(async () => {
     await rm(distinctParent, { recursive: true, force: true });
 });
 
-async function checkActivityReplay(checkouts: string, distinct: boolean) {
-  const home = await temporaryDirectory();
+async function checkDriveReplay(checkouts: string, distinct: boolean) {
   const repository = join(checkouts, "Repo");
   const candidate = join(checkouts, "repo");
   await mkdir(repository);
@@ -62,6 +59,26 @@ async function checkActivityReplay(checkouts: string, distinct: boolean) {
   await mkdir(join(candidate, "Src"));
   const path = join(candidate, "Src", "App.ts");
   await writeFile(path, "");
+  await checkActivityReplay(
+    repository,
+    path,
+    sameWindowsActivityDirectory,
+    distinct,
+    async () => {
+      await rm(repository, { recursive: true });
+      if (distinct) await rm(candidate, { recursive: true });
+    },
+  );
+}
+
+async function checkActivityReplay(
+  repository: string,
+  path: string,
+  verify: typeof sameWindowsActivityDirectory,
+  distinct = false,
+  removeCheckout?: () => Promise<void>,
+) {
+  const home = await temporaryDirectory();
   const expected = distinct ? [] : ["Src/App.ts"];
   const scanId = "scan-activity";
   const threadId = "parent";
@@ -75,7 +92,7 @@ async function checkActivityReplay(checkouts: string, distinct: boolean) {
     activityObservations: observe(),
   };
   const workerPaths: string[][] = [];
-  const verifyWorker = mock(sameWindowsActivityDirectory);
+  const verifyWorker = mock(verify);
   const tracker = new ScanCostTracker({
     ...options,
     activityObservations: observe(verifyWorker),
@@ -110,51 +127,23 @@ async function checkActivityReplay(checkouts: string, distinct: boolean) {
   };
   await appendFile(worker, JSON.stringify(workerCommand) + "\n");
 
-  async function* liveEvents() {
-    yield { type: "thread.started", thread_id: threadId };
-    yield {
-      type: "item.started",
-      item: {
-        type: "mcp_tool_call",
-        id: "sdk-read",
-        tool: "read_file",
-        arguments: { path },
-        status: "in_progress",
-      },
-    };
-    yield {
-      type: "turn.failed",
-      error: { message: "end of activity fixture" },
-    };
-  }
-  const livePaths: string[][] = [];
-  await expect(
-    runScanEvents({
-      scanId,
-      thread: { id: null },
-      events: liveEvents(),
-      signal: new AbortController().signal,
-      scanDir: home,
-      pluginRoot: PLUGIN_ROOT,
-      expectation: {
-        repository,
-        repositoryRevision: null,
-        target: { kind: "repository", paths: [] },
-        mode: "standard",
-        pluginVersion: "0.1.0",
-      },
-      activityObservations: observe(sameWindowsActivityDirectory),
-      onActivity: (activity) => livePaths.push(activity.paths),
-    }),
-  ).rejects.toThrow("end of activity fixture");
-  expect(livePaths).toEqual([expected]);
+  const [live] = await observe(verify).primary(threadId, {
+    type: "item.started",
+    item: {
+      type: "mcp_tool_call",
+      id: "sdk-read",
+      tool: "read_file",
+      arguments: { path },
+      status: "in_progress",
+    },
+  });
+  expect(live?.paths).toEqual(expected);
 
   tracker.start(threadId);
   try {
     await tracker.refresh();
     expect(workerPaths).toEqual([expected]);
-    await rm(repository, { recursive: true });
-    if (distinct) await rm(candidate, { recursive: true });
+    await removeCheckout?.();
     // The raw parent projection may reach disk after its SDK observer ran.
     await appendFile(parent, JSON.stringify(parentRead) + "\n");
   } finally {
@@ -196,133 +185,20 @@ async function checkActivityReplay(checkouts: string, distinct: boolean) {
 test.skipIf(process.platform !== "win32")(
   "replays an observed Windows drive directory alias after checkout removal",
   async () => {
-    await checkActivityReplay(await temporaryDirectory(), false);
+    await checkDriveReplay(await temporaryDirectory(), false);
   },
 );
 test.skipIf(!distinctParent)(
   "excludes a distinct NTFS sibling from live and replayed activity (requires directory case sensitivity)",
   async () => {
-    await checkActivityReplay(distinctParent!, true);
+    await checkDriveReplay(distinctParent!, true);
   },
 );
 
-test("replays only the UNC spelling observed during checkout validation", async () => {
-  const home = await temporaryDirectory();
-  // The input and normalized paths stand in for the two spellings returned
-  // by checkout validation. Nothing in this test opens a network path.
-  const repository = "//files.invalid/Docs/Repo";
-  const selected = "//FILES.invalid/docs/Repo";
-  const verify = observedUncDirectoryAlias(selected, repository);
-  expect(verify).toBeDefined();
-
-  const scanId = "unc-observation";
-  const threadId = "unc-thread";
-  const aliases = new ActivityObservations(home, scanId, repository, verify);
-  const activities: string[][] = [];
-  async function* events() {
-    yield { type: "thread.started", thread_id: threadId };
-    yield {
-      type: "item.started",
-      item: {
-        type: "mcp_tool_call",
-        id: "read",
-        tool: "read_file",
-        arguments: {
-          paths: [
-            "//files.invalid/docs/Repo/src/Example.ts",
-            "//files.invalid/DOCS/Repo/unobserved.ts",
-            "//files.invalid/docs/repo/unobserved.ts",
-          ],
-        },
-      },
-    };
-    yield { type: "turn.failed", error: { message: "end of UNC fixture" } };
-  }
-
-  await writeSession(home, threadId, { input_tokens: 1, output_tokens: 1 });
-  await expect(
-    runScanEvents({
-      scanId,
-      thread: { id: null },
-      events: events(),
-      signal: new AbortController().signal,
-      scanDir: home,
-      pluginRoot: PLUGIN_ROOT,
-      expectation: {
-        repository,
-        repositoryRevision: null,
-        target: { kind: "repository", paths: [] },
-        mode: "standard",
-        pluginVersion: "0.1.0",
-      },
-      activityObservations: aliases,
-      onActivity: (activity) => activities.push(activity.paths),
-    }),
-  ).rejects.toThrow("end of UNC fixture");
-  expect(activities).toEqual([["src/Example.ts"]]);
-
-  const worker = "unc-worker";
-  const workerActivityPaths: string[][] = [];
-  const trackerOptions = { codexHome: home, model: "gpt-5.6-sol", repository };
-  const tracker = new ScanCostTracker({
-    ...trackerOptions,
-    activityObservations: aliases,
-    onActivity: (activity) => workerActivityPaths.push(activity.paths),
-  });
-  tracker.beginParentTurn();
-  const timestamp = new Date().toISOString();
-  const workerRollout = await writeSession(
-    home,
-    worker,
-    { input_tokens: 1, output_tokens: 1 },
-    { timestamp, parent: threadId },
-  );
-  const workerRead = {
-    type: "response_item",
-    timestamp,
-    payload: {
-      type: "local_shell_call",
-      call_id: "worker-read",
-      action: {
-        type: "exec",
-        command: ["type", "//files.invalid/docs/Repo/src/Worker.ts"],
-      },
-    },
-  };
-  await appendFile(workerRollout, JSON.stringify(workerRead) + "\n");
-  tracker.start(threadId);
-  await tracker.stop();
-  expect(workerActivityPaths).toEqual([["src/Worker.ts"]]);
-
-  const replay = await readScanLogs({ codexHome: home, threadId, scanId });
-  expect(replay.sessions[0]?.observedActivities).toEqual([
-    {
-      id: "read",
-      kind: "tool",
-      status: "running",
-      paths: ["src/Example.ts"],
-    },
-  ]);
-
-  expect(replay.events).toContainEqual({
-    threadId: worker,
-    event: workerRead,
-    paths: ["src/Worker.ts"],
-  });
-  const replayedWorkerPaths: string[][] = [];
-  const resumed = new ScanCostTracker({
-    ...trackerOptions,
-    activityObservations: new ActivityObservations(home, scanId, repository),
-    onActivity: (activity) => replayedWorkerPaths.push(activity.paths),
-  });
-  resumed.start(threadId);
-  await resumed.stop();
-  expect(replayedWorkerPaths).toEqual([["src/Worker.ts"]]);
-
-  const olderScan = await readScanLogs({
-    codexHome: home,
-    threadId,
-    scanId: "older-scan-with-no-observation",
-  });
-  expect(olderScan.sessions[0]?.observedActivities ?? []).toEqual([]);
+test("replays a UNC checkout spelling without accessing the share", async () => {
+  const repo = "//files.invalid/Docs/Repo";
+  const selected = "//FILES.invalid/docs/repo";
+  const verify = windowsActivityVerifier(selected, repo);
+  expect(windowsActivityVerifier(selected, repo, true)).toBeUndefined();
+  await checkActivityReplay(repo, selected + "/Src/App.ts", verify!);
 });

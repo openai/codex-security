@@ -257,10 +257,8 @@ import {
 import { ActivityObservations } from "./observed-activities.js";
 import { writeMockScanDraft } from "./mock-scan.js";
 import {
-  isWindowsActivityDrive,
-  isWindowsActivityUnc,
-  observedUncDirectoryAlias,
-  sameWindowsActivityDirectory,
+  windowsActivityRoot,
+  windowsActivityVerifier,
   scanActivitiesFromEvent,
   type ScanActivity,
 } from "./scan-activity.js";
@@ -446,6 +444,8 @@ const scanLifecycleSchema = z.object({
 export type ScanLifecycle = Readonly<z.infer<typeof scanLifecycleSchema>>;
 
 export interface ScanOptions extends ScanSettings {
+  /** @internal Original checkout spelling when the CLI already resolved the validation target. */
+  activityRepository?: string;
   /** @internal A bounded batch omits unmetered model calls after the scan. */
   skipFindingMatching?: boolean;
   /** Explicit policy for the initial scan and its workers. */
@@ -789,7 +789,7 @@ interface LocalScanInputs extends Omit<
   ScanPreflight,
   "model" | "reasoningEffort" | "authentication"
 > {
-  verifyUncDirectory?: ReturnType<typeof observedUncDirectoryAlias>;
+  activityRepository: string;
   protectedRoot: string;
   protectedRoots: readonly string[];
   stateDirectory: string;
@@ -1001,6 +1001,7 @@ export class CodexSecurity {
       target: options.target ?? "repository",
       mode: options.mode ?? DEFAULT_SCAN_MODE,
       workflowId: undefined,
+      activityRepository: undefined,
       severityRubric: undefined,
       rubricPath: undefined,
       signal: undefined,
@@ -3220,18 +3221,15 @@ export class CodexSecurity {
         );
       }
       const scanId = registeredScanId;
-      const drive = isWindowsActivityDrive(repo);
-      const unc = isWindowsActivityUnc(repo);
-      const verifyDirectory =
-        !hosted && process.platform === "win32"
-          ? drive
-            ? sameWindowsActivityDirectory
-            : !resumeThreadId
-              ? inputs.verifyUncDirectory
-              : undefined
-          : undefined;
+      const verifyDirectory = hosted
+        ? undefined
+        : windowsActivityVerifier(
+            inputs.activityRepository,
+            repo,
+            !!resumeThreadId,
+          );
       const activityObservations =
-        (drive || unc) && (verifyDirectory || resumeThreadId)
+        verifyDirectory || (resumeThreadId && windowsActivityRoot(repo))
           ? new ActivityObservations(
               runtime.codexHome,
               scanId,
@@ -6107,12 +6105,6 @@ export class CodexSecurity {
     }
     const repositoryPath = resolveRepositoryPath(repository);
     const repo = await normalizeRepository(repositoryPath, signal);
-    // Reuse the identity established by the authorized checkout lookup. Never
-    // resolve directory spellings taken from tool events or replayed logs.
-    const verifyUncDirectory =
-      process.platform === "win32"
-        ? observedUncDirectoryAlias(repositoryPath, repo)
-        : undefined;
     throwIfAborted(signal);
     const requestedTarget = options.target ?? "repository";
     validatedGitEnvironment(this.#dependencies.environment);
@@ -6175,7 +6167,7 @@ export class CodexSecurity {
     );
     return {
       repository: repo,
-      verifyUncDirectory,
+      activityRepository: options.activityRepository ?? repositoryPath,
       target: normalized,
       ...(excludePaths.length ? { excludePaths } : {}),
       mode,

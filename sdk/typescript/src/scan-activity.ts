@@ -13,12 +13,7 @@ const POWERSHELL = /(?:^|[\\/])(?:pwsh|powershell)(?:\.exe)?$/iu;
 const POWERSHELL_VALUE_OPTION =
   /^-(?:executionpolicy|ep|ex|inputformat|inp|if|outputformat|o|of|windowstyle|w|workingdirectory|wd|version|v|configurationname|config|configurationfile|settingsfile)$/iu;
 
-export type SameDirectory = ((
-  repository: string,
-  candidate: string,
-) => boolean) & {
-  observedUnc?: true;
-};
+type SameDirectory = (repository: string, candidate: string) => boolean;
 
 export type ScanActivityStatus = "running" | "completed" | "failed";
 
@@ -487,18 +482,7 @@ function sessionCallArguments(
 const WINDOWS_DRIVE = /^(?:(?:\\\\|\/\/)[?.][\\/])?[a-z]:(?=[\\/])/i;
 const UNC_SERVER = /^(?:\\\\|\/\/)(?:[?.][\\/]UNC[\\/])?[^\\/]+/i;
 
-export function isWindowsActivityDrive(path: string): boolean {
-  return WINDOWS_DRIVE.test(path);
-}
-
-export function isWindowsActivityUnc(path: string): boolean {
-  if (isWindowsActivityDrive(path)) return false;
-  const server = UNC_SERVER.exec(path)?.[0];
-  if (!server || /[\\/][.?]$/u.test(server)) return false;
-  return /^[\\/][^\\/]+/u.test(path.slice(server.length));
-}
-
-function windowsActivityRoot(path: string): string {
+export function windowsActivityRoot(path: string): string {
   // Inspect the original separators: a POSIX directory name can begin with a backslash.
   const root =
     WINDOWS_DRIVE.exec(path)?.[0] ?? UNC_SERVER.exec(path)?.[0] ?? "";
@@ -507,15 +491,47 @@ function windowsActivityRoot(path: string): string {
     .replace(/[A-Z]/gu, (letter) => letter.toLowerCase());
 }
 
-/** Check a case alias while observing its source host. Replays lack this evidence. */
+/** Use only the checkout spelling resolved at startup. Never probe a share from a tool event. */
+export function windowsActivityVerifier(
+  selected: string,
+  repository: string,
+  resumed = false,
+): SameDirectory | undefined {
+  if (WINDOWS_DRIVE.test(repository))
+    return process.platform === "win32"
+      ? sameWindowsActivityDirectory
+      : undefined;
+  const server = windowsActivityRoot(repository);
+  if (
+    resumed ||
+    !server ||
+    server === "//?" ||
+    server === "//." ||
+    windowsActivityRoot(selected) !== server
+  )
+    return;
+  const directory = (path: string) =>
+    path.slice(server.length).replaceAll("\\", "/").replace(/\/$/u, "");
+  const original = directory(selected);
+  const canonical = directory(repository);
+  if (
+    original === canonical ||
+    original.toUpperCase() !== canonical.toUpperCase()
+  )
+    return;
+  return (root, candidate) =>
+    root === repository && directory(candidate) === original;
+}
+
+/** Check a drive alias while observing its source host. Replays lack this evidence. */
 export function sameWindowsActivityDirectory(
   repository: string,
   candidate: string,
 ): boolean {
   if (
     process.platform !== "win32" ||
-    !isWindowsActivityDrive(repository) ||
-    !isWindowsActivityDrive(candidate)
+    !WINDOWS_DRIVE.test(repository) ||
+    !WINDOWS_DRIVE.test(candidate)
   )
     return false;
   try {
@@ -537,33 +553,6 @@ export function sameWindowsActivityDirectory(
   }
 }
 
-/** Only call with the original UNC checkout and its OS-resolved directory. */
-export function observedUncDirectoryAlias(
-  selected: string,
-  canonical: string,
-): SameDirectory | undefined {
-  if (!isWindowsActivityUnc(selected) || !isWindowsActivityUnc(canonical))
-    return;
-  const normalize = (path: string) =>
-    path.replaceAll("\\", "/").replace(/\/$/u, "");
-  const original = normalize(selected);
-  const resolved = normalize(canonical);
-  const root = windowsActivityRoot(selected);
-  if (
-    root !== windowsActivityRoot(canonical) ||
-    original.slice(root.length) === resolved.slice(root.length) ||
-    original.slice(root.length).toUpperCase() !==
-      resolved.slice(root.length).toUpperCase()
-  )
-    return;
-  const verify: SameDirectory = (repository, candidate) =>
-    normalize(repository) === resolved &&
-    windowsActivityRoot(candidate) === root &&
-    normalize(candidate).slice(root.length) === original.slice(root.length);
-  verify.observedUnc = true;
-  return verify;
-}
-
 function repositoryPathMatcher(
   repository: string,
   literal: boolean,
@@ -574,15 +563,8 @@ function repositoryPathMatcher(
     literal && !root ? path : path.replaceAll("\\", "/");
   const prefix = `${normalize(repository).replace(/\/$/u, "")}/`;
   const directory = prefix.slice(root.length);
-  const checkAlias =
-    sameDirectory &&
-    (isWindowsActivityDrive(repository) ||
-      (sameDirectory.observedUnc && isWindowsActivityUnc(repository)))
-      ? sameDirectory
-      : undefined;
 
-  // Keep components after the UNC server exact unless the source host
-  // already observed this particular spelling during checkout validation.
+  // Replays and unverified shares require exact spelling after the server.
   return (raw: string, value = normalize(raw)): string | null => {
     if (
       value.startsWith(prefix) ||
@@ -592,12 +574,12 @@ function repositoryPathMatcher(
     ) {
       return value.slice(prefix.length);
     }
-    if (checkAlias && windowsActivityRoot(raw) === root) {
+    if (sameDirectory && root && windowsActivityRoot(raw) === root) {
       const candidate = value.slice(0, prefix.length);
       if (
         candidate.endsWith("/") &&
         candidate.toUpperCase() === prefix.toUpperCase() &&
-        checkAlias(repository, candidate.slice(0, -1))
+        sameDirectory(repository, candidate.slice(0, -1))
       ) {
         return value.slice(prefix.length);
       }
