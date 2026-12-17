@@ -94,3 +94,46 @@ test("repeated observations are compared once without dropping distinct attack o
   ]);
   assert.deepEqual(matches.get(1), new Set([0]));
 });
+
+test("an interrupted source retry keeps only fully confirmed pairs", async () => {
+  const unavailable = new Error("comparison unavailable");
+  const errors: unknown[] = [];
+  const calls: string[][] = [];
+  const matches = await checkSameFix(
+    [0, 1, 2, 3].map((id) => ({ id, worker: id === 3 ? 0 : -1 })),
+    [],
+    [...records, ...records],
+    new Map(),
+    new Map([
+      [0, [{ title: "Confirmed" }]],
+      [1, [{ title: "Partial" }, { title: "Other path" }]],
+      [2, [{ title: "Unconfirmed" }]],
+      [3, [{ title: "Alias" }]],
+    ]),
+    fakeComparison(async (prompt, schema) => {
+      const input = JSON.parse(prompt.split("\n").at(-1)!);
+      if ("reviews" in schema.properties)
+        return JSON.stringify({
+          reviews: input.pairs.map(({ id }: { id: number }) => ({
+            ...review,
+            pair: id,
+          })),
+        });
+      const claims: { id: number; B: { title: string } }[] = input;
+      calls.push(claims.map(({ B }) => B.title));
+      if (claims.length > 2) throw new Error("context_length_exceeded");
+      if (claims.some(({ B }) => B.title === "Other path")) throw unavailable;
+      return JSON.stringify({
+        sources: claims.map(({ id }) => ({ ...confirmation, id })),
+      });
+    }),
+    (error: unknown) => errors.push(error),
+  );
+  assert.deepEqual(calls, [
+    ["Confirmed", "Partial", "Other path", "Unconfirmed"],
+    ["Confirmed", "Partial"],
+    ["Other path", "Unconfirmed"],
+  ]);
+  assert.deepEqual(errors, [unavailable]);
+  assert.deepEqual(matches, new Map([[3, new Set([0])]]));
+});
