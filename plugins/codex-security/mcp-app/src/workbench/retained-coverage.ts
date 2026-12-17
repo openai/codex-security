@@ -1027,6 +1027,10 @@ export async function captureSavedResults(
           // A resolved task carries its owner in the ID and accepts only id and reason.
           if (key !== "resolvedDeferred") row.workerId = id;
           if (row.id) row.id = id + "/" + row.id;
+          if (key === "deferred" && Array.isArray(row.surfaceIds))
+            row.surfaceIds = row.surfaceIds.map(
+              (surfaceId) => id + "/" + surfaceId,
+            );
         }
         if (key === "surfaces") {
           row.receiptRefs ??= [];

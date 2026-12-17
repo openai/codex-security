@@ -680,6 +680,10 @@ export function closesCandidate(surface: Record<string, unknown>): boolean {
   );
 }
 
+function candidateDisposition(surface: JsonObject) {
+  return closesCandidate(surface) && typeof surface.candidateId === "string";
+}
+
 // Only omitted ownership can be inferred for legacy checkpoints.
 function scanReceiptList(surface: JsonObject): unknown[] | undefined {
   const { scanReceiptRefs = [] } = asRecord(surface.provenance) ?? {};
@@ -1188,22 +1192,8 @@ export async function recoverSavedDraft(
     head && (!previous.input || head.modifiedMs >= previous.modifiedMs)
       ? head.input
       : previous.input;
-  if (context.layout === "worker" && accepted && accepted !== input) {
-    // A newer loose checkpoint can contribute independent evidence, but
-    // its candidate decisions cannot withdraw a selected worker report.
-    const reported = new Set(accepted.findings.map(findingCandidateId));
-    for (const draft of saved) {
-      if (draft.input === accepted) continue;
-      for (const surface of draft.input.reviewState.surfaces)
-        if (
-          closesCandidate(surface) &&
-          typeof surface.candidateId === "string" &&
-          (reported.has(surface.candidateId) ||
-            (typeof surface.id === "string" && reported.has(surface.id)))
-        )
-          surface.disposition = "needs_follow_up";
-    }
-  }
+  if (context.layout === "worker" && accepted && accepted !== input)
+    preserveWorkerDecisions(accepted, saved);
   const { input: result } = await preserveScanDraft(
     context,
     input,
@@ -1216,6 +1206,34 @@ export async function recoverSavedDraft(
     result.reviewState = review.reviewState;
   }
   return { ...selected, input: result };
+}
+
+// A loose observation may contribute independent findings and revisions,
+// but cannot reverse the selected worker's candidate decisions.
+function preserveWorkerDecisions(
+  accepted: ScanDraftInput,
+  saved: SavedScanDraft[],
+) {
+  const reported = new Set(accepted.findings.map(findingCandidateId));
+  const rejected = new Set(
+    accepted.reviewState.surfaces
+      .filter(candidateDisposition)
+      .flatMap(coverageIds),
+  );
+  for (const { input } of saved) {
+    if (input === accepted) continue;
+    if (rejected.size)
+      input.findings = input.findings.filter((row) => {
+        const id = findingCandidateId(row);
+        return !id || !rejected.has(id) || reported.has(id);
+      });
+    for (const surface of input.reviewState.surfaces)
+      if (
+        candidateDisposition(surface) &&
+        coverageIds(surface).some((id) => reported.has(id))
+      )
+        surface.disposition = "needs_follow_up";
+  }
 }
 
 // Only an exact repeat without an authored identity can be removed before
@@ -1753,10 +1771,8 @@ async function preserveScanDraft(
       };
     }
     const deferred = result.reviewState.deferred as JsonObject[];
-    const dispositions = (result.reviewState.surfaces as JsonObject[]).filter(
-      (surface) =>
-        closesCandidate(surface) && typeof surface.candidateId === "string",
-    );
+    const dispositions =
+      result.reviewState.surfaces.filter(candidateDisposition);
     const candidateRows = [...deferred, ...dispositions];
     for (const pending of source.reviewState.deferred) {
       const candidateId = pending.candidateId ?? pending.id;

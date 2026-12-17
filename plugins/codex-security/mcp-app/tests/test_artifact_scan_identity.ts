@@ -1452,18 +1452,23 @@ for (const reject of [true, false]) {
   });
 }
 
-test("a selected worker rejection survives a loose independent report", async (t) => {
-  const { normal, recovered, recover } = await recoveryPair(t, "deep");
-  const w = await worker(recovered);
-  await w.writeFindings([candidate("Rejected")]);
-  await w.finishReview({ surfaces: [rejection] });
-  await dateDraftFiles(w.root, 100);
-  const extra = candidate("Independent", "other");
-  await w.checkpoint(w.findingsDraft([extra], { complete: true }));
-  await normal.writeFindings([extra], { complete: true });
-  const result = await recover({ workers: [savedWorker(w.root)] });
-  assert.deepEqual(
-    result.recovered.map((row) => row.title),
-    ["Independent"],
-  );
-});
+for (const interrupted of [false, true])
+  test(`a loose checkpoint cannot reopen a selected worker rejection, interrupted=${interrupted}`, async (t) => {
+    const { normal, recovered, recover } = await recoveryPair(t, "deep");
+    const w = await worker(recovered);
+    await w.writeFindings([candidate("Rejected")]);
+    const reject = () => w.finishReview({ surfaces: [rejection] });
+    if (interrupted) await interruptDraftWrite(w.findingsPath, reject);
+    else await reject();
+    await dateDraftFiles(w.root, 100);
+    const extra = candidate("Independent", "other");
+    await w.checkpoint(
+      w.findingsDraft([candidate("Rejected"), extra], { complete: true }),
+    );
+    await normal.writeFindings([extra], { complete: true });
+    const result = await recover({ workers: [savedWorker(w.root)] });
+    assert.deepEqual(
+      result.recovered.map((row) => row.title),
+      ["Independent"],
+    );
+  });

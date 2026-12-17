@@ -20,7 +20,8 @@ import {
   writeWorkerCheckpoint,
   createDeepScan,
 } from "./workbench-command-fixture.ts";
-import { finding, apiSurface } from "./scan-draft-fixture.ts";
+import { captureSavedResults } from "./support/saved-results.ts";
+import { finding, apiSurface, reviewSurface } from "./scan-draft-fixture.ts";
 import {
   assertRetained,
   captureWorkers,
@@ -28,6 +29,10 @@ import {
   stoppedBinding,
   insertRetainedWorker,
 } from "./retention-reference.ts";
+
+const { savedWorkers } = await importSource(
+  "src/workbench/worker-observation.ts",
+);
 
 const linux = {
   skip: process.platform !== "linux" || !existsSync("/usr/bin/flock"),
@@ -310,7 +315,7 @@ for (const payload of [true, false]) {
     `cancellation preserves a closed review after rejection, candidate payload=${payload}`,
     linux,
     async (t) => {
-      const { command, worker, targetPath, deepScan, request } =
+      const { command, worker, targetPath, deepScan, request, openDatabase } =
         await createRunningWorker(t, "inflight");
       const { scanId } = deepScan;
       const { recordCodexSecurityWorkerScanDraft: write } = await importSource(
@@ -350,13 +355,16 @@ for (const payload of [true, false]) {
       });
       const closed = {
         surfaces: [
+          reviewSurface("other", "Other", "needs_follow_up"),
           {
             ...apiSurface("rejected", []),
             candidateId,
             ...(payload ? { candidate: { candidateId } } : {}),
           },
         ],
-        deferred: [],
+        deferred: [
+          { id: "remaining", reason: "Check other", surfaceIds: ["other"] },
+        ],
         resolvedDeferred: [{ id: generic.id, reason: "Verified" }],
         explicitExclusions: [],
       };
@@ -366,6 +374,21 @@ for (const payload of [true, false]) {
         findings: [],
         reviewState: closed,
       });
+      const db = openDatabase();
+      const { documents } = await captureSavedResults(
+        deepScan.scanDir,
+        scanId,
+        stoppedBinding(completionScan(db, scanId), "failed"),
+        savedWorkers(db, scanId),
+        [],
+        { scanMode: "deep" },
+      );
+      assert.deepEqual(documents[2].deferred[0].surfaceIds, [
+        worker.id + "/other",
+      ]);
+      assert.deepEqual(documents[2].resolvedDeferred, [
+        { id: worker.id + "/more", reason: "Verified" },
+      ]);
       const args = { scanId, threadId: request.threadId };
       const { results } = await command("cancel-scan", args);
       assert.doesNotMatch(
@@ -377,8 +400,8 @@ for (const payload of [true, false]) {
       const manifest = JSON.parse(
         await readFile(join(deepScan.scanDir, "scan-manifest.json"), "utf8"),
       );
-      // Only the automatic scan-stopped task remains open.
-      assert.equal(manifest.scan.review.deferredCount, 1);
+      // The independent task and automatic scan-stopped task remain open.
+      assert.equal(manifest.scan.review.deferredCount, 2);
     },
   );
 }
@@ -417,6 +440,18 @@ for (const truncated of [true, false]) {
   );
 }
 
+test("interrupted worker writes can end inside any JSON token or UTF-8 character", async () => {
+  const { truncatedWorkerResult } = await importSource(
+    "src/workbench/worker-checkpoint.ts",
+  );
+  const bytes = Buffer.from(
+    String.raw`{"name":"é🌐\u00a0","data":[true,false,null,-1.2e-5]}`,
+  );
+  for (let i = 0; i < bytes.length; i++)
+    assert.ok(truncatedWorkerResult(bytes.subarray(0, i)), "cut at byte " + i);
+  assert.equal(truncatedWorkerResult(bytes), false);
+});
+
 test(
   "only an unfinished live result can be absent from a stopped selection",
   linux,
@@ -442,12 +477,6 @@ test(
     const selection = capture();
     assertRetained(selection.documents, ["first"]);
     assert.match(selection.warnings.join("\n"), /incomplete worker result/);
-    const { captureSavedResults } = await importSource(
-      "src/workbench/retained-coverage.ts",
-    );
-    const { savedWorkers } = await importSource(
-      "src/workbench/worker-observation.ts",
-    );
     const recover = () =>
       captureSavedResults(
         scanDir,
