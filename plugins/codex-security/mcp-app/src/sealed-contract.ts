@@ -1,3 +1,4 @@
+import type { ExportFormat } from "./artifact-format.js";
 import { isDeepStrictEqual } from "node:util";
 import { createHash, hash } from "node:crypto";
 import { lstat, readFile, realpath } from "node:fs/promises";
@@ -325,7 +326,7 @@ type ContractOptions = {
   // Preserve the existing readers' admission rules without changing public SDK options.
   profile?:
     ContractProfile | "validation" | "findings-export" | "threat-model-export";
-  findingsFormat?: "json" | "csv" | "servicenow-avit" | "sarif";
+  findingsFormat?: Exclude<ExportFormat, "md">;
 };
 
 export async function loadSealedContract(
@@ -338,7 +339,7 @@ export async function loadSealedContract(
   scanIdentity?: { dev: bigint; ino: bigint };
   fileDigests: ReadonlyMap<string, string>;
   findingsBytes: Buffer | undefined;
-  deferredReasons: string[];
+  coverage?: CoverageDocument;
 }> {
   return readSealedContract(scanDirectory, options);
 }
@@ -611,9 +612,7 @@ async function readSealedContract(
       ...(exporting ? { scanIdentity: scanRoot.reader.verify() } : {}),
       fileDigests,
       findingsBytes,
-      deferredReasons: sarif
-        ? (coverage?.deferred ?? []).map((item) => item.reason)
-        : [],
+      coverage: exporting ? coverage : undefined,
     };
   }
 }
