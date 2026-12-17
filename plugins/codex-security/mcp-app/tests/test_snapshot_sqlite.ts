@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import {
   linkSync,
   mkdirSync,
@@ -12,6 +13,7 @@ import { join } from "node:path";
 import * as sqlite from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { importSource } from "./import-module.ts";
+import { helpersPath } from "./support/commands.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 
 const { DatabaseSync } = sqlite;
@@ -130,6 +132,36 @@ test(
       snapshotSqlite(source, parent + "/source"),
       /same file as source/,
     );
+  },
+);
+
+test(
+  "SQLite snapshots expand ~ using the original HOME bytes",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const dir = await directory(t);
+    createSource(join(dir, "source"));
+    // Resolve the byte path to a Unicode destination that also works on Node 22.
+    symlinkSync(
+      dir,
+      Buffer.concat([Buffer.from(join(dir, "home")), Buffer.of(0xff)]),
+    );
+    execFileSync(
+      "/bin/sh",
+      [
+        "-c",
+        String.raw`export HOME="$PWD/home$(printf '\377')"
+exec "$@"`,
+        "sh",
+        process.execPath,
+        helpersPath,
+        "snapshot-sqlite",
+        "~/source",
+        "~/snapshot",
+      ],
+      { cwd: dir, stdio: "pipe" },
+    );
+    checkSnapshot(join(dir, "snapshot"));
   },
 );
 

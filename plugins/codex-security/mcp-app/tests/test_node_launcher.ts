@@ -119,11 +119,11 @@ if (${sqlite === "database"}) require("node:sqlite").backup = undefined;
     fallback,
     launcher,
     ordinary,
-    async addFallbackRuntime() {
+    async addFallbackRuntime(sqlite: SqliteSupport = "backup") {
       const executable = await runtime(
         "later",
         path.join(root, "later-bin", "node"),
-        "backup",
+        sqlite,
       );
       if (platform === "darwin")
         env.PATH += path.delimiter + path.dirname(executable);
@@ -212,38 +212,28 @@ launcherTest(
   },
 );
 
-for (const platform of ["darwin", "linux"] as const) {
-  launcherTest(
-    `${platform} prefers SQLite backup only for snapshots`,
-    async () => {
-      const setup = await fixture("database", platform);
-      await setup.addFallbackRuntime();
-      const info = setup.run(
-        ["database-info"],
-        undefined,
-        JSON.stringify(setup.root),
-      );
-      assert.equal(info.status, 0, info.stderr);
-      const destination = path.join(setup.root, "snapshot.db");
-      const args = [
-        "snapshot-sqlite",
-        JSON.parse(info.stdout).databasePath,
-        destination,
-      ];
-      const snapshot = setup.run(args);
-      assert.equal(snapshot.status, 0, snapshot.stderr);
-      assert.ok(existsSync(destination));
-      const explicit = setup.run(args, setup.ordinary);
-      assert.notEqual(explicit.status, 0);
-      assert.match(explicit.stderr, /backup/);
-      assert.deepEqual(await setup.helperRuntimes(), [
-        "managed",
-        "later",
-        "ordinary",
-      ]);
-    },
-  );
-}
+launcherTest(
+  "a fresh snapshot can use a fallback runtime without native backup",
+  async () => {
+    const setup = await fixture("none", "linux");
+    await setup.addFallbackRuntime("database");
+    const info = setup.run(
+      ["database-info"],
+      undefined,
+      JSON.stringify(setup.root),
+    );
+    assert.equal(info.status, 0, info.stderr);
+    const destination = path.join(setup.root, "snapshot.db");
+    const snapshot = setup.run([
+      "snapshot-sqlite",
+      JSON.parse(info.stdout).databasePath,
+      destination,
+    ]);
+    assert.equal(snapshot.status, 0, snapshot.stderr);
+    assert.ok(existsSync(destination));
+    assert.deepEqual(await setup.helperRuntimes(), ["later", "later"]);
+  },
+);
 
 test(
   "Linux helpers use a system SQLite fallback without probing the checkout PATH",
@@ -317,6 +307,17 @@ test(
     const selected = run(systemLink, path.dirname(systemLink));
     assert.equal(selected.status, 0, selected.stderr);
     assert.deepEqual(JSON.parse(selected.stdout), JSON.parse(linked.stdout));
+
+    // A later managed runtime must work even when system fallback is disabled.
+    const cached = path.join(
+      root,
+      ".cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node",
+    );
+    await mkdir(path.dirname(cached), { recursive: true });
+    await symlink(installedNode, cached);
+    const managed = run(systemLink, "");
+    assert.equal(managed.status, 0, managed.stderr);
+    assert.deepEqual(JSON.parse(managed.stdout), JSON.parse(linked.stdout));
     assert.equal(existsSync(marker), false);
   },
 );

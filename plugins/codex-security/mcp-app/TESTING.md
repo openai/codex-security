@@ -27,7 +27,7 @@ Use the existing injected clocks for retry policy tests. Keep real timers, subpr
 
 ## SQLite runtime selection
 
-The plugin launcher prefers a Node.js runtime with built-in SQLite. For `snapshot-sqlite` it also checks for native backup support. Set `CODEX_MCP_NODE_PATH` to an absolute Node.js executable path to select a runtime explicitly. Commands such as `resolve-security-md` and workbench help work without SQLite.
+The plugin launcher prefers a Node.js runtime with built-in SQLite. On Linux it tries the remaining managed runtimes before the allowed system paths when a managed runtime lacks SQLite. Set `CODEX_MCP_NODE_PATH` to an absolute Node.js executable path to select a runtime explicitly. Commands such as `resolve-security-md` and workbench help work without SQLite.
 
 ## SQLite snapshots
 

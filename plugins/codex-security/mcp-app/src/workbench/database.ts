@@ -3,16 +3,17 @@ import {
   lstatSync,
   mkdirSync,
   readlinkSync,
-  realpathSync,
   statSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { openSqliteDatabase, requireSqlite, sqliteBusy } from "../sqlite";
 import { setTimeout } from "node:timers/promises";
+import { fsPath, resolvedPathText } from "../helpers/helper-files";
+import { decodePosixBytes } from "../helpers/posix-path";
+import { openSqliteDatabase, requireSqlite, sqliteBusy } from "../sqlite";
+import { sqliteFilename } from "../windows-path";
 import { applyMigrations } from "./migrations";
 import { transaction } from "./transaction";
-import { decodePosixBytes, encodePosixPath } from "../helpers/posix-path";
 
 export function databaseEncoding(database: DatabaseSync): string {
   // CAST(TEXT AS BLOB) returns bytes in SQLite's database encoding.
@@ -55,8 +56,7 @@ export function requireSqliteText(
 
 function createStateDirectory(path: string): void {
   if (process.platform !== "win32") path = path.replace(/\/+$/u, "") || "/";
-  const nativePath =
-    process.platform === "win32" ? path : encodePosixPath(path);
+  const nativePath = fsPath(path);
   if (statSync(nativePath, { throwIfNoEntry: false })?.isDirectory()) return;
   const entry = lstatSync(nativePath, { throwIfNoEntry: false });
   if (entry?.isSymbolicLink()) {
@@ -86,10 +86,11 @@ export async function openWorkbenchDatabase(
   { deferred = false }: { deferred?: boolean } = {},
 ): Promise<DatabaseSync> {
   try {
-    requireSqlite();
+    const { DatabaseSync } = requireSqlite();
+    const filename = sqliteFilename(databasePath);
     createStateDirectory(dirname(databasePath));
     for (let attempt = 0; ; attempt++) {
-      const database = openSqliteDatabase(databasePath);
+      const database = new DatabaseSync(filename);
       try {
         database.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
         applyMigrations(database, undefined, !deferred || attempt > 0);
@@ -159,14 +160,7 @@ export async function databaseInfo(
     deferred: true,
   });
   database.close();
-  const canonicalState =
-    process.platform === "win32"
-      ? realpathSync.native(state)
-      : decodePosixBytes(
-          realpathSync.native(encodePosixPath(state), { encoding: "buffer" }),
-        );
-  const databasePath = join(canonicalState, "workbench.sqlite3");
-  return { databasePath };
+  return { databasePath: join(resolvedPathText(state), "workbench.sqlite3") };
 }
 
 export async function readHistory<T>(
