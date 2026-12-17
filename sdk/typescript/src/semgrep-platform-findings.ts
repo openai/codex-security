@@ -455,6 +455,8 @@ export function checkSemgrepPlatformRow(
   repositoryUrl = hostedNativeRepositoryUrl,
   capture = false,
 ) {
+  const repositoryMismatch =
+    "Semgrep finding repository does not match the selected project and ref.";
   const repo = responseRecord(
     finding["repository"] ?? (aliases ? {} : undefined),
     "Semgrep finding repository",
@@ -483,18 +485,13 @@ export function checkSemgrepPlatformRow(
       matchesQualifiedName(repository.name));
   if (!aliases) {
     readId(finding["id"]);
-    if (!selectionRepositoryMatches)
-      throw new Error(
-        "Semgrep finding repository does not match the selected project and ref.",
-      );
+    if (!selectionRepositoryMatches) throw new Error(repositoryMismatch);
   }
   if (
     repositoryId !== undefined &&
     repositoryId !== semgrepPlatformId(wireJson.rawJSON(scope.project.id))
   )
-    throw new Error(
-      "Semgrep finding repository does not match the selected project and ref.",
-    );
+    throw new Error(repositoryMismatch);
   const declaredProduct =
     scope.product === "sast" ? ["sast", "code"] : [scope.product];
   for (const product of [finding["issue_type"], finding["product"]]) {
@@ -526,9 +523,7 @@ export function checkSemgrepPlatformRow(
         : undefined,
     );
     if (repository.key(url) !== repository.key(scope.project.url))
-      throw new Error(
-        "Semgrep finding repository does not match the selected project and ref.",
-      );
+      throw new Error(repositoryMismatch);
   }
   // A verified ID or URL can identify a bulk row whose optional display name is blank.
   const alias =
@@ -540,9 +535,7 @@ export function checkSemgrepPlatformRow(
     alias != null &&
     !aliases.has(requiredText(alias, "Semgrep repository name"))
   )
-    throw new Error(
-      "Semgrep finding repository does not match the selected project and ref.",
-    );
+    throw new Error(repositoryMismatch);
   if (
     (scope.product === "sast" &&
       !capture &&

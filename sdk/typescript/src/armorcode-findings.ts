@@ -5,6 +5,7 @@ import type { ExternalFindingEvidence } from "./external-import-models.js";
 import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
 import { isRecord } from "./record.js";
 import {
+  locationLine,
   normalizeRecords,
   record,
   requiredText,
@@ -146,15 +147,7 @@ export function normalizeArmorCodeFindings(
           if (!path) return [];
           const line =
             value["line"] ?? value["startLine"] ?? value["lineNumber"];
-          return [
-            {
-              path,
-              line:
-                Number.isSafeInteger(line) && Number(line) > 0
-                  ? Number(line)
-                  : null,
-            },
-          ];
+          return [{ path, line: locationLine(line) }];
         }),
         ...(typeof lastUpdated === "number" &&
           Number.isSafeInteger(lastUpdated) && {

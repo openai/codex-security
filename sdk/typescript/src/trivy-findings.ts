@@ -8,6 +8,7 @@ import {
 } from "./hosted-git-repository.js";
 import { isRecord } from "./record.js";
 import {
+  locationLine,
   normalizeScannerFindings,
   array,
   scannerJsonReader,
@@ -484,14 +485,8 @@ export function normalizeTrivyFindings(
           pkg?.["Locations"] ?? [],
           "Trivy package Locations",
         )) {
-          const start = isRecord(range) && range["StartLine"];
-          if (
-            typeof start === "number" &&
-            Number.isSafeInteger(start) &&
-            start > 0 &&
-            lines.size < lineLimit
-          )
-            lines.add(start);
+          const start = locationLine(isRecord(range) && range["StartLine"]);
+          if (start !== null && lines.size < lineLimit) lines.add(start);
         }
         if (!lines.size) locations.push({ path: declaration, line: null });
         for (const line of lines) locations.push({ path: declaration, line });

@@ -16,6 +16,7 @@ import { CodexSecurityError, errorMessage } from "./errors.js";
 import type { Provider } from "./external-import-models.js";
 import { isRecord } from "./record.js";
 import {
+  locationLine,
   awsTimestampSeconds,
   concreteVersion,
   normalizeRecords,
@@ -563,20 +564,12 @@ function evidence(
     const { fileName, filePath, startLine, endLine: end } = code.filePath;
     const path = repositoryFilePath(filePath);
     if (path && posix.basename(path) === fileName) {
-      const line =
-        typeof startLine === "number" &&
-        Number.isSafeInteger(startLine) &&
-        startLine > 0
-          ? startLine
-          : null;
+      const line = locationLine(startLine);
       locations.push({ path, line });
-      if (
-        line !== null &&
-        typeof end === "number" &&
-        Number.isSafeInteger(end) &&
-        end >= line
-      )
-        endLine = end;
+      if (line !== null) {
+        const last = locationLine(end);
+        if (last !== null && last >= line) endLine = last;
+      }
     }
   }
   const advisoryIds = pkg ? [pkg.vulnerabilityId] : [];

@@ -20,6 +20,7 @@ import {
   singleFindingValidationIssue,
 } from "./continuum-validation-evidence.js";
 import {
+  locationLine,
   array,
   awsTimestampSeconds,
   concreteVersion,
@@ -170,12 +171,6 @@ function* findingCodeLocations(
       };
     }
   }
-}
-
-function locationLine(value: unknown): number | null {
-  return typeof value === "number" && Number.isSafeInteger(value) && value > 0
-    ? value
-    : null;
 }
 
 function codeLocations(
