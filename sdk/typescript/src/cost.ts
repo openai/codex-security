@@ -15,6 +15,7 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { asRecord, isRecord } from "./record.js";
 import { errorMessage } from "./errors.js";
+import type { ActivityObservations } from "./observed-activities.js";
 import { writeAtomicJson } from "./publication-state.js";
 import { sessionLines } from "./session-lines.js";
 import {
@@ -51,6 +52,7 @@ import {
 import {
   type ScanAccountRateLimit,
   SessionUsage,
+  type SessionObservers,
   createMessageProjections,
   readSessionEvent,
   shouldReplaceUsage,
@@ -189,6 +191,7 @@ export interface ScanCostTrackerOptions {
   pricingContext?: ScanPricingContext;
   model: string;
   repository?: string;
+  activityObservations?: ActivityObservations;
   scanDirectory?: string;
   reviewDirectory?: string;
   /** Host-bound store outside model-writable scan artifacts. */
@@ -358,6 +361,7 @@ export class ScanCostTracker {
 
   /** Called before launching a turn, after loading any resumed history. */
   public beginParentTurn(resumed = false): void {
+    this.#options.activityObservations?.beginParentTurn();
     this.#parentTurnFilesTotal = this.#expectedFilesTotal;
     this.#parentTurnStartKnown = this.#parentSession !== null || !resumed;
     for (const live of this.#liveParentItems) {
@@ -1864,6 +1868,7 @@ export class ScanCostTracker {
       this.#options.onMeasurement === undefined &&
       this.#options.onUsageObservation === undefined &&
       this.#options.onActivity === undefined &&
+      this.#options.activityObservations?.verifyDirectory === undefined &&
       this.#options.onProgress === undefined &&
       this.#options.onSessionEvent === undefined &&
       this.#options.onWorkerEvent === undefined
@@ -1924,6 +1929,7 @@ export class ScanCostTracker {
     if (root === undefined) return;
     if (
       this.#options.onActivity ||
+      this.#options.activityObservations?.verifyDirectory ||
       this.#options.onProgress ||
       this.#options.onWorkerEvent ||
       this.#options.onSessionEvent ||
@@ -2006,15 +2012,17 @@ export class ScanCostTracker {
   async #readSessions(): Promise<void> {
     if (this.#threadId === null && !this.#receipts.size) return;
     const observeUsage = this.#options.onUsageObservation !== undefined;
-    const repository =
-      this.#options.onActivity === undefined
-        ? undefined
-        : this.#options.repository;
+    const { onActivity, activityObservations: observations } = this.#options;
+    const observers: SessionObservers = {
+      parent: this.#threadId ?? undefined,
+      progress: !!this.#options.onProgress,
+      repository: onActivity && this.#options.repository,
+      aliases:
+        onActivity || observations?.verifyDirectory
+          ? observations?.repository
+          : undefined,
+    };
     const collectionErrors: unknown[] = [];
-    const progressThread =
-      this.#options.onProgress === undefined
-        ? undefined
-        : (this.#threadId ?? undefined);
     const observeHealthySessions =
       this.#options.maxCostUsd === undefined &&
       (this.#options.onActivity !== undefined ||
@@ -2034,14 +2042,7 @@ export class ScanCostTracker {
             this.#sessions.set(path, session);
           }
           try {
-            await readSessionUsage(
-              path,
-              session,
-              repository,
-              progressThread,
-              undefined,
-              true,
-            );
+            await readSessionUsage(path, session, observers, undefined, true);
           } catch (error) {
             if (session.threadId !== null) unreadable.set(session, error);
             else if (isRecord(error) && typeof error["syscall"] === "string") {
@@ -2142,7 +2143,7 @@ export class ScanCostTracker {
           this.#options.onSessionEvent !== undefined,
         );
         try {
-          await readSessionUsage(path, archive, repository, progressThread);
+          await readSessionUsage(path, archive, observers);
         } catch (error) {
           collectionErrors.push(error);
         }
@@ -2162,23 +2163,14 @@ export class ScanCostTracker {
         try {
           // Replay raw events only through the tracked snapshot. Keep its progress,
           // usage and decoder so a failed read cannot replace authoritative state.
-          await readSessionUsage(
-            path,
-            replay,
-            undefined,
-            undefined,
-            session.offset,
-          );
-          if (replay.offset === session.offset) {
+          await readSessionUsage(path, replay, undefined, session.offset);
+          if (
+            replay.offset === session.offset &&
+            replay.threadId === threadId
+          ) {
             session.events = replay.events;
             if (this.#timer === null)
-              await readSessionUsage(
-                path,
-                session,
-                repository,
-                progressThread,
-                "file-size",
-              );
+              await readSessionUsage(path, session, observers, "file-size");
           }
         } catch (error) {
           collectionErrors.push(error);
@@ -2225,13 +2217,29 @@ export class ScanCostTracker {
       // A failed replay can leave activity/progress available without raw events.
       if (session.events !== undefined)
         reported.events = Math.max(reported.events, session.eventPosition);
-      if (worker !== undefined) {
-        for (const { position, value: activity } of session.activities.splice(
-          0,
-        )) {
+      if (worker === undefined) {
+        // Inventory polling can start before the primary thread ID is known.
+        session.activities.length = 0;
+        session.calls.clear();
+      } else {
+        for (const {
+          position,
+          value: activity,
+          source,
+        } of session.activities.splice(0)) {
           if (position <= reported.activities) continue;
-          this.#options.onActivity?.({
+          if (source?.event && observations) {
+            source.paths = await observations.workerPaths(
+              threadId,
+              path,
+              activity,
+              source.event,
+            );
+            source.event = undefined;
+          }
+          onActivity?.({
             ...activity,
+            paths: source?.paths ?? activity.paths,
             id: `${threadId}:${activity.id}`,
             worker,
           });
@@ -2849,8 +2857,7 @@ export async function* sessionFiles(directory: string): AsyncGenerator<string> {
 async function readSessionUsage(
   path: string,
   session: SessionUsage,
-  repository?: string,
-  progressThread?: string,
+  observers?: SessionObservers,
   throughOffset?: number | "file-size",
   metadataOnly = false,
 ): Promise<void> {
@@ -2860,7 +2867,7 @@ async function readSessionUsage(
     if (metadataOnly && session.threadId !== null) return;
     try {
       for await (const line of sessionLines(path)) {
-        readSessionEvent(line, session, repository, progressThread);
+        readSessionEvent(line, session, observers);
         if (metadataOnly && session.threadId !== null) return;
       }
     } catch (error) {
@@ -2899,12 +2906,7 @@ async function readSessionUsage(
           .split("\n");
         session.pendingLine.push(lines[0]!);
         for (const line of lines.slice(1)) {
-          readSessionEvent(
-            session.pendingLine.join(""),
-            session,
-            repository,
-            progressThread,
-          );
+          readSessionEvent(session.pendingLine.join(""), session, observers);
           session.pendingLine = [line];
         }
       } catch (error) {
