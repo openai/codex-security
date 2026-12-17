@@ -98,6 +98,7 @@ import {
   EXTERNAL_CODEX_PROVIDERS,
   inlineToml,
   isBedrockProvider,
+  isConfigTable,
   isExternalModelProvider,
   validateScanCyberAccessProgram,
   mergedCodexConfig,
@@ -2417,30 +2418,9 @@ export class CodexSecurity {
       ) {
         temporaryRoot = await checkedTemporaryRoot(inputs.protectedRoots);
       }
-      if (options.knowledgeBasePaths?.length) {
-        if (
-          options.resumeScanId !== undefined &&
-          options.knowledgeBaseSnapshot === undefined
-        ) {
-          throw new CodexSecurityError(
-            "Resuming a scan requires its saved knowledge-base snapshot. Use scans resume with the original scan state, or start a new scan.",
-          );
-        }
-        options = {
-          ...options,
-          knowledgeBaseSnapshot:
-            options.knowledgeBaseSnapshot ??
-            (await readKnowledgeBaseSnapshot(
-              options.knowledgeBasePaths,
-              signal,
-              repo,
-            )),
-        };
-        knowledgeBase = await prepareKnowledgeBase(
-          options.knowledgeBaseSnapshot!,
-          signal,
-        );
-      }
+      const scanKnowledge = await scanKnowledgeSnapshot(options, repo, signal);
+      if (scanKnowledge)
+        knowledgeBase = await prepareKnowledgeBase(scanKnowledge, signal);
       checkOpen();
 
       const session = await this.#prepareSession(
@@ -2873,8 +2853,6 @@ export class CodexSecurity {
           { replay: true },
         );
       }
-      const scanKnowledge =
-        knowledgeBase === null ? undefined : options.knowledgeBaseSnapshot;
       let severityRubric: SeverityRubricSnapshot | undefined;
       if (
         this.#dependencies.hostedScan === undefined &&
@@ -2969,9 +2947,8 @@ export class CodexSecurity {
         await writeCodexConfig(runtime.configPath, preflightConfig);
       checkOpen();
       const recipe = {
-        ...scanRecipe(expectation, options),
+        ...scanRecipe(expectation, options, scanKnowledge),
         config: recipeConfig,
-        knowledgeBasePaths: knowledgeBase?.sources,
         ...(deepScanConfiguration && {
           deepScan: deepScanConfiguration.settings,
           deepScanResolved: true,
@@ -2980,9 +2957,7 @@ export class CodexSecurity {
           name: savedProviderProfile.name,
           home: "managed",
         },
-        requiresScanPrompt: options.scanPrompt?.trim() ? true : undefined,
         severityRubric,
-        scanInputs: scanInputIdentity(options.scanPrompt, scanKnowledge),
         ...leads?.recipe,
         safetyIdentifier: options.safetyIdentifier,
         postScanPrompt: options.postScanPrompt,
@@ -3035,15 +3010,13 @@ export class CodexSecurity {
                     scanDir,
                   ]);
                   let referenced = false;
-                  for (const scan of scans as JsonObject[]) {
-                    if (scan["recipeAvailable"] === false) continue;
+                  for (const { scanId, recipeAvailable } of scanReceipts.parse(
+                    scans,
+                  )) {
+                    if (recipeAvailable === false) continue;
                     const { recipe: savedRecipe } = await workbench(
                       lookupOptions,
-                      [
-                        "get-scan-recipe",
-                        "--scan-id",
-                        scan["scanId"] as string,
-                      ],
+                      ["get-scan-recipe", "--scan-id", scanId],
                     );
                     if (
                       isRecord(savedRecipe) &&
@@ -3523,11 +3496,11 @@ export class CodexSecurity {
         feedback["scanId"] !== scanId ||
         feedback["targetId"] !== targetId ||
         !Array.isArray(falsePositiveExamples) ||
-        falsePositiveExamples.some(
-          (finding: unknown) =>
-            !isRecord(finding) ||
-            typeof finding["reason"] !== "string" ||
-            finding["reason"].trim().length === 0,
+        !falsePositiveExamples.every(
+          (finding): finding is JsonObject =>
+            isRecord(finding) &&
+            typeof finding["reason"] === "string" &&
+            finding["reason"].trim().length > 0,
         )
       ) {
         throw new CodexSecurityError(
@@ -4358,7 +4331,7 @@ export class CodexSecurity {
             previousFindings: previousFindings.filter(
               (finding) => finding["scanId"] !== scanId,
             ),
-            falsePositives: falsePositiveExamples as Record<string, unknown>[],
+            falsePositives: falsePositiveExamples,
             findings: result.findings.findings,
             workbench: runWorkbench,
             matchFindings: (input, comparisonOptions) =>
@@ -5218,24 +5191,26 @@ export class CodexSecurity {
       sessionConfig,
     } = session;
     const { method } = session.authentication;
+    const execution = pluginExecutionEnvironment(
+      withoutCodexHome(
+        selectedScanEnvironment(
+          method === "command" || method === "host"
+            ? withoutProviderKeys(runtime.environment)
+            : runtime.environment,
+          auth,
+          modelProvider,
+          providerEnvKey,
+        ),
+      ),
+    );
+    const providerKey =
+      providerEnvKey !== undefined && apiKey !== null
+        ? { [providerEnvKey]: apiKey }
+        : undefined;
     const environment = bindRuntimeEnvironment(
       {
-        ...environmentWithGit(
-          pluginExecutionEnvironment(
-            withoutCodexHome(
-              selectedScanEnvironment(
-                method === "command" || method === "host"
-                  ? withoutProviderKeys(runtime.environment)
-                  : runtime.environment,
-                auth,
-                modelProvider,
-                providerEnvKey,
-              ),
-            ),
-          ),
-          git,
-        ),
-        ...(providerEnvKey === undefined ? {} : { [providerEnvKey]: apiKey! }),
+        ...environmentWithGit(execution, git),
+        ...providerKey,
         CODEX_HOME: runtime.codexHome,
       },
       pluginPaths,
@@ -5294,20 +5269,20 @@ export class CodexSecurity {
     let sdkEnvironment = definedEnvironment({
       ...session.nativeProviderEnvironment,
       ...withoutProviderKeys(environment),
-      ...(providerEnvKey === undefined ? {} : { [providerEnvKey]: apiKey! }),
+      ...providerKey,
     });
     if (
       process.platform === "win32" &&
       (configuredCodexPath === undefined ||
         !/\.(?:exe|com)$/iu.test(configuredCodexPath))
     ) {
-      codexPathOverride = environment["CODEX_CLI_PATH"]!;
+      codexPathOverride = execution.CODEX_CLI_PATH;
       sdkEnvironment = bundledCodexSdkEnvironment(
         codexPathOverride,
         sdkEnvironment,
       );
     }
-    const executable = codexPathOverride ?? environment["CODEX_CLI_PATH"]!;
+    const executable = codexPathOverride ?? execution.CODEX_CLI_PATH;
     const campaign = campaignExecutable(executable, () =>
       codexPathOverride === undefined
         ? bundledCodexSdkEnvironment(executable, sdkEnvironment)
@@ -5420,9 +5395,10 @@ export class CodexSecurity {
       throwIfAborted(signal);
     };
     try {
+      const ambientHome = scanCodexHome(environment);
       const requestedConfig = resolveCommandAuthConfig(
-        await mergedCodexConfig(this.config, scanCodexHome(environment)),
-        scanCodexHome(environment),
+        await mergedCodexConfig(this.config, ambientHome),
+        ambientHome,
       );
       const providerAuth = scanProviderAuth(requestedConfig);
       const { modelProvider, commandAuth } = providerAuth;
@@ -5447,46 +5423,43 @@ export class CodexSecurity {
         modelProvider,
         providerEnvKey,
       );
-      let credentialHome: string | undefined;
-      if (this.#dependencies.prepareRuntime === undefined) {
-        credentialHome = await prepareCodexSecurityCredentialHome(
+      if (this.#dependencies.prepareRuntime) {
+        this.#requireOpen();
+        this.#runtime ??= await this.#dependencies.prepareRuntime(
+          this.config,
+          signal,
+        );
+      } else {
+        const validateLocation = (path: string) =>
+          requireOutputOutsideRepositories(protectedRoots, path, "runtime");
+        const credentialHome = await prepareCodexSecurityCredentialHome(
           scanEnvironment,
-          (path) =>
-            requireOutputOutsideRepositories(protectedRoots, path, "runtime"),
+          validateLocation,
         );
         releaseCredentialHome = await acquireCodexSecurityCredentialHomeLock(
           credentialHome,
           signal,
         );
+        this.#requireOpen();
+        if (this.#runtime === null)
+          this.#runtime = await this.#prepareRuntime(
+            credentialHome,
+            signal,
+            temporaryRoot,
+            validateLocation,
+            scanEnvironment,
+            requestedConfig,
+            authentication,
+          );
+        else
+          await this.#refreshPersistentRuntime(
+            this.#runtime,
+            scanEnvironment,
+            signal,
+            requestedConfig,
+          );
       }
       this.#requireOpen();
-      if (this.#runtime === null) {
-        this.#runtime =
-          this.#dependencies.prepareRuntime !== undefined
-            ? await this.#dependencies.prepareRuntime(this.config, signal)
-            : await this.#prepareRuntime(
-                credentialHome!,
-                signal,
-                temporaryRoot,
-                (path) =>
-                  requireOutputOutsideRepositories(
-                    protectedRoots,
-                    path,
-                    "runtime",
-                  ),
-                scanEnvironment,
-                requestedConfig,
-                authentication,
-              );
-        this.#requireOpen();
-      } else if (this.#dependencies.prepareRuntime === undefined) {
-        await this.#refreshPersistentRuntime(
-          this.#runtime,
-          scanEnvironment,
-          signal,
-          requestedConfig,
-        );
-      }
       const runtime = this.#runtime;
       if (scanMode === "deep") await requireCurrentDeepScanPlugin(runtime);
       const effectiveConfig = await scanSkillConfig(
@@ -5537,7 +5510,6 @@ export class CodexSecurity {
         authentication.method === "stored_credentials" &&
         runtime.credentialsAvailable === null
       ) {
-        const ambientHome = scanCodexHome(environment);
         runtime.credentialsAvailable = await initialCredentialsAvailable(
           scanEnvironment,
           ambientHome,
@@ -5772,16 +5744,15 @@ export class CodexSecurity {
         );
       }
       const toolRoots = [...local.protectedRoots];
-      if (options.knowledgeBasePaths?.length) {
-        const knowledgeBase = await prepareKnowledgeBase(
-          options.knowledgeBaseSnapshot ?? options.knowledgeBasePaths,
-          signal,
-          undefined,
-          local.repository,
+      const scanKnowledge = await scanKnowledgeSnapshot(
+        options,
+        local.repository,
+        signal,
+      );
+      if (scanKnowledge)
+        toolRoots.push(
+          ...(await knowledgeBaseProtectedRoots(scanKnowledge, signal)),
         );
-        toolRoots.push(...knowledgeBase.protectedRoots);
-        await knowledgeBase.cleanup();
-      }
       if (this.config.pluginPath !== undefined)
         await requireWorkbenchCli({
           pluginRoot,
@@ -5844,9 +5815,8 @@ export class CodexSecurity {
         JSON.stringify({
           scanId: requestedScanId,
           recipe: {
-            ...scanRecipe(expectation, options),
+            ...scanRecipe(expectation, options, scanKnowledge),
             config: { model },
-            knowledgeBasePaths: options.knowledgeBasePaths,
             mock: true,
           },
           surface: this.#surface,
@@ -6837,6 +6807,13 @@ function savedCyberAccessProgram(recipe: unknown) {
     );
 }
 
+const scanReceipts = z.array(
+  z.object({ scanId: z.string(), recipeAvailable: z.boolean().optional() }),
+);
+const registeredTargetKinds = z.tuple([
+  z.enum(["git_revision", "git_worktree", "git_diff", "directory_snapshot"]),
+]);
+
 function scanRegistration(
   registration: JsonObject,
   scanDir: string,
@@ -6845,11 +6822,8 @@ function scanRegistration(
   const { scanId, targetId, targetRevision: registeredRevision } = registration;
   const contract = asRecord(registration["contract"]);
   const target = asRecord(contract?.["target"]);
-  const allowedKinds = target?.["allowedKinds"];
-  const targetKind: unknown =
-    Array.isArray(allowedKinds) && allowedKinds.length === 1
-      ? allowedKinds[0]
-      : undefined;
+  const targetKind = registeredTargetKinds.safeParse(target?.["allowedKinds"])
+    .data?.[0];
   const diff = asRecord(contract?.["diffTarget"]);
   const snapshotDigest =
     targetKind === "git_diff" && diff
@@ -6859,13 +6833,7 @@ function scanRegistration(
     typeof scanId !== "string" ||
     typeof targetId !== "string" ||
     registration["scanDir"] !== scanDir ||
-    typeof targetKind !== "string" ||
-    ![
-      "git_revision",
-      "git_worktree",
-      "git_diff",
-      "directory_snapshot",
-    ].includes(targetKind) ||
+    targetKind === undefined ||
     (snapshotDigest !== undefined && typeof snapshotDigest !== "string") ||
     ((targetKind === "git_worktree" || targetKind === "directory_snapshot") &&
       typeof snapshotDigest !== "string") ||
@@ -6888,12 +6856,31 @@ function scanRegistration(
   };
 }
 
+async function scanKnowledgeSnapshot(
+  { knowledgeBasePaths, knowledgeBaseSnapshot, resumeScanId }: ScanOptions,
+  repository: string,
+  signal: AbortSignal,
+) {
+  if (!knowledgeBasePaths?.length) return;
+  if (knowledgeBaseSnapshot) return knowledgeBaseSnapshot;
+  if (resumeScanId !== undefined)
+    throw new CodexSecurityError(
+      "Resuming a scan requires its saved knowledge-base snapshot. Use scans resume with the original scan state, or start a new scan.",
+    );
+  return readKnowledgeBaseSnapshot(knowledgeBasePaths, signal, repository);
+}
+
 function scanRecipe(
   expectation: ScanExpectation & Pick<LocalScanInputs, "target">,
   options: ScanSettings,
+  knowledge: KnowledgeBaseSnapshot | undefined,
 ) {
+  const scanInputs = scanInputIdentity(options.scanPrompt, knowledge);
   return {
     ...expectation,
+    scanInputs,
+    requiresScanPrompt: scanInputs.scanPromptSha256 ? true : undefined,
+    knowledgeBasePaths: knowledge?.sources,
     repositoryRevision: expectation.repositoryRevision ?? undefined,
     ownerSuggestions: options.ownerSuggestions,
     auth: options.auth,
@@ -7614,8 +7601,9 @@ export function scanPreflightCodexConfig(
     // OTel exporters can contain credentials. Native runtime settings retain
     // them; model-readable preflight files and saved recipes must not.
     for (const key of ["analytics", "responses_api_metadata"]) {
-      if (Object.hasOwn(source, key))
-        result[key] = structuredClone(source[key]!);
+      const value = source[key];
+      if (value !== undefined && Object.hasOwn(source, key))
+        result[key] = structuredClone(value);
     }
     const original = source["features"];
     const features: JsonObject = {
@@ -7674,8 +7662,8 @@ export function scanPreflightCodexConfig(
       result["profile"] = profileName;
     const sanitized: JsonObject = {};
     for (const [name, profile] of Object.entries(profiles)) {
-      if (!safeProfileName(name) || !isRecord(profile)) continue;
-      const projected = executionConfig(profile as JsonObject);
+      if (!safeProfileName(name) || !isConfigTable(profile)) continue;
+      const projected = executionConfig(profile);
       if (Object.keys(projected).length === 0 && name !== result["profile"])
         continue;
       sanitized[name] = projected;

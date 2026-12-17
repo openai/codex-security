@@ -705,6 +705,17 @@ describe("CLI workbench", () => {
       ...deepScan,
     });
   });
+  test("a rerun requires the original scan identifier before launching", async () => {
+    const onRun = mock();
+    expect(
+      await historyError(["scans", "rerun", "saved"], {
+        onWorkbench: () => ({ ...savedRecipe(), scanId: 42 }),
+        onRun,
+      }),
+    ).toContain("invalid scan rerun context");
+    expect(onRun).not.toHaveBeenCalled();
+  });
+
   const inconsistentTargets: Array<[JsonObject, string]> = [
     [{ kind: "paths", paths: [] }, "invalid target"],
     [{ kind: "repository", paths: ["src"] }, "invalid target"],

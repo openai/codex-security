@@ -1,8 +1,7 @@
-import { isRecord } from "./record.js";
 import { lstat, readFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { parse as parseToml, type TomlTable } from "smol-toml";
-import { writeCodexConfig, type JsonObject } from "./config.js";
+import { isConfigTable, writeCodexConfig, type JsonObject } from "./config.js";
 import { decodeUtf8Input } from "./prompt-files.js";
 import { canonicalConfigPath } from "./runtime.js";
 import {
@@ -100,17 +99,12 @@ export async function resolveDeepScanConfig(
   if (!DEEP_SCAN_SETTINGS.every(([name]) => explicit[name] !== undefined)) {
     document = await readDeepScanDocument(source, signal);
   }
-  const existing = document["deep_scan"];
-  if (
-    existing !== undefined &&
-    (!isRecord(existing) ||
-      ![Object.prototype, null].includes(Object.getPrototypeOf(existing)))
-  ) {
+  const configured = document["deep_scan"] ?? {};
+  if (!isConfigTable(configured)) {
     throw new CodexSecurityError(
       `Codex Security configuration [deep_scan] at ${source} must be a TOML table.`,
     );
   }
-  const configured = (existing ?? {}) as TomlTable;
   const keys = new Set<string>(DEEP_SCAN_SETTINGS.map(([, key]) => key));
   const unknown = Object.keys(configured).filter((key) => !keys.has(key));
   if (unknown.length > 0) {
@@ -121,22 +115,20 @@ export async function resolveDeepScanConfig(
   const settings: Required<DeepScanOptions> = { ...DEFAULT_DEEP_SCAN_SETTINGS };
   const sources = {} as DeepScanSources;
   for (const [name, key] of DEEP_SCAN_SETTINGS) {
-    const legacy = Object.hasOwn(configured, key) ? configured[key] : undefined;
     const override = explicit[name];
-    sources[name] =
-      override !== undefined
-        ? "override"
-        : legacy !== undefined
-          ? "legacy"
-          : "default";
-    const value = override ?? legacy ?? settings[name];
-    settings[name] = requireDeepScanValue(
-      name,
-      name === "workers" && value === "auto"
-        ? DEFAULT_DEEP_SCAN_SETTINGS.workers
-        : value,
-      sources[name] === "legacy" ? `${key} in ${source}` : name,
-    );
+    const legacy = Object.hasOwn(configured, key) ? configured[key] : undefined;
+    if (override !== undefined) {
+      settings[name] = override;
+      sources[name] = "override";
+    } else if (legacy !== undefined) {
+      sources[name] = "legacy";
+      if (name !== "workers" || legacy !== "auto")
+        settings[name] = requireDeepScanValue(
+          name,
+          legacy,
+          `${key} in ${source}`,
+        );
+    } else sources[name] = "default";
   }
   return {
     settings,
@@ -146,7 +138,7 @@ export async function resolveDeepScanConfig(
   };
 }
 
-export interface WorkerRuntime {
+interface WorkerRuntime {
   config: JsonObject;
   environment?: Record<string, string>;
   nativeProfile?: string;

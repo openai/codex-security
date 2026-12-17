@@ -3645,28 +3645,30 @@ export async function main(
               "The workbench returned invalid scan resume context.",
             );
           }
-          const replay = await prepareScanArgumentsFromRecipe(
-            saved,
-            "resume",
-            dependencies.currentDirectory(),
-            dependencies.environment,
-            options,
-          );
-          scanArguments = replay;
-          scanArguments.resumeScanId = saved["scanId"];
-          scanArguments.outputDir = resolveCliPath(
-            dependencies.currentDirectory(),
-            saved["scanDir"],
-          );
-          if (scanArguments.knowledgeBasePaths.length > 0) {
-            scanArguments.knowledgeBaseSnapshot = await restoreScanKnowledge(
-              scanArguments.outputDir,
-              replay.repository,
-              replay.scanInputs,
+          const directory = dependencies.currentDirectory();
+          const { scanInputs, ...replay } =
+            await prepareScanArgumentsFromRecipe(
+              saved,
+              "resume",
+              directory,
+              dependencies.environment,
+              options,
             );
-          }
-          scanArguments.verbose = options.verbose;
-          scanArguments.showCost = options.showCost;
+          const outputDir = resolveCliPath(directory, saved["scanDir"]);
+          scanArguments = {
+            ...replay,
+            resumeScanId: saved["scanId"],
+            outputDir,
+            knowledgeBaseSnapshot: replay.knowledgeBasePaths.length
+              ? await restoreScanKnowledge(
+                  outputDir,
+                  replay.repository,
+                  scanInputs,
+                )
+              : undefined,
+            verbose: options.verbose,
+            showCost: options.showCost,
+          };
         } catch (error) {
           const message = errorMessage(error);
           errorOutput.write(`codex-security: ${diagnosticLines(message)}\n`);
@@ -3738,8 +3740,11 @@ export async function main(
           const saved = await dependencies.runWorkbench(
             workbenchArgs("get-scan-recipe", { scanId }),
           );
-          const recipe = saved["recipe"];
-          const parentScanId = saved["scanId"] as string;
+          const { recipe, scanId: parentScanId } = saved;
+          if (!isNonEmptyString(parentScanId))
+            throw new CodexSecurityError(
+              "The workbench returned invalid scan rerun context.",
+            );
           if (
             isJsonObject(recipe) &&
             recipe["import"] !== undefined &&
@@ -3788,16 +3793,17 @@ export async function main(
                   },
                 }
               : saved;
-          const prepared = await prepareScanArgumentsFromRecipe(
-            replay,
-            "rerun",
-            dependencies.currentDirectory(),
-            dependencies.environment,
-            options,
-          );
+          const { scanInputs, ...prepared } =
+            await prepareScanArgumentsFromRecipe(
+              replay,
+              "rerun",
+              dependencies.currentDirectory(),
+              dependencies.environment,
+              options,
+            );
           scanArguments = {
             ...prepared,
-            rerunInputIdentity: prepared.scanInputs ?? null,
+            rerunInputIdentity: scanInputs ?? null,
             verbose: options.verbose,
             showCost: options.showCost,
             parentScanId,
@@ -8838,11 +8844,7 @@ export async function main(
           resolved.options.mode === "deep"
             ? await resolveDeepScanConfig(
                 resolved.options,
-                join(
-                  scanCodexHome(dependencies.environment),
-                  "codex-security",
-                  "config.toml",
-                ),
+                join(home, "codex-security", "config.toml"),
               )
             : undefined;
         const model = scanModelConfiguration(codex);
