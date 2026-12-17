@@ -52,10 +52,14 @@ export interface ClassifySeverityOptions extends Pick<
   codex?: ReadOnlyCodexOptions["codex"];
 }
 
-export type SeverityClassification = z.infer<
+export interface SeverityClassification extends z.infer<
   typeof severityClassificationSchema
->;
-export type SeverityAssessment = SeverityClassification["assessments"][number];
+> {
+  assessments: SeverityAssessment[];
+}
+export interface SeverityAssessment extends z.infer<
+  typeof severityAssessmentSchema
+> {}
 
 /** @internal Document collections retain their original checkpoint key. */
 export type SeverityClassificationBinding = Omit<
@@ -76,6 +80,11 @@ export interface SeverityClassificationCheckpoint {
 }
 
 const digestSchema = z.string().regex(/^[a-f0-9]{64}$/u);
+const severityAssessmentSchema = decisionSchema.extend({
+  occurrenceId: decisionSchema.shape.findingId.nullable(),
+  inputSha256: digestSchema,
+  source: z.enum(["existing-severity", "rubric"]),
+});
 export const severityClassificationSchema = z.strictObject({
   schemaVersion: z.literal(1),
   assessedAt: z.string().datetime(),
@@ -86,13 +95,7 @@ export const severityClassificationSchema = z.strictObject({
   /** Unversioned file inputs and legacy results omit the rubric revision. */
   rubricRevision: z.number().int().positive().optional(),
   knowledgeBaseSha256: digestSchema.nullable(),
-  assessments: z.array(
-    decisionSchema.extend({
-      occurrenceId: decisionSchema.shape.findingId.nullable(),
-      inputSha256: digestSchema,
-      source: z.enum(["existing-severity", "rubric"]),
-    }),
-  ),
+  assessments: z.array(severityAssessmentSchema),
 });
 
 /** Classify each supplied report independently, without scanning or writing findings. */

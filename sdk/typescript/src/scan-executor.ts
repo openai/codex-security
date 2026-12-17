@@ -109,7 +109,8 @@ export interface HostedExecutionOptions<Request, Event, Receipt> {
 
 export type ScanExecutionOptions<Receipt = ScanExecutionResult> =
   HostedExecutionOptions<ScanExecutionRequest, ScanExecutionEvent, Receipt>;
-export type ScanExecutor = ScanExecutionOptions["executor"];
+type ScanExecutorContract = ScanExecutionOptions["executor"];
+export interface ScanExecutor extends ScanExecutorContract {}
 
 /** Carries the exact execution outcome even when finalization cannot complete. */
 export class ScanExecutionError extends CodexSecurityError {

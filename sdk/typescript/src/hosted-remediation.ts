@@ -65,8 +65,11 @@ type RemediationOptions<Receipt = RemediationExecutionResult> =
     RemediationExecutionEvent,
     Receipt
   >;
-export type HostedRemediationOptions = RemediationOptions;
-export type RemediationExecutor = HostedRemediationOptions["executor"];
+type RemediationExecutorContract = RemediationOptions["executor"];
+export interface RemediationExecutor extends RemediationExecutorContract {}
+export interface HostedRemediationOptions extends RemediationOptions {
+  executor: RemediationExecutor;
+}
 
 export type HostedRemediationResult = RemediationTarget & {
   provenance: { cliVersion: string; pluginVersion: string; buildId: string };

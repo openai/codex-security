@@ -11,6 +11,7 @@ import {
   hostedExecutionSchema,
   hostedScanFailureStatus,
   ScanExecutionError,
+  type ScanExecutor,
   type ScanExecutionOptions,
   ScanExecutionResultSchema,
   type ScanExecutionRequest,
@@ -232,6 +233,7 @@ function hostedScanEnvironment(stateDirectory: string): Record<string, string> {
 }
 
 export interface HostedScanOptions extends ScanExecutionOptions {
+  executor: ScanExecutor;
   /** @deprecated Automatic owner reports validate scan hints without additional inference. */
   ownerCodex?: {
     startThread(options: { model?: string; modelReasoningEffort?: string }): {

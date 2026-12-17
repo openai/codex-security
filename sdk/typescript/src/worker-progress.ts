@@ -42,7 +42,7 @@ const dispatchSchema = z
   .refine(({ started, planned }) => started <= planned);
 
 /** Review counts refer to saved reviews or coverage surfaces, which may span files. */
-export type ScanProgress = z.infer<typeof hostedProgressSchema>;
+export interface ScanProgress extends z.infer<typeof hostedProgressSchema> {}
 
 export function scanProgressCount(progress: ScanProgress): {
   label: "files" | "reviews";
