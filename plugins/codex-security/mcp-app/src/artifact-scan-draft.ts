@@ -1374,7 +1374,7 @@ async function preserveScanDraft(
   const keepsGenericWork = (row: JsonObject) =>
     ambiguousGenericEntry(row, ambiguousDeferredIds);
   const hasOutcome = (row: DraftTask, ids: Set<string>) =>
-    includesWork(ids, row) && !keepsGenericWork(row);
+    !keepsGenericWork(row) && includesWork(ids, row);
   const retainedFinal =
     input.complete === false
       ? savedSources.find(({ input }) => input.complete !== false)
@@ -1625,11 +1625,15 @@ async function preserveScanDraft(
     );
     const previousCoverage = {
       ...source.reviewState,
-      deferred: source.reviewState.deferred.filter(
-        (row) =>
-          !(row.id !== undefined && closedDeferredIds.has(row.id)) &&
-          !hasOutcome(row, resolvedIds),
-      ),
+      deferred: source.reviewState.deferred.filter((item) => {
+        const candidateId = item.candidateId ?? item.id;
+        return (
+          (keepsGenericWork(item) ||
+            typeof candidateId !== "string" ||
+            !resolvedIds.has(candidateId)) &&
+          !(item.id !== undefined && closedDeferredIds.has(item.id))
+        );
+      }),
       surfaces: source.reviewState.surfaces.filter((surface) => {
         if (resolvedSurfaces.has(surface)) return false;
         const candidateId = surface.candidateId ?? surface.id;
@@ -3812,11 +3816,11 @@ function draftIds(
     let id = base;
     // Authored surface IDs can claim their base, never a reserved suffix.
     if (used.has(base) || (!explicit && reserved(base))) {
-      // History is supplied by the caller and can change between rows.
-      let suffix = historyIds ? 2 : (suffixes.get(base) ?? 2);
+      // Reuse suffixes only for stable strings with fixed reservations.
+      let suffix = suffixes.get(base) ?? 2;
       do id = `${base}-${suffix++}`;
       while (used.has(id) || reserved(id));
-      suffixes.set(base, suffix);
+      if (!historyIds && typeof base === "string") suffixes.set(base, suffix);
     }
     used.add(id);
     return id;
