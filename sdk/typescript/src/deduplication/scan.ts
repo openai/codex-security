@@ -35,10 +35,9 @@ import {
   FindingWorkflow,
   scanArtifactDigest,
   workflowDestination,
-  workflowDigest,
 } from "../finding-workflow.js";
 import { publishScanToCustomInternal } from "../custom-publish.js";
-import type { WorkflowReceipts } from "../workflow-receipts.js";
+import type { WorkflowStages } from "../workflow-receipts.js";
 import {
   CheckpointedReviewRunner,
   reviewSettingsDigest,
@@ -282,7 +281,7 @@ async function deduplicateResolvedScan(
       ),
     };
   }
-  const dedupe = async (): Promise<WorkflowReceipts["dedupe"]> => {
+  const dedupe = async (saved?: WorkflowStages["dedupe"]) => {
     if (local) {
       await (
         workflow ?? new FindingWorkflow(scanId, environment)
@@ -294,25 +293,24 @@ async function deduplicateResolvedScan(
       );
       emitDiagnostic(options.onDiagnostic, { event: "preparation.completed" });
     }
-    const saved = (await workflow?.get())?.stages.dedupe;
-    if (saved?.pendingWrite && saved.result) {
+    if (workflow && saved?.pendingWrite && saved.result) {
+      const { groups, local: prepared } = saved.pendingWrite;
       if (
         local &&
-        (saved.pendingWrite.local?.inputDigest !== local.inputDigest ||
-          workflowDigest(saved.pendingWrite.local.source) !==
-            workflowDigest(
-              await workflow!.sourceSnapshot(repositoryPath, {
-                gitDisabled: saved.pendingWrite.local.gitDisabled,
-                privateStatePaths:
-                  saved.pendingWrite.local.source.privateStatePaths,
-              }),
-            ))
+        (prepared?.inputDigest !== local.inputDigest ||
+          !isDeepStrictEqual(
+            prepared.source,
+            await workflow.sourceSnapshot(repositoryPath, {
+              gitDisabled: prepared.gitDisabled,
+              privateStatePaths: prepared.source.privateStatePaths,
+            }),
+          ))
       ) {
         throw new CodexSecurityError(
           "Local deduplication inputs changed. Use a new workflow ID to review them.",
         );
       }
-      await client.storeDedupeGroups(saved.pendingWrite.groups);
+      await client.storeDedupeGroups(groups);
       return saved.result;
     }
     const reviewEnvironment = dependencies.reviewer

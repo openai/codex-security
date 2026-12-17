@@ -5,7 +5,7 @@ import type { CustomPublicationResult } from "./custom-publish.js";
 
 const ids = z.array(z.string());
 const text = z.string().optional();
-const scan = z.object({
+export const scanMetadataSchema = z.object({
   threadId: z.string(),
   turnResult: z.looseObject({
     id: text,
@@ -58,7 +58,7 @@ const scan = z.object({
     .readonly()
     .optional(),
 });
-export type ScanMetadata = z.infer<typeof scan>;
+export type ScanMetadata = z.infer<typeof scanMetadataSchema>;
 
 const publish: z.ZodType<
   Pick<
@@ -95,7 +95,11 @@ export const DeduplicateScanResultSchema = z.object({
 // Early receipts omitted scan-local representatives, which can be derived on replay.
 const dedupe = DeduplicateScanResultSchema.partial({
   scanRepresentativeFindingIds: true,
-});
+}).refine(
+  ({ scanRepresentativeFindingIds, uniqueFindingIds }) =>
+    scanRepresentativeFindingIds === undefined ||
+    scanRepresentativeFindingIds.length === uniqueFindingIds.length,
+);
 const pendingWrite = z.object({
   groups: z.array(ids),
   local: z
@@ -119,7 +123,7 @@ function stage<T extends z.ZodType>(result: T) {
 }
 
 export const workflowStages = z.object({
-  scan: stage(scan.nullable()),
+  scan: stage(scanMetadataSchema.nullable()),
   publish: stage(publish),
   dedupe: stage(dedupe)
     .and(z.object({ pendingWrite: pendingWrite.optional() }))
@@ -131,6 +135,19 @@ export const workflowStages = z.object({
           isDeepStrictEqual(result.duplicateGroups, pendingWrite.groups)),
     ),
 });
+// The workbench decodes cost and binding metadata. Only stage results are stored as opaque JSON.
+export const workflowReceipt = z
+  .looseObject({
+    id: z.string(),
+    scanId: text,
+    scanDir: text,
+    scanRequestDigest: text,
+    stages: workflowStages,
+  })
+  .refine(({ scanId, stages: { publish, dedupe } }) => {
+    const scanIds = [scanId, publish.result?.scanId, dedupe.result?.scanId];
+    return new Set(scanIds.filter((id) => id !== undefined)).size <= 1;
+  });
 export type WorkflowStages = z.output<typeof workflowStages>;
 export type WorkflowReceipts = {
   [K in keyof WorkflowStages]: Exclude<WorkflowStages[K]["result"], undefined>;

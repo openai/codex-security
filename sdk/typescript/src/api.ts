@@ -225,7 +225,7 @@ import type { LeadSourcePreview, ScanLeads } from "./scan-leads.js";
 import type { LeadRequest } from "./dependency-leads.js";
 import type { DependencySourceCounts } from "./dependency-tools.js";
 import type { LeadSession, LeadTeam } from "./lead-team.js";
-import type { ScanMetadata } from "./workflow-receipts.js";
+import { scanMetadataSchema, type ScanMetadata } from "./workflow-receipts.js";
 import { FindingWorkflow, workflowDigest } from "./finding-workflow.js";
 import { reviewSqliteHome } from "./deduplication/codex-review.js";
 import {
@@ -1025,12 +1025,14 @@ export class CodexSecurity {
         if (typeof scan["sealManifestDigest"] === "string")
           expectedManifestDigest = scan["sealManifestDigest"];
         notifyScanLifecycle(options, scan, true);
-        completed =
-          (scan["progress"] as JsonObject | undefined)?.["status"] ===
-          "complete";
+        const { progress, continuationThreadId } = scan;
+        completed = isRecord(progress) && progress["status"] === "complete";
         if (completed)
           metadata ??= {
-            threadId: (scan["continuationThreadId"] as string) ?? "",
+            threadId:
+              typeof continuationThreadId === "string"
+                ? continuationThreadId
+                : "",
             turnResult: { status: "completed" },
             requestedCyberAccessProgram: savedCyberAccessProgram(recipe),
           };
@@ -1078,15 +1080,7 @@ export class CodexSecurity {
     let metadata: ScanMetadata | undefined;
     try {
       const result = await this.#run(repository, options, local);
-      metadata = {
-        threadId: result.threadId,
-        turnResult: result.turnResult,
-        requestedCyberAccessProgram: result.requestedCyberAccessProgram,
-        sarifPath: result.sarifPath,
-        repositoryFindings: result.repositoryFindings,
-        ownerSuggestionsPath: result.ownerSuggestionsPath,
-        ownerSuggestionsError: result.ownerSuggestionsError,
-      };
+      metadata = scanMetadataSchema.parse(result);
       await protectArtifacts(result.scanDir);
       await workflow.completeScan(result, result.scanDir, metadata, "fresh");
       return result;

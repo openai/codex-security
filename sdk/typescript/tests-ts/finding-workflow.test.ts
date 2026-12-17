@@ -149,6 +149,11 @@ test.each([
   ["preview", { ...published, dryRun: true }, deduped],
   ["foreign publication", { ...published, scanId: "other" }, deduped],
   ["foreign deduplication", published, { ...deduped, scanId: "other" }],
+  [
+    "missing representative",
+    published,
+    { ...deduped, scanRepresentativeFindingIds: [] },
+  ],
 ])(
   "replay rejects %s before any operation can run",
   async (_, publish, dedupe) => {
