@@ -264,6 +264,7 @@ async function writeDraft(
   const staged = await read(root, name);
   if (!staged) throw new Error("Missing staged scan draft.");
   const draft = document(staged);
+  if (draft.requireMatchingCheckpoint) return defer;
   const manifest = draft.manifest as ScanManifest,
     findings = draft.findings as FindingsDocument;
   const coverage = (draft.reviewState ?? draft.coverage) as CoverageDocument;
