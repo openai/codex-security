@@ -6,7 +6,11 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import * as z from "zod/v4";
 import { isReservedArtifactPath } from "./reserved-artifacts.js";
-import { requireArtifactRoot, type ArtifactContext } from "./artifact-io.js";
+import {
+  requireArtifactRoot,
+  type StandaloneArtifactContext,
+  type ParentArtifactContext,
+} from "./artifact-io.js";
 import type { RunArtifactWorkbench } from "./artifact-context.js";
 import { openScanReadRoot } from "./scan-read-root.js";
 import { isWithin } from "./trusted-executable.js";
@@ -14,6 +18,8 @@ import { portableRelativePath } from "./contract-values.js";
 import { handoffClaimTokenSchema } from "./server/handoff-tools.js";
 import { usesLoadedWorkbench } from "./workbench/loaded-plugin.js";
 import { workbenchArgs } from "./workbench-arguments.js";
+
+type StorageContext = StandaloneArtifactContext | ParentArtifactContext;
 
 const locationShape = {
   scanId: z.string().uuid().optional(),
@@ -64,7 +70,7 @@ export async function standaloneArtifactContext(
   create: boolean,
   scanRoot: string,
   storage: ArtifactLocation["storage"],
-): Promise<ArtifactContext> {
+): Promise<StandaloneArtifactContext> {
   // The workbench can preserve raw POSIX bytes that Node string paths cannot.
   if (!scanRoot.isWellFormed())
     throw new Error("Standalone artifact storage requires a UTF-8 scan root.");
@@ -106,10 +112,10 @@ async function resolveStoragePath(path: string): Promise<string> {
 }
 
 async function storageContext(
-  context: ArtifactContext,
+  context: StorageContext,
   storage: ArtifactLocation["storage"],
   create: boolean,
-): Promise<ArtifactContext> {
+): Promise<StorageContext> {
   if (storage === "persistent") return context;
   // A scan keeps its ID when its output directory is archived and reused.
   const identity = createHash("sha256")
@@ -160,7 +166,7 @@ function components(path: string): string[] {
 
 function supplementalPath(
   input: ArtifactLocation,
-  context: ArtifactContext,
+  context: StorageContext,
   write = false,
 ): string[] {
   const parts = components(input.path!);
@@ -181,7 +187,7 @@ function supplementalPath(
 }
 
 export async function saveCodexSecurityArtifact(
-  context: ArtifactContext,
+  context: StorageContext,
   input: z.infer<typeof saveArtifactInputSchema>,
   runWorkbench: RunArtifactWorkbench,
 ): Promise<Record<string, unknown>> {
@@ -253,7 +259,7 @@ export async function saveCodexSecurityArtifact(
 }
 
 export async function readCodexSecurityArtifact(
-  context: ArtifactContext,
+  context: StorageContext,
   input: z.infer<typeof readArtifactInputSchema>,
   runWorkbench: RunArtifactWorkbench,
 ): Promise<Record<string, unknown>> {
@@ -271,7 +277,7 @@ export async function readCodexSecurityArtifact(
 }
 
 async function readArtifactBytes(
-  context: ArtifactContext,
+  context: StorageContext,
   parts: string[],
   runWorkbench: RunArtifactWorkbench,
 ): Promise<Buffer> {

@@ -70,12 +70,10 @@ export function checkFindingScope(
   const scope = requestedFindingScope(scan);
   const diff = "has" in scope;
   const included = new Set(
-    findingsWithinScope(
-      findings,
-      diff ? scope : scope.includePaths,
-      diff ? undefined : scope.filePaths,
-      scanContract(scan).scope.requiredExcludePaths as string[],
-    ),
+    findingsWithinScope(findings, {
+      ...(diff ? { includePaths: scope } : scope),
+      excludePaths: scanContract(scan).scope.requiredExcludePaths as string[],
+    }),
   );
   return {
     included: findings.map(

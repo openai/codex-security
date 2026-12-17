@@ -24,7 +24,10 @@ function empty(value: unknown) {
 
 // Success binds the current output to an attempt. Unfinished worker
 // checkpoints retain their local IDs, qualified by their owner on the parent.
-export function reviewRows(draft: WorkerDraft, coverage: Fields) {
+export function reviewRows(
+  draft: Omit<WorkerDraft, "findings"> & { findings: Fields[] },
+  coverage: Fields,
+) {
   const { review, workerId, attempt, accepted } = draft;
   const reported = new Set<unknown>(draft.findings.map(findingCandidateId));
   if (accepted) {
@@ -156,12 +159,10 @@ export function projectWorkers(
   for (const draft of workers) {
     // Filter before assigning identities: out-of-scope siblings must not
     // force an instance suffix on a retained observation.
-    const scoped = findingsWithinScope(
-      draft.findings,
-      scope.includePaths,
-      scope.filePaths,
+    const scoped = findingsWithinScope(draft.findings, {
+      ...scope,
       excludePaths,
-    );
+    });
     if (!reviewRows({ ...draft, findings: scoped }, coverage)) return false;
     for (const value of scoped)
       findings.push(retainedFinding(value, draft.workerId));

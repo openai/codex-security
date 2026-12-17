@@ -25,7 +25,7 @@ export type WorkerDraft = {
   attempt: number;
   accepted: boolean;
   model?: { source: string; value: Fields };
-  findings: Fields[];
+  findings: (Fields & { locations: { path: string }[] })[];
   review: Fields;
 };
 
@@ -155,7 +155,7 @@ export function observeWorkers(
         const { review: prepared, complete } = draft;
         // A local writeup must never be rebound to the parent's same-named file.
         const findings = structuredClone(draft.findings).filter(
-          (item, index) => {
+          (item, index): item is WorkerDraft["findings"][number] => {
             const { locations } = item;
             const valid =
               typeof item.title === "string" &&

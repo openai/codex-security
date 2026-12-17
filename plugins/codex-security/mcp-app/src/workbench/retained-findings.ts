@@ -280,7 +280,10 @@ export async function recoverUnsealedFindings(
       // Check each valid row before a duplicate can become retained history.
       if (
         diff &&
-        !findingsWithinScope([value], diff, [], scan.scope.excludePaths).length
+        !findingsWithinScope([value], {
+          includePaths: diff,
+          excludePaths: scan.scope.excludePaths,
+        }).length
       )
         throw new SealedContractError(
           "The stopped scan contains findings outside the registered diff.",
