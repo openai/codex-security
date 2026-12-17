@@ -9,6 +9,7 @@ import {
 import { FindingsError } from "./errors.js";
 import type {
   EmbeddedFinding,
+  FindingNeighborhood,
   FindingSearchScope,
   FindingStoreCommands,
 } from "../finding-store.js";
@@ -35,7 +36,10 @@ export class SqliteFindingsStore implements FindingsStore {
     return this.run("list-stored-findings", page);
   }
 
-  findPotentialDuplicates(findingId: string, scope: FindingSearchScope) {
+  findPotentialDuplicates(
+    findingId: string,
+    scope: FindingSearchScope,
+  ): Promise<FindingNeighborhood> {
     return this.run("find-potential-duplicates", { findingId, scope });
   }
 
