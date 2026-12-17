@@ -14,8 +14,10 @@ codex-security publish findings "$REPORT" --provider modelscan --to local \
 ```
 
 Check errors and skipped files (`--show-skipped` in ModelScan). The reader
-rejects zero coverage and ambiguous or missing files. Replace `--dry-run` with
-`--yes` to [save and verify](README.md#save-or-publish-and-verify).
+rejects zero coverage, invalid file counts and a `total_issues` that disagrees
+with the original rows. Each source must identify one file in the checkout.
+Link targets must resolve inside it and have valid UTF-8 paths.
+Replace `--dry-run` with `--yes` to [save and verify](README.md#save-or-publish-and-verify).
 
 Within a source key, the file, archive member, scanner, module and operator
 identify a finding. Identical issues share an `evidence.source_data.occurrences`

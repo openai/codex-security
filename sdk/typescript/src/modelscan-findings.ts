@@ -1,9 +1,10 @@
-import { lstat, realpath, stat } from "node:fs/promises";
+import { isUtf8 } from "node:buffer";
+import { lstat, realpath } from "node:fs/promises";
 import { join, posix, win32 } from "node:path";
 import { CodexSecurityError } from "./errors.js";
 import { validateExternalEvidence } from "./external-import-contract.js";
 import type { LocalReaderContext } from "./external-findings-read.js";
-import { asRecord, canonicalJson } from "./record.js";
+import { canonicalJson } from "./record.js";
 import {
   array,
   normalizeRecords,
@@ -15,8 +16,13 @@ import {
   stableId,
   text,
 } from "./scanner-import.js";
-import { abortable } from "./targets.js";
+import {
+  abortable,
+  normalizeRepository,
+  nullIfMissingPath,
+} from "./targets.js";
 import { isWithin } from "./trusted-executable.js";
+import { isSafeNonNegativeInteger } from "./value.js";
 
 export const modelscanReportFormat = "modelscan-json/v1";
 type ModelFile = { path: string; member: string | null };
@@ -26,23 +32,45 @@ async function modelLocator(
   { repository, signal }: LocalReaderContext,
   summary: Record<string, unknown>,
 ) {
-  const checkout = await abortable(() => realpath(repository), signal);
+  const checkout = await normalizeRepository(repository, signal);
+  const inspect = (path: string) =>
+    abortable(() => lstat(path).catch(nullIfMissingPath), signal);
+  // A missing leaf (null) might be part of a longer name. A missing or
+  // non-directory parent (undefined) rules out every longer archive prefix.
   async function checkoutEntry(path: string) {
-    const candidate = join(checkout, path);
-    // lstat distinguishes an overlong name from an overlong symlink target.
-    const entry = await abortable(() => lstat(candidate), signal);
-    try {
-      const actual = await abortable(() => realpath(candidate), signal);
-      if (!isWithin(checkout, actual))
-        throw new CodexSecurityError(
-          `${JSON.stringify(path)} resolves outside the selected ModelScan checkout.`,
+    let current = checkout;
+    let entry;
+    for (const part of path.split("/")) {
+      if (entry !== undefined && !entry?.isDirectory()) return;
+      current = join(current, part);
+      entry = await inspect(current);
+      if (!entry?.isSymbolicLink()) continue;
+      // Validate the link before probing any descendant.
+      let target;
+      try {
+        target = await abortable(
+          () => realpath(current, { encoding: "buffer" }),
+          signal,
         );
-      return entry.isSymbolicLink()
-        ? abortable(() => stat(actual), signal)
-        : entry;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENAMETOOLONG") throw error;
+      } catch (error) {
+        // An overlong link target says nothing about longer archive names.
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ENAMETOOLONG" || code === "ELOOP") {
+          entry = null;
+          continue;
+        }
+        target = nullIfMissingPath(error as NodeJS.ErrnoException);
+      }
+      if (target && !isUtf8(target))
+        throw new CodexSecurityError("ModelScan link target must be UTF-8.");
+      if (!target || !isWithin(checkout, target.toString()))
+        throw new CodexSecurityError(
+          `${JSON.stringify(path)} has a broken link or resolves outside the selected ModelScan checkout.`,
+        );
+      current = target.toString();
+      entry = await inspect(current);
     }
+    return entry;
   }
 
   const absolute = requiredText(summary["absolute_path"], "absolute_path");
@@ -89,12 +117,11 @@ async function modelLocator(
       if (unsafe(part)) break;
       const candidate = posix.join(path, part);
       try {
-        if (!(await checkoutEntry(candidate))?.isFile()) continue;
+        const entry = await checkoutEntry(candidate);
+        if (entry === undefined) break;
+        if (!entry?.isFile()) continue;
       } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code === "ENAMETOOLONG") break;
-        if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP")
-          continue;
+        if ((error as NodeJS.ErrnoException).code === "ENAMETOOLONG") break;
         throw error;
       }
       if (file)
@@ -121,15 +148,29 @@ export async function readModelScanFindings(
     throw new CodexSecurityError("ModelScan requires a local checkout.");
   const document = record(await readScannerJson(path), "ModelScan report");
   const summary = record(document["summary"], "ModelScan summary");
-  const locate = await modelLocator(local, summary);
+  const issues = array(document["issues"], "ModelScan issues");
+  const total = summary["total_issues"];
+  if (total !== undefined && total !== issues.length)
+    throw new CodexSecurityError(
+      "ModelScan total_issues must match the number of issues.",
+    );
+  function fileCount(group: "scanned" | "skipped") {
+    if (summary[group] === undefined) return;
+    const key = `total_${group}`;
+    const count = record(summary[group], group)[key];
+    if (count !== undefined && !isSafeNonNegativeInteger(count))
+      throw new CodexSecurityError(
+        `ModelScan ${key} must be a nonnegative integer.`,
+      );
+    return count;
+  }
   const scope = {
     format: modelscanReportFormat,
     repositoryUrl,
     modelscan_version: text(summary["modelscan_version"]),
     input_path: summary["input_path"],
   };
-  const issues = array(document["issues"], "ModelScan issues");
-  const scanned = asRecord(summary["scanned"])?.["total_scanned"];
+  const scanned = fileCount("scanned");
   const errors = optionalArray(document["errors"], "ModelScan errors");
   // ModelScan exits 3 when it scanned nothing, even if errors is empty.
   if (scanned === 0) {
@@ -141,9 +182,10 @@ export async function readModelScanFindings(
     ...scope,
     issue_count: issues.length,
     total_scanned: scanned,
-    total_skipped: asRecord(summary["skipped"])?.["total_skipped"],
+    total_skipped: fileCount("skipped"),
     errors,
   };
+  const locate = await modelLocator(local, summary);
   const rows = [];
   // Repeated Keras layers share evidence, but exclusions refer to input rows.
   const groups = Map.groupBy(issues.keys(), (i) => canonicalJson(issues[i]));

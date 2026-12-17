@@ -95,6 +95,16 @@ test("a single-file report only splits at the selected filename", async () => {
   await expect(f.locate(file + ".bak", file)).rejects.toThrow(/input file/);
 });
 
+test("a missing directory rules out longer archive names", async () => {
+  await using f = await checkout();
+  using lookups = spyOn(fs, "lstat");
+  await expect(f.locate("missing/a:b:c:weights.pkl")).rejects.toThrow(/not in/);
+  const missing = join(f.repository, "missing");
+  expect(lookups.mock.calls.filter(([path]) => path === missing)).toHaveLength(
+    1,
+  );
+});
+
 test("rejects absolute inputs, traversal and links outside the checkout", async () => {
   await using f = await checkout();
   const { locate, fileAt, repository, root } = f;
@@ -109,12 +119,37 @@ test("rejects absolute inputs, traversal and links outside the checkout", async 
     await expect(locate(source, "models")).rejects.toThrow(
       /relative paths|selected ModelScan checkout/,
     );
+  await fs.symlink(
+    join(repository, "models"),
+    join(repository, "alias"),
+    "junction",
+  );
+  expect((await locate("alias/C")).evidence.locations?.[0]?.path).toBe(
+    "alias/C",
+  );
   const link = process.platform === "win32" ? "link" : "encoder.pt:link";
   await fileAt("encoder.pt");
-  await fs.writeFile(join(root, "encoder.keras"), "");
   await fs.symlink(root, join(repository, link), "junction");
+  // An escaping directory invalidates the source even if the child is missing.
+  await expect(locate(link + "/" + issue.source)).rejects.toThrow(/outside/);
+  await fs.writeFile(join(root, "encoder.keras"), "");
   await expect(locate(link + "/" + issue.source)).rejects.toThrow(/outside/);
 });
+
+test.skipIf(process.platform !== "linux")(
+  "rejects a link whose raw target decodes to a different file",
+  async () => {
+    await using f = await checkout();
+    const raw = Buffer.concat([
+      Buffer.from(f.repository + "/"),
+      Buffer.from([255]),
+    ]);
+    await fs.mkdir(raw);
+    await fs.symlink(raw, join(f.repository, "encoder.pt"));
+    await f.fileAt("\uFFFD");
+    await expect(f.locate("encoder.pt")).rejects.toThrow(/UTF-8/);
+  },
+);
 
 test.skipIf(process.platform === "win32")(
   "resolves POSIX names consistently and rejects ambiguous archive members",
