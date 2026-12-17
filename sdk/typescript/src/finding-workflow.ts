@@ -1,17 +1,17 @@
 import { createHash } from "node:crypto";
-import { isAbsolute, relative, sep } from "node:path";
+import { isWithin } from "./trusted-executable.js";
 import type { JsonObject } from "./config.js";
 import type { LoadedContract } from "./contract.js";
 import type { ScanCost } from "./cost-model.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import { findingsBaseUrl } from "./findings-client.js";
 import type { FindingSearchScope } from "./finding-retrieval.js";
+import { canonicalJson } from "./record.js";
 import {
   bundledPluginRoot,
   canonicalizeModelSafePath,
   codexSecurityStateDirectory,
   workbenchEnvironment,
-  resolvePluginPython,
   runWorkbench,
   type WorkbenchCommandOptions,
 } from "./runtime.js";
@@ -53,14 +53,7 @@ interface SourceSnapshotOptions {
 }
 
 export function workflowDigest(value: unknown): string {
-  const json = JSON.stringify(value, (_key, item: unknown) =>
-    item !== null && typeof item === "object" && !Array.isArray(item)
-      ? Object.fromEntries(
-          Object.entries(item).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
-        )
-      : item,
-  );
-  return createHash("sha256").update(json).digest("hex");
+  return createHash("sha256").update(canonicalJson(value)).digest("hex");
 }
 
 type ScanArtifacts = Pick<LoadedContract, "manifest" | "findings" | "review">;
@@ -88,9 +81,8 @@ export class FindingWorkflow {
     readonly id: string,
     private readonly environment: NodeJS.ProcessEnv = process.env,
     private readonly workbench: typeof runWorkbench = runWorkbench,
-    private readonly pythonPath?: string,
     private readonly selection: {
-      protectedRoot?: string;
+      protectedRoot?: WorkbenchCommandOptions["protectedRoot"];
       workbenchOptions?: WorkbenchCommandOptions;
     } = {},
   ) {
@@ -101,15 +93,13 @@ export class FindingWorkflow {
   }
 
   async protectArtifacts(scanDir: string): Promise<void> {
-    const path = relative(
-      await canonicalizeModelSafePath(scanDir),
-      await canonicalizeModelSafePath(
-        codexSecurityStateDirectory(this.environment),
-      ),
-    );
     if (
-      path === "" ||
-      (!isAbsolute(path) && path !== ".." && !path.startsWith(`..${sep}`))
+      isWithin(
+        await canonicalizeModelSafePath(scanDir),
+        await canonicalizeModelSafePath(
+          codexSecurityStateDirectory(this.environment),
+        ),
+      )
     ) {
       throw new CodexSecurityError(
         "Workflow state must be outside the sealed scan artifacts.",
@@ -262,11 +252,7 @@ export class FindingWorkflow {
   ): Promise<JsonObject> {
     this.options ??= (async () => ({
       pluginRoot: await bundledPluginRoot(),
-      python: await resolvePluginPython({
-        environment: this.environment,
-        configuredPath: this.pythonPath,
-        protectedRoot: this.selection.protectedRoot,
-      }),
+      protectedRoot: this.selection.protectedRoot,
       environment: workbenchEnvironment(this.environment),
       failureMessage: "Could not save or resume the findings workflow",
     }))();

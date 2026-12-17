@@ -1470,52 +1470,42 @@ process.stdout.write(JSON.stringify({
     expect(cli.stderr.text()).toContain("Synthetic cleanup failure");
   });
 
-  test("preserves filtered validation text with terminal controls", async () => {
-    const cli = createCliTest(main);
-    const report = "one\u001btwo\u009fthree\n";
-    expect(
-      await cli.runCli(
-        ["validate", "issue", "--filter-output", "report"],
-        dependencies({
-          onCodex: (_args, output) => {
-            output!.stdout.write(report);
-            return 0;
-          },
-        }),
-      ),
-    ).toBe(0);
-    expect(cli.stdout.text()).not.toMatch(/[\u001b\u009f]/u);
-    expect(JSON.parse(cli.stdout.text())).toBe(report);
+  async function filteredReport(
+    report: string,
+    flags: readonly string[],
+    status = 0,
+  ) {
+    const { runCli, stdout } = createCliTest(main);
+    const deps = dependencies({
+      onCodex: (_args, output) => {
+        output!.stdout.write(report);
+        return status;
+      },
+    });
+    const args = ["validate", "issue", "--filter-output", "report", ...flags];
+    expect(await runCli(args, deps)).toBe(status);
+    return stdout.text();
+  }
+
+  const toon = ["--format", "toon"];
+  test.each([
+    ["a\u001bb\u009f\n", []],
+    ['a\nb: "c\\d"\n', toon],
+    ["false", toon],
+    ["a: b", toon],
+  ] as const)("preserves filtered text %j with %j", async (report, flags) => {
+    const text = await filteredReport(report, flags);
+    expect(text).not.toMatch(/[\u001b\u009f]/u);
+    expect(JSON.parse(text)).toBe(report);
   });
 
   test("counts and pages the escaped TOON validation report", async () => {
-    const deps = dependencies({
-      onCodex: (_args, output) => {
-        output!.stdout.write("\u007f".repeat(6));
-        return 0;
-      },
-    });
-    const run = async (...flags: string[]) => {
-      const cli = createCliTest(main);
-      expect(
-        await cli.runCli(
-          [
-            "validate",
-            "issue",
-            "--format",
-            "toon",
-            "--filter-output",
-            "report",
-            ...flags,
-          ],
-          deps,
-        ),
-      ).toBe(0);
-      return cli.stdout.text().trimEnd();
-    };
+    const report = "\u007f".repeat(6);
+    const run = async (...flags: string[]) =>
+      (await filteredReport(report, [...toon, ...flags])).trimEnd();
     const text = await run();
     const total = estimateTokenCount(text);
-    expect(JSON.parse(text)).toBe("\u007f".repeat(6));
+    expect(JSON.parse(text)).toBe(report);
     expect(total).toBeGreaterThan(3);
     expect(await run("--token-count")).toBe(String(total));
     expect(await run("--token-limit", "3")).toBe(
@@ -1524,29 +1514,11 @@ process.stdout.write(JSON.stringify({
   });
 
   test("applies token limits to filtered, interrupted validation output", async () => {
-    const cli = createCliTest(main);
     const report = "Start\u009f words here followed by more text at the end.";
-    expect(
-      await cli.runCli(
-        [
-          "validate",
-          "issue",
-          "--filter-output",
-          "report",
-          "--token-limit",
-          "4",
-        ],
-        dependencies({
-          onCodex: (_args, output) => {
-            output!.stdout.write(report);
-            return 130;
-          },
-        }),
-      ),
-    ).toBe(130);
-    expect(cli.stdout.text()).toContain("Start\\u009f");
-    expect(cli.stdout.text()).toContain("[truncated:");
-    expect(cli.stdout.text()).not.toContain("at the end.");
+    const text = await filteredReport(report, ["--token-limit", "4"], 130);
+    expect(text).toContain("Start\\u009f");
+    expect(text).toContain("[truncated:");
+    expect(text).not.toContain("at the end.");
   });
 
   test("escapes native validation launch failures at the CLI boundary", async () => {

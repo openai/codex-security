@@ -1,9 +1,9 @@
 import { isRecord } from "./record.js";
-import { lstat, readFile } from "node:fs/promises";
+import { lstat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { parse as parseToml, type TomlTable } from "smol-toml";
 import { writeCodexConfig, type JsonObject } from "./config.js";
-import { decodeUtf8Input } from "./prompt-files.js";
+import { readUtf8File } from "./utf8.js";
 import { canonicalConfigPath } from "./runtime.js";
 import {
   DEEP_SCAN_SETTINGS,
@@ -198,8 +198,7 @@ async function readDeepScanDocument(
   signal?: AbortSignal,
 ): Promise<TomlTable> {
   try {
-    const bytes = await readFile(source, { signal });
-    return parseToml(decodeUtf8Input(bytes, source));
+    return parseToml(await readUtf8File(source, signal));
   } catch (error) {
     if (error instanceof CodexSecurityError) throw error;
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
