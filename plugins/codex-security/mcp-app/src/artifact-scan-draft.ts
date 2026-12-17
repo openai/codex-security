@@ -3900,7 +3900,7 @@ export function buildFindings<Row extends JsonObject>(
     )
       return finding;
     const { identity } = finding;
-    const base = identity.instance ?? "saved";
+    const base = `${identity.instance ?? "saved"}`;
     const distinct = { ...finding, identity: { ...identity, instance: base } };
     // An absent instance and a literal "saved" share the suffix sequence.
     const prefix = scanFindingIdentity(distinct);
