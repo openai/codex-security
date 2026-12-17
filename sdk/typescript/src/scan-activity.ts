@@ -345,19 +345,16 @@ export function proseActivity(
   status: ScanActivityStatus,
   text: string,
 ): ScanActivity | null {
+  // Split after line endings so removing markers keeps surrounding prose and code intact.
+  const marker = /^CODEX_SECURITY_(?:WORKER_STATUS|SCAN_PROGRESS)[^\S\r\n]/u;
   const description = prose(
     text
-      .split(/\r?\n/u)
-      .filter(
-        (line) =>
-          !/^CODEX_SECURITY_(?:WORKER_STATUS|SCAN_PROGRESS)\s/u.test(line),
-      )
-      .join("\n"),
+      .replaceAll("\r\n", "\n")
+      .split(/(?<=[\r\n])/u)
+      .filter((line) => !marker.test(line))
+      .join(""),
   );
-  if (description === "") {
-    return null;
-  }
-  return { id, kind, status, description, paths: [] };
+  return description ? { id, kind, status, description, paths: [] } : null;
 }
 
 function prose(text: string, limit?: number): string {
