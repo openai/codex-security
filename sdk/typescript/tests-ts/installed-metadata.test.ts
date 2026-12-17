@@ -39,14 +39,16 @@ test("uses Python distribution headers and ignores the description", () => {
     "vendor/demo_codec.egg-info/METADATA",
   ]) {
     const read = installedMetadata(path)!;
-    expect(read(metadata.join("\r\n"))).toEqual([
-      {
-        ecosystem: "PyPI",
-        name: "Demo_Codec",
-        version: "2!1.0rc1.post2+local",
-      },
-    ]);
-    expect(read("Name: demo\n\nVersion: 9")).toEqual([]);
+    for (const newline of ["\r\n", "\n", "\r"]) {
+      expect(read(metadata.join(newline))).toEqual([
+        {
+          ecosystem: "PyPI",
+          name: "Demo_Codec",
+          version: "2!1.0rc1.post2+local",
+        },
+      ]);
+      expect(read(["Name: demo", "", "Version: 9"].join(newline))).toEqual([]);
+    }
     expect(read("Name: demo\nVersion: >=1.0")).toEqual([]);
   }
 });
