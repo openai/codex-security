@@ -754,20 +754,18 @@ function remediationInputOptions(verb: "Patch" | "Verify") {
         ? "Patch every open issue in this Linear project."
         : "Verify issues in this Linear project.",
     linearFilter: "JSON Linear issue filter for --linear-project.",
-    linearApiKey: linearApiKeyOption(),
+    linearApiKey: LINEAR_API_KEY_OPTION,
   });
 }
 
-function linearApiKeyOption() {
-  return z
-    .string()
-    .trim()
-    .min(1, "--linear-api-key must not be empty.")
-    .optional()
-    .describe(
-      "Linear personal API key; defaults to CODEX_SECURITY_LINEAR_API_KEY.",
-    );
-}
+const LINEAR_API_KEY_OPTION = z
+  .string()
+  .trim()
+  .min(1, "--linear-api-key must not be empty.")
+  .optional()
+  .describe(
+    "Linear personal API key; defaults to CODEX_SECURITY_LINEAR_API_KEY.",
+  );
 
 const PUBLICATION_DESTINATION_OPTIONS = commandOptions({
   to: z
@@ -775,7 +773,7 @@ const PUBLICATION_DESTINATION_OPTIONS = commandOptions({
     .default("linear")
     .describe("Publication destination."),
   linearTeam: "Linear team ID; defaults to CODEX_SECURITY_LINEAR_TEAM.",
-  linearApiKey: linearApiKeyOption(),
+  linearApiKey: LINEAR_API_KEY_OPTION,
   linearProject:
     "Optional Linear project ID; defaults to CODEX_SECURITY_LINEAR_PROJECT.",
   project: optionalValue("--project")
@@ -3943,13 +3941,13 @@ export async function main(
         "Completed scan directory; omit to select a saved scan.",
       ),
     }),
-    options: PUBLICATION_DESTINATION_OPTIONS.extend({
+    options: commandOptions({
+      ...PUBLICATION_DESTINATION_OPTIONS.shape,
       findingId: repeatedValue("--finding-id").describe(
         "Deduplicated finding ID, not an occurrence ID; repeat for more (Linear only).",
       ),
-      workflowId: optionalValue("--workflow-id").describe(
+      workflowId:
         "Resume the named local scan, custom publication, and dedupe workflow.",
-      ),
       scan: repeatedValue("--scan").describe(
         "Saved scan ID, unique prefix, or latest; Linear and custom accept one scan.",
       ),
@@ -3972,9 +3970,7 @@ export async function main(
           "Findings API base URL; required with --to custom (for example http://localhost:3000).",
         ),
       dryRun: optInFlag("Preview the findings without publishing them."),
-      csv: optionalValue("--csv").describe(
-        "Findings CSV for internal publication; not supported with linear or custom.",
-      ),
+      csv: "Findings CSV for internal publication; not supported with linear or custom.",
       skipExisting: optInFlag(
         "Skip findings already recorded for this exact Linear destination.",
       ),
