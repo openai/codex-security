@@ -44,20 +44,23 @@ export type HostedRemediationInput = z.infer<
   typeof HostedRemediationInputSchema
 >;
 
-export interface RemediationExecutionRequest {
-  version: 1;
-  requestId: string;
-  operation: HostedRemediationInput["operation"];
-  repository: string;
-  revision: string;
-  identity: HostedRemediationInput["identity"];
+type RemediationTarget = Pick<
+  HostedRemediationInput,
+  "version" | "repository" | "revision" | "identity"
+> & {
   findingId: string;
+};
+
+export type RemediationExecutionRequest = RemediationTarget & {
+  requestId: string;
   prompt: string;
   model: string;
-  reasoningEffort: HostedRemediationInput["reasoningEffort"];
-  sandbox: "workspace-write" | "read-only";
+  reasoningEffort: string;
   runtime: { pluginRoot: string; pluginVersion: string };
-}
+} & (
+    | { operation: "patch"; sandbox: "workspace-write" }
+    | { operation: "verify"; sandbox: "read-only" }
+  );
 
 export type RemediationExecutionResult = ScanExecutionResult;
 export type RemediationExecutionEvent = Readonly<Record<string, unknown>>;
@@ -79,20 +82,37 @@ export interface HostedRemediationOptions {
   onEvent?: (event: RemediationExecutionEvent) => void;
 }
 
-export interface HostedRemediationResult {
-  version: 1;
-  operation: HostedRemediationInput["operation"];
-  repository: string;
-  revision: string;
-  identity: HostedRemediationInput["identity"];
-  findingId: string;
-  status: RemediationExecutionResult["status"];
+export type HostedRemediationResult = RemediationTarget & {
   provenance: { cliVersion: string; pluginVersion: string; buildId: string };
-  execution?: RemediationExecutionResult;
-  patch?: FindingPatch;
-  verification?: FindingVerification;
-  error?: { code: string; message: string; reason?: "revision_changed" };
-}
+} & (
+    | ({
+        status: "completed";
+        execution: Extract<RemediationExecutionResult, { status: "completed" }>;
+        error?: never;
+      } & (
+        | { operation: "patch"; patch: FindingPatch; verification?: never }
+        | {
+            operation: "verify";
+            verification: FindingVerification;
+            patch?: never;
+          }
+      ))
+    | {
+        operation: HostedRemediationInput["operation"];
+        status: Exclude<RemediationExecutionResult["status"], "completed">;
+        // A valid execution can still fail during finalization.
+        execution?: RemediationExecutionResult;
+        /** Only present when the host reply could not be parsed as a receipt. */
+        rawExecution?: unknown;
+        patch?: never;
+        verification?: never;
+        error?: {
+          code: "EXECUTION_FAILED" | "INVALID_RESULT";
+          message: string;
+          reason?: "revision_changed";
+        };
+      }
+  );
 
 export class HostedRemediationPreparationError extends Error {
   readonly reason = "revision_mismatch";
@@ -107,9 +127,21 @@ export class HostedRemediationPreparationError extends Error {
  * The host prepares the candidate checkout, enforces the requested sandbox,
  * and owns patch artifacts, durable attempts, usage, and reconciliation.
  */
-export async function runHostedRemediation(
+export function runHostedRemediation(
   value: HostedRemediationInput,
   options: HostedRemediationOptions,
+): Promise<HostedRemediationResult> {
+  return runHostedRemediationInternal(value, options);
+}
+
+/** @internal The JSON-RPC transport supplies an unparsed execution reply. */
+export async function runHostedRemediationInternal(
+  value: unknown,
+  options: Omit<HostedRemediationOptions, "executor"> & {
+    executor: {
+      run(...args: Parameters<RemediationExecutor["run"]>): Promise<unknown>;
+    };
+  },
 ): Promise<HostedRemediationResult> {
   const input = HostedRemediationInputSchema.parse(value);
   const signal = options.signal ?? new AbortController().signal;
@@ -144,8 +176,7 @@ export async function runHostedRemediation(
     ].join("\n");
   }
   const target = {
-    version: 1 as const,
-    operation: input.operation,
+    version: input.version,
     repository,
     revision: input.revision,
     identity: input.identity,
@@ -157,11 +188,14 @@ export async function runHostedRemediation(
     prompt,
     model: input.model,
     reasoningEffort: input.reasoningEffort,
-    sandbox: input.operation === "verify" ? "read-only" : "workspace-write",
+    ...(input.operation === "verify"
+      ? { operation: "verify", sandbox: "read-only" }
+      : { operation: "patch", sandbox: "workspace-write" }),
     runtime: { pluginRoot, pluginVersion },
   };
   const base = {
     ...target,
+    operation: input.operation,
     provenance: {
       cliVersion: VERSION,
       pluginVersion,
@@ -178,8 +212,20 @@ export async function runHostedRemediation(
     if (request.sandbox === "workspace-write")
       await preloadIntegrationClients();
     signal.throwIfAborted();
-    execution = await options.executor.run(request, { signal, onEvent });
-    ScanExecutionResultSchema.parse(execution);
+    const rawExecution = await options.executor.run(request, {
+      signal,
+      onEvent,
+    });
+    const parsed = ScanExecutionResultSchema.safeParse(rawExecution);
+    if (!parsed.success) {
+      return {
+        ...base,
+        status: "failed",
+        rawExecution,
+        error: { code: "INVALID_RESULT", message: errorMessage(parsed.error) },
+      };
+    }
+    execution = parsed.data;
     if (execution.requestId !== request.requestId)
       throw new Error(
         "Execution receipt does not match the remediation request.",
@@ -203,13 +249,18 @@ export async function runHostedRemediation(
       };
     }
     const response = execution.finalResponse ?? "";
-    const outcome =
-      input.operation === "patch"
-        ? { patch: parseFindingPatch(response, input.finding.id) }
-        : {
-            verification: parseHostedVerification(response, input.finding.id),
-          };
-    return { ...base, status: "completed", execution, ...outcome };
+    const completed = { ...base, status: "completed" as const, execution };
+    return input.operation === "patch"
+      ? {
+          ...completed,
+          operation: "patch",
+          patch: parseFindingPatch(response, input.finding.id),
+        }
+      : {
+          ...completed,
+          operation: "verify",
+          verification: parseHostedVerification(response, input.finding.id),
+        };
   } catch (error) {
     return {
       ...base,

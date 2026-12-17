@@ -54,6 +54,8 @@ import { scanSkillConfig } from "./scan-skill-paths.js";
 import { resolveScanCyberAccessProgram } from "./scan-cyber-access.js";
 import { isRecord } from "./record.js";
 import {
+  FindingPatchSchema,
+  hasPatchEvidence,
   STANDALONE_REMEDIATION_EVIDENCE,
   standaloneRemediationText,
   verificationMethod,
@@ -646,7 +648,7 @@ const patchChangedFilesSchema = z.array(
 );
 const patchResponseSchema = z
   .object({
-    status: z.enum(["verified", "no_change", "blocked", "failed"]),
+    status: FindingPatchSchema.shape.status,
     changedFiles: patchChangedFilesSchema,
     verificationReport: z.string().trim().min(1).nullable(),
     reason: z.string().trim().min(1).nullable(),
@@ -663,7 +665,7 @@ function patchOutcomeFromResponse(
     case "verified":
       if (
         changedFiles.length === 0 ||
-        verificationReport === null ||
+        !hasPatchEvidence(verificationReport) ||
         reason !== null
       )
         throw new Error("Invalid verified patch result.");
@@ -671,14 +673,14 @@ function patchOutcomeFromResponse(
     case "no_change":
       if (
         changedFiles.length !== 0 ||
-        verificationReport === null ||
+        !hasPatchEvidence(verificationReport) ||
         reason !== null
       )
         throw new Error("Invalid no-change patch result.");
       return { status, changedFiles, verificationReport };
     case "blocked":
     case "failed":
-      if (reason === null)
+      if (!hasPatchEvidence(reason))
         throw new Error("Invalid unsuccessful patch result.");
       return {
         status,
@@ -5248,7 +5250,7 @@ export class CodexSecurity {
                   );
                 if (result.status !== "completed")
                   throw new ScanExecutionError(result);
-                id = result.sessionId!;
+                id = result.sessionId;
                 return {
                   events: (async function* () {
                     yield { type: "thread.started", thread_id: id };

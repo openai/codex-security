@@ -1,5 +1,8 @@
 import { SCAN_SEVERITIES } from "./scan-settings.js";
-import { bundledSeverityRubric } from "./severity-rubric.js";
+import {
+  bundledSeverityRubric,
+  severityRubricSchema,
+} from "./severity-rubric.js";
 import { hash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { abortable } from "./targets.js";
@@ -10,7 +13,7 @@ import {
   reviewRunsOption,
   severityDecisionSchema,
   severityReviewInstructions,
-  type SeverityDecision,
+  type RubricAssessment,
 } from "./severity-review.js";
 
 const text = z
@@ -18,11 +21,6 @@ const text = z
   .refine((value) => value.trim().length > 0, "Must not be blank.");
 const digest = z.string().regex(/^[a-f0-9]{64}$/u);
 const revision = z.number().int().nonnegative();
-export const severityRubricSnapshotSchema = z.strictObject({
-  revision: revision.positive(),
-  markdown: text,
-  sha256: digest,
-});
 
 const reportSchema = z
   .object({
@@ -45,7 +43,7 @@ const reportSchema = z
 export const classifySeverityRecordsInputSchema = z
   .object({
     version: z.literal(1),
-    rubric: severityRubricSnapshotSchema.optional(),
+    rubric: severityRubricSchema.optional(),
     model: text,
     effort: z.string(),
     records: z.array(
@@ -106,10 +104,7 @@ export interface ClassifySeverityRecordsOptions {
   signal?: AbortSignal;
 }
 
-export type CanonicalSeverityAssessment = Omit<
-  SeverityDecision,
-  "findingId"
-> & {
+export type CanonicalSeverityAssessment = RubricAssessment & {
   id: string;
   revision: number;
   inputSha256: string;
@@ -142,8 +137,6 @@ function validateRecords(
   const classificationRuns = reviewRunsOption.parse(requestedRuns);
   const data = classifySeverityRecordsInputSchema.parse(structuredClone(input));
   const rubric = data.rubric ?? bundledSeverityRubric;
-  if (hash("sha256", rubric.markdown) !== rubric.sha256)
-    throw new Error("Rubric SHA-256 does not match its exact UTF-8 Markdown.");
   const ids = new Set<string>();
   for (const record of data.records) {
     if (ids.has(record.id))

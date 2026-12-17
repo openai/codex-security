@@ -1,13 +1,12 @@
 import { z } from "zod";
-import type { severityRubricSnapshotSchema } from "./classify-severity-records.js";
+import type { SeverityRubricSnapshot } from "./severity-rubric.js";
 import {
   CodexConnectionError,
   CodexSecurityError,
   ScanCostLimitExceededError,
   ScanInterruptedError,
 } from "./errors.js";
-import type { ScanActivity } from "./scan-activity.js";
-import { scanPhaseSchema, type ScanProgress } from "./worker-progress.js";
+import { hostedProgressSchema } from "./worker-progress.js";
 
 /** One Standard scan. The host owns execution, persistence and reconciliation. */
 export interface ScanExecutionRequest {
@@ -20,7 +19,7 @@ export interface ScanExecutionRequest {
   baseRevision?: string;
   scope: { paths: string[]; excludePaths?: string[] };
   identity: { runId: string; attemptId: string; buildId: string };
-  severityRubric?: z.infer<typeof severityRubricSnapshotSchema>;
+  severityRubric?: SeverityRubricSnapshot;
   prompt: string;
   model: string;
   reasoningEffort: string;
@@ -36,49 +35,35 @@ export interface ScanExecutionRequest {
   };
 }
 
-export const ScanExecutionResultSchema = z
-  .strictObject({
-    requestId: z.string().min(1),
-    status: z.enum(["completed", "failed", "canceled", "acceptance_unknown"]),
-    sessionId: z.string().min(1).optional(),
-    finalResponse: z.string().optional(),
-    /** Host usage is opaque; absence means unknown, not zero. */
-    usage: z.unknown().optional(),
-    message: z.string().optional(),
-    error: z
-      .strictObject({
-        code: z.number().int(),
-        message: z.string(),
-        data: z.unknown().optional(),
-      })
-      .optional(),
-  })
-  .refine(
-    (value) => value.status !== "completed" || value.sessionId !== undefined,
-    {
-      message: "Completed execution requires a sessionId.",
-    },
-  );
+const executionReceipt = z.strictObject({
+  requestId: z.string().min(1),
+  finalResponse: z.string().optional(),
+  /** Host usage is opaque; absence means unknown, not zero. */
+  usage: z.unknown().optional(),
+  message: z.string().optional(),
+  error: z
+    .strictObject({
+      code: z.number().int(),
+      message: z.string(),
+      data: z.unknown().optional(),
+    })
+    .optional(),
+});
+const sessionId = z.string().min(1);
+export const ScanExecutionResultSchema = z.discriminatedUnion("status", [
+  executionReceipt.extend({ status: z.literal("completed"), sessionId }),
+  executionReceipt.extend({
+    status: z.enum(["failed", "canceled", "acceptance_unknown"]),
+    sessionId: sessionId.optional(),
+  }),
+]);
 export type ScanExecutionResult = z.infer<typeof ScanExecutionResultSchema>;
-export type ScanExecutionEvent =
-  | { type: "progress"; progress: ScanProgress }
-  | { type: "activity"; activity: ScanActivity };
+export type ScanExecutionEvent = z.infer<typeof ScanExecutionEventSchema>;
 
 export const ScanExecutionEventSchema = z.discriminatedUnion("type", [
   z.strictObject({
     type: z.literal("progress"),
-    progress: z.strictObject({
-      phase: scanPhaseSchema,
-      filesCompleted: z.number().int().nonnegative(),
-      filesTotal: z.number().int().nonnegative(),
-      reviewItems: z
-        .strictObject({
-          completed: z.number().int().nonnegative(),
-          total: z.number().int().nonnegative(),
-        })
-        .refine(({ completed, total }) => completed <= total)
-        .optional(),
-    }),
+    progress: hostedProgressSchema,
   }),
   z.strictObject({
     type: z.literal("activity"),

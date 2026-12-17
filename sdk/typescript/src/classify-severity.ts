@@ -18,7 +18,7 @@ import {
   severityDecisionSchema as decisionSchema,
   severityReviewInstructions,
   parseSeverityDecision,
-  matchesDisposition,
+  isRubricDecision,
   reviewSeverity,
   classificationRunsSchema,
   reviewRunsOption,
@@ -121,7 +121,7 @@ export async function classifySeverity(
 
 /** @internal */
 export async function classifySeverityInternal(
-  findings: readonly SeverityClassificationFinding[],
+  input: readonly SeverityClassificationFinding[],
   options: ClassifySeverityOptions = {},
   surface: "sdk" | "cli" = "sdk",
   checkpoint?: SeverityClassificationCheckpoint,
@@ -129,6 +129,8 @@ export async function classifySeverityInternal(
 ): Promise<SeverityClassification> {
   options.signal?.throwIfAborted();
   const classificationRuns = reviewRunsOption.parse(options.classificationRuns);
+  // Keep each prompt, digest and checkpoint bound to the same caller evidence.
+  const findings = structuredClone(input);
   const ids = new Set<string>();
   for (const finding of findings) {
     if (!finding.findingId?.trim() || ids.has(finding.findingId)) {
@@ -248,10 +250,11 @@ export function validateSeverityClassification(
       assessment.occurrenceId !== (finding.occurrenceId ?? null) ||
       assessment.inputSha256 !== workflowDigest(finding) ||
       (assessment.source === "rubric") !== (result.rubricSha256 !== null) ||
-      !matchesDisposition(assessment, assessment.source) ||
-      (assessment.source === "existing-severity" &&
-        (assessment.decision !== "assessed" ||
-          assessment.level !== finding.severity?.level))
+      (assessment.source === "rubric"
+        ? !isRubricDecision(assessment)
+        : assessment.decision !== "assessed" ||
+          assessment.level === null ||
+          assessment.level !== finding.severity?.level)
     ) {
       throw new CodexSecurityError(
         "Severity assessment does not match the supplied findings. Classify the findings again.",

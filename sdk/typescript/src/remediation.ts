@@ -265,11 +265,17 @@ export function safePatchText(value: string): string {
   );
 }
 
+export function hasPatchEvidence(
+  value: string | null | undefined,
+): value is string {
+  return value != null && safePatchText(value).trim().length > 0;
+}
+
 export function patchEvidenceError(patch: FindingPatch): string | undefined {
   if (patch.status === "verified" || patch.status === "no_change") {
-    if (!safePatchText(patch.verification ?? "").trim())
+    if (!hasPatchEvidence(patch.verification))
       return "Patch verification was not reported.";
-  } else if (!safePatchText(patch.reason ?? "").trim()) {
+  } else if (!hasPatchEvidence(patch.reason)) {
     return "The patch failure or blocker was not explained.";
   }
 }

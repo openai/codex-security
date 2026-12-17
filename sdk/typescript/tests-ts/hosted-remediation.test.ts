@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import { afterEach, expect, mock, test } from "bun:test";
 import {
   runHostedRemediation,
+  runHostedRemediationProtocol,
   type HostedRemediationInput,
   type RemediationExecutor,
 } from "../src/index.js";
@@ -245,6 +246,49 @@ test("malformed patch and verification results and unsuccessful executions keep 
     ).toBe(status);
   }
 });
+
+test.each(["non-object", "missing session"])(
+  "keeps a malformed host reply separate from the receipt (%s)",
+  async (scenario) => {
+    const params = await fixture("verify");
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const send = (frame: object) =>
+      input.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n");
+    let rawExecution: unknown;
+    let result: unknown;
+    let requests = 0;
+    output.on("data", (line) => {
+      const frame = JSON.parse(String(line));
+      if (frame.method === "execution.run") {
+        requests++;
+        rawExecution =
+          scenario === "non-object"
+            ? 123
+            : {
+                requestId: frame.id,
+                status: "completed",
+                usage: { input_tokens: 2 },
+              };
+        send({ id: frame.id, result: rawExecution });
+      } else if (frame.id === "run") result = frame.result;
+    });
+    const run = runHostedRemediationProtocol(input, output);
+    send({ id: "run", method: "run", params });
+    const code = await run;
+    input.destroy();
+    output.destroy();
+    expect(requests).toBe(1);
+    expect(code).toBe(1);
+    expect(result).toMatchObject({
+      status: "failed",
+      error: { code: "INVALID_RESULT" },
+      rawExecution,
+    });
+    expect(result).not.toHaveProperty("execution");
+    expect(result).not.toHaveProperty("verification");
+  },
+);
 
 test("the revision is pinned before dispatch and after either operation", async () => {
   const input = await fixture();

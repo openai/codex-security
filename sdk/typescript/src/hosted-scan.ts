@@ -1,4 +1,3 @@
-import { hash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
   digestScanFiles,
@@ -20,7 +19,7 @@ import { realpath } from "node:fs/promises";
 import { isAbsolute, posix, resolve, sep } from "node:path";
 import { z } from "zod";
 import { CodexSecurity, type CodexSecuritySurface } from "./api.js";
-import { severityRubricSnapshotSchema } from "./classify-severity-records.js";
+import { severityRubricSchema } from "./severity-rubric.js";
 import { errorMessage, ScanInterruptedError } from "./errors.js";
 import {
   abortable,
@@ -52,12 +51,7 @@ export const HostedScanInputSchema = z.strictObject({
   stateDirectory: z.string().min(1),
   model: z.string().min(1),
   reasoningEffort: z.string(),
-  severityRubric: severityRubricSnapshotSchema
-    .refine(
-      ({ markdown, sha256 }) => hash("sha256", markdown) === sha256,
-      "Rubric SHA-256 does not match its exact UTF-8 Markdown.",
-    )
-    .optional(),
+  severityRubric: severityRubricSchema.optional(),
   ownerSuggestions: z.boolean().optional(),
   identity: z.strictObject({
     runId: z.string().min(1),

@@ -27,14 +27,22 @@ const count = z.number().int().nonnegative();
 const scanProgressSchema = z
   .object({ phase: scanPhaseSchema, filesCompleted: count, filesTotal: count })
   .refine(({ filesCompleted, filesTotal }) => filesCompleted <= filesTotal);
+// Model markers report file counts only. Review counts come from the host.
+export const hostedProgressSchema = scanProgressSchema
+  .safeExtend({
+    reviewItems: z
+      .strictObject({ completed: count, total: count })
+      .refine(({ completed, total }) => completed <= total)
+      .optional(),
+  })
+  .strict();
+
 const dispatchSchema = z
   .object({ phase: workerPhaseSchema, planned: count, started: count })
   .refine(({ started, planned }) => started <= planned);
 
-export interface ScanProgress extends z.infer<typeof scanProgressSchema> {
-  /** Saved reviews or coverage surfaces; these are not necessarily files. */
-  reviewItems?: { completed: number; total: number };
-}
+/** Review counts refer to saved reviews or coverage surfaces, which may span files. */
+export type ScanProgress = z.infer<typeof hostedProgressSchema>;
 
 export function scanProgressCount(progress: ScanProgress): {
   label: "files" | "reviews";
