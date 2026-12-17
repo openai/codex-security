@@ -5,7 +5,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { applicationRoot, buildServer } from "./build-server.ts";
 import { test } from "node:test";
-import { installedPlugin } from "./support/commands.ts";
+import { installedPlugin, pipedWorkbench } from "./support/commands.ts";
 import { importSource } from "./import-module.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 import type { readDeepScanProjectConfig as Reader } from "../src/deep-scan/project-config.js";
@@ -83,6 +83,46 @@ await test("unsupported settings and contradictory time aliases fail before laun
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test(
+  "Deep Scan follows the configured home through a symlink and honors an explicit config",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const root = await temporaryDirectory("deep-profile-", true);
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const targetPath = join(root, "repository");
+    const profile = join(root, "profile");
+    const link = join(root, "link");
+    await mkdir(targetPath);
+    await writeFile(join(targetPath, "fixture.py"), "print(1)\n");
+    await mkdir(join(profile, "child"), { recursive: true });
+    await symlink(join(profile, "child"), link);
+    await mkdir(join(profile, "codex-security"));
+    await writeFile(
+      join(profile, "codex-security", "config.toml"),
+      "[deep_scan]\nworkers=1\nmax_time_hours=0.5\n",
+    );
+    const explicit = join(root, "override.toml");
+    await writeFile(explicit, "[deep_scan]\nworkers=2\nmax_time_hours=1\n");
+    const preview = (path?: string) =>
+      pipedWorkbench(
+        join(root, "state"),
+        "inspect-setup",
+        { targetPath, scope: ".", mode: "deep" },
+        {
+          ...process.env,
+          CODEX_HOME: link + "/..",
+          CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: path,
+        },
+      ).deepScanConfig.settings;
+    const defaults = preview();
+    assert.equal(defaults.workers, 1);
+    assert.equal(defaults.maxTimeHours, 0.5);
+    const overrides = preview(explicit);
+    assert.equal(overrides.workers, 2);
+    assert.equal(overrides.maxTimeHours, 1);
+  },
+);
 
 await test("built MCP setup previews and saves the selected project before scan launch", async () => {
   const root = await temporaryDirectory("deep-project-mcp-", true);

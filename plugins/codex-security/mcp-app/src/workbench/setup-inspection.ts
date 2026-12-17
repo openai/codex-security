@@ -14,7 +14,11 @@ import type { DatabaseSync } from "node:sqlite";
 import type { DeepScanProjectConfig } from "../deep-scan/project-config";
 import { expandHome } from "../helpers/resolve-security-md";
 import { homedir } from "node:os";
-import { resolvedPathText } from "../helpers/helper-files";
+import {
+  append,
+  normalizePath,
+  resolvedPathText,
+} from "../helpers/helper-files";
 import {
   checkoutGitFlags,
   offlineGitEnvironment,
@@ -343,9 +347,10 @@ export function deepSetup(projectJson?: string) {
   );
   const home = process.env.CODEX_HOME?.trim()
     ? process.env.CODEX_HOME
-    : join(homedir(), ".codex");
+    : append(homedir(), ".codex");
   const path = expandHome(
-    configured ?? join(home, "codex-security", "config.toml"),
+    configured ??
+      normalizePath(append(home, join("codex-security", "config.toml"))),
     process.env.HOME,
   );
   const project: DeepScanProjectConfig | undefined =
