@@ -1566,6 +1566,7 @@ export class CodexSecurity {
   public async patch(options: PatchOptions): Promise<PatchResult> {
     return await this.#trackOperation(() => this.#patch(options), {
       command: "patch",
+      mode: "standard",
       repository: options.repositoryPath,
       options,
     });
