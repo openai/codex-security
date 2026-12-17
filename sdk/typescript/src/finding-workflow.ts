@@ -13,7 +13,7 @@ import type { ScanCost } from "./cost-model.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import { findingsBaseUrl } from "./findings-client.js";
 import type { FindingSearchScope } from "./finding-retrieval.js";
-import { canonicalJson } from "./record.js";
+import { canonicalJson, isRecord } from "./record.js";
 import {
   bundledPluginRoot,
   canonicalizeModelSafePath,
@@ -177,7 +177,9 @@ export class FindingWorkflow {
 
   async registeredScan(scanId: string) {
     const { scan, recipe } = await this.call(["get-scan", "--scan-id", scanId]);
-    return { scan: scan as JsonObject, recipe };
+    if (!isRecord(scan))
+      throw new CodexSecurityError("Invalid registered workflow scan.");
+    return { scan, recipe };
   }
 
   async sourceSnapshot(
@@ -192,18 +194,15 @@ export class FindingWorkflow {
     repository: string,
     options: SourceSnapshotOptions = {},
   ): Promise<JsonObject | null> {
-    return (
-      await this.request({
-        action: "source",
-        repository,
-        ...(options.optional ? { optional: true } : {}),
-        ...(options.gitDisabled ? { gitDisabled: true } : {}),
-        ...(options.evidence ? { evidence: true } : {}),
-        ...(options.privateStatePaths?.length
-          ? { privateStatePaths: options.privateStatePaths }
-          : {}),
-      })
-    )["source"] as JsonObject | null;
+    const { source } = await this.request({
+      ...options,
+      action: "source",
+      repository,
+    });
+    if (source === null && options.optional) return null;
+    if (!isRecord(source))
+      throw new CodexSecurityError("Invalid workflow source snapshot.");
+    return source;
   }
 
   async getReview(key: string): Promise<unknown> {
@@ -244,7 +243,16 @@ export class FindingWorkflow {
     if (workflow === null && "action" in payload && payload.action === "get")
       return null;
     const stages = workflowStages.safeParse(workflow?.stages);
-    if (!workflow || workflow.id !== this.id || !stages.success)
+    if (
+      !workflow ||
+      workflow.id !== this.id ||
+      !stages.success ||
+      (workflow.scanId !== undefined &&
+        [stages.data.publish.result, stages.data.dedupe.result].some(
+          (receipt) =>
+            receipt !== undefined && receipt.scanId !== workflow.scanId,
+        ))
+    )
       throw new CodexSecurityError("Invalid saved findings workflow receipt.");
     return { ...workflow, stages: stages.data };
   }
@@ -252,7 +260,7 @@ export class FindingWorkflow {
   private async request(payload: object): Promise<JsonObject> {
     return await this.call(
       ["finding-workflow"],
-      JSON.stringify({ id: this.id, ...payload }),
+      JSON.stringify({ ...payload, id: this.id }),
     );
   }
 

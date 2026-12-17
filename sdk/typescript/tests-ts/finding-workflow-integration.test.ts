@@ -628,8 +628,7 @@ test("an interrupted request replays a legacy pending write and prepares only th
   expect(state.stages.dedupe).toMatchObject({ status: "failed", ...f.pending });
   // The old scan-ID workflow omitted the checkout path and stored only the global representative.
   delete state.repositoryPath;
-  delete (state.stages.dedupe.result as Partial<typeof f.result>)
-    .scanRepresentativeFindingIds;
+  delete state.stages.dedupe.result!.scanRepresentativeFindingIds;
   restoreLegacyWorkflow(f.environment, state);
   expect(await f.run()).toEqual(f.result);
   const cached = await f.run();

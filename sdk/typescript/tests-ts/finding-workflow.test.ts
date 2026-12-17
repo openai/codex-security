@@ -4,6 +4,7 @@ import { expect, test, mock, spyOn } from "bun:test";
 import { FindingWorkflow, workflowDigest } from "../src/finding-workflow.js";
 import {
   workflowStages,
+  type WorkflowReceipts,
   type WorkflowStages,
 } from "../src/workflow-receipts.js";
 import type { CodexReview } from "../src/deduplication/codex-review.js";
@@ -130,30 +131,52 @@ test("workflow digests retain canonical JSON bytes", () => {
   );
 });
 
-test("replay rejects invalid receipts before any operation can run", async () => {
-  const run = mock(async () => {
-    throw new Error("Unexpected operation");
-  });
-  const workflow = new FindingWorkflow(
-    "invalid",
-    process.env,
-    async () => ({
-      workflow: {
-        id: "invalid",
-        stages: {
-          scan: { status: "completed", result: null },
-          publish: { status: "completed", result: { findingIds: ["id"] } },
-          dedupe: { status: "pending" },
+const published = {
+  scanId: "scan",
+  repositoryId: "repo",
+  findingIds: ["id"],
+  findingCount: 1,
+};
+const deduped = {
+  scanId: "scan",
+  uniqueFindingIds: ["a"],
+  duplicateGroups: [["a", "b"]],
+  deduplicationStatus: "completed",
+} satisfies WorkflowReceipts["dedupe"];
+
+test.each([
+  ["incomplete publication", { findingIds: ["id"] }, deduped],
+  ["preview", { ...published, dryRun: true }, deduped],
+  ["foreign publication", { ...published, scanId: "other" }, deduped],
+  ["foreign deduplication", published, { ...deduped, scanId: "other" }],
+])(
+  "replay rejects %s before any operation can run",
+  async (_, publish, dedupe) => {
+    const run = mock(async () => {
+      throw new Error("Unexpected operation");
+    });
+    const workflow = new FindingWorkflow(
+      "invalid",
+      process.env,
+      async () => ({
+        workflow: {
+          id: "invalid",
+          scanId: "scan",
+          stages: {
+            scan: { status: "completed", result: null },
+            publish: { status: "completed", result: publish },
+            dedupe: { status: "completed", result: dedupe },
+          },
         },
-      },
-    }),
-    { workbenchOptions: { pluginRoot: ".", environment: {} } },
-  );
-  await expect(workflow.run("publish", run)).rejects.toThrow(
-    "Invalid saved findings workflow receipt",
-  );
-  expect(run).not.toHaveBeenCalled();
-});
+      }),
+      { workbenchOptions: { pluginRoot: ".", environment: {} } },
+    );
+    await expect(workflow.run("publish", run)).rejects.toThrow(
+      "Invalid saved findings workflow receipt",
+    );
+    expect(run).not.toHaveBeenCalled();
+  },
+);
 
 test("a pending group write must agree with its saved deduplication", () => {
   const stages = {
@@ -162,12 +185,7 @@ test("a pending group write must agree with its saved deduplication", () => {
     dedupe: {
       status: "running",
       previousError: "Lost acknowledgement",
-      result: {
-        scanId: "scan",
-        uniqueFindingIds: ["a"],
-        duplicateGroups: [["a", "b"]],
-        deduplicationStatus: "completed",
-      },
+      result: deduped,
       pendingWrite: { groups: [["a", "b"]] },
     },
   } satisfies WorkflowStages;
