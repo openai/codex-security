@@ -56,7 +56,9 @@ export function catalogueCard(occurrences: readonly ComparisonFinding[]) {
             JSON.stringify(value) !== JSON.stringify(card[field]),
         ),
       );
-      if (Object.keys(value).length) aliases.set(JSON.stringify(value), value);
+      if (!Object.keys(value).length) continue;
+      const key = JSON.stringify(value);
+      if (!aliases.has(key)) aliases.set(key, value);
     }
     card["occurrenceCount"] = occurrences.length;
     if (aliases.size) card["earlierDescriptions"] = [...aliases.values()];

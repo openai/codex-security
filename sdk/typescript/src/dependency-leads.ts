@@ -83,6 +83,7 @@ type ResolvedPackage = InstalledPackage & { source: string };
 
 export interface DependencyAlert<T extends InstalledPackage = ResolvedPackage> {
   ruleId: string;
+  ids: string[];
   versions: string[];
   copies: T[];
   message: { text: string };
@@ -218,6 +219,7 @@ function dependencyAlerts<T extends InstalledPackage & { source?: string }>(
         advisories[0]!.id;
       alerts.push({
         ruleId,
+        ids,
         versions,
         copies,
         message: { text: advisories[0]!.summary || `${ruleId} affects ${key}` },
