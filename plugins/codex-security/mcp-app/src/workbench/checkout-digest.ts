@@ -19,6 +19,12 @@ import { openScanReadRoot } from "../scan-read-root";
 
 const format = "codex-security-snapshot/v1";
 
+export class UnreadableLocalFile extends Error {
+  constructor(relative: string, cause?: unknown) {
+    super("Could not read local file: " + relative, { cause });
+  }
+}
+
 function field(hash: Hash, label: string, value: string | Buffer) {
   // v1 uses a 32-bit label length and a 64-bit byte count, in network order.
   const header = Buffer.alloc(12 + label.length);
@@ -33,7 +39,7 @@ export async function fileHash(
   name: string,
 ) {
   const file = reader.openFile(name);
-  if (!file) throw new Error("Missing file");
+  if (!file) throw new UnreadableLocalFile(name);
   try {
     const hash = createHash("sha256");
     const buffer = Buffer.allocUnsafe(64 * 1024);
@@ -108,7 +114,18 @@ export async function directoryContentDigest(
         )
           continue;
         const child = join(parent, name);
-        const info = lstatSync(child);
+        // Do not expose the internal /proc descriptor path in warnings.
+        function unreadable(error: unknown): never {
+          if (typeof (error as NodeJS.ErrnoException)?.errno === "number")
+            throw new UnreadableLocalFile(relative, error);
+          throw error;
+        }
+        let info;
+        try {
+          info = lstatSync(child);
+        } catch (error) {
+          unreadable(error);
+        }
         field(hash, "path", relative);
         field(hash, "mode", String(info.mode & 0o7777));
         if (info.isSymbolicLink()) {
@@ -118,7 +135,9 @@ export async function directoryContentDigest(
           field(hash, "kind", "directory");
           if (!(await visit(child, relative))) return false;
         } else if (info.isFile()) {
-          const { size, digest } = await fileHash(reader, relative);
+          const { size, digest } = await fileHash(reader, relative).catch(
+            unreadable,
+          );
           field(hash, "kind", "file");
           field(hash, "size", String(size));
           field(hash, "content-sha256", digest);
@@ -131,6 +150,17 @@ export async function directoryContentDigest(
   }
 }
 
+export function checkoutGitFlags(root: string) {
+  return [
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "i18n.logOutputEncoding=UTF-8",
+    "-C",
+    root,
+  ];
+}
+
 export function checkoutGit(
   git: string,
   root: string,
@@ -139,14 +169,7 @@ export function checkoutGit(
   input?: Buffer,
 ) {
   const environment = { ...offlineGitEnvironment(), ...env };
-  const base = [
-    "-c",
-    "core.fsmonitor=false",
-    "-c",
-    "i18n.logOutputEncoding=UTF-8",
-    "-C",
-    root,
-  ];
+  const base = checkoutGitFlags(root);
   const config = worktreeConfig(args);
   if (config) {
     const cfg = spawnSync(git, [...base, ...config.query], {

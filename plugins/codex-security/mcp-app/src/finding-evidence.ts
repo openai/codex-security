@@ -1,11 +1,9 @@
-import { hasRequiredFindingText } from "./contract-values";
+import { hasRequiredFindingText as nonblank } from "./contract-values";
 import { isRecord, stringValues } from "./record";
 
 type Fields = Record<string, unknown>;
 
-export function nonblank(value: unknown): value is string {
-  return typeof value === "string" && hasRequiredFindingText(value);
-}
+export { nonblank };
 
 const refKeys = ["evidenceRefs", "evidence_refs"];
 const codeKeys = ["codeEvidence", "code_evidence"];

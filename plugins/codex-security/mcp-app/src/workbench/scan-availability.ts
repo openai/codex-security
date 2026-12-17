@@ -8,7 +8,7 @@ import {
   protectedHostPathResolver,
 } from "../helpers/inventory-git";
 import { ancestors } from "../helpers/inventory-paths";
-import { databaseEncoding } from "./database";
+import { databaseDecoder } from "./database";
 import { isRecord } from "../record";
 import { manifestIsSealed } from "../scan-finalization";
 import { readCompletionFile } from "./completion-binding";
@@ -50,14 +50,7 @@ function currentRevision(database: DatabaseSync, scan: Row) {
     return "unversioned";
   }
 
-  const scope = repositoryScope(
-    database,
-    path,
-    new TextDecoder(databaseEncoding(database), {
-      fatal: true,
-      ignoreBOM: true,
-    }),
-  );
+  const scope = repositoryScope(database, path, databaseDecoder(database));
   if (!scope?.checkout || scope.generation !== scan.repository_generation)
     return;
   const head = execFileSync(

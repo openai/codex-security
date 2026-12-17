@@ -2467,10 +2467,7 @@ export class CodexSecurity {
         options,
         signal,
         temporaryRoot,
-        {
-          deep: mode === "deep",
-          fresh: !options.resumeScanId && !options.archiveExisting,
-        },
+        mode,
       );
       const {
         runtime,
@@ -3109,6 +3106,7 @@ export class CodexSecurity {
           registeredScanId !== options.resumeScanId ||
           !isRecord(savedRecipe) ||
           savedRecipe["repository"] !== repo ||
+          (savedRecipe["mode"] !== undefined && savedRecipe["mode"] !== mode) ||
           typeof resumeThreadId !== "string" ||
           !resumeThreadId ||
           JSON.stringify(savedRecipe["target"]) !==
@@ -3399,14 +3397,14 @@ export class CodexSecurity {
           ? { startedAt: registration["startedAt"] }
           : {}),
       });
-      if (options.resumeScanId === undefined && scanKnowledge !== undefined) {
-        await saveScanKnowledge(scanDir, scanKnowledge);
-      }
       if (typeof registration["archivedScanDir"] === "string") {
         notifyObserver(
           options,
           "onOutputArchived",
         )(registration["archivedScanDir"]);
+      }
+      if (options.resumeScanId === undefined && scanKnowledge !== undefined) {
+        await saveScanKnowledge(scanDir, scanKnowledge);
       }
       if (options.archiveExisting || options.resumeScanId !== undefined) {
         notifyObserver(options, "onOutputDirReady")(scanDir);
@@ -5210,7 +5208,7 @@ export class CodexSecurity {
     >,
     signal: AbortSignal,
     temporaryRoot?: string,
-    scan?: { deep: boolean; fresh: boolean },
+    scanMode?: ScanMode,
   ): Promise<PreparedSession> {
     await preloadIntegrationClients();
     if (this.#activeOperation?.journalStarted)
@@ -5249,7 +5247,7 @@ export class CodexSecurity {
       this.#runtime = runtime;
       const python = await resolveScanPython(
         { environment, protectedRoot, signal },
-        scan?.fresh ? pluginRoot : undefined,
+        scanMode !== undefined ? pluginRoot : undefined,
       );
       return {
         toolRoots: protectedRoots,
@@ -5340,7 +5338,7 @@ export class CodexSecurity {
         );
       }
       const runtime = this.#runtime;
-      if (scan?.deep) await requireCurrentDeepScanPlugin(runtime);
+      if (scanMode === "deep") await requireCurrentDeepScanPlugin(runtime);
       const effectiveConfig = await scanSkillConfig(
         scanCyberAccessConfig(requestedConfig, options.cyberAccessProgram),
         runtime.plugin,
@@ -5348,7 +5346,7 @@ export class CodexSecurity {
       );
       const approvalPolicy = scanApprovalPolicy(
         effectiveConfig,
-        scan && notifyObserver(options, "onWarning"),
+        scanMode && notifyObserver(options, "onWarning"),
       );
       const resolvedConfig = resolveCodexProfile(effectiveConfig);
       const preflightConfig = scanPreflightCodexConfig(
@@ -5448,7 +5446,7 @@ export class CodexSecurity {
           protectedRoot,
           signal,
         },
-        scan?.fresh && this.config.pluginPath === undefined
+        scanMode !== undefined && this.config.pluginPath === undefined
           ? runtime.plugin.pluginRoot
           : undefined,
         this.#dependencies.resolvePluginPython,
@@ -5657,9 +5655,7 @@ export class CodexSecurity {
           protectedRoot: local.protectedRoot,
           signal,
         },
-        !options.archiveExisting && this.config.pluginPath === undefined
-          ? pluginRoot
-          : undefined,
+        this.config.pluginPath === undefined ? pluginRoot : undefined,
         this.#dependencies.resolvePluginPython,
       );
       if (options.knowledgeBasePaths?.length) {

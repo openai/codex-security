@@ -164,7 +164,13 @@ export function mergeScanUsageFields(
   cost?: Fields;
   costObservedAt?: unknown;
 } {
-  const observations: Fields[] = [stored, receipt, observed];
+  // Only a fresh receipt can date its price from its token reading. A
+  // persisted subtotal may have been refreshed independently of its price.
+  const observations: Fields[] = [
+    { costObservedAt: null, ...stored },
+    receipt,
+    observed,
+  ];
   const measurements = observations.map((item) => item.usage).filter(isRecord);
   const reading = (value: Fields) =>
     "tokensObservedAt" in value

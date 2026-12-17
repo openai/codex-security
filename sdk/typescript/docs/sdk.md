@@ -26,7 +26,8 @@ Supported runtimes:
 
 - Node.js 22.13.0+ within 22.x, or Node.js 24.x or 26.x, on macOS, Linux, or Windows.
 - Python 3.10+ for full workflow support. On Linux, the [bundled plugin](../README.md#install)
-  can start fresh scans and import findings without Python.
+  can run supported scans and imports without Python, including scan resume
+  and archiving existing output.
   See [exports and CI](#exports-and-ci) for exports that run without Python.
   Python 3.10 also needs `tomli`.
 

@@ -79,6 +79,18 @@ test("inline validation preserves completion fields and omits private paths from
     await edit({ [field]: undefined });
     compare();
   }
+  for (const field of [
+    "producer",
+    "target",
+    "scope",
+    "findingsRef",
+    "coverageRef",
+  ]) {
+    await edit({ [field]: null });
+    compare();
+  }
+  await edit({ target: [] });
+  compare();
   await edit({ status: [] });
   compare();
   const scan = JSON.parse(original).scan;

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { join } from "node:path";
-import { rm, writeFile } from "node:fs/promises";
+import { rm, symlink, writeFile } from "node:fs/promises";
 import { importSource } from "./import-module.ts";
 import { createRepositoryHistory } from "./workbench-repository-fixture.ts";
 
@@ -67,6 +67,16 @@ test(
       /different scanId/,
     );
     assert.deepEqual(await js({ action: "get" }), before);
+    const optionalEvidence = {
+      action: "source",
+      repository: extra,
+      evidence: true,
+      optional: true,
+    };
+    assert.deepEqual(await js(optionalEvidence), await py(optionalEvidence));
+    await symlink(repository, extra);
+    assert.deepEqual(await js(optionalEvidence), await py(optionalEvidence));
+    await rm(extra);
     const ignored = join(repository, "private");
     await writeFile(ignored, "private");
     for (const evidence of [true, false]) {

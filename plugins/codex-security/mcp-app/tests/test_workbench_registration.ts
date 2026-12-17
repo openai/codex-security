@@ -249,8 +249,27 @@ test(
     const db = openDatabase();
     const count = () => db.prepare("SELECT count(*) AS n FROM scans").get()!.n;
     assert.equal(count(), 0);
-    const result = await register({ recipe });
+    await assert.rejects(
+      registerCliScan(
+        join(state, "workbench.sqlite3"),
+        {
+          repository,
+          scanDir,
+          registration: JSON.stringify({ recipe }),
+          parentScanId: "",
+        },
+        pluginRoot,
+      ),
+      /parent-scan-id must be a UUID/,
+    );
+    assert.equal(count(), 0);
+    const requested = randomUUID();
+    const result = await register({
+      recipe,
+      scanId: requested.replaceAll("-", ""),
+    });
     assert.ok("targetRevision" in result);
+    assert.equal(result.scanId, requested);
     assert.equal(result.targetRevision, "unversioned");
     assert.equal(count(), 1);
     await assert.rejects(

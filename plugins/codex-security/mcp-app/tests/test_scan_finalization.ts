@@ -221,11 +221,18 @@ test(
       );
       await writeFile(path, JSON.stringify({ findings: rows }));
     }
-    const prepared = await prepareScanFinalization(directory, {
+    const options = {
       pluginRoot,
       completionBinding: binding,
       expectedCoverageMode: binding.coverageMode,
       findingScope: [["src", false]],
+    };
+    await assert.rejects(
+      prepareScanFinalization(directory, options),
+      /findings\[0\]\.writeup\.reportPath/u,
+    );
+    const prepared = await prepareScanFinalization(directory, {
+      ...options,
       allowMissingWriteups: true,
     });
     assert.equal(prepared.findings.findings.length, 1);

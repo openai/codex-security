@@ -163,6 +163,7 @@ def main():
         required=True,
         type=Path,
         nargs="+",
+        action="extend",
         help="One or more findings CSV chunks for the asset",
     )
     parser.add_argument("--path-column", help="CSV column containing the repository-relative file path")

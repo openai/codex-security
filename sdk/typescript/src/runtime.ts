@@ -1191,23 +1191,9 @@ export async function runWorkbench(
   if (
     (input === undefined || args[0] === "save-scan-comparison") &&
     !options.skipBundledHistory &&
-    ((args.length > 1 && isScanComparison(args[0])) ||
-      args[0] === "set-finding-triage" ||
-      isScanCompletion(args[0]) ||
-      args[0] === "get-cli-scan-resume" ||
-      args[0] === "restore-cli-scan-archive" ||
-      args[0] === "get-scan-feedback" ||
-      (args[0] === "list-global-findings" && args[1] === "--target-id") ||
-      args[0] === "get-scan" ||
-      args[0] === "get-deep-scan" ||
-      args[0] === "list-scans" ||
-      args[0] === "get-scan-recipe" ||
-      args[0] === "read-scan-usage" ||
-      args[0] === "write-scan-draft" ||
-      args[0] === "cancel-scan" ||
-      args[0] === "fail-scan" ||
-      args[0] === "finalize-scan-usage" ||
-      args[0] === "update-progress")
+    (usesScanHistory(args[0]) ||
+      (args.length > 1 && isScanComparison(args[0])) ||
+      (args[0] === "list-global-findings" && args[1] === "--target-id"))
   ) {
     // The SDK has already pinned Python for registration. Keep that
     // interpreter for operations the bundled helper cannot handle.
@@ -1227,29 +1213,15 @@ export async function runWorkbench(
     registrationHandshake = false,
   ): Promise<string> => {
     const scanHistory =
-      (isScanComparison(arguments_[0]) ||
-        isScanCompletion(arguments_[0]) ||
-        arguments_[0] === "set-finding-triage" ||
-        arguments_[0] === "get-cli-scan-resume" ||
-        arguments_[0] === "restore-cli-scan-archive" ||
+      (usesScanHistory(arguments_[0]) ||
+        isScanComparison(arguments_[0]) ||
         arguments_[0] === "register-cli-scan" ||
-        arguments_[0] === "get-scan-recipe" ||
-        (arguments_[0] === "finding-issues" &&
-          options.stateDirectory !== undefined) ||
-        arguments_[0] === "get-scan-feedback" ||
         arguments_[0] === "export-findings" ||
         arguments_[0] === "list-findings" ||
         arguments_[0] === "list-global-findings" ||
-        arguments_[0] === "get-deep-scan" ||
-        arguments_[0] === "get-scan" ||
         arguments_[0] === "get-scan-progress" ||
-        arguments_[0] === "read-scan-usage" ||
-        arguments_[0] === "write-scan-draft" ||
-        arguments_[0] === "cancel-scan" ||
-        arguments_[0] === "fail-scan" ||
-        arguments_[0] === "finalize-scan-usage" ||
-        arguments_[0] === "update-progress" ||
-        arguments_[0] === "list-scans") &&
+        (arguments_[0] === "finding-issues" &&
+          options.stateDirectory !== undefined)) &&
       arguments_.length === 1 &&
       input !== undefined &&
       options.python === undefined &&
@@ -1526,6 +1498,29 @@ function findingsPayload(args: readonly string[]): JsonObject | undefined {
   }
   if (args[0] === "list-findings" && !("scanId" in payload)) return;
   return payload;
+}
+
+// Support the same commands at both steps: translate SDK argv to a payload,
+// then dispatch the single-command JSON request to the bundled helper.
+const scanHistoryCommands = new Set([
+  "set-finding-triage",
+  "get-cli-scan-resume",
+  "restore-cli-scan-archive",
+  "get-scan-feedback",
+  "get-scan",
+  "get-deep-scan",
+  "list-scans",
+  "get-scan-recipe",
+  "read-scan-usage",
+  "write-scan-draft",
+  "cancel-scan",
+  "fail-scan",
+  "finalize-scan-usage",
+  "update-progress",
+]);
+
+function usesScanHistory(command: string | undefined) {
+  return isScanCompletion(command) || scanHistoryCommands.has(command ?? "");
 }
 
 function isScanCompletion(command: string | undefined) {
@@ -2232,6 +2227,48 @@ export async function prepareOutputDir(
   );
 }
 
+async function publishExclusive(temporary: string, destination: string) {
+  try {
+    await link(temporary, destination);
+  } catch (error) {
+    if (
+      !["EPERM", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "EMLINK"].includes(
+        nodeErrorCode(error) ?? "",
+      )
+    ) {
+      throw error;
+    }
+    await copyFile(temporary, destination, constants.COPYFILE_EXCL);
+  }
+}
+
+// An interrupted write must not leave a truncated manifest or findings file
+// for the workbench to interpret as a saved draft during failure handling.
+export async function writeScanDraft(
+  scanDir: string,
+  documents: { "scan-manifest.json": unknown; "findings.json": unknown },
+  signal?: AbortSignal,
+) {
+  for (const name of ["scan-manifest.json", "findings.json"] as const) {
+    signal?.throwIfAborted();
+    const temporary = join(scanDir, `.${randomUUID()}.tmp`);
+    const file = await open(temporary, "wx");
+    try {
+      try {
+        await file.writeFile(`${JSON.stringify(documents[name], null, 2)}\n`, {
+          signal,
+        });
+      } finally {
+        await file.close();
+      }
+      signal?.throwIfAborted();
+      await publishExclusive(temporary, join(scanDir, name));
+    } finally {
+      await rm(temporary, { force: true });
+    }
+  }
+}
+
 /** Leave archival to the scan registration transaction. */
 export async function prepareScanRegistrationOutput(
   outputDirectory: string | undefined,
@@ -2528,18 +2565,7 @@ async function copyAmbientAuth(
     await chmod(temporary, 0o600);
     await beforePublish?.(dirname(source), isolatedHome);
     try {
-      try {
-        await link(temporary, destination);
-      } catch (error) {
-        if (
-          !["EPERM", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "EMLINK"].includes(
-            nodeErrorCode(error) ?? "",
-          )
-        ) {
-          throw error;
-        }
-        await copyFile(temporary, destination, constants.COPYFILE_EXCL);
-      }
+      await publishExclusive(temporary, destination);
     } catch (error) {
       if (
         nodeErrorCode(error) === "EEXIST" &&

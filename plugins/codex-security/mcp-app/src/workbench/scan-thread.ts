@@ -1,6 +1,6 @@
 import { dirname } from "node:path";
 import { compareCodePoints } from "../helpers/json";
-import { databaseEncoding } from "./database";
+import { databaseDecoder } from "./database";
 import { usageReceipts } from "./usage-receipts";
 import { timestamp } from "./usage-values";
 import { stripScanText } from "./scan-text";
@@ -114,12 +114,7 @@ export function scanThreadFields(database: DatabaseSync, scanId: string) {
       const begin = timestamp(row.started_at);
       const end = timestamp(row.ended) ?? BigInt(Date.now()) * 1000n;
       if (begin !== undefined) {
-        const state = dirname(
-          new TextDecoder(databaseEncoding(database), {
-            fatal: true,
-            ignoreBOM: true,
-          }).decode(row.file),
-        );
+        const state = dirname(databaseDecoder(database).decode(row.file));
         const { sessionIds } = usageReceipts(
           state,
           { id: scanId, mode: String(row.mode), warnings: new Set() },

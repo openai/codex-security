@@ -96,6 +96,7 @@ const distModules = [
   "saved-validation-assessments",
   "continuum-validation-evidence",
   "continuum-validation-provider",
+  "checkmarx-encoding",
   "checkmarx-evidence",
   "checkmarx-findings",
   "checkmarx-one",

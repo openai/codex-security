@@ -139,9 +139,7 @@ async function measuredCost(
     BigInt(Date.parse(time)) * 1000n,
     completion?.finalized ? String(completion.turnId) : undefined,
   );
-  const fields = completed
-    ? mergeScanUsageFields(stored, { usage: measured }, receipt)
-    : mergeScanUsageFields(receipt, { usage: measured });
+  const fields = mergeScanUsageFields(stored, { usage: measured }, receipt);
   if (completion) {
     const { usage } = fields;
     usage.completion = completion;

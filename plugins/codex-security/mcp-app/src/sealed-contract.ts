@@ -317,17 +317,22 @@ function validateReceiptFields(manifest: Record<string, unknown>) {
   }
   const scan = manifest.scan;
   if (!isRecord(scan)) required(scan, "manifest.scan", "an object");
-  for (const key of ["id", "startedAt", "completedAt"]) {
-    const value = scan[key];
-    if (typeof value !== "string" || !hasRequiredFindingText(value))
-      required(value, "manifest.scan." + key, "a non-empty string");
-  }
+  const requireText = (key: string) => {
+    if (!hasRequiredFindingText(scan[key]))
+      required(scan[key], "manifest.scan." + key, "a non-empty string");
+  };
+  for (const key of ["id", "startedAt", "completedAt"]) requireText(key);
   if (
     !["completed", "failed", "canceled", "interrupted"].includes(
       scan.status as string,
     )
   )
     required(scan.status, "manifest.scan.status", "a terminal scan outcome");
+  for (const key of ["producer", "target", "scope"])
+    if (!isRecord(scan[key]))
+      required(scan[key], "manifest.scan." + key, "an object");
+  if ("coverageRef" in scan) requireText("coverageRef");
+  requireText("findingsRef");
   if (!Array.isArray(scan.artifacts))
     required(scan.artifacts, "manifest.scan.artifacts", "an array");
   if (scan.artifacts.length) {

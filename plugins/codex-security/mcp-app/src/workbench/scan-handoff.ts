@@ -17,7 +17,7 @@ import {
   requireUuid,
   scanOwner,
 } from "./scan-owner";
-import { stripScanText } from "./scan-text";
+import { optionalText } from "./setup-inspection";
 import { resolveScanId } from "./scan-thread";
 
 const base = z.strictObject({ scanId: z.string() });
@@ -44,13 +44,6 @@ const commands = {
   "prepare-scan-draft": base.extend({ modelThreadId: z.string().optional() }),
 } satisfies Record<HandoffCommand, z.ZodType>;
 
-function threadId(value: string | undefined) {
-  const thread = stripScanText(value ?? "");
-  if ([...thread].length > 512)
-    throw new Error("Text value must be no longer than 512 characters.");
-  return thread || null;
-}
-
 function updateContext(
   database: DatabaseSync,
   id: string,
@@ -72,7 +65,7 @@ function updateContext(
     if (requireUuid(workspaceId, "workspace-id") !== row.workspace_id)
       throw new Error("This scan does not belong to the selected workspace.");
   } else {
-    const thread = threadId(args.threadId);
+    const thread = optionalText(args.threadId, 512);
     const recovery =
       userContext === undefined &&
       row.handoff_status === "delivered" &&
@@ -117,7 +110,7 @@ function updateContext(
     }
   }
   if (userContext !== undefined) {
-    const context = stripScanText(userContext) || null;
+    const context = optionalText(userContext);
     const stamp = now.toISOString();
     database
       .prepare("UPDATE scans SET user_context=?,updated_at=? WHERE id=?")
@@ -183,7 +176,7 @@ async function transition(
   const now = new Date().toISOString().replace("Z", "000Z");
   const scan = scanOwner(database, id);
   const { row } = scan;
-  const thread = threadId(args.threadId);
+  const thread = optionalText(args.threadId, 512);
   const pending = row.handoff_status === "pending";
   if (command === "claim-handoff-delivery") {
     if (pending && scan.token !== token) {

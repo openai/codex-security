@@ -1,3 +1,4 @@
+import { usesScanAdmissions } from "./database";
 import { hash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
@@ -57,7 +58,7 @@ export async function backfillLegacyDetails(
     process.platform !== "linux" ||
     access.checkTarget ||
     db.prepare("SELECT 1 FROM scans WHERE target_id IS NULL LIMIT 1").get() ||
-    db.prepare("SELECT 1 FROM sqlite_schema WHERE name='scan_admissions'").get()
+    usesScanAdmissions(db)
   )
     return false;
 
@@ -104,7 +105,18 @@ export async function backfillLegacyDetails(
     // occurrence fields, directory ownership or manifest bytes.
     if (before !== version()) return false;
     access.authorize?.(id);
-    await writePreparedScanFinalization(prepared);
+    try {
+      await writePreparedScanFinalization(prepared);
+    } catch (error) {
+      // A read-only archive can still be served by the legacy reader.
+      const cause = error instanceof Error ? error.cause : undefined;
+      if (
+        typeof (error as NodeJS.ErrnoException)?.errno === "number" ||
+        typeof (cause as NodeJS.ErrnoException)?.errno === "number"
+      )
+        return false;
+      throw error;
+    }
     if (publishedManifestDigest(directory, prepared.manifest) !== digest)
       throw new Error("The sealed scan manifest changed after completion.");
     const update = db.prepare(
