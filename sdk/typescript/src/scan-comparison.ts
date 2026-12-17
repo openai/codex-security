@@ -13,14 +13,9 @@ import {
 } from "@openai/codex-sdk";
 import { z } from "zod";
 import { characterCount, MAX_CODEX_INPUT_CHARACTERS } from "./codex-prompt.js";
-import {
-  scanCodexHome,
-  scanHelperEnvironment,
-  definedEnvironment,
-  withoutCodexHome,
-  type CodexSecuritySurface,
-  type ScanAuthMode,
-} from "./api.js";
+import type { CodexSecuritySurface, ScanAuthMode } from "./api.js";
+import { definedEnvironment } from "./codex-sdk-environment.js";
+import { scanHelperEnvironment, withoutCodexHome } from "./scan-environment.js";
 import {
   accountStatus,
   configuredCodexHome,
@@ -583,7 +578,7 @@ export async function withReadOnlyCodex<T>(
 ): Promise<T> {
   let source: NodeJS.ProcessEnv = {
     ...(options.environment ?? process.env),
-    CODEX_HOME: scanCodexHome(options.environment ?? process.env),
+    CODEX_HOME: configuredCodexHome(options.environment ?? process.env),
   };
   const { config, overrides } =
     options.config === undefined
