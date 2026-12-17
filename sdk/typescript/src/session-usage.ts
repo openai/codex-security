@@ -134,18 +134,28 @@ export class SessionUsage {
   recordActivity(value: ScanActivity) {
     if (value.kind === "message" || value.kind === "reasoning") {
       const key = `${value.kind}:${value.description}`;
-      if (value.kind === "message" && this.prose.has(key)) return;
+      const reasoning = value.kind === "reasoning" ? this.reasoning : null;
+      if (reasoning) {
+        // Reasoning can evolve under the same ID and finish with unchanged text.
+        if (
+          reasoning.activity?.description === value.description &&
+          reasoning.activity.status === value.status
+        )
+          return;
+        reasoning.activity = value;
+      } else if (this.prose.has(key)) return;
       this.prose.add(key);
-    }
+    } else if (value.status === "running") this.calls.set(value.id, value);
     this.activities.push({ position: this.eventPosition, value });
   }
 }
 
+export type SessionObservers = { repository?: string; progressThread?: string };
+
 export function readSessionEvent(
   line: string,
   session: SessionUsage,
-  repository?: string,
-  progressThread?: string,
+  { repository, progressThread }: SessionObservers,
 ): void {
   if (line.length === 0) return;
   const event = parseJson(() => line);
@@ -246,7 +256,7 @@ export function readSessionEvent(
           activity.id,
           activity.description,
         );
-        recordReasoningActivity(session, activity);
+        session.recordActivity(activity);
       }
       return;
     }
@@ -257,7 +267,7 @@ export function readSessionEvent(
           activity.id,
           activity.description,
         ));
-        recordReasoningActivity(session, {
+        session.recordActivity({
           ...activity,
           id: reasoning.id,
           description:
@@ -268,8 +278,6 @@ export function readSessionEvent(
         return;
       }
       session.reasoning = null;
-      if (activity.status === "running")
-        session.calls.set(activity.id, activity);
       session.recordActivity(activity);
       return;
     }
@@ -487,22 +495,7 @@ function readSessionReasoning(
     delta ? "running" : "completed",
     reasoning.text,
   );
-  if (activity !== null) recordReasoningActivity(session, activity);
-}
-
-function recordReasoningActivity(
-  session: SessionUsage,
-  activity: ScanActivity,
-): void {
-  const reasoning = session.reasoning!;
-  if (
-    reasoning.activity?.description === activity.description &&
-    reasoning.activity.status === activity.status
-  ) {
-    return;
-  }
-  reasoning.activity = activity;
-  session.recordActivity(activity);
+  if (activity !== null) session.recordActivity(activity);
 }
 
 const PERSISTED_OUTPUT_GAP =
@@ -512,13 +505,11 @@ const PERSISTED_OUTPUT_GAP =
 // This signature mirrors that representation; emitted diagnostics stay intact.
 const PERSISTED_COMMAND_OUTPUT_BYTES = 64 * 1024;
 const PERSISTED_OUTPUT_GAP_BYTES = Buffer.byteLength(PERSISTED_OUTPUT_GAP);
-const PERSISTED_COMMAND_PREFIX_BYTES = Math.floor(
-  (PERSISTED_COMMAND_OUTPUT_BYTES - PERSISTED_OUTPUT_GAP_BYTES) / 2,
-);
+const PERSISTED_FRAGMENT_BYTES =
+  PERSISTED_COMMAND_OUTPUT_BYTES - PERSISTED_OUTPUT_GAP_BYTES;
+const PERSISTED_COMMAND_PREFIX_BYTES = Math.floor(PERSISTED_FRAGMENT_BYTES / 2);
 const PERSISTED_COMMAND_SUFFIX_BYTES =
-  PERSISTED_COMMAND_OUTPUT_BYTES -
-  PERSISTED_OUTPUT_GAP_BYTES -
-  PERSISTED_COMMAND_PREFIX_BYTES;
+  PERSISTED_FRAGMENT_BYTES - PERSISTED_COMMAND_PREFIX_BYTES;
 
 function digest(text: string): string {
   return createHash("sha256").update(text).digest("hex");
@@ -620,24 +611,23 @@ export function streamedProgressItem(
 
 function nativeProgressItem(value: unknown) {
   if (!isRecord(value)) return null;
-  let kind: ProgressItem["kind"];
-  let text: string;
-  let command: string[] | undefined;
   if (value["type"] === "AgentMessage" && Array.isArray(value["content"])) {
-    kind = "message";
-    text = sessionContentText(value["content"], ["Text"], "");
-  } else if (
-    value["type"] === "CommandExecution" &&
-    typeof value["aggregated_output"] === "string" &&
-    Array.isArray(value["command"]) &&
-    value["command"].every((arg): arg is string => typeof arg === "string")
-  ) {
-    kind = "command";
-    text = value["aggregated_output"];
-    command = value["command"];
-  } else return null;
+    const text = sessionContentText(value["content"], ["Text"], "");
+    return {
+      signature: progressSignature("message", text),
+      updates: scanProgressUpdatesFromText(text),
+    };
+  }
+  if (
+    value["type"] !== "CommandExecution" ||
+    typeof value["aggregated_output"] !== "string" ||
+    !Array.isArray(value["command"]) ||
+    !value["command"].every((arg) => typeof arg === "string")
+  )
+    return null;
+  const text = value["aggregated_output"];
   let progressText = text;
-  if (kind === "command") {
+  if (text.includes(PERSISTED_OUTPUT_GAP)) {
     const bytes = Buffer.from(text);
     // Native UTF-8 boundary adjustment can shorten each fragment by up to
     // three bytes. An earlier literal sentinel is ordinary command output.
@@ -660,7 +650,7 @@ function nativeProgressItem(value: unknown) {
     }
   }
   return {
-    signature: progressSignature(kind, text, command),
+    signature: progressSignature("command", text, value["command"]),
     updates: scanProgressUpdatesFromText(progressText),
   };
 }

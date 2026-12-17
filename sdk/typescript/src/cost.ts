@@ -51,6 +51,7 @@ import {
 import {
   type ScanAccountRateLimit,
   SessionUsage,
+  type SessionObservers,
   createMessageProjections,
   readSessionEvent,
   shouldReplaceUsage,
@@ -2006,15 +2007,17 @@ export class ScanCostTracker {
   async #readSessions(): Promise<void> {
     if (this.#threadId === null && !this.#receipts.size) return;
     const observeUsage = this.#options.onUsageObservation !== undefined;
-    const repository =
-      this.#options.onActivity === undefined
-        ? undefined
-        : this.#options.repository;
     const collectionErrors: unknown[] = [];
-    const progressThread =
-      this.#options.onProgress === undefined
-        ? undefined
-        : (this.#threadId ?? undefined);
+    const observers = {
+      repository:
+        this.#options.onActivity === undefined
+          ? undefined
+          : this.#options.repository,
+      progressThread:
+        this.#options.onProgress === undefined
+          ? undefined
+          : (this.#threadId ?? undefined),
+    };
     const observeHealthySessions =
       this.#options.maxCostUsd === undefined &&
       (this.#options.onActivity !== undefined ||
@@ -2034,14 +2037,7 @@ export class ScanCostTracker {
             this.#sessions.set(path, session);
           }
           try {
-            await readSessionUsage(
-              path,
-              session,
-              repository,
-              progressThread,
-              undefined,
-              true,
-            );
+            await readSessionUsage(path, session, observers, "archive-header");
           } catch (error) {
             if (session.threadId !== null) unreadable.set(session, error);
             else if (isRecord(error) && typeof error["syscall"] === "string") {
@@ -2077,10 +2073,9 @@ export class ScanCostTracker {
     for (const [threadId, receipt] of workerReceipts.usages)
       retainThreadUsage(usages, threadId, receipt);
     if (this.#options.scanDirectory !== undefined) {
-      const scanStartedAt =
-        [...this.#sessions.values()].find(
-          (session) => session.threadId === this.#threadId,
-        )?.startedAt ?? null;
+      const scanStartedAt = this.#sessions
+        .values()
+        .find((session) => session.threadId === this.#threadId)?.startedAt;
       for (const session of this.#sessions.values()) {
         if (
           session.threadId !== null &&
@@ -2088,7 +2083,7 @@ export class ScanCostTracker {
           session.parentThreadId === null &&
           session.workingDirectory !== null &&
           (session.workingDirectory === this.#options.reviewDirectory ||
-            (scanStartedAt !== null &&
+            (scanStartedAt != null &&
               session.startedAt !== null &&
               session.startedAt >= scanStartedAt &&
               isScanArtifactDirectory(
@@ -2100,18 +2095,19 @@ export class ScanCostTracker {
         }
       }
     }
+    // Keep session order when adding descendants. Even valid individual
+    // counters can round differently if a large total is summed out of order.
     let previousSize: number;
     do {
       previousSize = usages.size;
-      for (const session of this.#sessions.values()) {
+      for (const { threadId, parentThreadId } of this.#sessions.values()) {
         if (
-          session.threadId !== null &&
-          session.parentThreadId !== null &&
-          usages.has(session.parentThreadId) &&
-          !usages.has(session.threadId)
-        ) {
-          usages.set(session.threadId, null);
-        }
+          threadId !== null &&
+          parentThreadId !== null &&
+          usages.has(parentThreadId) &&
+          !usages.has(threadId)
+        )
+          usages.set(threadId, null);
       }
     } while (usages.size !== previousSize);
     for (const [session, error] of unreadable) {
@@ -2142,7 +2138,7 @@ export class ScanCostTracker {
           this.#options.onSessionEvent !== undefined,
         );
         try {
-          await readSessionUsage(path, archive, repository, progressThread);
+          await readSessionUsage(path, archive, observers);
         } catch (error) {
           collectionErrors.push(error);
         }
@@ -2165,33 +2161,26 @@ export class ScanCostTracker {
           await readSessionUsage(
             path,
             replay,
-            undefined,
-            undefined,
+            { repository: undefined, progressThread: undefined },
             session.offset,
           );
           if (replay.offset === session.offset) {
             session.events = replay.events;
             if (this.#timer === null)
-              await readSessionUsage(
-                path,
-                session,
-                repository,
-                progressThread,
-                "file-size",
-              );
+              await readSessionUsage(path, session, observers, "file-size");
           }
         } catch (error) {
           collectionErrors.push(error);
         }
       }
       interrupted ||= session.interrupted;
-      if (
-        session.usage !== null &&
-        session.usage.total_tokens >=
-          (workerReceipts.usages.get(threadId)?.total_tokens ?? 0)
-      )
-        incomplete.delete(threadId);
-      retainThreadUsage(usages, threadId, session.usage);
+      const usage = session.usage;
+      if (usage !== null) {
+        const workerReceipt = workerReceipts.usages.get(threadId);
+        if (usage.total_tokens >= (workerReceipt?.total_tokens ?? 0))
+          incomplete.delete(threadId);
+        retainThreadUsage(usages, threadId, usage);
+      }
       if (!observe) continue;
       let worker: number | undefined;
       if (threadId !== this.#threadId) {
@@ -2297,13 +2286,11 @@ export class ScanCostTracker {
     let missingThreadCount = workerReceipts.unknownAttempts;
     let threadCount = 0;
     for (const [threadId, value] of usages) {
-      if (value === null) {
-        missingThreadCount += 1;
-        continue;
+      if (value !== null) {
+        usage = addTokenUsage(usage, value);
+        threadCount++;
       }
-      threadCount += 1;
-      if (incomplete.has(threadId)) missingThreadCount += 1;
-      usage = addTokenUsage(usage, value);
+      if (value === null || incomplete.has(threadId)) missingThreadCount++;
     }
     if (collectionErrors.length > 0)
       missingThreadCount = Math.max(1, missingThreadCount);
@@ -2750,19 +2737,14 @@ async function readWorkerReceipts(
   store: ScanCostTrackerOptions["workerReceipts"],
   retained: Map<string, WorkerReceipt>,
   sessions: Map<string, ScanTokenUsage | null>,
-): Promise<{
-  usages: Map<string, ScanTokenUsage | null>;
-  unknownAttempts: number;
-  attemptIds: Set<string>;
-  errors: unknown[];
-}> {
+) {
   const usages = new Map<string, ScanTokenUsage | null>();
   const attempts = new Set<string>();
   const result = {
     usages,
     unknownAttempts: 0,
     attemptIds: attempts,
-    errors: new Array<unknown>(),
+    errors: [] as unknown[],
   };
   if (store === undefined) return result;
   const { directory, scanId } = store;
@@ -2849,19 +2831,17 @@ export async function* sessionFiles(directory: string): AsyncGenerator<string> {
 async function readSessionUsage(
   path: string,
   session: SessionUsage,
-  repository?: string,
-  progressThread?: string,
-  throughOffset?: number | "file-size",
-  metadataOnly = false,
+  observers: SessionObservers,
+  limit?: "archive-header" | "file-size" | number,
 ): Promise<void> {
   if (session.unreadable) return;
   if (path.endsWith(".zst")) {
     if (session.compressedRead) return;
-    if (metadataOnly && session.threadId !== null) return;
+    if (limit === "archive-header" && session.threadId !== null) return;
     try {
       for await (const line of sessionLines(path)) {
-        readSessionEvent(line, session, repository, progressThread);
-        if (metadataOnly && session.threadId !== null) return;
+        readSessionEvent(line, session, observers);
+        if (limit === "archive-header" && session.threadId !== null) return;
       }
     } catch (error) {
       if (isMissingFile(error)) return;
@@ -2870,11 +2850,13 @@ async function readSessionUsage(
     session.compressedRead = true;
     return;
   }
+  // Plain logs can be tailed incrementally. Only archives stop at the header.
+  let throughOffset = typeof limit === "number" ? limit : Infinity;
   let file;
   try {
     const metadata = await stat(path);
     if (metadata.isFile() && metadata.size === session.offset) return;
-    if (throughOffset === "file-size") throughOffset = metadata.size;
+    if (limit === "file-size") throughOffset = metadata.size;
     file = await open(path, "r");
   } catch (error) {
     if (isMissingFile(error)) return;
@@ -2882,13 +2864,11 @@ async function readSessionUsage(
   }
   try {
     const buffer = Buffer.alloc(SESSION_READ_SIZE);
-    while (throughOffset === undefined || session.offset < throughOffset) {
+    while (session.offset < throughOffset) {
       const { bytesRead } = await file.read(
         buffer,
         0,
-        throughOffset === undefined
-          ? buffer.length
-          : Math.min(buffer.length, throughOffset - session.offset),
+        Math.min(buffer.length, throughOffset - session.offset),
         session.offset,
       );
       if (bytesRead === 0) return;
@@ -2899,12 +2879,7 @@ async function readSessionUsage(
           .split("\n");
         session.pendingLine.push(lines[0]!);
         for (const line of lines.slice(1)) {
-          readSessionEvent(
-            session.pendingLine.join(""),
-            session,
-            repository,
-            progressThread,
-          );
+          readSessionEvent(session.pendingLine.join(""), session, observers);
           session.pendingLine = [line];
         }
       } catch (error) {
