@@ -14,7 +14,6 @@ import {
 import {
   cloudReviewDigest,
   prepareNormalizedPublication,
-  publicationItems,
   type WorkbenchPublication,
   type ExternalPublicationDependencies,
   type ExternalPublicationPreview,
@@ -123,7 +122,7 @@ function receiptRecorder(
     ]),
   );
   return async (
-    { accountId, cloudApiUrl, destination, requests, findings },
+    { accountId, cloudApiUrl, destination, findings },
     receipts,
     privateJobId,
   ) => {
@@ -136,18 +135,14 @@ function receiptRecorder(
           outcome: "private_job",
         });
     }
-    for (const { receipt, item, expected } of publicationItems(
-      requests,
-      receipts,
-    )) {
-      if (item.outcome !== "error")
+    for (const { receipt, saved } of receipts)
+      for (const item of saved)
         entries.push({
-          ...pins.get(expected.source_finding_id)!,
+          ...pins.get(item.expected.source_finding_id)!,
           receiptId: receipt.id,
           outcome: item.outcome,
-          cloudFindingId: item.canonical_finding_id ?? undefined,
+          cloudFindingId: item.canonical_finding_id,
         });
-    }
     if (entries.length)
       await recordExternalFindingPublications(
         {
@@ -170,11 +165,13 @@ function prepareSource(
   metadata?: Metadata,
 ) {
   const references = [...(dependencies.sourceRepositories ?? [])];
-  const inspectorProjectMap = new Map<string, string>();
+  let inspectorProjectMap: Map<string, string> | undefined;
   for (const row of rows) {
     references.push(...(row.provenance?.sourceRepositories ?? []));
     for (const [arn, url] of row.provenance?.inspectorProjectMap ?? []) {
-      if (inspectorProjectMap.has(arn) && inspectorProjectMap.get(arn) !== url)
+      inspectorProjectMap ??= new Map();
+      const existing = inspectorProjectMap.get(arn);
+      if (existing !== undefined && existing !== url)
         throw new CodexSecurityError(
           "The selected findings disagree on the Inspector project repository.",
         );
@@ -183,13 +180,8 @@ function prepareSource(
   }
   const sourceRepositories = distinctSourceRepositories(references);
   return prepareNormalizedPublication(
-    cloudSelection(
-      rows,
-      sourceRepositories,
-      inspectorProjectMap.size ? inspectorProjectMap : undefined,
-      metadata,
-    ),
-    { ...options, ...(inspectorProjectMap.size && { inspectorProjectMap }) },
+    cloudSelection(rows, sourceRepositories, inspectorProjectMap, metadata),
+    { ...options, inspectorProjectMap },
     { ...dependencies, sourceRepositories },
     workbench,
   );

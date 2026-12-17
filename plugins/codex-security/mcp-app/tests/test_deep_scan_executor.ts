@@ -1397,7 +1397,7 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     CODEX_API_KEY: undefined,
     CODEX_SQLITE_HOME: undefined,
     SYNTHETIC_GATEWAY_KEY: undefined,
-    SYNTHETIC_HEADER_VALUE: undefined,
+    SYNTHETIC_HEADER_VALUE: explicit ? "ambient-header" : undefined,
     OPENROUTER_API_KEY: undefined,
     FIREWORKS_API_KEY: undefined,
     CODEX_SECURITY_PLUGIN_ROOT: path.join(root, "host plugin"),
@@ -1622,6 +1622,10 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     assert.ok(launch, "missing worker for " + mode);
     assert.equal(launch.command, path.toNamespacedPath(process.execPath));
     assert.equal(launch.environment.CODEX_CLI_PATH, ambient.CODEX_CLI_PATH);
+    assert.equal(
+      launch.environment.SYNTHETIC_HEADER_VALUE,
+      selectedEnv?.SYNTHETIC_HEADER_VALUE,
+    );
     if (model === undefined) assert.ok(!launch.args.includes("--model"));
     else assertFlagPair(launch.args, "--model", model);
     const check = launches.find(
