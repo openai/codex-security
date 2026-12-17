@@ -601,22 +601,37 @@ def _retain_session_receipts(
             or key in stored.get("rolloutTimes", {})
             or event.at is not None
             or event.sdk_at is None
-            or _timestamp_ns(event.sdk_at) >= _timestamp_ns(observations[key])
             or _token_quality(event.counts) != _token_quality(saved)
         ):
             continue
-        # Losing the latest receipt on disk cannot make an earlier one a
-        # correction. Preserve this root while allowing other roots to change.
-        for token_field in TOKEN_FIELDS.values():
-            delta = saved[token_field] - event.counts[token_field]
-            current[token_field] += delta
-            current["byRole"]["parent"][token_field] += delta
-        events[key] = RolloutEvent(
+        prior = RolloutEvent(
             None,
             saved,
             sdk_at=observations[key],
             sdk_write_at=stored.get("sdkWriteObservedAt", {}).get(key),
         )
+        latest, earlier = event, prior
+        if _timestamp_ns(event.sdk_at) < _timestamp_ns(observations[key]):
+            latest, earlier = prior, event
+
+        # As in _best_usage, a partial receipt can raise the minimum for
+        # the same breakdown without changing when the reads were observed.
+        minimum = earlier.counts["cacheWriteInputTokens"]
+        if minimum > latest.counts["cacheWriteInputTokens"] and _same_sdk_count(
+            earlier.counts, latest.counts
+        ):
+            latest = replace(
+                latest,
+                counts=earlier.counts,
+                sdk_write_at=earlier.sdk_write_at or earlier.sdk_at,
+            )
+        if latest is event:
+            continue
+        events[key] = latest
+        for token_field in TOKEN_FIELDS.values():
+            delta = latest.counts[token_field] - event.counts[token_field]
+            current[token_field] += delta
+            current["byRole"]["parent"][token_field] += delta
 
 
 def collect_retry_usage(
