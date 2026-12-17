@@ -71,7 +71,7 @@ import {
   type ScanMode,
 } from "./targets.js";
 import {
-  meetsSeverity,
+  atOrAboveSeverity,
   type ScanPromptSettings,
   type ScanSettings,
 } from "./scan-settings.js";
@@ -1395,7 +1395,7 @@ function failsSeverityPolicy(
   threshold: ScanSettings["failureSeverity"],
 ) {
   if (threshold === undefined) return undefined;
-  return findings.findings.some((finding) => meetsSeverity(finding, threshold));
+  return findings.findings.some(atOrAboveSeverity(threshold));
 }
 
 async function readReceipts(

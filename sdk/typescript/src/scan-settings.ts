@@ -21,7 +21,7 @@ export const REPORTABLE_SEVERITIES = [
 export const SCAN_SEVERITIES = [
   ...REPORTABLE_SEVERITIES,
   "informational",
-] as const;
+] as const satisfies readonly SeverityLevel[];
 export const FailureSeveritySchema = z.enum(REPORTABLE_SEVERITIES);
 export type FailureSeverity = z.infer<typeof FailureSeveritySchema>;
 
@@ -202,13 +202,21 @@ export function pickScanSettings(settings: ScanSettings): ScanSettings {
   ) as ScanSettings;
 }
 
+function meetsRank(finding: Pick<Finding, "severity">, thresholdRank: number) {
+  const severity = SCAN_SEVERITIES.indexOf(finding.severity.level);
+  return severity >= 0 && severity <= thresholdRank;
+}
+
+export function atOrAboveSeverity(threshold: SeverityLevel) {
+  const rank = severityThresholdRank(threshold);
+  return (finding: Pick<Finding, "severity">) => meetsRank(finding, rank);
+}
+
 export function meetsSeverity(
   finding: Pick<Finding, "severity">,
   threshold: SeverityLevel,
 ): boolean {
-  const thresholdRank = severityThresholdRank(threshold);
-  const severity = SCAN_SEVERITIES.indexOf(finding.severity.level);
-  return severity >= 0 && severity <= thresholdRank;
+  return meetsRank(finding, severityThresholdRank(threshold));
 }
 
 export function severityThresholdRank(threshold: SeverityLevel): number {

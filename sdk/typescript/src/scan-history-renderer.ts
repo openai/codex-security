@@ -2,15 +2,73 @@ import { basename, relative } from "node:path";
 import stringWidth from "string-width";
 import { cliShellLabel, quoteCliPath } from "./cli-argument.js";
 import { fitCell, graphemes } from "./terminal-columns.js";
+import { z } from "zod";
 import { asRecord } from "./record.js";
 import type { JsonObject } from "./config.js";
-import {
-  formatCoverageScopeParts,
-  type CoverageSummary,
-} from "./coverage-presentation.js";
+import { formatCoverageScopeParts } from "./coverage-presentation.js";
 
-export type HistoryCommand =
-  "list" | "show" | "findings" | "compare" | "match-all";
+// Only describe fields the terminal renderer traverses. Older helpers can
+// include additional metadata, and JSON output retains the original reply.
+const record = z.looseObject({});
+const strings = z.array(z.string());
+const findingView = z.looseObject({
+  severity: z.union([z.string(), z.object({ level: z.string() })]),
+  beforeOccurrenceIds: strings.nullish(),
+  afterOccurrenceIds: strings.nullish(),
+  knownScanIds: strings.nullish(),
+  matches: z.array(record).nullish(),
+  related: z.array(record).nullish(),
+  locations: z.array(record).nullish(),
+});
+const historyFindings = z.array(findingView);
+const progress = z.looseObject({
+  status: z.string(),
+  coverage: record.nullish(),
+});
+const savedScope = z.object({
+  mode: z.string(),
+  includePaths: strings,
+  excludePaths: strings,
+  explicitExclusions: z.array(z.object({ pattern: z.string() })).optional(),
+  deferredCount: z.number().optional(),
+  deferredReview: z
+    .array(z.object({ reason: z.string(), paths: strings }))
+    .nullish(),
+});
+const historyViews = {
+  list: z.object({ scans: z.array(z.looseObject({ progress })) }),
+  findings: z.looseObject({ findings: historyFindings }),
+  compare: z.looseObject({
+    findings: historyFindings,
+    repository: z.string().nullish(),
+    related: z.array(record).nullish(),
+  }),
+  "match-all": z.looseObject({ repository: z.string() }),
+  show: z.looseObject({
+    targetPath: z.string(),
+    scanDir: z.string().nullish(),
+    progress,
+    findings: historyFindings,
+    coverage: savedScope.nullish(),
+    severityCounts: record.nullish(),
+    artifacts: record.nullish(),
+    recipe: z
+      .looseObject({
+        config: record.nullish(),
+        knowledgeBasePaths: strings.nullish(),
+        scanInputs: z
+          .looseObject({
+            knowledgeBase: z
+              .looseObject({ documents: z.array(record) })
+              .nullish(),
+          })
+          .nullish(),
+      })
+      .nullish(),
+  }),
+};
+
+export type HistoryCommand = keyof typeof historyViews;
 type RendererOptions = {
   columns?: number;
   color?: boolean;
@@ -54,10 +112,9 @@ function clean(value: unknown): string {
     .replace(/[\u0000-\u001F\u007F-\u009F]/g, " ");
 }
 
-function findingSeverity(finding: JsonObject): string {
-  const severity = finding["severity"];
+function findingSeverity({ severity }: z.infer<typeof findingView>): string {
   return clean(
-    typeof severity === "string" ? severity : (severity as JsonObject)["level"],
+    typeof severity === "string" ? severity : severity.level,
   ).toUpperCase();
 }
 
@@ -74,7 +131,7 @@ export function savedScanTimestamps(scan: JsonObject) {
 }
 
 export function renderScanHistory(
-  result: JsonObject,
+  reply: JsonObject,
   command: HistoryCommand,
   options: RendererOptions = {},
 ): string {
@@ -136,21 +193,24 @@ export function renderScanHistory(
     }
   };
 
-  const finding = (entry: JsonObject, includeReason = true): void => {
+  const finding = (
+    entry: z.infer<typeof findingView>,
+    includeReason = true,
+  ): void => {
     const severity = findingSeverity(entry);
     const title = clean(entry["title"]);
     const label = severity === "INFORMATIONAL" ? "INFO" : severity;
     const badge = paint(label.padEnd(8), SEVERITY_COLORS[severity] ?? 37);
     wrap(title, 14, `    ${badge}  `);
-    const before = entry["beforeOccurrenceIds"] as string[] | undefined;
-    const after = entry["afterOccurrenceIds"] as string[] | undefined;
+    const before = entry["beforeOccurrenceIds"];
+    const after = entry["afterOccurrenceIds"];
     const grouped =
       before?.length || after?.length
         ? `  ${accent("·")}  ${before?.length ?? (entry["beforeOccurrenceId"] ? 1 : 0)} → ${after?.length ?? (entry["afterOccurrenceId"] ? 1 : 0)}`
         : "";
-    const matches = entry["matches"] as JsonObject[] | undefined;
-    const related = entry["related"] as JsonObject[] | undefined;
-    const knownScanIds = entry["knownScanIds"] as string[] | undefined;
+    const matches = entry["matches"];
+    const related = entry["related"];
+    const knownScanIds = entry["knownScanIds"];
     const knownScans = knownScanIds?.length
       ? ` in ${clean(knownScanIds[0]).slice(0, 8)}${knownScanIds.length > 1 ? ` … ${clean(knownScanIds[knownScanIds.length - 1]).slice(0, 8)}` : ""}`
       : "";
@@ -158,7 +218,7 @@ export function renderScanHistory(
       command === "show" && matches?.length && entry["knownSince"]
         ? `  ${accent("·")}  ${strong(`Known since ${KNOWN_SINCE_DATE.format(new Date(clean(entry["knownSince"])))}`)}${knownScans}`
         : "";
-    const location = (entry["locations"] as JsonObject[] | undefined)?.[0];
+    const location = entry.locations?.[0];
     const path =
       entry["path"] ??
       entry["locationPath"] ??
@@ -209,10 +269,11 @@ export function renderScanHistory(
   };
 
   if (command === "list") {
-    const scans = result["scans"] as JsonObject[];
-    const latest = scans.find(
-      (scan) => (scan["progress"] as JsonObject)["status"] === "complete",
-    )?.["findingCount"];
+    const result = historyViews[command].parse(reply);
+    const scans = result["scans"];
+    const latest = scans.find((scan) => scan.progress.status === "complete")?.[
+      "findingCount"
+    ];
     const repositoryPaths = new Set(
       scans.map((scan) => String(scan["targetPath"])),
     );
@@ -238,7 +299,7 @@ export function renderScanHistory(
       );
     }
     for (const scan of scans) {
-      const status = clean((scan["progress"] as JsonObject)["status"]);
+      const status = clean(scan.progress.status);
       const complete = status === "complete";
       const statusColor = complete ? 32 : status === "running" ? 36 : 31;
       const statusLabel = paint(
@@ -291,7 +352,8 @@ export function renderScanHistory(
       }
     }
   } else if (command === "findings") {
-    const findings = result["findings"] as JsonObject[];
+    const result = historyViews[command].parse(reply);
+    const findings = result["findings"];
     const repository = clean(result["repository"]);
     if (options.missingRepositoryHistory) {
       lines.push(`  No saved scan for ${repository}`);
@@ -312,21 +374,17 @@ export function renderScanHistory(
         );
     }
   } else if (command === "show") {
-    const status = clean((result["progress"] as JsonObject)["status"]);
+    const result = historyViews[command].parse(reply);
+    const status = clean(result.progress.status);
     const statusColor =
       status === "complete" ? 32 : status === "running" ? 36 : 31;
     lines.push(
-      `  ${strong(clean(basename(result["targetPath"] as string)))}  ${accent("·")}  ${clean(result["scanId"])}`,
+      `  ${strong(clean(basename(result["targetPath"])))}  ${accent("·")}  ${clean(result["scanId"])}`,
       `  ${paint(`${status === "complete" ? "✓" : "●"} ${status.toUpperCase()}`, statusColor)}  ${accent("·")}  ${clean(result["mode"])}`,
     );
     for (const [label, time] of savedScanTimestamps(result))
       lines.push(`  ${strong(label.toUpperCase())}  ${clean(time)}`);
-    const canonicalCoverage = result["coverage"] as
-      | (CoverageSummary & {
-          deferredCount?: number;
-          deferredReview?: { reason: string; paths: string[] }[];
-        })
-      | undefined;
+    const canonicalCoverage = result.coverage;
     if (canonicalCoverage) {
       wrap(
         formatCoverageScopeParts(canonicalCoverage),
@@ -350,7 +408,7 @@ export function renderScanHistory(
         `  ${strong("PARENT SCAN")}  ${clean(result["parentScanId"]).slice(0, 8)}`,
       );
     }
-    const summary = result["severityCounts"] as JsonObject | undefined;
+    const summary = result["severityCounts"];
     if (summary) {
       lines.push(
         `  ${Object.entries(summary)
@@ -370,20 +428,20 @@ export function renderScanHistory(
           .join(`  ${accent("·")}  `)}`,
       );
     }
-    const recipe = result["recipe"] as JsonObject | undefined;
-    const target = recipe?.["target"] as JsonObject | undefined;
+    const recipe = result["recipe"];
+    const target = recipe?.["target"];
     if (target) {
       lines.push(
         `  ${strong("SAVED SCOPE")}  ${clean(JSON.stringify(target))}`,
       );
     }
-    const deepScan = recipe?.["deepScan"] as JsonObject | undefined;
+    const deepScan = recipe?.["deepScan"];
     if (deepScan) {
       lines.push(
         `  ${strong("DEEP SCAN")}  ${clean(JSON.stringify(deepScan))}`,
       );
     }
-    const config = recipe?.["config"] as JsonObject | undefined;
+    const config = recipe?.["config"];
     if (config && Object.keys(config).length > 0) {
       lines.push(
         `  ${strong("CONFIGURATION")}  ${Object.entries(config)
@@ -393,8 +451,7 @@ export function renderScanHistory(
           .join(`  ${accent("·")}  `)}`,
       );
     }
-    const coverage = (result["progress"] as JsonObject)["coverage"] as
-      JsonObject | undefined;
+    const coverage = result.progress.coverage;
     if (status === "complete") {
       if (coverage?.["filesTotal"] != null) {
         const estimate =
@@ -451,8 +508,7 @@ export function renderScanHistory(
         );
       }
     }
-    const knowledgeBase = recipe?.["knowledgeBasePaths"] as
-      string[] | undefined;
+    const knowledgeBase = recipe?.["knowledgeBasePaths"];
     if (knowledgeBase?.length) {
       lines.push(
         `  ${strong("KNOWLEDGE BASE")}  ${knowledgeBase.map((path) => dim(clean(path))).join(", ")}`,
@@ -470,27 +526,27 @@ export function renderScanHistory(
       if (recipe["leadsSha256"] !== undefined)
         lines.push(`    sha256:${clean(recipe["leadsSha256"])}`);
     }
-    const inputs = recipe?.["scanInputs"] as JsonObject | undefined;
+    const inputs = recipe?.["scanInputs"];
     if (inputs) {
       lines.push(
         `  ${strong("SCAN INSTRUCTIONS")}  ${inputs["scanPromptSha256"] ? `sha256:${clean(inputs["scanPromptSha256"])}` : "none"}`,
       );
-      const knowledge = inputs["knowledgeBase"] as JsonObject | null;
+      const knowledge = inputs["knowledgeBase"];
       if (knowledge) {
         lines.push(
           `  ${strong("KNOWLEDGE SNAPSHOT")}  sha256:${clean(knowledge["sha256"])}`,
         );
-        for (const document of knowledge["documents"] as JsonObject[]) {
+        for (const document of knowledge["documents"]) {
           lines.push(
             `    ${clean(document["name"])}  sha256:${clean(document["sha256"])}`,
           );
         }
       }
     }
-    const artifacts = result["artifacts"] as JsonObject | undefined;
+    const artifacts = result["artifacts"];
     if (artifacts && Object.keys(artifacts).length > 0) {
       lines.push(`  ${strong("ARTIFACTS")}`);
-      const scanDirectory = result["scanDir"] as string | undefined;
+      const scanDirectory = result["scanDir"];
       if (scanDirectory) lines.push(`    ${dim(clean(scanDirectory))}`);
       for (const [kind, path] of Object.entries(artifacts)) {
         const label = kind.replace(/([a-z])([A-Z])/g, "$1 $2").toUpperCase();
@@ -502,7 +558,7 @@ export function renderScanHistory(
         );
       }
     }
-    const findings = result["findings"] as JsonObject[];
+    const findings = result["findings"];
     if (findings.length > 0) {
       const count =
         typeof result["findingCount"] === "number"
@@ -522,15 +578,14 @@ export function renderScanHistory(
       }
     }
   } else if (command === "compare") {
+    const result = historyViews[command].parse(reply);
     if (result["repository"]) {
-      lines.push(
-        `  ${strong(clean(basename(result["repository"] as string)))}`,
-      );
+      lines.push(`  ${strong(clean(basename(result["repository"])))}`);
     }
     lines.push(
       `  ${clean(result["beforeScanId"]).slice(0, 8)} → ${clean(result["afterScanId"]).slice(0, 8)}`,
     );
-    const groups = Map.groupBy(result["findings"] as JsonObject[], (entry) =>
+    const groups = Map.groupBy(result["findings"], (entry) =>
       entry["status"] === "unknown" &&
       entry["reason"] ===
         "The affected path was excluded or outside the later scope."
@@ -575,7 +630,7 @@ export function renderScanHistory(
         finding(entry, status !== "not_rescanned");
       }
     }
-    const related = result["related"] as JsonObject[] | undefined;
+    const related = result["related"];
     if (related?.length) {
       lines.push("", `  ${strong("Related findings, kept separate")}`);
       for (const relation of related) {
@@ -587,8 +642,9 @@ export function renderScanHistory(
       }
     }
   } else {
+    const result = historyViews[command].parse(reply);
     lines.push(
-      `  ${strong(clean(basename(result["repository"] as string)))}`,
+      `  ${strong(clean(basename(result["repository"])))}`,
       "",
       `  ${paint("●", 36)} ${clean(result["scanCount"])} scan${result["scanCount"] === 1 ? "" : "s"}    ${paint("↔", 36)} ${clean(result["matchedPairs"])} comparison${result["matchedPairs"] === 1 ? "" : "s"}    ${paint("◆", 32)} ${clean(result["findingMatches"])} root-cause match${result["findingMatches"] === 1 ? "" : "es"}`,
     );

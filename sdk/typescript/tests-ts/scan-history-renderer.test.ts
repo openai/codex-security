@@ -16,6 +16,12 @@ const show = (fields: JsonObject) =>
   renderScanHistory({ ...scan, ...fields }, "show", plain);
 
 describe("scan history renderer", () => {
+  test("rejects the wrong history reply before rendering an empty page", () => {
+    expect(() => renderScanHistory({ scans: [] }, "compare", plain)).toThrow(
+      "findings",
+    );
+  });
+
   test("distinguishes recorded coverage from the saved recipe", () => {
     const recipe = {
       target: { kind: "paths", paths: ["src"] },

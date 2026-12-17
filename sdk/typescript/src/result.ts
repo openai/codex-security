@@ -1,3 +1,4 @@
+import { ContractValidationError } from "./errors.js";
 import { isSafeNonNegativeInteger } from "./value.js";
 import type { ScanPricingContext } from "./cost-model.js";
 import { statSync } from "node:fs";
@@ -11,11 +12,7 @@ import type {
   ThreatModel,
 } from "./models.js";
 import { estimateScanCost, type ScanCost } from "./cost.js";
-import {
-  meetsSeverity,
-  severityThresholdRank,
-  type ScanSettings,
-} from "./scan-settings.js";
+import { atOrAboveSeverity, type ScanSettings } from "./scan-settings.js";
 
 export interface TurnResultMetadata {
   id?: string;
@@ -71,6 +68,28 @@ export function deferredReviewCount(
   return isSafeNonNegativeInteger(count) ? count : undefined;
 }
 
+function scanDetails({ mode, review, manifest, coverage }: ScanResultOptions) {
+  mode ??= manifest.scan.mode ?? coverage?.mode;
+  if (mode === undefined)
+    throw new ContractValidationError(
+      "Scan result requires a scan mode or legacy coverage.",
+    );
+  review ??= manifest.scan.review;
+  if (review === undefined) {
+    if (!coverage)
+      throw new ContractValidationError(
+        "Scan result requires review metadata or legacy coverage.",
+      );
+    review = {
+      ...(Array.isArray(coverage.deferred)
+        ? { deferredCount: coverage.deferred.length }
+        : {}),
+      excludedPaths: coverage.explicitExclusions.map((item) => item.pattern),
+    };
+  }
+  return { mode, review };
+}
+
 /** Saved scan artifacts and any available usage estimates or follow-up results. */
 export class ScanResult {
   public readonly mode: NonNullable<ScanManifest["scan"]["mode"]>;
@@ -92,19 +111,11 @@ export class ScanResult {
   public ownerSuggestionsError: string | undefined;
 
   public constructor(options: ScanResultOptions) {
-    this.mode =
-      options.mode ?? options.manifest.scan.mode ?? options.coverage!.mode;
+    const { mode, review } = scanDetails(options);
+    this.mode = mode;
     this.manifest = options.manifest;
     this.findings = options.findings;
-    this.review = options.review ??
-      options.manifest.scan.review ?? {
-        ...(Array.isArray(options.coverage!.deferred)
-          ? { deferredCount: options.coverage!.deferred.length }
-          : {}),
-        excludedPaths: options.coverage!.explicitExclusions.map(
-          (item) => item.pattern,
-        ),
-      };
+    this.review = review;
     this.scanDir = options.scanDir;
     this.threadId = options.threadId;
     this.turnResult = options.turnResult;
@@ -169,13 +180,10 @@ export class ScanResult {
   }
 
   public hasFindingsAtOrAbove(threshold: SeverityLevel): boolean {
-    severityThresholdRank(threshold);
-    return this.findings.findings.some((finding) =>
-      meetsSeverity(finding, threshold),
-    );
+    return this.findings.findings.some(atOrAboveSeverity(threshold));
   }
 
-  public toJSON(): Record<string, unknown> {
+  public toJSON() {
     return {
       manifest: this.manifest,
       repositoryFindings: this.repositoryFindings,
@@ -199,3 +207,6 @@ export class ScanResult {
     };
   }
 }
+
+/** Fields emitted by ScanResult.toJSON(), without CLI-only warnings. */
+export type ScanResultJSON = ReturnType<ScanResult["toJSON"]>;
