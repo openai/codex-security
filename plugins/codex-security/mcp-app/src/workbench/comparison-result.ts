@@ -90,16 +90,14 @@ function registeredSelection(database: DatabaseSync, scan: Scan) {
     const paths = registeredDiffPaths(row.source_scopes_json);
     return paths === undefined
       ? undefined
-      : findingPathMatcher(paths ?? new Set<string>());
+      : findingPathMatcher({ includePaths: paths ?? new Set<string>() });
   }
   const recipe = scanRecipe(row);
   const target = recipe?.target;
   if (!isRecord(target) || target.kind !== "paths") return;
-  const { includePaths, filePaths } = registeredPathSelection(
-    target.paths,
-    recipe?.scopeFilePaths ?? [],
+  return findingPathMatcher(
+    registeredPathSelection(target.paths, recipe?.scopeFilePaths ?? []),
   );
-  return findingPathMatcher(includePaths, filePaths);
 }
 
 function covers(

@@ -1,4 +1,4 @@
-import { findingPathMatcher } from "./finding-scope.js";
+import { findingPathMatcher, type FindingPathScope } from "./finding-scope.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import { AsyncLock } from "./async-lock.js";
 import type {
@@ -565,20 +565,9 @@ function workerFindingScope(context: WorkerFindingScope) {
 /** Keep findings with at least one location in the host's requested paths. */
 export function findingsWithinScope<
   Finding extends { locations: readonly { path: string }[] },
->(
-  findings: Finding[],
-  {
-    includePaths,
-    filePaths = [],
-    excludePaths = [],
-  }: {
-    includePaths: readonly string[] | ReadonlySet<string>;
-    filePaths?: readonly string[];
-    excludePaths?: readonly string[];
-  },
-): Finding[] {
-  const diff = "has" in includePaths;
-  const matches = findingPathMatcher(includePaths, filePaths, excludePaths);
+>(findings: Finding[], scope: FindingPathScope): Finding[] {
+  const diff = "has" in scope.includePaths;
+  const matches = findingPathMatcher(scope);
   if (!matches) return findings;
   return findings.filter((finding) =>
     finding.locations.some((location) => {

@@ -1,11 +1,17 @@
 import { posix } from "node:path";
 
+export interface FindingPathScope {
+  includePaths: readonly string[] | ReadonlySet<string>;
+  filePaths?: readonly string[];
+  excludePaths?: readonly string[];
+}
+
 /** Match normalized paths against the frozen selection, independent of the live checkout. */
-export function findingPathMatcher(
-  includePaths: readonly string[] | ReadonlySet<string>,
-  filePaths: readonly string[] = [],
-  excludePaths: readonly string[] = [],
-) {
+export function findingPathMatcher({
+  includePaths,
+  filePaths = [],
+  excludePaths = [],
+}: FindingPathScope) {
   const normalize = (scope: string) =>
     posix.normalize(scope).replace(/\/$/u, "");
   const exclusions = excludePaths.map(normalize);
