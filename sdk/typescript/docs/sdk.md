@@ -295,10 +295,18 @@ const security = new CodexSecurity({
 ```
 
 Constructor options are `codexOverrides`, `pythonPath`, and `pluginPath`.
-The SDK uses the bundled runtime and plugin by default. It accepts `pythonPath`
-for compatibility and ignores it for bundled operations. To choose a model,
-set `codexOverrides.model`.
+The SDK uses the bundled runtime and plugin by default. The deprecated
+`pythonPath` never selects a runtime. When resuming a workflow or bulk scan
+created with an explicit interpreter path, supply the original value so the
+SDK can verify the saved configuration. To choose a model, set `codexOverrides.model`.
 For a custom `pluginPath`, check [custom plugin compatibility](#custom-plugins).
+
+The deprecated `resolvePluginPython()` export remains available to direct
+callers. It resolves only `configuredPath` or the `PYTHON` environment variable.
+Without either selection it throws `PluginPythonUnavailableError`, even if
+Python is on `PATH`. It no longer searches managed runtimes or runs a probe.
+The returned path identifies an executable and carries no guarantee that it
+is a Python interpreter or supports a particular version.
 
 With bundled Codex, OpenAI scans automatically request Daybreak Blue when the
 selected model advertises it for the scan's credentials. Set `cyberAccessProgram`
@@ -655,6 +663,11 @@ From the SDK, use `generatePolicy()`, `preflightPolicy()`, or `previewPolicy()`.
 [policy generation](cli.md#generate-a-security-policy) for SDK examples,
 policy locations and reporting instructions, headless use, and saved artifacts.
 
+For a raw unified diff, call `securityPolicyDiff(draft)` or
+`securityPolicyDiff(draft, undefined, signal)` to support cancellation.
+For changed drafts, the SDK awaits a resolver passed as the deprecated second
+argument and propagates its errors. Node ignores interpreter paths. Hunk boundaries can change for repeated or reordered lines.
+
 ### Exports and CI
 
 Export a completed scan's findings to a SARIF file:
@@ -999,6 +1012,14 @@ in its [verified release attestation](https://github.com/openai/codex-security/b
 
 ### Custom plugins
 
+Standard, Deep and mock scans, scan imports, and saved scan operations require
+the Node.js `mcp/helpers.mjs workbench-cli` protocol. Use a plugin that declares
+`codexSecurity.workbenchCli: 1` in `.codex-plugin/plugin.json`. For plugins
+without that declaration, the SDK runs `workbench-cli --help` before
+registration. This command must succeed and print `workbench-cli` to stdout.
+A matching plugin version alone does not establish compatibility.
+Upgrade incompatible plugins or omit `pluginPath` to use the bundled plugin.
+
 New and resumed Deep Scans require a plugin with `directDeepScanEngine: 1`,
 `workerProviderSnapshot: 4`, and isolated worker configuration support. Older
 custom plugins fail before scan execution; update the plugin or omit `pluginPath`
@@ -1008,9 +1029,8 @@ execution capabilities.
 Use the current shell or Windows launcher for runtime-root routing. The SDK does
 not adapt the older `node ./mcp/server.mjs` MCP entrypoint.
 
-Custom plugins must support the current workbench protocol for scan comparison
-and archival. The SDK does not adapt older payloads or archive scan directories
-on behalf of older workbench implementations.
+For scan comparison and archival, the plugin must also support the current
+request payloads. The SDK does not archive directories on its behalf.
 
 ### Older progress integrations
 

@@ -30,10 +30,12 @@ import {
   pluginMetadata,
   prepareScanRegistrationOutput,
   preparePersistentOutputRoot,
+  publishExclusive,
   registrationIds,
   requireOutputOutsideRepository,
   requirePrivateOutputDirectory,
   requireSecureOutputAncestry,
+  requireWorkbenchCli,
   resolvePluginPath,
   runWorkbench,
   scanRegistrationArgs,
@@ -42,6 +44,7 @@ import {
   type ProcessEnvironment,
   type WorkbenchCommandOptions,
 } from "./runtime.js";
+import { notify } from "./value.js";
 import { VERSION } from "./version.js";
 
 export interface ImportScanOptions {
@@ -110,6 +113,11 @@ export async function importScan(
     join(await realpath(tmpdir()), "codex-security-import-"),
   );
   const workbench = dependencies.runWorkbench ?? runWorkbench;
+  const cleanup = (dir: string) =>
+    cleanupSdkDirectory(dir).catch((error: unknown) => {
+      const message = `Could not clean up after the Codex Security import: ${errorMessage(error)}`;
+      notify(() => dependencies.onWarning?.(message));
+    });
   let activeScan: RegisteredScan | undefined;
   let scanDir = "";
   try {
@@ -143,7 +151,10 @@ export async function importScan(
       );
     }
     signal?.throwIfAborted();
-    await validateOutputDir(options.outputDir, options.archiveExisting);
+    const requestedOutput = await validateOutputDir(
+      options.outputDir,
+      options.archiveExisting,
+    );
     if (options.dryRun) {
       return {
         dryRun: true,
@@ -154,6 +165,17 @@ export async function importScan(
     }
     const plugin = await pluginMetadata(pluginRoot);
     const stateDirectory = codexSecurityStateDirectory(environment);
+    if (options.config?.pluginPath !== undefined)
+      await requireWorkbenchCli({
+        pluginRoot,
+        environment,
+        protectedRoot: [
+          dirname(inputPath),
+          join(stateDirectory, "imports"),
+          requestedOutput ?? join(stateDirectory, "scans"),
+        ],
+        signal,
+      });
     // A retained input directory is the scan target, independent of the caller's repository.
     const repository = await preparePersistentOutputRoot(
       stateDirectory,
@@ -163,13 +185,20 @@ export async function importScan(
     requirePrivateOutputDirectory(await lstat(repository), repository);
     await requireSecureOutputAncestry(repository);
     const sourcePath = join(repository, `source.${options.format}`);
+    // Keep partial writes out of the target that concurrent imports snapshot.
+    const staging = await mkdtemp(join(dirname(repository), ".import-"));
     try {
-      await writeFile(sourcePath, source, { flag: "wx", signal });
+      const temporary = join(staging, basename(sourcePath));
+      await writeFile(temporary, source, { flag: "wx", mode: 0o600, signal });
+      signal?.throwIfAborted();
+      await publishExclusive(temporary, sourcePath);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       if (!(await readImportSource(sourcePath, signal)).equals(source)) {
         throw new CodexSecurityError("The retained import source has changed.");
       }
+    } finally {
+      await cleanup(staging);
     }
     const outputRoot =
       options.outputDir === undefined
@@ -183,7 +212,7 @@ export async function importScan(
       options.archiveExisting,
     );
     const workbenchOptions: WorkbenchCommandOptions = {
-      protectedRoot: repository,
+      protectedRoot: [repository, scanDir],
       pluginRoot,
       environment: { ...environment, CODEX_SECURITY_STATE_DIR: stateDirectory },
       signal,
@@ -312,14 +341,6 @@ export async function importScan(
     }
     throw error;
   } finally {
-    await cleanupSdkDirectory(workspace).catch((error: unknown) => {
-      void Promise.resolve()
-        .then(() =>
-          dependencies.onWarning?.(
-            `Could not clean up after the Codex Security import: ${errorMessage(error)}`,
-          ),
-        )
-        .catch(() => {});
-    });
+    await cleanup(workspace);
   }
 }

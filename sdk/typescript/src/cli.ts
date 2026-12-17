@@ -399,6 +399,7 @@ import {
   preserveCredentialHomeSettings,
   writeCredentialHomeConfig,
   requireOutputOutsideRepositories,
+  requireWorkbenchCli,
   canonicalConfigPath,
   canonicalizeModelSafePath,
   codexSecurityCredentialAllowsAmbientImport,
@@ -1882,25 +1883,23 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
             ),
           );
     try {
-      return await runWorkbench(
-        {
-          allowPathLookup: boundaries?.complete,
-          protectedRoot: [
-            ...protectedRoots,
-            ...gitProtectedRoots,
-            ...discoveryRoots,
-          ],
-          pluginRoot:
-            workspace === undefined
-              ? await bundledPluginRoot()
-              : await resolvePluginPath(pluginPath, workspace, signal),
-          environment,
-          signal,
-          failureMessage,
-        },
-        args,
-        input,
-      );
+      const options = {
+        allowPathLookup: boundaries?.complete,
+        protectedRoot: [
+          ...protectedRoots,
+          ...gitProtectedRoots,
+          ...discoveryRoots,
+        ],
+        pluginRoot:
+          workspace === undefined
+            ? await bundledPluginRoot()
+            : await resolvePluginPath(pluginPath, workspace, signal),
+        environment,
+        signal,
+        failureMessage,
+      };
+      if (workspace !== undefined) await requireWorkbenchCli(options);
+      return await runWorkbench(options, args, input);
     } finally {
       if (workspace !== undefined)
         await cleanupSdkDirectory(workspace).catch(() => undefined);

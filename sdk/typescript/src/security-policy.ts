@@ -1030,9 +1030,7 @@ export async function runSecurityPolicyStages(options: {
 
 /**
  * Raw unified diff computed in Node. Use CodexSecurity.previewPolicy() for terminal output.
- * @param python Deprecated interpreter selection. Strings and resolver results no longer
- * select an executable. An explicit resolver is still awaited when there is a change,
- * and its errors propagate.
+ * @param python Deprecated. Changed drafts await callbacks but ignore the returned path.
  */
 export async function securityPolicyDiff(
   draft: SecurityPolicyDraft,

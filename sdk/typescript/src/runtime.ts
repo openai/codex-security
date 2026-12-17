@@ -208,6 +208,8 @@ export interface PluginPythonOptions {
 }
 
 export interface WorkbenchCommandOptions {
+  /** @internal Claim the bulk checkout when registration can first reach the helper. */
+  onRegistrationStart?: () => void;
   pluginRoot: string;
   environment: ProcessEnvironment;
   stateDirectory?: string;
@@ -1054,6 +1056,46 @@ async function workbenchNode(options: WorkbenchCommandOptions) {
   };
 }
 
+export async function pluginCapabilities(pluginRoot: string) {
+  const source = await readFile(
+    join(pluginRoot, ".codex-plugin", "plugin.json"),
+    "utf8",
+  ).catch(nullIfMissingFile);
+  if (source === null) return undefined;
+  const manifest: unknown = JSON.parse(source);
+  const capabilities = isRecord(manifest)
+    ? manifest["codexSecurity"]
+    : undefined;
+  return isRecord(capabilities) ? capabilities : undefined;
+}
+
+/** Check the selected plugin before preparing a scan or retaining an import. */
+export async function requireWorkbenchCli(options: WorkbenchCommandOptions) {
+  const { pluginRoot, signal } = options;
+  signal?.throwIfAborted();
+  const version = (await pluginCapabilities(pluginRoot))?.["workbenchCli"];
+  const entry = join(pluginRoot, "mcp", "helpers.mjs");
+  if ((await stat(entry).catch(nullIfMissingPath))?.isFile()) {
+    if (version === 1) return;
+    if (version === undefined) {
+      // Early Node plugins supported the protocol before the manifest flag.
+      // Their help command needs neither a scan payload nor host credentials.
+      const node = await workbenchNode(options);
+      const result = await runCodexCommand(
+        { command: node.executable },
+        [entry, "workbench-cli", "--help"],
+        { SystemRoot: process.env["SystemRoot"] },
+        undefined,
+        signal,
+      );
+      if (result.success && /\bworkbench-cli\b/u.test(result.stdout)) return;
+    }
+  }
+  throw new LocalPluginBootstrapError(
+    "The selected plugin must support the Node.js workbench-cli protocol. Update the custom plugin or omit --plugin-path (SDK pluginPath) to use the bundled plugin.",
+  );
+}
+
 export async function runWorkbench(
   options: WorkbenchCommandOptions,
   args: readonly string[],
@@ -1154,7 +1196,14 @@ export async function runWorkbench(
           : {}),
       }),
       request,
-      signal,
+      signal && args[0] === "register-cli-scan" && options.onRegistrationStart
+        ? () => {
+            // Campaign tool discovery is asynchronous, even after resolving Node.
+            signal.throwIfAborted();
+            options.onRegistrationStart?.();
+            return signal;
+          }
+        : signal,
       { registrationHandshake },
     );
     if (!result.success) {
@@ -1535,7 +1584,7 @@ export async function prepareOutputDir(
   );
 }
 
-async function publishExclusive(temporary: string, destination: string) {
+export async function publishExclusive(temporary: string, destination: string) {
   try {
     await link(temporary, destination);
   } catch (error) {
@@ -2975,8 +3024,9 @@ export async function pluginMetadata(
   return { name: PLUGIN_NAME, version };
 }
 
-/** @deprecated Resolves an explicitly selected executable for legacy callers.
- * The SDK no longer starts or probes interpreters.
+/** @deprecated The SDK no longer needs an interpreter. This helper only resolves
+ * configuredPath or PYTHON. It does not discover runtimes or verify that the
+ * selected executable is Python.
  */
 export async function resolvePluginPython(
   options: PluginPythonOptions = {},
