@@ -22,7 +22,7 @@ import { delimiter, dirname, join, normalize, resolve } from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
-import { describe, expect, test, mock } from "bun:test";
+import { afterEach, describe, expect, test, mock } from "bun:test";
 import type {
   CodexSecurityConfig,
   JsonObject,
@@ -71,7 +71,7 @@ import {
 import { runCommand } from "./support/shell.js";
 import {
   scopedTemporaryDirectory,
-  temporaryDirectory,
+  useTestDirectory,
 } from "./support/temporary-directories.js";
 import { git } from "./git-fixture.js";
 import { fail, throwing } from "./support/errors.js";
@@ -81,6 +81,8 @@ import {
   runCapturedCli,
   delayedError,
 } from "./support/cli-run.js";
+
+const temporaryDirectory = useTestDirectory(afterEach);
 
 async function historyOutput(
   args: string[],
@@ -1051,39 +1053,35 @@ CodexSecurity.prototype.run = async (repository, options) => {
       const currentDirectory = join(root, "entry");
       const physical = join(root, "physical");
       const output = join(root, "results");
-      try {
-        await mkdir(currentDirectory);
-        await mkdir(join(physical, "child"), { recursive: true });
-        await multiscanInventory(physical);
-        await multiscanInventory(currentDirectory);
-        await symlink(join(physical, "child"), join(currentDirectory, "link"));
-        const { stdout, stderr, runCli } = createCliTest(main);
-        expect(
-          await runCli(
-            [
-              "bulk-scan",
-              "link/../repositories.csv",
-              "--output-dir",
-              output,
-              "--json",
-            ],
-            dependencies({ currentDirectory }),
-          ),
-          stderr.text(),
-        ).toBe(0);
-        expect(JSON.parse(stdout.text())).toMatchObject({
-          total: 1,
-          completed: 1,
-          failed: 0,
-        });
-        expect(
-          parseJsonLines(await readFile(join(output, "results.jsonl"), "utf8")),
-        ).toMatchObject([
-          { repository: join(physical, "repository"), status: "completed" },
-        ]);
-      } finally {
-        await rm(root, { recursive: true, force: true });
-      }
+      await mkdir(currentDirectory);
+      await mkdir(join(physical, "child"), { recursive: true });
+      await multiscanInventory(physical);
+      await multiscanInventory(currentDirectory);
+      await symlink(join(physical, "child"), join(currentDirectory, "link"));
+      const { stdout, stderr, runCli } = createCliTest(main);
+      expect(
+        await runCli(
+          [
+            "bulk-scan",
+            "link/../repositories.csv",
+            "--output-dir",
+            output,
+            "--json",
+          ],
+          dependencies({ currentDirectory }),
+        ),
+        stderr.text(),
+      ).toBe(0);
+      expect(JSON.parse(stdout.text())).toMatchObject({
+        total: 1,
+        completed: 1,
+        failed: 0,
+      });
+      expect(
+        parseJsonLines(await readFile(join(output, "results.jsonl"), "utf8")),
+      ).toMatchObject([
+        { repository: join(physical, "repository"), status: "completed" },
+      ]);
     },
   );
 
@@ -2315,9 +2313,9 @@ CodexSecurity.prototype.run = async (repository, options) => {
       maxDiscoveryRuns: 10,
       maxTimeHours: 1.5,
     });
+    expect(pathConfig?.pythonPath).toBeUndefined();
     expect(pathConfig).toMatchObject({
       pluginPath: "plugin.zip",
-      pythonPath: "/managed/python",
       codexOverrides: { features: { goals: true } },
     });
 
@@ -4170,36 +4168,30 @@ command="synthetic-auth"`,
       throw new OutputInsideProtectedRootError(output, worktree);
     });
 
-    try {
-      expect(
-        await runCli(
-          ["scan", repository, "--output-dir", output, "--json"],
-          failing,
-        ),
-      ).toBe(2);
-      expect(JSON.parse(stdout.text())).toMatchObject({
-        status: "failed",
-        code: "SCAN_FAILED",
-        message: expect.stringContaining(
-          "Scan output directory must be outside",
-        ),
-      });
-      expect(stderr.text()).toContain(
-        "Scan output directory must be outside the scanned directory and any enclosing Git worktree.",
-      );
-      expect(stderr.text()).toContain(`Resolved path:  ${output}`);
-      expect(stderr.text()).toContain(`Protected root: ${worktree}`);
-      expect(stderr.text()).toContain(
-        "Scan artifacts cannot be written inside the protected scan root.",
-      );
-      expect(stderr.text()).toContain(
-        process.platform === "win32"
-          ? `Re-run (PowerShell) with --output-dir '${suggestion.replaceAll("'", "''")}'.`
-          : `Re-run with --output-dir '${suggestion.replaceAll("'", `'"'"'`)}'.`,
-      );
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
+    expect(
+      await runCli(
+        ["scan", repository, "--output-dir", output, "--json"],
+        failing,
+      ),
+    ).toBe(2);
+    expect(JSON.parse(stdout.text())).toMatchObject({
+      status: "failed",
+      code: "SCAN_FAILED",
+      message: expect.stringContaining("Scan output directory must be outside"),
+    });
+    expect(stderr.text()).toContain(
+      "Scan output directory must be outside the scanned directory and any enclosing Git worktree.",
+    );
+    expect(stderr.text()).toContain(`Resolved path:  ${output}`);
+    expect(stderr.text()).toContain(`Protected root: ${worktree}`);
+    expect(stderr.text()).toContain(
+      "Scan artifacts cannot be written inside the protected scan root.",
+    );
+    expect(stderr.text()).toContain(
+      process.platform === "win32"
+        ? `Re-run (PowerShell) with --output-dir '${suggestion.replaceAll("'", "''")}'.`
+        : `Re-run with --output-dir '${suggestion.replaceAll("'", `'"'"'`)}'.`,
+    );
   });
 
   test("explains when the temporary root is inside the protected scan root", async () => {
@@ -4217,18 +4209,14 @@ command="synthetic-auth"`,
       );
     });
 
-    try {
-      expect(await runCli(["scan", worktree], failing)).toBe(2);
-      expect(stdout.text()).toBe("");
-      expect(stderr.text()).toContain(
-        "Temporary directory must be outside the scanned directory and any enclosing Git worktree.",
-      );
-      expect(stderr.text()).toContain(`Resolved path:  ${temporary}`);
-      expect(stderr.text()).toContain(`Protected root: ${worktree}`);
-      expect(stderr.text()).toContain("Set TMPDIR (or TEMP on Windows)");
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
+    expect(await runCli(["scan", worktree], failing)).toBe(2);
+    expect(stdout.text()).toBe("");
+    expect(stderr.text()).toContain(
+      "Temporary directory must be outside the scanned directory and any enclosing Git worktree.",
+    );
+    expect(stderr.text()).toContain(`Resolved path:  ${temporary}`);
+    expect(stderr.text()).toContain(`Protected root: ${worktree}`);
+    expect(stderr.text()).toContain("Set TMPDIR (or TEMP on Windows)");
   });
 
   test("explains how to fix an overlapping state directory", async () => {

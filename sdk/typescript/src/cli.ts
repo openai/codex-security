@@ -165,7 +165,7 @@ import {
   environmentEntry,
   readCodexHomeConfig,
   OPENAI_KEY_VARIABLES,
-  withoutOpenAiApiKeys,
+  withoutProviderKeys,
 } from "./auth.js";
 import {
   definedEnvironment,
@@ -337,7 +337,6 @@ import {
   OutputDirectoryError,
   OutputInsideProtectedRootError,
   PluginBootstrapError,
-  PluginPythonUnavailableError,
   SandboxUnavailableError,
   errorMessage,
   ScanCostLimitExceededError,
@@ -400,6 +399,7 @@ import {
   preserveCredentialHomeSettings,
   writeCredentialHomeConfig,
   requireOutputOutsideRepositories,
+  requireWorkbenchCli,
   canonicalConfigPath,
   canonicalizeModelSafePath,
   codexSecurityCredentialAllowsAmbientImport,
@@ -409,19 +409,16 @@ import {
   logoutCredentialHome,
   executablePathForSpawn,
   environmentWithGit,
-  isPythonPathCandidate,
   expandHome,
   resolveInputPath,
   resolveParentTraversal,
   prepareCodexSecurityCredentialHome,
   resolveCodexCommand,
-  resolvePluginPython,
   pluginMetadata,
   runWorkbench,
   workbenchEnvironment,
   setCodexSecurityCredentialLogout,
   type CodexCommand,
-  type PluginPythonOptions,
 } from "./runtime.js";
 import {
   recordFindingLinks,
@@ -496,11 +493,11 @@ import {
   normalizeRepository,
   trustedGitCommand,
   type ScanTarget,
-  relativePathIsOutside as isOutsidePath,
 } from "./targets.js";
 import {
   inspectTrustedExecutable,
   isWithin,
+  relativeWithin,
   resolveTrustedExecutable,
 } from "./trusted-executable.js";
 import {
@@ -614,7 +611,7 @@ function runtimeOptions(value: typeof optionValue) {
       ),
     python: value("--python")
       .optional()
-      .describe("Python interpreter (default: PYTHON or automatic discovery)."),
+      .describe("Deprecated. Accepted for compatibility and ignored."),
     codex: z
       .array(value("--codex"))
       .default([])
@@ -691,6 +688,18 @@ function repeatedValue(flag: string) {
 // Keep absent scan options undefined so that project settings still apply.
 function optionalRepeatedValue(flag: string) {
   return z.array(optionValue(flag)).optional().meta({ default: [] });
+}
+
+// These commands parse absent switches as false and repeated options as [].
+function hasSkillOverrides({ auth, ...options }: Record<string, unknown>) {
+  return (
+    (auth !== undefined && auth !== "auto") ||
+    Object.values(options).some((value) =>
+      Array.isArray(value)
+        ? value.length > 0
+        : value !== undefined && value !== false,
+    )
+  );
 }
 
 function remediationInputOptions(verb: "Patch" | "Verify") {
@@ -1352,12 +1361,12 @@ interface ScanArguments extends ResolvedScanSettings {
   resumeScanId?: string;
   mock?: boolean;
   workflowId?: string;
+  pythonPath?: string;
   safetyIdentifier?: string;
   verbose?: boolean;
   repository?: string;
   archiveExisting: boolean;
   pluginPath?: string;
-  pythonPath?: string;
   patch?: boolean;
   validate?: "codex" | ReturnType<typeof resolveValidationProvider>;
   patchSeverity?: FailureSeverity;
@@ -1703,10 +1712,11 @@ interface CliDependencies {
     args: readonly string[],
     input?: string,
     signal?: AbortSignal,
-    pythonPath?: string,
-    protectedRoot?: PluginPythonOptions["protectedRoot"],
-    gitProtectedRoots?: readonly string[],
-    pluginPath?: string,
+    options?: {
+      protectedRoots?: readonly string[];
+      gitProtectedRoots?: readonly string[];
+      pluginPath?: string;
+    },
   ): Promise<JsonObject>;
   matchFindings: typeof matchScanFindings;
   checkForUpdate(signal: AbortSignal): Promise<UpdateNotice | undefined>;
@@ -1751,7 +1761,7 @@ export async function hasStoredChatGPTSignIn(
   signal?: AbortSignal,
 ): Promise<boolean> {
   signal?.throwIfAborted();
-  const storedEnvironment = withoutOpenAiApiKeys(environment);
+  const storedEnvironment = withoutProviderKeys(environment);
   const command = resolveCodexCommand(storedEnvironment);
   if (existsSync(codexSecurityCredentialHome(environment))) {
     const home = await prepareCodexSecurityCredentialHome(environment);
@@ -1819,16 +1829,13 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
     args,
     input,
     signal,
-    pythonPath,
-    protectedRoot,
-    gitProtectedRoots = [],
-    pluginPath,
+    { protectedRoots: roots = [], gitProtectedRoots = [], pluginPath } = {},
   ) => {
     const checkingTarget =
       args[0] === "get-scan" && args.includes("--check-target");
     const configuredGit = environmentEntry(process.env, "CODEX_SECURITY_GIT");
     let environment: NodeJS.ProcessEnv =
-      !checkingTarget || protectedRoot === undefined
+      !checkingTarget || roots.length === 0
         ? {
             ...exportEnvironment(),
             CODEX_SECURITY_GIT: configuredGit,
@@ -1836,36 +1843,11 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
           }
         : workbenchEnvironment(process.env);
     const protectedRoots = await Promise.all(
-      (protectedRoot === undefined
-        ? []
-        : typeof protectedRoot === "string"
-          ? [protectedRoot]
-          : protectedRoot
-      ).map(
+      roots.map(
         async (root) =>
           (await gitMarkerRoot(root, signal, "outermost")) ?? root,
       ),
     );
-    const configuredPython =
-      pythonPath ?? environmentEntry(environment, "PYTHON");
-    const boundaries =
-      configuredPython && isPythonPathCandidate(configuredPython)
-        ? undefined
-        : await savedCheckoutBoundaries(environment);
-    const python = await resolvePluginPython({
-      configuredPath: pythonPath,
-      environment,
-      signal,
-      protectedRoot: protectedRoot === undefined ? undefined : protectedRoots,
-      discoveryProtectedRoots: boundaries
-        ? await savedDiscoveryRoots(
-            boundaries,
-            [...boundaries.byTarget.keys()],
-            signal,
-          )
-        : undefined,
-      allowPathLookup: boundaries?.complete,
-    });
     if (
       checkingTarget &&
       gitProtectedRoots.length > 0 &&
@@ -1883,6 +1865,13 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
           ? environmentWithGit(git.environment, git)
           : git.environment;
     }
+    const failureMessage = "Could not read Codex Security scan history";
+    const boundaries = process.versions["bun"]
+      ? await savedCheckoutBoundaries(environment)
+      : undefined;
+    const discoveryRoots = boundaries
+      ? await savedDiscoveryRoots(boundaries, boundaries.targets, signal)
+      : [];
     const workspace =
       pluginPath === undefined
         ? undefined
@@ -1894,20 +1883,23 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
             ),
           );
     try {
-      return await runWorkbench(
-        {
-          python,
-          pluginRoot:
-            workspace === undefined
-              ? await bundledPluginRoot()
-              : await resolvePluginPath(pluginPath, workspace, signal),
-          environment,
-          signal,
-          failureMessage: "Could not read Codex Security scan history",
-        },
-        args,
-        input,
-      );
+      const options = {
+        allowPathLookup: boundaries?.complete,
+        protectedRoot: [
+          ...protectedRoots,
+          ...gitProtectedRoots,
+          ...discoveryRoots,
+        ],
+        pluginRoot:
+          workspace === undefined
+            ? await bundledPluginRoot()
+            : await resolvePluginPath(pluginPath, workspace, signal),
+        environment,
+        signal,
+        failureMessage,
+      };
+      if (workspace !== undefined) await requireWorkbenchCli(options);
+      return await runWorkbench(options, args, input);
     } finally {
       if (workspace !== undefined)
         await cleanupSdkDirectory(workspace).catch(() => undefined);
@@ -3004,6 +2996,23 @@ export async function main(
     writeCommandError(error, hint);
     throw error;
   }
+  async function runFindingCommand<T>(
+    canceled: string,
+    run: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    const { signal, removeSignals } = commandSignal(dependencies);
+    try {
+      return await run(signal);
+    } catch (error) {
+      errorOutput.write(
+        `codex-security: ${interruptedExitCode(signal) ? canceled : diagnosticValue(error)}\n`,
+      );
+      exitCode = interruptedExitCode(signal) ?? 2;
+      throw error;
+    } finally {
+      removeSignals();
+    }
+  }
   function unsupportedScanFormat(): never {
     failCommand(
       new CodexSecurityError(
@@ -3015,20 +3024,15 @@ export async function main(
     args: readonly string[] | (() => Promise<JsonObject>),
     select: (value: JsonObject) => JsonObject | Promise<JsonObject> = (value) =>
       value,
-    pythonPath?: string,
-    protectedRoot?: PluginPythonOptions["protectedRoot"],
+    protectedRoots?: readonly string[],
   ): Promise<JsonObject> => {
     try {
       return await select(
         await (typeof args === "function"
           ? args()
-          : dependencies.runWorkbench(
-              args,
-              undefined,
-              undefined,
-              pythonPath,
-              protectedRoot,
-            )),
+          : dependencies.runWorkbench(args, undefined, undefined, {
+              protectedRoots,
+            })),
       );
     } catch (error) {
       failCommand(error);
@@ -3038,8 +3042,7 @@ export async function main(
     count = 1,
     status: "complete" | "any" = "complete",
     options: {
-      pythonPath?: string;
-      protectedRoot?: PluginPythonOptions["protectedRoot"];
+      protectedRoots?: readonly string[];
       preferWorktree?: boolean;
     } = {},
   ): Promise<SavedScan[] | undefined> => {
@@ -3062,8 +3065,7 @@ export async function main(
         }
         return value;
       },
-      options.pythonPath,
-      options.protectedRoot,
+      options.protectedRoots,
     );
     return result?.["scans"] as SavedScan[] | undefined;
   };
@@ -3339,21 +3341,20 @@ export async function main(
     }),
     output: z.record(z.string(), z.unknown()).optional(),
     async run({ args, format, error: incurError }) {
-      const controller = new AbortController();
-      const removeSignals = listenForAbort(dependencies, controller);
+      const { signal, removeSignals } = commandSignal(dependencies);
       try {
         const repository = resolveInputPath(
           args.repository ?? ".",
           dependencies.currentDirectory(),
         );
-        controller.signal.throwIfAborted();
+        signal.throwIfAborted();
         const result = await (
           dependencies.readLocalExternalFindings ?? readLocalExternalFindings
         )(
           { repository },
           {
             environment: dependencies.environment,
-            signal: controller.signal,
+            signal,
           },
         );
         if (useInteractiveHistory(format))
@@ -3364,8 +3365,8 @@ export async function main(
           );
         return result;
       } catch (error) {
-        if (controller.signal.aborted) {
-          exitCode = controller.signal.reason === "SIGINT" ? 130 : 143;
+        if (signal.aborted) {
+          exitCode = signal.reason === "SIGINT" ? 130 : 143;
           if (fullOutput && isJsonFormat(format)) {
             structuredError = true;
             return incurError({
@@ -4675,8 +4676,7 @@ export async function main(
             writeDiagnostic(
               "codex-security: warning: Use --source-repository-url only after verifying that every finding belongs to the repository you specify.\n",
             );
-          const controller = new AbortController();
-          const removeSignals = listenForAbort(dependencies, controller);
+          const { signal, removeSignals } = commandSignal(dependencies);
           const structured = formatExplicit && format !== "toon";
           const humanSummary = useDefaultOutput(format);
           const showExclusions = (excluded: ExternalFindings["excluded"]) => {
@@ -4713,7 +4713,7 @@ export async function main(
             const excluded = preview.excluded.length;
             if (excluded)
               action += ` and skip ${formatItemCount(excluded, "excluded record")}`;
-            return prompt.confirm(`${action}?`, false, controller.signal);
+            return prompt.confirm(`${action}?`, false, signal);
           };
           const showScannerReport = (preview: ExternalFindings) => {
             if (options.provider !== "opengrep") return;
@@ -4781,7 +4781,7 @@ export async function main(
                 prepareLocalExternalImport
               )(report, publicationOptions, {
                 environment: dependencies.environment,
-                signal: controller.signal,
+                signal,
               });
               const { preview } = prepared;
               const showPreview = () => {
@@ -4831,7 +4831,7 @@ export async function main(
               {
                 environment: dependencies.environment,
                 fetch: dependencies.cloudFetch,
-                signal: controller.signal,
+                signal,
                 onProgress,
               },
             );
@@ -4881,7 +4881,7 @@ export async function main(
                 report,
                 dependencies.environment,
                 options.dryRun,
-                controller.signal,
+                signal,
               );
             if (options.dryRun) {
               if (humanSummary)
@@ -4906,7 +4906,7 @@ export async function main(
             if (
               selection &&
               externalImportDisposition(selection) === "empty" &&
-              !controller.signal.aborted
+              !signal.aborted
             ) {
               const message =
                 "The report contains no findings. Nothing was uploaded.\n";
@@ -4932,10 +4932,7 @@ export async function main(
                 code: "IMPORT_FAILED",
                 message,
               };
-            reportPublicationError(
-              message,
-              controller.signal.aborted ? controller.signal.reason : undefined,
-            );
+            reportPublicationError(message, signal.reason);
             if (error instanceof ExternalPublicationError) {
               if (humanSummary)
                 renderedOutput = renderExternalPublicationSummary(error.result);
@@ -4983,8 +4980,7 @@ export async function main(
       output: z.record(z.string(), z.unknown()).optional(),
       async run({ args, options }) {
         return await withTerminalErrorsHandled(errorOutput, async () => {
-          const controller = new AbortController();
-          const removeSignals = listenForAbort(dependencies, controller);
+          const { signal, removeSignals } = commandSignal(dependencies);
           try {
             const input = resolveInputPath(
               args.scanDir,
@@ -4999,11 +4995,11 @@ export async function main(
             });
             const result = await (
               dependencies.checkScanPublication ?? checkScanPublication
-            )(directory, { ...destination, signal: controller.signal });
-            controller.signal.throwIfAborted();
+            )(directory, { ...destination, signal });
+            signal.throwIfAborted();
             return { ...result };
           } catch (error) {
-            reportPublicationError(error, controller.signal.reason);
+            reportPublicationError(error, signal.reason);
             throw error;
           } finally {
             removeSignals();
@@ -5058,80 +5054,58 @@ export async function main(
         }),
       )
       .optional(),
-    async run({ args, options, error: fail }) {
-      const controller = new AbortController();
-      const removeSignals = listenForAbort(dependencies, controller);
-      try {
-        return await (
-          dependencies.importGitHubAlerts ?? importGitHubCodeScanningAlerts
-        )(
+    run: ({ args, options, error }) =>
+      collectHostedFindings("GitHub", error, (signal) =>
+        (dependencies.importGitHubAlerts ?? importGitHubCodeScanningAlerts)(
           {
             repository: args.repository,
             alertNumbers: options.githubAlert.map(Number),
             ref: options.githubRef,
             state: options.githubState,
-            signal: controller.signal,
+            signal,
           },
           {
             environment: dependencies.environment,
             currentDirectory: dependencies.currentDirectory(),
           },
-        );
-      } catch (error) {
-        const signal = controller.signal.reason;
-        if (signal === "SIGINT" || signal === "SIGTERM") {
-          exitCode = signal === "SIGINT" ? 130 : 143;
-          errorOutput.write(
-            `codex-security: GitHub import ${signal === "SIGINT" ? "canceled" : "terminated"}.\n`,
-          );
-        } else {
-          exitCode = 2;
-          errorOutput.write(`codex-security: ${diagnosticValue(error)}\n`);
-        }
-        return fail({
-          code: "GITHUB_IMPORT_FAILED",
-          message: errorMessage(error),
-          exitCode,
-        });
-      } finally {
-        removeSignals();
-      }
-    },
+        ),
+      ),
   });
   async function collectHostedFindings<T>(
-    provider: "Continuum" | "GitHub advisory" | "Semgrep" | "Snyk" | "Tenzai",
+    provider:
+      | "Continuum"
+      | "GitHub"
+      | "GitHub advisory"
+      | "Semgrep"
+      | "Snyk"
+      | "Tenzai",
     fail: (error: { code: string; message: string; exitCode: number }) => never,
     run: (signal: AbortSignal) => Promise<T>,
   ) {
-    const controller = new AbortController();
-    const removeSignals = listenForAbort(dependencies, controller);
+    const { signal, removeSignals } = commandSignal(dependencies);
     try {
-      return await run(controller.signal);
+      return await run(signal);
     } catch (error) {
-      const interrupted = interruptedExitCode(controller.signal);
+      const interrupted = interruptedExitCode(signal);
       exitCode = interrupted ?? 2;
       const message = diagnosticValue(error);
       const diagnostic = interrupted
         ? `${provider} import ${interrupted === 130 ? "canceled" : "terminated"}.`
         : message;
-      const terminalDiagnostic =
-        provider === "GitHub advisory"
-          ? diagnostic
-          : escapeTerminalText(diagnostic);
-      errorOutput.write(`codex-security: ${terminalDiagnostic}\n`);
-      if (fullOutput) {
+      const github = provider === "GitHub" || provider === "GitHub advisory";
+      errorOutput.write(
+        `codex-security: ${github ? diagnostic : escapeTerminalText(diagnostic)}\n`,
+      );
+      // GitHub code scanning reports an Incur error even without --full-output.
+      if (provider !== "GitHub") {
+        if (!fullOutput) return;
         structuredError = true;
-        return fail({
-          code:
-            provider === "GitHub advisory"
-              ? "GITHUB_IMPORT_FAILED"
-              : "HOSTED_IMPORT_FAILED",
-          message:
-            provider === "GitHub advisory" ? message : errorMessage(error),
-          exitCode,
-        });
       }
-      return undefined;
+      return fail({
+        code: github ? "GITHUB_IMPORT_FAILED" : "HOSTED_IMPORT_FAILED",
+        message: provider === "GitHub advisory" ? message : errorMessage(error),
+        exitCode,
+      });
     } finally {
       removeSignals();
     }
@@ -5521,14 +5495,11 @@ export async function main(
       async run({ args, options, format, formatExplicit, error: incurError }) {
         return await withTerminalErrorsHandled(errorOutput, async () => {
           const humanSummary = !formatExplicit && useDefaultOutput(format);
-          const controller = new AbortController();
-          const removeSignals = listenForAbort(dependencies, controller);
+          const { signal, removeSignals } = commandSignal(dependencies);
           const note = (line: string) =>
             notify(() => errorOutput.write(line + "\n"));
           const cloudFailure = (message: string) => {
-            const reason = controller.signal.reason;
-            exitCode =
-              reason === "SIGINT" ? 130 : reason === "SIGTERM" ? 143 : 2;
+            exitCode = interruptedExitCode(signal) ?? 2;
             if (fullOutput && isJsonFormat(format))
               failedResultOutput = {
                 format,
@@ -5562,7 +5533,7 @@ export async function main(
               },
               {
                 environment: dependencies.environment,
-                signal: controller.signal,
+                signal,
                 fetch: dependencies.cloudFetch,
                 collect: dependencies.collectSonarIssues,
                 onCapture: (path) =>
@@ -5647,7 +5618,7 @@ export async function main(
                     action +
                     "?",
                   false,
-                  controller.signal,
+                  signal,
                 ))
               ) {
                 if (humanSummary) renderedOutput = "Import canceled.\n";
@@ -5679,7 +5650,7 @@ export async function main(
             }
             return { ...result };
           } catch (error) {
-            reportPublicationError(error, controller.signal.reason);
+            reportPublicationError(error, signal.reason);
             if (fullOutput) structuredError = true;
             return incurError({
               code: "SONAR_IMPORT_FAILED",
@@ -5830,7 +5801,6 @@ export async function main(
                 repository: resolveInputPath(args.repository ?? ".", directory),
                 config: {
                   pluginPath: options.pluginPath,
-                  pythonPath: options.python,
                   codexOverrides,
                 },
                 generation: {
@@ -6139,12 +6109,13 @@ export async function main(
             codexOverrides: config.codexOverrides,
             projectConfig: provenance,
             workflowId: options.workflowId,
+            pythonPath:
+              options.workflowId === undefined ? undefined : options.python,
             safetyIdentifier: options.safetyIdentifier,
             verbose: options.verbose,
             repository: args.repository,
             archiveExisting: options.archiveExisting,
             pluginPath: options.pluginPath,
-            pythonPath: options.python,
             patch: options.patch,
             validate,
             patchSeverity: options.patchSeverity,
@@ -6344,9 +6315,8 @@ export async function main(
       }),
       output: z.record(z.string(), z.unknown()).optional(),
       async run({ args, options }) {
-        const controller = new AbortController();
-        const removeSignals = listenForAbort(dependencies, controller);
-        try {
+        const canceled = "Owner suggestions canceled.";
+        return runFindingCommand(canceled, async (signal) => {
           const directory = dependencies.currentDirectory();
           const repository = resolveInputPath(
             options.sourceRoot ?? ".",
@@ -6367,7 +6337,7 @@ export async function main(
             findings,
             {
               environment: dependencies.environment,
-              signal: controller.signal,
+              signal,
               model: options.model,
               reasoningEffort: options.effort,
             },
@@ -6376,16 +6346,7 @@ export async function main(
           if (result.results.some(({ status }) => status === "error"))
             exitCode = 2;
           return { ...result };
-        } catch (error) {
-          const signal = controller.signal.reason;
-          errorOutput.write(
-            `codex-security: ${signal === "SIGINT" || signal === "SIGTERM" ? "Owner suggestions canceled." : diagnosticValue(error)}\n`,
-          );
-          exitCode = interruptedExitCode(controller.signal) ?? 2;
-          throw error;
-        } finally {
-          removeSignals();
-        }
+        });
       },
     })
     .command("classify-severity", {
@@ -6433,9 +6394,8 @@ export async function main(
           throw new CodexSecurityError(
             "Use classify-severity --records alone.",
           );
-        const controller = new AbortController();
-        const removeSignals = listenForAbort(dependencies, controller);
-        try {
+        const canceled = "Severity classification canceled.";
+        return runFindingCommand(canceled, async (signal) => {
           if (
             (options.scan === undefined) ===
             (options.scanDir === undefined)
@@ -6448,7 +6408,7 @@ export async function main(
           const settings = {
             environment: dependencies.environment,
             workingDirectory: currentDirectory,
-            signal: controller.signal,
+            signal,
             rubricPath:
               options.rubric === undefined
                 ? undefined
@@ -6489,16 +6449,7 @@ export async function main(
                   "cli",
                 );
           return { ...result };
-        } catch (error) {
-          const signal = controller.signal.reason;
-          errorOutput.write(
-            `codex-security: ${signal === "SIGINT" || signal === "SIGTERM" ? "Severity classification canceled." : diagnosticValue(error)}\n`,
-          );
-          exitCode = interruptedExitCode(controller.signal) ?? 2;
-          throw error;
-        } finally {
-          removeSignals();
-        }
+        });
       },
     })
     .command("dedupe", {
@@ -6559,9 +6510,11 @@ export async function main(
         return await withTerminalErrorsHandled(errorOutput, async () => {
           if (options.records)
             throw new CodexSecurityError("Use dedupe --records alone.");
-          const controller = new AbortController();
-          const removeSignals = listenForAbort(dependencies, controller);
-          try {
+          const canceled =
+            options.findingsUrl === undefined
+              ? "Deduplication canceled. Completed local preparation is saved for retry."
+              : "Deduplication canceled. Remote writes may have completed.";
+          return runFindingCommand(canceled, async (signal) => {
             const defaultWorkbench =
               dependencies.runWorkbench === DEFAULT_DEPENDENCIES.runWorkbench;
             const workflowWorkbench =
@@ -6574,7 +6527,7 @@ export async function main(
                       environment: dependencies.environment,
                       pluginRoot: await bundledPluginRoot(),
                       currentDirectory: dependencies.currentDirectory(),
-                      signal: controller.signal,
+                      signal,
                     },
                   )
                 : undefined;
@@ -6604,7 +6557,7 @@ export async function main(
                   ? {}
                   : { workflowId: options.workflowId }),
                 allRepositories: options.allRepositories,
-                signal: controller.signal,
+                signal,
                 onDiagnostic: (diagnostic) => {
                   const level =
                     dependencies.environment[
@@ -6661,22 +6614,7 @@ export async function main(
               }
             }
             return result;
-          } catch (error) {
-            const signal = controller.signal.reason;
-            errorOutput.write(
-              `codex-security: ${
-                signal === "SIGINT" || signal === "SIGTERM"
-                  ? options.findingsUrl === undefined
-                    ? "Deduplication canceled. Completed local preparation is saved for retry."
-                    : "Deduplication canceled. Remote writes may have completed."
-                  : diagnosticValue(error)
-              }\n`,
-            );
-            exitCode = interruptedExitCode(controller.signal) ?? 2;
-            throw error;
-          } finally {
-            removeSignals();
-          }
+          });
         });
       },
     })
@@ -6818,7 +6756,6 @@ export async function main(
           const config: CodexSecurityConfig = {
             ...resolved.config,
             pluginPath: options.pluginPath,
-            pythonPath: options.python,
           };
           const components =
             options.componentsFile === undefined
@@ -7094,9 +7031,7 @@ export async function main(
       hint: "Omit the CSV to select repositories interactively. A configured output.directory can supply the results directory; --max-cost applies per repository attempt.",
       output: z.record(z.string(), z.unknown()).optional(),
       async run({ args, options }) {
-        const controller = new AbortController();
-
-        const removeSignals = listenForAbort(dependencies, controller);
+        const { signal, removeSignals } = commandSignal(dependencies);
         try {
           const currentDirectory = dependencies.currentDirectory();
           if (options.recover && args.input === undefined) {
@@ -7130,7 +7065,7 @@ export async function main(
                   now: dependencies.now,
                   currentDirectory: dependencies.currentDirectory,
                 }),
-              controller.signal,
+              signal,
               settings.outputDir,
             );
             if (wizard === null) return;
@@ -7186,6 +7121,7 @@ export async function main(
                 ),
               ),
               pluginPath: options.pluginPath,
+              // Only needed to verify manifests written before the migration.
               pythonPath: options.python,
             },
             createSecurity: dependencies.createSecurity,
@@ -7193,15 +7129,9 @@ export async function main(
               ? {
                   recoverScan: async (scanDir, prompts) => {
                     const readHistory = (args: string[]) =>
-                      dependencies.runWorkbench(
-                        args,
-                        undefined,
-                        controller.signal,
-                        options.python,
-                        undefined,
-                        undefined,
-                        prompts.pluginRoot,
-                      );
+                      dependencies.runWorkbench(args, undefined, signal, {
+                        pluginPath: prompts.pluginRoot,
+                      });
                     const history = await readHistory(
                       workbenchArgs("list-scans", { scanRoot: scanDir }),
                     );
@@ -7215,7 +7145,7 @@ export async function main(
                         pluginRoot:
                           prompts.pluginRoot ?? (await bundledPluginRoot()),
                         expectedScanId: scan.scanId,
-                        signal: controller.signal,
+                        signal,
                       });
                       return {
                         alreadyCompleted: true,
@@ -7266,7 +7196,6 @@ export async function main(
                     const budget = prompts.startResume(recipe);
                     const security = dependencies.createSecurity({
                       pluginPath: options.pluginPath,
-                      pythonPath: options.python,
                       codexOverrides: recipe.codexOverrides,
                     });
                     try {
@@ -7283,7 +7212,7 @@ export async function main(
                         safetyIdentifier: recipe.safetyIdentifier,
                         postScanPrompt:
                           recipe.postScanPrompt ?? prompts.postScanPrompt,
-                        signal: controller.signal,
+                        signal,
                       });
                     } finally {
                       await security.close();
@@ -7291,7 +7220,7 @@ export async function main(
                   },
                 }
               : {}),
-            signal: controller.signal,
+            signal,
             onBudget: ({ repositories, attempts, shareUsd }) => {
               if (options.maxTotalCost === undefined) return;
               errorOutput.write(
@@ -7335,7 +7264,7 @@ export async function main(
               `codex-security: Repositories skipped because they never started: ${result.unstarted}. Run again without --recover to include them.\n`,
             );
           exitCode =
-            interruptedExitCode(controller.signal) ??
+            interruptedExitCode(signal) ??
             (result.failed > 0 || result.deferred
               ? 2
               : result.policyFailed
@@ -7344,7 +7273,7 @@ export async function main(
           return { ...result };
         } catch (error) {
           exitCode =
-            interruptedExitCode(controller.signal) ??
+            interruptedExitCode(signal) ??
             (error instanceof Error && error.name === "ExitPromptError"
               ? 130
               : 2);
@@ -7399,7 +7328,7 @@ export async function main(
             "Repository checkout used for SARIF source-line fingerprints.",
           ),
           python: optionalValue("--python").describe(
-            "Python interpreter for the bundled plugin exporter.",
+            "Deprecated. Accepted for compatibility and ignored.",
           ),
         })
         .refine(
@@ -7454,7 +7383,7 @@ export async function main(
             options.sourceRoot === undefined
               ? undefined
               : resolveInputPath(options.sourceRoot, currentDirectory);
-          const protectedRoot = await artifactSourceProtectionRoots(
+          const protectedRoots = await artifactSourceProtectionRoots(
             sourceRoot,
             currentDirectory,
           );
@@ -7467,8 +7396,7 @@ export async function main(
             let scanId = options.scan;
             if (!scanId || scanId === "latest") {
               const scans = await latestScans(1, "complete", {
-                pythonPath: options.python,
-                protectedRoot,
+                protectedRoots,
               });
               scanId = scans?.[0]?.scanId;
             }
@@ -7477,13 +7405,9 @@ export async function main(
               scanId,
               options.artifact,
               (args) =>
-                dependencies.runWorkbench(
-                  args,
-                  undefined,
-                  undefined,
-                  options.python,
-                  protectedRoot,
-                ),
+                dependencies.runWorkbench(args, undefined, undefined, {
+                  protectedRoots,
+                }),
             );
           }
           const destination = options.output ?? EXPORT_DEFAULT_OUTPUTS[format];
@@ -7500,7 +7424,6 @@ export async function main(
               noClobber: options.output === undefined,
               sourceRoot,
               avitTemplate: options.avitTemplate,
-              pythonPath: options.python,
             },
             currentDirectory,
           );
@@ -7607,29 +7530,26 @@ export async function main(
             options.cyberAccessProgram ||
             frameworkFlags.htmlReport;
           if (options.scan !== undefined) {
-            if (
-              investigationFlags ||
-              options.model !== undefined ||
-              options.effort !== undefined ||
-              (options.auth !== undefined && options.auth !== "auto") ||
-              options.codex.length ||
-              options.knowledgeBase.length ||
-              options.outputSchema ||
-              options.context ||
-              options.contextFile
-            )
+            const {
+              scan,
+              config,
+              history,
+              provider: providerName,
+              ...overrides
+            } = options;
+            if (investigationFlags || hasSkillOverrides(overrides))
               throw new CodexSecurityError(
                 "Use validate --scan with --history or provider settings and optional finding IDs.",
               );
-            if (options.history) {
-              if (options.provider || options.config)
+            if (history) {
+              if (providerName || config)
                 throw new CodexSecurityError(
                   "Use --history without --provider or --config. It reads all providers locally.",
                 );
               const { repository, scanId, findings } =
                 await selectSavedFindings(
                   positionals,
-                  options.scan,
+                  scan,
                   undefined,
                   dependencies,
                   "history",
@@ -7649,10 +7569,7 @@ export async function main(
               );
               return;
             }
-            const project = await selectedProjectConfig(
-              options.config,
-              dependencies,
-            );
+            const project = await selectedProjectConfig(config, dependencies);
             const { provider, configuration, selectedOccurrences } =
               resolveValidationProvider(
                 project?.input.scan?.validation,
@@ -7664,13 +7581,12 @@ export async function main(
               selectedOccurrences
                 ? [...selectedOccurrences.keys()]
                 : positionals,
-              options.scan,
+              scan,
               undefined,
               dependencies,
               "validation",
             );
-            const controller = new AbortController();
-            const removeSignals = listenForAbort(dependencies, controller);
+            const { signal, removeSignals } = commandSignal(dependencies);
             try {
               const checkTarget = (
                 signal?: AbortSignal,
@@ -7683,7 +7599,7 @@ export async function main(
                 );
               const context = {
                 repositoryPath: selected.repository,
-                signal: controller.signal,
+                signal,
                 ...(selectedOccurrences
                   ? { checkOccurrence: checkTarget, selectedOccurrences }
                   : { checkSubmissionTarget: checkTarget }),
@@ -7709,7 +7625,7 @@ export async function main(
                 requestedAt,
               );
               exitCode =
-                interruptedExitCode(controller.signal) ??
+                interruptedExitCode(signal) ??
                 (results.some((r) => r.unavailable) ? 1 : 0);
               showValidationRetry(
                 errorOutput,
@@ -8259,31 +8175,15 @@ export async function main(
           if (options.host)
             throw new CodexSecurityError("Use patch --host alone.");
           if (options.resumePr !== undefined) {
-            if (
-              positionals.length > 0 ||
-              options.scan !== undefined ||
-              options.severity !== undefined ||
-              options.createPr ||
-              options.assessPatchRisk ||
-              options.validationPromptFile !== undefined ||
-              options.externalSandbox ||
-              options.verificationMode !== undefined ||
-              options.linearIssue.length > 0 ||
-              options.linearProject ||
-              options.linearFilter !== undefined ||
-              options.linearApiKey !== undefined ||
-              options.model !== undefined ||
-              options.effort !== undefined ||
-              options.auth !== "auto" ||
-              options.codex.length > 0
-            ) {
+            const { resumePr, ...overrides } = options;
+            if (positionals.length > 0 || hasSkillOverrides(overrides)) {
               throw new CodexSecurityError(
                 "--resume-pr cannot be combined with patch inputs or options.",
               );
             }
             const pullRequest = await resumePatchPullRequest(
               dependencies.currentDirectory(),
-              options.resumePr,
+              resumePr,
               errorOutput,
               dependencies,
             );
@@ -8803,19 +8703,18 @@ export async function main(
             : ((await history(["get-scan", "--scan-id", scanId]))[
                 "scan"
               ] as ScanLogSource);
-        const controller = new AbortController();
-        const removeSignals = listenForAbort(dependencies, controller);
+        const { signal, removeSignals } = commandSignal(dependencies);
         try {
           return await (dependencies.sendFeedback ?? sendFeedback)({
             ...options,
             scan,
             environment: dependencies.environment,
             workingDirectory: dependencies.currentDirectory(),
-            signal: controller.signal,
+            signal,
           });
         } catch (error) {
-          if (controller.signal.aborted) {
-            exitCode = controller.signal.reason === "SIGINT" ? 130 : 143;
+          if (signal.aborted) {
+            exitCode = signal.reason === "SIGINT" ? 130 : 143;
             errorOutput.write("codex-security: Feedback upload canceled.\n");
           }
           throw error;
@@ -8948,12 +8847,11 @@ export async function main(
       },
       recordsInput: dependencies.recordsInput ?? process.stdin,
       async withSignal(run) {
-        const controller = new AbortController();
-        const remove = listenForAbort(dependencies, controller);
+        const { signal, removeSignals } = commandSignal(dependencies);
         try {
-          return await run(controller.signal);
+          return await run(signal);
         } finally {
-          remove();
+          removeSignals();
         }
       },
       async createAgent(project, checkoutOwned) {
@@ -9357,15 +9255,14 @@ export async function main(
         : command === "verify-fix"
           ? "verify"
           : undefined;
-    const controller = new AbortController();
-    const removeSignals = listenForAbort(dependencies, controller);
+    const { signal, removeSignals } = commandSignal(dependencies);
     let exitCode: number;
     try {
       const input = dependencies.recordsInput ?? process.stdin;
       const code =
         recordsCommand !== undefined
           ? await runHostRecordsProtocol(recordsCommand, input, output, {
-              signal: controller.signal,
+              signal,
               classificationRuns,
               diagnostics:
                 recordsCommand === "classify-severity" &&
@@ -9377,21 +9274,11 @@ export async function main(
             ? await runHostedRemediationProtocol(
                 input,
                 output,
-                controller.signal,
+                signal,
                 remediationOperation,
               )
-            : await runHostedScanProtocol(
-                input,
-                output,
-                controller.signal,
-                hostedDiff,
-              );
-      exitCode =
-        controller.signal.reason === "SIGINT"
-          ? 130
-          : controller.signal.reason === "SIGTERM"
-            ? 143
-            : code;
+            : await runHostedScanProtocol(input, output, signal, hostedDiff);
+      exitCode = interruptedExitCode(signal) ?? code;
     } finally {
       removeSignals();
     }
@@ -9704,11 +9591,10 @@ async function runScanImport(
   errorOutput: Writable,
   dependencies: CliDependencies,
 ): Promise<ScanOutcome> {
-  const controller = new AbortController();
-  const removeSignals = listenForAbort(dependencies, controller);
+  const { signal, removeSignals } = commandSignal(dependencies);
   try {
     const result = await (dependencies.importScan ?? importScan)(
-      { ...options, signal: controller.signal },
+      { ...options, signal },
       {
         environment: dependencies.environment,
         onWarning: (warning) => {
@@ -9727,14 +9613,12 @@ async function runScanImport(
     } catch {}
     return { exitCode: 0, data: result.toJSON() };
   } catch (error) {
-    const signal = controller.signal.reason;
-    const message =
-      signal === "SIGINT" || signal === "SIGTERM"
-        ? "Scan import canceled."
-        : errorMessage(error);
+    const message = interruptedExitCode(signal)
+      ? "Scan import canceled."
+      : errorMessage(error);
     errorOutput.write(`codex-security: ${diagnosticValue(message)}\n`);
     return {
-      exitCode: interruptedExitCode(controller.signal) ?? 2,
+      exitCode: interruptedExitCode(signal) ?? 2,
       error: message,
     };
   } finally {
@@ -10647,15 +10531,20 @@ async function readSavedFindings(
   workbench: CliDependencies["runWorkbench"],
   expectedManifestDigest?: string,
 ): Promise<readonly Finding[]> {
-  const { scanDir: directory } = await resolveSavedArtifact(
-    scanId,
-    "findings",
-    workbench,
-  );
-  const { findings } = await loadContract(directory, {
+  const saved = await resolveSavedArtifact(scanId, "findings", workbench);
+  if (
+    expectedManifestDigest &&
+    saved.expectedManifestDigest &&
+    expectedManifestDigest !== saved.expectedManifestDigest
+  )
+    throw new CodexSecurityError(
+      "The sealed scan manifest changed after completion.",
+    );
+  const { findings } = await loadContract(saved.scanDir, {
     pluginRoot: await bundledPluginRoot(),
     expectedScanId: scanId,
-    expectedManifestDigest,
+    expectedManifestDigest:
+      expectedManifestDigest ?? saved.expectedManifestDigest,
   });
   return findings.findings;
 }
@@ -10804,11 +10693,11 @@ function verifiedPatchFiles(
       ),
     ),
   ].map((file) => {
-    const path = relative(
+    const path = relativeWithin(
       selected.repository,
       resolve(selected.repository, file),
     );
-    if (path === "" || isOutsidePath(path)) {
+    if (!path) {
       throw new CodexSecurityError(
         "Patch files must remain inside the scanned repository.",
       );
@@ -13840,7 +13729,7 @@ async function executeScan(
             dependencies,
             { scanId, repository },
             signal,
-            config,
+            config.pluginPath,
             options.knowledgeBaseSnapshot?.protectedRoots,
           );
         const selected =
@@ -14480,7 +14369,6 @@ function isLocalScanFailure(
     error instanceof OutputDirectoryError ||
     error instanceof ConfigurationError ||
     error instanceof LocalPluginBootstrapError ||
-    error instanceof PluginPythonUnavailableError ||
     error instanceof SandboxUnavailableError
   ) {
     return true;
@@ -15048,8 +14936,8 @@ async function checkValidationTarget(
     occurrenceId,
   }: Omit<SelectedFindings, "findings"> & { occurrenceId?: string },
   signal?: AbortSignal,
-  config?: { pythonPath?: string; pluginPath?: string },
-  protectedRoots?: readonly string[],
+  pluginPath?: string,
+  gitProtectedRoots?: readonly string[],
 ) {
   const { scan } = await dependencies.runWorkbench(
     [
@@ -15061,10 +14949,7 @@ async function checkValidationTarget(
     ],
     undefined,
     signal,
-    config?.pythonPath,
-    repository,
-    protectedRoots,
-    config?.pluginPath,
+    { protectedRoots: [repository], gitProtectedRoots, pluginPath },
   );
   if (
     !isJsonObject(scan) ||
@@ -15541,6 +15426,12 @@ function invokedAsMain(): boolean {
   } catch {
     return false;
   }
+}
+
+function commandSignal(dependencies: CliDependencies) {
+  const controller = new AbortController();
+  const removeSignals = listenForAbort(dependencies, controller);
+  return { signal: controller.signal, removeSignals };
 }
 
 const interruptedExitCode = (signal: AbortSignal): number | undefined =>

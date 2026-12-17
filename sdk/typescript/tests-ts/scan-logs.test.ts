@@ -10,14 +10,10 @@ import {
   readSavedScanLogs,
   readScanLogs,
 } from "../src/scan-logs.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { legacyMessage, parentMetadata } from "./support/usage-rollout.js";
 
-const { temporaryDirectory: temporaryHome, cleanup } = createApiTestFixtures(
-  "codex-security-scan-logs-",
-);
-
-afterEach(cleanup);
+const temporaryHome = useTestDirectory(afterEach, "codex-security-scan-logs-");
 
 function parentScan() {
   return {

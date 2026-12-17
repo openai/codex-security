@@ -9,7 +9,12 @@ the Codex runtime and security plugin.
 
 The package runs on Node.js 22.x (22.13.0 or later), 24.x, or 26.x on macOS,
 Linux, or Windows.
-Scans also require Python 3.10 or later. On Python 3.10, install `tomli`.
+The bundled plugin uses Node.js and SQLite for scans, imports, and saved
+results. On Linux, the workbench uses Git and `/usr/bin/stat` to verify repository
+identity. Scan output protection also uses `/usr/bin/flock` and
+`/proc/self/fd`. On Windows, scan registration and resume use Windows
+PowerShell to verify native directory IDs across Node.js upgrades. External
+plugins keep their own requirements.
 
 ### Install the CLI
 

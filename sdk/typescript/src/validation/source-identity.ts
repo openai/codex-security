@@ -47,10 +47,12 @@ export async function readDependencyTarget(
   signal?: AbortSignal,
 ): Promise<DependencyTarget | undefined> {
   const read = (args: string[]) =>
-    gitOutput(directory, args, signal, localObjects).catch(() => {
-      signal?.throwIfAborted();
-      return undefined;
-    });
+    gitOutput(directory, args, signal, { overrides: localObjects }).catch(
+      () => {
+        signal?.throwIfAborted();
+        return undefined;
+      },
+    );
   const [sha, origin] = await Promise.all([
     read(["rev-parse", "--verify", "HEAD^{commit}"]),
     read(["remote", "get-url", "--", "origin"]),
@@ -81,7 +83,7 @@ export async function dependencyScopeChanged(
       ...paths,
     ],
     signal,
-    localObjects,
+    { overrides: localObjects },
   );
   return changes.length > 0;
 }
@@ -97,7 +99,7 @@ export async function readDependencyGitSource(
   const path = portableRelativePath(relativePath, "Git source path");
   const repositoryRoot = await realpath(repository);
   const git = (args: string[]) =>
-    gitOutput(repositoryRoot, args, signal, localObjects);
+    gitOutput(repositoryRoot, args, signal, { overrides: localObjects });
   if ((await git(["rev-parse", "--verify", commit + "^{commit}"])) !== commit)
     throw new CodexSecurityError(
       "Expected the complete ID of a Git commit object.",
@@ -112,9 +114,7 @@ export async function readDependencyGitSource(
     repositoryRoot,
     ["cat-file", "blob", blob],
     signal,
-    localObjects,
-    repositoryRoot,
-    "buffer",
+    { overrides: localObjects, encoding: "buffer" },
   );
   const actual = createHash(blob.length === 40 ? "sha1" : "sha256")
     .update(`blob ${bytes.length}\0`)
@@ -208,7 +208,7 @@ export function createFindingSourceCheck(
         repository,
         ["ls-files", "--others", "--exclude-standard", "-z", "--", scope],
         signal,
-        localObjects,
+        { overrides: localObjects },
       );
       return untracked
         .split("\0")

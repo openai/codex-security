@@ -41,11 +41,6 @@ export const sourceRef = (path = "src/handler.ts", line = 5): SourceRef => ({
   startLine: line,
   endLine: line,
 });
-export const receiptRef = (id: string, c = "a"): DependencyReviewReference => ({
-  kind: "receipt",
-  receiptId: id,
-  originalPayloadSha256: c.repeat(64),
-});
 export const place = (
   override: Partial<ReviewedDependencyUse["place"]> = {},
 ): ReviewedDependencyUse["place"] => ({
@@ -231,25 +226,6 @@ export function withExcerpts(
     claims,
     claimEvidence: { sources, receipts: {} },
   };
-}
-export function zeroReport() {
-  const leads = ["stable", "canary"].map((variant, i) => {
-    const ref = receiptRef(variant);
-    const lead = unresolved(i + 1, {
-      handoff: {
-        verified: "Submitted bytes reach the parser entrypoint.",
-        missing: "Dispatch to the affected decoder is not bound.",
-      },
-      place: place({
-        kind: "job",
-        variant,
-        unresolvedQuestions: ["Which registered provider handles this field?"],
-      }),
-    });
-    lead.decidingEvidence!.push(ref);
-    return lead;
-  });
-  return report([], leads);
 }
 export function variantReport() {
   const amd = "sha256:" + "2".repeat(64),

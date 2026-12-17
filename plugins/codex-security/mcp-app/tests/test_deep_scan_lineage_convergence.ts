@@ -55,8 +55,8 @@ try {
     status: "running",
     terminalReason: undefined,
     manifestPath: undefined,
-    persistedWorkers: structuredClone([...store.workers.values()]),
-    persistedDedupInputs: store.iterations.flatMap(iterationInputs),
+    workers: structuredClone([...store.workers.values()]),
+    dedupInputs: store.iterations.flatMap(iterationInputs),
   };
   const replacement = new FakeExecutor();
   const resumed = await runCoordinator(fixture, store, replacement, {

@@ -9,10 +9,7 @@ import { startMcpClient } from "../../plugins/codex-security/mcp-app/tests/suppo
 import { temporaryDirectory } from "../../plugins/codex-security/mcp-app/tests/support/temporary-directories.ts";
 import type { ThreadEvent } from "../../sdk/typescript/node_modules/@openai/codex-sdk/dist/index.js";
 import * as sdk from "../../sdk/typescript/dist/api.js";
-import {
-  bundledPluginRoot,
-  resolvePluginPython,
-} from "../../sdk/typescript/dist/runtime.js";
+import { bundledPluginRoot } from "../../sdk/typescript/dist/runtime.js";
 import type { FindingsDocument } from "../../sdk/typescript/src/models.js";
 import { runComparison, type Variant } from "./experiment.mts";
 import { prepareStandardEval, type Fixture } from "./fixtures.mts";
@@ -236,7 +233,6 @@ async function runPair(t: TestContext, attempts: Record<Variant, Attempt>) {
     PATH: process.env.PATH,
     LD_LIBRARY_PATH: process.env.LD_LIBRARY_PATH,
     SystemRoot: process.env.SystemRoot,
-    PYTHON: await resolvePluginPython(),
   };
 
   return runComparison({

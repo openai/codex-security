@@ -14,6 +14,7 @@ Choose a suite by what you want to measure in [`cs validate`](../sdk/typescript/
 
 ## Other evaluations
 
+- [Chain findings](chain-findings/README.md) checks whether a leaked token lets a customer perform a protected action in one service and why the same token fails in another.
 - [Triage finding](triage-finding/README.md) tests supported inputs, OSS calibration cases, and SastBench. It has its own package and lockfile.
 - [Secret discovery](secret-discovery/README.md) checks whether the core audit finds synthetic credentials in source and includes them in its final findings.
 - [Standard time budget](standard-time-budget/README.md) compares Standard scans with and without an advisory time allowance using synthetic vulnerabilities and safe controls.
@@ -32,4 +33,4 @@ pnpm --dir evals/triage-finding install --frozen-lockfile
 pnpm --dir sdk/typescript run build:evals
 ```
 
-For Promptfoo triage and SastBench runs, use the [triage setup](triage-finding/README.md#set-up-the-runner), which also builds the native policy helper for your platform.
+For Promptfoo triage and SastBench runs, use the [triage setup](triage-finding/README.md#set-up-the-runner).
