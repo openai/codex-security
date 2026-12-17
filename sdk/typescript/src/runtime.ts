@@ -1096,6 +1096,16 @@ export async function requireWorkbenchCli(options: WorkbenchCommandOptions) {
   );
 }
 
+class NonCanonicalManifestError extends Error {}
+
+/** @internal The workbench rejected an unrecorded seal before writing any outputs. */
+export function isNonCanonicalManifestError(error: unknown): boolean {
+  return (
+    error instanceof CodexSecurityError &&
+    error.cause instanceof NonCanonicalManifestError
+  );
+}
+
 export async function runWorkbench(
   options: WorkbenchCommandOptions,
   args: readonly string[],
@@ -1207,7 +1217,11 @@ export async function runWorkbench(
       { registrationHandshake },
     );
     if (!result.success) {
-      throw new Error(
+      const WorkbenchError =
+        args[0] === "prepare-scan-completion" && result.exitCode === 75
+          ? NonCanonicalManifestError
+          : Error;
+      throw new WorkbenchError(
         result.stderr.trim() ||
           result.stdout.trim() ||
           `Workbench exited with status ${result.exitCode}.`,
@@ -3083,7 +3097,7 @@ export async function resolvePluginPython(
 export function pluginExecutionEnvironment(
   environmentOrLegacyPath: ProcessEnvironment | string = process.env,
   legacyEnvironment: ProcessEnvironment = process.env,
-): ProcessEnvironment {
+): ProcessEnvironment & { CODEX_CLI_PATH: string } {
   const environment =
     typeof environmentOrLegacyPath === "string"
       ? legacyEnvironment

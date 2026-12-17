@@ -23,12 +23,14 @@ import {
   artifactDestination,
   type ArtifactPage,
   paginateArtifactRows,
-  readArtifactJsonl,
   replaceArtifactText,
 } from "./artifact-io.js";
 import { artifactSchemaDocuments } from "./artifact-contracts.js";
+import {
+  candidateLedgerPath,
+  readCandidateLedger,
+} from "./artifact-candidate-ledger.js";
 
-const discoveryComponents = ["artifacts", "02_discovery"] as const;
 const discoveryLabel = "discovery candidates";
 const definitions =
   artifactSchemaDocuments["definitions/discovery-candidate"].$defs;
@@ -58,7 +60,7 @@ export async function recordCodexSecurityDiscoveryCandidates(
   const inventory = await readInventory(context, "discovery review inventory");
   const destination = await artifactDestination(
     context,
-    [...discoveryComponents, "candidate_ledger.jsonl"],
+    candidateLedgerPath,
     discoveryLabel,
   );
   const workerData: CandidateNormalizationInput = {
@@ -201,11 +203,6 @@ export async function listCodexSecurityCandidates(
   context: ArtifactContext,
 ) {
   // The MCP registry validates paging before invoking this reader.
-  const rows = await readArtifactJsonl(
-    context,
-    [...discoveryComponents, "candidate_ledger.jsonl"],
-    discoveryLabel,
-    definitions.discoveryCandidate,
-  );
-  return paginateArtifactRows(rows, input, discoveryLabel);
+  const rows = await readCandidateLedger(context, discoveryLabel);
+  return paginateArtifactRows([...rows.values()], input, discoveryLabel);
 }

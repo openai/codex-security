@@ -14,7 +14,11 @@ import { pathToFileURL } from "node:url";
 import Ajv from "ajv";
 import {
   DEFAULT_CODEX_CONFIG,
-  mergeCodexOverrides,
+  deepMerge,
+  isExternalModelProvider,
+  providerOverrideLayer,
+  scanModelProvider,
+  selectedScanProfile,
   type JsonObject,
 } from "./config.js";
 import { ConfigurationError, errorMessage } from "./errors.js";
@@ -315,7 +319,19 @@ function outputPath(value: string, directory: string): AbsolutePath {
   return resolve(requested) as AbsolutePath;
 }
 
-function nativeConfigSources(project?: JsonObject, cli?: JsonObject) {
+const PROVIDER_ROUTING_AND_AUTH = [
+  "base_url",
+  "env_key",
+  "auth",
+  "requires_openai_auth",
+  "experimental_bearer_token",
+  "aws",
+  "http_headers",
+  "env_http_headers",
+  "query_params",
+];
+
+export function resolveNativeConfig(project?: JsonObject, cli?: JsonObject) {
   type Table = Record<string, unknown>;
   type Layer = "default" | "project" | "cli";
   const sources: Record<Layer, Record<string, Layer>> = {
@@ -350,17 +366,45 @@ function nativeConfigSources(project?: JsonObject, cli?: JsonObject) {
     }
   }
 
-  visit("codex", DEFAULT_CODEX_CONFIG, project, cli);
-  // Literal dotted keys can share a flattened name. Apply higher layers last.
-  return { ...sources.default, ...sources.project, ...sources.cli };
+  const projectLayer = providerOverrideLayer(project);
+  const cliLayer = providerOverrideLayer(cli);
+  // Keep the layers intact for provenance. A selected profile can override
+  // a root --codex model_provider, while --provider also sets the profile.
+  const codexOverrides = deepMerge({ ...projectLayer }, cliLayer);
+  const profile = codexOverrides["profile"] ?? null;
+  const provider = scanModelProvider(codexOverrides);
+  if (
+    isExternalModelProvider(provider) &&
+    provider === scanModelProvider({ ...cliLayer, profile })
+  ) {
+    const selected = selectedScanProfile({ ...projectLayer, profile });
+    for (const config of [projectLayer, selected]) {
+      if (!config) continue;
+      const settings = asRecord(table(config, "model_providers")?.[provider]);
+      if (!settings) continue;
+      const field = PROVIDER_ROUTING_AND_AUTH.find((key) =>
+        Object.hasOwn(settings, key),
+      );
+      if (field) {
+        throw new ConfigurationError(
+          `Project configuration cannot set model_providers.${provider}.${field} for a CLI-selected provider. Use a native Codex profile or --codex.`,
+        );
+      }
+    }
+  }
+  visit("codex", DEFAULT_CODEX_CONFIG, projectLayer, cliLayer);
+  return {
+    codexOverrides,
+    // Literal dotted keys can share a flattened name. Apply higher layers last.
+    sources: { ...sources.default, ...sources.project, ...sources.cli },
+  };
 }
 
-export function resolveScanSettings(
+export function resolveScanOptions(
   project: ProjectConfigSource | undefined,
-  overrides: Partial<ScanSettings> & { codexOverrides?: JsonObject },
+  overrides: Partial<ScanSettings>,
   directory: string,
-  scopeSources: Partial<Record<ScopeProvenanceKey, ConfigurationSource>> = {},
-): ResolvedProjectConfig {
+) {
   const file = project?.input;
   const scan = file?.scan;
   const sources: Partial<Record<ProvenanceKey, ConfigurationSource>> = {};
@@ -421,14 +465,6 @@ export function resolveScanSettings(
     }
   }
 
-  const codexOverrides = mergeCodexOverrides(
-    file?.codex ?? {},
-    overrides.codexOverrides ?? {},
-  );
-  Object.assign(
-    sources,
-    nativeConfigSources(file?.codex, overrides.codexOverrides),
-  );
   const knowledgeBasePaths =
     pathSetting("knowledgeBasePaths", scan?.knowledge_base, (paths, base) =>
       paths.map((path) => resolveInputPath(path, base)),
@@ -490,11 +526,27 @@ export function resolveScanSettings(
     sources[PROJECT_SETTING_KEYS.leadWorkers] ??= "default";
   if (settings.leadSources?.includes("dependencies"))
     sources[PROJECT_SETTING_KEYS.onLeadResolutionFailure] ??= "default";
-  const resolvedSources = configurationSources({ ...sources, ...scopeSources });
+  return { options: settings, sources };
+}
+
+export function resolveScanSettings(
+  project: ProjectConfigSource | undefined,
+  overrides: Partial<ScanSettings> & { codexOverrides?: JsonObject },
+  directory: string,
+  scopeSources: Partial<Record<ScopeProvenanceKey, ConfigurationSource>> = {},
+): ResolvedProjectConfig {
+  const file = project?.input;
+  const scan = resolveScanOptions(project, overrides, directory);
+  const native = resolveNativeConfig(file?.codex, overrides.codexOverrides);
+  const resolvedSources = configurationSources({
+    ...scan.sources,
+    ...native.sources,
+    ...scopeSources,
+  });
   const validation = structuredClone(projectValidation(file));
   return {
-    config: { codexOverrides },
-    options: settings,
+    config: { codexOverrides: native.codexOverrides },
+    options: scan.options,
     sources: resolvedSources,
     ...(validation === undefined ? {} : { validation }),
     ...(file?.exploitability === undefined
