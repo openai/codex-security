@@ -3149,7 +3149,7 @@ function reconcileStandardCandidates(
         if (first && input !== first) break;
         const matches =
           row.identity && other.identity
-            ? isDeepStrictEqual(row.identity, other.identity)
+            ? scanFindingIdentity(row) === scanFindingIdentity(other)
             : sameEvidence(row, other);
         if (!matches) continue;
         first = input;
