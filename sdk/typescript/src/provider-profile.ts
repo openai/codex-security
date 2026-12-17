@@ -3,8 +3,8 @@ import { lstat, mkdir, readFile, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Codex, CodexOptions } from "@openai/codex-sdk";
-import { decodeUtf8Input } from "./prompt-files.js";
 import { parse } from "smol-toml";
+import { decodeUtf8Input } from "./prompt-files.js";
 import { configuredCodexHome, environmentEntry } from "./auth.js";
 import { startXaiAdapter } from "./responses-compat-proxy.js";
 import { CodexSecurityError } from "./errors.js";
@@ -229,14 +229,16 @@ export async function restoreProviderProfile(
     codexHome = await realpath(codexHome);
     await requireSecureCredentialHome(codexHome, { metadata });
   }
+  const readProfile = async (extension: string) => {
+    const path = join(codexHome, `${profile["name"]}.config.${extension}`);
+    return decodeUtf8Input(await readFile(path), path);
+  };
   let saved: unknown;
   try {
-    const path = join(codexHome, `${profile["name"]}.config.json`);
-    saved = JSON.parse(decodeUtf8Input(await readFile(path), path));
+    saved = JSON.parse(await readProfile("json"));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    const path = join(codexHome, `${profile["name"]}.config.toml`);
-    saved = parse(decodeUtf8Input(await readFile(path), path));
+    saved = parse(await readProfile("toml"));
   }
   if (
     !isRecord(saved) ||
