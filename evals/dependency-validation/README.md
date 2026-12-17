@@ -34,6 +34,14 @@ node "$runner" contracts --cli "$CLI" --packets "$outputs/observed/packets" --ou
 node --test evals/dependency-validation/test-eval.mjs
 ```
 
+Current CLI builds enable `cs validate session` by default. If the older build you pass to `--cli` requires an opt-in, set it just for that run. You can reuse the same packets to compare builds.
+
+```sh
+older_cli=/absolute/path/to/older/sdk/typescript/bin/codex-security.mjs
+CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1 \
+  node "$runner" contracts --cli "$older_cli" --packets "$outputs/observed/packets" --out "$outputs/older-contracts"
+```
+
 The offline contract calls the hosted `cs validate session` commands from a script. It checks a finalized fixed-version report against the package attributed to the observed library frame and verifies that the grader detects altered evidence. The live run measures the model's investigation.
 
 Run all cases through actual CLI sessions or select one with `--case positive`. Set `--model MODEL` to use the same model across builds. Supplying `--packets` reuses the original input bytes, frame order and timestamps. Each investigator still gets its own clean checkout. Without that option the suite takes new measurements.

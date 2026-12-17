@@ -5,8 +5,10 @@ import { Cli, type Formatter, z } from "incur";
 import type { CyberAccessProgram } from "@openai/codex-sdk";
 import {
   analyzerInputOptions,
+  htmlReportFilename,
   investigationOptions,
   reportFileOption,
+  type ReportPrefix,
 } from "./options.js";
 import type { FindingInput } from "./analyzers/repository/findings.js";
 import { readUtf8InputFile } from "../prompt-files.js";
@@ -92,7 +94,7 @@ export type InvestigationAgent = (
 export interface DependencyCliContext {
   outputFilters: readonly (string | undefined)[];
   htmlReportRequested?(): boolean;
-  reportPrefix: "validation" | "exploitability";
+  reportPrefix: ReportPrefix;
   environment: NodeJS.ProcessEnv;
   stderr: Pick<NodeJS.WritableStream, "write">;
   setExitCode(code: number, format: Formatter.Format): void;
@@ -142,7 +144,10 @@ function dependencyReportDestination(
   const path =
     requested ??
     (html
-      ? `${context.reportPrefix}_report_${new Date().toISOString().replace(/[-:.]/gu, "")}.html`
+      ? htmlReportFilename(
+          context.reportPrefix,
+          new Date().toISOString().replace(/[-:.]/gu, ""),
+        )
       : undefined);
   return {
     reportFile: path && resolveConfigPath(cwd, path),
@@ -409,7 +414,9 @@ export function createLegacyCheckCli(context: DependencyCliContext) {
         "A CVE ID, an ecosystem-qualified package such as npm:example, or a .json file containing one finding, a list, or a findings export.",
       ),
     }),
-    options: checkOptions,
+    options: checkOptions.extend({
+      reportFile: reportFileOption(context.reportPrefix),
+    }),
     output: z.union([checkReportSchema, z.string()]),
     async run({ args, options, format, formatExplicit }) {
       const { subject } = args;
@@ -482,7 +489,9 @@ export function createValidationSessionCli(
               ),
           })
         : tool.name === "finalize" || tool.name === "draft"
-          ? pathOptions.extend({ reportFile: reportFileOption })
+          ? pathOptions.extend({
+              reportFile: reportFileOption(context.reportPrefix),
+            })
           : needsInput
             ? pathOptions.extend({
                 jsonStdin: z

@@ -2,11 +2,20 @@ import { z } from "incur";
 import { ScanSettingsSchema } from "../scan-settings.js";
 import { filePath, nonempty, text } from "./schemas.js";
 
-export const reportFileOption = filePath
-  .optional()
-  .describe(
-    "Save the full report in the selected --format (default: JSON). The file must not already exist. HTML defaults to validation_report_<timestamp>.html in the current directory.",
-  );
+export type ReportPrefix = "validation" | "exploitability";
+
+export function htmlReportFilename(prefix: ReportPrefix, timestamp: string) {
+  return `${prefix}_report_${timestamp}.html`;
+}
+
+export function reportFileOption(prefix: ReportPrefix) {
+  const filename = htmlReportFilename(prefix, "<timestamp>");
+  return filePath
+    .optional()
+    .describe(
+      `Save the full report in the selected --format (default: JSON). The file must not already exist. HTML defaults to ${filename} in the current directory.`,
+    );
+}
 
 export const analyzerInputOptions = z.object({
   analyzerInput: z
@@ -38,5 +47,5 @@ export const investigationOptions = z.object({
   progressEvents: filePath
     .optional()
     .describe("Stream investigation progress to a new JSON Lines file."),
-  reportFile: reportFileOption,
+  reportFile: reportFileOption("validation"),
 });

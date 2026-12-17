@@ -70,6 +70,30 @@ describe("CLI help", () => {
     }
   });
 
+  test("report schemas advertise the HTML filename for the invoked command", async () => {
+    const deps = dependencies();
+    for (const command of [
+      ["validate"],
+      ["validate", "session", "draft"],
+      ["validate", "session", "finalize"],
+      ["exploitability", "check"],
+      ["exploitability", "run", "draft"],
+      ["exploitability", "run", "finalize"],
+    ]) {
+      const { stdout } = await expectCliExit(
+        0,
+        [...command, "--schema", "--json"],
+        deps,
+      );
+      const { reportFile } = JSON.parse(stdout).options.properties;
+      const prefix =
+        command[0] === "validate" ? "validation" : "exploitability";
+      expect(reportFile.description).toContain(
+        `${prefix}_report_<timestamp>.html`,
+      );
+    }
+  });
+
   test("hosted schema discovery keeps the validation and init inputs distinct", async () => {
     const deps = dependencies();
     const schema = async (...path: string[]) => {
