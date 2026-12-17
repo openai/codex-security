@@ -264,6 +264,7 @@ export async function readScanLogs(options: ScanLogOptions) {
   // Keep the preamble and both boundary turns, even if a scan starts or
   // finishes mid-turn. Another start ends an interrupted turn.
   for (const session of sessions) {
+    const { threadId } = session;
     let pendingTurn:
       { index: number; start: number; beforeScan: boolean } | undefined;
     let replaying = false;
@@ -271,7 +272,7 @@ export async function readScanLogs(options: ScanLogOptions) {
     for await (const event of sessionEvents(session.path)) {
       const payload = asRecord(event["payload"]);
       if (event["type"] === "session_meta" && payload)
-        replaying = payload["id"] !== session.threadId;
+        replaying = payload["id"] !== threadId;
       const message = event["type"] === "event_msg" ? payload : undefined;
       const taskStarted = message?.["type"] === "task_started";
       const timestamp = event["timestamp"];
@@ -328,19 +329,16 @@ export async function readScanLogs(options: ScanLogOptions) {
           pendingTurn.beforeScan = true;
         }
       }
-      const eventKey =
+      let paths: string[] | undefined;
+      if (
         observedPaths.size > 0 &&
         event["type"] === "response_item" &&
         isSessionToolCall(payload?.["type"])
-          ? observedEventKey(session.threadId, event)
-          : undefined;
-      const paths =
-        eventKey === undefined ? undefined : observedPaths.get(eventKey);
-      events.push({
-        threadId: session.threadId,
-        event,
-        ...(paths && { paths }),
-      });
+      ) {
+        const key = observedEventKey(threadId, event);
+        if (key) paths = observedPaths.get(key);
+      }
+      events.push({ threadId, event, ...(paths && { paths }) });
     }
   }
 

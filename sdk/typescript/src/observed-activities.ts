@@ -8,11 +8,13 @@ import { canonicalJson } from "./record.js";
 import { openSqliteDatabase } from "./sqlite.js";
 import {
   scanActivitiesFromEvent,
+  scanActivityFromEvent,
   scanActivityFromSessionEvent,
   type ScanActivity,
   type sameWindowsActivityDirectory,
 } from "./scan-activity.js";
 import { sessionStartedAt } from "./scan-sessions.js";
+import { nullIfMissingFile } from "./targets.js";
 import { parseJson } from "./value.js";
 
 type LiveActivityPaths = Pick<ScanActivity, "id" | "kind" | "status" | "paths">;
@@ -36,31 +38,23 @@ export class ActivityObservations {
     threadId: string | null,
     event: Readonly<Record<string, unknown>>,
   ) {
-    let verifiedAlias = false;
-    const verify = this.verifyDirectory;
+    const { codexHome, scanId, repository, verifyDirectory } = this;
+    let verified = false;
     const activities = scanActivitiesFromEvent(
       event,
-      this.repository,
-      verify &&
-        ((repository, candidate) => {
-          const same = verify(repository, candidate);
-          if (same) verifiedAlias = true;
-          return same;
-        }),
+      repository,
+      (root, path) => {
+        if (!verifyDirectory?.(root, path)) return false;
+        verified = true;
+        return true;
+      },
     );
-    if (verifiedAlias && threadId) {
-      const lexical = scanActivitiesFromEvent(event, this.repository);
-      for (const [i, activity] of activities.entries()) {
-        if (!isDeepStrictEqual(activity.paths, lexical[i]?.paths)) {
-          await saveLiveActivityPaths(
-            this.codexHome,
-            this.scanId,
-            threadId,
-            randomUUID(),
-            activity,
-          );
-        }
-      }
+    // Only reasoning can produce multiple activities. It never has paths.
+    const [activity] = activities;
+    if (verified && threadId && activity?.paths.length) {
+      const lexical = scanActivityFromEvent(event, repository);
+      if (!isDeepStrictEqual(activity.paths, lexical?.paths))
+        await saveLiveActivityPaths(codexHome, scanId, threadId, activity);
     }
     return activities;
   }
@@ -134,19 +128,14 @@ async function activityDatabase(
     const path = join(directory, "observations.sqlite3");
     // SQLite opens its journal and WAL neighbors by filename as well.
     for (const suffix of ["", "-journal", "-wal", "-shm"]) {
-      const metadata = await lstat(path + suffix).catch(
-        (error: NodeJS.ErrnoException) => {
-          if (error.code !== "ENOENT") throw error;
-        },
-      );
+      const metadata = await lstat(path + suffix).catch(nullIfMissingFile);
       if (!metadata && !suffix && !write) return;
       if (metadata && (!metadata.isFile() || metadata.nlink !== 1)) return;
     }
     const db = openSqliteDatabase(path, { readOnly: !write });
     try {
       if (write) {
-        // Other local scans can add independent observations to the same database.
-        db.exec("PRAGMA busy_timeout = 1000");
+        // Keep SQLite's zero busy timeout. Optional writes must not block cost checks.
         db.exec(`CREATE TABLE IF NOT EXISTS observed_paths (
           scan_id TEXT NOT NULL, event_key TEXT NOT NULL, paths TEXT NOT NULL,
           PRIMARY KEY (scan_id, event_key)
@@ -162,14 +151,13 @@ async function activityDatabase(
       db.close();
     }
   } catch {
-    // Missing or unavailable optional display metadata must not interrupt a scan or replay.
-    return;
+    // Missing or unavailable display metadata must not interrupt a scan or replay.
   }
 }
 
-function rows(db: DatabaseSync, sql: string, ...parameters: string[]) {
+function rows(db: DatabaseSync, sql: string, scanId: string) {
   try {
-    return db.prepare(sql).all(...parameters);
+    return db.prepare(sql).all(scanId);
   } catch {
     // A saved database may contain just one type of observation.
     return [];
@@ -183,13 +171,9 @@ export async function saveObservedActivity(
 ): Promise<void> {
   if (!paths.length) return;
   await activityDatabase(codexHome, true, (db) =>
-    rows(
-      db,
-      "INSERT OR IGNORE INTO observed_paths VALUES (?, ?, ?)",
-      scanId,
-      eventKey,
-      JSON.stringify(paths),
-    ),
+    db
+      .prepare("INSERT OR IGNORE INTO observed_paths VALUES (?, ?, ?)")
+      .run(scanId, eventKey, JSON.stringify(paths)),
   );
 }
 
@@ -197,23 +181,23 @@ export async function saveLiveActivityPaths(
   codexHome: string,
   scanId: string,
   threadId: string,
-  occurrenceKey: string,
   activity: LiveActivityPaths,
+  occurrence: string = randomUUID(),
 ): Promise<void> {
   const { id, kind, status, paths } = activity;
   if (!paths.length) return;
   await activityDatabase(codexHome, true, (db) =>
-    rows(
-      db,
-      "INSERT OR IGNORE INTO live_paths VALUES (?, ?, ?, ?, ?, ?, ?)",
-      scanId,
-      threadId,
-      occurrenceKey,
-      id,
-      kind,
-      status,
-      JSON.stringify(paths),
-    ),
+    db
+      .prepare("INSERT OR IGNORE INTO live_paths VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(
+        scanId,
+        threadId,
+        occurrence,
+        id,
+        kind,
+        status,
+        JSON.stringify(paths),
+      ),
   );
 }
 

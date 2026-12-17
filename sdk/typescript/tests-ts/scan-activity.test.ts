@@ -115,7 +115,7 @@ describe("source-host Windows activity", () => {
       [repository, "c:/Work/repo"],
     ]);
 
-    const cmd = 'type "c:/WORK/REPO/Src/App.ts"';
+    const cmd = 'type "c:/WORK/REPO//Src/App.ts"';
     const item = { type: "command_execution", command: cmd };
     const saved = {
       type: "response_item",

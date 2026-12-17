@@ -73,6 +73,7 @@ import { resolveCodexProfile, type JsonObject } from "../src/config.js";
 import { ScanCostTracker, type ScanCost } from "../src/cost.js";
 import { resolveCodexCommand, runWorkbench } from "../src/runtime.js";
 import * as runtime from "../src/runtime.js";
+import { readActivityPaths } from "../src/observed-activities.js";
 import { ScanProgressTracker } from "../src/scan-progress.js";
 import * as ownerArtifacts from "../src/scan-owner-suggestions.js";
 import * as providerProfiles from "../src/provider-profile.js";
@@ -2318,7 +2319,7 @@ await import(pathToFileURL(process.argv[1]));
   test.skipIf(process.platform === "win32").each([false, true])(
     "keeps the selected UNC spelling for tool activity at scan startup (pre-resolved: %p)",
     async (preResolved) => {
-      const { repository, codexHome, scanDir } = await scanDirectories();
+      const { root, repository, codexHome, scanDir } = await scanDirectories();
       // A double slash still names the local fixture on Linux. Never open a network share.
       const resolved = "/" + repository;
       const selected = resolved.replace(/repository$/, "Repository");
@@ -2331,29 +2332,39 @@ await import(pathToFileURL(process.argv[1]));
         targets,
         "normalizeRepository",
       ).mockResolvedValueOnce(resolved);
+      const files = ["ReadMe.MD", "AfterScan.ts"];
       const turn = captureCodexTurn(async function* () {
+        if (files.length === 2) await copyCompletedScan(root);
         yield { type: "thread.started", thread_id: "thread-1" };
         yield completedCommand(
-          `cat "${selected}/ReadMe.MD" "${selected.toUpperCase()}/Other.ts"`,
+          `cat "${selected}/${files.shift()}" "${selected.toUpperCase()}/Other.ts"`,
           "",
         );
-        yield* failedEvents("end of UNC fixture");
+        yield completedTurn();
       });
       await using client = TestClient.withDependencies({
         ...scanRuntimeDependencies(codexHome, scanDir),
         createCodex: turn.createCodex,
       });
       const paths: string[][] = [];
-      await expect(
-        client.run(input, {
-          ...(preResolved && { activityRepository: selected }),
-          onActivity: (event) => paths.push(event.paths),
-        }),
-      ).rejects.toThrow("end of UNC fixture");
+      const result = await client.run(input, {
+        ...(preResolved && { activityRepository: selected }),
+        onActivity: (event) => paths.push(event.paths),
+        postScanPrompt: "Follow up",
+      });
       expect(turn.captured.codex?.env?.["CODEX_SECURITY_REPOSITORY"]).toBe(
         resolved,
       );
       expect(paths).toEqual([["ReadMe.MD"]]);
+      expect(files).toBeEmpty();
+      const { live } = await readActivityPaths(
+        [codexHome],
+        result.manifest.scan.id,
+        { includeLive: true },
+      );
+      expect(
+        [...live.get(result.threadId)!.values()].map((a) => a.paths),
+      ).toEqual(paths);
     },
   );
 
@@ -2420,7 +2431,10 @@ await import(pathToFileURL(process.argv[1]));
       } else {
         expect(receipt).toBeDefined();
       }
-      yield* completedEvents();
+      yield { type: "thread.started", thread_id: "thread-1" };
+      const file = receipt ? "after.ts" : "before.ts";
+      yield completedCommand(`type "${join(root, "Repository", file)}"`, "");
+      yield completedTurn();
     });
     const gitBindings = new Set<string | undefined>();
     await using client = new TestClient(
@@ -2467,6 +2481,16 @@ await import(pathToFileURL(process.argv[1]));
       onScanStarted,
     });
     expect(result.threadId).toBe("thread-1");
+    if (process.platform === "win32") {
+      const { live } = await readActivityPaths(
+        [codexHome],
+        result.manifest.scan.id,
+        { includeLive: true },
+      );
+      expect(
+        [...live.get(result.threadId)!.values()].flatMap((a) => a.paths),
+      ).toEqual(["before.ts"]);
+    }
     expect(onScanStarted).toHaveBeenCalled();
     expect(
       onWarning.mock.calls.map(([text, details]) => [text, details]),
