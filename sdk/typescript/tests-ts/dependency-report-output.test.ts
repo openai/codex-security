@@ -549,11 +549,12 @@ test("an unrelated or failed receipt cannot clear an unavailable evidence source
     result: "not_run",
     completeness: "unavailable",
   });
-  for (const reply of [
+  const replies: Record<string, string>[] = [
     { server: "catalog", tool },
     { server: source, tool: "other" },
     { server: source, tool, hostStatus: "failed" },
-  ]) {
+  ];
+  for (const reply of replies) {
     const raw = repositoryReport({
       ...report([]),
       claimEvidence: { sources: {}, receipts: { reply } },
