@@ -67,18 +67,6 @@ function authorize(
       request.coordinatorGeneration,
     );
   }
-  // Only the initial stop can select live drafts. If cancellation froze
-  // nothing, a worker's first checkpoint may have arrived after the stop.
-  if (
-    scan.row.canceled &&
-    db
-      .prepare(
-        `SELECT 1 FROM scans WHERE id=? AND retained_source_digests_json IS NULL
-          AND seal_manifest_digest IS NULL`,
-      )
-      .get(scanId)
-  )
-    throw new Error("Saved scan results could not be published or verified.");
   return scan;
 }
 
@@ -88,7 +76,7 @@ export async function prepareStoppedResults(
   db: DatabaseSync,
   scanId: string,
   canceled: boolean,
-  recover = false,
+  command?: "recover-scan-results" | "preserve-scan-results",
 ) {
   const scan = completionScan(db, scanId);
   try {
@@ -105,7 +93,8 @@ export async function prepareStoppedResults(
   const publish = await prepareRetention(db, scanId, {
     outcome: canceled ? "canceled" : "failed",
     completedAt: String(scan.completed_at),
-    recover,
+    recover: command === "recover-scan-results",
+    replayCancellation: canceled && command === "preserve-scan-results",
   });
   if (!publish)
     throw new Error("Saved scan results could not be published or verified.");
@@ -127,7 +116,7 @@ export async function recoverResults(
       db,
       scanId,
       Boolean(before.row.canceled),
-      recovering,
+      command,
     );
     const owner = authorize(db, scanId, request, recovering);
     if (publish) await publish();
