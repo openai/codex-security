@@ -509,7 +509,10 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
     pathToFileURL(join(installedRoot, "dist/multi-pass/prompts.js")).href
   );
   assert.equal(patch.maxRounds.default, flow.maxRounds);
-  const promptSource = join(packageRoot, "multi-pass/prompt");
+  const promptSource = join(
+    packageRoot,
+    "../../plugins/codex-security/multi-pass/prompt",
+  );
   for (const [role, file] of Object.entries({
     solver: "solver/latest",
     completeness: "reviewer/completeness_latest",

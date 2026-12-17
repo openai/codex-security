@@ -1,9 +1,9 @@
 import { writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { z } from "zod";
-import type { JsonObject } from "../config.js";
 import { sha256Text } from "../contract-values.js";
 import { CodexSecurityError } from "../errors.js";
+import type { JsonObject } from "./host.js";
 import { runPatchTurn, type PatchRole, type RunPatchTurn } from "./turn.js";
 import { flow } from "./prompts.js";
 import {
