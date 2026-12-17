@@ -3350,6 +3350,68 @@ def test_worker_receipts_preserve_cumulative_totals_and_known_cache_writes(deep,
     assert usage.get("missingThreadCount", 0) == (0 if native_workers else 2)
 
 
+@pytest.mark.parametrize("native_worker", [True, False])
+@pytest.mark.parametrize(
+    ("reads", "output", "expected_writes"), [(0, 0, 12), (140, 0, 0), (0, 30, 0)]
+)
+def test_replayed_worker_subtotal_preserves_known_cache_writes(
+    deep, native_worker, reads, output, expected_writes
+):
+    deep.write_parent_rollout([_token_event(deep.started_at, 0)])
+    first = _tokens(150, writes=12)
+    second = _tokens(150 - output, output, cached_input_tokens=reads, writes=0)
+    for attempt, tokens in enumerate((first, second), start=1):
+        deep.receipt(
+            "worker",
+            {**tokens, "cache_write_input_tokens_reported": False},
+            attempt=attempt,
+            delay=attempt,
+        )
+    if native_worker:
+        event = _token_event(
+            deep.started_at, 150 - output, output, cached_input_tokens=reads, writes=None
+        )
+        deep.write_rollout("worker", [event], parent="scan-parent")
+
+    usage = deep.fail()["scan"]["usage"]
+    assert usage["totalTokens"] == 150
+    assert usage["cachedInputTokens"] == reads
+    assert usage["outputTokens"] == output
+    assert usage["cacheWriteInputTokens"] == expected_writes
+    assert usage["cacheWriteInputTokensReported"] is False
+    assert usage["byRole"]["workers"]["cacheWriteInputTokens"] == expected_writes
+    assert usage["coverage"] == ("complete" if native_worker else "partial")
+
+
+@pytest.mark.parametrize("short_rollout", [False, True])
+def test_saved_worker_writes_require_the_same_thread_breakdown(deep, short_rollout):
+    deep.write_parent_rollout([_token_event(deep.started_at, 0)])
+    if short_rollout:
+        deep.write_rollout("worker-a", [_token_event(deep.started_at, 100)], parent="scan-parent")
+
+    def receipt(attempt, thread, reads, writes):
+        tokens = _tokens(150, cached_input_tokens=reads, writes=writes)
+        tokens["cache_write_input_tokens_reported"] = thread == "worker-b"
+        deep.receipt(thread, tokens, attempt=attempt, delay=attempt)
+
+    receipt(1, "worker-a", 0, 12)
+    receipt(2, "worker-b", 140, 0)
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
+    receipt(3, "worker-a", 140, 0)
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 0
+    receipt(4, "worker-b", 0, 0)
+    saved = deep.fail()["scan"]["usage"]
+    fresh = deep.read_usage()
+    assert saved["cachedInputTokens"] == fresh["cachedInputTokens"] == 140
+    assert saved["cacheWriteInputTokens"] == fresh["cacheWriteInputTokens"] == 0
+    assert saved["byRole"] == fresh["byRole"]
+
+    # When the same worker returns to its original breakdown, its own
+    # previous receipt still establishes the 12 writes.
+    receipt(5, "worker-a", 0, 0)
+    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
+
+
 def test_session_roots_and_replayed_worker_writes_survive_a_retry(deep):
     at = deep.started_at
     deep.write_parent_rollout([_token_event(at, 10)])

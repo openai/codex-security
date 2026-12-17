@@ -183,7 +183,9 @@ class ScanFixture:
         return path
 
 
-def _start_scan(tmp_path: Path, *, mode="standard", registered=False) -> ScanFixture:
+def _start_scan(
+    tmp_path: Path, *, mode="standard", registered=False, recipe_options=None
+) -> ScanFixture:
     state = tmp_path / "workbench-state"
     target = tmp_path / "target"
     env = {
@@ -203,7 +205,8 @@ def _start_scan(tmp_path: Path, *, mode="standard", registered=False) -> ScanFix
     if registered:
         scan_dir = tmp_path / "scan"
         scan_dir.mkdir(mode=0o700)
-        scan_id = register_scan(state, target, scan_dir, environment=env)["scanId"]
+        recipe = {**repository_recipe(target), **(recipe_options or {})}
+        scan_id = register_scan(state, target, scan_dir, recipe=recipe, environment=env)["scanId"]
     else:
         call = partial(call_workbench, state, environment=env)
         call("create-workspace", *args, "--thread-id", "scan-parent")
@@ -1597,6 +1600,39 @@ def test_budget_usage_includes_final_receipts_and_validation_after_completion(
     assert usage["totalTokens"] == (60 if missing_child else 85)
     assert usage["byRole"]["parent"]["threadCount"] == 2
     assert scan.saved()["usage"] == stored
+
+
+@pytest.mark.cross_platform
+@pytest.mark.parametrize("leads", [False, True])
+def test_lead_budget_and_completion_include_prior_attempts_and_validation(tmp_path, leads):
+    options = {"leadSources": ["dependencies"], "validationMode": "custom"} if leads else {}
+    scan = _start_scan(tmp_path, registered=True, recipe_options=options)
+    scan.command("set-scan-thread", "--thread-id", "scan-parent")
+    at = scan.started_at
+    scan.write_parent_rollout([_token_event(at, 10)])
+    cwd = scan.state_dir / f"lead-review-{scan.scan_id}"
+    for thread, directory, tokens in [
+        ("first", cwd, 20),
+        ("current", cwd, 30),
+        ("validation", scan.scan_dir / "artifacts", 40),
+        ("other-scan", scan.state_dir / "lead-review-other", 100),
+    ]:
+        scan.write_rollout(thread, [_token_event(at, tokens)], session_started_at=at)
+        scan.locate_threads({thread: (directory, at)})
+    scan.write_rollout("child", [_token_event(at, 5)], parent="first")
+
+    if leads:
+        # A newer turn does not supersede an unindexed reviewer's usage.
+        partial = scan.read_usage(
+            "--validation-thread-id", "unindexed", "--validation-thread-id", "current"
+        )
+        assert partial["coverage"] == "partial"
+        assert "thread:unindexed" in partial["coverageScope"]
+    live = scan.read_usage("--validation-thread-id", "current") if leads else scan.read_usage()
+    scan.complete("--cost-json", json.dumps({"usage": live}))
+    for usage in [live, scan.saved()["usage"]]:
+        assert usage["coverage"] == "complete"
+        assert (usage["totalTokens"], usage["threadCount"]) == ((105, 5) if leads else (10, 1))
 
 
 @pytest.mark.parametrize("input_tokens", [15, 40])
@@ -3004,39 +3040,6 @@ def test_empty_later_worker_turn_does_not_mask_an_earlier_receipt(scan):
     assert usage["byRole"]["workers"]["totalTokens"] == 25
 
 
-@pytest.mark.parametrize("native_worker", [True, False])
-@pytest.mark.parametrize(
-    ("reads", "output", "expected_writes"), [(0, 0, 12), (140, 0, 0), (0, 30, 0)]
-)
-def test_replayed_worker_subtotal_preserves_known_cache_writes(
-    deep, native_worker, reads, output, expected_writes
-):
-    deep.write_parent_rollout([_token_event(deep.started_at, 0)])
-    first = _tokens(150, writes=12)
-    second = _tokens(150 - output, output, cached_input_tokens=reads, writes=0)
-    for attempt, tokens in enumerate((first, second), start=1):
-        deep.receipt(
-            "worker",
-            {**tokens, "cache_write_input_tokens_reported": False},
-            attempt=attempt,
-            delay=attempt,
-        )
-    if native_worker:
-        event = _token_event(
-            deep.started_at, 150 - output, output, cached_input_tokens=reads, writes=None
-        )
-        deep.write_rollout("worker", [event], parent="scan-parent")
-
-    usage = deep.fail()["scan"]["usage"]
-    assert usage["totalTokens"] == 150
-    assert usage["cachedInputTokens"] == reads
-    assert usage["outputTokens"] == output
-    assert usage["cacheWriteInputTokens"] == expected_writes
-    assert usage["cacheWriteInputTokensReported"] is False
-    assert usage["byRole"]["workers"]["cacheWriteInputTokens"] == expected_writes
-    assert usage["coverage"] == ("complete" if native_worker else "partial")
-
-
 def test_saved_partial_writes_only_break_ties_within_the_latest_breakdown(scan_usage):
     earlier = {
         **_counts(150, 0, 0, cache_write_input_tokens=12),
@@ -3190,35 +3193,6 @@ def test_stored_partial_writes_are_private_and_expire_with_the_token_total(
     fields["partialWrites"][0]["cacheWriteInputTokens"] = 100
     with pytest.raises(SystemExit, match="invalid measured token usage"):
         workbench_api["encode_scan_cost"](fields)
-
-
-@pytest.mark.parametrize("short_rollout", [False, True])
-def test_saved_worker_writes_require_the_same_thread_breakdown(deep, short_rollout):
-    deep.write_parent_rollout([_token_event(deep.started_at, 0)])
-    if short_rollout:
-        deep.write_rollout("worker-a", [_token_event(deep.started_at, 100)], parent="scan-parent")
-
-    def receipt(attempt, thread, reads, writes):
-        tokens = _tokens(150, cached_input_tokens=reads, writes=writes)
-        tokens["cache_write_input_tokens_reported"] = thread == "worker-b"
-        deep.receipt(thread, tokens, attempt=attempt, delay=attempt)
-
-    receipt(1, "worker-a", 0, 12)
-    receipt(2, "worker-b", 140, 0)
-    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
-    receipt(3, "worker-a", 140, 0)
-    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 0
-    receipt(4, "worker-b", 0, 0)
-    saved = deep.fail()["scan"]["usage"]
-    fresh = deep.read_usage()
-    assert saved["cachedInputTokens"] == fresh["cachedInputTokens"] == 140
-    assert saved["cacheWriteInputTokens"] == fresh["cacheWriteInputTokens"] == 0
-    assert saved["byRole"] == fresh["byRole"]
-
-    # When the same worker returns to its original breakdown, its own
-    # previous receipt still establishes the 12 writes.
-    receipt(5, "worker-a", 0, 0)
-    assert deep.fail()["scan"]["usage"]["cacheWriteInputTokens"] == 12
 
 
 @pytest.mark.parametrize("middle_rollout", [False, True])
