@@ -129,7 +129,7 @@ export function scanProgressUpdatesFromText(output: string): ScanProgress[] {
 function linesOutsideFences(text: string): string[] {
   const lines: string[] = [];
   let fence: { marker: string; length: number } | null = null;
-  for (const line of text.split(/\r?\n/u)) {
+  for (const line of text.split(/\r\n?|\n/u)) {
     const delimiter = /^\s*(`{3,}|~{3,})(.*)$/u.exec(line);
     if (delimiter !== null) {
       const run = delimiter[1]!;

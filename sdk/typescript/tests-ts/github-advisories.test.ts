@@ -47,31 +47,33 @@ test("distinguishes a secondary rate limit from an advisory permission error", a
 });
 
 test("carries only the next cursor onto the authenticated repository route", async () => {
-  const second = {
-    ...defaultAdvisory.advisory,
-    ghsa_id: "GHSA-2222-3333-4444",
-  };
-  const pages = (last: () => Response) =>
-    collect((url) => {
+  const target =
+    "https://elsewhere.test/repositories/1/security-advisories?state=draft";
+  const next = `<${target}&after=two%3D>; rel="next"`;
+  const prev = `<${target}&before=one%3D>; rel="prev"`;
+  const first = defaultAdvisory.advisory;
+  const second = { ...first, ghsa_id: "GHSA-2222-3333-4444" };
+  const third = { ...first, ghsa_id: "GHSA-3333-4444-5555" };
+  const pages = (middle: string, middleStatus = 200) => {
+    const pending = [
+      { after: null, link: next, advisory: first },
+      { after: "two=", link: middle, advisory: second, status: middleStatus },
+      { after: "three=", link: prev, advisory: third },
+    ];
+    return collect((url) => {
+      const { after, link, advisory, status = 200 } = pending.shift()!;
       expect(url.origin + url.pathname).toBe("https://api.github.com" + path);
       expect(url.searchParams.get("state")).toBe("published");
-      if (!url.searchParams.has("after"))
-        return Response.json([defaultAdvisory.advisory], {
-          headers: {
-            link: '<https://elsewhere.test/other?after=cursor-2&state=draft>; rel="next"',
-          },
-        });
-      expect(url.searchParams.get("after")).toBe("cursor-2");
-      return last();
+      expect(url.searchParams.get("per_page")).toBe("100");
+      expect(url.searchParams.get("after")).toBe(after);
+      return Response.json([advisory], { status, headers: { link } });
     });
-  const rows = await pages(() => Response.json([second]));
-  expect(rows.map((row) => row.advisory)).toEqual([
-    defaultAdvisory.advisory,
-    second,
-  ]);
-  await expect(pages(() => Response.json({}, { status: 429 }))).rejects.toThrow(
-    "rate limited",
-  );
+  };
+  const rows = await pages(`<${target}&after=three%3D>; rel="next", ${prev}`);
+  expect(rows.map((row) => row.advisory)).toEqual([first, second, third]);
+  for (const link of [next, `<${target}>; rel="next"`])
+    await expect(pages(link)).rejects.toThrow("invalid advisory pagination");
+  await expect(pages(prev, 429)).rejects.toThrow("rate limited");
 });
 
 test.each([
