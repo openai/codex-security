@@ -834,7 +834,7 @@ export async function finalizeScanCommand(args: string[]) {
     console.log(
       "Usage: finalize-scan-contract --scan-dir <directory> [--schema-dir <directory>] [--source-root <directory>]\n" +
         "  [--describe-threat-model | --write-threat-model | --sarif-only [--sarif-output <file>]]\n" +
-        "  [--export-artifact findings|threat-model] [--export-format json|sarif|csv|servicenow-avit|md]\n" +
+        "  [--export-artifact findings|threat-model] [--export-format json|sarif|csv|html|servicenow-avit|md]\n" +
         "  [--avit-template <file>] [--export-output <file>] [--no-clobber] [--export-metadata]",
     );
     return;
