@@ -3,7 +3,7 @@ import { z } from "zod";
 const pathName = z.string().min(1);
 const repositoryTarget = z.object({
   kind: z.literal("repository"),
-  paths: z.tuple([]),
+  paths: z.array(pathName).length(0),
 });
 const pathsTarget = z.object({
   kind: z.literal("paths"),
@@ -11,7 +11,7 @@ const pathsTarget = z.object({
 });
 const diffTarget = z.object({
   kind: z.enum(["refs", "working_tree"]),
-  paths: z.tuple([]),
+  paths: z.array(pathName).length(0),
   base: z.string(),
   head: z.string(),
   baseRef: z.string(),
