@@ -92,6 +92,13 @@ test(
       git,
       state,
     } = await createRepositoryHistory(t);
+    const { inspectTarget } = await importSource(
+      "src/workbench/setup-inspection.ts",
+    );
+    const { captureTarget } = await importSource(
+      "src/workbench/registration-target.ts",
+    );
+    const inspected = inspectTarget(repository);
     git("mv", "fixture.py", "renamed.py");
     git(
       "-c",
@@ -102,6 +109,10 @@ test(
       "--no-gpg-sign",
       "-qm",
       "rename",
+    );
+    await assert.rejects(
+      captureTarget(inspected, []),
+      /changed while the scan was starting/,
     );
     const cases = [
       { target: { kind: "paths", paths: ["renamed.py"] } },
