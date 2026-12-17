@@ -130,6 +130,7 @@ test("only the selected tool's authentic, typed advertisements authorize a read"
     receipt(lookup, "readings", "blocked"),
     receipt(lookup, "readings", "read_mcp_resource"),
     receipt({ ...lookup, isError: true }),
+    receipt({ structuredContent: null, structured_content: ref }),
     { ...receipt(lookup), sha256: "edited" },
     receipt({
       ...ref,
@@ -428,6 +429,53 @@ async function capturePages(
   return { origin, records, diagnostics, reads };
 }
 
+test("a disqualified page cannot send a new read that invalidates a surviving sibling", async () => {
+  const { origin, records, reads, diagnostics } = await capturePages(
+    [link(primary, json), link(next, json)],
+    {
+      [primary]: [page(json, link(leaf))],
+      [next]: [asText(descriptor(primary))],
+      [leaf]: [page(json, link(next), descriptor(next))],
+    },
+  );
+  expect(reads).toEqual([primary, next]);
+  expect(diagnostics).toHaveLength(1);
+  expectChain(origin.sha256, records, [next]);
+});
+
+test("conflicting checksums from two surviving parents reject just the shared link", async () => {
+  const { origin, records, reads, diagnostics } = await capturePages(
+    [link(primary, json), link(next, json)],
+    {
+      [primary]: [asText(descriptor(leaf))],
+      [next]: [asText(descriptor(leaf, graph + " "))],
+      [leaf]: [{ text: graph }],
+    },
+  );
+  expect(reads).toEqual([primary, next]);
+  expect(diagnostics).toHaveLength(1);
+  expect(records.map((r) => r.linkedFrom)).toEqual([
+    origin.sha256,
+    origin.sha256,
+  ]);
+});
+
+test("a later independent parent can authorize a skipped read", async () => {
+  const parent = "sample://capture/parent";
+  const { origin, records, reads, diagnostics } = await capturePages(
+    [link(primary, json), link(next, json)],
+    {
+      [primary]: [page(json, link(leaf))],
+      [next]: [page(json, link(parent), descriptor(primary))],
+      [parent]: [page(json, link(leaf))],
+      [leaf]: [{ text: "evidence" }],
+    },
+  );
+  expect(reads).toEqual([primary, next, parent, leaf]);
+  expect(diagnostics).toHaveLength(1);
+  expectChain(origin.sha256, records, [next, parent, leaf]);
+});
+
 test.each([
   [json, plain, undefined, false],
   [plain, json, undefined, true],
@@ -449,7 +497,7 @@ test.each([
       },
     );
     const expectedReads = [primary, next, shared, parent];
-    if (mimeType !== plain) expectedReads.push(leaf);
+    if (publishesLeaf) expectedReads.push(leaf);
     expect(reads).toEqual(expectedReads);
     expect(diagnostics).toHaveLength(1);
     const expected = [next, parent, shared];
