@@ -156,7 +156,7 @@ export class SessionUsage {
         )
           return;
         reasoning.activity = value;
-      } else if (this.prose.has(key)) return;
+      } else if (value.kind === "message" && this.prose.has(key)) return;
       this.prose.add(key);
     }
     const observation = { position: this.eventPosition, value, source };
@@ -168,7 +168,7 @@ export class SessionUsage {
 export function readSessionEvent(
   line: string,
   session: SessionUsage,
-  observers: SessionObservers,
+  observers?: SessionObservers,
 ): void {
   if (line.length === 0) return;
   const event = parseJson(() => line);
@@ -246,12 +246,12 @@ export function readSessionEvent(
     return;
   }
   // The SDK already streams primary activity. Session logs still own usage and progress.
-  const primary = session.threadId === observers.parent;
-  const repository = primary ? undefined : observers.repository;
+  const primary = session.threadId === observers?.parent;
+  const repository = primary ? undefined : observers?.repository;
   if (event["type"] === "response_item") {
     readResponseProgress(session, payload);
     if (primary) return;
-    const aliases = observers.aliases;
+    const aliases = observers?.aliases;
     const activityRepository =
       repository ??
       (aliases && isSessionToolCall(payload["type"]) ? aliases : undefined);
@@ -348,7 +348,7 @@ export function readSessionEvent(
     (session.parentThreadId === null || session.ownedTurnStarted)
   )
     session.interrupted = true;
-  if (primary && observers.progress && payload["type"] === "item_completed") {
+  if (primary && observers?.progress && payload["type"] === "item_completed") {
     const item = nativeProgressItem(payload["item"]);
     const signature = item?.signature;
     const value = payload["item"];
@@ -401,7 +401,7 @@ export function readSessionEvent(
       // item. It provides the same compact output signature for live matching.
       if (
         primary &&
-        observers.progress &&
+        observers?.progress &&
         !repeatedMessageCompletion(session, signature.outputDigest, "event")
       )
         session.completions.push({
@@ -667,9 +667,10 @@ function nativeProgressItem(value: unknown) {
     !value["command"].every((arg) => typeof arg === "string")
   )
     return null;
-  const text = value["aggregated_output"];
+  const { aggregated_output: text, command } = value;
   let progressText = text;
-  if (text.includes(PERSISTED_OUTPUT_GAP)) {
+  // If an accessor changed the value, preserve the native conversion error.
+  if (typeof text !== "string" || text.includes(PERSISTED_OUTPUT_GAP)) {
     const bytes = Buffer.from(text);
     // Native UTF-8 boundary adjustment can shorten each fragment by up to
     // three bytes. An earlier literal sentinel is ordinary command output.
@@ -692,7 +693,7 @@ function nativeProgressItem(value: unknown) {
     }
   }
   return {
-    signature: progressSignature("command", text, value["command"]),
+    signature: progressSignature("command", text, command),
     updates: scanProgressUpdatesFromText(progressText),
   };
 }
