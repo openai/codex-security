@@ -124,6 +124,31 @@ async function readHead(root: string) {
 const archive = (root: string, name = "attempt-01") =>
   archiveDirectory(root, path.join(path.dirname(root), "attempts", name));
 
+test(
+  "unreadable files and links in worker scratch space do not block a retry",
+  { skip: process.platform === "win32" || process.getuid?.() === 0 },
+  async (t) => {
+    const { root, write } = await fixture(t, "worker");
+    await write(workerInput);
+    await writeFile(path.join(root, "notes"), "partial review");
+    await writeFile(path.join(root, "blocked"), "unrelated", { mode: 0 });
+    await symlink("notes", path.join(root, "link"));
+    const attempts = path.join(path.dirname(root), "attempts");
+    const previous = path.join(attempts, "attempt-01");
+    await symlink(root, attempts);
+    await assert.rejects(archiveDirectory(root, previous, true), /non-symlink/);
+    await fs.unlink(attempts);
+    await archiveDirectory(root, previous, true);
+    assert.deepEqual(await readdir(root), ["notes"]);
+    assert.equal(
+      await readFile(path.join(root, "notes"), "utf8"),
+      "partial review",
+    );
+    assert.ok((await fs.lstat(path.join(previous, "link"))).isSymbolicLink());
+    assert.deepEqual(await readHead(previous), workerInput);
+  },
+);
+
 test("a worker retains accepted findings and context until an explicit terminal rejection", async (t) => {
   const f = await fixture(t, "worker");
   const checkpoint = { ...workerInput, complete: false };

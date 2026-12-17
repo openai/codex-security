@@ -1,4 +1,4 @@
-import { promises as fs } from "node:fs";
+import { constants, promises as fs } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { relativeWithin } from "../trusted-executable.js";
 import { replaceArtifactJson } from "../artifact-io.js";
@@ -98,8 +98,17 @@ export async function readJsonObject(path: string, root: string) {
 export async function archiveDirectory(
   source: string,
   destination: string,
+  resume = false,
 ): Promise<void> {
-  await fs.mkdir(dirname(destination), { recursive: true });
+  if (resume) {
+    const entries = await fs.readdir(source);
+    if (!entries.includes("result.json") && !entries.includes("checkpoints"))
+      return;
+  }
+  const parent = dirname(destination);
+  await fs.mkdir(parent, { recursive: true });
+  if (!(await fs.lstat(parent)).isDirectory())
+    throw new Error("Expected a non-symlink worker archive directory.");
   await fs.rm(destination, { recursive: true, force: true });
   try {
     await fs.rename(source, destination);
@@ -113,4 +122,33 @@ export async function archiveDirectory(
       throw error;
   }
   await fs.mkdir(source, { recursive: true });
+  if (!resume) return;
+
+  // The next turn still needs its scratch files. Keep previous drafts only in
+  // the archive so their receipts resolve there even if the path is reused.
+  await fs.cp(destination, source, {
+    recursive: true,
+    preserveTimestamps: true,
+    async filter(path) {
+      if (
+        ["result.json", "checkpoints", "checkpoint-head.json"].includes(
+          relative(destination, path),
+        )
+      )
+        return false;
+      const entry = await fs.lstat(path);
+      if (!entry.isFile() && !entry.isDirectory()) return false;
+      try {
+        await fs.access(
+          path,
+          constants.R_OK | (entry.isDirectory() ? constants.X_OK : 0),
+        );
+        return true;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "EACCES" || code === "EPERM") return false;
+        throw error;
+      }
+    },
+  });
 }
