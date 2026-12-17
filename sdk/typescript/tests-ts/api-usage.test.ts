@@ -329,6 +329,8 @@ test("a direct scan needs measured workers in addition to its control thread", a
   const read = () =>
     readScanBudgetUsage(workbench, "scan", "controller", undefined, true);
   expect((await read()).complete).toBe(false);
+  workerCount = 0.5;
+  expect((await read()).complete).toBe(false);
   workerCount = 1;
   expect(await read()).toEqual({
     complete: true,

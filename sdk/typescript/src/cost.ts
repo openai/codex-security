@@ -13,7 +13,7 @@ import {
 } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { isRecord } from "./record.js";
+import { asRecord, isRecord } from "./record.js";
 import { errorMessage } from "./errors.js";
 import { writeAtomicJson } from "./publication-state.js";
 import { sessionLines } from "./session-lines.js";
@@ -93,28 +93,18 @@ export async function readScanBudgetUsage(
           result["cacheWriteInputTokensReported"] === true,
       })
     : null;
-  const scope = result["coverageScope"];
-  const warnings = result["warnings"];
+  const { coverageScope, warnings, threadCount, missingThreadCount, coverage } =
+    result;
+  const isStringArray = (value: unknown): value is string[] =>
+    Array.isArray(value) && value.every((item) => typeof item === "string");
   const ownership = {
-    ...(Array.isArray(warnings) &&
-    warnings.length > 0 &&
-    warnings.every((item): item is string => typeof item === "string")
-      ? { warnings }
+    ...(isStringArray(warnings) && warnings.length ? { warnings } : {}),
+    ...(isSafeNonNegativeInteger(threadCount) ? { threadCount } : {}),
+    ...(isSafeNonNegativeInteger(missingThreadCount)
+      ? { missingThreadCount }
       : {}),
-    ...(isSafeNonNegativeInteger(result["threadCount"])
-      ? { threadCount: result["threadCount"] }
-      : {}),
-    ...(isSafeNonNegativeInteger(result["missingThreadCount"])
-      ? { missingThreadCount: result["missingThreadCount"] }
-      : {}),
-    ...(Array.isArray(scope) &&
-    scope.every((item): item is string => typeof item === "string")
-      ? { coverageScope: scope }
-      : {}),
+    ...(isStringArray(coverageScope) ? { coverageScope } : {}),
   };
-  const roles = result["byRole"];
-  const workers = isRecord(roles) ? roles["workers"] : undefined;
-  const coverage = result["coverage"];
   if (
     (coverage !== "complete" && coverage !== "partial") ||
     usage === null ||
@@ -122,15 +112,16 @@ export async function readScanBudgetUsage(
   )
     return { ...ownership, usage: null, complete: false };
 
-  const hasWorkers =
-    isRecord(workers) &&
-    typeof workers["threadCount"] === "number" &&
-    workers["threadCount"] > 0;
+  const workers = asRecord(result["byRole"])?.["workers"];
+  const workerCount = asRecord(workers)?.["threadCount"];
+  const missingWorkers =
+    requireWorkerUsage &&
+    (!isSafeNonNegativeInteger(workerCount) || workerCount === 0);
   return {
     ...ownership,
     usage,
-    complete: coverage === "complete" && (!requireWorkerUsage || hasWorkers),
-    ...(requireWorkerUsage && !hasWorkers
+    complete: coverage === "complete" && !missingWorkers,
+    ...(missingWorkers
       ? { missingThreadCount: Math.max(1, ownership.missingThreadCount ?? 0) }
       : {}),
   };
@@ -302,7 +293,6 @@ export class ScanCostTracker {
     position: 0,
     markerIndex: -1,
     order: 0,
-    progress: undefined as ScanProgress | undefined,
   };
   #progressOrder = 0;
   #displayedProgress:
@@ -2242,14 +2232,8 @@ export class ScanCostTracker {
       usages,
     );
     collectionErrors.push(...workerReceipts.errors);
-    for (const [threadId, receipt] of workerReceipts.usages) {
-      const current = usages.get(threadId);
-      if (
-        current == null ||
-        (receipt !== null && receipt.total_tokens > current.total_tokens)
-      )
-        usages.set(threadId, receipt);
-    }
+    for (const [threadId, receipt] of workerReceipts.usages)
+      retainThreadUsage(usages, threadId, receipt);
     if (this.#options.scanDirectory !== undefined) {
       const scanStartedAt =
         [...this.#sessions.values()].find(
@@ -2359,21 +2343,13 @@ export class ScanCostTracker {
         }
       }
       interrupted ||= session.interrupted;
-      const receipt = usages.get(threadId);
       if (
         session.usage !== null &&
         session.usage.total_tokens >=
           (workerReceipts.usages.get(threadId)?.total_tokens ?? 0)
       )
         incomplete.delete(threadId);
-      if (
-        session.usage !== null &&
-        (session.usage.total_tokens > (receipt?.total_tokens ?? -1) ||
-          (session.usage.total_tokens === receipt?.total_tokens &&
-            receipt.cache_write_input_tokens_reported === false))
-      ) {
-        usages.set(threadId, session.usage);
-      }
+      retainThreadUsage(usages, threadId, session.usage);
       if (!observe) continue;
       let worker: number | undefined;
       if (threadId !== this.#threadId) {
@@ -2927,6 +2903,28 @@ async function writeSessionReceipt(
   });
 }
 
+// A thread can be observed through the SDK, worker receipts and native logs.
+// Equal totals can fill gaps in cache write counts without adding another turn.
+function retainThreadUsage(
+  usages: Map<string, ScanTokenUsage | null>,
+  threadId: string,
+  usage: ScanTokenUsage | null,
+): void {
+  const previous = usages.get(threadId);
+  if (previous) {
+    if (!usage || usage.total_tokens < previous.total_tokens) return;
+    if (usage.total_tokens === previous.total_tokens) {
+      if (previous.cache_write_input_tokens_reported !== false) return;
+      if (
+        usage.cache_write_input_tokens_reported === false &&
+        usage.cache_write_input_tokens <= previous.cache_write_input_tokens
+      )
+        return;
+    }
+  }
+  usages.set(threadId, usage);
+}
+
 async function readWorkerReceipts(
   store: ScanCostTrackerOptions["workerReceipts"],
   retained: Map<string, WorkerReceipt>,
@@ -2984,13 +2982,7 @@ async function readWorkerReceipts(
         typeof receipt["threadId"] === "string" ? receipt["threadId"] : null;
       const usage = tokenUsage(receipt["usage"]);
       if (session) {
-        if (threadId === null) continue;
-        const previous = sessions.get(threadId);
-        if (
-          previous === undefined ||
-          (usage && shouldReplaceUsage(previous, usage, true))
-        )
-          sessions.set(threadId, usage);
+        if (threadId !== null) retainThreadUsage(sessions, threadId, usage);
         continue;
       }
       attempts.add(receipt["attemptId"]);
@@ -3007,19 +2999,7 @@ async function readWorkerReceipts(
       result.unknownAttempts += 1;
       continue;
     }
-    const existing = usages.get(threadId) ?? null;
-    // Native SDK completions include earlier turns of a resumed thread.
-    usages.set(
-      threadId,
-      usage !== null &&
-        (existing === null ||
-          usage.total_tokens > existing.total_tokens ||
-          (usage.total_tokens === existing.total_tokens &&
-            existing.cache_write_input_tokens_reported === false &&
-            usage.cache_write_input_tokens_reported !== false))
-        ? usage
-        : existing,
-    );
+    retainThreadUsage(usages, threadId, usage);
   }
   return result;
 }
