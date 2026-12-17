@@ -54,6 +54,7 @@
 - make Marketplace recommend the verified Action tag ([#3602](https://github.com/openai/codex-security/pull/3602))
 - keep Standard scans resumable after a noncanonical manifest ([#3838](https://github.com/openai/codex-security/pull/3838))
 - export selected HackerOne reports to a private local file ([#2169](https://github.com/openai/codex-security/pull/2169))
+- read worker updates after terminal progress bars ([#3869](https://github.com/openai/codex-security/pull/3869))
 
 </details>
 
