@@ -26,6 +26,7 @@ With the plugin enabled, ask Codex to "check my uncommitted changes for security
 - [finding-discovery](finding-discovery/SKILL.md) looks for possible vulnerabilities in a path or diff and flags what still needs proof.
 - [validation](validation/SKILL.md) checks whether a suspected vulnerability is supported by code evidence or an authorized reproduction.
 - [attack-path-analysis](attack-path-analysis/SKILL.md) traces how an attacker could trigger the bug and what they'd gain.
+- [chain-findings](chain-findings/SKILL.md) checks whether one issue gives an attacker what they need to exploit another. Give it a list of findings and the relevant checkout.
 
 ## Reviewing encryption and PQC readiness
 
