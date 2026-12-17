@@ -16,6 +16,7 @@ import { afterEach, expect, test } from "bun:test";
 import { parse, stringify } from "smol-toml";
 import { main } from "../src/cli.js";
 import { resolveCodexProfile, type JsonObject } from "../src/config.js";
+import { asRecord } from "../src/record.js";
 import type { LeadRequest } from "../src/dependency-leads.js";
 import { codexSecurityCredentialHome, pluginMetadata } from "../src/runtime.js";
 import { isWithin } from "../src/trusted-executable.js";
@@ -715,10 +716,15 @@ async function scanBanner({
   if (withSarif) await writeFile(file, mixedSarif().document);
   const fixture = await bannerFixture(repository, withSarif);
   const { ordinary, overwrite } = fixture;
+  const counterEvidence = ["Members cannot edit the banner directly."];
 
   async function finishStandard(scanId: string) {
     const draftPath = join(scanDir, "drafts", scanId + ".json");
-    const standard = { ...ordinary, provenance: { source: "local_plugin" } };
+    const standard = {
+      ...ordinary,
+      validation: { ...asRecord(ordinary["validation"]), counterEvidence },
+      provenance: { source: "local_plugin" },
+    };
     await mkdir(dirname(draftPath), { recursive: true });
     await writeJson(draftPath, {
       manifest: { scan: { complete: true } },
@@ -817,7 +823,7 @@ async function scanBanner({
           );
           const prior = await readJson(join(index, "prior-findings.json"));
           expect(prior).toMatchObject([
-            { title: ordinary["title"] },
+            { title: ordinary["title"], counterEvidence },
             { title: overwrite.finding.title },
           ]);
           await chain(submit, fixture);

@@ -187,6 +187,7 @@ export async function summarizePriorFindings(findings: DraftFinding[]) {
     return {
       title,
       summary,
+      counterEvidence: finding.validation?.counterEvidence,
       locations: locations.map(({ path, startLine }) => ({ path, startLine })),
       ...(chains.length && { chains }),
     };
