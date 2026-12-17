@@ -529,6 +529,8 @@ export interface ValidationOptions extends Pick<
   | "outputDir"
   | "safetyIdentifier"
   | "signal"
+  | "onCost"
+  | "onMeasurement"
   | "onTelemetry"
   | "onObserverError"
 > {
@@ -543,6 +545,9 @@ export interface ValidationOptions extends Pick<
   workflowId?: string;
   /** Run supplemental validation in the host process. Omit for the unchanged Codex validator. */
   validationProvider?: ValidationProviderSettings | ValidationProvider;
+  /** Per-call overrides for the Codex validator. */
+  model?: string;
+  reasoningEffort?: string;
 }
 
 const validationResponseSchema = z.strictObject({
@@ -1124,6 +1129,7 @@ export class CodexSecurity {
       Awaited<ReturnType<typeof prepareFindingPrompt>> | undefined;
     try {
       throwIfAborted(signal);
+      const { model: override, reasoningEffort } = options;
       const finding = standaloneFindingForPrompt(options.finding);
       let repository = options.repositoryPath;
       let snapshot: KnowledgeBaseSnapshot | undefined;
@@ -1165,7 +1171,12 @@ export class CodexSecurity {
         signal,
         temporaryRoot,
       );
-      const { runtime } = session;
+      session.sessionConfig = resolveCodexProfile(session.sessionConfig);
+      const { runtime, sessionConfig: configuration } = session;
+      if (override !== undefined) configuration["model"] = override;
+      if (reasoningEffort !== undefined)
+        configuration["model_reasoning_effort"] = reasoningEffort;
+      const model = scanModelConfiguration(configuration);
       const validationInstructions = await standaloneValidationPrompt(
         runtime.plugin.pluginRoot,
         "json",
@@ -1226,7 +1237,6 @@ export class CodexSecurity {
       // Codex resolves file-backed instructions in its validation working directory.
       const canCache = async (): Promise<boolean> => {
         if (this.config.pluginPath !== undefined) return false;
-        const configuration = resolveCodexProfile(session.effectiveConfig);
         if (typeof configuration["model_instructions_file"] === "string")
           return false;
         // Codex owns instruction discovery. Leave file-backed native guidance to it.
@@ -1289,7 +1299,7 @@ export class CodexSecurity {
               ...withoutCodexHome(git.environment),
               CODEX_HOME: runtime.codexHome,
             },
-            resolveCodexProfile(session.sessionConfig),
+            configuration,
           ),
         );
         let source: JsonObject | null = null;
@@ -1306,7 +1316,6 @@ export class CodexSecurity {
           });
         }
         if (source !== null) {
-          const model = scanModelConfiguration(session.effectiveConfig);
           const binding = {
             // Increment when the standalone validation prompt or execution contract changes.
             version: 5,
@@ -1423,7 +1432,6 @@ export class CodexSecurity {
         (path) => requireOutputOutsideRepositories(inputs.protectedRoots, path),
       );
       throwIfAborted(signal, outputDir);
-      session.sessionConfig = resolveCodexProfile(session.sessionConfig);
       session.sessionConfig["features"] = {
         ...(session.sessionConfig["features"] as JsonObject),
         plugins: false,
@@ -1469,14 +1477,16 @@ export class CodexSecurity {
           `permissions.${VALIDATION_PERMISSION_PROFILE}=${inlineToml(validationPermissions)}`,
         ],
       );
+      const onMeasurement = optionalObserver(options, "onMeasurement");
       tracker = new ScanCostTracker({
         codexHome: runtime.codexHome,
-        model: scanModelConfiguration(session.effectiveConfig).model,
+        model: model.model,
         pricingContext: session.pricingContext,
         repository: inputs.repository,
         onMeasurement: (measurement) => {
           if (this.#operationTelemetry !== null)
             this.#operationTelemetry.measurement = measurement;
+          onMeasurement?.(structuredClone(measurement));
         },
       });
       const thread = codex.startThread({
@@ -1569,9 +1579,10 @@ export class CodexSecurity {
       throwIfAborted(signal, outputDir);
       throw error;
     } finally {
-      await tracker?.stop(finalUsage).catch(() => {
-        // Optional usage collection must not change validation outcomes.
-      });
+      // A late child can invalidate an earlier complete measurement.
+      const snapshot = await tracker?.stop(finalUsage).catch(() => undefined);
+      if (snapshot?.cost)
+        optionalObserver(options, "onCost")?.(structuredClone(snapshot.cost));
       await preparedPrompt?.[Symbol.asyncDispose]();
       try {
         await knowledgeBase?.cleanup();
@@ -2335,13 +2346,8 @@ export class CodexSecurity {
     let validationThreadId: string | undefined;
     let nativeTurnFailure: string | undefined;
     let scanTurnStatus: "in_progress" | "completed" | "failed" | null = null;
-    let budgetRecovery:
-      | (ScanResultContext & {
-          model: string;
-          pricingContext?: ScanPricingContext;
-          threadId: string | null;
-        })
-      | null = null;
+    let recoverBudgetResult:
+      ((usage: unknown) => Promise<ScanResult>) | undefined;
     let preparedTargetWarnings: unknown;
     let runPostScan: (() => ReturnType<CodexThreadLike["runStreamed"]>) | null =
       null;
@@ -3128,15 +3134,6 @@ export class CodexSecurity {
         signal,
         workbenchValidated: true,
       };
-      if (mode === "deep" && options.maxCostUsd !== undefined) {
-        budgetRecovery = {
-          ...resultContext,
-          signal: callerSignal,
-          model,
-          pricingContext,
-          threadId: null,
-        };
-      }
       // The native usage collector can find earlier attempts by cwd on resume.
       const reviewDirectory = leads?.recipe.leadSources.includes("dependencies")
         ? join(await realpath(stateDirectory), `lead-review-${scanId}`)
@@ -3563,6 +3560,54 @@ export class CodexSecurity {
           options.auth,
           git,
         );
+      const finalizeResult = async (result: ScanResult) => {
+        result.requestedCyberAccessProgram = cyberAccessProgram;
+        if (!options.ownerSuggestions) return;
+        // The local report can finish after the model budget stops a Deep Scan.
+        try {
+          const { writeScanOwnerSuggestions } =
+            await import("./scan-owner-suggestions.js");
+          const writer = await prepareArtifactRestorer(scanDir, {
+            ...workbenchOptions,
+            signal: callerSignal,
+          });
+          result.ownerSuggestionsPath = await writeScanOwnerSuggestions(
+            repo,
+            result,
+            writer,
+            {
+              model,
+              reasoningEffort,
+              environment: workbenchOptions.environment,
+              signal: callerSignal,
+            },
+          );
+        } catch (error) {
+          const message = errorMessage(error);
+          result.ownerSuggestionsError = message;
+          notifyObserver(
+            options,
+            "onWarning",
+          )(`Could not generate owner suggestions: ${message}`);
+        }
+      };
+      const prepareBudgetRecovery = (threadId: string) => {
+        if (mode !== "deep" || options.maxCostUsd === undefined) return;
+        recoverBudgetResult = async (usage) => {
+          const result = await collectResult(
+            {
+              status: "completed",
+              model,
+              ...turnPricingMetadata(pricingContext),
+              usage,
+            },
+            threadId,
+            { ...resultContext, signal: callerSignal },
+          );
+          await finalizeResult(result);
+          return result;
+        };
+      };
       const threadOptions: ThreadOptions = {
         threadSource: CODEX_SECURITY_THREAD_SOURCES.scan,
         workingDirectory: scanDir,
@@ -3589,7 +3634,7 @@ export class CodexSecurity {
       };
       if (typeof resumeThreadId === "string") {
         tracker.start(resumeThreadId);
-        if (budgetRecovery !== null) budgetRecovery.threadId = resumeThreadId;
+        prepareBudgetRecovery(resumeThreadId);
         await tracker.refresh().catch(reportTrackingError);
       }
       checkOpen();
@@ -3986,7 +4031,7 @@ export class CodexSecurity {
           if (resumeThreadId !== undefined) {
             return;
           }
-          if (budgetRecovery !== null) budgetRecovery.threadId = threadId;
+          prepareBudgetRecovery(threadId);
           if (directDeepScan)
             tracker.recordUsage(
               DIRECT_DEEP_SCAN_CONTROL_USAGE,
@@ -4286,34 +4331,7 @@ export class CodexSecurity {
           )(`Could not run post-scan instructions: ${errorMessage(error)}`);
         }
       }
-      if (options.ownerSuggestions) {
-        try {
-          const { writeScanOwnerSuggestions } =
-            await import("./scan-owner-suggestions.js");
-          const writer = await prepareArtifactRestorer(
-            scanDir,
-            workbenchOptions,
-          );
-          result.ownerSuggestionsPath = await writeScanOwnerSuggestions(
-            repo,
-            result,
-            writer,
-            {
-              model,
-              reasoningEffort,
-              environment: workbenchOptions.environment,
-              signal,
-            },
-          );
-        } catch (error) {
-          result.ownerSuggestionsError = errorMessage(error);
-          notifyObserver(
-            options,
-            "onWarning",
-          )(`Could not generate owner suggestions: ${errorMessage(error)}`);
-        }
-      }
-      result.requestedCyberAccessProgram = cyberAccessProgram;
+      await finalizeResult(result);
       if (this.#dependencies.hostedScan !== undefined) return result;
       try {
         const runWorkbench = (args: readonly string[], input?: string) =>
@@ -4436,8 +4454,7 @@ export class CodexSecurity {
         verifiedCost.estimatedUsd > failure.maxCostUsd &&
         (customValidation.status !== "running" ||
           validationThreadId !== undefined) &&
-        budgetRecovery !== null &&
-        budgetRecovery.threadId !== null &&
+        recoverBudgetResult &&
         activeScan !== null &&
         !callerSignal.aborted
       ) {
@@ -4465,17 +4482,7 @@ export class CodexSecurity {
           activeScan = null;
           notifyScanLifecycle(options, completion["scan"]);
           runPostScan = null;
-          const result = await collectResult(
-            {
-              status: "completed",
-              model: budgetRecovery.model,
-              ...turnPricingMetadata(budgetRecovery.pricingContext),
-              usage: snapshot.usage,
-            },
-            budgetRecovery.threadId,
-            budgetRecovery,
-          );
-          result.requestedCyberAccessProgram = cyberAccessProgram;
+          const result = await recoverBudgetResult(snapshot.usage);
           notifyCompletionWarnings(
             options,
             completion,

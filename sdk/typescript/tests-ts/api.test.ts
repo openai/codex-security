@@ -7582,6 +7582,11 @@ await import(pathToFileURL(process.argv[1]));
         const missingWorker = outcome === "missing worker";
         const completed = outcome === "completed" || missingWorker;
         using f = await overrun(missingWorker);
+        const { PATH = "", SystemRoot } = process.env;
+        if (completed) initGit(f.repository);
+        const revision = completed
+          ? gitText(["-C", f.repository, "rev-parse", "HEAD"]).trim()
+          : await f.dependencies.repositoryRevision();
         const drift = "Synthetic target change";
         const onWarning = mock();
         const statuses: string[] = [];
@@ -7611,6 +7616,11 @@ await import(pathToFileURL(process.argv[1]));
         const recovery = "complete-budget-exhausted-scan";
         await using client = TestClient.withDependencies({
           ...f.dependencies,
+          repositoryRevision: async () => revision,
+          prepareRuntime: runtimePreparer(f.codexHome, () => ({
+            environment: { PATH, ...(SystemRoot && { SystemRoot }) },
+          })),
+          prepareScanArtifactRestorer: runtime.prepareScanArtifactRestorer,
           runWorkbench: async (options, args, input): Promise<JsonObject> => {
             const result = await f.dependencies.runWorkbench(
               options,
@@ -7630,12 +7640,14 @@ await import(pathToFileURL(process.argv[1]));
             if (outcome === "unavailable")
               throw new Error("Discovery incomplete");
             await copyCompletedScan(f.root, "deep");
-            if (!completed) {
-              const path = join(f.scanDir, "scan-manifest.json");
-              const manifest = JSON.parse(await readFile(path, "utf8"));
-              manifest.scan.status = "failed";
-              await writeFile(path, JSON.stringify(manifest));
-            }
+            const path = join(f.scanDir, "scan-manifest.json");
+            const manifest = JSON.parse(await readFile(path, "utf8"));
+            const target = manifest.scan.target;
+            target.kind = "git_revision";
+            target.revision = revision;
+            delete target.snapshotDigest;
+            if (!completed) manifest.scan.status = "failed";
+            await writeFile(path, JSON.stringify(manifest));
             const message = args
               .find((arg) => arg.startsWith("--message="))!
               .slice("--message=".length);
@@ -7649,8 +7661,10 @@ await import(pathToFileURL(process.argv[1]));
             };
           },
         });
+        const ownerPath = join(f.scanDir, "owner-suggestions.json");
         const scan = client.run(f.repository, {
           mode: "deep",
+          ownerSuggestions: true,
           maxCostUsd,
           postScanPrompt,
           onLifecycle: (value) => statuses.push(value.status),
@@ -7658,6 +7672,10 @@ await import(pathToFileURL(process.argv[1]));
         });
         if (completed) {
           const result = await scan;
+          expect(result.ownerSuggestionsPath).toBe(ownerPath);
+          expect(JSON.parse(await readFile(ownerPath, "utf8")).revision).toBe(
+            revision,
+          );
           expect(result.threadId).toBe("scan-thread");
           expect(result.findings.findings).toHaveLength(1);
           if (missingWorker) expect(result.cost).toBeNull();
@@ -7675,6 +7693,7 @@ await import(pathToFileURL(process.argv[1]));
           expect(flag(finalize, "--turn-status")).toBe("interrupted");
         } else
           await expect(scan).rejects.toBeInstanceOf(ScanCostLimitExceededError);
+        expect(existsSync(ownerPath)).toBe(completed);
         expect(f.events).toHaveBeenCalledTimes(1);
         expect(costReceipt(f.commands, recovery)).toMatchObject({
           cost,
