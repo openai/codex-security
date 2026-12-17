@@ -27,10 +27,7 @@ import {
 } from "./deduplication-reviewer.js";
 import { FindingsClient, type FindingsRequest } from "../findings-client.js";
 import type { waitForRetry } from "./retry.js";
-import type {
-  FindingSearchScope,
-  FindingSourceContext,
-} from "../finding-retrieval.js";
+import type { FindingSearchScope } from "../finding-retrieval.js";
 import {
   FindingWorkflow,
   scanArtifactDigest,
@@ -51,7 +48,10 @@ import { comparisonEnvironment } from "../scan-comparison.js";
 import { isDeepStrictEqual } from "node:util";
 import { isRecord } from "../record.js";
 import { resolveCodexProfile, type JsonObject } from "../config.js";
-import { savedSourceContext } from "./deduplication-prompts.js";
+import {
+  savedSourceContext,
+  type FindingSourceContext,
+} from "./deduplication-prompts.js";
 import {
   emitDiagnostic,
   type DeduplicationDiagnosticObserver,

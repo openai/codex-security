@@ -1,5 +1,10 @@
 import type { Finding } from "../models.js";
-import type { FindingSourceContext } from "../finding-retrieval.js";
+import type { FindingSourceSnapshot } from "../finding-retrieval.js";
+
+export interface FindingSourceContext {
+  repositoryIds: readonly string[];
+  sourceSnapshot?: FindingSourceSnapshot;
+}
 
 const evidenceAvailabilityInstructions = `Distinguish insufficient finding content from an operational blocker. If the supplied finding content is incomplete or insufficient to establish a shared correction, return DISTINCT and explain that limitation. If an execution, tool, or source-access failure prevents a required check and sufficient evidence is not available elsewhere, do not submit SAME or DISTINCT: call review_validator.submit_error with {"reason":"..."} explaining the blocker. A failed optional lookup is not itself an error or a DISTINCT verdict; continue when other available evidence is sufficient.`;
 
