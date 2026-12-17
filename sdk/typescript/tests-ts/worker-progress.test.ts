@@ -151,7 +151,7 @@ test("ignores command output inside indented and nested Markdown fences", () => 
   ]);
 });
 
-test("reports only the live progress and dispatch after fenced and inline examples", () => {
+test.each(["\n", "\r\n", "\r"])("skips fenced markers with %j", (eol) => {
   const event = message(
     [
       "~~~text",
@@ -160,8 +160,9 @@ test("reports only the live progress and dispatch after fenced and inline exampl
       dispatch(1),
       "~~~",
       "```example with `ticks```",
-      `${progress(2)}\r${dispatch(2)}`,
-    ].join("\n"),
+      progress(2),
+      dispatch(2),
+    ].join(eol),
   );
   expect(scanProgressUpdatesFromEvent(event)).toEqual([
     { phase: "discovery", filesCompleted: 2, filesTotal: 2 },

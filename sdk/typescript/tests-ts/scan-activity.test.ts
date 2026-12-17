@@ -595,7 +595,8 @@ describe("scan activity", () => {
   });
 
   test("omits marker-only events and keeps user-visible prose on mixed lines", () => {
-    const status = 'CODEX_SECURITY_WORKER_STATUS {"phase":"ranking"}';
+    const status =
+      'CODEX_SECURITY_WORKER_STATUS {"phase":"ranking","planned":2,"started":1}';
     expect(live({ type: "agent_message", text: status })).toBeNull();
     expect(
       session({
@@ -604,14 +605,16 @@ describe("scan activity", () => {
         content: [{ type: "output_text", text: status }],
       }),
     ).toBeNull();
-    expect(
-      message({
-        type: "agent_message",
-        message: `Reviewed login.\r${status}\nCODEX_SECURITY_SCAN_PROGRESS\n`,
-      }),
-    ).toMatchObject({
-      description: "Reviewed login. CODEX_SECURITY_SCAN_PROGRESS",
+    const progress =
+      'CODEX_SECURITY_SCAN_PROGRESS {"phase":"discovery","filesCompleted":1,"filesTotal":2}';
+    const text = `Reviewed login.\r${progress}\r${status}\rChecking logout.`;
+    const expected = {
+      description: "Reviewed login. Checking logout.",
       kind: "message",
+    };
+    expect(live({ type: "agent_message", text })).toMatchObject(expected);
+    expect(message({ type: "agent_message", message: text })).toMatchObject({
+      ...expected,
       status: "completed",
     });
   });

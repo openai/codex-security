@@ -344,7 +344,7 @@ export function proseActivity(
   status: ScanActivityStatus,
   text: string,
 ): ScanActivity | null {
-  // Keep line endings in prose, but never treat one as the marker separator.
+  // Split after line endings so removing markers keeps surrounding prose and code intact.
   const marker = /^CODEX_SECURITY_(?:WORKER_STATUS|SCAN_PROGRESS)[^\S\r\n]/u;
   const description = prose(
     text
@@ -353,8 +353,7 @@ export function proseActivity(
       .filter((line) => !marker.test(line))
       .join(""),
   );
-  if (!description) return null;
-  return { id, kind, status, description, paths: [] };
+  return description ? { id, kind, status, description, paths: [] } : null;
 }
 
 function prose(text: string, limit?: number): string {
