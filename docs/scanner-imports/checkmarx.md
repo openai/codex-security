@@ -28,8 +28,9 @@ and retries. [Save or publish and verify](README.md#save-or-publish-and-verify).
 ## Collect an existing scan with Codex
 
 In a trusted Codex session with the Codex Security plugin enabled, ask
-`$publish-findings` to collect the full scan. The collector needs a native
-Node.js 22.13+ runtime and vendor tools installed outside the scanned source tree.
+`$publish-findings` to collect the full scan. Use a native Node.js runtime that
+meets the [installation requirements](../../sdk/typescript/README.md#install),
+and install vendor tools outside the scanned source tree.
 On POSIX the collector launcher requires the verified absolute Node.js path
 in `CODEX_MCP_NODE_PATH`.
 
