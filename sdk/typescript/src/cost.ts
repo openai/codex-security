@@ -1,8 +1,7 @@
-import { splitCommand } from "./command-words.js";
-import { isSafeNonNegativeInteger, parseJson } from "./value.js";
-import type { JsonObject } from "./config.js";
+import { isSafeNonNegativeInteger } from "./value.js";
+import { type JsonObject } from "./config.js";
 import { workbenchArgs } from "./workbench-arguments.js";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import {
   lstat,
   mkdir,
@@ -13,41 +12,60 @@ import {
   stat,
 } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
-import { StringDecoder } from "node:string_decoder";
 import { isDeepStrictEqual } from "node:util";
-import { z } from "zod";
 import { isRecord } from "./record.js";
 import { errorMessage } from "./errors.js";
 import { writeAtomicJson } from "./publication-state.js";
 import { sessionLines } from "./session-lines.js";
 import {
+  addTokenUsage,
   estimateScanCost,
-  subtractTokenUsage,
   tokenUsage,
   type ScanCost,
   type ScanPricingContext,
   type ScanTokenUsage,
 } from "./cost-model.js";
+import { type ScanActivity } from "./scan-activity.js";
+import { isScanArtifactDirectory } from "./scan-sessions.js";
+import { type ScanProgress } from "./worker-progress.js";
 import {
-  proseActivity,
-  scanActivityFromSessionEvent,
-  sessionContentText,
-  sessionProse,
-  sessionReasoningUpdate,
-  type ScanActivity,
-} from "./scan-activity.js";
+  type SessionProgress,
+  type SessionCompletion,
+  type ParentProgressMarker,
+  type ProgressOrder,
+  type OrderedProgress,
+  type LiveInventory,
+  type InventoryEvidence,
+  savedProgress,
+  compareProgressOrder,
+  compareSourceOrder,
+  type StreamedProgressItem,
+  progressKey,
+} from "./progress-order.js";
 import {
-  isScanArtifactDirectory,
-  sessionOwnsTurn,
-  sessionParentThreadId,
-  sessionStartedAt,
-} from "./scan-sessions.js";
-import {
-  scanProgressUpdatesFromText,
-  type ScanProgress,
-} from "./worker-progress.js";
+  type ScanAccountRateLimit,
+  type SessionUsage,
+  createMessageProjections,
+  createSessionUsage,
+  readSessionEvent,
+  shouldReplaceUsage,
+  retainLatestRateLimit,
+  isInventoryProgress,
+  streamedProgressItem,
+  progressItemKey,
+  progressItemKeys,
+} from "./session-usage.js";
+export {
+  type ScanAccountRateLimitWindow,
+  type ScanAccountRateLimit,
+} from "./session-usage.js";
 
-export { estimateScanCost, formatUsd, type ScanCost } from "./cost-model.js";
+export {
+  addTokenUsage,
+  estimateScanCost,
+  formatUsd,
+  type ScanCost,
+} from "./cost-model.js";
 
 export async function readScanBudgetUsage(
   workbench: (args: readonly string[]) => Promise<JsonObject>,
@@ -117,42 +135,11 @@ export async function readScanBudgetUsage(
   };
 }
 
-export interface ScanAccountRateLimitWindow {
-  readonly usedPercent: number;
-  readonly windowMinutes: number | null;
-  /** Unix time in seconds. */
-  readonly resetsAt: number | null;
-}
-
-export interface ScanAccountRateLimit {
-  readonly limitId: string;
-  readonly observedAt: string;
-  readonly primary: ScanAccountRateLimitWindow | null;
-  readonly secondary: ScanAccountRateLimitWindow | null;
-}
-
 export interface ScanUsageObservation {
   /** Latest native measurement in the last reportable total, or null when its time is unknown. */
   readonly tokensUpdatedAt: string | null;
   readonly accountRateLimits: readonly ScanAccountRateLimit[];
 }
-
-const rateLimitWindow = z
-  .object({
-    used_percent: z.number(),
-    window_minutes: z.number().int().nullish(),
-    resets_at: z.number().int().nullish(),
-  })
-  .transform((window): ScanAccountRateLimitWindow => ({
-    usedPercent: window.used_percent,
-    windowMinutes: window.window_minutes ?? null,
-    resetsAt: window.resets_at ?? null,
-  }));
-const rateLimitSnapshot = z.object({
-  limit_id: z.string().nullish(),
-  primary: rateLimitWindow.nullish(),
-  secondary: rateLimitWindow.nullish(),
-});
 
 /** A persisted worker session discovered during this run. Contains no model text. */
 export interface ScanWorkerEvent {
@@ -168,48 +155,10 @@ export interface ScanSessionEvent {
   event: Record<string, unknown>;
 }
 
-type SessionReasoning = ReturnType<typeof createSessionReasoning>;
-
-function createSessionReasoning(id: string, text = "") {
-  return { id, text, raw: false, activity: null as ScanActivity | null };
-}
-
-type SessionObservation<T> = { position: number; value: T };
-
-interface SessionProgress {
-  update: ScanProgress;
-  order?: number;
-  position: number;
-  markerIndex: number;
-  // Only native completions retain duplicate markers, for parent ordering.
-  kind: "message" | "receipt" | "completion" | "duplicate";
-  // This saved occurrence already supplied scope before a delayed live copy.
-  inventoryAdmitted?: true;
-  scopeFilesTotal?: number;
-  projection?: StreamedProgressItem;
-}
-
-interface ProgressItem {
-  kind: "message" | "command";
-  outputDigest: string;
-  persistedOutputDigest: string;
-  commandDigest?: string;
-}
-
 type ProgressOccurrenceQueues = Map<
   string,
   { indexes: number[]; next: number }
 >;
-
-interface SessionCompletion {
-  position: number;
-  item: ProgressItem | null;
-  kind?: ProgressItem["kind"];
-  lastCommandProgress?: SessionProgress;
-  // An exact completion, or a complete projection bounded by an exact anchor.
-  // The latter does not identify the live command's occurrence.
-  projection?: StreamedProgressItem;
-}
 
 interface UnresolvedParentCommand {
   live: StreamedProgressItem;
@@ -224,108 +173,6 @@ export type ParentProgressSource =
     }
   | { reconciled: true; inventory?: true; worker?: true };
 
-interface ParentProgressMarker {
-  progress: ScanProgress;
-  index: number;
-  order: number;
-  accepted: boolean;
-  scopeFilesTotal?: number;
-  // Source coordinates of a complete saved projection, not a live occurrence.
-  projection?: { position: number; markerIndex: number };
-}
-
-interface ProgressOrder {
-  order: number;
-  position?: number;
-  markerIndex?: number;
-  live?: StreamedProgressItem;
-  source?: SessionProgress;
-}
-
-interface OrderedProgress extends ProgressOrder {
-  progress: ScanProgress;
-}
-
-interface LiveInventory extends OrderedProgress {
-  marker: ParentProgressMarker;
-  live: StreamedProgressItem;
-}
-
-interface InventoryEvidence extends OrderedProgress {
-  position: number;
-  markerIndex: number;
-  afterLive?: StreamedProgressItem;
-}
-
-function savedProgress(source: SessionProgress) {
-  return {
-    progress: source.update,
-    position: source.position,
-    markerIndex: source.markerIndex,
-    order: source.order ?? 0,
-    source,
-  };
-}
-
-// A live parent keeps authority over an unresolved saved prefix. Once an exact
-// anchor bounds that prefix, source order also governs admission and display.
-// Independent workers and legacy projections still use observation order.
-function compareProgressOrder(
-  left: ProgressOrder,
-  right: ProgressOrder,
-): number {
-  const source = compareSourceOrder(left, right);
-  if (source !== undefined) return source;
-  // A display preference is not source proof. Keep current live authority over
-  // an unresolved prefix, while retaining that prefix for later reconciliation.
-  if (left.live?.after !== undefined && right.position !== undefined) return 1;
-  if (right.live?.after !== undefined && left.position !== undefined) return -1;
-  const observedOrder = (candidate: ProgressOrder) => {
-    const marker =
-      candidate.source?.projection?.markers[candidate.markerIndex ?? 0];
-    // A complete source projection retains its originating live order even
-    // when polling observes that copy after a newer unpositioned phase.
-    return marker !== undefined &&
-      progressKey(marker.progress) === progressKey(candidate.source!.update)
-      ? marker.order
-      : candidate.order;
-  };
-  return observedOrder(left) - observedOrder(right);
-}
-
-function compareSourceOrder(
-  left: ProgressOrder,
-  right: ProgressOrder,
-): number | undefined {
-  const leftPosition = left.position ?? left.live?.position ?? undefined;
-  const rightPosition = right.position ?? right.live?.position ?? undefined;
-  if (leftPosition !== undefined && rightPosition !== undefined)
-    return (
-      leftPosition - rightPosition ||
-      (left.markerIndex ?? 0) - (right.markerIndex ?? 0)
-    );
-  if (leftPosition !== undefined && right.live?.after !== undefined)
-    return leftPosition >= right.live.after ? 1 : undefined;
-  if (rightPosition !== undefined && left.live?.after !== undefined)
-    return rightPosition >= left.live.after ? -1 : undefined;
-  return undefined;
-}
-
-interface StreamedProgressItem {
-  markers: ParentProgressMarker[];
-  // Live review admission rejects later zero inventories in this same item,
-  // even if recovered scope subsequently invalidates that review's cutoff.
-  reviewMarker?: number;
-  item: ProgressItem | null;
-  position: number | null;
-  // First saved position proved to follow an otherwise unpositioned live item.
-  after?: number;
-}
-
-type SessionUsage = ReturnType<typeof createSessionUsage> & {
-  events?: SessionObservation<Record<string, unknown>>[];
-};
-
 type WorkerReceipt = {
   threadId: string | null;
   usage: ScanTokenUsage | null;
@@ -337,13 +184,6 @@ interface SessionReceipt {
   attemptId: string;
   startedAt: string;
   usage: ScanTokenUsage | null;
-}
-
-function sessionObservation<T>(
-  session: SessionUsage,
-  value: T,
-): SessionObservation<T> {
-  return { position: session.eventPosition, value };
 }
 
 type MeasuredUsage = Awaited<ReturnType<typeof readScanBudgetUsage>>;
@@ -394,67 +234,28 @@ export interface ScanUsageMeasurement {
   warnings?: string[];
 }
 
+/** A measured subtotal can be unpriced, even when every thread reported. */
+type ObservedMeasurement = Omit<
+  ScanUsageMeasurement,
+  "coverage" | "usage" | "cost"
+> &
+  (
+    | { coverage: "unavailable"; usage: null; cost: null }
+    | {
+        coverage: "partial" | "complete";
+        usage: Readonly<ScanTokenUsage>;
+        cost: Readonly<ScanCost> | null;
+      }
+  );
+
 export interface ScanCostSnapshot {
-  usage: unknown;
-  cost: ScanCost | null;
-  measurement: ScanUsageMeasurement;
+  usage: Readonly<ScanTokenUsage> | null;
+  cost: Readonly<ScanCost> | null;
+  measurement: ObservedMeasurement;
 }
 
 const COST_POLL_INTERVAL_MS = 100;
 const SESSION_READ_SIZE = 64 * 1_024;
-
-function createMessageProjections() {
-  return {
-    unpaired: new Map<string, number>(),
-    progressIds: new Map<string, number>(),
-    progress: [] as number[],
-    next: { native: 0, event: 0, response: 0 },
-  };
-}
-
-function createSessionUsage(observeUsage: boolean) {
-  return {
-    offset: 0,
-    decoder: new StringDecoder("utf8"),
-    pendingLine: [] as string[],
-    unreadable: false,
-    compressedRead: false,
-    threadId: null as string | null,
-    parentThreadId: null as string | null,
-    workingDirectory: null as string | null,
-    startedAt: null as number | null,
-    inheritedUsage: null as ScanTokenUsage | null,
-    replaying: false,
-    ownedTurnStarted: false,
-    interrupted: false,
-    firstReplayCounter: false,
-    usage: null as ScanTokenUsage | null,
-    nativeUsage: null as ScanTokenUsage | null,
-    tokensUpdatedAt: null as string | null,
-    accountRateLimits: observeUsage
-      ? new Map<string, ScanAccountRateLimit>()
-      : null,
-    responseUsage: null as ScanTokenUsage | null,
-    responseIds: new Set<string>(),
-    eventPosition: 0,
-    calls: new Map<string, ScanActivity>(),
-    activities: [] as SessionObservation<ScanActivity>[],
-    progress: [] as SessionProgress[],
-    position: 0,
-    completions: [] as SessionCompletion[],
-    latestWorkerProgress: null as OrderedProgress | null,
-    pendingWorkerProgress: new Map<
-      number,
-      { progress: ScanProgress; order: number }
-    >(),
-    messages: createMessageProjections(),
-    filesCompleted: 0,
-    filesTotal: null as number | null,
-    prose: new Set<string>(),
-    reasoning: null as SessionReasoning | null,
-    reasoningCount: 0,
-  };
-}
 
 export class ScanCostTracker {
   readonly #options: ScanCostTrackerOptions;
@@ -527,18 +328,22 @@ export class ScanCostTracker {
   #observingWorkers = true;
   #timer: NodeJS.Timeout | null = null;
   #pending: Promise<void> = Promise.resolve();
-  #snapshot: ScanCostSnapshot = {
+  #measurement: ObservedMeasurement = {
     usage: null,
     cost: null,
-    measurement: {
-      usage: null,
-      cost: null,
-      coverage: "unavailable",
-      observedAt: new Date().toISOString(),
-      threadCount: 0,
-      missingThreadCount: 0,
-    },
+    coverage: "unavailable",
+    observedAt: new Date().toISOString(),
+    threadCount: 0,
+    missingThreadCount: 0,
   };
+
+  get #snapshot(): ScanCostSnapshot {
+    const measurement = this.#measurement;
+    return measurement.coverage === "complete"
+      ? { usage: measurement.usage, cost: measurement.cost, measurement }
+      : { usage: null, cost: null, measurement };
+  }
+
   #lastCost: string | null = null;
   #lastUsage: string | null = null;
   #lastMeasurement: string | null = null;
@@ -2394,7 +2199,7 @@ export class ScanCostTracker {
       try {
         await this.#refreshUsage(polling);
       } catch (error) {
-        const previous = this.#snapshot.measurement;
+        const previous = this.#measurement;
         this.#setSnapshot(
           {
             ...previous,
@@ -2484,8 +2289,8 @@ export class ScanCostTracker {
     if (
       this.#options.readBudgetUsage ||
       this.#receipts.size > 0 ||
-      this.#snapshot.measurement.usage !== null ||
-      this.#snapshot.measurement.missingThreadCount > 0
+      this.#measurement.usage !== null ||
+      this.#measurement.missingThreadCount > 0
     )
       return this.#snapshot;
     const usage = tokenUsage(fallbackUsage);
@@ -2894,10 +2699,13 @@ export class ScanCostTracker {
   #setSnapshot(measured: MeasuredUsage, cost: ScanCost | null): void {
     const { usage, complete, coverageScope, warnings } = measured;
     const data = {
-      usage,
-      cost,
-      coverage:
-        usage === null ? "unavailable" : complete ? "complete" : "partial",
+      ...(usage === null
+        ? { usage, cost: null, coverage: "unavailable" as const }
+        : {
+            usage,
+            cost,
+            coverage: complete ? ("complete" as const) : ("partial" as const),
+          }),
       threadCount: measured.threadCount ?? (usage === null ? 0 : 1),
       missingThreadCount:
         measured.missingThreadCount ?? (complete || warnings?.length ? 0 : 1),
@@ -2905,11 +2713,7 @@ export class ScanCostTracker {
       ...(warnings === undefined ? {} : { warnings }),
     } as const;
     const measurement = { ...data, observedAt: new Date().toISOString() };
-    this.#snapshot = {
-      usage: complete ? usage : null,
-      cost: complete ? cost : null,
-      measurement,
-    };
+    this.#measurement = measurement;
     const signature = JSON.stringify(data);
     if (signature === this.#lastMeasurement) return;
     this.#lastMeasurement = signature;
@@ -3463,582 +3267,6 @@ async function readSessionUsage(
   }
 }
 
-function readSessionEvent(
-  line: string,
-  session: SessionUsage,
-  repository?: string,
-  progressThread?: string,
-): void {
-  if (line.length === 0) return;
-  const event = parseJson(() => line);
-  if (!isRecord(event) || !isRecord(event["payload"])) return;
-  session.eventPosition += 1;
-  const payload = event["payload"];
-  if (event["type"] === "session_meta") {
-    if (session.threadId !== null) {
-      session.replaying = payload["id"] !== session.threadId;
-      session.firstReplayCounter = session.replaying;
-      if (!session.replaying)
-        session.events?.push(sessionObservation(session, event));
-      return;
-    }
-    if (typeof payload["id"] === "string") {
-      session.threadId = payload["id"];
-    }
-    if (typeof payload["cwd"] === "string") {
-      session.workingDirectory = payload["cwd"];
-    }
-    session.startedAt = sessionStartedAt(payload["timestamp"]);
-    session.parentThreadId = sessionParentThreadId(payload);
-    session.events?.push(sessionObservation(session, event));
-    return;
-  }
-  if (
-    event["type"] === "event_msg" &&
-    payload["type"] === "task_started" &&
-    sessionOwnsTurn(session, payload, event["timestamp"])
-  ) {
-    session.ownedTurnStarted = true;
-    session.replaying = false;
-  }
-  if (session.replaying) {
-    if (event["type"] !== "event_msg") return;
-    if (payload["type"] === "token_count" && isRecord(payload["info"])) {
-      const usage = tokenUsage(payload["info"]["total_token_usage"]);
-      // Older cumulative snapshots can replay after a newer parent total.
-      // Compare only within one replay, since another fork can start lower.
-      if (
-        usage !== null &&
-        (session.firstReplayCounter ||
-          shouldReplaceUsage(session.inheritedUsage, usage))
-      ) {
-        session.inheritedUsage = usage;
-        session.firstReplayCounter = false;
-      }
-    }
-    return;
-  }
-  session.events?.push(sessionObservation(session, event));
-  const position = ++session.position;
-  if (event["type"] === "token_usage_record") {
-    const responseId = payload["response_id"];
-    if (
-      payload["thread_id"] !== session.threadId ||
-      typeof responseId !== "string" ||
-      session.responseIds.has(responseId)
-    ) {
-      return;
-    }
-    const usage = tokenUsage(payload["usage"]);
-    if (usage === null) return;
-    session.responseIds.add(responseId);
-    session.responseUsage = addTokenUsage(session.responseUsage, usage);
-    // Native thread totals include compaction and any earlier turns. They are
-    // scoped to thread_id, unlike inherited legacy token_count snapshots.
-    const total = tokenUsage(payload["thread_token_usage"]);
-    const responses = session.responseUsage;
-    const recorded =
-      total !== null && shouldReplaceUsage(responses, total)
-        ? total
-        : responses;
-    if (shouldReplaceUsage(session.nativeUsage, recorded))
-      session.nativeUsage = recorded;
-    if (shouldReplaceUsage(session.usage, recorded)) {
-      observeUsageEvent(session, event["timestamp"], recorded);
-      session.usage = recorded;
-    }
-    return;
-  }
-  if (event["type"] === "response_item") {
-    readResponseProgress(session, payload);
-    if (repository === undefined) return;
-    if (
-      payload["type"] === "reasoning" &&
-      typeof payload["id"] === "string" &&
-      Array.isArray(payload["summary"]) &&
-      payload["summary"].length > 1 &&
-      session.reasoning?.raw !== true
-    ) {
-      for (const [index, summary] of payload["summary"].entries()) {
-        const id = payload["call_id"] ?? `${payload["id"]}:${index}`;
-        if (typeof id !== "string") return;
-        const activity = sessionProse(id, "reasoning", [summary]);
-        if (
-          activity === null ||
-          session.prose.has(`${activity.kind}:${activity.description}`)
-        ) {
-          continue;
-        }
-        session.reasoning = createSessionReasoning(
-          activity.id,
-          activity.description,
-        );
-        recordReasoningActivity(session, activity);
-      }
-      return;
-    }
-    const activity = scanActivityFromSessionEvent(event, repository);
-    if (activity !== null) {
-      if (activity.kind === "reasoning") {
-        const reasoning = (session.reasoning ??= createSessionReasoning(
-          activity.id,
-          activity.description,
-        ));
-        recordReasoningActivity(session, {
-          ...activity,
-          id: reasoning.id,
-          description:
-            reasoning.raw && reasoning.activity !== null
-              ? reasoning.activity.description
-              : activity.description,
-        });
-        return;
-      }
-      session.reasoning = null;
-      if (
-        activity.kind === "message" &&
-        session.prose.has(`${activity.kind}:${activity.description}`)
-      ) {
-        return;
-      }
-      if (activity.kind === "message") {
-        session.prose.add(`${activity.kind}:${activity.description}`);
-      }
-      if (activity.status === "running") {
-        session.calls.set(activity.id, activity);
-      }
-      session.activities.push(sessionObservation(session, activity));
-      return;
-    }
-    if (
-      (payload["type"] === "function_call_output" ||
-        payload["type"] === "custom_tool_call_output") &&
-      typeof payload["call_id"] === "string"
-    ) {
-      const call = session.calls.get(payload["call_id"]);
-      if (call !== undefined) {
-        session.activities.push(
-          sessionObservation(session, {
-            ...call,
-            status: payload["status"] === "failed" ? "failed" : "completed",
-          }),
-        );
-        session.calls.delete(call.id);
-      }
-    }
-    return;
-  }
-  if (event["type"] !== "event_msg") return;
-  // A worker can inherit aborts even without a second session_meta record.
-  if (
-    payload["type"] === "turn_aborted" &&
-    (session.parentThreadId === null || session.ownedTurnStarted)
-  )
-    session.interrupted = true;
-  if (
-    session.threadId === progressThread &&
-    payload["type"] === "item_completed"
-  ) {
-    const item = nativeProgressItem(payload["item"]);
-    const signature = item?.signature;
-    const value = payload["item"];
-    const duplicateCompletion =
-      signature?.kind === "message" &&
-      repeatedMessageCompletion(session, signature.outputDigest, "native");
-    let completion: SessionCompletion | undefined;
-    if (
-      isRecord(value) &&
-      (value["type"] === "CommandExecution" ||
-        value["type"] === "AgentMessage") &&
-      !duplicateCompletion
-    ) {
-      completion = {
-        position,
-        item: signature ?? null,
-        kind: signature?.kind,
-      };
-      session.completions.push(completion);
-    }
-    if (item !== null) {
-      const duplicate =
-        item.signature.kind === "message" &&
-        repeatedMessageProjection(
-          session,
-          item.signature.outputDigest,
-          "native",
-          item.updates,
-        );
-      appendSessionProgress(
-        session,
-        item.updates,
-        duplicate ? "duplicate" : "completion",
-        completion,
-      );
-    }
-    return;
-  }
-  if (payload["type"] === "agent_message") {
-    if (typeof payload["message"] === "string") {
-      const signature = progressSignature("message", payload["message"]);
-      const updates = scanProgressUpdatesFromText(payload["message"]);
-      const duplicate = repeatedMessageProjection(
-        session,
-        signature.outputDigest,
-        "event",
-        updates,
-      );
-      // Legacy rollouts persist the finalized message instead of the native
-      // item. It provides the same compact output signature for live matching.
-      if (
-        session.threadId === progressThread &&
-        !repeatedMessageCompletion(session, signature.outputDigest, "event")
-      )
-        session.completions.push({
-          position,
-          item: signature,
-        });
-      if (!duplicate) appendSessionProgress(session, updates, "message");
-    }
-    if (repository === undefined) return;
-    session.reasoning = null;
-    const activity = scanActivityFromSessionEvent(event, repository);
-    if (
-      activity !== null &&
-      !session.prose.has(`${activity.kind}:${activity.description}`)
-    ) {
-      session.prose.add(`${activity.kind}:${activity.description}`);
-      session.activities.push(sessionObservation(session, activity));
-    }
-    return;
-  }
-  if (payload["type"] !== "token_count") {
-    if (repository !== undefined) readSessionReasoning(session, payload);
-    return;
-  }
-  const usage = isRecord(payload["info"])
-    ? tokenUsage(payload["info"]["total_token_usage"])
-    : null;
-  const ownUsage =
-    session.inheritedUsage === null || usage === null
-      ? usage
-      : subtractTokenUsage(usage, session.inheritedUsage);
-  // A later legacy snapshot can correct earlier writes only if the native
-  // record for those counters omitted them.
-  const measured =
-    ownUsage !== null &&
-    shouldReplaceUsage(session.usage, ownUsage) &&
-    shouldReplaceUsage(session.nativeUsage, ownUsage, true);
-  observeUsageEvent(
-    session,
-    event["timestamp"],
-    measured ? ownUsage : null,
-    payload["rate_limits"],
-  );
-  if (measured) session.usage = ownUsage;
-}
-
-function shouldReplaceUsage(
-  previous: ScanTokenUsage | null,
-  next: ScanTokenUsage,
-  preferPreviousOnTie = false,
-): boolean {
-  if (previous === null) return true;
-  if (next.total_tokens !== previous.total_tokens)
-    return next.total_tokens > previous.total_tokens;
-  // Either source can omit cache writes for the same usage.
-  return preferPreviousOnTie
-    ? losesCacheWriteDetail(next, previous)
-    : !losesCacheWriteDetail(previous, next);
-}
-
-function losesCacheWriteDetail(
-  previous: ScanTokenUsage,
-  next: ScanTokenUsage,
-): boolean {
-  return (
-    next.cache_write_input_tokens_reported === false &&
-    (previous.cache_write_input_tokens > next.cache_write_input_tokens ||
-      (previous.cache_write_input_tokens === next.cache_write_input_tokens &&
-        previous.cache_write_input_tokens_reported !== false)) &&
-    previous.input_tokens === next.input_tokens &&
-    previous.cached_input_tokens === next.cached_input_tokens &&
-    previous.output_tokens === next.output_tokens &&
-    previous.reasoning_output_tokens === next.reasoning_output_tokens
-  );
-}
-
-function observeUsageEvent(
-  session: SessionUsage,
-  timestamp: unknown,
-  measured: ScanTokenUsage | null,
-  rateLimits?: unknown,
-): void {
-  if (session.accountRateLimits === null) return;
-  const time = sessionStartedAt(timestamp);
-  if (time === null) {
-    if (measured !== null && !isDeepStrictEqual(measured, session.usage))
-      session.tokensUpdatedAt = null;
-    return;
-  }
-  const observedAt = new Date(time).toISOString();
-  if (measured !== null && observedAt > (session.tokensUpdatedAt ?? ""))
-    session.tokensUpdatedAt = observedAt;
-  if (rateLimits == null) return;
-  const parsed = rateLimitSnapshot.safeParse(rateLimits);
-  if (parsed.success && (parsed.data.primary || parsed.data.secondary)) {
-    retainLatestRateLimit(session.accountRateLimits, {
-      limitId: parsed.data.limit_id || "codex",
-      observedAt,
-      primary: parsed.data.primary ?? null,
-      secondary: parsed.data.secondary ?? null,
-    });
-  }
-}
-
-function retainLatestRateLimit(
-  limits: Map<string, ScanAccountRateLimit>,
-  limit: ScanAccountRateLimit,
-): void {
-  if (limit.observedAt >= (limits.get(limit.limitId)?.observedAt ?? ""))
-    limits.set(limit.limitId, limit);
-}
-
-function readSessionReasoning(
-  session: SessionUsage,
-  payload: Readonly<Record<string, unknown>>,
-): void {
-  const update = sessionReasoningUpdate(payload);
-  if (update === null) return;
-  const { raw, delta, text } = update;
-  if (
-    !delta &&
-    !raw &&
-    session.reasoning?.raw !== true &&
-    session.reasoning?.activity?.status === "completed" &&
-    session.reasoning.text !== text
-  ) {
-    session.reasoning = null;
-  }
-  const reasoning = (session.reasoning ??= createSessionReasoning(
-    `reasoning-${++session.reasoningCount}`,
-  ));
-  if (reasoning.raw && !raw) return;
-  if (raw && !reasoning.raw) {
-    reasoning.text = "";
-    reasoning.raw = true;
-  }
-  reasoning.text = delta ? `${reasoning.text}${text}` : text;
-
-  const activity = proseActivity(
-    reasoning.id,
-    "reasoning",
-    delta ? "running" : "completed",
-    reasoning.text,
-  );
-  if (activity !== null) recordReasoningActivity(session, activity);
-}
-
-function recordReasoningActivity(
-  session: SessionUsage,
-  activity: ScanActivity,
-): void {
-  const reasoning = session.reasoning!;
-  if (
-    reasoning.activity?.description === activity.description &&
-    reasoning.activity.status === activity.status
-  ) {
-    return;
-  }
-  reasoning.activity = activity;
-  session.prose.add(`${activity.kind}:${activity.description}`);
-  session.activities.push(sessionObservation(session, activity));
-}
-
-const PERSISTED_OUTPUT_GAP =
-  "\n... command output truncated for persistence ...\n";
-
-// Native Codex 0.162.1 persists command output with a 64 KiB UTF-8 budget.
-// This signature mirrors that representation; emitted diagnostics stay intact.
-const PERSISTED_COMMAND_OUTPUT_BYTES = 64 * 1024;
-const PERSISTED_OUTPUT_GAP_BYTES = Buffer.byteLength(PERSISTED_OUTPUT_GAP);
-const PERSISTED_COMMAND_PREFIX_BYTES = Math.floor(
-  (PERSISTED_COMMAND_OUTPUT_BYTES - PERSISTED_OUTPUT_GAP_BYTES) / 2,
-);
-const PERSISTED_COMMAND_SUFFIX_BYTES =
-  PERSISTED_COMMAND_OUTPUT_BYTES -
-  PERSISTED_OUTPUT_GAP_BYTES -
-  PERSISTED_COMMAND_PREFIX_BYTES;
-
-function digest(text: string): string {
-  return createHash("sha256").update(text).digest("hex");
-}
-
-function persistedOutputDigest(text: string, fullDigest: string): string {
-  if (Buffer.byteLength(text) <= PERSISTED_COMMAND_OUTPUT_BYTES)
-    return fullDigest;
-  const bytes = Buffer.from(text);
-  let prefixEnd = PERSISTED_COMMAND_PREFIX_BYTES;
-  let suffixStart = bytes.length - PERSISTED_COMMAND_SUFFIX_BYTES;
-  while ((bytes[prefixEnd]! & 0xc0) === 0x80) prefixEnd--;
-  while ((bytes[suffixStart]! & 0xc0) === 0x80) suffixStart++;
-  return createHash("sha256")
-    .update(bytes.subarray(0, prefixEnd))
-    .update(PERSISTED_OUTPUT_GAP)
-    .update(bytes.subarray(suffixStart))
-    .digest("hex");
-}
-
-function isInventoryProgress(progress: ScanProgress): boolean {
-  return progress.phase === "discovery" && progress.filesCompleted === 0;
-}
-
-function progressSignature(
-  kind: ProgressItem["kind"],
-  text: string,
-  command?: readonly string[],
-): ProgressItem {
-  const outputDigest = digest(text);
-  return {
-    kind,
-    outputDigest,
-    persistedOutputDigest:
-      kind === "command"
-        ? persistedOutputDigest(text, outputDigest)
-        : outputDigest,
-    ...(command === undefined
-      ? {}
-      : { commandDigest: digest(JSON.stringify(command)) }),
-  };
-}
-
-// Pair native and legacy completions even when neither contains progress.
-function repeatedMessageCompletion(
-  session: SessionUsage,
-  key: string,
-  projection: "native" | "event",
-): boolean {
-  // Positive balances count unmatched native copies, negative ones legacy.
-  const { unpaired } = session.messages;
-  const previous = unpaired.get(key) ?? 0;
-  const balance = previous + (projection === "native" ? 1 : -1);
-  if (balance === 0) unpaired.delete(key);
-  else unpaired.set(key, balance);
-  return Math.abs(balance) < Math.abs(previous);
-}
-
-function repeatedMessageProjection(
-  session: SessionUsage,
-  textDigest: string,
-  projection: "native" | "event" | "response",
-  updates: readonly ScanProgress[],
-): boolean {
-  if (updates.length === 0) return false;
-  // Multipart responses can recover progress absent from a native copy.
-  const key = `${textDigest}:${digest(JSON.stringify(updates))}`;
-  // Copies arrive in order within each projection. Each cursor passes an
-  // occurrence at most once, even when intervening copies were dropped.
-  const { progress, progressIds, next } = session.messages;
-  let id = progressIds.get(key);
-  if (id === undefined) {
-    id = progressIds.size;
-    progressIds.set(key, id);
-  }
-  const index = progress.indexOf(id, next[projection]);
-  next[projection] = index < 0 ? progress.push(id) : index + 1;
-  return index >= 0;
-}
-
-function progressKey(progress: ScanProgress): string {
-  return `${progress.phase}:${progress.filesCompleted}:${progress.filesTotal}`;
-}
-
-function streamedProgressItem(
-  event: Readonly<Record<string, unknown>>,
-): ProgressItem | null {
-  const item = event["item"];
-  if (!isRecord(item)) return null;
-  if (item["type"] === "agent_message" && typeof item["text"] === "string")
-    return progressSignature("message", item["text"]);
-  if (
-    item["type"] !== "command_execution" ||
-    typeof item["aggregated_output"] !== "string" ||
-    typeof item["command"] !== "string"
-  )
-    return null;
-  const command = splitCommand(item["command"]);
-  return command === null
-    ? null
-    : progressSignature("command", item["aggregated_output"], command);
-}
-
-function nativeProgressItem(value: unknown) {
-  if (!isRecord(value)) return null;
-  let kind: ProgressItem["kind"];
-  let text: string;
-  let command: string[] | undefined;
-  if (value["type"] === "AgentMessage" && Array.isArray(value["content"])) {
-    kind = "message";
-    text = value["content"]
-      .filter(
-        (part): part is { text: string } =>
-          isRecord(part) &&
-          part["type"] === "Text" &&
-          typeof part["text"] === "string",
-      )
-      .map((part) => part.text)
-      .join("");
-  } else if (
-    value["type"] === "CommandExecution" &&
-    typeof value["aggregated_output"] === "string" &&
-    Array.isArray(value["command"]) &&
-    value["command"].every((arg): arg is string => typeof arg === "string")
-  ) {
-    kind = "command";
-    text = value["aggregated_output"];
-    command = value["command"];
-  } else return null;
-  let progressText = text;
-  if (kind === "command") {
-    const bytes = Buffer.from(text);
-    // Native UTF-8 boundary adjustment can shorten each fragment by up to
-    // three bytes. An earlier literal sentinel is ordinary command output.
-    const gap = bytes.indexOf(
-      PERSISTED_OUTPUT_GAP,
-      PERSISTED_COMMAND_PREFIX_BYTES - 3,
-    );
-    const suffixBytes = bytes.length - gap - PERSISTED_OUTPUT_GAP_BYTES;
-    if (
-      gap !== -1 &&
-      gap <= PERSISTED_COMMAND_PREFIX_BYTES &&
-      suffixBytes >= PERSISTED_COMMAND_SUFFIX_BYTES - 3 &&
-      suffixBytes <= PERSISTED_COMMAND_SUFFIX_BYTES
-    ) {
-      // Complete original prefix lines have known fence state. The gap inserts
-      // its own newline, so the partial prefix line and tail remain unproven.
-      // Literal text at these exact boundaries is indistinguishable on disk.
-      const prefix = bytes.subarray(0, gap).toString("utf8");
-      progressText = prefix.slice(0, prefix.lastIndexOf("\n") + 1);
-    }
-  }
-  return {
-    signature: progressSignature(kind, text, command),
-    updates: scanProgressUpdatesFromText(progressText),
-  };
-}
-
-function progressItemKey(item: ProgressItem, persisted = false): string {
-  return `${item.kind}:${item.commandDigest ?? ""}:${persisted ? item.persistedOutputDigest : item.outputDigest}`;
-}
-
-function progressItemKeys(item: ProgressItem): string[] {
-  const keys = [progressItemKey(item)];
-  if (item.outputDigest !== item.persistedOutputDigest)
-    keys.push(progressItemKey(item, true));
-  return keys;
-}
-
-// Min-heap keeps compatible live occurrences ordered without rescanning the
-// unmatched prefix or sorting every completion batch.
 function insertIndex(heap: number[], index: number): void {
   let child = heap.length;
   heap.push(index);
@@ -4065,80 +3293,6 @@ function takeFirstIndex(heap: number[]): number {
   }
   heap[parent] = last;
   return first;
-}
-
-function appendSessionProgress(
-  session: SessionUsage,
-  updates: readonly ScanProgress[],
-  kind: SessionProgress["kind"],
-  completion?: SessionCompletion,
-): void {
-  for (const [markerIndex, update] of updates.entries()) {
-    const saved = { update, position: session.position, markerIndex, kind };
-    session.progress.push(saved);
-    if (completion?.kind === "command") completion.lastCommandProgress = saved;
-  }
-}
-
-function readResponseProgress(
-  session: SessionUsage,
-  payload: Readonly<Record<string, unknown>>,
-): void {
-  if (payload["type"] === "message" && payload["role"] === "assistant") {
-    const content = payload["content"];
-    if (!Array.isArray(content)) return;
-    const message = content
-      .filter(isRecord)
-      .map((part) => (typeof part["text"] === "string" ? part["text"] : ""))
-      .join("");
-    const updates = scanProgressUpdatesFromText(sessionContentText(content));
-    if (
-      !repeatedMessageProjection(session, digest(message), "response", updates)
-    )
-      appendSessionProgress(session, updates, "message");
-    return;
-  }
-  if (
-    payload["type"] !== "function_call_output" &&
-    payload["type"] !== "custom_tool_call_output" &&
-    payload["type"] !== "local_shell_call_output"
-  )
-    return;
-  if (payload["status"] === "failed") return;
-  const value = payload["output"];
-  const output =
-    typeof value === "string"
-      ? value
-      : sessionContentText(value, ["output_text", "input_text"]);
-  // Code-mode notifications and the final output can share a call ID.
-  // Each appended output record remains a distinct completion receipt.
-  appendSessionProgress(
-    session,
-    scanProgressUpdatesFromText(output),
-    "receipt",
-  );
-}
-
-export function addTokenUsage(
-  previous: ScanTokenUsage | null,
-  next: ScanTokenUsage,
-): ScanTokenUsage {
-  if (previous === null) return next;
-  return {
-    input_tokens: previous.input_tokens + next.input_tokens,
-    cached_input_tokens:
-      previous.cached_input_tokens + next.cached_input_tokens,
-    cache_write_input_tokens:
-      previous.cache_write_input_tokens + next.cache_write_input_tokens,
-    ...(previous.cache_write_input_tokens_reported === false ||
-    next.cache_write_input_tokens_reported === false
-      ? { cache_write_input_tokens_reported: false }
-      : {}),
-    output_tokens: previous.output_tokens + next.output_tokens,
-    reasoning_output_tokens:
-      previous.reasoning_output_tokens + next.reasoning_output_tokens,
-    total_tokens: previous.total_tokens + next.total_tokens,
-  };
 }
 
 function isBlockedLogRead(error: unknown): boolean {

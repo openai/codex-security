@@ -1,3 +1,4 @@
+import { readUsage } from "./usage.mts";
 import type { CompletedRunRecord, RunRecord, Variant } from "./experiment.mts";
 
 const variants = ["baseline", "time-aware"] as const;
@@ -14,9 +15,14 @@ function mean(values: number[]) {
     : null;
 }
 
-function usageValue(record: Pick<RunRecord, "usage">, field: UsageField) {
-  const usage = record.usage as Partial<Record<UsageField, number>> | undefined;
-  const value = usage?.[field];
+function usageValue(
+  record: Pick<RunRecord, "usage">,
+  field: UsageField,
+  includePartial = false,
+) {
+  const { partial, counters } = readUsage(record.usage);
+  if (partial && !includePartial) return null;
+  const value = counters?.[field];
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
@@ -28,14 +34,10 @@ function totalTokens(record: RunRecord) {
 
 function knownTokens(records: RunRecord[]) {
   let subtotal: number | null = null;
-  for (const { usage } of records) {
-    const measured =
-      usage && typeof usage === "object" && "knownUsage" in usage
-        ? usage.knownUsage
-        : usage;
+  for (const record of records) {
     // Cached input is already included in input_tokens.
     for (const field of ["input_tokens", "output_tokens"] as const) {
-      const value = usageValue({ usage: measured }, field);
+      const value = usageValue(record, field, true);
       if (value !== null) {
         subtotal = (subtotal ?? 0) + value;
       }

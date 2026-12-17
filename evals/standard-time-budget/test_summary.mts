@@ -47,6 +47,10 @@ test("arm subtotals count measured tokens without filling gaps in paired results
       }),
       usage: {
         coverage: "partial",
+        // Stale top-level totals must not supersede the explicit subtotal.
+        input_tokens: 5,
+        output_tokens: 4,
+        cached_input_tokens: 1,
         knownUsage: {
           input_tokens: 1000,
           cached_input_tokens: 400,
