@@ -60,6 +60,7 @@ const threadId = "stdio-owner";
 // One lifecycle step can include several helper subprocesses.
 const lifecycleTimeoutMs = 60_000;
 const startTool = "start_codex_security_deep_scan";
+const contextTool = "get_codex_security_scan_context";
 const cancelTool = "cancel_codex_security_scan";
 const turnMetadata = "x-codex-turn-metadata";
 const sandboxMetadata = "codex/sandbox-state-meta";
@@ -172,6 +173,9 @@ for (const restart of [false, true])
       const state = await fixture.deep(scanId);
       assert.equal(state.status, "failed");
       assert.equal(state.error, refusal);
+      const context = await server.call(contextTool, { scanId });
+      assertNoError(context);
+      assert.ok(!context.result.content[0].text.includes(startTool));
       assert.ok(
         state.workers.every(
           (w: PersistedDeepScanWorker) =>
@@ -453,6 +457,9 @@ lifecycle(
     );
     const stopped = await fixture.deep(scanId);
     assert.equal(stopped.status, "canceled");
+    const context = await server.call(contextTool, { scanId });
+    assertNoError(context);
+    assert.ok(!context.result.content[0].text.includes(startTool));
     assert.equal(stopped.cancelRequested, true);
     assert.deepEqual(
       stopped.workers.map((w: PersistedDeepScanWorker) => [w.kind, w.status]),
@@ -571,13 +578,14 @@ lifecycle(
       threadId,
     });
     const resume = { scanId, handoffClaimToken };
+    await first.success(contextTool, resume);
     const before = { model: "gpt-5.6-sol", reasoning_effort: "high" };
     const after = {
       model: "gpt-6.1-sol",
       reasoning_effort: "future_reasoning_effort_exampleAB-resumed",
     };
     await fixture.workerMode("complete-first");
-    await first.start(resume, {
+    const pending = await first.start(resume, {
       [turnMetadata]: before,
       "codex/turn-service-tier": "default",
     });
@@ -595,6 +603,23 @@ lifecycle(
     const draft = await readJson(completed.resultManifestPath);
     assert.equal(draft.scanId, scanId);
     assert.deepEqual(draft.findings, []);
+    first.detach(pending.id);
+    const snapshot = await first.call(contextTool, { scanId });
+    assertNoError(snapshot);
+    assert.equal(
+      snapshot.result.structuredContent.scan.progress.status,
+      "running",
+    );
+    const guidance = snapshot.result.content[0].text;
+    assert.ok(guidance.includes(startTool));
+    assert.match(guidance, /handoffClaimToken/);
+    assert.ok(!guidance.includes(handoffClaimToken));
+    const rejoined = first.send(startTool, resume, { [turnMetadata]: before });
+    await waitFor("rejoin with the original handoff", () =>
+      first.events("coordinator_joined").some((e) => e.scanId === scanId),
+    );
+    assert.equal(first.rpc.response(rejoined), undefined);
+    assert.equal((await fixture.starts()).length, launches.length);
     // Another client replaces the shared install during discovery.
     await writeFile(
       path.join(fixture.installed, "scripts/workbench_db.mjs"),

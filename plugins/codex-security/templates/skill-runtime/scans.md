@@ -22,7 +22,9 @@ For a new target, call `inspect_codex_security_setup({ targetPath, scope: ".", m
 
 Call `start_codex_security_deep_scan({ scanId, handoffClaimToken? })` for an existing scan or `start_codex_security_deep_scan({ targetPath, scope: ".", userContext?, projectConfigPath?, returnScanIdEarly: true })` for a new target. Reuse the project file selected at setup.
 
-If the target call returns instructions to wait, show the user the scan ID and any validation notice in a progress update. Tell them they can return to this conversation with that ID if the connection drops. In Desktop, also point them to Security → Scans on the same machine. Then call `start_codex_security_deep_scan({ scanId })` in the same thread to await the result. Reconnect by ID once available. If the connection closes before the ID arrives, rejoin with the same target arguments.
+If the target call returns instructions to wait, show the user the scan ID and any validation notice in a progress update. Tell them they can return to this conversation with that ID if the connection drops. In Desktop, also point them to Security → Scans on the same machine. Then call `start_codex_security_deep_scan({ scanId })` in the same thread to await the result.
+
+Keep waiting on a running tool cell. A saved progress snapshot can be stale. Do not poll for unchanged progress or end the scan request with that snapshot. If the wait disconnects unexpectedly, rejoin in the owning thread with `start_codex_security_deep_scan({ scanId, handoffClaimToken? })`, preserving any issued token. If the connection closes before the ID arrives, reuse the same target arguments. Do not rejoin after cancellation, refusal or a terminal error.
 
 The coordinator owns worker setup, progress and completion. Use the returned `completion` and link the generated `report.md` and canonical artifacts. Use `completion.scan.usage` and any separate cost estimate to report usage per `<plugin_dir>/references/final-report.md`.
 
