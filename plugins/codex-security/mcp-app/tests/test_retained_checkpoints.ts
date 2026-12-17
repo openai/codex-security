@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { hash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readdir, readFile, unlink, writeFile, utimes } from "node:fs/promises";
 import { join } from "node:path";
@@ -61,6 +62,123 @@ async function stoppedWorker(t: TestContext) {
     deepScan,
   };
 }
+
+async function workerModelFixture(t: TestContext) {
+  const run = await createDeepScan(t);
+  const { db, scanDir, scanId } = run;
+  const worker = {
+    ...(await createWorkerFixture(run, "saved", "discovery")),
+    status: "canceled",
+    resultManifestPath: null,
+    completedAt: null,
+  };
+  const workers = [worker];
+  const binding = stoppedBinding(completionScan(db, scanId), "interrupted");
+  const { captureSavedResults } = await importSource(
+    "src/workbench/retained-coverage.ts",
+  );
+  const capture = (options = {}) =>
+    captureSavedResults(scanDir, scanId, binding, workers, [], {
+      scanMode: "deep",
+      ...options,
+    });
+  return { scanDir, scanId, worker, workers, capture };
+}
+
+test("a missing frozen model cannot be borrowed from a different worker", async (t) => {
+  const { scanId, scanDir, worker, workers, capture } =
+    await workerModelFixture(t);
+  const other = await createWorkerFixture(
+    { scanId, scanDir },
+    "other",
+    "discovery",
+  );
+  workers.push({ ...worker, ...other });
+  const draft = {
+    scanId,
+    complete: false,
+    findings: [],
+    reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
+  };
+  await writePrivateFile(worker.resultPath, JSON.stringify(draft));
+  await writePrivateFile(
+    other.resultPath,
+    JSON.stringify({
+      ...draft,
+      threatModel: { summary: "Another worker's model." },
+    }),
+  );
+  const saved = await capture();
+  await saved.publishCheckpoint();
+  const [{ scan }] = saved.documents;
+  assert.equal(scan.threatModel.summary, "Another worker's model.");
+  await assert.rejects(
+    capture({
+      frozenSourceDigests: scan.preservedSources,
+      checkpointHeads: scan.preservedCheckpointHeads,
+      modelSource: "artifacts/deep_discovery/saved/output/result.json",
+    }),
+    /model source is unavailable/,
+  );
+});
+
+test("a frozen worker model survives a newer result at publication retry", async (t) => {
+  const { scanDir, scanId, worker, capture } = await workerModelFixture(t);
+  const payload = {
+    scanId,
+    complete: false,
+    findings: [finding("saved", "fixture.py")],
+    reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
+    threatModel: { summary: "Model selected before publication." },
+  };
+  const checkpoint = await writeWorkerCheckpoint(
+    worker.artifactDir,
+    JSON.stringify(payload),
+  );
+  await utimes(join(worker.artifactDir, "checkpoint-head.json"), 1, 1);
+  await writeFile(
+    worker.resultPath,
+    JSON.stringify({
+      ...payload,
+      complete: true,
+      findings: [...payload.findings, finding("later", "fixture.py")],
+      threatModel: { summary: "Another worker observation." },
+    }),
+  );
+  const saved = await capture();
+  assert.equal(
+    saved.documents[0].scan.threatModel.summary,
+    "Another worker observation.",
+  );
+  await saved.publishCheckpoint();
+  const [{ scan }] = saved.documents;
+  // The Python writer could pin the model independently of the latest finding.
+  const modelSource =
+    "artifacts/deep_discovery/saved/output/checkpoints/" + checkpoint;
+  const frozen = {
+    frozenSourceDigests: scan.preservedSources,
+    checkpointHeads: scan.preservedCheckpointHeads,
+    modelSource,
+  };
+  const replay = await capture(frozen);
+  assert.equal(replay.modelSource, modelSource);
+  assert.deepEqual(replay.documents[0].scan.threatModel, {
+    ...payload.threatModel,
+    origin: "recovered",
+  });
+  assert.equal(replay.documents[1].findings.length, 2);
+  // The named source must carry a model even when its digest is valid.
+  const withoutModel = Object.keys(scan.preservedSources).find((path) =>
+    path.includes("/checkpoint-heads/"),
+  );
+  assert.ok(withoutModel);
+  await assert.rejects(
+    capture({ ...frozen, modelSource: withoutModel }),
+    /model source is unavailable/,
+  );
+  await writeFile(join(scanDir, modelSource), "{}");
+  await assert.rejects(capture(frozen), /checkpoint changed/i);
+});
 
 test("a recovery extension cannot overwrite a replacement of the prior seal", async (t) => {
   const { openDatabase, deepScan, original, manifest } = await stoppedWorker(t);
@@ -281,3 +399,139 @@ test(
     assert.deepEqual(stop, await command("recover-scan-results", { scanId }));
   },
 );
+
+for (const other of ["unselected", "inherited", "partial", "terminal"]) {
+  test(`worker model source survives a newer ${other} observation and frozen retry`, async (t) => {
+    const { scanId, worker, capture } = await workerModelFixture(t);
+    const first = {
+      scanId,
+      complete: false,
+      findings: [finding("saved", "fixture.py")],
+      reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
+      threatModel: { summary: "Selected worker model." },
+    };
+    const checkpoint = await writeWorkerCheckpoint(
+      worker.artifactDir,
+      JSON.stringify(first),
+    );
+    const terminal = other === "terminal";
+    const second = {
+      ...first,
+      complete: terminal,
+      findings: [finding("later", "fixture.py")],
+      threatModel:
+        other === "inherited" ? undefined : { summary: "New model." },
+    };
+    const bytes = JSON.stringify(second);
+    const output =
+      other === "unselected" || other === "inherited"
+        ? join(
+            worker.artifactDir,
+            "checkpoints",
+            hash("sha256", bytes) + ".json",
+          )
+        : worker.resultPath;
+    await writePrivateFile(output, bytes);
+    await utimes(join(worker.artifactDir, "checkpoint-head.json"), 10, 10);
+    await utimes(output, 20, 20);
+    const source =
+      "artifacts/deep_discovery/saved/output/" +
+      (terminal ? "result.json" : "checkpoints/" + checkpoint);
+    const saved = await capture();
+    await saved.publishCheckpoint();
+    const [{ scan }] = saved.documents;
+    assert.equal(saved.modelSource, source);
+    const retried = await capture({
+      frozenSourceDigests: scan.preservedSources,
+      checkpointHeads: scan.preservedCheckpointHeads,
+      modelSource: saved.modelSource,
+    });
+    for (const result of [saved, retried]) {
+      assert.equal(result.modelSource, source);
+      assert.equal(
+        result.documents[0].scan.threatModel.summary,
+        terminal ? second.threatModel!.summary : first.threatModel.summary,
+      );
+      assert.equal(result.documents[1].findings.length, 2);
+    }
+  });
+}
+
+for (const canonical of [true, false]) {
+  test(`parent model source survives a newer draft without one (${canonical ? "canonical" : "checkpoint"})`, async (t) => {
+    const { db, scanDir, scanId } = await createDeepScan(t);
+    const binding = stoppedBinding(completionScan(db, scanId), "interrupted");
+    const { captureSavedResults } = await importSource(
+      "src/workbench/retained-coverage.ts",
+    );
+    const capture = (options = {}) =>
+      captureSavedResults(scanDir, scanId, binding, [], [], {
+        scanMode: "deep",
+        ...options,
+      });
+    const reviewState = { surfaces: [], explicitExclusions: [], deferred: [] };
+    const model = { summary: "Original parent model." };
+    const first = {
+      scanId,
+      complete: false,
+      findings: [finding("saved", "fixture.py")],
+      reviewState,
+      threatModel: model,
+    };
+    if (canonical) {
+      await writePrivateFile(
+        join(scanDir, "scan-manifest.json"),
+        JSON.stringify({
+          scan: {
+            complete: false,
+            target: { kind: "directory_snapshot" },
+            scope: { includePaths: ["."], excludePaths: [] },
+            mode: "deep_repository",
+            reviewState,
+            threatModel: model,
+          },
+        }),
+      );
+      await writePrivateFile(
+        join(scanDir, "findings.json"),
+        JSON.stringify({ findings: first.findings }),
+      );
+    } else {
+      await writeWorkerCheckpoint(scanDir, JSON.stringify(first));
+    }
+    const newest = await writeWorkerCheckpoint(
+      scanDir,
+      JSON.stringify({
+        scanId,
+        complete: false,
+        findings: [finding("later", "fixture.py")],
+        reviewState,
+      }),
+    );
+    const saved = await capture();
+    await saved.publishCheckpoint();
+    const [{ scan }] = saved.documents;
+    assert.ok(saved.modelSource);
+    assert.notEqual(saved.modelSource, "checkpoints/" + newest);
+    const pinned = JSON.parse(
+      await readFile(join(scanDir, saved.modelSource), "utf8"),
+    );
+    assert.deepEqual(pinned.threatModel, model);
+    const retried = await capture({
+      frozenSourceDigests: scan.preservedSources,
+      checkpointHeads: scan.preservedCheckpointHeads,
+      modelSource: saved.modelSource,
+    });
+    assert.deepEqual(retried.documents[0].scan.threatModel, model);
+    assert.equal(retried.documents[1].findings.length, 2);
+    // Older saves could point at the findings-only draft. The frozen
+    // checkpoint set still contains the model, independent of live heads.
+    const legacy = await capture({
+      frozenSourceDigests: scan.preservedSources,
+      checkpointHeads: scan.preservedCheckpointHeads,
+      modelSource: "checkpoints/" + newest,
+    });
+    assert.deepEqual(legacy.documents[0].scan.threatModel, model);
+    assert.equal(legacy.documents[1].findings.length, 2);
+  });
+}

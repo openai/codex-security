@@ -1029,6 +1029,24 @@ function deepReplacement(
   };
 }
 
+// A newer draft can inherit a model from an earlier checkpoint or the
+// canonical scan. The canonical snapshot gets its immutable name later.
+function parentModelSource(
+  model: unknown,
+  selected: string | undefined,
+  canonical: ScanDraftInput | undefined,
+  saved: NamedDraft[],
+) {
+  if (!model) return;
+  const matches = saved.filter((row) =>
+    isDeepStrictEqual(row.input.threatModel, model),
+  );
+  if (selected && matches.some((row) => "checkpoints/" + row.name === selected))
+    return selected;
+  if (isDeepStrictEqual(canonical?.threatModel, model)) return;
+  return matches.length ? "checkpoints/" + matches[0].name : undefined;
+}
+
 // Reuse the writer's reconciliation rules when publication stopped between
 // saving a checkpoint and replacing the canonical result. Recovery must leave
 // the source tree untouched, including archived receipts.
@@ -1059,7 +1077,18 @@ export async function recoverSavedDraft(
           ])
         ).input;
       }
-      return { input, source, modifiedMs, canonical: previous.input };
+      return {
+        input,
+        source,
+        modifiedMs,
+        canonical: previous.input,
+        modelSource: parentModelSource(
+          input.threatModel,
+          source,
+          previous.input,
+          saved,
+        ),
+      };
     }
   }
   let archives =
@@ -1138,7 +1167,7 @@ export async function recoverSavedDraft(
     isDeepStrictEqual(previous.input?.findings, head.input.findings) &&
     input.findings.every((row) => row.identity !== undefined)
   )
-    return { ...selected, input };
+    return { ...selected, input, modelSource: selected.source };
   previousInputs.sort((a, b) => a.modifiedMs - b.modifiedMs);
   // If interrupted twice before the host publishes, reproduce the semantic
   // identities it would have allocated at each prior checkpoint.
@@ -1165,7 +1194,16 @@ export async function recoverSavedDraft(
       };
     }
     const { input: result } = await preserveScanDraft(context, input, [prior!]);
-    return { ...selected, input: result };
+    return {
+      ...selected,
+      input: result,
+      modelSource: parentModelSource(
+        result.threatModel,
+        selected.source,
+        previous.input,
+        saved,
+      ),
+    };
   }
   const { input: result } = await preserveScanDraft(
     context,
@@ -1182,7 +1220,42 @@ export async function recoverSavedDraft(
     await qualifyWorkerReceipts(context, review, (surface) => surface);
     result.reviewState = review.reviewState;
   }
-  return { ...selected, input: result };
+  let modelSource = selected.source;
+  if (context.layout === "scan")
+    modelSource = parentModelSource(
+      result.threatModel,
+      selected.source,
+      previous.input,
+      saved,
+    );
+  else if (result.threatModel) {
+    // The latest findings can come from an uncommitted draft. Prefer the
+    // selected model until a newer terminal result supplies its own.
+    const current = previous.input;
+    if (
+      head?.input.threatModel &&
+      (!current?.threatModel ||
+        current.complete === false ||
+        head.modifiedMs >= previous.modifiedMs)
+    ) {
+      result.threatModel = head.input.threatModel;
+      modelSource = prefix + "checkpoints/" + head.name;
+    } else if (head?.input.threatModel && current?.threatModel) {
+      result.threatModel = current.threatModel;
+      modelSource = prefix + "result.json";
+    } else if (!isDeepStrictEqual(result.threatModel, input.threatModel)) {
+      // A model inherited during reconciliation must pin its actual bytes.
+      const carriesModel = (entry: SavedScanDraft) =>
+        isDeepStrictEqual(entry.input.threatModel, result.threatModel);
+      const checkpoint = saved.find(carriesModel);
+      modelSource = checkpoint
+        ? prefix + "checkpoints/" + checkpoint.name
+        : isDeepStrictEqual(current?.threatModel, result.threatModel)
+          ? prefix + "result.json"
+          : archives.find(carriesModel)?.source;
+    }
+  }
+  return { ...selected, input: result, modelSource };
 }
 
 // Only an exact repeat without an authored identity can be removed before
