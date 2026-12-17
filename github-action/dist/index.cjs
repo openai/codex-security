@@ -100734,8 +100734,8 @@ async function processReportFile(root, name, adapt) {
 function readReportFile(root, name) {
   return processReportFile(root, name);
 }
-async function prepareSarif(root, scanId) {
-  await processReportFile(root, "exports/results.sarif", (bytes) => {
+function prepareSarif(root, scanId) {
+  return processReportFile(root, "exports/results.sarif", (bytes) => {
     const sarif = parseSarif(bytes);
     let changed = false;
     for (const run of sarif.runs) {
@@ -100836,7 +100836,7 @@ async function analyzeResults(options) {
   if (value.sarifPath != null) {
     try {
       if (value.sarifPath !== sarifPath) throw new Error("SARIF path is outside the expected report location.");
-      await prepareSarif(options.resultsDirectory, id);
+      result.sarifBytes = await prepareSarif(options.resultsDirectory, id);
       result.paths.sarifPath = sarifPath;
     } catch {
       result.errors.push("SARIF report is missing, unsafe, unreadable, or from a different scan.");
@@ -100857,26 +100857,24 @@ async function collectReports(result) {
   for (const [name, path6] of [
     ["scan-manifest.json", result.paths.manifestPath],
     ["findings.json", result.paths.jsonPath],
-    ["coverage.json", result.paths.coveragePath],
-    ["exports/results.sarif", result.paths.sarifPath]
+    ["coverage.json", result.paths.coveragePath]
   ]) {
     if (!path6) continue;
     const data = await readReportFile(result.paths.resultsDirectory, name);
-    if (name !== "exports/results.sarif") {
-      let document2;
-      try {
-        document2 = asRecord(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(data)));
-      } catch (error2) {
-        throw new Error(`Invalid required report: ${name}. ${error2 instanceof Error ? error2.message : String(error2)}`);
-      }
-      const { findings, scanId, documentType } = document2 ?? {};
-      const scan = asRecord(document2?.scan);
-      const valid = name === "scan-manifest.json" ? scan?.id === expected?.id && scan?.status === expected?.status && (0, import_node_util4.isDeepStrictEqual)(scan?.target, expected?.target) : scanId === expected?.id && (name === "findings.json" ? Array.isArray(findings) && findings.length === result.findings.length : documentType === "codex-security.coverage");
-      if (!expected || !valid)
-        throw new Error(`Required report is invalid or belongs to a different scan: ${name}.`);
+    let document2;
+    try {
+      document2 = asRecord(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(data)));
+    } catch (error2) {
+      throw new Error(`Invalid required report: ${name}. ${error2 instanceof Error ? error2.message : String(error2)}`);
     }
+    const { findings, scanId, documentType } = document2 ?? {};
+    const scan = asRecord(document2?.scan);
+    const valid = name === "scan-manifest.json" ? scan?.id === expected?.id && scan?.status === expected?.status && (0, import_node_util4.isDeepStrictEqual)(scan?.target, expected?.target) : scanId === expected?.id && (name === "findings.json" ? Array.isArray(findings) && findings.length === result.findings.length : documentType === "codex-security.coverage");
+    if (!expected || !valid)
+      throw new Error(`Required report is invalid or belongs to a different scan: ${name}.`);
     reports.set(name, data);
   }
+  if (result.sarifBytes) reports.set("exports/results.sarif", result.sarifBytes);
   return reports;
 }
 async function uploadReports(reports, inputs, tempRoot) {
@@ -100890,8 +100888,8 @@ async function uploadReports(reports, inputs, tempRoot) {
       await (0, import_promises9.writeFile)(dest, bytes, { mode: 384, flag: "wx" });
       files.push(dest);
     }
-    const { DefaultArtifactClient: DefaultArtifactClient2 } = await Promise.resolve().then(() => (init_artifact2(), artifact_exports));
-    const artifact = await new DefaultArtifactClient2().uploadArtifact(inputs.artifactName, files, staging, { retentionDays: inputs.retentionDays, compressionLevel: 0 });
+    const { default: client2 } = await Promise.resolve().then(() => (init_artifact2(), artifact_exports));
+    const artifact = await client2.uploadArtifact(inputs.artifactName, files, staging, { retentionDays: inputs.retentionDays, compressionLevel: 0 });
     return artifact.id;
   } finally {
     await (0, import_promises9.rm)(staging, { recursive: true, force: true });
