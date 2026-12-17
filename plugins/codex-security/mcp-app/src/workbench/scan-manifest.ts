@@ -3,6 +3,7 @@ import { posix, resolve } from "node:path";
 import { expectedCoverageMode } from "./completion-binding";
 import type { SQLOutputValue } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
+import { SealedContractError } from "../contract-values";
 import { parseJson } from "../helpers/json";
 import { isRecord } from "../record";
 import { openScanReadRoot } from "../scan-read-root";
@@ -127,6 +128,18 @@ export function finalizedReview(scan: Row, digest = scan.seal_manifest_digest) {
   } catch {
     // Invalid or stale finalized state has no authority over sealed metadata.
   }
+}
+
+// The seal can reach disk just before the last database transaction fails.
+// Commit this update only once the caller has verified the sealed artifacts.
+export function verifiedReviewUpdate(scan: Row, digest: string) {
+  if (scan.finalized_review_json === null) return;
+  const saved = finalizedReview(scan, digest);
+  if (!saved)
+    throw new SealedContractError("The prepared Deep Scan manifest changed.");
+  if (!saved.pendingDraft) return;
+  delete saved.pendingDraft;
+  return saved;
 }
 
 function deferredFields(state: unknown, count: unknown) {

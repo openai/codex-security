@@ -178,7 +178,15 @@ test("a later checkpoint cannot exchange two anchored pending candidates", async
     f.writeFindings(swapped),
     /deferral\.candidate\.candidateId/,
   );
-  await f.checkpoint(f.findingsDraft(swapped, { complete: true }));
+  const annotated = swapped.map((row) => ({
+    ...row,
+    identity: { ...row.identity, description: "Updated description" },
+  }));
+  await assert.rejects(
+    f.writeFindings(annotated),
+    /deferral\.candidate\.candidateId/,
+  );
+  await f.checkpoint(f.findingsDraft(annotated, { complete: true }));
   await assert.rejects(
     draftApi.recoverSavedDraft(f.context, []),
     /Ambiguous saved candidate identity/,
