@@ -74,12 +74,11 @@ const publish: z.ZodType<
     dryRun: z.never().optional(),
   })
   .refine((receipt) => receipt.findingCount === receipt.findingIds.length);
-const dedupe = z.object({
+export const DeduplicateScanResultSchema = z.object({
   scanId: z.string(),
   uniqueFindingIds: ids,
+  scanRepresentativeFindingIds: ids,
   duplicateGroups: z.array(ids),
-  // Early receipts omitted scan-local representatives, which can be derived on replay.
-  scanRepresentativeFindingIds: ids.optional(),
   deduplicationStatus: z.enum(["completed", "completed_with_refusals"]),
   refusals: z
     .array(
@@ -92,6 +91,10 @@ const dedupe = z.object({
       }),
     )
     .optional(),
+});
+// Early receipts omitted scan-local representatives, which can be derived on replay.
+const dedupe = DeduplicateScanResultSchema.partial({
+  scanRepresentativeFindingIds: true,
 });
 const pendingWrite = z.object({
   groups: z.array(ids),

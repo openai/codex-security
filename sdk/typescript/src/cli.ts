@@ -327,6 +327,7 @@ import {
 } from "./knowledge-base.js";
 import { restoreScanKnowledge, scanInputIdentity } from "./scan-inputs.js";
 import { workflowDigest } from "./finding-workflow.js";
+import { DeduplicateScanResultSchema } from "./workflow-receipts.js";
 import {
   CodexSecurityError,
   AuthenticationRequiredError,
@@ -6543,26 +6544,7 @@ export async function main(
           .optional()
           .describe("Findings API base URL for service-backed deduplication."),
       }),
-      output: z
-        .object({
-          scanId: z.string(),
-          uniqueFindingIds: z.array(z.string()),
-          scanRepresentativeFindingIds: z.array(z.string()),
-          duplicateGroups: z.array(z.array(z.string())),
-          deduplicationStatus: z.enum(["completed", "completed_with_refusals"]),
-          refusals: z
-            .array(
-              z.object({
-                decision: z.literal("NO_DECISION"),
-                stage: z.enum(["screening", "pair-review"]),
-                model: z.string(),
-                findingIds: z.array(z.string()),
-                reason: z.string(),
-              }),
-            )
-            .optional(),
-        })
-        .optional(),
+      output: DeduplicateScanResultSchema.optional(),
       async run({ options }) {
         return await withTerminalErrorsHandled(errorOutput, async () => {
           if (options.records)
