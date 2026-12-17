@@ -178,6 +178,8 @@ test('unusable CLI output cannot publish counts from leftover reports', async t 
   const {findings, coverage, manifest: {scan}} = value;
   for (const output of [
     '', null,
+    {...value, status: 'failed'},
+    {...value, status: 'failed', message: {}},
     {...value, findings: {...findings, scanId: 'different'}},
     {...value, coverage: {...coverage, scanId: 'different'}},
     {...value, manifest: {scan: {...scan, id: ''}}, findings: {...findings, scanId: ''}, coverage: {...coverage, scanId: ''}},

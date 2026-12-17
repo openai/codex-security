@@ -28090,17 +28090,17 @@ var require_async = __commonJS({
             readyToCheck.push(key);
             return;
           }
-          var dependencies = task.slice(0, task.length - 1);
-          var remainingDependencies = dependencies.length;
+          var dependencies2 = task.slice(0, task.length - 1);
+          var remainingDependencies = dependencies2.length;
           if (remainingDependencies === 0) {
             enqueueTask(key, task);
             readyToCheck.push(key);
             return;
           }
           uncheckedDependencies[key] = remainingDependencies;
-          dependencies.forEach((dependencyName) => {
+          dependencies2.forEach((dependencyName) => {
             if (!tasks[dependencyName]) {
-              throw new Error("async.auto task `" + key + "` has a non-existent dependency `" + dependencyName + "` in " + dependencies.join(", "));
+              throw new Error("async.auto task `" + key + "` has a non-existent dependency `" + dependencyName + "` in " + dependencies2.join(", "));
             }
             addListener(dependencyName, () => {
               remainingDependencies--;
@@ -55052,6 +55052,15 @@ var import_node_fs2 = require("node:fs");
 var import_promises4 = require("node:fs/promises");
 var import_node_path5 = require("node:path");
 var SEVERITY_RANK = { critical: 0, high: 1, medium: 2, low: 3, informational: 4 };
+function reportPaths(resultsDirectory = "", coverage = false) {
+  return {
+    resultsDirectory,
+    manifestPath: resultsDirectory && (0, import_node_path5.join)(resultsDirectory, "scan-manifest.json"),
+    jsonPath: resultsDirectory && (0, import_node_path5.join)(resultsDirectory, "findings.json"),
+    coveragePath: coverage ? (0, import_node_path5.join)(resultsDirectory, "coverage.json") : "",
+    sarifPath: ""
+  };
+}
 var REPORT_FILES = /* @__PURE__ */ new Set(["scan-manifest.json", "findings.json", "coverage.json", "exports/results.sarif"]);
 async function processReportFile(root, name, adapt) {
   if (!REPORT_FILES.has(name)) throw new Error("Unsupported report filename.");
@@ -55106,19 +55115,17 @@ async function prepareSarif(root, scanId) {
     const sarif = parseSarif(bytes);
     let changed = false;
     for (const run of sarif.runs) {
-      if (run.automationDetails === void 0) continue;
       const details = run.automationDetails;
-      if (isRecord(details) && typeof details.id === "string") {
-        const properties = isRecord(run.properties) ? run.properties : {};
-        properties.codexSecurityScanId ??= details.id;
-        run.properties = properties;
+      const properties = isRecord(run.properties) ? run.properties : {};
+      if (details !== void 0) {
+        if (isRecord(details) && typeof details.id === "string") {
+          properties.codexSecurityScanId ??= details.id;
+          run.properties = properties;
+        }
+        delete run.automationDetails;
+        changed = true;
       }
-      delete run.automationDetails;
-      changed = true;
-    }
-    for (const run of sarif.runs) {
-      if (!isRecord(run) || !isRecord(run.properties)) continue;
-      const id = run.properties.codexSecurityScanId;
+      const id = properties.codexSecurityScanId;
       if (id !== void 0 && id !== scanId) throw new Error("SARIF scan ID does not match the manifest.");
     }
     if (changed) return Buffer.from(JSON.stringify(sarif));
@@ -55127,8 +55134,8 @@ async function prepareSarif(root, scanId) {
 function isSeverity(value) {
   return typeof value === "string" && Object.hasOwn(SEVERITY_RANK, value);
 }
-function isCount(value) {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+function isCount(value, min = 0) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= min;
 }
 function isAmount(value) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
@@ -55140,7 +55147,7 @@ function readFinding(value) {
   const locations = value.locations;
   if (!locations.length) return finding;
   const location = locations.find((item) => isRecord(item) && item.role === "root_control") ?? locations[0];
-  if (!isRecord(location) || !safeSourcePath(location.path) || !isCount(location.startLine) || location.startLine < 1 || location.endLine !== void 0 && (!isCount(location.endLine) || location.endLine < location.startLine))
+  if (!isRecord(location) || !safeSourcePath(location.path) || !isCount(location.startLine, 1) || location.endLine !== void 0 && !isCount(location.endLine, location.startLine))
     throw new Error("CLI finding has an unsafe source location for GitHub annotations.");
   return { ...finding, path: location.path, startLine: location.startLine, endLine: location.endLine ?? location.startLine };
 }
@@ -55150,47 +55157,38 @@ async function analyzeResults(options) {
     policyStatus: "not-evaluated",
     reportStatus: "failed",
     findings: [],
-    paths: { resultsDirectory: "", manifestPath: "", jsonPath: "", coveragePath: "", sarifPath: "" },
+    paths: reportPaths(),
     errors: [],
     sarifUploadReady: false
   };
+  function fail(message = "CLI did not return a usable JSON scan result. See the CLI diagnostics.") {
+    result.errors.push(message);
+    return result;
+  }
   let value;
   try {
     value = JSON.parse(options.stdout);
   } catch {
+    return fail();
   }
-  if (isRecord(value) && value.status === "failed" && typeof value.message === "string") {
-    result.errors.push(value.message);
-    return result;
-  }
-  if (!isRecord(value) || !isRecord(value.manifest) || !isRecord(value.manifest.scan) || !isRecord(value.manifest.scan.target) || typeof value.manifest.scan.status !== "string" || !isRecord(value.findings) || !Array.isArray(value.findings.findings) || !isRecord(value.review ?? value.coverage) || value.coverage != null && !isRecord(value.coverage) || value.warnings !== void 0 && (!Array.isArray(value.warnings) || !value.warnings.every((item) => typeof item === "string"))) {
-    result.errors.push("CLI did not return a usable JSON scan result. See the CLI diagnostics.");
-    return result;
-  }
-  if (value.scanDir !== options.resultsDirectory) {
-    result.errors.push("CLI report directory does not match the private output directory.");
-    return result;
-  }
-  const { id, status, target } = value.manifest.scan;
-  if (typeof id !== "string" || !id || value.findings.scanId !== id || value.coverage && value.coverage.scanId !== id) {
-    result.errors.push("CLI scan reports do not identify the same scan.");
-    return result;
-  }
+  if (!isRecord(value)) return fail();
+  if (value.status === "failed") return fail(typeof value.message === "string" ? value.message : void 0);
+  const { manifest, findings, coverage, warnings = [] } = value;
+  if (!isRecord(manifest) || !isRecord(manifest.scan) || !isRecord(manifest.scan.target) || typeof manifest.scan.status !== "string" || !isRecord(findings) || !Array.isArray(findings.findings) || !isRecord(value.review ?? coverage) || coverage != null && !isRecord(coverage) || !Array.isArray(warnings) || !warnings.every((item) => typeof item === "string")) return fail();
+  if (value.scanDir !== options.resultsDirectory) return fail("CLI report directory does not match the private output directory.");
+  const { id, status, target, review, scope } = manifest.scan;
+  if (typeof id !== "string" || !id || findings.scanId !== id || coverage && coverage.scanId !== id)
+    return fail("CLI scan reports do not identify the same scan.");
   const matches = options.diffBase === void 0 ? target.kind === "git_revision" && target.revision === options.scannedSha : target.kind === "git_diff" && target.baseRevision === options.diffBase && target.headRevision === options.scannedSha;
-  if (!matches) {
-    result.errors.push("CLI scan revision does not match the requested checkout commit or diff range.");
-    return result;
-  }
+  if (!matches) return fail("CLI scan revision does not match the requested checkout commit or diff range.");
   try {
-    result.findings = value.findings.findings.map(readFinding);
+    result.findings = findings.findings.map(readFinding);
   } catch (error2) {
-    result.errors.push(error2 instanceof Error ? error2.message : String(error2));
-    return result;
+    return fail(error2 instanceof Error ? error2.message : String(error2));
   }
-  const { review, scope } = value.manifest.scan;
   const deferredCount = (isRecord(value.review) ? value.review.deferredCount : void 0) ?? (isRecord(review) ? review.deferredCount : void 0);
   if (isCount(deferredCount)) result.deferredCount = deferredCount;
-  else if (Array.isArray(value.coverage?.deferred)) result.deferredCount = value.coverage.deferred.length;
+  else if (Array.isArray(coverage?.deferred)) result.deferredCount = coverage.deferred.length;
   if (isRecord(scope) && Array.isArray(scope.limitations))
     result.scopeLimitations = scope.limitations.filter((item) => typeof item === "string");
   result.counts = { critical: 0, high: 0, medium: 0, low: 0, informational: 0 };
@@ -55207,21 +55205,14 @@ async function analyzeResults(options) {
       result.estimatedCostRange = { ...range2, min: range2.min, max: range2.max };
   }
   result.reportIdentity = { id, status, target };
-  result.paths = {
-    resultsDirectory: options.resultsDirectory,
-    manifestPath: (0, import_node_path5.join)(options.resultsDirectory, "scan-manifest.json"),
-    jsonPath: (0, import_node_path5.join)(options.resultsDirectory, "findings.json"),
-    coveragePath: value.coverage ? (0, import_node_path5.join)(options.resultsDirectory, "coverage.json") : "",
-    sarifPath: ""
-  };
-  const warnings = value.warnings ?? [];
+  result.paths = reportPaths(options.resultsDirectory, !!coverage);
   if (options.executionFailed || status !== "completed" || warnings.length > 0 || options.exitCode !== 0 && options.exitCode !== 1) {
     result.errors.push("CLI did not complete successfully. See the CLI diagnostics.");
   } else {
     result.scanStatus = "completed";
     result.policyStatus = options.exitCode === 1 ? "failed" : "passed";
   }
-  result.errors.push(...warnings);
+  for (const warning2 of warnings) result.errors.push(warning2);
   const sarifPath = (0, import_node_path5.join)(options.resultsDirectory, "exports/results.sarif");
   if (value.sarifPath != null) {
     try {
@@ -98403,6 +98394,7 @@ var OUTPUT_NAMES = [
   "deferred-count",
   "estimated-cost"
 ];
+var dependencies = { setupRuntime, runProcess, cleanupRuntime };
 async function context5() {
   const path6 = process.env.GITHUB_EVENT_PATH;
   if (!path6) throw new Error("GITHUB_EVENT_PATH is required; run this action in GitHub Actions.");
@@ -98447,7 +98439,7 @@ function heartbeat(label, started) {
   return timer;
 }
 async function runAction(actionRoot, overrides = {}) {
-  const deps = { setupRuntime, runProcess, cleanupRuntime, ...overrides };
+  const deps = { ...dependencies, ...overrides };
   let inputs;
   let target;
   let runtime;
@@ -98455,6 +98447,15 @@ async function runAction(actionRoot, overrides = {}) {
   let success = false;
   let finalSummary = "";
   let finalTitle = "Scan could not complete.";
+  function skip(reason, title, summary2) {
+    setOutput("scan-status", "skipped");
+    setOutput("skip-reason", reason);
+    setOutput("report-status", "ready");
+    success = true;
+    finalTitle = title;
+    finalSummary = summary2;
+    info(summary2);
+  }
   for (const name of OUTPUT_NAMES) setOutput(name, "");
   setOutput("scan-status", "failed");
   setOutput("policy-status", "not-evaluated");
@@ -98468,13 +98469,11 @@ async function runAction(actionRoot, overrides = {}) {
     setOutput("scanned-sha", target.scannedSha);
     setOutput("analysis-ref", target.analysisRef);
     if (target.emptyDiff && !inputs.dryRun) {
-      setOutput("scan-status", "skipped");
-      setOutput("skip-reason", "empty-diff");
-      setOutput("report-status", "ready");
-      success = true;
-      finalTitle = "No committed changes to scan";
-      finalSummary = "The requested diff is empty. No scan ran and no model cost was incurred.";
-      info(finalSummary);
+      skip(
+        "empty-diff",
+        "No committed changes to scan",
+        "The requested diff is empty. No scan ran and no model cost was incurred."
+      );
     } else {
       if (!inputs.dryRun && credentials.provider !== "amazon-bedrock" && (!credentials.apiKey || /[\r\n\u0000]/.test(credentials.apiKey))) {
         throw new Error(credentials.provider === "openai" ? "Set CODEX_SECURITY_API_KEY in Actions secrets (or Dependabot secrets for Dependabot runs) and pass it as OPENAI_API_KEY to this step. No scan was started." : `Pass ${API_KEY_ENVIRONMENT_VARIABLES[credentials.provider]} from Actions secrets to this step. No scan was started.`);
@@ -98527,13 +98526,11 @@ async function runAction(actionRoot, overrides = {}) {
       const interrupted = execution.interrupted || execution.timedOut || !!execution.signal;
       if (inputs.dryRun) {
         if (execution.exitCode !== 0 || interrupted) throw new Error(`CLI configuration validation failed. ${inputs.verbose ? "See the CLI diagnostics above." : "Set verbose: true for diagnostics."}`);
-        setOutput("scan-status", "skipped");
-        setOutput("skip-reason", "dry-run");
-        setOutput("report-status", "ready");
-        success = true;
-        finalTitle = "Configuration validated; no security scan performed";
-        finalSummary = "Dry-run validated local CLI configuration without credentials. It did not verify authentication/model access, scan code, or evaluate findings. Use a separate configuration job, never the production required security check.";
-        info(finalSummary);
+        skip(
+          "dry-run",
+          "Configuration validated; no security scan performed",
+          "Dry-run validated local CLI configuration without credentials. It did not verify authentication/model access, scan code, or evaluate findings. Use a separate configuration job, never the production required security check."
+        );
       } else {
         info("Preparing CLI results for GitHub.");
         let checkoutError = "";
@@ -98572,7 +98569,7 @@ async function runAction(actionRoot, overrides = {}) {
           result.reportStatus = "failed";
           result.sarifUploadReady = false;
           result.errors.push(plain(error2 instanceof Error ? error2.message : "Report publication failed."));
-          if (!reportsValidated) result.paths = { resultsDirectory: "", manifestPath: "", jsonPath: "", coveragePath: "", sarifPath: "" };
+          if (!reportsValidated) result.paths = reportPaths();
         }
         outputs(result, target, execution.exitCode);
         info(`Scan: ${result.scanStatus}; findings policy: ${result.policyStatus}; report: ${result.reportStatus}; SARIF upload ready: ${result.sarifUploadReady}.`);
@@ -98580,12 +98577,9 @@ async function runAction(actionRoot, overrides = {}) {
         info(`Findings: ${result.counts ? Object.entries(result.counts).map(([level, count]) => `${level}: ${count}`).join(", ") : "unavailable"}.`);
         info(`Estimated cost: ${formatEstimatedCost(result)}.`);
         for (const error2 of result.errors) log2(`Report diagnostic: ${error2}`);
-        const displayResult = {
-          ...result,
-          findings: [...result.findings].sort((a, b) => SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity])
-        };
-        finalSummary = resultSummary(displayResult, inputs, target, artifactUrl);
-        if (inputs.annotations) emitAnnotations(displayResult);
+        result.findings.sort((a, b) => SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity]);
+        finalSummary = resultSummary(result, inputs, target, artifactUrl);
+        if (inputs.annotations) emitAnnotations(result);
         success = result.reportStatus !== "failed" && result.scanStatus === "completed" && result.policyStatus === "passed";
         finalTitle = resultTitle(result, inputs);
       }
