@@ -146,18 +146,15 @@ test(
       dir,
       Buffer.concat([Buffer.from(join(dir, "home")), Buffer.of(0xff)]),
     );
+    // Use the shell for the raw byte, keeping runtime paths out of the command.
+    symlinkSync(process.execPath, join(dir, "node"));
+    symlinkSync(helpersPath, join(dir, "helpers.mjs"));
     execFileSync(
       "/bin/sh",
       [
         "-c",
         String.raw`export HOME="$PWD/home$(printf '\377')"
-exec "$@"`,
-        "sh",
-        process.execPath,
-        helpersPath,
-        "snapshot-sqlite",
-        "~/source",
-        "~/snapshot",
+exec ./node ./helpers.mjs snapshot-sqlite '~/source' '~/snapshot'`,
       ],
       { cwd: dir, stdio: "pipe" },
     );
