@@ -67,6 +67,8 @@ Reaching a configured scan cost limit is a stopped outcome, including when Deep 
 
 Optional `scan.warnings` records run-level diagnostics available when the bundle is first sealed. SARIF exports include these messages alongside deferred-task reasons in `toolExecutionNotifications`; warnings do not change `executionSuccessful`, which follows `scan.status`. Missing or empty warnings add no notifications. Existing sealed bundles remain unchanged, and export or publication warnings discovered afterward remain separate operation diagnostics.
 
+Standard and Deep scans can warn when an in-scope finding location or code evidence path is missing, or when a line range extends past the end of a source file. The workbench checks the selected findings before sealing when it can verify the original checkout. The findings stay in the report. Review the cited file and range before acting on a warning. An absence of warnings does not verify quoted text or establish that a finding is valid.
+
 ### Stopped Result Recovery
 
 To validate and republish retained checkpoints for a failed, non-canceled workbench scan, run the [`recover-scan-results` command](skill-runtime.md) with the affected scan ID.
