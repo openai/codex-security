@@ -4,7 +4,7 @@
 
 Validate the supplied claim and candidate set. A standalone request for one finding does not authorize a repository-wide search. In a repository-wide scan, discovery's coverage ledger and advisory-seeded rows remain in scope even when they are not yet polished findings.
 
-For each candidate, establish the attacker-controlled source, closest relevant control, sensitive sink, reachable path, trust boundary, and concrete impact. Use `../../../references/static-finding-assessment.md` for static evidence and proof gaps. A matching advisory, dangerous API, helper name, or missing guard is a lead; it is not a finding without a supported security impact.
+For each candidate, establish the attacker-controlled source, closest relevant control, sensitive sink, reachable path, trust boundary, and concrete impact. Use `shared/static-finding-assessment.md` for static evidence and proof gaps. A matching advisory, dangerous API, helper name, or missing guard is a lead; it is not a finding without a supported security impact.
 
 Choose evidence that tests the claimed boundary. A focused unit test, realistic interface reproduction, sanitizer, debugger trace, or static analysis can each be appropriate. Use runtime validation when it would resolve a material uncertainty and setup is proportionate. Do not rank methods by language or tool name, and do not require a build or live deployment when source evidence settles the claim.
 
@@ -24,7 +24,7 @@ Check controls at their point of use. Trace alternate representations, branch-sp
 
 Use short, non-interactive commands scoped to the claim. When useful, run gdb with `-q -batch -ex run -ex bt -ex quit` or lldb with `-b -o run -o bt -o quit`. Exercise the actual library or application and use a legitimate input as a control when it helps distinguish the vulnerability from ordinary failure.
 
-Follow `../../../references/artifact-storage.md` for disposable execution and retained evidence. Retain only useful PoCs, inputs, and logs; include enough commands and prerequisites to reproduce the result. Do not claim execution that did not occur.
+Follow `shared/artifact-storage.md` for disposable execution and retained evidence. Retain only useful PoCs, inputs, and logs; include enough commands and prerequisites to reproduce the result. Do not claim execution that did not occur.
 
 ## Confidence
 

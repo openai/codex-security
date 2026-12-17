@@ -1,5 +1,5 @@
 import { readFileSync, readdirSync, statSync } from "node:fs";
-import { join, sep } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { expect, test } from "bun:test";
 import { parse } from "yaml";
 import { PLUGIN_ROOT } from "./plugin-root.js";
@@ -92,6 +92,35 @@ test("all source skills ship with matching frontmatter and agent interfaces", ()
     for (const field of ["display_name", "short_description", "default_prompt"])
       expect(ui[field], agent + " " + field).toMatch(/\S/u);
   }
+});
+
+test("each packaged skill can read its references in isolation", () => {
+  const root = join(PLUGIN_ROOT, "skills");
+  const missing: string[] = [];
+  const links =
+    /\]\(([^\s)]+)|`((?:\.\.?|references|shared|schemas)\/[^\s`]+\.(?:md|json))`/gu;
+  for (const skill of readdirSync(root, { withFileTypes: true })) {
+    if (!skill.isDirectory()) continue;
+    const files = new Set(
+      readdirSync(join(root, skill.name), {
+        recursive: true,
+        withFileTypes: true,
+      })
+        .filter((entry) => entry.isFile())
+        .map((entry) => join(entry.parentPath, entry.name)),
+    );
+    for (const path of files) {
+      if (!path.endsWith(".md")) continue;
+      const markdown = readFileSync(path, "utf8");
+      for (const [, link, code] of markdown.matchAll(links)) {
+        const target = (link ?? code!).split(/[?#]/u)[0];
+        if (!target || /^[a-z][\w+.-]*:/iu.test(target)) continue;
+        if (!files.has(resolve(dirname(path), target)))
+          missing.push(`${relative(root, path)} -> ${target}`);
+      }
+    }
+  }
+  expect(missing).toEqual([]);
 });
 
 test("hosted connectors are optional and security access uses the plugin MCP server", () => {

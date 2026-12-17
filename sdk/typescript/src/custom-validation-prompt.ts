@@ -24,6 +24,7 @@ const SOURCES = {
     "06a52530840184f9cb93120b73d724d54b97ab622a4ed35c4d11c603dcd4d6ee",
   ],
   "skills/security-diff-scan/SKILL.md": [
+    "15ff3c0d5a42a6c3394864480b447e094eca88433c44124acc895bf64cd7004a",
     "9dc01a3038baa9f5a2d30376ea4eb203fe207bc812959dc0ac10a6ef4c161652",
     "ef42deb0084bbea3068a17d3a5cae88e25fad3f3fbe7e1506998b647383a1e84",
     "09232fd5d96cfed2a5bdccd176c09b7e9ca53ebd7ac136d283bec884fde94b0d",
@@ -115,7 +116,13 @@ export async function customDiscoveryPrompt(
       "skills/security-diff-scan/SKILL.md",
     );
     workflow = [
-      skill.slice(skill.indexOf("## Setup"), skill.indexOf("\n4. ")),
+      skill
+        .slice(skill.indexOf("## Setup"), skill.indexOf("\n4. "))
+        .replaceAll("references/shared/", "<plugin_dir>/references/")
+        .replaceAll(
+          "`references/",
+          "`<plugin_dir>/skills/security-diff-scan/references/",
+        ),
       `4. ${HANDOFF}`,
     ].join("\n\n");
   } else {

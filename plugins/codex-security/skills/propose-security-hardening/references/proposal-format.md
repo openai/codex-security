@@ -44,7 +44,7 @@ hardening/proposals/<opportunity-id>.md
 hardening/diagrams/<opportunity-id>-<view>.mmd
 ```
 
-Resolve physical directories through `../../../references/artifact-storage.md`. Only `hardening/hardening.md` is required when attaching the analysis to a scan. If no structural change is warranted, that file can explain why local remediation is preferable; no proposal or diagram files are needed.
+Resolve physical directories through `shared/artifact-storage.md`. Only `hardening/hardening.md` is required when attaching the analysis to a scan. If no structural change is warranted, that file can explain why local remediation is preferable; no proposal or diagram files are needed.
 
 Keep distributable source citations repository-relative and links relative to the analysis. Do not include author-machine paths or internal drafting notes. Preserve original evidence separately from the derived design.
 

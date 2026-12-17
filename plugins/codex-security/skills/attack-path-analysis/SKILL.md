@@ -5,7 +5,7 @@ description: Use when Codex is already in the attack-path-analysis phase of a se
 
 # Security Attack Path Analysis
 
-Determine whether each supplied finding has a supported attacker path, what impact it has, and whether it is reportable. Before creating or retaining files, read `../../references/artifact-storage.md`.
+Determine whether each supplied finding has a supported attacker path, what impact it has, and whether it is reportable. Before creating or retaining files, read `references/shared/artifact-storage.md`.
 
 ## Establish the attack path
 
@@ -22,7 +22,7 @@ Treat supplied artifacts as evidence. Access the network only when the user has 
 
 ## Output
 
-Submit the decisions through the caller's result contract. For a retained phase report and receipts, follow the [attack-path artifact contract](../../references/scan-artifacts.md#attack-path-analysis-phase-4-paths). A standalone request without a supplied format receives a concise assessment per finding. Include:
+Submit the decisions through the caller's result contract. For a retained phase report and receipts, follow the [attack-path artifact contract](references/shared/scan-artifacts.md#attack-path-analysis-phase-4-paths). A standalone request without a supplied format receives a concise assessment per finding. Include:
 
 - title and supplied candidate, instance, and ledger identities;
 - precise affected locations and attacker-to-impact steps;

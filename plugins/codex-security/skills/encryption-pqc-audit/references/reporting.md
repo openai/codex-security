@@ -22,7 +22,7 @@ Validate with an approved local Draft 2020-12 validator including date-time chec
 
 Summarize the PQC plan in the response. For a full workbench audit, save a self-contained `report.html` alongside `review-evidence.json` using the [template](../assets/executive-report.html) and [styles](../assets/report.css). For a narrow question, give the answer inline unless the user requests files.
 
-- In the workbench, follow [artifact storage](../../../references/artifact-storage.md). After completion, use `save_codex_security_artifact` with the authorized `targetPath`, persistent storage and a fresh `artifacts/encryption-pqc-audit/<review-id>/` directory. Link only returned paths. Leave sealed scans intact.
+- In the workbench, follow [artifact storage](shared/artifact-storage.md). After completion, use `save_codex_security_artifact` with the authorized `targetPath`, persistent storage and a fresh `artifacts/encryption-pqc-audit/<review-id>/` directory. Link only returned paths. Leave sealed scans intact.
 - Follow SDK and worker handoffs exactly. If the caller owns completion, return the assigned output without writing additional files.
 - Outside the host, use a new user-selected directory outside the evidence and skill. Never overwrite files or follow linked destinations. If storage is unavailable, give the report in Markdown and disclose the missing files.
 
