@@ -16,6 +16,7 @@ import { isAbsolute, resolve } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import * as z from "zod/v4";
+import { scanSchema } from "./src/artifact-contracts.js";
 import {
   readSkillRuntimeInstructions,
   skillRuntimeTopics,
@@ -183,9 +184,10 @@ const openSchema = {
     .optional()
     .describe("Optional security focus supplied by the user."),
 };
-const sessionSchema = { sessionId: z.string().uuid() };
+const uuid = z.uuid();
+const sessionSchema = { sessionId: uuid };
 const confirmedConcurrentScanIdsSchema = z
-  .array(z.string().uuid())
+  .array(scanSchema.scanId)
   .optional()
   .describe(
     "Pass the scan IDs in a confirmationRequired result only after the user explicitly chooses Continue.",
@@ -328,7 +330,6 @@ const setupInspectionSchema = {
   scope: pathSchema,
   targetPath: pathSchema,
 };
-const scanSchema = { scanId: z.string().uuid() };
 const startDeepScanSchema = {
   confirmedConcurrentScanIds: confirmedConcurrentScanIdsSchema,
   projectConfigPath: projectConfigPathSchema,
@@ -338,9 +339,7 @@ const startDeepScanSchema = {
     .describe(
       "With targetPath only, return the scan ID after the coordinator starts or joins. Then wait for the result by scanId in this thread.",
     ),
-  scanId: z
-    .string()
-    .uuid()
+  scanId: scanSchema.scanId
     .optional()
     .describe("Existing app-created or previously returned Deep Scan ID."),
   targetPath: pathSchema
@@ -362,7 +361,8 @@ const startDeepScanSchema = {
       "Existing Deep Scan continuation claim. Pass the same token on every scanId resume, including after an MCP server restart.",
     ),
 };
-const continuationMutationClaimSchema = {
+const scanMutationSchema = {
+  ...scanSchema,
   handoffClaimToken: handoffClaimTokenSchema
     .optional()
     .describe(
@@ -370,8 +370,7 @@ const continuationMutationClaimSchema = {
     ),
 };
 const scanContextUpdateSchema = {
-  ...scanSchema,
-  ...continuationMutationClaimSchema,
+  ...scanMutationSchema,
   maxTimeMinutes: z
     .number()
     .positive()
@@ -426,17 +425,7 @@ const progressSchema = {
     .describe(
       "Expected reviews or coverage surfaces in the current discovery pass. Increase it before assigning newly discovered work.",
     ),
-  scanId: z.string().uuid(),
-  ...continuationMutationClaimSchema,
-};
-const failSchema = {
-  ...continuationMutationClaimSchema,
-  message: requiredText,
-  scanId: z.string().uuid(),
-};
-const completeScanSchema = {
-  ...scanSchema,
-  ...continuationMutationClaimSchema,
+  ...scanMutationSchema,
 };
 const occurrenceIdSchema = requiredText.max(256);
 const scanReadSchema = {
@@ -509,7 +498,7 @@ const findingRemediationClaimSchema = {
 const findingsExportSchema = {
   artifact: z.enum(["findings", "threat-model"]).default("findings"),
   format: z.enum(["csv", "json", "sarif", "md"]).optional(),
-  scanId: z.string().uuid(),
+  ...scanSchema,
 };
 const collectionPageSchema = {
   limit: positiveInteger.max(50).optional(),
@@ -534,7 +523,7 @@ const findingsPageSchema = {
   sort: z.enum(["severity_asc", "severity_desc"]).optional(),
   ...collectionPageSchema,
   ...findingCollectionFiltersSchema,
-  scanId: z.string().uuid(),
+  ...scanSchema,
 };
 const globalFindingsPageSchema = {
   ...findingCollectionFiltersSchema,
@@ -543,7 +532,7 @@ const globalFindingsPageSchema = {
   targetId: requiredText.max(256).optional(),
 };
 const scanListSchema = {
-  scanId: z.string().uuid().optional(),
+  scanId: scanSchema.scanId.optional(),
   sort: z
     .enum(["started_desc", "started_asc", "name_desc", "name_asc"])
     .optional(),
@@ -678,7 +667,7 @@ export function createCodexSecurityServer(): McpServer {
       if (
         !scan ||
         typeof handoffClaimToken !== "string" ||
-        !scanSchema.scanId.safeParse(handoffClaimToken).success ||
+        !uuid.safeParse(handoffClaimToken).success ||
         scan.mode !== "standard" ||
         scan.continuationThreadId !== threadId ||
         progress?.status !== "running" ||
@@ -1316,11 +1305,7 @@ export function createCodexSecurityServer(): McpServer {
     },
   );
 
-  const cancelSecurityScan = async (
-    requestedScanId: string,
-    threadId?: string,
-  ) => {
-    const scanId = requestedScanId.toLowerCase();
+  const cancelSecurityScan = async (scanId: string, threadId?: string) => {
     const cancelParent = () => workbench("cancel-scan", { scanId, threadId });
     let workspace: Awaited<ReturnType<typeof runWorkbench>> | undefined;
     if (threadId && deepScanCoordinators.get(scanId)) {
@@ -1442,7 +1427,7 @@ export function createCodexSecurityServer(): McpServer {
       return scanActionResult(
         context,
         "Loaded Codex Security scan state.",
-        loadedId === scanId.toLowerCase() ? loadedId : undefined,
+        loadedId === scanId ? loadedId : undefined,
       );
     },
   );
@@ -1680,7 +1665,7 @@ export function createCodexSecurityServer(): McpServer {
       title: "Complete Codex Security Scan",
       description:
         "On a completed scan, call again only if the user explicitly asks to retry or refresh supplemental validation. Finalization only for new scans: validate and seal already-authored scan-manifest.json and findings.json, generate report.md, index findings, and mark the scan complete. For an app-backed running scan, scan-manifest.json is an unsealed draft and must omit scan.artifacts; this tool supplies the exact workbench timestamps, seal, artifact digests, and derived finding identities. Call only after those canonical files exist; this tool does not create missing artifacts or run skipped phases. If it fails, surface the exact error and stop the current response without retrying completion or returning a final, no-findings, structured, or benchmark response.",
-      inputSchema: completeScanSchema,
+      inputSchema: scanMutationSchema,
       annotations: writingAnnotations,
       _meta: modelActionMeta,
     },
@@ -1744,7 +1729,7 @@ export function createCodexSecurityServer(): McpServer {
       title: "Fail Codex Security Scan",
       description:
         "Permanently mark a launched Codex Security scan as failed only after a confirmed unrecoverable blocker. For explicit user cancellation, use cancel_codex_security_scan instead. This terminal action cannot be resumed; incomplete or otherwise resumable work must remain running.",
-      inputSchema: failSchema,
+      inputSchema: { ...scanMutationSchema, message: requiredText },
       annotations: destructiveAnnotations,
       _meta: modelActionMeta,
     },
@@ -2109,6 +2094,14 @@ function modelScanContext<T extends JsonObject>(
   context: T,
   options?: { omitHandoffClaim: boolean },
 ): T {
+  // Keep the Standard review independent of the SDK's saved lead inputs.
+  if (isRecord(context.recipe)) {
+    delete context.recipe.leadSources;
+    delete context.recipe.leadsSha256;
+    delete context.recipe.dependencySourcesSha256;
+    delete context.recipe.leadWorkers;
+    delete context.recipe.onLeadResolutionFailure;
+  }
   const workspace = asRecord(context.workspace);
   // Only a workbench action handoff authorizes a model to act on a finding.
   for (const scan of [context.scan, workspace?.results]) {
@@ -2152,7 +2145,7 @@ const startedScanSchema = z
   .object({
     startDisposition: z.enum(["created", "joined"]),
     scan: z.looseObject({
-      scanId: scanSchema.scanId,
+      scanId: uuid,
       scanDir: z.string().refine((value) => value.trim().length > 0),
       handoffStatus: z.literal("delivered"),
     }),

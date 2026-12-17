@@ -108,7 +108,15 @@ export type ValidationProviderSettings = z.infer<
   typeof ValidationProviderSettingsSchema
 >;
 
-export const LeadSettingsSchema = z.object({
+export const ScanSettingsSchema = DeepScanSettingsSchema.extend({
+  auth: z.enum(SCAN_AUTH_MODES).optional().meta({ default: DEFAULT_SCAN_AUTH }),
+  cyberAccessProgram: z
+    .enum(["standard", "daybreak_blue", "daybreak_red"])
+    .optional()
+    .describe(
+      "Experimental Cyber access program for OpenAI scan turns. With bundled Codex, scans request Daybreak Blue when the selected model advertises it for the scan credentials.",
+    ),
+  mode: z.enum(SCAN_MODES).optional().meta({ default: DEFAULT_SCAN_MODE }),
   leadSources: z
     .array(inputPath)
     .optional()
@@ -126,17 +134,6 @@ export const LeadSettingsSchema = z.object({
     description:
       "If a matched version lacks readable local source, warn and skip it (default) or fail before Standard review. Requires --include-dependencies or dependencies in scan.inputs.",
   }),
-});
-
-export const ScanSettingsSchema = DeepScanSettingsSchema.extend({
-  auth: z.enum(SCAN_AUTH_MODES).optional().meta({ default: DEFAULT_SCAN_AUTH }),
-  cyberAccessProgram: z
-    .enum(["standard", "daybreak_blue", "daybreak_red"])
-    .optional()
-    .describe(
-      "Experimental Cyber access program for OpenAI scan turns. With bundled Codex, scans request Daybreak Blue when the selected model advertises it for the scan credentials.",
-    ),
-  mode: z.enum(SCAN_MODES).optional().meta({ default: DEFAULT_SCAN_MODE }),
   maxTimeMinutes: z
     .number()
     .positive()
@@ -174,6 +171,8 @@ export interface ResolvedScanSettings extends ScanSettings {
   mode: ScanMode;
   target: ScanTarget;
   knowledgeBasePaths: AbsolutePath[];
+  leadSources?: (AbsolutePath | "dependencies")[];
+  dependencySources?: AbsolutePath[];
   scanPromptFile?: AbsolutePath;
   validationPromptFile?: AbsolutePath;
   postScanPromptFile?: AbsolutePath;

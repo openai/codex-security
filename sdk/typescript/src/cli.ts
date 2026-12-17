@@ -522,9 +522,9 @@ import {
   projectConfigStarter,
   resolveConfigParent,
   type ConfigurationSource,
+  type ProjectConfigSource,
   type ScopeProvenanceKey,
   type ProjectConfigProvenance,
-  type ProjectConfigSource,
 } from "./project-config.js";
 import type { ProjectScope } from "./project-config-schema.js";
 import {
@@ -548,6 +548,8 @@ import { resolveConfigPath, type AbsolutePath } from "./config-path.js";
 import { deepScanOptions, resolveDeepScanConfig } from "./deep-config.js";
 import type { LeadRequest } from "./dependency-leads.js";
 import { SCAN_MODES } from "./scan-modes.js";
+import type { DependencySourceCounts } from "./dependency-tools.js";
+import { leadSourcePreview, resolveLeadSources } from "./scan-leads.js";
 import {
   DEEP_SCAN_SETTINGS,
   DeepScanSettingsSchema,
@@ -632,6 +634,11 @@ const PROJECT_CONFIG_OPTION = optionalValue("--config").describe(
   "Load a trusted YAML/JSON file (default: CODEX_SECURITY_PROJECT_CONFIG, otherwise no file).",
 );
 const VALIDATION_PROMPT_OPTION = optionalValue("--validation-prompt-file");
+const DEPENDENCY_SOURCE_OPTION = optionalRepeatedValue(
+  "--dependency-source",
+).describe(
+  "Let dependency reviewers read installed packages outside the repository. Repeat for each directory, including on resume or rerun.",
+);
 const POST_SCAN_PROMPT_OPTION = optionalValue(
   "--post-scan-prompt-file",
 ).describe(
@@ -1464,6 +1471,10 @@ const scanPreflightOutput = z.looseObject({
   costLimitNote: z.string().optional(),
   timeLimitNote: z.string().optional(),
   knowledgeBasePaths: ScanSettingsSchema.shape.knowledgeBasePaths,
+  leadSources: z.array(leadSourcePreview).optional(),
+  dependencySources: ScanSettingsSchema.shape.dependencySources,
+  leadWorkers: ScanSettingsSchema.shape.leadWorkers,
+  onLeadResolutionFailure: ScanSettingsSchema.shape.onLeadResolutionFailure,
   excludePaths: ScanSettingsSchema.shape.excludePaths,
   scanPromptFile: ScanSettingsSchema.shape.scanPromptFile,
   validationPromptFile: ScanSettingsSchema.shape.validationPromptFile,
@@ -1558,6 +1569,10 @@ interface SkillCommandOutput {
     readonly cyberAccessProgram?: ScanOptions["cyberAccessProgram"];
     readonly onEvent?: (event: Readonly<Record<string, unknown>>) => void;
   };
+}
+
+function isInterruptedExit(status: number): status is 130 | 143 {
+  return status === 130 || status === 143;
 }
 
 class PatchCommandError extends CodexSecurityError {
@@ -1970,7 +1985,7 @@ export async function runCodexSkillCommand(
       input,
     );
     const canceled =
-      (status === 130 || status === 143) &&
+      isInterruptedExit(status) &&
       (!output?.signal?.aborted || explicitlyCanceled(output.signal));
     await journal?.finish(
       status === 0 ? "completed" : canceled ? "canceled" : "failed",
@@ -2553,8 +2568,7 @@ async function runCodexSkillProcess(
         if (status === 0 && output?.appServer !== undefined && events?.error) {
           status = 1;
         }
-        if (output === undefined || status === 130 || status === 143)
-          return status;
+        if (output === undefined || isInterruptedExit(status)) return status;
         if (status !== 0) {
           const failure = skillCommandFailure(
             output.command,
@@ -2629,7 +2643,7 @@ function unexpectedInvestigationExit(
   signal: NodeJS.Signals | null,
   stderr: string,
 ): boolean {
-  if (status === 130 || status === 143) return false;
+  if (isInterruptedExit(status)) return false;
   const diagnostic = stderr.replace(
     /^WARNING: proceeding, even though we could not create PATH aliases:[^\n]*$/gmu,
     "",
@@ -3622,6 +3636,7 @@ export async function main(
         scanId: z.string().min(1).describe("Interrupted scan identifier."),
       }),
       options: z.object({
+        dependencySource: DEPENDENCY_SOURCE_OPTION,
         showCost: SHOW_COST_OPTION,
         verbose: VERBOSE_OPTION,
       }),
@@ -3646,6 +3661,7 @@ export async function main(
             "resume",
             dependencies.currentDirectory(),
             dependencies.environment,
+            options,
           );
           scanArguments.resumeScanId = saved["scanId"];
           scanArguments.outputDir = resolveCliPath(
@@ -3687,6 +3703,7 @@ export async function main(
         ),
       }),
       options: z.object({
+        dependencySource: DEPENDENCY_SOURCE_OPTION,
         showCost: SHOW_COST_OPTION,
         scanPromptFile: optionalValue("--scan-prompt-file").describe(
           "Supply additional scan instructions; required when the saved scan used them.",
@@ -3738,14 +3755,12 @@ export async function main(
             recipe["import"] !== undefined &&
             isJsonObject(recipe["import"])
           ) {
-            if (
-              options.validationPromptFile !== undefined ||
-              options.scanPromptFile !== undefined
-            ) {
-              const option =
-                options.validationPromptFile !== undefined
-                  ? "--validation-prompt-file"
-                  : "--scan-prompt-file";
+            const option = options.dependencySource
+              ? "--dependency-source"
+              : options.validationPromptFile
+                ? "--validation-prompt-file"
+                : options.scanPromptFile && "--scan-prompt-file";
+            if (option) {
               throw new CodexSecurityError(
                 `${option} is not supported when rerunning an imported scan; imports do not perform security analysis.`,
               );
@@ -4634,7 +4649,7 @@ export async function main(
         provider: z
           .enum(EXTERNAL_FINDINGS_READERS)
           .describe(
-            "Select the file reader for this report. OpenGrep findings use the semgrep storage provider. Tenable and Tenzai require --to local and --source-repository-url. CrowdStrike requires --to local.",
+            "Select the file reader for this report. OpenGrep findings use the semgrep storage provider. Tenable, Tenzai and ModelScan require --to local and --source-repository-url. CrowdStrike requires --to local.",
           ),
         sourceRepositoryUrl: optionalValue("--source-repository-url").describe(
           "Source repository URL when required by the selected reader. Checked against the Cloud destination or configured local Git remotes.",
@@ -4716,8 +4731,15 @@ export async function main(
             return prompt.confirm(`${action}?`, false, signal);
           };
           const showScannerReport = (preview: ExternalFindings) => {
-            if (options.provider !== "opengrep") return;
-            writeDiagnostic("Reader: OpenGrep (stored provider: semgrep)\n");
+            if (options.provider === "opengrep")
+              writeDiagnostic("Reader: OpenGrep (stored provider: semgrep)\n");
+            else if (options.provider === "modelscan") {
+              const skipped = preview.report?.["total_skipped"];
+              if (typeof skipped === "number" && skipped > 0)
+                writeDiagnostic(
+                  `ModelScan skipped ${formatItemCount(skipped, "file")}.\n`,
+                );
+            } else return;
             const diagnostics = preview.report?.["errors"];
             if (Array.isArray(diagnostics) && diagnostics.length) {
               writeDiagnostic(
@@ -5970,6 +5992,24 @@ export async function main(
           mode: ScanSettingsSchema.shape.mode.describe(
             "standard runs one scan; deep repeats discovery across workers for repository/path targets (default: standard).",
           ),
+          leads: optionalRepeatedValue("--leads").describe(
+            "Review only the supplied SARIF 2.1.0 results unless dependency review is enabled. Repeat for multiple files. Replaces configured SARIF files.",
+          ),
+          includeDependencies: z
+            .boolean()
+            .optional()
+            .describe(
+              "Run Standard and investigate OSV matches for installed and locked dependencies. Use --include-dependencies=false to keep only supplied SARIF inputs.",
+            ),
+          dependencySource: DEPENDENCY_SOURCE_OPTION,
+          dependencyWorkers: ScanSettingsSchema.shape.leadWorkers.describe(
+            "Shared reviewer limit for --include-dependencies or dependencies in scan.inputs (default 1, including the coordinator).",
+          ),
+          leadWorkers: ScanSettingsSchema.shape.leadWorkers.describe(
+            "Shared reviewer limit for --leads (default 1, including the coordinator). Requires an explicit --leads file.",
+          ),
+          onLeadResolutionFailure:
+            ScanSettingsSchema.shape.onLeadResolutionFailure,
           maxTime: ScanSettingsSchema.shape.maxTimeMinutes,
           ...DEEP_SCAN_OPTION_SCHEMAS,
           ...SCAN_MODEL_OPTIONS,
@@ -6013,6 +6053,23 @@ export async function main(
             "Save synthetic Standard scan findings without calling an LLM.",
           ),
         })
+        .refine(
+          (options) =>
+            options.leadWorkers === undefined || options.leads !== undefined,
+          {
+            message:
+              "--lead-workers requires --leads. For --include-dependencies, use --dependency-workers.",
+          },
+        )
+        .refine(
+          (options) =>
+            options.dependencyWorkers === undefined ||
+            options.leadWorkers === undefined,
+          {
+            message:
+              "Dependency and SARIF reviews share one limit. Use either --dependency-workers or --lead-workers.",
+          },
+        )
         .refine(
           (options) => options.patchSeverity === undefined || options.patch,
           {
@@ -6066,6 +6123,9 @@ export async function main(
             project,
             {
               ...pickScanSettings(options),
+              leadSources: resolveCliLeadSources(project, options, directory),
+              dependencySources: options.dependencySource,
+              leadWorkers: options.dependencyWorkers ?? options.leadWorkers,
               target: scope.target,
               excludePaths: options.excludePath,
               knowledgeBasePaths: options.knowledgeBase,
@@ -6081,6 +6141,13 @@ export async function main(
             directory,
             scope.sources,
           );
+          if (
+            options.dependencyWorkers !== undefined &&
+            !settings.leadSources?.includes("dependencies")
+          )
+            throw new CodexSecurityError(
+              "--dependency-workers requires --include-dependencies or dependencies in scan.inputs.",
+            );
           let validate: ScanArguments["validate"];
           if (options.validate)
             validate =
@@ -8055,7 +8122,7 @@ export async function main(
                     onEvent: progress?.observe.bind(progress),
                   },
                 );
-                if (exitCode === 130 || exitCode === 143) {
+                if (isInterruptedExit(exitCode)) {
                   frameworkExit = exitCode;
                   return undefined;
                 }
@@ -8180,13 +8247,9 @@ export async function main(
       ],
       output: z.record(z.string(), z.unknown()).optional(),
       async run({ format, options, error: commandError }) {
-        const jsonOutput = format === "json" || format === "jsonl";
+        const jsonOutput = isJsonFormat(format);
         const structuredOutput = !useDefaultOutput(format);
-        let patchResult: Record<string, unknown> = {
-          applied: false,
-          filesChanged: 0,
-          files: [],
-        };
+        let patchResult: Record<string, unknown> = patchInventory([]);
         const snapshots = patchSnapshots(dependencies, options.createPr);
         try {
           const { dependencies } = snapshots;
@@ -8226,25 +8289,26 @@ export async function main(
               options.severity,
               dependencies,
             );
+            const { repository, scanId } = selected;
             const validationPrompt = await resolvePatchValidationPrompt(
               options.validationPromptFile,
-              selected.repository,
+              repository,
               dependencies.currentDirectory(),
             );
             const publication =
               options.createPr && selected.findings.length > 0
-                ? await prepareSavedPatchPublication(
-                    selected.repository,
-                    dependencies,
-                  )
+                ? await prepareSavedPatchPublication(repository, dependencies)
                 : undefined;
             const patchBase =
               publication?.worktree ??
               (options.assessPatchRisk
-                ? await snapshotPatchTree(selected.repository, dependencies)
-                : await snapshotPatchState(selected.repository, dependencies));
-            const patches = await runFindingPatches(
+                ? await snapshotPatchTree(repository, dependencies)
+                : await snapshotPatchState(repository, dependencies));
+            const patches: FindingPatch[] = [];
+            patchResult = { scanId, repository, patches };
+            exitCode = await runFindingPatches(
               selected,
+              patches,
               patchConfiguration,
               errorOutput,
               dependencies,
@@ -8256,25 +8320,23 @@ export async function main(
                 publication,
               },
             );
-            exitCode = patchExitCode(patches);
+            const interrupted = isInterruptedExit(exitCode);
             const { files, git } = await capturePatchChanges(
-              selected.repository,
+              repository,
               patchBase,
               dependencies,
               publication ? ["--ignore-submodules=none"] : [],
-            );
-            patchResult = {
-              scanId: selected.scanId,
-              repository: selected.repository,
-              patches,
-              applied: files.length > 0,
-              filesChanged: files.length,
-              files,
-            };
+            ).catch((error: unknown) => {
+              if (!interrupted) throw error;
+              throw new CodexSecurityError(
+                `${PATCH_INTERRUPTED} Could not list changed files. Review the working tree before retrying.\n${errorMessage(error)}`,
+              );
+            });
+            patchResult = { ...patchResult, ...patchInventory(files) };
             if (exitCode !== 0 || files.length === 0) {
               throw new PatchCommandError(
                 exitCode === 0 ? "NO_PATCH_APPLIED" : "PATCH_FAILED",
-                `Patch did not complete successfully; ${formatItemCount(files.length, "file")} changed. Review the patch results before retrying.`,
+                `${interrupted ? PATCH_INTERRUPTED : "Patch did not complete successfully."} ${formatItemCount(files.length, "file")} changed. Review the working tree before retrying.`,
               );
             }
             errorOutput.write(
@@ -8288,7 +8350,7 @@ export async function main(
               if (publication ? publication.hasChanges : verified?.length) {
                 patchRisk = await runPatchRiskAssessment(
                   {
-                    repository: selected.repository,
+                    repository,
                     environment: snapshots.assessmentEnvironment(),
                     base: publication?.parent ?? git.base,
                     head: publication?.tree ?? git.head,
@@ -8304,8 +8366,8 @@ export async function main(
             }
             const pullRequest = publication
               ? await createPatchPullRequest(
-                  selected.repository,
-                  selected.scanId,
+                  repository,
+                  scanId,
                   publication,
                   errorOutput,
                   dependencies,
@@ -8389,12 +8451,7 @@ export async function main(
             dependencies,
             publication ? ["--relative", "--ignore-submodules=none"] : [],
           );
-          patchResult = {
-            repository,
-            applied: files.length > 0,
-            filesChanged: files.length,
-            files,
-          };
+          patchResult = { repository, ...patchInventory(files) };
           if (exitCode !== 0) {
             throw new PatchCommandError(
               "PATCH_FAILED",
@@ -8462,14 +8519,14 @@ export async function main(
               error instanceof PatchCommandError ? error.code : "PATCH_FAILED",
             message,
           };
-          if (jsonOutput && !fullOutput) {
-            renderedOutput =
-              JSON.stringify({
-                ok: false,
-                ...patchResult,
-                error: failure,
-              }) + "\n";
+          if (jsonOutput && fullOutput && "patches" in patchResult) {
+            failedResultOutput = { format, ...failure };
+            return patchResult;
           }
+          if (jsonOutput && !fullOutput)
+            renderedOutput =
+              JSON.stringify({ ok: false, ...patchResult, error: failure }) +
+              "\n";
           return commandError({ ...failure, exitCode });
         } finally {
           await snapshots.close();
@@ -8892,6 +8949,47 @@ export async function main(
       },
     };
   }
+
+  cli.command(
+    Cli.create("hackerone", {
+      description: "Read explicitly selected HackerOne reports.",
+    }).command("export", {
+      description: "Write a private JSON file with selected report fields.",
+      hint: "Set HACKERONE_API_USERNAME and HACKERONE_API_TOKEN for the selected program. Choose a new file in an existing directory.",
+      mcp: false,
+      destructive: true,
+      options: z.object({
+        programId: optionValue("--program-id").describe(
+          "Expected HackerOne program ID.",
+        ),
+        reportIds: optionValue("--report-ids").describe(
+          "Comma-separated report IDs (1–100).",
+        ),
+        output: optionValue("--output").describe("New private JSON file."),
+        capture: optionalValue("--capture").describe(
+          "UTF-8 file containing one capture ticket for a refresh.",
+        ),
+      }),
+      output: z.object({
+        reports: z.number().int(),
+        output: z.string(),
+        warnings: z.array(z.string()).optional(),
+      }),
+      async run({ options, format }) {
+        setTerminalOutputFormat(format);
+        const { exportHackerOneReports } =
+          await import("./hackerone-reports.js");
+        return runFindingCommand("HackerOne export canceled.", (signal) =>
+          exportHackerOneReports({
+            ...hostedScannerDependencies,
+            ...options,
+            currentDirectory: dependencies.currentDirectory(),
+            signal,
+          }),
+        );
+      },
+    }),
+  );
 
   if (completion.success) {
     await writeCliOutput(
@@ -9390,7 +9488,7 @@ export async function main(
   }
   if (
     (command === "login" || command === "logout") &&
-    (exitCode === 130 || exitCode === 143)
+    isInterruptedExit(exitCode)
   )
     onInterruptedSignIn?.();
   let frameworkOutput = frameworkCapture.text();
@@ -9419,11 +9517,7 @@ export async function main(
   if (frameworkExit !== undefined) {
     if (scanDiagnostic !== undefined) return reportError(scanDiagnostic);
     // A canceled command can deliberately finish without a result.
-    if (
-      !structuredError &&
-      !policyFullOutput &&
-      (exitCode === 130 || exitCode === 143)
-    )
+    if (!structuredError && !policyFullOutput && isInterruptedExit(exitCode))
       return exitCode;
     if (!envelopeFormat && (policyFullOutput || structuredError)) {
       if (exitCode === 0) exitCode = 2;
@@ -9561,13 +9655,13 @@ export async function main(
     }
     if (jsonFormat && unfilteredFailure && !failedResultOutput)
       response = Formatter.format(unfilteredFailure, jsonFormat) + "\n";
-    const { reportFormat, transformFlag, tokenView } = frameworkFlags;
+    const { formats, reportFormat, transformFlag, tokenView } = frameworkFlags;
     if (reportFormat && !jsonFormat && transformFlag) {
       // The internal envelope must not turn a diagnostic into raw JSON.
       if (structuredError && !fullOutput) return exitCode;
       response = formatOutputView(
         frameworkOutput,
-        reportFormat,
+        formats.includes(reportFormat) ? reportFormat : undefined,
         fullOutput,
         tokenView,
         true,
@@ -9588,7 +9682,10 @@ export async function main(
     return exitCode;
   } catch (error) {
     writeCommandError(error);
-    return 2;
+    return (command === "patch" || command === "scan") &&
+      isInterruptedExit(exitCode)
+      ? exitCode
+      : 2;
   } finally {
     if (deferredVerificationDiagnostic !== undefined) {
       // Token output can omit the diagnostic. Otherwise a buffered stderr
@@ -9653,7 +9750,10 @@ async function prepareScanArgumentsFromRecipe(
   {
     scanPromptFile,
     validationPromptFile,
-  }: Pick<ScanPromptSettings, "scanPromptFile" | "validationPromptFile"> = {},
+    dependencySource,
+  }: Pick<ScanPromptSettings, "scanPromptFile" | "validationPromptFile"> & {
+    dependencySource?: string[];
+  } = {},
 ): Promise<ScanArguments> {
   if (recipe === undefined || !isJsonObject(recipe)) {
     throw new CodexSecurityError(
@@ -9722,6 +9822,14 @@ async function prepareScanArgumentsFromRecipe(
     invalidRecipe("contains an invalid target");
   }
   const mode = read("mode", "an invalid mode");
+  const leadSources = read("leadSources", "invalid scan inputs");
+  if (
+    recipe["dependencySourcesSha256"] !== undefined &&
+    !dependencySource?.length
+  )
+    throw new CodexSecurityError(
+      `Supply --dependency-source again to ${operation} this scan with external dependencies.`,
+    );
   const config = recipe["config"];
   if (config === undefined || !isJsonObject(config)) {
     invalidRecipe("contains invalid configuration");
@@ -9821,6 +9929,18 @@ async function prepareScanArgumentsFromRecipe(
           : kind === "working_tree"
             ? DiffTarget.workingTree({ base: reference ?? "HEAD" })
             : "repository",
+    leadSources: leadSources && resolveLeadSources(leadSources, directory),
+    dependencySources: dependencySource?.map((path) =>
+      resolveInputPath(path, directory),
+    ),
+    leadWorkers: read(
+      "leadWorkers",
+      "an invalid reviewer count. Start a new scan with a positive integer for --dependency-workers or --lead-workers",
+    ),
+    onLeadResolutionFailure: read(
+      "onLeadResolutionFailure",
+      "an invalid lead resolution failure policy",
+    ),
     knowledgeBasePaths: knowledgeBasePaths.map((path) =>
       resolveInputPath(path, directory),
     ),
@@ -10568,9 +10688,8 @@ async function readSavedFindings(
   return findings.findings;
 }
 
-function patchExitCode(patches: readonly FindingPatch[]): number {
-  if (patches.some(({ status }) => status === "failed")) return 2;
-  return patches.some(({ status }) => status === "blocked") ? 1 : 0;
+function patchInventory(files: string[]) {
+  return { applied: files.length > 0, filesChanged: files.length, files };
 }
 
 const PATCH_PR_TITLE = "fix: patch verified security findings";
@@ -11328,8 +11447,12 @@ async function resolvePatchValidationPrompt(
   return validationPrompt;
 }
 
+const PATCH_INTERRUPTED = "Patch operation was interrupted.";
+
+// Keep completed results available to the caller if a later turn throws.
 async function runFindingPatches(
   selected: SelectedFindings,
+  patches: FindingPatch[],
   configuration: SkillConfiguration,
   stderr: Writable,
   dependencies: CliDependencies,
@@ -11340,17 +11463,16 @@ async function runFindingPatches(
     publication?: PatchPublication;
   } = {},
   interactive = true,
-): Promise<FindingPatch[]> {
+): Promise<number> {
   if (selected.findings.length === 0) {
     stderr.write("No matching open findings to patch.\n");
-    return [];
+    return 0;
   }
 
   stderr.write(
     `\nPatching ${formatItemCount(selected.findings.length, "confirmed finding")}...\n`,
   );
   const { repository } = selected;
-  const patches: FindingPatch[] = [];
   for (const finding of await remediationFindings(selected, dependencies)) {
     const response = captureOutput();
     const instruction = options.findingInstructions?.[finding.occurrenceId];
@@ -11390,9 +11512,7 @@ async function runFindingPatches(
           onEvent: progress.observe.bind(progress),
         },
       );
-      if (status === 130 || status === 143) {
-        throw new CodexSecurityError("Patch operation was interrupted.");
-      }
+      if (isInterruptedExit(status)) return status;
       if (publication && typeof base === "string") {
         changes = {
           before: base,
@@ -11485,7 +11605,8 @@ async function runFindingPatches(
     );
     patches.push(patch);
   }
-  return patches;
+  if (patches.some(({ status }) => status === "failed")) return 2;
+  return patches.some(({ status }) => status === "blocked") ? 1 : 0;
 }
 
 function captureOutput() {
@@ -13668,6 +13789,12 @@ async function executeScan(
         }
         refreshProgress(message);
       },
+      onDependencySources: (counts) =>
+        writeAboveProgress(() =>
+          errorOutput.write(
+            `codex-security: ${dependencySourceSummary(counts)}\n`,
+          ),
+        ),
       onWarning: (warning, details) => {
         const message = diagnosticValue(warning);
         if (details?.kind === "target_changed") {
@@ -14226,7 +14353,8 @@ async function executeScan(
     return { ...finishResult(130, message), patchReviewCanceled: true };
   }
 
-  let patches: FindingPatch[] = [];
+  const patches: FindingPatch[] = [];
+  let patchStatus = 0;
   if (patchThreshold !== undefined) {
     const { service_tier, openai_base_url, chatgpt_base_url } =
       resolvedConfiguration;
@@ -14265,10 +14393,7 @@ async function executeScan(
     try {
       const publication =
         createPr && selected.findings.length > 0
-          ? await prepareSavedPatchPublication(
-              selected.repository,
-              dependencies,
-            )
+          ? await prepareSavedPatchPublication(repository, dependencies)
           : undefined;
       const cyberAccessProgram =
         arguments_.cyberAccessProgram ?? result.requestedCyberAccessProgram;
@@ -14283,8 +14408,9 @@ async function executeScan(
             ) + "\n",
           ),
         );
-      patches = await runFindingPatches(
+      patchStatus = await runFindingPatches(
         selected,
+        patches,
         {
           codex: [
             ...(explicitScanModel || implicitDaybreak
@@ -14318,9 +14444,13 @@ async function executeScan(
         progress?.interactive === true,
       );
       scanData = { ...scanData, patchSeverity: patchThreshold, patches };
-      if (publication && patchExitCode(patches) === 0) {
+      if (isInterruptedExit(patchStatus)) {
+        errorOutput.write(`codex-security: ${PATCH_INTERRUPTED}\n`);
+        return finishResult(patchStatus, PATCH_INTERRUPTED);
+      }
+      if (publication && patchStatus === 0) {
         const pullRequest = await createPatchPullRequest(
-          selected.repository,
+          repository,
           selected.scanId,
           publication,
           errorOutput,
@@ -14352,8 +14482,7 @@ async function executeScan(
             meetsSeverity(finding, threshold) &&
             !resolved.has(finding.occurrenceId),
         ).length;
-  const exitCode = Math.max(blockingCount > 0 ? 1 : 0, patchExitCode(patches));
-  return finishResult(exitCode);
+  return finishResult(Math.max(blockingCount > 0 ? 1 : 0, patchStatus));
 }
 
 // Filesystem and OS syscall failures cannot originate from the model transport,
@@ -15053,6 +15182,63 @@ async function selectedProjectConfig(
   return selected === undefined
     ? undefined
     : readProjectConfig(selected, dependencies.currentDirectory());
+}
+
+function dependencySourceSummary({
+  installed,
+  locked,
+  external,
+  matched,
+  resolved,
+  inconclusive,
+  inconclusiveExample,
+}: DependencySourceCounts): string {
+  if (!installed && !locked)
+    return "No installed or locked package versions identified. Provide local dependencies or pass a SARIF report with --leads. No automatic dependency leads to review.";
+
+  const summary = [];
+  if (installed)
+    summary.push(
+      `Found ${formatItemCount(installed, "installed package version")}.`,
+    );
+  if (locked) {
+    const label = installed ? "additional package version" : "package version";
+    summary.push(`Found ${formatItemCount(locked, label)} in lockfiles.`);
+  }
+  if (external) summary.push(`Confirmed ${external} in external directories.`);
+  summary.push(
+    matched
+      ? `Readable local source for ${resolved} of ${formatItemCount(matched, "matched dependency version")}.`
+      : "No confirmed version matches.",
+  );
+  if (inconclusive) {
+    summary.push(
+      `${formatItemCount(inconclusive, "inconclusive version comparison")}.`,
+    );
+    if (inconclusiveExample)
+      summary.push(`One example is ${diagnosticValue(inconclusiveExample)}.`);
+  }
+  if (!resolved) summary.push("No automatic dependency leads to review.");
+  return summary.join(" ");
+}
+
+function resolveCliLeadSources(
+  project: ProjectConfigSource | undefined,
+  {
+    leads,
+    includeDependencies,
+  }: { leads?: string[]; includeDependencies?: boolean },
+  directory: string,
+) {
+  if (leads === undefined && includeDependencies === undefined) return;
+  const inputs = project?.input.scan?.inputs ?? [];
+  // Only the project file treats "dependencies" as a keyword.
+  const files = leads ?? inputs.filter((input) => input !== "dependencies");
+  const base = leads ? directory : (project?.directory ?? directory);
+  const reports = files.map((file) => resolveInputPath(file, base));
+  return (includeDependencies ?? inputs.includes("dependencies"))
+    ? ["dependencies", ...reports]
+    : reports;
 }
 
 function resolveCliScope(

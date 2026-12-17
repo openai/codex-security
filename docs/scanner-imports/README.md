@@ -61,6 +61,7 @@ Each guide covers supported reports, setup and terminal commands.
 **Local only**
 
 [CrowdStrike](crowdstrike.md) ·
+[ModelScan](modelscan.md) ·
 [Tenable One](tenable.md) ·
 [Tenzai](tenzai.md)
 
@@ -89,9 +90,10 @@ codex-security publish findings ../reports/trivy.json --provider trivy \
 
 </details>
 
-Check the repository, findings and exclusions. Reuse the same project path
-and [source key](schema-guide.md#record-identity-and-source-keys) to update
-matching findings on later imports.
+Check the repository, findings and exclusions against your selection. For
+OpenGrep and ModelScan, check `report.errors` even if there are no findings.
+Reuse the same project path and [source key](schema-guide.md#record-identity-and-source-keys)
+to update matching findings on later imports.
 
 <a id="save-or-publish-and-verify"></a>
 
@@ -101,7 +103,8 @@ Use the **same file** you previewed. Repeat only the `publish findings`
 command. For `import sonar`, [use the saved capture](sonar.md#import-and-verify).
 
 - **Local** — Remove `--dry-run` and confirm. In scripts, use `--yes` after review.
-- **Cloud** — [Set up Cloud](../../sdk/typescript/docs/cli.md#preview-and-publish).
+- **Cloud** — [Check that your scanner supports Cloud](#choose-your-scanner),
+  then [set up Cloud](../../sdk/typescript/docs/cli.md#preview-and-publish).
   Keep the scanner options, change `--to local` to `--to cloud` and set
   `--repository` to the connected repository URL or Cloud ID. Preview again
   with `--dry-run --format json`. Check the account, destination and findings

@@ -818,6 +818,83 @@ test("Standard resume preserves checkpoints through another disconnect and compl
   );
 });
 
+async function scanWithNoncanonicalSeal() {
+  const f = await interruptedScan({ mode: "standard" });
+  const draft = join(f.scanDir, "drafts", `${f.scanId}.json`);
+  await mkdir(dirname(draft), { recursive: true });
+  await writeJson(draft, {
+    manifest: { scan: { complete: true } },
+    findings: { findings: [] },
+    reviewState: { surfaces: [], deferred: [], explicitExclusions: [] },
+  });
+  const saveDraft = () =>
+    f.scanCommand("write-scan-draft", "--draft-path", draft);
+  await saveDraft();
+  const path = join(f.scanDir, "scan-manifest.json");
+  const manifest = await readJson<{ scan: JsonObject }>(path);
+  manifest.scan["artifacts"] = [
+    {
+      path: "findings.json",
+      sha256: hash("sha256", await readFile(join(f.scanDir, "findings.json"))),
+      mediaType: "application/json",
+    },
+  ];
+  const agentBytes = JSON.stringify(manifest, null, 2);
+  await writeFile(path, agentBytes);
+  return { f, path, agentBytes, saveDraft };
+}
+
+test("Standard scan can resume after an agent writes a noncanonical seal", async () => {
+  const { f, path, agentBytes, saveDraft } = await scanWithNoncanonicalSeal();
+  const rejected = await f.resume(resumeTurn(f, async () => completed(f)));
+  expect(rejected.code, rejected.error).toBe(2);
+  expect(rejected.error).toContain("canonical manifest");
+  expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
+    progress: { status: "running" },
+    sealManifestDigest: null,
+  });
+  expect(rejected.error).toContain(`codex-security scans resume ${f.scanId}`);
+  expect(await readFile(path, "utf8")).toBe(agentBytes);
+  expect(await Bun.file(join(f.scanDir, "report.md")).exists()).toBe(false);
+
+  const retried = await f.resume(
+    resumeTurn(f, async () => {
+      await saveDraft();
+      return completed(f);
+    }),
+  );
+  expect(retried.code, retried.error).toBe(0);
+  expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
+    scanId: f.scanId,
+    continuationThreadId: f.threadId,
+    progress: { status: "complete" },
+  });
+});
+
+test("a noncanonical seal does not make a changed artifact resumable", async () => {
+  const { f, saveDraft } = await scanWithNoncanonicalSeal();
+  await writeFile(join(f.scanDir, "findings.json"), "\n", { flag: "a" });
+  await expect(saveDraft()).rejects.toThrow("sealed artifact changed");
+  const rejected = await f.resume(resumeTurn(f, async () => completed(f)));
+  expect(rejected.code, rejected.error).toBe(2);
+  expect(rejected.error).toContain("sealed artifact changed");
+  expect(rejected.error).not.toContain(
+    `codex-security scans resume ${f.scanId}`,
+  );
+  expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
+    progress: { status: "failed" },
+  });
+});
+
+test("a resumable Standard session cannot overwrite a prepared canonical seal", async () => {
+  const { f, path, saveDraft } = await scanWithNoncanonicalSeal();
+  await saveDraft();
+  await f.scanCommand("prepare-scan-completion");
+  const bytes = await readFile(path);
+  await expect(saveDraft()).rejects.toThrow("scan is sealed");
+  expect(await readFile(path)).toEqual(bytes);
+});
+
 test("a new default Standard scan remains resumable after a network failure", async () => {
   const f = await workspace();
   const scanDir = join(f.root, "new-scan");

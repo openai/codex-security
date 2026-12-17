@@ -16,7 +16,7 @@ const COMMAND_GROUPS: readonly Group[] = [
     "Review results",
     ["scans", "findings", "classify-severity", "dedupe", "suggest-owners"],
   ],
-  ["Import and share", ["import", "publish", "export"]],
+  ["Import and share", ["import", "publish", "export", "hackerone"]],
   ["Automate", ["bulk-scan", "scan-components", "install-hook"]],
   [
     "Configure and troubleshoot",
@@ -30,6 +30,17 @@ const SCAN_GROUPS: readonly Group[] = [
     ["path", "diff", "head", "working-tree", "base"],
   ],
   ["Configuration", ["config", "mode", "knowledge-base", "dry-run"]],
+  [
+    "Dependencies and leads (local scans)",
+    [
+      "include-dependencies",
+      "dependency-source",
+      "dependency-workers",
+      "leads",
+      "lead-workers",
+      "on-lead-resolution-failure",
+    ],
+  ],
   ["Model and authentication", ["auth", "model", "effort", "provider"]],
   [
     "Deep Scan (deep mode only)",
@@ -96,6 +107,11 @@ const VALUE_LABELS: Record<string, string> = {
   config: "file",
   path: "path",
   "knowledge-base": "path",
+  leads: "file.sarif",
+  "dependency-source": "dir",
+  "dependency-workers": "count",
+  "lead-workers": "count",
+  "on-lead-resolution-failure": "fail|warn",
   "scan-prompt-file": "file",
   "validation-prompt-file": "file",
   "post-scan-prompt-file": "file",

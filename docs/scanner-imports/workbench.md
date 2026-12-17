@@ -25,8 +25,12 @@ and artifact. Keep reports in a private folder outside the project.
 
 For a saved report, check that you're looking at the version of the code the
 scanner saw. A line number from yesterday’s build may point to different code
-today. For [OpenGrep](opengrep.md), check for scan errors even if the preview
-shows no findings.
+today. For [OpenGrep](opengrep.md) and [ModelScan](modelscan.md), check
+`report.errors` even if the preview shows no findings.
+
+ModelScan imports are local only. Use a saved report from a trusted
+environment. Each finding must point to a file in the checkout, and the
+source repository URL must match a Git fetch remote.
 
 <a id="collect-existing-upstream-findings"></a>
 
