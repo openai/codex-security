@@ -93,6 +93,7 @@
 - recover Deep Scan retries and preserve scoped inventory and draft validation (#3881) ([648bb86](https://github.com/openai/codex-security/commit/648bb86a18efc5ac74aecea3606d13d41f616498))
 - retain Deep findings across interrupted writes, cancellations and deadlines (#3883) ([b2c1caa](https://github.com/openai/codex-security/commit/b2c1caa373579316a418a9478d5900da2b40169b))
 - keep Deep findings when a worker revision cannot replace them (#3927) ([c4078ff](https://github.com/openai/codex-security/commit/c4078ffc9903deaae297a84956dcdac9b85424e4))
+- preserve selected threat models through interrupted publication ([#3922](https://github.com/openai/codex-security/pull/3922))
 
 </details>
 
