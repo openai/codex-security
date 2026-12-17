@@ -278,7 +278,11 @@ test(
     const prior = finding("prior", "fixture.py");
     await w.checkpoint([prior]);
     await w.checkpoint(
-      [finding("current", "fixture.py"), prior, finding("prior", "other.py")],
+      [
+        finding("current", "fixture.py"),
+        { ...prior, findingId: "previous" },
+        finding("prior", "other.py"),
+      ],
       {},
       w.current,
     );

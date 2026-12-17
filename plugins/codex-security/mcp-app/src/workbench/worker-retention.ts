@@ -181,12 +181,14 @@ export function projectWorkers(
   if (!Array.isArray(findings)) return false;
   // A deadline can interrupt the coordinator after it copied a worker report.
   // Compare authored fields before assigning worker IDs and sibling instances.
+  const reportKey = (row: Fields) =>
+    canonicalManifestDigest(retainedFinding(row, ""));
   const parentCopies = new Set<string>();
   if (deadline && workers.length) {
     for (const row of findings) {
       if (isRecord(row.provenance) && row.provenance.workerId !== undefined)
         continue;
-      parentCopies.add(canonicalManifestDigest(retainedFinding(row, "")));
+      parentCopies.add(reportKey(row));
     }
   }
   const groups = Map.groupBy(workers, (draft) => draft.workerId);
@@ -213,20 +215,14 @@ export function projectWorkers(
       // Keep the full attempt available to verify reported dispositions.
       // Collapse exact carryovers only within the same discovery.
       for (const value of scoped) {
-        if (prior) {
-          const key = contractJson(value);
-          const previous = prior.get(key);
+        if (prior || parentCopies.size) {
+          const key = reportKey(value);
+          const previous = prior?.get(key);
           if (previous !== undefined && previous !== index) continue;
-          prior.set(key, index);
+          prior?.set(key, index);
+          // An unowned copy accounts for only one worker's observation.
+          if (parentCopies.delete(key)) continue;
         }
-        // An unowned copy can account for only one worker's observation.
-        if (
-          parentCopies.size &&
-          parentCopies.delete(
-            canonicalManifestDigest(retainedFinding(value, "")),
-          )
-        )
-          continue;
         findings.push(retainedFinding(value, draft.workerId));
       }
     }
