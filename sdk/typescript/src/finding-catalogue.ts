@@ -46,8 +46,8 @@ export function catalogueCard(occurrences: readonly ComparisonFinding[]) {
   const latest = occurrences.at(-1)!;
   const card = compactFinding(latest);
   if (occurrences.length > 1) {
-    const seen = new Set<string>();
-    const aliases = occurrences.slice(0, -1).flatMap((finding) => {
+    const aliases = new Map<string, Record<string, unknown>>();
+    for (const finding of occurrences.slice(0, -1)) {
       const value = Object.fromEntries(
         Object.entries(compactFinding(finding)).filter(
           ([field, value]) =>
@@ -56,14 +56,10 @@ export function catalogueCard(occurrences: readonly ComparisonFinding[]) {
             JSON.stringify(value) !== JSON.stringify(card[field]),
         ),
       );
-      if (Object.keys(value).length === 0) return [];
-      const key = JSON.stringify(value);
-      if (seen.has(key)) return [];
-      seen.add(key);
-      return [value];
-    });
+      if (Object.keys(value).length) aliases.set(JSON.stringify(value), value);
+    }
     card["occurrenceCount"] = occurrences.length;
-    if (aliases.length > 0) card["earlierDescriptions"] = aliases;
+    if (aliases.size) card["earlierDescriptions"] = [...aliases.values()];
   }
   const findingId = findingIdentity(occurrences[0]!);
   if (findingId !== undefined) card["issueId"] = findingId;
@@ -78,19 +74,15 @@ export function compactFinding(finding: ComparisonFinding): ComparisonFinding {
     attackPath?.["data_flow"] ??
     attackPath?.["dataflow"];
   const locations = Array.isArray(finding["locations"])
-    ? finding["locations"].flatMap((item) => (isRecord(item) ? [item] : []))
+    ? finding["locations"].filter(isRecord)
     : [];
-  let controls = locations.filter(
-    (location) => location["role"] === "root_control",
-  );
-  if (controls.length === 0) {
-    controls = locations.filter((location) =>
-      ["expected_control", "concrete_implementation"].includes(
-        String(location["role"]),
-      ),
-    );
-  }
-  if (controls.length === 0) controls = locations.slice(0, 1);
+  const roots = locations.filter(({ role }) => role === "root_control");
+  const controls = roots.length
+    ? roots
+    : locations.filter(
+        ({ role }) =>
+          role === "expected_control" || role === "concrete_implementation",
+      );
 
   return {
     occurrenceId: finding.occurrenceId,
@@ -105,8 +97,9 @@ export function compactFinding(finding: ComparisonFinding): ComparisonFinding {
           ? rootCause
           : asRecord(rootCause)?.["summary"]) ?? finding["summary"],
       remediation: finding["remediation"],
-      locations: controls.map((location) =>
-        pick(location, ["path", "startLine", "endLine", "role"]),
+      locations: (controls.length ? controls : locations.slice(0, 1)).map(
+        (location) =>
+          present(location, ["path", "startLine", "endLine", "role"]),
       ),
       attackPath: present({
         dataFlow: pick(dataFlow, ["source", "sink"]),
@@ -148,19 +141,23 @@ export function findingGroupRoots(
 ): ReadonlyMap<string, string> {
   const parents = new Map<string, string>();
   const path: string[] = [];
+  const parent = (id: string) => parents.get(id) ?? id;
   function root(id: string): string {
-    if (!parents.has(id)) parents.set(id, id);
-    for (let next = parents.get(id)!; next !== id; next = parents.get(id)!) {
+    for (let next = parent(id); next !== id; next = parent(id)) {
       path.push(id);
       id = next;
     }
-    while (path.length) parents.set(path.pop()!, id);
+    for (const member of path) parents.set(member, id);
+    path.length = 0;
     return id;
   }
   for (const group of groups) {
-    if (!group.length) continue;
-    const first = root(group[0]!);
-    for (let i = 1; i < group.length; i++) parents.set(root(group[i]!), first);
+    let first: string | undefined;
+    for (const member of group) {
+      const id = root(member);
+      first ??= id;
+      parents.set(id, first);
+    }
   }
   for (const id of parents.keys()) root(id);
   return parents;

@@ -1,7 +1,10 @@
 import { confirmedGroup, findingPair } from "./support/finding-matches.js";
 import { recordingCodex } from "./support/codex.js";
 import { describe, expect, spyOn, test } from "bun:test";
-import type { ComparisonFinding } from "../src/finding-catalogue.js";
+import {
+  compactFinding,
+  type ComparisonFinding,
+} from "../src/finding-catalogue.js";
 import {
   matchScanFindings,
   matchScanFindingsInternal,
@@ -65,6 +68,16 @@ function conversation(
 }
 
 describe("finding catalogue", () => {
+  test("only string roles identify control locations", () => {
+    const control = { path: "owner", role: "expected_control" };
+    const card = compactFinding(
+      finding("old", {
+        locations: [{ path: "other", role: ["expected_control"] }, control],
+      }),
+    );
+    expect(card["locations"]).toEqual([control]);
+  });
+
   test("blank IDs neither identify a card nor bridge confirmed groups", async () => {
     const blank = { findingId: "  " };
     const before = [
