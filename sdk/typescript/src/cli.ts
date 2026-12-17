@@ -278,6 +278,7 @@ import {
   deepMerge,
   EXTERNAL_CODEX_PROVIDERS,
   isBedrockProvider,
+  isConfigTable,
   isExternalModelProvider,
   mergeCodexOverrides,
   inlineToml,
@@ -12081,18 +12082,16 @@ function trustedPatchCatalog(config: JsonObject, origins: unknown): boolean {
 }
 
 function repositoryMcpOverrides(layers: unknown[]) {
-  // The config reader can also return arrays. Preserve their indexed keys.
-  const isObject = (value: unknown): value is Record<string, unknown> =>
-    typeof value === "object" && value !== null;
   const disabled = new Set<string>();
   const configured = new Set<string>();
   for (const layer of layers) {
-    if (!isObject(layer)) continue;
+    if (!isJsonObject(layer)) continue;
     const { name, config } = layer;
-    if (!isObject(name) || !isObject(config)) continue;
-    const servers = config["mcp_servers"];
-    if (!isObject(servers)) continue;
-    const project = name["type"] === "project";
+    if (typeof name !== "object" || name === null) continue;
+    const servers = asRecord(config)?.["mcp_servers"];
+    // The config reader can also return arrays. Preserve their indexed keys.
+    if (typeof servers !== "object" || servers === null) continue;
+    const project = asRecord(name)?.["type"] === "project";
     if (project && layer["disabledReason"] !== undefined) continue;
     const names = project ? disabled : configured;
     for (const server of Object.keys(servers)) names.add(server);
@@ -12286,10 +12285,11 @@ export async function readSkillCommandOutput(
     if (appServer === undefined) return;
     const result = asRecord(value["result"]);
     if (value["id"] === 4) {
-      const settings = asRecord(result?.["config"]);
-      config = (settings as JsonObject | undefined) ?? {};
+      const settings = result?.["config"];
+      const hasConfig = isConfigTable(settings);
+      config = hasConfig ? settings : {};
       if (patch) {
-        if (!settings || !trustedPatchCatalog(config, result?.["origins"]))
+        if (!hasConfig || !trustedPatchCatalog(config, result?.["origins"]))
           return fail(
             "Codex could not verify a trusted patch catalog route. Remove repository endpoint overrides and retry.",
           );
@@ -12343,9 +12343,8 @@ export async function readSkillCommandOutput(
 
   for await (const line of createInterface({ input: Readable.from(stream) })) {
     if (line.trim().length === 0) continue;
-    const event = parseJson(() => line);
-    if (typeof event !== "object" || event === null) continue;
-    const value = event as Record<string, unknown>;
+    const value = asRecord(parseJson(() => line));
+    if (!value) continue;
     if (appServer !== undefined) {
       if (
         coordinator?.receive(value) ||
