@@ -1,3 +1,4 @@
+import { matchesGeneration } from "./repository-scope";
 import { randomUUID } from "node:crypto";
 import { readdirSync, statSync } from "node:fs";
 import { resolve } from "node:path";
@@ -270,6 +271,10 @@ function register(
   const workspaceId = randomUUID();
   const now = new Date().toISOString();
   const standard = kind === "scan" && mode === "standard";
+  const leadsOnly =
+    Array.isArray(recipe.leadSources) &&
+    recipe.leadSources.length > 0 &&
+    !recipe.leadSources.includes("dependencies");
   const resume =
     process.platform === "win32" &&
     kind === "scan" &&
@@ -297,7 +302,7 @@ function register(
         if (
           previous.repository_generation === null
             ? previous.target_id !== binding.id
-            : previous.repository_generation !== binding.generation
+            : !matchesGeneration(binding, previous.repository_generation)
         )
           throw new Error(
             "A rerun must belong to the same repository as its parent scan.",
@@ -327,7 +332,7 @@ function register(
         handoffStatus: "delivered",
         model,
         reasoningEffort: effort,
-        cli: { kind, surface, packageVersion, hosted },
+        cli: { kind, surface, packageVersion, hosted, leadsOnly },
       });
       db.prepare(
         "UPDATE scans SET recipe_json=?,user_context=?,parent_scan_id=? WHERE id=?",

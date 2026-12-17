@@ -84,12 +84,12 @@ export function selectChecks(paths, options) {
       (path) =>
         actionFiles.test(path) || path === "sdk/typescript/src/git-remote.ts",
     );
-  const compatibility = ["22.13.0", "24.0.0", "24", "26.0.0", "26"]
+  const compatibility = ["22.22.2", "24.15.0", "24", "26.0.0", "26"]
     .filter((version) => allUbuntuVersions || version !== "26")
     .map((version) => ({ os: "ubuntu-latest", node: version }));
-  compatibility.push({ os: "macos-latest", node: "22.13.0" });
+  compatibility.push({ os: "macos-latest", node: "22.22.2" });
   if (!nativeTestsOnly) {
-    compatibility.push({ os: "windows-latest", node: "22.13.0" });
+    compatibility.push({ os: "windows-latest", node: "22.22.2" });
     if (full) compatibility.push({ os: "windows-latest", node: "24" });
   }
   const build = source || nativeTestsOnly || scope === "action";

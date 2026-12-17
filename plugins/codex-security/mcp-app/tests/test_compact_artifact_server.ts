@@ -253,6 +253,44 @@ test("the parent binds artifact tools to a scan and hides worker-only operations
     /persisted scan is authoritative/,
   );
 });
+test("Standard context omits lead inputs while the app retains the replay recipe", async (t) => {
+  const { root, repo, connect, workbench } = await artifactFixture(t);
+  const scanDir = path.join(root, "scan");
+  await mkdir(scanDir, { mode: 0o700 });
+  const standard = {
+    config: {},
+    mode: "standard",
+    repository: repo,
+    target: { kind: "repository", paths: [] },
+  };
+  const recipe = {
+    ...standard,
+    leadSources: ["dependencies", path.join(root, "alerts.sarif")],
+    leadsSha256: "a".repeat(64),
+    dependencySourcesSha256: "b".repeat(64),
+    leadWorkers: 2,
+    onLeadResolutionFailure: "warn",
+  };
+  const { scanId } = workbench([
+    "register-cli-scan",
+    "--repository",
+    repo,
+    "--scan-dir",
+    scanDir,
+    "--recipe-json",
+    JSON.stringify(recipe),
+  ]);
+  workbench(["set-scan-thread", "--scan-id", scanId, "--thread-id", owner]);
+  const tools = await connect();
+  assert.deepEqual((await tools.call(getContext, { scanId })).recipe, standard);
+  const updated = await tools.call("update_codex_security_scan_context", {
+    scanId,
+    userContext: "Review the fixture",
+  });
+  assert.deepEqual(updated.recipe, standard);
+  const app = await tools.call("get_codex_security_scan", { scanId }, null);
+  assert.deepEqual(app.recipe, recipe);
+});
 test("a desktop retry rejoins its large prompt-only checkpoint", async (t) => {
   const { repo, connect } = await artifactFixture(t);
   const tools = await connect();
@@ -551,8 +589,8 @@ test("a diff retains the selected changes and reads sealed artifacts after the c
     mode: "diff",
     diffTarget: { kind: "range", baseRevision, headRevision },
   });
-  const { scanId } = claim;
-  await tools.call(getContext, claim);
+  const scanId = claim.scanId.toUpperCase();
+  await tools.call(getContext, { ...claim, scanId });
   for (const [name, page] of [
     [listItems, { cursor: "-1" }],
     [listCandidates, { cursor: "01" }],
@@ -560,7 +598,7 @@ test("a diff retains the selected changes and reads sealed artifacts after the c
     [listCandidates, { limit: 1001 }],
   ] as const)
     await tools.reject(name, { scanId, ...page }, invalid);
-  const inventory = await tools.call(prepareItems, claim);
+  const inventory = await tools.call(prepareItems, { scanId: claim.scanId });
   assert.equal(inventory.reviewItemsTotal, 2);
   const gone = await tools.call(listItems, { scanId, limit: 1 });
   assert.deepEqual(gone.items, [{ path: "src/guard.py" }]);
@@ -637,12 +675,14 @@ test("a diff retains the selected changes and reads sealed artifacts after the c
     },
   });
   const note = {
-    ...claim,
+    scanId,
     storage: "persistent",
     path: "artifacts/review-note.md",
   };
   const content = "Saved with the scan.\n";
-  await tools.call("save_codex_security_artifact", { ...note, content });
+  const save = "save_codex_security_artifact";
+  await tools.reject(save, { ...note, content }, missingClaim, "other");
+  await tools.call(save, { ...note, content });
   await tools.call(complete, claim);
   const manifest = path.join(scanDir, "scan-manifest.json");
   const sealed = await readFile(manifest);

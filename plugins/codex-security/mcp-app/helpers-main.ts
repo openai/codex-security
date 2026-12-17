@@ -151,7 +151,7 @@ function reportError(error: unknown) {
   process.exitCode =
     error instanceof Error &&
     "exitCode" in error &&
-    (error.exitCode === 2 || error.exitCode === 73)
+    (error.exitCode === 2 || error.exitCode === 73 || error.exitCode === 75)
       ? error.exitCode
       : 1;
 }

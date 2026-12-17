@@ -880,3 +880,101 @@ test("scan activity ignores invalid dates and preserves fractional seconds befor
   assert.equal(scan.scanId, ids[2]);
   assert.equal(scan.updatedAt, newest);
 });
+
+test("a later discovery reopens a fixed finding even within one microsecond", async (t) => {
+  const { db, findings } = await history(t, true);
+  const earlier = "2026-01-02T00:00:00.000000001Z";
+  const later = "2026-01-02T01:00:00.000000002+01:00";
+  for (const [index, instant] of [later, earlier].entries()) {
+    db.prepare("UPDATE scans SET started_at=? WHERE id=?").run(
+      instant,
+      ids[index],
+    );
+    db.prepare(
+      "UPDATE finding_occurrences SET created_at=?,finding_id='finding-0' WHERE scan_id=?",
+    ).run(instant, ids[index]);
+  }
+  db.prepare(
+    "INSERT INTO finding_triage (occurrence_id,status,close_reason,updated_at) VALUES ('occurrence-1','closed','already_fixed',?)",
+  ).run(earlier);
+  const {
+    findings: [row],
+  } = await findings({ targetId: "target0" });
+  assert.equal(row.occurrenceId, "occurrence-0");
+  assert.equal(row.status, "open");
+  assert.deepEqual(row.knownScanIds, [ids[1], ids[0]]);
+});
+
+test("verified coverage is intersected with the exact frozen selection", async (t) => {
+  const { db } = await history(t, true);
+  const { comparisonResult } = await importSource(
+    "src/workbench/comparison-result.ts",
+  );
+  const [before, after] = ids;
+  db.exec("DELETE FROM finding_occurrences WHERE id='occurrence-1'");
+  const compare = (mode: string, inventory: object, recipe?: object) => {
+    db.prepare(
+      "UPDATE scans SET mode=?,source_scopes_json=?,recipe_json=? WHERE id=?",
+    ).run(
+      mode,
+      JSON.stringify(inventory),
+      recipe ? JSON.stringify(recipe) : null,
+      after,
+    );
+    return comparisonResult(
+      db,
+      comparison.selectedScan(db, before),
+      comparison.selectedScan(db, after),
+      comparison.occurrences(db, before),
+      comparison.occurrences(db, after),
+      undefined,
+      { includePaths: ["."], excludePaths: [], patterns: [] },
+    ).findings[0].status;
+  };
+  assert.equal(compare("diff", {}), "not_observed");
+  assert.equal(
+    compare("diff", { diffPaths: ["src/handler.ts"] }),
+    "not_observed",
+  );
+  for (const diffPaths of [
+    null,
+    [],
+    ["tests/test.ts"],
+    ["src"],
+    ["src/handler.ts", 1],
+  ])
+    assert.equal(compare("diff", { diffPaths }), "unknown");
+
+  // Legacy path scans can carry only the registration scope.
+  db.prepare("UPDATE scans SET scope='tests' WHERE id=?").run(after);
+  assert.equal(compare("standard", {}), "unknown");
+  db.prepare("UPDATE scans SET scope='src' WHERE id=?").run(after);
+  assert.equal(compare("standard", {}), "not_observed");
+  db.prepare("UPDATE scans SET scope='.' WHERE id=?").run(after);
+
+  const target = { kind: "paths", paths: ["src"] };
+  const excludePaths = ["src/handler.ts"];
+  assert.equal(compare("standard", {}, { target, excludePaths }), "unknown");
+  assert.equal(
+    compare("diff", { diffPaths: ["src/handler.ts"] }, { excludePaths }),
+    "unknown",
+  );
+  assert.equal(
+    compare("standard", {}, { target, excludePaths: ["src/elsewhere.ts"] }),
+    "not_observed",
+  );
+  assert.equal(compare("standard", {}, { target }), "not_observed");
+  assert.equal(
+    compare("standard", {}, { target, scopeFilePaths: [] }),
+    "not_observed",
+  );
+  assert.equal(
+    compare("standard", {}, { target, scopeFilePaths: ["./src"] }),
+    "unknown",
+  );
+  db.prepare(
+    "INSERT INTO finding_triage (occurrence_id,status,close_reason,updated_at) VALUES ('occurrence-0','closed','already_fixed',?)",
+  ).run(now);
+  assert.equal(compare("diff", { diffPaths: ["tests/test.ts"] }), "unknown");
+  assert.equal(compare("diff", { diffPaths: ["src/handler.ts"] }), "resolved");
+});

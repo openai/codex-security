@@ -630,8 +630,27 @@ function indexedSessions(
   };
 }
 
-for (const leads of [true, false]) {
-  test(`${leads ? "Lead" : "Standard"} scan budget and completion account for independent review attempts`, async (t) => {
+test("SARIF-only usage does not require a worker directory index", async (t) => {
+  const { db, state, index, collect, cleanup } = await sessionUsage(
+    t,
+    "standard",
+  );
+  t.after(cleanup);
+  db.exec(`UPDATE scans SET recipe_json = '{"leadSources":["input.sarif"]}'`);
+  await indexedSessions(t, state, index)("scan-parent", 10);
+  openRaw(t, index).exec("ALTER TABLE threads DROP COLUMN cwd");
+  const usage = await collect();
+  assert.equal(usage.coverage, "complete");
+  assert.equal(usage.totalTokens, 10);
+});
+
+for (const [name, leadSources, phase, total, count] of [
+  ["Standard", undefined, "threat_model", 10, 1],
+  ["SARIF", ["input.sarif"], "discovery", 50, 2],
+  ["Dependencies", ["dependencies"], "threat_model", 105, 5],
+  ["Mixed", ["input.sarif", "dependencies"], "threat_model", 105, 5],
+] as const) {
+  test(`${name} scan starts in the right phase and counts its own review attempts`, async (t) => {
     const {
       state,
       targetPath: repository,
@@ -640,7 +659,7 @@ for (const leads of [true, false]) {
     } = await createWorkbenchFixture(t);
     const scanDir = join(scanRoot, "standard");
     await mkdir(scanDir, { recursive: true, mode: 0o700 });
-    const { scanId, contract } = await command("register-cli-scan", {
+    const registration = await command("register-cli-scan", {
       repository,
       scanDir,
       recipeJson: JSON.stringify({
@@ -648,11 +667,11 @@ for (const leads of [true, false]) {
         config: {},
         mode: "standard",
         target: { kind: "paths", paths: ["fixture.py"] },
-        ...(leads
-          ? { leadSources: ["dependencies"], validationMode: "custom" }
-          : {}),
+        ...(leadSources ? { leadSources, validationMode: "custom" } : {}),
       }),
     });
+    assert.equal(registration.phase, phase);
+    const { scanId, contract } = registration;
     const owner = { scanId, threadId: "scan-parent" };
     await command("set-scan-thread", owner);
     const dirs = createTemporaryDirectories(true);
@@ -672,7 +691,10 @@ for (const leads of [true, false]) {
       join(state, "lead-review-other"),
     );
     await rollout("child", 5, "first");
-    if (leads) {
+    const independentReview = leadSources?.some(
+      (source) => source === "dependencies",
+    );
+    if (independentReview) {
       const partial = await command("read-scan-usage", {
         ...owner,
         validationThreadId: ["unindexed", "current"],
@@ -682,7 +704,7 @@ for (const leads of [true, false]) {
     }
     const live = await command("read-scan-usage", {
       ...owner,
-      validationThreadId: leads ? "current" : undefined,
+      validationThreadId: independentReview ? "current" : undefined,
     });
     await writeFile(
       join(scanDir, "findings.json"),
@@ -705,8 +727,8 @@ for (const leads of [true, false]) {
     });
     for (const usage of [live, scan.usage]) {
       assert.equal(usage.coverage, "complete");
-      assert.equal(usage.totalTokens, leads ? 105 : 10);
-      assert.equal(usage.threadCount, leads ? 5 : 1);
+      assert.equal(usage.totalTokens, total);
+      assert.equal(usage.threadCount, count);
     }
   });
 }

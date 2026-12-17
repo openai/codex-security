@@ -1,3 +1,4 @@
+import type { ScanDocuments } from "./completion-parent";
 import { hash } from "node:crypto";
 import {
   buildFindings,
@@ -16,7 +17,6 @@ import type { WorkerDraft } from "./worker-observation";
 import { stripScanText } from "./scan-text";
 
 type Fields = Record<string, unknown>;
-export type Draft = [Fields, Fields, Fields];
 
 function empty(value: unknown) {
   return value === undefined || (Array.isArray(value) && !value.length);
@@ -24,7 +24,10 @@ function empty(value: unknown) {
 
 // Success binds the current output to an attempt. Unfinished worker
 // checkpoints retain their local IDs, qualified by their owner on the parent.
-export function reviewRows(draft: WorkerDraft, coverage: Fields) {
+export function reviewRows(
+  draft: Omit<WorkerDraft, "findings"> & { findings: Fields[] },
+  coverage: Fields,
+) {
   const { review, workerId, attempt, accepted } = draft;
   const reported = new Set<unknown>(draft.findings.map(findingCandidateId));
   if (accepted) {
@@ -145,29 +148,27 @@ export function retainedFinding(row: Fields, workerId: string) {
 
 export function projectWorkers(
   scan: CompletionScan,
-  documents: Draft,
+  [, result, coverage]: ScanDocuments,
   workers: WorkerDraft[],
   excludePaths: string[],
 ) {
   const scope = requestedFindingScope(scan);
   if ("has" in scope) return false;
-  const findings = documents[1].findings;
+  const findings = result.findings;
   if (!Array.isArray(findings)) return false;
   for (const draft of workers) {
     // Filter before assigning identities: out-of-scope siblings must not
     // force an instance suffix on a retained observation.
-    const scoped = findingsWithinScope(
-      draft.findings,
-      scope.includePaths,
-      scope.filePaths,
+    const scoped = findingsWithinScope(draft.findings, {
+      ...scope,
       excludePaths,
-    );
-    if (!reviewRows({ ...draft, findings: scoped }, documents[2])) return false;
+    });
+    if (!reviewRows({ ...draft, findings: scoped }, coverage)) return false;
     for (const value of scoped)
       findings.push(retainedFinding(value, draft.workerId));
   }
   // The same semantic anchor can describe different source locations.
   // Reuse the reducer's collision policy for these independent reviews.
-  documents[1].findings = buildFindings(findings, "deep");
+  result.findings = buildFindings(findings, "deep");
   return true;
 }

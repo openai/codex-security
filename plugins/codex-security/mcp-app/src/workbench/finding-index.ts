@@ -129,15 +129,16 @@ export async function listGlobalFindings(
     // Include empty scans. A scoped checkout has one latest scan across generations.
     const latestScan = new Map<string, string>();
     registerScanTime(database, decoder);
+    const scans = indexedScans(scope);
     for (const row of iterateRows(
       database.prepare(
-        `${indexedScans(scope)}
+        `${scans.sql}
         SELECT json_array(group_key,id) AS identity FROM selected WHERE status='complete'
         ORDER BY completion_sequence,
           CASE WHEN completion_sequence IS NULL THEN coalesce(scan_time(CAST(completed_at AS BLOB)),scan_time(CAST(started_at AS BLOB))) END,
           id`,
       ),
-      scope?.values ?? [],
+      scans.values,
     )) {
       const [generation, id] = JSON.parse(String(row.identity)) as [
         string,
