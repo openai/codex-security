@@ -2475,6 +2475,7 @@ function workbench(
         command === "create-workspace" ||
         command === "save-workspace")) ||
     command === "get-scan" ||
+    (command === "complete-scan" && process.platform === "linux") ||
     isHandoffCommand(command) ||
     command === "cancel-scan" ||
     command === "fail-scan" ||
@@ -2482,10 +2483,7 @@ function workbench(
     command === "acknowledge-deep-scan-result" ||
     command === "list-global-findings" ||
     command === "list-repositories" ||
-    (command === "update-progress" &&
-      fields.modelUpdate &&
-      fields.coordinatorGeneration === undefined &&
-      fields.deepReviewPass === undefined)
+    (command === "update-progress" && fields.modelUpdate)
   )
     return savedScanCommand(command, fields, undefined, input);
   return runWorkbench(workbenchArgs(command, fields), input);

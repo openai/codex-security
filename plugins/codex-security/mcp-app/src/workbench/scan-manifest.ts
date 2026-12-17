@@ -33,7 +33,7 @@ function paths(value: unknown): value is string[] {
   );
 }
 
-function bound(scan: Row, saved: ObjectValue) {
+export function manifestBound(scan: Row, saved: ObjectValue) {
   const { target, scope } = saved;
   if (saved.id !== scan.id || !isRecord(target) || !isRecord(scope))
     return false;
@@ -206,7 +206,7 @@ async function modelFields(
   digest: string,
   pluginRoot?: string,
 ) {
-  if (!bound(scan, saved)) return unavailable;
+  if (!manifestBound(scan, saved)) return unavailable;
   if (!("threatModel" in saved)) {
     if (sealed) {
       if (

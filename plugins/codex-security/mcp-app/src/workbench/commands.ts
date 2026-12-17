@@ -72,6 +72,7 @@ import {
   workspaceCommand,
   type WorkspaceSetup,
 } from "./workspace-setup";
+import { completionCommand, isCompletionCommand } from "./scan-completion";
 import { readScanUsage } from "./scan-usage";
 import { finalizeScanUsage } from "./usage-completion";
 import { stopScan } from "./scan-stop";
@@ -183,6 +184,7 @@ export async function workbenchCommand(
     command === "begin-deep-scan" ||
     command === "claim-deep-scan-coordinator" ||
     command === "fail-deep-scan" ||
+    command === "finish-deep-scan" ||
     command === "record-deep-scan-publication-failure" ||
     command === "get-deep-scan" ||
     command === "upsert-deep-scan-worker" ||
@@ -300,6 +302,7 @@ export async function workbenchCommand(
         command !== "finalize-scan-usage" &&
         command !== "cancel-scan" &&
         command !== "fail-scan" &&
+        !isCompletionCommand(command) &&
         command !== "severity-classification",
     },
   );
@@ -371,6 +374,13 @@ export async function workbenchCommand(
     if (command === "set-scan-thread") return bindScanThread(database, payload);
     if (command === "set-scan-cost-limit")
       return await setScanCostLimit(database, stateDirectory, payload);
+    if (isCompletionCommand(command))
+      return await completionCommand(
+        database,
+        stateDirectory,
+        command,
+        payload,
+      );
     if (command === "read-scan-usage")
       return await readScanUsage(database, stateDirectory, payload);
     if (command === "finalize-scan-usage")

@@ -80,6 +80,7 @@ async function resolveScanRoot(): Promise<string> {
 
 export async function savedScanCommand(
   command:
+    | "complete-scan"
     | HandoffCommand
     | FindingActionName
     | ScanStartName
@@ -95,6 +96,7 @@ export async function savedScanCommand(
     | "list-findings"
     | "begin-deep-scan"
     | "claim-deep-scan-coordinator"
+    | "finish-deep-scan"
     | "fail-deep-scan"
     | "record-deep-scan-publication-failure"
     | "cancel-scan"
@@ -120,9 +122,14 @@ export async function savedScanCommand(
     const input = JSON.stringify(
       {
         stateDirectory,
-        payload: fields.userContextStdin
-          ? { ...fields, userContext: stdin?.toString() }
-          : fields,
+        payload:
+          command === "set-finding-remediation" &&
+          fields.patchStdin &&
+          stdin !== undefined
+            ? { ...fields, patchBase64: Buffer.from(stdin).toString("base64") }
+            : fields.userContextStdin
+              ? { ...fields, userContext: stdin?.toString() }
+              : fields,
       },
       (_key, value) =>
         typeof value === "string" ? value.toWellFormed() : value,

@@ -1,4 +1,3 @@
-import { iterateRows } from "./sqlite-rows";
 import type { DatabaseSync } from "node:sqlite";
 import { parseJson } from "../helpers/json";
 import { truncateUtf8 } from "../helpers/source-preview";
@@ -16,11 +15,37 @@ function level(details: unknown, value: string) {
   };
 }
 
+export const locationLimit = 8;
+
+export function previewLocations(
+  source: NonNullable<ReturnType<typeof sourceForScan>>,
+  sites: Location[],
+) {
+  const locations = [];
+  const citations: Location[] = [];
+  for (const location of sites) {
+    const path = truncateUtf8(location.path, 2048);
+    if (path === location.path) citations.push(location);
+    const absolute = source.absolutePath(location.path);
+    locations.push({
+      ...location,
+      path,
+      role: location.role === null ? null : truncateUtf8(location.role, 128),
+      ...(absolute === undefined
+        ? {}
+        : { absolutePath: truncateUtf8(absolute, 4096) }),
+    });
+  }
+  const sourceExcerpt = source.excerpt(citations);
+  if (sourceExcerpt === undefined) return;
+  return { locations, sourceExcerpt };
+}
+
 export function renderFindings(
   database: DatabaseSync,
   scanId: string,
   rows: FindingOccurrence[],
-  assignedAction?: string,
+  assignedAction?: string | null,
 ) {
   if (!rows.length) return [];
   const scan = database
@@ -32,22 +57,23 @@ export function renderFindings(
     string,
     string,
   ];
-  const related = assignedAction
-    ? undefined
-    : findingRelations(
-        database,
-        scanId,
-        startedAt,
-        rows.map((row) => row.id),
-      );
-  if (!related && !assignedAction) return;
+  const related =
+    assignedAction !== undefined
+      ? undefined
+      : findingRelations(
+          database,
+          scanId,
+          startedAt,
+          rows.map((row) => row.id),
+        );
+  if (!related && assignedAction === undefined) return;
   const source = sourceForScan(database, scanId);
   if (!source) return;
 
   const sites = database.prepare(`
     SELECT json_object('path',relative_path,'role',role,'startLine',start_line,'endLine',end_line) AS location
     FROM finding_locations WHERE occurrence_id=?
-    ORDER BY CASE WHEN role='root_control' THEN 0 ELSE 1 END, sort_order LIMIT 8`);
+    ORDER BY CASE WHEN role='root_control' THEN 0 ELSE 1 END, sort_order LIMIT ${locationLimit}`);
   const triage = database.prepare(`
     SELECT json_object('status',status,'closeReason',close_reason,'note',note,'updatedAt',updated_at) AS decision
     FROM finding_triage WHERE occurrence_id=?`);
@@ -67,24 +93,14 @@ export function renderFindings(
       row.details_json,
       assignedAction === "generate" || assignedAction === "verify",
     );
-    const locations = [];
-    const citations: Location[] = [];
-    for (const site of iterateRows(sites, [row.id])) {
-      const location = parseJson(String(site.location)) as Location;
-      const path = truncateUtf8(location.path, 2048);
-      if (path === location.path) citations.push(location);
-      const absolute = source.absolutePath(location.path);
-      locations.push({
-        ...location,
-        path,
-        role: location.role === null ? null : truncateUtf8(location.role, 128),
-        ...(absolute === undefined
-          ? {}
-          : { absolutePath: truncateUtf8(absolute, 4096) }),
-      });
-    }
-    const sourceExcerpt = source.excerpt(citations);
-    if (sourceExcerpt === undefined) return;
+    const preview = previewLocations(
+      source,
+      sites
+        .all(row.id)
+        .map((site) => parseJson(String(site.location)) as Location),
+    );
+    if (!preview) return;
+    const { locations, sourceExcerpt } = preview;
     const paths = artifactPaths(scanDir, details);
     if (!paths) return;
     const decision = triage.get(row.id);

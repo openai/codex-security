@@ -17,6 +17,7 @@ test("bundled Deep Scan transactions replay, fence, and roll back against Python
   const directory = dirname(fileURLToPath(bundledMcpServerUrl));
   for (const [key, value] of Object.entries({
     CODEX_SECURITY_PLUGIN_ROOT: dirname(directory),
+    CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: join(fixture.state, "absent.toml"),
     CODEX_SECURITY_STATE_DIR: fixture.state,
   })) {
     const previous = process.env[key];
@@ -34,7 +35,9 @@ test("bundled Deep Scan transactions replay, fence, and roll back against Python
   );
   const native = (command: string, fields: WorkbenchFields) =>
     savedScanCommand(command, fields, (args: string[]) =>
-      command === "claim-deep-scan-coordinator" && process.platform !== "linux"
+      (command === "claim-deep-scan-coordinator" ||
+        command === "begin-deep-scan") &&
+      process.platform !== "linux"
         ? fixture.runWorkbench(args)
         : assert.fail(`unexpected Python fallback: ${command}`),
     );
@@ -49,7 +52,8 @@ test("bundled Deep Scan transactions replay, fence, and roll back against Python
     assert.deepEqual(state, await fixture.command("get-deep-scan", owner));
     return state.deepScan;
   };
-  await compare();
+  await store.updateProgress({ scanId, phase: "discovery" });
+  assert.equal((await compare()).discoveryStarted, true);
   await assert.rejects(store.get(scanId, "other"), /owning Codex thread/);
   if (process.platform !== "win32") {
     const worker = await createWorkerFixture(run, "first", "discovery");

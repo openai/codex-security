@@ -93,7 +93,7 @@ type RunningScan = {
     hosted: boolean;
   };
 };
-function version(pluginRoot?: string) {
+export function loadedPluginVersion(pluginRoot?: string) {
   const file = import.meta.url.startsWith("file:")
     ? fileURLToPath(import.meta.url)
     : import.meta.url;
@@ -183,7 +183,7 @@ export function insertRunningScan(db: DatabaseSync, args: RunningScan) {
     now,
     cli ? cli.surface : "plugin",
     cli?.packageVersion ?? null,
-    version(args.pluginRoot),
+    loadedPluginVersion(args.pluginRoot),
     kind,
   );
   db.prepare(

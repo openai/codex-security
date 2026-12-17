@@ -145,24 +145,29 @@ export class WorkbenchDeepScanStore {
     command:
       | "begin-deep-scan"
       | "claim-deep-scan-coordinator"
+      | "finish-deep-scan"
       | "fail-deep-scan"
       | "record-deep-scan-publication-failure"
+      | "update-progress"
       | "get-deep-scan"
       | "record-deep-scan-iteration"
       | "upsert-deep-scan-worker",
     fields: WorkbenchFields,
+    stdin?: string,
   ) {
     const { message, ...other } = fields;
     const args = workbenchArgs(command, other);
     if (message !== undefined) args.push(`--message=${message}`);
-    const fallback = () => this.runWorkbench(args);
+    const fallback = () => this.runWorkbench(args, stdin);
     const run = () =>
-      this.savedCommand && !(fields.manifestPath || fields.stagedManifestPath)
-        ? this.savedCommand(command, fields, fallback)
+      this.savedCommand &&
+      !(command === "fail-deep-scan" && fields.manifestPath) &&
+      !fields.stagedManifestPath
+        ? this.savedCommand(command, fields, fallback, stdin)
         : fallback();
     return command === "get-deep-scan"
       ? run()
-      : this.enqueueWrite(args, undefined, run);
+      : this.enqueueWrite(args, stdin, run);
   }
 
   async begin(input: {
@@ -201,13 +206,7 @@ export class WorkbenchDeepScanStore {
       ...args,
       joinOnly: input.projectConfigPath !== undefined,
     };
-    let result =
-      input.scanId && !userContext
-        ? await this.saved("begin-deep-scan", initial)
-        : await this.enqueueWrite(
-            workbenchArgs("begin-deep-scan", initial),
-            userContext,
-          );
+    let result = await this.saved("begin-deep-scan", initial, userContext);
     if (
       input.projectConfigPath !== undefined &&
       typeof result.newScanTarget === "string"
@@ -218,12 +217,13 @@ export class WorkbenchDeepScanStore {
       );
       if (project?.validation)
         validationProviderFromConfiguration(project.validation);
-      result = await this.enqueueWrite(
-        workbenchArgs("begin-deep-scan", {
+      result = await this.saved(
+        "begin-deep-scan",
+        {
           ...args,
-          targetPath: result.newScanTarget,
+          targetPath: input.scanId ? undefined : result.newScanTarget,
           deepScanProjectJson: JSON.stringify(project),
-        }),
+        },
         userContext,
       );
     }
@@ -386,16 +386,14 @@ export class WorkbenchDeepScanStore {
     omittedWorkerIds: string[];
   }): Promise<DeepScanRunState> {
     return parseDeepScan(
-      await this.enqueueWrite(
-        workbenchArgs("finish-deep-scan", {
-          scanId: input.scanId,
-          coordinatorGeneration: this.coordinatorGeneration(input.scanId),
-          terminalReason: input.reason,
-          manifestPath: input.manifestPath,
-          stagedManifestPath: input.stagedManifestPath || undefined,
-          omittedWorkerId: input.omittedWorkerIds,
-        }),
-      ),
+      await this.saved("finish-deep-scan", {
+        scanId: input.scanId,
+        coordinatorGeneration: this.coordinatorGeneration(input.scanId),
+        terminalReason: input.reason,
+        manifestPath: input.manifestPath,
+        stagedManifestPath: input.stagedManifestPath || undefined,
+        omittedWorkerId: [...input.omittedWorkerIds],
+      }),
     );
   }
 
@@ -441,17 +439,15 @@ export class WorkbenchDeepScanStore {
     reviewItemsTotal?: number;
     reviewItemsCompleted?: number;
   }): Promise<void> {
-    await this.enqueueWrite(
-      workbenchArgs("update-progress", {
-        scanId: input.scanId,
-        coordinatorGeneration: this.coordinatorGeneration(input.scanId),
-        claimToken: input.handoffClaimToken || undefined,
-        phase: input.phase || undefined,
-        deepReviewPass: input.deepReviewPass,
-        reviewItemsTotal: input.reviewItemsTotal,
-        reviewItemsCompleted: input.reviewItemsCompleted,
-      }),
-    );
+    await this.saved("update-progress", {
+      scanId: input.scanId,
+      coordinatorGeneration: this.coordinatorGeneration(input.scanId),
+      claimToken: input.handoffClaimToken || undefined,
+      phase: input.phase || undefined,
+      deepReviewPass: input.deepReviewPass,
+      reviewItemsTotal: input.reviewItemsTotal,
+      reviewItemsCompleted: input.reviewItemsCompleted,
+    });
   }
 
   coordinatorGeneration(scanId: string): number | undefined {
