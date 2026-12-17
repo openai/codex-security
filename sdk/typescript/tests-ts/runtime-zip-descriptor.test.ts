@@ -2,10 +2,9 @@ import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, expect, test } from "bun:test";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures("runtime-zip-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "runtime-zip-");
 
 const fixture = fileURLToPath(
   new URL("./fixtures/runtime-zip-descriptor.mjs", import.meta.url),

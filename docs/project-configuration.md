@@ -99,19 +99,23 @@ You can also omit the hint. The CLI validates the file using its bundled schema.
 ### Configure validation
 
 Run [`cs validate`](../sdk/typescript/docs/validation.md) with `-c project.yaml`
-to reuse settings for findings, CVEs and packages. The `exploitability` section
-controls the investigation.
+to reuse settings for findings, CVEs and packages. Put these settings in the
+top-level `validation` section.
 
-- [`scope`](../sdk/typescript/docs/validation.md#set-the-scope-and-evidence-sources)
+- [`validation.scope`](../sdk/typescript/docs/validation.md#limit-the-search)
   sets the callers to investigate and the paths to skip during discovery.
-- [`analyzers`](../sdk/typescript/docs/validation.md#run-only-the-stacks-analyzer)
+- [`validation.analyzers`](../sdk/typescript/docs/validation.md#run-only-the-stacks-analyzer)
   selects the repository and stacks analyzers. First-party findings require
   `repository`. Resolve `stacks.input` relative to the project file.
-- [`evidence_sources`](../sdk/typescript/docs/validation.md#connect-evidence-sources)
+- [`validation.evidence_sources`](../sdk/typescript/docs/validation.md#connect-evidence-sources)
   selects MCP servers for dependency investigations.
 
-For validation during a scan, configure
-[`scan.validation`](validation-providers.md#choose-the-destination).
+To migrate an existing file, rename the top-level `exploitability` key to
+`validation` and keep its contents. Investigations still accept the old key
+and print a deprecation warning on stderr. A file cannot contain both keys.
+
+Leave [`scan.validation`](validation-providers.md#choose-the-destination) in
+place. It configures providers for `scan --validate` and `validate --scan`.
 
 ## Standard scans and change reviews in the plugin
 
@@ -206,7 +210,7 @@ when `$CODEX_HOME` is unset.
 | `scan.validation.provider`     | Default for `validate --scan` and `scan --validate`                                  | None                               |
 | `scan.owner_suggestions`       | Generate an owner-suggestions report after a committed Git scan                      | `false`                            |
 | `scan.deep`                    | Deep discovery settings shown below                                                  | Existing deep defaults             |
-| `exploitability`               | [Scope, analyzers and evidence sources for validation](#configure-validation)        | Automatic analyzer selection       |
+| `validation`                   | [Scope, analyzers and evidence sources for validation](#configure-validation)        | Automatic analyzer selection       |
 | `codex`                        | Native Codex settings and profiles                                                   | Existing isolated configuration    |
 | `limits.max_cost_usd_per_scan` | Estimated USD limit for one scan attempt                                             | No limit                           |
 | `policy.fail_on_severity`      | Exit threshold: `critical`, `high`, `medium`, or `low`                               | Report-only                        |
@@ -216,7 +220,7 @@ See [owner suggestions](../sdk/typescript/docs/cli.md#scan-options-and-output) f
 supported scan types, cost-limit behavior, and the saved report.
 
 Patching, PR creation, publication, post-scan prompt files, and machine-specific
-plugin or Python selection remain explicit CLI/SDK inputs.
+plugin selection remain explicit CLI/SDK inputs.
 
 ### Validation provider settings
 
@@ -416,7 +420,7 @@ limits:
   max_cost_usd_per_scan: 10
 ```
 
-The deep settings above are the defaults shared with the Python plugin; the $10
+The deep settings above are the defaults shared with the plugin. The $10
 cost limit is an example. Legacy per-user `[deep_scan]` TOML is still supported,
 including `workers = "auto"`. Project-file and CLI values override individual
 settings. The SDK resolves all six effective values before preparing the runtime

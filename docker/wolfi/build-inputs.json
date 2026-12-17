@@ -4,13 +4,13 @@
   "repository": "https://packages.wolfi.dev/os",
   "local_package": "codex-security=0.13.0-r1",
   "payload_sha256": "5edd7754c780386990c2f16e6f4b077b9c94659071e93604eaf56d6b15279544",
-  "image_revision": 1,
+  "image_revision": 2,
   "snapshots": {
     "builder": {
       "lock_identity_sha256": "6e624a321fa44738e67e867ab3331b92e3711cfe84c1e7977844e6a9f132ceb0"
     },
     "runtime": {
-      "lock_identity_sha256": "54c8a8db648cc06cc8871ed152538443616023f95817f597755fbf2bf8020a0d"
+      "lock_identity_sha256": "5e3f5dbeae835476ced85669f4ac386201e46260c81004703c33597f50d4a6f3"
     }
   }
 }

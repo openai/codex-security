@@ -319,7 +319,7 @@ try {
       let transcript;
       if (!mixed) {
         await jsonFile(config, {
-          exploitability: { analyzers: { stacks: {} } },
+          validation: { analyzers: { stacks: {} } },
         });
         args.push("--analyzer-input", "stacks=" + fixture.input);
       } else if (id.startsWith("mixed-evidence")) {
@@ -335,7 +335,7 @@ try {
           },
         });
         await jsonFile(config, {
-          exploitability: {
+          validation: {
             evidence_sources: [
               {
                 server: "service_records",

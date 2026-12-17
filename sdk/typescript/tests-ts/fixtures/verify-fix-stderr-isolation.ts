@@ -16,6 +16,25 @@ const terminal = mode === "full" || mode === "resize";
 assert.equal(!!process.stderr.isTTY, terminal);
 if (mode === "device")
   assert.throws(() => writeSync(2, "x"), { code: "ENOSPC" });
+if (mode === "full" || mode === "full-pipe") {
+  // Use the Node stream handle here. Calling variadic fcntl through a
+  // fixed-arity FFI binding leaves the descriptor blocking on Apple silicon.
+  const { _handle } = process.stderr as typeof process.stderr & {
+    _handle: { setBlocking(blocking: boolean): number };
+  };
+  assert.equal(_handle.setBlocking(false), 0);
+  try {
+    const data = Buffer.alloc(4096, "x");
+    assert.throws(
+      () => {
+        for (;;) writeSync(2, data);
+      },
+      { code: "EAGAIN" },
+    );
+  } finally {
+    assert.equal(_handle.setBlocking(true), 0);
+  }
+}
 const result = fakeResult(["high", "high"]);
 for (const [i, finding] of result.findings.findings.entries()) {
   finding.occurrenceId = `occ_${i}`;

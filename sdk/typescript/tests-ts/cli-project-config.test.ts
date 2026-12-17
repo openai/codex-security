@@ -19,7 +19,7 @@ import type { ProjectConfigInput } from "../src/project-config-schema.js";
 import { readProjectConfig } from "../src/project-config.js";
 import { git } from "./git-fixture.js";
 import { dependencies, fakeResult, fakeSecurity } from "./cli-fixtures.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { completeRun } from "./support/multiscan.js";
 import { rejecting, throwing } from "./support/errors.js";
 import {
@@ -29,10 +29,7 @@ import {
   runCapturedCli,
 } from "./support/cli-run.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
-  "cli-project-config-",
-);
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "cli-project-config-");
 
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 

@@ -7,7 +7,7 @@ import { main } from "../src/cli.js";
 import { capture, dependencies } from "./cli-fixtures.js";
 import { TestClient } from "./support/api-client.js";
 import { preparedRuntime } from "./support/api-events.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { rejecting } from "./support/errors.js";
 import {
   prepareKnowledgeBase,
@@ -19,25 +19,19 @@ import {
   scanInputIdentity,
 } from "../src/scan-inputs.js";
 import { workbenchCommand } from "./support/workbench-command.js";
-import { useTestPython } from "./support/python.js";
 
-const pythonExecutable = useTestPython(false);
-
-const { cleanup, temporaryDirectory } = createApiTestFixtures();
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
 async function register(repository: string, options: ScanOptions) {
   const home = await temporaryDirectory();
   const state = join(home, "state");
   const scanDir = join(home, "scan");
   await mkdir(scanDir, { mode: 0o700 });
-  const python = pythonExecutable()!;
-  const command = workbenchCommand(python, state);
+  const command = workbenchCommand(state);
   let scanId: string | undefined;
   await using client = TestClient.withDependencies({
     environment: { CODEX_SECURITY_STATE_DIR: state },
     prepareRuntime: async () => preparedRuntime(home),
-    resolvePluginPython: async () => python,
     prepareOutputDir: async () => scanDir,
     createCodex: rejecting("Stop after registration"),
     async runWorkbench(_options, args, input) {

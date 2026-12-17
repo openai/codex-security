@@ -204,7 +204,80 @@
       },
       "additionalProperties": false
     },
+    "validation": {
+      "description": "Scope, analyzers and evidence sources for cs validate.",
+      "type": "object",
+      "properties": {
+        "scope": {
+          "type": "object",
+          "properties": {
+            "instructions": {
+              "description": "Caller-provided investigation boundaries and assumptions.",
+              "type": "string",
+              "minLength": 1
+            },
+            "exclude_paths": {
+              "description": "Literal checkout-relative paths to omit from broad discovery. Exact source or build evidence can reopen a path.",
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            }
+          },
+          "additionalProperties": false
+        },
+        "analyzers": {
+          "description": "Omit to enable all analyzers. An explicit map enables only the named analyzers. Stacks runs only when given input.",
+          "type": "object",
+          "properties": {
+            "repository": {
+              "description": "Investigate callers and dependency copies in the checkout.",
+              "type": "object",
+              "properties": {},
+              "additionalProperties": false
+            },
+            "stacks": {
+              "description": "Investigate a captured stack when input is supplied.",
+              "type": "object",
+              "properties": {
+                "input": {
+                  "description": "Stack capture file, directory, or glob relative to the project file.",
+                  "type": "string",
+                  "minLength": 1,
+                  "pattern": "\\S"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false,
+          "minProperties": 1
+        },
+        "evidence_sources": {
+          "description": "MCP servers the investigator can query during a reviewed dependency check.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "server": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Server name in codex.mcp_servers."
+              },
+              "instructions": {
+                "type": "string",
+                "pattern": "\\S",
+                "description": "When to use this server and what evidence its tools can provide."
+              }
+            },
+            "required": ["server", "instructions"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
     "exploitability": {
+      "deprecated": true,
+      "description": "Deprecated alias for validation. Specify only one of the two keys.",
       "type": "object",
       "properties": {
         "scope": {
@@ -319,6 +392,10 @@
     }
   },
   "additionalProperties": false,
+  "not": {
+    "properties": { "validation": true, "exploitability": true },
+    "required": ["validation", "exploitability"]
+  },
   "definitions": {
     "__schema0": {
       "anyOf": [
