@@ -362,10 +362,8 @@ export function observeDrafts(
       for (const archive of saved.archives)
         directories.set(archive.path, input);
     }
-    for (const [
-      location,
-      { path: owner, reducer, proof, unfinished },
-    ] of directories) {
+    for (const [location, input] of directories) {
+      const { path: owner, reducer, proof, unfinished } = input;
       const prefix = location ? location + "/" : "";
       const checkpoints = root
         .readOptionalDirectory(prefix + "checkpoints")
@@ -399,24 +397,18 @@ export function observeDrafts(
             malformedEvidence(error)
           )
             continue;
-          if (
-            !reducer &&
-            name === "result.json" &&
-            location === owner &&
-            unfinished &&
-            !previous?.frozenSourceDigests[path] &&
-            truncatedWorkerResult(file.data)
-          ) {
-            interrupted.add(owner);
-            continue;
+          if (!reducer && name === "result.json") {
+            if (
+              location === owner &&
+              unfinished &&
+              !previous?.frozenSourceDigests[path] &&
+              truncatedWorkerResult(file.data)
+            ) {
+              interrupted.add(owner);
+              continue;
+            }
+            if (names.length && error instanceof SyntaxError) continue;
           }
-          if (
-            !reducer &&
-            name === "result.json" &&
-            names.length &&
-            error instanceof SyntaxError
-          )
-            continue;
           throw error;
         }
         if (

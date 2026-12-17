@@ -138,10 +138,11 @@ export function selectWorkerCheckpoint(
   // A stopped worker may have only partially written its live result. The
   // checkpoint and its head still have to pass the normal selection checks.
   const result = read(dir, path + "/result.json", (error, data) => {
-    if (files.length && error instanceof SyntaxError) return true;
-    if (!unfinished || !truncatedWorkerResult(data)) return false;
-    warnings.push(`Skipped incomplete worker result at ${path}/result.json.`);
-    return true;
+    if (unfinished && truncatedWorkerResult(data)) {
+      warnings.push(`Skipped incomplete worker result at ${path}/result.json.`);
+      return true;
+    }
+    return files.length > 0 && error instanceof SyntaxError;
   });
   const snapshots = names("checkpoint-heads");
   if (
