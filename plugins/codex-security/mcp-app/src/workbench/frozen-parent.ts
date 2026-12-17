@@ -14,7 +14,16 @@ import { completionDocument, simpleParent } from "./completion-parent";
 export const publicationWarning =
   "Saved scan evidence remains on disk; result publication needs follow-up:";
 
-export function frozenInputs(sources: unknown, heads: unknown) {
+export type CheckpointSelection = {
+  frozenSourceDigests: Record<string, string>;
+  checkpointHeads: Record<string, string | null>;
+  pendingSnapshots?: ReadonlyMap<string, Buffer>;
+};
+
+export function frozenInputs(
+  sources: unknown,
+  heads: unknown,
+): CheckpointSelection {
   if (
     !isRecord(sources) ||
     !Object.values(sources).every((value) => typeof value === "string")

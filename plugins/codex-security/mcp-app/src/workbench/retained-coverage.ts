@@ -27,11 +27,13 @@ import type { FindingScope } from "../scan-finalization";
 import { openScanReadRoot } from "../scan-read-root";
 import { readCompletionArtifact } from "./completion-binding";
 import {
+  type ScanDocuments,
   checkpointFiles,
   sourceOrder,
   usesExternalCoverage,
 } from "./completion-parent";
 import { workerAttemptsPath, workerArchives } from "./worker-archives";
+import type { CheckpointSelection } from "./frozen-parent";
 import type { SavedWorker } from "./worker-observation";
 import { archivedPath } from "./deep-manifest";
 import { retainedFinding, reviewRows } from "./worker-retention";
@@ -41,12 +43,9 @@ import { recoverUnsealedFindings } from "./retained-findings";
 import { stripScanText } from "./scan-text";
 
 type Fields = Record<string, unknown>;
-type RecoveryOptions = {
+type RecoveryOptions = Partial<CheckpointSelection> & {
   scanMode?: string;
   findingScope?: FindingScope;
-  frozenSourceDigests?: Record<string, string>;
-  checkpointHeads?: Record<string, string | null>;
-  pendingSnapshots?: ReadonlyMap<string, Buffer>;
   ignoreInvalidParent?: boolean;
 };
 const dispositions = new Set<unknown>(surfaceDispositionSchema.options);
@@ -334,10 +333,7 @@ export function observeDrafts(
   dir: string,
   scanId: string,
   inputs: { path: string; reducer: boolean; proof?: string }[],
-  previous?: {
-    frozenSourceDigests: Record<string, string>;
-    checkpointHeads: Record<string, string | null>;
-  },
+  previous?: CheckpointSelection,
 ) {
   const files = checkpointFiles();
   const heads: Record<string, string | null> = {};
@@ -1012,7 +1008,7 @@ export async function captureSavedResults(
     orderBytes = order.bytes;
   }
   deferDiscardedFindings(coverage, discarded);
-  const documents: [Fields, Fields, Fields] = [
+  const documents: ScanDocuments = [
     { scan },
     { findings: buildFindings([...parent, ...findings], scanMode) },
     coverage,

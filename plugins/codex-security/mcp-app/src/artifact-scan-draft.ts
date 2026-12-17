@@ -1222,6 +1222,41 @@ function recoverFindingRows(
   });
 }
 
+async function readDraftSources(
+  context: ArtifactContext,
+  input: ScanDraftInput,
+  recovering?: SavedScanDraft[],
+  savedArchives?: SavedScanDraft[],
+) {
+  const previousState: Awaited<ReturnType<typeof readPreviousScanDraft>> =
+    recovering ? { modifiedMs: 0 } : await readPreviousScanDraft(context);
+  if (previousState.input && previousState.input.scanId !== input.scanId)
+    throw new Error(
+      "scan checkpoint: saved result belongs to a different scan.",
+    );
+  const current =
+    recovering ??
+    (await readSavedCheckpoints(
+      context,
+      "current",
+      scanDraftCheckpointName(input),
+    ));
+  const archived =
+    context.layout === "worker"
+      ? (savedArchives ?? (await readArchivedWorkerCheckpoints(context)))
+      : [];
+  const previous = previousState.input;
+  if (previous) {
+    current.unshift({ input: previous, modifiedMs: previousState.modifiedMs });
+  }
+  current.sort(
+    (left, right) =>
+      right.modifiedMs - left.modifiedMs ||
+      Number(right.head ?? false) - Number(left.head ?? false),
+  );
+  return { previousState, previous, current, archived };
+}
+
 async function preserveScanDraft(
   context: ArtifactContext,
   input: ScanDraftInput,
@@ -1235,48 +1270,25 @@ async function preserveScanDraft(
   requireFiniteNumbers(input);
   if (context.layout === "worker") validateWorkerReport(input);
   const warnings: string[] = [];
-  const currentCheckpointName = scanDraftCheckpointName(input);
   const requiresClosureValidation =
     resolvedDeferred(input.reviewState).length > 0;
   const saveCheckpoint =
     context.layout === "worker" && recovering === undefined;
   const saveObservation = saveCheckpoint && !requiresClosureValidation;
   let result = structuredClone(input);
-  let previousState: Awaited<ReturnType<typeof readPreviousScanDraft>>;
-  let current: SavedScanDraft[];
-  let archived: SavedScanDraft[];
-  try {
-    previousState = recovering
-      ? { modifiedMs: 0 }
-      : await readPreviousScanDraft(context);
-    if (previousState.input && previousState.input.scanId !== input.scanId)
-      throw new Error(
-        "scan checkpoint: saved result belongs to a different scan.",
-      );
-    current =
-      recovering ??
-      (await readSavedCheckpoints(context, "current", currentCheckpointName));
-    archived =
-      context.layout === "worker"
-        ? (savedArchives ?? (await readArchivedWorkerCheckpoints(context)))
-        : [];
-  } catch (error) {
+  const { previousState, previous, current, archived } = await readDraftSources(
+    context,
+    input,
+    recovering,
+    savedArchives,
+  ).catch(async (error: unknown) => {
     // Failed source reads must still preserve valid submitted progress.
     if (saveObservation) {
       await qualifyWorkerReceipts(context, input);
       await saveScanDraftCheckpoint(context, input, false);
     }
     throw error;
-  }
-  const previous = previousState.input;
-  if (previous) {
-    current.unshift({ input: previous, modifiedMs: previousState.modifiedMs });
-  }
-  current.sort(
-    (left, right) =>
-      right.modifiedMs - left.modifiedMs ||
-      Number(right.head ?? false) - Number(left.head ?? false),
-  );
+  });
   const archivedReceipts = new Map<string, string>();
   const receiptName = (ref: string) =>
     ref
