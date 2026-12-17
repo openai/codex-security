@@ -119,6 +119,7 @@
 - share evidence readers across reports and retained findings (#3934) ([9d6b823](https://github.com/openai/codex-security/commit/9d6b82328273a504421f7487c3a7661d3878bea0))
 - index scan draft reconciliation by task, rule and identity (#3935) ([d99c884](https://github.com/openai/codex-security/commit/d99c88449c3dab7b158efe7b9db8c5f536718d14))
 - index saved scan surfaces only for proposed IDs (#3937) ([b2dd965](https://github.com/openai/codex-security/commit/b2dd965a792b3413c5d252cff2059c2c2963a3ea))
+- show reviewed findings before a local scan finishes ([#2671](https://github.com/openai/codex-security/pull/2671))
 
 </details>
 
