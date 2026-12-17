@@ -23,7 +23,6 @@ import {
 } from "node:fs/promises";
 import { isAbsolute, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import { parse } from "yaml";
 import { packageSmokeTimeouts } from "./package-smoke-timeouts.mjs";
 import { smokeStackRun } from "./smoke-stack-run.mjs";
 import { bundledPluginFiles, pluginContractFiles } from "./plugin-contract.mjs";
@@ -511,7 +510,10 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
     join(plugin, "multi-pass/flows/latest.yaml"),
     "utf8",
   );
-  assert.equal(patch.maxRounds.default, parse(settings).max_rounds);
+  assert.match(
+    settings,
+    new RegExp(`^max_rounds: ${patch.maxRounds.default}$`, "mu"),
+  );
   assert.match(
     await readFile(join(plugin, "skills/patch-multipass/SKILL.md"), "utf8"),
     /^name: patch-multipass$/mu,
