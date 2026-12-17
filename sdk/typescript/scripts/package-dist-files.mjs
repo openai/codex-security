@@ -328,6 +328,7 @@ export const packageDistFiles = [
   "package/bin/optimize-container/scripts/compare.mjs",
   "package/dist/scan-policy-catalog.json",
   "package/dist/server/embedding-tokenizer.cdx.json",
+  "package/multi-pass/flows/graph.yaml",
   "package/multi-pass/flows/latest.yaml",
   "package/multi-pass/prompt/review_agg/agentic_parallel.txt",
   "package/multi-pass/prompt/reviewer/behavior_latest.txt",
