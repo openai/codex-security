@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { buildServer } from "./build-server.ts";
-import { fixturePython } from "./support/python.ts";
 import { startRpcServer } from "./support/rpc-server.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 
@@ -13,14 +12,12 @@ test("scan startup failures reach the MCP caller", async (t) => {
   t.after(() => rm(root, { recursive: true, force: true }));
   const bundle = join(root, "mcp", "server.cjs");
   await buildServer(bundle);
-  await mkdir(join(root, "scripts"));
   const server = startRpcServer({
     command: process.execPath,
     args: [bundle, "--stdio"],
     env: {
       ...process.env,
       CODEX_SECURITY_PLUGIN_ROOT: root,
-      CODEX_SECURITY_PYTHON_COMMAND: fixturePython,
       CODEX_SECURITY_STATE_DIR: root,
       CODEX_SECURITY_SCAN_ROOT: undefined,
     },
@@ -28,16 +25,22 @@ test("scan startup failures reach the MCP caller", async (t) => {
   t.after(() => server.stop());
   await server.initialize("scan-start-errors");
   let id = 1;
-  async function start(beforeExit = "pass") {
+  async function start(beforeExit = "") {
     await writeFile(
-      join(root, "scripts/workbench_db.py"),
-      `import os, signal, sys
-
-def main():
-    assert sys.argv[1] == "start-scan"
-    assert sys.argv[sys.argv.index("--scan-root") + 1] == os.path.join(os.getcwd(), "scans")
-    ${beforeExit}
-    os._exit(23)
+      join(root, "mcp/helpers.mjs"),
+      `import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
+import {resolve} from "node:path";
+const {args,payload} = JSON.parse(readFileSync(0,"utf8"));
+if(payload){
+assert.equal(process.argv[2],"start-scan");
+assert.equal(payload.scanRoot,resolve("scans"));
+} else {
+assert.equal(args[0],"start-scan");
+assert.equal(args[args.indexOf("--scan-root")+1],resolve("scans"));
+}
+${beforeExit}
+process.exitCode = 23;
 `,
     );
     const { result } = await server.callTool(++id, {
@@ -50,7 +53,7 @@ def main():
   }
   assert.equal(
     await start(
-      'os.write(2, b"Could not open the scan database.\\nFixture diagnostic.")',
+      'process.stderr.write("Could not open the scan database.\\nFixture diagnostic.")',
     ),
     "Could not open the scan database.\nFixture diagnostic.",
   );
@@ -60,7 +63,7 @@ def main():
   );
   if (process.platform !== "win32") {
     assert.equal(
-      await start("os.kill(os.getpid(), signal.SIGTERM)"),
+      await start("process.kill(process.pid, 'SIGTERM')"),
       "Codex Security workbench start-scan was terminated by signal SIGTERM.",
     );
   }

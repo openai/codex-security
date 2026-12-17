@@ -1,137 +1,190 @@
+import { cp, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
+import { loadContract, readScanFile } from "../src/contract.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { useTestPython } from "./support/python.js";
-import { execNodePython } from "./support/python-probe.js";
+import { createContractTestFixtures } from "./support/contract-fixture.js";
 
-const python = useTestPython();
-function check(program: string) {
-  execNodePython(
-    python()!,
-    [
-      "-c",
-      `import json, sys\nsys.path.insert(0, sys.argv[1])\n${program}`,
-      join(PLUGIN_ROOT, "scripts"),
-    ],
-    process.env,
+const plugin = new URL(
+  "../../../plugins/codex-security/mcp-app/src/",
+  import.meta.url,
+);
+const { canonicalManifestBytes, parseContractJson } = await import(
+  new URL("contract-json.ts", plugin).href
+);
+const { boundedFindingDetails } = await import(
+  new URL("workbench/finding-preview.ts", plugin).href
+);
+const { sarifSourceHashes } = await import(
+  new URL("sarif-source.ts", plugin).href
+);
+const { temporaryDirectory, copyExample, cleanup } =
+  createContractTestFixtures();
+afterEach(cleanup);
+
+test("contract serialization accepts large reports and deeply nested values", () => {
+  let nested: unknown = 0;
+  for (let i = 0; i < 258; i++) nested = [nested];
+  const document = { metadata: "x".repeat(16 * 1024 * 1024), nested };
+  expect(parseContractJson(canonicalManifestBytes(document))).toEqual(document);
+});
+
+test("the bundled validator accepts large schemas and hashes late source lines", async () => {
+  const root = await temporaryDirectory();
+  const schemas = join(root, "schemas");
+  await cp(join(PLUGIN_ROOT, "schemas"), schemas, { recursive: true });
+  await writeFile(
+    join(schemas, "scan-manifest.schema.json"),
+    JSON.stringify({
+      description: "x".repeat(4 * 1024 * 1024),
+      allOf: Array(129).fill({ type: "object" }),
+    }),
   );
-}
+  const scan = await copyExample();
+  await loadContract(scan, { pluginRoot: root });
 
-test("bundled finalizer accepts large reports, schemas, source files and late lines", () => {
-  check(String.raw`
-import io, pathlib, tempfile
-import finalize_scan_contract as finalizer
-import workbench_source_excerpt as excerpts
-
-document = {"metadata": "x" * (16 * 1024 * 1024)}
-assert json.loads(finalizer._contract_json_bytes("scan-manifest.json", document)) == document
-nested = 0
-for _ in range(258):
-    nested = [nested]
-finalizer._require_safe_json_value(nested, "nested")
-with tempfile.TemporaryDirectory() as directory:
-    schema = pathlib.Path(directory) / "large.schema.json"
-    schema.write_text(json.dumps({"description": "x" * (4 * 1024 * 1024), "allOf": [{"type": "object"}] * 129}))
-    finalizer.validate_against_schema({"safe": True}, schema)
-    source = "y" * (1024 * 1024 + 1)
-    excerpts.offline_git_bytes = lambda *args: source.encode()
-    assert excerpts.scanned_source_text(schema.parent, "a" * 40) == source
-assert 100001 in finalizer._github_line_hashes(io.StringIO("line\n" * 100001), {100001})
-`);
+  const source = "y".repeat(1024 * 1024 + 1) + "\n" + "line\n".repeat(100000);
+  const location = { path: "source.ts", startLine: 100001 };
+  await writeFile(join(scan, location.path), source);
+  expect(
+    (await readScanFile(scan, location.path, "source")).toString() === source,
+  ).toBe(true);
+  const hashes = await sarifSourceHashes(Buffer.from(scan), [location]);
+  expect(hashes.get(location)).toBeTruthy();
 });
 
-test("bundled previews normalize legacy assessments without modifying the saved finding", () => {
-  check(`
-from finding_preview import bounded_finding_details
-
-evidence = [{"id": "source", "code": "synthetic_source()"}]
-original = {"attackPath": {"likelihood": "medium", "impact": "exposes secrets"}, "code_evidence": evidence}
-saved = json.dumps(original)
-assert bounded_finding_details(original) == {
-    "attackPath": {"likelihood": {"level": "medium"}, "impact": {"rationale": "exposes secrets"}},
-    "code_evidence": evidence,
+function project(details: object) {
+  // Stored integral tokens are bigint. Reproduce the compact ASCII JSON budget.
+  const preview = boundedFindingDetails(JSON.stringify(details));
+  const serialized = JSON.stringify(preview, (_, v) =>
+    typeof v === "bigint" ? Number(v) : v,
+  ).replace(
+    /[\u007f-\uffff]/g,
+    (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"),
+  );
+  expect(serialized.length).toBeLessThanOrEqual(16000);
+  return JSON.parse(serialized);
 }
-assert json.loads(saved) == original
-`);
+
+test("previews normalize legacy assessments without modifying the saved finding", () => {
+  const evidence = [{ id: "source", code: "synthetic_source()" }];
+  const original = {
+    attackPath: { likelihood: "medium", impact: "exposes secrets" },
+    code_evidence: evidence,
+  };
+  const saved = JSON.stringify(original);
+  expect(project(original)).toEqual({
+    attackPath: {
+      likelihood: { level: "medium" },
+      impact: { rationale: "exposes secrets" },
+    },
+    code_evidence: evidence,
+  });
+  expect(JSON.stringify(original)).toBe(saved);
 });
 
-test("bundled previews budget for both kinds of guidance alongside diagnostics", () => {
-  check(`
-from finding_preview import bounded_finding_details
+const diagnostics = {
+  rootCause: { summary: "root" },
+  validation: { summary: "validation" },
+  attackPath: { narrative: "attack" },
+  codeEvidence: [
+    {
+      id: "evidence",
+      label: "evidence",
+      path: "example.ts",
+      startLine: 1,
+      code: "x",
+      explanation: "evidence",
+    },
+  ],
+  evidence: "legacy",
+  evidenceExcerpt: "excerpt",
+};
+const metadata = {
+  writeup: { reportPath: "findings/example/example.md" },
+  provenance: { source: "scan" },
+  severity: { level: "high", rationale: "verified" },
+  status: "open",
+  taxonomy: { category: "injection", cwe: ["CWE-79"] },
+};
+const guidance = {
+  remediationTests: ["verify"],
+  preventiveControls: ["prevent"],
+};
 
-def project(details):
-    result = bounded_finding_details(details)
-    size = len(json.dumps(result, separators=(",", ":")))
-    assert size <= 16_000, size
-    return result
+test("previews share the size budget between both kinds of guidance and diagnostics", () => {
+  const small = {
+    remediationTests: Array.from({ length: 40 }, (_, i) => "test-" + i),
+    preventiveControls: Array.from({ length: 40 }, (_, i) => "control-" + i),
+  };
+  expect(project(small)).toEqual(small);
+  for (const [remediationTests, preventiveControls] of [
+    [["test"], Array(20).fill("x".repeat(900))],
+    [Array(4000).fill("x"), ["preserve"]],
+    [Array(2000).fill("😀"), Array(2000).fill("🛡")],
+    [Array(4000).fill("x"), []],
+    [[], Array(4000).fill("control")],
+  ] as const) {
+    const lists = { remediationTests, preventiveControls };
+    const result = project({ ...diagnostics, ...metadata, ...lists });
+    expect(result).toMatchObject({ ...diagnostics, ...metadata });
+    for (const [key, items] of Object.entries(lists)) {
+      if (!items.length) expect(result[key]).toEqual([]);
+      else {
+        expect(result[key][0]).toBe(items[0]);
+        expect(result[key].every(Boolean)).toBe(true);
+        if (!remediationTests.length || !preventiveControls.length)
+          expect(result[key].length).toBeGreaterThan(20);
+      }
+    }
+  }
+});
 
-tests, controls = "remediationTests", "preventiveControls"
-small = {tests: [f"test-{i}" for i in range(40)], controls: [f"control-{i}" for i in range(40)]}
-assert project(small) == small
+test("large individual fields leave room for diagnostic and evidence previews", () => {
+  // First entries alone fit the limit but reserving them in full would crowd out diagnostics.
+  const crowded = project({
+    ...diagnostics,
+    remediationTests: ["x".repeat(7800)],
+    preventiveControls: ["y".repeat(7930)],
+  });
+  expect(crowded).toMatchObject(diagnostics);
+  expect(crowded.remediationTests[0]).toBeTruthy();
+  expect(crowded.preventiveControls[0]).toBeTruthy();
+  for (const key of ["severity", "confidence"]) {
+    const result = project({
+      ...diagnostics,
+      ...metadata,
+      ...guidance,
+      [key]: { level: "high", rationale: "x".repeat(18850) },
+    });
+    expect(result[key].level).toBe("high");
+    expect(result.writeup).toEqual(metadata.writeup);
+    expect(result).toMatchObject(diagnostics);
+  }
+  const rich = project({
+    rootCause: { summary: "r".repeat(2000) },
+    validation: { summary: "v".repeat(3000) },
+    attackPath: { narrative: "a".repeat(4000) },
+    evidenceExcerpt: "e".repeat(8000),
+    codeEvidence: Array.from({ length: 4 }, (_, i) => ({
+      id: "e-" + i,
+      path: "source.ts",
+      code: "c".repeat(1500),
+      explanation: "e".repeat(1500),
+    })),
+    identity: { anchor: "finding" },
+    ...guidance,
+  });
+  expect(rich).toMatchObject({ ...guidance, identity: { anchor: "finding" } });
+  expect(rich.rootCause.summary).toStartWith("r");
+  expect(rich.validation.summary).toStartWith("v");
+  expect(rich.attackPath.narrative).toStartWith("a");
+  expect(rich.evidenceExcerpt).toStartWith("e");
+  expect(rich.codeEvidence[0]).toMatchObject({ path: "source.ts", id: "e-0" });
 
-diagnostics = {
-    "rootCause": {"summary": "root"},
-    "validation": {"summary": "validation"},
-    "attackPath": {"narrative": "attack"},
-    "codeEvidence": [{"id": "evidence", "label": "evidence", "path": "example.py", "startLine": 1, "code": "x", "explanation": "evidence"}],
-    "evidence": "legacy",
-    "evidenceExcerpt": "excerpt",
-}
-metadata = {
-    "writeup": {"reportPath": "findings/example/example.md"},
-    "provenance": {"source": "scan"},
-    "severity": {"level": "high", "rationale": "verified"},
-    "status": "open",
-    "taxonomy": {"category": "injection", "cwe": ["CWE-79"]},
-}
-for suggestions, precautions in [
-    (["test"], ["x" * 900] * 20),
-    (["x"] * 4000, ["preserve"]),
-    (["😀"] * 2000, ["🛡"] * 2000),
-    (["x"] * 4000, []),
-    ([], ["control"] * 4000),
-]:
-    result = project({**diagnostics, **metadata, tests: suggestions, controls: precautions})
-    for key, expected in {**diagnostics, **metadata}.items():
-        assert result[key] == expected, key
-    for key, items in [(tests, suggestions), (controls, precautions)]:
-        if not items:
-            assert result[key] == []
-        else:
-            assert result[key][0] == items[0]
-            assert all(result[key])
-            if not suggestions or not precautions:
-                assert len(result[key]) > 20
-
-# First entries alone fit the limit, but would crowd out diagnostics if reserved in full.
-crowded = project({**diagnostics, tests: ["x" * 7800], controls: ["y" * 7930]})
-for key in diagnostics:
-    assert crowded[key] == diagnostics[key], key
-assert crowded[tests][0] and crowded[controls][0]
-
-guidance = {tests: ["verify"], controls: ["prevent"]}
-for key in ("severity", "confidence"):
-    result = project({**diagnostics, **metadata, **guidance, key: {"level": "high", "rationale": "x" * 18850}})
-    assert result[key]["level"] == "high"
-    assert result["writeup"] == metadata["writeup"]
-    for field in diagnostics:
-        assert result[field] == diagnostics[field], field
-
-rich = project({
-    "rootCause": {"summary": "r" * 2000}, "validation": {"summary": "v" * 3000},
-    "attackPath": {"narrative": "a" * 4000}, "evidenceExcerpt": "e" * 8000,
-    "codeEvidence": [{"id": f"e-{i}", "path": "source.py", "code": "c" * 1500, "explanation": "e" * 1500} for i in range(4)],
-    "identity": {"anchor": "finding"}, **guidance,
-})
-assert rich[tests] == ["verify"] and rich[controls] == ["prevent"]
-assert rich["identity"]["anchor"] == "finding"
-assert rich["rootCause"]["summary"].startswith("r")
-assert rich["validation"]["summary"].startswith("v")
-assert rich["attackPath"]["narrative"].startswith("a")
-assert rich["evidenceExcerpt"].startswith("e")
-assert rich["codeEvidence"][0]["path"] == "source.py" and rich["codeEvidence"][0]["id"] == "e-0"
-
-nested = project({tests: ["x"] * 3937, "rootCause": {"summary": "r" * 178, "detail": {"x": {"y": "z"}}}})
-assert nested["rootCause"]["summary"] == "r" * 178
-`);
+  const nested = project({
+    remediationTests: Array(3937).fill("x"),
+    rootCause: { summary: "r".repeat(178), detail: { x: { y: "z" } } },
+  });
+  expect(nested.rootCause.summary).toBe("r".repeat(178));
 });

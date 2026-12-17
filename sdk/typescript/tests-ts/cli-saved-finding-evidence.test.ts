@@ -8,7 +8,7 @@ import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { ContinuumValidationProvider } from "../src/continuum-validation-provider.js";
 import { exportEnvironment, runRepositoryCommand } from "../src/cli.js";
 import type { Finding, FindingsDocument, ScanManifest } from "../src/models.js";
-import { resolvePluginPython, runWorkbench } from "../src/runtime.js";
+import { runWorkbench } from "../src/runtime.js";
 import { dependencies, completePatch } from "./cli-fixtures.js";
 import { copyRegisteredDraft } from "./support/workbench-fixtures.js";
 import { readJson, writeJson } from "./support/json.js";
@@ -25,7 +25,7 @@ import {
   registeredSource,
 } from "./support/continuum-validation-fixtures.js";
 import { setFindingIdentity } from "./support/finding-identity.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import {
   scanRegistrationArguments,
   workbenchCommand,
@@ -38,10 +38,10 @@ function createRepository(repository: string, slug: string) {
   return git(repository, "rev-parse", "HEAD");
 }
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "saved-finding-evidence-",
 );
-afterEach(cleanup);
 async function savedEvidence(git = false) {
   const root = await temporaryDirectory();
   const repository = join(root, "repository");
@@ -50,10 +50,7 @@ async function savedEvidence(git = false) {
     ...exportEnvironment(),
     CODEX_SECURITY_STATE_DIR: join(root, "state"),
   };
-  const workbench = workbenchCommand(
-    await resolvePluginPython(),
-    () => environment,
-  );
+  const workbench = workbenchCommand(environment);
   await mkdir(join(repository, "src"), { recursive: true });
   const revision = git
     ? createRepository(repository, "example/repo")
@@ -199,7 +196,11 @@ test("saved validation polls receipts after edits but cannot upload for a replac
   try {
     await expectCliExit(0, [...fixture.validate, "--json"], current);
     await writeFile(join(fixture.repository, "changed.txt"), "local edit");
-    await expectCliExit(0, [...fixture.validate, "--json"], current);
+    await expectCliExit(
+      0,
+      [...fixture.validate, "--json", "--auth", "auto"],
+      current,
+    );
     expect(calls).toEqual([
       "create-code-finding",
       "get-code-finding",
@@ -498,27 +499,29 @@ test("patch stops both external lookups after confirming a recurring ID on page 
 async function patchWithExternalPages(recurring: boolean) {
   const fixture = await savedEvidence();
   const finding = fixture.canonical.findings[0]!;
-  const scripts = join(fixture.root, "scripts");
+  const scripts = join(fixture.root, "mcp");
   await mkdir(scripts);
   await writeFile(
-    join(scripts, "workbench_db.py"),
-    `import json, sys
-assert sys.stdin.read() == ""
-args = sys.argv[1:]
-assert args[:3] == ["list-global-findings", "--status", "open"]
-with open(sys.argv[0] + ".json") as row:
-    finding = json.load(row)
-if finding.get("occurrenceCount") == 2:
-    assert len(args) == 3
-    print(json.dumps({"findings": [finding], "nextOffset": 1}))
-elif len(args) == 3:
-    print(json.dumps({"findings": [{"occurrenceId": "occ_unrelated"}], "nextOffset": 1}))
-else:
-    assert args[3:] == ["--offset", "1"]
-    print(json.dumps({"findings": [finding]}))
+    join(scripts, "helpers.mjs"),
+    `import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+const { args, streamFindingPages, findingIdentifiers } = JSON.parse(readFileSync(0, "utf8"));
+assert.equal(streamFindingPages, undefined);
+assert.equal(findingIdentifiers, undefined);
+assert.deepEqual(args.slice(0, 3), ["list-global-findings", "--status", "open"]);
+const finding = JSON.parse(readFileSync(new URL("finding.json", import.meta.url), "utf8"));
+if (finding.occurrenceCount === 2) {
+  assert.equal(args.length, 3);
+  console.log(JSON.stringify({findings: [finding], nextOffset: 1}));
+} else if (args.length === 3) {
+  console.log(JSON.stringify({findings: [{occurrenceId: "occ_unrelated"}], nextOffset: 1}));
+} else {
+  assert.deepEqual(args.slice(3), ["--offset", "1"]);
+  console.log(JSON.stringify({findings: [finding]}));
+}
 `,
   );
-  await writeJson(join(scripts, "workbench_db.py.json"), {
+  await writeJson(join(scripts, "finding.json"), {
     occurrenceId: finding.occurrenceId,
     scanId: fixture.scanId,
     ...(recurring ? { occurrenceCount: 2 } : {}),
@@ -533,7 +536,6 @@ else:
       globalCalls++;
       return runWorkbench(
         {
-          python: await resolvePluginPython(),
           pluginRoot: fixture.root,
           environment: { PATH: process.env["PATH"] },
         },

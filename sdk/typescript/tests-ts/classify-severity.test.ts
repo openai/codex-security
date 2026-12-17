@@ -10,13 +10,13 @@ import {
   validateSeverityClassification,
   type SeverityClassificationFinding,
 } from "../src/classify-severity.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "severity-policy-",
   false,
 );
-afterEach(cleanup);
 
 async function document(contents: string): Promise<string> {
   const directory = await temporaryDirectory();
@@ -258,12 +258,11 @@ test("represents policy exclusions independently from Low", async () => {
 
 test("rubric directories retain the ordered document digest without a revision", async () => {
   const directory = await temporaryDirectory();
-  await writeFile(join(directory, "02.md"), "Second policy");
-  await writeFile(join(directory, "01.md"), "First policy");
+  const policies = Array.from("ABCDEFGHIJK", (letter) => `Policy ${letter}`);
+  for (const policy of policies.toReversed())
+    await writeFile(join(directory, `${policy}.md`), policy);
   const result = await classifySeverity([], { rubricPath: directory });
-  expect(result.rubricSha256).toBe(
-    hash("sha256", '["First policy","Second policy"]'),
-  );
+  expect(result.rubricSha256).toBe(hash("sha256", JSON.stringify(policies)));
   expect(result.rubricRevision).toBeUndefined();
 });
 

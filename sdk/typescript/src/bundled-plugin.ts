@@ -7,7 +7,8 @@ export function bundledPluginCandidates(moduleUrl: string): string[] {
   // The MCP build replaces import.meta.url with the loader's __filename.
   if (isAbsolute(moduleUrl)) {
     const directory = dirname(moduleUrl);
-    return basename(moduleUrl) === "server.mjs" && basename(directory) === "mcp"
+    return ["server.mjs", "helpers.mjs"].includes(basename(moduleUrl)) &&
+      basename(directory) === "mcp"
       ? [dirname(directory)]
       : [];
   }
@@ -42,8 +43,8 @@ export async function bundledPluginRoot(): Promise<string> {
   );
 }
 
-export async function contractHelper(bundledRoot?: string) {
-  const root = bundledRoot ?? (await bundledPluginRoot());
+export async function contractHelper() {
+  const root = await bundledPluginRoot();
   return (await import(pathToFileURL(join(root, "mcp/helpers.mjs")).href))
     .default;
 }

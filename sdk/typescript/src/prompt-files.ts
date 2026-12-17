@@ -1,5 +1,12 @@
+import { isUtf8 } from "node:buffer";
 import { constants, type BigIntStats } from "node:fs";
-import { lstat, open, readlink, realpath } from "node:fs/promises";
+import {
+  lstat,
+  open,
+  readlink,
+  realpath,
+  type FileHandle,
+} from "node:fs/promises";
 import {
   basename,
   dirname,
@@ -37,10 +44,7 @@ export async function resolveScanPrompts(
   const read = async (inline: string | undefined, file: string | undefined) =>
     inline !== undefined || file === undefined
       ? inline
-      : await readRegularInputFile(
-          resolveInputPath(file, directory),
-          repository,
-        );
+      : await readUtf8InputFile(resolveInputPath(file, directory), repository);
   const [scanPrompt, validationPrompt, postScanPrompt] = await Promise.all([
     read(options.scanPrompt, options.scanPromptFile),
     read(options.validationPrompt, options.validationPromptFile),
@@ -109,6 +113,20 @@ export async function checkDocumentPath(
   }
 }
 
+export function decodeUtf8Input(bytes: Buffer, path: string): string {
+  if (!isUtf8(bytes))
+    throw new CodexSecurityError(`Input file must be valid UTF-8: ${path}`);
+  return bytes.toString("utf8");
+}
+
+export async function readUtf8InputFile(
+  path: string,
+  repository: string | DocumentRootSource,
+): Promise<string> {
+  const bytes = await readRegularInputFileBytes(path, repository);
+  return decodeUtf8Input(bytes, path);
+}
+
 export async function readRegularInputFile(
   path: string,
   repository: string | DocumentRootSource,
@@ -124,6 +142,21 @@ export async function readRegularInputFileBytes(
   repository: string | DocumentRootSource,
   metadata?: Pick<BigIntStats, "isFile" | "dev" | "ino">,
 ): Promise<Buffer> {
+  return withRegularInputFile(
+    path,
+    repository,
+    (file) => file.readFile(),
+    metadata,
+  );
+}
+
+// Keep the same checked handle for random-access readers such as ZIP parsers.
+export async function withRegularInputFile<T>(
+  path: string,
+  repository: string | DocumentRootSource,
+  read: (file: FileHandle) => Promise<T>,
+  metadata?: Pick<BigIntStats, "isFile" | "dev" | "ino">,
+): Promise<T> {
   const selected = metadata ?? (await lstat(path, { bigint: true }));
   if (!selected.isFile()) {
     throw new CodexSecurityError("Input files must be regular files.");
@@ -144,29 +177,57 @@ export async function readRegularInputFileBytes(
         )
       : roots,
   );
-  const file = await open(
+  return withCheckedFile(
     canonical,
+    selected,
+    "Input files must remain regular files.",
+    read,
+  );
+}
+
+/** Read the selected file after the caller has checked its directory links. */
+export async function readCheckedFileBytes(
+  path: string,
+  metadata: Pick<BigIntStats, "dev" | "ino">,
+  mismatchMessage: string,
+  signal?: AbortSignal,
+): Promise<Buffer> {
+  return withCheckedFile(
+    path,
+    metadata,
+    mismatchMessage,
+    (file) => file.readFile({ signal }),
+    signal,
+  );
+}
+
+async function withCheckedFile<T>(
+  path: string,
+  metadata: Pick<BigIntStats, "dev" | "ino">,
+  mismatchMessage: string,
+  read: (file: FileHandle) => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  const file = await open(
+    path,
     constants.O_RDONLY |
       (constants.O_NOFOLLOW ?? 0) |
       (constants.O_NONBLOCK ?? 0),
   );
   try {
+    signal?.throwIfAborted();
     const opened = await file.stat({ bigint: true });
-    const current = await lstat(canonical, { bigint: true });
+    const current = await lstat(path, { bigint: true });
     if (
       !opened.isFile() ||
       !current.isFile() ||
-      current.dev !== selected.dev ||
-      current.ino !== selected.ino ||
-      !(await sameCheckedFileDevice(
-        file,
-        { path: canonical, metadata: selected },
-        opened,
-      ))
+      current.dev !== metadata.dev ||
+      current.ino !== metadata.ino ||
+      !(await sameCheckedFileDevice(file, { path, metadata }, opened))
     ) {
-      throw new CodexSecurityError("Input files must remain regular files.");
+      throw new CodexSecurityError(mismatchMessage);
     }
-    return await file.readFile();
+    return await read(file);
   } finally {
     await file.close();
   }
