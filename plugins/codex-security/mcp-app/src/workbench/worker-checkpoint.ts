@@ -53,14 +53,50 @@ function included(previous: Fields, current: Fields) {
   );
 }
 
-function read(dir: string, path: string, allowInterruptedWrite = false) {
+// An interrupted first write can end inside a JSON token or UTF-8 character.
+// Streaming decode still rejects invalid bytes anywhere before the cut.
+export function truncatedWorkerResult(bytes: Buffer) {
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let text: string;
+  try {
+    text = decoder.decode(bytes, { stream: true });
+  } catch {
+    return false;
+  }
+  try {
+    decoder.decode();
+  } catch {
+    // A partial multibyte character is valid only inside a JSON string.
+    // Keep its position so the parser rejects it outside a string.
+    text += "\uFFFD";
+  }
+  if (/^[ \t\r\n]*$/u.test(text)) return true;
+  if (!text.trimStart().startsWith("{")) return false;
+  try {
+    JSON.parse(text);
+  } catch (error) {
+    // Node reports some incomplete tokens with the position of the EOF.
+    return (
+      error instanceof SyntaxError &&
+      (error.message === "Unexpected end of JSON input" ||
+        error.message.includes(`in JSON at position ${text.length} (`))
+    );
+  }
+  return false;
+}
+
+function read(
+  dir: string,
+  path: string,
+  skip?: (error: unknown, data: Buffer) => boolean,
+) {
   const file = readCompletionArtifact(dir, path);
   if (!file) return;
   let value;
   try {
     value = completionDocument(file.data);
   } catch (error) {
-    if (allowInterruptedWrite && error instanceof SyntaxError) return;
+    if (skip?.(error, file.data)) return;
     throw error;
   }
   if (!value) throw new Error("Unsupported worker evidence.");
@@ -88,6 +124,7 @@ export function selectWorkerCheckpoint(
   saved: Map<string, Buffer>,
   warnings: string[],
   deadline: boolean,
+  unfinished: boolean,
 ) {
   const dir = String(scan.scan_dir);
   function names(suffix: string) {
@@ -100,7 +137,12 @@ export function selectWorkerCheckpoint(
   const files = names("checkpoints");
   // A stopped worker may have only partially written its live result. The
   // checkpoint and its head still have to pass the normal selection checks.
-  const result = read(dir, path + "/result.json", files.length > 0);
+  const result = read(dir, path + "/result.json", (error, data) => {
+    if (files.length && error instanceof SyntaxError) return true;
+    if (!unfinished || !truncatedWorkerResult(data)) return false;
+    warnings.push(`Skipped incomplete worker result at ${path}/result.json.`);
+    return true;
+  });
   const snapshots = names("checkpoint-heads");
   if (
     snapshots.length > 1 ||

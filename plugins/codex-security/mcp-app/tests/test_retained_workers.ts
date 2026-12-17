@@ -13,13 +13,14 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { scanCommand } from "./support/commands.ts";
+import { importSource } from "./import-module.ts";
 import {
   createRunningWorker,
   createWorkerFixture,
   writeWorkerCheckpoint,
   createDeepScan,
 } from "./workbench-command-fixture.ts";
-import { finding } from "./scan-draft-fixture.ts";
+import { finding, apiSurface } from "./scan-draft-fixture.ts";
 import {
   assertRetained,
   captureWorkers,
@@ -301,5 +302,179 @@ test(
     );
     assert.ok(scan.sealManifestDigest);
     assert.deepEqual((await preserve()).scan.findings, scan.findings);
+  },
+);
+
+for (const payload of [true, false]) {
+  test(
+    `cancellation preserves a closed review after rejection, candidate payload=${payload}`,
+    linux,
+    async (t) => {
+      const { command, worker, targetPath, deepScan, request } =
+        await createRunningWorker(t, "inflight");
+      const { scanId } = deepScan;
+      const { recordCodexSecurityWorkerScanDraft: write } = await importSource(
+        "src/artifact-scan-draft.ts",
+      );
+      const context = {
+        root: worker.artifactDir,
+        repoRoot: targetPath,
+        scanId,
+        layout: "worker",
+        mode: "worker",
+        scope: ".",
+        status: "running",
+      };
+      const candidateId = "suspect";
+      const pending = {
+        id: "check",
+        reason: "Review",
+        surfaceIds: ["api"],
+        candidateId,
+      };
+      const generic = {
+        id: "more",
+        reason: "More review",
+        surfaceIds: ["api"],
+      };
+      const review = {
+        surfaces: [apiSurface("needs_follow_up", [])],
+        deferred: [pending, generic],
+        explicitExclusions: [],
+      };
+      await write(context, {
+        scanId,
+        complete: false,
+        findings: [],
+        reviewState: review,
+      });
+      const closed = {
+        surfaces: [
+          {
+            ...apiSurface("rejected", []),
+            candidateId,
+            ...(payload ? { candidate: { candidateId } } : {}),
+          },
+        ],
+        deferred: [],
+        resolvedDeferred: [{ id: generic.id, reason: "Verified" }],
+        explicitExclusions: [],
+      };
+      await write(context, {
+        scanId,
+        complete: true,
+        findings: [],
+        reviewState: closed,
+      });
+      const args = { scanId, threadId: request.threadId };
+      const { results } = await command("cancel-scan", args);
+      assert.doesNotMatch(
+        results.warnings.join("\n"),
+        /publication needs follow-up/,
+      );
+      const { scan } = await command("preserve-scan-results", args);
+      assert.ok(scan.sealManifestDigest);
+      const manifest = JSON.parse(
+        await readFile(join(deepScan.scanDir, "scan-manifest.json"), "utf8"),
+      );
+      // Only the automatic scan-stopped task remains open.
+      assert.equal(manifest.scan.review.deferredCount, 1);
+    },
+  );
+}
+
+for (const truncated of [true, false]) {
+  test(
+    `stopping a scan retains a sibling finding when another first write is ${truncated ? "truncated" : "absent"}`,
+    linux,
+    async (t) => {
+      const run = await createDeepScan(t);
+      const { db, scanId, command } = run;
+      const first = await createWorkerFixture(run, "first", "discovery");
+      const second = await createWorkerFixture(run, "second", "discovery");
+      insertRetainedWorker(db, first, "succeeded");
+      insertRetainedWorker(db, second, "running");
+      const report = finding("first", "fixture.py");
+      const bytes = JSON.stringify({
+        scanId,
+        complete: true,
+        findings: [report],
+        reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
+      });
+      await writeFile(first.resultPath, bytes);
+      await writeWorkerCheckpoint(first.artifactDir, bytes);
+      if (truncated) await writeFile(second.resultPath, '{"scanId":"');
+      const { scan } = await command("fail-scan", {
+        scanId,
+        message: "interruption",
+      });
+      assert.deepEqual(
+        scan.findings.map((row: { title: string }) => row.title),
+        [report.title],
+      );
+      assert.ok(scan.sealManifestDigest);
+    },
+  );
+}
+
+test(
+  "only an unfinished live result can be absent from a stopped selection",
+  linux,
+  async (t) => {
+    const run = await createDeepScan(t);
+    const { db, scanId, scanDir } = run;
+    const first = await createWorkerFixture(run, "first", "discovery");
+    const second = await createWorkerFixture(run, "second", "discovery");
+    insertRetainedWorker(db, first, "succeeded");
+    insertRetainedWorker(db, second, "running");
+    const scan = completionScan(db, scanId);
+    const binding = stoppedBinding(scan, "failed");
+    const capture = () => captureWorkers(db, scan, binding);
+    const bytes = JSON.stringify({
+      scanId,
+      complete: true,
+      findings: [finding("first", "fixture.py")],
+      reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
+    });
+    await writeFile(first.resultPath, bytes);
+    const cut = Buffer.from('{"label":"é').subarray(0, -1);
+    await writeFile(second.resultPath, cut);
+    const selection = capture();
+    assertRetained(selection.documents, ["first"]);
+    assert.match(selection.warnings.join("\n"), /incomplete worker result/);
+    const { captureSavedResults } = await importSource(
+      "src/workbench/retained-coverage.ts",
+    );
+    const { savedWorkers } = await importSource(
+      "src/workbench/worker-observation.ts",
+    );
+    const recover = () =>
+      captureSavedResults(
+        scanDir,
+        scanId,
+        binding,
+        savedWorkers(db, scanId),
+        [],
+        { scanMode: "deep" },
+      );
+    const recovered = await recover();
+    assertRetained(recovered.documents, ["first"]);
+    await writeFile(second.resultPath, bytes);
+    await assert.rejects(selection.publishCheckpoint(), /changed/);
+    await assert.rejects(recovered.publishCheckpoint(), /changed/);
+    for (const invalid of [
+      "{broken",
+      "\u00a0",
+      Buffer.from([0x7b, 0xc3]),
+      Buffer.from([0x7b, 0xff, 0x7d]),
+    ]) {
+      await writeFile(second.resultPath, invalid);
+      assert.throws(capture);
+      await assert.rejects(recover);
+    }
+    await unlink(second.resultPath);
+    await writeFile(first.resultPath, '{"scanId":"');
+    assert.throws(capture, SyntaxError);
+    await assert.rejects(recover, SyntaxError);
   },
 );

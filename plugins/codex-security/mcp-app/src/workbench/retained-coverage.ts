@@ -32,6 +32,7 @@ import {
   usesExternalCoverage,
 } from "./completion-parent";
 import { workerAttemptsPath, workerArchives } from "./worker-archives";
+import { truncatedWorkerResult } from "./worker-checkpoint";
 import type { SavedWorker } from "./worker-observation";
 import { archivedPath } from "./deep-manifest";
 import { retainedFinding, reviewRows } from "./worker-retention";
@@ -333,7 +334,12 @@ export function frozenSelection(
 export function observeDrafts(
   dir: string,
   scanId: string,
-  inputs: { path: string; reducer: boolean; proof?: string }[],
+  inputs: {
+    path: string;
+    reducer: boolean;
+    proof?: string;
+    unfinished?: boolean;
+  }[],
   previous?: {
     frozenSourceDigests: Record<string, string>;
     checkpointHeads: Record<string, string | null>;
@@ -341,6 +347,7 @@ export function observeDrafts(
 ) {
   const files = checkpointFiles();
   const heads: Record<string, string | null> = {};
+  const interrupted = new Set<string>();
   const canonicalFiles = new Map<string, { data: Buffer; modified: bigint }>();
   const root = openScanReadRoot(dir, true);
   try {
@@ -355,7 +362,10 @@ export function observeDrafts(
       for (const archive of saved.archives)
         directories.set(archive.path, input);
     }
-    for (const [location, { path: owner, reducer, proof }] of directories) {
+    for (const [
+      location,
+      { path: owner, reducer, proof, unfinished },
+    ] of directories) {
       const prefix = location ? location + "/" : "";
       const checkpoints = root
         .readOptionalDirectory(prefix + "checkpoints")
@@ -389,6 +399,17 @@ export function observeDrafts(
             malformedEvidence(error)
           )
             continue;
+          if (
+            !reducer &&
+            name === "result.json" &&
+            location === owner &&
+            unfinished &&
+            !previous?.frozenSourceDigests[path] &&
+            truncatedWorkerResult(file.data)
+          ) {
+            interrupted.add(owner);
+            continue;
+          }
           if (
             !reducer &&
             name === "result.json" &&
@@ -464,7 +485,13 @@ export function observeDrafts(
           "Saved worker checkpoint changed without a selected head.",
         );
     }
-    return { ...files, heads, canonicalFiles, identity: root.verify() };
+    return {
+      ...files,
+      heads,
+      interrupted,
+      canonicalFiles,
+      identity: root.verify(),
+    };
   } finally {
     root.close();
   }
@@ -622,6 +649,7 @@ export function savedInputs(
         root,
         attempt: worker.attempt,
         accepted: worker.status === "succeeded" && !!result,
+        unfinished: worker.status !== "succeeded" && !result,
       };
     });
   const reducer = selectReducer(
@@ -855,6 +883,8 @@ export async function captureSavedResults(
         row.attempt === attempt &&
         row.completeness === "partial",
     );
+    if (before.interrupted.has(path))
+      warnings.push(`Skipped incomplete worker result at ${path}/result.json.`);
     const recovered = await recoverSavedDraft(
       {
         root,
@@ -866,6 +896,7 @@ export async function captureSavedResults(
         recoverParentFindings:
           !id && stoppedDiff ? recoverParentFindings : undefined,
         layout: id ? "worker" : "scan",
+        skipWorkerResult: before.interrupted.has(path),
         includePaths,
         filePaths,
         excludePaths,
@@ -993,7 +1024,8 @@ export async function captureSavedResults(
         const row: Fields =
           typeof record === "string" ? { question: record } : { ...record };
         if (id) {
-          row.workerId = id;
+          // A resolved task carries its owner in the ID and accepts only id and reason.
+          if (key !== "resolvedDeferred") row.workerId = id;
           if (row.id) row.id = id + "/" + row.id;
         }
         if (key === "surfaces") {

@@ -906,6 +906,7 @@ function replayWorkerInput(value: JsonObject) {
 
 type DraftRecoveryContext = ArtifactContext & {
   recoverParentFindings?: (document: JsonObject) => Promise<void>;
+  skipWorkerResult?: boolean;
 };
 
 async function replayDraft(
@@ -1043,7 +1044,9 @@ export async function recoverSavedDraft(
   let saved = replay?.saved ?? (await readSavedCheckpoints(context, "current"));
   let previous =
     replay?.previous ??
-    (await readPreviousScanDraft(context, warnings, saved.length > 0));
+    (context.skipWorkerResult
+      ? { input: undefined, modifiedMs: 0 }
+      : await readPreviousScanDraft(context, warnings, saved.length > 0));
   if (context.layout === "scan" && context.mode === "deep") {
     for (const { input } of saved)
       input.reviewState.surfaces = normalizeSurfaces(
@@ -1181,6 +1184,26 @@ export async function recoverSavedDraft(
     const { input: result } = await preserveScanDraft(context, input, [prior!]);
     return { ...selected, input: result };
   }
+  const accepted =
+    head && (!previous.input || head.modifiedMs >= previous.modifiedMs)
+      ? head.input
+      : previous.input;
+  if (context.layout === "worker" && accepted && accepted !== input) {
+    // A newer loose checkpoint can contribute independent evidence, but
+    // its candidate decisions cannot withdraw a selected worker report.
+    const reported = new Set(accepted.findings.map(findingCandidateId));
+    for (const draft of saved) {
+      if (draft.input === accepted) continue;
+      for (const surface of draft.input.reviewState.surfaces)
+        if (
+          closesCandidate(surface) &&
+          typeof surface.candidateId === "string" &&
+          (reported.has(surface.candidateId) ||
+            (typeof surface.id === "string" && reported.has(surface.id)))
+        )
+          surface.disposition = "needs_follow_up";
+    }
+  }
   const { input: result } = await preserveScanDraft(
     context,
     input,
@@ -1188,10 +1211,6 @@ export async function recoverSavedDraft(
     archives,
   );
   if (context.layout === "worker" && input.complete !== false) {
-    const accepted =
-      head && (!previous.input || head.modifiedMs >= previous.modifiedMs)
-        ? head.input
-        : previous.input;
     const review = structuredClone(accepted ?? input);
     await qualifyWorkerReceipts(context, review, (surface) => surface);
     result.reviewState = review.reviewState;

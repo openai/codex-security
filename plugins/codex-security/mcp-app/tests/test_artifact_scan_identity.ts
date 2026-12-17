@@ -1422,3 +1422,48 @@ test("attempt order excludes a future-dated archive before comparing the current
   await dateDraftFiles(archived.root, 300);
   await check("Parent");
 });
+
+const rejection = {
+  id: "review",
+  candidateId: "shared",
+  label: "Rejected candidate",
+  disposition: "rejected",
+  receiptRefs: [],
+};
+
+for (const reject of [true, false]) {
+  test(`an unselected checkpoint adds evidence without withdrawing a selected report, rejection=${reject}`, async (t) => {
+    const { normal, recovered, recover } = await recoveryPair(t, "deep");
+    const w = await worker(recovered);
+    const report = candidate("Accepted");
+    const extra = candidate("Independent", "other");
+    await w.writeFindings([report], { complete: true });
+    await dateDraftFiles(w.root, 100);
+    const surfaces = reject ? [rejection] : [];
+    await w.checkpoint({ ...w.draft({ surfaces }, true), findings: [extra] });
+    await normal.writeFindings([report, extra], { complete: true });
+    const results = await recover({
+      workers: [savedWorker(w.root, "reviewer", "succeeded")],
+    });
+    assert.deepEqual(results.recovered.map((row) => row.title).sort(), [
+      "Accepted",
+      "Independent",
+    ]);
+  });
+}
+
+test("a selected worker rejection survives a loose independent report", async (t) => {
+  const { normal, recovered, recover } = await recoveryPair(t, "deep");
+  const w = await worker(recovered);
+  await w.writeFindings([candidate("Rejected")]);
+  await w.finishReview({ surfaces: [rejection] });
+  await dateDraftFiles(w.root, 100);
+  const extra = candidate("Independent", "other");
+  await w.checkpoint(w.findingsDraft([extra], { complete: true }));
+  await normal.writeFindings([extra], { complete: true });
+  const result = await recover({ workers: [savedWorker(w.root)] });
+  assert.deepEqual(
+    result.recovered.map((row) => row.title),
+    ["Independent"],
+  );
+});

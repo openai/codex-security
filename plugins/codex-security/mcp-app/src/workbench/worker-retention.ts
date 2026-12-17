@@ -6,7 +6,7 @@ import {
   findingsWithinScope,
   scanDraftInputSchema,
 } from "../artifact-scan-draft";
-import { contractJson } from "../contract-json";
+import { canonicalManifestDigest, contractJson } from "../contract-json";
 import { projectAcceptedReview } from "../deep-scan/artifact-validation";
 import { isRecord } from "../record";
 import {
@@ -179,6 +179,16 @@ export function projectWorkers(
   if ("has" in scope) return false;
   const findings = documents[1].findings;
   if (!Array.isArray(findings)) return false;
+  // A deadline can interrupt the coordinator after it copied a worker report.
+  // Compare authored fields before assigning worker IDs and sibling instances.
+  const parentCopies = new Set<string>();
+  if (deadline && workers.length) {
+    for (const row of findings) {
+      if (isRecord(row.provenance) && row.provenance.workerId !== undefined)
+        continue;
+      parentCopies.add(canonicalManifestDigest(retainedFinding(row, "")));
+    }
+  }
   const groups = Map.groupBy(workers, (draft) => draft.workerId);
   for (const attempts of groups.values()) {
     const prior =
@@ -209,6 +219,14 @@ export function projectWorkers(
           if (previous !== undefined && previous !== index) continue;
           prior.set(key, index);
         }
+        // An unowned copy can account for only one worker's observation.
+        if (
+          parentCopies.size &&
+          parentCopies.delete(
+            canonicalManifestDigest(retainedFinding(value, "")),
+          )
+        )
+          continue;
         findings.push(retainedFinding(value, draft.workerId));
       }
     }
