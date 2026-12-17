@@ -98,7 +98,7 @@
   },
   "dependencies": {
     "@inquirer/checkbox": "6.0.0",
-    "@inquirer/confirm": "6.4.1",
+    "@inquirer/confirm": "7.0.0",
     "@inquirer/input": "5.2.1",
     "@inquirer/search": "4.4.1",
     "@linear/sdk": "104.2.0",
