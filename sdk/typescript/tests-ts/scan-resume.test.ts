@@ -43,7 +43,7 @@ import {
 } from "../src/operation-telemetry.js";
 import { dependencies } from "./cli-fixtures.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { TestClient } from "./support/api-client.js";
+import { measuredScanUsage, TestClient } from "./support/api-client.js";
 import {
   completedEvents,
   failedEvents,
@@ -1248,6 +1248,39 @@ test("an already finished coordinator resumes with terminal progress and cleared
   expect(result.manifest.scan.artifacts.length).toBeGreaterThan(0);
   expect(result.manifest.scan).not.toHaveProperty("sealedAt");
   expect(result.cost).toMatchObject({ inputTokens: 10000, outputTokens: 2000 });
+});
+
+test("a cost stop exits 2 even when an older plugin seals a completed report", async () => {
+  const f = await interruptedScan({ settings: { maxCostUsd: 0.01 } });
+  await finishDiscovery(f, true);
+  const deps = resumeDependencies(
+    f,
+    () => resumingCodex(f.threadId, () => fail("Unexpected scan turn")),
+    {},
+    {
+      runWorkbench: async (options, args, input) => {
+        if (args[0] === "read-scan-usage")
+          return measuredScanUsage(10000, 0, 2000);
+        if (args[0] === "complete-budget-exhausted-scan")
+          return f.scanCommand("complete-scan");
+        return runWorkbench(options, args, input);
+      },
+    },
+  );
+  const { code, output, error } = await f.resume(deps, "--full-output");
+  expect(code, error).toBe(2);
+  expect(JSON.parse(output)).toMatchObject({
+    ok: false,
+    error: {
+      code: "SCAN_FAILED",
+      message: expect.stringContaining("exceeded"),
+    },
+    data: { manifest: { scan: { id: f.scanId, status: "completed" } } },
+  });
+  expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
+    progress: { status: "complete" },
+    findingCount: 1,
+  });
 });
 
 test("a failure recording a cost stop leaves the incomplete Deep draft untouched", async () => {

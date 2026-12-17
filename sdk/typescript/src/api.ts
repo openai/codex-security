@@ -2346,13 +2346,7 @@ export class CodexSecurity {
     let validationThreadId: string | undefined;
     let nativeTurnFailure: string | undefined;
     let scanTurnStatus: "in_progress" | "completed" | "failed" | null = null;
-    let budgetRecovery:
-      | (ScanResultContext & {
-          model: string;
-          pricingContext?: ScanPricingContext;
-          threadId: string | null;
-        })
-      | null = null;
+    let deepScanStarted = false;
     let preparedTargetWarnings: unknown;
     let runPostScan: (() => ReturnType<CodexThreadLike["runStreamed"]>) | null =
       null;
@@ -3219,15 +3213,6 @@ export class CodexSecurity {
         signal,
         workbenchValidated: true,
       };
-      if (mode === "deep" && options.maxCostUsd !== undefined) {
-        budgetRecovery = {
-          ...resultContext,
-          signal: callerSignal,
-          model,
-          pricingContext,
-          threadId: null,
-        };
-      }
       // The native usage collector can find earlier attempts by cwd on resume.
       const reviewDirectory = leads?.recipe.leadSources.includes("dependencies")
         ? join(await realpath(stateDirectory), `lead-review-${scanId}`)
@@ -3720,7 +3705,7 @@ export class CodexSecurity {
       };
       if (typeof resumeThreadId === "string") {
         tracker.start(resumeThreadId);
-        if (budgetRecovery !== null) budgetRecovery.threadId = resumeThreadId;
+        deepScanStarted = mode === "deep";
         await tracker.refresh().catch(reportTrackingError);
       }
       checkOpen();
@@ -4117,7 +4102,7 @@ export class CodexSecurity {
           if (resumeThreadId !== undefined) {
             return;
           }
-          if (budgetRecovery !== null) budgetRecovery.threadId = threadId;
+          deepScanStarted = mode === "deep";
           if (directDeepScan)
             tracker.recordUsage(
               DIRECT_DEEP_SCAN_CONTROL_USAGE,
@@ -4571,8 +4556,8 @@ export class CodexSecurity {
         verifiedCost.estimatedUsd > failure.maxCostUsd &&
         (customValidation.status !== "running" ||
           validationThreadId !== undefined) &&
-        budgetRecovery !== null &&
-        budgetRecovery.threadId !== null &&
+        options.maxCostUsd !== undefined &&
+        deepScanStarted &&
         activeScan !== null &&
         !callerSignal.aborted
       ) {
@@ -4597,6 +4582,8 @@ export class CodexSecurity {
               completion["scan"],
               terminalTurnStatus,
             );
+          // Older workbenches may seal a completed report. Preserve its saved
+          // lifecycle, but the SDK still fails the run for exceeding the limit.
           activeScan = null;
           notifyScanLifecycle(options, completion["scan"]);
           runPostScan = null;
@@ -4606,22 +4593,6 @@ export class CodexSecurity {
             preparedTargetWarnings,
             failure.message,
           );
-          const progress = asRecord(asRecord(completion["scan"])?.["progress"]);
-          // Older plugins seal budget stops as completed scans.
-          if (progress?.["status"] !== "failed") {
-            const result = await collectResult(
-              {
-                status: "completed",
-                model: budgetRecovery.model,
-                ...turnPricingMetadata(budgetRecovery.pricingContext),
-                usage: snapshot.usage,
-              },
-              budgetRecovery.threadId,
-              budgetRecovery,
-            );
-            result.requestedCyberAccessProgram = cyberAccessProgram;
-            return result;
-          }
         } catch {}
       }
       if (activeScan !== null && scanTurnStatus !== null) {

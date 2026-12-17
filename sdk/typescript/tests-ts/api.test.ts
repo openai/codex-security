@@ -7568,12 +7568,20 @@ await import(pathToFileURL(process.argv[1]));
       expect(existsSync(f.scanDir)).toBe(true);
     });
 
-    test.each(["completed", "missing worker", "failed", "unavailable"])(
+    test.each([
+      "completed",
+      "missing worker",
+      "lost response",
+      "failed",
+      "unavailable",
+    ])(
       "handles %s Deep Scan recovery after budget exhaustion",
       async (outcome) => {
         const exportWarning = "A finding writeup was unavailable.";
         const missingWorker = outcome === "missing worker";
-        const completed = outcome === "completed" || missingWorker;
+        const lostResponse = outcome === "lost response";
+        const completed =
+          outcome === "completed" || missingWorker || lostResponse;
         using f = await overrun(missingWorker);
         const drift = "Synthetic target change";
         const onWarning = mock();
@@ -7619,10 +7627,19 @@ await import(pathToFileURL(process.argv[1]));
             }
             if (args[0] === "fail-scan")
               return { scan: { lifecycle: terminal } };
+            if (lostResponse && args[0] === "get-scan")
+              return {
+                scan: {
+                  lifecycle: terminal,
+                  progress: { status: "complete" },
+                  usage: { completion },
+                },
+              };
             if (args[0] !== recovery) return result;
             if (outcome === "unavailable")
               throw new Error("Discovery incomplete");
             await copyCompletedScan(f.root, "deep");
+            if (lostResponse) throw new Error("Lost workbench response");
             if (!completed) {
               const path = join(f.scanDir, "scan-manifest.json");
               const manifest = JSON.parse(await readFile(path, "utf8"));
@@ -7654,16 +7671,17 @@ await import(pathToFileURL(process.argv[1]));
           onLifecycle: (value) => statuses.push(value.status),
           onWarning,
         });
+        await expect(scan).rejects.toMatchObject({
+          name: ScanCostLimitExceededError.name,
+          maxCostUsd,
+          cost,
+        });
         if (completed) {
-          const result = await scan;
-          expect(result.threadId).toBe("scan-thread");
-          expect(result.findings.findings).toHaveLength(1);
-          if (missingWorker) expect(result.cost).toBeNull();
-          else expect(result.cost).toMatchObject(cost);
-          expect(onWarning.mock.calls).toEqual([
-            [expect.stringMatching(overrunMessage), undefined],
-            ...(missingWorker ? [] : [[drift, { kind: "target_changed" }]]),
-          ]);
+          if (!lostResponse)
+            expect(onWarning.mock.calls).toEqual([
+              [expect.stringMatching(overrunMessage), undefined],
+              ...(missingWorker ? [] : [[drift, { kind: "target_changed" }]]),
+            ]);
           const finalize = f.commands.find(
             (args) => args[0] === "finalize-scan-usage",
           )!;
@@ -7671,14 +7689,12 @@ await import(pathToFileURL(process.argv[1]));
           expect(flag(finalize, "--thread-id")).toBe(completion.threadId);
           expect(flag(finalize, "--turn-id")).toBe(completion.turnId);
           expect(flag(finalize, "--turn-status")).toBe("interrupted");
-        } else {
-          await expect(scan).rejects.toBeInstanceOf(ScanCostLimitExceededError);
-          if (outcome === "failed")
-            expect(onWarning.mock.calls).toEqual([
-              [expect.stringMatching(overrunMessage), undefined],
-              [drift, { kind: "target_changed" }],
-              [exportWarning, undefined],
-            ]);
+        } else if (outcome === "failed") {
+          expect(onWarning.mock.calls).toEqual([
+            [expect.stringMatching(overrunMessage), undefined],
+            [drift, { kind: "target_changed" }],
+            [exportWarning, undefined],
+          ]);
         }
         expect(f.events).toHaveBeenCalledTimes(1);
         expect(costReceipt(f.commands, recovery)).toMatchObject({
