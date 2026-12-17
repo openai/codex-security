@@ -239,7 +239,7 @@ function activeReport(bytes: Buffer) {
         ids[active.length] = {
           result: index,
           ruleId: ruleId(result),
-          ...sarifLeadContext(result, run, name),
+          context: sarifLeadContext(result, run, name),
         };
         active.push(result);
         alerts++;

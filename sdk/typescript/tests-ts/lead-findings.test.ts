@@ -6,7 +6,7 @@ import {
   utimes,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { deriveFindingIdentity, loadContract } from "../src/contract.js";
 import { appendLeadFindings } from "../src/lead-findings.js";
 import { indexLeadReports, type LeadReport } from "../src/lead-reports.js";
@@ -481,28 +481,62 @@ test("an unsupported match keeps the candidate for custom validation on its own 
   ]);
 });
 
-test("a finding reimported from SARIF cannot chain with its own advisory", async () => {
+test("reviewing and re-exporting a finding preserves its link to a supplied OSV advisory", async () => {
   await using tmp = await scopedTemporaryDirectory("sarif-reimport-");
-  const review = await standardDraft(tmp.path);
-  const ruleId = "CVE-2099-1234";
-  const lead = { ruleId, report: "osv", run: 0, result: 0 };
-  await appendLeadFindings(review, [
-    { ...review.finding, provenance: { source: "local_plugin", lead } },
-  ]);
-  await review.seal();
-
-  const scan = await prepareScanLeads(
-    { leadSources: [join(review.scanDir, "exports/results.sarif")] },
-    join(tmp.path, "repo"),
-  );
-  const reports = new Map<string, LeadReport>(scan!.supplied);
-  const [report] = reports.keys();
-  reports.set("osv", {
-    hasScores: false,
-    runs: [[{ ruleId, result: 0 }]],
-    matches: [{ ids: [ruleId], copies: [] }],
+  const cve = "CVE-2099-1234";
+  const ghsa = "GHSA-2345-6789-2345";
+  const pysec = "PYSEC-2099-1";
+  const original = { ruleId: cve, report: "alerts.sarif", run: 0, result: 0 };
+  const path = join(tmp.path, original.report);
+  function advisory(id: string, alias: string) {
+    return {
+      ruleId: id,
+      message: { text: "Affected release" },
+      properties: { advisories: [{ id, aliases: [alias] }] },
+    };
+  }
+  await writeJson(path, {
+    version: "2.1.0",
+    runs: [
+      {
+        tool: { driver: { name: "OSV" } },
+        results: [advisory(cve, pysec), advisory(pysec, ghsa)],
+      },
+    ],
   });
-  const inputs = indexLeadReports(reports);
-  const replay = { ...lead, report: report!, ruleId: review.finding.ruleId };
-  expect(() => inputs.resolveChain([lead, replay])).toThrow("same advisory");
+  async function readReport(file: string): Promise<[string, LeadReport]> {
+    const scan = await prepareScanLeads({ leadSources: [file] }, tmp.path);
+    const [report] = scan!.supplied.values();
+    return [basename(file), report!];
+  }
+  const alerts = await readReport(path);
+  let [step] = indexLeadReports(new Map([alerts])).resolveChain([original]);
+  for (const name of ["original", "re-export"]) {
+    const root = join(tmp.path, name);
+    await mkdir(root);
+    const review = await standardDraft(root);
+    await appendLeadFindings(review, [
+      {
+        ...review.finding,
+        provenance: { source: "local_plugin", lead: step!.citation },
+      },
+    ]);
+    await review.seal();
+    const exported = await readReport(
+      join(review.scanDir, "exports/results.sarif"),
+    );
+    const imported = {
+      ...original,
+      report: exported[0],
+      ruleId: review.finding.ruleId,
+    };
+    const combined = indexLeadReports(new Map([alerts, exported]));
+    expect(() => combined.resolveChain([original, imported])).toThrow(
+      "same advisory",
+    );
+
+    // The next review loses the OSV report that linked the GHSA to this CVE.
+    [step] = indexLeadReports(new Map([exported])).resolveChain([imported]);
+    expect(step!.citation.advisoryIds).toEqual([cve, ghsa, pysec]);
+  }
 });

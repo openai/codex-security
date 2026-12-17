@@ -31,16 +31,42 @@ test("an uncited release can connect aliases, regardless of report order", () =>
   }
 });
 
-test("the same scanner rule can match two independent defects", () => {
-  const results = [0, 1].map((result) => ({ result, ruleId: "example.rule" }));
+test("an imported finding cites two advisories without making them aliases", () => {
+  const cve = "CVE-2099-1234";
+  const ghsa = "GHSA-2345-6789-2345";
+  const ruleId = "example.rule";
+  const results = [
+    {
+      ruleId,
+      context: sarifLeadContext(
+        {
+          properties: {
+            leads: [{ ruleId, cveIds: [cve], advisoryIds: [ghsa] }],
+          },
+        },
+        {},
+        "Codex Security",
+      ),
+    },
+    { ruleId: cve },
+    { ruleId: ghsa.toLowerCase() },
+    { ruleId },
+  ].map((row, result) => ({ ...row, result }));
   const inputs = indexLeadReports(
     new Map([["scanner", { sha256: "a".repeat(64), runs: [results] }]]),
   );
-  expect(
-    inputs.resolveChain(
-      results.map((row) => ({ report: "scanner", run: 0, ...row })),
-    ),
-  ).toHaveLength(2);
+  const [chain, left, right, independent] = results.map(
+    ({ result, ruleId }) => ({
+      report: "scanner",
+      run: 0,
+      result,
+      ruleId,
+    }),
+  );
+  expect(() => inputs.resolveChain([chain!, left!])).toThrow("same advisory");
+  expect(() => inputs.resolveChain([chain!, right!])).toThrow("same advisory");
+  expect(inputs.resolveChain([left!, right!])).toHaveLength(2);
+  expect(inputs.resolveChain([chain!, independent!])).toHaveLength(2);
 });
 
 test("an indexed OpenGrep result requires evidence at its literal source path and lines", () => {

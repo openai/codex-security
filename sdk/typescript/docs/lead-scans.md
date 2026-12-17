@@ -64,6 +64,10 @@ of each chain carries `cveIds` and `chainDescription`.
 Only cited CVE rule IDs count. A chain of other rules has an empty `cveIds`
 list and still shows the rules in order.
 
+To display the attack sequence, use `cveIds`. To recognize an advisory
+you've seen before, use `advisoryIds` on the citation. This set includes
+aliases and survives SARIF export and reimport.
+
 If a chain adds evidence to an existing finding, its impact, validation
 and fix appear under **Attack chains**. Follow the numbered links to the
 findings it supports. The full source excerpts are in `findings.json`.

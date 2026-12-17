@@ -10,6 +10,7 @@ import {
   physicalSarifLocation,
   record,
   strings,
+  text,
 } from "./scanner-import.js";
 
 type Fields = Record<string, unknown>;
@@ -18,6 +19,12 @@ export interface SourceSite {
   startLine?: number;
   endLine?: number;
 }
+export type SarifLeadContext = {
+  sites?: SourceSite[];
+  aliasGroups?: string[][];
+  citedRules?: string[];
+  advisoryIds?: string[];
+};
 
 function localPath({ uri, uriBaseId }: Fields, semgrepRun?: Fields) {
   if (uriBaseId === undefined && typeof uri === "string" && /[?#]/u.test(uri))
@@ -64,30 +71,40 @@ function sourceSite(
   }
 }
 
-export function sarifLeadContext(result: Fields, run: Fields, tool: string) {
-  const leads = asRecord(result["properties"])?.["leads"];
-  const ids = new Set<string>();
-  if (tool === "Codex Security" && Array.isArray(leads)) {
-    for (const lead of leads) {
-      const { ruleId, cveIds } = asRecord(lead) ?? {};
-      if (typeof ruleId === "string") ids.add(ruleId);
-      for (const id of strings(cveIds)) ids.add(id);
+export function sarifLeadContext(
+  result: Fields,
+  run: Fields,
+  tool: string,
+): SarifLeadContext {
+  const { leads, advisories } = asRecord(result["properties"]) ?? {};
+  if (/^osv(?:-scanner)?$/iu.test(tool)) {
+    // OSV locations describe the package inventory.
+    if (!Array.isArray(advisories)) return {};
+    const aliasGroups = [];
+    for (const advisory of advisories) {
+      const row = asRecord(advisory);
+      const id = text(row?.["id"]);
+      if (id) aliasGroups.push([id, ...strings(row?.["aliases"])]);
     }
+    return { aliasGroups };
   }
 
   const semgrepRun = /^(?:semgrep|opengrep)(?: oss| pro)?$/iu.test(tool)
     ? run
     : undefined;
-  // OSV locations describe the package inventory.
-  const locations = /^osv(?:-scanner)?$/iu.test(tool)
-    ? undefined
-    : result["locations"];
+  const locations = result["locations"];
   const sites = Array.isArray(locations)
     ? locations.flatMap((location) => sourceSite(location, run, semgrepRun))
     : [];
+  const context = sites.length ? { sites } : {};
+  if (tool !== "Codex Security" || !Array.isArray(leads)) return context;
+  const rows = leads.map(asRecord);
   return {
-    ...(ids.size > 0 && { linkedIds: [...ids] }),
-    ...(sites.length > 0 && { sites }),
+    ...context,
+    citedRules: strings(rows.map((row) => row?.["ruleId"])),
+    advisoryIds: rows.flatMap((row) =>
+      strings(row?.["cveIds"]).concat(strings(row?.["advisoryIds"])),
+    ),
   };
 }
 
