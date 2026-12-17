@@ -6,6 +6,7 @@ import {
   fsPath,
   mkdir,
   resolvedPathText,
+  resolvedStoragePath,
 } from "./helper-files";
 import { expandHome } from "./resolve-security-md";
 import { sqliteFilename } from "../windows-path";
@@ -21,7 +22,7 @@ export async function snapshotSqlite(source: string, destination: string) {
   // Resolve links before ".." and give SQLite absolute names, even for a
   // literal file named ":memory:". The output's parents may not exist yet.
   const input = filename(resolvedPathText(expandHome(source, home)));
-  const path = resolvedPathText(expandHome(destination, home), false);
+  const path = resolvedStoragePath(expandHome(destination, home), "snapshot");
   const output = filename(path);
   const from = statSync(input, { bigint: true });
   const to = statSync(output, { bigint: true, throwIfNoEntry: false });

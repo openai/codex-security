@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
   linkSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   rmSync,
@@ -69,6 +70,46 @@ test("failed SQLite snapshots preserve the old database, permissions and links f
   assert.equal(statSync(target).ino, original.ino);
   checkSnapshot(target);
 });
+
+test(
+  "SQLite snapshot retries preserve a chain of links to a new file",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const dir = await directory(t);
+    const source = join(dir, "source");
+    const target = join(dir, "target");
+    const alias = join(dir, "alias");
+    const second = join(dir, "second");
+    symlinkSync("target", alias);
+    symlinkSync("alias", second);
+    const identities = () => [lstatSync(alias).ino, lstatSync(second).ino];
+    const before = identities();
+    writeFileSync(source, "corrupt");
+    await assert.rejects(snapshotSqlite(source, second), /not a database/);
+    assert.equal(statSync(target).mode & 0o777, 0o600);
+    assert.equal(statSync(target).size, 0);
+    rmSync(source);
+    createSource(source);
+    await snapshotSqlite(source, second);
+    checkSnapshot(target);
+    assert.deepEqual(identities(), before);
+    await assert.rejects(snapshotSqlite(target, second), /same file as source/);
+
+    // A dangling link may select the file, never a directory to create.
+    for (const [name, suffix, child] of [
+      ["directory", "/", ""],
+      ["missing", "/target", ""],
+      ["parent", "", "copy"],
+    ] as const) {
+      const link = join(dir, name + "-link");
+      symlinkSync(name + suffix, link);
+      await assert.rejects(snapshotSqlite(source, join(link, child)), {
+        code: "ENOENT",
+      });
+      assert.throws(() => lstatSync(join(dir, name)), { code: "ENOENT" });
+    }
+  },
+);
 
 function createSource(source: string) {
   const db = new DatabaseSync(source);
