@@ -10,9 +10,7 @@ export function requireSqlite(
 ) {
   const sqlite = process.getBuiltinModule("node:sqlite");
   if (typeof sqlite?.[feature] !== "function")
-    throw new Error(
-      `The selected Node.js runtime does not provide node:sqlite.${feature}.`,
-    );
+    throw new Error(`node:sqlite.${feature} is unavailable.`);
   return sqlite;
 }
 

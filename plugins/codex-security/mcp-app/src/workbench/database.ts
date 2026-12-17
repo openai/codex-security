@@ -9,7 +9,6 @@ import {
 import { dirname, isAbsolute, join, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { openSqliteDatabase, requireSqlite, sqliteBusy } from "../sqlite";
-import { sqliteFilename } from "../windows-path";
 import { setTimeout } from "node:timers/promises";
 import { applyMigrations } from "./migrations";
 import { transaction } from "./transaction";
@@ -87,11 +86,10 @@ export async function openWorkbenchDatabase(
   { deferred = false }: { deferred?: boolean } = {},
 ): Promise<DatabaseSync> {
   try {
-    const { DatabaseSync } = requireSqlite();
-    const filename = sqliteFilename(databasePath);
+    requireSqlite();
     createStateDirectory(dirname(databasePath));
     for (let attempt = 0; ; attempt++) {
-      const database = new DatabaseSync(filename);
+      const database = openSqliteDatabase(databasePath);
       try {
         database.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
         applyMigrations(database, undefined, !deferred || attempt > 0);

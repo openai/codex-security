@@ -27,8 +27,7 @@ async function readLog(path: string) {
 type SqliteSupport = "none" | "database" | "backup";
 
 async function fixture(
-  managedSqlite: SqliteSupport = "backup",
-  ordinarySqlite: SqliteSupport = "backup",
+  support: SqliteSupport = "backup",
   platform: "darwin" | "linux" = "darwin",
 ) {
   const root = await directories.create("codex-security-node-launcher-");
@@ -91,12 +90,12 @@ if (${sqlite === "database"}) require("node:sqlite").backup = undefined;
       root,
       "codex-runtimes/codex-primary-runtime/dependencies/node/bin/node",
     ),
-    managedSqlite,
+    support,
   );
   const ordinary = await runtime(
     "ordinary",
     path.join(root, "bin", "node"),
-    ordinarySqlite,
+    support,
   );
   const env: NodeJS.ProcessEnv = {
     ...process.env,
@@ -194,7 +193,7 @@ printf '%s' "$PATH"
 launcherTest(
   "macOS helpers try later PATH runtimes after an incompatible first runtime",
   async () => {
-    const setup = await fixture("none", "none");
+    const setup = await fixture("none");
     await setup.addFallbackRuntime();
     const result = setup.run(
       ["database-info"],
@@ -217,7 +216,7 @@ for (const platform of ["darwin", "linux"] as const) {
   launcherTest(
     `${platform} prefers SQLite backup only for snapshots`,
     async () => {
-      const setup = await fixture("database", "database", platform);
+      const setup = await fixture("database", platform);
       await setup.addFallbackRuntime();
       const info = setup.run(
         ["database-info"],
@@ -380,7 +379,7 @@ launcherTest(
       "validate-patch-risk-assessment",
       "resolve-security-md",
     ]) {
-      const setup = await fixture("none", "none");
+      const setup = await fixture("none");
       const result = setup.run(
         command === "resolve-security-md"
           ? [command, "--repo", setup.repo, "--list"]

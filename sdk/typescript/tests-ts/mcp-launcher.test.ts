@@ -288,7 +288,7 @@ test.skipIf(process.platform !== "win32")(
 );
 
 test.skipIf(process.platform !== "win32")(
-  "explicit Windows Node selection precedes every relocated runtime cache",
+  "Windows honors explicit Node selection and prefers compatible managed runtimes",
   async () => {
     const root = await temporaryDirectory();
     const launcher = await installWindowsLauncher(join(root, "plugin"));
@@ -302,22 +302,25 @@ test.skipIf(process.platform !== "win32")(
         `import { readFileSync } from "node:fs";\nconsole.log(JSON.stringify({ executable: process.execPath, cwd: process.cwd(), args: process.argv.slice(2), input: readFileSync(0, "utf8") }));\nprocess.exitCode = 23;\n`,
       );
     const argument = "argument with spaces %RUNTIME% !RUNTIME!";
-    const caches = nodeCaches(root);
+    const cache = join(root, "cache %RUNTIME% !RUNTIME!");
+    const caches = nodeCaches(cache);
     for (const cached of Object.values(caches)) {
       await mkdir(dirname(cached), { recursive: true });
       await copyFile(node, cached);
     }
+    const paths = {
+      LOCALAPPDATA: cache,
+      XDG_CACHE_HOME: cache,
+      USERPROFILE: cache,
+    };
     const environment: NodeJS.ProcessEnv = {
+      ...paths,
       PATH: "",
-      LOCALAPPDATA: root,
-      XDG_CACHE_HOME: root,
-      USERPROFILE: root,
       CODEX_MCP_NODE_PATH: explicit,
       LAUNCH_ARGUMENT: argument,
       RUNTIME: "expanded-runtime",
     };
-    const launch = (helper: boolean, executable: string) => {
-      const args = helper ? ["--helper", "fixture-helper"] : ["--stdio"];
+    const launch = (executable: string, ...args: string[]) => {
       const result = runBatch(
         `"${launcher}" ${args.join(" ")} "%LAUNCH_ARGUMENT%"`,
         root,
@@ -327,82 +330,46 @@ test.skipIf(process.platform !== "win32")(
       expect(result.status, result.stderr || result.error?.message).toBe(23);
       expect(JSON.parse(result.stdout)).toEqual({
         executable,
-        cwd: helper ? root : parse(launcher).root,
+        cwd: args[0] === "--helper" ? root : parse(launcher).root,
         args: [...args, argument],
         input: "launcher input\n",
       });
     };
-    launch(false, explicit);
-    launch(true, explicit);
+    launch(explicit, "--stdio");
+    launch(explicit, "--helper", "fixture-helper");
     delete environment["CODEX_MCP_NODE_PATH"];
-    for (const [variable, cache] of Object.entries(caches)) {
-      launch(false, cache);
+    for (const [variable, executable] of Object.entries(caches)) {
+      launch(executable, "--stdio");
       delete environment[variable];
     }
-  },
-);
 
-test.skipIf(process.platform !== "win32")(
-  "Windows selects managed Node by SQLite capability without probing the checkout PATH",
-  async () => {
-    const root = await temporaryDirectory();
-    const launcher = await installWindowsLauncher(root);
-    const cache = join(root, "cache %RUNTIME% !RUNTIME!");
-    const caches = nodeCaches(cache);
-    for (const executable of Object.values(caches)) {
-      await mkdir(dirname(executable), { recursive: true });
-      await copyFile(node, executable);
-    }
     const preload = join(root, "sqlite.cjs");
     const marker = join(root, "path-node-ran");
     await writeFile(
       preload,
       `const sqlite = require("node:sqlite");
-if (process.execPath === ${JSON.stringify(caches.LOCALAPPDATA)}) sqlite.DatabaseSync = undefined;
+if (process.execPath === ${JSON.stringify(caches.LOCALAPPDATA)}) sqlite.DatabaseSync = sqlite.backup = undefined;
 if (process.execPath === ${JSON.stringify(caches.XDG_CACHE_HOME)}) sqlite.backup = undefined;
 if (process.execPath === ${JSON.stringify(caches.USERPROFILE)} && !process.env.USERPROFILE)
   require("node:fs").writeFileSync(${JSON.stringify(marker)}, "used");
 `,
     );
-    await writeFile(
-      join(root, "mcp", "helpers.mjs"),
-      `import { readFileSync } from "node:fs";
-console.log(JSON.stringify([process.execPath, process.argv.slice(2), readFileSync(0, "utf8")]));
-process.exitCode = 23;
-`,
-    );
-    const env: NodeJS.ProcessEnv = {
-      LOCALAPPDATA: cache,
-      XDG_CACHE_HOME: cache,
-      USERPROFILE: cache,
-      PATH: "",
-      RUNTIME: "expanded",
+    Object.assign(environment, paths, {
       NODE_OPTIONS: `--require=${JSON.stringify(preload)}`,
-    };
-    const launch = (command: string, executable: string) => {
-      const result = runBatch(
-        `"${launcher}" --helper ${command}`,
-        root,
-        env,
-        "helper input",
-      );
-      expect(result.status, result.stderr || result.error?.message).toBe(23);
-      expect(JSON.parse(result.stdout)).toEqual([
-        executable,
-        ["--helper", command],
-        "helper input",
-      ]);
-    };
-    launch("database-info", caches.XDG_CACHE_HOME);
-    launch("snapshot-sqlite", caches.USERPROFILE);
-    env["CODEX_MCP_NODE_PATH"] = caches.XDG_CACHE_HOME;
-    launch("snapshot-sqlite", caches.XDG_CACHE_HOME);
-    delete env["CODEX_MCP_NODE_PATH"];
-    delete env["USERPROFILE"];
-    env["PATH"] = dirname(caches.USERPROFILE);
-    launch("snapshot-sqlite", caches.LOCALAPPDATA);
-    delete env["XDG_CACHE_HOME"];
-    launch("resolve-security-md", caches.LOCALAPPDATA);
+    });
+    const snapshot = ["--helper", "snapshot-sqlite", "source"];
+    launch(caches.XDG_CACHE_HOME, "--helper", "database-info");
+    launch(caches.USERPROFILE, ...snapshot);
+    environment["CODEX_MCP_NODE_PATH"] = caches.XDG_CACHE_HOME;
+    launch(caches.XDG_CACHE_HOME, ...snapshot);
+    delete environment["CODEX_MCP_NODE_PATH"];
+
+    // Without a compatible managed runtime, never start a node.exe from the checkout.
+    delete environment["USERPROFILE"];
+    environment["PATH"] = dirname(caches.USERPROFILE);
+    launch(caches.LOCALAPPDATA, ...snapshot);
+    delete environment["XDG_CACHE_HOME"];
+    launch(caches.LOCALAPPDATA, "--helper", "resolve-security-md");
     await expect(readFile(marker)).rejects.toMatchObject({ code: "ENOENT" });
   },
 );

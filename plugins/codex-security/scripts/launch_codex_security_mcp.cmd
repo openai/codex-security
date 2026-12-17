@@ -2,12 +2,12 @@
 setlocal DisableDelayedExpansion
 
 set "CODEX_SECURITY_MCP_SCRIPT=%~dp0..\mcp\server.mjs"
-set "CODEX_SECURITY_MCP_REQUIRE_BACKUP=false"
+set "CODEX_SECURITY_MCP_SQLITE=DatabaseSync"
 if "%~1"=="--helper" (
   rem An inherited ERRORLEVEL would shadow the helper exit code.
   set "ERRORLEVEL="
   if "%~2"=="collect-checkmarx" goto collection
-  if "%~2"=="snapshot-sqlite" set "CODEX_SECURITY_MCP_REQUIRE_BACKUP=true"
+  if "%~2"=="snapshot-sqlite" set "CODEX_SECURITY_MCP_SQLITE=backup"
   set "CODEX_SECURITY_MCP_SCRIPT=%~dp0..\mcp\helpers.mjs"
   goto launch
 )
@@ -72,7 +72,7 @@ exit /b 127
 :probe
 rem Keep paths out of CALL's second expansion and leave helper input untouched.
 if not defined CODEX_SECURITY_MCP_FIRST_NODE set "CODEX_SECURITY_MCP_FIRST_NODE=%CODEX_SECURITY_MCP_NODE%"
-"%CODEX_SECURITY_MCP_NODE%" -e "const s = require('node:sqlite'); if (typeof s.DatabaseSync !== 'function' || (%CODEX_SECURITY_MCP_REQUIRE_BACKUP% && typeof s.backup !== 'function')) process.exitCode = 1" <nul >nul 2>&1
+"%CODEX_SECURITY_MCP_NODE%" -e "if (typeof require('node:sqlite').%CODEX_SECURITY_MCP_SQLITE% !== 'function') process.exitCode = 1" <nul >nul 2>&1
 exit /b
 
 :run
