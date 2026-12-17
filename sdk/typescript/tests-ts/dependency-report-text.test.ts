@@ -214,3 +214,20 @@ test("Markdown renders saved identifiers literally and keeps links and code span
   expect(markdown).toContain(`\\_\\_proto\\_\\_=${url}`);
   expect(markdown).toContain("https://example.org/\\`_next_");
 });
+
+test("trace compatibility labels leave unrelated diagnostics intact", () => {
+  const old = "Broad discovery omission: path=a.test.ts";
+  const text = searchSummary(
+    [
+      partialSearch({ source: "catalog", tool: "list", details: [old] }),
+      partialSearch({
+        tool: "trace-code",
+        details: [old, "Source search omission: path=b.test.ts"],
+      }),
+    ],
+    ["Broad discovery omission: custom limit"],
+  );
+  expect(text).toContain("Gap: Broad discovery omission: custom limit");
+  expect(text).toContain("catalog · " + old);
+  expect(text).toContain("repository · 2 source search omissions");
+});
