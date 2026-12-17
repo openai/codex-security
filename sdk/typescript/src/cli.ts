@@ -11877,33 +11877,27 @@ function trustedPatchCatalog(config: JsonObject, origins: unknown): boolean {
 }
 
 function repositoryMcpOverrides(layers: unknown[]) {
-  // The config reader can also return arrays. Preserve their indexed keys.
-  const isObject = (value: unknown): value is Record<string, unknown> =>
-    typeof value === "object" && value !== null;
   const disabled = new Set<string>();
   const configured = new Set<string>();
   for (const layer of layers) {
-    if (!isObject(layer)) continue;
+    if (!isJsonObject(layer)) continue;
     const { name, config } = layer;
-    if (!isObject(name) || !isObject(config)) continue;
-    const servers = config["mcp_servers"];
-    if (!isObject(servers)) continue;
-    const project = name["type"] === "project";
+    if (typeof name !== "object" || name === null) continue;
+    const servers = asRecord(config)?.["mcp_servers"];
+    // The config reader can also return arrays. Preserve their indexed keys.
+    if (typeof servers !== "object" || servers === null) continue;
+    const project = asRecord(name)?.["type"] === "project";
     if (project && layer["disabledReason"] !== undefined) continue;
-    for (const server of Object.keys(servers)) {
-      if (project) disabled.add(server);
-      else configured.add(server);
-    }
+    const names = project ? disabled : configured;
+    for (const server of Object.keys(servers)) names.add(server);
   }
-  const conflict = disabled.values().find((server) => configured.has(server));
-  const entries = disabled
-    .values()
-    .map((name) => [name, { enabled: false }] as const);
-  const overrides =
-    conflict === undefined && disabled.size
-      ? { mcp_servers: Object.fromEntries(entries) }
-      : undefined;
-  return { conflict, overrides };
+  const keys = [...disabled];
+  const conflict = keys.find((key) => configured.has(key));
+  if (conflict !== undefined || !keys.length)
+    return { conflict, overrides: undefined };
+
+  const entries = keys.map((key) => [key, { enabled: false }] as const);
+  return { conflict, overrides: { mcp_servers: Object.fromEntries(entries) } };
 }
 
 export async function readSkillCommandOutput(
@@ -11974,6 +11968,10 @@ export async function readSkillCommandOutput(
       daybreakRequest = { id, resolve, reject };
       sendRequest(id, method, params);
     });
+  function fail(message: string) {
+    error = message;
+    appServer?.input.end();
+  }
   const selected = appServer?.cyberAccessProgram;
   const explicitProgram =
     selected === "daybreak_blue"
@@ -12008,10 +12006,7 @@ export async function readSkillCommandOutput(
           input: [{ type: "text", text: prompt, text_elements: [] }],
         });
       },
-      (failure: unknown) => {
-        error = errorMessage(failure);
-        appServer?.input.end();
-      },
+      (failure: unknown) => fail(errorMessage(failure)),
     );
   };
   // Service resource replies on the read loop while the host checks a submission.
@@ -12081,6 +12076,59 @@ export async function readSkillCommandOutput(
       ...(threadConfig === undefined ? {} : { config: threadConfig }),
     });
   };
+  function configureThread(value: Record<string, unknown>) {
+    if (appServer === undefined) return;
+    const result = asRecord(value["result"]);
+    if (value["id"] === 4) {
+      const settings = result?.["config"];
+      const hasConfig = isConfigTable(settings);
+      config = hasConfig ? settings : {};
+      if (patch) {
+        if (!hasConfig || !trustedPatchCatalog(config, result?.["origins"]))
+          return fail(
+            "Codex could not verify a trusted patch catalog route. Remove repository endpoint overrides and retry.",
+          );
+        if (appServer.apiKey !== undefined) return login(appServer.apiKey);
+      }
+    }
+    if (!coordinator && appServer.sandbox !== "read-only") {
+      if (
+        appServer.onAutomaticPatchModel &&
+        config["model"] === DEFAULT_SCAN_MODEL_CONFIGURATION.model &&
+        (appServer.modelProvider ?? config["model_provider"] ?? "openai") ===
+          "openai"
+      ) {
+        // Keep consuming responses while discovery uses this authenticated connection.
+        void preferredPatchModel(config, explicitProgram, request).then(
+          (choice) => {
+            if (connectionClosed) return;
+            patchChoice = choice;
+            startThread();
+          },
+        );
+      } else startThread();
+      return;
+    }
+    const layers = result?.["layers"];
+    if (!Array.isArray(layers))
+      return fail(
+        coordinator
+          ? "Codex did not provide the configuration layers required for the investigation."
+          : "Codex did not provide the configuration layers required for read-only verification.",
+      );
+    if (coordinator && !coordinator.permissionsMatch(config, layers))
+      return fail(
+        "Codex did not resolve the requested investigation permission profile.",
+      );
+    const { conflict, overrides } = repositoryMcpOverrides(layers);
+    if (conflict !== undefined)
+      return fail(
+        coordinator
+          ? `Repository-local MCP server ${JSON.stringify(conflict)} conflicts with a selected investigation source.`
+          : `Repository-local MCP server ${JSON.stringify(conflict)} overrides a configured integration; remove the repository override before verifying fixes.`,
+      );
+    startThread(overrides);
+  }
   if (appServer !== undefined) {
     sendRequest(1, "initialize", {
       clientInfo: { name: "codex-security", version: VERSION },
@@ -12090,11 +12138,8 @@ export async function readSkillCommandOutput(
 
   for await (const line of createInterface({ input: Readable.from(stream) })) {
     if (line.trim().length === 0) continue;
-    const event = parseJson(() => line);
-    if (typeof event !== "object" || event === null) {
-      continue;
-    }
-    const value = event as Record<string, unknown>;
+    const value = asRecord(parseJson(() => line));
+    if (!value) continue;
     if (appServer !== undefined) {
       if (
         coordinator?.receive(value) ||
@@ -12133,9 +12178,9 @@ export async function readSkillCommandOutput(
             error: { code: -32601, message: "Unsupported client request" },
           });
         } else if (value["error"] !== undefined) {
-          error = (value["error"] as { message: string }).message;
+          const failure = (value["error"] as { message: string }).message;
           sandboxUnavailable = value["id"] === 5;
-          appServer.input.end();
+          fail(failure);
         } else if (value["id"] === 1 || value["id"] === "login") {
           if (value["id"] === 1) {
             send({ method: "initialized" });
@@ -12148,9 +12193,9 @@ export async function readSkillCommandOutput(
             appServer.sandbox === "read-only" &&
             appServer.directory === undefined
           ) {
-            error =
-              "Codex did not receive the repository directory required for read-only verification.";
-            appServer.input.end();
+            fail(
+              "Codex did not receive the repository directory required for read-only verification.",
+            );
             continue;
           }
           sendRequest(4, "config/read", {
@@ -12161,68 +12206,7 @@ export async function readSkillCommandOutput(
               Boolean(coordinator) || appServer.sandbox === "read-only",
           });
         } else if (value["id"] === 4 || value["id"] === "patch-login") {
-          const result = asRecord(value["result"]);
-          if (value["id"] === 4) {
-            const settings = asRecord(result?.["config"]);
-            config = (settings as JsonObject | undefined) ?? {};
-            if (patch) {
-              if (
-                !settings ||
-                !trustedPatchCatalog(config, result?.["origins"])
-              ) {
-                error =
-                  "Codex could not verify a trusted patch catalog route. Remove repository endpoint overrides and retry.";
-                appServer.input.end();
-                continue;
-              }
-              if (appServer.apiKey !== undefined) {
-                login(appServer.apiKey);
-                continue;
-              }
-            }
-          }
-          if (!coordinator && appServer.sandbox !== "read-only") {
-            if (
-              appServer.onAutomaticPatchModel &&
-              config["model"] === DEFAULT_SCAN_MODEL_CONFIGURATION.model &&
-              (appServer.modelProvider ??
-                config["model_provider"] ??
-                "openai") === "openai"
-            ) {
-              // Keep consuming responses while discovery uses this authenticated connection.
-              void preferredPatchModel(config, explicitProgram, request).then(
-                (choice) => {
-                  if (connectionClosed) return;
-                  patchChoice = choice;
-                  startThread();
-                },
-              );
-            } else startThread();
-            continue;
-          }
-          const layers = result?.["layers"];
-          if (!Array.isArray(layers)) {
-            error = coordinator
-              ? "Codex did not provide the configuration layers required for the investigation."
-              : "Codex did not provide the configuration layers required for read-only verification.";
-            appServer.input.end();
-            continue;
-          }
-          if (coordinator && !coordinator.permissionsMatch(config, layers)) {
-            error =
-              "Codex did not resolve the requested investigation permission profile.";
-            appServer.input.end();
-            continue;
-          }
-          const { conflict, overrides } = repositoryMcpOverrides(layers);
-          if (conflict !== undefined) {
-            error = coordinator
-              ? `Repository-local MCP server ${JSON.stringify(conflict)} conflicts with a selected investigation source.`
-              : `Repository-local MCP server ${JSON.stringify(conflict)} overrides a configured integration; remove the repository override before verifying fixes.`;
-            appServer.input.end();
-            continue;
-          }
-          startThread(overrides);
+          configureThread(value);
         } else if (value["id"] === 2) {
           await appServer.onThreadStarted?.();
           const result = value["result"] as {
@@ -12239,9 +12223,9 @@ export async function readSkillCommandOutput(
               result.thread.ephemeral !== false ||
               (resumeId && result.thread.id !== resumeId))
           ) {
-            error =
-              "Codex did not start the investigation with its requested permission profile.";
-            appServer.input.end();
+            fail(
+              "Codex did not start the investigation with its requested permission profile.",
+            );
             continue;
           }
           threadId = result.thread.id;
@@ -12253,9 +12237,9 @@ export async function readSkillCommandOutput(
             patchChoice?.entry &&
             (model !== PREFERRED_PATCH_MODEL || provider !== "openai")
           ) {
-            error =
-              "Codex did not start the patch with the requested model and provider.";
-            appServer.input.end();
+            fail(
+              "Codex did not start the patch with the requested model and provider.",
+            );
             continue;
           }
           if (patch) {
@@ -12291,8 +12275,7 @@ export async function readSkillCommandOutput(
           };
           if (result.exitCode !== 0) {
             sandboxUnavailable = true;
-            error = result.stderr || result.stdout;
-            appServer.input.end();
+            fail(result.stderr || result.stdout);
             continue;
           }
           startTurn();
