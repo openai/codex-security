@@ -4,21 +4,8 @@ import { closeSync, fstatSync, openSync, writeFileSync } from "node:fs";
 import { link, lstat, open, stat, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { Formatter } from "incur";
-import {
-  dependencyVerdictLabels,
-  type DependencyBlockDetails,
-  type ReviewedDependencyUse,
-} from "./reachability.js";
-import {
-  exploitabilityReportSchema,
-  exploitabilityAnalysisSchema,
-  type ExploitabilityReport,
-  type CheckReport,
-  type ExploitabilityVulnerabilityDraft,
-  type ExploitabilityReportDraft,
-  type ExploitabilityAnalysis,
-  type ExploitabilityResult,
-} from "./report/schema.js";
+import * as reachability from "./reachability.js";
+import * as schema from "./report/schema.js";
 import { parseSubject } from "./package.js";
 import { formatSecurityPolicyText } from "../security-policy.js";
 import { asRecord } from "../record.js";
@@ -34,7 +21,7 @@ export type BlockedCheck = {
 export class DependencyInvestigationBlockedError extends CodexSecurityError {
   constructor(
     readonly outcome: BlockedCheck &
-      Partial<DependencyBlockDetails> & { cve?: string },
+      Partial<reachability.DependencyBlockDetails> & { cve?: string },
     cause: unknown,
     readonly halt = false,
   ) {
@@ -55,14 +42,13 @@ export type DependencyProgressSink = (
   details?: Record<string, unknown>,
 ) => void;
 
-export type AnalyzerName = "repository" | "stacks";
-export type VulnerabilityIdentity =
-  | { kind: "advisory"; id: string }
-  | { kind: "hypothesis"; description: string };
+export type AnalyzerName = schema.ExploitabilityAnalysis["analyzer"];
+type VulnerabilityDraft = schema.ExploitabilityVulnerabilityDraft;
+export type VulnerabilityIdentity = schema.VulnerabilityIdentity;
 export interface AnalyzerBatch {
   target?: DependencyTarget;
   status: "complete" | "blocked";
-  vulnerabilities: ExploitabilityVulnerabilityDraft[];
+  vulnerabilities: VulnerabilityDraft[];
   reason?: string;
   /** An operational failure or safeguard prevents any further model calls. */
   halt?: boolean;
@@ -77,8 +63,8 @@ export function blockedVulnerability(
   analyzer: AnalyzerName,
   block: BlockedCheck,
   status: "blocked" | "pending" = "blocked",
-): ExploitabilityVulnerabilityDraft {
-  const analysis: ExploitabilityAnalysis =
+): VulnerabilityDraft {
+  const analysis: schema.ExploitabilityAnalysis =
     status === "blocked"
       ? { analyzer, status, reason: block.reason, audit: { block } }
       : { analyzer, status, reason: block.reason };
@@ -93,40 +79,37 @@ export function blockedVulnerability(
 
 export function completedVulnerability(
   identity: VulnerabilityIdentity,
-  analysis: import("zod").z.input<typeof exploitabilityAnalysisSchema>,
-  findings: ReviewedDependencyUse[],
-): ExploitabilityVulnerabilityDraft {
+  analysis: import("zod").z.input<typeof schema.exploitabilityAnalysisSchema>,
+  findings: reachability.ReviewedDependencyUse[],
+): VulnerabilityDraft {
   return {
     ...identity,
     status: "complete",
     result: null,
-    analyses: [exploitabilityAnalysisSchema.parse(analysis)],
+    analyses: [schema.exploitabilityAnalysisSchema.parse(analysis)],
     findings: findings.map((use) => ({ ...use, analyzer: analysis.analyzer })),
   };
 }
 
-function sameVulnerability(
-  a: ExploitabilityVulnerabilityDraft,
-  b: ExploitabilityVulnerabilityDraft,
-) {
-  return a.kind === "advisory" && b.kind === "advisory"
-    ? a.id === b.id
-    : a.kind === "hypothesis" &&
-        b.kind === "hypothesis" &&
-        a.description === b.description;
-}
 export function assembleExploitabilityReport(
   subject: string,
   batches: readonly AnalyzerBatch[],
   skipped: readonly AnalyzerName[] = [],
-): ExploitabilityReportDraft {
+): schema.ExploitabilityReportDraft {
   const identity = parseSubject(subject);
-  const report: ExploitabilityReportDraft = {
+  const report: schema.ExploitabilityReportDraft = {
     schemaVersion: 4,
     subject: identity,
     status: "complete",
     vulnerabilities: [],
   };
+  const byKind = new Map<
+    VulnerabilityDraft["kind"],
+    Map<string, VulnerabilityDraft>
+  >([
+    ["advisory", new Map()],
+    ["hypothesis", new Map()],
+  ]);
   for (const batch of batches) {
     if (batch.target) {
       if (
@@ -150,9 +133,12 @@ export function assembleExploitabilityReport(
           vulnerability.id.toUpperCase() !== identity.id)
       )
         throw new CodexSecurityError("Analyzer reported a different advisory.");
-      const existing = report.vulnerabilities.find((item) =>
-        sameVulnerability(item, vulnerability),
-      );
+      const { kind } = vulnerability;
+      // Unknown entries must reach report validation without merging.
+      const index = byKind.get(kind);
+      const key =
+        kind === "advisory" ? vulnerability.id : vulnerability.description;
+      const existing = index?.get(key);
       if (existing) {
         existing.analyses.push(...vulnerability.analyses);
         existing.findings.push(...vulnerability.findings);
@@ -161,12 +147,15 @@ export function assembleExploitabilityReport(
           vulnerability.status !== "complete"
         )
           existing.status = vulnerability.status;
-      } else
-        report.vulnerabilities.push({
+      } else {
+        const first = {
           ...vulnerability,
           analyses: [...vulnerability.analyses],
           findings: [...vulnerability.findings],
-        });
+        };
+        index?.set(key, first);
+        report.vulnerabilities.push(first);
+      }
     }
   }
   for (const vulnerability of report.vulnerabilities)
@@ -188,10 +177,10 @@ export async function runPreparedAnalyzers(
     skipped?: readonly AnalyzerName[];
     vulnDescription?: string;
     synthesize: (
-      vulnerability: ExploitabilityVulnerabilityDraft,
-    ) => Promise<ExploitabilityResult>;
+      vulnerability: VulnerabilityDraft,
+    ) => Promise<schema.ExploitabilityResult>;
   },
-): Promise<ExploitabilityReport> {
+): Promise<schema.ExploitabilityReport> {
   if (!plans.length)
     throw new CodexSecurityError(
       "No analyzer has input. Supply --analyzer-input stacks=PATH or enable the repository analyzer.",
@@ -206,12 +195,12 @@ export async function runPreparedAnalyzers(
       );
     } catch (error) {
       signal.throwIfAborted();
-      const block =
+      const block: BlockedCheck =
         error instanceof DependencyInvestigationBlockedError
           ? error.outcome
           : {
-              status: "blocked" as const,
-              code: "INVESTIGATION_BLOCKED" as const,
+              status: "blocked",
+              code: "INVESTIGATION_BLOCKED",
               reason: errorMessage(error),
             };
       const identity = parseSubject(subject);
@@ -265,7 +254,7 @@ export async function runPreparedAnalyzers(
         !(error instanceof DependencyInvestigationBlockedError) || error.halt;
     }
   }
-  return exploitabilityReportSchema.parse(report);
+  return schema.exploitabilityReportSchema.parse(report);
 }
 
 const stages: Record<string, string> = {
@@ -276,7 +265,7 @@ const stages: Record<string, string> = {
   review_follow_up: "Investigating questions raised by review",
 };
 const verdictNames = Object.fromEntries(
-  Object.entries(dependencyVerdictLabels).map(([key, label]) => [
+  Object.entries(reachability.dependencyVerdictLabels).map(([key, label]) => [
     key,
     label.toLowerCase(),
   ]),
@@ -318,7 +307,7 @@ function progressLine(type: string, fields: Record<string, unknown>) {
   }
 }
 
-function reportSummary(report: CheckReport) {
+function reportSummary(report: schema.CheckReport) {
   const verdicts = {
     exploitable: 0,
     potentially_exploitable: 0,
@@ -370,7 +359,7 @@ export async function writeDependencyReportFile(
   }
 }
 
-export async function withDependencyCheckOutput<T extends CheckReport>(
+export async function withDependencyCheckOutput<T extends schema.CheckReport>(
   options: {
     subject: string;
     display?: (line: string) => void;
@@ -512,7 +501,7 @@ export function emitReviewed(
   emit: DependencyProgressSink | undefined,
   subject: string,
   use: Pick<
-    ReviewedDependencyUse,
+    reachability.ReviewedDependencyUse,
     "verdict" | "component" | "version" | "location" | "proof"
   >,
   reason: string,
