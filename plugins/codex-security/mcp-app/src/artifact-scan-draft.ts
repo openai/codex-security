@@ -3638,10 +3638,22 @@ export function parseScanDraft(
 
 export function parseCurrentFindings(
   input: unknown,
+  firstIndex = 0,
 ): ScanDraftInput["findings"] {
-  const findings = scanDraftInputSchema.shape.findings.parse(input);
-  validateFindingSemantics(findings);
-  return findings;
+  const parsed = scanDraftInputSchema.shape.findings.safeParse(input);
+  if (!parsed.success) {
+    if (!firstIndex) throw parsed.error;
+    throw new z.ZodRealError(
+      parsed.error.issues.map((issue) => {
+        const [index, ...path] = issue.path;
+        return typeof index === "number"
+          ? { ...issue, path: [firstIndex + index, ...path] }
+          : issue;
+      }),
+    );
+  }
+  validateFindingSemantics(parsed.data, firstIndex);
+  return parsed.data;
 }
 
 /** Validate current draft fields without assigning workbench-owned identities. */
@@ -3954,26 +3966,34 @@ function recoverRowIds<Row extends DraftSurface | DraftTask>(
 function normalizeSurfaces(
   surfaces: DraftCoverage["surfaces"],
 ): CoverageSurface[] {
-  const reservedSurfaceIds = new Set(surfaces.flatMap(coverageIds));
+  return assignSurfaceIds(surfaces).map((surface) => ({
+    ...surface,
+    receiptRefs: surface.receiptRefs ?? [],
+  }));
+}
+
+// Raw worker checkpoints still need their original receipt values validated.
+export function assignSurfaceIds<T extends JsonObject>(
+  surfaces: T[],
+  historyIds?: ReadonlySet<unknown>,
+) {
+  const declared = new Set(surfaces.flatMap(coverageIds));
+  const reserved = (id: string) => declared.has(id) || historyIds?.has(id);
   const surfaceIds = new Set<string>();
   return surfaces.map((surface) => {
-    const explicitId = surface.id;
+    const explicitId = typeof surface.id === "string" ? surface.id : undefined;
     const baseId =
       explicitId ??
       `surface-${sha256Text(JSON.stringify(surface)).slice(0, 16)}`;
     let id = baseId;
-    if (
-      surfaceIds.has(id) ||
-      (explicitId === undefined && reservedSurfaceIds.has(id))
-    ) {
-      let suffix = 2;
-      do {
-        id = `${baseId}-${suffix}`;
-        suffix += 1;
-      } while (surfaceIds.has(id) || reservedSurfaceIds.has(id));
+    let suffix = 2;
+    // Only an authored ID can claim a name reserved anywhere in the history.
+    while (surfaceIds.has(id) || (id !== explicitId && reserved(id))) {
+      id = `${baseId}-${suffix}`;
+      suffix += 1;
     }
     surfaceIds.add(id);
-    return { ...surface, id, receiptRefs: surface.receiptRefs ?? [] };
+    return { ...surface, id };
   });
 }
 
@@ -4028,9 +4048,10 @@ function inventoryStrategy(
 
 export function validateFindingSemantics(
   findings: CanonicalDraft["findings"],
+  firstIndex = 0,
 ): void {
   for (const [index, finding] of findings.entries()) {
-    const context = `scan draft: findings[${index}]`;
+    const context = `scan draft: findings[${firstIndex + index}]`;
     const { severity } = finding;
     if (
       severity.score !== undefined &&
