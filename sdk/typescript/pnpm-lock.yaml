@@ -42,8 +42,8 @@ importers:
         specifier: 0.8.4
         version: 0.8.4
       incur:
-        specifier: 0.11.0
-        version: 0.11.0
+        specifier: 0.12.1
+        version: 0.12.1
       ink:
         specifier: 8.0.0
         version: 8.0.0(@types/react@19.3.3)(react@19.3.1)
@@ -864,8 +864,8 @@ packages:
     resolution: {integrity: sha512-FRWbddMxfkjiB7z+aQDWIR+E34xo9I8c9mtK2RPv8PmMzKRvrdsreHL/Ui/TmwHJfhHChEtsFPyMHKI+xuarQQ==}
     engines: {node: ^22.0.0 || ^24.0.0 || ^25.0.0 || >=26.0.0}
 
-  incur@0.11.0:
-    resolution: {integrity: sha512-AGGhE0eeFtGHLLNMVyuSymylZIgc1gi3+aRPqQd6zZCsFyvmpxKtvUBNPbxLP98wiWh6FKHve32ezzwlMt7j6g==}
+  incur@0.12.1:
+    resolution: {integrity: sha512-y5atxNsiBf2nSBbz2GLtdcn0KZ9fOXQjhepCy+/IAvYpPc6e55ZaQdpWpI9Do2sYUczsAq+RQ8+8NJFrIlT4JA==}
     engines: {node: '>=22'}
     hasBin: true
 
@@ -1665,7 +1665,7 @@ snapshots:
 
   graphql@17.0.2: {}
 
-  incur@0.11.0:
+  incur@0.12.1:
     dependencies:
       '@cfworker/json-schema': 4.1.1
       '@modelcontextprotocol/server': 2.4.0
