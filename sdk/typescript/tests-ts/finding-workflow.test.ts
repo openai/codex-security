@@ -2,6 +2,10 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test, mock, spyOn } from "bun:test";
 import { FindingWorkflow, workflowDigest } from "../src/finding-workflow.js";
+import {
+  workflowStages,
+  type WorkflowStages,
+} from "../src/workflow-receipts.js";
 import type { CodexReview } from "../src/deduplication/codex-review.js";
 import {
   CheckpointedReviewRunner,
@@ -151,8 +155,7 @@ test("replay rejects invalid receipts before any operation can run", async () =>
   expect(run).not.toHaveBeenCalled();
 });
 
-test("a pending group write must agree with its saved deduplication", async () => {
-  const { workflowStages } = await import("../src/workflow-receipts.js");
+test("a pending group write must agree with its saved deduplication", () => {
   const stages = {
     scan: { status: "completed", result: null },
     publish: { status: "pending" },
@@ -167,7 +170,7 @@ test("a pending group write must agree with its saved deduplication", async () =
       },
       pendingWrite: { groups: [["a", "b"]] },
     },
-  };
+  } satisfies WorkflowStages;
   expect(workflowStages.parse(stages)).toEqual(stages);
   stages.dedupe.pendingWrite.groups = [["a", "c"]];
   expect(workflowStages.safeParse(stages).success).toBe(false);
