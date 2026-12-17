@@ -1,4 +1,5 @@
 import { resolve } from "node:path";
+import type { StoreCommand } from "./finding-store.js";
 import { isDeepStrictEqual } from "node:util";
 import {
   semgrepPlatformFindingBinding,
@@ -133,7 +134,7 @@ export interface ExternalFindingProvenance {
   inspectorProjectMap?: [string, string][];
 }
 
-export type LocalExternalFindingSelection = { repository: string } & (
+type LocalFindingPins =
   | {
       importId: string;
       findings?: never;
@@ -143,8 +144,11 @@ export type LocalExternalFindingSelection = { repository: string } & (
   | {
       findings: readonly Pick<StoredExternalFinding, "id" | "version">[];
       importId?: never;
-    }
-);
+    };
+
+export type LocalExternalFindingSelection = {
+  repository: string;
+} & LocalFindingPins;
 
 export interface SelectedLocalExternalFindings extends Omit<
   ExternalFindings,
@@ -732,10 +736,10 @@ export async function requireMatchingRepository(
 }
 
 /** @internal Resolve and protect the local checkout and workbench state directory. */
-async function localContext(
+async function localContext<Mode extends "read" | "import">(
   selectedRepository: string,
   dependencies: LocalExternalImportDependencies,
-  mode: "import" | "read" = "import",
+  mode: Mode,
 ) {
   dependencies.signal?.throwIfAborted();
   const environment = workbenchEnvironment(
@@ -762,41 +766,65 @@ async function localContext(
           () => canonicalConfigPath(lexicalPath),
           dependencies.signal,
         );
-  const protectedRoot = [
-    ...new Set([
-      repository,
-      ...(mode === "read" ? [lexicalRepository] : []),
-      ...(await abortable(
-        () =>
-          commandGitProtectionRoots(path, environment, dependencies.signal, {
-            requestedPaths: [lexicalPath, lexicalRepository],
-          }),
-        dependencies.signal,
-      )),
-    ]),
-  ];
-  requireOutputOutsideRepositories(
-    protectedRoot,
-    await abortable(
+  async function protect(paths: readonly string[]) {
+    const roots = [...new Set(paths)];
+    const state = await abortable(
       () => canonicalizeModelSafePath(environment.CODEX_SECURITY_STATE_DIR),
       dependencies.signal,
-    ),
-    "runtime",
+    );
+    requireOutputOutsideRepositories(roots, state, "runtime");
+    return roots;
+  }
+  const gitRoots = await abortable(
+    () =>
+      commandGitProtectionRoots(path, environment, dependencies.signal, {
+        requestedPaths: [lexicalPath, lexicalRepository],
+      }),
+    dependencies.signal,
   );
-  return {
+  const protectedRoot = await protect([
     repository,
-    selectedPath: path,
-    options: {
-      pluginRoot: await abortable(
-        () => bundledPluginRoot(),
-        dependencies.signal,
-      ),
-      environment,
-      protectedRoot,
-      signal: dependencies.signal,
-      failureMessage: "Could not access imported local findings",
-    },
+    ...(mode === "read" ? [lexicalRepository] : []),
+    ...gitRoots,
+  ]);
+  const options = {
+    pluginRoot: await abortable(() => bundledPluginRoot(), dependencies.signal),
+    environment,
+    protectedRoot,
+    signal: dependencies.signal,
+    failureMessage: "Could not access imported local findings",
   };
+  // Capture bytes now. Recheck the working directory when a deferred import actually runs.
+  function prepare<
+    K extends (Mode extends "import"
+      ? "store-external-findings"
+      : Exclude<keyof LocalFindingCommands, "store-external-findings">),
+    Input extends LocalFindingCommands[K]["input"],
+  >(command: K, input: Input) {
+    const payload = JSON.stringify({ repository, ...input });
+    return async () => {
+      const { signal, runWorkbench: execute = runWorkbench } = dependencies;
+      signal?.throwIfAborted();
+      let roots = protectedRoot;
+      if (mode === "import") {
+        const current = await abortable(
+          () => localGitProtectionRoots(process.cwd(), environment, signal),
+          signal,
+        );
+        roots = await protect([...roots, ...current]);
+      }
+      const result = await abortable(() => {
+        signal?.throwIfAborted();
+        return execute(
+          { ...options, protectedRoot: roots },
+          [command],
+          payload,
+        );
+      }, signal);
+      return result as LocalFindingCommands<Input>[K]["output"];
+    };
+  }
+  return { repository, selectedPath: path, options, prepare };
 }
 
 /** Prepare scanner evidence without writing state or performing a security assessment. */
@@ -844,7 +872,11 @@ export async function prepareNormalizedLocalImport(
     platform,
   }));
   const [source] = sources;
-  const context = await localContext(settings.repository, dependencies);
+  const context = await localContext(
+    settings.repository,
+    dependencies,
+    "import",
+  );
   let matched = false;
   if (source) {
     if (
@@ -877,14 +909,9 @@ export async function prepareNormalizedLocalImport(
         `Imported repository ${JSON.stringify(source.url)} does not match a configured fetch remote of ${context.repository}.`,
       );
   }
-  return preparedLocalStorage(
-    current,
-    settings,
-    context,
-    dependencies,
-    matched,
-    { sourceRepositories: sources },
-  );
+  return preparedLocalStorage(current, settings, context, matched, {
+    sourceRepositories: sources,
+  });
 }
 
 // A scanner can repeat the same repository reference for every finding in a run.
@@ -951,7 +978,11 @@ export async function prepareLocalImport(
     dependabotSource = native;
   }
   if (parsedInput === undefined) validateSourceRecords(current, "reader");
-  const context = await localContext(options.repository, dependencies);
+  const context = await localContext(
+    options.repository,
+    dependencies,
+    "import",
+  );
   const references = [...readerSources, ...parsedSources];
   if (isLocalOnly(provider)) {
     const local = LOCAL_ONLY_PROVIDERS[provider];
@@ -981,7 +1012,6 @@ export async function prepareLocalImport(
       current,
       options,
       context,
-      dependencies,
       bound,
       source ? { sourceRepositories: [source] } : {},
     );
@@ -1521,7 +1551,6 @@ export async function prepareLocalImport(
     current,
     options,
     context,
-    dependencies,
     matchesRepositoryRemote,
     {
       sourceRepositories: distinctSourceRepositories(storedSources),
@@ -1538,20 +1567,19 @@ function preparedLocalStorage(
   { provider, sourceKey }: NormalizedLocalImportOptions,
   {
     repository,
-    options: workbenchOptions,
-  }: Awaited<ReturnType<typeof localContext>>,
-  dependencies: LocalExternalImportDependencies,
+    options: { signal },
+    prepare,
+  }: Awaited<ReturnType<typeof localContext<"import">>>,
   matchesRepositoryRemote: boolean,
   provenance: ExternalFindingProvenance,
 ): PreparedLocalExternalImport {
-  dependencies.signal?.throwIfAborted();
+  signal?.throwIfAborted();
   const preview = {
     ...cloneImportPreview(current),
     repository,
     source: { provider, source_key: sourceKey },
   };
-  const payload = JSON.stringify({
-    repository,
+  const store = prepare("store-external-findings", {
     provider,
     sourceKey,
     read: current.read,
@@ -1567,7 +1595,7 @@ function preparedLocalStorage(
     matchesRepositoryRemote,
     preview,
     async import() {
-      dependencies.signal?.throwIfAborted();
+      signal?.throwIfAborted();
       const disposition = externalImportDisposition(current);
       if (disposition === "failed")
         throw new NoPublishableFindingsError(cloneImportPreview(current));
@@ -1587,45 +1615,8 @@ function preparedLocalStorage(
           counts: { created: 0, updated: 0, unchanged: 0 },
         };
       }
-      const protectedRoot = [
-        ...new Set([
-          ...workbenchOptions.protectedRoot,
-          ...(await abortable(
-            () =>
-              localGitProtectionRoots(
-                process.cwd(),
-                workbenchOptions.environment,
-                dependencies.signal,
-              ),
-            dependencies.signal,
-          )),
-        ]),
-      ];
-      requireOutputOutsideRepositories(
-        protectedRoot,
-        await abortable(
-          () =>
-            canonicalizeModelSafePath(
-              workbenchOptions.environment.CODEX_SECURITY_STATE_DIR,
-            ),
-          dependencies.signal,
-        ),
-        "runtime",
-      );
-      const result = await abortable(() => {
-        dependencies.signal?.throwIfAborted();
-        return (dependencies.runWorkbench ?? runWorkbench)(
-          { ...workbenchOptions, protectedRoot },
-          ["store-external-findings"],
-          payload,
-        );
-      }, dependencies.signal);
-      return {
-        ...summary,
-        importId: result["importId"] as string,
-        findings: result["findings"] as unknown as StoredExternalFinding[],
-        counts: result["counts"] as LocalExternalImportResult["counts"],
-      };
+      const { importId, findings, counts } = await store();
+      return { ...summary, importId, findings, counts };
     },
   };
 }
@@ -1643,17 +1634,16 @@ export async function readLocalExternalFindings(
   dependencies: LocalExternalImportDependencies,
 ) {
   dependencies.signal?.throwIfAborted();
-  if (selection.id !== undefined) requireIdentity(selection.id, "Finding id");
-  const { selectedPath, result } = await runLocalFindingWorkbench(
+  const { id } = selection;
+  if (id !== undefined) requireIdentity(id, "Finding id");
+  const { selectedPath, prepare } = await localContext(
     selection.repository,
-    "read-external-findings",
-    { id: selection.id },
     dependencies,
+    "read",
   );
-  return {
-    repository: selectedPath,
-    findings: result["findings"] as unknown as StoredExternalFinding[],
-  };
+  const read = prepare("read-external-findings", { id });
+  const { findings } = await read();
+  return { repository: selectedPath, findings };
 }
 
 /** Read the precise versions selected by the caller or captured by an earlier import. */
@@ -1662,19 +1652,18 @@ export async function selectLocalExternalFindings(
   dependencies: LocalExternalImportDependencies = {},
 ): Promise<SelectedLocalExternalFindings> {
   const { repository, importId, findings } = selection;
-  if ((importId === undefined) === (findings === undefined))
+  let pins: LocalFindingPins;
+  if (importId !== undefined && findings === undefined)
+    pins = { importId, ifCurrent: selection.ifCurrent };
+  else if (findings !== undefined && importId === undefined)
+    pins = { findings: findings.map(({ id, version }) => ({ id, version })) };
+  else
     throw new CodexSecurityError(
       "Select one import ID or a list of versioned findings.",
     );
-  const { result } = await runLocalFindingWorkbench(
-    repository,
-    "read-external-findings",
-    importId !== undefined
-      ? { importId, ifCurrent: selection.ifCurrent }
-      : { findings: findings!.map(({ id, version }) => ({ id, version })) },
-    dependencies,
-  );
-  return result as unknown as SelectedLocalExternalFindings;
+  const { prepare } = await localContext(repository, dependencies, "read");
+  const read = prepare("read-external-findings", pins);
+  return read();
 }
 
 /** List this checkout's nonempty imports, most recent first. */
@@ -1682,30 +1671,20 @@ export async function listLocalExternalImports(
   { repository }: { repository: string },
   dependencies: LocalExternalImportDependencies = {},
 ): Promise<StoredExternalImport[]> {
-  const { result } = await runLocalFindingWorkbench(
-    repository,
-    "list-external-imports",
-    {},
-    dependencies,
-  );
-  return result["imports"] as unknown as StoredExternalImport[];
+  const { prepare } = await localContext(repository, dependencies, "read");
+  const list = prepare("list-external-imports", {});
+  return (await list()).imports;
 }
 
 /** @internal Attach Cloud acknowledgements to the versions that were submitted. */
 export async function recordExternalFindingPublications(
-  input: CloudFindingDestination & {
-    repository: string;
-    entries: LocalFindingReceipt[];
-  },
+  input: PublicationReceipts & { repository: string },
   dependencies: LocalExternalImportDependencies = {},
 ): Promise<void> {
   const { repository, ...receipt } = input;
-  await runLocalFindingWorkbench(
-    repository,
-    "record-external-finding-publications",
-    receipt,
-    dependencies,
-  );
+  const { prepare } = await localContext(repository, dependencies, "read");
+  const record = prepare("record-external-finding-publications", receipt);
+  await record();
 }
 
 /** Read the destination and receipt for each acknowledged finding version. */
@@ -1713,34 +1692,45 @@ export async function listLocalFindingPublications(
   { repository, id }: { repository: string; id?: string },
   dependencies: LocalExternalImportDependencies = {},
 ): Promise<StoredFindingPublication[]> {
-  const { result } = await runLocalFindingWorkbench(
-    repository,
-    "list-external-finding-publications",
-    { id },
-    dependencies,
-  );
-  return result["publications"] as unknown as StoredFindingPublication[];
+  const { prepare } = await localContext(repository, dependencies, "read");
+  const list = prepare("list-external-finding-publications", { id });
+  return (await list()).publications;
 }
 
-/** @internal Run a command against the workbench for the selected checkout. */
-async function runLocalFindingWorkbench(
-  path: string,
-  command: string,
-  selection: Record<string, unknown>,
-  dependencies: LocalExternalImportDependencies,
-) {
-  const { repository, selectedPath, options } = await localContext(
-    path,
-    dependencies,
-    "read",
-  );
-  const result = await abortable(() => {
-    dependencies.signal?.throwIfAborted();
-    return (dependencies.runWorkbench ?? runWorkbench)(
-      options,
-      [command],
-      JSON.stringify({ repository, ...selection }),
-    );
-  }, dependencies.signal);
-  return { selectedPath, result };
-}
+type PublicationReceipts = CloudFindingDestination & {
+  entries: LocalFindingReceipt[];
+};
+
+// Only pinned reads include the selection summary and any stored reader provenance.
+type FindingRows = { findings: Omit<StoredExternalFinding, "provenance">[] };
+type FindingRead =
+  | { id?: string; importId?: never; findings?: never }
+  | (LocalFindingPins & { id?: never });
+
+type LocalFindingCommands<Selection = FindingRead> = {
+  "read-external-findings": StoreCommand<
+    FindingRead,
+    Selection extends LocalFindingPins
+      ? SelectedLocalExternalFindings
+      : FindingRows
+  >;
+  "store-external-findings": StoreCommand<
+    ExternalFindings &
+      Pick<NormalizedLocalImportOptions, "provider" | "sourceKey"> & {
+        provenance: ExternalFindingProvenance;
+      },
+    FindingRows & Pick<LocalExternalImportResult, "importId" | "counts">
+  >;
+  "list-external-imports": StoreCommand<
+    Record<string, never>,
+    { imports: StoredExternalImport[] }
+  >;
+  "record-external-finding-publications": StoreCommand<
+    PublicationReceipts,
+    { recorded: number }
+  >;
+  "list-external-finding-publications": StoreCommand<
+    { id?: string },
+    { publications: StoredFindingPublication[] }
+  >;
+};
