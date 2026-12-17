@@ -77,6 +77,8 @@
     "skills/attack-path-analysis/agents/openai.yaml",
     "skills/attack-path-analysis/references/attack-path-facts.md",
     "skills/attack-path-analysis/references/severity-policy.md",
+    "skills/chain-findings/SKILL.md",
+    "skills/chain-findings/agents/openai.yaml",
     "skills/check-skills/SKILL.md",
     "skills/check-skills/agents/openai.yaml",
     "skills/cloud-findings/SKILL.md",

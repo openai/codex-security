@@ -12,9 +12,8 @@ run scans from a terminal, or build security workflows with the
 
 ## Quick start
 
-You need Node.js 22.x (22.13.0 or later), 24.x, or 26.x. The CLI ships
-with the [security plugin](sdk/typescript/README.md#install) and uses Node.js
-for scan storage, recovery, and exports.
+You need Node.js 22.x (22.13.0 or later), 24.x, or 26.x, plus Python 3.10 or
+later. Python 3.10 also requires `tomli`.
 
 Install the CLI globally and sign in.
 
