@@ -13,6 +13,7 @@ import {
   repositoryTools,
 } from "./git-generation";
 import { historyPredates } from "./repository-migrations";
+import { canonicalScanRoot } from "./state-path";
 
 type Target = {
   id: string;
@@ -122,7 +123,8 @@ function historyTools(
   }
   for (const path of paths) {
     if (resolve(path) !== path) return;
-    for (const spelling of new Set([path, resolvedPathText(path, false)])) {
+    // A file may now block a saved path below a checkout root.
+    for (const spelling of new Set([path, canonicalScanRoot(path, true)])) {
       if (!spelling.isWellFormed()) return;
       if (
         !statSync(spelling, { throwIfNoEntry: false })?.isDirectory() &&

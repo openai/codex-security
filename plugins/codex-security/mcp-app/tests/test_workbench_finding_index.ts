@@ -1,11 +1,49 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { test } from "node:test";
 import { pipedWorkbench } from "./support/commands.ts";
-import { createLinkedHistory } from "./workbench-repository-fixture.ts";
+import {
+  createLinkedHistory,
+  createRemediationHistory,
+} from "./workbench-repository-fixture.ts";
 
 type Filters = Record<string, string | number>;
+
+for (const other of [false, true])
+  test(
+    `findings stay available when a file blocks a scan path in ${other ? "another" : "the same"} checkout`,
+    { skip: process.platform !== "linux" },
+    async (t) => {
+      const { state, targetPath, git, start, scanId } =
+        await createRemediationHistory(t, "finding", "cause");
+      const root = other ? targetPath + "-other" : targetPath;
+      if (other) git("clone", "--quiet", targetPath, root);
+      const component = join(root, "component");
+      const scanned = other ? join(component, "nested") : component;
+      mkdirSync(scanned, { recursive: true });
+      writeFileSync(join(scanned, "file.ts"), "export {};");
+      await start(scanned, "2026-01-02T00:00:00Z");
+      rmSync(component, { recursive: true });
+      writeFileSync(component, "replacement");
+
+      const env = { ...process.env, CODEX_SECURITY_GIT: undefined };
+      const findings = (repository: string) =>
+        pipedWorkbench(state, "list-global-findings", { repository }, env)
+          .findings;
+      assert.equal(findings(targetPath)[0].scanId, scanId);
+      const { repositories } = pipedWorkbench(
+        state,
+        "list-repositories",
+        { status: "open_findings" },
+        env,
+      );
+      assert.equal(repositories.length, 1);
+      assert.equal(repositories[0].targetPath, targetPath);
+      assert.equal(repositories[0].openFindingsCount, 1);
+      assert.throws(() => findings(scanned), /checkout no longer matches/);
+    },
+  );
 
 test(
   "indexed findings and repository pages stay scoped across checkouts",
