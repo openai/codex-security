@@ -5,154 +5,90 @@ import {
 import { DEEP_SCAN_SETTINGS, DeepScanSettingsSchema } from "./scan-settings.js";
 
 type Row = { label: string; description: string };
-type Group = readonly [title: string, names: readonly string[]];
 
-const COMMAND_GROUPS: readonly Group[] = [
-  [
-    "Scan and fix",
-    ["scan", "dependency", "policy", "validate", "patch", "verify-fix"],
-  ],
-  [
-    "Review results",
-    ["scans", "findings", "classify-severity", "dedupe", "suggest-owners"],
-  ],
-  ["Import and share", ["import", "publish", "export", "hackerone"]],
-  ["Automate", ["bulk-scan", "scan-components", "install-hook"]],
-  [
-    "Configure and troubleshoot",
-    ["login", "logout", "init", "info", "feedback", "update"],
-  ],
-];
+// Static groups list names in display order. Generated groups already supply arrays.
+type Group = string | readonly string[];
 
-const SCAN_GROUPS: readonly Group[] = [
-  [
-    "Scope (at most one: --path, --diff, --working-tree)",
-    ["path", "diff", "head", "working-tree", "base"],
-  ],
-  ["Configuration", ["config", "mode", "knowledge-base", "dry-run"]],
-  [
-    "Dependencies and leads (local scans)",
-    [
-      "include-dependencies",
-      "dependency-source",
-      "dependency-workers",
-      "leads",
-      "lead-workers",
-      "on-lead-resolution-failure",
-    ],
-  ],
-  ["Model and authentication", ["auth", "model", "effort", "provider"]],
-  [
-    "Deep Scan (deep mode only)",
-    DEEP_SCAN_SETTINGS.flatMap(([, , , flag]) =>
-      flag === null ? [] : [flag.slice(2)],
-    ),
-  ],
-  [
-    "Results, progress, and limits",
-    [
-      "output-dir",
-      "archive-existing",
-      "owner-suggestions",
-      "max-cost",
-      "max-time",
-      "show-cost",
-      "fail-on-severity",
-      "headless",
-      "verbose",
-    ],
-  ],
-  ["Patch after scanning", ["patch", "patch-severity", "create-pr"]],
-];
+function groupNames(group: Group) {
+  return typeof group === "string" ? group.split(/\s+/u) : group;
+}
 
-const PUBLISH_GROUPS: readonly Group[] = [
-  ["Input", ["scan", "scan-dir", "finding-id", "workflow-id"]],
-  ["Destination", ["to", "findings-url"]],
-  [
-    "Linear",
-    [
-      "linear-team",
-      "linear-project",
-      "linear-assignee",
-      "linear-api-key",
-      "project",
-    ],
-  ],
-  ["Publishing", ["dry-run", "skip-existing"]],
-];
-
-const VALIDATE_GROUPS: readonly Group[] = [
-  [
-    "Investigation",
-    ["package", "sources", "sinks", "analyzer-input", "config"],
-  ],
-  ["Finding context", ["context", "context-file", "knowledge-base"]],
-  ["Reports", ["report-file", "progress-events", "output-schema"]],
-  ["Saved scans and integrations", ["scan", "provider", "history", "records"]],
-  [
-    "Model and authentication",
-    ["model", "effort", "auth", "cyber-access-program", "codex"],
-  ],
-];
-
-const VALUE_LABELS: Record<string, string> = {
-  sources: "function",
-  sinks: "function",
-  "analyzer-input": "name=path",
-  "progress-events": "file",
-  context: "text",
-  "context-file": "file",
-  "output-schema": "file",
-  "report-file": "file",
-  config: "file",
-  path: "path",
-  "knowledge-base": "path",
-  leads: "file.sarif",
-  "dependency-source": "dir",
-  "dependency-workers": "count",
-  "lead-workers": "count",
-  "on-lead-resolution-failure": "fail|warn",
-  "scan-prompt-file": "file",
-  "validation-prompt-file": "file",
-  "post-scan-prompt-file": "file",
-  diff: "ref",
-  head: "ref",
-  base: "ref",
-  model: "model",
-  "output-dir": "path",
-  "scan-dir": "path",
-  "plugin-path": "path",
-  "source-root": "path",
-  "avit-template": "file",
-  python: "path",
-  codex: "key=value",
-  "max-cost": "usd",
-  "max-total-cost": "usd",
-  "max-time": "minutes",
-  "max-time-hours": "hours",
-  "fail-on-severity": "level",
-  "patch-severity": "level",
-  severity: "level",
-  scan: "scan-id",
-  "finding-id": "id",
-  "findings-url": "url",
-  output: "file",
-  csv: "file",
-  json: "file",
-  rubric: "file",
-  "export-format": "format",
-  "filter-output": "keys",
-  "token-limit": "count",
-  "token-offset": "count",
-  to: "destination",
+const COMMAND_GROUPS = {
+  "Scan and fix": "scan dependency policy validate patch verify-fix",
+  "Review results": "scans findings classify-severity dedupe suggest-owners",
+  "Import and share": "import publish export hackerone",
+  Automate: "bulk-scan scan-components install-hook",
+  "Configure and troubleshoot": "login logout init info feedback update",
 };
+
+const SCAN_GROUPS = {
+  "Scope (at most one: --path, --diff, --working-tree)":
+    "path diff head working-tree base",
+  Configuration: "config mode knowledge-base dry-run",
+  "Dependencies and leads (local scans)":
+    "include-dependencies dependency-source dependency-workers leads lead-workers on-lead-resolution-failure",
+  "Model and authentication": "auth model effort provider",
+  "Deep Scan (deep mode only)": DEEP_SCAN_SETTINGS.flatMap(([, , , flag]) =>
+    flag === null ? [] : [flag.slice(2)],
+  ),
+  "Results, progress, and limits":
+    "output-dir archive-existing owner-suggestions max-cost max-time show-cost fail-on-severity headless verbose",
+  "Patch after scanning": "patch patch-severity create-pr",
+};
+
+const PUBLISH_GROUPS = {
+  Input: "scan scan-dir finding-id workflow-id",
+  Destination: "to findings-url",
+  Linear: "linear-team linear-project linear-assignee linear-api-key project",
+  Publishing: "dry-run skip-existing",
+};
+
+const VALIDATE_GROUPS = {
+  Investigation: "package sources sinks analyzer-input config",
+  "Finding context": "context context-file knowledge-base",
+  Reports: "report-file progress-events output-schema",
+  "Saved scans and integrations": "scan provider history records",
+  "Model and authentication": "model effort auth cyber-access-program codex",
+};
+
+const FLAGS_BY_VALUE_LABEL = {
+  function: "sources sinks",
+  "name=path": "analyzer-input",
+  file:
+    "progress-events context-file output-schema report-file config scan-prompt-file validation-prompt-file " +
+    "post-scan-prompt-file avit-template output csv json rubric",
+  text: "context",
+  path: "path knowledge-base output-dir scan-dir plugin-path source-root python",
+  "file.sarif": "leads",
+  dir: "dependency-source",
+  count: "dependency-workers lead-workers token-limit token-offset",
+  "fail|warn": "on-lead-resolution-failure",
+  ref: "diff head base",
+  model: "model",
+  "key=value": "codex",
+  usd: "max-cost max-total-cost",
+  minutes: "max-time",
+  hours: "max-time-hours",
+  level: "fail-on-severity patch-severity severity",
+  "scan-id": "scan",
+  id: "finding-id",
+  url: "findings-url",
+  format: "export-format",
+  keys: "filter-output",
+  destination: "to",
+};
+const VALUE_LABELS = Object.fromEntries(
+  Object.entries(FLAGS_BY_VALUE_LABEL).flatMap(([label, group]) =>
+    groupNames(group).map((name) => [name, label] as const),
+  ),
+);
 
 const OUTPUT_FLAGS = ["format", "json", "filter-output", "full-output"];
 
-const OUTPUT_GROUPS: readonly Group[] = [
-  ["Help and version", ["help", "version"]],
-  ["Output", OUTPUT_FLAGS],
-];
+const OUTPUT_GROUPS = {
+  "Help and version": "help version",
+  Output: OUTPUT_FLAGS,
+};
 
 const IMPORT_CHOICES: Row[] = Object.entries({
   "Live provider": "Run one of the collectors listed below.",
@@ -293,15 +229,15 @@ export function formatCliHelp(
     [header[1], header[3] && wrap(header[3], width)].filter(Boolean).join("\n"),
   ];
   const paragraph = (text: string) => sections.push(wrap(text, width));
-  function table(title: string, rows: Row[], groups?: readonly Group[]) {
+  function table(title: string, rows: Row[], groups?: Record<string, Group>) {
     if (!groups) {
       sections.push(renderRows(title, rows, width));
       return;
     }
     const remaining = new Map(rows.map((row) => [rowName(row), row]));
-    for (const [heading, names] of groups) {
+    for (const [heading, group] of Object.entries(groups)) {
       const selected: Row[] = [];
-      for (const name of names) {
+      for (const name of groupNames(group)) {
         const row = remaining.get(name);
         if (row) selected.push(row);
         remaining.delete(name);
