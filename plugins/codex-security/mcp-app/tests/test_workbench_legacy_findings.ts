@@ -114,6 +114,28 @@ test(
     assert.deepEqual(details(), original);
     assert.deepEqual(await readFile(report), refreshed);
 
+    await t.test(
+      "legacy repair retries a busy writer before updating details",
+      async (t) => {
+        const { backfillLegacyDetails } = await importPluginSource(
+          "src/workbench/legacy-findings.ts",
+        );
+        clear();
+        const exec = db.exec.bind(db);
+        let attempts = 0;
+        t.mock.method(db, "exec", (sql: string) => {
+          if (sql === "BEGIN IMMEDIATE" && ++attempts === 1)
+            throw Object.assign(new Error("database is locked"), {
+              errcode: 5,
+            });
+          exec(sql);
+        });
+        assert.equal(await backfillLegacyDetails(db, scanId), true);
+        assert.equal(attempts, 2);
+        assert.deepEqual(details(), original);
+      },
+    );
+
     clear();
     const bytes = await readFile(manifest);
     await writeFile(manifest, Buffer.concat([bytes, Buffer.from(" ")]));

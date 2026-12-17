@@ -1,3 +1,5 @@
+import { setTimeout } from "node:timers/promises";
+import { sqliteBusy } from "../sqlite";
 import { usesScanAdmissions } from "./database";
 import { hash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
@@ -97,7 +99,17 @@ export async function backfillLegacyDetails(
   }
 
   if (!updates.length) return false;
-  db.exec("BEGIN IMMEDIATE");
+  // Only retry admission. Once the writer lock is held, recheck the saved
+  // inputs below and never repeat a report write.
+  for (let attempt = 0; ; attempt++) {
+    try {
+      db.exec("BEGIN IMMEDIATE");
+      break;
+    } catch (error) {
+      if (attempt === 4 || !sqliteBusy(error, true)) throw error;
+      await setTimeout(50 * 2 ** attempt);
+    }
+  }
   let committed = false;
   try {
     // Another scan's progress also changes data_version. Recheck the repair
