@@ -5,8 +5,8 @@ import {
   investigationServer,
   isCommandEvidence,
   selectDependencyEvidenceServers,
-} from "../src/exploitability/evidence-sources.js";
-import { dependencyRecordHash } from "../src/exploitability/attempt-store.js";
+} from "../src/validation/evidence-sources.js";
+import { dependencyRecordHash } from "../src/validation/attempt-store.js";
 
 test("only successful native commands become local evidence", () => {
   const capture = createDependencyEvidenceCapture({});

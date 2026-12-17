@@ -297,6 +297,7 @@ describe("CodexSecurity headless patching", () => {
     });
     expect(requestMetadata(captured.codex?.configOverrides)).toMatchObject({
       codex_security_surface: "sdk",
+      codex_security_patch_mode: "standard",
     });
     expect(captured.thread).not.toHaveProperty("sandboxMode");
     expect(captured.thread).not.toHaveProperty("networkAccessEnabled");

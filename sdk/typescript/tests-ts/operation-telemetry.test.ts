@@ -67,6 +67,19 @@ test("journals early failures without copying target paths or diagnostic text", 
   );
 });
 
+test("SDK patch receipts include the mode even when input validation fails", async () => {
+  const root = await temporaryDirectory();
+  await using client = trackedClient({ CODEX_SECURITY_STATE_DIR: root });
+  await expect(
+    client.patch({ repositoryPath: join(root, "missing"), finding: "issue" }),
+  ).rejects.toThrow();
+  const { events } = await readOperationTelemetry(root);
+  expect(events).toMatchObject([
+    { type: "attempt_started", command: "patch", mode: "standard" },
+    { type: "attempt_finished", command: "patch", mode: "standard" },
+  ]);
+});
+
 test.each(["scan", "validate", "policy"] as const)(
   "explicit %s output stays empty through runtime preparation",
   async (command) => {
