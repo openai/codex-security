@@ -141,6 +141,14 @@ export function readWorkerDraft(
             previous.push(item);
     }
   }
+  // Check links before allocating suffixes. Otherwise a missing reference
+  // could accidentally point to an unrelated candidate after projection.
+  for (const task of deferred)
+    if (
+      Array.isArray(task.surfaceIds) &&
+      task.surfaceIds.some((id) => !latest.has(id))
+    )
+      return;
   const projected = surfaceIds(surfaces);
   reviewState.surfaces = projected;
   reviewState.deferred = deferred.map((row) => {

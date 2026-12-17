@@ -4,7 +4,12 @@ import { readFile, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import { test, type TestContext } from "node:test";
 import { importPluginSource, importSource } from "./import-module.ts";
-import { finding, apiSurface, reviewSurface } from "./scan-draft-fixture.ts";
+import {
+  finding,
+  apiSurface,
+  reviewSurface,
+  scanId,
+} from "./scan-draft-fixture.ts";
 import {
   createWorkerFixture,
   writePrivateFile,
@@ -351,6 +356,33 @@ test(
     assert.ok(warnings.some((text) => text.includes("remediation")));
   },
 );
+
+test("a generated surface ID cannot claim an unresolved task link", async () => {
+  const { deadlineHistory, readWorkerDraft } = await importSource(
+    "src/workbench/deep-worker-history.ts",
+  );
+  const history = deadlineHistory(
+    ["first", "second"].map((candidateId, index) => ({
+      path: String(index),
+      value: {
+        scanId,
+        complete: false,
+        findings: [],
+        reviewState: {
+          surfaces: [{ ...apiSurface("needs_follow_up", []), candidateId }],
+          deferred: index
+            ? []
+            : [{ id: "task", reason: "Verify", surfaceIds: ["api-2"] }],
+        },
+      },
+    })),
+    [],
+  );
+  assert.equal(
+    readWorkerDraft({}, history, (review: unknown) => review),
+    undefined,
+  );
+});
 
 test(
   "A deadline preserves surface links when a candidate is attached or removed",
