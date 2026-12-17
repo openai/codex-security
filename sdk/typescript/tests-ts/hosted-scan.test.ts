@@ -1747,17 +1747,22 @@ test("a late cancel preserves a previously committed hosted failure", async () =
 });
 
 test.each([
-  { status: "completed" as const, sessionId: "known-session" },
-  { status: "failed" as const, sessionId: undefined },
+  { status: "completed" as const, sessionId: "known-session", mutate: false },
+  { status: "failed" as const, sessionId: undefined, mutate: false },
+  { status: "completed" as const, sessionId: "known-session", mutate: true },
 ])(
-  "$status mismatched execution receipts are retained without accounting or retry",
-  async ({ status, sessionId }) => {
+  "$status mismatched execution receipts (mutate request: $mutate) are retained without accounting or retry",
+  async ({ status, sessionId, mutate }) => {
     const input = await fixture();
     const usage = { input_tokens: 9, output_tokens: 1 };
     const executor = {
-      run: mock(async () =>
-        receipt({ requestId: "other-request" }, { status, sessionId, usage }),
-      ),
+      run: mock(async (request: ScanExecutionRequest) => {
+        if (mutate) request.requestId = "other-request";
+        return receipt(
+          { requestId: "other-request" },
+          { status, sessionId, usage },
+        );
+      }),
     };
     const result = await runHostedScan(input, { executor });
     expect(executor.run).toHaveBeenCalledTimes(1);

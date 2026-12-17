@@ -8,21 +8,31 @@ import {
 } from "./errors.js";
 import { hostedProgressSchema } from "./worker-progress.js";
 
+/** Shared inputs for one frozen checkout and execution attempt. */
+export const hostedExecutionSchema = z.strictObject({
+  repository: z.string().min(1),
+  revision: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
+  model: z.string().min(1),
+  reasoningEffort: z.string(),
+  identity: z.strictObject({
+    runId: z.string().min(1),
+    attemptId: z.string().min(1),
+    buildId: z.string().min(1),
+  }),
+});
+
 /** One Standard scan. The host owns execution, persistence and reconciliation. */
-export interface ScanExecutionRequest {
+export interface ScanExecutionRequest extends z.infer<
+  typeof hostedExecutionSchema
+> {
   version: 2;
   requestId: string;
   scanId: string;
-  repository: string;
-  revision: string;
   /** When set, review committed changes from this commit to revision. */
   baseRevision?: string;
   scope: { paths: string[]; excludePaths?: string[] };
-  identity: { runId: string; attemptId: string; buildId: string };
   severityRubric?: SeverityRubricSnapshot;
   prompt: string;
-  model: string;
-  reasoningEffort: string;
   runtime: {
     pluginRoot: string;
     pluginVersion: string;

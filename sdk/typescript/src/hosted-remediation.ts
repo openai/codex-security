@@ -14,16 +14,15 @@ import {
   type FindingVerification,
 } from "./remediation.js";
 import {
+  hostedExecutionSchema,
   ScanExecutionResultSchema,
   type ScanExecutionResult,
 } from "./scan-executor.js";
 import { VERSION } from "./version.js";
 
-export const HostedRemediationInputSchema = z.strictObject({
+export const HostedRemediationInputSchema = hostedExecutionSchema.extend({
   version: z.literal(1),
   operation: z.enum(["patch", "verify"]),
-  repository: z.string().min(1),
-  revision: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
   finding: z.strictObject({
     id: z.string().min(1),
     context: z.string().trim().min(1),
@@ -31,13 +30,6 @@ export const HostedRemediationInputSchema = z.strictObject({
   instructions: z.string().optional(),
   validationInstructions: z.string().optional(),
   verificationMode: VerificationModeSchema.optional(),
-  model: z.string().min(1),
-  reasoningEffort: z.string(),
-  identity: z.strictObject({
-    runId: z.string().min(1),
-    attemptId: z.string().min(1),
-    buildId: z.string().min(1),
-  }),
 });
 
 export type HostedRemediationInput = z.infer<
@@ -212,7 +204,7 @@ export async function runHostedRemediationInternal(
     if (request.sandbox === "workspace-write")
       await preloadIntegrationClients();
     signal.throwIfAborted();
-    const rawExecution = await options.executor.run(request, {
+    const rawExecution = await options.executor.run(structuredClone(request), {
       signal,
       onEvent,
     });

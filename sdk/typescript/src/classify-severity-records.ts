@@ -22,42 +22,35 @@ const text = z
 const digest = z.string().regex(/^[a-f0-9]{64}$/u);
 const revision = z.number().int().nonnegative();
 
-const reportSchema = z
-  .object({
-    findingId: text,
-    title: text,
-    summary: text,
-    occurrenceId: text.optional(),
-    severity: z
-      .object({
-        level: z.enum(SCAN_SEVERITIES),
-        rationale: z.string().optional(),
-        changeConditions: z.string().optional(),
-      })
-      .passthrough()
-      .optional(),
-  })
-  .passthrough();
+const reportSchema = z.looseObject({
+  findingId: text,
+  title: text,
+  summary: text,
+  occurrenceId: text.optional(),
+  severity: z
+    .looseObject({
+      level: z.enum(SCAN_SEVERITIES),
+      rationale: z.string().optional(),
+      changeConditions: z.string().optional(),
+    })
+    .optional(),
+});
 
 /** Versioned input for repository-free classification of canonical records. */
-export const classifySeverityRecordsInputSchema = z
-  .object({
-    version: z.literal(1),
-    rubric: severityRubricSchema.optional(),
-    model: text,
-    effort: z.string(),
-    records: z.array(
-      z
-        .object({
-          id: text,
-          revision,
-          findingJson: text,
-          inputSha256: digest,
-        })
-        .strict(),
-    ),
-  })
-  .strict();
+export const classifySeverityRecordsInputSchema = z.strictObject({
+  version: z.literal(1),
+  rubric: severityRubricSchema.optional(),
+  model: text,
+  effort: z.string(),
+  records: z.array(
+    z.strictObject({
+      id: text,
+      revision,
+      findingJson: text,
+      inputSha256: digest,
+    }),
+  ),
+});
 
 export type ClassifySeverityRecordsInput = z.infer<
   typeof classifySeverityRecordsInputSchema
@@ -135,7 +128,7 @@ function validateRecords(
   requestedRuns?: number,
 ) {
   const classificationRuns = reviewRunsOption.parse(requestedRuns);
-  const data = classifySeverityRecordsInputSchema.parse(structuredClone(input));
+  const data = classifySeverityRecordsInputSchema.parse(input);
   const rubric = data.rubric ?? bundledSeverityRubric;
   const ids = new Set<string>();
   for (const record of data.records) {

@@ -52,24 +52,10 @@ export interface ClassifySeverityOptions extends Pick<
   codex?: ReadOnlyCodexOptions["codex"];
 }
 
-export interface SeverityAssessment extends z.infer<typeof decisionSchema> {
-  occurrenceId: string | null;
-  inputSha256: string;
-  source: "existing-severity" | "rubric";
-}
-
-export interface SeverityClassification {
-  schemaVersion: 1;
-  assessedAt: string;
-  /** Absent on legacy results whose review count was not recorded. */
-  classificationRuns?: number;
-  /** SHA-256 of the exact policy text, or the ordered document digest for collections and legacy results. */
-  rubricSha256: string | null;
-  /** Revision of the bundled or remote rubric. Unversioned file inputs and legacy results omit it. */
-  rubricRevision?: number;
-  knowledgeBaseSha256: string | null;
-  assessments: SeverityAssessment[];
-}
+export type SeverityClassification = z.infer<
+  typeof severityClassificationSchema
+>;
+export type SeverityAssessment = SeverityClassification["assessments"][number];
 
 /** @internal Document collections retain their original checkpoint key. */
 export type SeverityClassificationBinding = Omit<
@@ -98,8 +84,11 @@ const digestSchema = z.string().regex(/^[a-f0-9]{64}$/u);
 export const severityClassificationSchema = z.strictObject({
   schemaVersion: z.literal(1),
   assessedAt: z.string().datetime(),
+  /** Absent on legacy results whose review count was not recorded. */
   classificationRuns: classificationRunsSchema.optional(),
+  /** SHA-256 of the exact policy text, or the ordered document digest for collections and legacy results. */
   rubricSha256: digestSchema.nullable(),
+  /** Unversioned file inputs and legacy results omit the rubric revision. */
   rubricRevision: z.number().int().positive().optional(),
   knowledgeBaseSha256: digestSchema.nullable(),
   assessments: z.array(
@@ -109,7 +98,7 @@ export const severityClassificationSchema = z.strictObject({
       source: z.enum(["existing-severity", "rubric"]),
     }),
   ),
-}) satisfies z.ZodType<SeverityClassification>;
+});
 
 /** Classify each supplied report independently, without scanning or writing findings. */
 export async function classifySeverity(

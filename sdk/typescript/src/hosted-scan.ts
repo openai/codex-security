@@ -7,12 +7,12 @@ import {
 import { isRecord } from "./record.js";
 import { VERSION } from "./version.js";
 import {
+  hostedExecutionSchema,
   hostedScanFailureStatus,
   ScanExecutionError,
   type ScanExecutor,
   type ScanExecutionResult,
   type ScanExecutionEvent,
-  type ScanExecutionRequest,
 } from "./scan-executor.js";
 export type { ScanExecutor, ScanExecutionRequest } from "./scan-executor.js";
 import { realpath } from "node:fs/promises";
@@ -34,13 +34,9 @@ import {
 } from "./targets.js";
 import { relativeWithin } from "./trusted-executable.js";
 
-const commitId = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
-
-export const HostedScanInputSchema = z.strictObject({
+export const HostedScanInputSchema = hostedExecutionSchema.extend({
   version: z.literal(2),
-  repository: z.string().min(1),
-  revision: commitId,
-  baseRevision: commitId.optional(),
+  baseRevision: hostedExecutionSchema.shape.revision.optional(),
   scope: z
     .strictObject({
       paths: z.array(z.string().min(1)).min(1),
@@ -49,15 +45,8 @@ export const HostedScanInputSchema = z.strictObject({
     .optional(),
   outputDirectory: z.string().min(1),
   stateDirectory: z.string().min(1),
-  model: z.string().min(1),
-  reasoningEffort: z.string(),
   severityRubric: severityRubricSchema.optional(),
   ownerSuggestions: z.boolean().optional(),
-  identity: z.strictObject({
-    runId: z.string().min(1),
-    attemptId: z.string().min(1),
-    buildId: z.string().min(1),
-  }),
 });
 
 export type HostedScanInput = z.infer<typeof HostedScanInputSchema>;
@@ -265,7 +254,7 @@ export function runHostedScan(
 /** @internal */
 export async function runHostedScanInternal(
   surface: CodexSecuritySurface,
-  value: HostedScanInput,
+  value: unknown,
   options: HostedScanOptions & { diff?: string },
 ) {
   const input = HostedScanInputSchema.parse(value);
@@ -293,7 +282,7 @@ export async function runHostedScanInternal(
       "Hosted diff scans cannot be combined with a path scope.",
     );
   let execution: ScanExecutionResult | undefined;
-  let request: ScanExecutionRequest | undefined;
+  let pluginVersion: string | undefined;
   let scanId: string | undefined;
   let stoppedStatus: "canceled" | "failed" | undefined;
   let outputDirectory = resolve(input.outputDirectory);
@@ -302,17 +291,11 @@ export async function runHostedScanInternal(
     ...context,
     outputDirectory,
     ...(scanId === undefined ? {} : { scanId }),
-    ...(request === undefined
-      ? {}
-      : {
-          pluginVersion: request.runtime.pluginVersion,
-        }),
+    ...(pluginVersion === undefined ? {} : { pluginVersion }),
     provenance: {
       cliVersion: VERSION,
       buildId: input.identity.buildId,
-      ...(request === undefined
-        ? {}
-        : { pluginVersion: request.runtime.pluginVersion }),
+      ...(pluginVersion === undefined ? {} : { pluginVersion }),
     },
     ...(execution === undefined ? {} : { execution }),
   });
@@ -365,7 +348,7 @@ export async function runHostedScanInternal(
         context,
         executor: {
           async run(value, runOptions) {
-            request = value;
+            pluginVersion = value.runtime.pluginVersion;
             execution = await options.executor.run(value, runOptions);
             return execution;
           },

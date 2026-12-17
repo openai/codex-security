@@ -312,6 +312,25 @@ test("the revision is pinned before dispatch and after either operation", async 
   }
 });
 
+test("mutating the dispatched request cannot rebind its receipt or identity", async () => {
+  const input = await fixture("verify");
+  const result = await runHostedRemediation(input, {
+    executor: {
+      async run(request) {
+        request.requestId = "other";
+        request.identity.attemptId = "other";
+        return receipt(request);
+      },
+    },
+  });
+  expect(result).toMatchObject({
+    status: "failed",
+    identity: input.identity,
+    execution: { requestId: "other" },
+    error: { code: "INVALID_RESULT" },
+  });
+});
+
 test("mismatched receipts and unreadable HEAD remain distinct from revision changes", async () => {
   const input = await fixture();
   const mismatch = await recorded(input, { requestId: "other" }, () =>

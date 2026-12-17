@@ -646,14 +646,12 @@ function isRepositoryRelativePatchPath(value: string): boolean {
 const patchChangedFilesSchema = z.array(
   z.string().min(1).refine(isRepositoryRelativePatchPath),
 );
-const patchResponseSchema = z
-  .object({
-    status: FindingPatchSchema.shape.status,
-    changedFiles: patchChangedFilesSchema,
-    verificationReport: z.string().trim().min(1).nullable(),
-    reason: z.string().trim().min(1).nullable(),
-  })
-  .strict();
+const patchResponseSchema = z.strictObject({
+  status: FindingPatchSchema.shape.status,
+  changedFiles: patchChangedFilesSchema,
+  verificationReport: z.string().trim().min(1).nullable(),
+  reason: z.string().trim().min(1).nullable(),
+});
 const patchOutputSchema = z.toJSONSchema(patchResponseSchema);
 delete patchOutputSchema.$schema;
 
@@ -663,21 +661,23 @@ function patchOutcomeFromResponse(
   const { status, changedFiles, verificationReport, reason } = response;
   switch (status) {
     case "verified":
+    case "no_change": {
+      const validFiles =
+        status === "verified"
+          ? changedFiles.length > 0
+          : changedFiles.length === 0;
       if (
-        changedFiles.length === 0 ||
+        !validFiles ||
         !hasPatchEvidence(verificationReport) ||
         reason !== null
       )
-        throw new Error("Invalid verified patch result.");
+        throw new Error(
+          status === "verified"
+            ? "Invalid verified patch result."
+            : "Invalid no-change patch result.",
+        );
       return { status, changedFiles, verificationReport };
-    case "no_change":
-      if (
-        changedFiles.length !== 0 ||
-        !hasPatchEvidence(verificationReport) ||
-        reason !== null
-      )
-        throw new Error("Invalid no-change patch result.");
-      return { status, changedFiles, verificationReport };
+    }
     case "blocked":
     case "failed":
       if (!hasPatchEvidence(reason))
@@ -5185,7 +5185,7 @@ export class CodexSecurity {
                 const request = {
                   version: 2 as const,
                   requestId: randomUUID(),
-                  ...structuredClone(hosted.context),
+                  ...hosted.context,
                   scanId: runtimePaths["CODEX_SECURITY_SCAN_ID"]!,
                   prompt:
                     severityRubric === undefined
@@ -5209,10 +5209,13 @@ export class CodexSecurity {
                 // whether remote execution was accepted.
                 let result;
                 try {
-                  const execution = hosted.executor.run(request, {
-                    signal: signal ?? new AbortController().signal,
-                    onEvent: hosted.onEvent,
-                  });
+                  const execution = hosted.executor.run(
+                    structuredClone(request),
+                    {
+                      signal: signal ?? new AbortController().signal,
+                      onEvent: hosted.onEvent,
+                    },
+                  );
                   // Persist dispatch before terminal handling, even if the executor rejects immediately.
                   const dispatched = workbench(
                     {
