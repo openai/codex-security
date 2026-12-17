@@ -131,8 +131,9 @@ test("recognizes complete empty Endor responses including omitted protobuf objec
       project({
         list: {
           objects: [item],
-          response: { next_page_token: token, next_page_id: "" },
+          response: { next_page_token: token, next_page_id: "", total_size: 1 },
         },
+        count_response: { count: "1" },
       }).source_finding_id,
     ).toBe(item.uuid);
   }
@@ -147,6 +148,14 @@ test.each([
     "Endor list.objects",
   ],
   [{ list: {}, count_response: { count: "13" } }, "summary"],
+  [
+    { list: { objects: [endorFinding()], response: { total_size: 2 } } },
+    "complete export",
+  ],
+  [
+    { list: { objects: [endorFinding()] }, count_response: { count: "2" } },
+    "complete export",
+  ],
   [
     { list: { objects: [] }, group_response: { groups: { example: {} } } },
     "summary",
