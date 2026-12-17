@@ -2170,19 +2170,28 @@ function reconcileDeferredSurfaces(
   const proposals = current.concat(
     inherited.flatMap((source) => source.reviewState.surfaces),
   );
-  const wanted = new Set(proposals.map((surface) => surface.id));
-  const history = sources.map((source) => {
+  type Match = { checkpoint: number; surface: Surface; linked: boolean };
+  const history = new Map<string, Match[]>();
+  for (const { id } of proposals) if (id !== undefined) history.set(id, []);
+  for (const [checkpoint, source] of sources.entries()) {
     const { surfaces, deferred } = source.reviewState;
-    const work = deferred.filter((row) => workIds.has(row.id as string));
-    // A duplicate or candidate-owned surface disqualifies the ID for this checkpoint.
-    const byId = new Map<string, Surface | null>();
-    surfaces.forEach((row) => {
-      const { id } = row;
-      if (id === undefined || !wanted.has(id)) return;
-      byId.set(id, byId.has(id) || carriesCandidate(row) ? null : row);
-    });
-    return { source, byId, links: linkedSurfaces(work) };
-  });
+    const links = linkedSurfaces(
+      deferred.filter(({ id }) => id !== undefined && workIds.has(id)),
+    );
+    for (const surface of surfaces) {
+      const { id } = surface;
+      if (id === undefined) continue;
+      const matches = history.get(id);
+      if (!matches) continue;
+      // A duplicate in any checkpoint or a candidate-owned surface disqualifies this ID.
+      if (
+        matches.at(-1)?.checkpoint === checkpoint ||
+        carriesCandidate(surface)
+      )
+        history.delete(id);
+      else matches.push({ checkpoint, surface, linked: links.has(id) });
+    }
+  }
   const latestDeferred = [...reviewState.deferred];
   appendDeferred(
     latestDeferred,
@@ -2198,31 +2207,31 @@ function reconcileDeferredSurfaces(
     ),
   );
   const firstInherited = current.length;
-  const positions = Map.groupBy(current.keys(), (i) => current[i]!.id);
+  const positions = Map.groupBy(current.keys(), (i) => current[i].id);
   for (const [index, original] of proposals.entries()) {
     const id = original.id;
     if (typeof id !== "string" || carriesCandidate(original)) continue;
     const slots = positions.get(id);
     const position = slots?.[0] ?? current.length;
     if (slots && (slots.length > 1 || current[position] !== original)) continue;
-    const matches = history.filter(({ byId }) => byId.has(id));
-    const previousSurfaces = matches.map(({ byId }) => byId.get(id));
-    if (!previousSurfaces.every((row) => row != null)) continue;
+    const matches = history.get(id);
+    if (!matches?.some(({ linked }) => linked)) continue;
+    const previousSurfaces = matches.map(({ surface }) => surface);
     let surface = original;
     if (index >= firstInherited || retainedFinal) {
       // An equally recent follow-up wins over a terminal observation.
-      const latest = observations.get(matches[0]!.source);
+      const latest = observations.get(sources[matches[0].checkpoint]);
       const tied =
         latest &&
-        previousSurfaces.find((row, i) => {
-          const observed = observations.get(matches[i]!.source);
+        matches.find(({ checkpoint, surface }) => {
+          const observed = observations.get(sources[checkpoint]);
           return (
             observed?.attempt === latest.attempt &&
             observed?.modifiedMs === latest.modifiedMs &&
-            needsFollowUp(row)
+            needsFollowUp(surface)
           );
         });
-      surface = structuredClone(tied ?? previousSurfaces[0]!);
+      surface = structuredClone((tied ?? matches[0]).surface);
     }
     if (!needsFollowUp(surface) && pending.has(id)) {
       const followUp = previousSurfaces.find(needsFollowUp);
@@ -2232,7 +2241,6 @@ function reconcileDeferredSurfaces(
         receiptRefs: surface.receiptRefs,
       };
     }
-    if (!matches.some(({ links }) => links.has(id))) continue;
     surface.receiptRefs = exactUnion(
       surface.receiptRefs ?? [],
       previousSurfaces.flatMap((row) => row.receiptRefs ?? []),
