@@ -56,14 +56,21 @@ const pricing = z.object({
   context: z.literal("short"),
   serviceTier: z.literal("standard"),
   usdPerMillionTokens: rates,
+  longContextUsdPerMillionTokens: rates.optional().catch(undefined),
 });
 
 // Older receipts can carry independently invalid pricing and range metadata.
+const recorded = recordedEstimate.safeExtend({
+  cacheWriteInputTokensReported: z.boolean().optional().catch(undefined),
+  estimatedUsdRange: bounds.optional().catch(undefined),
+  pricing: pricing.optional().catch(undefined),
+});
+
 function recordedCost(json: string | null) {
   if (!json) return {};
   let saved: unknown;
   try {
-    saved = parseUsageJson(Buffer.from(json), true);
+    saved = parseUsageJson(json);
   } catch (error) {
     if (error instanceof SyntaxError) return {};
     throw error;
@@ -76,25 +83,8 @@ function recordedCost(json: string | null) {
       (Array.isArray(usage.warnings) && usage.warnings.includes(costWarning)))
   )
     return { recordedCost: null };
-  const cost = "usage" in saved ? saved.cost : saved;
-  if (!isRecord(cost)) return {};
-  const checked = recordedEstimate.safeParse(cost);
-  if (!checked.success) return {};
-  const result: RecordValue = checked.data;
-  if (typeof cost.cacheWriteInputTokensReported === "boolean")
-    result.cacheWriteInputTokensReported = cost.cacheWriteInputTokensReported;
-  const range = bounds.safeParse(cost.estimatedUsdRange);
-  if (range.success) result.estimatedUsdRange = range.data;
-  if (isRecord(cost.pricing)) {
-    const price = pricing.safeParse(cost.pricing);
-    const long = rates.safeParse(cost.pricing.longContextUsdPerMillionTokens);
-    if (price.success)
-      result.pricing = {
-        ...price.data,
-        ...(long.success ? { longContextUsdPerMillionTokens: long.data } : {}),
-      };
-  }
-  return { recordedCost: result };
+  const checked = recorded.safeParse("usage" in saved ? saved.cost : saved);
+  return checked.success ? { recordedCost: checked.data } : {};
 }
 
 const columns = [

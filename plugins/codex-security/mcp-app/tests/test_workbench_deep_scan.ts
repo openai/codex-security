@@ -151,6 +151,15 @@ test(
       assert.equal(deepScan.workers[0].sdkThreadId, sdkThreadId ?? null);
     }
     await writeFile(w.resultPath, "{}");
+    await w.update("running", { resultManifestPath: w.resultPath });
+    await rename(w.resultPath, w.resultPath + ".old");
+    await assert.rejects(w.update("succeeded"), /Worker result manifest path/);
+    const next = (await w.update("running", { attempt: 2 })).deepScan
+      .workers[0];
+    assert.equal(next.sdkThreadId, null);
+    assert.equal(next.resultManifestPath, null);
+    await assert.rejects(w.update("succeeded"), /requires a result manifest/);
+    await writeFile(w.resultPath, "{}");
     const result = {
       resultManifestPath: w.resultPath,
       sdkThreadId: "worker-thread",
@@ -162,7 +171,7 @@ test(
     );
     const replacement = w.resultPath + ".other";
     await writeFile(replacement, "{}");
-    for (const changed of [{ attempt: 2 }, { resultManifestPath: replacement }])
+    for (const changed of [{ attempt: 3 }, { resultManifestPath: replacement }])
       await assert.rejects(
         w.update("succeeded", { ...result, ...changed }),
         /terminal state is immutable/,

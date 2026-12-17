@@ -6,7 +6,7 @@ import * as z from "zod/v4";
 import { parseJson } from "../helpers/json";
 import {
   databaseDecoder,
-  openWorkbenchDatabase,
+  withWorkbenchDatabase,
   workbenchDatabasePath,
 } from "./database";
 import { withScanCompletionLock } from "./completion-lock";
@@ -148,32 +148,33 @@ function runState(db: DatabaseSync, scanId: string, decode: TextDecoder) {
 
 export type DeepState = ReturnType<typeof runState>["state"];
 
-export function isDeepScanCommand(
-  command: string,
-): command is keyof typeof requests {
+export type DeepScanCommand = keyof typeof requests;
+
+export function isDeepScanCommand(command: string): command is DeepScanCommand {
   return Object.hasOwn(requests, command);
 }
 
 export async function deepScanCommand(
-  command: keyof typeof requests,
+  command: DeepScanCommand,
   stateDirectory: string,
   payload: unknown,
   pluginRoot?: string,
 ) {
   const parsed = requests[command].safeParse(payload);
   if (!parsed.success) throw new Error(`Invalid ${command} request.`);
-  type Request = z.infer<(typeof requests)[keyof typeof requests]>;
+  type Request = z.infer<(typeof requests)[DeepScanCommand]>;
   const request = parsed.data as Request;
   const writing = command !== "get-deep-scan";
   const locked =
     command === "claim-deep-scan-coordinator" ||
     command === "finish-deep-scan" ||
     "message" in request;
-  const db = await openWorkbenchDatabase(
+  return withWorkbenchDatabase(
     workbenchDatabasePath(stateDirectory),
     { deferred: !writing },
+    run,
   );
-  try {
+  async function run(db: DatabaseSync) {
     const decode = databaseDecoder(db);
     let promotion: ReturnType<typeof promoteManifest> | undefined;
     const mutation = (
@@ -426,7 +427,5 @@ export async function deepScanCommand(
     return locked
       ? await withScanCompletionLock(stateDirectory, scanId, apply)
       : await apply();
-  } finally {
-    db.close();
   }
 }

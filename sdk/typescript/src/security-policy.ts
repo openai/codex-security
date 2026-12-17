@@ -454,9 +454,7 @@ async function securityPolicyPaths(
           "-z",
         ],
         signal,
-        undefined,
-        undefined,
-        "buffer",
+        { encoding: "buffer" },
       );
       // Match Git's filename bytes without aliasing invalid UTF-8 to U+FFFD.
       const rootBytes = Buffer.from(gitRoot).toString("latin1");
@@ -926,10 +924,7 @@ export async function runSecurityPolicyStages(options: {
   const saveModelDocument = async (): Promise<string | null> => {
     let warning: string;
     try {
-      warning = await writeThreatModel(outputDir, {
-        pluginRoot: options.pluginRoot,
-        signal,
-      });
+      warning = await writeThreatModel(outputDir, signal);
     } catch (error) {
       signal.throwIfAborted();
       warning = `Could not save threatmodel.md; the retained threat model remains exportable: ${error instanceof Error ? error.message : String(error)}`;

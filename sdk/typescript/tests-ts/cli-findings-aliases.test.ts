@@ -160,11 +160,9 @@ test.skipIf(process.platform === "win32")(
     git(target, "init", "-q");
     const tools = join(former, "bin");
     await mkdir(tools);
-    for (const tool of ["git", "python3"]) {
-      await writeFile(join(tools, tool), '#!/bin/sh\n: > "$0-ran"\nexit 1\n', {
-        mode: 0o700,
-      });
-    }
+    await writeFile(join(tools, "git"), '#!/bin/sh\n: > "$0-ran"\nexit 1\n', {
+      mode: 0o700,
+    });
     const configured = join(temp.path, "selected-git");
     await symlink(Bun.which("git")!, join(temp.path, "git"));
     await writeFile(
@@ -181,7 +179,6 @@ test.skipIf(process.platform === "win32")(
         CODEX_SECURITY_GIT: binding,
         XDG_CACHE_HOME: join(temp.path, "cache"),
       };
-      delete env["PYTHON"];
       const result = await runCommand(
         process.execPath,
         [
@@ -195,7 +192,6 @@ test.skipIf(process.platform === "win32")(
         binding === "" ? [] : [String(scan["scanId"])],
       );
       expect(existsSync(join(tools, "git-ran"))).toBe(false);
-      expect(existsSync(join(tools, "python3-ran"))).toBe(false);
       if (binding === configured)
         expect(existsSync(configured + "-ran")).toBe(true);
     }

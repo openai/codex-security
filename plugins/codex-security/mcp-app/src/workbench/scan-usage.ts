@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
 import { rolloutLines, stateDatabase } from "./rollout-files";
-import { quality, usageReceipts } from "./usage-receipts";
+import { usageReceipts } from "./usage-receipts";
 import { readRolloutUsage } from "./rollout-usage";
 import { transaction } from "./transaction";
 import {
@@ -11,6 +11,7 @@ import {
   type Session,
   type UsageRequest,
 } from "./usage-graph";
+import { compareTokenQuality } from "./usage-merge";
 import {
   addTokens,
   emptyTokens,
@@ -41,21 +42,16 @@ export async function collectScanUsage(
   request: UsageRequest,
   env: NodeJS.ProcessEnv,
   observed: bigint,
-  completedTurnId?: string,
   completedAt?: string,
+  completedTurnId?: string,
 ) {
   const scan = transaction(db, "BEGIN", () => usageScan(db, state, request));
   const { warnings } = scan;
   const started = timestamp(scan.startedAt);
   if (started === undefined) return unavailable("scan_window_unavailable");
-  // Live reads include validation after completion. Finalization admits only
-  // the bound completion turn beyond the stored window.
-  let ended =
-    completedAt !== undefined
-      ? (timestamp(completedAt) ?? observed)
-      : completedTurnId === undefined
-        ? observed
-        : (timestamp(scan.completedAt) ?? observed);
+  // Live usage includes later validation. For a retry, bound rollout events
+  // by the saved end time except for the identified completion turn.
+  let ended = timestamp(completedAt) ?? observed;
   const runtime = usageReceipts(state, scan, started, ended);
   // Each SDK session can own a separate tree of spawned threads.
   for (const id of runtime.sessionIds) {
@@ -155,12 +151,17 @@ export async function collectScanUsage(
     measure(id, usage.tokens, usage.tokensUpdatedAt);
   }
 
+  // A missing or rejected owner rollout never reaches the turn check in
+  // readRolloutUsage. Worker receipts alone cannot establish completion.
+  if (completedTurnId !== undefined && !measured.has(request.threadId))
+    warnings.add("completion_turn_unavailable");
+
   // SDK receipts are cumulative. A larger subtotal improves measurement but
   // does not establish coverage for descendants or compaction requests.
   let usedReceipt = false;
   for (const [id, receipt] of runtime.receipts) {
     const native = measured.get(id);
-    if (native && quality(receipt.tokens, native) <= 0) continue;
+    if (native && compareTokenQuality(receipt.tokens, native) <= 0) continue;
     usedReceipt = true;
     accepted.add(id);
     measure(id, receipt.tokens, receipt.updated);

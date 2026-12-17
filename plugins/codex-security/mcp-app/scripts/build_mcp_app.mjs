@@ -89,9 +89,14 @@ export async function buildMcpApp({ output }) {
   );
   await build({
     bundle: true,
-    entryPoints: [join(root, "src/session-decompression.ts")],
+    entryPoints: [
+      join(root, "src/session-decompression.ts"),
+      join(root, "src/deep-scan/permission-profile-preflight.ts"),
+    ],
+    entryNames: "[name]",
     format: "esm",
-    outfile: join(mcpDir, "session-decompression.mjs"),
+    outdir: mcpDir,
+    outExtension: { ".js": ".mjs" },
     platform: "node",
     target: "node20",
   });
@@ -99,14 +104,6 @@ export async function buildMcpApp({ output }) {
     join(root, "node_modules/fzstd/LICENSE"),
     join(mcpDir, "fzstd-LICENSE.txt"),
   );
-  await build({
-    bundle: true,
-    entryPoints: [join(root, "src/deep-scan/permission-profile-preflight.ts")],
-    format: "esm",
-    outfile: join(mcpDir, "permission-profile-preflight.mjs"),
-    platform: "node",
-    target: "node20",
-  });
 
   async function writeRuntime(name, entryPoint) {
     const bundle = join(mcpDir, name + ".bundle.cjs");
@@ -169,14 +166,12 @@ if (isMain()) {
 function loader(payload) {
   return `import { readFile } from "node:fs/promises";
 import { dirname } from "node:path";
-import { createRequire } from "node:module";
+import Module from "node:module";
 import { fileURLToPath } from "node:url";
 import { brotliDecompressSync } from "node:zlib";
 
 const compressedRuntime = await readFile(new URL("./${payload}", import.meta.url));
 const runtimeSource = brotliDecompressSync(compressedRuntime).toString("utf8");
-const require = createRequire(import.meta.url);
-const Module = require("node:module");
 const loaderPath = fileURLToPath(import.meta.url);
 const runtimeModule = new Module(loaderPath);
 runtimeModule.filename = loaderPath;

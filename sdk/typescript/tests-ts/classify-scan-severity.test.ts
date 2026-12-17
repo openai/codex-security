@@ -94,13 +94,13 @@ async function fixture(scanId?: string, sharedEnvironment?: NodeJS.ProcessEnv) {
         environment,
         ...options,
       }),
-    readClassification: (id: string, env = environment) =>
+    readClassification: (id: string) =>
       readScanSeverityClassification(
         scanDirectory,
         id,
         findings,
         undefined,
-        env,
+        environment,
       ),
   };
 }
@@ -160,26 +160,19 @@ function classifier(finding: Finding, excluded = false) {
   return jsonCodex(() => assessment(finding, excluded));
 }
 
-test("classifies and reads a saved scan with an embedded NUL in its ID without Python", async () => {
+test("classifies and reads a saved scan with an embedded NUL in its ID", async () => {
   const prefix = await fixture("imported");
-  const { environment, root, scanId, classify, readClassification } =
-    await fixture("imported\0scan", prefix.environment);
-  const withoutPython = {
-    ...environment,
-    PATH: dirname(Bun.which("node")!),
-    PYTHON: join(root, "missing-python"),
-  };
+  prefix.environment["PATH"] = dirname(Bun.which("node")!);
+  const { scanId, classify, readClassification } = await fixture(
+    "imported\0scan",
+    prefix.environment,
+  );
   const { scanId: classifiedScanId, ...classification } = await classify({
-    environment: withoutPython,
     codex: recordingClassifier().codex,
   });
   expect(classifiedScanId).toBe(scanId);
-  expect(await readClassification(scanId, withoutPython)).toEqual(
-    classification,
-  );
-  expect(
-    await prefix.readClassification("imported", withoutPython),
-  ).toBeUndefined();
+  expect(await readClassification(scanId)).toEqual(classification);
+  expect(await prefix.readClassification("imported")).toBeUndefined();
 });
 
 test("latest chooses the newest registered scan in the selected checkout while exact and prefix retain the earlier findings", async () => {
@@ -295,36 +288,6 @@ await classifyScanDirectorySeverity(${JSON.stringify(scanDirectory)}, { environm
   expect(result.status, result.stderr).toBe(0);
   await expect(readFile(marker)).rejects.toMatchObject({ code: "ENOENT" });
 });
-
-test.skipIf(process.platform === "win32")(
-  "saved severity lookup ignores a linked checkout interpreter",
-  async () => {
-    const f = await savedFixture();
-    const marker = join(f.root, "python-probed");
-    const executable = join(f.repository, "python3");
-    await writeFile(
-      executable,
-      `#!/bin/sh\nprintf probed > '${marker.replaceAll("'", "'\\''")}'\nexit 1\n`,
-      { mode: 0o700 },
-    );
-    const python = join(f.root, "linked-python");
-    await symlink(executable, python);
-    const environment = { ...f.environment, PYTHON: python };
-    const result = await classifyScanSeverityInternal(
-      f.scanId.slice(0, 8),
-      {
-        environment,
-        rubricPath: f.rubricPath,
-        codex: recordingClassifier().codex,
-      },
-      { currentDirectory: () => f.caller },
-    );
-    expect(result.scanId).toBe(f.scanId);
-    await expect(readFile(marker)).rejects.toMatchObject({
-      code: "ENOENT",
-    });
-  },
-);
 
 test("resolves latest and permits a missing checkout when assessing a saved scan", async () => {
   const f = await savedFixture();
@@ -486,9 +449,7 @@ test("concurrent assessments of recurring findings stay associated with their ow
     [second, secondResult],
   ] as const) {
     const { scanId, ...classification } = result;
-    expect(await scan.readClassification(scanId, first.environment)).toEqual(
-      classification,
-    );
+    expect(await scan.readClassification(scanId)).toEqual(classification);
   }
   expect(
     (await first.preparePublication()).issues.map((issue) => issue.priority),

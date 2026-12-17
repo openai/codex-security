@@ -321,6 +321,7 @@ import {
   preparePersistentOutputRoot,
   prepareWindowsScanPluginZip,
   probeCodexSandbox,
+  registrationIds,
   requireModelSafeOutputDir,
   requireOutputOutsideRepositories,
   requireOutputOutsideRepository,
@@ -330,6 +331,7 @@ import {
   resolvePluginSource,
   resolveScanOutputPath,
   runWorkbench,
+  scanRegistrationArgs,
   setCodexSecurityCredentialLogout,
   type CodexCommand,
   type PluginInstall,
@@ -1168,15 +1170,7 @@ export class CodexSecurity {
       );
       const git = await inspectTrustedExecutable(
         "git",
-        withoutProviderKey(
-          selectedScanEnvironment(
-            runtime.environment,
-            options.auth,
-            session.modelProvider,
-            session.providerEnvKey,
-          ),
-          session.providerEnvKey,
-        ),
+        scanGitEnvironment(session, options.auth),
         [
           (await gitMarkerRoot(inputs.repository, signal, "outermost")) ??
             inputs.repository,
@@ -1680,14 +1674,8 @@ export class CodexSecurity {
             this.#operationTelemetry.measurement = measurement;
           notifyObserver(options, "onMeasurement")(measurement);
         },
-        onActivity:
-          options.onActivity === undefined
-            ? undefined
-            : notifyObserver(options, "onActivity"),
-        onSessionEvent:
-          options.onSessionEvent === undefined
-            ? undefined
-            : notifyObserver(options, "onSessionEvent"),
+        onActivity: optionalObserver(options, "onActivity"),
+        onSessionEvent: optionalObserver(options, "onSessionEvent"),
         onCost:
           options.onCost === undefined
             ? undefined
@@ -2334,13 +2322,13 @@ export class CodexSecurity {
     let validationThreadId: string | undefined;
     let nativeTurnFailure: string | undefined;
     let scanTurnStatus: "in_progress" | "completed" | "failed" | null = null;
-    let budgetRecovery: {
-      expectation: ScanExpectation;
-      pluginRoot: string;
-      model: string;
-      pricingContext?: ScanPricingContext;
-      threadId: string | null;
-    } | null = null;
+    let budgetRecovery:
+      | (ScanResultContext & {
+          model: string;
+          pricingContext?: ScanPricingContext;
+          threadId: string | null;
+        })
+      | null = null;
     let preparedTargetWarnings: unknown;
     let runPostScan: (() => ReturnType<CodexThreadLike["runStreamed"]>) | null =
       null;
@@ -2475,15 +2463,7 @@ export class CodexSecurity {
       } = session;
       let git: InspectedExecutable = {
         executable: null,
-        environment: withoutProviderKey(
-          selectedScanEnvironment(
-            runtime.environment,
-            options.auth,
-            modelProvider,
-            session.providerEnvKey,
-          ),
-          session.providerEnvKey,
-        ),
+        environment: scanGitEnvironment(session, options.auth),
       };
       const hosted = this.#dependencies.hostedScan !== undefined;
       session.toolRoots = [
@@ -2699,15 +2679,6 @@ export class CodexSecurity {
       const { model, reasoningEffort } =
         scanModelConfiguration(effectiveConfig);
       validateScanCostLimit(options.maxCostUsd, model, pricingContext);
-      if (mode === "deep" && options.maxCostUsd !== undefined) {
-        budgetRecovery = {
-          expectation,
-          pluginRoot: runtime.plugin.installedRoot,
-          model,
-          pricingContext,
-          threadId: null,
-        };
-      }
       const trackScopedInventory =
         options.resumeScanId === undefined &&
         !hosted &&
@@ -2910,12 +2881,7 @@ export class CodexSecurity {
             signal,
           });
       }
-      const recipe = scanRecipe({
-        repository: repo,
-        target: normalized,
-        mode,
-        repositoryRevision: expectation.repositoryRevision,
-        pluginVersion: runtime.plugin.version,
+      const recipe = scanRecipe(expectation, {
         config: recipeConfig,
         options,
         knowledgeBasePaths: knowledgeBase?.sources,
@@ -3019,10 +2985,7 @@ export class CodexSecurity {
           ? resumeRegistration
           : await workbench(
               workbenchOptions,
-              workbenchArgs("register-cli-scan", {
-                repository: repo,
-                scanDir,
-                registrationJsonStdin: true,
+              scanRegistrationArgs(repo, scanDir, {
                 archiveExisting: options.archiveExisting === true,
                 parentScanId: options.parentScanId,
               }),
@@ -3188,6 +3151,23 @@ export class CodexSecurity {
         );
       }
       const scanId = registeredScanId;
+      const resultContext = {
+        scanId,
+        scanDir,
+        pluginRoot: runtime.plugin.installedRoot,
+        expectation,
+        signal,
+        workbenchValidated: true,
+      };
+      if (mode === "deep" && options.maxCostUsd !== undefined) {
+        budgetRecovery = {
+          ...resultContext,
+          signal: callerSignal,
+          model,
+          pricingContext,
+          threadId: null,
+        };
+      }
       const tracker = new ScanCostTracker({
         codexHome: runtime.codexHome,
         model,
@@ -3227,26 +3207,11 @@ export class CodexSecurity {
             this.#operationTelemetry.measurement = measurement;
           notifyObserver(options, "onMeasurement")(measurement);
         },
-        onUsage:
-          options.onUsage === undefined
-            ? undefined
-            : (usage) => notifyObserver(options, "onUsage")(usage),
-        onUsageObservation:
-          options.onUsageObservation === undefined
-            ? undefined
-            : notifyObserver(options, "onUsageObservation"),
-        onActivity:
-          options.onActivity === undefined
-            ? undefined
-            : (activity) => notifyObserver(options, "onActivity")(activity),
-        onWorkerEvent:
-          options.onWorkerEvent === undefined
-            ? undefined
-            : (event) => notifyObserver(options, "onWorkerEvent")(event),
-        onSessionEvent:
-          options.onSessionEvent === undefined
-            ? undefined
-            : (event) => notifyObserver(options, "onSessionEvent")(event),
+        onUsage: optionalObserver(options, "onUsage"),
+        onUsageObservation: optionalObserver(options, "onUsageObservation"),
+        onActivity: optionalObserver(options, "onActivity"),
+        onWorkerEvent: optionalObserver(options, "onWorkerEvent"),
+        onSessionEvent: optionalObserver(options, "onSessionEvent"),
         onProgress:
           options.onProgress === undefined
             ? undefined
@@ -3379,23 +3344,13 @@ export class CodexSecurity {
       await this.#operationTelemetry?.bindScan(scanId);
       if (options.resumeScanId === undefined)
         notifyScanLifecycle(options, registration);
-      notifyObserver(
+      notifyScanRegistered(
         options,
-        "onScanRegistered",
-      )({
+        registration,
         scanId,
         scanDir,
-        ...(cyberAccessProgram === undefined ? {} : { cyberAccessProgram }),
-        ...(typeof registration["startedAt"] === "string"
-          ? { startedAt: registration["startedAt"] }
-          : {}),
-      });
-      if (typeof registration["archivedScanDir"] === "string") {
-        notifyObserver(
-          options,
-          "onOutputArchived",
-        )(registration["archivedScanDir"]);
-      }
+        cyberAccessProgram,
+      );
       if (options.resumeScanId === undefined && scanKnowledge !== undefined) {
         await saveScanKnowledge(scanDir, scanKnowledge);
       }
@@ -3717,6 +3672,10 @@ export class CodexSecurity {
       };
       const turnOptions: TurnOptions = { signal, cyberAccessProgram };
       const postScanPrompt = options.postScanPrompt;
+      const postScanTurn = (getThread: () => CodexThreadLike) =>
+        postScanPrompt?.trim()
+          ? () => getThread().runStreamed(postScanPrompt, turnOptions)
+          : null;
       const openThread = (client: CodexClientLike, id: unknown) => {
         if (typeof id !== "string") return client.startThread(threadOptions);
         if (!client.resumeThread)
@@ -3740,13 +3699,7 @@ export class CodexSecurity {
           : undefined;
       if (pluginServers !== undefined) {
         // The scan is already registered when native routing is inspected.
-        if (postScanPrompt?.trim()) {
-          runPostScan = () =>
-            openThread(codex, resumeThreadId).runStreamed(
-              postScanPrompt,
-              turnOptions,
-            );
-        }
+        runPostScan = postScanTurn(() => openThread(codex, resumeThreadId));
         const parentConfig = await (
           this.#dependencies.readDeepScanParentConfig ??
           readDeepScanParentConfig
@@ -3791,22 +3744,11 @@ export class CodexSecurity {
       checkOpen();
       const thread = openThread(parentCodex, resumeThreadId);
       let scanThreadId = thread.id;
-      if (postScanPrompt?.trim()) {
-        runPostScan = () => {
-          if (
-            (parentCodex !== codex || directDeepScan) &&
-            scanThreadId !== null
-          ) {
-            return openThread(codex, scanThreadId).runStreamed(
-              postScanPrompt,
-              turnOptions,
-            );
-          }
-          const followUp =
-            parentCodex === codex ? thread : codex.startThread(threadOptions);
-          return followUp.runStreamed(postScanPrompt, turnOptions);
-        };
-      }
+      runPostScan = postScanTurn(() =>
+        parentCodex === codex && (!directDeepScan || scanThreadId === null)
+          ? thread
+          : openThread(codex, scanThreadId),
+      );
       if (mode === "standard" && options.maxTimeMinutes !== undefined) {
         const timePolicy = await readScanTimeBudgetPolicy(
           runtime.plugin.pluginRoot,
@@ -3842,19 +3784,19 @@ export class CodexSecurity {
       scanTurnStatus = "in_progress";
       checkOpen();
 
-      let result = await runScanEvents({
+      const eventOptions = {
+        ...resultContext,
         thread,
-        events,
-        signal,
-        scanDir,
-        scanId,
-        pluginRoot: runtime.plugin.installedRoot,
-        expectation,
-        authentication,
-        modelProvider,
-        workbenchValidated: true,
         model,
         pricingContext,
+        onReconnect: options.onReconnect,
+        onObserverError: options.onObserverError,
+      };
+      let result = await runScanEvents({
+        ...eventOptions,
+        events,
+        authentication,
+        modelProvider,
         onTurnUsage: (usage) => tracker.recordUsage(usage),
         onTurnStatus: (status, message, refused) => {
           scanTurnStatus = status;
@@ -4048,7 +3990,6 @@ export class CodexSecurity {
         },
         onScanStarted: options.onScanStarted,
         onTrustedAccessStatus: options.onTrustedAccessStatus,
-        onReconnect: options.onReconnect,
         onActivity: options.onActivity,
         onProgressItem:
           options.onProgress === undefined
@@ -4057,7 +3998,6 @@ export class CodexSecurity {
         onProgress: reportProgress,
         onWorkerStatus: reportWorkerStatus,
         onWarning: options.onWarning,
-        onObserverError: options.onObserverError,
       });
       if (hosted) await snapshotHostedSources(scanDir, result.manifest);
       checkOpen();
@@ -4122,22 +4062,14 @@ export class CodexSecurity {
         let artifactRestorer: ScanArtifactRestorer | null = null;
         try {
           artifactRestorer = await prepareArtifactRestorer(
-            workbenchOptions,
             scanDir,
+            workbenchOptions,
           );
           const followUpResult = await runScanEvents({
-            thread,
+            ...eventOptions,
             events: (await followUp()).events,
-            signal,
-            scanDir,
-            scanId,
-            pluginRoot: runtime.plugin.installedRoot,
-            expectation,
-            model,
-            pricingContext,
-            onReconnect: options.onReconnect,
+            workbenchValidated: false,
             onWorkerStatus: options.onWorkerStatus,
-            onObserverError: options.onObserverError,
           });
           checkOpen();
           result = new ScanResult({
@@ -4170,11 +4102,7 @@ export class CodexSecurity {
           await collectResult(
             result.turnResult,
             result.threadId,
-            scanDir,
-            runtime.plugin.installedRoot,
-            expectation,
-            signal,
-            true,
+            resultContext,
           );
           notifyObserver(
             options,
@@ -4205,9 +4133,8 @@ export class CodexSecurity {
           const { writeScanOwnerSuggestions } =
             await import("./scan-owner-suggestions.js");
           const writer = await prepareArtifactRestorer(
-            workbenchOptions,
             scanDir,
-            "publish",
+            workbenchOptions,
           );
           result.ownerSuggestionsPath = await writeScanOwnerSuggestions(
             repo,
@@ -4368,11 +4295,7 @@ export class CodexSecurity {
               usage: snapshot.usage,
             },
             budgetRecovery.threadId,
-            scanDir,
-            budgetRecovery.pluginRoot,
-            budgetRecovery.expectation,
-            callerSignal,
-            true,
+            budgetRecovery,
           );
           result.requestedCyberAccessProgram = cyberAccessProgram;
           notifyCompletionWarnings(
@@ -5418,7 +5341,7 @@ export class CodexSecurity {
         );
       }
       notifyObserver(options, "onAuthentication")(authentication);
-      const helperEnvironment = withoutProviderKey(
+      const helperEnvironment = withoutProviderKeys(
         scanEnvironment,
         providerEnvKey,
       );
@@ -5653,24 +5576,21 @@ export class CodexSecurity {
       };
       throwIfAborted(signal, scanDir);
       const requestedScanId = randomUUID();
-      const registration = await workbench(
+      const expectation: ScanExpectation = {
+        repository: local.repository,
+        repositoryRevision: revision,
+        target: local.target,
+        mode: local.mode,
+        pluginVersion: plugin.version,
+        excludePaths: options.excludePaths,
+      };
+      const receipt = await workbench(
         workbenchOptions,
-        workbenchArgs("register-cli-scan", {
-          repository: local.repository,
-          scanDir,
-          registrationJsonStdin: true,
-          archiveExisting: Boolean(options.archiveExisting),
-          parentScanId: options.parentScanId,
-        }),
+        scanRegistrationArgs(local.repository, scanDir, options),
         JSON.stringify({
           scanId: requestedScanId,
           recipe: {
-            ...scanRecipe({
-              repository: local.repository,
-              target: local.target,
-              mode: local.mode,
-              repositoryRevision: revision,
-              pluginVersion: plugin.version,
+            ...scanRecipe(expectation, {
               config: { model },
               options,
               knowledgeBasePaths: options.knowledgeBasePaths,
@@ -5686,41 +5606,16 @@ export class CodexSecurity {
         activeScan = recoverScanRegistration(workbenchOptions, requestedScanId);
         throw error;
       });
-      const scanId = registration["scanId"];
-      const targetId = registration["targetId"];
-      if (
-        typeof scanId !== "string" ||
-        typeof targetId !== "string" ||
-        registration["scanDir"] !== scanDir
-      ) {
-        throw new CodexSecurityError(
-          "The workbench returned an invalid mock scan registration.",
-        );
-      }
+      const { scanId, targetId } = registrationIds(receipt, scanDir, "mock");
       activeScan = { id: scanId, options: workbenchOptions };
-      notifyScanLifecycle(options, registration);
-      notifyObserver(
-        options,
-        "onScanRegistered",
-      )({
-        scanId,
-        scanDir,
-        ...(typeof registration["startedAt"] === "string"
-          ? { startedAt: registration["startedAt"] }
-          : {}),
-      });
-      if (typeof registration["archivedScanDir"] === "string") {
-        notifyObserver(
-          options,
-          "onOutputArchived",
-        )(registration["archivedScanDir"]);
-      }
+      notifyScanLifecycle(options, receipt);
+      notifyScanRegistered(options, receipt, scanId, scanDir);
       if (options.archiveExisting) {
         notifyObserver(options, "onOutputDirReady")(scanDir);
       }
       throwIfAborted(signal, scanDir);
       notifyObserver(options, "onScanStarted")();
-      await writeMockScanDraft(scanDir, scanId, registration, signal);
+      await writeMockScanDraft(scanDir, scanId, receipt, signal);
       const usage = {
         input_tokens: 0,
         cached_input_tokens: 0,
@@ -5756,18 +5651,14 @@ export class CodexSecurity {
             "Synthetic mock scan; no security analysis was performed.",
         },
         "",
-        scanDir,
-        pluginRoot,
         {
-          repository: local.repository,
-          repositoryRevision: revision,
-          target: local.target,
-          mode: local.mode,
-          pluginVersion: plugin.version,
-          excludePaths: options.excludePaths,
+          scanId,
+          scanDir,
+          pluginRoot,
+          expectation,
+          signal,
+          workbenchValidated: true,
         },
-        signal,
-        true,
       );
       // Stable fixture identities are indexed by complete-scan without model matching.
       result.repositoryFindings = (await listRepositoryFindings(
@@ -6127,17 +6018,21 @@ async function removeTargetPathsFile(path: string | null): Promise<void> {
   }
 }
 
-interface ScanEventRunOptions extends Pick<ScanOptions, "onReconnect"> {
-  scanId?: string;
-  thread: Pick<CodexThreadLike, "id">;
-  events: AsyncGenerator<ScanEvent>;
+interface ScanResultContext {
+  scanId: string;
   signal: AbortSignal;
   scanDir: string;
   pluginRoot: string;
   expectation: ScanExpectation;
+  workbenchValidated?: boolean;
+}
+
+interface ScanEventRunOptions
+  extends ScanResultContext, Pick<ScanOptions, "onReconnect"> {
+  thread: Pick<CodexThreadLike, "id">;
+  events: AsyncGenerator<ScanEvent>;
   authentication?: ScanAuthentication;
   modelProvider?: unknown;
-  workbenchValidated?: boolean;
   model?: string;
   pricingContext?: ScanPricingContext;
   onFinalize?: (usage: unknown) => Promise<unknown>;
@@ -6162,10 +6057,17 @@ interface ScanEventRunOptions extends Pick<ScanOptions, "onReconnect"> {
 export async function runScanEvents(
   options: ScanEventRunOptions,
 ): Promise<ScanResult> {
+  const { scanDir, signal } = options;
+  const interrupted = (details?: ErrorOptions) =>
+    new ScanInterruptedError(
+      `Codex Security scan was interrupted; output directory: ${scanDir}.`,
+      scanDir,
+      details,
+    );
   let scanStarted = false;
   let tacStatusReported = false;
   try {
-    options.signal.throwIfAborted();
+    signal.throwIfAborted();
     const turn = await readCodexTurn({
       thread: options.thread,
       events: options.events,
@@ -6229,12 +6131,7 @@ export async function runScanEvents(
     });
     const { status, threadId, finalResponse, lastStreamError } = turn;
     let { usage } = turn;
-    if (options.signal.aborted) {
-      throw new ScanInterruptedError(
-        `Codex Security scan was interrupted; output directory: ${options.scanDir}.`,
-        options.scanDir,
-      );
-    }
+    if (signal.aborted) throw interrupted();
     if (status !== "completed") {
       if (lastStreamError !== null) {
         const error = codexTurnError(lastStreamError);
@@ -6255,46 +6152,34 @@ export async function runScanEvents(
       const finalizedUsage = await options.onFinalize(usage);
       if (finalizedUsage !== undefined) usage = finalizedUsage;
     }
-    options.signal.throwIfAborted();
-    await requireScanArtifacts(
-      options.scanDir,
-      ["scan-manifest.json", "findings.json"],
-      options.signal,
-    );
+    signal.throwIfAborted();
+    const documents = ["scan-manifest.json", "findings.json"];
+    await requireScanArtifacts(scanDir, documents, signal);
+    const readDraft = async (name: string, context = name) => {
+      const bytes = await readScanFile(scanDir, name, context, signal);
+      return JSON.parse(
+        new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+      );
+    };
     const [manifest, findings] = await Promise.all(
-      ["scan-manifest.json", "findings.json"].map(async (name) =>
-        JSON.parse(
-          new TextDecoder("utf-8", { fatal: true }).decode(
-            await readScanFile(options.scanDir, name, name, options.signal),
-          ),
-        ),
-      ),
+      documents.map((name) => readDraft(name)),
     );
     const helper = await contractHelper();
     const draft = helper.parseCanonicalScanDraft({
-      scanId: options.scanId ?? manifest.scan.id,
+      scanId: options.scanId,
       manifest,
       findings,
       reviewState:
         manifest.scan.reviewState ??
         (manifest.scan.coverageRef
-          ? JSON.parse(
-              new TextDecoder("utf-8", { fatal: true }).decode(
-                await readScanFile(
-                  options.scanDir,
-                  "coverage.json",
-                  "legacy review state",
-                  options.signal,
-                ),
-              ),
-            )
+          ? await readDraft("coverage.json", "legacy review state")
           : {
               surfaces: [],
               explicitExclusions: [],
               deferred: [],
             }),
     });
-    options.signal.throwIfAborted();
+    signal.throwIfAborted();
     if (draft.complete === false) {
       throw new IncompleteScanError(
         "Codex Security produced only an unfinished audit checkpoint.",
@@ -6313,29 +6198,16 @@ export async function runScanEvents(
         ...turnPricingMetadata(options.pricingContext),
       },
       threadId,
-      options.scanDir,
-      options.pluginRoot,
-      options.expectation,
-      options.signal,
-      options.workbenchValidated,
+      options,
     );
-    if (options.signal.aborted) {
-      throw new ScanInterruptedError(
-        `Codex Security scan was interrupted; output directory: ${options.scanDir}.`,
-        options.scanDir,
-      );
-    }
+    if (signal.aborted) throw interrupted();
     return result;
   } catch (error) {
-    if (options.signal.reason instanceof ScanCostLimitExceededError) {
-      throw options.signal.reason;
+    if (signal.reason instanceof ScanCostLimitExceededError) {
+      throw signal.reason;
     }
-    if (options.signal.aborted && !(error instanceof ScanInterruptedError)) {
-      throw new ScanInterruptedError(
-        `Codex Security scan was interrupted; output directory: ${options.scanDir}.`,
-        options.scanDir,
-        { cause: error },
-      );
+    if (signal.aborted && !(error instanceof ScanInterruptedError)) {
+      throw interrupted({ cause: error });
     }
     throw error;
   }
@@ -6696,27 +6568,18 @@ function savedCyberAccessProgram(recipe: unknown) {
     );
 }
 
-function scanRecipe({
-  repository,
-  target,
-  mode,
-  repositoryRevision,
-  pluginVersion,
-  config,
-  options,
-  knowledgeBasePaths,
-  deepScan,
-}: {
-  repository: string;
-  target: NormalizedTarget;
-  mode: ScanMode;
-  repositoryRevision: string | null;
-  pluginVersion: string;
-  config: JsonObject;
-  options: ScanSettings;
-  knowledgeBasePaths?: string[];
-  deepScan?: Required<DeepScanOptions>;
-}): JsonObject {
+function scanRecipe(
+  expectation: ScanExpectation,
+  settings: {
+    config: JsonObject;
+    options: ScanSettings;
+    knowledgeBasePaths?: string[];
+    deepScan?: Required<DeepScanOptions>;
+  },
+): JsonObject {
+  const { repository, target, mode, repositoryRevision, pluginVersion } =
+    expectation;
+  const { config, options, knowledgeBasePaths, deepScan } = settings;
   const optionalSettings = {
     excludePaths: options.excludePaths?.length
       ? options.excludePaths
@@ -6846,11 +6709,14 @@ async function requireScanArtifacts(
 async function collectResult(
   turnResult: TurnResultMetadata,
   threadId: string,
-  scanDir: string,
-  pluginRoot: string,
-  expectation: ScanExpectation,
-  signal: AbortSignal,
-  workbenchValidated = false,
+  {
+    scanId,
+    scanDir,
+    pluginRoot,
+    expectation,
+    signal,
+    workbenchValidated = false,
+  }: ScanResultContext,
 ): Promise<ScanResult> {
   await requireScanArtifacts(
     scanDir,
@@ -6858,6 +6724,7 @@ async function collectResult(
     signal,
   );
   const contract = await loadContract(scanDir, {
+    expectedScanId: scanId,
     pluginRoot,
     expectation,
     workbenchValidated,
@@ -7014,17 +6881,19 @@ export async function runtimeScanAuthentication(
   return authentication;
 }
 
-/** Local helpers do not authenticate model requests. */
-function withoutProviderKey(
-  environment: ProcessEnvironment,
-  key: string | undefined,
-): ProcessEnvironment {
-  const child = withoutProviderKeys(environment);
-  if (key === undefined) return child;
-  for (const name of Object.keys(child)) {
-    if (name.toUpperCase() === key.toUpperCase()) delete child[name];
-  }
-  return child;
+function scanGitEnvironment(
+  { runtime, modelProvider, providerEnvKey }: PreparedSession,
+  auth?: ScanAuthMode,
+) {
+  return withoutProviderKeys(
+    selectedScanEnvironment(
+      runtime.environment,
+      auth,
+      modelProvider,
+      providerEnvKey,
+    ),
+    providerEnvKey,
+  );
 }
 
 /** @internal Validate helper authentication and select its credential environment. */
@@ -7128,6 +6997,26 @@ function notifyCompletionWarnings(
     );
 }
 
+function notifyScanRegistered(
+  options: ScanOptions,
+  registration: JsonObject,
+  scanId: string,
+  scanDir: string,
+  cyberAccessProgram?: ScanSettings["cyberAccessProgram"],
+): void {
+  const registered = notifyObserver(options, "onScanRegistered");
+  const startedAt = registration["startedAt"];
+  registered({
+    scanId,
+    scanDir,
+    ...(cyberAccessProgram === undefined ? {} : { cyberAccessProgram }),
+    ...(typeof startedAt === "string" ? { startedAt } : {}),
+  });
+  const archivedScanDir = registration["archivedScanDir"];
+  if (typeof archivedScanDir === "string")
+    notifyObserver(options, "onOutputArchived")(archivedScanDir);
+}
+
 function notifyScanLifecycle(
   options: ScanOptions,
   saved: unknown,
@@ -7197,6 +7086,16 @@ function observeSettledScan(
   } catch {
     // Preserve the original failure when its persisted outcome cannot be read.
   }
+}
+
+// The tracker uses absent observers to skip collecting the corresponding events.
+function optionalObserver<Name extends ScanObserverName>(
+  options: Pick<ScanOptions & SecurityPolicyOptions, Name | "onObserverError">,
+  name: Name,
+) {
+  return options[name] === undefined
+    ? undefined
+    : notifyObserver(options, name);
 }
 
 function notifyObserver<Name extends ScanObserverName>(

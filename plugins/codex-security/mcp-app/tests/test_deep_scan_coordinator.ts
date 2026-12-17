@@ -151,17 +151,17 @@ async function testDiscoveryAllocatesUniqueLabelsAfterRecovery() {
   });
   const root = path.join(deepRoot(fixture), "workers");
   store.run.dispatchedCount = 2;
-  store.run.persistedWorkers = [
+  store.run.workers = [
     { ...rejectedWorker(path.join(root, "discovery-0009")), status: "failed" },
     rejectedWorker(path.join(root, "discovery-0010")),
   ];
   // A stale coordinator writes its final prompt after the new coordinator's listing.
   const occupied = path.join(root, "discovery-0011", "prompt.md");
-  const updateProgress = store.updateProgress.bind(store);
-  store.updateProgress = async (input) => {
+  const startDiscovery = store.startDiscovery.bind(store);
+  store.startDiscovery = async (...args) => {
     await mkdir(path.dirname(occupied), { recursive: true });
     await writeFile(occupied, "old coordinator");
-    await updateProgress(input);
+    await startDiscovery(...args);
   };
   const executor = new FakeExecutor();
   const terminal = await runCoordinator(fixture, store, executor, {
@@ -448,9 +448,11 @@ async function testCancellationClearsRetryWait() {
     blockDiscoveryAfterCalls: 1,
   });
   const sleepStarted = Promise.withResolvers<DeepScanLogEvent>();
+  const outcomes: DeepScanLogEvent["outcome"][] = [];
   const coordinator = createCoordinator(fixture, store, executor, {
     clock: undefined,
     log: (event) => {
+      if (event.event === "worker_finished") outcomes.push(event.outcome);
       if (event.event === "worker_retry_scheduled") sleepStarted.resolve(event);
     },
   });
@@ -461,6 +463,7 @@ async function testCancellationClearsRetryWait() {
   const terminal = await coordinator.wait(undefined, 5_000);
   assert.equal(terminal?.status, "canceled");
   assert.equal(executor.runningDiscovery, 0);
+  assert.deepEqual(outcomes, ["failed"]);
   assert.equal(
     executor.discoveryCalls,
     callsAtCancellation,
@@ -1086,16 +1089,19 @@ test("a denied claim returns a newly terminal run but rejects a running scan", a
   store.claimCoordinator = async () => {
     throw denial;
   };
-  await assert.rejects(observer.wait(undefined, 0), denial);
+  await assert.rejects(observer.wait(AbortSignal.timeout(0)), denial);
   store.claimCoordinator = async () => {
     store.run.status = "succeeded";
     throw denial;
   };
-  assert.equal((await observer.wait(undefined, 0)).status, "succeeded");
+  assert.equal(
+    (await observer.wait(AbortSignal.timeout(0))).status,
+    "succeeded",
+  );
   store.get = async () => {
     throw denial;
   };
-  await assert.rejects(observer.wait(undefined, 0), denial);
+  await assert.rejects(observer.wait(AbortSignal.timeout(0)), denial);
 });
 
 test("a live claim suppresses further claims while its SQLite heartbeat is stale", async (t) => {
@@ -1104,16 +1110,19 @@ test("a live claim suppresses further claims while its SQLite heartbeat is stale
     acquired: false,
     run: store.run,
   }));
-  assert.equal(await observer.wait(undefined, 0), undefined);
-  assert.equal(await observer.wait(undefined, 0), undefined);
-  assert.equal(claim.mock.callCount(), 1);
+  for (let i = 0; i < 2; i++) {
+    const signal = AbortSignal.timeout(0);
+    await assert.rejects(observer.wait(signal), { name: "AbortError" });
+    assert.ok(signal.aborted);
+    assert.equal(claim.mock.callCount(), 1);
+  }
 });
 
 async function testStaleMutationObservesReplacement() {
   const fixture = await fixtureRun(twoRunConfig());
   const run = { ...fixture.run, coordinatorGeneration: 2 };
   const store = new FakeStore(run);
-  store.updateProgress = async () => {
+  store.startDiscovery = async () => {
     throw new Error(
       "Deep Scan coordinator lease belongs to a newer generation.",
     );
@@ -1202,7 +1211,7 @@ for (const point of ["progress", "failure write", "retried finish"]) {
     store.get = persisted.get.bind(persisted);
     if (point === "retried finish")
       store.finish = persisted.finish.bind(persisted);
-    else store.updateProgress = persisted.updateProgress.bind(persisted);
+    else store.startDiscovery = persisted.startDiscovery.bind(persisted);
     const registry = new DeepScanCoordinatorRegistry();
     const coordinator = registry.start({
       run,
@@ -1225,7 +1234,7 @@ for (const point of ["progress", "failure write", "retried finish"]) {
 async function snapshotForRestart(store: FakeStore) {
   store.run = {
     ...(await store.get()),
-    persistedDedupInputs: store.iterations.flatMap(iterationInputs),
+    dedupInputs: store.iterations.flatMap(iterationInputs),
   };
   for (const worker of discoveries(store))
     await rm(worker.promptPath, { force: true });
@@ -1278,7 +1287,7 @@ test("a restarted coordinator claims its handoff token and publishes accepted wo
   const executor = new FakeExecutor();
   const { drafts, onComplete } = captureDrafts();
   const registry = new DeepScanCoordinatorRegistry();
-  const { coordinator } = await startOrJoinDeepScanCoordinator({
+  const { coordinator, joined } = await startOrJoinDeepScanCoordinator({
     run: store.run,
     registry,
     options: {
@@ -1291,6 +1300,7 @@ test("a restarted coordinator claims its handoff token and publishes accepted wo
       handoffClaimToken,
     },
   });
+  assert.equal(joined, false);
   const terminal = await coordinator.wait(undefined, 5_000);
   assert.equal(terminal?.status, "succeeded", terminal?.error);
   assert.deepEqual(claims, [handoffClaimToken]);
@@ -1411,7 +1421,7 @@ test("the persisted error limit stops dispatch even after prompts were deleted",
   Object.assign(store.run, {
     consecutiveErrors: 2,
     dispatchedCount: 1,
-    persistedWorkers: [
+    workers: [
       {
         ...rejectedWorker(path.join(fixture.run.scanDir, "failed")),
         error: "transient_error: persisted worker failure",
@@ -1454,7 +1464,7 @@ async function testRestartRestoresDispatchOrderAfterMixedResults(
   );
   for (const worker of persisted) store.workers.set(worker.id, worker);
   Object.assign(store.run, {
-    persistedWorkers: persisted,
+    workers: persisted,
     consecutiveErrors: 1,
     dispatchedCount: 2,
   });

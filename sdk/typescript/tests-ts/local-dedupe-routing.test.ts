@@ -52,7 +52,6 @@ async function fixture() {
       {
         ...options.environment,
         CODEX_SECURITY_STATE_DIR: state,
-        PYTHON: join(root, "missing-python"),
         OPENAI_API_KEY: "synthetic-key",
       },
       { repositoryId },
@@ -76,7 +75,7 @@ test.skipIf(process.platform === "win32")(
   },
 );
 
-test("bundled local dedupe retains raw integer bytes and SDK number values without Python", async () => {
+test("bundled local dedupe retains raw integer bytes and SDK number values", async () => {
   const { local, options, prepare, finding } = await fixture();
   finding.extensions = {
     integer: "9007199254740993",

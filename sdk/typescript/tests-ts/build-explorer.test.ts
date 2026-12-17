@@ -674,7 +674,7 @@ test("citations and hashes preserve exact UTF-8 lines including mixed and unterm
   }
 });
 
-test("installed build-explorer skill command works with Python unavailable", async () => {
+test("installed build-explorer skill command preserves literal paths", async () => {
   const { model, assessment } = browserFixture();
   const { root, modelPath, assessmentPath } = inputs(model, assessment);
   const output = join(
@@ -687,10 +687,7 @@ test("installed build-explorer skill command works with Python unavailable", asy
     "<threat-model.md>": assessmentPath,
     "<explorer.html>": output,
   };
-  const env = {
-    PYTHON: join(root, "unavailable-python"),
-    CODEX_MCP_NODE_PATH: node,
-  };
+  const env = { CODEX_MCP_NODE_PATH: node };
   const verify = () => {
     const html = readFileSync(output, "utf8");
     expect(data(html, "model-data")).toEqual(model);

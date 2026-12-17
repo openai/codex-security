@@ -23,7 +23,7 @@ export function completionTime(value: unknown): CompletionTime | null {
   if (minutes >= 24 * 60) return null;
   return {
     second: millis / 1000 + (zone[0] === "-" ? minutes : -minutes) * 60,
-    fraction: fraction.replace(/0+$/u, ""),
+    fraction: fraction.replace(/(?<!0)0+$/u, ""),
   };
 }
 
@@ -31,8 +31,9 @@ export function completionTime(value: unknown): CompletionTime | null {
 // Keep these conversions local to persisted history, where exact ordering
 // matters even below the millisecond precision provided by Date.
 export function historicalTime(value: unknown): CompletionTime | null {
+  if (typeof value !== "string") return null;
   const result = completionTime(value);
-  if (result || typeof value !== "string") return result;
+  if (result) return result;
   const parts =
     /^(\d{4})(-?)(\d\d)\2(\d\d).([\d:,.]+)([Zz]|[+-][\d:,.]+)$/su.exec(value);
   if (!parts) return null;

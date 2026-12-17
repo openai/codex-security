@@ -334,7 +334,7 @@ test("legacy setup workers still require admission before the first discovery", 
   const fixture = await fixtureRun();
   const { run } = fixture;
   await mkdir(run.targetPath);
-  run.persistedWorkers = [
+  run.workers = [
     {
       id: "setup-1",
       kind: "setup",

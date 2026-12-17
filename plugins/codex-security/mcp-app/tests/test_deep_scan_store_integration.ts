@@ -84,7 +84,7 @@ async function startCoordinator(
   const start = registry.start.bind(registry);
   registry.start = (options: CoordinatorOptions) =>
     start({ ...options, executor, heartbeatIntervalMs: 60_000 });
-  const { coordinator } = await startDeepScanEngine({
+  const { coordinator, joined } = await startDeepScanEngine({
     run,
     store,
     registry,
@@ -93,6 +93,7 @@ async function startCoordinator(
     parentSandbox: { filesystemDenies: [] },
     threadId,
   });
+  assert.equal(joined, false);
   return coordinator;
 }
 
@@ -109,16 +110,12 @@ async function testJoiningCallerAdmission(
   const created = await owner.begin({ targetPath, threadId, scanRoot });
   const lease = { scanId: created.scanId, threadId };
   // Admission uses the later claim, even if the owner entered discovery before it expired.
-  const discoveryProgress = {
-    scanId: created.scanId,
-    phase: "discovery",
-  } as const;
   const joined = await joiner.begin({ ...lease, scanRoot });
   assert.equal(joined.discoveryStarted, false);
   if (scenario !== "fresh-empty") {
     const claimed = await owner.claimCoordinator(lease);
     assert.equal(claimed.acquired, true);
-    await owner.updateProgress(discoveryProgress);
+    await owner.startDiscovery(created.scanId);
     const observer = await joiner.claimCoordinator(lease);
     assert.equal(observer.acquired, false);
     assert.equal(observer.run.discoveryStarted, true);
@@ -146,7 +143,7 @@ async function testJoiningCallerAdmission(
       assert.ok(executor.discoveryCalls > 0, terminal?.error);
       assert.ok(persisted.dispatchedCount > 0);
       await assert.rejects(
-        owner.updateProgress(discoveryProgress),
+        owner.startDiscovery(created.scanId),
         /newer generation/,
       );
     } else {
@@ -154,7 +151,7 @@ async function testJoiningCallerAdmission(
       assert.match(terminal.error, /target is empty.*no security audit/iu);
       assert.equal(executor.discoveryCalls, 0);
       assert.equal(persisted.status, "failed");
-      assert.deepEqual(persisted.persistedWorkers, []);
+      assert.deepEqual(persisted.workers, []);
       assert.equal(persisted.dispatchedCount, 0);
     }
   } finally {
@@ -263,7 +260,7 @@ async function testCoordinatorCommitResponseRecovery(
     "replayed commits must not double-count discovery",
   );
   assert.equal(
-    persisted.persistedWorkers.filter(
+    persisted.workers.filter(
       (worker: { status: string }) => worker.status === "succeeded",
     ).length,
     2,
@@ -337,9 +334,9 @@ async function testFailedRetryRetainsBothThreadsAndProviderError(
     run.scanId,
     threadId,
   );
-  assert.equal(resumed.persistedWorkers.length, 1);
-  assert.equal(resumed.persistedWorkers[0].threadId, "retry-attempt");
-  assert.equal(resumed.persistedWorkers[0].attempt, 2);
+  assert.equal(resumed.workers.length, 1);
+  assert.equal(resumed.workers[0].threadId, "retry-attempt");
+  assert.equal(resumed.workers[0].attempt, 2);
   const { scan } = await runWorkbench(["get-scan", "--scan-id", run.scanId]);
   assert.deepEqual(scan.executionThreadIds, ["first-attempt", "retry-attempt"]);
   assert.deepEqual(scan.threadIds, [
@@ -348,7 +345,7 @@ async function testFailedRetryRetainsBothThreadsAndProviderError(
     "retry-attempt",
   ]);
   assert.equal(resumed.error, message);
-  assert.equal(resumed.persistedWorkers[0].error, message);
+  assert.equal(resumed.workers[0].error, message);
 }
 
 async function testLatePublicationFailure(t: TestContext, savedDraft: boolean) {

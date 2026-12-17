@@ -347,10 +347,7 @@ async function bulkDocumentRoots(
         "--git-common-dir",
       ],
       signal,
-      undefined,
-      source,
-      "utf8",
-      process.cwd(),
+      { protectedRoots: process.cwd() },
     ).catch(() => null);
     signal?.throwIfAborted();
     if (layout !== "./\n.git" && layout !== "./\r\n.git") return null;

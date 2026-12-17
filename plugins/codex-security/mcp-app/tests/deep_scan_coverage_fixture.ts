@@ -400,7 +400,7 @@ export async function publishCoverageFixture(
       "accepted legacy sources should resume without new model work",
     );
   const accepted = await store.get(run.scanId, threadId);
-  for (const worker of (accepted.persistedWorkers ?? []).filter(
+  for (const worker of accepted.workers.filter(
     (worker) => worker.kind === "dedup",
   )) {
     assert.ok(worker.resultManifestPath);
@@ -475,9 +475,7 @@ export async function publishCoverageFixture(
     scanDir: run.scanDir,
     beforeCancellation,
     coverage: await readFixtureCoverage(run.scanDir),
-    workers: accepted.persistedWorkers!.filter(
-      (worker) => worker.kind === "discovery",
-    ),
+    workers: accepted.workers.filter((worker) => worker.kind === "discovery"),
     terminal,
   };
 }

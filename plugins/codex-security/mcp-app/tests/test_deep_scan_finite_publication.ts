@@ -46,7 +46,7 @@ test("Deep engine preserves stopped results for an option-shaped thread ID", asy
   Object.assign(store, {
     preserveResults: persistence.preserveResults.bind(persistence),
   });
-  const { coordinator } = await startDeepScanEngine({
+  const { coordinator, joined } = await startDeepScanEngine({
     run: store.run,
     store,
     registry,
@@ -56,6 +56,7 @@ test("Deep engine preserves stopped results for an option-shaped thread ID", asy
     handoffClaimToken,
     runWorkbench,
   });
+  assert.equal(joined, false);
   await executor.discoveryStarted.promise;
   store.run.status = "canceled";
   coordinator.cancel("fixture canceled");
@@ -110,11 +111,11 @@ test("Deep engine publishes an accepted historical scan without another model tu
     mergeState: "buffered" as const,
   };
   store.workers.set(worker.id, worker);
-  run.persistedWorkers = [worker];
+  run.workers = [worker];
   run.dispatchedCount = 1;
   const staged: { draft: string; checkpoint: string }[] = [];
   const context = draftFixture(run.scanDir, "deep").context;
-  const { coordinator } = await startDeepScanEngine({
+  const { coordinator, joined } = await startDeepScanEngine({
     run,
     store,
     registry,
@@ -131,7 +132,7 @@ test("Deep engine publishes an accepted historical scan without another model tu
           targetPath: run.targetPath,
           scope: ".",
           mode: "deep",
-          status: "running",
+          progress: { status: "running" },
           contract: context.targetContract,
           targetRevision: context.targetRevision,
         },
@@ -150,6 +151,7 @@ test("Deep engine publishes an accepted historical scan without another model tu
       return {};
     },
   });
+  assert.equal(joined, false);
   const terminal = await coordinator.wait(undefined, 30_000);
   assert.equal(terminal?.status, "succeeded", terminal?.error);
   assert.equal(staged.length, 1);

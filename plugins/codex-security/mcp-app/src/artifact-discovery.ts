@@ -158,7 +158,7 @@ async function diffCandidateSources(
       head,
       local ? "local-patch" : "revisions",
     );
-    const changed = new Map(changes.map(({ path, status }) => [path, status]));
+    const changed = new Map(changes);
     const read = async (...args: string[]) =>
       requireSuccess(await git(context.repoRoot, args));
     const tree = async (...args: string[]) =>

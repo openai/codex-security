@@ -108,6 +108,20 @@ export async function openWorkbenchDatabase(
   }
 }
 
+// Await the entire action, including deferred file work, before closing.
+export async function withWorkbenchDatabase<T>(
+  path: string,
+  options: { deferred?: boolean },
+  action: (db: DatabaseSync) => T,
+) {
+  const db = await openWorkbenchDatabase(path, options);
+  try {
+    return await action(db);
+  } finally {
+    db.close();
+  }
+}
+
 export function workbenchDatabasePath(state: string): string {
   if (
     typeof state !== "string" ||
@@ -161,13 +175,10 @@ export async function readHistory<T>(
 ): Promise<T> {
   // Migration 16 repairs missing scan and workspace target IDs on every open,
   // even for databases that already contain the migration receipt.
-  const database = await openWorkbenchDatabase(path, { deferred: true });
-  try {
+  return withWorkbenchDatabase(path, { deferred: true }, async (database) => {
     // Some legacy rows can recover extra fields from verified artifacts. Missing
     // optional artifacts never prevent reading the original indexed records.
     await prepare?.(database);
     return transaction(database, "BEGIN", () => read(database));
-  } finally {
-    database.close();
-  }
+  });
 }

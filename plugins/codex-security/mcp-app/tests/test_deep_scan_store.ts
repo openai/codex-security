@@ -54,8 +54,8 @@ test("reading an old run supplies the missing counters and keeps the original sc
   assert.equal(run.config.stopAfterConsecutiveErrors, 3);
   assert.equal(run.config.maxTimeHours, undefined);
   assert.equal(run.consecutiveErrors, 0);
-  assert.deepEqual(run.persistedWorkers, []);
-  assert.deepEqual(run.persistedDedupInputs, []);
+  assert.deepEqual(run.workers, []);
+  assert.deepEqual(run.dedupInputs, []);
   assert.equal(run.coordinatorGeneration, undefined);
   assert.deepEqual(run.includePaths, paths);
   assert.deepEqual(run.filePaths, []);
@@ -139,12 +139,11 @@ test("a failed write releases queued progress and begin calls with the original 
     }
     return { ...state(), startDisposition: "joined" };
   });
-  const first = assert.rejects(
-    store.updateProgress({ scanId, phase: "discovery" }),
-    /write failed/,
-  );
-  const second = store.updateProgress({ ...lease, reviewItemsCompleted: 0 });
-  const last = store.begin(begin);
+  const first = assert.rejects(store.startDiscovery(scanId), /write failed/);
+  const second = store.startDiscovery(scanId, lease.handoffClaimToken);
+  const confirmedConcurrentScanIds = ["original"];
+  const last = store.begin({ ...begin, confirmedConcurrentScanIds });
+  confirmedConcurrentScanIds[0] = "changed";
   await setImmediate();
   assert.equal(calls.length, 1);
   gate.resolve();
@@ -155,10 +154,8 @@ test("a failed write releases queued progress and begin calls with the original 
   );
   for (const args of calls.slice(1))
     assert.equal(args[args.indexOf("--claim-token") + 1], "claim");
-  assert.equal(
-    calls[1]![calls[1]!.indexOf("--review-items-completed") + 1],
-    "0",
-  );
+  assert.ok(calls[2]!.includes("original"));
+  assert.equal(calls[1]![calls[1]!.indexOf("--phase") + 1], "discovery");
 });
 
 test(
@@ -180,7 +177,7 @@ test(
       };
     });
     await store.claimCoordinator(lease);
-    const write = store.updateProgress({ scanId, phase: "discovery" });
+    const write = store.startDiscovery(scanId);
     const heartbeat = await store.heartbeatCoordinator(lease);
     assert.deepEqual(
       await readJson(
@@ -220,7 +217,7 @@ test("confirmed replacement through a read or a fenced write clears the generati
   await store.get(scanId, lease.threadId);
   await store.claimCoordinator(lease);
   generation = 4;
-  await assert.rejects(store.updateProgress({ scanId }), {
+  await assert.rejects(store.startDiscovery(scanId), {
     name: "DeepScanOwnershipChangedError",
   });
   await store.claimCoordinator(lease);
@@ -240,7 +237,7 @@ test("a path resembling a stale-lease diagnostic cannot evict the current lease 
   await store.claimCoordinator(lease);
   for (offline of [false, true]) {
     await assert.rejects(
-      store.updateProgress({ scanId }),
+      store.startDiscovery(scanId),
       (error) => error === denied,
     );
     assert.equal(store.coordinatorGeneration(scanId), 2);
@@ -324,10 +321,11 @@ test("an exhausted retry reports the affected scan and reducer before accepting 
     return {};
   });
   const error = t.mock.method(console, "error", () => {});
+  const reducer = { ...iteration, id: "-worker-2" };
   const details = {
     operation,
     scanId,
-    workerId: iteration.id,
+    workerId: reducer.id,
     attempts: 3,
     code: "ERR_SQLITE_ERROR",
     exitCode: 1,
@@ -336,13 +334,13 @@ test("an exhausted retry reports the affected scan and reducer before accepting 
     timeoutMs: 30_000,
   };
   await Promise.all([
-    assert.rejects(store.recordIteration(iteration), {
+    assert.rejects(store.recordIteration(reducer), {
       ...details,
       name: "DeepScanPersistenceError",
       message: /failed after 3 attempts.*database is locked/,
       cause,
     }),
-    store.updateProgress({ scanId }),
+    store.startDiscovery(scanId),
   ]);
   assert.deepEqual(calls, [operation, operation, operation, "update-progress"]);
   assert.equal(error.mock.callCount(), 1);
@@ -362,7 +360,7 @@ test("begin, progress and failure transitions report contention without repeatin
   const store = new WorkbenchDeepScanStore(command);
   for (const request of [
     store.begin(begin),
-    store.updateProgress({ scanId }),
+    store.startDiscovery(scanId),
     store.fail(scanId, "failed"),
   ])
     await assert.rejects(request, (error) => error === busy);

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { stringifyJson } from "../src/helpers/json.ts";
 import { importSource } from "./import-module.ts";
-import { expectedResult } from "./support/expected.ts";
+import expected from "./fixtures/expected/finding-preview-sha256.json" with { type: "json" };
 
 const { boundedFindingDetails } = await importSource(
   "src/workbench/finding-preview.ts",
@@ -102,7 +102,6 @@ test("workbench previews preserve byte budgets, alias priorities and code eviden
     }),
   ];
   // Include the exact truncation boundary and integer precision in each digest.
-  const expected = expectedResult("finding-preview-sha256");
   assert.equal(expected.length, cases.length);
   for (const [index, source] of cases.entries()) {
     assert.equal(

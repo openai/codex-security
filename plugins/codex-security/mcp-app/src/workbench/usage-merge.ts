@@ -91,17 +91,21 @@ function mergeCoverage(previous: Fields, observed: Fields): Fields {
   return merged;
 }
 
+const total = (value: Fields) =>
+  "totalTokens" in value ? count(value.totalTokens) : -1;
+
+export const compareTokenQuality = (a: Fields, b: Fields) =>
+  total(a) - total(b) ||
+  Number(a.cacheWriteInputTokensReported !== false) -
+    Number(b.cacheWriteInputTokensReported !== false);
+
 // Rank the subtotal independently of coverage. A fresh read of an older
 // rollout event must not undo a previously observed cache correction.
 function best(readings: Fields[]) {
-  const total = (value: Fields) =>
-    "totalTokens" in value ? count(value.totalTokens) : -1;
-  const quality = (a: Fields, b: Fields) =>
-    total(a) - total(b) ||
-    Number(a.cacheWriteInputTokensReported !== false) -
-      Number(b.cacheWriteInputTokensReported !== false);
-  const largest = readings.reduce((a, b) => (quality(a, b) > 0 ? a : b));
-  const tied = readings.filter((item) => !quality(largest, item));
+  const largest = readings.reduce((a, b) =>
+    compareTokenQuality(a, b) > 0 ? a : b,
+  );
+  const tied = readings.filter((item) => !compareTokenQuality(largest, item));
   const latest = tied
     .map((item) => time(item.tokensUpdatedAt))
     .sort()

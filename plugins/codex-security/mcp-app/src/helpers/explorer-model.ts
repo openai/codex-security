@@ -1,6 +1,6 @@
 import { decodeUtf8 } from "./utf8";
 import { hash } from "node:crypto";
-import { hasRequiredFindingText } from "../contract-values";
+import { hasRequiredFindingText as nonempty } from "../contract-values";
 import { isRecord } from "../record";
 import { parseJsonNumbers } from "./json";
 
@@ -80,10 +80,6 @@ function supplied(value: unknown) {
   if (Array.isArray(value)) return value.length > 0;
   if (isRecord(value)) return Object.keys(value).length > 0;
   return Boolean(value);
-}
-
-function nonempty(value: unknown): value is string {
-  return typeof value === "string" && hasRequiredFindingText(value);
 }
 
 function finite(value: unknown, label: string) {

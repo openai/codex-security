@@ -194,17 +194,6 @@ for (const reportable of [0, 1]) {
   });
 }
 
-test("cost limit warnings show six significant digits with ties to even", async () => {
-  const { estimatedDollars } = await importSource(
-    "src/workbench/completion-budget.ts",
-  );
-  assert.equal(estimatedDollars(1.015625), "1.01562");
-  assert.equal(estimatedDollars(1.046875), "1.04688");
-  assert.equal(estimatedDollars(999999.5), "1e+06");
-  assert.equal(estimatedDollars(0.00009999999), "0.0001");
-  assert.equal(estimatedDollars(0.000012345678), "1.23457e-05");
-});
-
 test(
   "budget exhaustion binds terminal discovery and refuses out-of-scope ledger locations",
   linux,
@@ -225,7 +214,7 @@ test(
         repository,
         target: { kind: "repository", paths: [] },
         mode: "deep",
-        maxCostUsd: 1,
+        maxCostUsd: 0.00001,
       }),
       scanId,
     );
@@ -263,12 +252,32 @@ test(
     await assert.rejects(native(), /in-scope inventory/);
     assert.ok(!(await readdir(scanDir)).includes("scan-manifest.json"));
     await writeFile(ledger, record("fixture.py"));
+    const { budgetDraft } = await importSource(
+      "src/workbench/completion-budget.ts",
+    );
+    const scan = db.prepare("SELECT * FROM scans WHERE id=?").get(scanId);
+    const run = db
+      .prepare("SELECT * FROM deep_scan_runs WHERE scan_id=?")
+      .get(scanId);
+    const warning = (estimatedUsd: number, message?: string) =>
+      budgetDraft(scan, run, { estimatedUsd }, message, undefined).warning;
+    assert.throws(() => warning(0.00001), /not exceeded/);
+    assert.equal(warning(1, "custom"), "custom");
+    for (const price of [
+      1.015625,
+      1.046875,
+      999999.5,
+      0.00009999999,
+      0.000012345678,
+      Number.MAX_VALUE,
+    ])
+      assert.ok(warning(price).includes(`estimated $${price};`));
     const completed = await native();
     assert.ok("scan" in completed);
     assert.equal(completed.scan.progress.status, "complete");
     assert.match(
       await readFile(join(scanDir, "scan-manifest.json"), "utf8"),
-      /estimated \$2\.12346;/,
+      /estimated \$2\.12345678;/,
     );
     const row = db
       .prepare("SELECT finalized_review_json FROM scans WHERE id=?")

@@ -56,9 +56,7 @@ async function prepareArtifacts(root: string) {
     mediaType: "application/octet-stream",
   });
   await writeFile(manifestPath, JSON.stringify(manifest));
-  await writeThreatModel(scanDir, {
-    pluginRoot: PLUGIN_ROOT,
-  });
+  await writeThreatModel(scanDir);
 }
 
 async function* successfulFollowUp() {
@@ -155,7 +153,7 @@ describe("completed scan follow-up instructions", () => {
               summary: "Updated component boundaries.",
             };
             await writeFile(manifestPath, JSON.stringify(manifest));
-            await writeThreatModel(scanDir, { pluginRoot: PLUGIN_ROOT });
+            await writeThreatModel(scanDir);
             expect(await readFile(artifact, "utf8")).toContain(
               "Updated component boundaries.",
             );
@@ -288,10 +286,7 @@ describe("completed scan follow-up instructions", () => {
 
 test("artifact restoration preserves matching files and replaces changed bytes", async () => {
   const root = await temporaryDirectory();
-  const restorer = await runtime.prepareScanArtifactRestorer(
-    { pluginRoot: PLUGIN_ROOT, environment: {} },
-    root,
-  );
+  const restorer = await runtime.prepareScanArtifactRestorer(root);
   const bytes = Buffer.alloc(128 * 1024 + 1, 0xff);
   await writeFile(join(root, "notes.bin"), bytes);
   const path = join(root, "notes.bin");

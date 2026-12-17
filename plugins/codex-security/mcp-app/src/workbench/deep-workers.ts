@@ -200,6 +200,8 @@ export function upsertWorker(
   const now = timestamp();
   const running = status === "running";
   const attempt = args.attempt ?? existing?.attempt ?? (running ? 1 : 0);
+  const current = attempt === existing?.attempt ? existing : undefined;
+  const result = args.resultManifestPath ?? current?.resultManifestPath ?? null;
   const thread = stripScanText(args.sdkThreadId ?? "") || null;
   if (thread && Array.from(thread).length > 512)
     throw new Error("Text value must be no longer than 512 characters.");
@@ -229,7 +231,7 @@ export function upsertWorker(
     }
     db.prepare(
       `INSERT INTO deep_scan_workers (id, scan_id, kind, status, prompt_path, artifact_dir, attempt,
-      sdk_thread_id, error_message, created_at, started_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+      sdk_thread_id, result_manifest_path, error_message, created_at, started_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     ).run(
       workerId,
       scanId,
@@ -239,6 +241,7 @@ export function upsertWorker(
       artifactDir,
       attempt,
       thread,
+      result,
       error,
       now,
       running ? now : null,
@@ -258,7 +261,6 @@ export function upsertWorker(
     throw new Error(
       "Deep Scan worker prompt and artifact paths are immutable.",
     );
-  const result = args.resultManifestPath ?? existing.resultManifestPath;
   if (repeat) {
     if (
       attempt !== existing.attempt ||
@@ -289,6 +291,8 @@ export function upsertWorker(
       throw new Error(
         "A successful Deep Scan worker requires a result manifest.",
       );
+    if (!args.resultManifestPath)
+      checkedPath(root, result, "Worker result manifest path");
     if (completionSequence === null) {
       completionSequence = run.completionSequence + 1;
       mergeState = "buffered";
@@ -324,7 +328,7 @@ export function upsertWorker(
     status,
     result,
     attempt,
-    thread ?? (attempt === existing.attempt ? existing.sdkThreadId : null),
+    thread ?? current?.sdkThreadId ?? null,
     completionSequence,
     mergeState,
     error ?? (status === "succeeded" ? null : existing.error),

@@ -1,21 +1,12 @@
 import { workbenchArgs } from "./workbench-arguments.js";
 import { randomUUID } from "node:crypto";
 import { importTargetName } from "./contract-values.js";
-import { constants } from "node:fs";
-import {
-  lstat,
-  mkdir,
-  mkdtemp,
-  open,
-  readFile,
-  realpath,
-  writeFile,
-} from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, realpath, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { contractHelper } from "./bundled-plugin.js";
 import type { CodexSecurityConfig } from "./config.js";
-import { loadContract, sameCheckedFileDevice } from "./contract.js";
+import { loadContract } from "./contract.js";
 import {
   CodexSecurityError,
   ScanInterruptedError,
@@ -26,24 +17,26 @@ import {
   parseImportedFindings,
 } from "./findings-import.js";
 import { pathAncestors } from "./targets.js";
+import { readCheckedFileBytes } from "./prompt-files.js";
 import { ScanResult } from "./result.js";
 import {
   recoverScanRegistration,
   type RegisteredScan,
 } from "./saved-scan-bootstrap.js";
 import {
-  bundledPluginRoot,
   cleanupSdkDirectory,
   codexSecurityStateDirectory,
   expandHome,
   pluginMetadata,
   prepareScanRegistrationOutput,
   preparePersistentOutputRoot,
+  registrationIds,
   requireOutputOutsideRepository,
   requirePrivateOutputDirectory,
   requireSecureOutputAncestry,
   resolvePluginPath,
   runWorkbench,
+  scanRegistrationArgs,
   validateOutputDir,
   writeScanDraft,
   type ProcessEnvironment,
@@ -96,31 +89,12 @@ async function readImportSource(
     }
   }
   const path = join(await realpath(dirname(inputPath)), basename(inputPath));
-  const file = await open(
+  return readCheckedFileBytes(
     path,
-    constants.O_RDONLY |
-      (constants.O_NOFOLLOW ?? 0) |
-      (constants.O_NONBLOCK ?? 0),
+    selected,
+    "Import source must remain the selected regular file.",
+    signal,
   );
-  try {
-    signal?.throwIfAborted();
-    const opened = await file.stat({ bigint: true });
-    const current = await lstat(path, { bigint: true });
-    if (
-      !opened.isFile() ||
-      !current.isFile() ||
-      current.dev !== selected.dev ||
-      current.ino !== selected.ino ||
-      !(await sameCheckedFileDevice(file, { path, metadata: selected }, opened))
-    ) {
-      throw new CodexSecurityError(
-        "Import source must remain the selected regular file.",
-      );
-    }
-    return await file.readFile({ signal });
-  } finally {
-    await file.close();
-  }
 }
 
 /** Save supplied findings through the normal scan completion and indexing flow. */
@@ -149,11 +123,7 @@ export async function importScan(
       options.format,
       pluginRoot,
     );
-    const helper = (
-      await import(
-        pathToFileURL(join(await bundledPluginRoot(), "mcp/helpers.mjs")).href
-      )
-    ).default;
+    const helper = await contractHelper();
     try {
       helper.parseCurrentFindings(
         findings.map((finding) => {
@@ -197,7 +167,7 @@ export async function importScan(
       await writeFile(sourcePath, source, { flag: "wx", signal });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      if (!(await readFile(sourcePath, { signal })).equals(source)) {
+      if (!(await readImportSource(sourcePath, signal)).equals(source)) {
         throw new CodexSecurityError("The retained import source has changed.");
       }
     }
@@ -221,15 +191,9 @@ export async function importScan(
     };
     signal?.throwIfAborted();
     const requestedScanId = randomUUID();
-    const registration = await workbench(
+    const receipt = await workbench(
       workbenchOptions,
-      workbenchArgs("register-cli-scan", {
-        repository,
-        scanDir,
-        registrationJsonStdin: true,
-        archiveExisting: Boolean(options.archiveExisting),
-        parentScanId: options.parentScanId,
-      }),
+      scanRegistrationArgs(repository, scanDir, options),
       JSON.stringify({
         scanId: requestedScanId,
         surface: "cli",
@@ -247,17 +211,7 @@ export async function importScan(
       activeScan = recoverScanRegistration(workbenchOptions, requestedScanId);
       throw error;
     });
-    const scanId = registration["scanId"];
-    const targetId = registration["targetId"];
-    if (
-      typeof scanId !== "string" ||
-      typeof targetId !== "string" ||
-      registration["scanDir"] !== scanDir
-    ) {
-      throw new CodexSecurityError(
-        "The workbench returned an invalid import scan registration.",
-      );
-    }
+    const { scanId, targetId } = registrationIds(receipt, scanDir, "import");
     activeScan = { id: scanId, options: workbenchOptions };
     signal?.throwIfAborted();
     const bound = bindImportedFindings(

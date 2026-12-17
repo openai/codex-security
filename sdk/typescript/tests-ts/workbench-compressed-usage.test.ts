@@ -1,9 +1,9 @@
 import { Database } from "bun:sqlite";
-import { afterEach, expect, test, onTestFinished } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
@@ -11,6 +11,10 @@ import { PLUGIN_ROOT } from "./plugin-root.js";
 import { buildNodeModule } from "./support/test-subprocess.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { appendRecords, legacyUsageRecord } from "./support/usage-rollout.js";
+import {
+  completeFixtureScans,
+  copyRegisteredDraft,
+} from "./support/workbench-fixtures.js";
 import {
   workbenchCommand,
   scanRegistrationArguments,
@@ -86,7 +90,8 @@ async function setup(owner: string, kind?: "discovery" | "dedup") {
       workerDir,
     ]);
   }
-  using db = new Database(join(state, "workbench.sqlite3"));
+  const open = () => new Database(join(state, "workbench.sqlite3"));
+  using db = open();
   db.query(
     "UPDATE scans SET started_at='2026-01-01T00:00:00.500123Z' WHERE id=?",
   ).run(scanId);
@@ -99,6 +104,9 @@ async function setup(owner: string, kind?: "discovery" | "dedup") {
   return {
     root,
     native,
+    command,
+    scanId,
+    open,
     read,
     readArgs,
     env,
@@ -121,6 +129,14 @@ const complete = {
   cachedInputTokens: 0,
   cacheWriteInputTokens: 0,
   reasoningOutputTokens: 0,
+};
+const cost = {
+  inputTokens: 10,
+  outputTokens: 2,
+  cachedInputTokens: 0,
+  cacheWriteInputTokens: 0,
+  model: "test",
+  estimatedUsd: 0.25,
 };
 
 type Thread = [id: string, path: string, cwd?: string, createdAt?: number];
@@ -149,12 +165,7 @@ async function nodeReader({
   env,
   readArgs,
 }: Awaited<ReturnType<typeof setup>>) {
-  const dir = await mkdtemp(join(import.meta.dir, "..", ".usage-reader-"));
-  onTestFinished(() => rm(dir, { recursive: true, force: true }));
-  const runtime = await buildNodeModule(
-    join(import.meta.dir, "../src/runtime.ts"),
-    dir,
-  );
+  const runtime = await buildNodeModule("src/runtime.ts");
   // Observe the selected executable in the process that actually reads the rollout.
   const mcp = join(root, "mcp");
   await mkdir(mcp);
@@ -212,14 +223,12 @@ test.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/flock"))(
   "SDK failure retains usage, observed scope and the first message without Python",
   async () => {
     const scan = await setup("compressed");
-    const scanId = scan.readArgs[2]!;
+    const { scanId } = scan;
     const path = join(scan.root, "compressed.jsonl.zst");
     indexRollouts(scan.native, [["compressed", path]]);
     await writeFile(path, firstFrame);
     const repository = join(scan.root, "repository");
-    using db = new Database(
-      join(scan.env.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
-    );
+    using db = scan.open();
     db.query(
       `UPDATE scans SET continuation_thread_id='compressed',
       recipe_json=json_set(recipe_json, '$.target',json('{"kind":"paths","paths":["fixture.py"]}')) WHERE id=?`,
@@ -229,14 +238,6 @@ test.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/flock"))(
       JSON.stringify({ scanId, repository, count: 3 }),
     );
     const bundled = await nodeReader(scan);
-    const cost = {
-      inputTokens: 10,
-      outputTokens: 2,
-      cachedInputTokens: 0,
-      cacheWriteInputTokens: 0,
-      model: "test",
-      estimatedUsd: 0.25,
-    };
     expect(
       await bundled("bundled", [
         "update-progress",
@@ -342,29 +343,56 @@ test.skipIf(process.platform !== "linux")(
 );
 
 test.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/flock"))(
+  "a completion retry excludes later usage on the same thread while live reads include it",
+  async () => {
+    const scan = await setup("owner");
+    const { scanId } = scan;
+    await copyRegisteredDraft(join(scan.root, "scan"), scanId);
+    await completeFixtureScans(scan.env, [{ scanId }]);
+    using db = scan.open();
+    const end = "2026-01-01T00:00:01Z";
+    db.query(
+      "UPDATE scans SET continuation_thread_id='owner', completed_at=?",
+    ).run(end);
+    const path = join(scan.root, "owner.jsonl");
+    indexRollouts(scan.native, [["owner", path]]);
+    await appendRecords(path, [
+      { type: "session_meta", payload: { id: "owner" } },
+      { ...token(10, 2), timestamp: end },
+      token(30, 4),
+    ]);
+    const bundled = await nodeReader(scan);
+    expect(await bundled("bundled")).toMatchObject(counts(30, 4));
+    const retry = await bundled("bundled", [
+      "complete-scan",
+      "--scan-id",
+      scanId,
+      "--cost-json",
+      JSON.stringify(cost),
+    ]);
+    expect(retry.scan.cost).toEqual(cost);
+    expect(retry.scan.usage).toMatchObject({ ...complete, ...counts(10, 2) });
+    expect(retry.scan.usage).not.toHaveProperty("warnings");
+  },
+);
+
+test.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/flock"))(
   "Node finalizes the bound turn once and keeps later turns out of saved usage",
   async () => {
     const scan = await setup("owner");
-    const db = new Database(
-      join(scan.env.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
-    );
-    onTestFinished(() => db.close());
-    const completion = {
-      threadId: "owner",
-      turnId: "finish",
-      finalized: false,
+    using db = scan.open();
+    const turnId = "finish";
+    const completion = { threadId: "owner", turnId, finalized: false };
+    const usage = {
+      source: complete.source,
+      coverage: "unavailable",
+      threadCount: 0,
+      completion,
     };
-    const saved = JSON.stringify({
-      usage: {
-        completion,
-        source: "codex_rollout",
-        coverage: "unavailable",
-        threadCount: 0,
-      },
-    });
+    const end = "2026-01-01T00:00:01Z";
     db.query(
-      "UPDATE scans SET status='complete', completed_at='2026-01-01T00:00:01Z',cost_json=?",
-    ).run(saved);
+      "UPDATE scans SET status='complete', completed_at=?,cost_json=?",
+    ).run(end, JSON.stringify({ usage }));
     const path = join(scan.root, "owner.jsonl");
     indexRollouts(scan.native, [["owner", path]]);
     const task = (type: string, turn_id = "finish") => ({
@@ -374,35 +402,42 @@ test.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/flock"))(
     });
     await appendRecords(path, [
       { type: "session_meta", payload: { id: "owner" } },
+      { ...task("task_started", "before"), timestamp: end },
+      { ...token(4, 1), timestamp: end },
+      { ...task("task_complete", "before"), timestamp: end },
       task("task_started"),
+    ]);
+    const bundled = await nodeReader(scan);
+    const args = ["finalize-scan-usage", ...scan.readArgs.slice(1)];
+    const finalize = (turn = turnId) =>
+      bundled("bundled", [...args, "--turn-id", turn]);
+    await expect(finalize("x")).rejects.toThrow("different completion turn");
+    const pending = (await finalize()).scan.usage;
+    expect(pending).toMatchObject({
+      ...counts(4, 1),
+      coverage: "partial",
+      completion,
+    });
+    expect(pending.warnings).toContain("completion_turn_unavailable");
+    await appendRecords(path, [
       token(10, 3),
       task("task_complete"),
       task("task_started", "later"),
       token(900, 500),
     ]);
-    const bundled = await nodeReader(scan);
-    const finalize = (turn: string) =>
-      bundled("bundled", [
-        "finalize-scan-usage",
-        ...scan.readArgs.slice(1),
-        "--turn-id",
-        turn,
-        "--turn-status",
-        "completed",
-      ]);
-    await expect(finalize("wrong")).rejects.toThrow(
-      "different completion turn",
-    );
-    const context = await finalize("finish");
+    const context = await finalize();
     expect(context.scan.usage).toMatchObject({
       ...counts(10, 3),
       completion: { ...completion, finalized: true },
     });
     expect(context.workspace.results.usage).toEqual(context.scan.usage);
-    expect((await finalize("finish")).scan.usage).toEqual(context.scan.usage);
+    expect((await finalize()).scan.usage).toEqual(context.scan.usage);
     // The workbench projection must see the committed receipt too.
-    const read = workbenchCommand(() => scan.env);
-    const savedContext = await read(["get-scan", ...scan.readArgs.slice(1, 3)]);
+    const savedContext = await scan.command([
+      "get-scan",
+      "--scan-id",
+      scan.scanId,
+    ]);
     expect(savedContext["scan"]).toMatchObject({ usage: context.scan.usage });
   },
 );

@@ -2,26 +2,14 @@ import type { DiscoveryBoardContext } from "../artifact-io.js";
 import type { WorkbenchDeepScanStore } from "./store.js";
 import type { z } from "zod";
 import type { WorkerTokenUsage } from "./usage-receipt.js";
-import type {
-  configSchema,
-  dedupInputSchema,
-  runSchema,
-  workerSchema,
-} from "./response.js";
+import type { configSchema, runSchema, workerSchema } from "./response.js";
 
 /** Effective configuration and durable run state returned by the workbench. */
 export type DeepScanConfig = z.output<typeof configSchema>;
-export type DeepScanRunState = Omit<
-  z.output<typeof runSchema>,
-  "persistedWorkers" | "persistedDedupInputs"
-> & {
-  persistedWorkers?: PersistedDeepScanWorker[];
-  persistedDedupInputs?: PersistedDeepScanDedupInput[];
-};
+export type DeepScanRunState = z.output<typeof runSchema>;
 export type DeepScanTerminalReason = NonNullable<
   DeepScanRunState["terminalReason"]
 >;
-export type PersistedDeepScanDedupInput = z.output<typeof dedupInputSchema>;
 /** The authoritative worker record returned after SQLite commits the change. */
 export type PersistedDeepScanWorker = z.output<typeof workerSchema> & {
   consecutiveErrors?: number;

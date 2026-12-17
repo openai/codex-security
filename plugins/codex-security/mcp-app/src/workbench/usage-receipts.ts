@@ -4,6 +4,7 @@ import { basename, join } from "node:path";
 import { compareCodePoints } from "../helpers/json";
 import { isRecord } from "../record";
 import { readReceipt, rolloutPath } from "./rollout-files";
+import { compareTokenQuality } from "./usage-merge";
 import { usageCounts } from "./rollout-snapshots";
 import {
   parseUsageJson,
@@ -13,14 +14,6 @@ import {
 } from "./usage-values";
 
 type Receipt = { tokens: Tokens; updated: bigint };
-
-export function quality(a: Tokens, b: Tokens) {
-  return (
-    a.totalTokens - b.totalTokens ||
-    Number(a.cacheWriteInputTokensReported !== false) -
-      Number(b.cacheWriteInputTokensReported !== false)
-  );
-}
 
 export function usageReceipts(
   state: string,
@@ -109,7 +102,7 @@ export function usageReceipts(
       const previous = receipts.get(id);
       if (
         !previous ||
-        (quality(tokens, previous.tokens) ||
+        (compareTokenQuality(tokens, previous.tokens) ||
           (updated > previous.updated ? 1 : 0)) > 0
       )
         receipts.set(id, { tokens, updated });

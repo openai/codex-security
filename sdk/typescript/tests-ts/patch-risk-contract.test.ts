@@ -30,7 +30,7 @@ function validateText(input: string | Buffer, cwd = PLUGIN_ROOT, args = ["-"]) {
     cwd,
     encoding: "utf8",
     input,
-    env: { ...process.env, PATH: "", PYTHON: join(cwd, "unavailable-python") },
+    env: { ...process.env, PATH: "" },
     maxBuffer: Infinity,
   });
 }
@@ -295,7 +295,7 @@ test("escapes terminal controls in syntax and filesystem errors", () => {
   }
 });
 
-test("the installed helper reads a literal file from another directory without Python", async () => {
+test("the installed helper reads a literal file from another directory", async () => {
   const outside = await temporaryDirectory();
   const marked =
     "\uFEFF" + JSON.stringify(assessment(), null, 2).replaceAll("\n", "\r\n");

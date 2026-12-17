@@ -34,19 +34,16 @@ export async function finalizeScanUsage(
   return withScanCompletionLock(state, scanId, async () => {
     const row = db
       .prepare(
-        "SELECT status, CAST(cost_json AS BLOB) AS cost FROM scans WHERE id=?",
+        "SELECT status, json_quote(completed_at) AS ended, CAST(cost_json AS BLOB) AS cost FROM scans WHERE id=?",
       )
       .get(scanId);
     if (!row) throw new Error("Codex Security scan not found.");
     let stored: unknown;
     if (row.cost !== null) {
-      const bytes = Buffer.from(
-        databaseDecoder(db).decode(row.cost as Uint8Array),
-      );
-      if (bytes.subarray(0, 3).equals(Buffer.from("\ufeff")))
-        throw new UsageError();
+      const text = databaseDecoder(db).decode(row.cost as Uint8Array);
+      if (text.startsWith("\ufeff")) throw new UsageError();
       try {
-        stored = parseUsageJson(bytes, true);
+        stored = parseUsageJson(text, true);
       } catch {
         throw new UsageError();
       }
@@ -71,6 +68,7 @@ export async function finalizeScanUsage(
       { scanId, threadId },
       process.env,
       BigInt(Date.now()) * 1000n,
+      JSON.parse(String(row.ended)),
       turnId,
     );
     let usage: Record<string, unknown>;
@@ -81,7 +79,10 @@ export async function finalizeScanUsage(
         accountRateLimits: measured.accountRateLimits,
       };
     } else {
-      usage = { ...measured, completion: { ...completion, finalized: true } };
+      const finalized = !measured.warnings?.includes(
+        "completion_turn_unavailable",
+      );
+      usage = { ...measured, completion: { ...completion, finalized } };
       if (turnStatus !== "completed") {
         usage.coverage = "partial";
         usage.warnings = [

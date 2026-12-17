@@ -148,16 +148,14 @@ export function gitPathResolver(root: string, ignoreCase?: Buffer) {
   };
 }
 
-export function* walk(
-  path: string,
-  skipMetadata = false,
-  ignoreDirectoryReadErrors = false,
-): Iterable<string> {
+export function isSourceMetadata(path: string): boolean {
+  return path.split("/").some((part) => sourceMetadata.has(part));
+}
+export function* walk(path: string, skipMetadata: boolean): Iterable<string> {
   let names: Buffer[];
   try {
     names = readdirSync(fsPath(path), { encoding: "buffer" });
-  } catch (error) {
-    if (!ignoreDirectoryReadErrors) throw error;
+  } catch {
     return;
   }
   const children = names
@@ -167,8 +165,7 @@ export function* walk(
   yield* children;
   for (const child of children) {
     const info = lstat(child);
-    if (info.isDirectory())
-      yield* walk(child, skipMetadata, ignoreDirectoryReadErrors);
+    if (info.isDirectory()) yield* walk(child, skipMetadata);
   }
 }
 export function executable(path: string): boolean {

@@ -22,18 +22,6 @@ type Row = Record<string, unknown>;
 const deferredReason =
   "Validation was deferred because the scan reached its cost limit";
 
-// Six significant digits with ties rounded to even. toExponential rounds
-// exact ties upward, so handle the cases where the preceding digit is even.
-export function estimatedDollars(price: number) {
-  const tie = /^(\d\.\d{4}[02468])50+(e[+-]\d+)$/u.exec(
-    price.toExponential(100),
-  );
-  const rounded = Number(tie ? tie[1] + tie[2] : price.toExponential(5));
-  return rounded && (rounded < 1e-4 || rounded >= 1e6)
-    ? rounded.toExponential().replace(/e([-+])(\d)$/u, "e$10$2")
-    : String(rounded);
-}
-
 function locationPath(loc: unknown) {
   if (!isRecord(loc))
     throw new Error(
@@ -161,7 +149,7 @@ export function budgetDraft(
     );
   const warning =
     stripScanText(message ?? "") ||
-    `Deep Scan reached its cost limit after an estimated $${estimatedDollars(price)}; completed discovery was preserved.`;
+    `Deep Scan reached its cost limit after an estimated $${price}; completed discovery was preserved.`;
   const dir = String(scan.scan_dir),
     mode = expectedCoverageMode(scan);
   const inputDigests = new Map<string, string>();

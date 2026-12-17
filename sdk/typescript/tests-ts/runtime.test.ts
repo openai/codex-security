@@ -1350,15 +1350,11 @@ for await (const line of createInterface({ input: process.stdin })) {
     await writeFile(join(scanDir, artifact), expected);
 
     const restorationSignal = new AbortController();
-    const restorer = await prepareScanArtifactRestorer(
-      {
-        pluginRoot: upgraded.installedRoot,
-        environment,
-        signal: restorationSignal.signal,
-      },
-      scanDir,
-      "publish",
-    );
+    const restorer = await prepareScanArtifactRestorer(scanDir, {
+      pluginRoot: upgraded.installedRoot,
+      environment,
+      signal: restorationSignal.signal,
+    });
     await writeFile(join(scanDir, artifact), Buffer.from([9, 0, 8]));
     restorationSignal.abort();
     await restorer.restore(artifact, expected);
@@ -2209,10 +2205,7 @@ describe("runtime directories and plugin execution", () => {
   test("Node routes bundled and external feedback queries through the selected helper with an empty PATH", async () => {
     const root = await mkdtemp(join(import.meta.dir, "..", ".feedback-"));
     temporaryDirectories.track(root);
-    const runtime = await buildNodeModule(
-      join(import.meta.dir, "../src/runtime.ts"),
-      root,
-    );
+    const runtime = await buildNodeModule("src/runtime.ts", root);
     const state = join(root, "state");
     const paths = [join(root, "_bundled_plugin"), join(root, "external")];
     for (const plugin of paths) {
@@ -2391,12 +2384,7 @@ console.log(JSON.stringify({args,payload:input,details:"x".repeat(5_000_000)}));
       },
       scanRegistrationArguments(repository, scanDir),
     );
-    const bundle = await mkdtemp(join(import.meta.dir, "..", ".progress-"));
-    temporaryDirectories.track(bundle);
-    const runtime = await buildNodeModule(
-      join(import.meta.dir, "../src/runtime.ts"),
-      bundle,
-    );
+    const runtime = await buildNodeModule("src/runtime.ts");
     const script = `
       import { pathToFileURL } from "node:url";
       const [runtime,pluginRoot,state,scanId] = process.argv.slice(1);
@@ -2851,10 +2839,9 @@ console.log(JSON.stringify({args,payload:input,details:"x".repeat(5_000_000)}));
       const target = await temporaryDirectory();
       const tools = await temporaryDirectory();
       const system = nodeCommand().command;
-      expect(system).not.toBeNull();
       const name = "fixture-python";
-      await symlink(system!, join(tools, name));
-      await symlink(system!, join(target, name));
+      await symlink(system, join(tools, name));
+      await symlink(system, join(target, name));
       const alias = join(tools, "root-directory");
       await symlink("/", alias, "dir");
       expect(process.cwd()).toBe("/");
@@ -2897,11 +2884,10 @@ console.log(JSON.stringify({args,payload:input,details:"x".repeat(5_000_000)}));
       const tools = await realpath(await temporaryDirectory());
       const repository = await temporaryDirectory();
       const interpreter = nodeCommand().command;
-      expect(interpreter).not.toBeNull();
       const ordinary = join(tools, "tool");
       const literal = ordinary + " ";
-      await symlink(interpreter!, ordinary);
-      await symlink(interpreter!, literal);
+      await symlink(interpreter, ordinary);
+      await symlink(interpreter, literal);
 
       for (const [configured, expected] of [
         [literal, literal],
@@ -2959,7 +2945,7 @@ console.log(JSON.stringify({args,payload:input,details:"x".repeat(5_000_000)}));
   );
 
   test("resolves inherited Python names case-insensitively", async () => {
-    const interpreter = await realpath(nodeCommand().command!);
+    const interpreter = await realpath(nodeCommand().command);
     const repository = await temporaryDirectory();
 
     expect(
@@ -3030,7 +3016,7 @@ console.log(JSON.stringify({args,payload:input,details:"x".repeat(5_000_000)}));
       await mkdir(bin);
       const command = join(bin, "fixture");
       const marker = join(root, "executed");
-      await writeFile(command, `#!/bin/sh\ntouch "${marker}"\nexit 92\n`, {
+      await writeFile(command, `#!/bin/sh\n: > "${marker}"\nexit 92\n`, {
         mode: 0o700,
       });
       await symlink(bin, alias);
@@ -3072,10 +3058,7 @@ console.log(JSON.stringify({args,payload:input,details:"x".repeat(5_000_000)}));
   test.skipIf(process.platform !== "win32")(
     "uses a configured Windows Python path without the executable suffix",
     async () => {
-      const discovered = nodeCommand().command;
-      expect(discovered).not.toBeNull();
-      if (discovered === null) return;
-      const python = await realpath(discovered);
+      const python = await realpath(nodeCommand().command);
       const extensionless = python.replace(/\.exe$/iu, "");
       expect(extensionless).not.toBe(python);
 
@@ -3105,7 +3088,7 @@ console.log(JSON.stringify({args,payload:input,details:"x".repeat(5_000_000)}));
       await mkdir(tools, { recursive: true });
       await mkdir(linked);
       const unsafe = join(tools, "fixture");
-      await writeFile(unsafe, `#!/bin/sh\ntouch "${marker}"\nexit 1\n`, {
+      await writeFile(unsafe, `#!/bin/sh\n: > "${marker}"\nexit 1\n`, {
         mode: 0o700,
       });
       await symlink(unsafe, join(linked, "fixture"));
