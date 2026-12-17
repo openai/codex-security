@@ -14,8 +14,7 @@ import { encodePosixPath } from "./posix-path";
 import { expandHome } from "./resolve-security-md";
 import { sqliteFilename } from "../windows-path";
 
-// Node 22.13 accepts string paths only. Pass native bytes on newer runtimes
-// instead of silently substituting U+FFFD for non-UTF-8 POSIX filenames.
+// Keep non-UTF-8 POSIX filenames as native bytes to avoid substituting U+FFFD.
 function filename(path: string) {
   if (process.platform === "win32") return sqliteFilename(path);
   return path.isWellFormed() ? path : encodePosixPath(path);
@@ -43,8 +42,13 @@ export async function snapshotSqlite(source: string, destination: string) {
     throw new Error(
       "Replacing an existing snapshot requires sqlite.backup. Choose a new destination.",
     );
-  if (!backup && typeof output !== "string")
-    throw new Error("VACUUM INTO requires a UTF-8 destination path.");
+  // Node 22 has sqlite.backup but only accepts string destinations. Reject
+  // unsupported names before creating the output file or its parents.
+  if (
+    typeof output !== "string" &&
+    (!backup || process.versions.node.startsWith("22."))
+  )
+    throw new Error("This Node.js runtime requires a UTF-8 destination path.");
 
   const db = new sqlite.DatabaseSync(input, { readOnly: true });
   try {
