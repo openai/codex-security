@@ -53,12 +53,32 @@ async function fixture(t: TestContext, separate = false) {
     scope,
     mode: "repository",
     threatModel: { summary: "Protect café ☃", assets: ["Queue"] },
+    extensions: {
+      leadReview: {
+        status: "completed",
+        dependencies: { installed: 2, matched: 1, resolved: 1 },
+      },
+    },
     ...(separate ? { coverageRef: "coverage.json" } : { reviewState }),
   };
   const findings = {
     scanId,
     findings: [finding("in", "src/app.js"), finding("out", "outside.js")],
   };
+  const lead = {
+    report: "input.sarif",
+    run: 0,
+    result: 3,
+    ruleId: "CVE-2099-1234",
+  };
+  Object.assign(findings.findings[0].provenance, {
+    lead: {
+      ...lead,
+      chain: [{ ...lead, result: 4, ruleId: "CVE-2099-5678" }],
+      cveIds: [lead.ruleId, "CVE-2099-5678"],
+      chainDescription: "One leak enables a read.",
+    },
+  });
   await writeFile(
     join(directory, "scan-manifest.json"),
     JSON.stringify({ scan }),

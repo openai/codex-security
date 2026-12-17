@@ -21,6 +21,7 @@ import {
   usesDeepPresentation,
   writeupReportPath,
 } from "./report-findings";
+import { leadReviewRows, leadEvidence } from "./report-leads";
 import { trackingReviewState } from "./sealed-contract";
 import { sections } from "./threat-model-render";
 
@@ -217,6 +218,7 @@ export function scanReport(
     "| Field | Value |",
     "| --- | --- |",
     `| Scan outcome | ${scan.status} |`,
+    ...leadReviewRows(scan),
   );
   if (deepRows) lines.push(`| Reportable DSS findings | ${deepRows.length} |`);
   lines.push(
@@ -278,6 +280,7 @@ export function scanReport(
         );
       }
     }
+    for (const line of leadEvidence(findings)) lines.push(line);
     lines.push(
       "",
       "### Confidence Scale",
