@@ -139,9 +139,18 @@ function scopePath(
   return resolved;
 }
 
-async function scopeCandidates(repo: string, scope: string): Promise<string[]> {
+async function scopeCandidates(
+  repo: string,
+  scope: string,
+  exclusions: readonly string[],
+): Promise<string[]> {
   if (regular(scope)) return [scope];
-  const indexed = await directoryPaths(scope);
+  const indexed = await directoryPaths(
+    scope,
+    exclusions.length
+      ? (path) => excluded(inside(repo, path), exclusions)
+      : undefined,
+  );
   if (indexed !== undefined) return indexed;
   let result;
   try {
@@ -446,7 +455,7 @@ export async function generateInventory(
     const scopes = loadScopes(expandHome(options.scopesFile!, home));
     const resolved = scopes.map((value) => scopePath(repo, value, home, true));
     for (const selected of resolved) {
-      for (const path of await scopeCandidates(repo, selected)) {
+      for (const path of await scopeCandidates(repo, selected, exclusions)) {
         let name: string;
         try {
           if (!regular(path)) continue;
