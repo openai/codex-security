@@ -56,7 +56,7 @@ title category.
 
 ## Dependency updates
 
-Dependabot checks npm packages, Python test dependencies, and GitHub Actions
+Dependabot checks npm packages and GitHub Actions
 daily, including weekends. OpenAI dependencies have no release cooldown; other
 releases must be at least seven days old. Security updates do not wait for the
 version-update cooldown.
@@ -132,11 +132,12 @@ updates that pin and lockfile to the verified publication. This lets release
 PRs run CI while the next npm version is still unavailable; `node-ci` also
 tests the Action against the packed CLI candidate before publication.
 
-The standalone workflow in `examples/github-actions/codex-security.yml` also
-pins `CODEX_SECURITY_VERSION` to the proposed release version. Only that value
-changes; other workflow content comes from the latest `main`. After the release
-PR merges, this example can reference the new version before npm publication
-finishes. Wait for publication before using that pin.
+The GitHub Actions and Azure Pipelines examples pin `CODEX_SECURITY_VERSION`
+and `codexSecurityVersion` to the proposed release. The updater changes only
+those values. Invoice Desk takes its pin from the SDK manifest at the trusted
+workflow revision. After the release PR merges, wait for npm publication before
+running these workflows. For older CLI pins, the workflows set up Python only
+when the installed plugin contains the legacy database helper.
 
 The updater sets the `version` in [CITATION.cff](CITATION.cff) to the same
 package version. The tagged GitHub release supplies the publication date.

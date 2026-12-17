@@ -11,7 +11,10 @@ import { graphemes } from "../src/terminal-columns.js";
 import { fakeResult } from "./cli-fixtures.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
-import { runTestInSubprocess } from "./support/test-subprocess.js";
+import {
+  buildNodeModule,
+  runTestInSubprocess,
+} from "./support/test-subprocess.js";
 afterEach(cleanup);
 
 function findings(severities: readonly SeverityLevel[]): Finding[] {
@@ -409,20 +412,14 @@ test("shows the final source line of a large excerpt under Node", async () => {
     occurrenceId: "occ_large",
     locations: [{ path, startLine: 1, endLine: lineCount }],
   };
-  const built = await Bun.build({
-    entrypoints: [
-      join(import.meta.dirname, "fixtures", "patch-large-excerpt.ts"),
-    ],
-    target: "node",
-    packages: "external",
-  });
-  expect(built.success).toBe(true);
+  const module = await buildNodeModule(
+    "tests-ts/fixtures/patch-large-excerpt.ts",
+  );
   const result = spawnSync(
     "node",
-    ["--input-type=module", "-", repository.path, JSON.stringify(finding)],
+    [module, repository.path, JSON.stringify(finding)],
     {
       cwd: join(import.meta.dirname, ".."),
-      input: await built.outputs[0]!.text(),
       encoding: "utf8",
     },
   );
