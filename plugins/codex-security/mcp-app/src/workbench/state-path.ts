@@ -1,10 +1,5 @@
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
-import {
-  environmentValue,
-  resolvedPathText,
-  storageLinkTarget,
-} from "../helpers/helper-files";
-import { normalizePosixPath } from "../helpers/posix-path";
+import { environmentValue, resolvedStoragePath } from "../helpers/helper-files";
 import { expandHome } from "../helpers/resolve-security-md";
 
 // MCP runs the workbench in the plugin directory. Preserve the original
@@ -19,29 +14,19 @@ export function canonicalScanRoot(
   allowBlocked: boolean,
   base = process.cwd(),
 ) {
-  return storageDirectory(absolutePath(path, base), allowBlocked);
-}
-
-function storageDirectory(current: string, allowBlocked = false) {
+  let current = absolutePath(path, base);
   const suffix: string[] = [];
   while (true) {
-    if (process.platform !== "win32") current = normalizePosixPath(current);
     try {
-      return join(resolvedPathText(current, false), ...suffix.reverse());
+      return join(
+        resolvedStoragePath(current, "directory"),
+        ...suffix.reverse(),
+      );
     } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === "ENOENT" && process.platform !== "win32") {
-        // A configured link can precede its storage directory. Follow it
-        // without creating anything during inspection or temporary storage.
-        const target = storageLinkTarget(current);
-        if (target !== undefined) {
-          current = target;
-          continue;
-        }
-      } else if (!allowBlocked || code !== "ENOTDIR") {
-        // Only temporary storage keys can tolerate a blocked parent.
+      // Temporary storage keys must survive a file blocking the persistent
+      // root. Follow links up to that file without creating any directories.
+      if (!allowBlocked || (error as NodeJS.ErrnoException).code !== "ENOTDIR")
         throw error;
-      }
       const parent = dirname(current);
       const name = basename(current);
       if (parent === current || name === "..") throw error;
@@ -52,7 +37,6 @@ function storageDirectory(current: string, allowBlocked = false) {
 }
 
 export function statePath(base = process.cwd()) {
-  // Keep undecodable POSIX bytes distinct from a literal U+FFFD database path.
   const state = environmentValue("CODEX_SECURITY_STATE_DIR");
   const home = environmentValue("CODEX_HOME");
   const absolute = absolutePath(
@@ -64,6 +48,6 @@ export function statePath(base = process.cwd()) {
     : [absolute, "state", "plugins", "codex-security"].join(sep);
   return {
     configuredState,
-    stateDirectory: storageDirectory(configuredState),
+    stateDirectory: resolvedStoragePath(configuredState, "directory"),
   };
 }

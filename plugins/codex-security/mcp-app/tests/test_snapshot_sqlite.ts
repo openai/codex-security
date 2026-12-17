@@ -94,22 +94,20 @@ test(
     checkSnapshot(target);
     assert.deepEqual(identities(), before);
     await assert.rejects(snapshotSqlite(target, second), /same file as source/);
-    // The trailing slash requires a directory. A regular file would be
-    // unreachable through this link even if the backup itself succeeded.
-    const directoryLink = join(dir, "directory-link");
-    symlinkSync("directory/", directoryLink);
-    await assert.rejects(snapshotSqlite(source, directoryLink), /ENOENT/);
-    assert.equal(
-      lstatSync(join(dir, "directory"), { throwIfNoEntry: false }),
-      undefined,
-    );
-    const outside = join(dir, "other");
-    symlinkSync("missing/target", outside);
-    await assert.rejects(snapshotSqlite(source, outside), /ENOENT/);
-    assert.equal(
-      lstatSync(join(dir, "missing"), { throwIfNoEntry: false }),
-      undefined,
-    );
+
+    // A dangling link may select the file, never a directory to create.
+    for (const [name, suffix, child] of [
+      ["directory", "/", ""],
+      ["missing", "/target", ""],
+      ["parent", "", "copy"],
+    ] as const) {
+      const link = join(dir, name + "-link");
+      symlinkSync(name + suffix, link);
+      await assert.rejects(snapshotSqlite(source, join(link, child)), {
+        code: "ENOENT",
+      });
+      assert.throws(() => lstatSync(join(dir, name)), { code: "ENOENT" });
+    }
   },
 );
 

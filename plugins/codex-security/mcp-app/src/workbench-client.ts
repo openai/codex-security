@@ -10,10 +10,11 @@ import {
 } from "./workbench-arguments.js";
 import { workbenchRequest } from "./workbench-request.js";
 import { usesLoadedWorkbench } from "./workbench/loaded-plugin.js";
+import { environmentValue } from "./helpers/helper-files.js";
 import { canonicalScanRoot, statePath } from "./workbench/state-path.js";
 
 const execFileAsync = promisify(execFile);
-const configuredScanRoot = process.env.CODEX_SECURITY_SCAN_ROOT;
+const configuredScanRoot = environmentValue("CODEX_SECURITY_SCAN_ROOT");
 // A padded absolute or home-relative override must keep its original base.
 const CONFIGURED_SCAN_ROOT =
   process.platform !== "win32" &&
@@ -37,6 +38,9 @@ async function resolveScanRoot(): Promise<string> {
     return CONFIGURED_SCAN_ROOT
       ? canonicalScanRoot(CONFIGURED_SCAN_ROOT, true, PLUGIN_ROOT)
       : join(statePath(PLUGIN_ROOT).stateDirectory, "scans");
+  // An alternate workbench receives Unicode arguments over JSON.
+  if (CONFIGURED_SCAN_ROOT && !CONFIGURED_SCAN_ROOT.isWellFormed())
+    return CONFIGURED_SCAN_ROOT;
   const result = await runWorkbench([
     "resolve-scan-root",
     ...(CONFIGURED_SCAN_ROOT ? [`--scan-root=${CONFIGURED_SCAN_ROOT}`] : []),

@@ -50,22 +50,34 @@ function runWorkbench(args: string[], env: NodeJS.ProcessEnv, framed = false) {
   );
 }
 
-async function openWorkspace(env: NodeJS.ProcessEnv) {
-  const server = startRpcServer({
-    command: process.execPath,
-    args: [serverPath, "--stdio"],
-    env,
-  });
+async function assertDatabase(root: string) {
+  assert.ok((await stat(path.join(root, "workbench.sqlite3"))).isFile());
+}
+
+async function callTool(
+  launch: Parameters<typeof startRpcServer>[0],
+  name: string,
+  args = {},
+) {
+  const server = startRpcServer(launch);
   try {
     await server.initialize("workbench-state-test");
     return await server.callTool(2, {
-      name: "open_codex_security_workspace",
-      arguments: { targetPath, scope: ".", mode: "standard" },
+      name,
+      arguments: { targetPath, ...args },
       _meta: { "openai/threadId": "workbench-state-thread" },
     });
   } finally {
     await server.stop();
   }
+}
+
+function openWorkspace(env: NodeJS.ProcessEnv) {
+  return callTool(
+    { command: process.execPath, args: [serverPath, "--stdio"], env },
+    "open_codex_security_workspace",
+    { scope: ".", mode: "standard" },
+  );
 }
 
 try {
@@ -77,39 +89,49 @@ try {
   );
 
   assertNoError(await openWorkspace(environment));
-  assert.equal(
-    (await stat(path.join(defaultState, "workbench.sqlite3"))).isFile(),
-    true,
-  );
+  await assertDatabase(defaultState);
 
   if (process.platform === "linux") {
     // Node decodes a raw FF byte as U+FFFD. The two paths are distinct.
     const prefix = path.join(fixtureRoot, "state-");
     const sibling = prefix + "\ufffd";
-    const raw = spawnSync(
-      "/bin/sh",
-      [
-        "-c",
-        `export CODEX_SECURITY_STATE_DIR="$1$(printf '\\377')"
+    const rawPath = (name: string, ...args: string[]) => [
+      "-c",
+      `export ${name}="$1$(printf '\\377')"
 shift
 exec "$@"`,
-        "state",
-        prefix,
-        process.execPath,
-        script,
-        "database-info",
-      ],
+      "raw-path",
+      prefix,
+      process.execPath,
+      ...args,
+    ];
+    const raw = spawnSync(
+      "/bin/sh",
+      rawPath("CODEX_SECURITY_STATE_DIR", script, "database-info"),
       { env: environment, encoding: "utf8" },
     );
     assert.equal(raw.status, 1, raw.stderr);
     assert.match(raw.stderr, /Unicode|UTF-8/);
     await assert.rejects(stat(sibling), { code: "ENOENT" });
+
+    const { result } = await callTool(
+      {
+        command: "/bin/sh",
+        args: rawPath("CODEX_SECURITY_SCAN_ROOT", serverPath, "--stdio"),
+        env: environment,
+      },
+      "start_codex_security_standard_scan",
+    );
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /scan artifact root.*UTF-8/);
+    await assert.rejects(stat(sibling), { code: "ENOENT" });
+
     const literal = runWorkbench(["database-info"], {
       ...environment,
       CODEX_SECURITY_STATE_DIR: sibling,
     });
     assert.equal(literal.status, 0, literal.stderr);
-    assert.ok((await stat(path.join(sibling, "workbench.sqlite3"))).isFile());
+    await assertDatabase(sibling);
   }
 
   if (process.platform !== "win32") {
@@ -129,7 +151,7 @@ exec "$@"`,
     await assert.rejects(stat(destination), { code: "ENOENT" });
     assertNoError(await openWorkspace(linked));
     const state = path.join(destination, "state/plugins/codex-security");
-    assert.ok((await stat(path.join(state, "workbench.sqlite3"))).isFile());
+    await assertDatabase(state);
     assert.equal((await stat(destination)).mode & 0o777, 0o700);
   }
 
@@ -141,9 +163,7 @@ exec "$@"`,
   const diagnostic = direct.stderr.trim();
   assert.match(diagnostic, /EEXIST|already exists|directory/i);
   assert.match(diagnostic, /workbench-state-λ/);
-  const failure = await openWorkspace({
-    ...environment,
-  });
+  const failure = await openWorkspace(environment);
   assert.equal(failure.error, undefined);
   assert.equal(failure.result.isError, true);
   assert.ok(
@@ -157,15 +177,8 @@ exec "$@"`,
     ...environment,
     CODEX_SECURITY_STATE_DIR: explicitState,
   };
-  assertNoError(
-    await openWorkspace({
-      ...explicitEnvironment,
-    }),
-  );
-  assert.equal(
-    (await stat(path.join(explicitState, "workbench.sqlite3"))).isFile(),
-    true,
-  );
+  assertNoError(await openWorkspace(explicitEnvironment));
+  await assertDatabase(explicitState);
   assert.equal(await readFile(defaultState, "utf8"), "occupied state path\n");
 
   const inspectSetup = [
@@ -189,11 +202,8 @@ exec "$@"`,
     ["resolve-scan-root"],
     ["inspect-target", "--target-path", path.join(fixtureRoot, "missing")],
   ]) {
-    const env = {
-      ...explicitEnvironment,
-    };
-    const direct = runWorkbench(args, env);
-    const wrapped = runWorkbench(args, env, true);
+    const direct = runWorkbench(args, explicitEnvironment);
+    const wrapped = runWorkbench(args, explicitEnvironment, true);
     assert.deepEqual(
       [wrapped.status, wrapped.stdout, wrapped.stderr],
       [direct.status, direct.stdout, direct.stderr],

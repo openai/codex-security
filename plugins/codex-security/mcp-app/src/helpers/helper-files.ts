@@ -1,22 +1,21 @@
 import { randomBytes } from "node:crypto";
 import {
   closeSync,
-  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
-  readlinkSync,
   readSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, isAbsolute, sep } from "node:path";
+import { dirname, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   decodePosixBytes,
   encodePosixPath,
   normalizePosixPath,
+  resolvePosixPath,
 } from "./posix-path.ts";
 import { escapeControls } from "./json.ts";
 import {
@@ -54,19 +53,19 @@ export const append = (parent: string, child: string) =>
 export const fsPath = (path: string) =>
   process.platform === "win32" ? windowsPathForFs(path) : encodePosixPath(path);
 
-// A configured POSIX output link can predate its target. Preserve native
-// bytes and let the caller decide which missing components it can create.
-export function storageLinkTarget(path: string) {
-  const native = encodePosixPath(path);
-  if (!lstatSync(native, { throwIfNoEntry: false })?.isSymbolicLink()) return;
-  const target = decodePosixBytes(readlinkSync(native, { encoding: "buffer" }));
-  return isAbsolute(target) ? target : append(dirname(path), target);
-}
-
 export function resolvedPathText(path: string, strict = true): string {
   if (process.platform === "win32")
     return resolvedPath(Buffer.from(path), strict).toString();
   return decodePosixBytes(resolvedPath(encodePosixPath(path), strict));
+}
+
+export function resolvedStoragePath(
+  path: string,
+  kind: "directory" | "snapshot",
+) {
+  if (process.platform === "win32") return resolvedPathText(path, false);
+  if (kind === "directory") path = normalizePosixPath(path);
+  return decodePosixBytes(resolvePosixPath(encodePosixPath(path), false, kind));
 }
 
 // child_process.spawnSync serializes process.env through UTF-8, which loses
