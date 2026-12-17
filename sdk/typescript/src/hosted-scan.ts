@@ -11,6 +11,7 @@ import {
   hostedScanFailureStatus,
   ScanExecutionError,
   type ScanExecutor,
+  type ScanExecutionRequest,
   type ScanExecutionResult,
   type ScanExecutionEvent,
 } from "./scan-executor.js";
