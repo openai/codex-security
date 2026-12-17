@@ -93,22 +93,17 @@ try {
 
   if (process.platform === "linux") {
     // Node decodes a raw FF byte as U+FFFD. The two paths are distinct.
-    const prefix = path.join(fixtureRoot, "state-");
-    const sibling = prefix + "\ufffd";
-    const rawPath = (name: string, ...args: string[]) => [
-      "-c",
-      `export ${name}="$1$(printf '\\377')"
-shift
-exec "$@"`,
-      "raw-path",
-      prefix,
-      process.execPath,
-      ...args,
-    ];
+    const sibling = path.join(fixtureRoot, "state-\ufffd");
+    await symlink(process.execPath, path.join(fixtureRoot, "node"));
+    await symlink(script, path.join(fixtureRoot, "workbench.mjs"));
     const raw = spawnSync(
       "/bin/sh",
-      rawPath("CODEX_SECURITY_STATE_DIR", script, "database-info"),
-      { env: environment, encoding: "utf8" },
+      [
+        "-c",
+        String.raw`export CODEX_SECURITY_STATE_DIR="$PWD/state-$(printf '\377')"
+exec ./node ./workbench.mjs database-info`,
+      ],
+      { cwd: fixtureRoot, env: environment, encoding: "utf8" },
     );
     assert.equal(raw.status, 1, raw.stderr);
     assert.match(raw.stderr, /Unicode|UTF-8/);
@@ -117,7 +112,12 @@ exec "$@"`,
     const { result } = await callTool(
       {
         command: "/bin/sh",
-        args: rawPath("CODEX_SECURITY_SCAN_ROOT", serverPath, "--stdio"),
+        args: [
+          "-c",
+          String.raw`export CODEX_SECURITY_SCAN_ROOT="$PWD/state-$(printf '\377')"
+exec ./node ./server.cjs --stdio`,
+        ],
+        cwd: fixtureRoot,
         env: environment,
       },
       "start_codex_security_standard_scan",
