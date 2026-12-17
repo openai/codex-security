@@ -45,6 +45,7 @@ export interface ContractHelpers {
   ): Promise<{ path: string; sha256: string; bytes: number }[]>;
   requireSealedScanFile: ScanFileReader<string>;
   readSealedScanFile: ScanFileReader<Buffer>;
+  chainMarkdown(finding: Finding): string;
   readThreatModelExport(
     directory: string,
     signal?: AbortSignal,
