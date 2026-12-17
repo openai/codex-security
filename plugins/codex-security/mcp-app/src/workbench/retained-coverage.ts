@@ -757,7 +757,7 @@ export async function captureSavedResults(
   }
   // A pending correction outside the registered paths cannot supersede a
   // valid observation. Filter working copies only, leaving replay data intact.
-  function prepareStoppedStandard(draft: ScanDraftInput, pending: boolean) {
+  function prepareStoppedDraft(draft: ScanDraftInput, pending: boolean) {
     if (pending) {
       const retained = inScope(draft.findings);
       if (retained.length !== draft.findings.length)
@@ -889,7 +889,7 @@ export async function captureSavedResults(
         root,
         prepareStoppedStandard:
           !id && stopped && scanMode === "standard"
-            ? prepareStoppedStandard
+            ? prepareStoppedDraft
             : undefined,
         repoRoot: dir,
         scanRoot: dir,
