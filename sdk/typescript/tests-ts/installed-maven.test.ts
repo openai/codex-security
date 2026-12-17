@@ -42,6 +42,13 @@ test("reads continued Maven properties without treating their contents as new ke
   expect(await mavenPackages(descriptor, separate, signal)).toEqual([codec]);
 });
 
+test("finishes continued Maven coordinates at end of file", async () => {
+  const bytes = Buffer.from(
+    "groupId=org.example\nartifactId=codec\nversion=1.\\\n  2.\\\n  3.Final\\",
+  );
+  expect(await mavenPackages(descriptor, bytes, signal)).toEqual([codec]);
+});
+
 test("reads exploded and shaded Maven descriptors without guessing from jar names", async () => {
   expect(await mavenPackages("app/" + descriptor, metadata, signal)).toEqual([
     codec,

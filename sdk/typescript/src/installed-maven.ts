@@ -29,20 +29,22 @@ function coordinates(
 function properties(bytes: Buffer) {
   const fields = new Map<string, string>();
   const property = /^(groupId|artifactId|version)(?:[ \t\f]*[:=]|[ \t\f])(.*)$/;
-  let pending: string | undefined;
-  for (const line of bytes.toString("latin1").split(/\r\n?|\n/u)) {
-    const part = line.replace(/^[ \t\f]+/u, "");
-    if (pending === undefined && /^[#!]/u.test(part)) continue;
-    const value: string = (pending ?? "") + part;
+  const pending: string[] = [];
+  // The empty match at EOF also finishes a final unterminated continuation.
+  const lines = bytes.toString("latin1").matchAll(/(.*)(?:\r\n?|\n|$)/gu);
+  for (const [, line] of lines) {
+    const part = line!.replace(/^[ \t\f]+/u, "");
+    if (!pending.length && /^[#!]/u.test(part)) continue;
     // Java properties continue after an odd number of trailing backslashes.
     let end = part.length;
     while (part[end - 1] === "\\") end--;
     if ((part.length - end) % 2 === 1) {
-      pending = value.slice(0, -1);
+      pending.push(part.slice(0, -1));
       continue;
     }
-    pending = undefined;
-    const match = property.exec(value);
+    pending.push(part);
+    const match = property.exec(pending.join(""));
+    pending.length = 0;
     if (match) fields.set(match[1]!, match[2]!.trim());
   }
   return coordinates(
