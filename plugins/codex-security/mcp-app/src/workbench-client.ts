@@ -16,7 +16,11 @@ import {
 } from "./python_command.js";
 import { WORKBENCH_PYTHON } from "./server/workbench-process.js";
 import { resolvedPathText } from "./helpers/helper-files.js";
-import { workbenchArgs, type WorkbenchFields } from "./workbench-arguments.js";
+import {
+  scanWritePayload,
+  workbenchArgs,
+  type WorkbenchFields,
+} from "./workbench-arguments.js";
 import { usesLoadedWorkbench } from "./workbench/loaded-plugin.js";
 // Use MCP's native environment lookup in both source and packaged builds.
 import { codexSecurityStateDirectory } from "./standalone-validation.js";
@@ -100,6 +104,8 @@ export async function savedScanCommand(
     | "fail-deep-scan"
     | "record-deep-scan-publication-failure"
     | "cancel-scan"
+    | "preserve-scan-results"
+    | "recover-scan-results"
     | "fail-scan"
     | "get-deep-scan"
     | "upsert-deep-scan-worker"
@@ -110,6 +116,7 @@ export async function savedScanCommand(
   fields: WorkbenchFields,
   fallback?: (args: string[]) => Promise<JsonObject>,
   stdin?: string | Buffer,
+  signal?: AbortSignal,
 ): Promise<JsonObject> {
   const stateDirectory = bundledDirectory(process.env.CODEX_SECURITY_STATE_DIR);
   if (
@@ -134,12 +141,12 @@ export async function savedScanCommand(
       (_key, value) =>
         typeof value === "string" ? value.toWellFormed() : value,
     );
-    const result = await executeWorkbench([command], input);
+    const result = await executeWorkbench([command], input, { signal });
     if (command === "rename-scan" || result.requiresPython !== true)
       return result;
   }
   const args = workbenchArgs(command, fields);
-  return fallback ? fallback(args) : runWorkbench(args, stdin);
+  return fallback ? fallback(args) : runWorkbench(args, stdin, { signal });
 }
 
 interface WorkbenchOptions {
@@ -152,6 +159,28 @@ export async function runWorkbench(
   input?: string | Buffer,
   options: WorkbenchOptions = {},
 ): Promise<JsonObject> {
+  if (process.platform === "linux" && usesLoadedWorkbench()) {
+    const payload = scanWritePayload(args);
+    if (payload && existsSync(join(__dirname, "helpers.mjs"))) {
+      const stateDirectory = bundledDirectory(
+        process.env.CODEX_SECURITY_STATE_DIR,
+      );
+      if (
+        args[0] === "save-artifact" ||
+        (stateDirectory?.isWellFormed() && isBuiltin("node:sqlite"))
+      ) {
+        if (args[0] !== "write-scan-draft")
+          payload.content = Buffer.from(input ?? "").toString("base64");
+        const result = await executeWorkbench(
+          [args[0]!],
+          JSON.stringify({ stateDirectory, payload }),
+          options,
+        );
+        if (result.requiresPython !== true) return result;
+        options.signal?.throwIfAborted();
+      }
+    }
+  }
   const pythonCommand = await resolvePythonCommand({
     workingDirectory: PLUGIN_ROOT,
   });

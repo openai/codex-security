@@ -13,7 +13,7 @@ import {
   needsFeedback,
   saved,
 } from "./running-scan";
-import { otherRunningDeepScans } from "./scan-context";
+import { existingDeepScan, concurrentConfirmation } from "./deep-admission";
 import { inspectScanTarget, recheckScanTarget } from "./scan-start";
 import { deepSetup, inspectSetup, optionalText } from "./setup-inspection";
 import { transaction } from "./transaction";
@@ -63,29 +63,14 @@ export async function launchDeepScan<T>(
     git,
   } = inspected;
   const repository = target.targetPath;
-  const pending = () => {
-    if (args.joinOnly) return { newScanTarget: repository };
-    const scans = otherRunningDeepScans(db, null);
-    if (!scans) throw new DeepRequiresPython();
-    if (
-      scans.some(
-        (scan) => !args.confirmedConcurrentScanId?.includes(scan.scanId),
-      )
-    )
-      return { confirmationRequired: true, otherRunningDeepScans: scans };
-  };
+  const pending = () =>
+    args.joinOnly
+      ? { newScanTarget: repository }
+      : concurrentConfirmation(db, args.confirmedConcurrentScanId);
   // A launch committed between these reads must not prompt its own thread
   // for permission to run a second scan.
   const { existing, admission } = transaction(db, "BEGIN", () => {
-    const existing = db
-      .prepare(
-        `
-    SELECT s.id FROM scans s JOIN workspaces w ON w.id=s.workspace_id
-    WHERE (w.thread_id=? OR w.thread_id IS NULL) AND coalesce(s.deep_scan_owner_thread_id,w.thread_id)=?
-      AND s.target_path=? AND s.scope=? AND s.mode='deep' AND s.status='running'
-    ORDER BY s.updated_at DESC,s.started_at DESC,s.id LIMIT 1`,
-      )
-      .get(threadId, threadId, repository, scope);
+    const existing = existingDeepScan(db, threadId, repository, scope);
     return { existing, admission: existing ? undefined : pending() };
   });
   if (existing) {

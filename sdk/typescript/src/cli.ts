@@ -1837,12 +1837,41 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
             CODEX_SECURITY_STATE_DIR: codexSecurityStateDirectory(),
           }
         : workbenchEnvironment(process.env);
+    const protectedRoots = await Promise.all(
+      (protectedRoot === undefined
+        ? []
+        : typeof protectedRoot === "string"
+          ? [protectedRoot]
+          : protectedRoot
+      ).map(
+        async (root) =>
+          (await gitMarkerRoot(root, signal, "outermost")) ?? root,
+      ),
+    );
+    if (
+      checkingTarget &&
+      gitProtectedRoots.length > 0 &&
+      (configuredGit === undefined || isAbsolute(configuredGit))
+    ) {
+      const git = await inspectTrustedExecutable(
+        configuredGit ?? "git",
+        environment,
+        [...protectedRoots, ...gitProtectedRoots],
+      );
+      // Filter knowledge-base tools, then let the workbench choose ambient Git
+      // after it also knows the boundaries recorded in the history database.
+      environment =
+        configuredGit !== undefined || git.executable === null
+          ? environmentWithGit(git.environment, git)
+          : git.environment;
+    }
     const failureMessage = "Could not read Codex Security scan history";
     if (
       (isScanComparison(args[0]) ||
         args[0] === "set-finding-triage" ||
         args[0] === "get-scan" ||
         args[0] === "get-scan-recipe" ||
+        args[0] === "get-cli-scan-resume" ||
         args[0] === "list-scans" ||
         args[0] === "list-findings" ||
         args[0] === "list-global-findings") &&
@@ -1857,17 +1886,6 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
       );
       if (saved !== undefined) return saved;
     }
-    const protectedRoots = await Promise.all(
-      (protectedRoot === undefined
-        ? []
-        : typeof protectedRoot === "string"
-          ? [protectedRoot]
-          : protectedRoot
-      ).map(
-        async (root) =>
-          (await gitMarkerRoot(root, signal, "outermost")) ?? root,
-      ),
-    );
     const configuredPython =
       pythonPath ?? environmentEntry(environment, "PYTHON");
     const boundaries =
@@ -1888,23 +1906,6 @@ const DEFAULT_DEPENDENCIES: CliDependencies = {
         : undefined,
       allowPathLookup: boundaries?.complete,
     });
-    if (
-      checkingTarget &&
-      gitProtectedRoots.length > 0 &&
-      (configuredGit === undefined || isAbsolute(configuredGit))
-    ) {
-      const git = await inspectTrustedExecutable(
-        configuredGit ?? "git",
-        environment,
-        [...protectedRoots, ...gitProtectedRoots],
-      );
-      // Filter knowledge-base tools, then let the workbench choose ambient Git
-      // after it also knows the boundaries recorded in the history database.
-      environment =
-        configuredGit !== undefined || git.executable === null
-          ? environmentWithGit(git.environment, git)
-          : git.environment;
-    }
     const workspace =
       pluginPath === undefined
         ? undefined

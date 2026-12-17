@@ -3,7 +3,6 @@ import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
 import { isRecord } from "../record";
 import { withScanCompletionLock } from "./completion-lock";
-import { workbenchDatabasePath } from "./database";
 import {
   cancelActiveWorkers,
   DeepRequiresPython,
@@ -11,7 +10,6 @@ import {
   requireEmptyDrafts,
 } from "./deep-coordinator";
 import { timestamp } from "./deep-workers";
-import { getScan } from "./scan-context";
 import {
   requireClaim,
   requireModelOwner,
@@ -28,6 +26,11 @@ import {
 } from "./usage-merge";
 import { parseUsageJson, UsageRequiresPython } from "./usage-values";
 import { scopeCount } from "./scope-count";
+import {
+  prepareRetention,
+  publishAfterStop,
+  stoppedContext,
+} from "./scan-retention";
 
 const common = { scanId: z.string(), costJson: z.string().optional() };
 const fail = z.strictObject({
@@ -166,11 +169,23 @@ async function stopLocked(db: DatabaseSync, state: string, request: Stop) {
   // Worker recovery checks and checkpoint publication require the complete
   // retention reader. Decide before persisting a terminal outcome.
   if (failure && workers.length) return defer;
-  if (owner.row.status === "running")
-    requireEmptyDrafts(db, scanId, dir, workers);
-  const path = workbenchDatabasePath(state);
-  if ("requiresPython" in (await getScan(path, { scanId }))) return defer;
   const now = timestamp();
+  let publish: (() => Promise<void>) | undefined;
+  if (owner.row.status === "running") {
+    try {
+      requireEmptyDrafts(db, scanId, dir, workers);
+    } catch (error) {
+      if (!(error instanceof DeepRequiresPython)) throw error;
+      if (workers.length) return defer;
+      publish = await prepareRetention(db, scanId, {
+        outcome: failure ? "failed" : "canceled",
+        completedAt: now,
+        message: failure ? stripScanText(request.message) : undefined,
+      }).catch(() => undefined);
+      if (!publish) return defer;
+    }
+  }
+  if (!(await stoppedContext(db, scanId))) return defer;
   const completedAt =
     owner.row.status === "running" ? now : String(row.completed_at);
   const cost = await stoppedCost(
@@ -187,7 +202,7 @@ async function stopLocked(db: DatabaseSync, state: string, request: Stop) {
     if (version() !== before) return false;
     const current = authorize(db, request);
     if (current.row.status === "running") {
-      requireEmptyDrafts(db, scanId, dir, workers);
+      if (!publish) requireEmptyDrafts(db, scanId, dir, workers);
       transition(db, request, now, count);
     }
     return true;
@@ -204,9 +219,9 @@ async function stopLocked(db: DatabaseSync, state: string, request: Stop) {
       (error as Error).message,
     );
   }
-  const context = await getScan(path, { scanId });
-  if ("requiresPython" in context)
-    throw new Error("Could not read the stopped scan.");
+  if (publish) await publishAfterStop(db, scanId, publish);
+  const context = await stoppedContext(db, scanId);
+  if (!context) throw new Error("Could not read the stopped scan.");
   return failure ? context : { ...context.workspace, canceledScanId: scanId };
 }
 

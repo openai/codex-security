@@ -1,6 +1,8 @@
 import { fixturePython as python } from "./support/python.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { chmod, mkdir, rm, symlink, watch, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { after, test } from "node:test";
@@ -14,17 +16,22 @@ import {
   runCoordinator,
   temporaryDirectories,
 } from "./deep_scan_coordinator_fixture.ts";
-import { importSource } from "./import-module.ts";
+import { bundledMcpServerUrl, importSource } from "./import-module.ts";
 
 const pluginRoot = resolve(import.meta.dirname, "../..");
-const { checkFreshTarget } = await importSource("src/deep-scan/engine.ts");
+const server = fileURLToPath(bundledMcpServerUrl);
+const bundledRoot = dirname(dirname(server));
+const native = process.platform === "linux" && existsSync("/proc/self/fd");
+const { checkFreshTarget } = await importSource("src/deep-scan/engine.ts", {
+  define: { __filename: JSON.stringify(server) },
+});
 
 function inspect(run: DeepScanRunState) {
   return checkFreshTarget(
     run,
     new AbortController().signal,
     python,
-    pluginRoot,
+    bundledRoot,
   );
 }
 
@@ -56,6 +63,86 @@ test("a directory tree emptied after registration dispatches no workers", async 
   await writeFile(source, "");
   await inspect(fixture.run);
 });
+
+test(
+  "fresh admission agrees with Python on directory entries and selected links",
+  { skip: !native },
+  async () => {
+    const { run } = await fixtureRun();
+    await mkdir(run.targetPath);
+    const raw = Buffer.concat([
+      Buffer.from(run.targetPath + "/"),
+      Buffer.from([0xff]),
+    ]);
+    await mkdir(raw);
+    const inspect = () =>
+      checkFreshTarget(
+        run,
+        new AbortController().signal,
+        join(bundledRoot, "missing-python"),
+        bundledRoot,
+      );
+    const legacy = () =>
+      checkFreshTarget(run, new AbortController().signal, python, pluginRoot);
+    for (const check of [inspect, legacy])
+      await assert.rejects(check(), /target is empty/iu);
+
+    // A nested dangling link counts as content, but may never be explicitly selected.
+    await symlink("missing", Buffer.concat([raw, Buffer.from("/link")]));
+    const previous = process.env.NODE_OPTIONS;
+    try {
+      // Process startup overrides must not load code from the target.
+      process.env.NODE_OPTIONS = "--require=./missing-target-preload.js";
+      await inspect();
+    } finally {
+      if (previous === undefined) delete process.env.NODE_OPTIONS;
+      else process.env.NODE_OPTIONS = previous;
+    }
+    await legacy();
+    run.includePaths = [".", "\udcff/link"];
+    for (const check of [inspect, legacy])
+      await assert.rejects(check(), /symbolic links/iu);
+  },
+);
+
+test(
+  "filesystem errors keep their errno and path, and a successful retry cannot admit a replacement",
+  { skip: !native },
+  async () => {
+    const { run } = await fixtureRun();
+    await mkdir(run.targetPath);
+    await writeFile(join(run.targetPath, "file"), "");
+    execFileSync(python, [
+      "-I",
+      "-c",
+      "import os,sys;os.mkfifo(sys.argv[1])",
+      join(run.targetPath, "pipe"),
+    ]);
+    for (const selection of ["file/child", "pipe", "missing"]) {
+      run.includePaths = ["file", selection];
+      const failure = await checkFreshTarget(
+        run,
+        new AbortController().signal,
+        python,
+        pluginRoot,
+      ).catch((error: Error) => error);
+      assert.match(failure.message, /Errno/u);
+      await assert.rejects(inspect(run), { message: failure.message });
+    }
+
+    run.filePaths = ["missing"];
+    const retry = join(dirname(run.targetPath), "retry");
+    await writeFile(
+      retry,
+      '#!/bin/sh\n: > "${0%/*}/target/missing"\nexec "${PYTHON:-python3}" "$@"\n',
+      { mode: 0o700 },
+    );
+    await assert.rejects(
+      checkFreshTarget(run, new AbortController().signal, retry, bundledRoot),
+      /target changed/iu,
+    );
+  },
+);
 
 test("only registered paths determine whether the target is empty", async () => {
   const { run } = await fixtureRun();

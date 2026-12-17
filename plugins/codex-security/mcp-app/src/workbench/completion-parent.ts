@@ -191,7 +191,7 @@ export function captureParent(
         ) ||
         (selected
           ? payload.complete !== body.complete
-          : payload.complete !== true) ||
+          : payload.complete !== (body.complete !== false)) ||
         !isDeepStrictEqual(payload.findings, findings) ||
         !isDeepStrictEqual(payload.threatModel, body.threatModel) ||
         ((selected || payload.scope !== undefined) &&

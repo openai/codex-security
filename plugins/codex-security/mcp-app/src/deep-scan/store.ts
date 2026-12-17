@@ -149,6 +149,7 @@ export class WorkbenchDeepScanStore {
       | "fail-deep-scan"
       | "record-deep-scan-publication-failure"
       | "update-progress"
+      | "preserve-scan-results"
       | "get-deep-scan"
       | "record-deep-scan-iteration"
       | "upsert-deep-scan-worker",
@@ -163,11 +164,22 @@ export class WorkbenchDeepScanStore {
       this.savedCommand &&
       !(command === "fail-deep-scan" && fields.manifestPath) &&
       !fields.stagedManifestPath
-        ? this.savedCommand(command, fields, fallback, stdin)
+        ? this.savedCommand(
+            command,
+            command === "update-progress"
+              ? { ...fields, ackOnly: true }
+              : fields,
+            fallback,
+            stdin,
+          )
         : fallback();
     return command === "get-deep-scan"
       ? run()
       : this.enqueueWrite(args, stdin, run);
+  }
+
+  preserveResults(fields: WorkbenchFields) {
+    return this.saved("preserve-scan-results", fields);
   }
 
   async begin(input: {

@@ -1,4 +1,5 @@
 import { startScan, type ScanStart } from "./scan-start";
+import { findingWorkflow } from "./finding-workflow";
 import { handoffCommand } from "./scan-handoff";
 import {
   isHandoffCommand,
@@ -64,6 +65,8 @@ import { scanFeedback } from "./scan-feedback";
 import { listScans, type ScanList } from "./scan-list";
 import { readProgress, updateProgress } from "./scan-progress";
 import { readScanRecipe, renameScan, setScanCostLimit } from "./scan-metadata";
+import { restoreArchive, type RestoreArchive } from "./scan-archive";
+import { resumeCliScan } from "./scan-resume";
 import { registerCliScan, type Registration } from "./scan-registration";
 import { bindScanThread } from "./scan-thread";
 import type { Setup } from "./setup-inspection";
@@ -76,6 +79,7 @@ import { completionCommand, isCompletionCommand } from "./scan-completion";
 import { readScanUsage } from "./scan-usage";
 import { finalizeScanUsage } from "./usage-completion";
 import { stopScan } from "./scan-stop";
+import { recoverResults } from "./scan-recovery";
 
 export async function workbenchCommand(
   command: string,
@@ -87,6 +91,14 @@ export async function workbenchCommand(
     payload: unknown;
   };
   const { stateDirectory, payload } = request;
+  if (
+    command === "write-scan-draft" ||
+    command === "save-scan-artifact" ||
+    command === "save-artifact"
+  ) {
+    const { scanWriteCommand } = await import("./scan-draft");
+    return scanWriteCommand(stateDirectory, command, payload);
+  }
   if (isScanStart(command))
     return startScan(
       workbenchDatabasePath(stateDirectory),
@@ -196,6 +208,7 @@ export async function workbenchCommand(
   if (
     command === "get-scan" ||
     command === "get-scan-recipe" ||
+    command === "get-cli-scan-resume" ||
     command === "get-scan-progress" ||
     command === "rename-scan" ||
     command === "get-scan-feedback" ||
@@ -204,6 +217,13 @@ export async function workbenchCommand(
     if (typeof metadata?.scanId !== "string")
       throw new Error(`${command} requires payload.scanId.`);
     if (command === "get-scan") {
+      if (
+        "checkTarget" in metadata &&
+        (metadata.checkTarget !== true ||
+          "requestId" in metadata ||
+          "actionToken" in metadata)
+      )
+        return { requiresPython: true };
       if ("requestId" in metadata || "actionToken" in metadata)
         return assignedRemediation(
           workbenchDatabasePath(stateDirectory),
@@ -217,6 +237,7 @@ export async function workbenchCommand(
               "scanId",
               "occurrenceId",
               "includeCoverageDetails",
+              "checkTarget",
               "modelThreadId",
               "contextClaimToken",
             ].includes(key),
@@ -301,6 +322,8 @@ export async function workbenchCommand(
         command !== "set-scan-cost-limit" &&
         command !== "finalize-scan-usage" &&
         command !== "cancel-scan" &&
+        command !== "preserve-scan-results" &&
+        command !== "recover-scan-results" &&
         command !== "fail-scan" &&
         !isCompletionCommand(command) &&
         command !== "severity-classification",
@@ -319,6 +342,8 @@ export async function workbenchCommand(
         payload as ExternalFindingsImport,
         new Date().toISOString(),
       );
+    if (command === "finding-workflow-state")
+      return await findingWorkflow(database, payload);
     if (command === "finding-workflow-review")
       return workflowReview(database, payload as ReviewRequest);
     if (command === "read-external-findings")
@@ -366,6 +391,14 @@ export async function workbenchCommand(
       );
     if (command === "list-dedupe-groups")
       return listDedupeGroups(database, selection.findingId);
+    if (command === "restore-cli-scan-archive")
+      return restoreArchive(database, payload as RestoreArchive);
+    if (command === "get-cli-scan-resume")
+      return await resumeCliScan(
+        database,
+        metadata.scanId,
+        (payload as { allowUnavailable?: boolean }).allowUnavailable,
+      );
     if (command === "get-scan-recipe")
       return readScanRecipe(database, metadata.scanId);
     if (command === "update-progress") return updateProgress(database, payload);
@@ -387,6 +420,11 @@ export async function workbenchCommand(
       return await finalizeScanUsage(database, stateDirectory, payload);
     if (command === "fail-scan" || command === "cancel-scan")
       return await stopScan(database, stateDirectory, command, payload);
+    if (
+      command === "preserve-scan-results" ||
+      command === "recover-scan-results"
+    )
+      return await recoverResults(database, stateDirectory, command, payload);
     if (command === "find-potential-duplicates")
       return findPotentialDuplicates(
         database,

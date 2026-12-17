@@ -74,17 +74,16 @@ export const finish = z.strictObject({
   omittedWorkerId: z.array(upsert.shape.workerId).default([]),
 });
 
-function checkDeadline(state: DeepState) {
+function deadlineReached(state: DeepState) {
   const start = completionTime(state.createdAt);
   if (!start || start === "legacy") throw new DeepRequiresPython();
   const seconds =
     Date.now() / 1000 -
     start.second -
     Number("0." + start.fraction.slice(0, 6));
-  // Crossing the discovery deadline requires preserving and freezing the
-  // parent draft. Let its publisher decide cases at millisecond precision.
-  if (seconds + 0.001 >= state.config.maxTimeHours * 3600)
-    throw new DeepRequiresPython();
+  const deadline = state.config.maxTimeHours * 3600;
+  if (Math.abs(seconds - deadline) < 0.001) throw new DeepRequiresPython();
+  return seconds >= deadline;
 }
 
 export function finishDeepScan(
@@ -133,9 +132,9 @@ export function finishDeepScan(
     );
   if (
     reason === "capped" &&
-    state.dispatchedCount < state.config.maxDiscoveryRuns
+    state.dispatchedCount < state.config.maxDiscoveryRuns &&
+    !deadlineReached(state)
   ) {
-    checkDeadline(state);
     throw new Error(
       "Deep Scan cannot finish capped before reaching its configured maximum.",
     );
@@ -145,7 +144,20 @@ export function finishDeepScan(
     join(dir, "findings.json"),
     "Canonical parent findings.json",
   );
-  if (reason === "capped") checkDeadline(state);
+  // Python freezes unfinished discoveries into the parent draft. When a
+  // reduction is already saved and no reviews were canceled it leaves the
+  // canonical parent unchanged, even after the discovery deadline.
+  if (
+    reason === "capped" &&
+    deadlineReached(state) &&
+    (state.completionSequence === 0 ||
+      db
+        .prepare(
+          "SELECT 1 FROM deep_scan_workers WHERE scan_id=? AND kind='discovery' AND status='canceled' LIMIT 1",
+        )
+        .get(scanId))
+  )
+    throw new DeepRequiresPython();
   if (
     !db
       .prepare(
