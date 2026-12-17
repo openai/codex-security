@@ -1,6 +1,6 @@
 import { constants, type BigIntStats, type Stats } from "node:fs";
 import { lstat, open, type FileHandle } from "node:fs/promises";
-import { ContractValidationError, abortReason } from "./errors.js";
+import { ContractValidationError, throwIfAborted } from "./errors.js";
 import { isRecord } from "./record.js";
 import type {
   CoverageDocument,
@@ -60,18 +60,22 @@ async function translateContractError<T>(
   try {
     return await operation(await contractHelper());
   } catch (error) {
-    if (signal?.aborted) throw abortReason(signal);
-    if (error instanceof ContractValidationError) throw error;
-    const message = error instanceof Error ? error.message : String(error);
-    if (error instanceof Error && error.name === "SealedContractSchemaError")
-      throw new ContractSchemaError(message, { cause: error.cause });
-    throw new ContractValidationError(message, {
-      cause:
-        error instanceof Error && error.name === "SealedContractError"
-          ? error.cause
-          : error,
-    });
+    throwIfAborted(signal);
+    throw contractError(error);
   }
+}
+
+export function contractError(error: unknown) {
+  if (error instanceof ContractValidationError) return error;
+  const message = error instanceof Error ? error.message : String(error);
+  if (error instanceof Error && error.name === "SealedContractSchemaError")
+    return new ContractSchemaError(message, { cause: error.cause });
+  return new ContractValidationError(message, {
+    cause:
+      error instanceof Error && error.name === "SealedContractError"
+        ? error.cause
+        : error,
+  });
 }
 
 export async function digestScanFiles(
@@ -174,12 +178,23 @@ export async function readCompletedThreatModelPath(
   directory: string,
   manifest: ScanManifest,
   signal?: AbortSignal,
+  pluginRoot?: string,
 ): Promise<string | null> {
-  // The saved-model reader applies the Python-compatible admission rules to the SDK's manifest.
+  // Bind the optional document to the manifest the SDK already validated.
   const digest = validatedFileDigests.get(manifest)?.get("scan-manifest.json");
   if (!digest) return null;
   const helper = await contractHelper();
+  if (!manifest.scan.threatModel) {
+    const historical = await helper.readThreatModelExport(
+      directory,
+      signal,
+      "sha256:" + digest,
+      pluginRoot,
+    );
+    return historical.path;
+  }
   const { threatModelPath } = await helper.loadSealedContract(directory, {
+    pluginRoot,
     profile: "threat-model",
     expectedManifestDigest: `sha256:${digest}`,
     signal,

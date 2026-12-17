@@ -4,11 +4,15 @@ import { join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import {
   stepEnabled,
+  workflow as loadWorkflow,
   parseWorkflow,
   expression,
   type WorkflowStep,
 } from "./support/workflow.js";
-import { runWorkflowScript } from "./support/workflow-script.js";
+import {
+  runCliInstallation,
+  runWorkflowScript,
+} from "./support/workflow-script.js";
 
 const workflow = parseWorkflow(
   readFileSync(
@@ -26,6 +30,32 @@ const sarif = steps.find((step) => step.id === "sarif")!;
 const temporaryDirectories = createTemporaryDirectoriesSync();
 
 afterEach(temporaryDirectories.cleanup);
+
+for (const [name, flow] of [
+  ["example", workflow],
+  ["Invoice Desk", loadWorkflow("invoice-desk-scan")],
+] as const) {
+  test(`${name} sets up Python only for a legacy CLI`, () => {
+    const steps = flow.jobs["scan"]!.steps!;
+    const install = steps.find((step) => step.id === "install")!;
+    const setup = steps.find((step) =>
+      step.uses?.startsWith("actions/setup-python@"),
+    )!;
+    expect(steps.indexOf(setup)).toBeGreaterThan(steps.indexOf(install));
+    for (const legacy of [false, true]) {
+      const result = runCliInstallation(
+        temporaryDirectories.create("workflow install "),
+        install.run!,
+        legacy,
+      );
+      expect(result.status, result.stderr).toBe(0);
+      const outputs = Object.fromEntries(
+        new URLSearchParams(result.output.trim()),
+      );
+      expect(stepEnabled(setup, { install: { outputs } })).toBe(legacy);
+    }
+  });
+}
 
 function runStep(step: WorkflowStep, overrides: Record<string, string> = {}) {
   const directory = temporaryDirectories.create("codex actions example ");

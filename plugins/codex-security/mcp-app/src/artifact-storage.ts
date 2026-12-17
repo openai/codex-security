@@ -5,12 +5,12 @@ import { promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import * as z from "zod/v4";
-import reservedArtifactPaths from "../../scripts/reserved_artifact_paths.json";
+import { isReservedArtifactPath } from "./reserved-artifacts.js";
 import { requireArtifactRoot, type ArtifactContext } from "./artifact-io.js";
 import type { RunArtifactWorkbench } from "./artifact-context.js";
 import { openScanReadRoot } from "./scan-read-root.js";
 import { isWithin } from "./trusted-executable.js";
-import { trackingPortableRelativePath } from "./tracking-contract-compat.js";
+import { portableRelativePath } from "./contract-values.js";
 import { handoffClaimTokenSchema } from "./server/handoff-tools.js";
 import { usesLoadedWorkbench } from "./workbench/loaded-plugin.js";
 import { workbenchArgs } from "./workbench-arguments.js";
@@ -172,12 +172,7 @@ function supplementalPath(
     path === "report_validation.md" ||
     (path === "threatmodel.md" && (!context.scanId || !write)) ||
     (!context.scanId && !write && path === "threat_model.md");
-  if (
-    !allowed ||
-    reservedArtifactPaths.some(
-      (reserved) => path === reserved || path.startsWith(reserved + "/"),
-    )
-  ) {
+  if (!allowed || isReservedArtifactPath(path)) {
     throw new Error(
       "Use the existing scan tools for canonical artifacts, ledgers and checkpoints.",
     );
@@ -301,7 +296,7 @@ async function tryReadSupplementalFile(
   if (process.platform !== "linux" || !usesLoadedWorkbench()) return;
   let reader;
   try {
-    relativePath = trackingPortableRelativePath(
+    relativePath = portableRelativePath(
       relativePath.toWellFormed(),
       "Saved artifact",
     );

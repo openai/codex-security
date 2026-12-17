@@ -23,12 +23,7 @@ export function cliOutputFormats(
 
 export const completionShell = z.enum(["bash", "fish", "nushell", "zsh"]);
 
-export function supportsJsonOutput(
-  commandPath: string,
-  argv: readonly string[],
-) {
-  if (commandPath === "validate")
-    return argv.some((arg) => arg === "--scan" || arg.startsWith("--scan="));
+export function supportsJsonOutput(commandPath: string) {
   return commandPath !== "logout" && commandPath !== "login";
 }
 
@@ -216,10 +211,12 @@ export function selectCommand(
   }
   const optionFields =
     selected && "options" in selected ? selected.options?.shape : undefined;
-  // The report-file option marks the exploitability operations that publish a
-  // completed report (check and run finalize).
+  // Commands that publish a full investigation report can render HTML.
   const dependencyReport =
-    command === "exploitability" && !!optionFields?.["reportFile"];
+    !!optionFields?.["reportFile"] &&
+    (command === "exploitability" ||
+      (command === "validate" &&
+        !argv.some((arg) => arg === "--scan" || arg.startsWith("--scan="))));
   return {
     commandPath,
     selected,
@@ -472,7 +469,7 @@ export function completeCli(
       formats = cliOutputFormats(
         dependencyReport,
         commandPath,
-        supportsJsonOutput(commandPath, args),
+        supportsJsonOutput(commandPath),
       );
   }
   const candidates = Completions.complete(

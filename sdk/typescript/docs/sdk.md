@@ -25,8 +25,7 @@ Before version `1.0.0`, minor releases may change the public API.
 Supported runtimes:
 
 - Node.js 22.13.0+ within 22.x, or Node.js 24.x or 26.x, on macOS, Linux, or Windows.
-- Python 3.10+ for scans, policy generation, exports, scan history, and saved
-  findings. Python 3.10 also needs `tomli`.
+- The [bundled plugin](../README.md#install) uses the Node.js SQLite module for saved scans.
 
 Compressed Codex session logs (`.jsonl.zst`) are readable on all supported Node.js
 versions. The bundled streaming decoder reads concatenated frames and reports
@@ -296,9 +295,18 @@ const security = new CodexSecurity({
 ```
 
 Constructor options are `codexOverrides`, `pythonPath`, and `pluginPath`.
-The bundled runtime and plugin are used by default. `pythonPath` overrides the
-`PYTHON` environment variable. To choose a model, set `codexOverrides.model`.
+The SDK uses the bundled runtime and plugin by default. The deprecated
+`pythonPath` never selects a runtime. When resuming a workflow or bulk scan
+created with an explicit interpreter path, supply the original value so the
+SDK can verify the saved configuration. To choose a model, set `codexOverrides.model`.
 For a custom `pluginPath`, check [custom plugin compatibility](#custom-plugins).
+
+The deprecated `resolvePluginPython()` export remains available to direct
+callers. It resolves only `configuredPath` or the `PYTHON` environment variable.
+Without either selection it throws `PluginPythonUnavailableError`, even if
+Python is on `PATH`. It no longer searches managed runtimes or runs a probe.
+The returned path identifies an executable and carries no guarantee that it
+is a Python interpreter or supports a particular version.
 
 With bundled Codex, OpenAI scans automatically request Daybreak Blue when the
 selected model advertises it for the scan's credentials. Set `cyberAccessProgram`
@@ -362,7 +370,7 @@ console.log(plan);
 ```
 
 `preflight()` checks local inputs without starting Codex or using the network. The returned `stateDirectory` identifies the checked storage root, including when the final scan directory will be allocated automatically.
-It does not verify credentials, model access, Python, or the plugin. The CLI
+It does not verify credentials, model access, or the plugin. The CLI
 equivalent is `scan --dry-run`.
 
 For local Standard scans, `configuredParentSessionThreadLimit` includes the parent.
@@ -655,6 +663,11 @@ From the SDK, use `generatePolicy()`, `preflightPolicy()`, or `previewPolicy()`.
 [policy generation](cli.md#generate-a-security-policy) for SDK examples,
 policy locations and reporting instructions, headless use, and saved artifacts.
 
+For a raw unified diff, call `securityPolicyDiff(draft)` or
+`securityPolicyDiff(draft, undefined, signal)` to support cancellation.
+For changed drafts, the SDK awaits a resolver passed as the deprecated second
+argument and propagates its errors. Node ignores interpreter paths. Hunk boundaries can change for repeated or reordered lines.
+
 ### Exports and CI
 
 Export a completed scan's findings to a SARIF file:
@@ -665,6 +678,27 @@ cs export /path/to/scan-results --output results.sarif
 
 Replace `/path/to/scan-results` with the results directory printed by `scan`.
 Export reads saved results, so you don't need to rerun the scan or sign in.
+
+`exportArtifact()` can verify a sealed scan directory and write its original
+`findings.json` bytes to stdout with Node.js. On Linux, this uses
+`/proc/self/fd` for file verification.
+
+```ts
+import { exportArtifact } from "@openai/codex-security";
+
+await exportArtifact({
+  source: { directory: "/path/to/scan-results" },
+  format: "json",
+  output: "-",
+});
+```
+
+On Linux and macOS the same call also accepts `format: "csv"`, `format: "sarif"`,
+or `format: "servicenow-avit"` with `avitTemplate`.
+SARIF accepts `sourceRoot` on both systems. To export a saved model as
+Markdown, set `artifact: "threat-model"` and omit `format`. This also works
+for policy drafts and historical Markdown. To export by scan ID, the plugin
+must be able to verify the saved artifacts.
 
 See [exports and CI](cli.md#exports-and-ci) for source fingerprints, other
 formats, threat models, and the `exportArtifact()` SDK method. For repository or
@@ -924,18 +958,10 @@ For records stored in your own system, see
 
 ## Repository dependency evidence
 
-The experimental dependency investigator reads source, manifests and lockfiles at
-one Git commit. For npm it can follow a requesting project's installed path in
-a v2 or v3 npm lockfile. For Python it can cite a literal, unconditional version
-pin in a requirements file. Both are build inputs. A deployment needs a separate
-observation that connects the running package to its source revision. Import
-matches and OpenGrep call locations are candidates for review.
-
-For a reviewed repository check, select MCP servers through
-`exploitability.evidence_sources` in the project file. The investigator can
-query those servers and cite their replies. A deployment record can establish
-which build ran. Establishing caller access takes evidence of who could reach
-the affected operation. See the [CLI configuration example](dependency-exploitability.md#set-the-scope-and-evidence-sources).
+See the [validation guide](validation.md#how-dependency-validation-works)
+for how `cs validate` traces a dependency to its callers, checks the selected
+version and [uses MCP evidence](validation.md#connect-evidence-sources)
+to identify the deployed build.
 
 ## Containerized bulk scans
 
@@ -986,6 +1012,14 @@ in its [verified release attestation](https://github.com/openai/codex-security/b
 
 ### Custom plugins
 
+Standard, Deep and mock scans, scan imports, and saved scan operations require
+the Node.js `mcp/helpers.mjs workbench-cli` protocol. Use a plugin that declares
+`codexSecurity.workbenchCli: 1` in `.codex-plugin/plugin.json`. For plugins
+without that declaration, the SDK runs `workbench-cli --help` before
+registration. This command must succeed and print `workbench-cli` to stdout.
+A matching plugin version alone does not establish compatibility.
+Upgrade incompatible plugins or omit `pluginPath` to use the bundled plugin.
+
 New and resumed Deep Scans require a plugin with `directDeepScanEngine: 1`,
 `workerProviderSnapshot: 4`, and isolated worker configuration support. Older
 custom plugins fail before scan execution; update the plugin or omit `pluginPath`
@@ -995,13 +1029,12 @@ execution capabilities.
 Use the current shell or Windows launcher for runtime-root routing. The SDK does
 not adapt the older `node ./mcp/server.mjs` MCP entrypoint.
 
-Custom plugins must support the current workbench protocol for scan comparison
-and archival. The SDK does not adapt older payloads or archive scan directories
-on behalf of older workbench implementations.
+For scan comparison and archival, the plugin must also support the current
+request payloads. The SDK does not archive directories on its behalf.
 
 ### Older progress integrations
 
-The helper-derived `kind: "preflight"` event, `config_preflight.py` helper, and
+The helper-derived `kind: "preflight"` event, preflight helper, and
 custom capability registries are retired. This includes the `preflightChecks`
 progress-tool input and workbench `--preflight-issues-json` /
 `--preflight-issues-json-stdin` arguments. Scans use available runtime tools and
