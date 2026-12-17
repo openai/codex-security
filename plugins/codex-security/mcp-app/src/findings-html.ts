@@ -1,4 +1,5 @@
 import { primaryLocation } from "./contract-values";
+import { findingSummary } from "./lead-citations.js";
 import type { CoverageDocument, Finding, ScanManifest } from "./models";
 import { locationLabel } from "./report-findings";
 import { pathLabel } from "./report-format";
@@ -67,7 +68,7 @@ function findingDetails(finding: Finding, open: boolean) {
 <summary><span class="${level}">${level}</span> ${escape(finding.title)}
 <code>${escape(locationLabel(primary))}</code></summary>
 ${fields({
-  Summary: finding.summary,
+  Summary: findingSummary(finding),
   Remediation: finding.remediation,
   Confidence: finding.confidence.level,
   "Other locations": others.map((row) => locationLabel(row)).join("\n"),
