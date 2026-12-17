@@ -25,6 +25,7 @@ import {
 import { requireModelOwner, requireUuid, scanOwner } from "./scan-owner";
 import { scanContext } from "./scan-context";
 import {
+  deepSetup,
   inspectSetup,
   inspectTarget,
   diffSummary,
@@ -303,17 +304,19 @@ async function start(
         throw new Error(targetChanged);
       return context(db, String(existing.id), true, "joined");
     }
-    if (mode === "deep" && workspace.config !== undefined) {
+    if (mode === "deep") {
+      // A migrated workspace may have no settings snapshot. Validate before
+      // registering a scan, while setup can still be corrected.
       const parsed = deepSettings.safeParse(
-        JSON.parse(workspace.config)?.settings,
+        workspace.config === undefined
+          ? deepSetup().settings
+          : JSON.parse(workspace.config)?.settings,
       );
       if (!parsed.success)
         throw new Error(
           "Invalid saved Deep Scan settings. Save the setup again. " +
             parsed.error.message,
         );
-    }
-    if (mode === "deep") {
       const pending = consent();
       if (pending) {
         const checked = await inspectSetup(setup, db);

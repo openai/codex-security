@@ -2,7 +2,7 @@
 
 The CLI and TypeScript SDK scan repositories, selected paths, or Git changes
 for vulnerabilities. You can validate findings, generate patches,
-verify fixes, and export results as SARIF, JSON, or CSV. The package includes
+verify fixes, and export results as SARIF, JSON, CSV, or HTML. The package includes
 the Codex runtime and security plugin.
 
 ## Install
