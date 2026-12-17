@@ -1469,7 +1469,7 @@ export class CodexSecurity {
         onMeasurement: (measurement) => {
           if (this.#operationTelemetry !== null)
             this.#operationTelemetry.measurement = measurement;
-          onMeasurement?.(structuredClone(measurement));
+          onMeasurement?.(measurement);
         },
       });
       const thread = codex.startThread({
@@ -1564,8 +1564,7 @@ export class CodexSecurity {
     } finally {
       // A late child can invalidate an earlier complete measurement.
       const snapshot = await tracker?.stop(finalUsage).catch(() => undefined);
-      if (snapshot?.cost)
-        optionalObserver(options, "onCost")?.(structuredClone(snapshot.cost));
+      if (snapshot?.cost) optionalObserver(options, "onCost")?.(snapshot.cost);
       await preparedPrompt?.[Symbol.asyncDispose]();
       try {
         await knowledgeBase?.cleanup();
@@ -2111,7 +2110,7 @@ export class CodexSecurity {
       ): void => {
         const total = addScanCosts(accumulatedCost, current);
         if (completeCost && complete && options.onCost !== undefined)
-          notifyObserver(options, "onCost")(structuredClone(total));
+          notifyObserver(options, "onCost")(total);
         if (
           options.maxCostUsd !== undefined &&
           total.estimatedUsd > options.maxCostUsd
@@ -3221,7 +3220,7 @@ export class CodexSecurity {
                     if (budgetSignal.aborted) return;
                     const next = await request({
                       maxCostUsd: limit,
-                      cost,
+                      cost: structuredClone(cost),
                       signal: budgetSignal,
                     });
                     if (
@@ -7292,9 +7291,16 @@ function notifyObserver<Name extends ScanObserverName>(
   const observer = options[observerName] as
     ((...args: Arguments) => void) | undefined;
   const onObserverError = options.onObserverError;
+  // Accounting objects are also retained for limits, results and the journal.
+  const snapshot =
+    observerName === "onMeasurement" ||
+    observerName === "onCost" ||
+    observerName === "onUsage" ||
+    observerName === "onUsageObservation" ||
+    observerName === "onTelemetry";
   return (...args: Arguments): void => {
     void Promise.resolve()
-      .then(() => observer?.(...args))
+      .then(() => observer?.(...(snapshot ? structuredClone(args) : args)))
       .catch((error: unknown) => onObserverError?.(observerName, error))
       .catch(() => {});
   };

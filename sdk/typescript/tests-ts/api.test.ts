@@ -1060,6 +1060,9 @@ describe("CodexSecurity orchestration", () => {
       maxCostUsd: 1,
       onAuthentication,
       onCost,
+      onMeasurement({ cost }) {
+        if (cost?.estimatedUsdRange) cost.estimatedUsdRange.min = -1;
+      },
     });
     expect(onAuthentication).toHaveBeenCalledWith(authentication);
     const options = createCodex.mock.lastCall![0]!;
@@ -7350,14 +7353,17 @@ await import(pathToFileURL(process.argv[1]));
         createCodex,
       });
       const requests: Array<[number, number]> = [];
-      const updates: Array<[number, number | undefined]> = [];
+      const updates: Array<[number, number | undefined, number | undefined]> =
+        [];
       const result = await client.run(f.repository, {
         maxCostUsd,
         onBudgetApproaching: ({ maxCostUsd, cost }) => {
           requests.push([maxCostUsd, cost.inputTokens]);
+          if (cost.estimatedUsdRange) cost.estimatedUsdRange.min = -1;
           return maxCostUsd * 2;
         },
-        onCost: (cost, limit) => updates.push([cost.inputTokens, limit]),
+        onCost: (cost, limit) =>
+          updates.push([cost.inputTokens, limit, cost.estimatedUsdRange?.min]),
       });
       expect(result.cost).toMatchObject({
         inputTokens: 2600,
@@ -7369,8 +7375,8 @@ await import(pathToFileURL(process.argv[1]));
         [0.01, 1800],
       ]);
       expect(f.savedLimits()).toEqual([0.01, 0.02]);
-      expect(updates).toContainEqual([800, 0.01]);
-      expect(updates).toContainEqual([1800, 0.02]);
+      expect(updates).toContainEqual([800, 0.01, 0.004]);
+      expect(updates).toContainEqual([1800, 0.02, 0.009]);
     });
 
     test.each([
