@@ -17,6 +17,7 @@ import {
   summarizeOperationTelemetry,
   type OperationTelemetryEvent,
 } from "../src/operation-telemetry.js";
+import type { WorkflowState } from "../src/finding-workflow.js";
 import { TestClient } from "./support/api-client.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 import { workflowFixture } from "./support/workflow-fixture.js";
@@ -182,8 +183,12 @@ test.each([2, 0, undefined])(
           id: "synthetic-workflow",
           scanId: manifest.scan.id,
           scanDir,
-          stages: { scan: { status: "completed" } },
-        },
+          stages: {
+            scan: { status: "completed", result: null },
+            publish: { status: "pending" },
+            dedupe: { status: "pending" },
+          },
+        } satisfies WorkflowState,
       }),
     });
 

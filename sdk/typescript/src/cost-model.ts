@@ -1,4 +1,4 @@
-import { contextPrices, type Prices as ModelPricing } from "./token-prices.js";
+import { contextPrices, type Prices } from "./token-prices.js";
 import { vertexModelPricing } from "./vertex-pricing.js";
 import { bedrockModelPricing } from "./bedrock-pricing.js";
 import { isRecord } from "./record.js";
@@ -42,7 +42,7 @@ type TokenPrices = ReturnType<typeof usdPerMillionTokens>;
 // Direct Standard rates in nanodollars per token. Omit the long-context
 // rate when there is no verified upper estimate for a model.
 function directRate(
-  short: ModelPricing,
+  short: Prices,
   longOutput?: number,
   model?: string,
   asOf = "2026-12-04",
@@ -76,7 +76,7 @@ const directPricing: Readonly<Record<string, ReturnType<typeof directRate>>> = {
   "gpt-6-cyber": directRate([20_000, 2_000, 25_000, 100_000], 150_000),
 };
 
-function usdPerMillionTokens(pricing: ModelPricing, unitsPerUsd: number) {
+function usdPerMillionTokens(pricing: Prices, unitsPerUsd: number) {
   const [input, cacheRead, cacheWrite, output] = pricing;
   const unitsPerMillion = unitsPerUsd / 1_000_000;
   return {
@@ -159,7 +159,7 @@ export function estimateScanCost(
     inputTokens - cachedInputTokens - cacheWriteInputTokens;
 
   function priceInUsd(
-    [input, read, write, output]: ModelPricing,
+    [input, read, write, output]: Prices,
     unknownWrites: boolean,
   ) {
     // Unclassified input may include writes. Account for them only in the upper bound.
@@ -291,4 +291,26 @@ export function formatUsd(value: number): string {
     minimumFractionDigits: 2,
     maximumFractionDigits: 9,
   }).format(value);
+}
+
+export function addTokenUsage(
+  previous: ScanTokenUsage | null,
+  next: ScanTokenUsage,
+): ScanTokenUsage {
+  if (previous === null) return next;
+  return {
+    input_tokens: previous.input_tokens + next.input_tokens,
+    cached_input_tokens:
+      previous.cached_input_tokens + next.cached_input_tokens,
+    cache_write_input_tokens:
+      previous.cache_write_input_tokens + next.cache_write_input_tokens,
+    ...(previous.cache_write_input_tokens_reported === false ||
+    next.cache_write_input_tokens_reported === false
+      ? { cache_write_input_tokens_reported: false }
+      : {}),
+    output_tokens: previous.output_tokens + next.output_tokens,
+    reasoning_output_tokens:
+      previous.reasoning_output_tokens + next.reasoning_output_tokens,
+    total_tokens: previous.total_tokens + next.total_tokens,
+  };
 }

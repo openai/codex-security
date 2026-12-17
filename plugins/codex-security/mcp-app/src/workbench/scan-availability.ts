@@ -18,7 +18,7 @@ import { observeWorkers, savedWorkers } from "./worker-observation";
 import { publicationWarning, retainedEvidence } from "./frozen-parent";
 import { scanCheckoutScope, setupTools } from "./repository-scope";
 import { recoverableReport } from "./scan-manifest";
-import { checkoutFailure } from "./scan-target";
+import { checkoutFailure, savedVolume } from "./scan-target";
 
 type Row = Record<string, SQLOutputValue>;
 
@@ -47,7 +47,12 @@ export const remediationStatusError =
 export function remediationReason(database: DatabaseSync, scan: Row) {
   if (scan.status !== "complete") return remediationStatusError;
   const path = String(scan.target_path);
-  const failure = checkoutFailure(path, scan.target_inode, scan.target_device);
+  const failure = checkoutFailure(
+    path,
+    scan.target_inode,
+    scan.target_device,
+    savedVolume(database, path, scan.target_volume_uuid, scan.target_revision),
+  );
   if (failure !== null) return failure;
   const revision = currentRevision(database, scan);
   if (revision === undefined)

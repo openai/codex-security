@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { EvidenceGraph } from "../src/dependency-trace/graph.ts";
+import {
+  boundGraphResponse,
+  EvidenceGraph,
+  MAX_GRAPH_RESPONSE_BYTES,
+} from "../src/dependency-trace/graph.ts";
 import type {
   TraceEntity,
   TraceObservation,
@@ -347,7 +351,12 @@ test("large graph replies preserve counts and exact citations within the byte bu
 test("oversized witness scope is explicitly omitted without clipping its receipt", () => {
   const graph = new EvidenceGraph();
   graph.recordObservations(
-    [observation("wide", [frame("a")], { detail: "例".repeat(20_000) })],
+    [
+      observation("wide", [frame("a")], {
+        detail: "例".repeat(20_000),
+        receiptSelections: null,
+      }),
+    ],
     "receipt-wide",
   );
   const result = graph.query();
@@ -364,4 +373,19 @@ test("oversized witness scope is explicitly omitted without clipping its receipt
     })),
     { receiptId: "receipt-wide", textBlock: 0, record: ["frame_order"] },
   ]);
+});
+
+test("a response omits an oversized citation intact and reports the omission", () => {
+  const source = "x".repeat(MAX_GRAPH_RESPONSE_BYTES);
+  const oversized = { receiptId: "first", textBlock: null, record: [source] };
+  const input = { evidence: [{ source, receiptSelections: [oversized] }] };
+  const view = boundGraphResponse(input);
+  bounded(view);
+  assert.equal(view.truncated, true);
+  assert.equal(view.response_omitted_items, 1);
+  assert.equal(view.response_omitted_fields, 1);
+  assert.deepEqual(view.evidence[0].omitted_fields, ["source"]);
+  assert.deepEqual(view.evidence[0].receiptSelections, []);
+  assert.equal(input.evidence[0].source, source);
+  assert.deepEqual(input.evidence[0].receiptSelections, [oversized]);
 });
