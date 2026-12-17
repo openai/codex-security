@@ -7,7 +7,6 @@ import {
   explicitlyCanceled,
   hostedScanFailureStatus,
   ScanExecutionError,
-  ScanExecutionResultSchema,
   type ScanExecutor,
   type ScanExecutionEvent,
   type ScanExecutionRequest,
@@ -54,6 +53,8 @@ import { scanSkillConfig } from "./scan-skill-paths.js";
 import { resolveScanCyberAccessProgram } from "./scan-cyber-access.js";
 import { asRecord, isRecord } from "./record.js";
 import {
+  FindingPatchSchema,
+  hasPatchEvidence,
   STANDALONE_REMEDIATION_EVIDENCE,
   standaloneRemediationText,
   verificationMethod,
@@ -650,14 +651,12 @@ function isRepositoryRelativePatchPath(value: string): boolean {
 const patchChangedFilesSchema = z.array(
   z.string().min(1).refine(isRepositoryRelativePatchPath),
 );
-const patchResponseSchema = z
-  .object({
-    status: z.enum(["verified", "no_change", "blocked", "failed"]),
-    changedFiles: patchChangedFilesSchema,
-    verificationReport: z.string().trim().min(1).nullable(),
-    reason: z.string().trim().min(1).nullable(),
-  })
-  .strict();
+const patchResponseSchema = z.strictObject({
+  status: FindingPatchSchema.shape.status,
+  changedFiles: patchChangedFilesSchema,
+  verificationReport: z.string().trim().min(1).nullable(),
+  reason: z.string().trim().min(1).nullable(),
+});
 const patchOutputSchema = z.toJSONSchema(patchResponseSchema);
 delete patchOutputSchema.$schema;
 
@@ -667,24 +666,23 @@ function patchOutcomeFromResponse(
   const { status, changedFiles, verificationReport, reason } = response;
   switch (status) {
     case "verified":
+    case "no_change": {
+      const changed = changedFiles.length > 0;
       if (
-        changedFiles.length === 0 ||
-        verificationReport === null ||
+        changed !== (status === "verified") ||
+        !hasPatchEvidence(verificationReport) ||
         reason !== null
       )
-        throw new Error("Invalid verified patch result.");
+        throw new Error(
+          status === "verified"
+            ? "Invalid verified patch result."
+            : "Invalid no-change patch result.",
+        );
       return { status, changedFiles, verificationReport };
-    case "no_change":
-      if (
-        changedFiles.length !== 0 ||
-        verificationReport === null ||
-        reason !== null
-      )
-        throw new Error("Invalid no-change patch result.");
-      return { status, changedFiles, verificationReport };
+    }
     case "blocked":
     case "failed":
-      if (reason === null)
+      if (!hasPatchEvidence(reason))
         throw new Error("Invalid unsuccessful patch result.");
       return {
         status,
@@ -5259,10 +5257,13 @@ export class CodexSecurity {
                 // whether remote execution was accepted.
                 let result;
                 try {
-                  const execution = hosted.executor.run(request, {
-                    signal: signal ?? new AbortController().signal,
-                    onEvent: hosted.onEvent,
-                  });
+                  const execution = hosted.executor.run(
+                    { ...request, runtime: structuredClone(request.runtime) },
+                    {
+                      signal: signal ?? new AbortController().signal,
+                      onEvent: hosted.onEvent,
+                    },
+                  );
                   // Persist dispatch before terminal handling, even if the executor rejects immediately.
                   const dispatched = workbench(
                     {
@@ -5276,9 +5277,7 @@ export class CodexSecurity {
                       modelUpdate: true,
                     }),
                   ).catch(() => {});
-                  result = ScanExecutionResultSchema.parse(
-                    await execution.finally(() => dispatched),
-                  );
+                  result = await execution.finally(() => dispatched);
                 } catch (error) {
                   // Transport failure does not prove non-acceptance. Never resubmit.
                   throw new ScanExecutionError({
@@ -5300,7 +5299,7 @@ export class CodexSecurity {
                   );
                 if (result.status !== "completed")
                   throw new ScanExecutionError(result);
-                id = result.sessionId!;
+                id = result.sessionId;
                 return {
                   events: (async function* () {
                     yield { type: "thread.started", thread_id: id };
