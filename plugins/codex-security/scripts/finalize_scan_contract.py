@@ -2357,7 +2357,7 @@ def _sarif_finding_message(finding: dict[str, Any]) -> str:
     taxonomy = finding["taxonomy"]
     details = [
         finding["title"],
-        finding["summary"],
+        report_projection.finding_summary(finding),
         f"Severity: {finding['severity']['level']}",
         f"Category: {_sarif_label(taxonomy['category'])}",
     ]
@@ -2581,7 +2581,7 @@ def _sarif_result(
     rule_index: int,
     line_hash_cache: dict[tuple[Path, int], str | None] | None = None,
 ) -> dict[str, Any]:
-    properties = {
+    properties: dict[str, Any] = {
         "category": finding["taxonomy"]["category"],
         "confidence": finding["confidence"]["level"],
         "findingId": finding["findingId"],
@@ -2591,6 +2591,8 @@ def _sarif_result(
     explicit = report_projection.explicit_candidate_id_values(finding)
     if candidate_id := next(filter(_has_identity_text, explicit), None):
         properties["candidateId"] = candidate_id
+    if leads := report_projection.sarif_leads(finding):
+        properties["leads"] = leads
     partial_fingerprints = {
         "codexSecurity/v1": finding["fingerprints"]["primary"],
     }
@@ -2919,7 +2921,7 @@ def build_csv_projection(findings: dict[str, Any], coverage: dict[str, Any]) -> 
                 csv_cell(finding["findingId"]),
                 *((csv_cell(csv_candidate_id(finding)),) if deep_scan else ()),
                 csv_cell(finding["title"]),
-                csv_cell(finding["summary"]),
+                csv_cell(report_projection.finding_summary(finding)),
                 csv_cell(finding["severity"]["level"]),
                 csv_cell(finding["confidence"]["level"]),
                 "open",
@@ -2938,7 +2940,9 @@ def _avit_fields(finding: dict[str, Any]) -> dict[str, str]:
     attack_path = dict(finding.get("attackPath") or {})
     steps = "\n".join(legacy_strings(attack_path.get("steps")))
     return servicenow_avit.finding_fields(
-        finding, _sarif_primary_location(finding), csv_cell(steps)
+        {**finding, "summary": report_projection.finding_summary(finding)},
+        _sarif_primary_location(finding),
+        csv_cell(steps),
     )
 
 
