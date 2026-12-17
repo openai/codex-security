@@ -524,6 +524,8 @@ export interface ValidationOptions extends Pick<
   | "outputDir"
   | "safetyIdentifier"
   | "signal"
+  | "onCost"
+  | "onMeasurement"
   | "onTelemetry"
   | "onObserverError"
 > {
@@ -1492,6 +1494,7 @@ export class CodexSecurity {
           `permissions.${VALIDATION_PERMISSION_PROFILE}=${inlineToml(validationPermissions)}`,
         ],
       );
+      const onMeasurement = optionalObserver(options, "onMeasurement");
       tracker = new ScanCostTracker({
         codexHome: runtime.codexHome,
         model: model.model,
@@ -1500,6 +1503,7 @@ export class CodexSecurity {
         onMeasurement: (measurement) => {
           if (this.#operationTelemetry !== null)
             this.#operationTelemetry.measurement = measurement;
+          onMeasurement?.(structuredClone(measurement));
         },
       });
       const thread = codex.startThread({
@@ -1592,9 +1596,10 @@ export class CodexSecurity {
       throwIfAborted(signal, outputDir);
       throw error;
     } finally {
-      await tracker?.stop(finalUsage).catch(() => {
-        // Optional usage collection must not change validation outcomes.
-      });
+      // A late child can invalidate an earlier complete measurement.
+      const snapshot = await tracker?.stop(finalUsage).catch(() => undefined);
+      if (snapshot?.cost)
+        optionalObserver(options, "onCost")?.(structuredClone(snapshot.cost));
       await preparedPrompt?.[Symbol.asyncDispose]();
       try {
         await knowledgeBase?.cleanup();
