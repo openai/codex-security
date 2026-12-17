@@ -1571,6 +1571,10 @@ interface SkillCommandOutput {
   };
 }
 
+function isInterruptedExit(status: number): status is 130 | 143 {
+  return status === 130 || status === 143;
+}
+
 class PatchCommandError extends CodexSecurityError {
   constructor(
     readonly code: string,
@@ -1981,7 +1985,7 @@ export async function runCodexSkillCommand(
       input,
     );
     const canceled =
-      (status === 130 || status === 143) &&
+      isInterruptedExit(status) &&
       (!output?.signal?.aborted || explicitlyCanceled(output.signal));
     await journal?.finish(
       status === 0 ? "completed" : canceled ? "canceled" : "failed",
@@ -2564,8 +2568,7 @@ async function runCodexSkillProcess(
         if (status === 0 && output?.appServer !== undefined && events?.error) {
           status = 1;
         }
-        if (output === undefined || status === 130 || status === 143)
-          return status;
+        if (output === undefined || isInterruptedExit(status)) return status;
         if (status !== 0) {
           const failure = skillCommandFailure(
             output.command,
@@ -2640,7 +2643,7 @@ function unexpectedInvestigationExit(
   signal: NodeJS.Signals | null,
   stderr: string,
 ): boolean {
-  if (status === 130 || status === 143) return false;
+  if (isInterruptedExit(status)) return false;
   const diagnostic = stderr.replace(
     /^WARNING: proceeding, even though we could not create PATH aliases:[^\n]*$/gmu,
     "",
@@ -8112,7 +8115,7 @@ export async function main(
                     onEvent: progress?.observe.bind(progress),
                   },
                 );
-                if (exitCode === 130 || exitCode === 143) {
+                if (isInterruptedExit(exitCode)) {
                   frameworkExit = exitCode;
                   return undefined;
                 }
@@ -8237,13 +8240,9 @@ export async function main(
       ],
       output: z.record(z.string(), z.unknown()).optional(),
       async run({ format, options, error: commandError }) {
-        const jsonOutput = format === "json" || format === "jsonl";
+        const jsonOutput = isJsonFormat(format);
         const structuredOutput = !useDefaultOutput(format);
-        let patchResult: Record<string, unknown> = {
-          applied: false,
-          filesChanged: 0,
-          files: [],
-        };
+        let patchResult: Record<string, unknown> = patchInventory([]);
         const snapshots = patchSnapshots(dependencies, options.createPr);
         try {
           const { dependencies } = snapshots;
@@ -8283,25 +8282,26 @@ export async function main(
               options.severity,
               dependencies,
             );
+            const { repository, scanId } = selected;
             const validationPrompt = await resolvePatchValidationPrompt(
               options.validationPromptFile,
-              selected.repository,
+              repository,
               dependencies.currentDirectory(),
             );
             const publication =
               options.createPr && selected.findings.length > 0
-                ? await prepareSavedPatchPublication(
-                    selected.repository,
-                    dependencies,
-                  )
+                ? await prepareSavedPatchPublication(repository, dependencies)
                 : undefined;
             const patchBase =
               publication?.worktree ??
               (options.assessPatchRisk
-                ? await snapshotPatchTree(selected.repository, dependencies)
-                : await snapshotPatchState(selected.repository, dependencies));
-            const patches = await runFindingPatches(
+                ? await snapshotPatchTree(repository, dependencies)
+                : await snapshotPatchState(repository, dependencies));
+            const patches: FindingPatch[] = [];
+            patchResult = { scanId, repository, patches };
+            exitCode = await runFindingPatches(
               selected,
+              patches,
               patchConfiguration,
               errorOutput,
               dependencies,
@@ -8313,25 +8313,23 @@ export async function main(
                 publication,
               },
             );
-            exitCode = patchExitCode(patches);
+            const interrupted = isInterruptedExit(exitCode);
             const { files, git } = await capturePatchChanges(
-              selected.repository,
+              repository,
               patchBase,
               dependencies,
               publication ? ["--ignore-submodules=none"] : [],
-            );
-            patchResult = {
-              scanId: selected.scanId,
-              repository: selected.repository,
-              patches,
-              applied: files.length > 0,
-              filesChanged: files.length,
-              files,
-            };
+            ).catch((error: unknown) => {
+              if (!interrupted) throw error;
+              throw new CodexSecurityError(
+                `${PATCH_INTERRUPTED} Could not list changed files. Review the working tree before retrying.\n${errorMessage(error)}`,
+              );
+            });
+            patchResult = { ...patchResult, ...patchInventory(files) };
             if (exitCode !== 0 || files.length === 0) {
               throw new PatchCommandError(
                 exitCode === 0 ? "NO_PATCH_APPLIED" : "PATCH_FAILED",
-                `Patch did not complete successfully; ${formatItemCount(files.length, "file")} changed. Review the patch results before retrying.`,
+                `${interrupted ? PATCH_INTERRUPTED : "Patch did not complete successfully."} ${formatItemCount(files.length, "file")} changed. Review the working tree before retrying.`,
               );
             }
             errorOutput.write(
@@ -8345,7 +8343,7 @@ export async function main(
               if (publication ? publication.hasChanges : verified?.length) {
                 patchRisk = await runPatchRiskAssessment(
                   {
-                    repository: selected.repository,
+                    repository,
                     environment: snapshots.assessmentEnvironment(),
                     base: publication?.parent ?? git.base,
                     head: publication?.tree ?? git.head,
@@ -8361,8 +8359,8 @@ export async function main(
             }
             const pullRequest = publication
               ? await createPatchPullRequest(
-                  selected.repository,
-                  selected.scanId,
+                  repository,
+                  scanId,
                   publication,
                   errorOutput,
                   dependencies,
@@ -8446,12 +8444,7 @@ export async function main(
             dependencies,
             publication ? ["--relative", "--ignore-submodules=none"] : [],
           );
-          patchResult = {
-            repository,
-            applied: files.length > 0,
-            filesChanged: files.length,
-            files,
-          };
+          patchResult = { repository, ...patchInventory(files) };
           if (exitCode !== 0) {
             throw new PatchCommandError(
               "PATCH_FAILED",
@@ -8519,14 +8512,14 @@ export async function main(
               error instanceof PatchCommandError ? error.code : "PATCH_FAILED",
             message,
           };
-          if (jsonOutput && !fullOutput) {
-            renderedOutput =
-              JSON.stringify({
-                ok: false,
-                ...patchResult,
-                error: failure,
-              }) + "\n";
+          if (jsonOutput && fullOutput && "patches" in patchResult) {
+            failedResultOutput = { format, ...failure };
+            return patchResult;
           }
+          if (jsonOutput && !fullOutput)
+            renderedOutput =
+              JSON.stringify({ ok: false, ...patchResult, error: failure }) +
+              "\n";
           return commandError({ ...failure, exitCode });
         } finally {
           await snapshots.close();
@@ -9447,7 +9440,7 @@ export async function main(
   }
   if (
     (command === "login" || command === "logout") &&
-    (exitCode === 130 || exitCode === 143)
+    isInterruptedExit(exitCode)
   )
     onInterruptedSignIn?.();
   let frameworkOutput = frameworkCapture.text();
@@ -9476,11 +9469,7 @@ export async function main(
   if (frameworkExit !== undefined) {
     if (scanDiagnostic !== undefined) return reportError(scanDiagnostic);
     // A canceled command can deliberately finish without a result.
-    if (
-      !structuredError &&
-      !policyFullOutput &&
-      (exitCode === 130 || exitCode === 143)
-    )
+    if (!structuredError && !policyFullOutput && isInterruptedExit(exitCode))
       return exitCode;
     if (!envelopeFormat && (policyFullOutput || structuredError)) {
       if (exitCode === 0) exitCode = 2;
@@ -9645,7 +9634,10 @@ export async function main(
     return exitCode;
   } catch (error) {
     writeCommandError(error);
-    return 2;
+    return (command === "patch" || command === "scan") &&
+      isInterruptedExit(exitCode)
+      ? exitCode
+      : 2;
   } finally {
     if (deferredVerificationDiagnostic !== undefined) {
       // Token output can omit the diagnostic. Otherwise a buffered stderr
@@ -10648,9 +10640,8 @@ async function readSavedFindings(
   return findings.findings;
 }
 
-function patchExitCode(patches: readonly FindingPatch[]): number {
-  if (patches.some(({ status }) => status === "failed")) return 2;
-  return patches.some(({ status }) => status === "blocked") ? 1 : 0;
+function patchInventory(files: string[]) {
+  return { applied: files.length > 0, filesChanged: files.length, files };
 }
 
 const PATCH_PR_TITLE = "fix: patch verified security findings";
@@ -11408,8 +11399,12 @@ async function resolvePatchValidationPrompt(
   return validationPrompt;
 }
 
+const PATCH_INTERRUPTED = "Patch operation was interrupted.";
+
+// Keep completed results available to the caller if a later turn throws.
 async function runFindingPatches(
   selected: SelectedFindings,
+  patches: FindingPatch[],
   configuration: SkillConfiguration,
   stderr: Writable,
   dependencies: CliDependencies,
@@ -11420,17 +11415,16 @@ async function runFindingPatches(
     publication?: PatchPublication;
   } = {},
   interactive = true,
-): Promise<FindingPatch[]> {
+): Promise<number> {
   if (selected.findings.length === 0) {
     stderr.write("No matching open findings to patch.\n");
-    return [];
+    return 0;
   }
 
   stderr.write(
     `\nPatching ${formatItemCount(selected.findings.length, "confirmed finding")}...\n`,
   );
   const { repository } = selected;
-  const patches: FindingPatch[] = [];
   for (const finding of await remediationFindings(selected, dependencies)) {
     const response = captureOutput();
     const instruction = options.findingInstructions?.[finding.occurrenceId];
@@ -11470,9 +11464,7 @@ async function runFindingPatches(
           onEvent: progress.observe.bind(progress),
         },
       );
-      if (status === 130 || status === 143) {
-        throw new CodexSecurityError("Patch operation was interrupted.");
-      }
+      if (isInterruptedExit(status)) return status;
       if (publication && typeof base === "string") {
         changes = {
           before: base,
@@ -11565,7 +11557,8 @@ async function runFindingPatches(
     );
     patches.push(patch);
   }
-  return patches;
+  if (patches.some(({ status }) => status === "failed")) return 2;
+  return patches.some(({ status }) => status === "blocked") ? 1 : 0;
 }
 
 function captureOutput() {
@@ -14312,7 +14305,8 @@ async function executeScan(
     return { ...finishResult(130, message), patchReviewCanceled: true };
   }
 
-  let patches: FindingPatch[] = [];
+  const patches: FindingPatch[] = [];
+  let patchStatus = 0;
   if (patchThreshold !== undefined) {
     const { service_tier, openai_base_url, chatgpt_base_url } =
       resolvedConfiguration;
@@ -14351,10 +14345,7 @@ async function executeScan(
     try {
       const publication =
         createPr && selected.findings.length > 0
-          ? await prepareSavedPatchPublication(
-              selected.repository,
-              dependencies,
-            )
+          ? await prepareSavedPatchPublication(repository, dependencies)
           : undefined;
       const cyberAccessProgram =
         arguments_.cyberAccessProgram ?? result.requestedCyberAccessProgram;
@@ -14369,8 +14360,9 @@ async function executeScan(
             ) + "\n",
           ),
         );
-      patches = await runFindingPatches(
+      patchStatus = await runFindingPatches(
         selected,
+        patches,
         {
           codex: [
             ...(explicitScanModel || implicitDaybreak
@@ -14404,9 +14396,13 @@ async function executeScan(
         progress?.interactive === true,
       );
       scanData = { ...scanData, patchSeverity: patchThreshold, patches };
-      if (publication && patchExitCode(patches) === 0) {
+      if (isInterruptedExit(patchStatus)) {
+        errorOutput.write(`codex-security: ${PATCH_INTERRUPTED}\n`);
+        return finishResult(patchStatus, PATCH_INTERRUPTED);
+      }
+      if (publication && patchStatus === 0) {
         const pullRequest = await createPatchPullRequest(
-          selected.repository,
+          repository,
           selected.scanId,
           publication,
           errorOutput,
@@ -14438,8 +14434,7 @@ async function executeScan(
             meetsSeverity(finding, threshold) &&
             !resolved.has(finding.occurrenceId),
         ).length;
-  const exitCode = Math.max(blockingCount > 0 ? 1 : 0, patchExitCode(patches));
-  return finishResult(exitCode);
+  return finishResult(Math.max(blockingCount > 0 ? 1 : 0, patchStatus));
 }
 
 // Filesystem and OS syscall failures cannot originate from the model transport,
