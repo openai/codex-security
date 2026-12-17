@@ -2,9 +2,9 @@ import { hash } from "node:crypto";
 import { basename, isAbsolute, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
+  type CanonicalDraft,
   type FrozenDraft,
   type FrozenDraftFile,
-  type ScanDraftInput,
   buildFindings,
   closesCandidate,
   findingCandidateId,
@@ -757,10 +757,10 @@ export async function captureSavedResults(
     document.findings = draft.findings;
     discarded.push(...skipped);
   }
-  function prepareStoppedDraft(draft: ScanDraftInput, pending: boolean) {
+  function prepareStoppedDraft(draft: CanonicalDraft, pending: boolean) {
     if (pending) {
       const { findings } = draft;
-      draft.findings = inScope(findings) as typeof findings;
+      draft.findings = inScope(findings);
       const warning = "Skipped out-of-scope finding from a saved checkpoint.";
       if (
         draft.findings.length < findings.length &&
@@ -790,9 +790,9 @@ export async function captureSavedResults(
     }
   }
   // An excluded reduction must not absorb a discovery through sourceFindings.
-  const inScope = (rows: Fields[]) => {
+  const inScope = <Row extends Fields>(rows: Row[]) => {
     if (includePaths.includes(".") && !excludePaths.length) return rows;
-    if (!rows.every(hasFindingLocations))
+    if (!rows.every((row) => hasFindingLocations(row)))
       throw new Error("Invalid saved finding locations.");
     return findingsWithinScope(rows, { includePaths, filePaths, excludePaths });
   };
