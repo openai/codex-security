@@ -37,11 +37,14 @@ export function usageScan(
     .prepare(
       `
     SELECT json_object('mode', mode, 'scanDir', scan_dir, 'startedAt', started_at,
-      'completedAt', completed_at) AS scan FROM scans WHERE id = ?
+      'completedAt', completed_at) AS scan, instr(recipe_json, '"leadSources"') AS leads
+    FROM scans WHERE id = ?
   `,
     )
     .get(id);
   if (!row) throw new Error("Codex Security scan not found.");
+  // Lead scans also count independent review and validation attempts by cwd.
+  if (row.leads) throw new UsageRequiresPython();
   const data = JSON.parse(String(row.scan));
   const { owners, workers, dedicated } = scanThreads(db, id);
   const [continuation, owner] = owners;

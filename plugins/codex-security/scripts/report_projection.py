@@ -209,6 +209,18 @@ def uses_deep_presentation(coverage: dict[str, Any], findings: list[dict[str, An
     return any(_has_deep_child_metadata(finding) for finding in findings)
 
 
+def uses_deep_csv(coverage: dict[str, Any], findings: list[dict[str, Any]]) -> bool:
+    # Scoped CSV preserves explicit candidate IDs even without deep report metadata.
+    return uses_deep_presentation(coverage, findings) or (
+        coverage.get("mode") == "scoped_path"
+        and any(
+            isinstance(value, str) and value.strip()
+            for finding in findings
+            for value in explicit_candidate_id_values(finding)
+        )
+    )
+
+
 def _deep_title_parts(finding: dict[str, Any], report_id: str) -> tuple[str, str | None]:
     title = finding.get("title")
     if not isinstance(title, str):
@@ -528,6 +540,163 @@ def _finding_sort_key(finding: dict[str, Any]) -> tuple[int, str, str]:
     )
 
 
+def _lead_review_rows(scan: dict[str, Any]) -> Iterator[str]:
+    extensions = scan.get("extensions")
+    review = extensions.get("leadReview") if isinstance(extensions, dict) else None
+    if not isinstance(review, dict):
+        return
+    yield f"| Lead review | {_cell(review.get('status'))} |"
+    if review.get("reason"):
+        yield f"| Review details | {_cell(review['reason'])} |"
+    counts = review.get("dependencies")
+    if not isinstance(counts, dict):
+        return
+    if all(isinstance(counts.get(k), int) for k in ("installed", "matched", "resolved")):
+        inventory = f"{counts['installed']} installed"
+        locked = counts.get("locked")
+        if isinstance(locked, int) and locked:
+            inventory += f", {locked} from lockfiles only"
+            external = counts.get("external")
+            if isinstance(external, int) and external:
+                inventory += f" ({external} with matching external metadata)"
+        yield (
+            f"| Dependency versions | {inventory}, "
+            f"{counts['matched']} matched, {counts['resolved']} with local source |"
+        )
+        if not counts["installed"] and not locked:
+            yield (
+                "| Coverage | No dependency versions identified. "
+                "Check installed packages and supported lockfiles. |"
+            )
+    inconclusive = counts.get("inconclusive")
+    if isinstance(inconclusive, int) and inconclusive:
+        example = counts.get("inconclusiveExample")
+        detail = f" ({_cell(example)})" if example else ""
+        yield f"| Inconclusive version comparisons | {inconclusive}{detail} |"
+
+
+def lead_citations(finding: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    provenance = finding.get("provenance")
+    if not isinstance(provenance, dict):
+        return
+    supporting = provenance.get("corroboratingLeads")
+    if not isinstance(supporting, list):
+        supporting = []
+
+    def steps():
+        for primary in chain([provenance.get("lead")], supporting):
+            yield primary
+            if isinstance(primary, dict) and isinstance(primary.get("chain"), list):
+                for link in primary["chain"]:
+                    if isinstance(link, dict) and "severity" in primary:
+                        yield {**link, "severity": primary["severity"]}
+                    else:
+                        yield link
+
+    for lead in steps():
+        if (
+            isinstance(lead, dict)
+            and isinstance(lead.get("report"), str)
+            and isinstance(lead.get("run"), int)
+            and isinstance(lead.get("result"), int)
+        ):
+            yield lead
+
+
+def sarif_leads(finding: dict[str, Any]) -> list[dict[str, Any]]:
+    """Export alert references without copying source excerpts into SARIF."""
+    fields = (
+        "report",
+        "run",
+        "result",
+        "ruleId",
+        "package",
+        "versions",
+        "sha256",
+        "cveIds",
+        "chainDescription",
+    )
+    return [{key: lead[key] for key in fields if key in lead} for lead in lead_citations(finding)]
+
+
+def finding_summary(finding: dict[str, Any]) -> str:
+    """Index and export exact alert IDs independently of the authored summary."""
+    labels = dict.fromkeys(
+        lead["ruleId"]
+        if _has_identity_text(lead.get("ruleId"))
+        else f"{lead['report']} runs[{lead['run']}].results[{lead['result']}]"
+        for lead in lead_citations(finding)
+    )
+    summary = finding["summary"]
+    if not labels:
+        return summary
+    summary += "\n\nLead alerts: " + ", ".join(labels)
+    for lead in lead_citations(finding):
+        if description := lead.get("chainDescription"):
+            ids = " → ".join(_string_values(lead.get("cveIds")))
+            summary += f"\n\nLinked CVEs  {ids or 'None'}\n{description}"
+    return summary
+
+
+def _attack_chains(finding: dict[str, Any]) -> Iterator[tuple[str, str, str]]:
+    for lead in lead_citations(finding):
+        links = lead.get("chain")
+        if not isinstance(links, list) or not links:
+            continue
+        steps = [lead, *(link for link in links if isinstance(link, dict))]
+        path = " → ".join(_cell(step.get("ruleId")) for step in steps)
+        # Older reviews stored only ordered citations and the review summary.
+        ids = lead.get("cveIds")
+        if ids is None:
+            rules = (str(step.get("ruleId")).upper() for step in steps)
+            ids = list(
+                dict.fromkeys(rule for rule in rules if re.fullmatch(r"CVE-\d{4}-\d{4,}", rule))
+            )
+        cves = " → ".join(_cell(value) for value in _string_values(ids))
+        description = lead.get("chainDescription") or lead.get("summary") or finding["summary"]
+        yield path, cves, _block_text(description, "")
+
+
+def _lead_evidence(findings: list[dict[str, Any]]) -> list[str]:
+    rows = []
+    chains: dict[tuple[str, str, str], set[int]] = {}
+    for number, finding in enumerate(findings, 1):
+        # One chain can corroborate several ordinary findings.
+        for attack in _attack_chains(finding):
+            chains.setdefault(attack, set()).add(number)
+        for lead in lead_citations(finding):
+            original = finding["provenance"].get("originalSeverity", finding["severity"])
+            rating = lead.get("severity", original)
+            level = rating.get("level") if isinstance(rating, dict) else None
+            initial = original.get("level") if isinstance(original, dict) else None
+            comparison = f" (initial review: {_cell(initial)})" if level != initial else ""
+            rows.append(
+                f"| [#{number} {_cell(finding['title'])}](#finding-{number}) "
+                f"| {_cell(lead.get('ruleId'))} | {_cell(level)}{comparison} "
+                f"| {_cell(lead['report'])} `runs[{lead['run']}].results[{lead['result']}]` |"
+            )
+    if not rows:
+        return []
+    lines = []
+    if chains:
+        lines.extend(["", "### Attack chains"])
+        for (path, cves, description), numbers in chains.items():
+            refs = ", ".join(f"[#{n}](#finding-{n})" for n in sorted(numbers))
+            lines.extend(["", f"Linked CVEs  **{cves or 'None'}** ({refs})"])
+            if path != cves:
+                lines.extend(["", f"Lead order  {path}"])
+            lines.extend(["", description])
+    return [
+        *lines,
+        "",
+        "### Lead evidence",
+        "",
+        "| Finding | Rule ID | Reviewer severity | SARIF result |",
+        "| --- | --- | --- | --- |",
+        *rows,
+    ]
+
+
 def _target_scope_lines(target: dict[str, Any]) -> list[str]:
     lines = [
         f"- Target kind: {_text(target.get('kind'), 'not recorded')}",
@@ -620,6 +789,10 @@ def _finding_header(number: int, finding: dict[str, Any]) -> list[str]:
         f"| Confidence rationale | {_cell(finding['confidence']['rationale'])} |",
         f"| Category | {_cell(finding['taxonomy']['category'])} |",
         f"| CWE | {_cell(cwes)} |",
+        *(
+            f"| Linked CVEs | {cves or 'None'} · [How they link](#attack-chains) |"
+            for _, cves, _ in _attack_chains(finding)
+        ),
         "| Affected lines | " + _locations(finding).replace("|", "\\|") + " |",
     ]
 
@@ -942,6 +1115,7 @@ def build_report_markdown(
             "| Field | Value |",
             "| --- | --- |",
             f"| Scan outcome | {scan.get('status', 'completed')} |",
+            *_lead_review_rows(scan),
             *summary_count_lines,
             f"| Validation mode | {_cell(scope.get('validationMode', 'not recorded'))} |",
             "",
@@ -1013,6 +1187,7 @@ def build_report_markdown(
                     f"| {finding_link} | {finding['severity']['level']} "
                     f"| {finding['confidence']['level']} | {writeup_link} |"
                 )
+        lines.extend(_lead_evidence(findings))
         lines.extend(
             [
                 "",
