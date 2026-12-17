@@ -3636,7 +3636,8 @@ For one multi-pass finding without `--create-pr`, start with a clean checkout
 and leave it unchanged during the run. The CLI pins `HEAD` and skips
 working-tree snapshots. Candidates start from that commit, excluding local
 edits. The CLI checks the winning patch's paths before and after application,
-including added and deleted files. Batches and `--create-pr` still take
+including added and deleted files. Before reporting `already_fixed`, the CLI
+checks all tracked files against `HEAD`. Batches and `--create-pr` still take
 working-tree snapshots.
 
 With `--json`, each entry in `patches` reports one outcome.

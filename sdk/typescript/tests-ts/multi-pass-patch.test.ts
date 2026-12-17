@@ -542,22 +542,28 @@ test.each(["edit", "missing check", "failed command"] as const)(
   },
 );
 
-test("a batch cannot report already_fixed after a working tree change", async () => {
-  const f = await fixture();
-  const { exitCode, result } = await f.cli([...checkExisting, "Other path"], {
-    async runCodex(args, output) {
-      if (output!.appServer!.patchSchema!["title"] !== "SolverReport")
-        return f.codex(args, output);
-      await writeFile(join(f.repository, "value"), "changed while checking");
-      return reportFixed(output!);
-    },
-  });
-  expect(exitCode).toBe(2);
-  expect(result.error.message).toContain("checkout changed");
-  expect(await readFile(join(f.repository, "value"), "utf8")).toBe(
-    "changed while checking",
-  );
-});
+test.each([
+  ["one finding", checkExisting],
+  ["a batch", [...checkExisting, "Other path"]],
+] as const)(
+  "%s cannot report already_fixed after a working tree change",
+  async (_, args) => {
+    const f = await fixture();
+    const { exitCode, result } = await f.cli([...args], {
+      async runCodex(args, output) {
+        if (output!.appServer!.patchSchema!["title"] !== "SolverReport")
+          return f.codex(args, output);
+        await writeFile(join(f.repository, "value"), "changed while checking");
+        return reportFixed(output!);
+      },
+    });
+    expect(exitCode).toBe(2);
+    expect(result.error.message).toContain("checkout changed");
+    expect(await readFile(join(f.repository, "value"), "utf8")).toBe(
+      "changed while checking",
+    );
+  },
+);
 
 async function addSubmodule(repository: string) {
   const dependency = join(repository, "dependency");

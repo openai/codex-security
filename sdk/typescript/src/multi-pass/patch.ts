@@ -154,7 +154,15 @@ export async function applyMultiPassWinner(
   const result = await run(commit, submodules);
   signal.throwIfAborted();
   if (result.status === "failed") return result;
-  if (!(await unchanged(before, signal)))
+  // Without a winning patch, any tracked file may have informed the verdict.
+  // Check the working copy once before reporting an existing fix.
+  let current = before;
+  if (result.status === "already_fixed" && !snapshot) {
+    await worktree(["read-tree", before]);
+    await worktree(["add", "--update"]);
+    current = await worktree(["write-tree"]);
+  }
+  if (current !== before || !(await unchanged(before, signal)))
     throw new CodexSecurityError(
       "The checkout changed during multi-pass review. No patch was applied.",
     );

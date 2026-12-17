@@ -13,7 +13,9 @@ Keep the checkout unchanged until the command finishes. The CLI skips
 working-tree snapshots, so staged, unstaged and untracked changes are
 absent from the baseline. It checks paths in the winning patch against
 the baseline before applying it and against the reviewed tree afterward.
-Batch patches and `--create-pr` retain their working-tree snapshots.
+When there is no patch to identify the relevant files, the CLI checks all
+tracked files against `HEAD` before reporting `already_fixed`. Batch patches
+and `--create-pr` retain their working-tree snapshots.
 
 Three read-only reviewers check completeness, behavior and maintainability.
 The judge scores each patch. **7/10** qualifies and **9/10** or higher ends
