@@ -49,9 +49,16 @@ function matchingScores(csv: string, date: string, cves: ReadonlySet<string>) {
   )
     return;
   const scores: EpssScores = {};
+  const decimal = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/u;
   for (const line of lines) {
-    const [cve, score, percentile] = line.split(",");
-    if (!cve || !cves.has(cve) || !score?.trim() || !percentile?.trim())
+    const [cve, score, percentile, extra] = line.split(",");
+    if (
+      !cve ||
+      !cves.has(cve) ||
+      extra !== undefined ||
+      !decimal.test(score?.trim() ?? "") ||
+      !decimal.test(percentile?.trim() ?? "")
+    )
       continue;
     const value = epss.safeParse({
       date,

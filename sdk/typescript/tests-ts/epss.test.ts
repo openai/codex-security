@@ -36,6 +36,28 @@ test("matches the daily FIRST archive locally without disclosing the CVE list", 
   });
 });
 
+test("ignores malformed EPSS rows without shifting scores or dropping valid peers", async () => {
+  const scores = await fetchEpss(
+    cves,
+    new AbortController().signal,
+    async (url) => {
+      const date = /epss_scores-(\d{4}-\d{2}-\d{2})/.exec(url)![1]!;
+      return new Response(
+        gzipSync(
+          [
+            "#model_version:v4,score_date:" + date + "T00:00:00+0000",
+            "cve,epss,percentile",
+            "CVE-2099-1000,0,1,0.7",
+            "CVE-2099-1001,0x1,0.9",
+            "CVE-2099-1002,0.05,0.4",
+          ].join("\n"),
+        ),
+      );
+    },
+  );
+  expect(Object.keys(scores ?? {})).toEqual(["CVE-2099-1002"]);
+});
+
 test("skips an unavailable archive but respects cancellation", async () => {
   const controller = new AbortController();
   let requested = false;
