@@ -154,6 +154,18 @@ const OUTPUT_GROUPS: readonly Group[] = [
   ["Output", OUTPUT_FLAGS],
 ];
 
+const IMPORT_CHOICES: Row[] = Object.entries({
+  "Live provider": "Run one of the collectors listed below.",
+  "CLI, API, or MCP source":
+    "Ask Codex to import findings with the publish-findings skill.",
+  "Workbench findings":
+    "Ask Codex to publish a stored import or selected versions of its findings.",
+  "Saved vendor report":
+    "Run codex-security publish findings --help for local import and publication options.",
+  "Codex Security CSV or JSON":
+    "Run codex-security scan import --help to add the export to local scan history.",
+}).map(([label, description]) => ({ label, description }));
+
 function rowName(row: Row): string {
   return row.label.match(/--([\w-]+)/u)?.[1] ?? row.label;
 }
@@ -198,33 +210,11 @@ function renderRows(title: string, rows: Row[], width: number): string {
       return wrap(
         description,
         width,
-        `  ${label}${" ".repeat(column - label.length - 2)}`,
+        `  ${label}`.padEnd(column),
         " ".repeat(column),
       );
     }),
   ].join("\n");
-}
-
-function groupedRows(
-  rows: Row[],
-  groups: readonly Group[],
-  remainingTitle: string,
-  width: number,
-): string[] {
-  const remaining = new Map(rows.map((row) => [rowName(row), row]));
-  const sections: string[] = [];
-  for (const [title, names] of groups) {
-    const selected = names.flatMap((name) => {
-      const row = remaining.get(name);
-      remaining.delete(name);
-      return row === undefined ? [] : [row];
-    });
-    if (selected.length) sections.push(renderRows(title, selected, width));
-  }
-  if (remaining.size) {
-    sections.push(renderRows(remainingTitle, [...remaining.values()], width));
-  }
-  return sections;
 }
 
 function optionRow(row: Row, command: string): Row {
@@ -261,8 +251,8 @@ function globalRows(
   rows: Row[],
   command: string,
   dependencyReport: boolean,
+  scan: boolean,
 ): Row[] {
-  const scan = command === "scan" || command === "scan import";
   const plainOutput = ["login", "logout", "export"].includes(command);
   const visible = rows.filter(({ label }) => {
     if (label === "--update") return false;
@@ -296,20 +286,36 @@ export function formatCliHelp(
   );
   if (!header) return undefined;
   const command = header[2]!.trim();
-  const sections: string[] = [];
+  const scan = command === "scan" || command === "scan import";
   // Presentation width only; long paths and copyable commands remain intact.
   const width = columns > 0 ? columns : 80;
+  const sections = [
+    [header[1], header[3] && wrap(header[3], width)].filter(Boolean).join("\n"),
+  ];
+  const paragraph = (text: string) => sections.push(wrap(text, width));
+  function table(title: string, rows: Row[], groups?: readonly Group[]) {
+    if (!groups) {
+      sections.push(renderRows(title, rows, width));
+      return;
+    }
+    const remaining = new Map(rows.map((row) => [rowName(row), row]));
+    for (const [heading, names] of groups) {
+      const selected: Row[] = [];
+      for (const name of names) {
+        const row = remaining.get(name);
+        if (row) selected.push(row);
+        remaining.delete(name);
+      }
+      if (selected.length) sections.push(renderRows(heading, selected, width));
+    }
+    if (remaining.size)
+      sections.push(renderRows(title, [...remaining.values()], width));
+  }
   const blocks = text.trimEnd().split(/\n\n/u);
   const examples = blocks.find((block) => block.startsWith("Examples:\n"));
-  for (const [index, block] of blocks.entries()) {
+  for (const block of blocks.slice(1)) {
     const [title = "", ...lines] = block.split("\n");
-    if (index === 0) {
-      sections.push(
-        [header[1], header[3] && wrap(header[3], width)]
-          .filter(Boolean)
-          .join("\n"),
-      );
-    } else if (title.startsWith("Usage: ")) {
+    if (title.startsWith("Usage: ")) {
       let usage = block.replace(
         /([a-z])([A-Z])/gu,
         (_, lower: string, upper: string) => `${lower}-${upper.toLowerCase()}`,
@@ -342,38 +348,7 @@ export function formatCliHelp(
           ].join("\n"),
         );
       } else if (command === "import") {
-        sections.push(
-          renderRows(
-            "Choose your input",
-            [
-              {
-                label: "Live provider",
-                description: "Run one of the collectors listed below.",
-              },
-              {
-                label: "CLI, API, or MCP source",
-                description:
-                  "Ask Codex to import findings with the publish-findings skill.",
-              },
-              {
-                label: "Workbench findings",
-                description:
-                  "Ask Codex to publish a stored import or selected versions of its findings.",
-              },
-              {
-                label: "Saved vendor report",
-                description:
-                  "Run codex-security publish findings --help for local import and publication options.",
-              },
-              {
-                label: "Codex Security CSV or JSON",
-                description:
-                  "Run codex-security scan import --help to add the export to local scan history.",
-              },
-            ],
-            width,
-          ),
-        );
+        table("Choose your input", IMPORT_CHOICES);
       } else if (examples) {
         sections.push(examples);
       }
@@ -381,11 +356,8 @@ export function formatCliHelp(
       continue;
     } else if (title === "Commands:") {
       const rows = parseRows(lines);
-      sections.push(
-        ...(command === ""
-          ? groupedRows(rows, COMMAND_GROUPS, "Other commands", width)
-          : [renderRows("Commands", rows, width)]),
-      );
+      if (command) table("Commands", rows);
+      else table("Other commands", rows, COMMAND_GROUPS);
     } else if (title === "Options:") {
       const options = parseRows(lines)
         .filter(
@@ -394,53 +366,42 @@ export function formatCliHelp(
             !(command === "publish check" && rowName(row) === "to"),
         )
         .map((row) => optionRow(row, command));
-      const rows = options.filter(
-        (row) => !row.description.startsWith("[deprecated]"),
+
+      const { current = [], deprecated = [] } = Object.groupBy(
+        options,
+        (row) =>
+          row.description.startsWith("[deprecated]") ? "deprecated" : "current",
       );
-      sections.push(
-        ...(command === "scan"
-          ? groupedRows(rows, SCAN_GROUPS, "Advanced", width)
-          : command === "validate"
-            ? groupedRows(rows, VALIDATE_GROUPS, "Options", width)
-            : command === "publish scan"
-              ? groupedRows(rows, PUBLISH_GROUPS, "Options", width)
-              : [renderRows("Options", rows, width)]),
-      );
-      const deprecated = options.filter((row) =>
-        row.description.startsWith("[deprecated]"),
-      );
-      if (deprecated.length)
-        sections.push(renderRows("Deprecated options", deprecated, width));
+      if (command === "scan") table("Advanced", current, SCAN_GROUPS);
+      else if (command === "validate")
+        table("Options", current, VALIDATE_GROUPS);
+      else if (command === "publish scan")
+        table("Options", current, PUBLISH_GROUPS);
+      else table("Options", current);
+      if (deprecated.length) table("Deprecated options", deprecated);
     } else if (title === "Global Options:") {
-      const rows = globalRows(parseRows(lines), command, dependencyReport);
-      if (command === "") {
-        sections.push(
-          ...groupedRows(rows, OUTPUT_GROUPS, "Agent options", width),
-        );
-      } else {
-        const outputRows = rows.filter(
-          (row) =>
-            OUTPUT_FLAGS.includes(rowName(row)) ||
-            ((command === "scan" || command === "scan import") &&
-              rowName(row).startsWith("token-")),
-        );
-        if (outputRows.length)
-          sections.push(renderRows("Output", outputRows, width));
-        if (command === "scan" || command === "scan import") {
-          sections.push(
-            wrap(
-              "--no-json, --no-full-output and --no-token-count cancel the matching output switch. The last switch wins. --no-json leaves --format unchanged.",
-              width,
-            ),
-          );
-        }
-        sections.push(
-          wrap(
-            "See codex-security --help for shared help and agent options.",
-            width,
-          ),
-        );
+      const rows = globalRows(
+        parseRows(lines),
+        command,
+        dependencyReport,
+        scan,
+      );
+      if (!command) {
+        table("Agent options", rows, OUTPUT_GROUPS);
+        continue;
       }
+      const output = rows.filter((row) => {
+        const name = rowName(row);
+        return (
+          OUTPUT_FLAGS.includes(name) || (scan && name.startsWith("token-"))
+        );
+      });
+      if (output.length) table("Output", output);
+      if (scan)
+        paragraph(
+          "--no-json, --no-full-output and --no-token-count cancel the matching output switch. The last switch wins. --no-json leaves --format unchanged.",
+        );
+      paragraph("See codex-security --help for shared help and agent options.");
     } else if (
       ["Arguments:", "Integrations:", "Environment Variables:"].includes(title)
     ) {
@@ -455,7 +416,7 @@ export function formatCliHelp(
             ? row.label.replace(/([a-z])([A-Z])/gu, "$1-$2").toLowerCase()
             : row.label,
       }));
-      sections.push(renderRows(title.slice(0, -1), rows, width));
+      table(title.slice(0, -1), rows);
     } else {
       sections.push(
         block
@@ -466,20 +427,12 @@ export function formatCliHelp(
     }
   }
   if (command === "completions") {
-    sections.push(
-      wrap(
-        "Shell setup: https://github.com/openai/codex-security/blob/main/sdk/typescript/docs/cli.md#shell-completions",
-        width,
-      ),
+    paragraph(
+      "Shell setup: https://github.com/openai/codex-security/blob/main/sdk/typescript/docs/cli.md#shell-completions",
     );
   }
-  if (command === "") {
-    sections.push(
-      wrap(
-        "Use codex-security <command> --help for options and examples.",
-        width,
-      ),
-    );
+  if (!command) {
+    paragraph("Use codex-security <command> --help for options and examples.");
     sections.push("Docs: https://learn.chatgpt.com/docs/security/cli");
   }
   return `${sections.join("\n\n")}\n`;
