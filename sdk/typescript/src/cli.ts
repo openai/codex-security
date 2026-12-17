@@ -8167,7 +8167,7 @@ export async function main(
               );
           }
 
-          const interrupted = isInterruptedExit(exitCode);
+          const interrupted = selected && isInterruptedExit(exitCode);
           const diffOptions = publication ? ["--ignore-submodules=none"] : [];
           if (publication && !selected) diffOptions.unshift("--relative");
           const { files, git } = await capturePatchChanges(
