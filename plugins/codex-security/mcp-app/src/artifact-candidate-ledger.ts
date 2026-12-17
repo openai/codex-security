@@ -12,7 +12,7 @@ export const candidateValidationsInputSchema =
   artifactSchemaDocuments["tools/candidate-validations"].$defs.input;
 const ledgerLabel = "Compact candidate ledger";
 
-/** Complete one existing validation phase without changing discovery or attack-path data. */
+/** Complete one existing validation phase while retaining eligible attack-path evidence. */
 export async function recordCodexSecurityCandidateValidations(
   context: ArtifactContext,
   input: Pick<z.infer<typeof candidateValidationsInputSchema>, "validations">,
@@ -32,6 +32,7 @@ export async function recordCodexSecurityCandidateValidations(
     if (!pending.delete(candidateId))
       throw new Error(`Validation repeats candidate ${candidateId}.`);
     row.validation = validation;
+    if (!isAttackPathEligible(row)) delete row.attack_path;
   }
   if (pending.size)
     throw new Error(
@@ -113,21 +114,9 @@ const components = [
   "02_discovery",
   "candidate_ledger.jsonl",
 ] as const;
-const { discoveryCandidate, normalizedDiscoveryLocation } =
-  artifactSchemaDocuments["definitions/discovery-candidate"].$defs;
-const rowSchema = discoveryCandidate.extend({
-  candidate_id: discoveryCandidate.shape.candidate_id.regex(
-    /\S/u,
-    "Must contain non-whitespace text",
-  ),
-  locations: normalizedDiscoveryLocation
-    .refine(({ start_line, end_line }) => end_line >= start_line, {
-      message: "end_line must be greater than or equal to start_line",
-      path: ["end_line"],
-    })
-    .array()
-    .min(1),
-});
+const rowSchema =
+  artifactSchemaDocuments["definitions/discovery-candidate"].$defs
+    .discoveryCandidate;
 
 async function readCandidateLedger(
   context: ArtifactContext,

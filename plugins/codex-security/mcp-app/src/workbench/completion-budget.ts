@@ -97,15 +97,15 @@ function candidates(dir: string, inputDigests: Map<string, string>) {
           "Canonical Deep Scan candidate must include a location in its in-scope inventory.",
         );
       const validation = asRecord(row.validation)?.disposition;
-      const attack = asRecord(row.attack_path)?.decision;
+      // Older ledgers can retain an attack path after revalidation.
       const disposition =
-        validation === "deferred" || attack === "deferred"
-          ? "needs_follow_up"
-          : validation === "not_applicable"
-            ? "not_applicable"
-            : validation === "suppressed" || attack === "ignore"
-              ? "rejected"
-              : "needs_follow_up";
+        validation === "not_applicable"
+          ? "not_applicable"
+          : validation === "suppressed" ||
+              (validation === "reportable" &&
+                asRecord(row.attack_path)?.decision === "ignore")
+            ? "rejected"
+            : "needs_follow_up";
       return { id, paths, evidence, summary, disposition };
     });
 }

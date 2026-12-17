@@ -162,6 +162,41 @@ test("enrichment matches candidates by id and preserves discovery data, order an
 });
 
 const eligible = { ...candidate("a"), validation };
+
+test("revalidation retires a deferred attack path only when the candidate becomes ineligible", async () => {
+  const { context } = await fixture([eligible]);
+  await writeAttackPaths(context, {
+    attackPaths: [{ candidateId: "a", attackPath: deferred }],
+  });
+  for (const disposition of ["reportable", "suppressed"]) {
+    const updated = { ...validation, disposition };
+    await writeValidations(context, {
+      validations: [{ candidateId: "a", validation: updated }],
+    });
+    assert.deepEqual((await listCodexSecurityCandidates({}, context)).rows, [
+      {
+        ...eligible,
+        validation: updated,
+        ...(disposition === "reportable" && { attack_path: deferred }),
+      },
+    ]);
+  }
+});
+
+test("listing and both ledger updates reject the same malformed normalized rows", async () => {
+  for (const row of [
+    { ...eligible, candidate_id: " " },
+    { ...eligible, locations: [{ ...eligible.locations[0], start_line: 2 }] },
+  ]) {
+    const { context, ledger } = await fixture([row]);
+    const error = /row 1 does not match its artifact schema/;
+    await assert.rejects(listCodexSecurityCandidates({}, context), error);
+    await assert.rejects(writeValidations(context, { validations: [] }), error);
+    await assert.rejects(writeAttackPaths(context, { attackPaths: [] }), error);
+    assert.equal(await readFile(ledger, "utf8"), jsonLines([row]));
+  }
+});
+
 for (const [phase, schema, write, payload] of [
   [
     "validation",

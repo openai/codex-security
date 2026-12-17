@@ -86,15 +86,16 @@ test("budget recovery requires a running Deep scan, excess cost, and finished di
   assert.throws(() => prepare(), /ledger is missing/);
 });
 
-test("budget recovery prioritizes deferred candidate decisions and preserves supporting paths", async (t) => {
+test("budget recovery respects current validation and preserves supporting paths", async (t) => {
   const { ledger, draft } = await fixture(t);
   const cases = [
     ["suppressed", "suppressed", null, "rejected"],
     ["ignored", "reportable", "ignore", "rejected"],
     ["inapplicable", "not_applicable", "ignore", "not_applicable"],
     ["pending-validation", "deferred", "ignore", "needs_follow_up"],
-    ["pending-attack", "suppressed", "deferred", "needs_follow_up"],
-    ["open-attack", "not_applicable", "deferred", "needs_follow_up"],
+    ["pending-attack", "suppressed", "deferred", "rejected"],
+    ["open-attack", "not_applicable", "deferred", "not_applicable"],
+    ["still-pending", "reportable", "deferred", "needs_follow_up"],
     ["unpublished", "reportable", "reportable", "needs_follow_up"],
   ] as const;
   const rows = cases
