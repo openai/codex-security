@@ -2911,7 +2911,7 @@ def build_csv_projection(findings: dict[str, Any], coverage: dict[str, Any]) -> 
     """Encode findings in input order as UTF-8 CSV using the columns selected by coverage and findings."""
     output = io.StringIO(newline="")
     writer = csv.writer(output)
-    deep_scan = report_projection.uses_deep_presentation(coverage, findings["findings"])
+    deep_scan = report_projection.uses_deep_csv(coverage, findings["findings"])
     writer.writerow(finding_csv_columns(deep_scan))
     for finding in findings["findings"]:
         location = _sarif_primary_location(finding)

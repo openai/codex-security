@@ -209,6 +209,18 @@ def uses_deep_presentation(coverage: dict[str, Any], findings: list[dict[str, An
     return any(_has_deep_child_metadata(finding) for finding in findings)
 
 
+def uses_deep_csv(coverage: dict[str, Any], findings: list[dict[str, Any]]) -> bool:
+    # Scoped CSV preserves explicit candidate IDs even without deep report metadata.
+    return uses_deep_presentation(coverage, findings) or (
+        coverage.get("mode") == "scoped_path"
+        and any(
+            isinstance(value, str) and value.strip()
+            for finding in findings
+            for value in explicit_candidate_id_values(finding)
+        )
+    )
+
+
 def _deep_title_parts(finding: dict[str, Any], report_id: str) -> tuple[str, str | None]:
     title = finding.get("title")
     if not isinstance(title, str):
