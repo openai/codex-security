@@ -144,9 +144,13 @@ the stored login. Patch follow-up assessments and `scan --patch` retain the
 chosen authentication. Environment keys do not replace the saved login.
 The SDK uses `auth` on `run()`, `validate()`, and `preflight()`.
 
-The `openrouter` and `fireworks` presets use their provider API key even
-with `--auth chatgpt`. This also applies when you override the preset's
-endpoint or `env_key`. Requests use the account associated with that key.
+By default, the `openrouter` and `fireworks` presets use their provider API
+key even with `--auth chatgpt`. Requests use the account associated with
+that key. To change the endpoint or credentials, use a native Codex profile
+or `--codex`. If you configure a credential helper, the scan and its inline
+patches use that helper without adding the preset's default `env_key`.
+When the CLI selects either preset, project files cannot set its endpoint,
+headers, query parameters, or authentication.
 To use your ChatGPT sign-in, select the OpenAI provider instead.
 
 For custom native providers, `auto` and `api-key` use the variable named by

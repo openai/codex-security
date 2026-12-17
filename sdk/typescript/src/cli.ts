@@ -278,6 +278,7 @@ import {
   deepMerge,
   EXTERNAL_CODEX_PROVIDERS,
   isBedrockProvider,
+  isConfigTable,
   isExternalModelProvider,
   mergeCodexOverrides,
   inlineToml,
@@ -516,6 +517,8 @@ import {
 import {
   readProjectConfig,
   projectValidation,
+  resolveNativeConfig,
+  resolveScanOptions,
   resolveScanSettings,
   projectScopeTarget,
   configurationSources,
@@ -7115,12 +7118,11 @@ export async function main(
             knowledgeBasePaths: options.knowledgeBase,
             maxCostUsd: options.maxCost,
           };
-          const resolved = resolveScanSettings(
+          const { options: settings } = resolveScanOptions(
             project,
             overrides,
             currentDirectory,
           );
-          const settings = resolved.options;
           let inputPath: string;
           let outputDir: string;
           let githubHost: string | undefined;
@@ -7154,11 +7156,13 @@ export async function main(
               : Object.fromEntries(
                   SCAN_MODES.map((mode) => [
                     mode,
-                    resolveScanSettings(
-                      project,
-                      { ...overrides, mode },
-                      currentDirectory,
-                    ).options,
+                    mode === settings.mode
+                      ? settings
+                      : resolveScanOptions(
+                          project,
+                          { ...overrides, mode },
+                          currentDirectory,
+                        ).options,
                   ]),
                 );
           let matchingNoticePending = options.maxTotalCost !== undefined;
@@ -7179,14 +7183,14 @@ export async function main(
             validationPromptFile: settings.validationPromptFile,
             postScanPromptFile: settings.postScanPromptFile,
             config: {
-              codexOverrides: mergeCodexOverrides(
-                resolved.config.codexOverrides,
+              codexOverrides: resolveNativeConfig(
+                project?.input.codex,
                 await parseScanCodexOverrides(
                   options,
                   dependencies.environment,
                   project?.input.codex,
                 ),
-              ),
+              ).codexOverrides,
               pluginPath: options.pluginPath,
               // Only needed to verify manifests written before the migration.
               pythonPath: options.python,
@@ -13313,7 +13317,10 @@ async function executeScan(
       providerOptions = {
         provider,
         providerConfiguration: isExternalModelProvider(provider)
-          ? { ...EXTERNAL_CODEX_PROVIDERS[provider], ...providerConfiguration }
+          ? {
+              ...missingProviderDefaults(provider, providerConfiguration),
+              ...providerConfiguration,
+            }
           : providerConfiguration,
       };
     }
@@ -15305,51 +15312,33 @@ async function parseScanCodexOverrides(
   defaults?: JsonObject,
 ): Promise<JsonObject> {
   const { codex: values, model, effort, provider } = options;
-  const profileHome = scanCodexHome(environment);
-  const explicit = parseCodexOverrideValues(values, model, effort);
+  const explicit = parseCodexOverrideValues(
+    values,
+    model,
+    effort,
+    provider,
+    defaults,
+  );
   const overrides = defaults
-    ? mergeCodexOverrides(defaults, explicit)
+    ? resolveNativeConfig(defaults, explicit).codexOverrides
     : explicit;
-  const selectedProvider = provider ?? scanModelProvider(overrides);
+  const selectedProvider = scanModelProvider(overrides);
   // A provider selected only in a native profile file can inherit the scan
   // model default. Validate providers selected by CLI or project settings.
   if (
     !isExternalModelProvider(selectedProvider) &&
     !isBedrockProvider(selectedProvider)
-  ) {
-    return parseCodexOverrides(values, model, effort, provider, defaults);
-  }
-  const profile = await readCodexFileProfile(overrides, profileHome);
-  const result = parseCodexOverrides(
-    values,
-    model,
-    effort,
-    provider,
-    mergeCodexOverrides(profile, defaults ?? {}),
+  )
+    return explicit;
+  const profile = await readCodexFileProfile(
+    overrides,
+    scanCodexHome(environment),
   );
-  const providers = profile["model_providers"];
-  if (
-    isExternalModelProvider(provider) &&
-    isJsonObject(providers) &&
-    isJsonObject(providers[provider])
-  ) {
-    // Fill missing defaults without replacing file settings or combining
-    // native command auth with the generated env-key definition.
-    const generated: JsonObject = { ...EXTERNAL_CODEX_PROVIDERS[provider] };
-    for (const key of Object.keys(providers[provider])) delete generated[key];
-    if (providers[provider]["auth"] !== undefined) delete generated["env_key"];
-    delete result["model_providers"];
-    if (Object.keys(generated).length > 0) {
-      result["model_providers"] = { [provider]: generated };
-    }
-    if (explicit["model_providers"] !== undefined) {
-      result["model_providers"] = mergeCodexOverrides(
-        (result["model_providers"] as JsonObject | undefined) ?? {},
-        explicit["model_providers"] as JsonObject,
-      );
-    }
-  }
-  return result;
+  return completeProviderOverrides(
+    explicit,
+    provider,
+    mergeCodexOverrides(profile, overrides),
+  );
 }
 
 export function parseCodexOverrides(
@@ -15366,9 +15355,41 @@ export function parseCodexOverrides(
     provider,
     defaults,
   );
-  const effective = defaults ? mergeCodexOverrides(defaults, result) : result;
+  const effective = defaults
+    ? resolveNativeConfig(defaults, result).codexOverrides
+    : result;
+  return completeProviderOverrides(result, provider, effective);
+}
+
+function completeProviderOverrides(
+  explicit: JsonObject,
+  provider: z.infer<typeof PROVIDER_OPTION>,
+  effective: JsonObject,
+): JsonObject {
   requireExternalProviderModel(effective, scanModelProvider(effective));
-  return result;
+  if (!isExternalModelProvider(provider)) return explicit;
+  const providers = resolveCodexProfile(effective)["model_providers"] ?? {};
+  if (!isConfigTable(providers)) return explicit;
+  const configured = providers[provider] ?? {};
+  if (!isConfigTable(configured)) return explicit;
+  const missing = missingProviderDefaults(provider, configured);
+  return Object.keys(missing).length
+    ? mergeCodexOverrides(
+        { model_providers: { [provider]: missing } },
+        explicit,
+      )
+    : explicit;
+}
+
+// Scans and their patches must not introduce an API key alongside command auth.
+function missingProviderDefaults(
+  provider: ExternalModelProvider,
+  configured: JsonObject = {},
+): JsonObject {
+  const missing: JsonObject = { ...EXTERNAL_CODEX_PROVIDERS[provider] };
+  for (const key of Object.keys(configured)) delete missing[key];
+  if (configured["auth"] !== undefined) delete missing["env_key"];
+  return missing;
 }
 
 function parseCodexOverrideValues(
@@ -15381,14 +15402,7 @@ function parseCodexOverrideValues(
   const result = Object.create(null) as JsonObject;
   if (model !== undefined) result["model"] = model;
   if (effort !== undefined) result["model_reasoning_effort"] = effort;
-  if (isExternalModelProvider(provider)) {
-    result["model_provider"] = provider;
-    result["model_providers"] = {
-      [provider]: { ...EXTERNAL_CODEX_PROVIDERS[provider] },
-    };
-  } else if (provider !== undefined) {
-    result["model_provider"] = provider;
-  }
+  if (provider !== undefined) result["model_provider"] = provider;
   for (const value of values) {
     const separator = value.indexOf("=");
     const key = separator < 0 ? "" : value.slice(0, separator).trim();
