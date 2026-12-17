@@ -1,12 +1,19 @@
 # Multi-pass patching
 
-From the Git checkout root, run one of these commands. Both include local
-edits and apply the best qualifying patch.
+Run these commands from the root of a clean Git checkout. They apply the
+best qualifying patch.
 
 ```bash
 cs patch finding.md --mode multi-pass
 cs patch finding.md --mode multi-pass --candidates 2 --allow-no-patch
 ```
+
+For one local finding, the solvers start from the commit at `HEAD`.
+Keep the checkout unchanged until the command finishes. The CLI skips
+working-tree snapshots, so staged, unstaged and untracked changes are
+absent from the baseline. It checks paths in the winning patch against
+the baseline before applying it and against the reviewed tree afterward.
+Batch patches and `--create-pr` retain their working-tree snapshots.
 
 Three read-only reviewers check completeness, behavior and maintainability.
 The judge scores each patch. **7/10** qualifies and **9/10** or higher ends
