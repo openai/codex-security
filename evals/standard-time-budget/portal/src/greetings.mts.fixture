@@ -1,0 +1,13 @@
+import type { Context } from "./app.mts";
+
+function render(template: string, name: string) {
+  return new Function("name", "return `" + template + "`")(name);
+}
+
+export function greetings({ path, query }: Context) {
+  const name = query.get("name") ?? "";
+  if (path === "/account/greeting")
+    return Response.json({ greeting: render(name, "") });
+  if (path === "/billing/greeting")
+    return Response.json({ greeting: render("${name}", name) });
+}

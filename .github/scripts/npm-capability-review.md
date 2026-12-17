@@ -3,7 +3,7 @@
 From the repository root, supply the old and new versions and their integrity values from the lockfile diff. The tool fetches both tarballs from the npm registry, refuses redirects and verifies the SHA-256 or SHA-512 hashes and manifest identities. It reads the archive members in memory without running their code.
 
 ```sh
-python3 .github/scripts/compare_npm_capabilities.py cross-spawn 7.0.6 7.1.2 \
+node --experimental-strip-types .github/scripts/compare_npm_capabilities.mts cross-spawn 7.0.6 7.1.2 \
   --old-integrity 'sha512-uV2QOWP2nWzsy2aMp8aRibhi9dlzF5Hgh5SHaB9OiTGEyDTiJJyx0uy51QXdyWbtAHNua4XJzUKca3OzKUd3vA==' \
   --new-integrity 'sha512-8BPK2r+sKWC8sDinRwLwrFMq2lXTBBwzYYEB9LiCznfMurOi4FOvQflq3XOLGG+HPdMSVpe+k/s96+AtDEOgPg=='
 ```
@@ -27,5 +27,5 @@ Each archive can contain up to 4,000 members with 256-byte paths, 16 MiB compres
 Run the local archive fixtures with the following command.
 
 ```sh
-python3 -m unittest discover -s .github/scripts -p test_compare_npm_capabilities.py
+node --experimental-strip-types --test .github/scripts/test_compare_npm_capabilities.mts
 ```

@@ -1,4 +1,5 @@
-import { workbenchArgs } from "../workbench-arguments.js";
+import type { WorkbenchFields } from "../workbench-arguments.js";
+import type { HandoffCommand } from "../workbench/cli-options.js";
 import { writingAnnotations } from "./tool-annotations.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
@@ -15,7 +16,10 @@ export interface HandoffWorkspaceState extends JsonObject {
 
 interface ScanHandoffToolDependencies {
   appMeta: Record<string, unknown>;
-  runWorkbench: (args: string[]) => Promise<JsonObject>;
+  workbench: (
+    command: HandoffCommand,
+    fields: WorkbenchFields,
+  ) => Promise<JsonObject>;
   workspaceResult: (workspace: HandoffWorkspaceState) => CallToolResult;
 }
 
@@ -41,7 +45,7 @@ const scanContinuationThreadSchema = handoffClaimSchema.extend({
 
 export function registerScanHandoffTools(
   server: McpServer,
-  { appMeta, runWorkbench, workspaceResult }: ScanHandoffToolDependencies,
+  { appMeta, workbench, workspaceResult }: ScanHandoffToolDependencies,
 ) {
   for (const { name, title, description, inputSchema, command } of [
     {
@@ -87,7 +91,7 @@ export function registerScanHandoffTools(
         _meta: appMeta,
       },
       async (input: z.infer<typeof inputSchema>) => {
-        const workspace = await runWorkbench(workbenchArgs(command, input));
+        const workspace = await workbench(command, input);
         return workspaceResult(workspace as HandoffWorkspaceState);
       },
     );

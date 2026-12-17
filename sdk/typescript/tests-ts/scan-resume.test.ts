@@ -5,10 +5,7 @@ import {
 } from "./support/usage-rollout.js";
 import { createCliTest } from "./support/cli-run.js";
 import { workbenchCommand } from "./support/workbench-command.js";
-import {
-  copyRegisteredDraft,
-  runWorkbenchFixtureCommands,
-} from "./support/workbench-fixtures.js";
+import { copyRegisteredDraft } from "./support/workbench-fixtures.js";
 import { git } from "./git-fixture.js";
 import { readFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
@@ -45,7 +42,6 @@ import {
   readOperationTelemetry,
 } from "../src/operation-telemetry.js";
 import { dependencies } from "./cli-fixtures.js";
-import { useTestPython } from "./support/python.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { TestClient } from "./support/api-client.js";
 import {
@@ -53,15 +49,10 @@ import {
   failedEvents,
   preparedRuntime,
 } from "./support/api-events.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { fail } from "./support/errors.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures();
-const pythonOnPath =
-  process.platform === "win32"
-    ? useTestPython(false)
-    : () => Bun.which("python3") ?? Bun.which("python");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
 type ResumeOptions = {
   mode?: "deep" | "standard";
@@ -102,8 +93,6 @@ async function workspace(bulk = false) {
   await mkdir(join(codexHome, "sessions"), { recursive: true });
   await writeFile(join(repository, "source.py"), "# synthetic source\n");
   const input = join(root, "repositories.csv");
-  const python = pythonOnPath();
-  if (python === null) throw new Error("Python is required for this test.");
   const environment: NodeJS.ProcessEnv & {
     CODEX_SECURITY_STATE_DIR: string;
     CODEX_HOME: string;
@@ -115,7 +104,7 @@ async function workspace(bulk = false) {
     CODEX_HOME: codexHome,
     CODEX_SECURITY_STATE_DIR: join(root, "state"),
   };
-  const command = workbenchCommand(python, () => environment);
+  const command = workbenchCommand(environment);
   const threadId = randomUUID();
   const sessionPath = join(codexHome, "sessions", `rollout-${threadId}.jsonl`);
 
@@ -126,7 +115,6 @@ async function workspace(bulk = false) {
     scanDir,
     codexHome,
     environment,
-    python,
     command,
     threadId,
     sessionPath,
@@ -144,17 +132,8 @@ async function interruptedScan({
   beforeCheckpoint = false,
 }: ResumeOptions = {}) {
   const base = await workspace(bulk);
-  const {
-    root,
-    input,
-    repository,
-    scanDir,
-    environment,
-    python,
-    command,
-    threadId,
-    sessionPath,
-  } = base;
+  const { root, input, repository, scanDir, command, threadId, sessionPath } =
+    base;
   const knowledge =
     !legacyKnowledge && settings.knowledgeBasePaths?.length
       ? await readKnowledgeBaseSnapshot(settings.knowledgeBasePaths)
@@ -287,7 +266,7 @@ async function interruptedScan({
       ]);
     }
   }
-  await runWorkbenchFixtureCommands(python, environment, setupCommands);
+  for (const args of setupCommands) await command(args);
 
   const args = bulk
     ? ["bulk-scan", input, "--output-dir", root, "--recover", "--json"]
@@ -358,7 +337,6 @@ function resumeDependencies(
           ).version;
           return runtime;
         },
-        resolvePluginPython: async () => f.python,
         runWorkbench,
         createCodex,
         ...overrides,
@@ -366,7 +344,7 @@ function resumeDependencies(
   };
 }
 
-async function finishDiscovery(f: Scan) {
+async function finishDiscovery(f: Scan, keepFinding = false) {
   // Expire the persisted coordinator so the time cap admits partial results.
   using db = new Database(
     join(f.environment.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
@@ -381,10 +359,11 @@ async function finishDiscovery(f: Scan) {
     kind: target.allowedKinds[0]!,
   });
   const findings = join(f.scanDir, "findings.json");
-  await writeJson(findings, {
-    ...(await readJson<JsonObject>(findings)),
-    findings: [],
-  });
+  if (!keepFinding)
+    await writeJson(findings, {
+      ...(await readJson<JsonObject>(findings)),
+      findings: [],
+    });
   const coverage = join(f.scanDir, "coverage.json");
   await writeJson(coverage, {
     ...(await readJson<JsonObject>(coverage)),
@@ -1271,6 +1250,50 @@ test("an already finished coordinator resumes with terminal progress and cleared
   expect(result.cost).toMatchObject({ inputTokens: 10000, outputTokens: 2000 });
 });
 
+test("a failure recording a cost stop leaves the incomplete Deep draft untouched", async () => {
+  const f = await interruptedScan({ settings: { maxCostUsd: 0.01 } });
+  await finishDiscovery(f, true);
+  const manifest = join(f.scanDir, "scan-manifest.json");
+  const draft = await readJson<{ scan: JsonObject }>(manifest);
+  draft.scan["complete"] = false;
+  await writeJson(manifest, draft);
+  const paths = [
+    manifest,
+    join(f.scanDir, "coverage.json"),
+    join(f.scanDir, "findings.json"),
+  ];
+  const snapshot = () => Promise.all(paths.map((path) => readFile(path)));
+  const originals = await snapshot();
+  using db = new Database(
+    join(f.environment.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
+  );
+  db.exec(`CREATE TRIGGER reject_stop BEFORE UPDATE OF finalized_review_json ON scans
+    WHEN NEW.finalized_review_json IS NOT NULL
+    BEGIN SELECT RAISE(ABORT, 'synthetic stop write failure'); END`);
+  const cost = estimateScanCost("gpt-5.6-sol", basicUsage(10000, 2000))!;
+  const stop = () =>
+    f.scanCommand(
+      "complete-budget-exhausted-scan",
+      "--cost-json",
+      JSON.stringify(cost),
+    );
+  await expect(stop()).rejects.toThrow("synthetic stop write failure");
+  db.exec("DROP TRIGGER reject_stop");
+  expect(await snapshot()).toEqual(originals);
+  await expect(f.scanCommand("complete-scan")).rejects.toThrow(
+    "draft is incomplete",
+  );
+  expect((await stop())["scan"]).toMatchObject({
+    progress: { status: "failed" },
+    findingCount: 1,
+    cost,
+  });
+  const sarif = await readJson<{ runs: { results: unknown[] }[] }>(
+    join(f.scanDir, "exports/results.sarif"),
+  );
+  expect(sarif.runs[0]!.results).toHaveLength(1);
+});
+
 test("Deep resume finishes a recorded cost stop without another turn even when usage is lower", async () => {
   const maxCostUsd = 0.01;
   const f = await interruptedScan({ settings: { maxCostUsd } });
@@ -1410,7 +1433,7 @@ test("an upgraded plugin validates historical sealed artifacts before either res
   const f = await interruptedScan({ bulk: true });
   await finishDiscovery(f);
   const oldPlugin = join(f.root, "old-plugin");
-  for (const path of ["scripts", "schemas", "shared", ".codex-plugin"]) {
+  for (const path of ["mcp", "scripts", "schemas", ".codex-plugin"]) {
     await cp(join(PLUGIN_ROOT, path), join(oldPlugin, path), {
       recursive: true,
     });
@@ -1419,10 +1442,11 @@ test("an upgraded plugin validates historical sealed artifacts before either res
   const plugin = JSON.parse(await readFile(pluginManifest, "utf8"));
   plugin.version = f.recipe.pluginVersion;
   await writeFile(pluginManifest, JSON.stringify(plugin));
-  await runWorkbench(
-    { python: f.python, pluginRoot: oldPlugin, environment: f.environment },
-    ["prepare-scan-completion", "--scan-id", f.scanId],
-  );
+  await runWorkbench({ pluginRoot: oldPlugin, environment: f.environment }, [
+    "prepare-scan-completion",
+    "--scan-id",
+    f.scanId,
+  ]);
   const manifestPath = join(f.scanDir, "scan-manifest.json");
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
   expect(manifest.scan.producer.version).toBe(f.recipe.pluginVersion);

@@ -465,7 +465,7 @@ for (const mode of [
     await writeFile(
       configPath,
       JSON.stringify({
-        exploitability: {
+        validation: {
           analyzers:
             mode === "combined"
               ? undefined
@@ -529,7 +529,7 @@ for (const mode of [
         expect(argv.some((arg) => arg.includes(gate))).toBe(true);
         const session = JSON.parse(message.split("\n").at(-1)!);
         const { state, command } = session;
-        expect(command.slice(-2)).toEqual(["exploitability", "run"]);
+        expect(command.slice(-2)).toEqual(["validate", "session"]);
         expect(session.repo).toBe(repo);
         originalState ??= state;
         expect(state).toBe(originalState);
@@ -577,8 +577,7 @@ for (const mode of [
             deps.recordsInput = Readable.from([JSON.stringify(input)]);
           const code = await io.runCli(
             [
-              "exploitability",
-              "run",
+              ...command.slice(-2),
               verb,
               "--state",
               state,

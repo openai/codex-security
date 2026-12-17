@@ -226,7 +226,6 @@
   "publication.test.ts": { "linux": 0.8, "darwin": 0.8, "win32": 1.2 },
   "publish.test.ts": { "linux": 2.8, "darwin": 2.6, "win32": 3.2 },
   "published-install-smoke.test.ts": { "linux": 0.1, "darwin": 0.2, "win32": 0.3 },
-  "python-executable.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 2.1 },
   "release-automation.test.ts": { "linux": 6.8, "darwin": 20.6, "win32": 49.2 },
   "release-pr.test.ts": { "linux": 4.7, "darwin": 52.1, "win32": 105.9 },
   "release-progress-workflow.test.ts": { "linux": 0.1, "darwin": 0.1, "win32": 0.1 },
