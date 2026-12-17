@@ -17,6 +17,3 @@ export function pausedProgress(generation: unknown) {
       }
     : {};
 }
-
-export const replacedAttempt =
-  "coordinator_shutdown_recovered: replacement attempt required";

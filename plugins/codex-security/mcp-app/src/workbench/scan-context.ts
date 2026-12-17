@@ -115,7 +115,9 @@ export function scanResult(
   includeCoverageDetails?: boolean,
 ) {
   const row = database
-    .prepare(`SELECT ${scanColumns} FROM scans WHERE id=?`)
+    .prepare(
+      `SELECT ${scanColumns}, json_extract(source_scopes_json,'$.quotaPausedAt') AS quotaPausedAt FROM scans WHERE id=?`,
+    )
     .get(scanId);
   if (!row) throw new Error("Codex Security scan not found.");
   const scan = parseJson(String(row.data)) as Row;
@@ -142,6 +144,9 @@ export function scanResult(
     ...storedCost(scan.cost_json),
     contract,
     continuationThreadId: scan.continuation_thread_id,
+    ...(typeof row.quotaPausedAt === "string" && {
+      quotaPausedAt: row.quotaPausedAt,
+    }),
     ...scanThreadFields(database, scanId),
     failureMessage: scan.failure_message,
     lifecycle: parseJson(String(lifecycle.snapshot)),

@@ -135,16 +135,6 @@ export function beginRegistered(
     throw new Error("Deep Scan orchestration requires a scan in deep mode.");
   if (request.joinOnly && stored.existing === null && stored.config === null)
     return { newScanTarget: path };
-  const model = optionalText(request.model, 200);
-  if (stored.existing === null && request.coordinatorGeneration !== undefined)
-    throw new Error("This scan has no paused Deep Scan to resume.");
-  if (
-    stored.existing === null &&
-    (model || request.reasoningEffort !== undefined)
-  )
-    db.prepare(
-      "UPDATE scans SET model=COALESCE(?,model),reasoning_effort=COALESCE(?,reasoning_effort) WHERE id=?",
-    ).run(model, request.reasoningEffort ?? null, scanId);
   const config =
     stored.config === null
       ? stored.existing === null
@@ -154,6 +144,13 @@ export function beginRegistered(
   if (!isRecord(config))
     throw new Error("The saved Deep Scan configuration is invalid.");
   if (stored.existing === null) {
+    if (request.coordinatorGeneration !== undefined)
+      throw new Error("This scan has no paused Deep Scan to resume.");
+    const model = optionalText(request.model, 200);
+    if (model || request.reasoningEffort !== undefined)
+      db.prepare(
+        "UPDATE scans SET model=COALESCE(?,model),reasoning_effort=COALESCE(?,reasoning_effort) WHERE id=?",
+      ).run(model, request.reasoningEffort ?? null, scanId);
     if (row.status !== "running")
       throw new Error("Only a running Deep Scan can start orchestration.");
     const parsed = deepSettings.safeParse(config.settings);

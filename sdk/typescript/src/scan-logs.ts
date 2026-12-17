@@ -40,6 +40,7 @@ export const scanLogSource = z.looseObject({
   mode: z.string().optional(),
   scanDir: z.string().optional(),
   logCompletedAt: z.string().nullish(),
+  quotaPausedAt: z.string().optional(),
   lifecycle: z
     .looseObject({
       startedAt: z.string().optional(),
@@ -85,8 +86,11 @@ export function readSavedScanLogs(
   }
   return readScanLogs({
     scanId: scan.scanId,
-    threadId: threadId ?? scan.threadIds?.[0],
-    threadIds: scan.threadIds,
+    // A shared Desktop continuation can contain unrelated turns during a pause.
+    threadId: scan.quotaPausedAt
+      ? undefined
+      : (threadId ?? scan.threadIds?.[0]),
+    threadIds: scan.quotaPausedAt ? scan.executionThreadIds : scan.threadIds,
     executionThreadIds: scan.executionThreadIds ?? [],
     codexHome,
     allowMissingRoot: options.allowMissingRoot,

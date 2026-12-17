@@ -209,7 +209,7 @@ export async function deepScanCommand(
         SELECT CAST(json_object('scanDir', s.scan_dir, 'scope', s.scope, 'targetPath', s.target_path,
           'model',s.model,'reasoningEffort',s.reasoning_effort,'userContext', s.user_context) AS BLOB) AS scan, s.status = 'running' AS running, s.canceled_at, s.phase,
           CAST(s.recipe_json AS BLOB) AS recipe,
-          json_type(s.source_scopes_json,'$.quotaResumeVerifiedAt') AS resumed,
+          json_type(s.source_scopes_json,'$.quotaPausedAt') AS paused,
           s.handoff_status, CAST(s.handoff_claim_token AS BLOB) AS token,
           CAST(coalesce(nullif(s.deep_scan_owner_thread_id,''), w.thread_id) AS BLOB) AS owner, w.id AS workspace
         FROM scans s LEFT JOIN workspaces w ON w.id = s.workspace_id WHERE s.id = ?`,
@@ -301,9 +301,8 @@ export async function deepScanCommand(
           scan.scanDir,
           lease,
           state,
-          resume || row.resumed
-            ? { resume, verify: verifyCheckout }
-            : undefined,
+          Boolean(row.paused),
+          verifyCheckout,
         );
         if (disposition === "verify") return "verify" as const;
         extra.coordinatorDisposition = disposition;
@@ -389,7 +388,8 @@ export async function deepScanCommand(
             ...scan,
             ...state,
             sdkOwnsCompletion: row.recipe !== null,
-            ...(resume || row.resumed ? { quotaResumed: true } : {}),
+            ...(row.paused &&
+              state.status === "running" && { quotaResumed: true }),
             ...(recipe && "severityRubric" in recipe
               ? { severityRubric: recipe.severityRubric }
               : {}),
@@ -437,9 +437,13 @@ export async function deepScanCommand(
         let result = execute();
         if (result === "verify") {
           // An observer may have joined before the Git checkout was replaced.
-          if (command === "claim-deep-scan-coordinator")
-            registeredCheckout(db, decode, scanId);
-          verifyCheckout = await verifyRecoveryCheckout(db, scanId);
+          verifyCheckout = await verifyRecoveryCheckout(
+            db,
+            scanId,
+            command === "claim-deep-scan-coordinator"
+              ? () => registeredCheckout(db, decode, scanId)
+              : undefined,
+          );
           result = execute();
         }
         return typeof result === "function" ? await result() : result;

@@ -56,17 +56,16 @@ async function launch(
       })
     ).deepScan;
   const dispatch = async (label: string, coordinatorGeneration = 2) => {
-    const { id, promptPath, artifactDir, resultPath } =
-      await createWorkerFixture(run, label, "discovery");
+    const {
+      id: workerId,
+      resultPath,
+      ...worker
+    } = await createWorkerFixture(run, label, "discovery");
     const update = (status: string, fields = {}) =>
       deepScanCommand("upsert-deep-scan-worker", state, {
-        scanId,
-        workerId: id,
-        promptPath,
-        artifactDir,
-        kind: "discovery",
+        ...worker,
+        workerId,
         status,
-        attempt: 1,
         coordinatorGeneration,
         ...fields,
       });
@@ -74,15 +73,10 @@ async function launch(
     return { update, resultPath };
   };
   await claim();
-  return {
-    run,
-    start,
-    claim,
-    pause,
-    dispatch,
-    owner,
-    db: fixture.openDatabase(),
-  };
+  const db = fixture.openDatabase();
+  const expire = () =>
+    db.exec("UPDATE deep_scan_runs SET updated_at='2000-01-01T00:00:00Z'");
+  return { start, claim, pause, dispatch, owner, db, expire };
 }
 
 test("quota interruption requires the owning thread, claim, generation and concurrent launch consent", async (t) => {
@@ -99,45 +93,46 @@ test("quota interruption requires the owning thread, claim, generation and concu
     claimToken,
     scanId,
   );
-  for (const generation of [2, 3]) {
-    await dispatch("attempt-" + generation, generation);
-    const paused = await pause(generation);
-    assert.deepEqual(await pause(generation), paused);
-    assert.equal(paused.status, "interrupted");
-    assert.equal(paused.resumeAvailable, true);
-    await assert.rejects(claim(), /another continuation/);
-    await assert.rejects(start(generation), /another continuation/);
-    await assert.rejects(
-      start(generation, { threadId: "other", claimToken }),
-      /owning Codex thread/,
-    );
-    for (const receipt of [undefined, generation - 1]) {
-      assert.deepEqual((await start(receipt, { claimToken })).deepScan, paused);
-    }
-    const second = (
-      await f.command("begin-deep-scan", { ...f.request, threadId: "other" })
-    ).deepScan.scanId;
-    const admission = await start(generation, { claimToken });
-    assert.equal(admission.confirmationRequired, true);
-    assert.deepEqual(
-      admission.otherRunningDeepScans.map(
-        (scan: { scanId: string }) => scan.scanId,
-      ),
-      [second],
-    );
-    const resumed = await start(generation, {
-      claimToken,
-      confirmedConcurrentScanId: [second],
-    });
-    await f.command("cancel-scan", { scanId: second, threadId: "other" });
-    assert.equal(resumed.coordinatorDisposition, "adopted");
-    assert.equal(resumed.deepScan.coordinatorGeneration, generation + 1);
-    assert.equal(resumed.deepScan.dispatchedCount, 1);
-    assert.equal(resumed.deepScan.completionSequence, 1);
-    assert.equal(resumed.deepScan.quotaResumed, true);
-    assert.equal(resumed.deepScan.model, "original");
-    assert.equal(resumed.deepScan.reasoningEffort, "high");
-  }
+  await dispatch("pending");
+  const paused = await pause();
+  assert.equal(paused.status, "interrupted");
+  assert.equal(paused.resumeAvailable, true);
+  await assert.rejects(claim(), /another continuation/);
+  await assert.rejects(start(2), /another continuation/);
+  await assert.rejects(
+    start(2, { threadId: "other", claimToken }),
+    /owning Codex thread/,
+  );
+  assert.deepEqual((await start(undefined, { claimToken })).deepScan, paused);
+  const second = (
+    await f.command("begin-deep-scan", { ...f.request, threadId: "other" })
+  ).deepScan.scanId;
+  const admission = await start(2, { claimToken });
+  assert.equal(admission.confirmationRequired, true);
+  assert.deepEqual(
+    admission.otherRunningDeepScans.map(
+      (scan: { scanId: string }) => scan.scanId,
+    ),
+    [second],
+  );
+  const resumed = await start(2, {
+    claimToken,
+    confirmedConcurrentScanId: [second],
+  });
+  await f.command("cancel-scan", { scanId: second, threadId: "other" });
+  assert.equal(resumed.coordinatorDisposition, "adopted");
+  assert.equal(resumed.deepScan.coordinatorGeneration, 3);
+  assert.equal(resumed.deepScan.dispatchedCount, 1);
+  assert.equal(resumed.deepScan.completionSequence, 1);
+  assert.equal(resumed.deepScan.quotaResumed, true);
+  assert.equal(resumed.deepScan.model, "original");
+  assert.equal(resumed.deepScan.reasoningEffort, "high");
+
+  // Replaying the previous receipt must not consume a later pause.
+  await dispatch("replacement", 3);
+  const next = await pause(3);
+  assert.deepEqual((await start(2, { claimToken })).deepScan, next);
+  assert.equal((await start(3, { claimToken })).deepScan.dispatchedCount, 1);
 });
 
 test("progress and history show a quota pause until explicit resume", async (t) => {
@@ -153,6 +148,8 @@ test("progress and history show a quota pause until explicit resume", async (t) 
       await f.command("get-scan", { scanId, progressOnly: true })
     ).scan.progress;
     assert.deepEqual(progress, scan.progress);
+    assert.ok(scan.quotaPausedAt);
+    assert.ok(!scan.threadIds.includes(owner.threadId));
     for (const p of [progress, summary.progress]) {
       assert.equal(p.status, "running");
       assert.equal(p.pauseReason, paused ? "usage_limit" : undefined);
@@ -162,7 +159,13 @@ test("progress and history show a quota pause until explicit resume", async (t) 
   };
   await pause();
   await check(true);
-  await start(2);
+  const replies = await Promise.all([start(2), start(2)]);
+  assert.equal(
+    replies.filter((r) => r.coordinatorDisposition === "adopted").length,
+    1,
+  );
+  for (const { deepScan } of replies)
+    assert.equal(deepScan.coordinatorGeneration, 3);
   await check(false);
 });
 
@@ -170,8 +173,8 @@ for (const failures of [
   [quota, policy],
   [policy, quota],
   [
-    quota,
     "Error running remote compact task: You’ve hit your usage limit for this model.",
+    quota,
   ],
 ]) {
   test(
@@ -179,14 +182,14 @@ for (const failures of [
       failures.join(", "),
     async (t) => {
       const f = await createWorkbenchFixture(t);
-      const { db, dispatch, claim, pause, start } = await launch(f);
+      const { expire, dispatch, claim, pause, start } = await launch(f);
       const workers = [await dispatch("first"), await dispatch("second")];
       for (const [i, errorMessage] of failures.entries())
         await workers[i].update("failed", {
           terminalFailure: true,
           errorMessage,
         });
-      db.exec("UPDATE deep_scan_runs SET updated_at='2000-01-01T00:00:00Z'");
+      expire();
       const adopted = await claim();
       const final = await pause(adopted.deepScan.coordinatorGeneration);
       if (failures.includes(policy)) {
@@ -195,6 +198,7 @@ for (const failures of [
         assert.equal(final.resumeAvailable, undefined);
       } else {
         assert.equal(final.resumeAvailable, true);
+        assert.deepEqual(await pause(final.coordinatorGeneration), final);
         const resumed = await start(final.coordinatorGeneration);
         assert.equal(resumed.deepScan.dispatchedCount, 0);
       }
@@ -211,6 +215,9 @@ test("a plugin quota pause cannot be converted into a successful seal, and cance
   await writeFile(join(f.targetPath, "new"), "different");
   await assert.rejects(start(2), /contents changed/);
   await f.command("cancel-scan", owner);
+  assert.ok(
+    (await f.command("get-scan", { scanId: owner.scanId })).scan.quotaPausedAt,
+  );
   assert.equal((await start(2)).deepScan.status, "canceled");
 });
 
@@ -235,7 +242,7 @@ for (const flag of ["assume-unchanged", "skip-worktree"]) {
       const original = await readFile(path);
       f.git("update-index", "--" + flag, "fixture.py");
       await writeFile(path, "scanned");
-      const { pause, start, claim, db } = await launch(f);
+      const { pause, start, claim, expire } = await launch(f);
       await pause();
       await writeFile(path, original);
       await assert.rejects(start(2), /contents changed/);
@@ -243,7 +250,7 @@ for (const flag of ["assume-unchanged", "skip-worktree"]) {
       assert.equal((await start(2)).coordinatorDisposition, "adopted");
       await writeFile(path, original);
       assert.equal((await claim()).coordinatorDisposition, "observing");
-      db.exec("UPDATE deep_scan_runs SET updated_at='2000-01-01T00:00:00Z'");
+      expire();
       await assert.rejects(claim(), /contents changed/);
       await writeFile(path, "scanned");
       assert.equal((await claim()).coordinatorDisposition, "adopted");
@@ -255,7 +262,7 @@ test(
   "resume and takeover verify the saved checkout volume",
   gitTest,
   async (t) => {
-    const { db, pause, start, claim } = await launch(
+    const { db, pause, start, claim, expire } = await launch(
       await createRepositoryHistory(t),
     );
     const { target_volume_uuid: volume } = db
@@ -272,7 +279,7 @@ test(
     if (volume) db.exec("UPDATE scans SET target_device=target_device+1");
     const resumed = await start(2);
     assert.equal(resumed.coordinatorDisposition, "adopted");
-    db.exec("UPDATE deep_scan_runs SET updated_at='2000-01-01T00:00:00Z'");
+    expire();
     setVolume.run(other);
     await assert.rejects(claim(), replaced);
     setVolume.run(volume);
@@ -287,11 +294,11 @@ test(
   gitTest,
   async (t) => {
     const f = await createRepositoryHistory(t);
-    const { pause, start, claim, db } = await launch(f);
+    const { pause, start, claim, expire } = await launch(f);
     await pause();
     await start(2);
     assert.equal((await claim()).coordinatorDisposition, "observing");
-    db.exec("UPDATE deep_scan_runs SET updated_at='2000-01-01T00:00:00Z'");
+    expire();
     const git = join(f.targetPath, ".git");
     const original = f.targetPath + "-metadata";
     await rename(git, original);
@@ -406,19 +413,3 @@ test(
     assert.equal((await start(2)).coordinatorDisposition, "adopted");
   },
 );
-
-test("concurrent calls with one pause generation adopt just one lease", async (t) => {
-  const f = await createWorkbenchFixture(t);
-  const { pause, start } = await launch(f);
-  await pause();
-  const results = await Promise.all([start(2), start(2)]);
-  assert.equal(
-    results.filter((result) => result.coordinatorDisposition === "adopted")
-      .length,
-    1,
-  );
-  for (const result of results) {
-    assert.equal(result.deepScan.status, "running");
-    assert.equal(result.deepScan.coordinatorGeneration, 3);
-  }
-});

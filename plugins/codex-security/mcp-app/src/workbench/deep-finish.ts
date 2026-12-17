@@ -1,12 +1,10 @@
-import { openScanReadRoot } from "../scan-read-root";
-import { getWorkerOutputs } from "./worker-archives";
-import { replacedAttempt } from "./quota-state";
 import { lstatSync } from "node:fs";
 import { checkManifest, discoveryArtifacts } from "./deep-manifest";
 import { join } from "node:path";
 import * as z from "zod/v4";
 import {
   cancelActiveWorkers,
+  warnAboutCheckpoints,
   DeepStateUnavailable,
   requireGeneration,
 } from "./deep-coordinator";
@@ -203,51 +201,4 @@ export function finishDeepScan(
     };
   if (state.coordinatorGeneration > 1) warnAboutCheckpoints(db, scanId, dir);
   transition();
-}
-
-// Unaccepted checkpoints stay available for inspection. Only deadline
-// recovery incorporates them into the published report.
-function warnAboutCheckpoints(db: DatabaseSync, scanId: string, dir: string) {
-  const workers = db
-    .prepare(
-      "SELECT json_quote(artifact_dir) AS path,attempt FROM deep_scan_workers WHERE scan_id=? AND kind='discovery' AND status='canceled' AND error_message=?",
-    )
-    .all(scanId, replacedAttempt);
-  if (!workers.length) return;
-  let warning;
-  try {
-    const root = openScanReadRoot(dir, true);
-    try {
-      if (
-        !workers.some((worker) => {
-          const outputs = getWorkerOutputs(
-            dir,
-            {
-              kind: "discovery",
-              attempt: Number(worker.attempt),
-              artifactDir: JSON.parse(String(worker.path)),
-            },
-            root,
-          );
-          if (!outputs) throw new Error("Invalid worker output");
-          return outputs.some(
-            ({ path }) =>
-              root.readOptionalDirectory(path + "/checkpoints").length > 0,
-          );
-        })
-      )
-        return;
-      warning =
-        "Unfinished reviews saved checkpoints before the scan resumed. Check the saved drafts for leads that still need verification.";
-    } finally {
-      root.close();
-    }
-  } catch {
-    warning =
-      "Could not check for unfinished review checkpoints after resuming the scan.";
-  }
-  db.prepare(
-    `UPDATE scans SET completion_warnings_json=json_insert(completion_warnings_json,'$[#]',?)
-      WHERE id=? AND NOT EXISTS (SELECT 1 FROM json_each(completion_warnings_json) WHERE value=?)`,
-  ).run(warning, scanId, warning);
 }

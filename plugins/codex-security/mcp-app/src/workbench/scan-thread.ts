@@ -89,7 +89,8 @@ export function scanThreads(
     SELECT ${textColumn("s.continuation_thread_id")} AS continuation,
       ${textColumn("s.deep_scan_owner_thread_id")} AS owner,
       ${textColumn("w.thread_id")} AS workspace,
-      s.mode, s.recipe_json IS NOT NULL AS dedicated
+      s.mode, s.recipe_json IS NOT NULL AS dedicated,
+      json_extract(s.source_scopes_json,'$.quotaPausedAt') AS quotaPausedAt
     FROM scans s LEFT JOIN workspaces w ON w.id=s.workspace_id WHERE s.id=?
   `,
     )
@@ -109,7 +110,15 @@ export function scanThreads(
           .all(scanId)
           .map((row) => read(row.thread, "worker_thread_unavailable"))
       : [];
-  return { owners, workers, dedicated: !!scan.dedicated };
+  // The Desktop conversation can contain unrelated turns while paused.
+  // Keep the binding for orchestration, but omit it from usage and saved logs.
+  const { quotaPausedAt } = scan;
+  return {
+    owners: quotaPausedAt ? [] : owners,
+    omittedOwners: quotaPausedAt ? owners : [],
+    workers,
+    dedicated: !!scan.dedicated,
+  };
 }
 
 export function threads(ids: (string | null)[]) {

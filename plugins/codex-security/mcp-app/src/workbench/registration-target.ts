@@ -141,6 +141,7 @@ export function checkoutSnapshot(inspected: Inspection) {
   return {
     revision,
     root: location?.root,
+    inventory: () => directoryContentDigest(targetPath, [], "checkout", git),
     current: () =>
       (inspected.git("rev-parse", "--verify", "HEAD") ?? "unversioned") ===
       revision,
@@ -196,12 +197,9 @@ export async function captureTarget(
     // Capture the resume baseline only on the final inspection before launch.
     // Git diffs alone omit filtered bytes and files hidden by index flags.
     // Unreadable files prevent later resumption, not the first launch.
-    scopes.deepScanGitInventory = await directoryContentDigest(
-      inspected.target.targetPath,
-      [],
-      "checkout",
-      git,
-    ).catch(() => undefined);
+    scopes.deepScanGitInventory = await checkout
+      .inventory()
+      .catch(() => undefined);
   }
   if (
     live &&

@@ -1,5 +1,6 @@
 import { isSubscriptionLimit } from "../deep-scan/errors";
-import { hasSnapshot, pluginRunning, replacedAttempt } from "./quota-state";
+import { hasSnapshot, pluginRunning } from "./quota-state";
+import { getWorkerOutputs } from "./worker-archives";
 import type { DeepState } from "./deep-state";
 import { readdirSync } from "node:fs";
 import { isAbsolute, join, posix, relative, resolve, sep } from "node:path";
@@ -128,6 +129,47 @@ export function cancelActiveWorkers(
   ).run(now, now, scanId);
 }
 
+const replacedAttempt =
+  "coordinator_shutdown_recovered: replacement attempt required";
+
+// Unaccepted checkpoints remain inspectable. Only deadline recovery
+// incorporates them into the published report.
+export function warnAboutCheckpoints(
+  db: DatabaseSync,
+  scanId: string,
+  dir: string,
+) {
+  const workers = db
+    .prepare(
+      `SELECT json_object('kind',kind,'attempt',attempt,'artifactDir',artifact_dir) AS worker
+       FROM deep_scan_workers WHERE scan_id=? AND kind='discovery' AND status='canceled' AND error_message=?`,
+    )
+    .all(scanId, replacedAttempt);
+  if (!workers.length) return;
+  let warning;
+  try {
+    const saved = inspect(dir, (root) =>
+      workers.some(({ worker }) => {
+        const outputs = getWorkerOutputs(dir, JSON.parse(String(worker)), root);
+        if (!outputs) throw new DeepStateUnavailable();
+        return outputs.some(
+          ({ path }) => entries(root, path + "/checkpoints").length,
+        );
+      }),
+    );
+    if (!saved) return;
+    warning =
+      "Unfinished reviews saved checkpoints before the scan resumed. Check the saved drafts for leads that still need verification.";
+  } catch {
+    warning =
+      "Could not check for unfinished review checkpoints after resuming the scan.";
+  }
+  db.prepare(
+    `UPDATE scans SET completion_warnings_json=json_insert(completion_warnings_json,'$[#]',?)
+      WHERE id=? AND NOT EXISTS (SELECT 1 FROM json_each(completion_warnings_json) WHERE value=?)`,
+  ).run(warning, scanId, warning);
+}
+
 function recover(
   db: DatabaseSync,
   scanId: string,
@@ -194,31 +236,31 @@ export function claimCoordinator(
   dir: string,
   request: z.infer<typeof claim>,
   state: DeepState,
-  quota?: { resume: boolean; verify?: () => void },
+  paused: boolean,
+  verifyCheckout?: () => void,
 ) {
   const { scanId, coordinatorGeneration: requested } = request;
   const generation = state.coordinatorGeneration;
   const now = timestamp();
   let disposition = "claimed";
   let restore: ReturnType<typeof ledgerRecovery>;
-  const renewing = !quota?.resume && requested !== undefined;
+  const resume = state.status === "interrupted";
+  const renewing = !resume && requested !== undefined;
   if (renewing) requireGeneration(generation, requested);
   else {
-    if (!quota?.resume && coordinatorLeaseLive(db, dir, scanId, state, now))
+    if (!resume && coordinatorLeaseLive(db, dir, scanId, state, now))
       return "observing";
-    if (quota) {
-      if (!quota.verify) return "verify";
-      quota.verify();
+    if (resume || paused) {
+      if (!verifyCheckout) return "verify";
+      verifyCheckout();
     }
-    if (quota?.resume) {
+    if (resume) {
       db.prepare(
         "UPDATE deep_scan_runs SET status='running',error_message=NULL,cancel_requested=0 WHERE scan_id=?",
       ).run(scanId);
-      db.prepare(
-        `UPDATE scans SET source_scopes_json=json_set(coalesce(source_scopes_json,'{}'),'$.quotaResumeVerifiedAt',?),updated_at=? WHERE id=?`,
-      ).run(now, now, scanId);
+      db.prepare("UPDATE scans SET updated_at=? WHERE id=?").run(now, scanId);
     }
-    if (quota || generation !== 1 || state.phase !== "setup") {
+    if (resume || generation !== 1 || state.phase !== "setup") {
       restore = recover(db, scanId, dir, generation === 1, now);
       disposition = "adopted";
     }
@@ -359,9 +401,13 @@ export function failDeepScan(
       "Deep Scan failure manifest path",
     );
   const original = JSON.parse(String(scan.original)) as string | null;
-  const workerError = state.status === "running" ? original : null;
+  // Siblings can hit different limits. Keep each attempt's diagnostic and
+  // make the coordinator's pause request replayable even if its reply is lost.
   const permanent =
-    workerError && !(scan.plugin && isSubscriptionLimit(workerError));
+    state.status === "running" &&
+    !(scan.plugin && isSubscriptionLimit(original))
+      ? original
+      : null;
   const quota = request.deepStatus === "usage_limit";
   if (quota && scan.plugin && !scan.snapshot && !permanent)
     message +=
@@ -410,7 +456,7 @@ export function failDeepScan(
   if (state.manifestPath !== null && state.manifestPath !== manifestPath)
     throw new Error("Deep Scan coordinator manifest path is immutable.");
   // Cleanup must not overwrite a terminal cause saved by a worker.
-  const cause = workerError && (permanent || pause) ? workerError : message;
+  const cause = permanent ?? message;
   if (pause) {
     db.prepare(
       `UPDATE deep_scan_runs SET status='interrupted',cancel_requested=1,
@@ -419,14 +465,16 @@ export function failDeepScan(
     // Different workers can receive different subscription-limit messages.
     // Recover the attempts exactly once when the owner resumes this generation.
     db.function("is_usage_limit", (value) =>
-      Number(isSubscriptionLimit(typeof value === "string" ? value : null)),
+      Number(isSubscriptionLimit(value)),
     );
     db.prepare(
       `UPDATE deep_scan_workers SET status='canceled',
       error_message='coordinator_shutdown: ' || COALESCE(error_message,?),completed_at=?,updated_at=?
       WHERE scan_id=? AND (status IN ('queued','running') OR (status='failed' AND is_usage_limit(error_message)))`,
     ).run(cause, now, now, scanId);
-    db.prepare("UPDATE scans SET updated_at=? WHERE id=?").run(now, scanId);
+    db.prepare(
+      `UPDATE scans SET source_scopes_json=json_insert(coalesce(source_scopes_json,'{}'),'$.quotaPausedAt',?),updated_at=? WHERE id=?`,
+    ).run(now, now, scanId);
     return;
   }
   let publication;

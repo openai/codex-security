@@ -50,7 +50,11 @@ export function usageScan(
   const warnings = new Set<string>();
   const read = scanTextReader(db, warnings);
   const scanDir = read(row.scanDir);
-  const { owners, workers, dedicated } = scanThreads(db, id, read);
+  const { owners, workers, dedicated, omittedOwners } = scanThreads(
+    db,
+    id,
+    read,
+  );
   const [continuation, owner] = owners;
   // Explicit sessions are required even before their cwd is indexed.
   const additional = request.validationThreadId ?? [];
@@ -59,6 +63,10 @@ export function usageScan(
     ...owners,
     ...(typeof additional === "string" ? [additional] : additional),
   ]);
+  if (omittedOwners.length) {
+    for (const owner of omittedOwners) if (owner) parents.delete(owner);
+    warnings.add("scan_root_unavailable");
+  }
   const roots = threads([...parents, ...workers]);
   const directories = new Map<string, boolean>();
   // Only a directory used for discovery can make the measurement incomplete.

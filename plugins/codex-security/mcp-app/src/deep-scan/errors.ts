@@ -46,12 +46,12 @@ const USAGE_LIMIT_MESSAGES = new Set([
   "You hit your spend cap set by the owner of your workspace. Ask an owner to increase your spend cap to continue.",
 ]);
 
-export function isSubscriptionLimit(message: string | null) {
-  const reason = message?.replace(/^Error running remote compact task: /, "");
+export function isSubscriptionLimit(message: unknown) {
   return (
-    reason?.startsWith("You’ve hit your usage limit.") ||
-    reason?.startsWith("You’ve hit your usage limit for ") ||
-    false
+    typeof message === "string" &&
+    /^(?:Error running remote compact task: )?You’ve hit your usage limit(?:\.| for )/u.test(
+      message,
+    )
   );
 }
 
