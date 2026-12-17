@@ -500,6 +500,38 @@ async function archiveFixture(
 }
 
 test(
+  "incomplete checkout history permits only fresh output",
+  linux,
+  async (t) => {
+    const { openDatabase, scanRoot, scanDir, register } = await archiveFixture(
+      t,
+      "standard",
+    );
+    await mkdir(scanDir, { recursive: true, mode: 0o700 });
+    const { scanId } = await register();
+    const db = openDatabase();
+    db.prepare("UPDATE scans SET status='failed' WHERE id=?").run(scanId);
+    db.exec("UPDATE security_targets SET git_checkout_root=NULL");
+
+    const fresh = join(scanRoot, "fresh");
+    await mkdir(fresh, { mode: 0o700 });
+    const flags = { scanDir: fresh, archiveExisting: true };
+    const file = join(fresh, "existing");
+    await writeFile(file, "preserve");
+    await assert.rejects(register(flags), /saved checkout boundaries/);
+    assert.equal(await readFile(file, "utf8"), "preserve");
+    await unlink(file);
+    await assert.rejects(
+      register({ archiveExisting: true }),
+      /saved checkout boundaries/,
+    );
+    const result = await register(flags);
+    assert.equal(result.archivedScanDir, undefined);
+    assert.deepEqual((await readdir(scanRoot)).sort(), ["fresh", "output"]);
+  },
+);
+
+test(
   "archive registration moves the artifact index and rolls back failed replacement",
   linux,
   async (t) => {
