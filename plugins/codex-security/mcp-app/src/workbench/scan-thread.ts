@@ -1,3 +1,8 @@
+import { dirname } from "node:path";
+import { compareCodePoints } from "../helpers/json";
+import { databaseDecoder } from "./database";
+import { usageReceipts } from "./usage-receipts";
+import { timestamp } from "./usage-values";
 import { scanUuid } from "../workbench-arguments";
 import { stripScanText } from "./scan-text";
 import type { DatabaseSync } from "node:sqlite";
@@ -86,6 +91,33 @@ export function threads(ids: (string | null)[]) {
 
 export function scanThreadFields(database: DatabaseSync, scanId: string) {
   const { owners, workers, dedicated } = scanThreads(database, scanId);
+  const row = database
+    .prepare(
+      `
+    SELECT mode, started_at, coalesce(log_completed_at,completed_at) AS ended,
+      (SELECT CAST(file AS BLOB) FROM pragma_database_list WHERE name='main') AS file
+    FROM scans WHERE id=?`,
+    )
+    .get(scanId)!;
+  if (row.file instanceof Uint8Array && row.file.length) {
+    try {
+      const begin = timestamp(row.started_at);
+      const end = timestamp(row.ended) ?? BigInt(Date.now()) * 1000n;
+      if (begin !== undefined) {
+        const state = dirname(databaseDecoder(database).decode(row.file));
+        const { sessionIds } = usageReceipts(
+          state,
+          { id: scanId, mode: String(row.mode), warnings: new Set() },
+          begin,
+          end,
+          true,
+        );
+        workers.push(...[...sessionIds].sort(compareCodePoints));
+      }
+    } catch {
+      // Unavailable usage telemetry must not prevent opening a saved scan.
+    }
+  }
   return {
     threadIds: [...threads([...owners, ...workers])],
     executionThreadIds: [

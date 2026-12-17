@@ -8,6 +8,7 @@ import {
   ScanCostLimitExceededError,
   ScanInterruptedError,
 } from "../src/errors.js";
+import { copyCompletedScan } from "./plugin-root.js";
 import {
   codexFactory,
   completedCodex,
@@ -31,6 +32,36 @@ import {
 } from "./support/usage-rollout.js";
 
 const temporaryDirectory = useTestDirectory(afterEach);
+
+test("a completed scan receipt enforces the cap when the index lags", async () => {
+  const root = await temporaryDirectory();
+  const repository = join(root, "repository");
+  const state = join(root, "state");
+  const codexHome = join(state, "codex-home");
+  const scanDir = await copyCompletedScan(root);
+  await mkdir(repository);
+  await mkdir(codexHome, { recursive: true });
+  await using client = TestClient.withDependencies({
+    ...scanRuntimeDependencies(codexHome, scanDir),
+    environment: { CODEX_SECURITY_STATE_DIR: state },
+    createCodex: codexFactory(async () => ({
+      events: (async function* (): AsyncGenerator<ThreadEvent> {
+        yield { type: "thread.started", thread_id: "scan-thread" };
+        yield completedTurn(basicUsage(50_380, 0));
+      })(),
+    })),
+    runWorkbench: async (_options, args, input) =>
+      args[0] === "read-scan-usage"
+        ? measuredScanUsage(320, 0, 0)
+        : mockWorkbench(args, input),
+  });
+  await expect(
+    client.run(repository, { maxCostUsd: 0.05 }),
+  ).rejects.toMatchObject({
+    name: ScanCostLimitExceededError.name,
+    cost: { estimatedUsd: 0.2519 },
+  });
+});
 
 test.each([
   { saved: false, preassigned: false },
