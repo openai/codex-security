@@ -1956,6 +1956,7 @@ test("Semgrep Supply Chain binds package evidence to its case-sensitive source p
   const mixed = normalizeSemgrepFindings(sarif, { sourceRepositoryUrl: other });
   delete mixed.findings[0]!.evidence.details;
   mixed.findings.push(...first.preview.findings);
+  mixed.read += first.preview.findings.length;
   await expect(f.prepareNormalized(mixed)).rejects.toThrow(/does not match/);
   const prepareSarif = (repositoryUri: string) => {
     mixed.findings[0]!.evidence.source_data!["runContext"] = {
@@ -2014,6 +2015,7 @@ test("Semgrep Supply Chain binds package evidence to its case-sensitive source p
       source_data: { sourceRepositoryUrl: url.toLowerCase() },
     },
   });
+  strict.read++;
   await expect(f.prepareNormalized(strict)).rejects.toThrow(/does not match/);
   f.state.repositoryUrl = url.replace(
     "scm.example.test/",
@@ -3137,7 +3139,11 @@ test("Inspector publication checks its source and reuses the finding ARN", async
   opaque.evidence.details = { kind: "sast", repository: { url: other } };
   await expect(
     f.prepareNormalized(
-      { ...prepared.preview, findings: [row, opaque] },
+      {
+        ...prepared.preview,
+        read: prepared.preview.read + 1,
+        findings: [row, opaque],
+      },
       inspectorOptions,
     ),
   ).rejects.toThrow(/typed-only.*does not match/i);
