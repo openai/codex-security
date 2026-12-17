@@ -66,12 +66,11 @@ the corresponding package-manager command and installation location. With npx,
 run `npx @openai/codex-security@latest` next time; for a standalone installation,
 download and extract the latest release.
 
-For a custom npm global installation on Windows, `npm prefix -g` shows where
-the current npm would install global packages. To update the copy reported by
-`cs update`, pass its installation location explicitly as the prefix:
+On Windows, compare `npm prefix -g` with the custom npm prefix shown by `cs update`.
+If they differ, replace `C:\npm` below with the path from `cs update`.
 
 ```powershell
-npm install -g --prefix "C:\path\to\npm-prefix" @openai/codex-security@latest
+npm install -g --prefix 'C:\npm' @openai/codex-security@latest
 ```
 
 Interactive update notices use the same installation detection. Set
