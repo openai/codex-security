@@ -27,7 +27,7 @@ export {
   type ExportArtifactKind,
 };
 import { CodexSecurityError } from "./errors.js";
-import { abortable, pathAncestors } from "./targets.js";
+import { abortable, nullIfMissingFile, pathAncestors } from "./targets.js";
 import { isWithin, relativeWithin } from "./trusted-executable.js";
 import {
   bundledPluginRoot,
@@ -221,92 +221,82 @@ export async function resolveArtifactExportOutput(
   arguments_: ArtifactExportArguments,
   currentDirectory: string,
 ): Promise<ArtifactExportArguments> {
-  if (!arguments_.output.isWellFormed())
-    throw new CodexSecurityError("Export path cannot be represented as UTF-8.");
   const scanDir = await resolveParentTraversal(arguments_.scanDir, {
     allowMissing: true,
   });
   const canonicalScan = await exportRealpath(scanDir, true);
   const scanRelativeOutput = relativeWithin(scanDir, arguments_.output);
-  const scanLocalOutput = join(
-    "exports",
-    ARTIFACT_EXPORT_FILENAMES[arguments_.format],
-  );
-  if (
-    arguments_.output !== "-" &&
-    scanRelativeOutput !== undefined &&
-    scanRelativeOutput !== scanLocalOutput
-  ) {
+  const scanLocal =
+    arguments_.output !== "-" && scanRelativeOutput !== undefined;
+  const filename = ARTIFACT_EXPORT_FILENAMES[arguments_.format];
+  if (scanLocal && scanRelativeOutput !== join("exports", filename)) {
     throw new CodexSecurityError(
       "The export output path cannot overwrite a scan artifact.",
     );
   }
-  const outputPath =
-    arguments_.output === "-"
-      ? "-"
-      : scanRelativeOutput !== undefined
-        ? join(canonicalScan, scanRelativeOutput)
-        : join(
-            await exportRealpath(dirname(arguments_.output)).catch(
-              (error: NodeJS.ErrnoException) => {
-                if (error.code === "ENOENT")
-                  throw new CodexSecurityError(
-                    `Export output directory does not exist: ${dirname(arguments_.output)}. Create the directory and retry.`,
-                  );
-                throw error;
-              },
-            ),
-            basename(arguments_.output),
-          );
-  if (arguments_.output !== "-") {
-    const canonicalCurrent = await exportRealpath(currentDirectory, true);
-    let traversedSymlink = false;
-    let expectedOutput: string | undefined;
-    for (const directory of pathAncestors(dirname(arguments_.output))) {
-      const metadata = await lstat(directory).catch(
-        (error: NodeJS.ErrnoException) => {
-          if (error.code === "ENOENT") return undefined;
-          throw error;
-        },
-      );
-      const canonicalDirectory =
-        relative(currentDirectory, directory) === ""
-          ? canonicalCurrent
-          : metadata === undefined
-            ? undefined
-            : process.platform === "win32"
-              ? await nativeRealpath(directory)
-              : await exportRealpath(directory);
-      if (canonicalDirectory !== undefined) {
-        expectedOutput ??= resolve(
-          canonicalDirectory,
-          relative(directory, arguments_.output),
-        );
-        if (
-          isWithin(canonicalCurrent, canonicalDirectory) &&
-          (traversedSymlink ||
-            !isWithin(canonicalCurrent, outputPath) ||
-            relative(expectedOutput, outputPath) !== "")
-        ) {
-          throw new CodexSecurityError(
-            "The export output path cannot traverse a repository symlink.",
-          );
-        }
-      }
-      // An external alias may select the repository, but links below it are
-      // repository-owned. Check ancestors before counting the current link.
-      traversedSymlink ||= metadata?.isSymbolicLink() ?? false;
-      if (relative(currentDirectory, directory) === "") break;
-    }
-  }
   return {
     ...arguments_,
     scanDir: canonicalScan,
-    output: outputPath,
+    output: await resolveExportFile(
+      arguments_.output,
+      currentDirectory,
+      scanLocal ? join(canonicalScan, scanRelativeOutput) : undefined,
+    ),
     avitTemplate:
       arguments_.avitTemplate &&
       resolveConfigPath(currentDirectory, arguments_.avitTemplate),
   };
+}
+
+/** Resolve the selected parent without following a checkout-controlled directory link. */
+export async function resolveExportFile(
+  output: string,
+  currentDirectory: string,
+  scanLocalPath?: string,
+): Promise<string> {
+  if (output === "-") return output;
+  if (!output.isWellFormed())
+    throw new CodexSecurityError("Export path cannot be represented as UTF-8.");
+  let outputPath = scanLocalPath;
+  if (!outputPath) {
+    const parent = await exportRealpath(dirname(output)).catch(
+      nullIfMissingFile,
+    );
+    if (!parent)
+      throw new CodexSecurityError(
+        `Export output directory does not exist: ${dirname(output)}. Create the directory and retry.`,
+      );
+    outputPath = join(parent, basename(output));
+  }
+  const canonicalCurrent = await exportRealpath(currentDirectory, true);
+  let traversedSymlink = false;
+  let expectedOutput: string | undefined;
+  for (const directory of pathAncestors(dirname(output))) {
+    const metadata = await lstat(directory).catch(nullIfMissingFile);
+    const current = relative(currentDirectory, directory) === "";
+    if (!metadata && !current) continue;
+    const canonicalDirectory = current
+      ? canonicalCurrent
+      : process.platform === "win32"
+        ? await nativeRealpath(directory)
+        : await exportRealpath(directory);
+    expectedOutput ??= resolve(canonicalDirectory, relative(directory, output));
+    if (
+      isWithin(canonicalCurrent, canonicalDirectory) &&
+      (traversedSymlink ||
+        !isWithin(canonicalCurrent, outputPath) ||
+        relative(expectedOutput, outputPath) !== "")
+    ) {
+      throw new CodexSecurityError(
+        "The export output path cannot traverse a repository symlink.",
+      );
+    }
+    // An external alias may select the repository, but links below it are
+    // repository-owned. Check ancestors before counting the current link.
+    traversedSymlink ||= metadata?.isSymbolicLink() ?? false;
+    if (current) break;
+  }
+  return outputPath;
 }
 
 /** Resolve saved artifacts after the workbench validates their recorded identity. */

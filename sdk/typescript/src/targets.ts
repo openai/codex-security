@@ -1,3 +1,4 @@
+import type { ResolvedTarget } from "./target-schema.js";
 import { localToolEnvironment } from "./codex-sdk-environment.js";
 import { worktreeConfig } from "./git-worktree.js";
 import { normalizedScanRelativePath } from "./contract-values.js";
@@ -691,7 +692,7 @@ export async function normalizeTarget(
   repository: string,
   target: ScanTarget,
   signal?: AbortSignal,
-): Promise<NormalizedTarget> {
+): Promise<ResolvedTarget> {
   const resolved = await normalizeSourceTarget(repository, target, signal);
   for (const normalized of resolved.paths) {
     if (normalizedScanRelativePath(normalized, true) === undefined)
@@ -707,7 +708,7 @@ export async function normalizeSourceTarget(
   repository: string,
   target: ScanTarget,
   signal?: AbortSignal,
-): Promise<NormalizedTarget> {
+): Promise<ResolvedTarget> {
   const root = await normalizeRepository(repository, signal);
   throwIfAborted(signal);
   if (target === "repository") {
@@ -738,11 +739,6 @@ export async function normalizeSourceTarget(
   if (!Array.isArray(target)) {
     throw new InvalidTargetError(
       "Scan target must be 'repository', a DiffTarget, or an array of paths.",
-    );
-  }
-  if (target.length === 0) {
-    throw new InvalidTargetError(
-      "A path scan target must contain at least one path.",
     );
   }
 
@@ -805,7 +801,13 @@ export async function normalizeSourceTarget(
     const normalized = relativePath.split(sep).join("/") || ".";
     paths.add(normalized);
   }
-  return { kind: "paths", paths: [...paths] };
+  const [first, ...rest] = paths;
+  if (first === undefined) {
+    throw new InvalidTargetError(
+      "A path scan target must contain at least one path.",
+    );
+  }
+  return { kind: "paths", paths: [first, ...rest] };
 }
 
 function requireScanPathType(value: string, metadata: Stats): void {
@@ -818,7 +820,7 @@ function requireScanPathType(value: string, metadata: Stats): void {
 
 export async function validateCommittedDiffCheckout(
   repository: string,
-  target: NormalizedTarget,
+  target: Pick<NormalizedTarget, "kind" | "head">,
   signal?: AbortSignal,
 ): Promise<void> {
   if (target.kind !== "refs") return;

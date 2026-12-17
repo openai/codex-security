@@ -107,6 +107,35 @@ describe("offline artifact export", () => {
     };
   }
 
+  test.each(formats)("%s requires integer lead indices", async (format) => {
+    const dir = await fixtures.temporaryDirectory();
+    await copyCompletedScanFixture(dir, "completed-scan");
+    const path = join(dir, "findings.json");
+    const doc = JSON.parse(await readFile(path, "utf8"));
+    const lead = {
+      report: "alerts.sarif",
+      run: 0,
+      result: 1,
+      ruleId: "retained",
+    };
+    doc.findings[0].provenance.lead = {
+      ...lead,
+      chain: [
+        { ...lead, run: 2, ruleId: "decimal-run" },
+        { ...lead, result: 3, ruleId: "decimal-result" },
+      ],
+    };
+    const findings = JSON.stringify(doc)
+      .replace('"run":2,', '"run":2.0,')
+      .replace('"result":3,', '"result":3e0,');
+    await writeFile(path, findings);
+    await reseal(dir);
+
+    const output = await runArtifactExport(projection(dir, format));
+    expect(output).toContain("Lead alerts: retained");
+    expect(output).not.toContain("decimal-");
+  });
+
   test.each(formats)(
     "directory %s streamed output preserves bytes and diagnostics",
     async (format) => {
@@ -572,15 +601,16 @@ describe("offline artifact export", () => {
       expect(printed).toBe(expected);
       const controller = new AbortController();
       let finishWrite!: (error?: Error) => void;
+      const reason = new Error("cancelled model export");
       const blocked = new Writable({
         write(_chunk, _encoding, callback) {
           finishWrite = callback;
-          controller.abort(new Error("cancelled model export"));
+          controller.abort(reason);
         },
       });
       await expect(
         runArtifactExport({ ...args, signal: controller.signal }, blocked),
-      ).rejects.toThrow("cancelled model export");
+      ).rejects.toBe(reason);
       // The caller's stream can still report a write error after cancellation.
       const closed = new Promise<void>((resolve) =>
         blocked.once("close", resolve),

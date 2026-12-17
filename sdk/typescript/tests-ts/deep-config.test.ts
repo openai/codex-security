@@ -44,13 +44,16 @@ test("validates positive finite minutes before deciding whether to use Deep mode
       "finite positive number",
     );
   }
+  expect(() =>
+    deepScanOptions({ mode: "deep", maxTimeMinutes: Number.MIN_VALUE }),
+  ).toThrow("maxTimeHours must be a positive number");
   expect(() => deepScanOptions({ mode: "deep", maxTimeMinutes: 0 })).toThrow(
     "finite positive number",
   );
 });
 
 test("Standard minutes accept fractions and large representable deadlines", () => {
-  for (const maxTimeMinutes of [0.5, 1e11]) {
+  for (const maxTimeMinutes of [Number.MIN_VALUE, 0.5, 1e11]) {
     expect(deepScanOptions({ maxTimeMinutes })).toEqual({});
   }
 });

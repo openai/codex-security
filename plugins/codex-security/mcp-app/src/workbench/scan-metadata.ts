@@ -83,6 +83,14 @@ export async function setScanCostLimit(
   return withScanCompletionLock(stateDirectory, scanId, () =>
     transaction(database, "BEGIN IMMEDIATE", () => {
       const { recipe } = savedRecipe(database, scanId, true);
+      if (
+        database
+          .prepare(
+            "SELECT 1 FROM scans WHERE id=? AND json_type(finalized_review_json,'$.budgetStop') IS NOT NULL",
+          )
+          .get(scanId)
+      )
+        throw new Error("This scan already stopped at its cost limit.");
       const previous = recipe.maxCostUsd;
       if (
         (typeof previous !== "number" && typeof previous !== "bigint") ||
