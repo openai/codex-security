@@ -31,6 +31,4 @@ The plugin launcher prefers a Node.js runtime with built-in SQLite. For `snapsho
 
 ## SQLite snapshots
 
-`snapshot-sqlite <source> <destination>` uses the built-in `sqlite.backup()` API to create a snapshot or refresh it in place. All [Node.js versions supported by the SDK](https://github.com/openai/codex-security/blob/main/sdk/typescript/README.md#install) provide this API. If the standalone plugin selects an older runtime without `sqlite.backup()`, set `CODEX_MCP_NODE_PATH` to the absolute path of a supported Node.js executable.
-
-On Node.js 22.x, use a UTF-8 destination path. Node.js 24.x and 26.x also accept raw POSIX filename bytes.
+On Node.js 22.x, use a UTF-8 destination path for `snapshot-sqlite`. The SQLite backup API in Node.js 24.x and 26.x also accepts raw POSIX filename bytes.

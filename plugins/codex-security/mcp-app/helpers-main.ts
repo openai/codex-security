@@ -75,14 +75,11 @@ const entryPath = import.meta.url.startsWith("file:")
   ? fileURLToPath(import.meta.url)
   : import.meta.url;
 lazyCommands.set("snapshot-sqlite", async (args) => {
-  const { snapshotSqlite } = await import("./src/helpers/snapshot-sqlite");
   if (args.length !== 2) {
     console.error("Usage: snapshot-sqlite <source> <destination>");
-    console.error(
-      "Requires sqlite.backup from node:sqlite. On Node.js 22.x, use a UTF-8 destination path.",
-    );
     return args.includes("--help") ? 0 : 2;
   }
+  const { snapshotSqlite } = await import("./src/helpers/snapshot-sqlite");
   await snapshotSqlite(args[0], args[1]);
   return 0;
 });

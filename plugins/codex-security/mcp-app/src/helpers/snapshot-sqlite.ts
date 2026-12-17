@@ -1,14 +1,12 @@
-import {
-  chmodSync,
-  closeSync,
-  fchmodSync,
-  mkdirSync,
-  openSync,
-  statSync,
-} from "node:fs";
+import { chmodSync, closeSync, fchmodSync, openSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { requireSqlite } from "../sqlite";
-import { environmentValue, fsPath, resolvedPathText } from "./helper-files";
+import {
+  environmentValue,
+  fsPath,
+  mkdir,
+  resolvedPathText,
+} from "./helper-files";
 import { expandHome } from "./resolve-security-md";
 import { sqliteFilename } from "../windows-path";
 
@@ -32,12 +30,12 @@ export async function snapshotSqlite(source: string, destination: string) {
       "Destination must not be the same file as source: " + destination,
     );
   if (typeof output !== "string" && process.versions.node.startsWith("22."))
-    throw new Error("This Node.js runtime requires a UTF-8 destination path.");
+    throw new Error("Use a UTF-8 destination path on Node.js 22.");
 
   const db = new sqlite.DatabaseSync(input, { readOnly: true });
   try {
-    mkdirSync(fsPath(dirname(path)), { recursive: true });
     if (!to) {
+      mkdir(dirname(path));
       const fd = openSync(output, "wx", 0o600);
       try {
         fchmodSync(fd, 0o600);
