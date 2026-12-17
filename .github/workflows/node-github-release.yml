@@ -332,6 +332,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          HAS_ACTION: ${{ steps.action.outputs.present }}
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
           RELEASE_VERSION: ${{ steps.release.outputs.version }}
           RELEASE_SHA: ${{ steps.release.outputs.sha }}
@@ -557,7 +558,11 @@ jobs:
           cp github-action/build/release-manifest.json "$RUNNER_TEMP/action-release-manifest.json"
           cp github-action/build/sbom.cdx.json "$RUNNER_TEMP/action-sbom.cdx.json"
           action_tag="action-v$RELEASE_VERSION"
-          if release_state="$(gh release view "$action_tag" --repo "$GITHUB_REPOSITORY" --json isDraft,assets)"; then
+          if release_state="$(gh release view "$action_tag" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,assets)"; then
+            if [[ "$(jq -r '.isPrerelease' <<< "$release_state")" == true ]]; then
+              echo "Cannot publish a stable Action from a prerelease: $action_tag" >&2
+              exit 1
+            fi
             existing_assets="$(jq -r '.assets[].name' <<< "$release_state")"
             is_draft="$(jq -r '.isDraft' <<< "$release_state")"
             comparison="$(mktemp -d)"
@@ -600,6 +605,16 @@ jobs:
             printf 'CLI source: `%s`\n\n' "$RELEASE_SHA"
             printf 'Action: `uses: %s@%s` (`action-v%s`)\n' "$GITHUB_REPOSITORY" "$(git rev-parse HEAD)" "$RELEASE_VERSION"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Promote the latest Action release
+        working-directory: automation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node --input-type=module --eval '
+            import { promoteActionRelease } from "./sdk/typescript/scripts/publish-github-release.mjs";
+            promoteActionRelease(process.env);
+          '
 
   container:
     name: publish matching container

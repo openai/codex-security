@@ -7,7 +7,7 @@ const SHELL_TOKEN = /"(?:\\.|[^"\\])*"|'[^']*'|[^\s|;&<>]+/gu;
 // A leading # starts a comment. A # inside a word is literal.
 const POSIX_TOKEN =
   /\\\n|#[^\n]*|(?:"(?:\\.|[^"\\])*"|'[^']*'|\\.|[^ \t\n|;&<>()'"\\])+/gsu;
-const POSIX_SHELL = /(?:^|\/)(?:sh|bash|zsh)$/u;
+const POSIX_SHELL = /(?:^|\/)(?:sh|bash|dash|zsh)$/u;
 const POWERSHELL = /(?:^|[\\/])(?:pwsh|powershell)(?:\.exe)?$/iu;
 const POWERSHELL_VALUE_OPTION =
   /^-(?:executionpolicy|ep|ex|inputformat|inp|if|outputformat|o|of|windowstyle|w|workingdirectory|wd|version|v|configurationname|config|configurationfile|settingsfile)$/iu;
@@ -164,7 +164,8 @@ function literalPosixWord(argument: string) {
 }
 
 function posixScriptIndex(argv: string[]) {
-  const zsh = argv[0]!.endsWith("zsh");
+  if (!argv[0] || !POSIX_SHELL.test(argv[0])) return -1;
+  const zsh = argv[0].endsWith("zsh");
   let command = false;
   let i = 1;
   while (/^[-+]/u.test(argv[i] ?? "")) {
@@ -204,7 +205,7 @@ function unwrapCommand(command: string) {
     }
   }
   const match =
-    /^((?:\/(?:usr\/)?bin\/)?(?:zsh|bash|sh)(?:[ \t]+[\w+-]+)+)[ \t]+(["'].*)$/su.exec(
+    /^((?:\/(?:usr\/)?bin\/)?[a-z]+(?:[ \t]+[\w+-]+)+)[ \t]+(["'].*)$/su.exec(
       normalized,
     );
   const argv = match?.[1]?.split(/\s+/u);
@@ -344,19 +345,16 @@ export function proseActivity(
   status: ScanActivityStatus,
   text: string,
 ): ScanActivity | null {
+  // Split after line endings so removing markers keeps surrounding prose and code intact.
+  const marker = /^CODEX_SECURITY_(?:WORKER_STATUS|SCAN_PROGRESS)[^\S\r\n]/u;
   const description = prose(
     text
-      .split(/\r?\n/u)
-      .filter(
-        (line) =>
-          !/^CODEX_SECURITY_(?:WORKER_STATUS|SCAN_PROGRESS)\s/u.test(line),
-      )
-      .join("\n"),
+      .replaceAll("\r\n", "\n")
+      .split(/(?<=[\r\n])/u)
+      .filter((line) => !marker.test(line))
+      .join(""),
   );
-  if (description === "") {
-    return null;
-  }
-  return { id, kind, status, description, paths: [] };
+  return description ? { id, kind, status, description, paths: [] } : null;
 }
 
 function prose(text: string, limit?: number): string {
@@ -491,12 +489,10 @@ function repositoryPathMatcher(repository: string, literal: boolean) {
 
 function literalRepositoryPaths(argv: string[], repository: string): string[] {
   // The shell's -c argument is source text. Its positional arguments are literal.
-  const executable = argv[0] ?? "";
+  const script = posixScriptIndex(argv);
   let operands = argv;
-  if (POSIX_SHELL.test(executable)) {
-    const script = posixScriptIndex(argv);
-    if (script !== -1) operands = argv.filter((_, index) => index !== script);
-  } else if (POWERSHELL.test(executable)) {
+  if (script !== -1) operands = argv.filter((_, index) => index !== script);
+  else if (POWERSHELL.test(argv[0] ?? "")) {
     let i = 0;
     if (findPowerShellCommand(() => argv[++i])) operands = argv.slice(0, i);
   }

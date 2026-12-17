@@ -115,7 +115,8 @@ test("catalog lookup links only the selected file and leaves local homonyms dist
   );
   const [runner, worker] = summaryFor(graph).services;
   assert.deepEqual(sources(graph, runner!.id), [file]);
-  assert.deepEqual(sources(graph, worker!.name), [other]);
+  assert(worker?.name);
+  assert.deepEqual(sources(graph, worker.name), [other]);
   assert.deepEqual(
     detailFor(graph, runner!.id).evidence.map(
       ({ from, relation, to, source }) => [

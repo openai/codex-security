@@ -25,7 +25,11 @@ import {
   scanRegistrationArguments,
   workbenchCommand,
 } from "./support/workbench-command.js";
-import { FindingWorkflow, workflowDigest } from "../src/finding-workflow.js";
+import {
+  FindingWorkflow,
+  workflowDigest,
+  type WorkflowState,
+} from "../src/finding-workflow.js";
 import { readKnowledgeBaseSnapshot } from "../src/knowledge-base.js";
 import { DEFAULT_DEEP_SCAN_SETTINGS } from "../src/deep-scan-defaults.js";
 
@@ -247,7 +251,17 @@ test("only uses an exact legacy workflow binding and protects inputs before tool
           );
           const request = JSON.parse(input!);
           if (request.action === "get")
-            return { workflow: { scanRequestDigest: previous } };
+            return {
+              workflow: {
+                id: "legacy",
+                scanRequestDigest: previous,
+                stages: {
+                  scan: { status: "pending" },
+                  publish: { status: "pending" },
+                  dedupe: { status: "pending" },
+                },
+              } satisfies WorkflowState,
+            };
           expect(request.binding.scanRequestDigest).toBe(
             pythonPath === "legacy"
               ? previous
