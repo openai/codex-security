@@ -91,6 +91,15 @@ function receiptResponse() {
   return Promise.resolve(Response.json(receipt));
 }
 
+async function publishedPayload(scan: string, environment: NodeJS.ProcessEnv) {
+  const fetch = mock((_url: string, _options: RequestInit) =>
+    receiptResponse(),
+  );
+  await publishScanToCloud(scan, { environment, fetch });
+  expect(fetch).toHaveBeenCalledTimes(1);
+  return JSON.parse(String(fetch.mock.lastCall?.[1].body));
+}
+
 describe("Cloud publication", () => {
   test("retains the original cause of CSV read and decoding errors", async () => {
     const path = await csvFixture(
@@ -371,12 +380,7 @@ describe("Cloud publication", () => {
           excludePaths: ["generated/**"],
         },
       });
-      const fetch = mock((_url: string, _options: RequestInit) =>
-        receiptResponse(),
-      );
-      await publishScanToCloud(scan, { environment, fetch });
-      expect(fetch).toHaveBeenCalledTimes(1);
-      const payload = JSON.parse(String(fetch.mock.lastCall?.[1].body));
+      const payload = await publishedPayload(scan, environment);
       expect(payload.scan).toEqual({
         ...metadata,
         sealedAt: metadata.completedAt,
@@ -421,18 +425,14 @@ describe("Cloud publication", () => {
     const path = join(scan, "findings.json");
     const document = await readJson<FindingsDocument>(path);
     const assets = [
-      { name: "archive-worker", type: "service" },
+      { name: "archive-worker", type: "service", region: "west" },
       { name: "archive-parser", type: "package" },
     ];
-    document.findings[0]!.affectedAssets = assets;
+    for (const finding of document.findings) finding.affectedAssets = assets;
     await writeJson(path, document);
     await reseal(scan);
 
-    const fetch = mock((_url: string, _options: RequestInit) =>
-      receiptResponse(),
-    );
-    await publishScanToCloud(scan, { environment, fetch });
-    const payload = JSON.parse(String(fetch.mock.lastCall?.[1].body));
+    const payload = await publishedPayload(scan, environment);
     expect(payload.findings[0].affectedAssets).toEqual(assets);
   });
 
