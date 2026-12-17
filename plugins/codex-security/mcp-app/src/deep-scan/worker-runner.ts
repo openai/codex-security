@@ -256,11 +256,8 @@ export class DeepScanWorkerRunner {
           error instanceof ConfirmedWriterUnavailableError
             ? this.options.scanSignal
             : signal;
-        if (
-          terminalFailure ||
-          (stop.aborted && !supersedesUsageLimit(run, stop.reason, error))
-        )
-          return;
+        const overridesPause = supersedesUsageLimit(run, stop.reason, error);
+        if (terminalFailure || (stop.aborted && !overridesPause)) return;
         terminalFailure = this.options.store
           .updateWorker({
             ...baseMutation,
@@ -269,7 +266,17 @@ export class DeepScanWorkerRunner {
             error: deepScanErrorMessage(error),
             terminalFailure: true,
           })
-          .then(() => ({ status: "failed", error }));
+          .then(
+            () => ({ status: "failed", error }),
+            (cause: unknown) => {
+              // A failed write must not turn a confirmed denial into a pause.
+              if (!overridesPause) throw cause;
+              throw new DeepScanNonRetryableError(
+                `${deepScanErrorMessage(error)}\nCould not save worker failure: ${deepScanErrorMessage(cause)}`,
+                { cause },
+              );
+            },
+          );
         // Await this write after executor cleanup, even if it rejects first.
         void terminalFailure.catch(() => {});
         this.options.onNonRetryableError(error);

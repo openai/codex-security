@@ -1514,7 +1514,13 @@ async function testRestartRestoresDispatchOrderAfterMixedResults(
 
 const usageLimit = "You’ve hit your usage limit. Try again later.";
 
-for (const source of ["callback", "exception", "parent", "writer"]) {
+for (const source of [
+  "callback",
+  "exception",
+  "parent",
+  "writer",
+  "failed write",
+]) {
   test(`a permanent denial beats a usage-limit stop (${source})`, async () => {
     const { fixture, store } = await coordinatorFixture({
       workers: 2,
@@ -1525,6 +1531,14 @@ for (const source of ["callback", "exception", "parent", "writer"]) {
       source === "writer"
         ? new ConfirmedWriterUnavailableError("Draft writer denied.")
         : codexWorkerTurnError("The input was rejected by the content policy.");
+    if (source === "failed write") {
+      const update = store.updateWorker.bind(store);
+      store.updateWorker = async (worker) => {
+        if (worker.terminalFailure && worker.error === permanent.message)
+          throw new Error("worker state unavailable");
+        return update(worker);
+      };
+    }
     const terminal = await runCoordinator(fixture, store, {
       async readParentRefusal() {
         return source === "parent" ? permanent.message : undefined;
@@ -1540,12 +1554,18 @@ for (const source of ["callback", "exception", "parent", "writer"]) {
         siblingReady.resolve();
         await once(request.signal, "abort");
         if (source === "parent") request.signal.throwIfAborted();
-        if (source === "callback") request.onNonRetryableError?.(permanent);
+        if (source === "callback" || source === "failed write")
+          request.onNonRetryableError?.(permanent);
         throw permanent;
       },
     });
     assert.equal(terminal?.status, "failed", terminal?.error);
-    assert.equal(terminal.error, permanent.message);
+    if (source === "failed write")
+      assert.match(
+        terminal.error ?? "",
+        /content policy.*worker state unavailable/s,
+      );
+    else assert.equal(terminal.error, permanent.message);
   });
 }
 
