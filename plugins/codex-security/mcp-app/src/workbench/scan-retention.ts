@@ -9,6 +9,7 @@ import {
   type PreparedScanFinalization,
   writePreparedScanFinalization,
 } from "../scan-finalization";
+import { isReportable } from "../scan-report";
 import { manifestIsSealed } from "../sealed-contract";
 import {
   completionScan,
@@ -517,9 +518,10 @@ export async function prepareRetention(
               throw new Error(
                 "Only a stopped scan can preserve terminal results.",
               );
+            const reportable = prepared.findings.findings.filter(isReportable);
             db.prepare(
               "UPDATE scan_progress SET reportable_findings_count=?,updated_at=? WHERE scan_id=?",
-            ).run(prepared.findings.findings.length, now, id);
+            ).run(reportable.length, now, id);
           }
           db.prepare(
             "UPDATE deep_scan_runs SET publication_error_message=NULL,updated_at=? WHERE scan_id=? AND publication_error_message IS NOT NULL",

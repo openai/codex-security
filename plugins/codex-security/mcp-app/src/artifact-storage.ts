@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import * as z from "zod/v4";
 import { isReservedArtifactPath } from "./reserved-artifacts.js";
+import { scanSchema } from "./artifact-contracts.js";
 import {
   requireArtifactRoot,
   type StandaloneArtifactContext,
@@ -22,7 +23,7 @@ import { workbenchArgs } from "./workbench-arguments.js";
 type StorageContext = StandaloneArtifactContext | ParentArtifactContext;
 
 const locationShape = {
-  scanId: z.string().uuid().optional(),
+  scanId: scanSchema.scanId.optional(),
   targetPath: z.string().min(1).optional(),
   handoffClaimToken: handoffClaimTokenSchema.optional(),
   storage: z.enum(["temporary", "persistent"]),
