@@ -32,9 +32,14 @@ same source key for later imports.
 ## Export the selection
 
 Copy the [asset UUID](https://docs.tenable.com/exposure-management/Content/inventory/asset-details.htm)
-and finding UUIDs from Tenable. Run the [helpers](../../examples/tenable-one/)
-from the Codex Security source repository. Choose a private folder outside
-both repositories and a new output file.
+and finding UUIDs from Tenable. Run the [TypeScript helpers](../../examples/tenable-one/)
+from the Codex Security source repository's root with Node.js 22.18 or later.
+They use built-in modules and need no package installation.
+
+Choose a directory outside both repositories that you own and only you can
+write to. On Linux the helpers keep that directory open through
+`/proc/self/fd` and create files with owner-only permissions. Use a new
+filename for each export.
 
 ```sh
 umask 077
@@ -50,19 +55,21 @@ Choose **one** method below. Use `$reports/selection.json` as the file in the
 ### From the Inventory Export API
 
 Set `TENABLE_ACCESS_KEY` and `TENABLE_SECRET_KEY` for a tenant with Inventory
-Export API access on `cloud.tenable.com`. Repeat `--finding-id` for more findings.
+Export API access on `cloud.tenable.com`. The helper rejects redirects.
+Repeat `--finding-id` for more findings.
 
 ```sh
-python3 examples/tenable-one/download.py --asset-id "$asset_id" \
+node examples/tenable-one/download.mts --asset-id "$asset_id" \
   --finding-id SELECTED_FINDING_UUID --repository-url "$repository_url" \
   --output "$reports/selection.json"
 ```
 
 ### From existing CSV exports
 
-Place uncompressed `assets.csv` and `findings.csv` in `$reports` with machine
-headers (`use_readable_name=false`). Filter the findings first. The helper
-includes every row and rejects a selection that mixes assets.
+This method needs no API credentials. Place uncompressed `assets.csv` and
+`findings.csv` in `$reports` with machine headers (`use_readable_name=false`).
+Filter the findings first. The helper includes every row and rejects a
+selection that mixes assets.
 
 - [Assets](https://developer.tenable.com/reference/inventory-asset-properties-list) need `asset_id,asset_class,asset_name`.
 - [Findings](https://developer.tenable.com/reference/inventory-finding-properties-list) need `asset_id,finding_id,finding_name,finding_severity,state`.
@@ -70,7 +77,7 @@ includes every row and rejects a selection that mixes assets.
   `finding_description` and `finding_solution` when available.
 
 ```sh
-python3 examples/tenable-one/capture.py --assets "$reports/assets.csv" \
+node examples/tenable-one/capture.mts --assets "$reports/assets.csv" \
   --findings "$reports/findings.csv" --asset-id "$asset_id" \
   --repository-url "$repository_url" --output "$reports/selection.json"
 ```

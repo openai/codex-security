@@ -1,3 +1,5 @@
+import { Database } from "bun:sqlite";
+import { existsSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
@@ -5,6 +7,7 @@ import { parse, stringify } from "smol-toml";
 import { main } from "../src/cli.js";
 import { resolveCodexProfile, type JsonObject } from "../src/config.js";
 import { codexSecurityCredentialHome } from "../src/runtime.js";
+import { workbenchArgs } from "../src/workbench-arguments.js";
 import { dependencies } from "./cli-fixtures.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { TestClient, mockWorkbench } from "./support/api-client.js";
@@ -14,14 +17,13 @@ import {
   scanRuntimeDependencies,
 } from "./support/api-events.js";
 import { createCliTest } from "./support/cli-run.js";
-import { useTestPython } from "./support/python.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { writeSession } from "./support/usage-rollout.js";
+import { nodeCommand, runCommand } from "./support/shell.js";
+import { buildNodeModule } from "./support/test-subprocess.js";
 import { workbenchCommand } from "./support/workbench-command.js";
 
-const python = useTestPython();
-const { temporaryDirectory, cleanup } = createApiTestFixtures();
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
 async function directories() {
   const root = await temporaryDirectory();
@@ -30,7 +32,7 @@ async function directories() {
   const scanDir = join(root, "scan");
   await mkdir(repository);
   await mkdir(home);
-  await writeFile(join(repository, "source.py"), "value = 1\n");
+  await writeFile(join(repository, "source.ts"), "const value = 1;\n");
   const environment = {
     PATH: process.env["PATH"],
     SystemRoot: process.env["SystemRoot"],
@@ -62,6 +64,96 @@ async function directories() {
     privateProfile,
   };
 }
+
+async function savedRecipe(fields: JsonObject) {
+  const { root, repository, scanDir, environment } = await directories();
+  await mkdir(scanDir, { mode: 0o700 });
+  const workbench = workbenchCommand(environment);
+  const saved = await workbench(
+    workbenchArgs("register-cli-scan", {
+      repository,
+      scanDir,
+      recipeJson: JSON.stringify({
+        repository,
+        mode: "standard",
+        target: { kind: "repository", paths: [] },
+        config: {},
+        ...fields,
+      }),
+    }),
+  );
+  return { root, environment, workbench, scanId: saved["scanId"] as string };
+}
+
+test("Node rerun reads saved recipes and reports unavailable ones", async () => {
+  const { root, environment, scanId } = await savedRecipe({
+    requiresScanPrompt: true,
+  });
+  const cli = await buildNodeModule("src/cli.ts");
+  const node = nodeCommand().command;
+  const rerun = () =>
+    runCommand(node, [cli, "scans", "rerun", scanId.slice(0, 8), "--json"], {
+      cwd: root,
+      timeout: 30_000,
+      env: { ...environment, PATH: "" },
+    });
+  const replay = await rerun();
+  expect(replay.status, replay.stderr).toBe(2);
+  expect(replay.stderr).toContain("Supply --scan-prompt-file");
+
+  const db = new Database(
+    join(environment.CODEX_SECURITY_STATE_DIR, "workbench.sqlite3"),
+  );
+  try {
+    db.query("UPDATE scans SET recipe_json = NULL WHERE id = ?").run(scanId);
+  } finally {
+    db.close();
+  }
+  const missing = await rerun();
+  expect(missing.status, missing.stderr).toBe(2);
+  expect(missing.stderr).toContain(
+    "This scan does not have a saved launch recipe.",
+  );
+  expect(missing.stderr).not.toMatch(
+    /ExperimentalWarning|node:sqlite|helpers\.mjs/u,
+  );
+});
+
+test.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/flock"))(
+  "Node raises a saved budget without discovering any executables",
+  async () => {
+    const { root, environment, workbench, scanId } = await savedRecipe({
+      maxCostUsd: 1,
+    });
+    const runtime = await buildNodeModule("src/runtime.ts");
+    const script = `
+      const [runtime, pluginRoot, ...args] = process.argv.slice(1);
+      const { runWorkbench } = await import(runtime);
+      const options = { pluginRoot, environment: process.env };
+      console.log(JSON.stringify(await runWorkbench(options, args)));
+    `;
+    const result = await runCommand(
+      nodeCommand().command,
+      [
+        "--input-type=module",
+        "-e",
+        script,
+        runtime,
+        PLUGIN_ROOT,
+        ...workbenchArgs("set-scan-cost-limit", { scanId, maxCostUsd: 2.5 }),
+      ],
+      {
+        cwd: root,
+        timeout: 30_000,
+        env: { ...environment, PATH: "" },
+      },
+    );
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ scanId, maxCostUsd: 2.5 });
+    const loaded = await workbench(["get-scan-recipe", "--scan-id", scanId]);
+    expect(loaded["recipe"]).toMatchObject({ maxCostUsd: 2.5 });
+  },
+);
 
 test("successful registration retains private clears when the client closes", async () => {
   const {
@@ -112,7 +204,7 @@ type Launch = { config: JsonObject; providers: unknown; profile?: string };
 async function campaign(mode: Mode) {
   const dirs = await directories();
   const { root, repository, home, scanDir, environment } = dirs;
-  const command = workbenchCommand(python()!, () => environment);
+  const command = workbenchCommand(environment);
   let threads = 0;
   async function run(args: string[], overrides?: JsonObject) {
     const { runCli, stderr } = createCliTest(main);
@@ -129,7 +221,6 @@ async function campaign(mode: Mode) {
               ...preparedRuntime(home),
               deepScanConfigPath: join(home, "deep.toml"),
             }),
-            resolvePluginPython: async () => python()!,
             runWorkbench: async (_, args, input) => {
               // Leave the interrupted deep scan resumable.
               if (mode === "deep" && args[0] === "fail-scan")

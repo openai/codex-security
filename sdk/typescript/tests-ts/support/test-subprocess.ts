@@ -1,5 +1,8 @@
 import { spawnSync } from "node:child_process";
-import { expect } from "bun:test";
+import { mkdtemp } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { expect, onTestFinished } from "bun:test";
+import { removeTemporaryDirectory } from "./temporary-directories.js";
 
 export function runTestInSubprocess(
   file: string,
@@ -30,10 +33,16 @@ export function runTestInSubprocess(
   return true;
 }
 
-export async function buildNodeModule(entrypoint: string, outdir: string) {
+// Keep test bundles under the SDK so Node resolves its external packages.
+// Callers that supply a directory own its lifetime.
+export async function buildNodeModule(entrypoint: string, outdir?: string) {
+  const sdk = join(import.meta.dirname, "../..");
+  const directory = outdir ?? (await mkdtemp(join(sdk, ".node-")));
+  if (outdir === undefined)
+    onTestFinished(() => removeTemporaryDirectory(directory));
   const built = await Bun.build({
-    entrypoints: [entrypoint],
-    outdir,
+    entrypoints: [resolve(sdk, entrypoint)],
+    outdir: directory,
     target: "node",
     format: "esm",
     packages: "external",

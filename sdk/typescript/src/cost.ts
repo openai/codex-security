@@ -2,21 +2,23 @@ import { splitCommand } from "./command-words.js";
 import { isSafeNonNegativeInteger, parseJson } from "./value.js";
 import type { JsonObject } from "./config.js";
 import { workbenchArgs } from "./workbench-arguments.js";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   lstat,
+  mkdir,
   open,
   readFile,
   readdir,
   realpath,
   stat,
 } from "node:fs/promises";
-import { join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { isRecord } from "./record.js";
 import { errorMessage } from "./errors.js";
+import { writeAtomicJson } from "./publication-state.js";
 import { sessionLines } from "./session-lines.js";
 import {
   estimateScanCost,
@@ -51,7 +53,7 @@ export async function readScanBudgetUsage(
   workbench: (args: readonly string[]) => Promise<JsonObject>,
   scanId: string,
   threadId: string,
-  validationThreadId?: string,
+  validationThreadId?: string | readonly string[],
   requireWorkerUsage = false,
 ) {
   const result = await workbench(
@@ -329,6 +331,14 @@ type WorkerReceipt = {
   usage: ScanTokenUsage | null;
 };
 
+interface SessionReceipt {
+  kind: "scan" | "validation" | "review";
+  threadId: string;
+  attemptId: string;
+  startedAt: string;
+  usage: ScanTokenUsage | null;
+}
+
 function sessionObservation<T>(
   session: SessionUsage,
   value: T,
@@ -338,17 +348,23 @@ function sessionObservation<T>(
 
 type MeasuredUsage = Awaited<ReturnType<typeof readScanBudgetUsage>>;
 
-interface ScanCostTrackerOptions {
+export interface ScanCostTrackerOptions {
   codexHome: string;
   pricingContext?: ScanPricingContext;
   model: string;
   repository?: string;
   scanDirectory?: string;
-  /** Host-bound store outside model-writable scan artifacts, for Deep scans only. */
-  workerReceipts?: { directory: string; scanId: string };
+  reviewDirectory?: string;
+  /** Host-bound store outside model-writable scan artifacts. */
+  workerReceipts?: {
+    directory: string;
+    scanId: string;
+    includeWorkers?: boolean;
+  };
   maxCostUsd?: number;
   readBudgetUsage?: (
     threadId: string,
+    additionalThreadIds: readonly string[],
   ) => ReturnType<typeof readScanBudgetUsage>;
   expectedFilesTotal?: number;
   /** Incomplete costs are measured subtotals, usable for spending limits only. */
@@ -444,7 +460,7 @@ export class ScanCostTracker {
   readonly #options: ScanCostTrackerOptions;
   #lastBudgetPoll = -Infinity;
   readonly #sessions = new Map<string, SessionUsage>();
-  readonly #receipts = new Map<string, ScanTokenUsage | null>();
+  readonly #receipts = new Map<string, SessionReceipt>();
   readonly #workerReceipts = new Map<string, WorkerReceipt>();
   readonly #workers = new Map<string, number>();
   readonly #workerProgress = new Map<string, number>();
@@ -2298,11 +2314,36 @@ export class ScanCostTracker {
     );
   }
 
-  public recordUsage(usage: unknown, threadId = this.#threadId): void {
+  public recordUsage(
+    usage: unknown,
+    threadId = this.#threadId,
+    kind: SessionReceipt["kind"] = threadId === this.#threadId
+      ? "scan"
+      : "review",
+  ): void {
+    if (threadId === null) return;
     const normalized = tokenUsage(usage);
-    if (threadId !== null) {
-      this.#receipts.set(threadId, normalized);
-    }
+    const previous = this.#receipts.get(threadId);
+    // A resumed thread reports its cumulative total. Its start event and
+    // repeated completion receipts must not erase or charge earlier usage.
+    if (
+      previous &&
+      (!normalized || !shouldReplaceUsage(previous.usage, normalized, true))
+    )
+      return;
+    const receipt = {
+      kind,
+      threadId,
+      startedAt: previous?.startedAt ?? new Date().toISOString(),
+      attemptId: previous?.attemptId ?? `session-${randomUUID()}`,
+      usage: normalized,
+    };
+    this.#receipts.set(threadId, receipt);
+    const store = this.#options.workerReceipts;
+    if (store)
+      this.#pending = this.#pending
+        .then(() => writeSessionReceipt(store, receipt))
+        .catch((error) => this.#options.onError?.(error));
   }
 
   public start(threadId: string): void {
@@ -2386,8 +2427,45 @@ export class ScanCostTracker {
     // Reading the indexed graph is more expensive than tailing session activity.
     // Always get fresh usage when stopping, even after a recent live poll.
     if (polling && performance.now() - this.#lastBudgetPoll < 1_000) return;
-    const measured = await readBudgetUsage(this.#threadId);
+    const measured = await readBudgetUsage(
+      this.#threadId,
+      [...this.#receipts.keys()].filter((id) => id !== this.#threadId),
+    );
     this.#lastBudgetPoll = performance.now();
+    // The workbench reconciles individual threads. An older workbench or
+    // an in-flight index read may still return less than the SDK alone saw.
+    // A subtotal can stop a scan, but cannot prove complete worker coverage.
+    let subtotal: ScanTokenUsage | null = null;
+    let threadCount = 0;
+    const scope = new Set(measured.coverageScope);
+    for (const { usage, threadId } of this.#receipts.values()) {
+      scope.add(`thread:${threadId}`);
+      if (!usage) continue;
+      subtotal = addTokenUsage(subtotal, usage);
+      threadCount++;
+    }
+    // Either more tokens or more spending exposes a stale index. The two
+    // snapshots can overlap, so use the higher price without adding them.
+    const receiptUsd = this.#estimateCost(subtotal)?.estimatedUsd ?? 0;
+    const indexedUsd = this.#estimateCost(measured.usage)?.estimatedUsd ?? 0;
+    if (
+      subtotal &&
+      (subtotal.total_tokens > (measured.usage?.total_tokens ?? 0) ||
+        receiptUsd > indexedUsd)
+    ) {
+      const useIndex = indexedUsd > receiptUsd;
+      this.#updateCost({
+        usage: useIndex ? measured.usage : subtotal,
+        complete: false,
+        threadCount: useIndex ? measured.threadCount : threadCount,
+        missingThreadCount: measured.missingThreadCount,
+        warnings: [
+          ...new Set([...(measured.warnings ?? []), "usage_scope_incomplete"]),
+        ],
+        coverageScope: [...scope].sort(),
+      });
+      return;
+    }
     this.#updateCost(measured);
   }
 
@@ -2475,16 +2553,16 @@ export class ScanCostTracker {
       }
     }
 
+    // A known thread without a receipt has unknown usage, not zero.
+    const usages = new Map<string, ScanTokenUsage | null>();
+    if (this.#threadId !== null) usages.set(this.#threadId, null);
+    for (const [id, receipt] of this.#receipts) usages.set(id, receipt.usage);
     const workerReceipts = await readWorkerReceipts(
       this.#options.workerReceipts,
       this.#workerReceipts,
+      usages,
     );
     collectionErrors.push(...workerReceipts.errors);
-    // A known thread without a receipt has unknown usage, not zero.
-    const usages = new Map<string, ScanTokenUsage | null>([
-      [this.#threadId, null],
-      ...this.#receipts,
-    ]);
     for (const [threadId, receipt] of workerReceipts.usages) {
       const current = usages.get(threadId);
       if (
@@ -2504,13 +2582,14 @@ export class ScanCostTracker {
           !usages.has(session.threadId) &&
           session.parentThreadId === null &&
           session.workingDirectory !== null &&
-          scanStartedAt !== null &&
-          session.startedAt !== null &&
-          session.startedAt >= scanStartedAt &&
-          isScanArtifactDirectory(
-            this.#options.scanDirectory,
-            session.workingDirectory,
-          )
+          (session.workingDirectory === this.#options.reviewDirectory ||
+            (scanStartedAt !== null &&
+              session.startedAt !== null &&
+              session.startedAt >= scanStartedAt &&
+              isScanArtifactDirectory(
+                this.#options.scanDirectory,
+                session.workingDirectory,
+              )))
         ) {
           usages.set(session.threadId, null);
         }
@@ -2779,13 +2858,17 @@ export class ScanCostTracker {
       );
   }
 
-  #updateCost(measured: MeasuredUsage, reportCost = true): void {
-    const { usage, complete } = measured;
-    const cost = estimateScanCost(
+  #estimateCost(usage: ScanTokenUsage | null): ScanCost | null {
+    return estimateScanCost(
       this.#options.model,
       usage,
       this.#options.pricingContext,
     );
+  }
+
+  #updateCost(measured: MeasuredUsage, reportCost = true): void {
+    const { usage, complete } = measured;
+    const cost = this.#estimateCost(usage);
     this.#setSnapshot(measured, cost);
     if (complete && usage !== null) {
       const signature = JSON.stringify(usage);
@@ -3162,9 +3245,33 @@ export class ScanCostTracker {
   }
 }
 
+async function writeSessionReceipt(
+  { directory, scanId }: NonNullable<ScanCostTrackerOptions["workerReceipts"]>,
+  receipt: SessionReceipt,
+): Promise<void> {
+  if (basename(directory) !== scanId)
+    throw new Error("Invalid scan usage directory.");
+  for (const path of [dirname(directory), directory]) {
+    await mkdir(path, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "EEXIST") throw error;
+    });
+    if (!(await lstat(path)).isDirectory())
+      throw new Error(`Expected a real usage directory: ${path}`);
+  }
+  await writeAtomicJson(join(directory, `${receipt.attemptId}.json`), {
+    schemaVersion: 1,
+    source: "codex_sdk",
+    usageScope: "thread_cumulative",
+    scanId,
+    ...receipt,
+    observedAt: new Date().toISOString(),
+  });
+}
+
 async function readWorkerReceipts(
   store: ScanCostTrackerOptions["workerReceipts"],
   retained: Map<string, WorkerReceipt>,
+  sessions: Map<string, ScanTokenUsage | null>,
 ): Promise<{
   usages: Map<string, ScanTokenUsage | null>;
   unknownAttempts: number;
@@ -3192,6 +3299,8 @@ async function readWorkerReceipts(
       );
     for (const entry of await readdir(directory, { withFileTypes: true })) {
       if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+      const session = entry.name.startsWith("session-");
+      if (!session && store.includeWorkers === false) continue;
       let receipt: unknown;
       try {
         receipt = JSON.parse(
@@ -3212,12 +3321,21 @@ async function readWorkerReceipts(
         attempts.has(receipt["attemptId"])
       )
         continue;
+      const threadId =
+        typeof receipt["threadId"] === "string" ? receipt["threadId"] : null;
+      const usage = tokenUsage(receipt["usage"]);
+      if (session) {
+        if (threadId === null) continue;
+        const previous = sessions.get(threadId);
+        if (
+          previous === undefined ||
+          (usage && shouldReplaceUsage(previous, usage, true))
+        )
+          sessions.set(threadId, usage);
+        continue;
+      }
       attempts.add(receipt["attemptId"]);
-      retained.set(receipt["attemptId"], {
-        threadId:
-          typeof receipt["threadId"] === "string" ? receipt["threadId"] : null,
-        usage: tokenUsage(receipt["usage"]),
-      });
+      retained.set(receipt["attemptId"], { threadId, usage });
     }
   } catch (error) {
     if (!isMissingFile(error)) result.errors.push(error);

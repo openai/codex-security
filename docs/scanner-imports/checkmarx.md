@@ -36,13 +36,21 @@ and exits with status 1.
 
 ## Collect an existing scan with Codex
 
+In a trusted session with the Codex Security plugin enabled, ask
+`$publish-findings` to collect the full scan:
+
 > Preview the full Checkmarx One scan `SCAN_ID` from `example-tenant` for
 > `example-project` on `main` at `https://github.com/example/project`.
 > Stop before saving or publishing.
 
-Use a trusted session with native Python 3.10+ and vendor tools installed
-outside the project. Both collectors fetch the **full scan**. For a subset,
-supply a filtered export.
+Use a native Node.js 22.13+ runtime and vendor tools installed outside the
+project. On POSIX, set `CODEX_MCP_NODE_PATH` to the verified absolute path
+of the Node.js executable for the collector launcher.
+
+Automation can run `node "$plugin_dir/mcp/helpers.mjs" collect-checkmarx`
+with the same flags from the installed plugin. Both collectors fetch the
+**full scan**. For a subset, supply a filtered export. Keep reports in a
+private directory outside the checkout.
 
 - **Checkmarx One** requires `cx` 2.3.23+ and a signed-in profile or complete
   environment login. Select a trusted profile with `CX_CONFIG_FILE_PATH`.
