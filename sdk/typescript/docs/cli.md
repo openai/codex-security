@@ -66,12 +66,9 @@ the corresponding package-manager command and installation location. With npx,
 run `npx @openai/codex-security@latest` next time; for a standalone installation,
 download and extract the latest release.
 
-On Windows, compare `npm prefix -g` with the custom npm prefix shown by `cs update`.
-If they differ, replace `C:\npm` below with the path from `cs update`.
-
-```powershell
-npm install -g --prefix 'C:\npm' @openai/codex-security@latest
-```
+On Windows, if `cs update` shows an npm prefix like `"C:\\Tools\\npm"` that
+differs from `npm prefix -g`, target that directory in PowerShell with
+`npm install -g --prefix 'C:\Tools\npm' @openai/codex-security@latest`.
 
 Interactive update notices use the same installation detection. Set
 `CODEX_SECURITY_NO_UPDATE_NOTICE=1` to disable these notices. The CLI also
