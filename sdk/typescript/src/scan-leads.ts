@@ -2,12 +2,13 @@ import { hash } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
-import type { DependencyAlert } from "./dependency-leads.js";
 import { dependencySourceRoots } from "./dependency-sources.js";
 import type { DependencyResolution } from "./dependency-tools.js";
 import { ConfigurationError, errorMessage } from "./errors.js";
+import { indexLeadReports, type LeadReport } from "./lead-reports.js";
 import { readRegularInputFileBytes } from "./prompt-files.js";
 import { resolveInputPath } from "./runtime.js";
+import { sarifLeadContext } from "./sarif-leads.js";
 import {
   DEFAULT_LEAD_WORKERS,
   DEFAULT_ON_LEAD_RESOLUTION_FAILURE,
@@ -31,18 +32,6 @@ export const leadSourcePreview = z.object({
   alerts: z.int().optional(),
 });
 export type LeadSourcePreview = z.infer<typeof leadSourcePreview>;
-
-export type LeadReport = {
-  runs: {
-    result: number;
-    ruleId: string | null;
-    package?: string;
-    versions?: string[];
-  }[][];
-} & (
-  | { sha256: string }
-  | { hasScores: boolean; copies: DependencyAlert["copies"][] }
-);
 
 export type ScanLeads = NonNullable<
   Awaited<ReturnType<typeof prepareScanLeads>>
@@ -179,7 +168,7 @@ async function dependencyReport(options: DependencyResolution) {
       })),
     ],
     hasScores: Boolean(scores),
-    copies: alerts.map((alert) => alert.copies),
+    matches: alerts.map(({ ids, copies }) => ({ ids, copies })),
   };
 }
 
@@ -204,7 +193,7 @@ export async function stageScanLeads(
     });
     index.set(name, report);
   }
-  return { reports: index, hasDependencies: Boolean(dependencies) };
+  return indexLeadReports(index);
 }
 
 function inputDigest(inputs: LeadSourcePreview[]) {
@@ -228,7 +217,8 @@ function activeReport(bytes: Buffer) {
       const run = record(value, "SARIF run");
       const tool = record(run["tool"], "SARIF tool");
       const driver = record(tool["driver"], "SARIF driver");
-      validateSarifRun(run, requiredText(driver["name"], "SARIF driver name"));
+      const name = requiredText(driver["name"], "SARIF driver name");
+      validateSarifRun(run, name);
       const results = optionalArray(run["results"], "SARIF results");
       const ids: LeadReport["runs"][number] = [];
       const ruleId = resultRuleId(tool);
@@ -246,7 +236,11 @@ function activeReport(bytes: Buffer) {
           continue;
         }
         // The reviewer sees filtered indexes. Preserve the input index as well.
-        ids[active.length] = { result: index, ruleId: ruleId(result) };
+        ids[active.length] = {
+          result: index,
+          ruleId: ruleId(result),
+          context: sarifLeadContext(result, run, name),
+        };
         active.push(result);
         alerts++;
       }

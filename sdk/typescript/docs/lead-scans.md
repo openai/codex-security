@@ -39,7 +39,10 @@ cs scan . --leads ../results.sarif --scan-prompt-file ../instructions.md
 ## Check for chains
 
 The reviewer checks whether one issue supplies a missing prerequisite for
-another. You can also ask Codex to check a list of existing findings directly.
+another. A CVE and its OSV aliases count as one issue, even across releases
+or in a reimported Codex Security report.
+
+You can also ask Codex to check existing findings directly.
 
 > Use $chain-findings with ../findings.json and this checkout. Show how each
 > step enables the next and which fixes would break the path.
@@ -60,6 +63,14 @@ SARIF lists the citations in order in `properties.leads`. The first citation
 of each chain carries `cveIds` and `chainDescription`.
 Only cited CVE rule IDs count. A chain of other rules has an empty `cveIds`
 list and still shows the rules in order.
+
+To display the attack sequence, use `cveIds`. To recognize an advisory
+you've seen before, use `advisoryIds` on the citation. This set includes
+aliases and survives SARIF export and reimport.
+
+If a chain adds evidence to an existing finding, its impact, validation
+and fix appear under **Attack chains**. Follow the numbered links to the
+findings it supports. The full source excerpts are in `findings.json`.
 
 Standard can finish even if the lead review was skipped or interrupted.
 To require a completed lead review in CI, run this check in the saved scan
