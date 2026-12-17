@@ -218,8 +218,8 @@ test(
   "bundled MCP saves and reads evidence and records scoped drafts with an empty PATH",
   linux,
   async (t) => {
-    const { repo, connect, root } = await artifactFixture(t);
-    const client = await connect({});
+    const { repo, connect } = await artifactFixture(t);
+    const client = await connect({ PATH: "" });
     const { scanId, scanDir, handoffClaimToken } = await client.call<ScanClaim>(
       "start_codex_security_standard_scan",
       { targetPath: repo },

@@ -39,7 +39,6 @@ type ToolResult = Awaited<ReturnType<Client["request"]>>;
 type PublicationFixture = Awaited<ReturnType<typeof createFixture>>;
 
 const execFileAsync = promisify(execFile);
-const testsRoot = import.meta.dirname;
 const { pluginRoot, serverPath } = await buildTemporaryServer();
 const owner = "publication-test-owner";
 const reviewState: ScanDraftInput["reviewState"] = {

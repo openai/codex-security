@@ -1,3 +1,5 @@
+import { escapeNonAscii, unicodeEscape } from "./helpers/json.ts";
+
 const whitespace = /[\p{White_Space}\u001c-\u001f]+/gu;
 const entityAmp = /&(?=(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*);)/u;
 
@@ -44,22 +46,20 @@ function escapeMarkdown(value: string, pattern: RegExp): string {
   );
 }
 
-/** Match report_projection._path_text with ensure_ascii for quoted scope paths. */
+/** Quote scope paths with significant whitespace, commas or control characters. */
 export function pathLabel(value: string, ascii = false): string {
   const quoted =
     value.includes(",") ||
     value !== collapse(value) ||
     /[\u0000-\u001f]/u.test(value);
   // Model provenance uses ASCII literals. Reports preserve printable Unicode.
-  const escape = (unit: string) =>
-    "\\u" + unit.charCodeAt(0).toString(16).padStart(4, "0");
-  return !quoted
-    ? value
-    : ascii
-      ? JSON.stringify(value).replace(/[\u007f-\uffff]/g, escape)
-      : JSON.stringify(value).replace(/[\p{C}\p{Z}]/gu, (char) =>
-          char === " " ? char : char.split("").map(escape).join(""),
-        );
+  if (!quoted) return value;
+  const label = JSON.stringify(value);
+  return ascii
+    ? escapeNonAscii(label)
+    : label.replace(/[\p{C}\p{Z}]/gu, (char) =>
+        char === " " ? char : unicodeEscape(char),
+      );
 }
 
 export function codeFence(label: string, minimum = 3) {

@@ -17,12 +17,6 @@ export function prepareWorkerReview(
 ) {
   const prefix =
     (basename(active) === "output" ? dirname(active) : active) + "/";
-  function exists(name: string) {
-    const file = root.openFile(name);
-    if (!file) return false;
-    file.close();
-    return true;
-  }
   const result = structuredClone(review);
   for (const key of [
     "surfaces",
@@ -92,7 +86,7 @@ export function prepareWorkerReview(
             refPath.startsWith(prefix) || inherited.includes(refPath)
               ? [refPath]
               : [path + "/" + refPath, refPath];
-          const ref = options.find(exists);
+          const ref = options.find((name) => root.hasFile(name));
           if (!ref) throw new Error("missing artifact");
           if (unsealedPaths) recordReceiptPath(unsealedPaths, ref);
           refs.push(ref);

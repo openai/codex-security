@@ -58,8 +58,6 @@ import {
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { rootCertificates } from "node:tls";
-import { fileURLToPath } from "node:url";
-import { importSource } from "./import-module.ts";
 
 import type {
   CodexWorkerDiagnostic,
@@ -1053,32 +1051,24 @@ async function testOpenAiCredentialsReachWorker() {
       codexHome = await realpath(home);
     }
     const runtimeEnvironment = workerRuntimeEnvironment(fixture.root);
-    const previousEnvironment = [
-      "OPENAI_API_KEY",
-      "CODEX_API_KEY",
-      "OPENAI_FEDERATION_RULE_ID",
-      "OPENAI_IDENTITY_TOKEN_FILE",
-      "CODEX_CLI_PATH",
-      "CODEX_HOME",
-      "CODEX_SECURITY_CONFIG_PATH",
-      ...Object.keys(runtimeEnvironment),
-    ].map((name) => [name, process.env[name]] as const);
     const originalSpawn = childProcess.spawn;
+    const restore = replaceEnvironment({
+      OPENAI_API_KEY: entry.openai,
+      CODEX_API_KEY: entry.codex,
+      OPENAI_FEDERATION_RULE_ID: undefined,
+      OPENAI_IDENTITY_TOKEN_FILE: undefined,
+      CODEX_CLI_PATH: process.execPath,
+      CODEX_HOME: codexHome,
+      CODEX_SECURITY_CONFIG_PATH: undefined,
+      ...runtimeEnvironment,
+    });
     try {
-      restoreEnv("OPENAI_API_KEY", entry.openai);
-      restoreEnv("CODEX_API_KEY", entry.codex);
-      restoreEnv("OPENAI_FEDERATION_RULE_ID", undefined);
-      restoreEnv("OPENAI_IDENTITY_TOKEN_FILE", undefined);
-      process.env.CODEX_CLI_PATH = process.execPath;
-      process.env.CODEX_HOME = codexHome;
-      delete process.env.CODEX_SECURITY_CONFIG_PATH;
       if (entry.projectConfiguration !== undefined) {
         const configPath = path.join(fixture.root, "scan-settings.toml");
         await writeFile(configPath, entry.projectConfiguration);
         process.env.CODEX_SECURITY_CONFIG_PATH = configPath;
       }
       let configuration = entry.configuration ?? 'model_provider = "openai"\n';
-      Object.assign(process.env, runtimeEnvironment);
       if (entry.nativeProvider !== undefined) {
         configuration = `model_provider = ${JSON.stringify(entry.nativeProvider)}
 cli_auth_credentials_store = "file"
@@ -1208,7 +1198,7 @@ env_key = "CODEX_API_KEY"
     } finally {
       childProcess.spawn = originalSpawn;
       syncBuiltinESMExports();
-      for (const [name, value] of previousEnvironment) restoreEnv(name, value);
+      restore();
     }
   }
 }
@@ -1234,13 +1224,11 @@ async function testUnsupportedProviderSnapshotFailsBeforeLaunch() {
       },
     }),
   );
-  const saved = [
-    "CODEX_SECURITY_CONFIG_PATH",
-    "CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH",
-  ].map((name) => [name, process.env[name]] as const);
+  const restore = replaceEnvironment({
+    CODEX_SECURITY_CONFIG_PATH: configPath,
+    CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: deepPath,
+  });
   try {
-    process.env.CODEX_SECURITY_CONFIG_PATH = configPath;
-    process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH = deepPath;
     await assert.rejects(
       runWorker(promptPath, fixture.root),
       (error: Error) =>
@@ -1268,7 +1256,7 @@ async function testUnsupportedProviderSnapshotFailsBeforeLaunch() {
       (error: NodeJS.ErrnoException) => error.code === "ENOENT",
     );
   } finally {
-    for (const [name, value] of saved) restoreEnv(name, value);
+    restore();
   }
 }
 
@@ -1940,7 +1928,7 @@ async function testBedrockCredentialsReachWorker() {
       },
     }),
   );
-  const environment = {
+  const restore = replaceEnvironment({
     ...Object.fromEntries(awsNames.map((name) => [name, undefined])),
     OPENAI_API_KEY: undefined,
     CODEX_API_KEY: undefined,
@@ -1949,13 +1937,7 @@ async function testBedrockCredentialsReachWorker() {
     CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: deepConfigPath,
     CODEX_CLI_PATH: fixture.executablePath,
     FAKE_CODEX_BEDROCK_ENV_KEYS: JSON.stringify(awsNames),
-  };
-  const previousEnvironment = Object.keys(environment).map(
-    (name) => [name, process.env[name]] as const,
-  );
-  for (const [name, value] of Object.entries(environment))
-    restoreEnv(name, value);
-
+  });
   try {
     const promptPath = path.join(fixture.root, "prompt.md");
     const workingDirectory = path.join(fixture.root, "artifacts");
@@ -2015,9 +1997,7 @@ async function testBedrockCredentialsReachWorker() {
       enabled: false,
     });
   } finally {
-    for (const [name, value] of previousEnvironment) {
-      restoreEnv(name, value);
-    }
+    restore();
   }
 }
 
@@ -2063,7 +2043,7 @@ async function testExternalProviderCredentialsReachWorker() {
       );
       const prompt = "CAPTURE_SYNTHETIC_OPENAI_AUTH";
       await writeFile(promptPath, prompt);
-      const environment = {
+      const restore = replaceEnvironment({
         CODEX_HOME: fixture.root,
         CODEX_SECURITY_CONFIG_PATH: configPath,
         CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: deepPath,
@@ -2072,13 +2052,8 @@ async function testExternalProviderCredentialsReachWorker() {
         OPENROUTER_API_KEY: undefined,
         FIREWORKS_API_KEY: undefined,
         SYNTHETIC_GATEWAY_KEY: undefined,
-      };
-      const saved = Object.keys(environment).map(
-        (name) => [name, process.env[name]] as const,
-      );
+      });
       try {
-        for (const [name, value] of Object.entries(environment))
-          restoreEnv(name, value);
         const executor = new CodexSdkWorkerExecutor({
           parentSandbox: trustedParentSandbox,
         });
@@ -2124,7 +2099,7 @@ async function testExternalProviderCredentialsReachWorker() {
           );
         }
       } finally {
-        for (const [name, value] of saved) restoreEnv(name, value);
+        restore();
       }
     };
     await withWorkerFixture(verifyCredentials, undefined, true, {
@@ -2490,7 +2465,7 @@ async function testSetupExitDiagnosticsRemainRetryable() {
 
 async function testMalformedCommandEventsRemainRetryable() {
   const output = "Request blocked by cyberPolicy.";
-  await withWorkerFixture(async (fixture, promptPath, workingDirectory) => {
+  await withWorkerFixture(async (_fixture, promptPath, workingDirectory) => {
     await writeFile(
       promptPath,
       `MALFORMED_COMMAND_EVENT\n${JSON.stringify(output)}\n`,
@@ -2597,7 +2572,7 @@ function runWorker(
 }
 
 async function runFixtureWorker(prompt: string, subagents = 0) {
-  return withWorkerFixture(async (fixture, promptPath, workingDirectory) => {
+  return withWorkerFixture(async (_fixture, promptPath, workingDirectory) => {
     await writeFile(promptPath, `${prompt}\n`);
     return await runWorker(promptPath, workingDirectory, { subagents });
   });

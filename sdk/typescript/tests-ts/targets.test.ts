@@ -34,7 +34,7 @@ import {
   validateCommittedDiffCheckout,
   normalizeExcludedPaths,
 } from "../src/targets.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { buildNodeModule } from "./support/test-subprocess.js";
 import { runCommand } from "./support/shell.js";
 
@@ -46,11 +46,10 @@ const structurallyInvalidTarget: ScanTarget = {
 };
 void structurallyInvalidTarget;
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "codex-security-targets-",
 );
-
-afterEach(cleanup);
 
 test("excluded paths normalize literal directories without requiring them to exist", () => {
   expect(

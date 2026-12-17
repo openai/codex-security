@@ -1,3 +1,5 @@
+import { phaseSchema, phaseProgressUnitSchema } from "./progress-phases.ts";
+
 type Rules = {
   description?: string;
   choices?: Record<string, string[]>;
@@ -250,22 +252,8 @@ const definitions = {
     "model-update refresh-scope-file-count model-thread-id phase phase-items-total phase-items-completed phase-progress-unit review-items-total review-items-completed reportable-findings-count deep-review-pass claim-token coordinator-generation model reasoning-effort",
     {
       choices: {
-        phase: [
-          "preflight",
-          "threat_model",
-          "discovery",
-          "validation",
-          "attack_path",
-          "reporting",
-        ],
-        "phase-progress-unit": [
-          "checks",
-          "threat_surfaces",
-          "review_receipts",
-          "candidate_findings",
-          "validated_findings",
-          "report_artifacts",
-        ],
+        phase: phaseSchema.options,
+        "phase-progress-unit": phaseProgressUnitSchema.options,
       },
     },
   ),

@@ -11,30 +11,18 @@ import {
   writeSync,
 } from "node:fs";
 import { expandHome } from "../helpers/resolve-security-md";
-import {
-  basename,
-  dirname,
-  join,
-  relative,
-  resolve,
-  isAbsolute,
-  sep,
-} from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { isWithin } from "../trusted-executable";
 import { resolvedPathText } from "../helpers/helper-files";
 import { ancestors } from "../helpers/inventory-paths";
-import { openScanReadRoot, scanParentProblem } from "../scan-read-root";
+import { openScanReadRoot, requireScanParents } from "../scan-read-root";
 import { recordedCheckoutRoots } from "./repository-scope";
 import {
   registerResumeIdentity,
   type ResumeRegistration,
 } from "./scan-resume-identity";
 import { transaction } from "./transaction";
-
-export function contains(parent: string, child: string) {
-  const path = relative(parent, child);
-  return !isAbsolute(path) && path !== ".." && !path.startsWith(".." + sep);
-}
 
 export function requireScanDirectory(dir: string) {
   if (process.platform === "win32") {
@@ -54,10 +42,7 @@ export function requireScanDirectory(dir: string) {
   const uid = process.geteuid?.();
   if (uid !== undefined && info.uid !== uid)
     throw new Error("Scan directory must be owned by the current user.");
-  for (const parent of ancestors(dirname(dir))) {
-    const reason = scanParentProblem(lstatSync(parent), uid);
-    if (reason) throw new Error(`Scan output parent ${reason}.`);
-  }
+  requireScanParents(dir, uid);
 }
 export type ArchiveOptions = {
   scanDir: string;
@@ -171,8 +156,8 @@ function protectArchivePaths(
   if (
     endpoints.some(
       (base) =>
-        (locks && contains(locks, base)) ||
-        paths.some((path) => contains(base, path)),
+        (locks && isWithin(locks, base)) ||
+        paths.some((path) => isWithin(base, path)),
     )
   )
     throw new Error(
@@ -197,7 +182,7 @@ function protectArchivePaths(
       "Cannot archive or restore output without verifying the saved checkout boundaries.",
     );
   for (const checkout of checkouts) {
-    if (endpoints.some((base) => contains(base, checkout)))
+    if (endpoints.some((base) => isWithin(base, checkout)))
       throw new Error(
         "Cannot archive or restore output containing a saved checkout.",
       );

@@ -6,17 +6,9 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { serverPath } from "./support/commands.ts";
 
-// Resolve packaged schemas when a source fixture runs from a temporary bundle.
-export const bundledMcpServerUrl = pathToFileURL(
-  join(
-    process.env["CODEX_SECURITY_TEST_PLUGIN_ROOT"] ??
-      fileURLToPath(
-        new URL("../../../../sdk/typescript/_bundled_plugin", import.meta.url),
-      ),
-    "mcp/server.mjs",
-  ),
-).href;
+export const bundledMcpServerUrl = pathToFileURL(serverPath).href;
 
 const applicationRoot = fileURLToPath(new URL("../", import.meta.url));
 const moduleDirectory = mkdtempSync(

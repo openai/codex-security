@@ -7,11 +7,11 @@ import { canonicalManifestBytes } from "../contract-json";
 import { SealedContractError } from "../contract-values";
 import { isRecord } from "../record";
 import {
-  manifestIsSealed,
   prepareScanFinalization,
   RecoverableContractError,
   writePreparedScanFinalization,
 } from "../scan-finalization";
+import { manifestIsSealed } from "../sealed-contract";
 import { isReportable } from "../scan-report";
 import {
   completionScan,

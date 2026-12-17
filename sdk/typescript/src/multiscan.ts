@@ -18,7 +18,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { hostname } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import Papa from "papaparse";
 import type { CodexSecurity, ScanOptions } from "./api.js";
@@ -80,6 +80,7 @@ import { workflowDigest } from "./finding-workflow.js";
 import type { ScanResult } from "./result.js";
 import { explicitlyCanceled } from "./scan-executor.js";
 import {
+  isWithin,
   resolveTrustedExecutable,
   withProtectedExecutableRoots,
 } from "./trusted-executable.js";
@@ -764,12 +765,7 @@ async function runCampaign(
             );
             if (task.scope !== undefined) {
               const scoped = await realpath(join(checkout, task.scope));
-              const outside = relative(await realpath(checkout), scoped);
-              if (
-                outside === ".." ||
-                outside.startsWith(`..${sep}`) ||
-                isAbsolute(outside)
-              ) {
+              if (!isWithin(await realpath(checkout), scoped)) {
                 throw new Error("Multiscan scope escapes its repository.");
               }
             }

@@ -4,15 +4,13 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { after, test } from "node:test";
+import { installedPlugin as pluginRoot } from "./support/commands.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 
 const launcherTest = process.platform === "win32" ? test.skip : test;
 const directories = createTemporaryDirectories(true);
 after(() => directories.cleanup());
 const sourcePluginRoot = path.resolve(import.meta.dirname, "../..");
-const pluginRoot = process.env.CODEX_SECURITY_TEST_PLUGIN_ROOT
-  ? path.resolve(process.env.CODEX_SECURITY_TEST_PLUGIN_ROOT)
-  : path.resolve(sourcePluginRoot, "../../sdk/typescript/_bundled_plugin");
 
 function shellQuote(value: string): string {
   return "'" + value.replaceAll("'", "'\\''") + "'";

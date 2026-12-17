@@ -3,6 +3,8 @@ import { mkdirSync, statSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { historicalTime } from "../src/workbench/completion-time.ts";
+import { scanStartKey } from "../src/workbench/scan-summary.ts";
 import { importSource } from "./import-module.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 import { open, openRaw } from "./workbench-database-fixture.ts";
@@ -14,6 +16,7 @@ const { listScans } = await importSource("src/workbench/scan-list.ts");
 const { scanFeedback, reviewedFeedback } = await importSource(
   "src/workbench/scan-feedback.ts",
 );
+const comparison = await importSource("src/workbench/comparison-history.ts");
 const now = "2026-01-01T00:00:00Z";
 const ids = [
   "a0000000-0000-4000-8000-00000000abca",
@@ -466,11 +469,7 @@ test("absolute home-relative repository paths resolve through missing components
   }
 });
 
-test("history orders UTC, compact offsets and fractional seconds without floating point loss", async () => {
-  const { historicalTime } = await importSource(
-    "src/workbench/completion-time.ts",
-  );
-  const { scanStartKey } = await importSource("src/workbench/scan-summary.ts");
+test("history orders UTC, compact offsets and fractional seconds without floating point loss", () => {
   for (const time of [
     "2026-07-01T00:00:00Z",
     "2026-07-01T00:00:00z",
@@ -494,7 +493,9 @@ test("history orders UTC, compact offsets and fractional seconds without floatin
       second: 0,
       fraction: digits + "1",
     });
-    assert.ok(scanStartKey(earlier) < scanStartKey(later));
+    const first = scanStartKey(earlier);
+    const second = scanStartKey(later);
+    assert.ok(first && second && first < second);
   }
   for (const time of [
     undefined,
@@ -683,9 +684,6 @@ test("a linked same-target legacy finding stays unconfirmed when absent from the
 
 test("comparison groups retain uncertainty, coverage, and triage as confirmed links change", async (t) => {
   const { db, occurrence } = await history(t, "all");
-  const { selectedScan, occurrences } = await importSource(
-    "src/workbench/comparison-history.ts",
-  );
   const { comparisonResult } = await importSource(
     "src/workbench/comparison-result.ts",
   );
@@ -745,10 +743,10 @@ test("comparison groups retain uncertainty, coverage, and triage as confirmed li
   const compare = () =>
     comparisonResult(
       db,
-      selectedScan(db, before),
-      selectedScan(db, after),
-      occurrences(db, before),
-      occurrences(db, after),
+      comparison.selectedScan(db, before),
+      comparison.selectedScan(db, after),
+      comparison.occurrences(db, before),
+      comparison.occurrences(db, after),
       cached,
       scope,
     );
@@ -792,12 +790,11 @@ test("comparison groups retain uncertainty, coverage, and triage as confirmed li
 
 test("matching plans retain unavailable links without loading future or cached evidence", async (t) => {
   const { db, targets } = await history(t, "all");
-  const { scans } = await importSource("src/workbench/comparison-history.ts");
   const { matchingPlan } = await importSource(
     "src/workbench/comparison-plan.ts",
   );
   const target = targets[0];
-  const selected = scans(db, "1 ORDER BY id", []);
+  const selected = comparison.scans(db, "1 ORDER BY id", []);
   const plan = (available: string[], afterScanId?: string, force = false) =>
     matchingPlan(
       db,

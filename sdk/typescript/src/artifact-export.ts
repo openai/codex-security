@@ -27,12 +27,8 @@ export {
   type ExportArtifactKind,
 };
 import { CodexSecurityError } from "./errors.js";
-import {
-  abortable,
-  pathAncestors,
-  relativePathIsOutside as isOutsidePath,
-} from "./targets.js";
-import { isWithin } from "./trusted-executable.js";
+import { abortable, pathAncestors } from "./targets.js";
+import { isWithin, relativeWithin } from "./trusted-executable.js";
 import {
   bundledPluginRoot,
   codexSecurityStateDirectory,
@@ -147,9 +143,15 @@ export async function readThreatModelPath(
 
 // The artifact helper escapes non-printable characters in errors, including
 // user-supplied paths. Preserve that boundary for in-process exports.
-function exportFailure(cause: unknown): never {
+function exportFailure(cause: unknown, scanDir: string): never {
   if (!(cause instanceof Error)) throw cause;
-  const message = cause.message.replace(/[\p{C}\p{Z}]/gu, (char) => {
+  const io = cause.cause as NodeJS.ErrnoException | undefined;
+  const path = resolve(scanDir);
+  const diagnostic =
+    io?.code === "ENOENT" && io.path?.toString() === path
+      ? `scan directory ${path}: expected an existing non-symlink directory: No such file or directory`
+      : cause.message;
+  const message = diagnostic.replace(/[\p{C}\p{Z}]/gu, (char) => {
     if (char === " ") return char;
     if (char === "\n") return "\\n";
     if (char === "\t") return "\\t";
@@ -190,19 +192,7 @@ export async function runArtifactExport(
     });
   } catch (error) {
     signal?.throwIfAborted();
-    const missing =
-      error instanceof Error
-        ? (error.cause as NodeJS.ErrnoException | undefined)
-        : undefined;
-    const path = resolve(arguments_.scanDir);
-    if (missing?.code === "ENOENT" && missing.path?.toString() === path)
-      exportFailure(
-        new CodexSecurityError(
-          `scan directory ${path}: expected an existing non-symlink directory: [Errno 2] No such file or directory: '${path}'`,
-          { cause: error },
-        ),
-      );
-    exportFailure(error);
+    exportFailure(error, arguments_.scanDir);
   }
   // File publication has already committed. Only stdout is still pending.
   if (result.contents) signal?.throwIfAborted();
@@ -237,14 +227,14 @@ export async function resolveArtifactExportOutput(
     allowMissing: true,
   });
   const canonicalScan = await exportRealpath(scanDir, true);
-  const scanRelativeOutput = relative(scanDir, arguments_.output);
+  const scanRelativeOutput = relativeWithin(scanDir, arguments_.output);
   const scanLocalOutput = join(
     "exports",
     ARTIFACT_EXPORT_FILENAMES[arguments_.format],
   );
   if (
     arguments_.output !== "-" &&
-    !isOutsidePath(scanRelativeOutput) &&
+    scanRelativeOutput !== undefined &&
     scanRelativeOutput !== scanLocalOutput
   ) {
     throw new CodexSecurityError(
@@ -254,7 +244,7 @@ export async function resolveArtifactExportOutput(
   const outputPath =
     arguments_.output === "-"
       ? "-"
-      : !isOutsidePath(scanRelativeOutput)
+      : scanRelativeOutput !== undefined
         ? join(canonicalScan, scanRelativeOutput)
         : join(
             await exportRealpath(dirname(arguments_.output)).catch(

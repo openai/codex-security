@@ -61,7 +61,10 @@ import {
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { parseJsonLines, readJson, writeJson } from "./support/json.js";
-import { runTestInSubprocess } from "./support/test-subprocess.js";
+import {
+  buildNodeModule,
+  runTestInSubprocess,
+} from "./support/test-subprocess.js";
 import { rejecting, throwing } from "./support/errors.js";
 import { mockWorkbench, TestClient } from "./support/api-client.js";
 import { preparedRuntime } from "./support/api-events.js";
@@ -1739,16 +1742,7 @@ test("plans Unicode files when directory entry types are unknown", async () => {
     await mkdir(dirname(join(repository, path)), { recursive: true });
     await writeFile(join(repository, path), "export {};\n");
   }
-  const source = new URL("../src/component-plan.ts", import.meta.url);
-  const built = await Bun.build({
-    entrypoints: [fileURLToPath(source)],
-    target: "node",
-    format: "esm",
-    define: { "import.meta.url": JSON.stringify(source.href) },
-  });
-  expect(built.success).toBe(true);
-  const module = join(root, "component-plan.mjs");
-  await writeFile(module, await built.outputs[0]!.text());
+  const module = await buildNodeModule("src/component-plan.ts");
   const proposed = { components: [{ name: "Sources", paths }] };
   const output = execFileSync(
     nodeCommand().command,

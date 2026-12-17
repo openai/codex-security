@@ -3,11 +3,8 @@ import assert from "node:assert/strict";
 import { cp, readFile } from "node:fs/promises";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
-import {
-  artifactFixture,
-  pluginRoot,
-  type ScanClaim,
-} from "./artifact-server-fixture.ts";
+import { artifactFixture, type ScanClaim } from "./artifact-server-fixture.ts";
+import { installedPlugin as pluginRoot } from "./support/commands.ts";
 
 const cases = new URL(
   "../../../../evals/encryption-pqc-audit/",

@@ -4,6 +4,7 @@ import {
   remediationCheckoutSnapshot,
   requireMatchingPatchDigest,
 } from "./remediation-checkout";
+import { selectRow } from "./sqlite-rows";
 import { timestamp } from "./usage-values";
 
 type Credential = {
@@ -28,21 +29,18 @@ export type Attempt = {
   pending_action_claim_token: string | null;
 };
 
-const columns = `
+const columns = selectRow(`
   request_id occurrence_id version state base_revision base_content_digest applied_content_digest
   patch_path patch_digest replay_paths_json pending_action pending_action_claimed_at pending_action_delivered_at pending_action_claim_token
-`
-  .trim()
-  .split(/\s+/u)
-  .map((name) => `'${name}',${name}`)
-  .join(",");
+`);
+
 export const changed =
   "This remediation request changed. Refresh it before recording an update.";
 
 function attempt(database: DatabaseSync, where: string, key: string) {
   const row = database
     .prepare(
-      `SELECT json_object(${columns}) AS data FROM finding_remediation_attempts WHERE ${where}`,
+      `SELECT ${columns} FROM finding_remediation_attempts WHERE ${where}`,
     )
     .get(key);
   return row ? (parseJson(String(row.data)) as Attempt) : undefined;
@@ -197,15 +195,12 @@ export async function prepareRequest(
     throw new Error(
       `Finding remediation cannot request ${request.action} from ${current.state}.`,
     );
-  if (
-    !(await requireMatchingPatchDigest(
-      database,
-      scanId,
-      current.patch_path,
-      current.patch_digest,
-    ))
-  )
-    return;
+  await requireMatchingPatchDigest(
+    database,
+    scanId,
+    current.patch_path,
+    current.patch_digest,
+  );
   const digest = verify
     ? current.applied_content_digest
     : current.base_content_digest;

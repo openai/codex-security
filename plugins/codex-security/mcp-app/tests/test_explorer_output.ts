@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { importSource } from "./import-module.ts";
+import { importSource, syncBuiltinMocks } from "./import-module.ts";
 
 const { buildExplorerCommand } = await importSource(
   "src/helpers/build-explorer.ts",
@@ -38,11 +37,7 @@ for (const existing of [true, false]) {
         fs.renameSync(replacement, output);
       return open(...args);
     });
-    syncBuiltinESMExports();
-    t.after(() => {
-      t.mock.restoreAll();
-      syncBuiltinESMExports();
-    });
+    syncBuiltinMocks(t);
     assert.equal(
       buildExplorerCommand(
         [model, "--assessment", assessment, "--output", output],

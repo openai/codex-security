@@ -1,10 +1,6 @@
 import { cp, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
-import {
-  canonicalManifestBytes,
-  parseContractJson,
-} from "../src/contract-json.js";
 import { loadContract, readScanFile } from "../src/contract.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { createContractTestFixtures } from "./support/contract-fixture.js";
@@ -12,6 +8,9 @@ import { createContractTestFixtures } from "./support/contract-fixture.js";
 const plugin = new URL(
   "../../../plugins/codex-security/mcp-app/src/",
   import.meta.url,
+);
+const { canonicalManifestBytes, parseContractJson } = await import(
+  new URL("contract-json.ts", plugin).href
 );
 const { boundedFindingDetails } = await import(
   new URL("workbench/finding-preview.ts", plugin).href

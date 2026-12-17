@@ -89,9 +89,7 @@ function inspect(
         `Selected file is no longer a regular file: ${selection}`,
       );
     if (!info.isDirectory())
-      throw new Error(
-        `[Errno 20] Expected a regular file or directory: '${current}'`,
-      );
+      throw new Error(`Expected a regular file or directory: '${current}'`);
     if (!pending) return false;
 
     // Links encountered during enumeration count as content. Keep raw

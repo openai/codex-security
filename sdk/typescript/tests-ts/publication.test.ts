@@ -9,15 +9,15 @@ import type {
   ScanManifest,
 } from "../src/models.js";
 import { copyCompletedScanFixture } from "./plugin-root.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { readJson, writeJson } from "./support/json.js";
 import { reseal, writePublicationFindings } from "./support/sealed-scan.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "codex-security-publication-",
   false,
 );
-afterEach(cleanup);
 
 const scanId = "scan_example_001";
 const uploadedAt = "2026-06-01T10:30:00Z";

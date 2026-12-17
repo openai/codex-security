@@ -87,6 +87,7 @@ import {
   win32,
 } from "node:path";
 import { promisify } from "node:util";
+import { createInterface } from "node:readline";
 import type { Duplex } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { crc32 } from "node:zlib";
@@ -3073,6 +3074,68 @@ export function environmentWithGit(
 
 export async function cleanupSdkDirectory(path: string): Promise<void> {
   await rm(path, { recursive: true, force: true });
+}
+
+/** @internal Own the pipes and shutdown of a private Codex app-server. */
+export function openCodexStdio(
+  child: ChildProcessWithoutNullStreams,
+  signal?: AbortSignal,
+  onDiagnostic?: (chunk: string) => void,
+) {
+  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  const errors: { process?: Error; input?: Error; stderr: string } = {
+    stderr: "",
+  };
+  child.once("error", (error) => {
+    errors.process = error;
+    lines.close();
+  });
+  child.stdin.on("error", (error) => {
+    errors.input ??= error;
+    lines.close();
+  });
+  child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+    errors.stderr += chunk;
+    onDiagnostic?.(chunk);
+  });
+  const closed = new Promise<void>((resolve) =>
+    child.once("close", () => resolve()),
+  );
+  const running = () => child.exitCode === null && child.signalCode === null;
+  let closing = false;
+  const shutdown = () => {
+    if (!closing && !signal?.aborted) return;
+    lines.close();
+    // A descendant may still hold the pipes after the direct child exits.
+    if (running()) return;
+    child.stdin.destroy();
+    child.stdout.destroy();
+    child.stderr.destroy();
+  };
+  signal?.addEventListener("abort", shutdown, { once: true });
+  child.once("exit", shutdown);
+  return {
+    lines,
+    errors,
+    send: (message: object) =>
+      child.stdin.write(`${JSON.stringify(message)}\n`),
+    async close() {
+      closing = true;
+      child.stdin.end();
+      shutdown();
+      if (running()) child.kill();
+      const timer = setTimeout(() => {
+        if (running()) child.kill("SIGKILL");
+      }, 1_000);
+      try {
+        await closed;
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", shutdown);
+        child.removeListener("exit", shutdown);
+      }
+    },
+  };
 }
 
 const disconnectedCodes = [

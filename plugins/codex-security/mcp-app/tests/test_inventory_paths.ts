@@ -2,10 +2,19 @@ import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import fs from "node:fs";
 import childProcess from "node:child_process";
-import { syncBuiltinESMExports } from "node:module";
 import { constants, tmpdir } from "node:os";
 import { join } from "node:path";
-import { bundledMcpDefine, importSource } from "./import-module.ts";
+import {
+  createSourceSampler,
+  PREVIEW_READ_BYTES,
+  renderTextPreview,
+  sampleFile,
+} from "../src/helpers/source-preview.ts";
+import {
+  bundledMcpDefine,
+  importSource,
+  syncBuiltinMocks,
+} from "./import-module.ts";
 
 const define = bundledMcpDefine("helpers");
 const { blobPreviews, runTool } = await importSource(
@@ -21,13 +30,6 @@ function directory(t: TestContext) {
   const dir = fs.mkdtempSync(join(tmpdir(), "inventory-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
-}
-function publishMock(t: TestContext) {
-  syncBuiltinESMExports();
-  t.after(() => {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-  });
 }
 
 test("inventory keeps a competing writer's temporary file", async (t) => {
@@ -47,7 +49,7 @@ test("inventory keeps a competing writer's temporary file", async (t) => {
     }
     return open(...args);
   });
-  publishMock(t);
+  syncBuiltinMocks(t);
   await assert.rejects(generateInventory("generate-in-scope-files", options), {
     code: "EEXIST",
   });
@@ -76,7 +78,7 @@ test(
         return original(...args);
       },
     );
-    publishMock(t);
+    syncBuiltinMocks(t);
     const argument = "spaces 'quoted' $literal\n";
     for (const [code, errno, status] of [
       ["ENOEXEC", undefined, "127"],
@@ -199,11 +201,6 @@ for (const platform of ["linux", "win32"]) {
   });
 }
 
-const { renderTextPreview, sampleFile, PREVIEW_READ_BYTES } =
-  await importSource("src/helpers/source-preview.ts", {
-    define,
-  });
-
 test("single-line previews keep indentation and respect UTF-8 byte limits after trimming blank lines", () => {
   const line = "  single source line 😀";
   const padding = " ".repeat(PREVIEW_READ_BYTES - 64);
@@ -223,7 +220,7 @@ test("distinct inode numbers above the double precision limit remain distinct", 
     const ino = String(path) === "left" ? 9007199254740992n : 9007199254740993n;
     return options?.bigint ? { dev: 1n, ino } : { dev: 1, ino: Number(ino) };
   });
-  publishMock(t);
+  syncBuiltinMocks(t);
   const { sameFile } = await importSource("src/helpers/inventory-paths.ts", {
     define: { ...define, "process.platform": '"linux"' },
   });
@@ -231,11 +228,7 @@ test("distinct inode numbers above the double precision limit remain distinct", 
   assert.equal(sameFile("left", "left"), true);
 });
 
-test("source sampling keeps split UTF-16 units when input buffers are reused", async () => {
-  const { createSourceSampler } = await importSource(
-    "src/helpers/source-preview.ts",
-    { define },
-  );
+test("source sampling keeps split UTF-16 units when input buffers are reused", () => {
   const sampler = createSourceSampler();
   const chunk = Buffer.from([0xff, 0xfe, 0x61]);
   sampler.consume(chunk);
@@ -247,11 +240,7 @@ test("source sampling keeps split UTF-16 units when input buffers are reused", a
   ]);
 });
 
-test("UTF-16 binary checks ignore zeros across code unit boundaries", async () => {
-  const { createSourceSampler } = await importSource(
-    "src/helpers/source-preview.ts",
-    { define },
-  );
+test("UTF-16 binary checks ignore zeros across code unit boundaries", () => {
   // An odd first read keeps a split unit across subsequent even reads.
   const sampler = createSourceSampler();
   const prefix = Buffer.alloc(PREVIEW_READ_BYTES + 1, 1);
@@ -309,7 +298,7 @@ test(
         );
       },
     );
-    publishMock(t);
+    syncBuiltinMocks(t);
     for (const data of [
       Buffer.from([0xff]),
       Buffer.from([0xfe, 0xff, 0]),
@@ -337,11 +326,7 @@ test(
   },
 );
 
-test("binary-only sampling retains just the BOM prefix and checks late NULs", async () => {
-  const { createSourceSampler } = await importSource(
-    "src/helpers/source-preview.ts",
-    { define },
-  );
+test("binary-only sampling retains just the BOM prefix and checks late NULs", () => {
   for (const binary of [false, true]) {
     const sampler = createSourceSampler({ preview: false });
     sampler.consume(utf16.subarray(0, 1));

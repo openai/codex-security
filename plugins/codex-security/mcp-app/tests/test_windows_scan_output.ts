@@ -7,11 +7,10 @@ import fs, {
   readFileSync,
   readdirSync,
 } from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
 import { basename, join, resolve, win32 } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, test } from "node:test";
-import { importSource } from "./import-module.ts";
+import { importSource, syncBuiltinMocks } from "./import-module.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 import { open } from "./workbench-database-fixture.ts";
 
@@ -64,11 +63,7 @@ test("Windows archives and restores only into vacant destinations", async (t) =>
     }
     rename(from, to);
   });
-  syncBuiltinESMExports();
-  t.after(() => {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-  });
+  syncBuiltinMocks(t);
   const archive = () =>
     archiveTransaction(
       db,

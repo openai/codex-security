@@ -12,15 +12,8 @@ import fs, {
   unlink,
   type FileHandle,
 } from "node:fs/promises";
-import {
-  basename,
-  dirname,
-  isAbsolute,
-  join,
-  relative,
-  resolve,
-  sep,
-} from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
+import { relativeWithin } from "./trusted-executable";
 import type { ArtifactExportArguments } from "./artifact-format";
 import { ancestors } from "./helpers/inventory-paths";
 import { isSealedExport, verifyExportManifest } from "./sealed-contract";
@@ -150,9 +143,8 @@ export async function writeExportFile(
 ): Promise<void> {
   const scan = resolve(scanDir);
   const path = resolve(output);
-  const local = relative(scan, path);
-  const inside =
-    local !== ".." && !local.startsWith(`..${sep}`) && !isAbsolute(local);
+  const local = relativeWithin(scan, path);
+  const inside = local !== undefined;
   if (inside && local !== join("exports", localName))
     throw new ExportError(
       `${format.toUpperCase()} output path cannot overwrite a scan artifact`,

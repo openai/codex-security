@@ -18,7 +18,11 @@ import {
 } from "./contract-values";
 import { exportScanArtifact } from "./artifact-export";
 import { findingsSarif } from "./findings-sarif";
-import { compareCodePoints, escapeControls } from "./helpers/json";
+import {
+  compareCodePoints,
+  escapeControls,
+  unicodeEscape,
+} from "./helpers/json";
 import type {
   CoverageDocument,
   FindingsDocument,
@@ -35,6 +39,7 @@ import {
   digestSealedScanFiles,
   loadSealedContract,
   isSealedExport,
+  manifestIsSealed,
   readThreatModelExport,
   matchesSealedOutput,
   scanProvenance,
@@ -191,13 +196,6 @@ function populateArtifactEnvelope(
   }
 }
 
-export function manifestIsSealed(scan: Record<string, unknown>) {
-  return (
-    scan.artifacts != null &&
-    !(Array.isArray(scan.artifacts) && !scan.artifacts.length)
-  );
-}
-
 /** Bind an unsealed parent checkpoint, leaving final finding identities to sealing. */
 export function bindScanDraft(
   manifest: ScanManifest,
@@ -295,9 +293,7 @@ function populateFindingIdentities(scan: Scan, findings: FindingsDocument) {
 }
 
 function available(root: Reader, path: string) {
-  const file = root.openFile(portableRelativePath(path, "scan file"));
-  file?.close();
-  return !!file;
+  return root.hasFile(portableRelativePath(path, "scan file"));
 }
 
 function supplementary(scan: Scan, coverage: CoverageDocument) {
@@ -707,10 +703,7 @@ export async function writePreparedScanFinalization(
             ...(projectionWarnings ?? []),
             ...prepared.warnings,
           ].map((message) =>
-            message.replace(
-              /[\ud800-\udfff]/gu,
-              (unit) => "\\u" + unit.charCodeAt(0).toString(16),
-            ),
+            message.replace(/[\ud800-\udfff]/gu, unicodeEscape),
           ),
         ),
       ];

@@ -4,6 +4,7 @@ import { promisify } from "node:util";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, test } from "node:test";
+import { parseJson, stringifyJson } from "../src/helpers/json.ts";
 import { bundledMcpUrl, importSource } from "./import-module.ts";
 import { open } from "./workbench-database-fixture.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
@@ -11,7 +12,6 @@ import type * as Findings from "../src/workbench/findings.ts";
 
 const { indexFindings, storeFindings, listStoredFindings } =
   (await importSource("src/workbench/findings.ts")) as typeof Findings;
-const { parseJson, stringifyJson } = await importSource("src/helpers/json.ts");
 const { findPotentialDuplicates, listDedupeGroups } = (await importSource(
   "src/workbench/duplicates.ts",
 )) as typeof import("../src/workbench/duplicates.ts");

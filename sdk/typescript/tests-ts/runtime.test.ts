@@ -3007,8 +3007,19 @@ console.log(JSON.stringify({args,payload:input,details:"x".repeat(5_000_000)}));
     });
   });
 
+  test("legacy interpreter lookup requires an explicit selection", async () => {
+    const environment = { PATH: process.env["PATH"] };
+    await expect(resolvePluginPython({ environment })).rejects.toBeInstanceOf(
+      PluginPythonUnavailableError,
+    );
+    const configuredPath = nodeCommand().command;
+    expect(await resolvePluginPython({ configuredPath, environment })).toBe(
+      configuredPath,
+    );
+  });
+
   testPosix(
-    "resolve an explicitly configured executable without probing or ambient discovery",
+    "configured and inherited interpreter lookup respects protected roots and never runs the executable",
     async () => {
       const root = await temporaryDirectory();
       const bin = join(root, "bin");
@@ -3021,9 +3032,21 @@ console.log(JSON.stringify({args,payload:input,details:"x".repeat(5_000_000)}));
       });
       await symlink(bin, alias);
       const environment = { PATH: alias };
-      await expect(resolvePluginPython({ environment })).rejects.toThrow(
-        PluginPythonUnavailableError,
-      );
+      const inherited = { PATH: bin, PYTHON: "fixture" };
+      for (const options of [
+        { environment },
+        { environment, configuredPath: "fixture", allowPathLookup: false },
+        { environment, configuredPath: command, protectedRoot: root },
+        { environment: inherited, protectedRoot: root },
+        { environment: inherited, allowPathLookup: false },
+      ]) {
+        await expect(resolvePluginPython(options)).rejects.toBeInstanceOf(
+          PluginPythonUnavailableError,
+        );
+      }
+      await expect(
+        resolvePluginPython({ environment: inherited }),
+      ).resolves.toBe(command);
       await expect(
         resolvePluginPython({
           configuredPath: join(alias, "fixture"),
@@ -3032,26 +3055,12 @@ console.log(JSON.stringify({args,payload:input,details:"x".repeat(5_000_000)}));
       ).resolves.toBe(command);
       await expect(
         resolvePluginPython({
-          configuredPath: "fixture",
-          environment,
-          allowPathLookup: false,
-        }),
-      ).rejects.toThrow(PluginPythonUnavailableError);
-      await expect(
-        resolvePluginPython({
-          configuredPath: command,
-          protectedRoot: root,
-          environment,
-        }),
-      ).rejects.toThrow(PluginPythonUnavailableError);
-      await expect(
-        resolvePluginPython({
           configuredPath: command,
           environment,
           signal: AbortSignal.abort(),
         }),
       ).rejects.toMatchObject({ name: "AbortError" });
-      expect(existsSync(marker)).toBe(false);
+      await expect(stat(marker)).rejects.toMatchObject({ code: "ENOENT" });
     },
   );
 

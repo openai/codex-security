@@ -38,13 +38,13 @@ import {
   installStaleSkill,
 } from "./cli-fixtures.js";
 import { copyCompletedScan, PLUGIN_ROOT } from "./plugin-root.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { runCapturedCli, failingOutput } from "./support/cli-run.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "codex-security-export-",
 );
-afterEach(cleanup);
 
 describe("CLI", () => {
   test.each([
@@ -99,11 +99,10 @@ describe("CLI", () => {
 
       const expected = status === 0 ? bytes : Buffer.alloc(0);
       const args = ["export", directory, "--export-format=json", "--output=-"];
-      const python = join(directory, "missing-python");
-      for (const extra of [[], ["--python", python]]) {
-        const { stdout } = await expectCliExit(status, [...args, ...extra]);
-        expect(Buffer.from(stdout)).toEqual(expected);
-      }
+      if (scenario === "sealed report" || scenario === "modified sealed report")
+        args.push("--python", join(directory, "missing-python"));
+      const { stdout } = await expectCliExit(status, args);
+      expect(Buffer.from(stdout)).toEqual(expected);
     },
   );
 
@@ -852,9 +851,8 @@ describe("CLI", () => {
       const cli = await expectCliExit(2, ["export", scan, "--output", output]);
       expect(cli.stdout).toBe("");
       expect(cli.stderr).toContain(
-        `scan directory ${escaped}: expected an existing non-symlink directory`,
+        `scan directory ${escaped}: expected an existing non-symlink directory: No such file or directory`,
       );
-      expect(cli.stderr).toContain("No such file or directory");
       expect(cli.stderr).not.toMatch(/[\u001b\u009b]/);
       await expect(
         exportArtifact({ source: { directory: scan }, output }),
@@ -877,8 +875,8 @@ describe("CLI", () => {
     ]);
     expect(await readFile(outside, "utf8")).toBe("unchanged\n");
     expect((await lstat(output)).isSymbolicLink()).toBe(true);
-    expect(stderr).toMatch(
-      /codex-security: results\.sarif: (?:expected a regular non-symlink file|\[Errno 22\] scan-local files must not be reparse points)/u,
+    expect(stderr).toContain(
+      "codex-security: results.sarif: expected a regular non-symlink file",
     );
   });
 

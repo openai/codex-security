@@ -31,7 +31,7 @@ import {
   seedPublicationScan,
 } from "./support/publication-history.js";
 import { reseal } from "./support/sealed-scan.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
 const scanId = "22222222-2222-4222-8222-222222222222";
 const options = {
@@ -39,9 +39,7 @@ const options = {
   teamId: "team-example",
   projectId: "project-example",
 } as const;
-const { temporaryDirectory, cleanup } =
-  createApiTestFixtures("publication-store-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "publication-store-");
 
 async function fixture(settings?: Parameters<typeof publicationHistory>[2]) {
   const history = await publicationHistory(

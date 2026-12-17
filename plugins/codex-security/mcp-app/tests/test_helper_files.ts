@@ -2,11 +2,14 @@ import assert from "node:assert/strict";
 import { syncBuiltinESMExports } from "node:module";
 import { execFileSync, spawnSync } from "node:child_process";
 import nodeFs, { promises as fs } from "node:fs";
-import { mkdir, rm, symlink } from "node:fs/promises";
+import { mkdir, symlink } from "node:fs/promises";
 import { join, toNamespacedPath } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { after, test, type TestContext } from "node:test";
+import { replaceFile, resolvedPathText } from "../src/helpers/helper-files.ts";
+import { expandHome } from "../src/helpers/resolve-security-md.ts";
+import { sqliteFilename } from "../src/windows-path.ts";
 import {
   bundledMcpUrl,
   bundledMcpDefine,
@@ -18,18 +21,6 @@ import { registerWorkerExecutableFirstLaunchTests } from "./windows_executable_f
 const define = bundledMcpDefine("helpers");
 const windows = { skip: process.platform !== "win32" };
 const packagedHelper = bundledMcpUrl("helpers");
-const { replaceFile, resolvedPathText } = (await importSource(
-  "src/helpers/helper-files.ts",
-  {
-    define,
-  },
-)) as typeof import("../src/helpers/helper-files.ts");
-const { expandHome } = (await importSource(
-  "src/helpers/resolve-security-md.ts",
-)) as typeof import("../src/helpers/resolve-security-md.ts");
-const { sqliteFilename } = (await importSource(
-  "src/windows-path.ts",
-)) as typeof import("../src/windows-path.ts");
 const directories = createTemporaryDirectories(true);
 after(() => directories.cleanup());
 

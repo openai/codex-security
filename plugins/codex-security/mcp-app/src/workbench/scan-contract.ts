@@ -28,12 +28,13 @@ function allowedKinds(scan: Row) {
     : ["git_worktree"];
 }
 
-export function scanContract(
-  scan: Row,
-  recipe = scan.recipe_json === null
+export function scanRecipe(scan: Row) {
+  return scan.recipe_json === null
     ? undefined
-    : publicRecipe(String(scan.recipe_json)),
-) {
+    : publicRecipe(String(scan.recipe_json));
+}
+
+export function scanContract(scan: Row, recipe = scanRecipe(scan)) {
   const diff = scan.mode === "diff";
   const target = recipe?.target;
   if (

@@ -6,17 +6,15 @@ import { contractJson, parseContractJson } from "../contract-json";
 import type { ScanManifest } from "../models";
 import { asRecord, isRecord } from "../record";
 import { openScanReadRoot, type FileVersions } from "../scan-read-root";
-import { manifestIsSealed } from "../scan-finalization";
-import { trackingReviewState } from "../sealed-contract";
+import { manifestIsSealed, trackingReviewState } from "../sealed-contract";
 import {
-  completionRecipe,
   readCompletionArtifact,
   readCompletionFile,
   type CompletionScan,
 } from "./completion-binding";
 import { trustedRoot } from "./finding-artifacts";
 import { matchesParentCheckpoints } from "./parent-checkpoints";
-import { scanContract } from "./scan-contract";
+import { scanContract, scanRecipe } from "./scan-contract";
 import type { Observations } from "./worker-observation";
 
 type Document = Record<string, unknown>;
@@ -232,7 +230,7 @@ export function captureParent(
   let importSource: string | undefined;
   if (scan.launch_kind === "import" && head === undefined) {
     const imported = asRecord(asRecord(body.extensions)?.import);
-    const format = asRecord(completionRecipe(scan)?.import)?.format;
+    const format = asRecord(scanRecipe(scan)?.import)?.format;
     if (
       (format !== "csv" && format !== "json") ||
       format !== imported?.format ||

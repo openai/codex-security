@@ -1,20 +1,17 @@
 import assert from "node:assert/strict";
 import { cp, mkdir, readFile, readdir, rm } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { test } from "node:test";
 import { writeJson } from "./support/json.ts";
+import { installedPlugin } from "./support/commands.ts";
 import { startRpcServer } from "./support/rpc-server.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
-
-const source =
-  process.env.CODEX_SECURITY_TEST_PLUGIN_ROOT ??
-  resolve(import.meta.dirname, "../../../../sdk/typescript/_bundled_plugin");
 
 test("installed worker MCP saves threat models with an empty PATH", async (t) => {
   const root = await temporaryDirectory("threatmodel-installed-", true);
   t.after(() => rm(root, { recursive: true, force: true }));
   const pluginRoot = join(root, "installed plugin");
-  await cp(source, pluginRoot, { recursive: true });
+  await cp(installedPlugin, pluginRoot, { recursive: true });
   const artifactRoot = join(root, "artifacts");
   const repoRoot = join(root, "repository");
   const emptyPath = join(root, "empty-path");

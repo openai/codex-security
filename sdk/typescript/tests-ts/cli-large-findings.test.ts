@@ -4,10 +4,9 @@ import { afterEach, expect, test } from "bun:test";
 import { main } from "../src/cli.js";
 import { dependencies } from "./cli-fixtures.js";
 import { createCliTest } from "./support/cli-run.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures("large-finding-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "large-finding-");
 
 test.each(["validate", "patch", "verify-fix"])(
   "%s reads a complete oversized finding file",

@@ -53,7 +53,7 @@ import { readSavedScanLifecycle } from "../src/saved-scan-bootstrap.js";
 import { git, initGitFixture } from "./git-fixture.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import {
-  createApiTestFixtures,
+  useTestDirectory,
   removeTemporaryDirectory,
 } from "./support/temporary-directories.js";
 import { parseJsonLines, readJson, writeJson } from "./support/json.js";
@@ -62,8 +62,7 @@ import { nodeCommand, runCommand, writeSource } from "./support/shell.js";
 import { startMcpClient } from "../../../plugins/codex-security/mcp-app/tests/support/mcp-client.js";
 
 const { severityRubric } = hostedContract.run.params;
-const { cleanup, temporaryDirectory } = createApiTestFixtures("hosted-scan-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "hosted-scan-");
 
 test("a canceled owner stage preserves the sealed base scan", async () => {
   const controller = new AbortController();
@@ -1923,15 +1922,11 @@ test("standalone SDK rejects local scan options and configuration before dispatc
 });
 
 test("ordinary SDK rejects the removed hosted option instead of using local inference", async () => {
-  const client = new CodexSecurity();
-  try {
-    await expect(
-      client.run("unused-repository", {
-        // @ts-expect-error Legacy JavaScript callers must fail before local inference.
-        hosted: {},
-      }),
-    ).rejects.toThrow("Use runHostedScan with an executor");
-  } finally {
-    await client.close();
-  }
+  await using client = new CodexSecurity();
+  await expect(
+    client.run("unused-repository", {
+      // @ts-expect-error Legacy JavaScript callers must fail before local inference.
+      hosted: {},
+    }),
+  ).rejects.toThrow("Use runHostedScan with an executor");
 });

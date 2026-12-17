@@ -1,6 +1,6 @@
 import { isDeepStrictEqual as equal } from "node:util";
 import { codeCatalogs, nonblank, mergeCauses } from "../finding-evidence";
-import { parseJsonNumbers } from "../helpers/json";
+import { jsonFloat, parseJsonNumbers } from "../helpers/json";
 import { isRecord } from "../record";
 
 type Fields = Record<string, unknown>;
@@ -43,15 +43,7 @@ function size(value: unknown): number {
     }
     return Math.max(2, n);
   }
-  if (typeof value === "number") {
-    // Integer tokens are bigints. Float tokens retain a decimal point or
-    // use scientific notation with at least two exponent digits.
-    if (Object.is(value, -0)) return 4;
-    const abs = Math.abs(value);
-    if (abs >= 1e16 || (abs > 0 && abs < 1e-4))
-      return value.toExponential().replace(/e-(\d)$/u, "e-0$1").length;
-    if (Number.isInteger(value)) return String(value).length + 2;
-  }
+  if (typeof value === "number") return jsonFloat(value).length;
   return String(value).length;
 }
 

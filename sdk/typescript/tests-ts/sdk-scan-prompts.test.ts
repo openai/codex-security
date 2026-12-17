@@ -7,7 +7,7 @@ import { main } from "../src/cli.js";
 import { capture, dependencies } from "./cli-fixtures.js";
 import { TestClient } from "./support/api-client.js";
 import { preparedRuntime } from "./support/api-events.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 import { rejecting } from "./support/errors.js";
 import {
   prepareKnowledgeBase,
@@ -20,8 +20,7 @@ import {
 } from "../src/scan-inputs.js";
 import { workbenchCommand } from "./support/workbench-command.js";
 
-const { cleanup, temporaryDirectory } = createApiTestFixtures();
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
 async function register(repository: string, options: ScanOptions) {
   const home = await temporaryDirectory();

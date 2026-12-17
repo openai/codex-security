@@ -166,26 +166,20 @@ export async function prepareWorker(
     // A failure can retain an existing artifact even before it has a digest.
     const root = openScanReadRoot(readScan(database, scanId).directory, true);
     try {
-      const file = root.openFile(patch.path);
-      if (!file)
+      if (!root.hasFile(patch.path))
         throw new Error("Patch path must identify a scan-local regular file.");
-      file.close();
     } finally {
       root.close();
     }
   }
   const base = optional(request.baseRevision, 512);
-  if (
-    action &&
-    !bytes &&
-    !(await requireMatchingPatchDigest(
+  if (action && !bytes)
+    await requireMatchingPatchDigest(
       database,
       scanId,
       patch.path,
       patch.digest,
-    ))
-  )
-    return;
+    );
   if (
     (action === "apply" || action === "verify") &&
     base !== current.base_revision
