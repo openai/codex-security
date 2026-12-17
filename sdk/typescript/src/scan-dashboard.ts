@@ -121,11 +121,16 @@ interface ComponentView {
 
 type DashboardActivityKind = ScanActivity["kind"] | "status" | "warning";
 
+interface InlineMark {
+  start: number;
+  text: string;
+  style: "code" | "bold" | { href: string };
+}
+
 interface DashboardActivityLine {
   text: string;
   kind: DashboardActivityKind | "path" | "code";
-  contentStart?: number;
-  markup?: ReturnType<typeof inlineMarkup>["markup"];
+  markup?: InlineMark[];
 }
 
 const ACTIVITY_MARKERS: Record<DashboardActivityKind, string> = {
@@ -347,7 +352,9 @@ export class ScanDashboard {
           else
             budget.error = `Enter a finite total above ${formatUsd(minimum)}.`;
         } else if (key === "\u007F" || key === "\b") {
-          budget.input = budget.input.slice(0, -1);
+          const segments = graphemes.segment(budget.input);
+          const last = segments.containing(budget.input.length - 1);
+          if (last) budget.input = budget.input.slice(0, last.index);
         } else if (key === "\u0015") {
           budget.input = "";
         } else if (!key.startsWith("\u001B") && key >= " ") {
@@ -855,11 +862,17 @@ export class ScanDashboard {
       const activity = typeof line !== "string";
       const text = activity ? line.text : line;
       let value = fitLine(terminalText(text), width);
+      if (activity && line.markup)
+        value = renderInline(
+          value,
+          line.markup,
+          color,
+          line.kind === "message",
+        );
       if (color) {
         const kind = activity ? line.kind : index === 0 ? "title" : undefined;
         value = styleLine(value, kind, activity && this.#view === "details");
       }
-      if (activity) value = renderInline(value, line, color);
       return ERASE_LINE + value;
     };
     return CURSOR_HOME + lines.map(format).join("\n");
@@ -1235,8 +1248,7 @@ export class ScanDashboard {
           cache.lines.push({
             text,
             kind: "path",
-            markup,
-            contentStart: prefix.length,
+            markup: markup?.(text, prefix.length),
           });
         }
       }
@@ -1255,7 +1267,6 @@ export class ScanDashboard {
       prefix: string,
       value: string,
       kind: DashboardActivityLine["kind"],
-      generatedPrefix = "",
     ): void => {
       prefix = fitActivityPrefix(prefix, width);
       if (kind !== "message" && kind !== "reasoning") {
@@ -1286,12 +1297,8 @@ export class ScanDashboard {
           lines.push({
             text,
             kind: fenced ? "code" : kind,
-            markup,
-            contentStart: prefix.length + generatedPrefix.length,
+            markup: markup?.(text, prefix.length),
           });
-          generatedPrefix = generatedPrefix
-            .slice(text.length - prefix.length)
-            .trimStart();
           started = true;
         }
       }
@@ -1320,7 +1327,7 @@ export class ScanDashboard {
       const worker =
         entry.worker === undefined ? "" : `worker ${entry.worker} · `;
       const prefix = `  ${timestamp} ${icon} `;
-      append(prefix, `${worker}${entry.description}`, kind, worker);
+      append(prefix, `${worker}${entry.description}`, kind);
       for (const path of entry.paths) {
         append(" ".repeat(prefix.length), path, "path");
       }
@@ -1398,68 +1405,73 @@ function detailsText(value: unknown): string {
 }
 
 function inlineMarkup(source: string, view: "details" | "activity") {
-  const code: string[] = [];
-  const bold: string[] = [];
-  const links: { label: string; target: string }[] = [];
   const pattern =
     view === "details"
       ? /`([^`\r\n]+)`|\*\*([^*\r\n]+)\*\*/gu
       : /`([^`\r\n]+)`|\[([^\]\r\n]+)\]\(([^)\r\n]+)\)/gu;
-  const text = source.replaceAll(pattern, (_match, inline, label, target) => {
-    if (inline !== undefined) code.push(inline);
-    else if (view === "details") bold.push(label);
-    else links.push({ label, target });
-    return inline ?? label;
-  });
-  if (!code.length && !bold.length && !links.length) return { text };
-  return { text, markup: { code, bold, links } };
+  const marks: InlineMark[] = [];
+  let text = "";
+  let offset = 0;
+  for (const match of source.matchAll(pattern)) {
+    const [raw, code, label = "", target] = match;
+    text += stripAnsi(source.slice(offset, match.index));
+    const value = terminalText(code ?? label);
+    const href = target && safeHyperlinkTarget(target);
+    if (code || view === "details" || href)
+      marks.push({
+        start: text.length,
+        text: value,
+        style: href ? { href } : code ? "code" : "bold",
+      });
+    text += value;
+    offset = match.index + raw.length;
+  }
+  text += source.slice(offset);
+  if (!marks.length) return { text };
+
+  // Wrapping can drop whitespace between rows. Locate the next row in source
+  // order so identical text never borrows a different occurrence's link.
+  const visible = terminalText(text);
+  let cursor = 0;
+  let next = 0;
+  function markup(line: string, prefix: number) {
+    const body = line.slice(prefix);
+    const start = visible.indexOf(body, cursor);
+    if (start < 0) return;
+    cursor = start + body.length;
+    const row: InlineMark[] = [];
+    for (
+      let mark = marks[next];
+      mark && mark.start < cursor;
+      mark = marks[++next]
+    ) {
+      if (mark.start >= start && mark.start + mark.text.length <= cursor)
+        row.push({ ...mark, start: prefix + mark.start - start });
+    }
+    return row.length ? row : undefined;
+  }
+  return { text, markup };
 }
 
 function renderInline(
   value: string,
-  line: DashboardActivityLine,
+  marks: InlineMark[],
   color: boolean,
+  message: boolean,
 ): string {
-  if (!line.markup) return value;
-  const { bold, code, links } = line.markup;
-  // Even indices hold visible text. Keep controls separate so later matches
-  // cannot style a previous link's target or span a formatting boundary.
-  const parts = value.split(
-    /(\u001B\[[0-?]*[ -/]*[@-~]|\u001B\][\s\S]*?(?:\u0007|\u001B\\))/gu,
-  );
-  function wrap(text: string, open: string, close: string) {
-    if (!value.includes(text)) return;
-    let skip = line.contentStart ?? 0;
-    for (let i = 0; i < parts.length; i += 2) {
-      const part = parts[i]!;
-      const start = part.indexOf(text, skip);
-      if (start >= 0) {
-        parts.splice(
-          i,
-          1,
-          part.slice(0, start),
-          open,
-          text,
-          close,
-          part.slice(start + text.length),
-        );
-        return;
-      }
-      skip = Math.max(0, skip - part.length);
-    }
+  let output = "";
+  let cursor = 0;
+  for (const { start, text, style } of marks) {
+    if (!value.startsWith(text, start)) continue;
+    output += value.slice(cursor, start);
+    if (typeof style === "object")
+      output += `\u001B]8;;${style.href}\u0007${text}\u001B]8;;\u0007`;
+    else if (!color) output += text;
+    else if (style === "bold") output += `\u001B[1m${text}\u001B[22m`;
+    else output += `\u001B[2m${text}\u001B[22m${message ? "\u001B[1m" : ""}`;
+    cursor = start + text.length;
   }
-  if (color) {
-    for (const text of bold) wrap(text, "\u001B[1m", "\u001B[22m");
-    const restore =
-      line.kind === "message" ? "\u001B[22m\u001B[1m" : "\u001B[22m";
-    for (const text of code) wrap(text, "\u001B[2m", restore);
-  }
-  for (const { label, target } of links) {
-    const safe = safeHyperlinkTarget(target);
-    if (safe !== undefined)
-      wrap(label, `\u001B]8;;${safe}\u0007`, "\u001B]8;;\u0007");
-  }
-  return parts.join("");
+  return output + value.slice(cursor);
 }
 
 function safeHyperlinkTarget(value: string): string | undefined {
