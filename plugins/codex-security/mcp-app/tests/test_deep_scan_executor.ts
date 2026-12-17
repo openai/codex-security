@@ -2236,23 +2236,30 @@ async function testManagedWorkerApprovals() {
       CODEX_SECURITY_CONFIG_PATH: config,
       CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: undefined,
       FAKE_CODEX_REQUIREMENTS: "null",
+      FAKE_CODEX_MODEL: "provider/inherited",
     });
-    const run = writerFixture(
+    const run = writerFixture(fixture.root, prompt, output);
+    const explicit = writerFixture(
       fixture.root,
       prompt,
       output,
-      "provider/test-model",
+      "provider/override",
     );
     const user = { allowedApprovalsReviewers: ["user"] };
     const managed = { allowedApprovalPolicies: ["on-request"] };
+    const autoReview = (model: string) => ({
+      ...managed,
+      autoReview: { requiredOnModels: [model] },
+    });
     try {
-      for (const requirements of [
-        { ...managed, allowedApprovalsReviewers: ["auto_review"] },
-        { ...managed, autoReview: { requiredOnModels: ["test-model"] } },
-        { allowedApprovalPolicies: ["untrusted"] },
-      ]) {
+      for (const [launch, requirements] of [
+        [run, { ...managed, allowedApprovalsReviewers: ["auto_review"] }],
+        [run, autoReview("inherited")],
+        [explicit, autoReview("override")],
+        [run, { allowedApprovalPolicies: ["untrusted"] }],
+      ] as const) {
         process.env.FAKE_CODEX_REQUIREMENTS = JSON.stringify(requirements);
-        await assert.rejects(run("saved"), {
+        await assert.rejects(launch("saved"), {
           name: "DeepScanNonRetryableError",
           message: /approval_policy.*approvals_reviewer.*Standard scan/,
         });
@@ -2261,7 +2268,7 @@ async function testManagedWorkerApprovals() {
       for (const [requirements, policy, reviewer] of [
         [null, "never", "auto_review"],
         [managed, "on-request", "user"],
-        [{ ...managed, ...user }, "on-request", "user"],
+        [{ ...autoReview("override"), ...user }, "on-request", "user"],
         [
           { ...user, allowedApprovalPolicies: ["on-request", "never"] },
           "never",
@@ -2273,6 +2280,7 @@ async function testManagedWorkerApprovals() {
           await run(id);
           const { argv } = await readJson(fixture.markerPath);
           if (id) assertFlagPair(argv, "resume", id);
+          assert.ok(!argv.includes("--model"));
           assert.deepEqual(
             nativeConfigOverrides(argv)
               .filter((flag) => flag.startsWith("approval"))

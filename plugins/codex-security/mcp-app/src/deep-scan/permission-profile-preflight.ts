@@ -407,37 +407,35 @@ export async function preflightDeepScanWorkerPermissionProfile(
         : managedPolicyRejectedError(options.context);
     }
     const config = verifiedWorkerConfig(options, configResponse);
-    const settings = {
-      mcpServerNames: Object.keys(record(config.mcp_servers) ?? {}),
-      approvals:
-        options.worker &&
-        workerApprovals(
-          await client.request("configRequirements/read"),
-          config.approvals_reviewer,
-          options.worker.model,
-        ),
-    };
+    const model =
+      options.worker?.model ||
+      (typeof config.model === "string" ? config.model : undefined);
+    const approvals =
+      options.worker &&
+      workerApprovals(
+        await client.request("configRequirements/read"),
+        config.approvals_reviewer,
+        model,
+      );
     const writerUnavailable = await checkWorkerWriter(
       client,
       options,
       configResponse,
+      model,
     );
-    if (writerUnavailable)
-      return { useOpenAiApiKey: false, ...settings, writerUnavailable };
-    if (
-      !options.allowOpenAiApiKeyFallback ||
-      config.forced_login_method === "chatgpt"
-    )
-      return { useOpenAiApiKey: false, ...settings };
-    // Reuse Codex's selected credential store, including keyring, instead of
-    // interpreting auth.json here. Custom provider auth is loaded privately by exec.
-    const account = await client.request("account/read", {
-      refreshToken: false,
-    });
+    // Let Codex check its selected credential store, including the keyring.
+    const account =
+      !writerUnavailable &&
+      options.allowOpenAiApiKeyFallback &&
+      config.forced_login_method !== "chatgpt"
+        ? await client.request("account/read", { refreshToken: false })
+        : undefined;
     return {
-      ...settings,
+      approvals,
+      mcpServerNames: Object.keys(record(config.mcp_servers) ?? {}),
+      writerUnavailable,
       useOpenAiApiKey:
-        account.requiresOpenaiAuth === true && account.account === null,
+        account?.requiresOpenaiAuth === true && account.account === null,
     };
   });
 }
@@ -513,6 +511,7 @@ async function checkWorkerWriter(
   client: AppServerPreflightClient,
   options: DeepScanPermissionProfilePreflightOptions,
   response: JsonRecord,
+  model: string | undefined,
 ) {
   const writer = options.artifactWriter;
   if (!writer) return;
@@ -520,11 +519,7 @@ async function checkWorkerWriter(
   const { filters, unavailable } = await effectiveWriterSettings(
     response,
     writer.profileSettings,
-    () =>
-      readWriterModel(
-        options,
-        options.worker?.model ?? record(response.config)?.model,
-      ),
+    () => readWriterModel(options, model),
   );
   if (unavailable) return unavailable;
   if (!Object.keys(filters).length) return checkWriterCatalog(client);
