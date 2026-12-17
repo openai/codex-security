@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { afterEach, expect, test, mock } from "bun:test";
 import { main } from "../src/cli.js";
 import { DiffTarget } from "../src/targets.js";
-import { resolvePluginPython, runWorkbench } from "../src/runtime.js";
+import { runWorkbench } from "../src/runtime.js";
 import { loadContract } from "../src/contract.js";
 import { ScanInterruptedError } from "../src/errors.js";
 import { TestClient } from "./support/api-client.js";
@@ -43,25 +43,20 @@ async function fixture(workbench: typeof runWorkbench = runWorkbench) {
     CODEX_HOME: join(root, "codex-home"),
     CODEX_SECURITY_STATE_DIR: join(root, "state"),
   };
-  const python = await resolvePluginPython({
-    environment,
-    protectedRoot: repository,
-  });
   const client = new TestClient(
-    { pythonPath: python },
+    {},
     {
       environment,
       runWorkbench: workbench,
-      resolvePluginPython: async () => python,
       prepareRuntime: rejecting("Mock scan initialized Codex"),
       matchFindings: rejecting("Mock scan called model matching"),
     },
   );
-  return { root, repository, client, environment, python };
+  return { root, repository, client, environment };
 }
 
 test("mock scans seal real artifacts and index shared and unique findings without Codex", async () => {
-  const { repository, client, environment, python } = await fixture();
+  const { repository, client, environment } = await fixture();
   const callbacks: string[] = [];
   const registrations: Array<
     Parameters<NonNullable<ScanOptions["onScanRegistered"]>>[0]
@@ -190,14 +185,15 @@ test("mock scans seal real artifacts and index shared and unique findings withou
       "export const example = 1;\n",
     );
     const history = await runWorkbench(
-      { python, pluginRoot: PLUGIN_ROOT, environment },
+      { pluginRoot: PLUGIN_ROOT, environment },
       ["list-scans", "--repository", repository],
     );
     expect(history["scans"]).toHaveLength(2);
-    const saved = await runWorkbench(
-      { python, pluginRoot: PLUGIN_ROOT, environment },
-      ["get-scan", "--scan-id", first.manifest.scan.id],
-    );
+    const saved = await runWorkbench({ pluginRoot: PLUGIN_ROOT, environment }, [
+      "get-scan",
+      "--scan-id",
+      first.manifest.scan.id,
+    ]);
     const savedScan = saved["scan"] as JsonObject;
     const finishedAt = first.manifest.scan.completedAt;
     expect(savedScan["updatedAt"]).toBe(finishedAt);
@@ -216,7 +212,7 @@ test("mock scans seal real artifacts and index shared and unique findings withou
     expect(showOutput.text()).toContain(finishedAt);
     expect(showOutput.text()).not.toContain("UPDATED");
     const recipe = await runWorkbench(
-      { python, pluginRoot: PLUGIN_ROOT, environment },
+      { pluginRoot: PLUGIN_ROOT, environment },
       ["get-scan-recipe", "--scan-id", first.manifest.scan.id],
     );
     const onTurn = mock((_repository: string, { mock }: ScanOptions) => mock);
@@ -420,7 +416,7 @@ test("mock scans bind clean Git, committed diff, and working-tree snapshots", as
 test.each(["abort", "close", "timeout"] as const)(
   "stopping mock generation via %s records its terminal outcome",
   async (stop) => {
-    const { client, repository, environment, python } = await fixture();
+    const { client, repository, environment } = await fixture();
     const controller = new AbortController();
     const onLifecycle = mock<NonNullable<ScanOptions["onLifecycle"]>>();
     try {
@@ -441,7 +437,7 @@ test.each(["abort", "close", "timeout"] as const)(
       );
       const terminal = stop === "timeout" ? "failed" : "canceled";
       const history = await runWorkbench(
-        { python, pluginRoot: PLUGIN_ROOT, environment },
+        { pluginRoot: PLUGIN_ROOT, environment },
         ["list-scans", "--repository", repository],
       );
       expect(history["scans"]).toMatchObject([
@@ -512,7 +508,7 @@ test.each([
 });
 
 test("history archive compatibility restores completed mock output after a checkout is replaced", async () => {
-  const { root, repository, client, environment, python } = await fixture();
+  const { root, repository, client, environment } = await fixture();
   const git = async (...args: string[]) => {
     const result = await runCommand(
       "git",
@@ -558,7 +554,7 @@ test("history archive compatibility restores completed mock output after a check
       manifest,
     );
     const history = await runWorkbench(
-      { python, pluginRoot: PLUGIN_ROOT, environment },
+      { pluginRoot: PLUGIN_ROOT, environment },
       ["list-scans", "--scan-root", output],
     );
     expect(

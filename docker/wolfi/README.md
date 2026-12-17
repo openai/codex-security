@@ -16,12 +16,14 @@ To test a local change, [build the image](#build-and-inspect), then
 
 ## Build and inspect
 
-The local build uses the scanner version in [payload/package.json](payload/package.json).
+The local build packages the current checkout with pnpm.
 Use a Linux amd64 builder with user namespaces, Bubblewrap, OpenSSL, and the
 tool versions listed by [`build.sh --help`](build.sh). Runtime tests also
 require Docker. Run these commands from the repository root:
 
 ```sh
+pnpm --dir sdk/typescript install --frozen-lockfile
+pnpm --dir plugins/codex-security/mcp-app install --frozen-lockfile
 docker/wolfi/build.sh /tmp/codex-security-wolfi
 docker load --input /tmp/codex-security-wolfi/image.tar
 docker run --rm --pull=never --network=none codex-security:wolfi-amd64 --version
@@ -29,7 +31,7 @@ docker run --rm --pull=never --network=none codex-security:wolfi-amd64 --version
 
 Use a new output directory for each build. Alongside the Docker archive,
 the builder writes the signed scanner APK and index, apko locks, SPDX SBOMs,
-a [component inventory](verify-public.py), and a signed `SHA256SUMS`. To verify
+a [component inventory](verify-public.mts), and a signed `SHA256SUMS`. To verify
 the saved files later, use the public key retained from that build:
 
 ```sh
@@ -87,7 +89,8 @@ using refreshed OS pins, follow the [container backfill instructions](../README.
 
 ### Wolfi-only OS updates
 
-Choose an existing `X.Y.Z-wolfi-amd64` release. Update the OS pins and increment
+Choose an existing `X.Y.Z-wolfi-amd64` release built with the Node-only recipe.
+Earlier scanners still require their original runtime. Update the OS pins and increment
 `image_revision` in [build-inputs.json](build-inputs.json) in the same PR. After
 it merges, run the following on protected `main`, substituting the scanner version
 for `X.Y.Z`.
@@ -112,9 +115,11 @@ image digest.
 and runtime packages. [build-inputs.json](build-inputs.json) pins their resolved
 lock identities and Wolfi's signing key. The build downloads the locked builder
 APKs, verifies their bytes, and gives melange only a local, signed index of those
-files. For a local build, [the recipe's npm lock](payload/package-lock.json) pins
-the scanner and dependencies. Coordinated builds use the release runtime lock.
-[stage.py](payload/stage.py) checks the target dependency graph, skips npm
+files. Local builds and PR smoke tests generate a runtime lock from the
+checkout's npm archive. Coordinated builds use the verified release runtime lock.
+PRs also reproduce the pinned [published fixture](payload/package-lock.json)
+and compare its normalized tar digest before building the checkout.
+[stage.mts](payload/stage.mts) checks the target dependency graph, skips npm
 lifecycle scripts, and stages the Linux scanner. [melange.yaml](melange.yaml)
 checks the normalized tar hash before installing it. The APK includes the plugin,
 Codex, code-mode host, Bubblewrap, ripgrep, and license notices. It omits

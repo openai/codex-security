@@ -246,7 +246,6 @@ test.each([
             CODEX_SECURITY_SURFACE: "spoofed",
             ...(stored ? {} : { OPENAI_API_KEY: key }),
           },
-          resolvePluginPython: async () => "/managed/python",
           probeCodexSandbox: async () => {},
           repositoryRevision: async () => "deadbeef",
           runWorkbench: async (

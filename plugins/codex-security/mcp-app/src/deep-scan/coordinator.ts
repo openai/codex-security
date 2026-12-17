@@ -12,7 +12,6 @@ import {
   createDeepScanArtifacts,
   ensureDeepScanDirectories,
   readJsonObject,
-  requireRegularFile,
   writeJsonAtomic,
 } from "./artifacts.js";
 import {
@@ -52,6 +51,7 @@ import type {
   DeepScanTerminalReason,
   PersistedDeepScanWorker,
 } from "./types.js";
+import { replaceableFailureKinds } from "./types.js";
 
 const RETRY_DELAYS_MS = [60_000, 180_000, 540_000] as const;
 // Native Codex user-message limit, also used in sdk/typescript/src/codex-prompt.ts.
@@ -107,7 +107,11 @@ export { DeepScanNonRetryableError } from "./errors.js";
 /** Runs independent Standard scans and publishes their union. */
 export class DeepScanCoordinator {
   private readonly abortController = new AbortController();
-  private readonly discoveryAbortController = new AbortController();
+  private readonly discoveryDeadline = new AbortController();
+  private readonly discoverySignal = AbortSignal.any([
+    this.abortController.signal,
+    this.discoveryDeadline.signal,
+  ]);
   private readonly publicationAbortController = new AbortController();
   private readonly observationAbortController = new AbortController();
   private readonly clock: DeepScanClock;
@@ -129,7 +133,6 @@ export class DeepScanCoordinator {
   private externallyFailed = false;
   private failurePersisted = false;
   private setupComplete = false;
-  private discoveryDeadlineReached = false;
   private state: DeepScanRunState;
 
   constructor(private readonly options: CoordinatorOptions) {
@@ -144,8 +147,6 @@ export class DeepScanCoordinator {
     };
     this.artifacts = createDeepScanArtifacts(this.state.scanDir);
     this.discoveryWorkers = new DeepScanWorkerRunner({
-      signal: this.discoveryAbortController.signal,
-      scanSignal: this.abortController.signal,
       run: this.state,
       store: options.store,
       executor: options.executor,
@@ -156,14 +157,9 @@ export class DeepScanCoordinator {
       log: this.log,
       retryDelaysMs: options.retryDelaysMs ?? RETRY_DELAYS_MS,
       onNonRetryableError: (error) => this.abortController.abort(error),
+      signal: this.discoverySignal,
+      scanSignal: this.abortController.signal,
     });
-    this.abortController.signal.addEventListener(
-      "abort",
-      () => {
-        this.discoveryAbortController.abort(this.abortController.signal.reason);
-      },
-      { once: true },
-    );
     this.terminalResult = Promise.withResolvers<DeepScanRunState>();
   }
 
@@ -339,10 +335,7 @@ export class DeepScanCoordinator {
       if (this.canceled || this.externallyFailed) return;
 
       if (this.options.checkFreshTarget && isFreshRun(this.state)) {
-        await this.options.checkFreshTarget(
-          this.state,
-          this.discoveryAbortController.signal,
-        );
+        await this.options.checkFreshTarget(this.state, this.discoverySignal);
       }
       if (this.canceled || this.externallyFailed) return;
 
@@ -561,13 +554,12 @@ export class DeepScanCoordinator {
   }
 
   private stopDiscoveryAtDeadline(): void {
-    if (this.terminal || this.discoveryDeadlineReached) return;
-    this.discoveryDeadlineReached = true;
+    if (this.terminal || this.discoveryDeadline.signal.aborted) return;
     this.log({
       event: "discovery_deadline_reached",
       scanId: this.state.scanId,
     });
-    this.discoveryAbortController.abort("deep_scan_discovery_deadline_reached");
+    this.discoveryDeadline.abort("deep_scan_discovery_deadline_reached");
   }
 
   private scheduleHeartbeat(): void {
@@ -686,9 +678,10 @@ export class DeepScanCoordinator {
   private async runIterations(): Promise<LoopResult> {
     const { scanId, config } = this.state;
     const signal = this.abortController.signal;
+    const deadline = this.discoveryDeadline.signal;
     const accepted = await this.recoverAcceptedDiscoveries();
     let acceptedCount = accepted.length;
-    const persisted = this.state.persistedWorkers ?? [];
+    const persisted = this.state.workers;
     const merged = new Set(
       persisted.filter((w) => w.mergeState === "merged").map((w) => w.id),
     );
@@ -759,11 +752,10 @@ export class DeepScanCoordinator {
         if (error || worker.status === "succeeded") recordOutcome(error);
       }
     }
-    await this.options.store.updateProgress({
+    await this.options.store.startDiscovery(
       scanId,
-      phase: "discovery",
-      handoffClaimToken: this.options.handoffClaimToken,
-    });
+      this.options.handoffClaimToken,
+    );
 
     this.logProgress(acceptedCount);
 
@@ -812,19 +804,17 @@ export class DeepScanCoordinator {
         if (stop) throw stop;
       }
       if (errors >= config.stopAfterConsecutiveErrors && failure) {
-        throw discoveryErrorLimitError(
-          errors,
-          config.stopAfterConsecutiveErrors,
-          failure.kind,
-          failure.message,
+        throw new Error(
+          `Deep Scan stopped after ${errors} consecutive unsuccessful discovery workers ` +
+            `(limit: ${config.stopAfterConsecutiveErrors}); last failure (${failure.kind}): ${failure.message}`,
         );
       }
       if (
-        this.discoveryDeadlineReached ||
+        deadline.aborted ||
         streak >= config.stopAfterNoNew ||
         dispatched >= config.maxDiscoveryRuns
       ) {
-        if (!resultPath && !this.discoveryDeadlineReached) {
+        if (!resultPath && !deadline.aborted) {
           throw new Error(
             "Deep Scan reached its configured discovery limit without accepting a complete discovery" +
               (failure
@@ -833,7 +823,7 @@ export class DeepScanCoordinator {
           );
         }
         const reason =
-          !this.discoveryDeadlineReached && streak >= config.stopAfterNoNew
+          !deadline.aborted && streak >= config.stopAfterNoNew
             ? "saturated"
             : "capped";
         return { reason, result: resultPath ? result : undefined, resultPath };
@@ -859,18 +849,14 @@ export class DeepScanCoordinator {
           batch.push(outcome.worker);
           acceptedCount++;
         } else if (outcome.status === "failed") {
-          if (!outcome.replaceableFailureKind) throw outcome.error;
-          recordOutcome({
-            kind: outcome.replaceableFailureKind,
-            message: outcome.error.message,
-          });
+          recordOutcome({ kind: outcome.kind, message: outcome.error.message });
           this.log({
             event: "discovery_worker_replaced",
             scanId,
             workerId: outcome.workerId,
-            reason: outcome.replaceableFailureKind,
+            reason: outcome.kind,
           });
-        } else if (!this.discoveryDeadlineReached) {
+        } else if (!deadline.aborted) {
           throw new Error(
             `Discovery worker ${outcome.workerId} was canceled unexpectedly.`,
           );
@@ -993,9 +979,8 @@ export class DeepScanCoordinator {
         throw new Error("Deep Scan is missing its saved iteration result.");
       return { scanId: this.state.scanId, findings: [] };
     }
-    await requireRegularFile(resultPath, this.artifacts.dedupRoot);
     const result = parseStoredScanDraft(
-      await readJsonObject(resultPath),
+      await readJsonObject(resultPath, this.artifacts.dedupRoot),
       "Saved Deep Scan iteration",
       this.state.scanId,
       parseScanUnion,
@@ -1022,14 +1007,11 @@ export class DeepScanCoordinator {
     }
     const scans = labels.map(async (label) => {
       try {
-        const outcome = await this.discoveryWorkers.runDiscoveryWorker(
+        return await this.discoveryWorkers.runDiscoveryWorker(
           randomUUID(),
           label,
           previousFindings,
         );
-        if (outcome.status === "failed" && !outcome.replaceableFailureKind)
-          throw outcome.error;
-        return outcome;
       } catch (error) {
         this.abortController.abort(error);
         throw error;
@@ -1052,7 +1034,7 @@ export class DeepScanCoordinator {
 
   private async recoverAcceptedDiscoveries(): Promise<AcceptedDiscovery[]> {
     const recovered: AcceptedDiscovery[] = [];
-    for (const worker of this.state.persistedWorkers ?? []) {
+    for (const worker of this.state.workers) {
       if (worker.kind !== "discovery" || worker.status !== "succeeded")
         continue;
       if (!worker.resultManifestPath || !worker.completionSequence) {
@@ -1103,11 +1085,7 @@ export class DeepScanCoordinator {
 const systemClock: DeepScanClock = {
   now: () => Date.now(),
   sleep: async (delayMs, signal) => {
-    try {
-      await delay(delayMs, undefined, { signal });
-    } catch (error) {
-      throw signal.aborted ? abortError(signal.reason) : error;
-    }
+    await delay(delayMs, undefined, { signal });
   },
 };
 
@@ -1162,8 +1140,8 @@ function isFreshRun(state: DeepScanRunState): boolean {
   // A coordinator can persist the discovery phase before dispatching its first worker.
   return (
     state.dispatchedCount === 0 &&
-    !state.persistedWorkers?.some((worker) => worker.kind !== "setup") &&
-    (state.persistedDedupInputs?.length ?? 0) === 0
+    !state.workers.some((worker) => worker.kind !== "setup") &&
+    state.dedupInputs.length === 0
   );
 }
 
@@ -1190,29 +1168,11 @@ function persistedReplaceableFailure(
     !worker.error
   )
     return undefined;
-  const kinds: DeepScanReplaceableFailureKind[] = [
-    "policy_refusal",
-    "transient_error",
-    "invalid_discovery_artifacts",
-  ];
-  for (const kind of kinds) {
+  for (const kind of replaceableFailureKinds) {
     const prefix = `${kind}:`;
     if (worker.error.startsWith(prefix)) {
       return { kind, message: worker.error.slice(prefix.length).trim() };
     }
   }
   return undefined;
-}
-
-function discoveryErrorLimitError(
-  count: number,
-  limit: number,
-  kind: DeepScanReplaceableFailureKind,
-  message: string,
-  cause?: Error,
-): Error {
-  const detail =
-    `Deep Scan stopped after ${count} consecutive unsuccessful discovery workers ` +
-    `(limit: ${limit}); last failure (${kind}): ${message}`;
-  return cause ? new Error(detail, { cause }) : new Error(detail);
 }

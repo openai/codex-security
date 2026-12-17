@@ -17,10 +17,6 @@ function entryBytes(key: string, result: ScopeResult): number {
     (result.ruleExecution
       ? stringBytes(JSON.stringify(result.ruleExecution))
       : 0);
-  for (const scope of result.next) {
-    bytes += 128;
-    for (const value of Object.values(scope)) bytes += stringBytes(value);
-  }
   for (const { step, source, match } of result.evidence) {
     bytes +=
       256 +
@@ -68,7 +64,9 @@ export function createTraceCache(maxBytes = 16 * 1024 * 1024): TraceCache {
       return entry.result;
     },
     store(key, result) {
-      if (!result.complete) return;
+      // Only leaf evidence is covered by a file or batch fingerprint.
+      if (!result.complete || result.next.length || result.omissions?.length)
+        return;
       const bytes = entryBytes(key, result);
       if (bytes > maxBytes) return;
       const previous = entries.get(key);

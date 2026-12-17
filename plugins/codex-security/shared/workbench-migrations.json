@@ -610,6 +610,18 @@
     ]
   },
   {
+    "version": 84,
+    "name": "use exact macOS repository birth times",
+    "statements": []
+  },
+  {
+    "version": 85,
+    "name": "retain reviewed patch replay paths",
+    "statements": [
+      "ALTER TABLE finding_remediation_attempts ADD COLUMN replay_paths_json TEXT;"
+    ]
+  },
+  {
     "version": 87,
     "name": "Standard scan reviewed finding updates",
     "statements": [
