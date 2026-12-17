@@ -1498,6 +1498,19 @@ test("only safe Markdown links outside inline code and commands become clickable
   expect(t.raw()).not.toContain(pathToFileURL("/tmp/example.md").href);
 });
 
+test("link labels cannot select text inside an earlier hyperlink target", () => {
+  using t = terminal({ color: true });
+  record(
+    t.dashboard,
+    "links",
+    "See [source](https://example.test/report) and [report](https://example.test/view).",
+  );
+  expect(t.raw()).toContain(
+    "\u001B]8;;https://example.test/report\u0007source\u001B]8;;\u0007 and " +
+      "\u001B]8;;https://example.test/view\u0007report\u001B]8;;\u0007",
+  );
+});
+
 test("milestones and warnings stay distinguishable with and without color", () => {
   for (const color of [true, false]) {
     using t = terminal({ color });

@@ -125,14 +125,7 @@ interface DashboardActivityLine {
   text: string;
   kind: DashboardActivityKind | "path" | "code";
   contentStart?: number;
-  links?: readonly DashboardActivityLink[];
-  code?: readonly string[];
-  bold?: readonly string[];
-}
-
-interface DashboardActivityLink {
-  label: string;
-  target: string;
+  markup?: ReturnType<typeof inlineMarkup>["markup"];
 }
 
 const ACTIVITY_MARKERS: Record<DashboardActivityKind, string> = {
@@ -865,9 +858,8 @@ export class ScanDashboard {
       if (color) {
         const kind = activity ? line.kind : index === 0 ? "title" : undefined;
         value = styleLine(value, kind, activity && this.#view === "details");
-        if (activity) value = styleInlineCode(value, line);
       }
-      if (activity) value = linkActivity(value, line.links, line.contentStart);
+      if (activity) value = renderInline(value, line, color);
       return ERASE_LINE + value;
     };
     return CURSOR_HOME + lines.map(format).join("\n");
@@ -889,7 +881,7 @@ export class ScanDashboard {
       ) {
         this.#showComponent = true;
       } else {
-        const change = navigationOffset(key, () => this.#componentRows());
+        const change = navigationOffset(key, () => this.#componentPage().rows);
         this.#selectedComponent = Math.max(
           0,
           Math.min(
@@ -902,29 +894,57 @@ export class ScanDashboard {
     this.#refresh();
   }
 
-  #compactComponents(costLines: string[]): boolean {
-    return (
-      this.#width() < 60 || (this.#stream.rows ?? 24) < 11 + costLines.length
-    );
+  #componentPage() {
+    const width = this.#width();
+    const height = Math.max(1, this.#stream.rows ?? 24);
+    const costLines = this.#componentCostLines(width);
+    const available = height - 10 - costLines.length;
+    const compact = width < 60 || available < 1;
+    return { width, height, costLines, compact, rows: compact ? 1 : available };
   }
 
-  #componentRows(costLines = this.#componentCostLines()): number {
-    return this.#compactComponents(costLines)
-      ? 1
-      : (this.#stream.rows ?? 24) - 10 - costLines.length;
+  #componentCostLines(width: number) {
+    if (!this.#showCost) return [];
+    const costs: Readonly<ScanCost>[] = [];
+    let partial = false;
+    let waiting = true;
+    for (const { receipt, dashboard } of this.#components) {
+      const coverage = dashboard.#usageCoverage;
+      const cost = dashboard.#cost;
+      if (cost !== null) costs.push(cost);
+      if (!receipt.notStarted && (cost === null || coverage !== "complete"))
+        partial = true;
+      const { status } = receipt;
+      if (coverage !== null || (status !== "pending" && status !== "started"))
+        waiting = false;
+    }
+    const summary = costs.length
+      ? formatScanCosts(costs) + (partial ? " (partial)" : "")
+      : waiting
+        ? "waiting for usage"
+        : "unavailable";
+    const lines = [summary, "component scans only"];
+    const limit = this.#options.maxTotalCostUsd;
+    if (limit !== undefined) lines.push(`${formatUsd(limit)} total limit`);
+    const perComponent = this.#components[0]?.receipt.maxCostUsd;
+    if (perComponent !== undefined)
+      lines.push(`up to ${formatUsd(perComponent)} per component`);
+    return wrapActivity("  COST     ", lines.join(" · "), width);
   }
 
   #componentFrame(): string {
-    const width = this.#width();
-    const costLines = this.#componentCostLines();
-    const rows = this.#componentRows(costLines);
-    const first = Math.max(
-      0,
-      Math.min(
-        this.#selectedComponent - Math.floor(rows / 2),
-        this.#components.length - rows,
-      ),
-    );
+    const { width, height, costLines, compact, rows } = this.#componentPage();
+    const counts = { started: 0, pending: 0, completed: 0, failed: 0 };
+    let notStarted = 0;
+    let total = 0;
+    for (const { receipt } of this.#components) {
+      counts[receipt.status]++;
+      if (receipt.notStarted) notStarted++;
+      total += receipt.findingCount ?? 0;
+    }
+    const index = this.#selectedComponent;
+    const start = index - Math.floor(rows / 2);
+    const first = Math.max(0, Math.min(start, this.#components.length - rows));
     const visible = this.#components
       .slice(first, first + rows)
       .map(({ receipt, dashboard }) => {
@@ -939,12 +959,42 @@ export class ScanDashboard {
             : receipt.notStarted
               ? "Not started"
               : COMPONENT_STATUS[receipt.status];
-        return { receipt, status, progress };
+        return { receipt, status, progress, dashboard };
       });
-    const progressWidth = Math.max(
-      "Progress".length,
-      ...visible.map(({ progress }) => progress.length),
-    );
+    const selected = this.#components[index]?.receipt;
+    const findings = this.#componentSummary ?? beforeDeduplication(total);
+    const queue = `${counts.pending} queued · ${formatComponentFailures(counts.failed, notStarted)}`;
+    if (compact) {
+      const item = visible[0];
+      const lines = [
+        `COMPONENTS  ${counts.completed} done · ${counts.started} running`,
+        queue,
+      ];
+      if (item) {
+        const { receipt, status, progress, dashboard } = item;
+        lines.push(
+          `› ${first + 1}/${this.#components.length} ${receipt.name}`,
+          `${status} · ${progress}`,
+          `Findings: ${receipt.findingCount ?? "—"}`,
+        );
+        if (this.#showCost)
+          lines.push(`Cost: ${dashboard.#componentCostLabel()}`);
+        if (receipt.error) lines.push(receipt.error);
+      } else lines.push(this.#stage);
+      const scope = selected?.paths.join(", ") ?? "";
+      lines.push(...costLines, findings, scope, this.#stage);
+      const frame = lines.slice(0, height - 1);
+      while (frame.length < height - 1) frame.push("");
+      frame.push("↑↓ select · Enter view · Ctrl+C");
+      return this.#formatFrame(frame);
+    }
+    let progressWidth = "Progress".length;
+    let statusWidth = "Status".length;
+    for (const { progress, status } of visible) {
+      progressWidth = Math.max(progressWidth, progress.length);
+      statusWidth = Math.max(statusWidth, stringWidth(status));
+    }
+    // Offscreen prices still determine column widths in the full table.
     const costs = this.#showCost
       ? this.#components.map(({ dashboard }) => dashboard.#componentCostLabel())
       : [];
@@ -953,86 +1003,36 @@ export class ScanDashboard {
       width - 17 - progressWidth - (this.#showCost ? costWidth + 1 : 0);
     // When space is tight, share the original 35 status and progress columns
     // so adding the unit doesn't push the cost amount offscreen.
-    const statusWidth = Math.min(
-      Math.max(
-        "Status".length,
-        ...visible.map(({ status }) => stringWidth(status)),
-      ),
+    statusWidth = Math.min(
+      statusWidth,
       Math.max("Status".length, 35 - progressWidth, nameAndStatusWidth - 10),
     );
     const nameWidth = Math.max(10, nameAndStatusWidth - statusWidth);
-    const row = (
-      marker: string,
-      name: string,
-      status: string,
-      progress: string,
-      findings: string,
-      cost: string,
-    ): string =>
-      `  ${marker} ${fitCell(terminalText(name), nameWidth)} ${fitCell(terminalText(status), statusWidth)} ${progress.padStart(progressWidth)} ${findings.padStart(8)}${this.#showCost ? ` ${cost}` : ""}`;
-    const table = visible.map(({ receipt, status, progress }, index) =>
-      row(
-        first + index === this.#selectedComponent ? "›" : " ",
-        receipt.name,
-        status,
-        progress,
-        receipt.findingCount === undefined
-          ? "—"
-          : formatCount(receipt.findingCount),
-        costs[first + index] ?? "",
-      ),
-    );
+    const row = (item?: (typeof visible)[number], offset = 0) => {
+      const marker = item && first + offset === index ? "›" : " ";
+      const count = item?.receipt.findingCount;
+      const columns = [
+        `  ${marker}`,
+        fitCell(terminalText(item?.receipt.name ?? "Component"), nameWidth),
+        fitCell(terminalText(item?.status ?? "Status"), statusWidth),
+        (item?.progress ?? "Progress").padStart(progressWidth),
+        item
+          ? (count === undefined ? "—" : formatCount(count)).padStart(8)
+          : "Findings",
+      ];
+      if (this.#showCost) columns.push(item ? costs[first + offset]! : "Cost");
+      return columns.join(" ");
+    };
+    const table = visible.map(row);
     if (table.length === 0) table.push(`  ${this.#stage}…`);
     while (table.length < rows) table.push("");
-    const count = (status: ComponentReceipt["status"]) =>
-      this.#components.filter(({ receipt }) => receipt.status === status)
-        .length;
-    const notStarted = this.#components.filter(
-      ({ receipt }) => receipt.notStarted,
-    ).length;
-    const selected = this.#components[this.#selectedComponent]?.receipt;
-    const findings =
-      this.#componentSummary ??
-      beforeDeduplication(
-        this.#components.reduce(
-          (sum, { receipt }) => sum + (receipt.findingCount ?? 0),
-          0,
-        ),
-      );
-    if (this.#compactComponents(costLines)) {
-      const height = Math.max(1, this.#stream.rows ?? 24);
-      const item = visible[0];
-      const heading = [
-        `COMPONENTS  ${count("completed")} done · ${count("started")} running`,
-        `${count("pending")} queued · ${formatComponentFailures(count("failed"), notStarted)}`,
-        ...(item === undefined
-          ? [this.#stage]
-          : [
-              `› ${first + 1}/${this.#components.length} ${item.receipt.name}`,
-              `${item.status} · ${item.progress}`,
-              `Findings: ${item.receipt.findingCount ?? "—"}`,
-              ...(this.#showCost ? [`Cost: ${costs[first]}`] : []),
-              ...(item.receipt.error ? [item.receipt.error] : []),
-            ]),
-      ];
-      const detail = [
-        ...costLines,
-        findings,
-        selected?.paths.join(", ") ?? "",
-        this.#stage,
-      ];
-      const lines = [...heading, ...detail].slice(0, height - 1);
-      while (lines.length < height - 1) lines.push("");
-      lines.push("↑↓ select · Enter view · Ctrl+C");
-      return this.#formatFrame(lines);
-    }
     const divider = `  ${"─".repeat(Math.max(0, width - 4))}`;
     return this.#formatFrame([
       `  CODEX SECURITY  ·  COMPONENTS  ·  ${basename(this.#options.repository)}`,
       divider,
-      `  ${count("completed")} complete · ${count("started")} running · ${count("pending")} queued · ${formatComponentFailures(count("failed"), notStarted)}`,
+      `  ${counts.completed} complete · ${counts.started} running · ${queue}`,
       "",
-      row(" ", "Component", "Status", "Progress", "Findings", "Cost"),
+      row(),
       ...table,
       divider,
       `  SCOPE    ${selected?.paths.join(", ") ?? "waiting for component plan"}`,
@@ -1056,36 +1056,6 @@ export class ScanDashboard {
     const cost = formatScanCost(this.#cost);
     // Narrow terminals can clip everything after the price range.
     return this.#usageCoverage === "partial" ? `(partial) ${cost}` : cost;
-  }
-
-  #componentCostLines(): string[] {
-    if (!this.#showCost) return [];
-    const costs = this.#components.flatMap(({ dashboard }) =>
-      dashboard.#cost === null ? [] : [dashboard.#cost],
-    );
-    let summary: string;
-    if (costs.length) {
-      const partial = this.#components.some(
-        ({ dashboard, receipt }) =>
-          !receipt.notStarted &&
-          (dashboard.#cost === null || dashboard.#usageCoverage !== "complete"),
-      );
-      summary = formatScanCosts(costs) + (partial ? " (partial)" : "");
-    } else {
-      const waiting = this.#components.every(
-        ({ dashboard, receipt }) =>
-          dashboard.#usageCoverage === null &&
-          (receipt.status === "pending" || receipt.status === "started"),
-      );
-      summary = waiting ? "waiting for usage" : "unavailable";
-    }
-    const lines = [summary, "component scans only"];
-    if (this.#options.maxTotalCostUsd !== undefined)
-      lines.push(`${formatUsd(this.#options.maxTotalCostUsd)} total limit`);
-    const perComponent = this.#components[0]?.receipt.maxCostUsd;
-    if (perComponent !== undefined)
-      lines.push(`up to ${formatUsd(perComponent)} per component`);
-    return wrapActivity("  COST     ", lines.join(" · "), this.#width());
   }
 
   #width(): number {
@@ -1247,22 +1217,13 @@ export class ScanDashboard {
           `  [${formatLocalTime(recordedAt)}] ${source} · `,
           width,
         );
-        const code: string[] = [];
-        const bold: string[] = [];
-        if (prose) {
-          description = description.replaceAll(
-            /`([^`\r\n]+)`|\*\*([^*\r\n]+)\*\*/gu,
-            (_match: string, inline: string, strong: string) => {
-              const text = inline ?? strong;
-              (inline === undefined ? bold : code).push(text);
-              return text;
-            },
-          );
-        }
-        const paragraphs = description.split(/\r?\n/u);
+        const { text: content, markup } = prose
+          ? inlineMarkup(description, "details")
+          : { text: description };
+        const paragraphs = content.split(/\r?\n/u);
         const lines =
           paragraphs.length === 1
-            ? wrapActivity(prefix, description, width)
+            ? wrapActivity(prefix, content, width)
             : paragraphs.flatMap((line, index) =>
                 wrapCode(
                   index === 0 ? prefix : " ".repeat(prefix.length),
@@ -1274,8 +1235,7 @@ export class ScanDashboard {
           cache.lines.push({
             text,
             kind: "path",
-            code,
-            bold,
+            markup,
             contentStart: prefix.length,
           });
         }
@@ -1313,35 +1273,20 @@ export class ScanDashboard {
           fenced = !fenced;
           continue;
         }
-        const links: DashboardActivityLink[] = [];
-        const code: string[] = [];
-        const description = fenced
-          ? source
-          : source.replaceAll(
-              /`([^`\r\n]+)`|\[([^\]\r\n]+)\]\(([^)\r\n]+)\)/gu,
-              (
-                _match: string,
-                inline: string,
-                label: string,
-                target: string,
-              ) => {
-                if (inline !== undefined) {
-                  code.push(inline);
-                  return inline;
-                }
-                links.push({ label, target });
-                return label;
-              },
-            );
-        const wrapped = fenced
-          ? wrapCode(started ? continuation : prefix, description, width)
-          : wrapActivity(started ? continuation : prefix, description, width);
+        const { text: description, markup } = fenced
+          ? { text: source }
+          : inlineMarkup(source, "activity");
+        const wrap = fenced ? wrapCode : wrapActivity;
+        const wrapped = wrap(
+          started ? continuation : prefix,
+          description,
+          width,
+        );
         for (const text of wrapped) {
           lines.push({
             text,
             kind: fenced ? "code" : kind,
-            links,
-            code,
+            markup,
             contentStart: prefix.length + generatedPrefix.length,
           });
           generatedPrefix = generatedPrefix
@@ -1452,69 +1397,69 @@ function detailsText(value: unknown): string {
     .join("\n");
 }
 
-function replaceVisibleText(
-  value: string,
-  search: string,
-  replacement: string,
-  contentStart = 0,
-): string {
-  let replaced = false;
-  let offset = 0;
-  return value
-    .split(/(\u001B\[[0-?]*[ -/]*[@-~]|\u001B\][\s\S]*?(?:\u0007|\u001B\\))/gu)
-    .map((part, index) => {
-      if (index % 2 === 1) return part;
-      const start = Math.max(0, contentStart - offset);
-      offset += part.length;
-      if (replaced || start >= part.length) return part;
-      return (
-        part.slice(0, start) +
-        part.slice(start).replace(search, () => {
-          replaced = true;
-          return replacement;
-        })
-      );
-    })
-    .join("");
+function inlineMarkup(source: string, view: "details" | "activity") {
+  const code: string[] = [];
+  const bold: string[] = [];
+  const links: { label: string; target: string }[] = [];
+  const pattern =
+    view === "details"
+      ? /`([^`\r\n]+)`|\*\*([^*\r\n]+)\*\*/gu
+      : /`([^`\r\n]+)`|\[([^\]\r\n]+)\]\(([^)\r\n]+)\)/gu;
+  const text = source.replaceAll(pattern, (_match, inline, label, target) => {
+    if (inline !== undefined) code.push(inline);
+    else if (view === "details") bold.push(label);
+    else links.push({ label, target });
+    return inline ?? label;
+  });
+  if (!code.length && !bold.length && !links.length) return { text };
+  return { text, markup: { code, bold, links } };
 }
 
-function styleInlineCode(value: string, line: DashboardActivityLine): string {
-  for (const text of line.bold ?? []) {
-    value = replaceVisibleText(
-      value,
-      text,
-      `\u001B[1m${text}\u001B[22m`,
-      line.contentStart,
-    );
-  }
-  for (const text of line.code ?? []) {
-    value = replaceVisibleText(
-      value,
-      text,
-      `\u001B[2m${text}\u001B[22m${line.kind === "message" ? "\u001B[1m" : ""}`,
-      line.contentStart,
-    );
-  }
-  return value;
-}
-
-function linkActivity(
+function renderInline(
   value: string,
-  links: readonly DashboardActivityLink[] | undefined,
-  contentStart?: number,
+  line: DashboardActivityLine,
+  color: boolean,
 ): string {
-  for (const { label, target } of links ?? []) {
-    const safe = safeHyperlinkTarget(target);
-    if (safe !== undefined) {
-      value = replaceVisibleText(
-        value,
-        label,
-        `\u001B]8;;${safe}\u0007${label}\u001B]8;;\u0007`,
-        contentStart,
-      );
+  if (!line.markup) return value;
+  const { bold, code, links } = line.markup;
+  // Even indices hold visible text. Keep controls separate so later matches
+  // cannot style a previous link's target or span a formatting boundary.
+  const parts = value.split(
+    /(\u001B\[[0-?]*[ -/]*[@-~]|\u001B\][\s\S]*?(?:\u0007|\u001B\\))/gu,
+  );
+  function wrap(text: string, open: string, close: string) {
+    if (!value.includes(text)) return;
+    let skip = line.contentStart ?? 0;
+    for (let i = 0; i < parts.length; i += 2) {
+      const part = parts[i]!;
+      const start = part.indexOf(text, skip);
+      if (start >= 0) {
+        parts.splice(
+          i,
+          1,
+          part.slice(0, start),
+          open,
+          text,
+          close,
+          part.slice(start + text.length),
+        );
+        return;
+      }
+      skip = Math.max(0, skip - part.length);
     }
   }
-  return value;
+  if (color) {
+    for (const text of bold) wrap(text, "\u001B[1m", "\u001B[22m");
+    const restore =
+      line.kind === "message" ? "\u001B[22m\u001B[1m" : "\u001B[22m";
+    for (const text of code) wrap(text, "\u001B[2m", restore);
+  }
+  for (const { label, target } of links) {
+    const safe = safeHyperlinkTarget(target);
+    if (safe !== undefined)
+      wrap(label, `\u001B]8;;${safe}\u0007`, "\u001B]8;;\u0007");
+  }
+  return parts.join("");
 }
 
 function safeHyperlinkTarget(value: string): string | undefined {
