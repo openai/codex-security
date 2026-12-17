@@ -13,6 +13,7 @@ import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, expect, test } from "bun:test";
 import { loadContract } from "../src/contract.js";
+import { exportHackerOneReports } from "../src/hackerone-reports.js";
 import { runMultiscan } from "../src/multiscan.js";
 import * as runtime from "../src/runtime.js";
 import { scanRegistrationArguments } from "./support/workbench-command.js";
@@ -499,5 +500,34 @@ windowsTest(
       }),
     ).rejects.toBe(failure);
     await expect(lstat(rejected)).rejects.toMatchObject({ code: "ENOENT" });
+  },
+);
+
+windowsTest(
+  "HackerOne export keeps its private ACL in a shared-readable parent",
+  async () => {
+    const root = await sharedRoot();
+    const before = await descriptor(root);
+    const output = join(root, "reports.json");
+    await exportHackerOneReports({
+      programId: "11",
+      reportIds: "7101",
+      output,
+      environment: {
+        HACKERONE_API_USERNAME: "example",
+        HACKERONE_API_TOKEN: "synthetic",
+      },
+      fetch: async () =>
+        Response.json({
+          data: {
+            id: "7101",
+            type: "report",
+            attributes: { title: "Example title", state: "triaged" },
+            relationships: { program: { data: { id: "11", type: "program" } } },
+          },
+        }),
+    });
+    expect(await descriptor(output)).not.toContain(";;;WD)");
+    expect(await descriptor(root)).toBe(before);
   },
 );
