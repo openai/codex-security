@@ -6242,7 +6242,18 @@ interface ScanResultContext {
 }
 
 interface ScanEventRunOptions
-  extends ScanResultContext, Pick<ScanOptions, "onReconnect"> {
+  extends
+    ScanResultContext,
+    Pick<
+      ScanOptions,
+      | "onReconnect"
+      | "onScanStarted"
+      | "onTrustedAccessStatus"
+      | "onActivity"
+      | "onWorkerStatus"
+      | "onWarning"
+      | "onObserverError"
+    > {
   thread: Pick<CodexThreadLike, "id">;
   events: AsyncGenerator<ScanEvent>;
   authentication?: ScanAuthentication;
@@ -6257,14 +6268,8 @@ interface ScanEventRunOptions
     refused?: boolean,
   ) => void;
   onThreadStarted?: (threadId: string) => Promise<void> | void;
-  onScanStarted?: () => void;
-  onTrustedAccessStatus?: (status: ScanTrustedAccessStatus) => void;
-  onActivity?: (activity: ScanActivity) => void;
   onProgressItem?: (event: Readonly<Record<string, unknown>>) => void;
   onProgress?: (progress: ScanProgress, source: ParentProgressSource) => void;
-  onWorkerStatus?: (status: ScanWorkerStatus) => void;
-  onWarning?: (warning: string) => void;
-  onObserverError?: (observer: ScanObserverName, error: unknown) => void;
 }
 
 function reconnectObserver(
@@ -6340,10 +6345,8 @@ export async function runScanEvents(
           notifyObserver(options, "onWorkerStatus")(workerStatus);
         }
         if (event.type === "thread.started") {
-          const startedThreadId = event["thread_id"];
-          if (typeof startedThreadId === "string") {
-            await options.onThreadStarted?.(startedThreadId);
-          }
+          const id = startedThreadId(event);
+          if (id !== undefined) await options.onThreadStarted?.(id);
           if (!scanStarted) {
             scanStarted = true;
             notifyObserver(options, "onScanStarted")();
