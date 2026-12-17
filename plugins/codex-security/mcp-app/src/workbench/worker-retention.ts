@@ -177,9 +177,18 @@ export function projectWorkers(
   if ("has" in scope) return false;
   const findings = result.findings;
   if (!Array.isArray(findings)) return false;
+  // A deadline can interrupt the coordinator after it copied a worker report.
   // Compare authored fields before assigning worker IDs and sibling instances.
   const reportKey = (row: Fields) =>
     canonicalManifestDigest(retainedFinding(row, ""));
+  const parentCopies = new Set<string>();
+  if (deadline && workers.length) {
+    for (const row of findings) {
+      if (isRecord(row.provenance) && row.provenance.workerId !== undefined)
+        continue;
+      parentCopies.add(reportKey(row));
+    }
+  }
   const groups = Map.groupBy(workers, (draft) => draft.workerId);
   for (const attempts of groups.values()) {
     const prior =
@@ -202,11 +211,13 @@ export function projectWorkers(
       // Keep the full attempt available to verify reported dispositions.
       // Collapse exact carryovers only within the same discovery.
       for (const value of scoped) {
-        if (prior) {
+        if (prior || parentCopies.size) {
           const key = reportKey(value);
-          const previous = prior.get(key);
+          const previous = prior?.get(key);
           if (previous !== undefined && previous !== index) continue;
-          prior.set(key, index);
+          prior?.set(key, index);
+          // An unowned copy accounts for only one worker's observation.
+          if (parentCopies.delete(key)) continue;
         }
         findings.push(retainedFinding(value, draft.workerId));
       }

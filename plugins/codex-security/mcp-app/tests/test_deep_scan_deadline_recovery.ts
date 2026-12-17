@@ -849,3 +849,70 @@ test(
     ]);
   },
 );
+
+for (const copy of [true, false]) {
+  test(
+    `a deadline keeps distinct reports and counts an exact parent copy once, copy=${copy}`,
+    linux,
+    async (t) => {
+      const f = await fixture(t, false);
+      const report = finding("same", "fixture.py");
+      await f.findings([report]);
+      const w = await f.worker("one");
+      await w.checkpoint([copy ? report : finding("different", "fixture.py")]);
+      const { findings } = await f.finish();
+      assert.deepEqual(
+        findings.map((item) => item.identity.anchor).sort(),
+        copy ? ["same"] : ["different", "same"],
+      );
+    },
+  );
+}
+
+test(
+  "a deadline keeps different evidence at the same anchor and location",
+  linux,
+  async (t) => {
+    const f = await fixture(t, false);
+    const report = finding("same", "fixture.py");
+    await f.findings([report]);
+    const w = await f.worker("one");
+    const other = { ...report, summary: "A second input reaches this output." };
+    await w.checkpoint([other]);
+    const { findings } = await f.finish();
+    assert.deepEqual(
+      findings.map((row) => row.summary).sort(),
+      [report.summary, other.summary].sort(),
+    );
+  },
+);
+
+test(
+  "A deadline matches a parent copy once and keeps both workers' review links",
+  linux,
+  async (t) => {
+    const f = await fixture(t, false);
+    const report = finding("same", "fixture.py");
+    await f.findings([report]);
+    const workers = [await f.worker("one"), await f.worker("two")];
+    for (const w of workers) {
+      await w.checkpoint([report], {
+        surfaces: [apiSurface("needs_follow_up", [])],
+        deferred: [{ id: "check", reason: "Verify", surfaceIds: ["api"] }],
+      });
+    }
+    const { findings, review } = await f.finish();
+    assert.equal(findings.length, 2);
+    const owners = findings.map(
+      (row) => (row.provenance as { workerId?: string }).workerId,
+    );
+    assert.ok(owners.includes(undefined));
+    assert.ok(workers.some((w) => owners.includes(w.id)));
+    for (const w of workers) {
+      const task = review.deferred.find(
+        (row: { workerId: string }) => row.workerId === w.id,
+      );
+      assert.deepEqual(task.surfaceIds, [w.id + "/api"]);
+    }
+  },
+);

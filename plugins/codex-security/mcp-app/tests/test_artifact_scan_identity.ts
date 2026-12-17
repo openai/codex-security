@@ -1422,3 +1422,99 @@ test("attempt order excludes a future-dated archive before comparing the current
   await dateDraftFiles(archived.root, 300);
   await check("Parent");
 });
+
+const rejection = {
+  id: "review",
+  candidateId: "shared",
+  label: "Rejected candidate",
+  disposition: "rejected",
+  receiptRefs: [],
+};
+
+for (const reject of [true, false]) {
+  test(`an unselected checkpoint adds evidence without withdrawing a selected report, rejection=${reject}`, async (t) => {
+    const { normal, recovered, recover } = await recoveryPair(t, "deep");
+    const w = await worker(recovered);
+    const report = candidate("Accepted");
+    const extra = candidate("Independent", "other");
+    await w.writeFindings([report], { complete: true });
+    await dateDraftFiles(w.root, 100);
+    const surfaces = reject ? [rejection] : [];
+    await w.checkpoint({ ...w.draft({ surfaces }, true), findings: [extra] });
+    await normal.writeFindings([report, extra], { complete: true });
+    const results = await recover({
+      workers: [savedWorker(w.root, "reviewer", "succeeded")],
+    });
+    assert.deepEqual(results.recovered.map((row) => row.title).sort(), [
+      "Accepted",
+      "Independent",
+    ]);
+  });
+}
+
+for (const interrupted of [false, true])
+  test(`a loose checkpoint cannot reopen a selected worker rejection, interrupted=${interrupted}`, async (t) => {
+    const { normal, recovered, recover } = await recoveryPair(t, "deep");
+    const w = await worker(recovered);
+    await w.writeFindings([candidate("Rejected")]);
+    const reject = () => w.finishReview({ surfaces: [rejection] });
+    if (interrupted) await interruptDraftWrite(w.findingsPath, reject);
+    else await reject();
+    await dateDraftFiles(w.root, 100);
+    const extra = candidate("Independent", rejection.id);
+    await w.checkpoint(
+      w.findingsDraft([candidate("Rejected"), extra], { complete: true }),
+    );
+    await normal.writeFindings([extra], { complete: true });
+    const result = await recover({ workers: [savedWorker(w.root)] });
+    assert.deepEqual(
+      result.recovered.map((row) => [row.title, row.candidateId]),
+      [["Independent", rejection.id]],
+    );
+  });
+
+test("a selected report sharing a surface ID does not undo a loose rejection of another candidate", async (t) => {
+  const { normal, recovered, recover } = await recoveryPair(t, "deep");
+  const w = await worker(recovered);
+  const report = candidate("Accepted", rejection.id);
+  await w.writeFindings([report], { complete: true });
+  await dateDraftFiles(w.root, 100);
+  await w.checkpoint(w.findingsDraft([candidate("Rejected")]));
+  await dateDraftFiles(w.root, 200, true);
+  await w.checkpoint(w.draft({ surfaces: [rejection] }, true));
+  await normal.writeFindings([report], { complete: true });
+  const result = await recover({ workers: [savedWorker(w.root)] });
+  assert.deepEqual(
+    result.recovered.map((row) => [row.title, row.candidateId]),
+    [["Accepted", rejection.id]],
+  );
+});
+
+test("a worker rejection only consumes evidence for its explicit candidate", async (t) => {
+  const w = await fixture(t, "worker");
+  await w.writeFindings([
+    candidate("Independent", rejection.id),
+    candidate("Rejected"),
+  ]);
+  await w.finishReview({ surfaces: [rejection] });
+  assert.deepEqual(
+    (await saved(w)).map((row) => row.title),
+    ["Independent"],
+  );
+  assert.equal((await w.read()).surfaces[0].finding.title, "Rejected");
+});
+
+test("a rejection cannot borrow deferred evidence from a candidate named after its surface", async (t) => {
+  const w = await fixture(t, "worker");
+  const pending = {
+    id: "pending",
+    candidateId: rejection.id,
+    reason: "Review remains.",
+    candidate: { title: "Independent" },
+  };
+  await w.writeReviewState({ deferred: [pending] });
+  await w.finishReview({ surfaces: [rejection] });
+  const review = await w.read();
+  assert.deepEqual(review.deferred, [pending]);
+  assert.equal(review.surfaces[0].candidate, undefined);
+});

@@ -697,6 +697,12 @@ export function closesCandidate(surface: Record<string, unknown>): boolean {
   );
 }
 
+function candidateDisposition<T extends DraftSurface>(
+  surface: T,
+): surface is T & { candidateId: string } {
+  return closesCandidate(surface) && typeof surface.candidateId === "string";
+}
+
 // Only omitted ownership can be inferred for legacy checkpoints.
 function scanReceiptList(surface: JsonObject): unknown[] | undefined {
   const { scanReceiptRefs = [] } = asRecord(surface.provenance) ?? {};
@@ -914,6 +920,7 @@ function parseWorkerResult(value: JsonObject) {
 type DraftRecoveryContext = ArtifactContext & {
   prepareStoppedDraft?: (draft: CanonicalDraft, pending: boolean) => void;
   recoverParentFindings?: (document: JsonObject) => Promise<void>;
+  skipWorkerResult?: boolean;
 };
 
 function checkpointMetadata(
@@ -1058,7 +1065,9 @@ export async function recoverSavedDraft(
   let saved = replay?.saved ?? (await readSavedCheckpoints(context, "current"));
   let previous =
     replay?.previous ??
-    (await readPreviousScanDraft(context, warnings, saved.length > 0));
+    (context.skipWorkerResult
+      ? { input: undefined, modifiedMs: 0 }
+      : await readPreviousScanDraft(context, warnings, saved.length > 0));
   if (context.layout === "scan" && context.mode === "deep") {
     for (const { input } of saved)
       input.reviewState.surfaces = normalizeSurfaces(
@@ -1205,6 +1214,12 @@ export async function recoverSavedDraft(
     const { input: result } = await preserveScanDraft(context, input, [prior!]);
     return { ...selected, input: result };
   }
+  const accepted =
+    head && (!previous.input || head.modifiedMs >= previous.modifiedMs)
+      ? head.input
+      : previous.input;
+  if (context.layout === "worker" && accepted && accepted !== input)
+    preserveWorkerDecisions(accepted, saved);
   const { input: result } = await preserveScanDraft(
     context,
     input,
@@ -1212,10 +1227,6 @@ export async function recoverSavedDraft(
     archives,
   );
   if (context.layout === "worker" && input.complete !== false) {
-    const accepted =
-      head && (!previous.input || head.modifiedMs >= previous.modifiedMs)
-        ? head.input
-        : previous.input;
     const review = structuredClone(accepted ?? input);
     await qualifyWorkerReceipts(context, review, (surface) => surface);
     return {
@@ -1224,6 +1235,32 @@ export async function recoverSavedDraft(
     };
   }
   return { ...selected, input: result };
+}
+
+// A loose observation may contribute independent findings and revisions,
+// but cannot reverse the selected worker's candidate decisions. A surface ID
+// can independently name a different candidate.
+function preserveWorkerDecisions(
+  accepted: CanonicalDraft,
+  saved: SavedScanDraft[],
+) {
+  const reported = new Set(accepted.findings.map(findingCandidateId));
+  const rejected = new Set(
+    accepted.reviewState.surfaces
+      .filter(candidateDisposition)
+      .map((surface) => surface.candidateId),
+  );
+  for (const { input } of saved) {
+    if (input === accepted) continue;
+    if (rejected.size)
+      input.findings = input.findings.filter((row) => {
+        const id = findingCandidateId(row);
+        return !id || !rejected.has(id) || reported.has(id);
+      });
+    for (const surface of input.reviewState.surfaces)
+      if (candidateDisposition(surface) && reported.has(surface.candidateId))
+        surface.disposition = "needs_follow_up";
+  }
 }
 
 // Only an exact repeat without an authored identity can be removed before
@@ -1684,10 +1721,8 @@ async function preserveScanDraft(
       };
     }
     const deferred = result.reviewState.deferred;
-    const dispositions = result.reviewState.surfaces.filter(
-      (surface) =>
-        closesCandidate(surface) && typeof surface.candidateId === "string",
-    );
+    const dispositions =
+      result.reviewState.surfaces.filter(candidateDisposition);
     const candidateRows = [...deferred, ...dispositions];
     for (const pending of source.reviewState.deferred) {
       const candidateId = pending.candidateId ?? pending.id;
@@ -1710,7 +1745,7 @@ async function preserveScanDraft(
         const candidateRow = candidateRows.find(
           (item) =>
             !keepsGenericWork(item) &&
-            (item.candidateId === candidateId || item.id === candidateId),
+            (item.candidateId ?? item.id) === candidateId,
         );
         if (candidateRow) {
           for (const field of ["candidate", "finding"] as const) {
@@ -1737,10 +1772,7 @@ async function preserveScanDraft(
       const disposition =
         candidateId === undefined
           ? undefined
-          : dispositions.find(
-              (item) =>
-                item.candidateId === candidateId || item.id === candidateId,
-            );
+          : dispositions.find((item) => item.candidateId === candidateId);
       if (disposition) {
         disposition.finding ??= structuredClone(finding);
         continue;
