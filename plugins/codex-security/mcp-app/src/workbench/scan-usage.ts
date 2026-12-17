@@ -1,28 +1,15 @@
-import { ancestors } from "../helpers/inventory-paths";
-import { lstatSync, readdirSync, realpathSync } from "node:fs";
-import { basename, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
 import { isRecord } from "../record";
-import {
-  readReceipt,
-  rolloutLines,
-  rolloutPath,
-  stateDatabase,
-} from "./rollout-files";
-import { readRolloutUsage, usageCounts } from "./rollout-usage";
+import { rolloutLines, stateDatabase } from "./rollout-files";
+import { quality, usageReceipts } from "./usage-receipts";
+import { readRolloutUsage } from "./rollout-usage";
 import { transaction } from "./transaction";
-import {
-  discoverRollouts,
-  usageScan,
-  type Session,
-  type UsageScan,
-} from "./usage-graph";
+import { discoverRollouts, usageScan, type Session } from "./usage-graph";
 import {
   addTokens,
   emptyTokens,
   isoformat,
-  parseUsageJson,
   timestamp,
   uncachedInput,
   UsageRequiresPython,
@@ -30,104 +17,11 @@ import {
   type Tokens,
 } from "./usage-values";
 
-type Receipt = { tokens: Tokens; updated: bigint };
 type Request = {
   scanId: string;
   threadId: string;
   validationThreadId?: string;
 };
-
-function quality(a: Tokens, b: Tokens) {
-  return (
-    a.totalTokens - b.totalTokens ||
-    Number(a.cacheWriteInputTokensReported !== false) -
-      Number(b.cacheWriteInputTokensReported !== false)
-  );
-}
-
-async function workerReceipts(
-  state: string,
-  scan: UsageScan,
-  begin: bigint,
-  end: bigint,
-) {
-  const receipts = new Map<string, Receipt>();
-  const missing = new Set<string>();
-  const scope = new Set<string>();
-  const result = { receipts, missing, scope };
-  if (scan.mode !== "deep") return result;
-  if (basename(scan.id) !== scan.id || scan.id === "." || scan.id === "..")
-    throw new Error("Invalid scan identifier for worker usage receipts.");
-  const directory = join(state, "codex-home", "worker-usage", scan.id);
-  try {
-    if (
-      !realpathSync
-        .native(directory, { encoding: "buffer" })
-        .equals(Buffer.from(directory))
-    )
-      throw new UsageRequiresPython();
-  } catch (error) {
-    if (
-      (error as NodeJS.ErrnoException).code === "ENOENT" &&
-      ![...ancestors(directory)].some((path) =>
-        lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink(),
-      )
-    )
-      return result;
-    throw new UsageRequiresPython();
-  }
-  try {
-    for (const file of readdirSync(directory).sort(compareCodePoints)) {
-      if (!file.endsWith(".json")) continue;
-      const attempt = file.slice(0, -5);
-      const path = rolloutPath(join(directory, file));
-      if (!path || !attempt || file.includes("\ufffd"))
-        throw new UsageRequiresPython();
-      const bytes = await readReceipt(path);
-      if (bytes.subarray(0, 3).equals(Buffer.from("\ufeff")))
-        throw new UsageRequiresPython();
-      const receipt = parseUsageJson(bytes);
-      if (
-        !isRecord(receipt) ||
-        receipt.schemaVersion !== 1 ||
-        receipt.source !== "codex_sdk" ||
-        receipt.usageScope !== "thread_cumulative" ||
-        receipt.scanId !== scan.id ||
-        receipt.attemptId !== attempt ||
-        !["discovery", "compare", "dedup"].includes(receipt.kind as string)
-      )
-        throw new UsageRequiresPython();
-      const started = timestamp(receipt.startedAt);
-      const updated = timestamp(receipt.observedAt);
-      if (started === undefined || updated === undefined)
-        throw new UsageRequiresPython();
-      if (started < begin || started > end) continue;
-      scope.add(`worker-attempt:${attempt}`);
-      const id = receipt.threadId;
-      if (typeof id !== "string" || !id) {
-        missing.add(`worker-attempt:${attempt}`);
-        continue;
-      }
-      scope.add(`thread:${id}`);
-      const tokens = usageCounts(receipt.usage);
-      if (!tokens) {
-        missing.add(id);
-        continue;
-      }
-      const previous = receipts.get(id);
-      if (
-        !previous ||
-        (quality(tokens, previous.tokens) ||
-          (updated > previous.updated ? 1 : 0)) > 0
-      )
-        receipts.set(id, { tokens, updated });
-    }
-  } catch {
-    // Retain Python's receipt diagnostics. Never quote raw rollout JSON.
-    throw new UsageRequiresPython();
-  }
-  return result;
-}
 
 function unavailable(
   reason: string,
@@ -164,7 +58,12 @@ export async function collectScanUsage(
       : completedTurnId === undefined
         ? observed
         : (timestamp(scan.completedAt) ?? observed);
-  const runtime = await workerReceipts(state, scan, started, ended);
+  const runtime = usageReceipts(state, scan, started, ended);
+  // Each SDK session can own a separate tree of spawned threads.
+  for (const id of runtime.sessionIds) {
+    scan.roots.add(id);
+    scan.parents.add(id);
+  }
   const graph = stateDatabase(env);
   let sessions = new Map<string, Session>();
   let missing = new Set(scan.roots);
@@ -264,7 +163,13 @@ export async function collectScanUsage(
     usedReceipt = true;
     accepted.add(id);
     measure(id, receipt.tokens, receipt.updated);
-    if (!native || native.totalTokens < receipt.tokens.totalTokens) {
+    if (runtime.sessionIds.has(id)) {
+      // A completed SDK session can be ahead of its indexed rollout.
+      if (!native) {
+        missing.add(id);
+        warnings.add("session_rollout_usage_incomplete");
+      }
+    } else if (!native || native.totalTokens < receipt.tokens.totalTokens) {
       complete.delete(id);
       missing.add(id);
       warnings.add("worker_rollout_usage_incomplete");

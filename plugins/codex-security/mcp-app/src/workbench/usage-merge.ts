@@ -42,6 +42,20 @@ function mergeCoverage(previous: Fields, observed: Fields): Fields {
     coverageScope == null ? undefined : receiptScope(strings(coverageScope));
   const before = scope(previous),
     after = scope(observed);
+  // Replaying the same session receipts without the index supplies no new
+  // coverage evidence against an earlier complete SDK observation.
+  if (
+    previous.coverage === "complete" &&
+    before &&
+    after &&
+    isDeepStrictEqual(before, after) &&
+    isDeepStrictEqual(
+      new Set(strings(observed.warnings ?? [])),
+      new Set(["codex_state_unavailable", "session_rollout_usage_incomplete"]),
+    ) &&
+    count(observed.totalTokens) <= count(previous.totalTokens)
+  )
+    return previous;
   const selected = new Set(after);
   if (after?.some((id) => id.startsWith("worker-attempt:")))
     selected.add("worker-receipts");
