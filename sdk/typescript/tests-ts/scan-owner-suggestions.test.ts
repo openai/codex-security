@@ -5,10 +5,9 @@ import { ScanResult } from "../src/result.js";
 import { writeScanOwnerSuggestions } from "../src/scan-owner-suggestions.js";
 import { fakeResult } from "./cli-fixtures.js";
 import { git } from "./git-fixture.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { cleanup, temporaryDirectory } = createApiTestFixtures("scan-owners-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "scan-owners-");
 
 async function fixture() {
   const root = await temporaryDirectory();

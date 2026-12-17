@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { mkdir, writeFile, readFile, realpath, symlink, rm, stat } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { captureRunnerPath, checkPython, checkSandbox, ensureSandbox, cleanupRuntime, resolveTool, runtimeEnvironment, SandboxUnavailableError, scanCredentials, setupRuntime, writeRuntimeLauncher } from '../src/runtime.ts';
+import { captureRunnerPath, checkSandbox, ensureSandbox, cleanupRuntime, prepareLegacyCli, resolveNpm, runtimeEnvironment, SandboxUnavailableError, scanCredentials, setupRuntime, writeNodeLauncher } from '../src/runtime.ts';
 import { runProcess } from '../src/process.ts';
 import { testDirectory, preserveEnvironment } from './fixtures.ts';
 
@@ -15,39 +14,53 @@ test('tool discovery preserves the selected PATH launcher spelling', async (t) =
   const bin = join(root, 'custom-tools');
   await mkdir(bin);
   const npm = join(root, 'npm-cli.js');
-  const python = join(bin, 'python3');
   await writeFile(npm, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
-  await writeFile(python, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
   await symlink(npm, join(bin, 'npm'));
   process.env.PATH = bin;
-  assert.equal(await resolveTool('npm'), join(bin, 'npm'));
-  assert.equal(await resolveTool('python3'), python);
+  assert.equal(await resolveNpm(), join(bin, 'npm'));
   process.env.PATH = relative(process.cwd(), bin);
-  assert.equal(await realpath(await resolveTool('npm')), await realpath(npm));
-  assert.equal(await realpath(await resolveTool('python3')), python);
-  await writeFile(join(root, 'python3'), '#!/bin/sh\nprintf original-workspace\n', {mode:0o755});
+  assert.equal(await realpath(await resolveNpm()), await realpath(npm));
+  await writeFile(join(root, 'npm'), '#!/bin/sh\nprintf original-workspace\n', {mode:0o755});
   const captured = captureRunnerPath(':custom-tools:', root);
   assert.equal(captured, `${root}:${bin}:${root}`);
-  assert.equal(await resolveTool('python3', captured), join(root, 'python3'));
+  assert.equal(await resolveNpm(captured), join(root, 'npm'));
   const elsewhere = join(root, 'elsewhere');
   await mkdir(elsewhere);
-  const selected = await runProcess('/bin/sh', ['-c', 'python3'], {cwd:elsewhere, env:{PATH:captured}});
+  const selected = await runProcess('/bin/sh', ['-c', 'npm'], {cwd:elsewhere, env:{PATH:captured}});
   assert.equal(selected.stdout, 'original-workspace');
   await rm(join(bin, 'npm'));
-  await rm(python);
-  await assert.rejects(resolveTool('npm'), /npm/);
-  await assert.rejects(resolveTool('python3'), /python3/);
+  await assert.rejects(resolveNpm(), /npm/);
+});
+
+test('only a legacy CLI needs an interpreter and restores its runner library path', async t => {
+  const root = await testDirectory(t);
+  const repository = join(root, 'checkout');
+  const bin = join(root, 'tools');
+  for (const path of [repository, bin, join(root, 'bin')]) await mkdir(path);
+  const runnerLibraryPath = join(root, "loader 'quoted' $literal");
+  const paths = {root, runnerPath: bin, runnerLibraryPath};
+  const prepare = () => prepareLegacyCli(root, repository, paths, {PATH: bin});
+  assert.equal(await prepare(), false);
+  const scripts = join(root, '_bundled_plugin/scripts');
+  await mkdir(scripts, {recursive:true});
+  await writeFile(join(scripts, 'workbench_db.py'), '');
+  await writeFile(join(repository, 'tool'), '#!/bin/sh\nexit 0\n', {mode:0o755});
+  await symlink(join(repository, 'tool'), join(bin, 'python3'));
+  await assert.rejects(prepare(), /actions\/setup-python/);
+  await rm(join(bin, 'python3'));
+  await writeFile(join(bin, 'python3'), '#!/bin/sh\nprintf "%s" "$LD_LIBRARY_PATH"\n', {mode:0o755});
+  assert.equal(await prepare(), true);
+  const child = await runProcess(join(root, 'bin', 'python3'), [], {cwd:root, env:{PATH:bin}});
+  assert.equal(child.stdout, runnerLibraryPath);
 });
 
 for (const useRunnerNpmConfig of [false, true]) test(`isolated installation through the npm shim (runner config: ${useRunnerNpmConfig})`, async t => {
   preserveEnvironment(t);
   const root = await testDirectory(t);
-  const python = await resolveTool('python3');
   const bin = join(root, 'checkout-tools');
   const repository = join(root, 'checkout');
   await mkdir(repository);
   await mkdir(bin);
-  await symlink(python, join(bin, 'python3'));
   await writeFile(join(bin, 'node'), '#!/bin/sh\nexit 72\n', {mode:0o755});
   await writeFile(join(bin, 'npm'), String.raw`#!/bin/sh
 exec node - "$@" <<'NODE'
@@ -76,7 +89,7 @@ NODE
   const binAlias = join(root, 'alias');
   await symlink(repository, binAlias);
   await writeFile(join(repository, 'tool'), '#!/bin/sh\nexit 18\n', {mode:0o755});
-  await symlink(join(repository, 'tool'), join(root, 'python3'));
+  await symlink(join(repository, 'tool'), join(root, 'npm'));
   process.env.PATH = [repository, binAlias, root, relative(process.cwd(), bin), ''].join(':');
   process.env.RUNNER_TRACKING_ID = 'synthetic-first-job';
   const libraryPath = (process.env.LD_LIBRARY_PATH === undefined ? '' : process.env.LD_LIBRARY_PATH + ':') + '/synthetic-first-library';
@@ -129,7 +142,8 @@ NODE
   process.env.RUNNER_TRACKING_ID = 'synthetic-later-job';
   process.env.LD_LIBRARY_PATH = '/synthetic-later-library';
   const scanEnv = runtimeEnvironment(runtime, credentials);
-  assert.equal(scanEnv.PYTHON, 'python3');
+  assert.equal(scanEnv.PYTHON, undefined);
+  assert.equal(fs.existsSync(join(runtime.root, 'bin', 'python3')), false);
   assert.equal(scanEnv.CODEX_MCP_NODE_PATH, join(runtime.root, 'bin', 'node'));
   assert.equal(scanEnv.RUNNER_TRACKING_ID, 'synthetic-first-job');
   assert.equal(scanEnv.LD_LIBRARY_PATH, libraryPath);
@@ -253,35 +267,13 @@ test('hosted setup propagates provider errors without provisioning', async t => 
   assert.equal(execute.mock.callCount(), 0);
 });
 
-test('private Python launcher restores loader settings and preserves virtualenv and literal arguments', async t => {
-  const root = await testDirectory(t);
-  const venv = join(root, "venv 'quoted' $literal");
-  execFileSync(await resolveTool('python3'), ['-m', 'venv', '--without-pip', venv], {stdio:['ignore','pipe','pipe']});
-  await mkdir(join(root, 'bin'));
-  const launcher = join(root, 'bin', 'python3');
-  const libraryPath = (process.env.LD_LIBRARY_PATH === undefined ? '' : process.env.LD_LIBRARY_PATH + ':') + "/synthetic/libs 'quoted' $literal;\nnext";
-  const python = await resolveTool('python3', captureRunnerPath(relative(root, join(venv, 'bin')), root));
-  await writeRuntimeLauncher(launcher, python, 'LD_LIBRARY_PATH', libraryPath);
-  const env = runtimeEnvironment({root, home:root, codexHome:root, stateDirectory:root, runnerLibraryPath:libraryPath});
-  const arguments_ = ["literal 'quotes'", '$literal; argument', '--option', '', 'two\nlines'];
-  await writeFile(join(root, 'sqlite3.py'), 'raise ImportError("checkout module must not be loaded")');
-  await checkPython(python, root, env);
-  for (const loader of [undefined, '/another-library']) {
-    const result = await runProcess(launcher, ['-I', '-c',
-      'import json,os,sys; print(json.dumps(dict(prefix=sys.prefix,loader=os.environ.get("LD_LIBRARY_PATH"),args=sys.argv[1:])))',
-      ...arguments_], {cwd:root, env:{...env, LD_LIBRARY_PATH:loader}});
-    assert.equal(result.exitCode, 0, result.stderr);
-    assert.deepEqual(JSON.parse(result.stdout), {prefix:venv, loader:libraryPath, args:arguments_});
-  }
-});
-
 test('private Node launchers restore per-scan runner tracking and preserve literal arguments', async t => {
   const root = await testDirectory(t);
   const arguments_ = ["literal 'quotes'", '$literal; argument', '--option', '', 'two\nlines'];
   const markers = ["synthetic-first 'quoted' $literal;\njob", 'synthetic-second-job'];
   const launchers = await Promise.all(markers.map(async (marker, index) => {
     const launcher = join(root, `node-${index}`);
-    await writeRuntimeLauncher(launcher, process.execPath, 'RUNNER_TRACKING_ID', marker);
+    await writeNodeLauncher(launcher, marker);
     return launcher;
   }));
   for (const tracking of [undefined, 'synthetic-other-job']) {
@@ -296,29 +288,11 @@ test('private Node launchers restore per-scan runner tracking and preserve liter
   }
 });
 
-test('Python preflight requires 3.11, sqlite3 and tomllib', async t => {
-  const root = await testDirectory(t);
-  const python = join(root, 'probe-python');
-  const env = {PATH:process.env.PATH, LD_LIBRARY_PATH:process.env.LD_LIBRARY_PATH};
-  // Execute the actual preflight under each simulated interpreter constraint.
-  await writeFile(python, `#!/usr/bin/env python3
-import os, sys
-sys.version_info = (3, int(os.getenv("MINOR", "11")))
-if "MISSING" in os.environ:
-    sys.modules[os.environ["MISSING"]] = None
-exec(sys.argv[-1])
-`, {mode:0o755});
-  await checkPython(python, root, env);
-  for (const constraint of [{MINOR:'10'}, {MISSING:'sqlite3'}, {MISSING:'tomllib'}]) {
-    await assert.rejects(checkPython(python, root, {...env, ...constraint}), /actions\/setup-python/);
-  }
-});
-
 const paths = {root:'/private', home:'/private/home', codexHome:'/private/codex', stateDirectory:'/private/state'};
 
 test('installer and scanner exclude inherited credentials and unsafe configuration', t => {
   const untrusted = ['INPUT_GITHUB_TOKEN','GITHUB_TOKEN','ACTIONS_RUNTIME_TOKEN','GITHUB_OUTPUT','NODE_OPTIONS',
-    'PYTHONPATH','NPM_CONFIG_REGISTRY','AWS_SECRET_ACCESS_KEY','CODEX_CLI_PATH','CODEX_MCP_NODE_PATH','OPENAI_BASE_URL','HTTPS_PROXY'];
+    'NODE_PATH','NPM_CONFIG_REGISTRY','AWS_SECRET_ACCESS_KEY','CODEX_CLI_PATH','CODEX_MCP_NODE_PATH','OPENAI_BASE_URL','HTTPS_PROXY'];
   preserveEnvironment(t);
   for (const name of untrusted) process.env[name] = 'untrusted';
   process.env.OPENAI_API_KEY = 'untrusted';
@@ -330,7 +304,6 @@ test('installer and scanner exclude inherited credentials and unsafe configurati
   }
   assert.equal(install.OPENAI_API_KEY, undefined);
   assert.equal(scan.OPENAI_API_KEY, 'scan-only-key');
-  assert.equal(scan.PYTHONSAFEPATH, '1');
   assert.equal(scan.GIT_CONFIG_KEY_0, 'credential.helper');
   assert.equal(scan.GIT_CONFIG_VALUE_0, '');
 });

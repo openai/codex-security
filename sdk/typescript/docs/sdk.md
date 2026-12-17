@@ -24,9 +24,8 @@ Before version `1.0.0`, minor releases may change the public API.
 
 Supported runtimes:
 
-- Node.js 22.13.0+ within 22.x, or Node.js 24.x or 26.x, on macOS, Linux, or Windows.
-- Python 3.10+ for scans, policy generation, exports, scan history, and saved
-  findings. Python 3.10 also needs `tomli`.
+- Node.js 22.x (22.22.2 or later), 24.x (24.15.0 or later), or 26.x on macOS, Linux, or Windows.
+- The [bundled plugin](../README.md#install) uses the Node.js SQLite module for saved scans.
 
 Compressed Codex session logs (`.jsonl.zst`) are readable on all supported Node.js
 versions. The bundled streaming decoder reads concatenated frames and reports
@@ -197,6 +196,10 @@ is no exclusions. Requested exclusions are recorded in `result.manifest.scan.sco
 | ------------------------------------------- | ------------------------------------------------------------------------------ |
 | `target`                                    | Whole repository (default), repository-relative paths, or a `DiffTarget`.      |
 | `mode`                                      | `"standard"` (default) or `"deep"`. Deep scans support repositories and paths. |
+| `leadSources`                               | Local Standard inputs. List SARIF 2.1.0 paths and/or `"dependencies"`.         |
+| `dependencySources`                         | External directories to read for matching locked releases.                     |
+| `leadWorkers`                               | Maximum concurrent Leads reviewers, including the coordinator (default `1`).   |
+| `onLeadResolutionFailure`                   | Skip matches without readable source (`"warn"`, default) or stop (`"fail"`).   |
 | `knowledgeBasePaths`                        | Supporting text, PDF, DOCX files, or directories.                              |
 | `scanPrompt` / `scanPromptFile`             | Additional scan instructions. Inline text takes precedence.                    |
 | `validationPrompt` / `validationPromptFile` | Custom validation instructions for standard scans.                             |
@@ -212,6 +215,77 @@ Save scan, validation, and post-scan prompt files as UTF-8.
 
 The exported `ScanOptions` type describes all options and callbacks. For full
 CLI behavior, see [scan options and output](cli.md#scan-options-and-output).
+
+For local Standard scans, `preflight()` previews the alert sources,
+reviewer limit and resolution policy offline. Only [SARIF files](lead-scans.md)
+have `sha256` and `alerts` values. The entry `{ source: "dependencies" }`
+means dependency checks are pending.
+
+Include `"dependencies"` in `leadSources` to request the same checks as
+`--include-dependencies` on the CLI. The SDK reads exact versions from
+[installed packages and lockfiles](cli.md#match-dependency-advisories)
+in the checkout and matches them against OSV. To search for
+[local implementation files](cli.md#prepare-local-source) outside the
+checkout, pass `dependencySources: ["../.venv"]` to grant read-only access
+to a sibling virtual environment. Only versions matched from the checkout’s
+lockfiles qualify.
+
+Setup, both reviews and matching share `maxCostUsd`. The `maxTimeMinutes`
+allowance starts after setup. The scanner downloads advisories and optional
+[EPSS scores](cli.md#how-codex-prioritizes-dependencies). It
+never downloads or installs packages.
+
+After setup, `onDependencySources` reports distinct package versions.
+
+| Field                 | Count                                                                  |
+| --------------------- | ---------------------------------------------------------------------- |
+| `installed`           | Installed or vendored in the checkout                                  |
+| `locked` (optional)   | Additional versions from lockfiles                                     |
+| `matched`             | Versions from either group that matched an advisory                    |
+| `external` (optional) | Matched locked versions with package metadata in an external directory |
+| `resolved`            | Matched versions with verified, readable implementation files          |
+
+By default, `run()` warns once through `onWarning` and skips matches without
+source. Set `onLeadResolutionFailure` to `"fail"` to stop before Standard
+discovery if any match lacks source.
+
+If comparisons are inconclusive, `onDependencySources` also provides
+`inconclusive` and `inconclusiveExample`. The saved manifest records
+coverage and completion in `scan.extensions.leadReview`.
+
+With only SARIF paths in `leadSources`, the reviewer investigates the
+supplied results and skips general discovery and threat modeling.
+Including `"dependencies"` also runs Standard. The dependency review uses
+Standard's first available threat model to prioritize packages on
+security-critical paths. The [Leads team](cli.md#size-the-leads-team)
+defaults to one reviewer. Set `leadWorkers: 2` for a coordinator and up to
+one delegate.
+
+```ts
+import type { ScanOptions } from "@openai/codex-security";
+
+const options: ScanOptions = {
+  leadSources: ["dependencies", "../results.sarif"],
+  leadWorkers: 2,
+  onDependencySources: ({ installed, locked = 0, matched, resolved }) =>
+    console.log(
+      `${installed + locked} versions found, ${matched} matched, ${resolved} with local source`,
+    ),
+  onWarning: (message) => console.warn(message),
+};
+const plan = await security.preflight(".", options);
+console.log(plan.leadSources, plan.leadWorkers, plan.onLeadResolutionFailure);
+const result = await security.run(".", options);
+```
+
+Both policies stop on OSV archive failures or invalid SARIF. For a
+SARIF-only scan, omit `"dependencies"`, `dependencySources` and
+`onLeadResolutionFailure`.
+
+In the [combined report](lead-scans.md#read-the-combined-report), new
+findings have `provenance.lead`. A matching finding keeps the supporting
+evidence and application ratings in `provenance.corroboratingLeads`.
+Before any custom validation, the higher application rating applies.
 
 Set `ownerSuggestions: true`, run `codex-security scan --owner-suggestions`, or
 configure `scan.owner_suggestions: true` in the project file. A completed
@@ -296,9 +370,18 @@ const security = new CodexSecurity({
 ```
 
 Constructor options are `codexOverrides`, `pythonPath`, and `pluginPath`.
-The bundled runtime and plugin are used by default. `pythonPath` overrides the
-`PYTHON` environment variable. To choose a model, set `codexOverrides.model`.
+The SDK uses the bundled runtime and plugin by default. The deprecated
+`pythonPath` never selects a runtime. When resuming a workflow or bulk scan
+created with an explicit interpreter path, supply the original value so the
+SDK can verify the saved configuration. To choose a model, set `codexOverrides.model`.
 For a custom `pluginPath`, check [custom plugin compatibility](#custom-plugins).
+
+The deprecated `resolvePluginPython()` export remains available to direct
+callers. It resolves only `configuredPath` or the `PYTHON` environment variable.
+Without either selection it throws `PluginPythonUnavailableError`, even if
+Python is on `PATH`. It no longer searches managed runtimes or runs a probe.
+The returned path identifies an executable and carries no guarantee that it
+is a Python interpreter or supports a particular version.
 
 With bundled Codex, OpenAI scans automatically request Daybreak Blue when the
 selected model advertises it for the scan's credentials. Set `cyberAccessProgram`
@@ -362,7 +445,7 @@ console.log(plan);
 ```
 
 `preflight()` checks local inputs without starting Codex or using the network. The returned `stateDirectory` identifies the checked storage root, including when the final scan directory will be allocated automatically.
-It does not verify credentials, model access, Python, or the plugin. The CLI
+It does not verify credentials, model access, or the plugin. The CLI
 equivalent is `scan --dry-run`.
 
 For local Standard scans, `configuredParentSessionThreadLimit` includes the parent.
@@ -655,6 +738,11 @@ From the SDK, use `generatePolicy()`, `preflightPolicy()`, or `previewPolicy()`.
 [policy generation](cli.md#generate-a-security-policy) for SDK examples,
 policy locations and reporting instructions, headless use, and saved artifacts.
 
+For a raw unified diff, call `securityPolicyDiff(draft)` or
+`securityPolicyDiff(draft, undefined, signal)` to support cancellation.
+For changed drafts, the SDK awaits a resolver passed as the deprecated second
+argument and propagates its errors. Node ignores interpreter paths. Hunk boundaries can change for repeated or reordered lines.
+
 ### Exports and CI
 
 Export a completed scan's findings to a SARIF file:
@@ -665,6 +753,27 @@ cs export /path/to/scan-results --output results.sarif
 
 Replace `/path/to/scan-results` with the results directory printed by `scan`.
 Export reads saved results, so you don't need to rerun the scan or sign in.
+
+`exportArtifact()` can verify a sealed scan directory and write its original
+`findings.json` bytes to stdout with Node.js. On Linux, this uses
+`/proc/self/fd` for file verification.
+
+```ts
+import { exportArtifact } from "@openai/codex-security";
+
+await exportArtifact({
+  source: { directory: "/path/to/scan-results" },
+  format: "json",
+  output: "-",
+});
+```
+
+On Linux and macOS the same call also accepts `format: "csv"`, `format: "sarif"`,
+or `format: "servicenow-avit"` with `avitTemplate`.
+SARIF accepts `sourceRoot` on both systems. To export a saved model as
+Markdown, set `artifact: "threat-model"` and omit `format`. This also works
+for policy drafts and historical Markdown. To export by scan ID, the plugin
+must be able to verify the saved artifacts.
 
 See [exports and CI](cli.md#exports-and-ci) for source fingerprints, other
 formats, threat models, and the `exportArtifact()` SDK method. For repository or
@@ -978,6 +1087,14 @@ in its [verified release attestation](https://github.com/openai/codex-security/b
 
 ### Custom plugins
 
+Standard, Deep and mock scans, scan imports, and saved scan operations require
+the Node.js `mcp/helpers.mjs workbench-cli` protocol. Use a plugin that declares
+`codexSecurity.workbenchCli: 1` in `.codex-plugin/plugin.json`. For plugins
+without that declaration, the SDK runs `workbench-cli --help` before
+registration. This command must succeed and print `workbench-cli` to stdout.
+A matching plugin version alone does not establish compatibility.
+Upgrade incompatible plugins or omit `pluginPath` to use the bundled plugin.
+
 New and resumed Deep Scans require a plugin with `directDeepScanEngine: 1`,
 `workerProviderSnapshot: 4`, and isolated worker configuration support. Older
 custom plugins fail before scan execution; update the plugin or omit `pluginPath`
@@ -987,13 +1104,12 @@ execution capabilities.
 Use the current shell or Windows launcher for runtime-root routing. The SDK does
 not adapt the older `node ./mcp/server.mjs` MCP entrypoint.
 
-Custom plugins must support the current workbench protocol for scan comparison
-and archival. The SDK does not adapt older payloads or archive scan directories
-on behalf of older workbench implementations.
+For scan comparison and archival, the plugin must also support the current
+request payloads. The SDK does not archive directories on its behalf.
 
 ### Older progress integrations
 
-The helper-derived `kind: "preflight"` event, `config_preflight.py` helper, and
+The helper-derived `kind: "preflight"` event, preflight helper, and
 custom capability registries are retired. This includes the `preflightChecks`
 progress-tool input and workbench `--preflight-issues-json` /
 `--preflight-issues-json-stdin` arguments. Scans use available runtime tools and

@@ -14,6 +14,7 @@ import {
 import {
   cloudReviewDigest,
   prepareNormalizedPublication,
+  publicationItems,
   type WorkbenchPublication,
   type ExternalPublicationDependencies,
   type ExternalPublicationPreview,
@@ -135,21 +136,17 @@ function receiptRecorder(
           outcome: "private_job",
         });
     }
-    for (const [index, receipt] of receipts.entries()) {
-      const batch = new Map(
-        requests[index]!.items.map((item) => [
-          item.client_id,
-          pins.get(item.source_finding_id)!,
-        ]),
-      );
-      for (const item of receipt.results)
-        if (item.outcome !== "error")
-          entries.push({
-            ...batch.get(item.client_id)!,
-            receiptId: receipt.id,
-            outcome: item.outcome,
-            cloudFindingId: item.canonical_finding_id ?? undefined,
-          });
+    for (const { receipt, item, expected } of publicationItems(
+      requests,
+      receipts,
+    )) {
+      if (item.outcome !== "error")
+        entries.push({
+          ...pins.get(expected.source_finding_id)!,
+          receiptId: receipt.id,
+          outcome: item.outcome,
+          cloudFindingId: item.canonical_finding_id ?? undefined,
+        });
     }
     if (entries.length)
       await recordExternalFindingPublications(
