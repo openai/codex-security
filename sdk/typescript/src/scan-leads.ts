@@ -12,7 +12,7 @@ import {
   DEFAULT_LEAD_WORKERS,
   DEFAULT_ON_LEAD_RESOLUTION_FAILURE,
   DEFAULT_SCAN_MODE,
-  LeadSettingsSchema,
+  ScanSettingsSchema,
   type ScanSettings,
 } from "./scan-settings.js";
 import {
@@ -61,11 +61,11 @@ export async function prepareScanLeads(
     dependencySources: directories = [],
     leadWorkers,
     onLeadResolutionFailure,
-  }: Pick<ScanSettings, "mode"> & z.infer<typeof LeadSettingsSchema>,
+  }: ScanSettings,
   repository: string,
   hosted = false,
 ) {
-  const schema = LeadSettingsSchema.shape;
+  const schema = ScanSettingsSchema.shape;
   const dependencies = leadSources?.includes("dependencies");
   if (!schema.dependencySources.safeParse(directories).success)
     throw new ConfigurationError(

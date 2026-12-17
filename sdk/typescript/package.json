@@ -13,7 +13,7 @@
   "bugs": "https://github.com/openai/codex-security/issues",
   "type": "module",
   "engines": {
-    "node": "^22.13.0 || ^24.0.0 || ^26.0.0"
+    "node": "^22.22.2 || ^24.15.0 || ^26.0.0"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -50,6 +50,8 @@
     "LICENSE",
     "README.md",
     "docs/cli.md",
+    "docs/dependency-scans.md",
+    "docs/lead-scans.md",
     "docs/validation.md",
     "docs/dependency-exploitability.md",
     "docs/dependency-exploitability/SKILL.md",
@@ -95,7 +97,7 @@
     "types": "node scripts/generate-plugin-defaults.mjs --check && pnpm run generate:models:check && pnpm run generate:external-import-models:check && pnpm --dir ../../plugins/codex-security/mcp-app run typecheck && tsc --noEmit"
   },
   "dependencies": {
-    "@inquirer/checkbox": "5.3.1",
+    "@inquirer/checkbox": "6.0.0",
     "@inquirer/confirm": "6.4.1",
     "@inquirer/input": "5.2.1",
     "@inquirer/search": "4.4.1",

@@ -2346,9 +2346,11 @@ export class ScanCostTracker {
         .catch((error) => this.#options.onError?.(error));
   }
 
-  public start(threadId: string): void {
+  // Inventory can start polling before Standard supplies its session ID.
+  public start(threadId?: string): void {
     if (this.#threadId !== null) return;
-    this.#threadId = threadId;
+    this.#threadId = threadId ?? null;
+    if (this.#timer !== null) return;
     if (
       this.#options.maxCostUsd === undefined &&
       this.#options.onCost === undefined &&
@@ -2412,7 +2414,8 @@ export class ScanCostTracker {
   async #refreshUsage(polling: boolean): Promise<void> {
     const { readBudgetUsage } = this.#options;
     if (readBudgetUsage === undefined) return this.#readSessions();
-    if (this.#threadId === null) return;
+    const root = this.#threadId ?? this.#receipts.keys().next().value;
+    if (root === undefined) return;
     if (
       this.#options.onActivity ||
       this.#options.onProgress ||
@@ -2428,8 +2431,8 @@ export class ScanCostTracker {
     // Always get fresh usage when stopping, even after a recent live poll.
     if (polling && performance.now() - this.#lastBudgetPoll < 1_000) return;
     const measured = await readBudgetUsage(
-      this.#threadId,
-      [...this.#receipts.keys()].filter((id) => id !== this.#threadId),
+      root,
+      [...this.#receipts.keys()].filter((id) => id !== root),
     );
     this.#lastBudgetPoll = performance.now();
     // The workbench reconciles individual threads. An older workbench or
@@ -2495,7 +2498,7 @@ export class ScanCostTracker {
   }
 
   async #readSessions(): Promise<void> {
-    if (this.#threadId === null) return;
+    if (this.#threadId === null && !this.#receipts.size) return;
     const observeUsage = this.#options.onUsageObservation !== undefined;
     const repository =
       this.#options.onActivity === undefined
@@ -2503,7 +2506,9 @@ export class ScanCostTracker {
         : this.#options.repository;
     const collectionErrors: unknown[] = [];
     const progressThread =
-      this.#options.onProgress === undefined ? undefined : this.#threadId;
+      this.#options.onProgress === undefined
+        ? undefined
+        : (this.#threadId ?? undefined);
     const observeHealthySessions =
       this.#options.maxCostUsd === undefined &&
       (this.#options.onActivity !== undefined ||
