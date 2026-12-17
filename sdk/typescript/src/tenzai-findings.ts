@@ -12,8 +12,8 @@ import type {
 import { validateExternalEvidence } from "./external-import-contract.js";
 import { asRecord } from "./record.js";
 import {
+  normalizeScannerFindings,
   array,
-  normalizeRecords,
   readScannerJson,
   record,
   requiredText,
@@ -180,7 +180,7 @@ export async function readTenzaiFindings(
     record(row, "Tenzai finding"),
   );
   const scope = testScope(rows);
-  return normalizeRecords(
+  return normalizeScannerFindings(
     rows,
     (finding) => {
       const remediation = asRecord(finding["remediation"]);
@@ -200,24 +200,21 @@ export async function readTenzaiFindings(
         .filter(Boolean)
         .join("\n\n");
       const cve = text(finding["cve"]);
-      return validateExternalEvidence(
-        {
-          title: requiredText(finding["name"], "Tenzai finding name"),
-          severity: scannerSeverity(text(finding["severity"])?.toLowerCase()),
-          description: description || null,
-          url: scannerPrimaryUrl(finding["ui_link"], "Tenzai"),
-          advisory_ids: cve ? [cve] : [],
-          packages: [],
-          // Tenzai paths are relative to its source bundle, which may span repositories.
-          locations: [],
-          source_scan_id: scope.testId,
-          source_data: {
-            format: tenzaiReportFormat,
-            finding: structuredClone(finding),
-          },
+      return {
+        title: requiredText(finding["name"], "Tenzai finding name"),
+        severity: scannerSeverity(text(finding["severity"])?.toLowerCase()),
+        description: description || null,
+        url: scannerPrimaryUrl(finding["ui_link"], "Tenzai"),
+        advisory_ids: cve ? [cve] : [],
+        packages: [],
+        // Tenzai paths are relative to its source bundle, which may span repositories.
+        locations: [],
+        source_scan_id: scope.testId,
+        source_data: {
+          format: tenzaiReportFormat,
+          finding: structuredClone(finding),
         },
-        "local",
-      );
+      };
     },
     findingId,
     "local",
