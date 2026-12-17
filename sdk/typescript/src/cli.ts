@@ -8979,11 +8979,14 @@ export async function main(
         setTerminalOutputFormat(format);
         const { exportHackerOneReports } =
           await import("./hackerone-reports.js");
-        return exportHackerOneReports({
-          ...hostedScannerDependencies,
-          ...options,
-          currentDirectory: dependencies.currentDirectory(),
-        });
+        return runFindingCommand("HackerOne export canceled.", (signal) =>
+          exportHackerOneReports({
+            ...hostedScannerDependencies,
+            ...options,
+            currentDirectory: dependencies.currentDirectory(),
+            signal,
+          }),
+        );
       },
     }),
   );

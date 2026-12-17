@@ -1,12 +1,11 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { link, lstat, open, rmdir, unlink } from "node:fs/promises";
+import { link, lstat, open, realpath, rmdir, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
 import { resolveExportFile } from "./artifact-export.js";
-import { resolveConfigPath } from "./config-path.js";
-import { CodexSecurityError } from "./errors.js";
+import { CodexSecurityError, errorMessage } from "./errors.js";
 import {
   type HostedScannerHttpOptions,
   scannerEnvironmentValue,
@@ -17,8 +16,12 @@ import {
   requireModelSafeOutputDir,
   requireSecureCredentialHome,
   requireSecureOutputAncestry,
+  resolveInputPath,
+  resolveParentTraversal,
+  validateDirectoryLinks,
 } from "./runtime.js";
 import { nullIfMissingFile } from "./targets.js";
+import { isWithin } from "./trusted-executable.js";
 import { parseJson } from "./value.js";
 
 // Windows ignores mkdir's mode. Create the staging directory with a protected
@@ -139,22 +142,25 @@ function project(raw: unknown, program: string, report: string) {
 async function readReport(
   report: string,
   authorization: string,
+  signal: AbortSignal | undefined,
   request: HostedScannerHttpOptions["fetch"] = fetch,
 ): Promise<unknown> {
+  const timeout = AbortSignal.timeout(30_000);
   const response = await request(
     new URL(`https://api.hackerone.com/v1/reports/${report}`),
     {
       method: "GET",
       redirect: "error",
       cache: "no-store",
-      signal: AbortSignal.timeout(30_000),
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       headers: { Accept: "application/json", Authorization: authorization },
     },
   );
   if (!response.ok || !response.body) {
     await response.body?.cancel();
-    throw new CodexSecurityError(
-      `HackerOne could not read report ${report} (HTTP ${response.status}).`,
+    const retry = response.headers.get("retry-after");
+    throw new Error(
+      `HTTP ${response.status}${retry ? ` (Retry-After: ${retry})` : ""}`,
     );
   }
   const bytes = await response.arrayBuffer();
@@ -171,8 +177,9 @@ export async function exportHackerOneReports(options: {
   currentDirectory?: string;
   environment: NodeJS.ProcessEnv;
   fetch?: HostedScannerHttpOptions["fetch"];
+  signal?: AbortSignal;
 }) {
-  const { environment, programId } = options;
+  const { environment, programId, signal } = options;
   const dir = options.currentDirectory ?? process.cwd();
   if (options.output === "-")
     throw new CodexSecurityError("Choose a file for --output.");
@@ -197,17 +204,28 @@ export async function exportHackerOneReports(options: {
 
   let capture;
   if (options.capture !== undefined) {
-    const path = resolveConfigPath(dir, options.capture);
+    const path = resolveInputPath(options.capture, dir, environment);
     capture = (await readUtf8InputFile(path, dir)).trim();
     if (!/^\S+$/u.test(capture))
       throw new CodexSecurityError(
         "The capture file must contain one signed capture ticket.",
       );
   }
-  const output = resolveConfigPath(dir, options.output);
+  const requested = resolveInputPath(options.output, dir, environment);
+  // Inspect link targets before resolving ".." can hide a checkout-owned link.
+  const root = await realpath(dir);
+  await validateDirectoryLinks(requested, (link) => {
+    if (isWithin(root, link))
+      throw new CodexSecurityError(
+        "The export output path cannot traverse a repository symlink.",
+      );
+  });
+  const output = await resolveParentTraversal(requested);
   requireModelSafeOutputDir(output);
   const destination = await resolveExportFile(output, dir);
   await requireSecureOutputAncestry(destination);
+  const parent = dirname(destination);
+  const selected = await lstat(parent, { bigint: true });
   // Avoid fetching private data for an occupied path. The final link is exclusive even in a race.
   if (await lstat(destination).catch(nullIfMissingFile)) {
     const error = new CodexSecurityError(
@@ -219,7 +237,19 @@ export async function exportHackerOneReports(options: {
     "Basic " + Buffer.from(`${username}:${token}`).toString("base64");
   const reports = [];
   for (const report of ids.sort()) {
-    const response = await readReport(report, authorization, options.fetch);
+    signal?.throwIfAborted();
+    const response = await readReport(
+      report,
+      authorization,
+      signal,
+      options.fetch,
+    ).catch((cause) => {
+      throw new CodexSecurityError(
+        `HackerOne could not read report ${report}: ${errorMessage(cause)}`,
+        { cause },
+      );
+    });
+    signal?.throwIfAborted();
     reports.push(project(response, programId, report));
   }
   const projection = {
@@ -228,7 +258,17 @@ export async function exportHackerOneReports(options: {
     reports,
   };
   const contents = capture ? { capture, projection } : projection;
-  const warning = await writePrivateExport(destination, contents);
+  // A checkout update during the requests can replace the selected directory.
+  const current = await lstat(parent, { bigint: true });
+  if (
+    !current.isDirectory() ||
+    current.dev !== selected.dev ||
+    current.ino !== selected.ino
+  )
+    throw new CodexSecurityError(
+      "Export directory changed while reading reports.",
+    );
+  const warning = await writePrivateExport(destination, contents, signal);
   return {
     reports: reports.length,
     output,
@@ -236,7 +276,11 @@ export async function exportHackerOneReports(options: {
   };
 }
 
-async function writePrivateExport(destination: string, contents: unknown) {
+async function writePrivateExport(
+  destination: string,
+  contents: unknown,
+  signal?: AbortSignal,
+) {
   const staging = await createStagingDirectory(dirname(destination));
   const temp = join(staging, "reports.json");
   let createdFile = false;
@@ -250,6 +294,7 @@ async function writePrivateExport(destination: string, contents: unknown) {
     } finally {
       await file.close();
     }
+    signal?.throwIfAborted();
     await link(temp, destination);
   } finally {
     try {

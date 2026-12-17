@@ -36,6 +36,7 @@ including file names that begin with a dash.
   or [run independent bulk scans](#bulk-scans).
 - [Choose an import command](#import-vendor-findings-locally) to save a scan,
   collect upstream alerts, or store vendor evidence locally or in Cloud.
+- [Export selected HackerOne reports](#export-selected-hackerone-reports) to a private JSON file.
 - [Inspect saved scans and rerun them](#scan-history-and-reruns),
   [classify severity](#classify-finding-severity), or
   [suggest owners](#suggest-finding-owners).
@@ -3208,12 +3209,14 @@ authorized to read the selected reports. Keep credentials out of command argumen
 codex-security hackerone export --program-id 11 --report-ids 7101,7102 --output reports.json
 ```
 
-Choose a new file in an existing directory you control. Avoid directory links
-inside the checkout. The command checks the report and program IDs before
-publishing the file. It leaves existing files
-untouched and writes no partial export if a report is unavailable or invalid.
-On Windows, it uses Windows PowerShell to create a private staging directory.
-The export stops if private permissions are unavailable.
+On success, the command prints the report count and file path. It checks every
+report and program ID before publishing the file. If a report is unavailable
+or invalid, the command leaves no partial export.
+
+Choose a new file in an existing directory you control on a filesystem that
+supports hard links. The command rejects existing files and directory links
+inside the checkout. On Windows, it uses Windows PowerShell to create a private
+staging directory. The export stops if private permissions are unavailable.
 
 The file contains the IDs, title, state and available severity, timestamps,
 CVEs and scope metadata. It omits report bodies, reporter identity fields,

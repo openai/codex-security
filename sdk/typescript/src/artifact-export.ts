@@ -226,7 +226,8 @@ export async function resolveArtifactExportOutput(
   });
   const canonicalScan = await exportRealpath(scanDir, true);
   const scanRelativeOutput = relativeWithin(scanDir, arguments_.output);
-  const scanLocal = arguments_.output !== "-" && scanRelativeOutput !== undefined;
+  const scanLocal =
+    arguments_.output !== "-" && scanRelativeOutput !== undefined;
   const filename = ARTIFACT_EXPORT_FILENAMES[arguments_.format];
   if (scanLocal && scanRelativeOutput !== join("exports", filename)) {
     throw new CodexSecurityError(
@@ -258,7 +259,9 @@ export async function resolveExportFile(
     throw new CodexSecurityError("Export path cannot be represented as UTF-8.");
   let outputPath = scanLocalPath;
   if (!outputPath) {
-    const parent = await exportRealpath(dirname(output)).catch(nullIfMissingFile);
+    const parent = await exportRealpath(dirname(output)).catch(
+      nullIfMissingFile,
+    );
     if (!parent)
       throw new CodexSecurityError(
         `Export output directory does not exist: ${dirname(output)}. Create the directory and retry.`,

@@ -1,15 +1,17 @@
 import { afterEach, expect, mock, test } from "bun:test";
 import {
   chmod,
+  mkdir,
   readFile,
   readdir,
+  rename,
   stat,
   symlink,
   writeFile,
 } from "node:fs/promises";
 import { join } from "node:path";
 import { exportHackerOneReports } from "../src/hackerone-reports.js";
-import { dependencies } from "./cli-fixtures.js";
+import { dependencies, FakeSignals } from "./cli-fixtures.js";
 import projection from "./fixtures/hackerone-reports-v1.json";
 import { expectCliExit } from "./support/cli-expect.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
@@ -139,6 +141,79 @@ test("rejects unsafe output and capture files before fetching reports", async ()
     await capture("regular files", "ticket-link");
   }
   expect(fetch).not.toHaveBeenCalled();
+});
+
+test.skipIf(process.platform === "win32")(
+  "checks checkout links before resolving parent traversals and external aliases",
+  async () => {
+    const dir = await temporaryDirectory();
+    const outside = await temporaryDirectory();
+    const child = join(outside, "child");
+    await mkdir(child);
+    await symlink(child, join(dir, "jump"));
+    const alias = join(outside, "alias");
+    await symlink(join(dir, "jump"), alias);
+    const options = { ...selection(dir), currentDirectory: dir };
+    await writeFile(join(dir, "ticket"), "wrong.ticket");
+    await writeFile(join(outside, "ticket"), "external.ticket");
+    await expect(
+      exportHackerOneReports({ ...options, capture: "jump/../ticket" }),
+    ).rejects.toThrow("repository directory links");
+    for (const output of ["jump/../reports.json", join(alias, "reports.json")])
+      await expect(
+        exportHackerOneReports({ ...options, output }),
+      ).rejects.toThrow("cannot traverse a repository symlink");
+    expect(options.fetch).not.toHaveBeenCalled();
+  },
+);
+
+test("refuses a parent redirected during the request", async () => {
+  const dir = await temporaryDirectory();
+  const outside = await temporaryDirectory();
+  const parent = join(dir, "out");
+  await mkdir(parent);
+  const options = selection(parent);
+  options.fetch.mockImplementation(async () => {
+    await rename(parent, join(dir, "previous"));
+    await symlink(outside, parent, "junction");
+    return Response.json({ data: report() });
+  });
+  await expect(exportHackerOneReports(options)).rejects.toThrow("changed");
+  expect(await readdir(outside)).toEqual([]);
+});
+
+test("interruption cancels the request and discards the batch", async () => {
+  const dir = await temporaryDirectory();
+  const signals = new FakeSignals();
+  const requested: string[] = [];
+  let requestSignal: AbortSignal | null | undefined;
+  await expectCliExit(130, [...command, "7101,7102", ...outputArgs], {
+    ...dependencies({ environment, currentDirectory: dir, signals }),
+    async hostedScannerFetch(url, init) {
+      requested.push(url.pathname);
+      requestSignal = init.signal;
+      signals.emit("SIGINT");
+      return Response.json({ data: report() });
+    },
+  });
+  expect(requestSignal?.aborted).toBe(true);
+  expect(requested).toEqual(["/v1/reports/7101"]);
+  expect(await readdir(dir)).toEqual([]);
+});
+
+test("reports which request failed without publishing earlier reports", async () => {
+  const dir = await temporaryDirectory();
+  await expect(
+    exportHackerOneReports({
+      ...selection(dir),
+      reportIds: "7101,7102",
+      fetch: async (url) => {
+        if (url.pathname.endsWith("/7102")) throw new Error("fetch failed");
+        return Response.json({ data: report() });
+      },
+    }),
+  ).rejects.toThrow(/7102.*fetch failed/u);
+  expect(await readdir(dir)).toEqual([]);
 });
 
 test("rejects invalid selections and occupied output paths before fetching", async () => {
