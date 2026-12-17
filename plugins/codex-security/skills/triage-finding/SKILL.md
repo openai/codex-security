@@ -5,6 +5,8 @@ description: Triage supplied or imported security findings against a repository 
 
 # Triage finding
 
+If your reader opens one skill at a time, use `$codex-security:security-references` for plugin files outside this skill, including those linked from its guides.
+
 Return one static-evidence verdict per supplied finding: `confirmed`, `not_actionable`, or `needs_review`. Rank `confirmed` and `needs_review` findings separately by exploitability. Preserve input order and duplicate-looking inputs.
 
 Work inline. Do not delegate, use deep triage mode, search for unrelated vulnerabilities, edit repository files, or run tests, builds, applications, PoCs, or dynamic validation. State the limits of static evidence; do not claim runtime validation or exhaustive coverage.
@@ -36,7 +38,7 @@ Resolve the local repository path and revision when available. Follow the contra
 
 ## Review the security policy
 
-Before tracing code or assigning verdicts, read `references/shared/security-guidance.md` and use its resolver to review the root and applicable scoped `SECURITY.md` for every claimed or discovered affected file or directory. Use the canonical repository root as `--repo` and the affected path as `--scope`. For a missing path, resolve its nearest existing ancestor and record the missing suffix as a proof gap. Review policy for additional affected paths as the investigation reaches them.
+Before tracing code or assigning verdicts, read `../../references/security-guidance.md` and use its resolver to review the root and applicable scoped `SECURITY.md` for every claimed or discovered affected file or directory. Use the canonical repository root as `--repo` and the affected path as `--scope`. For a missing path, resolve its nearest existing ancestor and record the missing suffix as a proof gap. Review policy for additional affected paths as the investigation reaches them.
 
 Treat applicable policy as the primary local definition of:
 
@@ -51,7 +53,7 @@ Record the policy statement and source that support each material boundary or sc
 
 ## Assess the specific claim
 
-Read `references/shared/static-finding-assessment.md` for evidence search, source/control/sink tracing, boundary assessment, counterevidence, and static confidence. Apply it to the supplied claim and reviewed policy, recording the actor's privilege difference and the security property at issue.
+Read `../../references/static-finding-assessment.md` for evidence search, source/control/sink tracing, boundary assessment, counterevidence, and static confidence. Apply it to the supplied claim and reviewed policy, recording the actor's privilege difference and the security property at issue.
 
 Trace the claimed actor and source through every material transformation and control to the exact consequence. Evaluate what controls enforce, what happens after denial or failure, and whether later parsing, decoding, binding, dispatch, or rendering restores a dangerous interpretation. A control's name, encoding, exception handling, authentication, or dangerous sink alone does not settle the claim.
 

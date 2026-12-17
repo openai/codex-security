@@ -5,7 +5,9 @@ description: "Assess an immutable patch artifact's program impact, regression ri
 
 # Assess Patch Risk
 
-Before choosing paths or saving retained output, read `references/shared/artifact-storage.md` and follow its storage policy.
+If your reader opens one skill at a time, use `$codex-security:security-references` for plugin files outside this skill, including those linked from its guides.
+
+Before choosing paths or saving retained output, read `../../references/artifact-storage.md` and follow its storage policy.
 
 Explain what can change if the patch merges and whether the available evidence supports merging it. Keep these concepts separate:
 
@@ -51,7 +53,7 @@ The label is advisory. It never grants permission to merge or overrides reposito
 
 ## Output
 
-Return both a concise Markdown report and a JSON object conforming to [`references/schemas/patch-risk-assessment.schema.json`](references/schemas/patch-risk-assessment.schema.json). Include:
+Return both a concise Markdown report and a JSON object conforming to [`../../schemas/patch-risk-assessment.schema.json`](../../schemas/patch-risk-assessment.schema.json). Include:
 
 1. exact patch identity and analyzed base;
 2. recommendation and workflow label;
@@ -62,7 +64,7 @@ Return both a concise Markdown report and a JSON object conforming to [`referenc
 7. top risk drivers, protective factors, and status-quo risk; and
 8. unknowns plus the bounded evidence plan when held.
 
-Before returning the JSON, run the [`patch-risk-validation` command](references/shared/skill-runtime.md) supplied for this invocation. The installed plugin root is two directories above this skill.
+Before returning the JSON, run the [`patch-risk-validation` command](../../references/skill-runtime.md) supplied for this invocation. The installed plugin root is two directories above this skill.
 
 Correct structural or invariant errors by revisiting the evidence; never change a recommendation merely to make validation pass. Return the validated JSON in the response. Write it to disk only when the caller requests an artifact, and keep every assessment-created file outside the subject checkout and its Git directories.
 

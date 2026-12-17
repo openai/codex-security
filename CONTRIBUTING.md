@@ -40,7 +40,7 @@ Security plugin.
 
 To inspect the bundled npm plugin, run `pnpm --dir sdk/typescript run build:plugin` from the repository root. The build writes `sdk/typescript/_bundled_plugin/`. Packaging also generates this directory during `prepack`. Leave this build directory out of commits.
 
-Some hosts distribute one skill at a time. After changing a shared guide, schema, example, runtime catalog or a link to one of them, run `node plugins/codex-security/mcp-app/scripts/generate-skill-references.mjs` and commit the updated skill files and `plugin-files.json`. Edit the original files in the plugin. The generator maintains the `shared/`, `schemas/`, `examples/`, `templates/` and `skills/` subdirectories of each skill’s `references/` folder. MCP `typecheck` checks that the copies are current.
+For readers that load one skill at a time, [security-references](plugins/codex-security/skills/security-references/SKILL.md) carries a copy of the plugin’s shared guides, schemas, examples and command templates. Edit the originals and run `node plugins/codex-security/mcp-app/scripts/generate-skill-references.mjs` to refresh the copies. When adding or removing a file, update both paths in `plugin-files.json`. The packaged plugin tests check that the copies match.
 
 For compact artifact contracts, edit `plugins/codex-security/mcp-app/src/artifact-contracts.ts`. Shared finding and threat-model definitions are in `finding-detail-schemas.ts` and `threat-model-schema.ts`. [`artifact-schema-loader.ts`](plugins/codex-security/mcp-app/src/artifact-schema-loader.ts) projects model-facing MCP schemas.
 

@@ -5,7 +5,9 @@ description: Use when Codex is already in the validation phase of a security sca
 
 # Security Validation
 
-Determine whether each supplied candidate is supported by evidence. Follow [references/validation-guidance.md](references/validation-guidance.md) for evidence selection, instance coverage, and confidence. Use the caller's candidate set, reviewer feedback, and result contract. Preserve candidate identities and discovery fields. Before creating or retaining files, read `references/shared/artifact-storage.md`.
+If your reader opens one skill at a time, use `$codex-security:security-references` for plugin files outside this skill, including those linked from its guides.
+
+Determine whether each supplied candidate is supported by evidence. Follow [references/validation-guidance.md](references/validation-guidance.md) for evidence selection, instance coverage, and confidence. Use the caller's candidate set, reviewer feedback, and result contract. Preserve candidate identities and discovery fields. Before creating or retaining files, read `../../references/artifact-storage.md`.
 
 ## Assess the candidates
 
@@ -18,7 +20,7 @@ Do not access the network or execute a PoC beyond the user's authorization and t
 
 ## Output
 
-Submit the assessments through the caller's result contract. For a retained phase report and receipts, follow the [validation artifact contract](references/shared/scan-artifacts.md#validation-phase-3-paths). A standalone request without a supplied contract receives a concise assessment per candidate. Include:
+Submit the assessments through the caller's result contract. For a retained phase report and receipts, follow the [validation artifact contract](../../references/scan-artifacts.md#validation-phase-3-paths). A standalone request without a supplied contract receives a concise assessment per candidate. Include:
 
 - identifier and title, plus supplied instance and ledger identities;
 - affected locations, preserving root-control and distinct seed anchors;

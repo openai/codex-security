@@ -5,13 +5,15 @@ description: Use when Codex is already in the finding-discovery phase of a secur
 
 # Security Finding Discovery
 
+If your reader opens one skill at a time, use `$codex-security:security-references` for plugin files outside this skill, including those linked from its guides.
+
 Identify technically plausible security vulnerabilities in the authorized source, using the threat model and applicable security policy. Discovery preserves evidence for later validation; it does not decide final severity.
 
-Read `references/shared/artifact-storage.md` before saving output and `references/shared/security-guidance.md` before source review. Resolve applicable policy for each reviewed path, including delegated assignments. Honor explicit input and output paths; ask for an explicitly required input only when its absence prevents the requested analysis.
+Read `../../references/artifact-storage.md` before saving output and `../../references/security-guidance.md` before source review. Resolve applicable policy for each reviewed path, including delegated assignments. Honor explicit input and output paths; ask for an explicitly required input only when its absence prevents the requested analysis.
 
 ## Review the assigned source
 
-Use the caller's inventory, authorized scope, and candidate output contract. For a standalone diff discovery request without a supplied inventory, follow the [standalone diff worklist](references/skills/security-scan/references/scan-artifacts-and-ledger.md) for changed files, receipts and the discovery report. For a standalone repository request, review the requested scope directly and return candidates with coverage limitations.
+Use the caller's inventory, authorized scope, and candidate output contract. For a standalone diff discovery request without a supplied inventory, follow the [standalone diff worklist](../security-scan/references/scan-artifacts-and-ledger.md) for changed files, receipts and the discovery report. For a standalone repository request, review the requested scope directly and return candidates with coverage limitations.
 
 For a diff, inspect the actual changed behavior, including deleted files at the baseline revision. Follow supporting code far enough to understand the affected boundary; expand to sibling callers when a changed shared control affects them. Do not broaden into an unrelated repository audit.
 

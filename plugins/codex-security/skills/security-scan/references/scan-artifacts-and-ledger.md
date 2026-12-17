@@ -1,6 +1,6 @@
 # Standalone Diff Worklists and Artifacts
 
-Use this reference only for standalone or legacy diff discovery without a compact host inventory. Standard, Deep, and compact Workbench Diff scans do not use it. Follow `shared/artifact-storage.md` for managed temporary and retained files, and `shared/scan-artifacts.md` for paths.
+Use this reference only for standalone or legacy diff discovery without a compact host inventory. Standard, Deep, and compact Workbench Diff scans do not use it. Follow `../../../references/artifact-storage.md` for managed temporary and retained files, and `../../../references/scan-artifacts.md` for paths.
 
 ## Changed-file Worklist
 
@@ -8,7 +8,7 @@ Generate `rank_input.jsonl` from every changed text file, including deleted file
 
 Request the generation command from `get_codex_security_skill_instructions` with topic `diff-revisions` for a PR, commit, or branch diff, or `diff-local-patch` for a local patch. Run it against the authorized repository using the full, resolved baseline commit ID and, for revisions, the full target commit ID.
 
-Then request topic `copy-worklist` and run its command to copy every row from `rank_input.jsonl` to `deep_review_input.jsonl` without ranking or dropping changed files. For all three topics, use the prepared helper-output directory in managed temporary storage and import retained output through the artifact tool. Standalone callers without the instruction tool can load each topic using [skill-runtime.md](shared/skill-runtime.md).
+Then request topic `copy-worklist` and run its command to copy every row from `rank_input.jsonl` to `deep_review_input.jsonl` without ranking or dropping changed files. For all three topics, use the prepared helper-output directory in managed temporary storage and import retained output through the artifact tool. Standalone callers without the instruction tool can load each topic using [skill-runtime.md](../../../references/skill-runtime.md).
 
 ## Scoped Deep Review
 
