@@ -692,7 +692,10 @@ export function appendFinding(
 /** Validate each scanner projection only after resolving ambiguous source identities. */
 export function normalizeScannerFindings<T>(
   records: T[],
-  project: (record: T, id: string) => Record<string, unknown>,
+  project: (
+    record: T,
+    id: string,
+  ) => Pick<ExternalFinding["evidence"], "title" | "severity">,
   identify: (record: T) => string,
   target: ExternalImportTarget,
   options?: Pick<ExternalFindings, "report">,
@@ -721,7 +724,7 @@ export function normalizeRecords<T>(
     ...(options.report === undefined ? {} : { report: options.report }),
   };
   const counts = new Map<string, number>();
-  const identified = Array.from(records.entries(), ([, value]) => {
+  const identified = Array.from(records, (value) => {
     try {
       const id = identify(value);
       if (

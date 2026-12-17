@@ -1,10 +1,6 @@
 import { requireJsonNumber } from "./external-import-contract.js";
 import { isRecord } from "./record.js";
-import {
-  deriveFindingIdentity,
-  hasRequiredFindingText,
-  sha256Text as sha256,
-} from "./contract.js";
+import { deriveFindingIdentity, hasRequiredFindingText } from "./contract.js";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import Ajv2020 from "ajv/dist/2020.js";
@@ -27,13 +23,14 @@ const blankAsUndefined = z
     value.trim() === "" && !value.includes("\uFEFF") ? undefined : value,
   );
 
-const requiredText = z.string().refine(hasRequiredFindingText);
+const requiredText = (column: string) =>
+  z.string().refine(hasRequiredFindingText, `requires ${column}`);
 const csvFindingRowSchema = z.object({
   occurrence_id: z.string().regex(/^occ_[a-f0-9]{24}$/u),
   finding_id: z.string().regex(/^csf_[a-f0-9]{24}$/u),
   candidate_id: blankAsUndefined.optional(),
-  title: requiredText,
-  summary: requiredText,
+  title: requiredText("title"),
+  summary: requiredText("summary"),
   severity: z.enum(["critical", "high", "medium", "low", "informational"]),
   confidence: z.enum(["high", "medium", "low"]),
   status: z.enum(["open", "closed"]),
@@ -41,7 +38,7 @@ const csvFindingRowSchema = z.object({
     .enum(["", "already_fixed", "wont_fix", "false_positive"])
     .transform((value) => (value === "" ? undefined : value)),
   note: blankAsUndefined,
-  remediation: requiredText,
+  remediation: requiredText("remediation"),
   path: z.string().refine((value) => scanPathParts(value) !== undefined),
   start_line: z.string().refine(validCsvLine).transform(Number),
   end_line: z
@@ -182,9 +179,10 @@ export function parseFindingsCsv(source: string): CsvFindingRow[] {
   );
   if (fieldMismatch?.row !== undefined)
     throw csvRowError(fieldMismatch.row + 2, "must match the header columns");
-  if (errors.length > 0)
+  const [error] = errors;
+  if (error)
     throw new CodexSecurityError(
-      `Findings CSV could not be parsed: ${errors[0]!.message}`,
+      `Findings CSV could not be parsed: ${error.message}`,
     );
   const headers = meta.fields;
   if (
@@ -201,12 +199,7 @@ export function parseFindingsCsv(source: string): CsvFindingRow[] {
   return data.map((record, index) => {
     const rowNumber = index + 2;
     const parsed = csvFindingRowSchema.safeParse(record, {
-      error: (issue) => {
-        const column = issue.path?.[0] as keyof CsvFindingRow;
-        return csvFindingRowSchema.shape[column] === requiredText
-          ? `requires ${column}`
-          : `has an invalid ${column}`;
-      },
+      error: (issue) => `has an invalid ${String(issue.path?.[0])}`,
     });
     if (!parsed.success)
       throw csvRowError(rowNumber, parsed.error.issues[0]!.message);
@@ -229,20 +222,13 @@ export function parseFindingsCsv(source: string): CsvFindingRow[] {
 }
 
 export function csvRowFinding(row: CsvFindingRow): Finding {
-  const ruleId = "import.csv";
-  const anchor = row.occurrence_id;
-  const fingerprint = `codex-security/v1:sha256:${sha256(
-    ["codex-security/v1", CSV_TARGET_ID, ruleId, anchor, ""].join("\0"),
-  )}`;
   return {
+    // Keep source IDs until binding. The scan ID only affects the derived occurrence ID.
+    ...deriveFindingIdentity("import", CSV_TARGET_ID, "import.csv", {
+      anchor: row.occurrence_id,
+    }),
     findingId: row.finding_id,
     occurrenceId: row.occurrence_id,
-    ruleId,
-    identity: { anchor },
-    fingerprints: {
-      algorithm: "codex-security/v1",
-      primary: fingerprint,
-    },
     title: row.title,
     summary: row.summary,
     severity: { level: row.severity },
