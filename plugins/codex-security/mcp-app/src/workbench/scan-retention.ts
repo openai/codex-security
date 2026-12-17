@@ -324,9 +324,8 @@ export async function prepareRetention(
     !matchesPendingDraft(scan, bytes)
   )
     return;
-  // A completed Deep aggregate has a recorded digest but no stopped-scan
-  // selection. Separate coverage can reconstruct that selection without
-  // consulting any live files, even on a cancellation retry.
+  // If cancellation could not freeze the sources, only an already prepared
+  // Deep aggregate can prove which results were selected before the stop.
   const preparedDeep =
     scan.mode === "deep" &&
     scan.finalized_review_json !== null &&
@@ -335,7 +334,7 @@ export async function prepareRetention(
     sealed.preservedCheckpointHeads === undefined;
   const externalAggregate =
     preparedDeep && sealed.coverageRef === "coverage.json";
-  if (options.replayCancellation && !hasSeal && !retained && !externalAggregate)
+  if (options.replayCancellation && !hasSeal && !retained && !preparedDeep)
     return;
   const outcome =
     options.outcome === "failed" &&
@@ -398,6 +397,13 @@ export async function prepareRetention(
     sealedFiles = existing.inputDigests;
     if (preparedDeep && review) {
       if (!retained) {
+        // Inline retries must never infer a selection from a later live head.
+        if (
+          options.replayCancellation &&
+          !externalAggregate &&
+          typeof review.checkpoint !== "string"
+        )
+          return;
         const coverage = draft.versions.get("coverage.json");
         if (
           review.legacySurfaceCount !== undefined &&
