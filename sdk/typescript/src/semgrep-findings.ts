@@ -10,10 +10,7 @@ import {
 } from "./semgrep-guardian-findings.js";
 import { parseHostedScannerJson } from "./hosted-scanner-http.js";
 import type { ExternalImportTarget } from "./external-import-contract.js";
-import {
-  cloudRepositoryUrlKey,
-  validateExternalEvidence,
-} from "./external-import-contract.js";
+import { cloudRepositoryUrlKey } from "./external-import-contract.js";
 import type {
   ExternalFindings,
   ExternalSourceRepository,
@@ -29,6 +26,7 @@ import {
   weaknessIds,
 } from "./native-json-findings.js";
 import {
+  normalizeScannerFindings,
   acceptedSarifSuppression,
   array,
   normalizeRecords,
@@ -269,7 +267,7 @@ export function normalizeSemgrepSarif(
     if (!isSemgrepSarifDriver(requiredText(driver["name"], "SARIF producer")))
       throw new Error("Expected a Semgrep SARIF producer.");
   });
-  return normalizeRecords(
+  return normalizeScannerFindings(
     entries,
     ({ result: value, context }) => {
       const result = record(value, "Semgrep result");
@@ -316,38 +314,34 @@ export function normalizeSemgrepSarif(
         /^[a-z][a-z\d+.-]*:/iu.test(artifact["uri"]);
       const path =
         rawPath === null || absoluteUri ? null : semgrepLocation(rawPath);
-      return validateExternalEvidence(
-        {
-          title: ruleId,
-          description:
-            text(message["markdown"]) ??
-            messageText(message["text"], "Semgrep"),
-          severity: mappedSeverity,
-          locations: path ? [{ path, line }] : [],
-          details: {
-            kind: "sast",
-            repository: { url: repositoryUrl },
-            scanner_origin: "Semgrep",
-            rule: { id: ruleId },
-            weakness_ids: weaknessIds(
-              record(rule?.["properties"] ?? {}, "Rule properties")["tags"],
+      return {
+        title: ruleId,
+        description:
+          text(message["markdown"]) ?? messageText(message["text"], "Semgrep"),
+        severity: mappedSeverity,
+        locations: path ? [{ path, line }] : [],
+        details: {
+          kind: "sast",
+          repository: { url: repositoryUrl },
+          scanner_origin: "Semgrep",
+          rule: { id: ruleId },
+          weakness_ids: weaknessIds(
+            record(rule?.["properties"] ?? {}, "Rule properties")["tags"],
+          ),
+          code: {
+            end_line: path ? endLine : null,
+            snippet: ungatedText(
+              record(region["snippet"] ?? {}, "Snippet")["text"],
             ),
-            code: {
-              end_line: path ? endLine : null,
-              snippet: ungatedText(
-                record(region["snippet"] ?? {}, "Snippet")["text"],
-              ),
-            },
-            source_status:
-              Array.isArray(result["suppressions"]) &&
-              result["suppressions"].some(acceptedSarifSuppression)
-                ? "suppressed"
-                : null,
           },
-          source_data: sourceData(),
+          source_status:
+            Array.isArray(result["suppressions"]) &&
+            result["suppressions"].some(acceptedSarifSuppression)
+              ? "suppressed"
+              : null,
         },
-        target,
-      );
+        source_data: sourceData(),
+      };
     },
     ({ result, context }) => sarifIdentity(result, context.runContext),
     target,

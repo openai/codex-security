@@ -23,7 +23,7 @@ const repeat = new Set([
   "validation-thread-id",
 ]);
 const nonnegative = new Set(
-  "attempt no-new-streak consecutive-errors offset phase-items-total phase-items-completed review-items-total review-items-completed reportable-findings-count".split(
+  "attempt no-new-streak consecutive-errors after-cursor offset phase-items-total phase-items-completed review-items-total review-items-completed reportable-findings-count".split(
     " ",
   ),
 );

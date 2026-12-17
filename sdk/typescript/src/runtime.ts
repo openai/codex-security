@@ -3132,6 +3132,18 @@ export async function cleanupSdkDirectory(path: string): Promise<void> {
   await rm(path, { recursive: true, force: true });
 }
 
+/** @internal Write requests without changing how each client sends notifications and replies. */
+export function appServerRequests<Params extends object>(
+  send: (message: {
+    id: string | number;
+    method: string;
+    params: Params;
+  }) => void,
+) {
+  return (id: string | number, method: string, params: Params) =>
+    send({ id, method, params });
+}
+
 /** @internal Own the pipes and shutdown of a private Codex app-server. */
 export function openCodexStdio(
   child: ChildProcessWithoutNullStreams,
@@ -3170,11 +3182,13 @@ export function openCodexStdio(
   };
   signal?.addEventListener("abort", shutdown, { once: true });
   child.once("exit", shutdown);
+  const send = (message: object) =>
+    child.stdin.write(`${JSON.stringify(message)}\n`);
   return {
     lines,
     errors,
-    send: (message: object) =>
-      child.stdin.write(`${JSON.stringify(message)}\n`),
+    send,
+    sendRequest: appServerRequests(send),
     async close() {
       closing = true;
       child.stdin.end();

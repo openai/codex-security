@@ -244,22 +244,24 @@ describe("CLI", () => {
     expect(link).toHaveBeenCalledTimes(1);
   });
 
-  test("atomically preserves the default file and explicitly replaces a requested output", async () => {
+  test.each(["json", "html"])("preserves %s by default", async (format) => {
     const directory = await temporaryDirectory("export-no-clobber-");
     const scan = await copyCompletedScan(directory);
     const deps = {
       ...dependencies({ currentDirectory: directory }),
       exportFindings: runArtifactExport,
     };
-    const args = ["export", scan, "--export-format", "json"];
+    const args = ["export", scan, "--export-format", format];
     const [first, second] = await Promise.all([
       runCapturedCli(main, args, deps),
       runCapturedCli(main, args, deps),
     ]);
     expect([first, second].sort()).toEqual([0, 2]);
-    const path = join(directory, "findings.json");
+    const path = join(directory, "findings." + format);
     const artifact = await readFile(path, "utf8");
-    expect(JSON.parse(artifact).findings).toHaveLength(1);
+    if (format === "json")
+      expect(JSON.parse(artifact).findings).toHaveLength(1);
+    else expect(artifact).toStartWith("<!DOCTYPE html>");
     await writeFile(path, "my report");
     const refused = await expectCliExit(2, args, deps);
     expect(refused.stderr).toContain("already exists. Use --output FILE");
@@ -494,6 +496,10 @@ describe("CLI", () => {
         "CSV stdout cannot",
       ],
       [
+        ["saved", "--export-format", "html", "--output", "-", "--json"],
+        "HTML stdout cannot",
+      ],
+      [
         ["saved", "--artifact", "threat-model", "--output", "-", "--json"],
         "Markdown stdout cannot",
       ],
@@ -539,11 +545,10 @@ describe("CLI", () => {
     const args = ["export", "--scan", "scan_example_001", "--output", "-"];
     const deps = dependencies();
     deps.exportFindings = runArtifactExport;
-    deps.runWorkbench = async () => ({
-      scan: { scanDir, savedDeferredCount: 2 },
-    });
+    const scan = { scanDir, savedDeferredCount: 2 };
+    deps.runWorkbench = async () => ({ scan });
     const note = "Deferred review items: 2";
-    for (const format of ["json", "csv", "sarif"]) {
+    for (const format of ["json", "csv", "html", "sarif"]) {
       const { stdout, stderr } = await expectCliExit(
         0,
         [...args, "--export-format", format],
@@ -557,9 +562,18 @@ describe("CLI", () => {
         expect(stderr).toBe("");
       } else {
         expect(stderr.trim()).toBe("codex-security: warning: " + note);
-        expect(stdout).not.toContain(note);
+        expect(stdout.includes(note)).toBe(format === "html");
       }
     }
+    const html = [...args, "--export-format", "html"];
+    scan.savedDeferredCount = 0;
+    const { stdout, stderr } = await expectCliExit(0, html, deps);
+    expect(stdout).not.toContain("omits details of deferred review");
+    expect(stderr).toBe("");
+    deps.runWorkbench = async () => ({ scan: { scanDir } });
+    expect((await expectCliExit(0, html, deps)).stdout).toContain(
+      "omits details of deferred review",
+    );
   });
 
   test("warns about deferred review without changing raw findings exports", async () => {
