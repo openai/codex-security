@@ -536,3 +536,80 @@ test("pending reviews reserve declared IDs and link the first surface", async ()
   assert.equal(deferred[0].id, "w/api");
   assert.deepEqual(deferred[0].surfaceIds, ["w/api", "w/api-3"]);
 });
+
+test("accepted worker surfaces reserve IDs between unfinished reviews", async () => {
+  const { projectWorkers } = await importSource(
+    "src/workbench/worker-retention.ts",
+  );
+  const worker = (workerId: string, id: string, accepted = false) => ({
+    workerId,
+    attempt: 1,
+    accepted,
+    findings: [],
+    review: {
+      surfaces: [
+        { id, label: "API", disposition: "needs_follow_up", receiptRefs: [] },
+      ],
+    },
+  });
+  const surfaces: { id: string }[] = [];
+  const scan = {
+    mode: "deep",
+    scope: ".",
+    recipe_json: JSON.stringify({ mock: true }),
+  };
+  const workers = [
+    worker("w/pending", "api"),
+    worker("w/next", "app", true),
+    worker("w", "next-attempt-1-surface-1"),
+  ];
+  assert.equal(
+    projectWorkers(scan, [{}, { findings: [] }, { surfaces }], workers, []),
+    true,
+  );
+  assert.deepEqual(
+    surfaces.map(({ id }) => id),
+    [
+      "w/pending/api",
+      "w/next-attempt-1-surface-1",
+      "w/next-attempt-1-surface-1-2",
+    ],
+  );
+
+  // Repeated attempts stay together even when recovery has no deadline.
+  const grouped: { id: string }[] = [];
+  workers[0] = worker("w", "api");
+  assert.equal(
+    projectWorkers(
+      scan,
+      [{}, { findings: [] }, { surfaces: grouped }],
+      workers,
+      [],
+    ),
+    true,
+  );
+  assert.deepEqual(
+    grouped.map(({ id }) => id),
+    ["w/api", "w/next-attempt-1-surface-1", "w/next-attempt-1-surface-1"],
+  );
+});
+
+test("pending worker questions cannot bypass a malformed parent row", async () => {
+  const { reviewRows } = await importSource(
+    "src/workbench/worker-retention.ts",
+  );
+  const review = { openQuestions: ["Review caller"] };
+  for (const mode of ["stopped", "deadline", "retry"]) {
+    const coverage = { openQuestions: [null] };
+    assert.throws(
+      () =>
+        reviewRows(
+          { workerId: "w", attempt: 1, findings: [], accepted: false, review },
+          coverage,
+          mode,
+        ),
+      TypeError,
+    );
+    assert.deepEqual(coverage.openQuestions, [null]);
+  }
+});
