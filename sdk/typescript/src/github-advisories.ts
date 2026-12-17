@@ -91,7 +91,7 @@ export async function importGitHubAdvisories(
     } else {
       let after: string | undefined;
       const cursors = new Set<string>();
-      while (true) {
+      do {
         options.signal?.throwIfAborted();
         const response = await github.request(
           "GET /repos/{owner}/{repo}/security-advisories",
@@ -116,21 +116,20 @@ export async function importGitHubAdvisories(
             );
           advisories.push(advisory);
         }
-        // Commas inside a link target or a quoted parameter belong to that link.
         const next = response.headers.link
-          ?.match(/(?:<[^<>]*>|"(?:\\.|[^"\\])*"|[^,<"])+/gu)
-          ?.find((link) => /;\s*rel="next"/u.test(link));
-        if (!next) break;
-        // Keep the authenticated route and take only the cursor from the target.
-        const target = /^\s*<([^<>]+)>/u.exec(next)?.[1];
-        const cursor = target && new URL(target).searchParams.get("after");
-        if (!cursor || cursors.has(cursor))
+          ?.split(",")
+          .find((link) => /;\s*rel="next"/u.test(link));
+        const nextUrl = next?.match(/<([^>]+)>/u)?.[1];
+        // Keep requests on the authenticated route; only carry over the cursor.
+        after = nextUrl
+          ? (new URL(nextUrl).searchParams.get("after") ?? undefined)
+          : undefined;
+        if (next && (!after || cursors.has(after)))
           throw new CodexSecurityError(
             "GitHub returned invalid advisory pagination.",
           );
-        cursors.add(cursor);
-        after = cursor;
-      }
+        if (after) cursors.add(after);
+      } while (after !== undefined);
     }
     return advisories.map((advisory) => ({
       source: "github-security-advisory",
