@@ -18,11 +18,9 @@ import { afterEach, expect, test } from "bun:test";
 import { InvalidTargetError } from "../src/errors.js";
 import type { OwnerContext } from "../src/owner-evidence.js";
 import { suggestOwners, type OwnerFinding } from "../src/suggest-owners.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } =
-  createApiTestFixtures("owner-repository-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "owner-repository-");
 
 const finding: OwnerFinding = {
   findingId: "finding-one",

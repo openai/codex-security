@@ -17,7 +17,7 @@ import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 import { once } from "node:events";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { importModule } from "./import-module.ts";
 
@@ -88,6 +88,8 @@ export async function fixtureRun(
           config.stopAfterConsecutiveErrors ?? config.stopAfterNoNew ?? 1,
       },
       dispatchedCount: 0,
+      workers: [],
+      dedupInputs: [],
       noNewStreak: 0,
       consecutiveErrors: 0,
     },
@@ -140,9 +142,7 @@ export class FakeStore {
     }
     return structuredClone({
       ...this.run,
-      ...(this.workers.size > 0
-        ? { persistedWorkers: [...this.workers.values()] }
-        : {}),
+      ...(this.workers.size > 0 ? { workers: [...this.workers.values()] } : {}),
     });
   }
 
@@ -199,7 +199,6 @@ export class FakeStore {
       persisted.mergeState = "buffered";
       this.run.consecutiveErrors = 0;
     }
-    persisted.consecutiveErrors = this.run.consecutiveErrors;
     this.workers.set(update.id, persisted);
     if (update.terminalFailure) {
       assert.equal(update.status, "failed");
@@ -247,7 +246,6 @@ export class FakeStore {
     message: string,
     status: "failed" | "interrupted" | "usage_limit" = "failed",
     manifestPath?: string,
-    stagedManifestPath?: string,
   ) {
     this.failureMessages.push(message);
     if (this.rejectFailurePersistence) {
@@ -255,8 +253,6 @@ export class FakeStore {
         "fixture rejected stale failure persistence",
       );
     }
-    if (stagedManifestPath && manifestPath)
-      await rename(stagedManifestPath, manifestPath);
     this.run.status = status === "usage_limit" ? "interrupted" : status;
     this.run.error = message;
     this.run.manifestPath = manifestPath;
@@ -272,7 +268,7 @@ export class FakeStore {
     return structuredClone(this.run);
   }
 
-  async updateProgress(_input: StoreInput<"updateProgress">) {
+  async startDiscovery(_scanId: string, _handoffClaimToken?: string) {
     if (this.failNextProgress) {
       this.failNextProgress = false;
       throw new Error("fixture progress persistence failure");

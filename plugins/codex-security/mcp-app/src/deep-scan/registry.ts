@@ -85,23 +85,6 @@ export class DeepScanCoordinatorRegistry {
   }
 }
 
-/** Serializes asynchronous operations in invocation order. */
-export class AsyncLock {
-  private tail: Promise<void> = Promise.resolve();
-
-  async run<T>(operation: () => Promise<T>): Promise<T> {
-    const predecessor = this.tail;
-    const { promise, resolve: release } = Promise.withResolvers<void>();
-    this.tail = promise;
-    await predecessor;
-    try {
-      return await operation();
-    } finally {
-      release();
-    }
-  }
-}
-
 type CoordinatorRequest = {
   run: DeepScanRunState;
   registry: Pick<DeepScanCoordinatorRegistry, "get" | "start">;
@@ -114,15 +97,7 @@ export class DeepScanRemoteCoordinator {
 
   constructor(private readonly input: CoordinatorRequest) {}
 
-  async wait(signal: AbortSignal | undefined): Promise<DeepScanRunState>;
-  async wait(
-    signal: AbortSignal | undefined,
-    timeoutMs: number,
-  ): Promise<DeepScanRunState | undefined>;
-  async wait(
-    signal: AbortSignal | undefined,
-    timeoutMs?: number,
-  ): Promise<DeepScanRunState | undefined> {
+  async wait(signal: AbortSignal | undefined): Promise<DeepScanRunState> {
     const { options, registry } = this.input;
     const threadId = options.threadId;
     if (!threadId) {
@@ -130,8 +105,6 @@ export class DeepScanRemoteCoordinator {
         "Observing a Deep Scan requires its owning Codex thread.",
       );
     }
-    const deadline =
-      timeoutMs === undefined ? undefined : Date.now() + timeoutMs;
     while (true) {
       if (signal?.aborted) throw remoteAbortError(signal.reason);
       let run: DeepScanRunState | undefined;
@@ -152,11 +125,7 @@ export class DeepScanRemoteCoordinator {
           Date.now() >= this.nextClaimAt
         ) {
           const local = registry.get(run);
-          if (local) {
-            return deadline === undefined
-              ? await local.wait(signal)
-              : await local.wait(signal, Math.max(0, deadline - Date.now()));
-          }
+          if (local) return await local.wait(signal);
           let claim: DeepScanCoordinatorClaim | undefined;
           try {
             claim = await options.store.claimCoordinator({
@@ -177,23 +146,13 @@ export class DeepScanRemoteCoordinator {
           }
           if (claim?.acquired) {
             const coordinator = startClaim(this.input, claim.run);
-            return deadline === undefined
-              ? await coordinator.wait(signal)
-              : await coordinator.wait(
-                  signal,
-                  Math.max(0, deadline - Date.now()),
-                );
+            return await coordinator.wait(signal);
           }
           if (claim) this.nextClaimAt = Date.now() + COORDINATOR_LEASE_MS;
         }
       }
 
-      const remaining =
-        deadline === undefined ? COORDINATOR_POLL_MS : deadline - Date.now();
-      if (remaining <= 0) return undefined;
-      await delay(Math.min(COORDINATOR_POLL_MS, remaining), undefined, {
-        signal,
-      });
+      await delay(COORDINATOR_POLL_MS, undefined, { signal });
     }
   }
 }

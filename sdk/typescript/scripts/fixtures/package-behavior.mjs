@@ -26,7 +26,10 @@ const repository = join(consumer, "behavior-repository");
 const home = join(consumer, "behavior-home");
 await mkdir(repository, { mode: 0o700 });
 await mkdir(home, { mode: 0o700 });
-await writeFile(join(repository, "example.py"), "print('synthetic fixture')\n");
+await writeFile(
+  join(repository, "example.ts"),
+  "console.log('synthetic fixture')\n",
+);
 
 const read = async (path) => JSON.parse(await readFile(path, "utf8"));
 const save = (path, value) => writeFile(path, JSON.stringify(value));
@@ -106,7 +109,7 @@ function fixture(pluginPath) {
     }
   }
   const client = new sdk.CodexSecurity(
-    { pythonPath: process.env.PYTHON, pluginPath },
+    { pluginPath },
     {
       environment: {
         ...packageEnvironment(home),
@@ -134,7 +137,6 @@ async function persistedStatus({ env, drained }) {
   assert.ok(drained, "scan must drain the model stream");
   const { scan } = await runWorkbench(
     {
-      python: env.PYTHON,
       pluginRoot: bundled,
       environment: env,
     },

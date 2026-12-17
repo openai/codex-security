@@ -19,7 +19,7 @@ import type {
 } from "./storage.js";
 
 export class SqliteFindingsStore implements FindingsStore {
-  private options?: Promise<Omit<WorkbenchCommandOptions, "python">>;
+  private options?: Promise<WorkbenchCommandOptions>;
 
   constructor(private readonly environment: NodeJS.ProcessEnv = process.env) {}
 
@@ -103,9 +103,7 @@ export class SqliteFindingsStore implements FindingsStore {
     return result as T;
   }
 
-  private async resolveOptions(): Promise<
-    Omit<WorkbenchCommandOptions, "python">
-  > {
+  private async resolveOptions(): Promise<WorkbenchCommandOptions> {
     const protectedRoot = process.cwd();
     const environment: NodeJS.ProcessEnv = workbenchEnvironment(
       this.environment,

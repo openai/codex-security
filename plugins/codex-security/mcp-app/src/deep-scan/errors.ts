@@ -46,14 +46,19 @@ const USAGE_LIMIT_MESSAGES = new Set([
   "You hit your spend cap set by the owner of your workspace. Ask an owner to increase your spend cap to continue.",
 ]);
 
+export function isSubscriptionLimit(message: string | null) {
+  const reason = message?.replace(/^Error running remote compact task: /, "");
+  return (
+    reason?.startsWith("You’ve hit your usage limit.") ||
+    reason?.startsWith("You’ve hit your usage limit for ") ||
+    false
+  );
+}
+
 // Classify only terminal turn failures; diagnostics can contain arbitrary output.
 export function codexWorkerTurnError(message: string): Error {
   const reason = message.replace(/^Error running remote compact task: /, "");
-  if (
-    reason.startsWith("You’ve hit your usage limit.") ||
-    reason.startsWith("You’ve hit your usage limit for ")
-  )
-    return new DeepScanUsageLimitError(message);
+  if (isSubscriptionLimit(message)) return new DeepScanUsageLimitError(message);
   if (
     isPolicyRefusal(message) ||
     isAccessDenied(reason) ||

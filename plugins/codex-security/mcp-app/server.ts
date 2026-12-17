@@ -1,7 +1,8 @@
-import {
-  workbenchArgs,
-  type WorkbenchFields,
-} from "./src/workbench-arguments.js";
+import type { WorkbenchFields } from "./src/workbench-arguments.js";
+import type {
+  PayloadCommand,
+  ScanStartName,
+} from "./src/workbench/cli-options.js";
 import { CodexSecurityStdioTransport } from "./src/stdio-transport.js";
 import {
   readingAnnotations,
@@ -15,7 +16,6 @@ import { isAbsolute, resolve } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import * as z from "zod/v4";
-import { resolvePythonCommand } from "./src/python_command.js";
 import {
   readSkillRuntimeInstructions,
   skillRuntimeTopics,
@@ -29,10 +29,10 @@ import {
 } from "./src/server/handoff-tools.js";
 import { registerCompactArtifactTools } from "./src/server/compact-artifact-tools.js";
 import { registerFindingIssueTools } from "./src/server/finding-issue-tools.js";
+import { AsyncLock } from "./src/async-lock.js";
 import {
   DeepScanCoordinatorRegistry,
   DeepScanCoordinator,
-  AsyncLock,
 } from "./src/deep-scan/registry.js";
 import { startDeepScanEngine } from "./src/deep-scan/engine.js";
 import type { DeepScanParentTurn } from "./src/deep-scan/permission-profile-preflight.js";
@@ -53,7 +53,12 @@ import type {
   DeepScanLogEvent,
   DeepScanRunState,
 } from "./src/deep-scan/types.js";
-import { PLUGIN_ROOT, runWorkbench, scanRoot } from "./src/workbench-client.js";
+import {
+  PLUGIN_ROOT,
+  runWorkbench,
+  savedScanCommand as workbench,
+  scanRoot,
+} from "./src/workbench-client.js";
 import {
   bindValidationProviderConfiguration,
   validateCompletedScan,
@@ -64,6 +69,11 @@ import {
   validationProviderFromConfiguration,
   type ValidationProviderConfiguration,
 } from "#validation-runtime";
+
+import {
+  phaseSchema,
+  phaseProgressUnitSchema,
+} from "./src/workbench/progress-phases.js";
 
 const USER_INPUT_WAIT_TIMEOUT_MS = 14 * 60 * 1000;
 const trimmedText = z.string().trim();
@@ -384,29 +394,13 @@ const appScanContextUpdateSchema = {
   ...scanSchema,
   userContext: trimmedText,
 };
-const phaseProgressUnitSchema = z.enum([
-  "checks",
-  "threat_surfaces",
-  "review_receipts",
-  "candidate_findings",
-  "validated_findings",
-  "report_artifacts",
-]);
 const progressSchema = {
   deepReviewPass: positiveInteger
     .optional()
     .describe(
       "Current Deep Scan discovery pass. Send it when starting each pass together with that pass's total and zero completed items.",
     ),
-  phase: z
-    .enum([
-      "preflight",
-      "threat_model",
-      "discovery",
-      "validation",
-      "attack_path",
-      "reporting",
-    ])
+  phase: phaseSchema
     .optional()
     .describe(
       "Current workflow phase. Send it immediately when the scan enters a new phase so persisted progress advances.",
@@ -837,21 +831,17 @@ export function createCodexSecurityServer(): McpServer {
           threadId,
         });
       } else {
-        workspace = await workbench(
-          "create-workspace",
-          {
-            workspaceId: randomUUID(),
-            threadId,
-            mode,
-            targetPath: input.targetPath,
-            targetTitle: input.targetTitle,
-            targetSummary: input.targetSummary,
-            scope: input.scope,
-            userContextStdin: Boolean(input.userContext),
-            ...diffTargetFields(input.diffTarget),
-          },
-          input.userContext,
-        );
+        workspace = await workbench("create-workspace", {
+          workspaceId: randomUUID(),
+          threadId,
+          mode,
+          targetPath: input.targetPath,
+          targetTitle: input.targetTitle,
+          targetSummary: input.targetSummary,
+          scope: input.scope,
+          userContext: input.userContext || undefined,
+          ...diffTargetFields(input.diffTarget),
+        });
       }
       return openWorkspaceResult(workspace as WorkspaceState);
     },
@@ -933,19 +923,15 @@ export function createCodexSecurityServer(): McpServer {
         mode,
       );
       return workspaceResult(
-        (await workbench(
-          "save-workspace",
-          {
-            workspaceId: sessionId,
-            ...selected,
-            scope,
-            mode,
-            targetSummary,
-            userContextStdin: Boolean(userContext),
-            ...diffTargetFields(diffTarget),
-          },
-          userContext,
-        )) as WorkspaceState,
+        (await workbench("save-workspace", {
+          workspaceId: sessionId,
+          ...selected,
+          scope,
+          mode,
+          targetSummary,
+          userContext: userContext || undefined,
+          ...diffTargetFields(diffTarget),
+        })) as WorkspaceState,
       );
     },
   );
@@ -1177,7 +1163,7 @@ export function createCodexSecurityServer(): McpServer {
       let registeredScanId: string | undefined;
       const preparing = deepScanStartLock.run(async () => {
         // Keep cached lease generations local to one coordinator invocation.
-        const store = new WorkbenchDeepScanStore(runWorkbench);
+        const store = new WorkbenchDeepScanStore(runWorkbench, workbench);
         const begun = await store.begin({
           scanId,
           targetPath,
@@ -1240,7 +1226,6 @@ export function createCodexSecurityServer(): McpServer {
           ...modelSettings,
           parentSandbox,
           parentTurn: codexParentTurnFromExtra(extra),
-          pythonCommand: await resolvePythonCommand(),
           pluginRoot: PLUGIN_ROOT,
           log: logDeepScanEvent,
           handoffClaimToken,
@@ -1350,7 +1335,10 @@ export function createCodexSecurityServer(): McpServer {
     const cancelParent = () => workbench("cancel-scan", { scanId, threadId });
     let workspace: Awaited<ReturnType<typeof runWorkbench>> | undefined;
     if (threadId && deepScanCoordinators.get(scanId)) {
-      await new WorkbenchDeepScanStore(runWorkbench).get(scanId, threadId);
+      await new WorkbenchDeepScanStore(runWorkbench, workbench).get(
+        scanId,
+        threadId,
+      );
     }
     const canceledLocally = await deepScanCoordinators.cancelAndWait(
       scanId,
@@ -1450,7 +1438,7 @@ export function createCodexSecurityServer(): McpServer {
     ),
   );
 
-  registerScanHandoffTools(server, { appMeta, runWorkbench, workspaceResult });
+  registerScanHandoffTools(server, { appMeta, workbench, workspaceResult });
 
   server.registerTool(
     "get_codex_security_scan",
@@ -1607,18 +1595,7 @@ export function createCodexSecurityServer(): McpServer {
     maxTimeMinutes?: number;
     workspaceId?: string;
   }) => {
-    const updated = await workbench(
-      "update-scan-context",
-      {
-        scanId: input.scanId,
-        userContextStdin: input.userContext !== undefined,
-        maxTimeMinutes: input.maxTimeMinutes,
-        workspaceId: input.workspaceId,
-        threadId: input.threadId,
-        claimToken: input.claimToken,
-      },
-      input.userContext,
-    );
+    const updated = await workbench("update-scan-context", input);
     return scanActionResult(
       input.threadId ? modelScanContext(updated) : updated,
       "Updated Codex Security scan context.",
@@ -1893,7 +1870,7 @@ export function createCodexSecurityServer(): McpServer {
       message:
         "Marked the local Codex Security finding remediation request as delivered.",
     },
-  ]) {
+  ] as const) {
     server.registerTool(
       name,
       {
@@ -1980,6 +1957,8 @@ export function createCodexSecurityServer(): McpServer {
   registerCompactArtifactTools(server, {
     runWorkbench,
     threadIdFromExtra,
+    isSubagent: (extra) =>
+      isNonEmptyString(codexTurnMetadataFromExtra(extra)?.parent_thread_id),
     pluginRoot: PLUGIN_ROOT,
     resolveScanRoot: scanRoot,
     resolveHandoffClaimToken: (scanId, requestContext) => {
@@ -2008,26 +1987,23 @@ async function startConversationScan(
       mode: prompt?.mode,
       ...codexModelSettingsFromExtra(extra),
       targetSummary: input.targetSummary || undefined,
-      userContextStdin: Boolean(input.userContext),
+      userContext: input.userContext || undefined,
       ...diffTargetFields(prompt?.diffTarget),
       scanRoot: await scanRoot(),
     },
     input.projectConfigPath,
-    input.userContext,
   );
 }
 
 async function startWithValidation(
-  command: string,
+  command: ScanStartName,
   args: WorkbenchFields,
   projectConfigPath?: string,
-  userContext?: string,
 ): Promise<JsonObject> {
-  let started = await workbench(
-    command,
-    { ...args, joinOnly: projectConfigPath !== undefined },
-    userContext,
-  );
+  let started = await workbench(command, {
+    ...args,
+    joinOnly: projectConfigPath !== undefined,
+  });
   if (
     projectConfigPath !== undefined &&
     typeof started.newScanTarget === "string"
@@ -2036,7 +2012,7 @@ async function startWithValidation(
       projectConfigPath,
       started.newScanTarget,
     );
-    started = await workbench(command, { ...args, ...selected }, userContext);
+    started = await workbench(command, { ...args, ...selected });
   }
   const configuration = started.validationProviderConfiguration as
     ValidationProviderConfiguration | undefined;
@@ -2147,6 +2123,14 @@ function modelScanContext<T extends JsonObject>(
   context: T,
   options?: { omitHandoffClaim: boolean },
 ): T {
+  // Keep the Standard review independent of the SDK's saved lead inputs.
+  if (isRecord(context.recipe)) {
+    delete context.recipe.leadSources;
+    delete context.recipe.leadsSha256;
+    delete context.recipe.dependencySourcesSha256;
+    delete context.recipe.leadWorkers;
+    delete context.recipe.onLeadResolutionFailure;
+  }
   const workspace = asRecord(context.workspace);
   // Only a workbench action handoff authorizes a model to act on a finding.
   for (const scan of [context.scan, workspace?.results]) {
@@ -2470,15 +2454,7 @@ function logDeepScanEvent(event: DeepScanLogEvent): void {
   );
 }
 
-function workbench(
-  command: string,
-  fields: WorkbenchFields,
-  input?: string | Buffer,
-) {
-  return runWorkbench(workbenchArgs(command, fields), input);
-}
-
-function workbenchAction(command: string, summary: string) {
+function workbenchAction(command: PayloadCommand, summary: string) {
   return async (input: WorkbenchFields) =>
     scanActionResult(await workbench(command, input), summary);
 }
