@@ -13,7 +13,11 @@ import {
   repositoryTools,
 } from "./git-generation";
 import { macAliases, macOwner } from "./mac-history";
-import { historyPredates } from "./repository-migrations";
+import {
+  historyPredates,
+  legacyTargetPath,
+  stableTargetId,
+} from "./repository-migrations";
 import { canonicalScanRoot } from "./state-path";
 
 type Target = {
@@ -240,12 +244,49 @@ function recordedTargets(database: DatabaseSync, decoder: TextDecoder) {
   return targets;
 }
 
+// A Python draft could retain the submitted path while hashing its pathlib
+// spelling. Only repair that mismatch before the first scan. Never infer a
+// binding from an ID alone or collapse a parent across a symlink.
+function protectDraftTarget(
+  database: DatabaseSync,
+  targets: Target[],
+  requested: string,
+) {
+  const id = stableTargetId(requested);
+  const index = targets.findIndex((entry) => entry.id === id);
+  const target = targets[index];
+  if (!target?.identity || legacyTargetPath(target.path) !== requested) return;
+  const draft = database
+    .prepare(
+      `
+      SELECT 1 FROM workspaces WHERE target_id=$id AND target_path=$stored
+        AND NOT EXISTS (SELECT 1 FROM scans
+          WHERE target_id=$id OR target_path IN ($stored,$requested)
+            OR workspace_id IN (SELECT id FROM workspaces WHERE target_id=$id))
+        AND NOT EXISTS (SELECT 1 FROM workspaces
+          WHERE (target_id=$id OR target_path IN ($stored,$requested))
+            AND (target_id IS NOT $id OR target_path IS NOT $stored OR submitted
+              OR target_path_unvalidated OR active_scan_id IS NOT NULL))
+      LIMIT 1
+    `,
+    )
+    .get({ id, stored: target.path, requested });
+  if (!draft) return;
+  // Protect the canonical directory during Git lookup, but keep the original
+  // binding for the writer's comparison under the registration lock.
+  targets[index] = { ...target, path: requested };
+  return target;
+}
+
 // Standalone inspection has no database. Workspace operations must also
 // exclude checkout boundaries recorded by every earlier scan.
 export function setupTools(requested: string, database?: DatabaseSync) {
   const targets = database
     ? recordedTargets(database, databaseDecoder(database))
     : [];
+  const target =
+    targets.find(({ path }) => path === requested) ??
+    (database && protectDraftTarget(database, targets, requested));
   let tools;
   try {
     tools = historyTools(database, targets, requested);
@@ -256,7 +297,7 @@ export function setupTools(requested: string, database?: DatabaseSync) {
   return {
     git: tools?.git ?? "",
     stat: tools?.stat,
-    target: targets.find(({ path }) => path === requested),
+    target,
   };
 }
 

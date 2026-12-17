@@ -10,7 +10,11 @@ import { normalizePersistedFindingDetails } from "./finding-normalization.js";
 import { isUtf8 } from "node:buffer";
 import { earlierUrlLiterals, nonblank } from "./threat-model-format.js";
 import { renderThreatModel } from "./threat-model-render.js";
-import { rememberDecimal, normalizeFindingLines } from "./contract-json.js";
+import {
+  rememberDecimal,
+  normalizeFindingLines,
+  needsNumberReviver,
+} from "./contract-json.js";
 import { isRecord } from "./record.js";
 import { validateParsedJson } from "./validate-json.js";
 import type {
@@ -472,7 +476,7 @@ async function readSealedContract(
         options.signal,
       );
       const isFindingsExport = exporting && filename === "findings.json";
-      if (isFindingsExport) findingsBytes = bytes;
+      if (isFindingsExport && format === "json") findingsBytes = bytes;
       fileDigests.set(filename, hash("sha256", bytes));
       const path =
         profile === "tracking" ? filename : join(scanRoot.path, filename);
@@ -508,7 +512,6 @@ async function readSealedContract(
     const original = sarif
       ? (payloads["findings.json"] as FindingsDocument)
       : undefined;
-    if (original) payloads["findings.json"] = structuredClone(original);
     let verified: Set<string> | undefined;
     for (const { filename, schemaName, validate } of validators) {
       if (filename === "coverage.json" && !hasCoverage) {
@@ -518,11 +521,12 @@ async function readSealedContract(
           trackingReviewState((payloads[manifestFile] as ScanManifest).scan),
         );
       }
-      const payload = payloads[filename];
+      let payload = payloads[filename];
       if (profile === "tracking" && filename === "findings.json") {
         // The tracking reader historically validates the normalized legacy view.
         // Seals continue to bind the original bytes read above.
-        normalizePersistedFindings(payload, profile);
+        payload = normalizePersistedFindings(payload, profile, sarif);
+        payloads[filename] = payload;
         validateParsedJson(payload, filename);
       } else if (profile === "tracking" && filename === "coverage.json") {
         normalizeTrackingCoverage(payload);
@@ -619,7 +623,7 @@ async function readSealedContract(
 
 /** Tracking validates this materialized coverage view for current manifests. */
 export function trackingReviewState(scan: ScanManifest["scan"]) {
-  const mode = scan.mode ?? "repository";
+  const { mode = "repository" } = scan;
   return {
     surfaces: [],
     deferred: [],
@@ -647,11 +651,14 @@ export function trackingReviewState(scan: ScanManifest["scan"]) {
 function normalizePersistedFindings(
   payload: unknown,
   profile: AdmissionProfile,
-): void {
-  if (!isRecord(payload) || !Array.isArray(payload["findings"])) return;
-  for (const finding of payload["findings"]) {
-    if (isRecord(finding)) normalizePersistedFindingDetails(finding, profile);
-  }
+  copy = false,
+) {
+  if (!isRecord(payload) || !Array.isArray(payload.findings)) return payload;
+  const normalize = (row: unknown) =>
+    isRecord(row) ? normalizePersistedFindingDetails(row, profile, copy) : row;
+  if (copy) return { ...payload, findings: payload.findings.map(normalize) };
+  payload.findings.forEach(normalize);
+  return payload;
 }
 
 function normalizeTrackingCoverage(payload: unknown): void {
@@ -1410,7 +1417,10 @@ function parseJson(
   }
   let payload: unknown;
   try {
-    payload = JSON.parse(text, preserveDecimals ? rememberDecimal : undefined);
+    payload =
+      preserveDecimals && needsNumberReviver(text)
+        ? JSON.parse(text, rememberDecimal)
+        : JSON.parse(text);
   } catch (error) {
     const message = `${path}: invalid JSON: ${String(error)}`;
     throw new ContractValidationError(
