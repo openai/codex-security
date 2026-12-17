@@ -2346,16 +2346,9 @@ export class CodexSecurity {
     let validationThreadId: string | undefined;
     let nativeTurnFailure: string | undefined;
     let scanTurnStatus: "in_progress" | "completed" | "failed" | null = null;
-    let budgetRecovery:
-      | (ScanResultContext & {
-          model: string;
-          pricingContext?: ScanPricingContext;
-          threadId: string | null;
-        })
-      | null = null;
+    let recoverBudgetResult:
+      ((usage: unknown) => Promise<ScanResult>) | undefined;
     let preparedTargetWarnings: unknown;
-    let writeOwnerSuggestions:
-      ((result: ScanResult) => Promise<void>) | undefined;
     let runPostScan: (() => ReturnType<CodexThreadLike["runStreamed"]>) | null =
       null;
     let activeScan: RegisteredScan | null = null;
@@ -3221,15 +3214,6 @@ export class CodexSecurity {
         signal,
         workbenchValidated: true,
       };
-      if (mode === "deep" && options.maxCostUsd !== undefined) {
-        budgetRecovery = {
-          ...resultContext,
-          signal: callerSignal,
-          model,
-          pricingContext,
-          threadId: null,
-        };
-      }
       // The native usage collector can find earlier attempts by cwd on resume.
       const reviewDirectory = leads?.recipe.leadSources.includes("dependencies")
         ? join(await realpath(stateDirectory), `lead-review-${scanId}`)
@@ -3666,56 +3650,75 @@ export class CodexSecurity {
           options.auth,
           git,
         );
-      const inferenceRuntimeConfig = structuredClone(workerRuntimeConfig);
-      const inferenceFeatures = inferenceRuntimeConfig["features"];
-      if (isRecord(inferenceFeatures)) delete inferenceFeatures["plugins"];
-      const inferenceOptions = {
-        environment,
-        nativeProfile: runtime.providerProfile,
-        config: {
-          codexOverrides: {
-            ...scanPreflightCodexConfig(
-              resolveCodexProfile(session.sessionConfig),
-            ),
-            ...inferenceRuntimeConfig,
+      const inferenceOptions = (signal: AbortSignal) => {
+        const config = structuredClone(workerRuntimeConfig);
+        const features = config["features"];
+        if (isRecord(features)) delete features["plugins"];
+        return {
+          environment,
+          nativeProfile: runtime.providerProfile,
+          config: {
+            codexOverrides: {
+              ...scanPreflightCodexConfig(
+                resolveCodexProfile(session.sessionConfig),
+              ),
+              ...config,
+            },
           },
-        },
-        model,
-        cyberAccessProgram,
-        signal,
-      };
-      // This local report can finish after the model budget stops a Deep Scan.
-      if (options.ownerSuggestions) {
-        writeOwnerSuggestions = async (result) => {
-          try {
-            const { writeScanOwnerSuggestions } =
-              await import("./scan-owner-suggestions.js");
-            const writer = await prepareArtifactRestorer(scanDir, {
-              ...workbenchOptions,
-              signal: callerSignal,
-            });
-            result.ownerSuggestionsPath = await writeScanOwnerSuggestions(
-              repo,
-              result,
-              writer,
-              {
-                ...inferenceOptions,
-                signal: callerSignal,
-                auth: options.auth,
-                reasoningEffort: scanModelConfiguration(session.sessionConfig)
-                  .reasoningEffort,
-              },
-              this.#surface,
-            );
-          } catch (error) {
-            result.ownerSuggestionsError = errorMessage(error);
-            notifyObserver(
-              options,
-              "onWarning",
-            )(`Could not generate owner suggestions: ${errorMessage(error)}`);
-          }
+          model,
+          cyberAccessProgram,
+          signal,
         };
-      }
+      };
+      const finalizeResult = async (result: ScanResult) => {
+        result.requestedCyberAccessProgram = cyberAccessProgram;
+        if (!options.ownerSuggestions) return;
+        // The local report can finish after the model budget stops a Deep Scan.
+        try {
+          const { writeScanOwnerSuggestions } =
+            await import("./scan-owner-suggestions.js");
+          const writer = await prepareArtifactRestorer(scanDir, {
+            ...workbenchOptions,
+            signal: callerSignal,
+          });
+          result.ownerSuggestionsPath = await writeScanOwnerSuggestions(
+            repo,
+            result,
+            writer,
+            {
+              ...inferenceOptions(callerSignal),
+              auth: options.auth,
+              reasoningEffort: scanModelConfiguration(session.sessionConfig)
+                .reasoningEffort,
+            },
+            this.#surface,
+          );
+        } catch (error) {
+          const message = errorMessage(error);
+          result.ownerSuggestionsError = message;
+          notifyObserver(
+            options,
+            "onWarning",
+          )(`Could not generate owner suggestions: ${message}`);
+        }
+      };
+      const prepareBudgetRecovery = (threadId: string) => {
+        if (mode !== "deep" || options.maxCostUsd === undefined) return;
+        recoverBudgetResult = async (usage) => {
+          const result = await collectResult(
+            {
+              status: "completed",
+              model,
+              ...turnPricingMetadata(pricingContext),
+              usage,
+            },
+            threadId,
+            { ...resultContext, signal: callerSignal },
+          );
+          await finalizeResult(result);
+          return result;
+        };
+      };
       const threadOptions: ThreadOptions = {
         threadSource: CODEX_SECURITY_THREAD_SOURCES.scan,
         workingDirectory: scanDir,
@@ -3742,7 +3745,7 @@ export class CodexSecurity {
       };
       if (typeof resumeThreadId === "string") {
         tracker.start(resumeThreadId);
-        if (budgetRecovery !== null) budgetRecovery.threadId = resumeThreadId;
+        prepareBudgetRecovery(resumeThreadId);
         await tracker.refresh().catch(reportTrackingError);
       }
       checkOpen();
@@ -4139,7 +4142,7 @@ export class CodexSecurity {
           if (resumeThreadId !== undefined) {
             return;
           }
-          if (budgetRecovery !== null) budgetRecovery.threadId = threadId;
+          prepareBudgetRecovery(threadId);
           if (directDeepScan)
             tracker.recordUsage(
               DIRECT_DEEP_SCAN_CONTROL_USAGE,
@@ -4439,8 +4442,7 @@ export class CodexSecurity {
           )(`Could not run post-scan instructions: ${errorMessage(error)}`);
         }
       }
-      await writeOwnerSuggestions?.(result);
-      result.requestedCyberAccessProgram = cyberAccessProgram;
+      await finalizeResult(result);
       if (this.#dependencies.hostedScan !== undefined) return result;
       try {
         const runWorkbench = (args: readonly string[], input?: string) =>
@@ -4468,7 +4470,7 @@ export class CodexSecurity {
                   nativeProviderEnvironment: session.nativeProviderEnvironment,
                 },
               ),
-            ...inferenceOptions,
+            ...inferenceOptions(signal),
           });
         }
         if (previousFindings !== undefined || options.skipFindingMatching) {
@@ -4548,8 +4550,7 @@ export class CodexSecurity {
         verifiedCost.estimatedUsd > failure.maxCostUsd &&
         (customValidation.status !== "running" ||
           validationThreadId !== undefined) &&
-        budgetRecovery !== null &&
-        budgetRecovery.threadId !== null &&
+        recoverBudgetResult &&
         activeScan !== null &&
         !callerSignal.aborted
       ) {
@@ -4577,18 +4578,7 @@ export class CodexSecurity {
           activeScan = null;
           notifyScanLifecycle(options, completion["scan"]);
           runPostScan = null;
-          const result = await collectResult(
-            {
-              status: "completed",
-              model: budgetRecovery.model,
-              ...turnPricingMetadata(budgetRecovery.pricingContext),
-              usage: snapshot.usage,
-            },
-            budgetRecovery.threadId,
-            budgetRecovery,
-          );
-          await writeOwnerSuggestions?.(result);
-          result.requestedCyberAccessProgram = cyberAccessProgram;
+          const result = await recoverBudgetResult(snapshot.usage);
           notifyCompletionWarnings(
             options,
             completion,

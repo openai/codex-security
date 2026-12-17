@@ -7575,9 +7575,10 @@ await import(pathToFileURL(process.argv[1]));
         const completed = outcome === "completed" || missingWorker;
         using f = await overrun(missingWorker);
         const { PATH = "", SystemRoot } = process.env;
-        const repo = f.repository;
-        initGit(repo);
-        const revision = gitText(["-C", repo, "rev-parse", "HEAD"]).trim();
+        if (completed) initGit(f.repository);
+        const revision = completed
+          ? gitText(["-C", f.repository, "rev-parse", "HEAD"]).trim()
+          : await f.dependencies.repositoryRevision();
         const drift = "Synthetic target change";
         const onWarning = mock();
         const statuses: string[] = [];
@@ -7653,7 +7654,7 @@ await import(pathToFileURL(process.argv[1]));
           },
         });
         const ownerPath = join(f.scanDir, "owner-suggestions.json");
-        const scan = client.run(repo, {
+        const scan = client.run(f.repository, {
           mode: "deep",
           ownerSuggestions: true,
           maxCostUsd,
