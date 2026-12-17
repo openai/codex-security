@@ -430,7 +430,7 @@ test("incompatible OSV transitions cannot exclude a release", () => {
     ).toBeUndefined();
 });
 
-test("compares numeric Maven releases and ordered prereleases conservatively", () => {
+test("uses Maven's qualifier order to decide which releases include a fix", () => {
   const affected = (version: string, fixed: string) =>
     affectedByOsvEntry("Maven", version, {
       ranges: [
@@ -438,7 +438,7 @@ test("compares numeric Maven releases and ordered prereleases conservatively", (
       ],
     });
   expect(affected("1.0-alpha3", "1.1.0")).toBe(false);
-  expect(affected("1.0-M2", "1.0-M10")).toBe(true);
+  expect(affected("1.0M2", "1.0-M10")).toBe(true);
   expect(affected("1.0-rc1", "1")).toBe(true);
   expect(affected("1.10.0", "1.9.3")).toBe(false);
   expect(affected("1.1", "1.1.0")).toBe(false);
@@ -446,8 +446,13 @@ test("compares numeric Maven releases and ordered prereleases conservatively", (
   expect(affected("1.2.jre8", "1.2-JRE11")).toBe(true);
   expect(affected("1.2.CR1", "1.2-rc1")).toBe(false);
   expect(affected("1.2-sp2", "1.2.vendor1")).toBe(true);
-  expect(affected("1.2", "1.2-final1")).toBeUndefined();
-  expect(affected("1.0.1-VENDOR", "1.2.0")).toBeUndefined();
+  expect(affected("1.2.Final", "1.2")).toBe(false);
+  expect(affected("1.2", "1.2.RELEASE")).toBe(false);
+  expect(affected("1.2-jre1", "1.2-final1")).toBe(true);
+  expect(affected("1.2.vendor", "1.2")).toBe(false);
+  expect(affected("1.2-a", "1.2-beta")).toBe(false);
+  expect(affected("1.0000000000.1", "1.1.1")).toBeUndefined();
+  expect(affected("1.0.1-vendor-2", "1.2")).toBeUndefined();
 });
 
 test("a frozen PyPI version list only excludes releases it can compare", () => {

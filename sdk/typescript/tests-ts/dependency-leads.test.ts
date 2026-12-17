@@ -163,7 +163,7 @@ test("an explicit OSV match wins even when Maven range comparisons are inconclus
             ranges: [
               {
                 type: "ECOSYSTEM",
-                events: [{ introduced: "1.9M1" }, { fixed: "15.10.14" }],
+                events: [{ introduced: "1.9-vendor-2" }, { fixed: "15.10.14" }],
               },
             ],
           },
@@ -173,7 +173,7 @@ test("an explicit OSV match wins even when Maven range comparisons are inconclus
   expect(matches).toEqual([pins[0]!]);
   expect(inconclusive).toBe(2);
   expect(inconclusiveExample).toContain("org.example:codec@15.10.13");
-  expect(inconclusiveExample).toContain("1.9M1");
+  expect(inconclusiveExample).toContain("1.9-vendor-2");
 });
 
 test("groups aliases only for the same resolved versions", async () => {
