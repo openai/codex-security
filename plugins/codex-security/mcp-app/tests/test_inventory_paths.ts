@@ -32,6 +32,58 @@ function directory(t: TestContext) {
   return dir;
 }
 
+test(
+  "scoped Git inventories reject ambiguous case changes only inside the selection",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const { generateInventory } = await importSource(
+      "src/helpers/generate-inventory.ts",
+      { define },
+    );
+    const root = directory(t);
+    const repo = join(root, "repo");
+    const scopesFile = join(root, "scopes.json");
+    const out = join(root, "files.jsonl");
+    const git = (...args: string[]) =>
+      childProcess.execFileSync("git", args, { cwd: repo });
+    fs.mkdirSync(join(repo, "src"), { recursive: true });
+    fs.mkdirSync(join(repo, "Équipe"));
+    fs.writeFileSync(join(repo, "Équipe/normal.ts"), "selected");
+    fs.writeFileSync(join(repo, "src/Routes.ts"), "original");
+    git("init", "-q");
+    git("config", "core.ignorecase", "true");
+    git("add", ".");
+    fs.renameSync(join(repo, "src/Routes.ts"), join(repo, "src/routes.ts"));
+    fs.writeFileSync(join(repo, "src/ROUTES.ts"), "other");
+
+    async function inventory(
+      scope: string,
+      excludePaths: string[] = [],
+      hosted = false,
+    ) {
+      fs.writeFileSync(scopesFile, JSON.stringify([scope]));
+      await generateInventory(
+        hosted ? "make-hosted-repo-scope-input" : "make-repo-scope-input",
+        { repo, scopesFile, out, excludePaths },
+      );
+      return JSON.parse(fs.readFileSync(out, "utf8"));
+    }
+
+    const expected = { path: "Équipe/normal.ts" };
+    assert.deepEqual(await inventory("Équipe"), expected);
+    assert.deepEqual(await inventory("Équipe", [], true), expected);
+    assert.deepEqual(await inventory(".", ["src"]), expected);
+    assert.deepEqual(await inventory("src/routes.ts"), {
+      path: "src/routes.ts",
+    });
+    await assert.rejects(inventory("src"), /Ambiguous Git working tree path/);
+    await assert.rejects(
+      inventory(".", ["src/ROUTES.ts"]),
+      /Ambiguous Git working tree path/,
+    );
+  },
+);
+
 test("inventory keeps a competing writer's temporary file", async (t) => {
   const { generateInventory } = await importSource(
     "src/helpers/generate-inventory.ts",
