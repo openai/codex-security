@@ -42,6 +42,7 @@ import {
   type SpawnOptionsWithoutStdio,
 } from "node:child_process";
 import { isUtf8 } from "node:buffer";
+import { isBuiltin } from "node:module";
 import { createHash, randomUUID, type Hash } from "node:crypto";
 import { shortArchivePrefix } from "./scan-archive-path.js";
 import {
@@ -1132,6 +1133,8 @@ export async function runWorkbench(
     (args[0] === "get-scan-feedback" ||
       (args[0] === "list-global-findings" && args[1] === "--target-id") ||
       args[0] === "get-scan" ||
+      args[0] === "read-scan-usage" ||
+      args[0] === "finalize-scan-usage" ||
       (args[0] === "update-progress" && args.includes("--model-update")))
   ) {
     // The SDK has already pinned Python for registration. Keep that
@@ -1158,6 +1161,8 @@ export async function runWorkbench(
         arguments_[0] === "list-global-findings" ||
         arguments_[0] === "get-scan" ||
         arguments_[0] === "get-scan-progress" ||
+        arguments_[0] === "read-scan-usage" ||
+        arguments_[0] === "finalize-scan-usage" ||
         arguments_[0] === "update-progress" ||
         arguments_[0] === "list-scans") &&
       arguments_.length === 1 &&
@@ -1185,7 +1190,8 @@ export async function runWorkbench(
         "severity-classification",
         "read-severity-classification",
       ].includes(arguments_[0] ?? "") ||
-      (arguments_[0] === "set-scan-thread" &&
+      ((arguments_[0] === "set-scan-thread" ||
+        arguments_[0] === "set-scan-cost-limit") &&
         arguments_.length === 1 &&
         input !== undefined);
     const node =
@@ -1217,7 +1223,9 @@ export async function runWorkbench(
       { command },
       native
         ? [
-            ...(scanHistory ? ["--disable-warning=ExperimentalWarning"] : []),
+            ...(scanHistory || arguments_[0] === "set-scan-cost-limit"
+              ? ["--disable-warning=ExperimentalWarning"]
+              : []),
             join(options.pluginRoot, "mcp", "helpers.mjs"),
             ...arguments_,
           ]
@@ -1445,7 +1453,42 @@ export async function tryBundledScanHistory(
     if (payload === undefined) return;
   } else if (flag === "--scan-id" && value && !value.startsWith("-")) {
     const scanId = value.toWellFormed();
-    if (
+    if (command === "read-scan-usage" || command === "finalize-scan-usage") {
+      if (
+        process.platform !== "linux" ||
+        !isBuiltin("node:sqlite") ||
+        args[3] !== "--thread-id" ||
+        args[4] === undefined ||
+        args[4].startsWith("-")
+      )
+        return;
+      payload = { scanId, threadId: args[4].toWellFormed() };
+      if (command === "read-scan-usage") {
+        if (
+          args.length === 7 &&
+          args[5] === "--validation-thread-id" &&
+          !args[6]!.startsWith("-")
+        )
+          payload["validationThreadId"] = args[6]!.toWellFormed();
+        else if (args.length !== 5) return;
+      } else {
+        if (
+          !isExecutableFile("/usr/bin/flock") ||
+          args[5] !== "--turn-id" ||
+          args[6] === undefined ||
+          args[6].startsWith("-")
+        )
+          return;
+        payload["turnId"] = args[6].toWellFormed();
+        if (
+          args.length === 9 &&
+          args[7] === "--turn-status" &&
+          ["completed", "failed", "interrupted"].includes(args[8]!)
+        )
+          payload["turnStatus"] = args[8]!;
+        else if (args.length !== 7) return;
+      }
+    } else if (
       command === "get-scan" &&
       args.length === 4 &&
       args[3] === "--progress-only"
@@ -1507,6 +1550,28 @@ export async function setScanThread(
         { ...options, stateDirectory },
         [command],
         JSON.stringify(binding),
+      );
+}
+
+export async function setScanCostLimit(
+  workbench: typeof runWorkbench,
+  options: Parameters<typeof runWorkbench>[0],
+  limit: { scanId: string; maxCostUsd: number },
+): Promise<JsonObject> {
+  const command = "set-scan-cost-limit";
+  const stateDirectory =
+    process.platform === "linux" &&
+    !process.versions["bun"] &&
+    isBuiltin("node:sqlite") &&
+    isExecutableFile("/usr/bin/flock")
+      ? await bundledWorkbenchStateDirectory(options)
+      : undefined;
+  return stateDirectory === undefined
+    ? workbench(options, workbenchArgs(command, limit))
+    : workbench(
+        { ...options, stateDirectory },
+        [command],
+        JSON.stringify(limit),
       );
 }
 

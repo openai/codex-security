@@ -1,3 +1,8 @@
+import { dirname } from "node:path";
+import { compareCodePoints } from "../helpers/json";
+import { databaseEncoding } from "./database";
+import { usageReceipts } from "./usage-receipts";
+import { timestamp } from "./usage-values";
 import { stripScanText } from "./scan-text";
 import type { DatabaseSync } from "node:sqlite";
 import statement from "../../../shared/workbench-bind-scan-thread.json";
@@ -9,8 +14,7 @@ const binding = z.object({
   timeBudgetStartedAt: z.string().optional(),
 });
 
-export function resolveScanId(database: DatabaseSync, requested: string) {
-  // Match the workbench's full UUID spellings before looking for a prefix.
+export function scanUuid(requested: string): string | undefined {
   const value = requested.replaceAll("urn:", "").replaceAll("uuid:", "");
   const compact = /^[{}]*([0-9a-f-]+)[{}]*$/i
     .exec(value)?.[1]
@@ -19,6 +23,12 @@ export function resolveScanId(database: DatabaseSync, requested: string) {
     return compact
       .toLowerCase()
       .replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, "$1-$2-$3-$4-$5");
+}
+
+export function resolveScanId(database: DatabaseSync, requested: string) {
+  // Match the workbench's full UUID spellings before looking for a prefix.
+  const id = scanUuid(requested);
+  if (id) return id;
   const length = Array.from(requested).length;
   if (length < 8)
     throw new Error("Scan ID prefixes must be at least eight characters.");
@@ -52,7 +62,7 @@ export function bindScanThread(database: DatabaseSync, payload: unknown) {
   return { scanId, threadId: JSON.parse(String(row.thread)) as string };
 }
 
-export function scanThreadFields(database: DatabaseSync, scanId: string) {
+export function scanThreads(database: DatabaseSync, scanId: string) {
   const scan = database
     .prepare(
       `
@@ -75,20 +85,56 @@ export function scanThreadFields(database: DatabaseSync, scanId: string) {
           .all(scanId)
           .map((row) => JSON.parse(String(row.thread)) as string)
       : [];
-  function threads(ids: (string | null)[]) {
-    return [
-      ...new Set(
-        ids.filter(
-          (id): id is string =>
-            typeof id === "string" && stripScanText(id) !== "",
-        ),
+  return { owners, workers, dedicated: !!scan.dedicated };
+}
+
+export function threads(ids: (string | null)[]) {
+  return [
+    ...new Set(
+      ids.filter(
+        (id): id is string =>
+          typeof id === "string" && stripScanText(id) !== "",
       ),
-    ];
+    ),
+  ];
+}
+
+export function scanThreadFields(database: DatabaseSync, scanId: string) {
+  const { owners, workers, dedicated } = scanThreads(database, scanId);
+  const row = database
+    .prepare(
+      `
+    SELECT mode, started_at, coalesce(log_completed_at,completed_at) AS ended,
+      (SELECT CAST(file AS BLOB) FROM pragma_database_list WHERE name='main') AS file
+    FROM scans WHERE id=?`,
+    )
+    .get(scanId)!;
+  if (row.file instanceof Uint8Array && row.file.length) {
+    try {
+      const begin = timestamp(row.started_at);
+      const end = timestamp(row.ended) ?? BigInt(Date.now()) * 1000n;
+      if (begin !== undefined) {
+        const state = dirname(
+          new TextDecoder(databaseEncoding(database), {
+            fatal: true,
+            ignoreBOM: true,
+          }).decode(row.file),
+        );
+        const { sessionIds } = usageReceipts(
+          state,
+          { id: scanId, mode: String(row.mode), warnings: new Set() },
+          begin,
+          end,
+          true,
+        );
+        workers.push(...[...sessionIds].sort(compareCodePoints));
+      }
+    } catch {
+      // Unavailable usage telemetry must not prevent opening a saved scan.
+    }
   }
   return {
     threadIds: threads([...owners, ...workers]),
-    executionThreadIds: threads(
-      scan.dedicated ? [owners[0], ...workers] : workers,
-    ),
+    executionThreadIds: threads(dedicated ? [owners[0], ...workers] : workers),
   };
 }

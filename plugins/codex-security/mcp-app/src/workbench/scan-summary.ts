@@ -67,11 +67,20 @@ export function latestActivity(
   return a > b ? scan : progress;
 }
 
+// Legacy records labeled an unreadable directory as both a gap and a thread.
+export function receiptScope(scope: string[]) {
+  return scope.includes("worker-receipts")
+    ? scope.filter((id) => id !== "thread:worker-receipts")
+    : scope;
+}
+
 export function storedCost(value: SQLOutputValue) {
   if (value === null) return {};
   const stored = parseJson(String(value));
   if (!isRecord(stored)) return {};
   if (!("usage" in stored)) return { cost: stored };
+  if (isRecord(stored.usage) && Array.isArray(stored.usage.coverageScope))
+    stored.usage.coverageScope = receiptScope(stored.usage.coverageScope);
   return {
     usage: stored.usage,
     ...(isRecord(stored.cost) ? { cost: stored.cost } : {}),

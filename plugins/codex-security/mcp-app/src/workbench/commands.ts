@@ -1,4 +1,5 @@
 import { lstatSync } from "node:fs";
+import { deepScanCommand } from "./deep-state";
 import { parseJson } from "../helpers/json";
 import {
   openWorkbenchDatabase,
@@ -45,9 +46,17 @@ import { listFindings, type FindingPageRequest } from "./finding-page";
 import { getScan, type ScanContextRequest } from "./scan-context";
 import { scanFeedback } from "./scan-feedback";
 import { listScans, type ScanList } from "./scan-list";
-import { readScanRecipe, renameScan } from "./scan-metadata";
 import { readProgress, updateProgress } from "./scan-progress";
+import { readScanRecipe, renameScan, setScanCostLimit } from "./scan-metadata";
 import { bindScanThread } from "./scan-thread";
+import type { Setup } from "./setup-inspection";
+import {
+  inspectionCommand,
+  workspaceCommand,
+  type WorkspaceSetup,
+} from "./workspace-setup";
+import { readScanUsage } from "./scan-usage";
+import { finalizeScanUsage } from "./usage-completion";
 
 export async function workbenchCommand(
   command: string,
@@ -59,6 +68,18 @@ export async function workbenchCommand(
     payload: unknown;
   };
   const { stateDirectory, payload } = request;
+  if (command === "inspect-target" || command === "inspect-setup")
+    return inspectionCommand(command, payload as Setup);
+  if (
+    command === "create-workspace" ||
+    command === "save-workspace" ||
+    command === "get-workspace"
+  )
+    return workspaceCommand(
+      workbenchDatabasePath(stateDirectory),
+      command,
+      payload as WorkspaceSetup,
+    );
   if (command === "list-global-findings")
     return listGlobalFindings(
       workbenchDatabasePath(stateDirectory),
@@ -83,6 +104,13 @@ export async function workbenchCommand(
       selectedScanId,
     );
   }
+  if (
+    command === "get-deep-scan" ||
+    command === "upsert-deep-scan-worker" ||
+    command === "record-deep-scan-iteration" ||
+    command === "acknowledge-deep-scan-result"
+  )
+    return deepScanCommand(command, stateDirectory, payload);
   const metadata = payload as { scanId: string; name: string };
   if (
     command === "get-scan" ||
@@ -179,6 +207,8 @@ export async function workbenchCommand(
         command !== "store-dedupe-groups" &&
         command !== "rename-scan" &&
         command !== "set-scan-thread" &&
+        command !== "set-scan-cost-limit" &&
+        command !== "finalize-scan-usage" &&
         command !== "severity-classification",
     },
   );
@@ -248,6 +278,12 @@ export async function workbenchCommand(
     if (command === "rename-scan")
       return renameScan(database, metadata.scanId, metadata.name);
     if (command === "set-scan-thread") return bindScanThread(database, payload);
+    if (command === "set-scan-cost-limit")
+      return await setScanCostLimit(database, stateDirectory, payload);
+    if (command === "read-scan-usage")
+      return await readScanUsage(database, stateDirectory, payload);
+    if (command === "finalize-scan-usage")
+      return await finalizeScanUsage(database, stateDirectory, payload);
     if (command === "find-potential-duplicates")
       return findPotentialDuplicates(
         database,
