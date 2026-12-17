@@ -498,7 +498,11 @@ describe("scan and patch workflow", () => {
   });
 
   test.each([130, 143])("interrupt %i stops publication", async (status) => {
-    for (const command of [savedPatch, ["scan", "--patch", "--json"]]) {
+    for (const [command, failSnapshot] of [
+      [savedPatch, false],
+      [savedPatch, true],
+      [["scan", "--patch", "--json"], false],
+    ] as const) {
       const f = await publicationFixtures({}, ["high", "high", "high"]);
       let calls = 0;
       const outcome = await runWorkflow([...command, "--create-pr"], {
@@ -507,6 +511,8 @@ describe("scan and patch workflow", () => {
         onCodex: (...args) => {
           if (++calls === 1) return f.onCodex(...args);
           writeSource(f.currentDirectory, "src/finding-2.ts", "unfinished\n");
+          // Git cannot stage a nested repository without a checked-out commit.
+          if (failSnapshot) f.git("init", "-q", "nested");
           return status;
         },
       });
@@ -514,7 +520,17 @@ describe("scan and patch workflow", () => {
       expect(calls).toBe(2);
       const data = JSON.parse(outcome.stdout);
       expect(data.patches).toMatchObject([{ status: "verified" }]);
-      if (command === savedPatch) {
+      if (failSnapshot) {
+        expect(data.scanId).toBe("scan-1");
+        expect(data.repository).toBe(f.currentDirectory);
+        expect(
+          await readFile(join(f.currentDirectory, "src/finding-2.ts"), "utf8"),
+        ).toBe("unfinished\n");
+        for (const key of ["applied", "filesChanged", "files"])
+          expect(data).not.toHaveProperty(key);
+        expect(data.error.message).toContain("nested");
+        expect(outcome.stderr).toContain("Review the working tree");
+      } else if (command === savedPatch) {
         expect(data.files).toEqual(["src/finding-1.ts", "src/finding-2.ts"]);
         expect(outcome.stderr).toContain("2 files changed");
       }

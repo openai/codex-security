@@ -3555,6 +3555,10 @@ Patching first checks that its sandbox can start. Failure reports
 `SANDBOX_UNAVAILABLE`; no file changes from the task reports `NO_PATCH_APPLIED`.
 Results list `applied`, `filesChanged`, and `files`, excluding preexisting edits.
 File changes alone do not prove a fix. Saved findings require a verified result.
+If a saved-finding patch is interrupted, `patch --scan --json` keeps completed
+patches and lists any unfinished edits in `files`. If the final comparison
+fails, it omits `applied`, `filesChanged`, and `files`. Inspect the working tree
+before retrying.
 For supplied issues, output controls such as `--token-count`, `--full-output`
 and `--filter-output` apply to a single result with the model text in `report`.
 

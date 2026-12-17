@@ -8314,16 +8314,26 @@ export async function main(
               },
             );
             exitCode = interrupted ?? patchExitCode(patches);
+            const batch = {
+              scanId: selected.scanId,
+              repository: selected.repository,
+              patches,
+            };
             const { files, git } = await capturePatchChanges(
               selected.repository,
               patchBase,
               dependencies,
               publication ? ["--ignore-submodules=none"] : [],
-            );
+            ).catch((error: unknown) => {
+              if (!interrupted) throw error;
+              patchResult = batch;
+              throw new PatchCommandError(
+                "PATCH_FAILED",
+                `${PATCH_INTERRUPTED} Could not list changed files. Review the working tree before retrying.\n${errorMessage(error)}`,
+              );
+            });
             patchResult = {
-              scanId: selected.scanId,
-              repository: selected.repository,
-              patches,
+              ...batch,
               applied: files.length > 0,
               filesChanged: files.length,
               files,
