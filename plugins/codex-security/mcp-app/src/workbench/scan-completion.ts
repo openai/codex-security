@@ -32,6 +32,7 @@ import {
   completionDocument,
   matchesPendingDraft,
   readCompletionDraft,
+  verifyLegacySurfaceCount,
 } from "./completion-parent";
 import { targetWarning, targetWarnings } from "./completion-target";
 import { requireDeepScanWorkersFinished } from "./deep-finish";
@@ -129,7 +130,8 @@ function requireDiscovery(db: DatabaseSync, scan: CompletionScan) {
   if (scan.mode !== "deep") return;
   const run = db
     .prepare(
-      "SELECT status,terminal_reason,json_quote(manifest_path) AS path FROM deep_scan_runs WHERE scan_id=?",
+      `SELECT status,terminal_reason,json_quote(manifest_path) AS path,
+       terminal_reviewed_surface_count FROM deep_scan_runs WHERE scan_id=?`,
     )
     .get(scan.id);
   if (!run || run.status !== "succeeded" || run.path === "null")
@@ -328,17 +330,33 @@ async function completeLocked(
     for (const [name, digest] of budget.inputDigests)
       prepared.inputDigests.set(name, digest);
   verifyManifestBinding(scan, prepared.manifest);
-  if (
-    run &&
-    prepared.wasSealed &&
-    scan.finalized_review_json !== null &&
-    !finalizedReview({
-      ...scan,
-      seal_manifest_digest:
-        "sha256:" + prepared.inputDigests.get("scan-manifest.json"),
-    })
-  )
-    throw new SealedContractError("The prepared Deep Scan manifest changed.");
+  const { coverageRef: external, artifacts } = prepared.manifest.scan;
+  const { surfaces } = prepared.coverage;
+  const draftDigest = prepared.inputDigests.get("scan-manifest.json");
+  // Separate coverage already binds the deferred work. Inline publication
+  // has to keep it alongside the selected checkpoint.
+  let selection: Record<string, unknown> | undefined;
+  if (!prepared.wasSealed) {
+    if (!external) selection = { deferred: prepared.coverage.deferred };
+    else if (run) selection = {};
+  } else if (run) {
+    if (scan.finalized_review_json !== null) {
+      const saved = finalizedReview(scan, "sha256:" + draftDigest);
+      if (!saved)
+        throw new SealedContractError(
+          "The prepared Deep Scan manifest changed.",
+        );
+      // A crash after writing the seal can leave the old draft eligible for
+      // retry. Once this seal verifies, retire that draft on commit.
+      if (saved.pendingDraft) {
+        delete saved.pendingDraft;
+        selection = saved;
+      }
+    } else if (external) {
+      verifyLegacySurfaceCount(run, surfaces.length);
+      selection = {};
+    }
+  }
   if (
     prepared.wasSealed &&
     scan.seal_manifest_digest == null &&
@@ -381,6 +399,11 @@ async function completeLocked(
   current();
   draft.verify();
   if (captured) await captured.publishCheckpoint();
+  function saveSurfaceCount() {
+    db.prepare(
+      "UPDATE deep_scan_runs SET terminal_reviewed_surface_count=? WHERE scan_id=?",
+    ).run(surfaces.length, id);
+  }
   if (!completed)
     transaction(db, "BEGIN IMMEDIATE", () => {
       current();
@@ -388,44 +411,32 @@ async function completeLocked(
         JSON.stringify(warnings),
         id,
       );
-      const saved = prepared.manifest.scan;
       if (
         run &&
         prepared.wasSealed &&
-        (saved.coverageRef || saved.reviewState?.surfaces)
+        (external || prepared.manifest.scan.reviewState?.surfaces)
       )
-        db.prepare(
-          "UPDATE deep_scan_runs SET terminal_reviewed_surface_count=? WHERE scan_id=?",
-        ).run(prepared.coverage.surfaces.length, id);
+        saveSurfaceCount();
     });
-  // Bind both Deep layouts before the seal becomes visible. A separate
-  // coverage file is itself a sealed input and has no selected draft head.
-  const { coverageRef: external, artifacts } = prepared.manifest.scan;
-  const { deferred, surfaces } = prepared.coverage;
-  const draftDigest = prepared.inputDigests.get("scan-manifest.json");
-  const digestOf = (path: string) =>
-    artifacts.find((row) => row.path === path)?.sha256;
-  let selection: Record<string, unknown> | undefined;
   function beforeSeal(bytes: Buffer) {
-    if (!run) return;
+    if (!run || !selection) return;
+    const digestOf = (path: string) =>
+      artifacts.find((row) => row.path === path)?.sha256;
     const head = external
       ? null
       : readCompletionFile(dir, "checkpoint-head.json");
-    const chosen = head && completionDocument(head);
-    selection = {
+    if (!external) {
+      const chosen = head && completionDocument(head);
       // Old records omit the field. Null must never admit a later head.
-      checkpoint: chosen?.checkpoint ?? null,
-      inputCheckpoint: chosen?.inputCheckpoint,
-    };
+      selection.checkpoint = chosen?.checkpoint ?? null;
+      selection.inputCheckpoint = chosen?.inputCheckpoint;
+    }
     transaction(db, "BEGIN IMMEDIATE", () => {
       current();
-      db.prepare(
-        "UPDATE deep_scan_runs SET terminal_reviewed_surface_count=? WHERE scan_id=?",
-      ).run(surfaces.length, id);
+      saveSurfaceCount();
       db.prepare("UPDATE scans SET finalized_review_json=? WHERE id=?").run(
         JSON.stringify({
           manifestDigest: "sha256:" + hash("sha256", bytes),
-          deferred,
           ...selection,
           pendingDraft: {
             manifest: draftDigest,
@@ -452,15 +463,9 @@ async function completeLocked(
   }
   const digest = publishedManifestDigest(dir, prepared.manifest);
   const count = scopeCount(db, id, dir);
-  const review =
-    (!prepared.wasSealed && (run || !external)) ||
-    (run && external && scan.finalized_review_json === null)
-      ? JSON.stringify({
-          manifestDigest: digest,
-          deferred,
-          ...selection,
-        })
-      : null;
+  const review = selection
+    ? JSON.stringify({ ...selection, manifestDigest: digest })
+    : null;
   transaction(db, "BEGIN IMMEDIATE", () => {
     current();
     const encoded = JSON.stringify(warnings);

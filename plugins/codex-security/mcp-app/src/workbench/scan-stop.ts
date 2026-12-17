@@ -1,7 +1,10 @@
+import { hash } from "node:crypto";
+import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
 import { isRecord } from "../record";
-import { legacyDeepReview } from "./completion-parent";
+import { completionDocument } from "./completion-parent";
+import { readCompletionFile } from "./completion-binding";
 import { withScanCompletionLock } from "./completion-lock";
 import { cancelActiveWorkers, markRunningScanFailed } from "./deep-coordinator";
 import { timestamp } from "./deep-workers";
@@ -122,6 +125,40 @@ async function stoppedCost(
     completedAt,
   );
   return encodeScanCost(mergeScanUsageFields(previous, { usage }, receipt));
+}
+
+// Stop clears the coordinator's count. Save it with the original manifest
+// digest first, then let retention verify the seal before indexing findings.
+function legacyDeepReview(db: DatabaseSync, id: string, dir: string) {
+  const name = "scan-manifest.json";
+  const row = db
+    .prepare(
+      `SELECT r.terminal_reviewed_surface_count AS count
+       FROM deep_scan_runs r JOIN scans s ON r.scan_id=s.id
+       WHERE s.id=? AND s.finalized_review_json IS NULL AND r.status='succeeded'
+       AND r.manifest_path=? AND r.terminal_reviewed_surface_count IS NOT NULL`,
+    )
+    .get(id, join(dir, name));
+  if (!row) return;
+  try {
+    const bytes = readCompletionFile(dir, name);
+    const body = bytes && completionDocument(bytes)?.scan;
+    if (
+      !bytes ||
+      !isRecord(body) ||
+      body.status !== "completed" ||
+      body.coverageRef !== "coverage.json" ||
+      body.id !== id
+    )
+      return;
+    return JSON.stringify({
+      manifestDigest: "sha256:" + hash("sha256", bytes),
+      legacySurfaceCount: row.count,
+    });
+  } catch {
+    // An unreadable aggregate must not prevent cancellation.
+    return;
+  }
 }
 
 async function stopLocked(db: DatabaseSync, state: string, request: Stop) {

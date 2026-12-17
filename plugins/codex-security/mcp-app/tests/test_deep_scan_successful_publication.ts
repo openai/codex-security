@@ -204,6 +204,27 @@ for (const inline of [false, true]) {
     },
   );
   test(
+    `a verified retry retires the pre-seal draft with ${layout}`,
+    linux,
+    async (t) => {
+      const f = await publication(t, ".", inline);
+      const draft = await f.read("scan-manifest.json");
+      // Interrupt the final database transaction after the seal reaches disk.
+      f.db
+        .exec(`CREATE TRIGGER interrupt_seal BEFORE UPDATE OF finalized_review_json ON scans
+        WHEN OLD.finalized_review_json IS NOT NULL
+        BEGIN SELECT RAISE(ABORT, 'interrupted seal'); END;`);
+      await assert.rejects(f.complete(true), /interrupted seal/);
+      f.db.exec("DROP TRIGGER interrupt_seal");
+      const seal = await f.read("scan-manifest.json");
+      await f.complete(true);
+      await writeFile(f.file("scan-manifest.json"), draft);
+      await assert.rejects(f.complete(), /draft changed/);
+      await writeFile(f.file("scan-manifest.json"), seal);
+      assert.equal((await f.complete()).findingCount, 1);
+    },
+  );
+  test(
     `stopping a Deep scan keeps sealed decimal scores with ${layout}`,
     linux,
     async (t) => {
@@ -301,6 +322,11 @@ test(
         "UPDATE deep_scan_runs SET terminal_reviewed_surface_count=0 WHERE scan_id=?",
       )
       .run(f.scanId);
+    // Neither retry may overwrite the count used to check the old aggregate.
+    await assert.rejects(f.complete(true), /surface count changed/);
+    await assert.rejects(f.complete(), /surface count changed/);
+    assert.equal(f.count(), 0);
+    assert.equal(f.status(), "running");
     const { scan } = await f.command("fail-scan", {
       scanId: f.scanId,
       message: "stopped",

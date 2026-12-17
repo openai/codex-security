@@ -119,12 +119,11 @@ export async function recoverableReport(scan: Row) {
   }
 }
 
-export function finalizedReview(scan: Row) {
-  if (scan.seal_manifest_digest === null) return;
+export function finalizedReview(scan: Row, digest = scan.seal_manifest_digest) {
+  if (digest === null) return;
   try {
     const state = parseJson(String(scan.finalized_review_json));
-    if (isRecord(state) && state.manifestDigest === scan.seal_manifest_digest)
-      return state;
+    if (isRecord(state) && state.manifestDigest === digest) return state;
   } catch {
     // Invalid or stale finalized state has no authority over sealed metadata.
   }
