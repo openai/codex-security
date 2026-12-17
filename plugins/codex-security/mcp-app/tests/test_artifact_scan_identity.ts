@@ -1614,3 +1614,32 @@ test("a rejection cannot borrow deferred evidence from a candidate named after i
   assert.deepEqual(review.deferred, [pending]);
   assert.equal(review.surfaces[0].candidate, undefined);
 });
+
+test("duplicate instances share suffixes with unnamed findings and skip authored IDs", () => {
+  const rows = [
+    undefined,
+    "saved",
+    undefined,
+    "saved-2",
+    "saved",
+    undefined,
+  ].map((instance) => ({
+    ruleId: "example",
+    title: "Example",
+    identity: { anchor: "anchor", ...(instance && { instance }) },
+    provenance: { workerId: "reviewer" },
+  }));
+  const snapshot = structuredClone(rows);
+  const result = draftApi.buildFindings(rows, "deep");
+  assert.deepEqual(rows, snapshot);
+  assert.deepEqual(
+    result.map((row: (typeof rows)[number]) => row.identity.instance),
+    [undefined, "saved", "saved-3", "saved-2", "saved-4", "saved-5"],
+  );
+  for (const index of [2, 4, 5])
+    assert.deepEqual(
+      result[index].provenance.preservedIdentity,
+      rows[index].identity,
+    );
+  assert.deepEqual(draftApi.buildFindings(rows, "standard"), snapshot);
+});
