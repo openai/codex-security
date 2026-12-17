@@ -44,6 +44,10 @@ export function* leadCitations({
 }
 
 function chainReference(finding: CitedFinding, lead: Fields, chain: Fields[]) {
+  const sites = lead["locations"];
+  const locations = Array.isArray(sites)
+    ? sites.filter(isRecord)
+    : finding.locations;
   return {
     citations: [lead, ...chain].map(({ report, run, result, ruleId }) => ({
       report,
@@ -51,6 +55,7 @@ function chainReference(finding: CitedFinding, lead: Fields, chain: Fields[]) {
       result,
       ruleId,
     })),
+    locations: locations.map(({ path, startLine }) => ({ path, startLine })),
     description: lead["chainDescription"] || lead["summary"] || finding.summary,
   };
 }
@@ -127,6 +132,10 @@ export function ticketChains(finding: Finding) {
       description: String(reference.description ?? ""),
     };
   });
+}
+
+export function chainReferences(finding: CitedFinding) {
+  return Array.from(groupedChains([finding]), (group) => group.reference);
 }
 
 const referenceFields = [
