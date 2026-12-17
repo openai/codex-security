@@ -566,25 +566,17 @@ function repositoryPathMatcher(
 
   // Replays and unverified shares require exact spelling after the server.
   return (raw: string, value = normalize(raw)): string | null => {
-    if (
-      value.startsWith(prefix) ||
-      (root !== "" &&
-        value.startsWith(directory, root.length) &&
-        windowsActivityRoot(raw) === root)
-    ) {
-      return value.slice(prefix.length);
-    }
-    if (sameDirectory && root && windowsActivityRoot(raw) === root) {
+    if (root && windowsActivityRoot(raw) !== root) return null;
+    if (!value.startsWith(directory, root.length)) {
+      if (!root || !sameDirectory) return null;
       const candidate = value.slice(0, prefix.length);
       if (
-        candidate.endsWith("/") &&
-        candidate.toUpperCase() === prefix.toUpperCase() &&
-        sameDirectory(repository, candidate.slice(0, -1))
-      ) {
-        return value.slice(prefix.length);
-      }
+        candidate.toUpperCase() !== prefix.toUpperCase() ||
+        !sameDirectory(repository, candidate.slice(0, -1))
+      )
+        return null;
     }
-    return null;
+    return value.slice(prefix.length).replace(/^\/+/u, "");
   };
 }
 

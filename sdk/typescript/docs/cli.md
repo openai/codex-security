@@ -3064,15 +3064,12 @@ response, and omit later turns. Older completed scans without a recorded log
 boundary retain the full history of their attributed sessions. The same
 boundaries apply to logs attached with `feedback --include-logs`.
 
-On Windows, `scans logs --json` includes primary activities that used a
-verified drive alias or the UNC spelling resolved at scan startup under
-`sessions[].observedActivities`. Each entry carries the live activity ID,
-kind, status, and repository-relative paths. For workers, the saved tool call
-is the source event, so its verified paths appear on the matching entry in
-`events[].paths`. The original Codex event stays in `event`. Retaining the
-scan's Codex home keeps these observations available even if the checkout moves
-or the share goes offline.
-Older logs retain their original event data.
+On Windows, `scans logs --json` records primary activities that used a verified
+drive alias or the original UNC spelling in `sessions[].observedActivities`.
+Each entry includes the activity ID, kind, status and repository-relative paths.
+Worker paths appear in `events[].paths` alongside the original `event`.
+Keeping the scan's Codex home preserves these paths if the checkout moves
+or the share goes offline. Older logs retain their original event data.
 
 Codex may compress saved session logs to `.jsonl.zst`. Plain and compressed logs
 work on all supported Node.js versions, including logs, feedback attachments,

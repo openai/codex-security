@@ -530,11 +530,10 @@ reported window. An allowance can arrive before any token measurement. See
 controls, replay, and reporting definitions.
 
 On Windows, `onActivity` preserves the spelling of repository-relative filenames.
-For a local drive, the SDK checks directory identity before accepting a different
-capitalization of the checkout. On a network share, a new scan accepts the
-original UNC spelling resolved at startup as well as the canonical path.
-Other share and directory spellings are ignored. Resumed scans replay saved
-observations without checking new network paths.
+On local drives, the SDK checks directory identity when checkout casing differs.
+On network shares, a new scan also accepts the original UNC spelling if it
+differs from the canonical path only in capitalization. Resumed scans replay
+saved observations without checking new network paths.
 
 Follow scans with `onWorkerEvent` and `onReconnect`. `onWorkerEvent` reports
 persisted worker sessions discovered by the SDK's existing session tracker,

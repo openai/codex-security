@@ -2,14 +2,11 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmdirSync } from "node:fs";
 import { appendFile, mkdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, win32 } from "node:path";
 import { afterAll, afterEach, expect, mock, test } from "bun:test";
 import { ScanCostTracker } from "../src/cost.js";
 import { ActivityObservations } from "../src/observed-activities.js";
-import {
-  sameWindowsActivityDirectory,
-  windowsActivityVerifier,
-} from "../src/scan-activity.js";
+import { windowsActivityVerifier } from "../src/scan-activity.js";
 import { readScanLogs } from "../src/scan-logs.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { writeSession } from "./support/usage-rollout.js";
@@ -57,34 +54,29 @@ async function checkDriveReplay(checkouts: string, distinct: boolean) {
   );
 
   await mkdir(join(candidate, "Src"));
-  const path = join(candidate, "Src", "App.ts");
-  await writeFile(path, "");
-  await checkActivityReplay(
-    repository,
-    path,
-    sameWindowsActivityDirectory,
-    distinct,
-    async () => {
-      await rm(repository, { recursive: true });
-      if (distinct) await rm(candidate, { recursive: true });
-    },
-  );
+  await writeFile(join(candidate, "Src", "App.ts"), "");
+  await checkActivityReplay(repository, candidate, distinct, async () => {
+    await rm(repository, { recursive: true });
+    if (distinct) await rm(candidate, { recursive: true });
+  });
 }
 
 async function checkActivityReplay(
   repository: string,
-  path: string,
-  verify: typeof sameWindowsActivityDirectory,
+  selected: string,
   distinct = false,
   removeCheckout?: () => Promise<void>,
 ) {
   const home = await temporaryDirectory();
+  // A share root already ends in a separator before the tool appends its own.
+  const path = selected + "\\Src\\App.ts";
+  const verify = windowsActivityVerifier(selected, repository)!;
   const expected = distinct ? [] : ["Src/App.ts"];
   const scanId = "scan-activity";
   const threadId = "parent";
   const workerId = "worker";
-  const observe = (verify?: typeof sameWindowsActivityDirectory) =>
-    new ActivityObservations(home, scanId, repository, verify);
+  const observe = (check?: typeof verify) =>
+    new ActivityObservations(home, scanId, repository, check);
   const options = {
     codexHome: home,
     model: "gpt-5.6-sol",
@@ -196,9 +188,8 @@ test.skipIf(!distinctParent)(
 );
 
 test("replays a UNC checkout spelling without accessing the share", async () => {
-  const repo = "//files.invalid/Docs/Repo";
-  const selected = "//FILES.invalid/docs/repo";
-  const verify = windowsActivityVerifier(selected, repo);
+  const repo = win32.resolve("//files.invalid/Docs");
+  const selected = win32.resolve("//FILES.invalid/docs");
   expect(windowsActivityVerifier(selected, repo, true)).toBeUndefined();
-  await checkActivityReplay(repo, selected + "/Src/App.ts", verify!);
+  await checkActivityReplay(repo, selected);
 });
