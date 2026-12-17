@@ -53,7 +53,10 @@ function neighborOf(anchor: Finding, id = "csf_neighbor") {
   return {
     ...anchor,
     findingId: id,
-    fingerprints: { ...anchor.fingerprints, primary: "neighbor" },
+    fingerprints: {
+      ...anchor.fingerprints,
+      primary: `codex-security/v1:sha256:${sha256(id)}`,
+    },
   };
 }
 
